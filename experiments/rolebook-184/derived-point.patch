@@ -38,10 +38,10 @@ index ec460bb36..a231ec56f 100644
  		if (!plain(current) || !hasOwn(current, segment)) return undefined;
 diff --git a/src/internal/derived-point.ts b/src/internal/derived-point.ts
 new file mode 100644
-index 000000000..ee528d530
+index 000000000..d26fe8ef8
 --- /dev/null
 +++ b/src/internal/derived-point.ts
-@@ -0,0 +1,461 @@
+@@ -0,0 +1,472 @@
 +import {
 +	defineFactSchema,
 +	type DiagnosticCode,
@@ -67,12 +67,14 @@ index 000000000..ee528d530
 +	sub,
 +} from "./derived-values.js";
 +import {
++	factPath,
 +	factReference,
 +	hasOwn,
 +	MAX,
 +	type Plain,
 +	plain,
 +	POLICY_SNAPSHOT,
++	RUNTIME_SNAPSHOT,
 +	snapshot,
 +	type SnapshotLimits,
 +} from "./input.js";
@@ -94,6 +96,15 @@ index 000000000..ee528d530
 +const ENVELOPE_SNAPSHOT: SnapshotLimits = Object.freeze({
 +	...POLICY_SNAPSHOT,
 +	depth: POLICY_SNAPSHOT.depth + 1,
++});
++/**
++ * The request's own bounds, widened by what the outputs add to a resource that was captured within
++ * them: one key, `derived`, and at most one node per output and one for the bag.
++ */
++const MEASURING: SnapshotLimits = Object.freeze({
++	...RUNTIME_SNAPSHOT,
++	keys: RUNTIME_SNAPSHOT.keys + 1,
++	nodes: RUNTIME_SNAPSHOT.nodes + MAX_DEFINITIONS + 1,
 +});
 +
 +interface Operation {
@@ -332,6 +343,12 @@ index 000000000..ee528d530
 +	"lessThanOrEqual",
 +]);
 +
++/** Core reads an object with a `fact` key, at any depth, as a mistyped reference, not a literal. */
++function holdsFactKey(value: unknown): boolean {
++	if (Array.isArray(value)) return value.some(holdsFactKey);
++	return plain(value) && (hasOwn(value, "fact") || Object.values(value).some(holdsFactKey));
++}
++
 +/** Why one use of the namespace cannot be compiled, if it cannot. */
 +function useFault(
 +	{ leaf, facts }: DerivedUse,
@@ -340,11 +357,10 @@ index 000000000..ee528d530
 +): DiagnosticCode | undefined {
 +	const derived = facts.filter((fact) => within(fact, NAMESPACE));
 +	if (
-+		typeof leaf.fact !== "string" ||
++		!factPath(leaf.fact) ||
 +		leaf.operator === "exists" ||
 +		!derived.every((fact) => outputs.has(fact)) ||
-+		// Core reads an object with a `fact` key as a mistyped reference, never as a literal.
-+		(plain(leaf.value) && hasOwn(leaf.value, "fact") && !factReference(leaf.value))
++		(!factReference(leaf.value) && holdsFactKey(leaf.value))
 +	)
 +		return "INVALID_POLICY";
 +	const type = outputs.get(derived[0] as string) as DerivedType;
@@ -375,26 +391,21 @@ index 000000000..ee528d530
 +}
 +
 +/**
-+ * Whether the augmented resource still fits the bounds the captured one had to fit. The outputs can
-+ * only exceed its keys or its nodes. Any other failure is a fault, not the caller's facts, so it is
-+ * thrown on.
++ * Whether the augmented resource still fits the bounds the captured one had to fit. The comparison
++ * alone decides that: measuring never throws for a limit, so whatever it throws is a fault, on a
++ * resource that is over a limit as on any other.
 + */
 +function fits(resource: TrustedResource): boolean {
-+	const state = { nodes: 0, seen: new Set<object>() };
-+	try {
-+		snapshot(resource, undefined, state);
-+		return true;
-+	} catch (error) {
-+		if (state.nodes > MAX.nodes || Object.keys(resource.attributes).length > MAX.keys) return false;
-+		throw error;
-+	}
++	const measured = { nodes: 0, seen: new Set<object>() };
++	snapshot(resource, MEASURING, measured);
++	return measured.nodes <= MAX.nodes && Object.keys(resource.attributes).length <= MAX.keys;
 +}
 +
 +/**
-+ * Validate the captured facts, compute every output and add them to a copy of the resource. All
-+ * outputs are computed whether or not a rule would read them, and any that has no value refuses the
-+ * whole check: dropping it instead could satisfy a rule that tests for a missing fact. Only
-+ * captured copies are read, and the captured resource is left as it was.
++ * Validate the captured facts, compute the outputs in order and add them to a copy of the resource.
++ * The first that has no value refuses the whole check, whether or not a rule would read it: dropping
++ * it instead could satisfy a rule that tests for a missing fact. Only captured copies are read, and
++ * the captured resource is left as it was.
 + */
 +function prepareDerived(
 +	{ original, extended, instructions }: DerivedContext,
@@ -958,10 +969,10 @@ index cf078fb6d..dc3e914ba 100644
  		return Object.freeze({ ok: false, diagnostics, truncated });
 diff --git a/tests/v4-derived-point.test.ts b/tests/v4-derived-point.test.ts
 new file mode 100644
-index 000000000..979f8eb61
+index 000000000..e724adf32
 --- /dev/null
 +++ b/tests/v4-derived-point.test.ts
-@@ -0,0 +1,1901 @@
+@@ -0,0 +1,1974 @@
 +import { describe, expect, spyOn, test } from "bun:test";
 +import {
 +	existsSync,
@@ -2025,8 +2036,43 @@ index 000000000..979f8eb61
 +				"an output and a reference that is not a fact path",
 +				{ fact: total, operator: "equals", value: fact("base") },
 +			],
++			[
++				"a derived operand and a fact without a root",
++				{ fact: "base", operator: "equals", value: fact(total) },
++			],
++			[
++				"a derived operand and a fact with an empty segment",
++				{ fact: "resource..base", operator: "equals", value: fact(total) },
++			],
++			[
++				"an output and a reference inside an object",
++				{ fact: total, operator: "equals", value: { a: fact("resource.base") } },
++			],
++			[
++				"an output and a reference inside a list",
++				{ fact: total, operator: "oneOf", value: [1, [fact("resource.base")]] },
++			],
 +		])("a condition reading %s is an invalid policy", (_name, leaf) => {
 +			expect(findings(judge(leaf))).toEqual([["INVALID_POLICY", at]]);
++		});
++
++		test("a malformed fact or reference has the class the strict compiler gives it", () => {
++			// Here the output's path is declared like any other fact, so only the leaf's shape is judged.
++			const schema = schemaOf({ ...facts, ...required({ [total]: "integer" }) });
++			for (const [code, leaf] of [
++				["INVALID_POLICY", { operator: "equals", value: fact(total) }],
++				["INVALID_POLICY", { fact: 1, operator: "equals", value: fact(total) }],
++				["INVALID_POLICY", { fact: "base", operator: "equals", value: fact(total) }],
++				["INVALID_POLICY", { fact: total, operator: "equals", value: { fact: 1 } }],
++				["INVALID_POLICY", { fact: total, operator: "equals", value: { a: { fact: 1 } } }],
++				["INVALID_POLICY", { fact: total, operator: "equals", value: [{ fact: "resource.base" }] }],
++				["INCOMPATIBLE_OPERANDS", { fact: total, operator: "equals", value: { a: [1] } }],
++				["INCOMPATIBLE_OPERANDS", { fact: total, operator: "equals", value: "fact" }],
++			] as const) {
++				const strict = compileStrictPolicy(policyOf({ ...allow, where: leaf }), schema);
++				expect(strict.diagnostics.map((entry) => entry.code)).toEqual([code]);
++				expect(findings(judge(leaf))).toEqual([[code, at]]);
++			}
 +		});
 +
 +		test("each failing leaf is one finding, in the strict order, and stops before the analysis", () => {
@@ -2183,6 +2229,22 @@ index 000000000..979f8eb61
 +	const filler = (count: number) =>
 +		Object.fromEntries(Array.from({ length: count }, (_, index) => [`f${index}`, index]));
 +
++	/** A request whose resource has `count` attributes. */
++	const keys = (count: number) => requestOf({ base: 1, fee: 2, ...filler(count - 2) });
++	/**
++	 * A request whose resource has `count` nodes. The resource, ref, type, id, ancestors, attributes,
++	 * base and fee are 8 of them and each list is one. `derived` with its one output needs two more.
++	 */
++	const nodes = (count: number) => {
++		const lists: Record<string, unknown> = {};
++		for (let left = count - 8, index = 0; left > 0; index++) {
++			const length = Math.min(128, left - 1);
++			lists[`l${index}`] = Array.from({ length }, () => 0);
++			left -= length + 1;
++		}
++		return requestOf({ base: 1, fee: 2, ...lists });
++	};
++
 +	test("a fact that is missing, null or wrong refuses beside an unconditional grant", () => {
 +		const authorizer = granted({ ...EXAMPLE_FACTS, "resource.note": { types: ["string"] } });
 +		expect(codeOf(authorizer.check(requestOf({ base: 999, fee: 1 })))).toBe("ALLOWED");
@@ -2212,44 +2274,66 @@ index 000000000..979f8eb61
 +
 +	test("the derived namespace needs one of the resource's 64 keys and its share of nodes", () => {
 +		const authorizer = granted();
-+		const keys = (count: number) => requestOf({ base: 1, fee: 2, ...filler(count - 2) });
 +		expect(codeOf(authorizer.check(keys(63)))).toBe("ALLOWED");
 +		expect(authorizer.check(keys(64))).toEqual(refused);
 +		expect(authorizer.check(keys(65))).toMatchObject({ decision: { code: "RESOURCE_MISMATCH" } });
-+		// The resource, ref, type, id, ancestors, attributes, base and fee are 8 of its 1,024 nodes,
-+		// each list is one, and `derived` with its one output needs two more.
-+		const nodes = (count: number) => {
-+			const lists: Record<string, unknown> = {};
-+			for (let left = count - 8, index = 0; left > 0; index++) {
-+				const length = Math.min(128, left - 1);
-+				lists[`l${index}`] = Array.from({ length }, () => 0);
-+				left -= length + 1;
-+			}
-+			return requestOf({ base: 1, fee: 2, ...lists });
-+		};
 +		expect(codeOf(authorizer.check(nodes(1022)))).toBe("ALLOWED");
 +		expect(authorizer.check(nodes(1023))).toEqual(refused);
 +		expect(authorizer.check(nodes(1024))).toEqual(refused);
 +		expect(authorizer.check(nodes(1025))).toMatchObject({
 +			decision: { code: "RESOURCE_MISMATCH" },
 +		});
++		// The most outputs a policy may define need 33 nodes.
++		const names = Array.from({ length: 32 }, (_, index) => `d${index}`);
++		const full = compiled(
++			compileDerivedPoint(
++				envelopeOf(
++					Object.fromEntries(names.map((name) => [name, TOTAL])),
++					...names.map((name) => ({
++						...allow,
++						where: { fact: `resource.derived.${name}`, operator: "equals", value: 3 },
++					})),
++				),
++				schemaOf(EXAMPLE_FACTS),
++			),
++		).authorizer;
++		expect(codeOf(full.check(nodes(991)))).toBe("ALLOWED");
++		for (const request of [nodes(992), nodes(1024), keys(64)])
++			expect(full.check(request)).toEqual(refused);
 +	});
 +
-+	test("a fault while the augmented resource is measured is an internal error", () => {
++	test.each<[string, AuthorizationRequest, ReturnType<typeof codeOf>]>([
++		["2 attributes", keys(2), "ALLOWED"],
++		["63 attributes", keys(63), "ALLOWED"],
++		["64 attributes", keys(64), "FACTS_INVALID"],
++		["1,022 nodes", nodes(1022), "ALLOWED"],
++		["1,023 nodes", nodes(1023), "FACTS_INVALID"],
++		["1,024 nodes", nodes(1024), "FACTS_INVALID"],
++	])("a fault while measuring a resource with %s is an internal error", (_name, request, code) => {
 +		const authorizer = granted();
-+		const request = requestOf({ base: 90, fee: 10 });
 +		const { snapshot } = input;
-+		const capture = spyOn(input, "snapshot").mockImplementation((...args) => {
-+			const value = args[0] as { attributes?: { derived?: unknown } } | undefined;
-+			if (value?.attributes?.derived !== undefined) throw new Error("injected fault");
-+			return snapshot(...args);
-+		});
-+		try {
-+			expect(authorizer.check(request)).toEqual({ kind: "refused", code: "INTERNAL_ERROR" });
-+		} finally {
-+			capture.mockRestore();
++		// The fault comes before anything is measured, then after everything is.
++		for (const measure of [false, true]) {
++			let faults = 0;
++			const capture = spyOn(input, "snapshot").mockImplementation((...args) => {
++				const value = args[0] as { attributes?: { derived?: unknown } } | undefined;
++				if (value?.attributes?.derived === undefined) return snapshot(...args);
++				faults++;
++				try {
++					if (measure) snapshot(...args);
++				} catch {
++					// The injected fault replaces whatever the measurement threw.
++				}
++				throw new TypeError("injected fault");
++			});
++			try {
++				expect(authorizer.check(request)).toEqual({ kind: "refused", code: "INTERNAL_ERROR" });
++			} finally {
++				capture.mockRestore();
++			}
++			expect(faults).toBe(1);
 +		}
-+		expect(codeOf(authorizer.check(request))).toBe("ALLOWED");
++		expect(codeOf(authorizer.check(request))).toBe(code);
 +	});
 +
 +	test("facts that only a resource or an action declares keep their rules", () => {

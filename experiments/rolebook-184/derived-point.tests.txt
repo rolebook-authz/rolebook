@@ -158,6 +158,11 @@ common: comparing outputs > common: compiling the envelope > a condition reading
 common: comparing outputs > common: compiling the envelope > a condition reading an output and a reference with a second key is an invalid policy
 common: comparing outputs > common: compiling the envelope > a condition reading an output and a reference that is not a string is an invalid policy
 common: comparing outputs > common: compiling the envelope > a condition reading an output and a reference that is not a fact path is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading a derived operand and a fact without a root is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading a derived operand and a fact with an empty segment is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading an output and a reference inside an object is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading an output and a reference inside a list is an invalid policy
+common: comparing outputs > common: compiling the envelope > a malformed fact or reference has the class the strict compiler gives it
 common: comparing outputs > common: compiling the envelope > each failing leaf is one finding, in the strict order, and stops before the analysis
 common: comparing outputs > common: compiling the envelope > the strict analysis keeps its findings, order and cap below /policy
 common: compiling the envelope > a policy Core refuses is refused without a location
@@ -169,7 +174,12 @@ common: compiling the envelope > without the envelope a derived path is ordinary
 common: checking a request > a fact that is missing, null or wrong refuses beside an unconditional grant
 common: checking a request > a supplied derived attribute is refused, even one that is correct
 common: checking a request > the derived namespace needs one of the resource's 64 keys and its share of nodes
-common: checking a request > a fault while the augmented resource is measured is an internal error
+common: checking a request > a fault while measuring a resource with 2 attributes is an internal error
+common: checking a request > a fault while measuring a resource with 63 attributes is an internal error
+common: checking a request > a fault while measuring a resource with 64 attributes is an internal error
+common: checking a request > a fault while measuring a resource with 1,022 nodes is an internal error
+common: checking a request > a fault while measuring a resource with 1,023 nodes is an internal error
+common: checking a request > a fault while measuring a resource with 1,024 nodes is an internal error
 common: checking a request > facts that only a resource or an action declares keep their rules
 common: checking a request > each request is recorded at the last stage it reached
 common: checking a request > an invalid request keeps the ordinary denial, before any fact is judged

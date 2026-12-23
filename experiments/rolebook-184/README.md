@@ -3,9 +3,9 @@
 This experiment lets a policy compare values that Rolebook computes from declared facts: safe
 integer arithmetic, calendar dates and collection membership. It extends
 [ROLEBOOK-175's strict point check](../rolebook-175/README.md). Before any rule runs it validates the
-captured facts, computes every value, adds them to a copy of the resource under `resource.derived`
-and validates that copy too. If a value cannot be computed, the check is refused with `FACTS_INVALID`,
-even beside an unconditional allow.
+captured facts, computes the defined values, adds them to a copy of the resource under
+`resource.derived` and validates that copy too. If a value cannot be computed, the check is refused
+with `FACTS_INVALID`, even beside an unconditional allow.
 
 Nothing here is published. No public caller needs this yet, so it is kept as a patch on top of
 ROLEBOOK-175's patch, and `src`, the decision-contract manifest and every package are the same as if
@@ -25,7 +25,7 @@ The patch applies to `main` at `9ad03f023` with `../rolebook-175/strict-point.pa
 SHA-256 is:
 
 ```text
-ffe80a8c31e7a34dd5705d6e9f1e4455f1d86a5c5e26bae12e70b01ff81cd538
+86623eb12249496a4042a006263fb3903775102671c9646245b9cc1bac331d5a
 ```
 
 `reproduce.ts` fails when this file does not contain the patch's SHA-256.
@@ -74,7 +74,12 @@ The boundary of this profile:
   with whatever value the caller supplied and no guarantee that anything computed it.
 - There is no implicit clock. A comparison with today reads a fact the schema declares, such as
   `context.today`.
-- Every definition is computed on every check, whether or not a rule would read it.
+- After the captured facts pass validation, definitions are computed in code-unit order of their names
+  until one fails. Every definition must succeed before any rule runs, even if a rule would not read
+  its result.
+- The resource with its computed values must fit the limits of any resource, 64 attributes and 1,024
+  nodes, or the check is refused with `FACTS_INVALID`. An unexpected fault while Rolebook measures it is
+  `INTERNAL_ERROR`, even when the resource is also over either limit.
 - Definitions are judged one at a time in code-unit order of their names, each completely: shape,
   arguments, namespace, then use. The first fault is the only one reported.
 
@@ -118,12 +123,12 @@ Recorded on 2026-12-23 with Bun 1.4.3, on `main` at `9ad03f023` plus this experi
 | V1 arithmetic | 37 |
 | V2 dates | 28 |
 | V3 collections | 17 |
-| Common: compiling, comparing, checking, the preparation seam and private entries | 107 |
+| Common: compiling, comparing, checking, the preparation seam and private entries | 117 |
 
 - Strict cases on the unchanged strict entry: 75 executed, 45 unchanged, 30 refused.
 - `tests/v4-strict-policy.test.ts`: the same 86 tests pass. The patch only widens the names that its
   public entry test looks for.
-- `test:coverage`: 1,846 tests pass, with 100% of functions and lines covered.
+- `test:coverage`: 1,856 tests pass, with 100% of functions and lines covered.
 - Decision-contract fixtures: 1,712 files up to date. Compared with ROLEBOOK-175's patch, only the
   manifest's `sourceDigest` and the digest of `src/internal/runtime.ts` differ.
 
