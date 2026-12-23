@@ -95,10 +95,12 @@ node report.mjs
 - **Reported together.** Once a replication is registered, every summary lists the verdicts of all
   experiments, and names a replication without evidence as abandoned. Commit the registry and every
   replication that was started, including rejected and incomplete ones.
-- **Recorded once.** A session with a receipt is spent, whether it was finished or not, and is never
-  recorded again. There is no retry. A receipt whose file is missing, renamed, replaced, changed or
-  unfinished makes that runtime inconclusive, and so does a file without a receipt. A second regular
-  session, or any other sample file in the directory, makes the whole experiment inconclusive.
+- **Recorded once.** A session with a receipt is spent, whether it was finished or not, and the harness
+  does not record it again while that receipt is in `results/replications.json`. There is no retry. A
+  receipt whose file is missing, renamed, replaced, changed or unfinished makes that runtime inconclusive,
+  and so does a file without a receipt. A second regular session, or any other `.jsonl` file in the
+  directory, makes the whole experiment inconclusive. Commit the registry and the result file after every
+  session, so that a lost working tree loses at most one.
 - **Confirmation.** It needs s1 and s2 of the same runtime first and runs once, whatever its outcome. No
   regular session can follow it.
 - **One build and host.** A session on another build or host than the recorded ones of its runtime is
@@ -107,18 +109,55 @@ node report.mjs
   uses up that session and can never support a lead. The confirmation refuses the flag.
 - **Plain files only.** A symbolic link or an invalid directory name directly in `results/`, or a linked
   summary, stops the report before it writes anything. The harness refuses them too. A link or directory
-  inside a replication makes it inconclusive. A new summary replaces only a file that `report.mjs`
-  wrote, and is never written through it. Anything else at that path stops the report.
+  inside a replication makes it inconclusive. A new summary replaces only a regular file that starts with
+  the header `report.mjs` writes, and is never written through it. Anything else at that path stops the
+  report.
 
 `results/replications.json` is one file. Two branches that each register a replication conflict there.
-Resolve the conflict by keeping both entries. A run that is killed while it updates the registry can leave
-`results/replications.json.lock` behind, and every later claim is refused. Remove that file by hand once no
-session is running.
+Resolve the conflict by keeping both entries. Run one command at a time. A run that is killed while it
+updates the registry can leave `results/replications.json.lock` behind, and every later claim is refused.
+Remove that file by hand once no session is running. That only lets later claims proceed. A session that
+was interrupted before its receipt was completed stays spent: that runtime is inconclusive in that
+replication, and a new replication is needed.
 
-**What the checks can show.** They catch evidence that was copied, moved, renamed, linked, reordered or
-replaced. They cannot catch someone who edits the contents of a result file or of the registry together with
-the digests that cover it, and they cannot prove that nobody ran a replication and left it unpublished. Two
-more limits follow from recording no serial number, host name or other identifying value:
+**What the checks can show.** The checks read `results/` as it is when a command runs. In that state they
+catch a result file that was copied, moved, renamed, reordered, replaced or changed after its session
+finished, a file without a receipt, a receipt without its file, and a symbolic link. A hard link is a
+second name for the same file. Under a session name it is judged as the copy it is. Under any other name
+it is ignored, like every file that does not end in `.jsonl`.
+
+No check in this directory can catch the following:
+
+- **Restored and unpublished runs.** Someone who puts back an earlier state of `results/`, for example an
+  older `replications.json` after removing the session recorded since, can record that session again.
+  Someone can also run a whole replication elsewhere and never publish it. The files show neither.
+- **Edited contents.** Someone can edit a result file or the registry together with the digests that cover
+  it, or `originals.json` or a judging module together with `pins.json`.
+- **Changes during a run.** The commands assume that nothing else writes to `results/` while they run. A
+  file that is moved onto `summary.md` or `replications.json` at the moment it is replaced is lost.
+
+Git history shows such changes only to what is already on `main`. A replication that is not yet published
+has no history to compare with. So whoever reviews a pull request that publishes a replication runs this,
+until a CI job does:
+
+```sh
+cd "$(git rev-parse --show-toplevel)"
+base=$(git merge-base origin/main HEAD)
+git diff --no-renames --name-status "$base" HEAD -- verification/comparison/cedar
+git diff "$base" HEAD -- verification/comparison/cedar/results/replications.json
+node verification/comparison/cedar/report.mjs
+git status --porcelain -- verification/comparison/cedar
+```
+
+1. Outside `results/`, only `README.md` changes. Inside it, every line is an `A`, except an `M` for
+   `replications.json` and for `summary.md` files. Nothing is deleted, and no `.jsonl` file and not
+   `originals.json` is modified. A new directory holds only `summary.md` and the `s1`, `s2` and `confirm`
+   files of the three runtimes.
+2. Every entry and receipt that `main` has is still there and unchanged.
+3. The report prints no evidence problem that the pull request does not name, and `git status` prints
+   nothing, so the committed summaries are the ones the code writes.
+
+Two more limits follow from recording no serial number, host name or other identifying value:
 
 - Two machines with the same specification cannot be told apart.
 - Build and host are compared between the sessions of one runtime, not between the runtimes of one

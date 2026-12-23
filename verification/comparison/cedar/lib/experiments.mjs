@@ -106,8 +106,10 @@ function checkReceipts(receipts, owner, plan) {
 	const valid = ([name, receipt]) =>
 		known.includes(name) &&
 		isObject(receipt) &&
+		typeof receipt.claimed === "string" &&
 		Date.parse(receipt.claimed) > 0 &&
-		(receipt.sha256 === null || /^[0-9a-f]{64}$/.test(receipt.sha256));
+		(receipt.sha256 === null ||
+			(typeof receipt.sha256 === "string" && /^[0-9a-f]{64}$/.test(receipt.sha256)));
 	if (!(isObject(receipts) && Object.entries(receipts).every(valid)))
 		throw new Error(`results/${REGISTRY}: the session receipts of ${owner} are malformed`);
 }
@@ -128,8 +130,10 @@ export function readRegistry({ results, plan }) {
 		checkName(name);
 		if (!(
 			isObject(entry) &&
+			typeof entry.registered === "string" &&
 			Date.parse(entry.registered) > 0 &&
-			entry.rolebookSourceTree &&
+			typeof entry.rolebookSourceTree === "string" &&
+			entry.rolebookSourceTree.length > 0 &&
 			isObject(entry.method)
 		))
 			throw new Error(`results/${REGISTRY}: the entry of ${name} is incomplete`);
@@ -365,7 +369,9 @@ export function checkSession(
 		checkName(replication);
 		const entry = registry.replications.get(replication);
 		if (entry && !present.includes(replication))
-			throw new Error(`${replication} was registered and abandoned. Its name is not used again`);
+			throw new Error(
+				`${replication} is registered, and its directory is missing. Its name is not used again`,
+			);
 		if (entry && entry.rolebookSourceTree !== environment.rolebookSourceTree)
 			throw new Error(`${replication} was registered for another Rolebook source tree`);
 		if (entry && canonical(entry.method) !== canonical(method))
@@ -415,8 +421,12 @@ export function claimSession(request, store) {
 	const updateReceipt = (change) =>
 		updateRegistry(store, (content) => {
 			const now = new Date().toISOString();
-			if (replication !== undefined && !present)
-				content.replications[replication] ??= {
+			if (
+				replication !== undefined &&
+				!present &&
+				!Object.hasOwn(content.replications, replication)
+			)
+				content.replications[replication] = {
 					registered: now,
 					rolebookSourceTree: environment.rolebookSourceTree,
 					method: store.method,
@@ -433,7 +443,8 @@ export function claimSession(request, store) {
 		if (receipt) throw new Error(`${label} was claimed before`);
 		return { claimed, sha256: null };
 	});
-	if (!present) mkdirSync(`${store.results}${replication}`);
+	// Another runtime may have created it since the check, and `directoryOf` still verifies it.
+	if (!present) mkdirSync(`${store.results}${replication}`, { recursive: true });
 	const descriptor = openSync(`${directoryOf(replication, store)}${name}`, "wx");
 	return {
 		label,

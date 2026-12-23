@@ -849,7 +849,7 @@ test("every started replication is accounted for", () => {
 			assert.deepEqual(unknown.problems, [
 				"results/unknown/ is not registered in replications.json",
 			]);
-			assert.throws(() => check("s1", store, { replication: "gone" }), /registered and abandoned/);
+			assert.throws(() => check("s1", store, { replication: "gone" }), /its directory is missing/);
 			assert.throws(() => check("s1", store, { replication: "unknown" }), /is not registered/);
 		},
 		{
@@ -970,7 +970,7 @@ test("a claimed session stays spent whatever happens to its file", () => {
 				for (const attempt of [check, claim])
 					assert.throws(
 						() => attempt(session, store, TRIAL),
-						/records each session once|its file is missing|registered and abandoned/,
+						/records each session once|its file is missing|its directory is missing/,
 					);
 			assert.deepEqual(listing(store.results), before);
 			assert.equal(readText(`${store.results}replications.json`), registry);
@@ -1004,6 +1004,43 @@ test("a claimed session stays spent whatever happens to its file", () => {
 	});
 });
 
+test("a replication can have the name of an inherited property", () => {
+	withStore({}, (store) => {
+		const request = { replication: "constructor" };
+		claim("s1", store, request).finish(live("s1", 1));
+		const { replications } = readJson(`${store.results}replications.json`);
+		assert.ok(Object.hasOwn(replications, "constructor"));
+		assert.match(replications.constructor.sessions["s1-node"].sha256, /^[0-9a-f]{64}$/);
+		const judged = new Map(Object.entries(judgeStore(store))).get("constructor");
+		assert.deepEqual([judged.problems, Object.keys(judged.sessions)], [[], ["s1"]]);
+	});
+});
+
+test("two runtimes can claim the first session of a new replication at once", () => {
+	withStore({}, (store) => {
+		let bun;
+		// Bun claims after the check for Node has passed, just before Node takes the registry lock.
+		const raced = {
+			...store,
+			get results() {
+				if (!bun && new Error("trace").stack.includes("updateRegistry"))
+					bun = claim("s1", store, { ...TRIAL, runtime: "bun" });
+				return store.results;
+			},
+		};
+		const node = claim("s1", raced, TRIAL);
+		assert.deepEqual(listing(`${store.results}trial`), ["s1-bun.jsonl", "s1-node.jsonl"]);
+		node.finish(live("s1", 1));
+		bun.finish(live("s1", 1, { runtime: "bun", minute: 2 }));
+		const { sessions } = readRegistry(store).replications.get("trial");
+		assert.deepEqual(Object.keys(sessions).sort(), ["s1-bun", "s1-node"]);
+		for (const runtime of ["node", "bun"]) {
+			const { trial } = judgeStore(store, runtime);
+			assert.deepEqual([trial.problems, Object.keys(trial.sessions)], [[], ["s1"]]);
+		}
+	});
+});
+
 test("a registry that would lose an entry is refused before anything is claimed", () => {
 	const broken = [
 		[],
@@ -1014,6 +1051,11 @@ test("a registry that would lose an entry is refused before anything is claimed"
 		{ replications: {} },
 		{ first: { "s3-node": receiptOf("") }, replications: {} },
 		{ first: { "s1-node": { claimed: "2030-01-01", sha256: "x" } }, replications: {} },
+		// A list with one valid value reads like that value when it is parsed as text.
+		{ first: { "s1-node": { ...receiptOf(""), claimed: ["2030-01-01"] } }, replications: {} },
+		{ first: { "s1-node": { ...receiptOf(""), sha256: [digest("")] } }, replications: {} },
+		{ first: {}, replications: { trial: entryOf({ registered: ["2030-01-01"] }) } },
+		{ first: {}, replications: { trial: entryOf({ rolebookSourceTree: ["1"] }) } },
 		{ first: {}, replications: { trial: [] } },
 		{ first: {}, replications: { trial: { ...entryOf(), sessions: [] } } },
 		{ first: {}, replications: { trial: { ...entryOf(), sessions: undefined } } },
