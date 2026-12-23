@@ -22,23 +22,26 @@ own Sharing instance, in your database. Your database stays the only place where
 `@rolebook/console-protocol` is the new name of `@rolebook/connector-protocol`. The old packages end at
 1.1.0. To move an application:
 
-1. Stop every process running `@rolebook/connector`. Running two connector versions against the same
-   state store or outbox is not supported, and do not enable `auditRead` until the console and every
-   connector instance are upgraded.
-2. Remove `@rolebook/connector` (and `@rolebook/connector-protocol` if you declared it) and install
+1. Remove `@rolebook/connector` (and `@rolebook/connector-protocol` if you declared it) and install
    `@rolebook/console-connector`. Add `@rolebook/console-protocol` as a direct dependency too if your
    application imports protocol types (`AppSchema`, `SigningPublicKey`, `OutboxEvent`, `CommandParams`,
    `CommandResult`) or `@rolebook/console-protocol/testing`; otherwise `@rolebook/console-connector`
    installs it as a transitive runtime dependency.
-3. Update all imports from `@rolebook/connector` to `@rolebook/console-connector` and from
+2. Update all imports from `@rolebook/connector` to `@rolebook/console-connector` and from
    `@rolebook/connector-protocol` to `@rolebook/console-protocol` together. The exported names are
    the same. Do not mix old and new packages in one application: passing a state store created by
    `@rolebook/connector`'s `createSqlConnectorStateStore()` into `@rolebook/console-connector`
-   typechecks without error, yet silently loses the fenced SQL path (receipts stop committing inside
-   Sharing's transaction and sequence fencing stops); mixing `createConsoleGuardrails()` throws
-   `TypeError("Invalid guardrails")` at startup; and leaving `@rolebook/connector-protocol` at 1.1.0
+   typechecks without error, yet silently loses the fenced SQL path. Receipts then no longer commit
+   inside Sharing's transaction, and a late change can commit after one with a higher sequence, although
+   an out-of-order command is still refused when it is admitted. Mixing `createConsoleGuardrails()` throws
+   `TypeError("Invalid guardrails")` at startup, and leaving `@rolebook/connector-protocol` at 1.1.0
    alongside `@rolebook/console-connector` 1.2.0 causes protocol and testing-harness drift.
-4. Run `connectorStateMigrations()` again before starting the new connector, as after every upgrade.
+3. When you deploy, stop every process running `@rolebook/connector` before you start the new version.
+   Running two connector versions against the same state store or outbox is not supported.
+4. Run `connectorStateMigrations()` again, as after every upgrade, then start the new connector.
+
+You can turn on `auditRead` once your console knows the `audit.read` capability. See
+[Audit reads](#audit-reads).
 
 Keep your settings, keys and `tablePrefix`. The state tables keep their names, including the default
 `rolebook_connector` prefix, so the connector finds the commands it already recorded. Without a
