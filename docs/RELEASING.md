@@ -73,8 +73,11 @@ installation table. It proposes signed-off commits through pull requests in depe
   [GitHub Release](#github-releases) for the wave. A documentation-only promotion never does.
 
 Generated PRs use the repository's review requirements. The command checks the proposed tree,
-base and head, required checks and unresolved review discussions. It merges with an exact head
-match. Stop concurrent merges during promotion. A completed PR can be replayed after unrelated merges if
+base and head, unresolved review discussions and, for the source PR, that every result of each
+required check passes. It waits up to 135 minutes for review and checks, and refuses a PR with
+auto-merge enabled. It merges with an exact head match, or through the
+[merge queue](#promote-through-the-merge-queue) when source `main` requires one. Stop concurrent
+merges during promotion. A completed PR can be replayed after unrelated merges if
 the release data remains unchanged. If a pending PR's base moves, a new tag would need to be
 created on a moved branch, or someone edits a generated PR, reconcile by hand. The coordinator
 does not rebase an approved release onto unreviewed content.
@@ -86,6 +89,94 @@ that base with its record before proposing, and an open or merged pin PR, or a p
 keeps it. The command also saves each merged pin PR and each merged skills PR. A later skills
 version for the same candidate is proposed from the saved skills merge after tagging that merge
 with its own version, so skills `main` must still be there.
+
+### Promote through the merge queue
+
+The command detects at the start whether source `main` has a merge queue and saves the answer as
+`mergeMode` in `candidate.json`. Without a queue it merges the release record directly, and this
+section does not apply. A candidate file without the field also merges directly. The skills and
+website PRs always merge directly, and the command refuses to start if either repository has a queue
+or cannot be read.
+
+With a queue, the release record still has to land directly on the candidate commit, and nothing else
+may land until the promotion ends. The repository variable `MERGE_QUEUE_HOLD` protects that:
+
+| Value | Meaning |
+| --- | --- |
+| `open` | Any pull request may go through the queue. |
+| `all` | Nothing may. |
+| `record:<base>:<head>` | Only the commit `<head>`, directly on `<base>`, may. |
+
+One named release owner sets and clears the variable. The command reads it and never changes it. The
+hold prevents accidents. Anyone with write access can change it, so it is not a security boundary.
+
+1. Name the release owner. Record the candidate, the start time and how to reach the owner. Stop
+   other merges and rule changes in the source, skills and website repositories.
+2. Run `gh variable set MERGE_QUEUE_HOLD --body all -R rolebook-authz/rolebook` and disable auto-merge
+   on every pull request that has it.
+3. Wait for the queue to empty, then take the tip of `main` as the candidate.
+4. Run `plan`, then `publish <sha>` or `docs <sha>`. The command refuses to start unless the hold is
+   `all`, the queue is empty and the queue's rules are usable: merge method `MERGE`, grouping
+   `ALLGREEN`, both required checks, a check timeout of at most 120 minutes and, for `publish`, a
+   build concurrency of at least 1.
+5. Before approving **Release**, check again that the hold is `all`, the queue is empty and `main` is
+   still the candidate.
+6. For `publish`, the command prints the record's head and the exact `gh variable set` command that
+   authorizes it. Review the record, then run that command. It can run while the PR's checks are still
+   pending. The command queues the record once its checks pass. Leave the value in place until the end.
+7. The command ends with a reminder that depends on the hold. Set it to `open` when told to, and
+   announce that merging is open again.
+
+If the command stops at any point, keep the hold, fix the cause and resume.
+
+The command submits the record to the queue once and follows it for up to 135 minutes. It checks
+that the entry is first, builds on the candidate and has the reviewed content, again for every new
+commit GitHub creates for it. It removes an entry that would land anything else. It adopts a record that is
+already queued, for example after an interruption, only under the conditions for queueing it. Another
+queued pull request or a changed hold is reported while it waits, and blocks the npm tag until it is
+resolved.
+
+| Message | What to do |
+| --- | --- |
+| `Cannot tell how … merges` | The branch rules and the queue disagree or could not be read completely. Check the ruleset and the token's access. |
+| `… no longer merges in … mode` | The queue was turned on or off after the promotion started. Restore the original setting, then resume. A record that already merged does not need this. |
+| `Auto-merge is enabled` | Run `gh pr merge --disable-auto <url>` and resume. |
+| `Cannot queue` or `Cannot adopt` | Fix the named condition and resume. An entry that was not adopted may still merge. |
+| `Queue state unknown`, `Queue outcome unknown` or `Still queued` | The record may still merge. Keep the hold and resume. The command continues from what GitHub reports. |
+| `queued but not building` | Check that the build concurrency is at least 1 and that runners are available. Then resume. |
+| `The merge queue removed` | The reason comes from GitHub. For `failed_checks`, open the failed merge group run. Fix the cause and resume, which queues the record again. |
+| `Removed … from the merge queue` | The entry would have landed something else. Remove whatever was queued with it, confirm that `main` is still the candidate and resume. |
+| `Remove … from the merge queue now` | The command could not confirm its own removal. Remove the pull request by hand at once and keep the hold. |
+| `The queued promotion PR changed` | Someone edited the PR. Remove it from the queue by hand, keep the hold and review the change. |
+| `The release tag is not created yet` | Do what the message lists, then resume. |
+| `This hold belongs to another promotion` | Leave the variable alone. |
+
+These fine-grained token permissions are **expected** to be enough. They have not been confirmed. A
+broader token that works does not show which ones are needed.
+
+- Source repository: Contents, Pull requests, Merge queues and Actions, read and write. Variables,
+  read. The release owner also needs Variables, write.
+- Skills and website repositories: Contents and Pull requests, read and write. Commit statuses, read,
+  on the website.
+
+#### Moved base after publication
+
+If source `main` moves after npm published but before the release record landed on it, the record can
+no longer land on the published commit. The command stops with `main moved`, and `resume` cannot
+continue. Keep the hold and reconcile by hand:
+
+1. Remove the record from the merge queue if it is still queued.
+2. Review what landed. Confirm that npm serves the packages of the candidate commit.
+3. Create the npm tag on the candidate commit, as in step 5 of
+   [Manual npm publication](#manual-npm-publication).
+4. Bring the record's version, changelog, inventory and installation table changes to the current
+   `main` in a new reviewed pull request, then finish the skills and website updates by hand.
+
+If the record landed but `main` moved past it before the npm tag existed, review what landed, create
+the tag as in step 3 and resume.
+
+Never publish the packages again and never rebase the generated PR. If the `active` directory was left
+behind by a killed process, see [Recovery](#recovery).
 
 ### GitHub Releases
 
@@ -158,14 +249,15 @@ Read-only GitHub, Git, npm registry, and live audit requests automatically retry
 of times on recognized transient transport errors, timeouts, and HTTP 500/502/503/504 responses
 (and on HTTP 429 only when `Retry-After` is a valid delay-seconds or IMF-fixdate value at most 30
 seconds away; missing, invalid, excessive, or exhausted 429 responses fail closed immediately).
-Mutating commands (`gh workflow run`, `gh pr create`, `gh pr merge`, `gh release create`, `git commit`, `git tag`,
-`git push`, and npm publication) never auto-retry. Immediately after a new dispatch, the command
+Mutating commands (`gh workflow run`, `gh pr create`, `gh pr merge`, merge queue changes, `gh release create`,
+`git commit`, `git tag`, `git push`, and npm publication) never auto-retry. Immediately after a new dispatch, the command
 waits up to 60 seconds for the returned workflow run ID to become visible; if `resume` reports no
 matching dispatch right after dispatch, wait briefly and retry `resume` before archiving.
 GitHub CLI rate-limit responses fail immediately without short retries so the maintainer can wait
 for the reset window and run `resume`. After `gh pr merge` succeeds (or fails with a transient
 transport error or ambiguous server error), the command confirms the merged state by polling
-read-only without submitting a second merge. The final `verified.json` baseline is replaced
+read-only for up to three minutes without submitting a second merge, and stops if the pull request was
+queued or set to auto-merge instead. A merge queue submission is confirmed the same way. The final `verified.json` baseline is replaced
 atomically only after live checks and repository guards succeed.
 
 #### Moved release bases

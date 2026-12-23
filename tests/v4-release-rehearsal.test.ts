@@ -20,17 +20,28 @@ import {
 import { main, planner, applyRecord, contractManifest } from "../scripts/release/promote";
 import { approvedRun, cacheArtifact, digest, verifyRegistry } from "../scripts/release/registry";
 import {
+	assertHeld,
 	clone,
 	propose,
 	tag,
 	onMain,
 	assertReviewed,
+	type Target,
 	unchanged,
 } from "../scripts/release/repositories";
 
 const sha = "a".repeat(40),
 	tip = "b".repeat(40),
 	merged = "c".repeat(40);
+const direct: Target = {
+	repo: core,
+	mode: "direct",
+	checks: ["Affected checks", "CI Gate"],
+	hold: false,
+};
+const throughQueue: Target = { ...direct, mode: "queue", hold: true };
+const pair = `record:${sha}:${tip}`;
+const group = "f0".repeat(20);
 const pkg = "@rolebook/core";
 const version = "1.1.0";
 const plan = {
@@ -105,6 +116,21 @@ function site(dir: string, ref: string) {
 	return out;
 }
 
+type QueueEntry = {
+	id: string;
+	position: number;
+	state: string;
+	enqueuedAt: string;
+	enqueuer: { login: string } | null;
+	baseCommit: { oid: string } | null;
+	headCommit: { oid: string; tree: { oid: string }; parents: { nodes: { oid: string }[] } } | null;
+};
+const groupCommit = (oid = group, tree = "tree", parents = [sha, tip]) => ({
+	oid,
+	tree: { oid: tree },
+	parents: { nodes: parents.map((parent) => ({ oid: parent })) },
+});
+
 // Only the tar reader uses the real operating system. All release writes stay in the fixture.
 class Rehearsal {
 	// Plan reads the working checkout. Promotion reads the inventory in its simulated clone.
@@ -139,6 +165,96 @@ class Rehearsal {
 	pins = new Map<string, string>();
 	// Trees by commit. Other commits share one tree.
 	trees = new Map<string, string>();
+	// Parents by commit, for merges through the queue.
+	parents = new Map<string, string>();
+	// The longest simulated time a test may take.
+	limit = 10_000_000;
+	// Repositories whose main has a merge queue, and the source repository's branch rules.
+	queues = new Set<string>();
+	rule: Record<string, unknown> = {
+		merge_method: "MERGE",
+		grouping_strategy: "ALLGREEN",
+		max_entries_to_build: 2,
+		check_response_timeout_minutes: 120,
+	};
+	required = ["Affected checks", "CI Gate"];
+	rulePages?: unknown;
+	holdValue: string | undefined;
+	// Authorizes the record as soon as its pull request exists, like a prompt release owner.
+	authorize = true;
+	entry: QueueEntry | null = null;
+	others: string[] = [];
+	removals: { createdAt: string; reason: string | null }[] = [];
+	armed = false;
+	// Reads of an entry before its group merges.
+	builds = 2;
+	queueReads = 0;
+	// Changes the host before a pull request is read, by the number of the read.
+	beforeRead?: ((n: number) => void) | undefined;
+	// Changes one response without changing the host.
+	respond?: ((repository: any, n: number) => unknown) | undefined;
+	onEnqueue?: (() => unknown) | undefined;
+	onDequeue?: (() => unknown) | undefined;
+	now = () => new Date(this.time).toISOString();
+	enqueue(login = "coordinator", id = "MQE_1") {
+		this.entry = {
+			id,
+			position: 1,
+			state: "AWAITING_CHECKS",
+			enqueuedAt: this.now(),
+			enqueuer: { login },
+			baseCommit: { oid: sha },
+			headCommit: groupCommit(),
+		};
+		return this.entry;
+	}
+	leave(reason: string | null) {
+		this.entry = null;
+		// GitHub's times have a resolution of one second.
+		this.removals.push({ createdAt: new Date(this.time + 1000).toISOString(), reason });
+	}
+	land(commit = merged) {
+		this.leave("merged");
+		this.heads.set(core, commit);
+		this.parents.set(commit, `${sha} ${tip}`);
+		this.pulls.set(core, {
+			...this.pulls.get(core),
+			state: "MERGED",
+			mergeCommit: { oid: commit },
+		});
+	}
+	repository(repo: string, wantPull: boolean) {
+		let n = 0;
+		if (wantPull && repo === core) {
+			n = ++this.queueReads;
+			this.beforeRead?.(n);
+			if (this.entry && this.builds-- <= 0) this.land();
+		}
+		const pr = this.pulls.get(repo);
+		const on = this.queues.has(repo);
+		const urls = [...(this.entry ? [String(pr?.url)] : []), ...this.others];
+		const nodes = urls.map((url) => ({ id: "MQE", position: 1, pullRequest: { id: "PR", url } }));
+		const read = {
+			nameWithOwner: repo,
+			mergeQueue: on ? { entries: { totalCount: nodes.length, nodes } } : null,
+			...(wantPull && {
+				pullRequest: {
+					id: `PR_${repo}`,
+					isDraft: false,
+					isCrossRepository: false,
+					repository: { nameWithOwner: repo },
+					mergeCommit: null,
+					...pr,
+					isMergeQueueEnabled: on,
+					isInMergeQueue: repo === core && this.entry !== null,
+					autoMergeRequest: this.armed ? { enabledAt: "today" } : null,
+					mergeQueueEntry: repo === core ? this.entry : null,
+					timelineItems: { nodes: this.removals.slice(-1) },
+				},
+			}),
+		};
+		return this.respond && repo === core ? this.respond(structuredClone(read), n) : read;
+	}
 	constructor() {
 		put(this.home, "package/package.json", {
 			name: pkg,
@@ -272,6 +388,7 @@ class Rehearsal {
 					title: option("--title"),
 					body: option("--body"),
 				});
+				if (repo === core && this.authorize && this.queues.has(core)) this.holdValue = pair;
 				return issue;
 			}
 			if (path === "view") {
@@ -319,6 +436,31 @@ class Rehearsal {
 		}
 		if (verb !== "api") throw new Error(args.join(" "));
 		if (path === "graphql") {
+			const field = (name: string) =>
+				args.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1) ?? "";
+			const query = field("query");
+			if (query.includes("enqueuePullRequest")) {
+				expect(query).not.toContain("jump");
+				expect([field("id"), field("head")]).toEqual([`PR_${core}`, tip]);
+				if (this.onEnqueue) return this.onEnqueue();
+				const { id, enqueuedAt } = this.enqueue();
+				return { data: { enqueuePullRequest: { mergeQueueEntry: { id, enqueuedAt } } } };
+			}
+			if (query.includes("dequeuePullRequest")) {
+				expect(field("id")).toBe(`PR_${core}`);
+				if (this.onDequeue) return this.onDequeue();
+				this.leave("manual");
+				return { data: { dequeuePullRequest: { mergeQueueEntry: null } } };
+			}
+			if (query.includes("mergeQueue("))
+				return {
+					data: {
+						repository: this.repository(
+							`${field("owner")}/${field("name")}`,
+							field("pull") === "true",
+						),
+					},
+				};
 			const empty = { nodes: [], pageInfo: { hasNextPage: false } };
 			return {
 				data: {
@@ -334,6 +476,24 @@ class Rehearsal {
 		}
 		if (path === "--paginate" && args.includes(`repos/${core}/releases?per_page=100`))
 			return [this.releases];
+		if (path === "--paginate" && args.some((arg) => arg.includes("/rules/branches/main")))
+			return (
+				this.rulePages ?? [
+					[{ type: "deletion" }],
+					[
+						{
+							type: "required_status_checks",
+							parameters: { required_status_checks: this.required.map((context) => ({ context })) },
+						},
+						...(this.queues.has(core) ? [{ type: "merge_queue", parameters: this.rule }] : []),
+					],
+				]
+			);
+		if (path.endsWith("/actions/variables/MERGE_QUEUE_HOLD")) {
+			if (this.holdValue === undefined)
+				throw cmdErr({ status: 1, stderr: "gh: Not Found (HTTP 404)" });
+			return { value: this.holdValue };
+		}
 		if (path === "--paginate") return [{ workflow_runs: [run] }];
 		if (path === `repos/${core}/releases/latest`)
 			return this.releases.at(-1) ?? { tag_name: "v1.0.0" };
@@ -418,6 +578,8 @@ class Rehearsal {
 			if (verb === "merge-base" && args.slice(2).some((c) => this.unrelated.has(c)))
 				throw new Error("Not an ancestor");
 			if (verb === "remote") return this.fault === "remote" ? "unknown" : remote(repo);
+			if (verb === "rev-parse" && next.endsWith("^2"))
+				return (this.parents.get(next.slice(0, -2)) ?? "").split(" ")[1] ?? "";
 			if (verb === "rev-parse") {
 				if (next === "HEAD") return this.heads.get(`commit:${repo}`) ?? this.heads.get(repo) ?? sha;
 				if (next.startsWith(merged) && this.fault === "merge-tree") return "different";
@@ -436,6 +598,8 @@ class Rehearsal {
 			if (verb === "show" && next === `${sha}:.changeset/core-minor.md`)
 				return `---\n"${pkg}": minor\n---\n\nAdd a thing.`;
 			if (verb === "ls-tree") return args.at(-1) ?? "";
+			const parents = verb === "show" && this.parents.get(args.at(-1) ?? "");
+			if (parents) return parents;
 			if (verb === "show") return this.heads.get(`parent:${repo}`) ?? sha;
 			if (verb === "write-tree") return "tree";
 			if (verb === "restore") source(dir);
@@ -515,6 +679,7 @@ class Rehearsal {
 		throw new Error(tool);
 	};
 }
+const cmdErr = (extra: Record<string, unknown>) => Object.assign(new Error("cmd failed"), extra);
 let host: Rehearsal;
 beforeEach(() => {
 	host = new Rehearsal();
@@ -528,8 +693,8 @@ beforeEach(() => {
 			host.time += ms;
 		},
 		delay: async (ms: number) => {
-			host.time += ["pending", "wait", "html"].includes(host.fault) ? 7200000 : ms;
-			if (host.time > 10000000) throw new Error("Unexpected retry");
+			host.time += ["pending", "wait", "html"].includes(host.fault) ? 8_100_000 : ms;
+			if (host.time > host.limit) throw new Error("Unexpected retry");
 		},
 	});
 	Object.assign(planner, {
@@ -553,6 +718,10 @@ beforeEach(() => {
 });
 afterEach(() => {
 	log.mockRestore();
+	// GitHub refuses this endpoint for the private website repository.
+	expect(
+		host.calls.filter((c) => c.includes("/rules/") && !c.includes(`repos/${core}/rules/`)),
+	).toEqual([]);
 	Object.assign(system, originalSystem);
 	Object.assign(planner, originalPlanner);
 	rmSync(host.home, { recursive: true, force: true });
@@ -828,7 +997,7 @@ test("refuse runtime changes in docs mode and missing installation rows", async 
 
 test("repeat a merged promotion and reject changed content or a superseding release", async () => {
 	const dir = join(host.home, "rolebook");
-	const submit = () => propose(dir, core, sha, "release/test", "Record", "Guide");
+	const submit = () => propose(dir, direct, sha, "release/test", "Record", "Guide");
 	expect(await submit()).toBe(merged);
 	host.heads.set(core, "d".repeat(40));
 	expect(await submit()).toBe(merged);
@@ -860,7 +1029,9 @@ test("reject ambiguous, drifted, blocked, unreviewed and mismatched PRs", async 
 	] as const) {
 		host.fault = fault;
 		host.pulls.clear();
-		await expect(propose(dir, core, sha, "release/test", "Record", "Guide")).rejects.toThrow(error);
+		await expect(propose(dir, direct, sha, "release/test", "Record", "Guide")).rejects.toThrow(
+			error,
+		);
 	}
 });
 
@@ -1467,7 +1638,7 @@ test("an unsaved skills merge for the current version is reused and saved", asyn
 
 test("propose rejects an existing promotion on another parent or PR base", async () => {
 	const dir = join(host.home, "rolebook");
-	const submit = () => propose(dir, core, sha, "release/test", "Record", "Guide");
+	const submit = () => propose(dir, direct, sha, "release/test", "Record", "Guide");
 	expect(await submit()).toBe(merged);
 	host.heads.set(`parent:${core}`, outside);
 	await expect(submit()).rejects.toThrow(/Existing promotion differs/);
@@ -1475,8 +1646,6 @@ test("propose rejects an existing promotion on another parent or PR base", async
 	host.pulls.set(core, { ...host.pulls.get(core), baseRefOid: outside });
 	await expect(submit()).rejects.toThrow(/Promotion PR changed/);
 });
-
-const cmdErr = (extra: Record<string, unknown>) => Object.assign(new Error("cmd failed"), extra);
 
 test("transient gh read drops (including post-build head and ETIMEDOUT) retry without double mutation", async () => {
 	recorded({ skillsBase: mergedSkills });
@@ -2040,7 +2209,7 @@ test("propose polls post-merge transient states without merging twice", async ()
 		}
 		return orig(tool, args, options);
 	}) as typeof system.execFileSync;
-	expect(await propose(dir, core, sha, "release/test", "Record", "Guide")).toBe(merged);
+	expect(await propose(dir, direct, sha, "release/test", "Record", "Guide")).toBe(merged);
 	expect(mergeCalls).toBe(1);
 	expect(viewCount).toBe(3);
 
@@ -2072,7 +2241,7 @@ test("propose polls post-merge transient states without merging twice", async ()
 			}
 			return orig(tool, args, options);
 		}) as typeof system.execFileSync;
-		expect(await propose(dir, core, sha, "release/test", "Record", "Guide")).toBe(merged);
+		expect(await propose(dir, direct, sha, "release/test", "Record", "Guide")).toBe(merged);
 		expect(mergeCalls).toBe(1);
 	}
 
@@ -2092,7 +2261,7 @@ test("propose polls post-merge transient states without merging twice", async ()
 		if (tool === "gh" && args[0] === "pr" && args[1] === "merge") mergeCalls++;
 		return orig(tool, args, options);
 	}) as typeof system.execFileSync;
-	await expect(propose(dir, core, sha, "release/test", "Record", "Guide")).rejects.toThrow(
+	await expect(propose(dir, direct, sha, "release/test", "Record", "Guide")).rejects.toThrow(
 		/main moved/,
 	);
 	expect(checkCalls).toBe(2);
@@ -2115,7 +2284,7 @@ test("propose polls post-merge transient states without merging twice", async ()
 		}
 		return orig(tool, args, options);
 	}) as typeof system.execFileSync;
-	await expect(propose(dir, core, sha, "release/test", "Record", "Guide")).rejects.toThrow(
+	await expect(propose(dir, direct, sha, "release/test", "Record", "Guide")).rejects.toThrow(
 		/Merge confirmation timed out/,
 	);
 	expect(mergeCalls).toBe(1);
@@ -2132,7 +2301,7 @@ test("propose polls post-merge transient states without merging twice", async ()
 		}
 		return orig(tool, args, options);
 	}) as typeof system.execFileSync;
-	await expect(propose(dir, core, sha, "release/test", "Record", "Guide")).rejects.toThrow(
+	await expect(propose(dir, direct, sha, "release/test", "Record", "Guide")).rejects.toThrow(
 		/dial tcp 140\.82\.121\.5:443: i\/o timeout/,
 	);
 	expect(mergeCalls).toBe(1);
@@ -2152,7 +2321,7 @@ test("propose polls post-merge transient states without merging twice", async ()
 		}
 		return orig(tool, args, options);
 	}) as typeof system.execFileSync;
-	await expect(propose(dir, core, sha, "release/test", "Record", "Guide")).rejects.toThrow(
+	await expect(propose(dir, direct, sha, "release/test", "Record", "Guide")).rejects.toThrow(
 		/Wait for GitHub rate limits to reset/,
 	);
 	expect(mergeCalls).toBe(1);
@@ -2168,7 +2337,7 @@ test("propose polls post-merge transient states without merging twice", async ()
 		}
 		return orig(tool, args, options);
 	}) as typeof system.execFileSync;
-	await expect(propose(dir, core, sha, "release/test", "Record", "Guide")).rejects.toThrow(
+	await expect(propose(dir, direct, sha, "release/test", "Record", "Guide")).rejects.toThrow(
 		/dial tcp 140\.82\.121\.5:443: i\/o timeout/,
 	);
 	expect(mergeCalls).toBe(1);
@@ -2186,7 +2355,7 @@ test("propose polls post-merge transient states without merging twice", async ()
 		if (tool === "gh" && args[0] === "pr" && args[1] === "view" && mergeCalls > 0) postMergeViews++;
 		return orig(tool, args, options);
 	}) as typeof system.execFileSync;
-	await expect(propose(dir, core, sha, "release/test", "Record", "Guide")).rejects.toThrow(
+	await expect(propose(dir, direct, sha, "release/test", "Record", "Guide")).rejects.toThrow(
 		/not mergeable/,
 	);
 	expect(mergeCalls).toBe(1);
@@ -2334,4 +2503,1056 @@ test("audit preserves terminal 429 precedence over earlier concurrent 404 reject
 	}) as typeof system.fetch;
 	await expect(audit()).rejects.toThrow(/skills\.md returned 429/);
 	expect(htmlRequested).toBe(false);
+});
+
+const recordUrl = `https://github.com/${core}/pull/1`;
+const follower = `https://github.com/${core}/pull/2`;
+const holdCommand = `gh variable set MERGE_QUEUE_HOLD --body ${pair} -R ${core}`;
+const minutes = (count: number) => count * 60_000;
+const enqueues = () => host.calls.filter((c) => c.includes("enqueuePullRequest(")).length;
+const dequeues = () => host.calls.filter((c) => c.includes("dequeuePullRequest(")).length;
+const printed = () => log.mock.calls.map((args) => args.join(" "));
+const times = (text: string) => printed().filter((line) => line.includes(text)).length;
+function useQueue(value: string | undefined = "all") {
+	host.queues.add(core);
+	host.holdValue = value;
+	host.limit = minutes(600);
+}
+// A fresh proposal through the queue, after `arrange` changed the host.
+async function submitRecord(arrange: () => void = () => undefined) {
+	host.pulls.clear();
+	host.tags.clear();
+	host.heads.clear();
+	host.parents.clear();
+	Object.assign(host, {
+		time: 0,
+		calls: [],
+		entry: null,
+		others: [],
+		removals: [],
+		armed: false,
+		builds: 2,
+		queueReads: 0,
+		fault: "",
+		authorize: true,
+		beforeRead: undefined,
+		respond: undefined,
+		onEnqueue: undefined,
+		onDequeue: undefined,
+	});
+	log.mockClear();
+	useQueue();
+	arrange();
+	return propose(join(host.home, "rolebook"), throughQueue, sha, "release/test", "Record", "Guide");
+}
+// The record's pull request exists, as an earlier run left it.
+function openRecord(delta: Record<string, unknown> = {}) {
+	host.pulls.set(core, {
+		...recordPull,
+		headRefName: "release/test",
+		title: "Record",
+		body: "Guide",
+		state: "OPEN",
+		mergeCommit: null,
+		...delta,
+	});
+	host.holdValue = pair;
+}
+// Changes the host when called, for tables of cases.
+const set = (delta: Partial<Rehearsal>) => () => {
+	Object.assign(host, delta);
+};
+const candidateFile = () => join(host.state, "candidate.json");
+
+for (const kind of ["publish", "docs"] as const)
+	test(`${kind} refuses an unsafe queue, hold or rule before saving a candidate`, async () => {
+		host.docs = kind === "docs";
+		useQueue();
+		const rule = { ...host.rule };
+		const cases: [() => void, RegExp][] = [
+			[() => host.others.push(follower), /merge queue to empty: .*pull\/2/],
+			[set({ holdValue: "open" }), /Set MERGE_QUEUE_HOLD to all/],
+			[set({ holdValue: undefined }), /Set MERGE_QUEUE_HOLD to all/],
+			[set({ holdValue: pair }), /Set MERGE_QUEUE_HOLD to all/],
+			[set({ rule: { ...rule, merge_method: "SQUASH" } }), /merge method/],
+			[set({ rule: { ...rule, grouping_strategy: "HEADGREEN" } }), /grouping strategy/],
+			[set({ rule: { ...rule, check_response_timeout_minutes: 121 } }), /check timeout/],
+			[set({ rule: { ...rule, check_response_timeout_minutes: undefined } }), /check timeout/],
+			[set({ required: ["CI Gate"] }), /required checks are missing: Affected checks/],
+			[set({ rulePages: { message: "no" } }), /Unexpected branch rules/],
+			[set({ rulePages: [[]] }), /0 merge queue rules and a merge queue/],
+			[
+				set({ rulePages: [[{ type: "merge_queue" }], [{ type: "merge_queue" }]] }),
+				/2 merge queue rules and a merge queue/,
+			],
+			[() => host.queues.add(skills), /rolebook-skills has a merge queue/],
+			[() => host.queues.add(website), /rolebook-website has a merge queue/],
+		];
+		for (const [arrange, error] of cases) {
+			host.queues = new Set([core]);
+			Object.assign(host, {
+				holdValue: "all",
+				others: [],
+				rule,
+				rulePages: undefined,
+				required: ["Affected checks", "CI Gate"],
+			});
+			arrange();
+			await expect(main([kind, sha])).rejects.toThrow(error);
+			expect(existsSync(host.state)).toBe(false);
+		}
+		host.queues = new Set([core]);
+		host.rulePages = undefined;
+		const orig = host.execute;
+		for (const denied of [
+			"/rules/branches/main",
+			"/actions/variables/",
+			"name=rolebook-skills",
+			"name=rolebook-website",
+		]) {
+			system.execFileSync = ((
+				tool: string,
+				args: string[],
+				options: Parameters<typeof orig>[2],
+			) => {
+				if (args.some((arg) => arg.includes(denied)))
+					throw cmdErr({ status: 1, stderr: "gh: Forbidden (HTTP 403)" });
+				return orig(tool, args, options);
+			}) as typeof system.execFileSync;
+			await expect(main([kind, sha])).rejects.toThrow(/HTTP 403/);
+			expect(existsSync(host.state)).toBe(false);
+		}
+		expect(host.calls.some((c) => c.startsWith("gh workflow"))).toBe(false);
+	});
+
+test("only a publish run needs a queue that builds", async () => {
+	useQueue();
+	host.rule = { ...host.rule, max_entries_to_build: 0 };
+	await expect(main(["publish", sha])).rejects.toThrow(/build concurrency is 0/);
+	expect(existsSync(host.state)).toBe(false);
+	host.docs = true;
+	await main(["docs", sha]);
+	expect(read<{ mergeMode: string }>(candidateFile()).mergeMode).toBe("queue");
+	expect(printed().at(-1)).toBe("Set MERGE_QUEUE_HOLD to open.");
+});
+
+test("every start check repeats, and a mode change between them refuses", async () => {
+	for (const stage of ["registry", "last"] as const) {
+		host.queues.clear();
+		let checks = 0;
+		const orig = host.execute;
+		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+			if (
+				args.some((arg) => arg === "name=rolebook-website") &&
+				++checks === (stage === "last" ? 2 : 1)
+			) {
+				const answer = orig(tool, args, options);
+				useQueue();
+				return answer;
+			}
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+		await expect(main(["publish", sha])).rejects.toThrow(/changed from direct to queue merges/);
+		expect(checks).toBe(stage === "last" ? 2 : 1);
+		expect(existsSync(host.state)).toBe(false);
+	}
+});
+
+test("a contradictory or incomplete answer is read again for a minute, then refused", async () => {
+	const { live } = await import("../scripts/release/repositories");
+	const target = { repo: core, checks: direct.checks };
+	expect(await live(target)).toMatchObject({ mode: "direct" });
+	useQueue();
+	expect(await live(target)).toMatchObject({ mode: "queue" });
+	openRecord();
+	host.enqueue();
+	host.builds = 1000;
+	expect(await live(target, 1)).toMatchObject({ mode: "queue" });
+
+	const cases: [(read: any) => unknown, RegExp][] = [
+		[() => null, /repository is missing/],
+		[(read) => ({ ...read, nameWithOwner: "other/name" }), /repository is missing/],
+		[(read) => ({ ...read, mergeQueue: undefined }), /merge queue is missing/],
+		[(read) => ({ ...read, mergeQueue: {} }), /merge queue is missing/],
+		[(read) => ({ ...read, mergeQueue: null }), /1 merge queue rules and no merge queue/],
+		[(read) => ({ ...read, pullRequest: null }), /pull request is missing/],
+	];
+	for (const [key, value] of Object.entries({
+		isMergeQueueEnabled: false,
+		isInMergeQueue: "yes",
+		mergeQueueEntry: null,
+	}))
+		cases.push([
+			(read) => ({ ...read, pullRequest: { ...read.pullRequest, [key]: value } }),
+			/disagree/,
+		]);
+	for (const [key, value] of Object.entries({
+		autoMergeRequest: undefined,
+		timelineItems: {},
+		mergeQueueEntry: undefined,
+	}))
+		cases.push([
+			(read) => ({ ...read, pullRequest: { ...read.pullRequest, [key]: value } }),
+			/incomplete/,
+		]);
+	for (const delta of [
+		{ id: undefined },
+		{ position: null },
+		{ enqueuedAt: null },
+		{ baseCommit: undefined },
+		{ headCommit: undefined },
+		{ headCommit: { ...groupCommit(), tree: null } },
+		{ headCommit: { ...groupCommit(), parents: null } },
+	])
+		cases.push([
+			(read) => ({
+				...read,
+				pullRequest: {
+					...read.pullRequest,
+					mergeQueueEntry: { ...read.pullRequest.mergeQueueEntry, ...delta },
+				},
+			}),
+			/incomplete/,
+		]);
+	for (const [respond, error] of cases) {
+		host.respond = respond;
+		const from = host.time;
+		await expect(live(target, 1)).rejects.toThrow(error);
+		expect(host.time - from).toBeGreaterThanOrEqual(minutes(0.9));
+		expect(host.time - from).toBeLessThanOrEqual(minutes(1));
+	}
+	// Without the rules, a queue entry on a branch without a queue is still a contradiction.
+	host.respond = (read) => ({
+		...read,
+		mergeQueue: null,
+		pullRequest: { ...read.pullRequest, isMergeQueueEnabled: false },
+	});
+	await expect(live({ repo: core, checks: [] }, 1)).rejects.toThrow(/without a merge queue/);
+
+	// A contradiction that clears within the minute.
+	let answers = 0;
+	host.respond = (read) => (++answers < 4 ? { ...read, mergeQueue: null } : read);
+	expect(await live(target, 1)).toMatchObject({ mode: "queue" });
+	expect(answers).toBe(4);
+});
+
+test("queue the exact head once and return the merge the queue made", async () => {
+	expect(await submitRecord()).toBe(merged);
+	expect([enqueues(), dequeues()]).toEqual([1, 0]);
+	expect(host.calls.some((c) => c.startsWith("gh pr merge"))).toBe(false);
+	expect(printed()).toEqual([recordUrl, `Head ${tip}\n${holdCommand}`]);
+	expect(host.calls).toContain(`git show -s --format=%P ${merged}`);
+
+	// A replay after the branch was deleted and the rule removed needs no live mode and no hold.
+	const submitted = host.calls.length;
+	log.mockClear();
+	host.queues.clear();
+	host.holdValue = "open";
+	const again = () =>
+		propose(join(host.home, "rolebook"), throughQueue, sha, "release/test", "Record", "Guide");
+	expect(await again()).toBe(merged);
+	expect(printed()).toEqual([recordUrl]);
+	// Flags of a merged pull request are not compared either.
+	host.respond = (read) => ({
+		...read,
+		pullRequest: { ...read.pullRequest, isMergeQueueEnabled: true, mergeQueueEntry: undefined },
+	});
+	expect(await again()).toBe(merged);
+	host.respond = undefined;
+	const replay = host.calls.slice(submitted);
+	expect(replay.some((c) => /\/rules\/|variables|enqueuePull|git push/.test(c))).toBe(false);
+
+	// The base GitHub reports proves nothing here. The parents do.
+	host.pulls.set(core, { ...host.pulls.get(core), baseRefOid: outside });
+	expect(await again()).toBe(merged);
+	for (const parents of [`${outside} ${tip}`, `${tip} ${sha}`, sha, `${sha} ${tip} ${outside}`]) {
+		host.parents.set(merged, parents);
+		await expect(again()).rejects.toThrow(/Unexpected parents/);
+	}
+});
+
+test("wait for the hold on `all`, and refuse a hold that does not protect this record", async () => {
+	expect(
+		await submitRecord(() => {
+			host.authorize = false;
+			host.beforeRead = (n) => {
+				if (n === 4) host.holdValue = pair;
+			};
+		}),
+	).toBe(merged);
+	expect(times("MERGE_QUEUE_HOLD is all. Review the record")).toBe(1);
+	expect(enqueues()).toBe(1);
+	for (const value of ["open", undefined, "ALL", `record:${sha}:${outside}`, `${pair} `]) {
+		await expect(
+			submitRecord(() => {
+				host.authorize = false;
+				host.holdValue = value;
+			}),
+		).rejects.toThrow(/does not protect this promotion/);
+		expect(enqueues()).toBe(0);
+	}
+	await expect(submitRecord(set({ authorize: false }))).rejects.toThrow(
+		/Review, checks or the hold still pending/,
+	);
+	expect(host.time).toBe(minutes(135));
+	expect(enqueues()).toBe(0);
+});
+
+test("queue only a ready, reviewed record onto an empty queue in the saved mode", async () => {
+	const pull = (delta: Record<string, unknown>) => () => {
+		host.respond = (read) => ({ ...read, pullRequest: { ...read.pullRequest, ...delta } });
+	};
+	const refusals: [() => void, RegExp][] = [
+		[pull({ isDraft: true }), /review required/],
+		[pull({ reviewDecision: "CHANGES_REQUESTED" }), /review required/],
+		[pull({ mergeStateStatus: "DIRTY" }), /review required/],
+		[pull({ mergeStateStatus: "BEHIND" }), /review required/],
+		[pull({ mergeStateStatus: "BLOCKED" }), /still pending/],
+		[pull({ reviewDecision: "REVIEW_REQUIRED" }), /still pending/],
+		// An approval that no review of this head backs.
+		[pull({ reviewDecision: "APPROVED" }), /still pending/],
+		[
+			pull({ autoMergeRequest: { enabledAt: "today" } }),
+			/Auto-merge is enabled at .*and resume\.$/,
+		],
+		[pull({ id: undefined, title: "Other" }), /PR changed/],
+		[pull({ body: "Other" }), /PR changed/],
+		[pull({ url: follower }), /PR changed/],
+		[pull({ headRefOid: outside }), /PR changed/],
+		[pull({ headRefName: "other" }), /PR changed/],
+		[pull({ baseRefName: "next" }), /PR changed/],
+		[pull({ isCrossRepository: true }), /PR changed/],
+		[pull({ repository: { nameWithOwner: skills } }), /PR changed/],
+		[pull({ state: "CLOSED" }), /closed without merging/],
+		[set({ fault: "checks" }), /required checks missing/],
+		[set({ beforeRead: () => host.heads.set(core, outside) }), /main moved from a{40}/],
+		[() => host.others.push(follower), /still pending/],
+		// The queue lists this pull request, but its own entry is not visible yet.
+		[() => host.others.push(recordUrl), /still pending/],
+		[set({ beforeRead: () => host.queues.clear() }), /no longer merges in queue mode/],
+		[
+			() => {
+				host.beforeRead = () => {
+					host.rule = { ...host.rule, merge_method: "REBASE" };
+				};
+			},
+			/rules changed: the merge method/,
+		],
+	];
+	const { rule } = host;
+	for (const [arrange, error] of refusals) {
+		host.rule = rule;
+		await expect(submitRecord(arrange)).rejects.toThrow(error);
+		expect(enqueues()).toBe(0);
+	}
+	host.rule = rule;
+	// The pull request ID is pinned on first sight.
+	await expect(
+		submitRecord(() => {
+			host.authorize = false;
+			host.respond = (read, n) => ({
+				...read,
+				pullRequest: { ...read.pullRequest, id: `PR_${n}` },
+			});
+		}),
+	).rejects.toThrow(/PR changed/);
+	// A foreign entry that leaves lets the record through.
+	expect(
+		await submitRecord(() => {
+			host.others.push(follower);
+			host.beforeRead = (n) => {
+				if (n === 3) host.others = [];
+			};
+		}),
+	).toBe(merged);
+	expect(times(`the merge queue also has ${follower}`)).toBe(1);
+});
+
+test("every row of a required check has to pass, in both modes", async () => {
+	const orig = host.execute;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "gh" && args[1] === "checks")
+			return JSON.stringify([
+				{ name: "Affected checks", bucket: "pass" },
+				{ name: "CI Gate", bucket: "pass" },
+				{ name: "CI Gate", bucket: "fail" },
+				{ name: "Optional", bucket: "fail" },
+			]);
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await expect(submitRecord()).rejects.toThrow(/required checks missing/);
+	host.pulls.clear();
+	host.queues.clear();
+	await expect(
+		propose(join(host.home, "rolebook"), direct, sha, "release/test", "Record", "Guide"),
+	).rejects.toThrow(/Required checks missing/);
+	expect(enqueues()).toBe(0);
+	expect(host.calls.some((c) => c.startsWith("gh pr merge"))).toBe(false);
+});
+
+const lost = {
+	transport: "error connecting to api.github.com",
+	server: "gh: Something went wrong while executing your query. Please include `ABC:1`.",
+	merge: "GraphQL: Something went wrong while executing your query on MergePullRequest",
+};
+test("an unclear submission is settled by reading, never by a second one", async () => {
+	const failures: (() => unknown)[] = [
+		...Object.values(lost).map((stderr) => () => {
+			throw cmdErr({ status: 1, stderr });
+		}),
+		() => {
+			throw cmdErr({ code: "ETIMEDOUT", status: null, stderr: "" });
+		},
+		() => "",
+		() => "{",
+		() => ({ data: { enqueuePullRequest: { mergeQueueEntry: null } } }),
+	];
+	for (const fail of failures) {
+		// It was queued.
+		expect(
+			await submitRecord(() => {
+				host.onEnqueue = () => {
+					host.enqueue();
+					return fail();
+				};
+			}),
+		).toBe(merged);
+		expect(enqueues()).toBe(1);
+		// It already merged.
+		expect(
+			await submitRecord(() => {
+				host.onEnqueue = () => {
+					host.enqueue();
+					host.land();
+					return fail();
+				};
+			}),
+		).toBe(merged);
+		expect(enqueues()).toBe(1);
+		// Neither shows up within a minute.
+		await expect(submitRecord(set({ onEnqueue: fail }))).rejects.toThrow(
+			`Queue outcome unknown for ${recordUrl}. It may still merge. Keep the hold.`,
+		);
+		expect(enqueues()).toBe(1);
+		expect(host.time).toBe(minutes(1));
+	}
+	// A definite refusal is reported as is.
+	await expect(
+		submitRecord(() => {
+			host.onEnqueue = () => {
+				throw cmdErr({ status: 1, stderr: "gh: Pull request is not mergeable" });
+			};
+		}),
+	).rejects.toThrow(/gh: Pull request is not mergeable/);
+	expect(host.time).toBe(0);
+});
+
+test("a missing entry alone proves nothing, and neither does an old or `merged` removal", async () => {
+	const gone = (after: () => void) => () => {
+		host.builds = 1000;
+		host.removals = [{ createdAt: "1969-12-31T23:00:00Z", reason: "manual" }];
+		host.beforeRead = (n) => {
+			if (n === 3) after();
+		};
+	};
+	// The removal before this submission is still the last one.
+	await expect(submitRecord(gone(set({ entry: null })))).rejects.toThrow(/Queue outcome unknown/);
+	// An older removal that GitHub shows only after the submission is not about this entry.
+	await expect(
+		submitRecord(() => {
+			host.time = minutes(5);
+			host.removals = [{ createdAt: "1970-01-01T00:04:00Z", reason: "failed_checks" }];
+			host.respond = (read, n) =>
+				n === 1
+					? { ...read, pullRequest: { ...read.pullRequest, timelineItems: { nodes: [] } } }
+					: read;
+			host.onEnqueue = () => ({
+				data: {
+					enqueuePullRequest: { mergeQueueEntry: { id: "MQE_1", enqueuedAt: host.now() } },
+				},
+			});
+		}),
+	).rejects.toThrow(/Queue outcome unknown/);
+	// GitHub records the removal first and the merge a moment later.
+	await expect(submitRecord(gone(() => host.leave("merged")))).rejects.toThrow(
+		/Queue outcome unknown/,
+	);
+	const late = (n: number) => (step: number) => {
+		if (step === 3) host.leave("merged");
+		if (step === n) {
+			host.enqueue();
+			host.land();
+		}
+	};
+	expect(
+		await submitRecord(() => {
+			host.builds = 1000;
+			host.beforeRead = late(6);
+		}),
+	).toBe(merged);
+	// `MERGED` can also appear before its commit.
+	expect(
+		await submitRecord(() => {
+			host.respond = (read, n) =>
+				read.pullRequest.state === "MERGED" && n < 8
+					? { ...read, pullRequest: { ...read.pullRequest, mergeCommit: null } }
+					: read;
+		}),
+	).toBe(merged);
+	for (const [reason, text] of [
+		["failed_checks", "failed_checks"],
+		["merge_conflict", "merge_conflict"],
+		[null, "no reason given"],
+	] as const)
+		await expect(submitRecord(gone(() => host.leave(reason)))).rejects.toThrow(
+			`The merge queue removed ${recordUrl} (${text}). Keep the hold`,
+		);
+	expect(dequeues()).toBe(0);
+	await expect(
+		submitRecord(
+			gone(() => {
+				host.entry = null;
+				host.pulls.set(core, { ...host.pulls.get(core), state: "CLOSED" });
+			}),
+		),
+	).rejects.toThrow(/closed without merging/);
+	// A read that fails while the outcome is unclear is not an answer either.
+	expect(
+		await submitRecord(() => {
+			host.respond = (read, n) => {
+				if (n === 2) throw cmdErr({ status: 1, stderr: "gh: Forbidden (HTTP 403)" });
+				return n === 3 ? null : read;
+			};
+		}),
+	).toBe(merged);
+});
+
+const change = (delta: Partial<QueueEntry>, at = 3) => {
+	host.builds = 1000;
+	host.beforeRead = (n) => {
+		if (n === at && host.entry) Object.assign(host.entry, delta);
+	};
+};
+test("an entry that would land something else is removed once", async () => {
+	const wrong: [Partial<QueueEntry>, RegExp][] = [
+		[{ position: 2 }, /it is at position 2/],
+		[{ baseCommit: { oid: outside } }, /it builds on 7{40}/],
+		[{ headCommit: groupCommit(outside, "tree", [outside, tip]) }, /other parents/],
+		[{ headCommit: groupCommit(outside, "tree", [sha]) }, /other parents/],
+		[{ headCommit: groupCommit(outside, "tree", [sha, tip, outside]) }, /other parents/],
+		[{ headCommit: groupCommit(outside, "different") }, /other content/],
+	];
+	for (const [delta, why] of wrong) {
+		await expect(submitRecord(() => change(delta))).rejects.toThrow(
+			new RegExp(`^Removed ${recordUrl} from the merge queue: .*${why.source}.*Keep the hold`),
+		);
+		expect([enqueues(), dequeues()]).toEqual([1, 1]);
+	}
+	// Every new commit is verified, not only the first.
+	await expect(
+		submitRecord(() => {
+			host.builds = 1000;
+			host.beforeRead = (n) => {
+				if (n === 4 && host.entry) host.entry.headCommit = groupCommit("1f".repeat(20));
+				if (n === 6 && host.entry) host.entry.headCommit = null;
+				if (n === 8 && host.entry) host.entry.headCommit = groupCommit("2f".repeat(20), "other");
+			};
+		}),
+	).rejects.toThrow(/2f2f.* has other content/);
+	expect(host.queueReads).toBeGreaterThanOrEqual(8);
+	expect(dequeues()).toBe(1);
+});
+
+test("a removal is reported only once GitHub confirms it", async () => {
+	const jump = () => change({ position: 2 });
+	const now = `Remove ${recordUrl} from the merge queue now. Keep the hold.`;
+	const deny = (stderr: string) => () => {
+		throw cmdErr({ status: 1, stderr });
+	};
+	for (const answer of [deny("gh: Forbidden (HTTP 403)"), deny(lost.server), () => "{}"]) {
+		await expect(
+			submitRecord(() => {
+				jump();
+				host.onDequeue = answer;
+			}),
+		).rejects.toThrow(now);
+		expect(dequeues()).toBe(1);
+	}
+	// The answer was lost, but the entry is gone.
+	await expect(
+		submitRecord(() => {
+			jump();
+			host.onDequeue = () => {
+				host.leave("manual");
+				return deny(lost.transport)();
+			};
+		}),
+	).rejects.toThrow(/^Removed /);
+	// It merged first. The merge is still verified.
+	const landFirst = (commit: string, parents?: string) =>
+		submitRecord(() => {
+			jump();
+			host.onDequeue = () => {
+				host.land(commit);
+				if (parents) host.parents.set(commit, parents);
+				return deny("gh: Pull request is not in the merge queue")();
+			};
+		});
+	expect(await landFirst(merged)).toBe(merged);
+	await expect(landFirst(merged, `${outside} ${tip}`)).rejects.toThrow(/Unexpected parents/);
+	// The removal has its own minute, even when the queue clock is almost over.
+	await expect(
+		submitRecord(() => {
+			host.builds = 1000;
+			host.beforeRead = () => {
+				if (host.time >= minutes(134.5) && host.entry) host.entry.position = 2;
+			};
+			host.onDequeue = () => "{}";
+		}),
+	).rejects.toThrow(now);
+	expect(host.time).toBeGreaterThan(minutes(135));
+});
+
+test("a queued record is watched through problems that do not change what lands", async () => {
+	expect(
+		await submitRecord(() => {
+			host.builds = 8;
+			host.beforeRead = (n) => {
+				if (n === 3) host.others = [follower];
+				if (n === 4) host.holdValue = "open";
+				if (n === 5 && host.entry) host.entry.state = "UNMERGEABLE";
+			};
+		}),
+	).toBe(merged);
+	expect(times(`Remove ${follower} from the merge queue. Only the record`)).toBe(1);
+	expect(times(`MERGE_QUEUE_HOLD changed. Run ${holdCommand}`)).toBe(1);
+	expect(times("as unmergeable")).toBe(1);
+	expect(dequeues()).toBe(0);
+});
+
+test("a changed pull request or a failed read never removes the entry", async () => {
+	const at = (n: number, delta: Record<string, unknown>) => () => {
+		host.builds = 1000;
+		host.respond = (read, step) =>
+			step >= n ? { ...read, pullRequest: { ...read.pullRequest, ...delta } } : read;
+	};
+	await expect(submitRecord(at(3, { headRefOid: outside }))).rejects.toThrow(
+		`Remove ${recordUrl} from the merge queue by hand and keep the hold`,
+	);
+	await expect(submitRecord(at(3, { autoMergeRequest: { enabledAt: "now" } }))).rejects.toThrow(
+		/Auto-merge is enabled.*It is also queued and may still merge\. Keep the hold/,
+	);
+	const unknown = `Queue state unknown at ${recordUrl}. It may still merge. Keep the hold and resume.`;
+	await expect(submitRecord(at(3, { isInMergeQueue: null }))).rejects.toThrow(unknown);
+	const orig = host.execute;
+	for (const fails of ["name=rolebook", "/actions/variables/"]) {
+		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+			if (host.queueReads >= 2 && args.some((arg) => arg.includes(fails)))
+				throw cmdErr({ status: 1, stderr: "gh: Forbidden (HTTP 403)" });
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+		await expect(submitRecord(set({ builds: 1000 }))).rejects.toThrow(unknown);
+		expect([enqueues(), dequeues()]).toEqual([1, 0]);
+	}
+});
+
+test("a queue that does not build is reported after ten minutes", async () => {
+	const idle = () => change({ headCommit: null, baseCommit: null });
+	await expect(submitRecord(idle)).rejects.toThrow(/queued but not building.*Keep the hold/);
+	expect(host.time).toBeGreaterThanOrEqual(minutes(10));
+	expect(host.time).toBeLessThan(minutes(12));
+	expect(dequeues()).toBe(0);
+	// A commit in between starts the ten minutes again.
+	expect(
+		await submitRecord(() => {
+			host.builds = 60;
+			host.beforeRead = (n) => {
+				if (host.entry) host.entry.headCommit = n % 25 === 0 ? groupCommit() : null;
+			};
+		}),
+	).toBe(merged);
+});
+
+test("adopt an existing entry under the same conditions as a new one", async () => {
+	const adopt = (arrange: () => void = () => undefined) =>
+		submitRecord(() => {
+			openRecord();
+			host.enqueue("someone");
+			arrange();
+		});
+	expect(await adopt()).toBe(merged);
+	expect(enqueues()).toBe(0);
+	expect(printed()).toContain(`Following ${recordUrl}, queued by someone`);
+	// A queued pull request can report another merge state.
+	expect(await adopt(() => openRecord({ mergeStateStatus: "UNKNOWN" }))).toBe(merged);
+	expect(
+		await adopt(() => {
+			if (host.entry) host.entry.enqueuer = null;
+		}),
+	).toBe(merged);
+	expect(printed()).toContain(`Following ${recordUrl}, queued by an unknown user`);
+
+	const { rule } = host;
+	const refusals: [() => void, RegExp][] = [
+		[set({ holdValue: "all" }), /MERGE_QUEUE_HOLD is all/],
+		[set({ holdValue: "open" }), /MERGE_QUEUE_HOLD is open/],
+		[() => host.others.push(follower), /merge queue also has/],
+		[() => openRecord({ reviewDecision: "CHANGES_REQUESTED" }), /review required/],
+		[() => openRecord({ reviewDecision: "REVIEW_REQUIRED" }), /review or checks/],
+		[() => openRecord({ isDraft: true }), /review required/],
+		[set({ fault: "checks" }), /required checks missing/],
+		[() => host.heads.set(core, outside), /main moved/],
+		[set({ rule: { ...rule, grouping_strategy: "HEADGREEN" } }), /rules changed/],
+	];
+	for (const [arrange, reason] of refusals) {
+		host.rule = rule;
+		const refused = adopt(arrange);
+		await expect(refused).rejects.toThrow(reason);
+		await expect(refused).rejects.toThrow(/Cannot adopt.*[\s\S]*may still merge\. Keep the hold/);
+		expect([enqueues(), dequeues()]).toEqual([0, 0]);
+	}
+	host.rule = rule;
+	// Behind another entry it would not land on its base.
+	await expect(
+		adopt(() => {
+			if (host.entry) host.entry.position = 2;
+		}),
+	).rejects.toThrow(/^Removed /);
+	const orig = host.execute;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (args.some((arg) => arg.includes("/actions/variables/")))
+			throw cmdErr({ status: 1, stderr: "gh: Forbidden (HTTP 403)" });
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await expect(adopt()).rejects.toThrow(/Queue state unknown/);
+	expect(dequeues()).toBe(0);
+});
+
+test("a replaced entry is checked again before it is followed", async () => {
+	const replace = (after: () => void) => () => {
+		host.builds = 6;
+		host.beforeRead = (n) => {
+			if (n !== 4) return;
+			host.leave("manual");
+			host.enqueue("someone", "MQE_2");
+			after();
+		};
+	};
+	expect(await submitRecord(replace(() => undefined))).toBe(merged);
+	expect(times(`Following ${recordUrl}, queued by someone`)).toBe(1);
+	expect(enqueues()).toBe(1);
+	const { rule } = host;
+	await expect(submitRecord(replace(set({ holdValue: "all" })))).rejects.toThrow(/Cannot adopt/);
+	// The rules are read again too.
+	await expect(
+		submitRecord(replace(set({ rule: { ...rule, merge_method: "SQUASH" } }))),
+	).rejects.toThrow(/rules changed/);
+	host.rule = rule;
+	const twice = [{ type: "merge_queue", parameters: rule }];
+	await expect(submitRecord(replace(set({ rulePages: [twice, twice] })))).rejects.toThrow(
+		/expected exactly one merge queue rule/,
+	);
+	host.rulePages = undefined;
+	// It left and came back between two reads.
+	expect(
+		await submitRecord(() => {
+			host.builds = 6;
+			host.beforeRead = (n) => {
+				if (n === 4) host.entry = null;
+				if (n === 5) host.enqueue("someone", "MQE_2");
+			};
+		}),
+	).toBe(merged);
+	expect(times("queued by someone")).toBe(1);
+});
+
+test("review, queue and verification each have their own clock", async () => {
+	// Submitted late in the review clock, and merged long after it ended.
+	expect(
+		await submitRecord(() => {
+			host.authorize = false;
+			host.builds = 300;
+			host.beforeRead = () => {
+				if (host.time >= minutes(130)) host.holdValue = pair;
+			};
+		}),
+	).toBe(merged);
+	expect(host.time).toBeGreaterThan(minutes(225));
+
+	// The queue clock ends without removing the record.
+	const still = `Still queued at ${recordUrl}. It may still merge. Keep the hold and resume.`;
+	await expect(submitRecord(set({ builds: 1000 }))).rejects.toThrow(still);
+	expect(host.time).toBe(minutes(135));
+	expect(dequeues()).toBe(0);
+	// The same when the clock ends while the hold is read.
+	const orig = host.execute;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		const answer = orig(tool, args, options);
+		if (args.some((arg) => arg.includes("/actions/variables/")) && host.queueReads === 5)
+			host.time += minutes(200);
+		return answer;
+	}) as typeof system.execFileSync;
+	await expect(submitRecord(set({ builds: 1000 }))).rejects.toThrow(still);
+
+	// A merge first seen after every other clock ended is still verified.
+	let fetchTimeout: number | undefined;
+	system.execFileSync = ((
+		tool: string,
+		args: string[],
+		options: Parameters<typeof orig>[2] & { timeout?: number },
+	) => {
+		if (tool === "git" && args[0] === "fetch") fetchTimeout = options.timeout;
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	expect(
+		await submitRecord(() => {
+			host.beforeRead = (n) => {
+				if (n !== 4) return;
+				host.builds = 0;
+				host.time += minutes(300);
+			};
+			host.builds = 1000;
+		}),
+	).toBe(merged);
+	expect(host.time).toBeGreaterThan(minutes(300));
+	expect(fetchTimeout).toBe(60_000);
+});
+
+test("direct merges confirm on their own clock and name any queue or auto-merge they find", async () => {
+	const submit = () =>
+		propose(join(host.home, "rolebook"), direct, sha, "release/test", "Record", "Guide");
+	const orig = host.execute;
+	const onMerge = (after: () => string) => {
+		host.pulls.clear();
+		host.heads.clear();
+		host.queues.clear();
+		host.armed = false;
+		host.time = 0;
+		host.limit = minutes(200);
+		host.calls = [];
+		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+			if (tool === "gh" && args[1] === "merge") {
+				host.calls.push("gh pr merge");
+				return after();
+			}
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+	};
+	// Submitted near the end of the review clock, it still gets three minutes.
+	onMerge(() => {
+		host.time = minutes(134.9);
+		return "";
+	});
+	await expect(submit()).rejects.toThrow(/Merge confirmation timed out/);
+	expect(host.time).toBe(minutes(137.9));
+
+	onMerge(() => {
+		host.queues.add(core);
+		return "";
+	});
+	await expect(submit()).rejects.toThrow(/found a merge queue at/);
+	onMerge(() => {
+		host.queues.add(core);
+		host.enqueue();
+		host.builds = 1000;
+		return "";
+	});
+	await expect(submit()).rejects.toThrow(/found a merge queue and a queue entry at/);
+	host.entry = null;
+	onMerge(() => {
+		host.armed = true;
+		throw cmdErr({ status: 1, stderr: lost.transport });
+	});
+	await expect(submit()).rejects.toThrow(/found an auto-merge request at.*may still merge/);
+	expect(host.calls.filter((c) => c === "gh pr merge")).toHaveLength(1);
+
+	// Before submission both stop the promotion.
+	onMerge(() => "");
+	host.armed = true;
+	await expect(submit()).rejects.toThrow(/Auto-merge is enabled/);
+	onMerge(() => "");
+	host.queues.add(core);
+	await expect(submit()).rejects.toThrow(/no longer merges in direct mode/);
+	expect(host.calls).not.toContain("gh pr merge");
+
+	// Merged by someone else between the two reads.
+	onMerge(() => "");
+	host.beforeRead = (n) => {
+		if (n === host.queueReads) {
+			host.heads.set(core, merged);
+			host.pulls.set(core, {
+				...host.pulls.get(core),
+				state: "MERGED",
+				mergeCommit: { oid: merged },
+			});
+		}
+	};
+	expect(await submit()).toBe(merged);
+	expect(host.calls).not.toContain("gh pr merge");
+});
+
+test("direct promotions send the same mutations as before", async () => {
+	await main(["publish", sha]);
+	const mutations = host.calls.filter((c) =>
+		/^(git (commit|tag|push)|gh (pr (create|merge)|workflow|release)) ?/.test(c),
+	);
+	const mergeOf = (repo: string) =>
+		`gh pr merge https://github.com/${repo}/pull/1 --merge --match-head-commit ${tip}`;
+	expect(mutations.filter((c) => c.startsWith("gh pr merge"))).toEqual(
+		[core, skills, website].map(mergeOf),
+	);
+	expect(mutations.map((c) => c.split(" ").slice(0, 3).join(" "))).toEqual([
+		"gh workflow run",
+		...[core, skills, website].flatMap((repo) => [
+			"git commit -s",
+			"git push origin",
+			"gh pr create",
+			"gh pr merge",
+			...(repo === website ? [] : ["git tag -a", "git push origin"]),
+		]),
+		"gh release create",
+	]);
+	expect(enqueues() + dequeues()).toBe(0);
+	expect(host.calls.some((c) => c.includes("MERGE_QUEUE_HOLD"))).toBe(false);
+	expect(printed().some((line) => line.includes("MERGE_QUEUE_HOLD"))).toBe(false);
+	expect(read<{ mergeMode: string }>(candidateFile()).mergeMode).toBe("direct");
+});
+
+test("rehearse a full release through the queue, then every hold reminder", async () => {
+	useQueue();
+	await main(["publish", sha]);
+	expect(read<{ mergeMode: string }>(candidateFile()).mergeMode).toBe("queue");
+	expect([enqueues(), dequeues()]).toEqual([1, 0]);
+	// The other two repositories merge directly.
+	expect(host.calls.filter((c) => c.startsWith("gh pr merge"))).toEqual(
+		[skills, website].map(
+			(repo) => `gh pr merge https://github.com/${repo}/pull/1 --merge --match-head-commit ${tip}`,
+		),
+	);
+	expect(host.tags.get(`refs/tags/${waveTag}`)).toBe(sha);
+	expect(host.releases).toHaveLength(1);
+	expect(printed().at(-1)).toBe("Set MERGE_QUEUE_HOLD to open.");
+	// The coordinator only ever reads the variable.
+	expect(host.calls.some((c) => c.startsWith("gh variable"))).toBe(false);
+
+	const reminder = async (value: string | undefined) => {
+		host.holdValue = value;
+		await resume();
+		return printed().at(-1);
+	};
+	const held = "The queue is held. Reopen it only if no other promotion is active.";
+	const foreign = "This hold belongs to another promotion. Leave it.";
+	host.checks = 1;
+	expect(await reminder(pair)).toBe("Set MERGE_QUEUE_HOLD to open.");
+	expect(await reminder("all")).toBe(held);
+	expect(await reminder(`record:${outside}:${tip}`)).toBe(foreign);
+	expect(await reminder("open")).toBe("MERGE_QUEUE_HOLD is open.");
+	expect(await reminder(undefined)).toBe("MERGE_QUEUE_HOLD is unset.");
+	expect(enqueues()).toBe(1);
+
+	// The same on a checkpoint replay.
+	const saved = { tag: waveTag, title: "T", body: "B", sha, releaseRecord: merged, runUrl: "u" };
+	const replay = async (value: string | undefined) => {
+		put(host.state, "github-release.json", saved);
+		return reminder(value);
+	};
+	const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+	try {
+		expect(await replay(pair)).toBe("Set MERGE_QUEUE_HOLD to open.");
+		expect(await replay("all")).toBe(held);
+		expect(await replay(`record:${outside}:${tip}`)).toBe(foreign);
+		const orig = host.execute;
+		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+			if (args.some((arg) => arg.includes("/actions/variables/")))
+				throw cmdErr({ status: 1, stderr: "gh: Forbidden (HTTP 403)" });
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+		await replay("all");
+		expect(warn.mock.calls.at(-1)?.[0]).toContain("Could not read MERGE_QUEUE_HOLD");
+		expect(existsSync(join(host.state, "github-release.json"))).toBe(false);
+	} finally {
+		warn.mockRestore();
+	}
+});
+
+test("resume a queued, a merged and an unsubmitted record with the saved mode", async () => {
+	const queueCandidate = (delta: Record<string, unknown> = {}) => {
+		recorded({ mergeMode: "queue", ...delta } as Candidate);
+		host.tags.clear();
+		host.heads.delete(core);
+		host.parents.clear();
+		host.queueReads = 0;
+		host.builds = 2;
+		host.calls = [];
+		useQueue(pair);
+		host.pulls.set(core, { ...recordPull, state: "OPEN", mergeCommit: null });
+	};
+	// Interrupted before the mutation, after it, and after the merge.
+	queueCandidate();
+	await resume();
+	expect(enqueues()).toBe(1);
+	queueCandidate();
+	host.enqueue();
+	await resume();
+	expect(enqueues()).toBe(0);
+	queueCandidate();
+	host.enqueue();
+	host.land();
+	// An emergency rollback removed the rule after the merge.
+	host.queues.clear();
+	await resume();
+	expect(enqueues()).toBe(0);
+	expect(host.tags.get(`refs/tags/${waveTag}`)).toBe(sha);
+
+	// A candidate without the field merges directly, and never into a queue.
+	queueCandidate({ mergeMode: undefined });
+	await expect(resume()).rejects.toThrow(/no longer merges in direct mode/);
+	host.queues.clear();
+	await resume();
+	expect(host.calls.filter((c) => c.startsWith(`gh pr merge ${recordUrl}`))).toHaveLength(1);
+	queueCandidate({ mergeMode: "squash" });
+	await expect(resume()).rejects.toThrow(/Invalid saved merge mode/);
+});
+
+test("the npm tag needs the record's hold, an empty queue and an unmoved main", async () => {
+	const file = "candidate.json";
+	const landedRecord = () => {
+		recorded({ mergeMode: "queue" } as Candidate);
+		host.tags.clear();
+		host.parents.set(merged, `${sha} ${tip}`);
+		host.others = [];
+		useQueue(pair);
+	};
+	const stops: [() => void, RegExp][] = [
+		[() => host.others.push(follower), /not created yet\. Remove .*pull\/2 from the merge queue/],
+		[set({ holdValue: "open" }), /not created yet\. Restore the hold with gh variable set/],
+		[set({ holdValue: "all" }), /Restore the hold with/],
+		[() => host.heads.set(core, followup), /main moved past the release record/],
+	];
+	for (const [arrange, error] of stops) {
+		landedRecord();
+		arrange();
+		await expect(resume()).rejects.toThrow(error);
+		expect(host.tags.size).toBe(0);
+		expect(host.pulls.has(skills)).toBe(false);
+	}
+	expect(read(join(host.state, file))).toMatchObject({ mergeMode: "queue" });
+	host.heads.set(core, merged);
+	landedRecord();
+	host.others.push(...Array.from({ length: 5 }, (_, n) => `${core}/pull/${n + 2}`));
+	host.respond = (state) => ({
+		...state,
+		mergeQueue: { entries: { totalCount: 7, nodes: [{ pullRequest: null }] } },
+	});
+	expect(() => assertHeld(core, merged, pair)).toThrow(/an unknown pull request, 6 more/);
+	host.respond = () => null;
+	expect(() => assertHeld(core, merged, pair)).toThrow(/Cannot read the merge queue/);
+	host.respond = undefined;
+	// Once the tag exists, neither matters.
+	landedRecord();
+	await resume();
+	host.others.push(follower);
+	host.holdValue = "open";
+	await resume();
+	expect(host.calls.filter((c) => c === `git push origin refs/tags/${waveTag}`)).toHaveLength(1);
 });

@@ -256,7 +256,26 @@ case "$1 $2" in
  "pr create") echo ${url} ;;
  "pr checks") echo '[{"name":"CI Gate","bucket":"pass"},{"name":"Affected checks","bucket":"pass"}]' ;;
  "pr merge") echo merged > "$DONE" ;;
- "api graphql") echo '${JSON.stringify({ data: { repository: { pullRequest: discussion } } })}' ;;
+ "api graphql") case "$*" in
+   *"mergeQueue("*) echo '${JSON.stringify({
+			data: {
+				repository: {
+					nameWithOwner: core,
+					mergeQueue: null,
+					pullRequest: {
+						state: "OPEN",
+						isMergeQueueEnabled: false,
+						isInMergeQueue: false,
+						autoMergeRequest: null,
+						mergeQueueEntry: null,
+						timelineItems: { nodes: [] },
+					},
+				},
+			},
+		})}' ;;
+   *) echo '${JSON.stringify({ data: { repository: { pullRequest: discussion } } })}' ;;
+  esac ;;
+ "api --paginate") echo '[[{"type":"deletion"}]]' ;;
  "api repos/${core}/commits/main") if [ -f "$DONE" ]; then echo '{"sha":"${"d".repeat(40)}"}'; else echo '{"sha":"${sha}"}'; fi ;;
  *) exit 21 ;;
 esac`,
@@ -266,7 +285,7 @@ esac`,
 			[
 				process.execPath,
 				"-e",
-				`import {propose} from ${JSON.stringify(file)};for(const i of [1,2]) await propose(process.cwd(),"${core}","${sha}","release/test","Record","Guide");`,
+				`import {propose} from ${JSON.stringify(file)};for(const i of [1,2]) await propose(process.cwd(),{repo:"${core}",mode:"direct",checks:["Affected checks","CI Gate"],hold:false},"${sha}","release/test","Record","Guide");`,
 			],
 			{
 				cwd: dir,
@@ -490,6 +509,15 @@ test("classify transient vs permanent gh and git command failures strictly", () 
 			}),
 		),
 	).toBe(true);
+	// `gh api graphql`, which sends the merge queue mutations, has no "GraphQL:" prefix.
+	expect(
+		isAmbiguousMergeError(
+			err({
+				status: 1,
+				stderr: "gh: Something went wrong while executing your query. Please include `ABC:1`.\n",
+			}),
+		),
+	).toBe(true);
 	for (const sample of [
 		null,
 		{
@@ -508,6 +536,9 @@ test("classify transient vs permanent gh and git command failures strictly", () 
 			status: 1,
 			stderr: "gh: GraphQL: Something went wrong while executing your query rate limit",
 		},
+		{ status: 1, stderr: "gh: Pull request is not mergeable" },
+		{ status: 1, stderr: "Something went wrong while executing your query" },
+		{ status: 1, stderr: "gh: Something went wrong while executing your query (HTTP 403)" },
 	])
 		expect(isAmbiguousMergeError(sample === null ? null : err(sample))).toBe(false);
 	// Helpers
