@@ -504,11 +504,47 @@ test("the ROLEBOOK-184 experiment runs for every file it depends on, and not for
 		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
 	const directory = "experiments/rolebook-184";
 	const manifest = "packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json";
-	const patch = readFileSync(`${directory}/derived-point.patch`, "utf8");
-	const patched = [...patch.matchAll(/^diff --git a\/(\S+) b\/\S+$/gm)].map((match) => match[1]);
-	assert.ok(patched.includes("src/internal/derived-point.ts"));
-	// The experiment may use Core but not edit it: no source, pinned or not, and no manifest changes.
-	for (const path of patched) assert.equal(existsSync(path), false, `the patch edits ${path}`);
+	const patched = [
+		"src/internal/derived-authorizer.ts",
+		"src/internal/derived-point.ts",
+		"src/internal/derived-values.ts",
+		"tests/v4-derived-point.test.ts",
+	];
+	// The experiment may use Core but not edit it: the patch creates these files and does nothing else.
+	const assertOnlyCreates = (patch) => {
+		// Git reads the whole patch, including a hunk without a `diff --git` line.
+		const report = (...flags) =>
+			execFileSync("git", ["apply", ...flags, patch], { encoding: "utf8" });
+		const files = report("--numstat", "-z").split("\0");
+		assert.equal(files.pop(), "");
+		assert.deepEqual(files.map((line) => line.replace(/^\d+\t0\t/, "")).sort(), patched);
+		assert.deepEqual(
+			report("--summary").trimEnd().split("\n").sort(),
+			patched.map((path) => ` create mode 100644 ${path}`),
+		);
+		for (const path of patched) assert.equal(existsSync(path), false, `the patch edits ${path}`);
+	};
+	assertOnlyCreates(`${directory}/derived-point.patch`);
+	const scratch = mkdtempSync(join(tmpdir(), "rolebook-patch-"));
+	try {
+		const [first, second, third] = readFileSync("src/authoring.ts", "utf8").split("\n");
+		const edited = join(scratch, "edited.patch");
+		const hunk = [
+			"--- a/src/authoring.ts",
+			"+++ b/src/authoring.ts",
+			"@@ -1,3 +1,4 @@",
+			"+// review marker",
+			` ${first}`,
+			` ${second}`,
+			` ${third}`,
+			"",
+		].join("\n");
+		writeFileSync(edited, readFileSync(`${directory}/derived-point.patch`, "utf8") + hunk);
+		execFileSync("git", ["apply", "--check", edited]);
+		assert.throws(() => assertOnlyCreates(edited), { code: "ERR_ASSERTION" });
+	} finally {
+		rmSync(scratch, { recursive: true, force: true });
+	}
 	const { core } = JSON.parse(readFileSync(manifest, "utf8"));
 	assert.ok(core.sourceFiles.length > 0);
 	for (const path of [

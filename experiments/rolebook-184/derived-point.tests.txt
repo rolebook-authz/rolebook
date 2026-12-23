@@ -199,6 +199,7 @@ common: the preparation seam > a second evaluation that stops before the rules i
 common: the preparation seam > an invalid request never reaches the preparation
 common: the preparation seam > an evaluation fault after the preparation is the ordinary malformed decision
 common: private entries > the closure check finds the derived modules from the module that loads them
+common: private entries > the closure check follows a bridge however it is imported, and refuses what it cannot follow
 common: private entries > no source entry exports or loads the derived compiler
 common: private entries > no built entry exports or loads the derived compiler
 common: private entries > no entry of the packed package exports or loads the derived compiler

@@ -39,7 +39,7 @@ copies and the prepared resource, and reads nothing from the caller again.
 The patch applies to `main` at `38616317b`. Its SHA-256 is:
 
 ```text
-d102409c865d7afda603b0f0b05de5aa2dcbe89eab5abdafaea641b8482e492c
+7b959931f15a4461de7e5089b6006b2bc5fbaf64d3737fd08b509845575dca3e
 ```
 
 `reproduce.ts` fails when this file does not contain the patch's SHA-256.
@@ -158,16 +158,17 @@ Recorded on 2026-12-23 with Bun 1.4.3, on `main` at `38616317b` plus this experi
 | V1 arithmetic | 37 |
 | V2 dates | 28 |
 | V3 collections | 17 |
-| Common: compiling, comparing, checking, the preparation seam and private entries | 122 |
+| Common: compiling, comparing, checking, the preparation seam and private entries | 123 |
 
 - Strict cases on the published strict entry: 75 executed, 45 unchanged, 30 refused.
-- `test:coverage`: 1,872 tests pass, with 100% of functions and lines covered.
+- `test:coverage`: 1,873 tests pass, with 100% of functions and lines covered.
 - Decision-contract fixtures: 1,712 files up to date, with the manifest unchanged.
 
 ## When `main` changes something the patch uses
 
-The patch adds files only, so it keeps applying. It stops working when a pull request changes an
-internal module it imports, and the CI job then fails until the same pull request updates the patch.
+Because the patch only adds files, changes to existing files generally leave it applicable.
+Incompatible changes to imported modules can still break the build or tests. The CI job then fails
+until the same pull request updates the patch.
 Work in a throwaway clone, starting from a clean commit of the pull request:
 
 ```bash
