@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 /* global process */
 // Which files belong to which experiment, who may write them, and what counts as independent.
 import {
@@ -16,6 +17,7 @@ import { canonical, digest, fixtureJson, methodOf, readJson, readText, ROOT } fr
 import {
 	hostProblems,
 	identityDifferences,
+	measuredValues,
 	originalPayload,
 	parseResult,
 	RUNTIMES,
@@ -49,8 +51,11 @@ export const openStore = (pins) => ({
 	originals: readJson(`${RESULTS}originals.json`).files,
 });
 
-const fileName = (session, runtime) => `${session}-${runtime}.jsonl`;
+/** One session of one runtime, as the registry and the file names spell it. */
+const receiptName = (session, runtime) => `${session}-${runtime}`;
+const fileName = (session, runtime) => `${receiptName(session, runtime)}.jsonl`;
 const sessionNames = (plan) => [...plan.sessions, plan.confirmation];
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const labelOf = (replication, name) =>
 	replication === undefined ? `results/${name}` : `results/${replication}/${name}`;
 
@@ -93,29 +98,65 @@ export function replications(store) {
 	return names.sort();
 }
 
-/** The tracked list of every replication that was started. */
-export function readRegistry({ results }) {
-	const file = `${results}${REGISTRY}`;
-	if (!lstatSync(file).isFile()) throw new Error(`results/${REGISTRY} is not a regular file`);
-	const { replications: entries } = readJson(file);
-	for (const [name, { registered, rolebookSourceTree, method }] of Object.entries(entries)) {
-		checkName(name);
-		if (!(Date.parse(registered) > 0 && rolebookSourceTree && method))
-			throw new Error(`results/${REGISTRY}: the entry of ${name} is incomplete`);
-	}
-	return new Map(Object.entries(entries));
+/** Throws unless every receipt names a session and holds a claim time and a digest or null. */
+function checkReceipts(receipts, owner, plan) {
+	const known = sessionNames(plan).flatMap((session) =>
+		RUNTIMES.map((runtime) => receiptName(session, runtime)),
+	);
+	const valid = ([name, receipt]) =>
+		known.includes(name) &&
+		isObject(receipt) &&
+		Date.parse(receipt.claimed) > 0 &&
+		(receipt.sha256 === null || /^[0-9a-f]{64}$/.test(receipt.sha256));
+	if (!(isObject(receipts) && Object.entries(receipts).every(valid)))
+		throw new Error(`results/${REGISTRY}: the session receipts of ${owner} are malformed`);
 }
 
-/** The lock is the next version of the file itself, so two registrations cannot lose each other. */
-function register(replication, entry, store) {
+/**
+ * The tracked list of every replication that was started and of every session that was claimed.
+ * `first` holds the receipts of the first experiment, whose original sessions have none.
+ */
+export function readRegistry({ results, plan }) {
+	const file = `${results}${REGISTRY}`;
+	if (!lstatSync(file).isFile()) throw new Error(`results/${REGISTRY} is not a regular file`);
+	const content = readJson(file);
+	// A list would accept a named entry and lose it when it is written.
+	if (!(isObject(content) && isObject(content.replications)))
+		throw new Error(`results/${REGISTRY}: replications is not an object`);
+	checkReceipts(content.first, "the first experiment", plan);
+	for (const [name, entry] of Object.entries(content.replications)) {
+		checkName(name);
+		if (!(
+			isObject(entry) &&
+			Date.parse(entry.registered) > 0 &&
+			entry.rolebookSourceTree &&
+			isObject(entry.method)
+		))
+			throw new Error(`results/${REGISTRY}: the entry of ${name} is incomplete`);
+		checkReceipts(entry.sessions, name, plan);
+	}
+	return { first: content.first, replications: new Map(Object.entries(content.replications)) };
+}
+const receiptsOf = (replication, { first, replications: entries }) =>
+	replication === undefined ? first : (entries.get(replication)?.sessions ?? {});
+
+/** The lock is the next version of the file itself, so two updates cannot lose each other. */
+function updateRegistry(store, change) {
 	const file = `${store.results}${REGISTRY}`;
 	const lock = `${file}.lock`;
-	const descriptor = openSync(lock, "wx");
+	let descriptor;
 	try {
-		if (readRegistry(store).has(replication))
-			throw new Error(`${replication} is already registered`);
+		descriptor = openSync(lock, "wx");
+	} catch (error) {
+		if (error.code !== "EEXIST") throw error;
+		throw new Error(`results/${REGISTRY}.lock exists. Remove it by hand if no session is running`, {
+			cause: error,
+		});
+	}
+	try {
+		readRegistry(store);
 		const content = readJson(file);
-		content.replications[replication] = entry;
+		change(content);
 		writeFileSync(descriptor, `${JSON.stringify(content, null, "\t")}\n`);
 		renameSync(lock, file);
 	} catch (error) {
@@ -171,24 +212,30 @@ function strayProblems(entries, replication, plan) {
 
 /**
  * Reads and checks one runtime of one experiment: exactly one s1, one s2 and at most one
- * confirmation. The recorded files of the first experiment must be the ones in `originals.json`.
+ * confirmation. The recorded files of the first experiment must be the ones in `originals.json`, and
+ * every other file must be the one its receipt in the registry was completed with.
  */
 export function readEvidence(runtime, replication, store, registry = readRegistry(store)) {
 	const { plan, cases, cedar, method } = store;
 	const originals = replication === undefined ? store.originals : {};
-	const directory = directoryOf(replication, store);
-	const entries = readdirSync(directory, { withFileTypes: true });
+	// A registered replication can have lost its whole directory. Its receipts are still checked.
+	const exists = replication === undefined || replications(store).includes(replication);
+	const directory = exists ? directoryOf(replication, store) : undefined;
+	const entries = exists ? readdirSync(directory, { withFileTypes: true }) : [];
 	const files = entries.filter((entry) => entry.isFile()).map(({ name }) => name);
 	const problems = strayProblems(entries, replication, plan).sort();
-	const entry = registry.get(replication);
-	if (replication !== undefined && !entry)
-		problems.push(`results/${replication}/ is not registered in ${REGISTRY}`);
+	const entry = registry.replications.get(replication);
+	const receipts = receiptsOf(replication, registry);
+	const registered = replication === undefined || entry !== undefined;
+	if (!registered) problems.push(`results/${replication}/ is not registered in ${REGISTRY}`);
 	const sessions = {};
 	for (const session of sessionNames(plan)) {
 		const name = fileName(session, runtime);
-		const original = originals[`${session}-${runtime}`]?.payloadSha256;
+		const original = originals[receiptName(session, runtime)]?.payloadSha256;
+		const receipt = receipts[receiptName(session, runtime)];
 		if (!files.includes(name)) {
 			if (original) problems.push(`${name}: the original evidence is missing`);
+			if (receipt) problems.push(`${name}: the session was claimed, and its file is missing`);
 			continue;
 		}
 		const unusable = (reason) => {
@@ -197,7 +244,11 @@ export function readEvidence(runtime, replication, store, registry = readRegistr
 		};
 		const text = readText(`${directory}${name}`);
 		if (text === "") {
-			unusable("the session was started and never finished");
+			unusable(
+				receipt?.sha256
+					? "the session was finished, and its samples are gone"
+					: "the session was started and never finished",
+			);
 			continue;
 		}
 		try {
@@ -214,6 +265,12 @@ export function readEvidence(runtime, replication, store, registry = readRegistr
 			});
 			if (original && digest(originalPayload(result)) !== original)
 				found.push("it is not the original evidence in originals.json");
+			if (!original && registered) {
+				if (!receipt) found.push(`it has no receipt in ${REGISTRY}`);
+				else if (receipt.sha256 === null) found.push(`its receipt in ${REGISTRY} is not complete`);
+				else if (receipt.sha256 !== digest(text))
+					found.push(`it is not the file recorded in ${REGISTRY}`);
+			}
 			if (entry && result.environment?.rolebookSourceTree !== entry.rolebookSourceTree)
 				found.push(`its source tree is not the one registered in ${REGISTRY}`);
 			const host = hostProblems(result);
@@ -224,8 +281,8 @@ export function readEvidence(runtime, replication, store, registry = readRegistr
 				name,
 				session,
 				result,
-				// Lane and key order do not matter, so a rearranged copy is still a copy.
-				samples: digest(canonical(result.lanes)),
+				// Only the measured values, so a rearranged or annotated copy is still a copy.
+				samples: digest(measuredValues(result, runtime, plan)),
 				idle: host.length === 0 && wasIdle(result, plan),
 				valid: found.length === 0,
 			};
@@ -251,21 +308,19 @@ export function readEvidence(runtime, replication, store, registry = readRegistr
 export function readExperiments(store) {
 	const present = replications(store);
 	const registry = readRegistry(store);
-	const names = [...new Set([...present, ...registry.keys()])].sort();
+	const names = [...new Set([...present, ...registry.replications.keys()])].sort();
 	const experiments = [undefined, ...names].map((replication) => {
 		const exists = replication === undefined || present.includes(replication);
 		const runtimes = Object.fromEntries(
-			RUNTIMES.map((runtime) => [
-				runtime,
-				exists
-					? readEvidence(runtime, replication, store, registry)
-					: { problems: [], sessions: {} },
-			]),
+			RUNTIMES.map((runtime) => [runtime, readEvidence(runtime, replication, store, registry)]),
 		);
-		const abandoned = Object.values(runtimes).every(
-			({ sessions }) => Object.keys(sessions).length === 0,
-		);
-		return { replication, exists, abandoned: replication !== undefined && abandoned, runtimes };
+		// Registered, and nothing suggests that there ever was a session.
+		const abandoned =
+			registry.replications.has(replication) &&
+			Object.values(runtimes).every(
+				({ problems, sessions }) => problems.length === 0 && Object.keys(sessions).length === 0,
+			);
+		return { replication, exists, abandoned, runtimes };
 	});
 	const holders = new Map();
 	for (const { replication, runtimes } of experiments)
@@ -308,7 +363,7 @@ export function checkSession(
 	let sessions = {};
 	if (replication !== undefined) {
 		checkName(replication);
-		const entry = registry.get(replication);
+		const entry = registry.replications.get(replication);
 		if (entry && !present.includes(replication))
 			throw new Error(`${replication} was registered and abandoned. Its name is not used again`);
 		if (entry && entry.rolebookSourceTree !== environment.rolebookSourceTree)
@@ -318,10 +373,13 @@ export function checkSession(
 	}
 	if (replication === undefined || present.includes(replication)) {
 		const evidence = readEvidence(runtime, replication, store, registry);
-		if (evidence.sessions[session])
+		if (
+			evidence.sessions[session] ||
+			receiptsOf(replication, registry)[receiptName(session, runtime)]
+		)
 			throw new Error(
-				`${labelOf(replication, fileName(session, runtime))} exists, and an experiment records ` +
-					"each session once. A new experiment needs --replication",
+				`${labelOf(replication, fileName(session, runtime))} was claimed before, and an experiment ` +
+					"records each session once. A new experiment needs --replication",
 			);
 		if (evidence.problems.length > 0)
 			throw new Error(
@@ -344,45 +402,75 @@ export function checkSession(
 }
 
 /**
- * Takes a session just before its first sample. The replication is registered first, and the empty
- * result file is the claim: a second claim fails, and a session that never finishes stays visible.
+ * Takes a session just before its first sample. The receipt in the registry comes first, together with
+ * the replication when it is new, and the empty result file second. Both are exclusive. A receipt is
+ * never removed, so a session stays spent when its file is renamed, deleted or never finished.
  */
 export function claimSession(request, store) {
 	checkSession(request, store);
 	const { session, runtime, replication, environment } = request;
-	if (replication !== undefined && !replications(store).includes(replication)) {
-		const { rolebookSourceTree } = environment;
-		const entry = {
-			registered: new Date().toISOString(),
-			rolebookSourceTree,
-			method: store.method,
-		};
-		register(replication, entry, store);
-		mkdirSync(`${store.results}${replication}`);
-	}
 	const name = fileName(session, runtime);
+	const label = labelOf(replication, name);
+	const present = replication === undefined || replications(store).includes(replication);
+	const updateReceipt = (change) =>
+		updateRegistry(store, (content) => {
+			const now = new Date().toISOString();
+			if (replication !== undefined && !present)
+				content.replications[replication] ??= {
+					registered: now,
+					rolebookSourceTree: environment.rolebookSourceTree,
+					method: store.method,
+					sessions: {},
+				};
+			const receipts =
+				replication === undefined ? content.first : content.replications[replication].sessions;
+			receipts[receiptName(session, runtime)] = change(
+				receipts[receiptName(session, runtime)],
+				now,
+			);
+		});
+	updateReceipt((receipt, claimed) => {
+		if (receipt) throw new Error(`${label} was claimed before`);
+		return { claimed, sha256: null };
+	});
+	if (!present) mkdirSync(`${store.results}${replication}`);
 	const descriptor = openSync(`${directoryOf(replication, store)}${name}`, "wx");
 	return {
-		label: labelOf(replication, name),
+		label,
 		/** Writes through the claimed file, so nothing placed at its path meanwhile is followed. */
 		finish(result) {
 			const head = { session, replication: replication ?? null, method: store.method };
-			writeFileSync(descriptor, serializeResult({ ...head, ...result }));
+			const text = serializeResult({ ...head, ...result });
+			writeFileSync(descriptor, text);
 			closeSync(descriptor);
+			updateReceipt((receipt) => {
+				if (receipt?.sha256 !== null) throw new Error(`${label} has no open receipt`);
+				return { ...receipt, sha256: digest(text) };
+			});
 		},
 	};
 }
 
-/** Throws when a generated file cannot be replaced safely. Checked for all before any is written. */
+/** How every summary starts. Only a file that starts like this may be replaced. */
+export const SUMMARY_HEAD = [
+	"# Recorded results",
+	"",
+	"Written by `node report.mjs` from the raw samples in this directory. Do not edit by hand.",
+];
+
+/** Throws unless a summary can be written here safely. Checked for all before any is written. */
 export function checkReplaceable(file) {
 	const found = lstatSync(file, { throwIfNoEntry: false });
-	if (found && !found.isFile()) throw new Error(`${file} is not a regular file`);
+	if (!found) return;
+	if (!found.isFile()) throw new Error(`${file} is not a regular file`);
+	if (!readText(file).startsWith(`${SUMMARY_HEAD.join("\n")}\n`))
+		throw new Error(`${file} was not written by report.mjs and is not replaced`);
 }
 
 /** A new file renamed over the old one, so the old path is never opened for writing. */
 export function replaceFile(file, text) {
 	checkReplaceable(file);
-	const temporary = `${file}.${process.pid}.tmp`;
+	const temporary = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
 	const descriptor = openSync(temporary, "wx");
 	try {
 		writeFileSync(descriptor, text);

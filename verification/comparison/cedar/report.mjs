@@ -6,6 +6,7 @@ import {
 	openStore,
 	readExperiments,
 	replaceFile,
+	SUMMARY_HEAD,
 	summaryFile,
 } from "./lib/experiments.mjs";
 import { ROOT, verifyMethod } from "./lib/pins.mjs";
@@ -27,9 +28,7 @@ const { plan } = store;
 const names = [...plan.sessions, plan.confirmation];
 const micro = (value) => (value < 10 ? value.toFixed(2) : value.toFixed(1));
 const heading = [
-	"# Recorded results",
-	"",
-	"Written by `node report.mjs` from the raw samples in this directory. Do not edit by hand.",
+	...SUMMARY_HEAD,
 	"Times are microseconds unless a column says otherwise. Noise compares an arm with itself.",
 	"The [verdicts](#verdicts) are at the end. Tables of a rejected session are kept as a record and",
 	"support no comparison between the engines.",
@@ -280,5 +279,11 @@ for (const { file, text, message } of summaries) {
 	replaceFile(file, text);
 	console.log(message);
 }
-for (const { replication, abandoned } of experiments)
+for (const { replication, exists, abandoned, runtimes } of experiments) {
 	if (abandoned) console.log(`${replication} was registered and has no evidence: abandoned`);
+	// Without its directory a replication has no summary of its own to name the problems.
+	else if (!exists)
+		for (const { runtime, evidence } of runtimes)
+			for (const problem of evidence.problems)
+				console.log(`Evidence problem: ${replication}, ${runtime}: ${problem}`);
+}

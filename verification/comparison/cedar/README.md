@@ -83,21 +83,22 @@ node report.mjs
 
 - **Registered first.** Just before the first sample, the harness adds the replication to
   `results/replications.json` with its start time, source tree and judging method, and creates its
-  directory. A name has up to 64 lowercase letters, digits and hyphens and starts with a letter. Reserved
+  directory. In the same step it writes a receipt for the session. Finishing the session adds the digest of
+  the result file to the receipt. A name has up to 64 lowercase letters, digits and hyphens and starts with a letter. Reserved
   names, names that Git ignores and names that were used before are refused.
 - **Judged alone.** `report.mjs` writes one summary per experiment. A session never counts for another
   experiment, and each new file records the replication it belongs to. The first experiment keeps its own
   result, whatever a replication shows.
 - **No copies.** When the same samples occur more than once, every replication that holds them is
-  inconclusive for that runtime, because the files cannot show which one is the source. The order of
-  lanes and keys does not matter. The six files of the first experiment must match `results/originals.json`.
+  inconclusive for that runtime, because the files cannot show which one is the source. Only the measured
+  values count, not the order of lanes, keys or observations. The six files of the first experiment must match `results/originals.json`.
 - **Reported together.** Once a replication is registered, every summary lists the verdicts of all
   experiments, and names a replication without evidence as abandoned. Commit the registry and every
   replication that was started, including rejected and incomplete ones.
-- **Recorded once.** The harness claims the result file before the first sample and refuses a session that
-  exists. A session that starts and never finishes leaves an empty file and is spent. There is no
-  retry. A second regular session, or any other sample file in the directory, makes the whole experiment
-  inconclusive.
+- **Recorded once.** A session with a receipt is spent, whether it was finished or not, and is never
+  recorded again. There is no retry. A receipt whose file is missing, renamed, replaced, changed or
+  unfinished makes that runtime inconclusive, and so does a file without a receipt. A second regular
+  session, or any other sample file in the directory, makes the whole experiment inconclusive.
 - **Confirmation.** It needs s1 and s2 of the same runtime first and runs once, whatever its outcome. No
   regular session can follow it.
 - **One build and host.** A session on another build or host than the recorded ones of its runtime is
@@ -106,12 +107,18 @@ node report.mjs
   uses up that session and can never support a lead. The confirmation refuses the flag.
 - **Plain files only.** A symbolic link or an invalid directory name directly in `results/`, or a linked
   summary, stops the report before it writes anything. The harness refuses them too. A link or directory
-  inside a replication makes it inconclusive. A new summary replaces the old file and is never written
-  through it.
+  inside a replication makes it inconclusive. A new summary replaces only a file that `report.mjs`
+  wrote, and is never written through it. Anything else at that path stops the report.
 
-These checks catch mistakes and careless edits. They cannot stop someone who rewrites the files, and nothing
-in a repository can prove that nobody ran a replication and left it unpublished. Two limits follow from
-recording no serial number, host name or other identifying value:
+`results/replications.json` is one file. Two branches that each register a replication conflict there.
+Resolve the conflict by keeping both entries. A run that is killed while it updates the registry can leave
+`results/replications.json.lock` behind, and every later claim is refused. Remove that file by hand once no
+session is running.
+
+**What the checks can show.** They catch evidence that was copied, moved, renamed, linked, reordered or
+replaced. They cannot catch someone who edits the contents of a result file or of the registry together with
+the digests that cover it, and they cannot prove that nobody ran a replication and left it unpublished. Two
+more limits follow from recording no serial number, host name or other identifying value:
 
 - Two machines with the same specification cannot be told apart.
 - Build and host are compared between the sessions of one runtime, not between the runtimes of one
@@ -275,8 +282,8 @@ the six sessions were recorded.
 - **Six older files.** The recorded sessions predate the judging digests, the replication name and the digests
   of the whole build and of the harness. Those fields are missing and are not added afterwards. The report
   accepts that only for the six files whose digest is in `results/originals.json`, and says so.
-- **Harness safeguards, after sampling.** The refusals to overwrite, copy or mix evidence, the registry,
-  `--replication` and `--parity-only` were added. An interim `--retry` option, which could replace a rejected session, was
+- **Harness safeguards, after sampling.** The refusals to overwrite, copy or mix evidence, the registry
+  with its receipts, `--replication` and `--parity-only` were added. An interim `--retry` option, which could replace a rejected session, was
   removed before anyone used it. The timed code paths did not change. `measure.mjs` and `cold.mjs` have not been run from start to
   finish since these edits.
 

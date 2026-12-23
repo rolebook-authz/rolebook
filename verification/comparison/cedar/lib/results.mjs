@@ -14,8 +14,10 @@ export function parseResult(text) {
 		.trimEnd()
 		.split("\n")
 		.map((line) => JSON.parse(line));
-	const lanes = {};
+	// Without a prototype, so that every lane name is an own key and none is inherited.
+	const lanes = Object.create(null);
 	for (const { lane, ...samples } of lines) {
+		if (typeof lane !== "string") throw new Error("a lane has no name");
 		if (Object.hasOwn(lanes, lane)) throw new Error(`lane ${lane} is recorded twice`);
 		lanes[lane] = samples;
 	}
@@ -51,6 +53,30 @@ const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const sameSet = (left, right) => same([...left].sort(), [...right].sort());
 const isAmount = (value) => Number.isFinite(value) && value >= 0;
 export const time = (sample) => (isText(sample.at) ? Date.parse(sample.at) : Number.NaN);
+
+const isNative = (runtime) => runtime === "native";
+const lanesOf = (runtime, plan) =>
+	plan.mixes.flatMap((mix) =>
+		(isNative(runtime) ? ["fresh"] : plan.modes).map((mode) => `${mix}/${mode}`),
+	);
+const variantsOf = (runtime, plan) => (isNative(runtime) ? NATIVE_VARIANTS : plan.variants);
+
+/**
+ * The measured values of the frozen matrix as text. Equal values give equal text whatever the order of
+ * lanes, keys and observations, and whatever else the file holds.
+ */
+export const measuredValues = ({ lanes }, runtime, plan) =>
+	JSON.stringify(
+		lanesOf(runtime, plan).map((lane) =>
+			variantsOf(runtime, plan).map((variant) =>
+				ARMS.map((arm) =>
+					lanes[lane]?.arms?.[variant]?.[arm]
+						?.map(({ averageNs, requests }) => JSON.stringify([averageNs, requests]))
+						.sort(),
+				),
+			),
+		),
+	);
 
 /** Problems with the recorded host observations themselves, before any limit is applied. */
 export function hostProblems({ host, environment }) {
@@ -121,7 +147,7 @@ export function validateResult(
 		if (!valid) problems.push(problem);
 	};
 	const pairs = session === plan.confirmation ? plan.confirmationPairs : plan.sessionPairs;
-	const native = runtime === "native";
+	const native = isNative(runtime);
 	const { environment = {}, lanes } = result;
 	expect(result.session === session, `it is labelled ${result.session}`);
 	expect(result.pairs === pairs, `it has ${result.pairs} pairs instead of ${pairs}`);
@@ -184,12 +210,11 @@ export function validateResult(
 			}
 		}
 	};
-	const modes = native ? ["fresh"] : plan.modes;
-	const expectedLanes = plan.mixes.flatMap((mix) => modes.map((mode) => `${mix}/${mode}`));
+	const expectedLanes = lanesOf(runtime, plan);
 	const extra = Object.keys(lanes).filter((lane) => !expectedLanes.includes(lane));
 	expect(extra.length === 0, `unexpected lanes: ${extra.join(", ")}`);
 	for (const lane of expectedLanes) {
-		if (!lanes[lane]) {
+		if (!Object.hasOwn(lanes, lane)) {
 			problems.push(`${lane}: the lane is missing`);
 			continue;
 		}
@@ -199,7 +224,7 @@ export function validateResult(
 		complete(
 			lane,
 			lanes[lane].arms,
-			native ? NATIVE_VARIANTS : plan.variants,
+			variantsOf(runtime, plan),
 			({ averageNs, requests }) =>
 				isCount(averageNs) &&
 				averageNs > 0 &&

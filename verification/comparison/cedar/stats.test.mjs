@@ -25,6 +25,7 @@ import {
 	readExperiments,
 	readRegistry,
 	RESULTS,
+	SUMMARY_HEAD,
 } from "./lib/experiments.mjs";
 import {
 	buildDigest,
@@ -306,27 +307,33 @@ const entryOf = (over = {}) => ({
 	registered: "2029-12-31T00:00:00.000Z",
 	rolebookSourceTree: ENVIRONMENT.rolebookSourceTree,
 	method: STORE.method,
+	sessions: {},
 	...over,
 });
+const receiptOf = (text) => ({ claimed: "2029-12-31T00:00:00.000Z", sha256: digest(text) });
 
 /**
  * Runs `use` on a temporary store. `files` maps paths below the results directory to results. Each
- * is recorded for the directory it is in, unless it names another replication itself.
+ * is recorded and claimed for the directory it is in, unless it names another replication itself.
  */
 function withStore(files, use, registry = {}) {
 	const results = `${mkdtempSync(join(tmpdir(), "cedar-results-"))}/`;
 	const store = { ...STORE, results, originals: {} };
 	try {
-		const entries = { ...registry };
+		const entries = structuredClone(registry);
+		const first = {};
 		for (const [path, result] of Object.entries(files)) {
 			const name = path.includes("/") ? dirname(path) : null;
 			if (name) {
 				mkdirSync(`${results}${name}`, { recursive: true });
 				entries[name] ??= entryOf();
 			}
-			writeFileSync(`${results}${path}`, serializeResult({ replication: name, ...result }));
+			const text = serializeResult({ replication: name, ...result });
+			writeFileSync(`${results}${path}`, text);
+			const [, key] = /(?:^|\/)((?:s1|s2|confirm)-(?:node|bun|native))\.jsonl$/.exec(path) ?? [];
+			if (key) (name ? entries[name].sessions : first)[key] = receiptOf(text);
 		}
-		writeFileSync(`${results}replications.json`, JSON.stringify({ replications: entries }));
+		writeFileSync(`${results}replications.json`, JSON.stringify({ first, replications: entries }));
 		return use(store);
 	} finally {
 		rmSync(results, { recursive: true });
@@ -639,9 +646,23 @@ const rearranged = (result) => {
 	return copy;
 };
 
+/** The same observations in another order, with a property that no check reads. */
+const annotated = (result) => {
+	const copy = forged(result);
+	for (const lane of Object.values(copy.lanes)) {
+		lane.note = "copied";
+		for (const arms of Object.values(lane.arms))
+			for (const observations of Object.values(arms)) {
+				observations.reverse();
+				observations[0].note = "copied";
+			}
+	}
+	return copy;
+};
+
 test("sessions copied between replications taint every holder in either directory order", () => {
 	const [s1, s2] = [fresh("s1", 100), fresh("s2", 110)];
-	for (const copy of [forged, rearranged])
+	for (const copy of [forged, rearranged, annotated])
 		for (const target of ["a", "z"]) {
 			// Two halves, combined into a third directory.
 			withStore(
@@ -812,15 +833,32 @@ test("every started replication is accounted for", () => {
 		(store) => {
 			mkdirSync(`${store.results}empty`);
 			mkdirSync(`${store.results}unknown`);
-			const { gone, empty, unknown, m } = judgeStore(store);
+			mkdirSync(`${store.results}nested/old`, { recursive: true });
+			mkdirSync(`${store.results}stray`);
+			writeFileSync(`${store.results}stray/s3-node.jsonl`, "");
+			mkdirSync(`${store.results}links`);
+			symlinkSync("../m/s1-node.jsonl", `${store.results}links/s1-node.jsonl`);
+			const { gone, empty, unknown, m, ...odd } = judgeStore(store);
 			assert.deepEqual([gone.abandoned, empty.abandoned, m.abandoned], [true, true, false]);
+			assert.equal(unknown.abandoned, false);
+			for (const name of ["nested", "stray", "links"]) {
+				assert.equal(odd[name].abandoned, false, name);
+				assert.equal(odd[name].problems.length, 1, name);
+				assert.deepEqual(verdicts(odd[name]), OPEN);
+			}
 			assert.deepEqual(unknown.problems, [
 				"results/unknown/ is not registered in replications.json",
 			]);
 			assert.throws(() => check("s1", store, { replication: "gone" }), /registered and abandoned/);
 			assert.throws(() => check("s1", store, { replication: "unknown" }), /is not registered/);
 		},
-		{ gone: entryOf(), empty: entryOf() },
+		{
+			gone: entryOf(),
+			empty: entryOf(),
+			nested: entryOf(),
+			stray: entryOf(),
+			links: entryOf(),
+		},
 	);
 	const late = entryOf({ registered: "2031-01-01T00:00:00.000Z" });
 	const late1 = withStore({ "m/s1-node.jsonl": fresh("s1", 100) }, judgeStore, { m: late });
@@ -866,6 +904,157 @@ test("a confirmation is judged only as the single last session", () => {
 	assert.match(judgeFiles(alone).problems.join(), /s1 was never recorded/);
 });
 
+/** An unlabelled result as the harness passes it, finished after any claim made by this test. */
+const live = (session, offset, options) => {
+	const {
+		session: _session,
+		method: _method,
+		...result
+	} = synthetic(session, ROLEBOOK_AHEAD, {
+		minute: offset,
+		...options,
+	});
+	for (const [index, when] of ["started", "finished"].entries())
+		result.host[when].at = new Date(Date.now() + (offset + index) * 60_000).toISOString();
+	return result;
+};
+const TRIAL = { replication: "trial" };
+const record = (session, store, offset, options) =>
+	claim(session, store, { ...TRIAL, allowBusy: options?.idle === false }).finish(
+		live(session, offset, options),
+	);
+
+test("a busy s1, an accepted s2 and an agreeing confirmation still give a lead", () => {
+	withStore({}, (store) => {
+		record("s1", store, 1, { idle: false });
+		record("s2", store, 3);
+		record("confirm", store, 5);
+		const { trial } = judgeStore(store);
+		assert.deepEqual([trial.problems, verdicts(trial)], [[], [LEAD, NO_LEAD]]);
+		const { sessions } = readRegistry(store).replications.get("trial");
+		assert.deepEqual(Object.keys(sessions), ["s1-node", "s2-node", "confirm-node"]);
+		for (const [name, { sha256 }] of Object.entries(sessions))
+			assert.equal(sha256, digest(readText(`${store.results}trial/${name}.jsonl`)));
+	});
+	// The first experiment has receipts for anything beyond its original files.
+	withStore(HALF_REJECTED, (store) => {
+		claim("confirm", store).finish(live("confirm", 60 * 24 * 365 * 10));
+		const { first } = judgeStore(store);
+		assert.deepEqual([first.problems, verdicts(first)], [[], [LEAD, NO_LEAD]]);
+		rmSync(`${store.results}confirm-node.jsonl`);
+		assert.throws(() => claim("confirm", store), /records each session once/);
+	});
+});
+
+test("a claimed session stays spent whatever happens to its file", () => {
+	const path = (store, name = "s1-node.jsonl") => `${store.results}trial/${name}`;
+	const busy = (store) => record("s1", store, 1, { idle: false });
+	const unfinished = (store) => claim("s1", store, TRIAL);
+	const rename = (store) => renameSync(path(store), path(store, "s1-node.jsonl.bak"));
+	const remove = (store) => rmSync(path(store));
+	const removeAll = (store) => rmSync(`${store.results}trial`, { recursive: true });
+	for (const [start, discard] of [
+		[busy, rename],
+		[busy, remove],
+		[busy, removeAll],
+		[unfinished, rename],
+		[unfinished, remove],
+		[unfinished, removeAll],
+	])
+		withStore({}, (store) => {
+			start(store);
+			discard(store);
+			const registry = readText(`${store.results}replications.json`);
+			const before = listing(store.results);
+			for (const session of ["s1", "s2", "confirm"])
+				for (const attempt of [check, claim])
+					assert.throws(
+						() => attempt(session, store, TRIAL),
+						/records each session once|its file is missing|registered and abandoned/,
+					);
+			assert.deepEqual(listing(store.results), before);
+			assert.equal(readText(`${store.results}replications.json`), registry);
+
+			// Files that did not come from a claim cannot fill the gap either.
+			mkdirSync(`${store.results}trial`, { recursive: true });
+			const missing = judgeStore(store).trial;
+			assert.deepEqual(missing.problems, [
+				"s1-node.jsonl: the session was claimed, and its file is missing",
+			]);
+			assert.equal(missing.abandoned, false);
+			for (const [index, session] of ["s1", "s2", "confirm"].entries())
+				writeFileSync(
+					path(store, `${session}-node.jsonl`),
+					serializeResult({
+						session,
+						...TRIAL,
+						method: STORE.method,
+						...live(session, 10 + 2 * index),
+					}),
+				);
+			const { trial } = judgeStore(store);
+			assert.match(trial.problems.join("\n"), /s1-node.jsonl: (it is not the file|its receipt)/);
+			assert.match(trial.problems.join("\n"), /s2-node.jsonl: it has no receipt/);
+			assert.deepEqual(verdicts(trial), OPEN);
+		});
+	withStore({}, (store) => {
+		busy(store);
+		writeFileSync(path(store), "");
+		assert.match(judgeStore(store).trial.problems.join(), /was finished, and its samples are gone/);
+	});
+});
+
+test("a registry that would lose an entry is refused before anything is claimed", () => {
+	const broken = [
+		[],
+		{ first: {}, replications: [] },
+		{ first: {} },
+		{ first: {}, replications: null },
+		{ first: [], replications: {} },
+		{ replications: {} },
+		{ first: { "s3-node": receiptOf("") }, replications: {} },
+		{ first: { "s1-node": { claimed: "2030-01-01", sha256: "x" } }, replications: {} },
+		{ first: {}, replications: { trial: [] } },
+		{ first: {}, replications: { trial: { ...entryOf(), sessions: [] } } },
+		{ first: {}, replications: { trial: { ...entryOf(), sessions: undefined } } },
+	];
+	for (const content of broken)
+		withStore({}, (store) => {
+			writeFileSync(`${store.results}replications.json`, JSON.stringify(content));
+			for (const attempt of [
+				() => claim("s1", store, TRIAL),
+				() => claim("s1", store),
+				() => readExperiments(store),
+			])
+				assert.throws(attempt, /replications.json: /, JSON.stringify(content));
+			assert.deepEqual(listing(store.results), ["replications.json"]);
+		});
+});
+
+test("a lane cannot hide in the prototype", () => {
+	const lanes = (change) =>
+		withStore({ "s1-node.jsonl": synthetic("s1", ROLEBOOK_AHEAD) }, (store) => {
+			const file = `${store.results}s1-node.jsonl`;
+			const [head, lane, ...rest] = readText(file).trimEnd().split("\n");
+			writeFileSync(file, [head, ...change(lane), ...rest].join("\n"));
+			return judgeStore(store).first;
+		});
+	// The lane is inherited from the object that the special name would set as the prototype.
+	const inherited = lanes((lane) => {
+		const { lane: name, ...samples } = JSON.parse(lane);
+		return [`{"lane":"__proto__",${JSON.stringify({ [name]: samples }).slice(1)}`];
+	});
+	assert.match(inherited.problems.join("\n"), /unexpected lanes: __proto__/);
+	assert.match(inherited.problems.join("\n"), /base\/fresh: the lane is missing/);
+	assert.deepEqual(verdicts(inherited), OPEN);
+	for (const name of ["null", "1", '["base/fresh"]', undefined]) {
+		const unnamed = lanes((lane) => [
+			lane.replace('"lane":"base/fresh"', name ? `"lane":${name}` : '"other":1'),
+		]);
+		assert.match(unnamed.problems.join(), /unreadable evidence, a lane has no name/);
+	}
+});
+
 test("a claim registers the replication and spends the session", () => {
 	withStore({}, (store) => {
 		const request = { replication: "again" };
@@ -874,7 +1063,7 @@ test("a claim registers the replication and spends the session", () => {
 
 		const first = claim("s1", store, request);
 		assert.deepEqual(listing(`${store.results}again`), ["s1-node.jsonl"]);
-		const entry = readRegistry(store).get("again");
+		const entry = readRegistry(store).replications.get("again");
 		assert.equal(entry.rolebookSourceTree, ENVIRONMENT.rolebookSourceTree);
 		assert.deepEqual(entry.method, STORE.method);
 		// Neither a second claim nor another session passes while one is unfinished.
@@ -886,24 +1075,12 @@ test("a claim registers the replication and spends the session", () => {
 		assert.equal(unfinished.abandoned, false);
 		assert.match(unfinished.problems.join(), /started and never finished/);
 
-		const now = new Date();
-		const live = (session, offset) => {
-			const { session: _session, method: _method, ...result } = fresh(session, offset);
-			for (const [index, when] of ["started", "finished"].entries())
-				result.host[when].at = new Date(now.getTime() + (offset + index) * 60_000).toISOString();
-			return result;
-		};
 		first.finish(live("s1", 1));
 		assert.equal(first.label, "results/again/s1-node.jsonl");
 		claim("s2", store, request).finish(live("s2", 3));
 		const { again } = judgeStore(store);
 		assert.deepEqual([again.problems, verdicts(again)], [[], [LEAD, NO_LEAD]]);
 		assert.throws(() => claim("s1", store, request), /records each session once/);
-
-		// Removing the directory does not remove the record.
-		rmSync(`${store.results}again`, { recursive: true });
-		assert.equal(judgeStore(store).again.abandoned, true);
-		assert.throws(() => claim("s1", store, request), /registered and abandoned/);
 	});
 });
 
@@ -919,7 +1096,7 @@ test("a claim follows nothing that was placed in its way", () => {
 	});
 	withStore({}, (store) => {
 		writeFileSync(`${store.results}replications.json.lock`, "");
-		assert.throws(() => claim("s1", store, { replication: "m" }), { code: "EEXIST" });
+		assert.throws(() => claim("s1", store, { replication: "m" }), /json.lock exists. Remove it/);
 		assert.deepEqual(listing(store.results), ["replications.json", "replications.json.lock"]);
 	});
 });
@@ -941,7 +1118,7 @@ test("a session out of order is refused before sampling", () => {
 	withStore({ ...HALF_REJECTED, ...confirm }, (store) => {
 		assert.throws(() => check("confirm", store), /records each session once/);
 		rmSync(`${store.results}s2-node.jsonl`);
-		assert.throws(() => check("s2", store), /s2 was never recorded/);
+		assert.throws(() => check("s2", store), /records each session once/);
 	});
 });
 
@@ -1036,12 +1213,14 @@ test("the report reproduces the committed summary without any installed package"
 	);
 });
 
+const STALE = `${SUMMARY_HEAD.join("\n")}\nstale\n`;
+
 test("the report changes nothing when anything about the files is unsafe", () => {
 	const registered = (root, name) => {
 		mkdirSync(`${root}results/${name}`);
 		writeFileSync(
 			`${root}results/replications.json`,
-			JSON.stringify({ replications: { [name]: entryOf() } }),
+			JSON.stringify({ first: {}, replications: { [name]: entryOf() } }),
 		);
 	};
 	for (const [reason, change] of [
@@ -1051,6 +1230,22 @@ test("the report changes nothing when anything about the files is unsafe", () =>
 				registered(root, "trial");
 				symlinkSync("../s1-node.jsonl", `${root}results/trial/summary.md`);
 			},
+		],
+		// The only copy of a raw file, moved onto each kind of summary path.
+		[
+			/results\/summary.md was not written by report.mjs/,
+			(root) => renameSync(`${root}results/s1-node.jsonl`, `${root}results/summary.md`),
+		],
+		[
+			/trial\/summary.md was not written by report.mjs/,
+			(root) => {
+				registered(root, "trial");
+				renameSync(`${root}results/s2-bun.jsonl`, `${root}results/trial/summary.md`);
+			},
+		],
+		[
+			/results\/summary.md was not written by report.mjs/,
+			(root) => writeFileSync(`${root}results/summary.md`, "# Notes\n"),
 		],
 		[/2026-12-23\/ is not a valid/, (root) => mkdirSync(`${root}results/2026-12-23`)],
 		[/linked is a symbolic link/, (root) => symlinkSync(".", `${root}results/linked`)],
@@ -1077,7 +1272,7 @@ test("the report changes nothing when anything about the files is unsafe", () =>
 		withReport(
 			(root) => {
 				// A stale first summary would show whether anything was written.
-				writeFileSync(`${root}results/summary.md`, "stale\n");
+				writeFileSync(`${root}results/summary.md`, STALE);
 				change(root);
 			},
 			({ status, output, before, after }) => {
@@ -1088,23 +1283,31 @@ test("the report changes nothing when anything about the files is unsafe", () =>
 		);
 });
 
-test("the report replaces a hard-linked summary and lists abandoned replications", () => {
+test("the report replaces a hard-linked summary and lists every started replication", () => {
 	withReport(
 		(root) => {
 			mkdirSync(`${root}results/trial`);
-			linkSync(`${root}results/s1-node.jsonl`, `${root}results/trial/summary.md`);
+			mkdirSync(`${root}results/unknown`);
+			writeFileSync(`${root}results/kept.md`, STALE);
+			linkSync(`${root}results/kept.md`, `${root}results/trial/summary.md`);
+			const lost = entryOf({ sessions: { "s1-node": receiptOf("") } });
 			writeFileSync(
 				`${root}results/replications.json`,
-				JSON.stringify({ replications: { trial: entryOf(), gone: entryOf() } }),
+				JSON.stringify({ first: {}, replications: { trial: entryOf(), gone: entryOf(), lost } }),
 			);
 		},
 		({ status, output, before, after }) => {
 			assert.equal(status, 0, output);
 			for (const [path, text] of Object.entries(before))
-				if (path.endsWith(".jsonl")) assert.equal(after[path], text, path);
-			for (const path of ["results/summary.md", "results/trial/summary.md"])
+				if (!path.endsWith("summary.md")) assert.equal(after[path], text, path);
+			for (const path of ["results/summary.md", "results/trial/summary.md"]) {
 				for (const name of ["trial", "gone"])
 					assert.match(after[path], new RegExp(`\\| ${name} \\| all \\| all \\| abandoned`));
+				for (const name of ["lost", "unknown"])
+					assert.match(after[path], new RegExp(`\\| ${name} \\| node \\| rolebook \\| incon`));
+			}
+			assert.match(output, /lost, node: s1-node.jsonl: the session was claimed, and its file is/);
+			assert.doesNotMatch(output, /(?:lost|unknown) was registered/);
 		},
 	);
 });

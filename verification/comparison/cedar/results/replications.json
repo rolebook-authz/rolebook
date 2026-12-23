@@ -1,4 +1,5 @@
 {
-	"note": "Every replication that was started. The harness adds an entry before the first sample. Never remove one.",
+	"note": "Every replication that was started and every session that was claimed. The harness adds an entry before the first sample. Never remove or edit one.",
+	"first": {},
 	"replications": {}
 }
