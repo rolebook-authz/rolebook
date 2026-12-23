@@ -1,0 +1,9 @@
+{
+	"name": "rolebook-railway-decision-example",
+	"private": true,
+	"type": "module",
+	"dependencies": {
+		"@rolebook/core": "1.1.0",
+		"@rolebook/decision-service": "1.0.0"
+	}
+}

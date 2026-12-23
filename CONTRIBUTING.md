@@ -19,6 +19,13 @@ to follow the [Code of Conduct](./CODE_OF_CONDUCT.md).
   publication (see [docs/RELEASING.md](./docs/RELEASING.md)).
 - Keep pull requests focused and small.
 
+## Documentation
+
+Keep the root README short enough to help someone choose Rolebook and run one Core example.
+Document new behavior, options, compatibility and migrations in [the guides](docs/site).
+Link to the published guide from the README only when it helps a new reader choose a starting point.
+Keep repository tooling in [the maintenance guide](docs/MAINTAINING.md).
+
 ## Local setup (clone to green)
 
 Repository development uses **Bun 1.4.3** (`bun --version`) and Node.js 24+ for consumer runtime
