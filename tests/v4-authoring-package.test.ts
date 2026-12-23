@@ -46,9 +46,11 @@ describe("@rolebook/core/authoring package entry", () => {
 		expect(closure.has("index.js")).toBe(true);
 		expect(closure.has("internal/policy.js")).toBe(true);
 		expect([...closure].filter((file) => file.includes("authoring"))).toEqual([]);
+		expect(closure.has("internal/strict-policy.js")).toBe(false);
 		const authoring = importClosure(join(dist, "authoring.js"));
 		expect(authoring.has("internal/authoring-schema.js")).toBe(true);
 		expect(authoring.has("define.js")).toBe(true);
+		expect(authoring.has("internal/strict-policy.js")).toBe(true);
 		expect(authoring.has("index.js")).toBe(false);
 	});
 
@@ -63,6 +65,9 @@ describe("@rolebook/core/authoring package entry", () => {
 			"DiagnosticCode",
 			"PolicyAnalysis",
 			"CompilePolicyResult",
+			"StrictPointResult",
+			"StrictPointAuthorizer",
+			"CompileStrictPointResult",
 			"ValidateFactsResult",
 			"EditorDiagnostic",
 			"AuthoringIntrospection",
@@ -81,6 +86,7 @@ describe("@rolebook/core/authoring package entry", () => {
 			"FactSchemaError",
 			"analyzePolicy",
 			"compilePolicy",
+			"compileStrictPoint",
 			"defineFactSchema",
 			"introspectAuthoring",
 			"toEditorDiagnostics",

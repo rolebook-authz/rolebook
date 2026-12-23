@@ -1336,6 +1336,11 @@ function createPostgresPolicyStore(options: CreatePostgresPolicyStoreOptions): P
 
 A `PolicyStore` over the policy-store tables, with serializable retries.
 
+Pass a page's `nextCursor` back unchanged. On every driver, `listVersions` and `listAudit` refuse a
+cursor whose timestamp field is not in the exact form the store issues, with
+[`PolicyAdministrationError`](/docs/sharing/api-errors#policyadministrationerror) and code
+`INVALID_CURSOR`. Cursors the store issued earlier keep working.
+
 ### `CreatePostgresPolicyStoreOptions`
 
 ```ts api="@rolebook/sharing-postgres"

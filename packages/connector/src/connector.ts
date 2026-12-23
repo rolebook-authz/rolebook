@@ -155,9 +155,11 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			? new AuditStream(
 					options.audit,
 					options.auditSettings,
-					(sent, acknowledged) => hub.emit({ type: "audit", sent, acknowledged }),
+					(sent, acknowledged, reason) =>
+						hub.emit({ type: "audit", sent, acknowledged, ...(reason ? { reason } : {}) }),
 					options.isTenantEnabled,
 					options.environmentId,
+					options.random,
 				)
 			: undefined;
 
@@ -403,7 +405,7 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 				audit?.acknowledge(frame.batchId);
 				return;
 			case "audit.nack":
-				audit?.reject(frame.batchId);
+				audit?.reject(frame.batchId, frame.reason);
 				return;
 			case "command": {
 				// The bound is per connection: work from a closed connection is not counted here.

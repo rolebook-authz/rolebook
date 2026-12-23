@@ -215,6 +215,9 @@
         "@electric-sql/pglite": "^0.5.8",
         "@rolebook/sharing-postgres": "workspace:*",
         "@rolebook/sharing-sqlite": "workspace:*",
+        "@types/pg": "^8.23.1",
+        "pg": "^8.23.1",
+        "postgres": "3.4.9",
       },
       "peerDependencies": {
         "@rolebook/core": "^1.0.0",
@@ -1548,9 +1551,13 @@
 
     "@prisma/get-platform/@prisma/debug": ["@prisma/debug@7.2.0", "", {}, "sha512-YSGTiSlBAVJPzX4ONZmMotL+ozJwQjRmZweQNIq/ER0tQJKJynNkRB3kyvt37eOfsbMCXk3gnLF6J9OJ4QWftw=="],
 
+    "@rolebook/decision-service/@rolebook/core": ["@rolebook/core@root:", {}],
+
     "@rolebook/guardrails/@rolebook/core": ["@rolebook/core@root:", {}],
 
     "@rolebook/sharing/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/sharing-postgres/@rolebook/core": ["@rolebook/core@root:", {}],
 
     "@rolebook/sharing-sqlite/@rolebook/core": ["@rolebook/core@root:", {}],
 
