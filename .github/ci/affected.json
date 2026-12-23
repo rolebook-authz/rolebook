@@ -93,6 +93,7 @@
 		".oxfmtrc.json",
 		".oxlintrc.json",
 		"examples",
+		"experiments",
 		"package.json",
 		"src",
 		"tests",

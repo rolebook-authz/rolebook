@@ -166,6 +166,10 @@ jobs:
     - name: Run core tests and enforce coverage thresholds
       run: bun run test:coverage
       if: ${{ needs.affected.outputs.g6 == 'true' }}
+    # Applies the unpublished ROLEBOOK-175 patch to a temporary copy of this checkout and checks it there.
+    - name: Reproduce the ROLEBOOK-175 experiment
+      run: bun run experiment:175
+      if: ${{ needs.affected.outputs.g6 == 'true' }}
     - name: Verify selected workspaces
       env:
         SELECTED: ${{ needs.affected.outputs.selected }}

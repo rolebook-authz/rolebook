@@ -81,6 +81,7 @@
 		"verify:runtimes": "bun .github/scripts/runtime-check-cli.ts",
 		"compat:better-auth": "bun .github/scripts/better-auth-compat-cli.ts",
 		"verify:packages": "bun .github/scripts/package-consumers-cli.ts",
+		"experiment:175": "bun experiments/rolebook-175/reproduce.ts",
 		"lint:workflows": "bun .github/scripts/workflow-lint-cli.ts",
 		"changeset": "bun .github/scripts/release-plan-cli.ts add",
 		"changeset:check": "bun .github/scripts/changeset-check-cli.ts",

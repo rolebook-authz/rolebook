@@ -496,6 +496,31 @@ test("Sharing PostgreSQL selections run in the sharded workspace jobs", () => {
 	assert.equal(query.postgres, true);
 });
 
+test("the ROLEBOOK-175 experiment runs when it or a file its patch touches changes", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const directory = "experiments/rolebook-175";
+	const patch = readFileSync(`${directory}/strict-point.patch`, "utf8");
+	const patched = [...patch.matchAll(/^diff --git a\/(\S+) b\/\S+$/gm)].map((match) => match[1]);
+	assert.ok(patched.includes("src/internal/runtime.ts"));
+	for (const path of [
+		`${directory}/strict-point.patch`,
+		`${directory}/reproduce.ts`,
+		...patched,
+		"tests/rolebook-baseline/strict-cases.mjs",
+	])
+		assert.equal(select([path], policy, manifests).g6, true, path);
+	const { paths } = select([`${directory}/reproduce.ts`], policy, manifests);
+	assert.ok(paths.split(" ").includes("experiments"), "the experiment is linted and formatted");
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	assert.match(
+		workflow,
+		/run: bun run experiment:175\n {6}if: \$\{\{ needs\.affected\.outputs\.g6 == 'true' \}\}\n/,
+	);
+});
+
 test("decision-service image, probe and conformance corpus changes select the container check", () => {
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
 	const manifests = {};

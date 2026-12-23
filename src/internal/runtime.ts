@@ -916,21 +916,8 @@ function decideByRules(
 }
 
 /**
- * Captured inputs of one point request whose binding, target and assignments are valid.
- * @internal
- */
-export interface CapturedPointRequest {
-	readonly input: Readonly<BindInput>;
-	readonly resource: TrustedResource;
-	readonly resourceType: string;
-	readonly action: string;
-}
-
-/**
- * The one decision path behind `check`, `enforce`, `explain`, and `evaluateOneShotPoint`: the
- * binding, then the request, permission, and resource, then the assignments, then the rules.
- * `collector` only observes. `beforeRules`, when supplied, runs right before the rules and
- * returning `false` stops evaluation with `undefined`.
+ * The one decision path behind `check`, `enforce`, and `explain`: the binding, then the request,
+ * permission, and resource, then the assignments, then the rules. `collector` only observes.
  */
 function evaluatePreparedRequest(
 	compiled: CompiledPolicy,
@@ -939,25 +926,7 @@ function evaluatePreparedRequest(
 	request: PreparedRequest,
 	conditionCache: ConditionEvaluationCache,
 	collector: TraceCollector | undefined,
-): AuthorizationDecision;
-function evaluatePreparedRequest(
-	compiled: CompiledPolicy,
-	state: BoundState,
-	binding: SettledBinding | undefined,
-	request: PreparedRequest,
-	conditionCache: ConditionEvaluationCache,
-	collector: undefined,
-	beforeRules: (candidate: CapturedPointRequest) => boolean,
-): AuthorizationDecision | undefined;
-function evaluatePreparedRequest(
-	compiled: CompiledPolicy,
-	state: BoundState,
-	binding: SettledBinding | undefined,
-	request: PreparedRequest,
-	conditionCache: ConditionEvaluationCache,
-	collector: TraceCollector | undefined,
-	beforeRules?: (candidate: CapturedPointRequest) => boolean,
-): AuthorizationDecision | undefined {
+): AuthorizationDecision {
 	if (!binding)
 		return decision(
 			false,
@@ -977,16 +946,6 @@ function evaluatePreparedRequest(
 			request.permissionName,
 			compiled.policy,
 		);
-	if (
-		beforeRules !== undefined &&
-		!beforeRules({
-			input: binding.input,
-			resource: target.resource,
-			resourceType: target.requiredType,
-			action: target.requiredAction,
-		})
-	)
-		return undefined;
 	return decideByRules(compiled, binding.input, target, request, conditionCache, collector);
 }
 
@@ -1474,40 +1433,4 @@ export function createCompiledAuthorizer(
 			).allowedScopes(captured as ScopeFilterRequest);
 		},
 	});
-}
-
-/**
- * Evaluate one one-shot point request, calling `beforeRules` right after binding, target and
- * assignment checks. Returning `false` stops before any rule runs and yields `undefined`.
- * No decision observer or internal error reporter sees this path.
- * @internal
- */
-export function evaluateOneShotPoint(
-	compiled: CompiledPolicy,
-	request: AuthorizationRequest,
-	beforeRules: (candidate: CapturedPointRequest) => boolean,
-): AuthorizationDecision | undefined {
-	let captured: unknown;
-	try {
-		captured = shallowDataRecord(request);
-	} catch {
-		// An absent snapshot follows the existing malformed-request denial path.
-		captured = undefined;
-	}
-	const state = snapshotBinding(captured, ONE_SHOT_KEYS);
-	const binding = settledInput(compiled, state);
-	const prepared = prepareRequest(captured, ONE_SHOT_KEYS);
-	try {
-		return evaluatePreparedRequest(
-			compiled,
-			state,
-			binding,
-			prepared,
-			createConditionEvaluationCache(),
-			undefined,
-			beforeRules,
-		);
-	} catch {
-		return malformedDecision(compiled, prepared.permissionName);
-	}
 }
