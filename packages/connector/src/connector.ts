@@ -274,6 +274,14 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		return true;
 	}
 
+	/**
+	 * Whether `target` is the current connection and can still carry a frame. A connection being
+	 * closed stays current until its `close` event, but takes no more frames.
+	 */
+	function usable(target: WebSocket) {
+		return socket === target && target.readyState === options.WebSocket.OPEN;
+	}
+
 	function armIdle(target: WebSocket) {
 		clearTimeout(idleTimer);
 		idleTimer = setTimeout(closeIdle, options.idleTimeoutMs, target);
@@ -282,17 +290,20 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 	async function hello(target: WebSocket) {
 		// The tenant approvals are taken last, right before the frame is sent.
 		const offered = capabilities(options);
+		// Asked before every host call: a hello whose connection has ended starts no further one.
+		const current = () => usable(target);
 		const [activePolicy, highestAppliedSeq, activeGuardrails] = await Promise.all([
-			advertisedPolicy(options),
-			options.state.highestCommittedSeq(),
+			advertisedPolicy(options, current),
+			current() ? options.state.highestCommittedSeq() : 0,
 			// Reported exactly when the capability is advertised; the protocol refuses one without
 			// the other.
-			offered.includes("guardrails") ? advertisedGuardrails(options) : undefined,
+			offered.includes("guardrails") && current()
+				? advertisedGuardrails(options, current)
+				: undefined,
 		]);
-		// A hello whose connection has ended meanwhile asks the host nothing more.
-		if (socket !== target) return;
-		const tenantRoles = await readTenantRoles(options);
-		if (socket !== target) return;
+		if (!current()) return;
+		const tenantRoles = await readTenantRoles(options, current);
+		if (!current()) return;
 		const frame = fitHello({
 			type: "hello",
 			v: PROTOCOL_VERSION,
@@ -527,15 +538,15 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 	}
 
 	async function accept(frame: Command, target: WebSocket) {
-		// Work queued from a connection that has since closed is not started: the console
-		// redelivers it on the next connection.
-		if (socket !== target) return;
+		// Work queued from a connection that has since closed, or is being closed, is not started:
+		// the console redelivers it on the next connection.
+		if (!usable(target)) return;
 		const verified = await verifyEnvelope(frame, options.signingKeys, {
 			environmentId: options.environmentId,
 			now: options.clock(),
 		});
 		// The connection may also have closed while the signature was checked.
-		if (socket !== target) return;
+		if (!usable(target)) return;
 		// An expired change is still signed and bound; it may only learn of its own recorded
 		// outcome, which the execute path answers from its admission.
 		const resumable =
@@ -563,10 +574,9 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		const hash = payloadHash(frame);
 		// The incoming ID is looked up before anything is evicted; an entry past its window is gone.
 		const at = now();
-		// Last check before the change is remembered, acknowledged and started. The host's clock may
-		// have stopped the connector, and a connection being closed stays current until its `close`
-		// event, though it can no longer carry the acknowledgement or the result.
-		if (socket !== target || target.readyState !== options.WebSocket.OPEN) return;
+		// Last check before the change is remembered, acknowledged and started: the host's clock may
+		// have stopped the connector.
+		if (!usable(target)) return;
 		const fresh = (cache: Map<string, DedupEntry>) => {
 			const entry = cache.get(frame.id);
 			if (entry?.completedAt !== undefined && !(at - entry.completedAt <= DEDUP_WINDOW_MS)) {
@@ -599,6 +609,9 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 					send(failure(frame, refusal.code, refusal.retryable), target);
 					return;
 				}
+				// The connection may have ended during the check. A kept token then stays as it was, for
+				// a redelivery on the next one.
+				if (!usable(target)) return;
 				// Chosen only now: a token whose deadline passed during the gate is not sent.
 				const stored = (tokenLive(entry) && entry.kept) || entry.result;
 				if (stored) deliver(entry, stored, target);
@@ -692,7 +705,8 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 
 	/**
 	 * Keep a token result, until its deadline at most, for a redelivery. Nothing is kept once the
-	 * connector stopped or the entry was forgotten, as `stop()` does: no redelivery could find it.
+	 * connector stopped, or once `stop()` or a new `start()` forgot the entry: no redelivery could
+	 * find it.
 	 */
 	function keep(entry: DedupEntry, result: ResultFrame) {
 		// Read first: the host's clock may itself stop the connector.
@@ -759,6 +773,11 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		cache.delete(id);
 	}
 
+	/** Forget every remembered result and kept token: neither passes from one run to the next. */
+	function forgetAll() {
+		for (const cache of [changes, readCache]) for (const id of cache.keys()) forget(cache, id);
+	}
+
 	/**
 	 * Drop completed entries past the dedup window and, for reads, the oldest beyond the cap.
 	 * Change entries are kept for their whole window; when their cache is full, new changes wait.
@@ -808,6 +827,9 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			stopped = false;
 			run++;
 			attempt = 0;
+			// After a terminal close the last run's tokens may still be kept, and a change of that run
+			// may still finish.
+			forgetAll();
 			// Admissions whose executor stopped get their final state without waiting for a
 			// redelivery.
 			clearInterval(sweepTimer);
@@ -831,7 +853,7 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			audit?.stop();
 			resetDecisions();
 			// Undelivered tokens are not kept past the connector's life.
-			for (const cache of [changes, readCache]) for (const id of cache.keys()) forget(cache, id);
+			forgetAll();
 			const current = socket;
 			socket = undefined;
 			current?.close(CLOSE_CODES.NORMAL);

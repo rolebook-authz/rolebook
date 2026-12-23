@@ -1,16 +1,19 @@
 /** Reconnect backoff, the bound on unanswered commands, and an invalid clock. */
-import { afterEach, describe, expect, jest, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import {
 	generateSigningKeyPair,
 	MAX_FRAME_BYTES,
 	signEnvelope,
 } from "@rolebook/connector-protocol";
 import { FakeCloud } from "@rolebook/connector-protocol/testing";
+import { GUARDRAILS_KEY, guardrailsHash, storedGuardrails } from "../src/guardrails.js";
 import {
+	type ConnectorStateStore,
 	type ConsoleConnector,
 	type ConsoleConnectorEvent,
 	type ConsoleConnectorOptions,
 	createConsoleConnector,
+	createConsoleGuardrails,
 	createMemoryConnectorStateStore,
 	MAX_PENDING_COMMANDS,
 } from "../src/index.js";
@@ -53,6 +56,18 @@ class ScriptedSocket extends EventTarget {
 		this.readyState = 3;
 		this.dispatchEvent(Object.assign(new Event("close"), { code }));
 	}
+}
+
+/** Like a real socket, it stays CLOSING until a later `close` event. */
+class ClosingSocket extends ScriptedSocket {
+	override close() {
+		if (this.readyState < 2) this.readyState = 2;
+	}
+}
+
+/** A host's own class whose state changes only some time after `close()`. */
+class DelayedSocket extends ScriptedSocket {
+	override close() {}
 }
 
 async function keys() {
@@ -296,6 +311,24 @@ describe("a host callback or an old connection never disturbs the current run", 
 		return new Date();
 	};
 
+	/** Lets real I/O finish, such as a signature check. Fake timers leave `setImmediate` alone. */
+	const turns = async (check: () => boolean) => {
+		for (let i = 0; i < 100_000 && !check(); i++)
+			await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(check()).toBe(true);
+	};
+	/** Runs `act` and waits until the signature check it leads to has finished. */
+	async function checked(act: () => void) {
+		const verify = spyOn(crypto.subtle, "verify");
+		try {
+			act();
+			await turns(() => verify.mock.results.length > 0);
+			await verify.mock.results[0]?.value;
+			await settle();
+		} finally {
+			verify.mockRestore();
+		}
+	}
 	const sentTypes = (socket: ScriptedSocket) =>
 		socket.sent.map((data) => (JSON.parse(data) as { type: string }).type);
 	const receive = (socket: ScriptedSocket, data: string) =>
@@ -520,44 +553,305 @@ describe("a host callback or an old connection never disturbs the current run", 
 		expect(events).toEqual([]);
 	});
 
-	test("a change is not started on a connection that is being closed", async () => {
-		/** Like a real socket, it stays CLOSING until a later `close` event. */
-		class ClosingSocket extends ScriptedSocket {
-			override close() {
-				this.readyState = 2;
-			}
-		}
+	test("a change is not started when the clock restarts the connector and the old socket still reads as open", async () => {
 		const { key, signingKeys } = await keys();
 		const { applied, sharing } = counting();
-		let reads = 0;
 		const first = await started(
-			{
-				signingKeys,
-				sharing,
-				WebSocket: ClosingSocket as unknown as typeof WebSocket,
-				clock: () => {
-					reads++;
-					return new Date();
-				},
-			},
+			{ signingKeys, sharing, clock, WebSocket: DelayedSocket as unknown as typeof WebSocket },
 			"real",
 		);
 		first.open();
 		await settle();
 		const change = await signedChange(key);
-		reads = 0;
+		let old: Promise<void> | undefined;
+		react = () => {
+			react = () => {
+				old = connector?.stop();
+				void connector?.start().catch(() => undefined);
+			};
+		};
 		receive(first, change);
-		await Promise.resolve();
-		receive(first, "{}");
+		await until(() => old !== undefined);
+		// It waits for the change, had it been started.
+		await old;
+		expect(first.readyState).toBe(1);
+		expect(applied.count).toBe(0);
+		expect(sentTypes(first)).toEqual(["hello"]);
+		expect(events).toEqual([]);
+		expect(ScriptedSocket.made).toHaveLength(2);
+	});
+
+	test("a change is not started when the clock read before it is remembered closes the socket", async () => {
+		const { key, signingKeys } = await keys();
+		const { applied, sharing } = counting();
+		const first = await started({
+			signingKeys,
+			sharing,
+			clock,
+			WebSocket: ClosingSocket as unknown as typeof WebSocket,
+		});
+		first.open();
+		await settle();
+		const change = await signedChange(key);
+		react = () => {
+			react = () => first.close();
+		};
+		await checked(() => receive(first, change));
 		expect(first.readyState).toBe(2);
-		// The signature check and the duplicate check both read the clock; what follows is synchronous.
-		await until(() => reads === 2);
 		await connector?.stop();
 		expect(applied.count).toBe(0);
-		// Neither `command.ack` nor `command.result`.
 		expect(sentTypes(first)).toEqual(["hello"]);
-		expect(events).toEqual([{ type: "frame_rejected", reason: "malformed" }]);
+		expect(events).toEqual([]);
 	});
+
+	/** Ways a connection ends whose socket does not simply become CLOSED at once. */
+	const ENDS = [
+		// It stays the current one until its `close` event.
+		[
+			"began to close",
+			ClosingSocket,
+			(socket: ScriptedSocket) => void receive(socket, "{}"),
+			[{ type: "frame_rejected", reason: "malformed" }],
+		],
+		// Its state still reads as open.
+		["was replaced", DelayedSocket, restart, []],
+	] as const;
+	for (const kind of ["valid", "forged"] as const)
+		for (const [ended, socketClass, end, reported] of ENDS)
+			for (const queued of [false, true])
+				test(`a ${kind} change whose connection ${ended} ${queued ? "while it was queued" : "during the signature check"} has no effect`, async () => {
+					const { key, signingKeys } = await keys();
+					const { applied, sharing } = counting();
+					let reads = 0;
+					const first = await started({
+						signingKeys,
+						sharing,
+						WebSocket: socketClass as unknown as typeof WebSocket,
+						clock: () => {
+							reads++;
+							return new Date();
+						},
+					});
+					first.open();
+					await settle();
+					const signed = await signedChange(key);
+					const change =
+						kind === "valid" ? signed : JSON.stringify({ ...JSON.parse(signed), seq: 2 });
+					reads = 0;
+					if (queued) {
+						receive(first, change);
+						end(first);
+						await settle();
+					} else
+						await checked(() => {
+							receive(first, change);
+							void Promise.resolve().then(() => end(first));
+						});
+					// A signature check that had begun has read the clock once.
+					expect(reads).toBe(queued ? 0 : 1);
+					await connector?.stop();
+					expect(applied.count).toBe(0);
+					expect(sentTypes(first)).toEqual(["hello"]);
+					expect(events).toEqual([...reported]);
+				});
+
+	describe("a hello asks the host nothing more once its connection has ended", () => {
+		/** Every host call of one hello, in order. Asynchronous ones can be held. */
+		const CALLS = [
+			"clock",
+			"read policy",
+			"highestCommittedSeq",
+			"read guardrails",
+			"compile",
+			"refresh",
+			"list",
+			`gate ${TENANT}`,
+			`roles ${TENANT}`,
+			"gate tnt_two",
+			"roles tnt_two",
+			`gate ${TENANT}`,
+			"gate tnt_two",
+			"clock",
+		];
+		const SYNCHRONOUS = ["clock", "compile"];
+
+		/** Connects with every host call logged; `at` runs on the call with that index. */
+		async function logged(
+			index: number,
+			at: () => void | Promise<void>,
+			socketClass: typeof ScriptedSocket = ScriptedSocket,
+		) {
+			const calls: string[] = [];
+			const call = (name: string) => {
+				calls.push(name);
+				return calls.length - 1 === index ? at() : undefined;
+			};
+			const real = createMemoryConnectorStateStore({ environmentId: ENVIRONMENT });
+			const document = { format: "rolebook.guardrails/1", policies: [] };
+			const stored: Record<string, string> = {
+				policy: JSON.stringify({ number: 3, hash: "a".repeat(64), digest: "d1" }),
+				[GUARDRAILS_KEY]: storedGuardrails({
+					number: 1,
+					hash: guardrailsHash(document),
+					document,
+				} as never),
+			};
+			const roles = JSON.stringify({ revision: 2, hash: "b".repeat(64), sharingRevision: "r1" });
+			const state: ConnectorStateStore = {
+				...real,
+				read: async (key) => {
+					await call(`read ${key}`);
+					return stored[key];
+				},
+				highestCommittedSeq: async () => {
+					await call("highestCommittedSeq");
+					return 7;
+				},
+				list: async () => {
+					await call("list");
+					return [
+						[`tenantRoles/${TENANT}`, roles],
+						["tenantRoles/tnt_two", roles],
+					];
+				},
+			};
+			const first = await started({
+				WebSocket: socketClass as unknown as typeof WebSocket,
+				clock: () => {
+					void call("clock");
+					return new Date();
+				},
+				authorizeAdministration: () => true,
+				isTenantEnabled: async (tenantId) => {
+					await call(`gate ${tenantId}`);
+					return true;
+				},
+				guardrails: createConsoleGuardrails({
+					state,
+					compile: () => {
+						void call("compile");
+						return {};
+					},
+				}),
+				sharing: {
+					forTenant: () => ({}) as never,
+					refresh: async () => {
+						await call("refresh");
+						return { digest: "d1" };
+					},
+					customRoles: {
+						list: async ({ tenantId }: { tenantId: string }) => {
+							await call(`roles ${tenantId}`);
+							return { ok: true, revision: "r1", roles: [] };
+						},
+					},
+				} as never,
+				state,
+			});
+			return { first, calls };
+		}
+
+		test("and sends everything it read while the connection stays", async () => {
+			const { first, calls } = await logged(-1, () => undefined);
+			first.open();
+			await settle();
+			expect(calls).toEqual(CALLS);
+			expect(JSON.parse(first.sent[0] as string)).toMatchObject({
+				type: "hello",
+				activePolicy: { number: 3, hash: "a".repeat(64) },
+				activeGuardrails: { number: 1 },
+				highestAppliedSeq: 7,
+				tenantRoles: { [TENANT]: { revision: 2 }, tnt_two: { revision: 2 } },
+			});
+		});
+
+		for (const [index, name] of CALLS.entries()) {
+			test(`when call ${index + 1} (${name}) restarts the connector`, async () => {
+				const { first, calls } = await logged(index, restart);
+				first.open();
+				await settle();
+				expect(calls).toEqual(CALLS.slice(0, index + 1));
+				expect({ sent: first.sent, connecting: connecting(), events }).toEqual({
+					sent: [],
+					connecting: 1,
+					events: [],
+				});
+			});
+			if (SYNCHRONOUS.includes(name)) continue;
+			for (const end of ["is replaced", "begins to close"] as const)
+				test(`when the connection ${end} during call ${index + 1} (${name})`, async () => {
+					let release: () => void = () => undefined;
+					const gate = new Promise<void>((resolve) => {
+						release = resolve;
+					});
+					const { first, calls } = await logged(
+						index,
+						() => gate,
+						end === "is replaced" ? ScriptedSocket : ClosingSocket,
+					);
+					first.open();
+					await settle();
+					if (end === "is replaced") {
+						first.fail();
+						jest.advanceTimersByTime(1);
+					} else receive(first, "{}");
+					calls.length = 0;
+					release();
+					await settle();
+					expect({ calls, sent: first.sent, connecting: connecting() }).toEqual({
+						calls: [],
+						sent: [],
+						connecting: end === "is replaced" ? 1 : 0,
+					});
+				});
+		}
+	});
+
+	for (const [ended, socketClass, end] of ENDS)
+		test(`a stored result whose connection ${ended} during its tenant check reads no clock`, async () => {
+			const { key, signingKeys } = await keys();
+			const { applied, sharing } = counting();
+			let reads = 0;
+			let gate: Promise<void> | undefined;
+			let asked = 0;
+			const first = await started({
+				signingKeys,
+				sharing,
+				WebSocket: socketClass as unknown as typeof WebSocket,
+				clock: () => {
+					reads++;
+					return new Date();
+				},
+				isTenantEnabled: async () => {
+					asked++;
+					await gate;
+					return true;
+				},
+			});
+			first.open();
+			await settle();
+			const change = await signedChange(key);
+			receive(first, change);
+			await turns(() => sentTypes(first).includes("command.result"));
+			await settle();
+			let release: () => void = () => undefined;
+			gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			asked = 0;
+			receive(first, change);
+			await turns(() => asked === 1);
+			end(first);
+			reads = 0;
+			release();
+			await settle();
+			expect({ reads, applied: applied.count, connecting: connecting() }).toEqual({
+				reads: 0,
+				applied: 1,
+				connecting: ended === "was replaced" ? 1 : 0,
+			});
+			expect(sentTypes(first)).toEqual(["hello", "command.ack", "command.result"]);
+		});
 
 	for (const [name, act, sockets] of [
 		["stops", stop, 1],
@@ -633,51 +927,6 @@ describe("a host callback or an old connection never disturbs the current run", 
 			expect(ScriptedSocket.made.map((made) => made.readyState)).toEqual([3, 0].slice(0, sockets));
 		});
 	}
-
-	for (const held of ["highestCommittedSeq", "list"] as const)
-		for (const end of ["replaced", "stopped"] as const)
-			test(`a hello waiting for ${held} asks the host nothing more once its connection is ${end}`, async () => {
-				let release: () => void = () => undefined;
-				const gate = new Promise<void>((resolve) => {
-					release = resolve;
-				});
-				const asked: string[] = [];
-				const real = createMemoryConnectorStateStore({ environmentId: ENVIRONMENT });
-				const first = await started({
-					clock: () => {
-						asked.push("clock");
-						once();
-						return new Date();
-					},
-					state: {
-						...real,
-						highestCommittedSeq: async () => {
-							if (held === "highestCommittedSeq") await gate;
-							return real.highestCommittedSeq();
-						},
-						list: async (prefix) => {
-							asked.push("list");
-							if (held === "list") await gate;
-							return real.list(prefix);
-						},
-					},
-				});
-				first.open();
-				await settle();
-				if (end === "replaced") {
-					first.fail();
-					jest.advanceTimersByTime(1);
-				} else await connector?.stop();
-				asked.length = 0;
-				react = stop;
-				release();
-				await settle();
-				expect({ asked, sent: first.sent, connecting: connecting() }).toEqual({
-					asked: [],
-					sent: [],
-					connecting: end === "replaced" ? 1 : 0,
-				});
-			});
 
 	test("an audit outbox that stops the connector while it is claimed from is not reported connected", async () => {
 		const first = await started({ audit: outbox(once) });
@@ -795,20 +1044,97 @@ describe("a host callback or an old connection never disturbs the current run", 
 			});
 			first.open();
 			await settle();
-			receive(
-				first,
-				await signedChange(key, {
-					kind: "issueInvitation",
-					resource: PROJECT,
-					recipient: { type: "email", email: "guest@northwind.example" },
-					role: "viewer",
-					expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
-				}),
-			);
+			const invitation = await signedChange(key, {
+				kind: "issueInvitation",
+				resource: PROJECT,
+				recipient: { type: "email", email: "guest@northwind.example" },
+				role: "viewer",
+				expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+			});
+			receive(first, invitation);
 			await running;
-			return { first, release };
+			return { first, release, invitation };
 		}
 		const applied = { type: "command", name: "sharing.execute", outcome: "applied" };
+		/** The connection made last, open and past its hello. */
+		async function reopened() {
+			const next = ScriptedSocket.made.at(-1) as ScriptedSocket;
+			next.open();
+			await settle();
+			return next;
+		}
+		/** What the console gets when it delivers `invitation` again on `socket`. */
+		async function redelivered(socket: ScriptedSocket, invitation: string) {
+			receive(socket, invitation);
+			await turns(() => sentTypes(socket).includes("command.result"));
+			return socket.sent.find((data) => data.includes('"command.result"')) as string;
+		}
+
+		test("is delivered after an ordinary reconnect", async () => {
+			const { first, release, invitation } = await inviting();
+			first.fail();
+			release();
+			await settle();
+			jest.advanceTimersByTime(1);
+			const answer = await redelivered(await reopened(), invitation);
+			expect(JSON.parse(answer)).toMatchObject({
+				ok: true,
+				result: { mutation: { code: "APPLIED" } },
+			});
+			expect(answer).toContain("tok_secret");
+		});
+
+		test("does not pass to a run a disconnected listener started on a terminal close", async () => {
+			const { first, release, invitation } = await inviting();
+			connector?.events.on("disconnected", () => void connector?.start().catch(() => undefined));
+			first.close(4401);
+			release();
+			await turns(() => events.some((event) => event.type === "command"));
+			await settle();
+			// The new run's sweep interval, and no token deadline.
+			expect(jest.getTimerCount()).toBe(1);
+			const answer = await redelivered(await reopened(), invitation);
+			expect(JSON.parse(answer)).toMatchObject({
+				ok: true,
+				result: { mutation: { code: "ALREADY_APPLIED" } },
+			});
+			expect(answer).not.toContain("tok_secret");
+		});
+
+		test("stays kept when a terminal close interrupts its redelivery, until the next start()", async () => {
+			let gate: Promise<void> | undefined;
+			let asked = 0;
+			const { first, release, invitation } = await inviting({
+				isTenantEnabled: async () => {
+					asked++;
+					await gate;
+					return true;
+				},
+			});
+			first.fail();
+			release();
+			await settle();
+			jest.advanceTimersByTime(1);
+			const second = await reopened();
+			let answerGate: () => void = () => undefined;
+			gate = new Promise<void>((resolve) => {
+				answerGate = resolve;
+			});
+			asked = 0;
+			receive(second, invitation);
+			await turns(() => asked === 1);
+			second.close(4401);
+			answerGate();
+			await settle();
+			// Sweeping has ended; the token's own deadline is left.
+			expect(jest.getTimerCount()).toBe(1);
+			expect(sentTypes(second)).toEqual(["hello"]);
+			void connector?.start().catch(() => undefined);
+			// The new run's sweep interval has taken its place.
+			expect(jest.getTimerCount()).toBe(1);
+			const answer = await redelivered(await reopened(), invitation);
+			expect(answer).not.toContain("tok_secret");
+		});
 
 		test("is not kept after stop()", async () => {
 			const { release } = await inviting();
