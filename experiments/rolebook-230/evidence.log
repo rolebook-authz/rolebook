@@ -1,0 +1,34 @@
+2026-12-23T04:18:38.625Z waiting for a quiet host
+2026-12-23T04:24:28.695Z quiet, idle 0.807 0.846 0.842
+2026-12-23T04:24:35.546Z screening session 1, larger, database second page
+2026-12-23T04:24:36.022Z screening session 1, larger, database checkKey
+2026-12-23T04:24:36.408Z screening session 1, larger, database second pageWithTotal
+2026-12-23T04:24:36.957Z screening session 1, larger, database first page
+2026-12-23T04:24:37.407Z screening session 1, larger, database deep continuation
+2026-12-23T04:24:37.840Z screening session 1, larger, database complete traversal
+2026-12-23T04:24:45.450Z screening session 1, larger, database concurrent second page
+2026-12-23T04:24:47.465Z screening session 1, larger, database cold registration
+2026-12-23T04:24:48.435Z screening session 1, larger, database cold first page
+2026-12-23T04:24:49.614Z screening session 1, larger, checked second page
+2026-12-23T04:24:57.978Z screening session 1, larger, checked checkKey
+2026-12-23T04:24:58.401Z screening session 1, larger, checked second pageWithTotal
+2026-12-23T04:26:43.663Z screening session 1, larger, checked first page
+2026-12-23T04:26:52.064Z screening session 1, larger, checked deep continuation
+2026-12-23T04:26:57.185Z screening session 1, larger, checked complete traversal
+2026-12-23T04:28:48.966Z screening session 1, larger, checked concurrent second page
+2026-12-23T04:29:24.903Z screening session 1, larger, checked cold registration
+2026-12-23T04:29:25.901Z screening session 1, larger, checked cold first page
+2026-12-23T04:29:35.223Z untimed counters of session 1, larger
+2026-12-23T04:30:41.273Z waiting for a quiet host
+2026-12-23T04:31:11.280Z quiet, idle 0.721 0.78 0.764
+2026-12-23T04:31:11.281Z confirming session 1, larger, database second page
+2026-12-23T04:31:14.489Z waiting for a quiet host
+2026-12-23T04:31:44.494Z quiet, idle 0.806 0.84 0.877
+2026-12-23T04:31:44.497Z confirming session 1, larger, database deep continuation
+2026-12-23T04:31:47.394Z waiting for a quiet host
+2026-12-23T04:32:17.400Z quiet, idle 0.761 0.668 0.679
+2026-12-23T04:32:17.400Z confirming session 1, larger, checked second page
+2026-12-23T04:32:53.121Z waiting for a quiet host
+2026-12-23T04:33:23.128Z quiet, idle 0.771 0.725 0.651
+2026-12-23T04:33:23.129Z confirming session 1, larger, checked concurrent second page
+2026-12-23T04:36:14.173Z verdict STOP

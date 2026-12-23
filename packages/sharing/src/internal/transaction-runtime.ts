@@ -659,6 +659,25 @@ export {
 	remainingMutationBudget,
 	waitWithinMutationBudget,
 } from "../mutation-transaction.js";
+// The audit-reader port: the row scan a first-party SQL adapter registers, and the checked,
+// allow-listed pages a first-party caller reads through it.
+export {
+	type AuditReadEvent,
+	type AuditReadPage,
+	type AuditReadPosition,
+	type AuditReadRequest,
+	type AuditReadRow,
+	type AuditRowScan,
+	type AuditRowSource,
+	isSharingAuditReadError,
+	isUnsupportedAuditStore,
+	registerSharingAuditReader,
+	SharingAuditReadError,
+	type SharingAuditReader,
+	sharingAuditReader,
+	type StoredAuditRow,
+	unsupportedAuditStore,
+} from "../audit-reader.js";
 
 // Single-command application transactions use the same capture, validation and planner as execute.
 export {

@@ -1,0 +1,27 @@
+; No loop state, before or after a child, stands for a value with both bits set.
+; The "none" result swaps the two "any" bits.
+(set-logic QF_UF)
+(declare-const stop Bool)
+(declare-const seen Bool)
+(declare-const ct Bool)
+(declare-const cf Bool)
+; Execution: the "all" and "any" loop states after one child.
+(define-fun all_fin_t ((s Bool) (u Bool)) Bool (and (not s) (not u)))
+(define-fun all_fin_f ((s Bool) (u Bool)) Bool s)
+(define-fun any_fin_t ((s Bool) (u Bool)) Bool s)
+(define-fun any_fin_f ((s Bool) (u Bool)) Bool (and (not s) (not u)))
+(define-fun none_fin_t ((s Bool) (u Bool)) Bool (any_fin_f s u))
+(define-fun none_fin_f ((s Bool) (u Bool)) Bool (any_fin_t s u))
+(define-fun all_stop2 () Bool (or stop cf))
+(define-fun any_stop2 () Bool (or stop ct))
+(define-fun seen2 () Bool (or seen (and (not stop) (not cf) (not ct))))
+(assert (not (and ct cf)))
+(check-sat)
+(assert (not (and
+  (not (and (all_fin_t stop seen) (all_fin_f stop seen)))
+  (not (and (any_fin_t stop seen) (any_fin_f stop seen)))
+  (not (and (none_fin_t stop seen) (none_fin_f stop seen)))
+  (not (and (all_fin_t all_stop2 seen2) (all_fin_f all_stop2 seen2)))
+  (not (and (any_fin_t any_stop2 seen2) (any_fin_f any_stop2 seen2)))
+  (not (and (none_fin_t any_stop2 seen2) (none_fin_f any_stop2 seen2))))))
+(check-sat)

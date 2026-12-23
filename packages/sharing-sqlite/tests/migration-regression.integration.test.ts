@@ -311,6 +311,7 @@ describe("complete migration sequence regressions", () => {
 			"project_rolebook_audit_resource_idx",
 			"project_rolebook_audit_incarnation_idx",
 			"project_rolebook_audit_delivery_idx",
+			"project_rolebook_audit_time_idx",
 			"project_rolebook_idempotency_created_idx",
 			"project_rolebook_idempotency_tenant_idx",
 		]) {
@@ -326,6 +327,7 @@ describe("complete migration sequence regressions", () => {
 			{ name: "project_rolebook_audit_delivery_idx" },
 			{ name: "project_rolebook_audit_incarnation_idx" },
 			{ name: "project_rolebook_audit_resource_idx" },
+			{ name: "project_rolebook_audit_time_idx" },
 			{ name: "project_rolebook_idempotency_created_idx" },
 			{ name: "project_rolebook_idempotency_tenant_idx" },
 			{ name: "project_rolebook_member_subject_idx" },
