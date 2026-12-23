@@ -16,6 +16,31 @@ and the default tenant is the session's active organization. Sharing also suppor
 [single and membership-table tenancy](#single-and-membership-table-tenancy) on built-in storage.
 Nothing in a request body, a client-side scope or a `customSession` projection selects them.
 
+<InstallNote>
+  `@rolebook/better-auth` and the other `@rolebook/*` packages are on npm. The npm package named `rolebook` is an unrelated project, so do not install it.
+</InstallNote>
+
+<Cards>
+  <Card title="Run the document-sharing tutorial" href="/tutorials/document-sharing">
+    Start from a working Better Auth, Hono and SQLite app: verify membership, share a private
+    document, and revoke access without signing the user out.
+  </Card>
+  <Card title="Add Core RBAC/ABAC (zero new tables)" href="#core-binding-without-sharing">
+    Bind your existing Better Auth session and organization plugin to Rolebook Core on Kysely,
+    Drizzle or Prisma.
+  </Card>
+</Cards>
+
+To try the full Better Auth + Hono + SQLite flow locally from a checkout, run `bun run demo` in
+[`examples/sharing-hono-sqlite`](https://github.com/rolebook-authz/rolebook/tree/main/examples/sharing-hono-sqlite).
+To add Core checks to an existing Better Auth app with the `organization()` plugin:
+
+```sh
+npm install @rolebook/better-auth @rolebook/core
+```
+
+## Entry points and database support
+
 | Entry | Use |
 | --- | --- |
 | `@rolebook/better-auth/core` | Server: `createBetterAuthCoreBinding`, `buildBetterAuthBindInput`, `parseBetterAuthMemberRoles` for Rolebook Core without Sharing |
@@ -26,10 +51,6 @@ Nothing in a request body, a client-side scope or a `customSession` projection s
 | `@rolebook/better-auth/prisma` | Server only: `createPrismaPostgresAuthBinding`, Better Auth's Prisma adapter on PostgreSQL, and `createPrismaBetterAuthSharing`, the Sharing kit factory for it |
 | `@rolebook/better-auth/client` | Browser: `rolebookClient`, `createScopeController` |
 | `@rolebook/better-auth/react` | Browser: `RolebookSharingProvider`, `useRolebookScope`, `useCan` |
-
-<InstallNote>
-  `@rolebook/better-auth` and the other `@rolebook/*` packages are on npm. The npm package named `rolebook` is an unrelated project, so do not install it.
-</InstallNote>
 
 Every entry needs `better-auth` `>=1.7.14 <1.8` with server-side sessions and `@rolebook/core`.
 Use the organization plugin for the Core binding and organization kits. The `/core` entry needs nothing else. The Sharing entries also need
