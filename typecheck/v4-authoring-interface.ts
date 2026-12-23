@@ -9,6 +9,8 @@ import {
 	analyzePolicy,
 	type CompilePolicyResult,
 	compilePolicy,
+	type CompileStrictPointResult,
+	compileStrictPoint,
 	type Diagnostic,
 	type DiagnosticCode,
 	defineFactSchema,
@@ -22,14 +24,24 @@ import {
 	type FactType,
 	introspectAuthoring,
 	type PolicyAnalysis,
+	type StrictPointAuthorizer,
+	type StrictPointResult,
 	toEditorDiagnostics,
 	type ValidateFactsResult,
 	validateFacts,
 } from "../src/authoring.js";
-import type { FactPath, RolebookPolicy, ValueOperator } from "../src/index.js";
+import type {
+	AuthorizationDecision,
+	AuthorizationRequest,
+	FactPath,
+	RolebookPolicy,
+	ValueOperator,
+} from "../src/index.js";
+import type { StrictCompile } from "../src/internal/strict-policy.js";
 
 type Equal<A, B> =
 	(<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+type MutuallyAssignable<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 function assertType<T extends true>(_value?: T): void {}
 
 // The public function signatures are pinned exactly.
@@ -37,6 +49,12 @@ assertType<Equal<typeof defineFactSchema, (input: unknown) => FactSchema>>();
 assertType<Equal<typeof analyzePolicy, (policy: unknown, schema: FactSchema) => PolicyAnalysis>>();
 assertType<
 	Equal<typeof compilePolicy, (policy: unknown, schema: FactSchema) => CompilePolicyResult>
+>();
+assertType<
+	Equal<
+		typeof compileStrictPoint,
+		(policy: unknown, schema: FactSchema) => CompileStrictPointResult
+	>
 >();
 assertType<
 	Equal<
@@ -124,6 +142,37 @@ assertType<
 	>
 >();
 assertType<
+	Equal<
+		StrictPointResult,
+		| { readonly kind: "decision"; readonly decision: AuthorizationDecision }
+		| { readonly kind: "refused"; readonly code: "FACTS_INVALID" | "INTERNAL_ERROR" }
+	>
+>();
+assertType<
+	Equal<
+		StrictPointAuthorizer,
+		{ readonly check: (request: AuthorizationRequest) => StrictPointResult }
+	>
+>();
+assertType<
+	Equal<
+		CompileStrictPointResult,
+		| {
+				readonly ok: true;
+				readonly authorizer: StrictPointAuthorizer;
+				readonly diagnostics: readonly Diagnostic[];
+				readonly truncated: boolean;
+		  }
+		| {
+				readonly ok: false;
+				readonly diagnostics: readonly Diagnostic[];
+				readonly truncated: boolean;
+		  }
+	>
+>();
+// The public types repeat the internal ones, so that no declaration file refers to the internals.
+assertType<MutuallyAssignable<StrictCompile, CompileStrictPointResult>>();
+assertType<
 	Equal<FactScalarType, "string" | "number" | "integer" | "iso-date" | "boolean" | "null">
 >();
 assertType<
@@ -193,6 +242,27 @@ if (compiled.ok) {
 } else {
 	// @ts-expect-error a failed compilation carries no policy
 	void compiled.policy;
+}
+
+const strict = compileStrictPoint({}, schema);
+if (strict.ok) {
+	const point = strict.authorizer.check({} as AuthorizationRequest);
+	if (point.kind === "decision") {
+		const allowed: boolean = point.decision.allowed;
+		void allowed;
+		// @ts-expect-error a decision carries no refusal code
+		void point.code;
+	} else {
+		// @ts-expect-error a refusal carries no decision
+		void point.decision;
+	}
+	// @ts-expect-error the authorizer offers no binding
+	void strict.authorizer.bind;
+	// @ts-expect-error the authorizer offers no explanation
+	void strict.authorizer.explain;
+} else {
+	// @ts-expect-error a failed compilation carries no authorizer
+	void strict.authorizer;
 }
 
 const analysis = analyzePolicy({}, schema);

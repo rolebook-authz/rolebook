@@ -1,10 +1,15 @@
 /**
- * Optional authoring checks: typed fact schemas, static policy diagnostics, and fact validation.
+ * Optional authoring checks: typed fact schemas, static policy diagnostics, fact validation, and
+ * strict point checks.
  *
- * Nothing here changes how Core evaluates a policy, and nothing here is ever a grant. A policy
- * Core accepts stays accepted by Core even when these checks reject it. `validateFacts` performs
- * no authorization and cannot prove that facts are fresh or where they came from: an application
- * decides for itself whether to stop, and return unavailable or deny, before it binds.
+ * `compileStrictPoint` is the one function here that authorizes. Its authorizer can refuse a
+ * request before any rule runs, and otherwise returns the decision Core's `check` gives, so it
+ * never grants more than `check` grants. Every other function is advisory: it changes nothing about
+ * how Core evaluates a policy, and its result is never a grant.
+ *
+ * A policy Core accepts stays accepted by Core even when these checks reject it. No check here can
+ * prove that facts are fresh or where they came from. `validateFacts` performs no authorization: an
+ * application decides for itself whether to stop, and return unavailable or deny, before it binds.
  */
 import { analyze } from "./internal/authoring-analysis.js";
 import {
@@ -17,7 +22,16 @@ import { validate } from "./internal/authoring-facts.js";
 import { introspect } from "./internal/authoring-introspector.js";
 import { defineSchema } from "./internal/authoring-schema.js";
 import { hasOwn, plain } from "./internal/input.js";
-import type { FactPath, RolebookPolicy, Subject, TrustedResource, ValueOperator } from "./types.js";
+import { compileStrictPolicy } from "./internal/strict-policy.js";
+import type {
+	AuthorizationDecision,
+	AuthorizationRequest,
+	FactPath,
+	RolebookPolicy,
+	Subject,
+	TrustedResource,
+	ValueOperator,
+} from "./types.js";
 
 /**
  * A scalar declared type. `integer` is a safe integer number. `iso-date` is a string holding a
@@ -114,6 +128,34 @@ export type CompilePolicyResult =
 			readonly truncated: boolean;
 	  };
 
+/**
+ * What a strict point check answers. `decision` holds the decision Core's `check` gives for the
+ * same request, allowed or denied. `refused` means no rule ran and there is no decision, so it is
+ * never a grant: `FACTS_INVALID` when a declared fact in scope is missing or has another type, and
+ * `INTERNAL_ERROR` when the facts could not be judged.
+ */
+export type StrictPointResult =
+	| { readonly kind: "decision"; readonly decision: AuthorizationDecision }
+	| { readonly kind: "refused"; readonly code: "FACTS_INVALID" | "INTERNAL_ERROR" };
+
+/** One-shot point checks over declared facts. It offers no binding, explanation or enforcement. */
+export interface StrictPointAuthorizer {
+	readonly check: (request: AuthorizationRequest) => StrictPointResult;
+}
+
+export type CompileStrictPointResult =
+	| {
+			readonly ok: true;
+			readonly authorizer: StrictPointAuthorizer;
+			readonly diagnostics: readonly Diagnostic[];
+			readonly truncated: boolean;
+	  }
+	| {
+			readonly ok: false;
+			readonly diagnostics: readonly Diagnostic[];
+			readonly truncated: boolean;
+	  };
+
 export interface ValidateFactsResult {
 	readonly ok: boolean;
 	readonly diagnostics: readonly Diagnostic[];
@@ -171,6 +213,16 @@ export function compilePolicy(policy: unknown, schema: FactSchema): CompilePolic
 		diagnostics: result.diagnostics,
 		truncated: result.truncated,
 	});
+}
+
+/**
+ * Bind a policy to a fact schema. The returned authorizer validates every declared fact in scope
+ * for a request, whether or not a rule reads it, before any rule runs. Beyond the errors
+ * `compilePolicy` finds, an `equals`, `notEquals` or literal `oneOf` or `noneOf` comparison whose
+ * declared types and operand can never share a value is `INCOMPATIBLE_OPERANDS`. Never throws.
+ */
+export function compileStrictPoint(policy: unknown, schema: FactSchema): CompileStrictPointResult {
+	return compileStrictPolicy(policy, schema);
 }
 
 /**

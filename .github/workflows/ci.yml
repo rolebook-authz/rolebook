@@ -33,7 +33,6 @@ jobs:
       sdk_go: ${{ steps.scope.outputs.sdk_go }}
       sdk_rust: ${{ steps.scope.outputs.sdk_rust }}
       decision_service: ${{ steps.scope.outputs.decision_service }}
-      experiment_175: ${{ steps.scope.outputs.experiment_175 }}
       postgres: ${{ steps.scope.outputs.postgres }}
       full: ${{ steps.scope.outputs.full }}
       code: ${{ steps.scope.outputs.code }}
@@ -403,44 +402,6 @@ jobs:
           docker rm -f $ids
         fi
         docker image rm -f "$IMAGE" || true
-  # Applies the unpublished ROLEBOOK-175 patch to a temporary copy of this checkout and checks it
-  # there. Selected by experiments, Core and its tests, and direct changes to packages/sharing-testkit.
-  experiment-175:
-    name: Reproduce ROLEBOOK-175 experiment
-    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
-    timeout-minutes: 30
-    needs:
-    - affected
-    if: ${{ needs.affected.outputs.experiment_175 == 'true' }}
-    steps:
-    - name: Check out source
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
-    - name: Set up Bun
-      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      with:
-        bun-version: 1.4.3
-    - name: Install locked dependencies
-      run: bun ci
-    - name: Install the pinned npm
-      run: |
-        prefix="${RUNNER_TEMP}/pinned-npm"
-        mkdir -p "$prefix"
-        npm install -g --prefix "$prefix" npm@10.9.9
-        test "$("${prefix}/bin/npm" --version)" = "10.9.9"
-        echo "${prefix}/bin" >> "$GITHUB_PATH"
-    # An experiments-only change does not select the core job, which lints and type-checks the rest.
-    - name: Check experiment formatting, lint and types
-      run: |
-        bunx --no-install oxlint --deny-warnings --report-unused-disable-directives experiments
-        bunx --no-install oxfmt --check experiments
-        bun run build
-        bun run typecheck:tests
-    - name: Install the hash-checked Node floor
-      run: bun .github/scripts/runtime-check-cli.ts install floor
-    - name: Reproduce the experiment
-      run: bun experiments/rolebook-175/reproduce.ts
   verify:
     name: Verify package
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -452,7 +413,6 @@ jobs:
     - verify-workspaces-postgres
     - verify-workspaces
     - decision-service-container
-    - experiment-175
     if: ${{ always() }}
     steps:
     - name: Verify package results
@@ -467,16 +427,14 @@ jobs:
         WORKSPACES_RESULT: ${{ needs.verify-workspaces.result }}
         DECISION_SERVICE: ${{ needs.affected.outputs.decision_service }}
         CONTAINER_RESULT: ${{ needs.decision-service-container.result }}
-        EXPERIMENT_175: ${{ needs.affected.outputs.experiment_175 }}
-        EXPERIMENT_RESULT: ${{ needs.experiment-175.result }}
       run: |
         set -eu
         test "$AFFECTED_RESULT" = success
-        for flag in "$FULL" "$G6" "$G15" "$DECISION_SERVICE" "$EXPERIMENT_175"; do
+        for flag in "$FULL" "$G6" "$G15" "$DECISION_SERVICE"; do
           case "$flag" in
             true|false) ;;
             *)
-              echo "Invalid affected boolean output: full='$FULL' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE' experiment_175='$EXPERIMENT_175'" >&2
+              echo "Invalid affected boolean output: full='$FULL' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE'" >&2
               exit 1
               ;;
           esac
@@ -484,12 +442,6 @@ jobs:
         if [ "$FULL" = true ]; then
           test "$G6" = true
           test "$DECISION_SERVICE" = true
-          test "$EXPERIMENT_175" = true
-        fi
-        if [ "$EXPERIMENT_175" = true ]; then
-          test "$EXPERIMENT_RESULT" = success
-        else
-          test "$EXPERIMENT_RESULT" = skipped
         fi
         if [ "$DECISION_SERVICE" = true ]; then
           test "$G15" = true
@@ -710,8 +662,7 @@ jobs:
     timeout-minutes: 30
     needs:
     - affected
-    # An experiments-only change cannot affect an installed package.
-    if: ${{ needs.affected.outputs.code == 'true' && needs.affected.outputs.selected != '["experiments"]' }}
+    if: ${{ needs.affected.outputs.code == 'true' }}
     steps:
     - name: Check out source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -946,7 +897,6 @@ jobs:
     - verify-workspaces-postgres
     - verify-workspaces
     - decision-service-container
-    - experiment-175
     - verify
     - sdk-python
     - sdk-go
