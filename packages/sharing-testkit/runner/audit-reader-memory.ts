@@ -51,24 +51,28 @@ export function registerMemoryAuditReader(
 	adapter: object,
 	stored: () => readonly AuditContractRow[],
 	scan: MemoryAuditScan = memoryAuditScan,
-	resourceType = "project",
+	precision: AuditReaderFactory["precision"] = "microsecond",
 ): SharingAuditReader {
 	const source: AuditRowSource = {
-		resourceType,
+		resourceType: "project",
+		precision,
 		scan: async (request) => scan(stored(), request),
 	};
 	registerSharingAuditReader(adapter, source);
 	return sharingAuditReader(adapter) as SharingAuditReader;
 }
 
-/** It keeps instants as text, so it holds microseconds. */
-export function memoryAuditReaderFactory(scan?: MemoryAuditScan): AuditReaderFactory {
+/** It keeps instants as text, so it can stand for a store of either precision. */
+export function memoryAuditReaderFactory(
+	scan?: MemoryAuditScan,
+	precision: AuditReaderFactory["precision"] = "microsecond",
+): AuditReaderFactory {
 	return {
-		precision: "microsecond",
+		precision,
 		async create() {
 			const stored: AuditContractRow[] = [];
 			return {
-				reader: registerMemoryAuditReader({}, () => stored, scan),
+				reader: registerMemoryAuditReader({}, () => stored, scan, precision),
 				async insert(rows) {
 					stored.push(...rows);
 				},

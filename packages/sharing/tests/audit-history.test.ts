@@ -674,7 +674,10 @@ describe("mutation audit event IDs", () => {
 });
 
 describe("the audit reader's decoder", () => {
-	/** Shapes a stored row can have, whatever its action; `stricter` ones only the reader refuses. */
+	/**
+	 * Shapes a stored row can have, whatever its action. Only the reader refuses the `stricter` ones.
+	 * Only auditHistory refuses the `unselected` ones: a scan does not select `source` or `planDigest`.
+	 */
 	const shapes: Readonly<Record<string, Readonly<Record<string, string | null>>>> = {
 		"no optional field": {},
 		"a subject": { subjectType: "user", subjectId: "viewer" },
@@ -699,6 +702,11 @@ describe("the audit reader's decoder", () => {
 		"a long event ID": { eventId: "e".repeat(MAX_AUDIT_EVENT_ID_LENGTH + 1) },
 		"stricter: an ID that UTF-8 cannot hold": { actorId: "\ud800" },
 		"stricter: an instant before the year 1": { occurredAt: "0000-06-01T00:00:00.000000Z" },
+		"a source and a plan digest": { source: "import", planDigest: "sha256:0" },
+		"unselected: an empty source": { source: "" },
+		"unselected: a long source": { source: "s".repeat(MAX_OPAQUE_ID_LENGTH + 1) },
+		"unselected: an empty plan digest": { planDigest: "" },
+		"unselected: a long plan digest": { planDigest: "d".repeat(MAX_OPAQUE_ID_LENGTH + 1) },
 	};
 	const actions = [
 		"member.granted",
@@ -715,8 +723,8 @@ describe("the audit reader's decoder", () => {
 		"member.unknown",
 	];
 
-	test("refuses exactly what auditHistory refuses, and two things more", async () => {
-		const seen = { both: 0, neither: 0, onlyReader: 0 };
+	test("refuses what auditHistory refuses in the columns it reads, and three things more", async () => {
+		const seen = { both: 0, neither: 0, onlyReader: 0, onlyHistory: 0 };
 		for (const action of actions)
 			for (const [shape, columns] of Object.entries(shapes)) {
 				const row = {
@@ -732,9 +740,12 @@ describe("the audit reader's decoder", () => {
 					invitationId: null,
 					fromTenantId: null,
 					toTenantId: null,
+					source: null,
+					planDigest: null,
 					...columns,
 				};
 				const { subjectType, subjectId, invitationId, fromTenantId, toTenantId } = row;
+				const { source, planDigest, ...selected } = row;
 				const event = {
 					id: row.eventId,
 					tenantId,
@@ -748,6 +759,8 @@ describe("the audit reader's decoder", () => {
 					...(invitationId === null ? {} : { invitationId }),
 					...(fromTenantId === null ? {} : { fromTenantId }),
 					...(toTenantId === null ? {} : { toTenantId }),
+					...(source === null ? {} : { source }),
+					...(planDigest === null ? {} : { planDigest }),
 					occurredAt: new Date(row.occurredAt),
 					idempotencyKey: "key",
 				} as unknown as SharingAuditEvent;
@@ -765,7 +778,10 @@ describe("the audit reader's decoder", () => {
 							error instanceof InvalidCandidatePageError ? "refuses" : "fails otherwise",
 					);
 				const adapter = {};
-				registerSharingAuditReader(adapter, { resourceType: "project", scan: async () => [row] });
+				registerSharingAuditReader(adapter, {
+					resourceType: "project",
+					scan: async () => [selected],
+				});
 				const reader = await sharingAuditReader(adapter)
 					?.read({
 						tenantId,
@@ -781,17 +797,19 @@ describe("the audit reader's decoder", () => {
 								? "refuses"
 								: "fails otherwise",
 					);
+				// The three: an incomplete move, an ID UTF-8 cannot hold, an instant out of bounds.
 				const stricter =
 					shape.startsWith("stricter") ||
 					(action === "resource.moved" && (fromTenantId === null || toTenantId === null));
-				expect([action, shape, reader]).toEqual([
-					action,
-					shape,
-					history === "reads" && stricter ? "refuses" : history,
-				]);
-				if (history === "refuses") seen.both += 1;
-				else if (stricter) seen.onlyReader += 1;
-				else seen.neither += 1;
+				const unselected = shape.startsWith("unselected");
+				if (unselected) expect([action, shape, history]).toEqual([action, shape, "refuses"]);
+				// Without its two columns, such a row has no optional field. These actions refuse that too.
+				const refusesPlain = action === "member.unknown" || action === "member.left";
+				const refused = stricter || (unselected ? refusesPlain : history === "refuses");
+				expect(["reads", "refuses"]).toContain(history);
+				expect([action, shape, reader]).toEqual([action, shape, refused ? "refuses" : "reads"]);
+				if (history === "reads") seen[reader === "reads" ? "neither" : "onlyReader"] += 1;
+				else seen[reader === "reads" ? "onlyHistory" : "both"] += 1;
 			}
 		// Every outcome occurred, so the table compares something.
 		expect(Math.min(...Object.values(seen))).toBeGreaterThan(5);

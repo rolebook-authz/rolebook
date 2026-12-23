@@ -51,7 +51,7 @@ export interface AuditReaderFixture {
 }
 
 export interface AuditReaderFactory {
-	/** What the store keeps of an instant: PostgreSQL microseconds, SQLite milliseconds. */
+	/** What the store keeps of an instant, as its source declares: PostgreSQL micro, SQLite milli. */
 	readonly precision: "microsecond" | "millisecond";
 	create(): Promise<AuditReaderFixture>;
 }
@@ -380,6 +380,42 @@ const cases: Readonly<Record<string, Run>> = {
 			}
 		}
 	},
+	"reads one long tie whole, filtered or not, page by page": async ({ reader, insert }) => {
+		// Decomposed Unicode in the event IDs: a store or driver that normalizes them loses the row.
+		const id = (index: number) => `event_e\u0301_${String(index).padStart(3, "0")}`;
+		const tied = Array.from({ length: 101 }, (_, index) =>
+			auditContractRow({
+				occurredAt: at(7, "123000"),
+				eventId: id(index),
+				hasDeliveryPosition: index % 2 === 0,
+				incarnationId: [null, "incarnation_1", "incarnation_2"][index % 3] ?? null,
+			}),
+		);
+		// Another tenant whose ID starts with this one's, in the middle of every page and past it.
+		const foreign = Array.from({ length: 101 }, (_, index) =>
+			auditContractRow({
+				tenantId: `${TENANT}_sub`,
+				occurredAt: at(7, "123000"),
+				eventId: `${id(index)}_sub`,
+			}),
+		);
+		// One millisecond outside each bound; the bounds themselves lie between two milliseconds.
+		const outside = ["122000", "124000"].map((fraction) =>
+			auditContractRow({ occurredAt: at(7, fraction), eventId: `outside_${fraction}` }),
+		);
+		await insert([...foreign, ...outside, ...tied.toReversed()]);
+		const range = { from: at(7, "122001"), to: at(7, "123001") };
+		for (const order of ORDERS)
+			for (const filter of [{}, { resourceId: "project_1" }])
+				for (const limit of [100, 40]) {
+					const { found } = await walk(reader, request({ order, range, limit, ...filter }), 4);
+					assert.deepEqual(
+						found,
+						inOrder(order, tied.map(keyOf)),
+						`${order} by ${limit} ${JSON.stringify(filter)}`,
+					);
+				}
+	},
 	"keeps the range on every page of a filtered read": async ({ reader, insert }) => {
 		const rows = [0, 1, 2, 3].map((second) =>
 			auditContractRow({ occurredAt: at(second), eventId: `event_${second}` }),
@@ -676,9 +712,13 @@ const cases: Readonly<Record<string, Run>> = {
 			["a date that does not exist", { range: { ...DAY, to: "2026-02-30T00:00:00Z" } }],
 			["a position in milliseconds", { after: { ...position, occurredAt: at(2, "000") } }],
 			["a position without an event", { after: { ...position, eventId: "" } }],
+			// No page of this request could have returned these.
+			["a position before the range", { after: position, range: { from: at(3), to: DAY.to } }],
+			["a position at the end of the range", { after: position, range: { ...DAY, to: at(2) } }],
 		];
-		for (const [name, values] of invalid)
-			await refuses(reader.read(request(values)), "INVALID_REQUEST", name);
+		for (const order of ORDERS)
+			for (const [name, values] of invalid)
+				await refuses(reader.read(request({ order, ...values })), "INVALID_REQUEST", name);
 	},
 };
 
@@ -730,6 +770,10 @@ const milliseconds: Run = async ({ reader, insert }) => {
 	await readsRange(reader, [at(5, "122001"), at(5, "123001")], rows.slice(1, 2));
 	await readsRange(reader, [at(5, "122001"), at(5, "124001")], rows.slice(1, 3));
 	await readsRange(reader, [at(5, "121999"), at(5, "123999")], rows.slice(0, 2));
+	// The reader declares its precision, so a position between two milliseconds is refused.
+	const between = { ...keyOf(rows[1] as AuditContractRow), occurredAt: at(5, "123456") };
+	for (const order of ORDERS)
+		await refuses(reader.read(request({ order, after: between })), "INVALID_REQUEST", order);
 };
 
 /** The cases, each on fresh storage; register them with the suite's own test runner. */

@@ -20,10 +20,12 @@ import { referenceFactory } from "./reference-fixture.js";
 const { owner, viewer, invitee } = sharingAdapterContractSubjects;
 const tenantId = sharingAdapterContractTenants.primary;
 
-describe("the memory reader keeps the contract", () => {
-	for (const contract of auditReaderContract(memoryAuditReaderFactory()))
-		test(contract.name, contract.run);
-});
+for (const precision of ["microsecond", "millisecond"] as const)
+	describe(`the memory reader keeps the contract, to the ${precision}`, () => {
+		const contracts = auditReaderContract(memoryAuditReaderFactory(undefined, precision));
+		for (const contract of contracts) test(contract.name, contract.run);
+		test("(all 20 cases)", () => expect(contracts).toHaveLength(20));
+	});
 
 test("an instant no position can hold fails its own resource's page, and no other", async () => {
 	// Neither PostgreSQL nor SQLite selects such an instant by range, so the contract has no case.
@@ -46,17 +48,6 @@ test("an instant no position can hold fails its own resource's page, and no othe
 	}
 });
 
-describe("the contract without microseconds", () => {
-	const factory = { ...memoryAuditReaderFactory(), precision: "millisecond" } as const;
-	const all = auditReaderContract(factory);
-	const last = all.at(-1);
-	test("replaces only the precision case", async () => {
-		expect(all).toHaveLength(19);
-		expect(last?.name).toBe("keeps milliseconds in positions, order and range");
-		await last?.run();
-	});
-});
-
 /** Readers with one fault each, and a case that has to catch it. */
 describe("the contract rejects a reader that", () => {
 	const good = memoryAuditScan;
@@ -74,6 +65,16 @@ describe("the contract rejects a reader that", () => {
 				stored.filter((row) => resourceId === undefined || matches(row.resourceId, resourceId)),
 				request,
 			);
+	/** Reads every tenant whose ID `matches`, in one stream. */
+	const tenantsWhere =
+		(matches: (tenant: string) => boolean): MemoryAuditScan =>
+		(stored, request) =>
+			[...new Set(stored.map((row) => row.tenantId))]
+				.filter(matches)
+				.flatMap((tenant) => good(stored, { ...request, tenantId: tenant }))
+				.map((row) => row as AuditContractRow)
+				.sort((a, b) => compareStoredKeys(a, b) * directed(request.order))
+				.slice(0, request.limit + 1);
 	const cutToMilliseconds = (instant: string) => `${instant.slice(0, 23)}000Z`;
 	const faults: Readonly<
 		Record<string, readonly [string, MemoryAuditScan, AuditReaderFactory["precision"]?]>
@@ -260,11 +261,7 @@ describe("the contract rejects a reader that", () => {
 			(stored, request) =>
 				request.resourceId === undefined
 					? good(stored, request)
-					: [...new Set(stored.map((row) => row.tenantId))]
-							.flatMap((tenant) => good(stored, { ...request, tenantId: tenant }))
-							.map((row) => row as AuditContractRow)
-							.sort((a, b) => compareStoredKeys(a, b) * directed(request.order))
-							.slice(0, request.limit + 1),
+					: tenantsWhere(() => true)(stored, request),
 		],
 		"shows another tenant's row past the page": [
 			"returns only the exact tenant",
@@ -332,10 +329,75 @@ describe("the contract rejects a reader that", () => {
 			"filters by exact resource ID",
 			filtered((stored, wanted) => stored.toLowerCase() === wanted.toLowerCase()),
 		],
+		"matches a tenant by its first characters when it filters by resource": [
+			"reads one long tie whole, filtered or not, page by page",
+			(stored, request) =>
+				request.resourceId === undefined
+					? good(stored, request)
+					: tenantsWhere((tenant) => tenant.startsWith(request.tenantId))(stored, request),
+		],
+		"ignores the tenant after the first page of an unfiltered read": [
+			"reads one long tie whole, filtered or not, page by page",
+			(stored, request) =>
+				request.after && request.resourceId === undefined
+					? tenantsWhere(() => true)(stored, request)
+					: good(stored, request),
+		],
+		"cuts bounds to milliseconds when it filters by resource": [
+			"reads one long tie whole, filtered or not, page by page",
+			(stored, request) =>
+				good(
+					stored,
+					request.resourceId === undefined
+						? request
+						: {
+								...request,
+								from: cutToMilliseconds(request.from),
+								to: cutToMilliseconds(request.to),
+							},
+				),
+		],
+		"leaves out rows without a delivery position when it filters by resource": [
+			"reads one long tie whole, filtered or not, page by page",
+			(stored, request) =>
+				good(
+					stored.filter((row) => request.resourceId === undefined || row.hasDeliveryPosition),
+					request,
+				),
+		],
+		"leaves out rows without a delivery position when it reads backwards": [
+			"reads one long tie whole, filtered or not, page by page",
+			(stored, request) =>
+				good(
+					stored.filter((row) => request.order === "asc" || row.hasDeliveryPosition),
+					request,
+				),
+		],
+		"leaves out rows without an incarnation after the first page": [
+			"reads one long tie whole, filtered or not, page by page",
+			(stored, request) =>
+				good(
+					stored.filter((row) => !request.after || row.incarnationId !== null),
+					request,
+				),
+		],
+		"reads at most 100 rows when it filters by resource": [
+			"reads one long tie whole, filtered or not, page by page",
+			(stored, request) =>
+				good(stored, request).slice(0, request.resourceId === undefined ? undefined : 100),
+		],
+		"normalizes event IDs": [
+			"reads one long tie whole, filtered or not, page by page",
+			(stored, request) =>
+				good(stored, request).map((row) => ({
+					...row,
+					eventId: String(row.eventId).normalize("NFC"),
+				})),
+		],
 	};
 	for (const [fault, [caughtBy, scan, precision = "microsecond"]] of Object.entries(faults))
 		test(fault, async () => {
-			const factory = { ...memoryAuditReaderFactory(scan), precision };
+			const factory = memoryAuditReaderFactory(scan, precision);
 			const contract = auditReaderContract(factory).find(({ name }) => name === caughtBy);
 			if (!contract) throw new Error(`No such case: ${caughtBy}`);
 			expect(
@@ -345,6 +407,13 @@ describe("the contract rejects a reader that", () => {
 				),
 			).toBe("failed");
 		});
+});
+
+test("the contract rejects a store of milliseconds that does not say so", async () => {
+	const undeclared = { ...memoryAuditReaderFactory(), precision: "millisecond" } as const;
+	const contract = auditReaderContract(undeclared).at(-1);
+	expect(contract?.name).toBe("keeps milliseconds in positions, order and range");
+	await expect(contract?.run()).rejects.toThrow("the read must be refused");
 });
 
 describe("over the memory Sharing adapter", () => {

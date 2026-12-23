@@ -9,6 +9,7 @@
  * never sees a stored row. Nothing here is a public API: a structurally similar object is never a
  * registered reader.
  */
+import { types } from "node:util";
 import { accessChangeDeliveryId } from "./access-change-delivery.js";
 import { AUDIT_ACTIONS } from "./audit.js";
 import { ownDataRecord, validAuditEventId, validOpaqueId } from "./commands.js";
@@ -63,7 +64,10 @@ export interface AuditReadRequest {
 	/** By time, then resource ID, then event ID; IDs by UTF-8 bytes. `desc` reverses all three. */
 	readonly order: "desc" | "asc";
 	readonly resourceId?: string;
-	/** Continue strictly past this position, in `order`. */
+	/**
+	 * Continue strictly past this position, in `order`. It must be one that a page of this same request
+	 * could have returned: its instant lies in `range`, at the precision the store keeps.
+	 */
 	readonly after?: AuditReadPosition;
 	/** The most rows to return. A caller that caps what it examines counts across its own reads. */
 	readonly limit: number;
@@ -116,14 +120,30 @@ const MESSAGES = Object.freeze({
  * - `INVALID_AUDIT_ROW`: a stored row on the page does not decode, or holds an ID over Sharing's bound.
  * - `READER_CONTRACT`: the adapter's scan broke its contract: rows it must not return (tenant,
  *   resource, resource type, range, order, count), or something other than an array of plain rows.
+ *   Also anything unexpected while a page is built from its answer.
  *
- * Only this module creates one that a caller sees; one thrown by a scan is replaced.
+ * Only this module creates one that a caller sees; one thrown by a scan is replaced. What makes one is
+ * that the constructor ran, not its prototype, which any value can claim: `instanceof` and
+ * `isSharingAuditReadError()` give the same answer, and neither runs code of the value they are asked
+ * about.
  */
 export class SharingAuditReadError extends Error {
 	constructor(readonly code: keyof typeof MESSAGES) {
 		super(MESSAGES[code]);
 		this.name = "SharingAuditReadError";
+		constructed.add(this);
 	}
+
+	static override [Symbol.hasInstance](value: unknown): value is SharingAuditReadError {
+		return isSharingAuditReadError(value);
+	}
+}
+
+const constructed = new WeakSet<object>();
+
+/** Whether `value` is a `SharingAuditReadError`. Safe for any value, a hostile proxy included. */
+export function isSharingAuditReadError(value: unknown): value is SharingAuditReadError {
+	return constructed.has(value as object);
 }
 
 /** A checked request, as an adapter's scan receives it. */
@@ -179,8 +199,13 @@ const COLUMNS = [
 ] as const satisfies readonly (keyof StoredAuditRow)[];
 
 export interface AuditRowSource {
-	/** An ID within Sharing's bound. Read once, at registration, like `scan`. */
+	/** An ID within Sharing's bound. Read once, at registration, like the other two. */
 	readonly resourceType: string;
+	/**
+	 * What the store keeps of an instant; microseconds when absent. A store of milliseconds says so:
+	 * its rows then end in `000`, and a position that does not is refused before the scan sees it.
+	 */
+	readonly precision?: "microsecond" | "millisecond";
 	/**
 	 * The rows whose stored tenant ID is exactly `tenantId` (not merely equal under the column's type
 	 * or collation), in range and strictly past `after`, in keyset order. With `resourceId`, only the
@@ -238,8 +263,19 @@ function positionFrom(
 	return Object.freeze({ occurredAt, resourceId, eventId });
 }
 
-const positive = (value: unknown): value is number =>
-	Number.isSafeInteger(value) && Number(value) > 0;
+/** A count of rows that leaves room for the one extra. */
+const validLimit = (value: unknown): value is number =>
+	Number.isSafeInteger(value) && Number(value) > 0 && Number(value) < Number.MAX_SAFE_INTEGER;
+
+/** What a registration says about its source, read once. */
+interface Served {
+	readonly resourceType: string;
+	readonly precision: "microsecond" | "millisecond";
+}
+
+/** Whether the store can hold this instant, given in the form of `AuditReadPosition.occurredAt`. */
+const storesInstant = (occurredAt: string, { precision }: Served) =>
+	precision === "microsecond" || occurredAt.endsWith("000Z");
 
 const REQUEST_KEYS = [
 	"tenantId",
@@ -251,13 +287,17 @@ const REQUEST_KEYS = [
 	"limit",
 ] as const satisfies readonly (keyof AuditReadRequest)[];
 
-/** A plain record with no other key: an ignored filter would answer with rows nobody asked for. */
+/**
+ * A plain record with no other key: an ignored filter would answer with rows nobody asked for. A
+ * proxy could hide the filter itself.
+ */
 function closedRecord(value: unknown, keys: readonly string[]) {
+	if (types.isProxy(value)) return undefined;
 	const record = ownDataRecord(value);
 	return record && Object.keys(record).every((key) => keys.includes(key)) ? record : undefined;
 }
 
-function captureRequest(input: unknown, servedType: string): AuditRowScan {
+function captureRequest(input: unknown, served: Served): AuditRowScan {
 	const source = closedRecord(input, REQUEST_KEYS);
 	const range = closedRecord(source?.range, ["from", "to"]);
 	const from = exactMicroseconds(range?.from);
@@ -268,14 +308,16 @@ function captureRequest(input: unknown, servedType: string): AuditRowScan {
 	const { tenantId, order, resourceId, limit } = source ?? {};
 	if (
 		!source ||
-		source.resourceType !== servedType ||
+		source.resourceType !== served.resourceType ||
 		!storableId(tenantId) ||
 		from === undefined ||
 		to === undefined ||
 		(order !== "asc" && order !== "desc") ||
 		(resourceId !== undefined && !storableId(resourceId)) ||
 		(source.after !== undefined && !after) ||
-		!positive(limit)
+		(after && !(after.occurredAt >= from && after.occurredAt < to)) ||
+		(after && !storesInstant(after.occurredAt, served)) ||
+		!validLimit(limit)
 	)
 		throw new SharingAuditReadError("INVALID_REQUEST");
 	return Object.freeze({
@@ -298,36 +340,28 @@ function ownValue(holder: object, key: string | number): unknown {
 	return slot.value;
 }
 
-/** Run a step that touches the source's objects, whose proxies may throw anything. */
-function guarded<T>(step: () => T): T {
-	try {
-		return step();
-	} catch {
-		throw brokenContract();
-	}
-}
-
 /** The number of rows, for an array of at most `limit` rows and the one extra. */
 function rowCount(scanned: unknown, limit: number): number {
-	return guarded(() => {
-		if (!Array.isArray(scanned)) throw brokenContract();
-		const length = ownValue(scanned, "length");
-		if (!Number.isSafeInteger(length) || Number(length) > limit + 1) throw brokenContract();
-		return Number(length);
-	});
+	// A proxy could show some rows and hide others. A real array's length needs no check of its own.
+	if (types.isProxy(scanned) || !Array.isArray(scanned) || scanned.length > limit + 1)
+		throw brokenContract();
+	return scanned.length;
 }
 
 /** Copy one row, reading each column once. Everything after this uses only the copy. */
 function captureRow(scanned: object, index: number, resourceType: string): StoredAuditRow {
-	return guarded(() => {
-		const row = ownValue(scanned, index);
-		if (row === null || typeof row !== "object") throw brokenContract();
-		if (Object.hasOwn(row, "resourceType") && ownValue(row, "resourceType") !== resourceType)
-			throw brokenContract();
+	const row = ownValue(scanned, index);
+	if (row === null || typeof row !== "object") throw brokenContract();
+	try {
+		const type = Object.getOwnPropertyDescriptor(row, "resourceType");
+		if (type && !("value" in type && type.value === resourceType)) throw brokenContract();
 		return Object.freeze(
 			Object.fromEntries(COLUMNS.map((column) => [column, ownValue(row, column)])),
 		) as unknown as StoredAuditRow;
-	});
+	} catch {
+		// Also whatever a proxy's trap threw.
+		throw brokenContract();
+	}
 }
 
 /**
@@ -338,12 +372,15 @@ function misplaced(
 	row: StoredAuditRow,
 	last: AuditReadPosition | undefined,
 	request: AuditRowScan,
+	served: Served,
 ): boolean {
 	const { tenantId, occurredAt, resourceId, eventId } = row;
+	if (request.from >= request.to) return true;
 	if (tenantId !== request.tenantId) return true;
 	if (request.resourceId !== undefined && resourceId !== request.resourceId) return true;
 	if (typeof occurredAt !== "string" || exactMicroseconds(occurredAt) !== occurredAt) return false;
 	if (occurredAt < request.from || occurredAt >= request.to) return true;
+	if (!storesInstant(occurredAt, served)) return true;
 	if (!last) return false;
 	const direction = request.order === "asc" ? 1 : -1;
 	if (occurredAt !== last.occurredAt) return occurredAt < last.occurredAt === (direction === 1);
@@ -412,16 +449,17 @@ function project(
 }
 
 async function buildPage(
-	resourceType: string,
+	served: Served,
 	request: AuditRowScan,
 	scanned: unknown,
 ): Promise<AuditReadPage> {
+	const { resourceType } = served;
 	const count = rowCount(scanned, request.limit);
 	const selected: ReturnType<typeof project>[] = [];
 	let last = request.after;
 	for (let index = 0; index < count; index += 1) {
 		const row = captureRow(scanned as object, index, resourceType);
-		if (misplaced(row, last, request)) throw brokenContract();
+		if (misplaced(row, last, request, served)) throw brokenContract();
 		// The extra row only shows that the stream goes on. It belongs to the next page, so whether it
 		// decodes is that page's concern.
 		if (index === request.limit) break;
@@ -438,6 +476,8 @@ async function buildPage(
 					tenantId: request.tenantId,
 					resourceId: position.resourceId,
 					auditEventId: position.eventId,
+				}).catch(() => {
+					throw brokenContract();
 				});
 				return Object.freeze({
 					position,
@@ -453,38 +493,43 @@ async function buildPage(
 	);
 }
 
-/** Whether a scan failed with this module's own class. The value may be anything, so nothing is read. */
-function borrowsCode(error: unknown): boolean {
-	try {
-		return error instanceof SharingAuditReadError;
-	} catch {
-		return false;
-	}
-}
-
 const readers = new WeakMap<object, SharingAuditReader>();
 
-/** First-party adapters only, at construction. The source's type and scan are read once, here. */
+/** First-party adapters only, at construction. What the source says is read once, here. */
 export function registerSharingAuditReader(adapter: object, source: AuditRowSource): void {
+	if (adapter === null || typeof adapter !== "object")
+		throw new TypeError("Invalid Sharing audit reader adapter");
 	if (readers.has(adapter)) throw new TypeError("Sharing audit reader already registered");
-	const { resourceType, scan } = source;
-	if (!storableId(resourceType) || typeof scan !== "function")
+	const { resourceType, precision = "microsecond", scan } = source;
+	if (
+		!storableId(resourceType) ||
+		(precision !== "microsecond" && precision !== "millisecond") ||
+		typeof scan !== "function"
+	)
 		throw new TypeError("Invalid Sharing audit row source");
+	const served: Served = Object.freeze({ resourceType, precision });
 	readers.set(
 		adapter,
 		Object.freeze({
 			resourceType,
 			async read(input: AuditReadRequest) {
-				const request = captureRequest(input, resourceType);
+				const request = captureRequest(input, served);
 				let scanned: unknown;
 				try {
-					scanned = await scan.call(source, request);
+					const answer: unknown = Reflect.apply(scan, source, [request]);
+					// Awaiting a proxy would already run its code.
+					if (types.isProxy(answer)) throw brokenContract();
+					scanned = await answer;
 				} catch (error) {
 					// The codes are this module's findings; a scan cannot speak with them.
-					if (borrowsCode(error)) throw brokenContract();
+					if (isSharingAuditReadError(error)) throw brokenContract();
 					throw error;
 				}
-				return buildPage(resourceType, request, scanned);
+				try {
+					return await buildPage(served, request, scanned);
+				} catch (error) {
+					throw isSharingAuditReadError(error) ? error : brokenContract();
+				}
 			},
 		}),
 	);

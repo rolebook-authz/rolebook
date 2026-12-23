@@ -669,6 +669,7 @@ export {
 	type AuditReadRow,
 	type AuditRowScan,
 	type AuditRowSource,
+	isSharingAuditReadError,
 	registerSharingAuditReader,
 	SharingAuditReadError,
 	type SharingAuditReader,

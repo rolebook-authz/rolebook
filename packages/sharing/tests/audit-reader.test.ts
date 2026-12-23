@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
 	accessChangeDeliveryId,
 	createHmacInvitationTokens,
@@ -11,6 +11,7 @@ import {
 	type AuditRowScan,
 	getStaticTransactionRuntime,
 	getVersionedTransactionRuntime,
+	isSharingAuditReadError,
 	registerSharingAuditReader,
 	SharingAuditReadError,
 	sharingAuditReader,
@@ -100,11 +101,14 @@ describe("registration", () => {
 			{ resourceType: "project" },
 			{ resourceType: "project", scan: null },
 			{ resourceType: "project", scan: {} },
+			{ resourceType: "project", scan, precision: "second" },
+			{ resourceType: "project", scan, precision: null },
 			null,
 		])
 			expect(() => registerSharingAuditReader(adapter, source as never)).toThrow(TypeError);
 		expect(sharingAuditReader(adapter)).toBeUndefined();
-		for (const target of [null, undefined, "adapter"])
+		// Lookup answers only for objects, so nothing else may be registered.
+		for (const target of [null, undefined, "adapter", () => undefined])
 			expect(() =>
 				registerSharingAuditReader(target as never, { resourceType: "project", scan }),
 			).toThrow(TypeError);
@@ -121,6 +125,10 @@ describe("registration", () => {
 				reads.push("resourceType");
 				return "project";
 			},
+			get precision() {
+				reads.push("precision");
+				return "microsecond" as const;
+			},
 			get scan() {
 				reads.push("scan");
 				return async function (this: { rows: readonly StoredAuditRow[] }) {
@@ -132,7 +140,7 @@ describe("registration", () => {
 		const reader = sharingAuditReader(adapter);
 		for (let index = 0; index < 2; index += 1)
 			expect((await reader?.read(request))?.rows).toHaveLength(1);
-		expect(reads.sort()).toEqual(["resourceType", "scan"]);
+		expect(reads.sort()).toEqual(["precision", "resourceType", "scan"]);
 	});
 
 	test("the memory adapter has none", () => {
@@ -256,6 +264,74 @@ describe("the request a source receives", () => {
 	});
 });
 
+describe("a request the reader refuses unread", () => {
+	const after = { occurredAt: instant, resourceId: "project_1", eventId: "event_1" };
+
+	test("a proxy, which could hide its own filter", async () => {
+		const filtered = { ...request, resourceId: "project_1", after };
+		const hiding = (key: string): ProxyHandler<typeof filtered> => ({
+			ownKeys: (target) => Reflect.ownKeys(target).filter((own) => own !== key),
+		});
+		const { seen, reader } = lab([row()]);
+		for (const input of [
+			new Proxy(filtered, {}),
+			new Proxy(filtered, hiding("resourceId")),
+			new Proxy(filtered, hiding("after")),
+			{ ...filtered, range: new Proxy(request.range, {}) },
+			{ ...filtered, after: new Proxy(after, {}) },
+		])
+			await expect(reader.read(input)).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+		expect(seen).toEqual([]);
+	});
+
+	test("a limit with no room for the extra row", async () => {
+		const { seen, code, read } = lab();
+		expect(await code({ limit: Number.MAX_SAFE_INTEGER })).toBe("INVALID_REQUEST");
+		expect(seen).toEqual([]);
+		await read({ limit: Number.MAX_SAFE_INTEGER - 1 });
+		expect(seen).toHaveLength(1);
+	});
+
+	test("a position outside the request's own range", async () => {
+		const { seen, code, read } = lab();
+		const at = (occurredAt: string) => ({ after: { ...after, occurredAt } });
+		for (const order of ["asc", "desc"] as const) {
+			for (const occurredAt of [
+				"2025-12-31T23:59:59.999999Z",
+				"2026-02-01T00:00:00.000000Z",
+				"2026-02-01T00:00:00.000001Z",
+			])
+				expect(await code({ order, ...at(occurredAt) })).toBe("INVALID_REQUEST");
+			// No page of an empty range has a position.
+			const range = { from: instant, to: instant };
+			expect(await code({ order, range, after })).toBe("INVALID_REQUEST");
+		}
+		expect(seen).toEqual([]);
+		await read(at("2026-01-01T00:00:00.000000Z"));
+		await read(at("2026-01-31T23:59:59.999999Z"));
+		expect(seen).toHaveLength(2);
+	});
+
+	test("a position finer than a store of milliseconds, whose rows cannot be finer either", async () => {
+		const adapter = {};
+		const coarse = "2026-01-02T03:04:05.123000Z";
+		let rows = [row({ occurredAt: coarse })];
+		registerSharingAuditReader(adapter, {
+			resourceType: "project",
+			precision: "millisecond",
+			scan: async () => rows,
+		});
+		const reader = sharingAuditReader(adapter);
+		const read = (values: Partial<AuditReadRequest>) => reader?.read({ ...request, ...values });
+		await expect(read({ after })).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+		const page = await read({ after: { ...after, occurredAt: coarse, eventId: "event_0" } });
+		expect(page?.rows).toHaveLength(1);
+		// Its position could not be read from again.
+		rows = [row()];
+		await expect(read({})).rejects.toMatchObject({ code: "READER_CONTRACT" });
+	});
+});
+
 describe("a source that breaks its contract fails the page", () => {
 	const cases: Readonly<Record<string, readonly StoredAuditRow[]>> = {
 		"another tenant's row": [row({ tenantId: "Tenant_a" })],
@@ -298,6 +374,61 @@ describe("a source that breaks its contract fails the page", () => {
 				next,
 				"READER_CONTRACT",
 			]);
+	});
+
+	test("any row for an empty range, whether or not it decodes", async () => {
+		const range = { from: instant, to: instant };
+		for (const values of [{}, { occurredAt: null }, { occurredAt: "infinity" }, { actorId: "" }])
+			expect(await lab([row(values)]).code({ range })).toBe("READER_CONTRACT");
+		expect(await lab([]).read({ range })).toEqual({ rows: [], next: null, exhausted: true });
+	});
+
+	test("a proxied array, whatever length it reports", async () => {
+		const rows = [row(), row({ tenantId: "tenant_b", eventId: "event_2" })];
+		const reporting = (length: number) =>
+			new Proxy(rows, {
+				getOwnPropertyDescriptor: (target, key) =>
+					key === "length"
+						? { value: length, writable: true, enumerable: false, configurable: false }
+						: Reflect.getOwnPropertyDescriptor(target, key),
+				get: (target, key) => (key === "length" ? length : Reflect.get(target, key)),
+			});
+		for (const scanned of [new Proxy([row()], {}), ...[1, 0, -1, 0.5].map(reporting)])
+			expect(await lab(scanned).code()).toBe("READER_CONTRACT");
+	});
+
+	test("a proxy in place of the scan's promise, without running its code", async () => {
+		let traps = 0;
+		const adapter = {};
+		const hostile = new Proxy([row()], {
+			get() {
+				traps += 1;
+				throw new Error("sentinel");
+			},
+		});
+		registerSharingAuditReader(adapter, {
+			resourceType: "project",
+			scan: () => hostile as never,
+		});
+		await expect(sharingAuditReader(adapter)?.read(request)).rejects.toMatchObject({
+			code: "READER_CONTRACT",
+		});
+		expect(traps).toBe(0);
+	});
+
+	test("a resource type that changes between reads", async () => {
+		const answers = ["document", "project"];
+		const changing = new Proxy(
+			{ ...row(), resourceType: "project" },
+			{
+				getOwnPropertyDescriptor: (target, key) =>
+					key === "resourceType"
+						? { value: answers.shift(), writable: true, enumerable: true, configurable: true }
+						: Reflect.getOwnPropertyDescriptor(target, key),
+			},
+		);
+		expect(await lab([changing]).code()).toBe("READER_CONTRACT");
+		expect(answers).toEqual(["project"]);
 	});
 
 	test("another resource's row under a filter, on the page or past it", async () => {
@@ -450,6 +581,83 @@ describe("what a scan throws or rejects with", () => {
 				expect((error as Error).cause).toBeUndefined();
 			}
 	});
+
+	test("cannot disown an error of this module's class either", async () => {
+		class Derived extends SharingAuditReadError {}
+		const disowned = Object.setPrototypeOf(new SharingAuditReadError("INVALID_REQUEST"), null);
+		for (const how of ways)
+			for (const borrowed of [new Derived("INVALID_REQUEST"), disowned]) {
+				const { reason: error } = await received(borrowed, how);
+				expect(Object.is(error, borrowed)).toBe(false);
+				expect(error).toMatchObject({ code: "READER_CONTRACT" });
+			}
+	});
+
+	test("is this module's error only when its constructor ran, whatever it claims", async () => {
+		const traps: string[] = [];
+		const trapping = (target: object, own: ProxyHandler<object> = {}) =>
+			new Proxy(
+				target,
+				new Proxy(own, {
+					get(handler, trap) {
+						traps.push(String(trap));
+						return Reflect.get(handler, trap);
+					},
+				}),
+			);
+		const prototypes: object[] = [Object.prototype, SharingAuditReadError.prototype];
+		const genuine = new SharingAuditReadError("INVALID_REQUEST");
+		const claims: readonly unknown[] = [
+			Object.create(SharingAuditReadError.prototype),
+			Object.create(SharingAuditReadError.prototype, { code: { value: "INVALID_REQUEST" } }),
+			trapping({}),
+			trapping({}, { getPrototypeOf: () => prototypes.shift() ?? null }),
+			trapping(genuine),
+		];
+		for (const how of ways)
+			for (const claim of claims) {
+				const { reason } = await received(claim, how);
+				expect(Object.is(reason, claim)).toBe(true);
+				expect(reason instanceof SharingAuditReadError).toBe(false);
+				expect(isSharingAuditReadError(reason)).toBe(false);
+			}
+		expect(traps).toEqual([]);
+		expect(prototypes).toHaveLength(2);
+		for (const value of [undefined, null, "text", 1, Symbol("s"), () => undefined])
+			expect(isSharingAuditReadError(value)).toBe(false);
+		expect(isSharingAuditReadError(genuine) && genuine instanceof SharingAuditReadError).toBe(true);
+	});
+
+	test("does not include what surrounds the call", async () => {
+		const scan = async () => [row()];
+		for (const key of ["call", "apply", "bind"])
+			Object.defineProperty(scan, key, {
+				get() {
+					throw new Error("sentinel");
+				},
+			});
+		const adapter = {};
+		registerSharingAuditReader(adapter, { resourceType: "project", scan });
+		expect((await sharingAuditReader(adapter)?.read(request))?.rows).toHaveLength(1);
+	});
+
+	test("does not include a failure after the scan has answered", async () => {
+		for (const failure of [new Error("sentinel"), new SharingAuditReadError("INVALID_REQUEST")]) {
+			const digest = spyOn(globalThis.crypto.subtle, "digest").mockRejectedValue(failure);
+			try {
+				const error = await lab([row()])
+					.read()
+					.catch((reason: unknown) => reason);
+				expect(digest).toHaveBeenCalled();
+				expect(Object.is(error, failure)).toBe(false);
+				expect(error).toMatchObject({ code: "READER_CONTRACT" });
+				expect((error as Error).cause).toBeUndefined();
+				expect(JSON.stringify([error, (error as Error).message])).not.toContain("sentinel");
+			} finally {
+				digest.mockRestore();
+			}
+		}
+	});
 });
 
 describe("a page", () => {
@@ -470,9 +678,7 @@ describe("a page", () => {
 		});
 		const page = await lab([counted]).read({ resourceId: "project_1" });
 		expect(page.rows[0]?.event.subject).toEqual({ type: "user", id: "viewer" });
-		// The type is asked for twice, whether it is there and what it is; it is no conflict.
-		const once = reads.filter((key) => key !== "resourceType");
-		expect(once.sort()).toEqual(Object.keys(row()).sort());
+		expect(reads.sort()).toEqual(Object.keys(columns).sort());
 	});
 
 	test("drops a column the projection does not name, and freezes what it releases", async () => {
