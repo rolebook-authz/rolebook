@@ -1,0 +1,297 @@
+---
+title: Better-T-Stack
+description: Add typed RBAC, ABAC, field-level checks and explained denials to a Better-T-Stack app using @rolebook/better-auth/core.
+---
+
+This recipe adds Rolebook Core authorization to a [Better-T-Stack](https://www.better-t-stack.dev)
+monorepo using [`@rolebook/better-auth/core`](/docs/better-auth#core-binding-without-sharing). It
+was verified on a freshly generated `create-better-t-stack@3.49.7` project with Hono, Better Auth
+`1.7.30` and Drizzle `1.0.0-rc.6`.
+
+`@rolebook/better-auth/core` is database-adapter-independent: it reads only Better Auth's
+authoritative `getSession` and `getActiveMember` APIs, adds zero Rolebook tables, and works without
+changing your generated database driver (`drizzle-orm/neon-http`, `drizzle-orm/libsql`, Drizzle
+`relations-v2`, or Prisma).
+
+<Callout title="Two generated-template details to know upfront">
+  - **Hono 5:** `create-better-t-stack` installs `hono` 5 (`^5.0.3`), while
+    `@rolebook/core/middleware/hono` targets Hono 4 (`>=4.12.34 <5`). Pass `c.req.raw` directly to
+    `getBinding()` and `authorizer.bind(input)` in your route handlers as shown below so your app
+    needs no middleware peer mismatch.
+  - **Core-only on Neon HTTP:** Better-T-Stack's Neon template uses `drizzle-orm/neon-http`
+    (`@neondatabase/serverless`), which works with this Core recipe as-is. If you later adopt
+    [Rolebook Sharing](/docs/better-auth#set-up-on-postgresql) on Neon, switch `packages/db` to
+    `pg.Pool` (`drizzle-orm/node-postgres`) as described in
+    [Neon and managed PostgreSQL](/docs/sharing-postgres/managed-postgres).
+</Callout>
+
+## 1. Install Rolebook in `apps/server`
+
+<InstallNote>
+  Install `@rolebook/core` and `@rolebook/better-auth`. The npm package named `rolebook` is an
+  unrelated project, so do not install it.
+</InstallNote>
+
+```sh
+cd apps/server
+bun add @rolebook/core @rolebook/better-auth
+```
+
+## 2. Enable Better Auth's `organization()` plugin
+
+In `packages/auth/src/index.ts`, add `organization()` to your Better Auth `plugins` array:
+
+```ts
+import { betterAuth, type BetterAuthOptions } from "better-auth";
+import { organization } from "better-auth/plugins";
+
+export function createAuth(database: BetterAuthOptions["database"]) {
+  return betterAuth({
+    database,
+    emailAndPassword: { enabled: true },
+    plugins: [organization()],
+  });
+}
+```
+
+Then regenerate Better Auth's schema and push the new organization tables (`organization`,
+`member`, `invitation`, and `session.activeOrganizationId`):
+
+```sh
+bun run auth:generate
+bun run db:push
+```
+
+After a user creates an organization or accepts an invitation, call
+`POST /api/auth/organization/set-active` so the session has an active organization before calling
+protected routes.
+
+## 3. Add a tenant-scoped table and Drizzle queries
+
+In `packages/db/src/schema/document.ts`, define an application resource table with an
+`organization_id` column and export it from `packages/db/src/schema/index.ts`. In
+`packages/db/src/documents.ts`, keep every lookup and update scoped by `(organizationId, id)`:
+
+```ts
+import { and, eq } from "drizzle-orm";
+import { sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+export const document = sqliteTable("document", {
+  id: text("id").primaryKey(),
+  organizationId: text("organization_id").notNull(),
+  authorId: text("author_id").notNull(),
+  title: text("title").notNull(),
+  billingStatus: text("billing_status").notNull().default("draft"),
+});
+
+export type DocumentRow = typeof document.$inferSelect;
+
+export async function findDocument(
+  db: { select: () => { from: (t: typeof document) => { where: (w: unknown) => { limit: (n: number) => Promise<DocumentRow[]> } } } },
+  organizationId: string,
+  documentId: string,
+): Promise<DocumentRow | undefined> {
+  const rows = await db
+    .select()
+    .from(document)
+    .where(and(eq(document.organizationId, organizationId), eq(document.id, documentId)))
+    .limit(1);
+  return rows[0];
+}
+```
+
+When a Core decision depends on a mutable row fact such as `authorId`, re-assert that fact in the
+SQL `WHERE` clause (for example `and(eq(document.organizationId, orgId), eq(document.id, docId), eq(document.authorId, expectedAuthorId))`)
+so a concurrent ownership change cannot slip between `check()` and `UPDATE`.
+
+## 4. Define the policy and Better Auth Core binding
+
+Create `apps/server/src/authz.ts`. Here:
+
+- `workspace_admin` (`owner` and `admin` in Better Auth) can read and update any document field,
+  including `billingStatus`.
+- `workspace_member` (`member` in Better Auth) can read any document in the active organization,
+  and can update only the `title` field on documents they authored (`resource.authorId === subject.id`).
+
+```ts group=bts prelude=better-auth-core
+import { createBetterAuthCoreBinding } from "@rolebook/better-auth/core";
+import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
+
+export const policy = definePolicy({
+  version: "1",
+  resources: {
+    workspace: { actions: ["read", "manage"] },
+    document: { parent: "workspace", actions: ["read", "update"] },
+  },
+  roles: {
+    workspace_admin: {
+      scope: "workspace",
+      rules: [
+        { effect: "allow", permission: "workspace:*" },
+        { effect: "allow", permission: "document:*" },
+      ],
+    },
+    workspace_member: {
+      scope: "workspace",
+      rules: [
+        { effect: "allow", permission: "workspace:read" },
+        { effect: "allow", permission: "document:read" },
+        {
+          effect: "allow",
+          permission: "document:update",
+          fields: ["title"],
+          where: { fact: "resource.authorId", operator: "equals", value: { fact: "subject.id" } },
+        },
+      ],
+    },
+  },
+});
+
+export const authorizer = createAuthorizer(policy);
+
+export const getBinding = createBetterAuthCoreBinding({
+  auth,
+  roleMap: {
+    owner: "workspace_admin",
+    admin: "workspace_admin",
+    member: "workspace_member",
+  },
+});
+
+export function toTrustedDocument(row: {
+  readonly id: string;
+  readonly organizationId: string;
+  readonly authorId: string;
+}) {
+  return trustedResource(
+    { type: "document", id: row.id },
+    [{ type: "workspace", id: row.organizationId }],
+    { authorId: row.authorId },
+  );
+}
+```
+
+## 5. Guard Hono routes with explained denials and field checks
+
+In `apps/server/src/index.ts`, authorize the workspace first (returning `404` for a foreign
+organization so callers cannot probe IDs), load the real database row, and check permissions and
+fields before writing:
+
+```ts group=bts
+import { Hono } from "hono";
+
+const app = new Hono();
+
+async function authorizeWorkspace(request: Request, organizationId: string) {
+  const input = await getBinding(request);
+  if (input === undefined) return { error: new Response("Unauthenticated", { status: 401 }) };
+
+  const authorization = authorizer.bind(input);
+  const workspace = trustedResource({ type: "workspace", id: organizationId }, [], {});
+  if (!authorization.check({ permission: "workspace:read", resource: workspace }).allowed) {
+    return { error: new Response("Not found", { status: 404 }) };
+  }
+  return { input, authorization };
+}
+
+app.get("/orgs/:orgId/documents/:docId", async (c) => {
+  const orgId = c.req.param("orgId");
+  const docId = c.req.param("docId");
+  const gate = await authorizeWorkspace(c.req.raw, orgId);
+  if ("error" in gate) return gate.error;
+
+  const row = await findDocument({ organizationId: orgId, id: docId });
+  if (!row) return c.text("Not found", 404);
+
+  const decision = gate.authorization.check({
+    permission: "document:read",
+    resource: toTrustedDocument(row),
+  });
+  if (!decision.allowed) return c.text("Forbidden", 403);
+  return c.json(row);
+});
+
+app.patch("/orgs/:orgId/documents/:docId/title", async (c) => {
+  const orgId = c.req.param("orgId");
+  const docId = c.req.param("docId");
+  const gate = await authorizeWorkspace(c.req.raw, orgId);
+  if ("error" in gate) return gate.error;
+
+  const row = await findDocument({ organizationId: orgId, id: docId });
+  if (!row) return c.text("Not found", 404);
+
+  const resource = toTrustedDocument(row);
+  const decision = gate.authorization.check({
+    permission: "document:update",
+    resource,
+    field: "title",
+  });
+  if (!decision.allowed) {
+    // Log the full trace on the server; return a generic 403 to the client.
+    const explanation = gate.authorization.explain({
+      permission: "document:update",
+      resource,
+      field: "title",
+    });
+    console.info("denied document:update#title", decision.code, explanation.trace);
+    return c.json({ error: "Forbidden" }, 403);
+  }
+
+  // Persist the title update with (organizationId, id) and, for non-admins, authorId in WHERE.
+  return c.json({ ok: true });
+});
+
+app.patch("/orgs/:orgId/documents/:docId/billing-status", async (c) => {
+  const orgId = c.req.param("orgId");
+  const docId = c.req.param("docId");
+  const gate = await authorizeWorkspace(c.req.raw, orgId);
+  if ("error" in gate) return gate.error;
+
+  const row = await findDocument({ organizationId: orgId, id: docId });
+  if (!row) return c.text("Not found", 404);
+
+  const resource = toTrustedDocument(row);
+  const decision = gate.authorization.check({
+    permission: "document:update",
+    resource,
+    field: "billingStatus",
+  });
+  if (!decision.allowed) {
+    const explanation = gate.authorization.explain({
+      permission: "document:update",
+      resource,
+      field: "billingStatus",
+    });
+    console.info("denied document:update#billingStatus", decision.code, explanation.trace);
+    return c.json({ error: "Forbidden" }, 403);
+  }
+
+  // Persist the billingStatus update scoped by (organizationId, id).
+  return c.json({ ok: true });
+});
+
+export default app;
+```
+
+## Expected outcomes
+
+With Alice as an organization `owner` (`workspace_admin`) and Bob as a `member`
+(`workspace_member`) in organization `acme`, where `doc_1` is authored by Alice and `doc_2` is
+authored by Bob:
+
+| Request | Caller | Status | Why |
+| --- | --- | --- | --- |
+| `GET /orgs/acme/documents/doc_1` | Signed out | `401` | `getBinding()` returned `undefined` |
+| `GET /orgs/other/documents/doc_1` | Bob | `404` | `workspace:read` denied before any document lookup |
+| `GET /orgs/acme/documents/doc_1` | Bob | `200` | `workspace_member` grants `document:read` |
+| `PATCH /orgs/acme/documents/doc_1/title` | Bob | `403` | `NOT_GRANTED`: `resource.authorId` condition failed (`explain()` shows the unmatched rule) |
+| `PATCH /orgs/acme/documents/doc_2/title` | Bob | `200` | `workspace_member` grants `document:update` on `title` when `authorId === subject.id` |
+| `PATCH /orgs/acme/documents/doc_2/billing-status` | Bob | `403` | `NOT_GRANTED`: `billingStatus` is not in `workspace_member`'s allowed `fields` |
+| `PATCH /orgs/acme/documents/doc_2/billing-status` | Alice | `200` | `workspace_admin` grants `document:*` across all fields |
+
+## Growing into per-resource Sharing
+
+This recipe covers organization-wide RBAC, attribute conditions and field-level checks with zero
+extra tables. When you need per-document sharing, invitations, or write-time transactional
+enforcement, see the [Better Auth plugin guide](/docs/better-auth#set-up-on-postgresql) and
+[Neon and managed PostgreSQL](/docs/sharing-postgres/managed-postgres).
