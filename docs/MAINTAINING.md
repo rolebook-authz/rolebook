@@ -145,10 +145,12 @@ both checks.
 
 Pull requests and merge groups run a subset that `.github/ci/affected.mjs` selects from the changed
 paths with `.github/ci/affected.json`. A change under `.github/` runs everything. The selection, the
-task graph and the CI Gate have their own tests, which CI runs before it selects anything:
+task graph, the CI Gate and the [release hold](#release-hold) have their own tests, which CI runs before
+it selects anything:
 
 ```bash
-node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs
+node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs \
+  .github/ci/queue-hold.test.mjs
 ```
 
 The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits for has exactly the result
@@ -583,6 +585,96 @@ from a policy document.
 Build from a clean `dist` before debugging a stale declaration. Do not point Node at `src/` with
 a custom resolver. Coverage thresholds use the pinned Bun; another Bun version counts lines
 differently.
+
+## Merge queue
+
+This section applies once the queue on `main` is enabled. Until then pull requests merge directly, and
+`MERGE_QUEUE_HOLD` has no effect.
+
+For each pull request the queue creates a merge commit on top of `main`, or on top of the entry ahead,
+and starts `ci.yml` on it. [Clone to green](#clone-to-green) describes what a merge group checks.
+
+### Queue settings
+
+The `Protect main` ruleset holds these settings:
+
+| Setting | Value | Reason |
+| --- | --- | --- |
+| Merge method | `MERGE` | CI compares the merge commit with its first parent and refuses a commit without two parents. Squash and rebase would fail every group. |
+| Grouping strategy | `ALLGREEN` | Each entry is checked only for its own change, so each one has to pass. With `HEADGREEN` the checks of the last entry would count for the ones before it. |
+| Build concurrency | 2 | When an entry fails, the ones behind it are rebuilt and their old runs keep going. Two entries can leave three wide runs alive, and three can leave five. |
+| Merge limits | 1 to 5 entries, waiting at most 5 minutes | One entry is enough to merge. |
+| Check timeout | 120 minutes | The longest chain of job limits is 110 minutes. The rest is for waiting on runners. |
+| Required checks | **Affected checks** and **CI Gate**, only from GitHub Actions (app `15368`) | Without a source, any app or writer could report a check with that name. |
+| Up-to-date branches | not required | The queue tests the merge itself. |
+
+### Release hold
+
+While a [release is promoted](./RELEASING.md#coordinate-a-release), only its release record may land on
+`main`. The repository variable `MERGE_QUEUE_HOLD` enforces that on every merge group:
+
+| Value | Merge groups |
+| --- | --- |
+| `open` | allowed |
+| `all` | refused |
+| `record:<base>:<head>` | refused, except the merge of the single commit `<head>` directly onto `<base>`. Both are full lowercase commit SHAs. |
+| unset, empty or anything else | refused |
+
+- One named release owner per promotion sets the hold, authorizes the record and sets `open` at the end.
+  Nobody else changes the variable, and neither do automated sessions. A hold does not expire. Only the
+  maintainer clears a stale one, after checking that no promotion is active.
+- The hold does not stop a group whose **Affected checks** job already passed that step. Set it to
+  `all` and wait for the queue to empty before a promotion starts.
+- A build concurrency of 0 does not replace the hold. Waiting entries are then never built, so they are
+  never refused and the queue does not empty.
+- Once the record has merged, no other commit can match its value, so the value can stay until the
+  promotion ends.
+- The hold prevents accidents. It is not a security boundary: anyone with write access can change the
+  variable, and a pull request can change the workflow that reads it.
+
+A refused group fails **Affected checks** at the step **Check the merge queue hold**. The selected jobs
+are skipped, the **CI Gate** fails and the pull request leaves the queue. Nothing is wrong with the pull
+request. Queue it again once `gh variable get MERGE_QUEUE_HOLD -R rolebook-authz/rolebook` prints `open`.
+The step prints the hold, the commit with its parents and the event's values. If the variable is unset or
+has another value, the error lists the valid ones.
+
+### Turn the queue on
+
+1. Confirm that no promotion is active and that the settings above were rehearsed in a disposable
+   repository. Stop all merging and disable auto-merge on every pull request that has it.
+2. Run `gh variable set MERGE_QUEUE_HOLD --body open -R rolebook-authz/rolebook` and read it back.
+3. Save the current ruleset. Prepare one update body with the queue and one without it, each with only
+   `name`, `target`, `enforcement`, `conditions`, `rules` and `bypass_actors`. Keep them, and a copy of
+   these instructions, outside the checkout.
+4. Apply the body with the queue. Read the ruleset back and compare every setting, including the empty
+   bypass list and the unchanged review, deletion and force-push rules.
+5. Queue one harmless pull request. In its merge group run, **Affected checks** must log the hold
+   `open` and the merge group, **Check changesets** must run and the **CI Gate** must pass. The merge
+   commit's parents must be the previous tip of `main` and the pull request's head.
+6. Queue two pull requests that touch different components. The base of the second group must be the
+   commit of the first.
+7. Before the first release, use the release command's own token to read the ruleset, the queue and the
+   variable, to queue a harmless pull request, to remove it and to queue it again.
+
+### Turn the queue off
+
+1. If a release record is queued, resolve it first. Let it land and finish the promotion, or remove it
+   and confirm that it is gone. Do not change its `record:` value while it is queued.
+2. Set the hold to `all` and disable auto-merge on every pull request that has it. Without a queue, such
+   a pull request merges directly.
+3. Wait for the queue to empty. If build concurrency is 0, restore 2 or remove each entry by hand.
+4. Compare the live ruleset with the saved one and keep unrelated edits. Apply the body without the
+   queue, which must require up-to-date branches again, and read it back.
+5. Confirm that a pull request behind `main` is blocked.
+6. Set the hold to `open` and announce that merging is direct again. The workflow can stay as it is.
+
+### What to watch
+
+- **Waiting for runners.** It counts toward the check timeout, and an entry that times out is removed
+  without being at fault.
+- **Required checks that never report.** The entry waits until the timeout.
+- **A hold that stays set** after a promotion.
+- **Repeated rebuilds** behind an entry that fails.
 
 ## Grouped GitHub Action SHA updates
 

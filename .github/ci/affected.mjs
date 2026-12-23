@@ -139,7 +139,7 @@ export function select(paths, policy, manifests) {
 }
 
 /** The SHA of a commit, followed by the SHAs of its parents. */
-function withParents(revision, cwd) {
+export function withParents(revision, cwd) {
 	const args = ["rev-list", "--parents", "-n", "1", revision, "--"];
 	return execFileSync("git", args, { cwd }).toString().trim().split(" ");
 }

@@ -50,6 +50,12 @@ jobs:
       with:
         fetch-depth: 0
         persist-credentials: false
+    # Before the selection, so that a refused group starts no other work.
+    - name: Check the merge queue hold
+      if: ${{ github.event_name == 'merge_group' }}
+      env:
+        HOLD: ${{ vars.MERGE_QUEUE_HOLD }}
+      run: node .github/ci/queue-hold.mjs
     - name: Test and select affected checks
       id: scope
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -61,6 +67,7 @@ jobs:
           execFileSync(process.execPath, ['--test', '.github/ci/affected.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['--test', '.github/ci/workspace-graph.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['--test', '.github/ci/gate.test.mjs'], {stdio: 'inherit'});
+          execFileSync(process.execPath, ['--test', '.github/ci/queue-hold.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['.github/ci/affected.mjs'], {stdio: 'inherit'});
   verify-core:
     name: Verify core and packages
