@@ -163,7 +163,10 @@ export function malformedLengths<T>(rows: readonly T[]): readonly {
 	];
 	return lengths.map(([name, make]) => {
 		let coerced = 0;
-		const length = make(() => (coerced += 1));
+		const length = make(() => {
+			coerced += 1;
+			return coerced;
+		});
 		const reads: PropertyKey[] = [];
 		return {
 			name,
