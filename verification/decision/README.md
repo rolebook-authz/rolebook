@@ -128,7 +128,7 @@ reads only `ROLEBOOK_Z3`, never `PATH`, so a Z3 from a package manager is refuse
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | every obligation passed |
+| 0 | all 31 obligations passed and all three mutants were replayed |
 | 1 | an obligation, the manifest or the solver failed its check |
 | 2 | the proof did not run: `ROLEBOOK_Z3` is missing or relative, or the platform has no pin |
 
@@ -138,8 +138,9 @@ proof on every pull request and full CI run, and the CI Gate requires it to succ
 Each file runs twice, with a 30 second limit and at most 1 MiB of output per stream: once with
 the solver checking its own proof steps, once without. Anything but the expected answers fails,
 including a warning, `unsupported`, `unknown` or an extra line. For a mutant, a third request asks for
-the counterexample, which is replayed through Core. If a claim has a counterexample, the run fails and
-saves the file and the model in a new temporary directory. Reduce it to a regression test before
+the counterexample, which is replayed through Core. If the two runs answer differently, the run fails and
+reports the disagreement. If the plain run finds a counterexample to a claim, the run fails and saves
+the file and the model in a new temporary directory. Reduce it to a regression test before
 changing anything else. Never change an expected answer to match Core.
 
 ## Reading the evidence
@@ -149,7 +150,8 @@ These are separate results, and none replaces another:
 - **Solver verdicts and self-check statistics.** The self-check is Z3 checking Z3, on this algebra
   only. It is not an independently validated proof, and it says nothing about emitted code.
 - **Enumeration.** `run.test.ts` evaluates every file over every assignment without the solver, and
-  compares every copy of a table with the cells above.
+  compares every copy of a condition table with the cells above and every copy of the decision table
+  with 18 handwritten cells.
 - **Correspondence.** `tests/v4-decision-proof.test.ts` compares Core with the 30 cells, all 27
   triples per connective and all 259 rule lists of up to three rules.
 
@@ -159,6 +161,7 @@ correspondence tests in any case.
 
 ## Change it
 
-Add a file and its manifest entry together, and add the name to the list in `run.test.ts`. To move to
-another Z3 release, replace the version text and every hash in `manifest.json` with values from the
+Add a file and its manifest entry together, and add the name and kind to the required list in `run.ts`
+and to the separate list in `run.test.ts`. The runner refuses a manifest that lists anything else. To
+move to another Z3 release, replace the version text and every hash in `manifest.json` with values from the
 official release, and review them as a dependency update.

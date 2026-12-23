@@ -15,10 +15,11 @@ import {
 } from "../../src/index";
 
 type Verdict = "sat" | "unsat";
+type Kind = "claim" | "witness" | "control" | "mutant";
 type Obligation = Readonly<{
 	name: string;
 	file: string;
-	kind: "claim" | "witness" | "control" | "mutant";
+	kind: Kind;
 	expect: readonly Verdict[];
 	inputs?: readonly string[];
 }>;
@@ -56,13 +57,51 @@ const DEADLINE_MS = 30_000;
 const STREAM_LIMIT = 1024 * 1024;
 const SELF_CHECK = ["sat.smt=true", "sat.smt.proof.check=true"];
 const PROOF_LINE = /^\(proofs(?: \+(?:tseitin|rup) [0-9]+)+\)$/;
-const EXPECT: Readonly<Record<Obligation["kind"], readonly Verdict[]>> = {
+const EXPECT: Readonly<Record<Kind, readonly Verdict[]>> = {
 	claim: ["sat", "unsat"],
 	witness: ["sat"],
 	control: ["unsat"],
 	mutant: ["sat"],
 };
 const RUP_CONTROL = "control.rup";
+/** The complete proof. A manifest that lists less, more or another kind is refused before any run. */
+const REQUIRED: Readonly<Record<string, Kind>> = {
+	"domain.valid": "claim",
+	"not.table": "claim",
+	"all.base": "claim",
+	"all.step": "claim",
+	"all.final": "claim",
+	"any.base": "claim",
+	"any.step": "claim",
+	"any.final": "claim",
+	"none.base": "claim",
+	"none.step": "claim",
+	"none.final": "claim",
+	"result.valid": "claim",
+	"rules.base": "claim",
+	"rules.step": "claim",
+	"rules.scan": "claim",
+	"rules.result-valid": "claim",
+	"rules.default-deny": "claim",
+	"rules.unknown-no-grant": "claim",
+	"rules.deny-monotone": "claim",
+	"subst.all": "claim",
+	"subst.any": "claim",
+	"subst.none": "claim",
+	"subst.not": "claim",
+	"subst.rule": "claim",
+	"witness.allowed": "witness",
+	"witness.explicit-deny": "witness",
+	"witness.not-granted": "witness",
+	[RUP_CONTROL]: "control",
+	"mutant.unknown-false": "mutant",
+	"mutant.unknown-allow": "mutant",
+	"mutant.allow-despite-deny": "mutant",
+};
+const REQUIRED_REPLAYS = 3;
+
+const sameLines = (a: readonly string[], b: readonly string[]): boolean =>
+	JSON.stringify(a) === JSON.stringify(b);
 
 // The synthetic fixture. A true, a false and an unknown condition, by table letter.
 type Value = "T" | "F" | "U";
@@ -164,14 +203,15 @@ function loadManifest(directory: string): Manifest {
 		if (names.has(name)) throw new Error(`the manifest lists ${name} twice`);
 		names.add(name);
 		if (file !== `${name}.smt2`) throw new Error(`${name} must use the file ${name}.smt2`);
-		if (!Object.hasOwn(EXPECT, kind) || expect.join() !== EXPECT[kind].join())
+		const required = Object.hasOwn(REQUIRED, name) ? REQUIRED[name] : undefined;
+		if (!required) throw new Error(`${name} is not a required obligation`);
+		if (kind !== required) throw new Error(`${name} must have the kind ${required}`);
+		if (!sameLines(expect, EXPECT[required]))
 			throw new Error(`${name} has the wrong expected responses for its kind`);
 		if (kind !== "control" && (!inputs || inputs.length === 0))
 			throw new Error(`${name} names no inputs`);
-		if (kind === "mutant" && !Object.hasOwn(REPLAYS, name))
-			throw new Error(`${name} has no replay`);
 	}
-	for (const name of [RUP_CONTROL, ...Object.keys(REPLAYS)])
+	for (const name of Object.keys(REQUIRED))
 		if (!names.has(name)) throw new Error(`the manifest does not list ${name}`);
 	const files = new Set(readdirSync(join(directory, "smt")));
 	for (const { file } of obligations)
@@ -191,27 +231,36 @@ function processFault(result: ExecResult): string | undefined {
 const firstLine = ({ stdout, stderr }: ExecResult): string =>
 	JSON.stringify((stderr.trim() || stdout.trim()).split("\n")[0]?.slice(0, 200) ?? "");
 
+const showLines = (lines: readonly string[]): string => JSON.stringify(lines).slice(0, 200);
+
 function outputLines(stdout: string): string[] {
 	const lines = stdout.split(/\r?\n/);
 	if (lines.at(-1) === "") lines.pop();
 	return lines;
 }
 
-type Verdicts = Readonly<{ verdicts: readonly string[]; statistics?: string; fault?: string }>;
+/** `processFault`: the process itself failed, so its output is not an answer. */
+type Verdicts = Readonly<{
+	verdicts: readonly string[];
+	statistics?: string;
+	processFault?: string;
+	fault?: string;
+}>;
 
 function readVerdicts(result: ExecResult, expected: readonly Verdict[], selfCheck: boolean) {
 	const lines = outputLines(result.stdout);
 	const statistics = selfCheck ? lines.filter((line) => PROOF_LINE.test(line)).at(-1) : undefined;
 	const verdicts = selfCheck ? lines.filter((line) => !PROOF_LINE.test(line)) : lines;
-	const wrong = JSON.stringify(verdicts) !== JSON.stringify(expected);
+	const broken = processFault(result);
 	const fault =
-		processFault(result) ??
-		(wrong
-			? `expected ${expected.join(" ")}, got ${JSON.stringify(verdicts).slice(0, 200)}`
-			: undefined);
+		broken ??
+		(sameLines(verdicts, expected)
+			? undefined
+			: `expected ${expected.join(" ")}, got ${showLines(verdicts)}`);
 	const read: Verdicts = {
 		verdicts,
 		...(statistics === undefined ? {} : { statistics }),
+		...(broken === undefined ? {} : { processFault: broken }),
 		...(fault === undefined ? {} : { fault }),
 	};
 	return read;
@@ -286,11 +335,16 @@ async function runObligation(
 		false,
 	);
 	if (plain.fault) reasons.push(`plain run: ${plain.fault}`);
+	if (!checked.processFault && !plain.processFault && !sameLines(checked.verdicts, plain.verdicts))
+		reasons.push(
+			`the two runs disagree: self-check ${showLines(checked.verdicts)}, plain ${showLines(plain.verdicts)}`,
+		);
 
 	let model: Model | undefined;
 	let replay: Replay | undefined;
 	try {
-		const counterexample = [checked, plain].some(({ verdicts }) => verdicts.join() === "sat,sat");
+		// The model request repeats the plain run, so only a clean plain `sat sat` promises a model.
+		const counterexample = !plain.processFault && sameLines(plain.verdicts, ["sat", "sat"]);
 		if (kind === "claim" && counterexample) {
 			model = await requestModel(z3, source, expect.length, inputs, exec);
 			reasons.push(`counterexample saved in ${saveCounterexample(name, source, model)}`);
@@ -369,7 +423,10 @@ export async function runDirectory(
 		console.log(
 			`\n${rows.length - failed} of ${rows.length} obligations passed, ${replayed} mutants replayed`,
 		);
-		return failed === 0 ? 0 : 1;
+		if (failed > 0) return 1;
+		if (replayed !== REQUIRED_REPLAYS)
+			return stop(1, `replayed ${replayed} of the ${REQUIRED_REPLAYS} required mutants`);
+		return 0;
 	} catch (error) {
 		return stop(1, error instanceof Error ? error.message : String(error));
 	}
@@ -398,15 +455,17 @@ async function readBounded(stream: ReadableStream<Uint8Array>, stop: () => void)
 }
 
 export const spawnExec: Exec = async (cmd, stdin, ms) => {
-	const started = performance.now();
 	const child = Bun.spawn([...cmd], {
 		stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
 		stdout: "pipe",
 		stderr: "pipe",
 		env: {},
-		timeout: ms,
-		killSignal: "SIGKILL",
 	});
+	let expired = false;
+	const deadline = setTimeout(() => {
+		expired = true;
+		child.kill("SIGKILL");
+	}, ms);
 	let overflow = false;
 	const stop = () => {
 		overflow = true;
@@ -415,14 +474,14 @@ export const spawnExec: Exec = async (cmd, stdin, ms) => {
 	const [stdout, stderr] = await Promise.all([
 		readBounded(child.stdout, stop),
 		readBounded(child.stderr, stop),
-	]);
-	await child.exited;
+		child.exited,
+	]).finally(() => clearTimeout(deadline));
 	return {
 		// An overflow is never a clean exit, even if the process ended before the kill arrived.
 		exitCode: overflow ? null : child.exitCode,
 		stdout,
 		stderr: overflow ? `output exceeded ${STREAM_LIMIT} bytes on one stream` : stderr,
-		timedOut: !overflow && child.signalCode === "SIGKILL" && performance.now() - started >= ms,
+		timedOut: expired && !overflow && child.signalCode === "SIGKILL",
 	};
 };
 

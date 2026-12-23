@@ -172,6 +172,40 @@ describe("committed obligations", () => {
 		expect(checked).toBe(23);
 	});
 
+	test("every decision table definition holds exactly the 18 specified cells", () => {
+		// The decision after one more rule: N NOT_GRANTED, D EXPLICIT_DENY, A ALLOWED. Each row is one
+		// previous decision, with the condition values F, U, T of an allow and then of a deny.
+		const cells = { N: "NNA NDD", D: "DDD DDD", A: "AAA ADD" };
+		const decisions = { N: [false, false], D: [false, true], A: [true, false] };
+		const values = { F: [false, true], U: [false, false], T: [true, false] };
+		const checked: string[] = [];
+		for (const { file } of committed.obligations) {
+			const { definitions } = enumerate(smt(file));
+			if (!definitions.has("next_t") && !definitions.has("next_f")) continue;
+			checked.push(file);
+			const actual = Object.values(decisions).map((previous) =>
+				[false, true]
+					.map((isDeny) =>
+						Object.values(values)
+							.map((value) => {
+								const args = [...previous, isDeny, ...value].map(String);
+								const t = evaluate(["next_t", ...args], {}, definitions);
+								const f = evaluate(["next_f", ...args], {}, definitions);
+								return t && f ? "?" : t ? "A" : f ? "D" : "N";
+							})
+							.join(""),
+					)
+					.join(" "),
+			);
+			expect([file, ...actual]).toEqual([file, ...Object.values(cells)]);
+		}
+		expect(checked).toEqual([
+			"rules.step.smt2",
+			"mutant.unknown-allow.smt2",
+			"mutant.allow-despite-deny.smt2",
+		]);
+	});
+
 	test("a wrong table cell, loop step, rule match or fixedness premise is detected", () => {
 		const answersAfter = (file: string, from: string, to: string) => {
 			const text = smt(file);
@@ -333,11 +367,20 @@ describe("runner", () => {
 		const list = () => manifest.obligations;
 		await expectFault(() => list().splice(0), "lists no obligations");
 		await expectFault(() => list().push(get(list()[0])), "lists domain.valid twice");
-		await expectFault(() => list().shift(), "unlisted files: domain.valid.smt2");
+		await expectFault(() => list().shift(), "does not list domain.valid");
 		await expectFault(() => list().pop(), "does not list mutant.allow-despite-deny");
-		await expectFault(() => {
-			get(list()[0]).expect = ["sat"];
-		}, "wrong expected responses");
+		for (const wrong of [["sat"], ["sat,unsat"], ["unsat", "sat"], ["sat", "unsat", "unsat"]])
+			await expectFault(() => {
+				get(list()[0]).expect = wrong;
+			}, "wrong expected responses");
+		await expectFault(
+			() => list().push({ name: "extra", file: "extra.smt2", kind: "witness", expect: ["sat"] }),
+			"extra is not a required obligation",
+		);
+		const extra = join(directory, "smt/extra.smt2");
+		writeFileSync(extra, "(check-sat)\n");
+		await expectFault(() => {}, "unlisted files: extra.smt2");
+		rmSync(extra);
 		await expectFault(() => {
 			get(list()[0]).file = "all.step.smt2";
 		}, "must use the file domain.valid.smt2");
@@ -348,6 +391,39 @@ describe("runner", () => {
 			() => rmSync(join(directory, "smt/all.step.smt2")),
 			"the listed file all.step.smt2 is missing",
 		);
+		expect(calls).toEqual([]);
+	});
+
+	test("dropping any obligation together with its file fails before any process", async () => {
+		const { exec, calls } = fakeSolver();
+		const all = manifest.obligations;
+		for (const { name, file } of all) {
+			manifest.obligations = all.filter((entry) => entry.name !== name);
+			rmSync(join(directory, "smt", file));
+			failed.mockClear();
+			expect(await runFixture(exec)).toBe(1);
+			expect(errors()).toContain(`does not list ${name}`);
+			copyFileSync(join(sources, "smt", file), join(directory, "smt", file));
+		}
+		expect(calls).toEqual([]);
+	});
+
+	test("listing any obligation as another kind fails before any process", async () => {
+		const { exec, calls } = fakeSolver();
+		// A mutant and a witness expect the same answer, so only the kind tells them apart.
+		for (const entry of manifest.obligations) {
+			const { kind, expect: expected } = entry;
+			for (const other of Object.keys(RESPONSES) as (keyof typeof RESPONSES)[]) {
+				if (other === kind) continue;
+				entry.kind = other;
+				entry.expect = RESPONSES[other].split(" ");
+				failed.mockClear();
+				expect(await runFixture(exec)).toBe(1);
+				expect(errors()).toContain(`${entry.name} must have the kind ${kind}`);
+			}
+			entry.kind = kind;
+			entry.expect = expected;
+		}
 		expect(calls).toEqual([]);
 	});
 
@@ -440,6 +516,65 @@ describe("runner", () => {
 		expect(calls.filter(({ mode, name }) => mode === "model" && name === "all.step")).toHaveLength(
 			1,
 		);
+		expect(errors()).not.toContain("disagree");
+	});
+
+	const STEP_MODEL = "((stop true)\n (seen false) (ct false)\n (cf true))";
+	const stepSolver = (checked: Reply, plain: Reply) =>
+		fakeSolver((mode, name) => {
+			if (name !== "all.step") return undefined;
+			return { checked, plain, model: { stdout: `sat\nsat\n${STEP_MODEL}\n` }, version: {} }[mode];
+		});
+	const stepRequests = ({ calls }: ReturnType<typeof fakeSolver>) =>
+		calls.filter(({ mode, name }) => mode === "model" && name === "all.step").length;
+
+	test("a counterexample in the self-check run alone is a disagreement without a model request", async () => {
+		const solver = stepSolver({ stdout: "sat\nsat\n" }, { stdout: "sat\nunsat\n" });
+		expect(await runFixture(solver.exec)).toBe(1);
+		expect(errors()).toContain(
+			'the two runs disagree: self-check ["sat","sat"], plain ["sat","unsat"]',
+		);
+		expect(errors()).not.toContain("model request");
+		expect(stepRequests(solver)).toBe(0);
+	});
+
+	test("a counterexample in the plain run alone is a disagreement and is saved", async () => {
+		const solver = stepSolver({ stdout: "sat\nunsat\n" }, { stdout: "sat\nsat\n" });
+		expect(await runFixture(solver.exec)).toBe(1);
+		const saved = get(errors().match(/counterexample saved in (\S+)/)?.[1]);
+		rmSync(saved, { recursive: true, force: true });
+		expect(errors()).toContain(
+			'the two runs disagree: self-check ["sat","unsat"], plain ["sat","sat"]',
+		);
+		expect(stepRequests(solver)).toBe(1);
+	});
+
+	test("a plain counterexample from a failed process is not asked for a model", async () => {
+		const sat = { stdout: "sat\nsat\n" };
+		for (const fault of [
+			{ exitCode: 1 },
+			{ stderr: "WARNING: x\n" },
+			{ exitCode: null, timedOut: true },
+		]) {
+			const solver = stepSolver(sat, { ...sat, ...fault });
+			failed.mockClear();
+			expect(await runFixture(solver.exec)).toBe(1);
+			expect(errors()).toContain("FAIL all.step");
+			expect(errors()).not.toContain("disagree");
+			expect(stepRequests(solver)).toBe(0);
+		}
+	});
+
+	test("a mutant whose runs disagree is not asked for a model and fails", async () => {
+		for (const failing of ["checked", "plain"] as const) {
+			const { exec, calls } = fakeSolver((mode, name) =>
+				name === "mutant.unknown-allow" && mode === failing ? { stdout: "unsat\n" } : undefined,
+			);
+			failed.mockClear();
+			expect(await runFixture(exec)).toBe(1);
+			expect(errors()).toContain("the two runs disagree");
+			expect(calls.filter(({ mode }) => mode === "model")).toHaveLength(2);
+		}
 	});
 
 	test("a mutant without a counterexample is not asked for a model and fails", async () => {
@@ -521,6 +656,13 @@ describe("process adapter", () => {
 	}, 60_000);
 });
 
+const PARTIAL_DOWNLOAD = `#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_CURL_LOG"
+while [ "$1" != -o ]; do shift; done
+if [ -n "$FAKE_CURL_ABORTS" ]; then printf PK > "$2"; exit 18; fi
+cp "$FAKE_CURL_ARCHIVE" "$2"
+`;
+
 const pinned = ["linux-x64", "darwin-arm64"].includes(platform);
 describe("provisioning", () => {
 	test("the Linux x64 pins are the reviewed release hashes", () => {
@@ -594,6 +736,63 @@ describe("provisioning", () => {
 		},
 		60_000,
 	);
+
+	test.if(pinned)(
+		"an aborted download leaves nothing behind and the next run succeeds",
+		() => {
+			const root = mkdtempSync(join(tmpdir(), "rolebook-download-"));
+			try {
+				const archive = "z3-fixture";
+				mkdirSync(join(root, archive, "bin"), { recursive: true });
+				mkdirSync(join(root, "tools"));
+				writeFileSync(join(root, archive, "bin/z3"), "not a solver\n");
+				const zip = join(root, `${archive}.zip`);
+				expect(Bun.spawnSync(["zip", "-qr", zip, archive], { cwd: root }).exitCode).toBe(0);
+				writeFileSync(join(root, "tools/curl"), PARTIAL_DOWNLOAD, { mode: 0o755 });
+				copyFileSync(join(sources, "provision.sh"), join(root, "provision.sh"));
+				const pin = {
+					archive,
+					archiveSha256: sha256(zip),
+					executableSha256: sha256(join(root, archive, "bin/z3")),
+				};
+				writeFileSync(
+					join(root, "manifest.json"),
+					JSON.stringify({
+						solver: { release: "https://release.invalid", platforms: { [platform]: pin } },
+					}),
+				);
+				// A directory that starts with a dash is a path here, not an option.
+				const provision = (aborts: string) =>
+					Bun.spawnSync(["sh", join(root, "provision.sh"), "-out"], {
+						cwd: root,
+						env: {
+							PATH: `${join(root, "tools")}:${process.env.PATH}`,
+							FAKE_CURL_ARCHIVE: zip,
+							FAKE_CURL_LOG: join(root, "curl.log"),
+							FAKE_CURL_ABORTS: aborts,
+						},
+					});
+				const aborted = provision("1");
+				expect(aborted.exitCode).toBe(1);
+				expect(aborted.stdout.toString()).toBe("");
+				expect(aborted.stderr.toString()).toContain("could not download");
+				expect(readdirSync(join(root, "-out"))).toEqual([]);
+
+				const complete = provision("");
+				expect(complete.exitCode).toBe(0);
+				expect(existsSync(complete.stdout.toString().trim())).toBe(true);
+				expect(readdirSync(join(root, "-out")).sort()).toEqual(["z3", `${archive}.zip`]);
+
+				const requests = readFileSync(join(root, "curl.log"), "utf8").trim().split("\n");
+				expect(requests).toHaveLength(2);
+				for (const request of requests)
+					expect(request).toContain("--proto =https --proto-redir =https ");
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		},
+		60_000,
+	);
 });
 
 describe("CI workflow", () => {
@@ -628,7 +827,8 @@ describe("CI workflow", () => {
 			expect(passes("Linux", "X64", "glibc 2.39")).toBe(true);
 			expect(passes("Linux", "X64", "glibc 2.41")).toBe(true);
 			expect(passes("Linux", "X64", "glibc 2.35")).toBe(false);
-			expect(passes("Linux", "X64", "")).toBe(false);
+			for (const other of ["", "musl 2.40", "glibc", "glibc unknown", "2.41"])
+				expect(passes("Linux", "X64", other)).toBe(false);
 			expect(passes("Linux", "ARM64", "glibc 2.39")).toBe(false);
 			expect(passes("macOS", "X64", "glibc 2.39")).toBe(false);
 		} finally {

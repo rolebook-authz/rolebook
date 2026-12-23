@@ -898,6 +898,13 @@ jobs:
           exit 1
         fi
         glibc=$(getconf GNU_LIBC_VERSION)
+        case "$glibc" in
+          "glibc "[0-9]*) ;;
+          *)
+            echo "::error::The pinned Z3 build needs glibc, not '$glibc'"
+            exit 1
+            ;;
+        esac
         if [ "$(printf '%s\n' "glibc 2.39" "$glibc" | sort -V | head -n 1)" != "glibc 2.39" ]; then
           echo "::error::The pinned Z3 build needs glibc 2.39 or later, not $glibc"
           exit 1

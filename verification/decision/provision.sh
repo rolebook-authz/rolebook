@@ -41,12 +41,17 @@ matches() {
   fi
 }
 
-mkdir -p "$1"
-cd "$1"
+mkdir -p -- "$1"
+cd -- "$1"
 rm -f z3
 if [ ! -f "$archive.zip" ]; then
-  curl -fsSL --proto '=https' --retry 3 --max-time 300 -o "$archive.zip" "$release/$archive.zip" ||
+  # Only a complete download gets the archive's name, so an aborted one is never taken for the archive.
+  if ! curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 \
+    -o "$archive.zip.tmp" "$release/$archive.zip"; then
+    rm -f "$archive.zip.tmp"
     fail "could not download $release/$archive.zip"
+  fi
+  mv "$archive.zip.tmp" "$archive.zip"
 fi
 if ! matches "$archive_sha256" "$archive.zip"; then
   rm -f "$archive.zip"
