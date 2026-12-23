@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { createMemorySharingAdapter, type SharingAuditEvent } from "@rolebook/sharing";
-import { sharingAuditReader } from "@rolebook/sharing/internal/transaction-runtime";
+import {
+	ACCESS_CHANGE_ACTIONS,
+	createMemorySharingAdapter,
+	type SharingAuditEvent,
+} from "@rolebook/sharing";
+import {
+	sharingAuditReader,
+	type StoredAuditRow,
+} from "@rolebook/sharing/internal/transaction-runtime";
 import {
 	compareStoredKeys,
 	type MemoryAuditScan,
@@ -24,7 +31,7 @@ for (const precision of ["microsecond", "millisecond"] as const)
 	describe(`the memory reader keeps the contract, to the ${precision}`, () => {
 		const contracts = auditReaderContract(memoryAuditReaderFactory(undefined, precision));
 		for (const contract of contracts) test(contract.name, contract.run);
-		test("(all 20 cases)", () => expect(contracts).toHaveLength(20));
+		test("(all 21 cases)", () => expect(contracts).toHaveLength(21));
 	});
 
 test("an instant no position can hold fails its own resource's page, and no other", async () => {
@@ -75,6 +82,17 @@ describe("the contract rejects a reader that", () => {
 				.map((row) => row as AuditContractRow)
 				.sort((a, b) => compareStoredKeys(a, b) * directed(request.order))
 				.slice(0, request.limit + 1);
+	/** Continues from the position's instant without its microseconds. */
+	const resumingCoarsely: MemoryAuditScan = (stored, { after, ...request }) =>
+		good(stored, {
+			...request,
+			...(after && { after: { ...after, occurredAt: cutToMilliseconds(after.occurredAt) } }),
+		});
+	const swapped = (row: StoredAuditRow): StoredAuditRow => ({
+		...row,
+		fromTenantId: row.toTenantId,
+		toTenantId: row.fromTenantId,
+	});
 	const cutToMilliseconds = (instant: string) => `${instant.slice(0, 23)}000Z`;
 	const faults: Readonly<
 		Record<string, readonly [string, MemoryAuditScan, AuditReaderFactory["precision"]?]>
@@ -393,6 +411,126 @@ describe("the contract rejects a reader that", () => {
 					...row,
 					eventId: String(row.eventId).normalize("NFC"),
 				})),
+		],
+		"goes on from a cut instant when it filters backwards": [
+			"continues a filtered read row by row, every column intact",
+			(stored, request) =>
+				request.resourceId === undefined || request.order === "asc"
+					? good(stored, request)
+					: resumingCoarsely(stored, request),
+		],
+		"goes on from a cut instant when it filters forwards": [
+			"continues a filtered read row by row, every column intact",
+			(stored, request) =>
+				request.resourceId === undefined || request.order === "desc"
+					? good(stored, request)
+					: resumingCoarsely(stored, request),
+		],
+		"leaves out moves when it filters by resource": [
+			"continues a filtered read row by row, every column intact",
+			(stored, request) =>
+				good(
+					stored.filter(
+						(row) => request.resourceId === undefined || row.action !== "resource.moved",
+					),
+					request,
+				),
+		],
+		"swaps the tenants of a row when it reads backwards": [
+			"continues a filtered read row by row, every column intact",
+			(stored, request) =>
+				request.order === "asc" ? good(stored, request) : good(stored, request).map(swapped),
+		],
+		"leaves out service actors when it filters by resource": [
+			"continues a filtered read row by row, every column intact",
+			(stored, request) =>
+				good(
+					stored.filter((row) => request.resourceId === undefined || row.actorType !== "service"),
+					request,
+				),
+		],
+		"loses the tenants an ordinary action names when it goes on forwards": [
+			"continues a filtered read row by row, every column intact",
+			(stored, request) =>
+				good(stored, request).map((row) =>
+					request.after && request.order === "asc" && row.action !== "resource.moved"
+						? { ...row, fromTenantId: null, toTenantId: null }
+						: row,
+				),
+		],
+		"normalizes the resource ID it looks for after the first page": [
+			"continues a filtered read row by row, every column intact",
+			(stored, request) =>
+				(request.after ? filtered((stored, wanted) => stored === wanted.normalize("NFC")) : good)(
+					stored,
+					request,
+				),
+		],
+		"reads only access changes when it filters by resource": [
+			"projects all 11 actions to exactly their allowed fields",
+			(stored, request) =>
+				good(
+					stored.filter(
+						(row) =>
+							request.resourceId === undefined ||
+							(ACCESS_CHANGE_ACTIONS as readonly string[]).includes(row.action),
+					),
+					request,
+				),
+		],
+		"cuts instants to milliseconds when it filters by resource": [
+			"continues a filtered read row by row, every column intact",
+			(stored, request) =>
+				good(
+					stored.map((row) =>
+						request.resourceId === undefined
+							? row
+							: { ...row, occurredAt: cutToMilliseconds(row.occurredAt) },
+					),
+					request,
+				),
+		],
+		"swaps the tenants of a row when it filters by resource": [
+			"continues a filtered read row by row, every column intact",
+			(stored, request) =>
+				good(stored, request).map((row) => (request.resourceId === undefined ? row : swapped(row))),
+		],
+		"leaves out the tenants of a row when it filters by resource": [
+			"continues a filtered read row by row, every column intact",
+			(stored, request) =>
+				good(stored, request).map((row) =>
+					request.resourceId === undefined ? row : { ...row, fromTenantId: null, toTenantId: null },
+				),
+		],
+		"normalizes the tenant it looks for when it reads backwards": [
+			"returns only the exact tenant",
+			(stored, request) =>
+				good(
+					stored,
+					request.order === "asc"
+						? request
+						: { ...request, tenantId: request.tenantId.normalize("NFC") },
+				),
+		],
+		"matches tenants without case after the first page of an unfiltered read": [
+			"reads one long tie whole, filtered or not, page by page",
+			(stored, request) =>
+				request.after && request.resourceId === undefined
+					? tenantsWhere((tenant) => tenant.toLowerCase() === request.tenantId.toLowerCase())(
+							stored,
+							request,
+						)
+					: good(stored, request),
+		],
+		"matches tenants in another normalization form when it reads backwards": [
+			"returns only the exact tenant",
+			(stored, request) =>
+				request.order === "asc"
+					? good(stored, request)
+					: tenantsWhere((tenant) => tenant.normalize("NFC") === request.tenantId.normalize("NFC"))(
+							stored,
+							request,
+						),
 		],
 	};
 	for (const [fault, [caughtBy, scan, precision = "microsecond"]] of Object.entries(faults))

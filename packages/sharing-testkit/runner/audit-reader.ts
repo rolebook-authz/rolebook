@@ -403,7 +403,13 @@ const cases: Readonly<Record<string, Run>> = {
 		const outside = ["122000", "124000"].map((fraction) =>
 			auditContractRow({ occurredAt: at(7, fraction), eventId: `outside_${fraction}` }),
 		);
-		await insert([...foreign, ...outside, ...tied.toReversed()]);
+		// And one whose ID differs only in case, met only by pages after the first, in both orders.
+		const cased = auditContractRow({
+			tenantId: TENANT.toUpperCase(),
+			occurredAt: at(7, "123000"),
+			eventId: `${id(50)}_cased`,
+		});
+		await insert([...foreign, cased, ...outside, ...tied.toReversed()]);
 		const range = { from: at(7, "122001"), to: at(7, "123001") };
 		for (const order of ORDERS)
 			for (const filter of [{}, { resourceId: "project_1" }])
@@ -503,20 +509,22 @@ const cases: Readonly<Record<string, Run>> = {
 	"returns only the exact tenant": async ({ reader, insert }) => {
 		const tenants = [TENANT, "TENANT_A", OTHER_TENANT, "caf\u00e9", "cafe\u0301"];
 		await insert(tenants.map((tenantId) => auditContractRow({ tenantId })));
-		for (const tenantId of tenants)
-			// With a limit of 1, another tenant's row must not even show as one more row.
-			for (const values of [{}, { limit: 1 }, { limit: 1, resourceId: "project_1" }]) {
-				const page = await reader.read(request({ tenantId, ...values }));
-				assert.deepEqual(
-					page.rows.map((row) => row.event.tenantId),
-					[tenantId],
-				);
-				assert.equal(page.exhausted, true);
+		for (const order of ORDERS) {
+			for (const tenantId of tenants)
+				// With a limit of 1, another tenant's row must not even show as one more row.
+				for (const values of [{}, { limit: 1 }, { limit: 1, resourceId: "project_1" }]) {
+					const page = await reader.read(request({ order, tenantId, ...values }));
+					assert.deepEqual(
+						page.rows.map((row) => row.event.tenantId),
+						[tenantId],
+					);
+					assert.equal(page.exhausted, true);
+				}
+			// The same ID in another case, form or padding names another tenant, which has no rows.
+			for (const tenantId of ["Tenant_A", "tenant_a ", " tenant_a", "CAF\u00c9", "tenant"]) {
+				const page = await reader.read(request({ order, tenantId }));
+				assert.deepEqual(page, { rows: [], next: null, exhausted: true }, JSON.stringify(tenantId));
 			}
-		// The same ID in another case, form or padding names another tenant, which has no rows.
-		for (const tenantId of ["Tenant_A", "tenant_a ", " tenant_a", "CAF\u00c9", "tenant"]) {
-			const page = await reader.read(request({ tenantId }));
-			assert.deepEqual(page, { rows: [], next: null, exhausted: true }, JSON.stringify(tenantId));
 		}
 	},
 	"projects all 11 actions to exactly their allowed fields": async ({ reader, insert }) => {
@@ -547,6 +555,8 @@ const cases: Readonly<Record<string, Run>> = {
 			);
 		}
 		assert.equal(new Set(page.rows.map((row) => row.event.id)).size, 11);
+		// A filter by resource leaves out no action and changes no field.
+		assert.deepEqual(await reader.read(request({ resourceId: "project_1" })), page);
 	},
 	"releases no secret, no other column and no stored event ID": async ({ reader, insert }) => {
 		await insert(ACTION_ROWS);
@@ -601,11 +611,22 @@ const cases: Readonly<Record<string, Run>> = {
 			),
 			auditContractRow({ eventId: "grant", occurredAt: at(20) }),
 		]);
-		const page = await reader.read(request());
-		assert.deepEqual(
-			page.rows.map((row) => row.otherTenantIds),
-			[...sides.map(([, , others]) => others), []],
-		);
+		const expected = [
+			...sides.map(([from, to, others]) => [from, to, others]),
+			[undefined, undefined, []],
+		];
+		for (const order of ORDERS) {
+			const page = await reader.read(request({ order }));
+			assert.deepEqual(
+				page.rows.map(({ event, otherTenantIds }) => [
+					event.fromTenantId,
+					event.toTenantId,
+					otherTenantIds,
+				]),
+				inOrder(order, expected),
+				order,
+			);
+		}
 	},
 	"releases the types and tenants a row names, whatever its action": async ({ reader, insert }) => {
 		await insert([
@@ -715,6 +736,7 @@ const cases: Readonly<Record<string, Run>> = {
 			// No page of this request could have returned these.
 			["a position before the range", { after: position, range: { from: at(3), to: DAY.to } }],
 			["a position at the end of the range", { after: position, range: { ...DAY, to: at(2) } }],
+			["a position of another resource", { after: position, resourceId: "project_b" }],
 		];
 		for (const order of ORDERS)
 			for (const [name, values] of invalid)
@@ -776,10 +798,71 @@ const milliseconds: Run = async ({ reader, insert }) => {
 		await refuses(reader.read(request({ order, after: between })), "INVALID_REQUEST", order);
 };
 
+/**
+ * Three rows of one resource, read one row at a time: every page but the first is a continuation, and
+ * each must be as exact as the first. The rows are as close as the store can tell apart.
+ */
+const continuations =
+	(fractions: readonly [string, string, string]): Run =>
+	async ({ reader, insert }) => {
+		// A name in decomposed form. Its composed form is another resource, with a row of its own.
+		const resourceId = "cafe\u0301";
+		const service = { actorType: "service", actorId: "importer" };
+		const columns: readonly Partial<AuditContractRow>[] = [
+			{},
+			{ ...service, fromTenantId: OTHER_TENANT, toTenantId: "tenant_c" },
+			{ ...NO_SUBJECT, ...MOVED, action: "resource.moved" },
+		];
+		const rows = fractions.map((fraction, index) =>
+			// The event IDs run against the time, so an order by truncated instants shows.
+			auditContractRow({
+				...columns[index],
+				resourceId,
+				occurredAt: at(0, fraction),
+				eventId: `event_${3 - index}`,
+			}),
+		);
+		const composed = { resourceId: resourceId.normalize("NFC"), eventId: "event_0" };
+		await insert([auditContractRow({ ...composed, occurredAt: at(0, fractions[1]) }), ...rows]);
+		const others = [[], [OTHER_TENANT, "tenant_c"], [OTHER_TENANT]];
+		const expected = rows.map((row, index) => ({
+			position: keyOf(row),
+			occurredAt: row.occurredAt,
+			action: row.action,
+			actor: { type: row.actorType, id: row.actorId },
+			tenants: [row.fromTenantId, row.toTenantId],
+			otherTenantIds: others[index],
+		}));
+		const range = { from: at(0, "123000"), to: at(0, "126000") };
+		for (const order of ORDERS) {
+			const input = request({ order, range, resourceId, limit: 1 });
+			const { pages } = await walk(reader, input, 4);
+			assert.deepEqual(
+				pages.map((page) =>
+					page.rows.map(({ position, event, otherTenantIds }) => ({
+						position,
+						occurredAt: event.occurredAt,
+						action: event.action,
+						actor: event.actor,
+						tenants: [event.fromTenantId ?? null, event.toTenantId ?? null],
+						otherTenantIds,
+					})),
+				),
+				inOrder(order, expected).map((row) => [row]),
+				order,
+			);
+		}
+	};
+
 /** The cases, each on fresh storage; register them with the suite's own test runner. */
 export function auditReaderContract(factory: AuditReaderFactory): readonly AuditReaderCase[] {
 	const all: Readonly<Record<string, Run>> = {
 		...cases,
+		"continues a filtered read row by row, every column intact": continuations(
+			factory.precision === "microsecond"
+				? ["123001", "123456", "123999"]
+				: ["123000", "124000", "125000"],
+		),
 		...(factory.precision === "microsecond"
 			? { "keeps microseconds in positions, order and range": microseconds }
 			: { "keeps milliseconds in positions, order and range": milliseconds }),

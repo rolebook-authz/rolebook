@@ -66,7 +66,8 @@ export interface AuditReadRequest {
 	readonly resourceId?: string;
 	/**
 	 * Continue strictly past this position, in `order`. It must be one that a page of this same request
-	 * could have returned: its instant lies in `range`, at the precision the store keeps.
+	 * could have returned: its instant lies in `range`, at the precision the store keeps, and its
+	 * resource is `resourceId` when that is given.
 	 */
 	readonly after?: AuditReadPosition;
 	/** The most rows to return. A caller that caps what it examines counts across its own reads. */
@@ -125,21 +126,32 @@ const MESSAGES = Object.freeze({
  * Only this module creates one that a caller sees; one thrown by a scan is replaced. What makes one is
  * that the constructor ran, not its prototype, which any value can claim: `instanceof` and
  * `isSharingAuditReadError()` give the same answer, and neither runs code of the value they are asked
- * about.
+ * about. `instanceof` a subclass answers from the class that `new` was called on.
  */
 export class SharingAuditReadError extends Error {
 	constructor(readonly code: keyof typeof MESSAGES) {
 		super(MESSAGES[code]);
 		this.name = "SharingAuditReadError";
-		constructed.add(this);
+		constructed.set(this, new.target);
 	}
 
-	static override [Symbol.hasInstance](value: unknown): value is SharingAuditReadError {
-		return isSharingAuditReadError(value);
+	static override [Symbol.hasInstance](
+		this: unknown,
+		value: unknown,
+	): value is SharingAuditReadError {
+		const made = constructed.get(value as object);
+		// Subclasses inherit this method, so `this` may be one. Only classes are walked, never `value`.
+		return (
+			made !== undefined &&
+			(this === SharingAuditReadError ||
+				this === made ||
+				Object.prototype.isPrototypeOf.call(this as object, made))
+		);
 	}
 }
 
-const constructed = new WeakSet<object>();
+/** Every error the constructor made, with the class that `new` was called on. */
+const constructed = new WeakMap<object, object>();
 
 /** Whether `value` is a `SharingAuditReadError`. Safe for any value, a hostile proxy included. */
 export function isSharingAuditReadError(value: unknown): value is SharingAuditReadError {
@@ -317,6 +329,7 @@ function captureRequest(input: unknown, served: Served): AuditRowScan {
 		(source.after !== undefined && !after) ||
 		(after && !(after.occurredAt >= from && after.occurredAt < to)) ||
 		(after && !storesInstant(after.occurredAt, served)) ||
+		(after && resourceId !== undefined && after.resourceId !== resourceId) ||
 		!validLimit(limit)
 	)
 		throw new SharingAuditReadError("INVALID_REQUEST");

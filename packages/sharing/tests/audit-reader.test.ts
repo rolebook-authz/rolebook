@@ -312,6 +312,20 @@ describe("a request the reader refuses unread", () => {
 		expect(seen).toHaveLength(2);
 	});
 
+	test("a position of another resource than the one it filters by", async () => {
+		const { seen, code, read } = lab();
+		for (const order of ["asc", "desc"] as const)
+			for (const resourceId of ["project_0", "project_2", "PROJECT_1", "project_1 "])
+				expect(await code({ order, resourceId, after })).toBe("INVALID_REQUEST");
+		// One name in two normalization forms is two resources.
+		const composed = { ...after, resourceId: "caf\u00e9" };
+		expect(await code({ resourceId: "cafe\u0301", after: composed })).toBe("INVALID_REQUEST");
+		expect(seen).toEqual([]);
+		await read({ resourceId: "project_1", after });
+		await read({ after });
+		expect(seen).toHaveLength(2);
+	});
+
 	test("a position finer than a store of milliseconds, whose rows cannot be finer either", async () => {
 		const adapter = {};
 		const coarse = "2026-01-02T03:04:05.123000Z";
@@ -657,6 +671,72 @@ describe("what a scan throws or rejects with", () => {
 				digest.mockRestore();
 			}
 		}
+	});
+});
+
+describe("instanceof the reader's error class", () => {
+	class Derived extends SharingAuditReadError {}
+	class Further extends Derived {}
+	class Sibling extends SharingAuditReadError {}
+	const classes = [SharingAuditReadError, Derived, Further, Sibling];
+	const instanceOf = (value: unknown) => classes.map((type) => value instanceof type);
+
+	test("tells subclasses from the base and from each other", () => {
+		expect(instanceOf(new SharingAuditReadError("INVALID_REQUEST"))).toEqual([
+			true,
+			false,
+			false,
+			false,
+		]);
+		expect(instanceOf(new Derived("INVALID_REQUEST"))).toEqual([true, true, false, false]);
+		expect(instanceOf(new Further("INVALID_REQUEST"))).toEqual([true, true, true, false]);
+		expect(instanceOf(new Sibling("INVALID_REQUEST"))).toEqual([true, false, false, true]);
+		expect(new Derived("INVALID_REQUEST") instanceof Error).toBe(true);
+		for (const value of [Object.create(Derived.prototype), new Error("other"), null, "text"])
+			expect(instanceOf(value)).toEqual([false, false, false, false]);
+	});
+
+	test("runs no code of the value, whatever its prototype has become", () => {
+		const traps: string[] = [];
+		const trapping = (target: object) =>
+			new Proxy(
+				target,
+				new Proxy(
+					{},
+					{
+						get(_, trap) {
+							traps.push(String(trap));
+							throw new Error("sentinel");
+						},
+					},
+				),
+			);
+		const error = new SharingAuditReadError("INVALID_REQUEST");
+		const derived = new Derived("INVALID_REQUEST");
+		for (const own of [error, derived])
+			for (const key of ["constructor", "code", "name", Symbol.toStringTag])
+				Object.defineProperty(own, key, {
+					get() {
+						traps.push(String(key));
+						throw new Error("sentinel");
+					},
+				});
+		Object.setPrototypeOf(error, trapping({}));
+		Object.setPrototypeOf(derived, trapping({}));
+		const { proxy: revoked, revoke } = Proxy.revocable({}, {});
+		revoke();
+		const answers = [error, derived, trapping({}), trapping(derived), revoked].map((value) => [
+			isSharingAuditReadError(value),
+			...instanceOf(value),
+		]);
+		expect(traps).toEqual([]);
+		expect(answers).toEqual([
+			[true, true, false, false, false],
+			[true, true, true, false, false],
+			[false, false, false, false, false],
+			[false, false, false, false, false],
+			[false, false, false, false, false],
+		]);
 	});
 });
 
