@@ -18,6 +18,17 @@ const budget = (ms: number) => {
 	const end = performance.now() + ms;
 	return { remainingMs: () => end - performance.now() };
 };
+/** A budget whose client-side clock stops at `hold()`: after it, only the server can end the work. */
+const serverOnlyBudget = (ms: number) => {
+	const running = budget(ms);
+	let held: number | undefined;
+	return {
+		remainingMs: () => held ?? running.remainingMs(),
+		hold() {
+			held = running.remainingMs();
+		},
+	};
+};
 
 suite("bounded mutation transactions on a real PostgreSQL server", () => {
 	const schema = `bounded_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -82,8 +93,10 @@ suite("bounded mutation transactions on a real PostgreSQL server", () => {
 		if (!provenServerVersion(version)) return;
 		const started = performance.now();
 		let statements = 0;
+		const deadline = serverOnlyBudget(400);
 		const error = await (
-			openPgBoundedMutationTransaction(executor, budget(400), async (tx) => {
+			openPgBoundedMutationTransaction(executor, deadline, async (tx) => {
+				deadline.hold();
 				await tx.query(`INSERT INTO ${schema}.effects VALUES ('timed-out')`);
 				// Each sleep is well inside statement_timeout; only the transaction bound can end it.
 				for (;;) {
@@ -114,18 +127,27 @@ suite("bounded mutation transactions on a real PostgreSQL server", () => {
 
 	test("a longer session timeout never outlasts the budget, and is kept afterwards", async () => {
 		if (!provenServerVersion(version)) return;
-		// PostgreSQL started the one-minute timer at BEGIN and would not shorten it by itself.
+		// A session SET needs this pool's one connection to stay on one server session: a direct (or
+		// session-mode) endpoint. PostgreSQL then starts the one-minute timer at every BEGIN and would
+		// not shorten it by itself.
 		await executor.query("SET transaction_timeout = '1min'");
-		await openPgBoundedMutationTransaction(executor, budget(5_000), async () => {});
-		expect(await sessionTimeout()).toBe("1min");
-		const started = performance.now();
-		const error = await (
-			openPgBoundedMutationTransaction(executor, budget(400), async (tx) => {
-				while (performance.now() - started < 3_000) await tx.query("SELECT pg_sleep(0.05)");
-			}) as Promise<void>
-		).catch((caught: unknown) => caught);
-		expect((error as { code?: string }).code).toBe("25P04");
-		expect(performance.now() - started).toBeLessThan(3_000);
+		try {
+			expect(await sessionTimeout()).toBe("1min");
+			await openPgBoundedMutationTransaction(executor, budget(5_000), async () => {});
+			expect(await sessionTimeout()).toBe("1min");
+			const started = performance.now();
+			const deadline = serverOnlyBudget(400);
+			const error = await (
+				openPgBoundedMutationTransaction(executor, deadline, async (tx) => {
+					deadline.hold();
+					while (performance.now() - started < 3_000) await tx.query("SELECT pg_sleep(0.05)");
+				}) as Promise<void>
+			).catch((caught: unknown) => caught);
+			expect((error as { code?: string }).code).toBe("25P04");
+			expect(performance.now() - started).toBeLessThan(3_000);
+		} finally {
+			await executor.query("RESET transaction_timeout");
+		}
 	});
 
 	test("a rolled-back bounded transaction leaves no effect and a clean client", async () => {
@@ -215,21 +237,27 @@ suite("bounded mutation transactions behind a transaction-mode pooler", () => {
 	const paths = [
 		[
 			"mutation",
-			(pool: Parameters<typeof createPgExecutor>[0], ms: number, sql: string) =>
-				openPgBoundedMutationTransaction(createPgExecutor(pool), budget(ms), async (tx) => {
+			(pool: Parameters<typeof createPgExecutor>[0], ms: number, sql: string) => {
+				const deadline = serverOnlyBudget(ms);
+				return openPgBoundedMutationTransaction(createPgExecutor(pool), deadline, async (tx) => {
+					deadline.hold();
 					for (let i = 0; i < 40; i++) await tx.query(sql);
-				}),
+				});
+			},
 		],
 		[
 			"membership",
-			(pool: Parameters<typeof createPgExecutor>[0], ms: number, sql: string) =>
-				openPgBoundTransaction(
+			(pool: Parameters<typeof createPgExecutor>[0], ms: number, sql: string) => {
+				const deadline = serverOnlyBudget(ms);
+				return openPgBoundTransaction(
 					createPgExecutor(pool),
 					async (tx) => {
+						deadline.hold();
 						for (let i = 0; i < 40; i++) await tx.query(sql);
 					},
-					budget(ms),
-				),
+					deadline,
+				);
+			},
 		],
 	] as const;
 

@@ -14,6 +14,7 @@ import {
 import {
 	bindMutationHooks,
 	membershipBridgeV1 as bridge,
+	MutationDeadlineExceededError,
 	MembershipBridgeError,
 	type MembershipFence,
 	type MembershipDispatchRequest,
@@ -360,6 +361,115 @@ describe("membership checkout ownership", () => {
 				"SHOW transaction_read_only",
 				"COMMIT",
 			]);
+			expect(released).toEqual([false]);
+		}
+	});
+	/** A budget that a statement spends: `spend[sql]` milliseconds pass while `sql` runs. */
+	function timed(own: string, ms: number, spend: Record<string, number>) {
+		const d = driver();
+		d.settings.transaction_timeout = own;
+		let left = ms;
+		const query = d.client.query;
+		d.client.query = async (sql, values) => {
+			left -= spend[sql] ?? 0;
+			return query(sql, values);
+		};
+		return { ...d, deadline: { remainingMs: () => left } };
+	}
+	test("setup time never extends a session timer that was shorter than the budget at BEGIN", async () => {
+		for (const slow of [
+			"BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE",
+			"SHOW server_version_num",
+			"SHOW lock_timeout",
+		]) {
+			// 3,000 ms of budget is left when only 2,000 ms of the 4,000 ms timer is.
+			const { executor, trace, deadline } = timed("4s", 5000, { [slow]: 2000 });
+			expect(await openPgBoundTransaction(executor, done, deadline)).toBe(true);
+			expect(trace).not.toContain(DISARM_TRANSACTION_TIMEOUT_SQL);
+			expect(trace.filter((sql) => sql.startsWith("SET LOCAL"))).toEqual([
+				"SET LOCAL transaction_timeout = '2000ms'",
+				"SET LOCAL statement_timeout = '1999ms'",
+				"SET LOCAL lock_timeout = '1998ms'",
+			]);
+		}
+	});
+	test("limits too short for three positive bounds refuse the transaction, never set 0", async () => {
+		for (const [name, value] of [
+			["transaction_timeout", "1ms"],
+			["transaction_timeout", "2ms"],
+			["statement_timeout", "1ms"],
+		] as const) {
+			const { executor, trace, released, settings } = driver();
+			settings[name] = value;
+			let entered = false;
+			await expect(
+				openPgBoundTransaction(
+					executor,
+					async () => {
+						entered = true;
+					},
+					budget,
+				),
+			).rejects.toBeInstanceOf(ConsistencyUnavailableError);
+			expect(entered).toBe(false);
+			expect(trace.slice(-2)).toEqual(["SHOW lock_timeout", "ROLLBACK"]);
+			expect(released).toEqual([false]);
+		}
+	});
+	test("a bound that cannot be read, disarmed or armed runs no caller SQL and never commits", async () => {
+		for (const refused of [
+			"SHOW server_version_num",
+			"SHOW transaction_timeout",
+			"SHOW statement_timeout",
+			"SHOW lock_timeout",
+			DISARM_TRANSACTION_TIMEOUT_SQL,
+			"SET LOCAL transaction_timeout = '5000ms'",
+			"SET LOCAL statement_timeout = '4999ms'",
+			"SET LOCAL lock_timeout = '4998ms'",
+		]) {
+			const { client, executor, trace, released, settings } = driver();
+			settings.transaction_timeout = "1min";
+			const failure = new Error("setting refused");
+			const query = client.query;
+			client.query = async (sql, values) => {
+				const answer = await query(sql, values);
+				if (sql !== refused) return answer;
+				client.status = "E";
+				throw failure;
+			};
+			let entered = false;
+			await expect(
+				openPgBoundTransaction(
+					executor,
+					async () => {
+						entered = true;
+					},
+					budget,
+				),
+			).rejects.toBe(failure);
+			expect(entered).toBe(false);
+			expect(trace.slice(-2)).toEqual([refused, "ROLLBACK"]);
+			expect(released).toEqual([false]);
+		}
+	});
+	test("a budget spent between stopping the timer and setting ours rolls back", async () => {
+		// Nothing left at all, and too little left for three bounds.
+		for (const elapsed of [6000, 4998]) {
+			const { executor, trace, released, deadline } = timed("1min", 5000, {
+				[DISARM_TRANSACTION_TIMEOUT_SQL]: elapsed,
+			});
+			let entered = false;
+			await expect(
+				openPgBoundTransaction(
+					executor,
+					async () => {
+						entered = true;
+					},
+					deadline,
+				),
+			).rejects.toBeInstanceOf(MutationDeadlineExceededError);
+			expect(entered).toBe(false);
+			expect(trace.slice(-2)).toEqual([DISARM_TRANSACTION_TIMEOUT_SQL, "ROLLBACK"]);
 			expect(released).toEqual([false]);
 		}
 	});
@@ -1032,6 +1142,32 @@ server("private membership bridge on a one-slot PostgreSQL pool", () => {
 			expect((await executor.query("SHOW transaction_timeout")).rows[0]?.transaction_timeout).toBe(
 				"8s",
 			);
+			expect(
+				(await executor.query("SELECT version FROM project WHERE id='c'")).rows[0]?.version,
+			).toBe("1");
+		} finally {
+			await executor.query("RESET transaction_timeout");
+		}
+	});
+	test("the server ends a transaction whose session timeout is longer than the budget", async () => {
+		// Direct connection: the session SET and the transaction share this pool's one server session.
+		await executor.query("SET transaction_timeout = '1min'");
+		try {
+			const started = performance.now();
+			// The client's clock stops once the bounds are set, so only the server can end the work.
+			let held: number | undefined;
+			const remainingMs = () => held ?? 400 - (performance.now() - started);
+			const error = await openPgBoundTransaction(
+				executor,
+				async (tx) => {
+					held = remainingMs();
+					await tx.query("UPDATE project SET version='expired' WHERE id='c'");
+					while (performance.now() - started < 3_000) await tx.query("SELECT pg_sleep(0.05)");
+				},
+				{ remainingMs },
+			).catch((caught: unknown) => caught);
+			expect((error as { code?: string }).code).toBe("25P04");
+			expect(performance.now() - started).toBeLessThan(3_000);
 			expect(
 				(await executor.query("SELECT version FROM project WHERE id='c'")).rows[0]?.version,
 			).toBe("1");

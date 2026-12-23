@@ -40,24 +40,41 @@ Statement-mode pooling is not supported, because it refuses transactions with se
 
 ### Timeouts on a pooled endpoint
 
-Rolebook bounds a [connector](/docs/connect-to-rolebook-console) change with `transaction_timeout`,
-`statement_timeout` and `lock_timeout`. It sets all three inside the transaction, so they apply to the
-connection doing the work and are gone when it ends. A shorter limit that you configured is kept.
+On PostgreSQL 17 and 18, Rolebook bounds a [connector](/docs/connect-to-rolebook-console) change with
+`transaction_timeout`, `statement_timeout` and `lock_timeout`. It sets all three inside the
+transaction, so they apply to the connection doing the work and are gone when it ends. Bounded
+membership transactions do the same. On any other version, an ordinary change gets only
+`statement_timeout` and `lock_timeout`, and a bounded membership transaction is refused.
+
+A shorter limit that you configured is kept, and time already spent in the transaction counts towards
+it. A `transaction_timeout` below 3 ms or a `statement_timeout` below 2 ms leaves no room for all the
+bounds, so Rolebook refuses the change.
+
+Rolebook sets these bounds just after `BEGIN`. To cover a client that stalls before then, set
+`idle_in_transaction_session_timeout` on the role, or PgBouncer's `idle_transaction_timeout`.
 
 - **Set your own defaults on the role**, for example `ALTER ROLE app SET statement_timeout = '30s'`.
   By default, PgBouncer refuses a connection that sends `statement_timeout`, `lock_timeout` or
-  `idle_in_transaction_session_timeout` as a `pg.Pool` option. If its administrator lists them in
-  `ignore_startup_parameters`, it accepts the connection but ignores the values.
+  `idle_in_transaction_session_timeout` as a `pg.Pool` option, or inside `options`
+  (`-c statement_timeout=30s`). If its administrator lists them in `ignore_startup_parameters`, it
+  accepts the connection but ignores the values.
+- **Run `rolebook doctor --db` on the direct endpoint.** The CLI's
+  [storage inspection](/docs/cli#sharing-storage) sends `statement_timeout` when it connects.
 - **Allow for the pooler's queue.** When every server connection is busy, the pooler accepts your
   client and holds its first statement. `connectionTimeoutMillis` does not cover that wait; PgBouncer's
   `query_wait_timeout` does.
+- **Check prepared statements on Supabase.** Its shared pooler does not support them in transaction
+  mode. Its dedicated pooler does, on PgBouncer 1.21 and later. Rolebook sends no named prepared
+  statements, but your own queries or ORM might.
 
 <Callout title="Upgrading a pooled deployment">
   `@rolebook/sharing-postgres` 1.x releases before this fix set `transaction_timeout` on the session
   around each bounded change. Through a transaction-mode pooler, that could leave a short timeout on a
   server connection other clients use, and leave the change itself without one. After every instance is
   upgraded, make the pooler open new server connections, for example with PgBouncer's `RECONNECT`
-  command or by restarting the Neon compute.
+  command or by restarting the Neon compute, which drops every active connection. PgBouncer also
+  retires old server connections by itself once they are unused and older than `server_lifetime`, one
+  hour by default.
 </Callout>
 
 ## Drivers
@@ -73,9 +90,10 @@ connection doing the work and are gone when it ends. A shorter limit that you co
 decide in your process, and then write in the same transaction, so it needs an interactive one.
 
 **Over WebSockets**, transactions are interactive, but the client has no `getTransactionStatus()`
-(checked in version 1.2.2). Rolebook uses that method to confirm that a connection is idle before it
-starts and that a transaction really ended before the connection is reused. Without it,
-`@rolebook/query-postgres`, membership transactions and the Better Auth membership runtime refuse the
-client. Other calls may appear to work, but this driver is not tested, so do not rely on them.
+(checked in version 1.2.2). `@rolebook/query-postgres`, the Better Auth membership runtime and the
+bounded membership transactions behind it use that method to confirm that a connection is idle before
+they start and that a transaction really ended before the connection is reused. They refuse a client
+without it. Other calls, including `createPostgresMembershipWriter`, do not check for it and may appear
+to work, but this driver is not tested, so do not rely on them.
 
 Neon also accepts ordinary PostgreSQL connections, so use `pg` with the same database.

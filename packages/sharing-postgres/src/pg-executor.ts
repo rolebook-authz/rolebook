@@ -266,10 +266,6 @@ interface SessionBounds {
 	readonly lockMs: number;
 }
 
-async function readSessionBounds(client: PgPoolConnection): Promise<SessionBounds> {
-	return sessionBounds((await client.query(SESSION_BOUNDS_SQL)).rows[0]);
-}
-
 function sessionBounds(row: Record<string, unknown> | undefined): SessionBounds {
 	const version = typeof row?.version === "string" ? Number(row.version) : row?.version;
 	const proven = provenServerVersion(version) && typeof row?.transaction_timeout === "string";
@@ -290,17 +286,44 @@ interface LocalBounds {
 	readonly transactionMs: number;
 	readonly statementMs: number;
 	readonly lockMs: number;
-	/** The session's own timer is running and is longer than the budget: stop it, then set ours. */
+	/** The session's own timer is running and would outlast the budget: stop it, then set ours. */
 	readonly disarm: boolean;
 }
 
-/** The transaction-local bounds for what is left of the budget now; none of them is ever 0. */
-function localBounds(session: SessionBounds, deadline: MutationDeadline): LocalBounds {
+/**
+ * The budget just before `BEGIN` is sent, rounded up: with the rounded-down budget read later, the
+ * time a session's own timer has been running is never understated.
+ */
+function budgetBeforeBegin(deadline: MutationDeadline | undefined): number {
+	return deadline ? Math.ceil(deadline.remainingMs()) : Number.POSITIVE_INFINITY;
+}
+
+/**
+ * The transaction-local bounds for what is left now of the budget and of the session's own timer,
+ * which has run since `BEGIN`. That timer is replaced only while it would outlast the budget, so a
+ * shorter configured limit is never extended. PostgreSQL reads `0` as no limit: when the limits
+ * leave no room for three positive, strictly ordered bounds, the transaction is refused.
+ */
+function localBounds(
+	session: SessionBounds,
+	deadline: MutationDeadline,
+	atBegin: number,
+): LocalBounds {
 	const budget = remainingMutationBudget(deadline, MIN_BOUNDED_BUDGET_MS);
-	const transactionMs = clamp(session.transactionMs, budget);
+	const own =
+		session.transactionMs > 0
+			? session.transactionMs - Math.max(0, atBegin - budget)
+			: Number.POSITIVE_INFINITY;
+	const transactionMs = Math.min(own, budget);
 	const statementMs = clamp(session.statementMs, transactionMs - 1);
 	const lockMs = clamp(session.lockMs, statementMs - 1);
-	return { transactionMs, statementMs, lockMs, disarm: session.transactionMs > transactionMs };
+	if (!(transactionMs >= 1 && statementMs >= 1 && lockMs >= 1)) unsupported();
+	return {
+		transactionMs,
+		statementMs,
+		lockMs,
+		disarm: session.transactionMs > 0 && own > budget,
+	};
 }
 
 /**
@@ -493,10 +516,6 @@ function assertBoundStatement(sql: string): void {
 		unsupported();
 }
 
-function assertTimeout(ms: number): void {
-	if (!Number.isSafeInteger(ms) || ms < 1) unsupported();
-}
-
 async function synchronize(client: BoundClient, deadline?: MutationDeadline) {
 	const limit = Math.min(2000, remainingMutationBudget(deadline));
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -570,7 +589,8 @@ export function createPgExecutor(
 	 * One transaction on one checked-out client. With `deadline` it is the bounded mutation path:
 	 * the connection wait is bounded by the budget, and on a verified PostgreSQL 17 or 18 server a
 	 * transaction-local `transaction_timeout` no longer than the budget is armed beside a shorter
-	 * `statement_timeout` and a shorter still `lock_timeout`, before any caller SQL. Nothing is set
+	 * `statement_timeout` and a shorter still `lock_timeout`, before any caller SQL. The budget is
+	 * checked again around every statement and before COMMIT. Nothing is set
 	 * on the session: under a transaction-mode pooler, statements outside the transaction can run
 	 * on a server connection that other clients use.
 	 */
@@ -591,20 +611,39 @@ export function createPgExecutor(
 		const assertHealthy = () => {
 			if (failed) throw failed.error;
 		};
+		/** Healthy and within the budget; a spent budget is sticky, so it can never commit. */
+		const check = () => {
+			assertHealthy();
+			try {
+				remainingMutationBudget(deadline);
+			} catch (error) {
+				failed ??= { error };
+				throw error;
+			}
+		};
+		/** One of the transaction's own statements after BEGIN, before any caller SQL. */
+		const setup = async (sql: string, values?: unknown[]) => {
+			check();
+			const answer = await client.query(sql, values);
+			check();
+			return answer;
+		};
 		let stopObserving: (() => void) | undefined;
 		const tx = asSerializablePostgresTransaction(
 			Object.freeze({
 				query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
 					const run = (async () => {
 						if (!active) throw new DetachedPostgresTransactionError();
-						if (failed) throw failed.error;
+						check();
 						// Register before invoking the driver, including drivers that throw
 						// synchronously. Shutdown must drain every accepted query.
 						const parameters = captureValues(values);
 						const query = Promise.resolve().then(() => client.query(sql, parameters));
 						inFlight.add(query);
 						try {
-							return result<TRow>(await query);
+							const answer = await query;
+							check();
+							return result<TRow>(answer);
 						} catch (error) {
 							failed ??= { error };
 							throw error;
@@ -632,31 +671,29 @@ export function createPgExecutor(
 				active = false;
 				discard = true;
 			});
+			const atBegin = budgetBeforeBegin(deadline);
 			await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
 			started = true;
 			if (deadline) {
-				const session = await readSessionBounds(client);
-				// Read after BEGIN and the settings: the timer starts now, not when BEGIN ran.
-				let local = localBounds(session, deadline);
+				const session = sessionBounds((await setup(SESSION_BOUNDS_SQL)).rows[0]);
+				// Read after BEGIN and the settings: our timer starts now, not when BEGIN ran.
+				let local = localBounds(session, deadline, atBegin);
 				if (session.proven) {
 					if (local.disarm) {
-						await client.query(DISARM_TRANSACTION_TIMEOUT_SQL);
-						local = localBounds(session, deadline);
+						await setup(DISARM_TRANSACTION_TIMEOUT_SQL);
+						local = localBounds(session, deadline, atBegin);
 					}
-					await client.query(LOCAL_BOUNDS_SQL, [
+					await setup(LOCAL_BOUNDS_SQL, [
 						`${local.transactionMs}ms`,
 						`${local.statementMs}ms`,
 						`${local.lockMs}ms`,
 					]);
 					info = BOUNDED;
 				} else {
-					await client.query(LOCAL_INNER_BOUNDS_SQL, [
-						`${local.statementMs}ms`,
-						`${local.lockMs}ms`,
-					]);
+					await setup(LOCAL_INNER_BOUNDS_SQL, [`${local.statementMs}ms`, `${local.lockMs}ms`]);
 				}
 			}
-			const isolation = await client.query(TRANSACTION_ISOLATION_SQL);
+			const isolation = await setup(TRANSACTION_ISOLATION_SQL);
 			if (isolation.rows[0]?.transaction_isolation !== "serializable") {
 				throw new ConsistencyUnavailableError("unsupported_isolation");
 			}
@@ -669,16 +706,17 @@ export function createPgExecutor(
 					discard = true;
 					throw error;
 				}
-				// Before any snapshot: SET LOCAL leaves SET TRANSACTION available to the callback.
-				await client.query(setLocalSql);
+				// SET LOCAL takes no snapshot. An ordinary transaction has none yet, so SET TRANSACTION
+				// stays available to its callback; a bounded one took its snapshot reading its settings.
+				await setup(setLocalSql);
 			}
-			assertHealthy();
+			check();
 			active = true;
 			checkedTransactions.add(tx);
 			const value = await operation(tx, info);
 			active = false;
 			if (inFlight.size > 0) throw new TypeError("Transaction queries must be awaited");
-			assertHealthy();
+			check();
 			committing = true;
 			const completion = await client.query("COMMIT");
 			assertHealthy();
@@ -803,6 +841,7 @@ export function createPgExecutor(
 			check("I");
 			await synchronize(client, deadline);
 			check("I");
+			const atBegin = budgetBeforeBegin(deadline);
 			const begin = await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE");
 			if (begin.command !== "BEGIN") unsupported();
 			status("T");
@@ -821,17 +860,16 @@ export function createPgExecutor(
 					lock_timeout: await show("lock_timeout"),
 				});
 				if (!session.proven) unsupported();
-				let local = localBounds(session, deadline);
+				let local = localBounds(session, deadline, atBegin);
 				if (local.disarm) {
 					await statement(DISARM_TRANSACTION_TIMEOUT_SQL);
-					local = localBounds(session, deadline);
+					local = localBounds(session, deadline, atBegin);
 				}
 				for (const [name, ms] of [
 					["transaction", local.transactionMs],
 					["statement", local.statementMs],
 					["lock", local.lockMs],
 				] as const) {
-					assertTimeout(ms);
 					await statement(`SET LOCAL ${name}_timeout = '${ms}ms'`);
 				}
 			}
