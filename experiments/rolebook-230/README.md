@@ -115,7 +115,7 @@ To run only this part: `bun experiments/rolebook-230/evidence.ts` and
 
 It then compares the bytes of the original SQL with `HEAD`, runs the whole package suite with
 its coverage gate once with the original and once with the alternative, and requires 27 named tests in
-order with none skipped. The tests compare both forms on the same data: all nine raw columns with their
+order with none skipped. It turns JIT off for this, as explained under "Limits". The tests compare both forms on the same data: all nine raw columns with their
 duplicates, decoded evidence, fingerprints, results, cursors and refusals, also after DDL, privilege
 and role changes. CI runs this form in its own job when query-postgres, a package it builds on, or
 `experiments/` changes. The selection is `experiment_230` in `.github/ci/affected.json`.
@@ -246,6 +246,15 @@ are the builder's record, and neither can prove that no other run took place.
   increased median root blocks as a reason to stop, which can also be read as no increase at all. No measured
   workload increased.
 - Only PostgreSQL 18 and `pg` 8.23.1 over direct connections were measured. No pooler was tested.
+- **The measured server had no JIT, and the alternative can trigger it.** PostgreSQL compiles a statement when its
+  estimated cost is above `jit_above_cost`, 100,000 by default. The recorded plans of the target have an estimated
+  cost of 2,034 for the original and 95,912 for the alternative. In three other test files of the package, a later
+  check without timing gave about 14,000 and 1,046,000. That is also above the default limits for inlining and
+  optimization, on every call. The recorded settings say `jit` is on, but that server had no LLVM library, so it
+  could not compile anything. On a hosted runner, whose PostgreSQL is built with LLVM, four tests of
+  `relationship-oracle.test.ts` took 1.3 to 1.8 seconds with the original and reached their limit of 120 seconds
+  with the alternative. The default form of the reproducer therefore sets `jit=off`. `--profile` and
+  `--bench` do not. This is one more reason against the alternative, and no part of the recorded decision.
 - The alternative was not combined with ROLEBOOK-206's named statement. There the plan is reused, so the
   balance between planning and execution differs.
 

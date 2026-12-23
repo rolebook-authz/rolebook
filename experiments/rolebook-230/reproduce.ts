@@ -175,6 +175,10 @@ try {
 		const file = "experiments/rolebook-230/evidence.test.ts";
 		run(ROOT, "bun", "test", file, "--reporter=junit", `--reporter-outfile=${report}`);
 		checkReport(report, file, EVIDENCE_NAMES);
+		// PostgreSQL overestimates the cost of the alternative. Where it has LLVM, it then compiles the
+		// statement on every call, and tests with many calls reach their time limit. These runs check
+		// results and not time, so they go without JIT. --profile and --bench keep the server's setting.
+		process.env.PGOPTIONS = `${process.env.PGOPTIONS ?? ""} -c jit=off`.trim();
 	}
 
 	mkdirSync(copy);
