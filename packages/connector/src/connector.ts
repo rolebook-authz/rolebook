@@ -108,6 +108,8 @@ export interface ConsoleConnector {
 }
 
 interface DedupEntry {
+	/** The envelope ID it is remembered under. */
+	readonly id: string;
 	readonly hash: string;
 	/**
 	 * The envelope's signed expiry; for a change, no later than the admission's own expiry. A token
@@ -147,6 +149,8 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 	let socket: WebSocket | undefined;
 	let stopped = true;
 	let attempt = 0;
+	/** Counts accepted `start()` calls, so a close can tell that a host callback restarted. */
+	let run = 0;
 	let reads = 0;
 	let mutating = 0;
 	let maxMutating = 0;
@@ -157,7 +161,10 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 	let synced = false;
 	/** Give admissions nobody will finish their final state, once this instance's clock was accepted. */
 	function sweep() {
+		const sweeping = run;
 		const at = now();
+		// The host's clock may have stopped the connector, or started it again.
+		if (stopped || run !== sweeping) return;
 		if (synced && Number.isFinite(at))
 			void options.state.sweep(at, MAX_INSTANCE_SKEW_MS).catch(ignore);
 	}
@@ -261,10 +268,20 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		primary = false;
 		pending?.finish(new Error("Decision session ended"));
 	}
-	function send(frame: Frame, target: WebSocket | undefined = socket): boolean {
-		if (target?.readyState !== options.WebSocket.OPEN) return false;
+	function send(frame: Frame, target: WebSocket | undefined): boolean {
+		if (!target || !usable(target)) return false;
 		target.send(JSON.stringify(frame));
 		return true;
+	}
+
+	/**
+	 * Whether `target` is the current connection and can still carry a frame. A connection being
+	 * closed stays current until its `close` event, but takes no more frames. `send` depends on this:
+	 * a connection that is no longer the current one gets nothing, whatever its class reports as its
+	 * state.
+	 */
+	function usable(target: WebSocket) {
+		return socket === target && target.readyState === options.WebSocket.OPEN;
 	}
 
 	function armIdle(target: WebSocket) {
@@ -275,14 +292,20 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 	async function hello(target: WebSocket) {
 		// The tenant approvals are taken last, right before the frame is sent.
 		const offered = capabilities(options);
+		// Asked before every host call: a hello whose connection has ended starts no further one.
+		const current = () => usable(target);
 		const [activePolicy, highestAppliedSeq, activeGuardrails] = await Promise.all([
-			advertisedPolicy(options),
-			options.state.highestCommittedSeq(),
+			advertisedPolicy(options, current),
+			current() ? options.state.highestCommittedSeq() : 0,
 			// Reported exactly when the capability is advertised; the protocol refuses one without
 			// the other.
-			offered.includes("guardrails") ? advertisedGuardrails(options) : undefined,
+			offered.includes("guardrails") && current()
+				? advertisedGuardrails(options, current)
+				: undefined,
 		]);
-		const tenantRoles = await readTenantRoles(options);
+		if (!current()) return;
+		const tenantRoles = await readTenantRoles(options, current);
+		if (!current()) return;
 		const frame = fitHello({
 			type: "hello",
 			v: PROTOCOL_VERSION,
@@ -308,27 +331,52 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		send(frame, target);
 	}
 
-	/** Stop for good from this side, reporting `code`, as a terminal close from the console does. */
+	/**
+	 * Stop for good from this side, reporting `code`, as a terminal close from the console does. A
+	 * socket that is no longer the current one decides nothing: its replacement sends its own hello.
+	 */
 	function halt(target: WebSocket, code: number) {
-		stopped = true;
+		if (socket !== target) return;
 		clearTimeout(reconnectTimer);
 		clearTimeout(idleTimer);
 		audit?.pause();
 		resetDecisions();
-		if (socket === target) socket = undefined;
+		socket = undefined;
+		reportHalt(code);
+		target.close(CLOSE_CODES.NORMAL);
+	}
+
+	/**
+	 * Mark the connector stopped after a terminal close and report it. Both events describe that one
+	 * close, so `halted` follows even if a `disconnected` listener starts the connector again.
+	 */
+	function reportHalt(code: number) {
+		stopped = true;
+		// Cleared before listeners run: a listener that calls `start()` arms its own.
+		clearInterval(sweepTimer);
 		hub.emit({ type: "disconnected", code });
 		hub.emit({ type: "halted", code });
-		target.close(CLOSE_CODES.NORMAL);
 	}
 
 	function connect(): WebSocket | undefined {
 		if (stopped) return undefined;
+		const opening = run;
 		const target = new options.WebSocket(options.url);
+		target.addEventListener("error", ignore);
+		// A host's WebSocket class may stop or restart the connector as it is constructed: this
+		// socket then belongs to no run.
+		if (stopped || run !== opening) {
+			target.close(CLOSE_CODES.NORMAL);
+			return undefined;
+		}
 		socket = target;
 		// Set only once this socket opens: a connection that never opened is never stable.
 		let openedAt: number | undefined;
 		target.addEventListener("open", () => {
+			if (socket !== target) return;
 			openedAt = now();
+			// The host's clock may have stopped the connector.
+			if (socket !== target) return;
 			armIdle(target);
 			hello(target).catch(closeUnavailable.bind(undefined, target));
 		});
@@ -360,17 +408,23 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			audit?.pause();
 			if (stopped) return;
 			if (TERMINAL.has(event.code)) {
-				stopped = true;
-				hub.emit({ type: "disconnected", code: event.code });
-				hub.emit({ type: "halted", code: event.code });
+				reportHalt(event.code);
 				return;
 			}
-			if (openedAt !== undefined && now() - openedAt >= STABLE_CONNECTION_MS) attempt = 0;
-			const delay = reconnectDelay(Math.min(attempt++, 32), () => reconnectJitter(options.random));
-			hub.emit({ type: "disconnected", code: event.code, retryInMs: Math.round(delay) });
+			// The host's `clock` or `random` may stop the connector, and even start it again: this
+			// retry is then cancelled, and the backoff belongs to the new run. Checked after each, so
+			// a cancelled retry does not reach the other callback.
+			const closing = run;
+			const stable = openedAt !== undefined && now() - openedAt >= STABLE_CONNECTION_MS;
+			if (stopped || run !== closing) return;
+			const jitter = reconnectJitter(options.random);
+			if (stopped || run !== closing) return;
+			if (stable) attempt = 0;
+			const delay = reconnectDelay(Math.min(attempt++, 32), () => jitter);
+			// Armed before listeners run, so a listener that calls `stop()` cancels it.
 			reconnectTimer = setTimeout(connect, delay);
+			hub.emit({ type: "disconnected", code: event.code, retryInMs: Math.round(delay) });
 		});
-		target.addEventListener("error", ignore);
 		return target;
 	}
 
@@ -395,12 +449,16 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 				if (!synced) {
 					synced = true;
 					sweep();
+					// Sweeping reads the host's clock and store, which may have stopped the connector.
+					if (socket !== target) return;
 				}
 				negotiated =
 					options.enableDecisionEvents === true && frame.decisionEvents === true
 						? target
 						: undefined;
 				setPrimary(frame.primary, target);
+				// Audit delivery claims from the host's outbox at once, which may have stopped it too.
+				if (socket !== target) return;
 				hub.emit({ type: "connected", primary: frame.primary });
 				return;
 			case "primary":
@@ -482,13 +540,15 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 	}
 
 	async function accept(frame: Command, target: WebSocket) {
-		// Work queued from a connection that has since closed is not started: the console
-		// redelivers it on the next connection.
-		if (socket !== target) return;
+		// Work queued from a connection that has since closed, or is being closed, is not started:
+		// the console redelivers it on the next connection.
+		if (!usable(target)) return;
 		const verified = await verifyEnvelope(frame, options.signingKeys, {
 			environmentId: options.environmentId,
 			now: options.clock(),
 		});
+		// The connection may also have closed while the signature was checked.
+		if (!usable(target)) return;
 		// An expired change is still signed and bound; it may only learn of its own recorded
 		// outcome, which the execute path answers from its admission.
 		const resumable =
@@ -516,6 +576,9 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		const hash = payloadHash(frame);
 		// The incoming ID is looked up before anything is evicted; an entry past its window is gone.
 		const at = now();
+		// Last check before the change is remembered, acknowledged and started: the host's clock may
+		// have stopped the connector.
+		if (!usable(target)) return;
 		const fresh = (cache: Map<string, DedupEntry>) => {
 			const entry = cache.get(frame.id);
 			if (entry?.completedAt !== undefined && !(at - entry.completedAt <= DEDUP_WINDOW_MS)) {
@@ -548,6 +611,9 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 					send(failure(frame, refusal.code, refusal.retryable), target);
 					return;
 				}
+				// The connection may have ended during the check. A kept token then stays as it was, for
+				// a redelivery on the next one.
+				if (!usable(target)) return;
 				// Chosen only now: a token whose deadline passed during the gate is not sent.
 				const stored = (tokenLive(entry) && entry.kept) || entry.result;
 				if (stored) deliver(entry, stored, target);
@@ -567,7 +633,7 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 				send(failure(frame, "BUSY", true), target);
 				return;
 			}
-			entry = { hash, expires, target, running: false };
+			entry = { id: frame.id, hash, expires, target, running: false };
 			cache.set(frame.id, entry);
 		}
 		const current = entry;
@@ -639,11 +705,21 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		);
 	}
 
-	/** Keep a token result, until its deadline at most, for a redelivery. */
+	/**
+	 * Keep a token result, until its deadline at most, for a redelivery. Nothing is kept once the
+	 * connector stopped, or once `stop()` or a new `start()` forgot the entry: no redelivery could
+	 * find it.
+	 */
 	function keep(entry: DedupEntry, result: ResultFrame) {
+		// Read first: the host's clock may itself stop the connector.
+		const delay = Math.max(0, entry.expires - now());
+		if (stopped || changes.get(entry.id) !== entry) {
+			drop(entry);
+			return;
+		}
 		entry.kept = result;
 		clearTimeout(entry.keptTimer);
-		const timer = setTimeout(() => drop(entry), Math.max(0, entry.expires - now()));
+		const timer = setTimeout(() => drop(entry), delay);
 		(timer as { unref?: () => void }).unref?.();
 		entry.keptTimer = timer;
 	}
@@ -699,6 +775,11 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		cache.delete(id);
 	}
 
+	/** Forget every remembered result and kept token: neither passes from one run to the next. */
+	function forgetAll() {
+		for (const cache of [changes, readCache]) for (const id of cache.keys()) forget(cache, id);
+	}
+
 	/**
 	 * Drop completed entries past the dedup window and, for reads, the oldest beyond the cap.
 	 * Change entries are kept for their whole window; when their cache is full, new changes wait.
@@ -746,16 +827,22 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		start() {
 			if (!stopped) return Promise.reject(new Error("Connector already started"));
 			stopped = false;
+			run++;
 			attempt = 0;
+			// After a terminal close the last run's tokens may still be kept, and a change of that run
+			// may still finish.
+			forgetAll();
 			// Admissions whose executor stopped get their final state without waiting for a
 			// redelivery.
 			clearInterval(sweepTimer);
 			sweepTimer = setInterval(sweep, SWEEP_MS);
 			(sweepTimer as { unref?: () => void }).unref?.();
 			const target = connect();
+			// Stopped or restarted while the socket was constructed: this call opened nothing.
+			if (!target) return Promise.reject(new Error("Connection failed"));
 			return new Promise<void>((resolve, reject) => {
-				target?.addEventListener("open", () => resolve(), { once: true });
-				target?.addEventListener("error", () => reject(new Error("Connection failed")), {
+				target.addEventListener("open", () => resolve(), { once: true });
+				target.addEventListener("error", () => reject(new Error("Connection failed")), {
 					once: true,
 				});
 			});
@@ -768,7 +855,7 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			audit?.stop();
 			resetDecisions();
 			// Undelivered tokens are not kept past the connector's life.
-			for (const cache of [changes, readCache]) for (const id of cache.keys()) forget(cache, id);
+			forgetAll();
 			const current = socket;
 			socket = undefined;
 			current?.close(CLOSE_CODES.NORMAL);
