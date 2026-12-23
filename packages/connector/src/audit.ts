@@ -18,7 +18,7 @@ export const INVALID_AUDIT_REASON = "Invalid console audit event";
 
 export type AuditNackReason = Extract<Frame, { type: "audit.nack" }>["reason"];
 
-/** The first nack's backoff base; it doubles on each consecutive nack. */
+/** The first backoff base; it doubles on each consecutive claim pass with at least one nack. */
 const RETRY_BASE_MS = 1_000;
 /** The largest backoff, which is also the longest delay the outbox accepts. */
 const RETRY_MAX_MS = 300_000;
@@ -173,8 +173,8 @@ export class AuditStream {
 		const sent = this.inFlight.waiters.length;
 		this.release({ status: "delivered" });
 		this.onBatch(sent, true);
+		// The pass is still running: it claims again when it ends.
 		this.progressed = true;
-		this.tick();
 	}
 
 	/**

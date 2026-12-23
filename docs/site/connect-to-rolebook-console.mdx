@@ -445,7 +445,9 @@ What the connector cannot rule out, and what it does instead. None of these ever
   enabled later. An event `toEvent` mapped to a malformed value or to another event's ID is
   quarantined too, and is not sent after you correct the mapping unless you requeue it in the outbox.
 - **A rejected audit batch delays the ones behind it.** After a nack the connector claims no audit
-  events, of any tenant, until its [backoff](#when-the-console-rejects-a-batch) ends.
+  events, of any tenant, until its [backoff](#when-the-console-rejects-a-batch) ends. While one event
+  is rejected in every claim, the delay grows to its ceiling, and all tenants then share one claim of
+  at most `batchSize` events (32 at most) every 150,000 to 300,000 ms.
 
 ## Audit copies
 
@@ -519,6 +521,11 @@ a delay.
   least one nack, up to 150,000 to 300,000 ms: several nacks for batches of the same claim count once,
   and the bounds return to the start only after a claim in which the console acknowledged a batch and
   rejected none.
+- While a continuously rejected event is in every claim, the delay reaches that ceiling and stays
+  there. All tenants then share one claim of at most `batchSize` events every 150,000 to 300,000 ms.
+  `batchSize` is 32 by default and at most; a smaller value lowers this throughput further.
+- For audit retries, a `random` option that throws or returns a value outside 0 to 1 gives the longest
+  wait of the step: 1,000 ms at first, 300,000 ms at the ceiling.
 - Sending resumes shortly after the delay, whatever `pollMs` is. Polling never sends sooner. A
   reconnect does not shorten the delay.
 - Batches already claimed for other tenants are still sent, one at a time, before the delay takes
