@@ -31,32 +31,53 @@ const TEXT_COLUMNS = [
 	["toTenantId", "to_tenant_id"],
 ] as const satisfies readonly (readonly [keyof StoredAuditRow, string])[];
 
-/** The UTF-8 bytes of a stored value, whatever encoding the database has. */
-const utf8Bytes = (column: string) => `convert_to(audit.${column}::text, 'UTF8')`;
+/**
+ * Whether the database stores UTF-8, the only encoding this reader supports. The conversion of some
+ * others is not one-to-one: in EUC_JP and EUC_JIS_2004 two different stored IDs can convert to one,
+ * and two tenants, or two positions, would then read as the same.
+ */
+const UTF8_DATABASE = "current_setting('server_encoding') = 'UTF8'";
+
+/** The stored bytes of a value. In a UTF-8 database this converts nothing. */
+const storedBytes = (column: string) => `convert_to(${column}::text, 'UTF8')`;
 
 /** What every page selects, whatever its order, filter or position. */
 const COLUMNS = [
 	`to_char(audit.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "occurredAt"`,
-	...TEXT_COLUMNS.map(([name, column]) => `encode(${utf8Bytes(column)}, 'hex') AS "${name}"`),
-].join(",\n  ");
+	...TEXT_COLUMNS.map(
+		([name, column]) => `encode(${storedBytes(`audit.${column}`)}, 'hex') AS "${name}"`,
+	),
+].join(",\n    ");
 
 /**
- * The keyset. The port orders IDs by their UTF-8 bytes. Text compares in the column's collation, and
- * even `COLLATE "C"` compares the bytes of the database's own encoding, which need not be UTF-8.
+ * The keyset, in the port's order of UTF-8 bytes: `COLLATE "C"` compares the stored bytes, whatever
+ * collation the column has.
  */
-const KEY = ["audit.occurred_at", utf8Bytes("resource_id"), utf8Bytes("event_id")];
+const KEY = [
+	"audit.occurred_at",
+	`audit.resource_id::text COLLATE "C"`,
+	`audit.event_id COLLATE "C"`,
+];
+
+/** The same order over what a page selects: hex digits sort as the bytes they spell. */
+const PAGE_KEY = ["occurredAt", "resourceId", "eventId"].map(
+	(name) => `page."${name}" COLLATE "C"`,
+);
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const HEX = /^(?:[0-9a-f]{2})*$/i;
 
 /**
  * A text column, read as hex. A driver may drop a leading byte order mark from text, which leaves
  * another value: PGlite does. Bytes that are not UTF-8 are `undefined`, which no column holds, so
- * Sharing refuses the row.
+ * Sharing refuses the row. So is anything but whole bytes in hex, where `Buffer` would keep what
+ * comes before the fault.
  */
 function storedText(hex: unknown): string | null | undefined {
 	if (hex === null) return null;
+	if (typeof hex !== "string" || !HEX.test(hex)) return undefined;
 	try {
-		return utf8.decode(Buffer.from(String(hex), "hex"));
+		return utf8.decode(Buffer.from(hex, "hex"));
 	} catch {
 		return undefined;
 	}
@@ -72,6 +93,10 @@ const storedRow = (row: SqlRow): StoredAuditRow => ({
 /**
  * One statement for every page: the same columns, predicate and order. A resource filter and a
  * position only add their own terms, and `order` only picks the direction.
+ *
+ * The statement always answers with the database's encoding, and with nulls beside it when no audit
+ * row matches. In another encoding than UTF-8 it reads no audit row and converts no ID, and the scan
+ * fails. Every ID travels as hex or as a `uuid`, so the client encoding changes none of them.
  */
 async function scanAuditRows(
 	context: PostgresAdapterContext,
@@ -79,25 +104,27 @@ async function scanAuditRows(
 ): Promise<readonly StoredAuditRow[]> {
 	const { tenantSqlType, resourceSqlType } = context;
 	const { tenantId, resourceId, from, to, order, after, limit } = request;
-	// Such an ID names no stored row, and PostgreSQL would refuse or normalize it.
-	if (!storedSpelling(tenantId, tenantSqlType)) return [];
-	if (resourceId !== undefined && !storedSpelling(resourceId, resourceSqlType)) return [];
-
 	const parameters: SqlValue[] = [];
 	const bind = (value: SqlValue, type: string) => `$${parameters.push(value)}::${type}`;
 	const instant = (value: string) => `${bind(value, "text")}::timestamptz`;
-	/** The UTF-8 bytes of a position's ID, sent as hex: an ID there may hold a NUL, which text cannot. */
+	/** The UTF-8 bytes of an ID. The ID of a position may hold a NUL, which text cannot. */
 	const bytes = (id: string) => `decode(${bind(Buffer.from(id).toString("hex"), "text")}, 'hex')`;
 	/**
-	 * The first comparison can use the index. The second is by bytes, whatever collation `text` has.
-	 * `COALESCE` hides it from the planner's row estimate: counted twice, the same condition makes a
-	 * large history look tiny, and PostgreSQL then sorts all of it instead of reading the index in order.
+	 * The first comparison can use the index. It needs the column's own collation for that, and a
+	 * literal of type `name` would bring `COLLATE "C"`, hence `::text::name`. The second is by bytes,
+	 * whatever collation the column has. `COALESCE` hides it from the planner's row estimate: counted
+	 * twice, the same condition makes a large history look tiny, and PostgreSQL then sorts all of it
+	 * instead of reading the index in order.
 	 */
 	const exactly = (column: string, id: string, type: PostgresResourceSqlType) => {
-		const value = bind(id, type);
-		return type === "uuid"
-			? [`${column} = ${value}`]
-			: [`${column} = ${value}`, `COALESCE(${column} COLLATE "C" = ${value}, false)`];
+		// Such an ID names no stored row, and PostgreSQL would refuse or normalize it.
+		if (!storedSpelling(id, type)) return ["false"];
+		if (type === "uuid") return [`${column} = ${bind(id, "uuid")}`];
+		const value = bytes(id);
+		return [
+			`${column} = CASE WHEN ${UTF8_DATABASE} THEN convert_from(${value}, 'UTF8'::text::name) END`,
+			`COALESCE(${storedBytes(column)} = ${value}, false)`,
+		];
 	};
 
 	// Instants are bound and returned as text: a JavaScript Date would drop the microseconds, and
@@ -105,6 +132,7 @@ async function scanAuditRows(
 	// range lies within the years 0001 to 9999, so it also leaves out the stored instants that
 	// `to_char` cannot write as four-digit years (BC, year 10000 on, and both infinities).
 	const where = [
+		UTF8_DATABASE,
 		...exactly("audit.tenant_id", tenantId, tenantSqlType),
 		...(resourceId === undefined ? [] : exactly("audit.resource_id", resourceId, resourceSqlType)),
 		`audit.occurred_at >= ${instant(from)}`,
@@ -113,21 +141,33 @@ async function scanAuditRows(
 	if (after) {
 		const past = order === "asc" ? ">" : "<";
 		const at = instant(after.occurredAt);
-		// The first comparison bounds the index scan. The second is the exact position.
+		const key = ["audit.occurred_at", ...["audit.resource_id", "audit.event_id"].map(storedBytes)];
+		// The first comparison bounds the index scan. The second is the exact position, in the order of
+		// `KEY`: both compare the stored bytes, here as `bytea` because the position's may hold a NUL.
 		where.push(
 			`audit.occurred_at ${past}= ${at}`,
-			`(${KEY.join(", ")}) ${past} (${at}, ${bytes(after.resourceId)}, ${bytes(after.eventId)})`,
+			`(${key.join(", ")}) ${past} (${at}, ${bytes(after.resourceId)}, ${bytes(after.eventId)})`,
 		);
 	}
-	const result = await context.sql.query<SqlRow>(
-		`SELECT ${COLUMNS}
-FROM ${context.auditTable} AS audit
-WHERE ${where.join("\n  AND ")}
-ORDER BY ${KEY.map((part) => `${part} ${order === "asc" ? "ASC" : "DESC"}`).join(", ")}
-LIMIT ${bind(limit + 1, "bigint")}`,
+	const ordered = (key: readonly string[]) =>
+		key.map((part) => `${part} ${order === "asc" ? "ASC" : "DESC"}`).join(", ");
+	const { rows } = await context.sql.query<SqlRow>(
+		`SELECT current_setting('server_encoding') AS "encoding", page.*
+FROM (SELECT 1) AS answer
+LEFT JOIN (
+  SELECT true AS "stored",
+    ${COLUMNS}
+  FROM ${context.auditTable} AS audit
+  WHERE ${where.join("\n    AND ")}
+  ORDER BY ${ordered(KEY)}
+  LIMIT ${bind(limit + 1, "bigint")}
+) AS page ON true
+ORDER BY ${ordered(PAGE_KEY)}`,
 		parameters,
 	);
-	return result.rows.map(storedRow);
+	if (rows.length === 0 || rows.some((row) => row.encoding !== "UTF8"))
+		throw new Error("The Sharing audit reader requires a UTF-8 PostgreSQL database");
+	return rows.length === 1 && rows[0]?.stored === null ? [] : rows.map(storedRow);
 }
 
 /**

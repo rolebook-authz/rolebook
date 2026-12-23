@@ -20,7 +20,10 @@ import {
 	type AuditReaderBranchIds,
 	checkAuditReaderBranches,
 } from "../../sharing-testkit/runner/audit-reader-branches.js";
-import { hostileRejections } from "../../sharing-testkit/runner/audit-reader-rejections.js";
+import {
+	hostileRejections,
+	unreadableHex,
+} from "../../sharing-testkit/runner/audit-reader-rejections.js";
 import {
 	type AuditContractRow,
 	auditContractRow,
@@ -37,7 +40,7 @@ import {
 } from "../src/index.js";
 import { createPgExecutor } from "../src/pg-executor.js";
 import { createPostgresJsExecutor } from "../src/postgres-js-executor.js";
-import { postgresTestUrl } from "./postgres-gate.js";
+import { postgresRequired, postgresTestUrl } from "./postgres-gate.js";
 
 const TEXT_COLUMNS = [
 	"tenantId",
@@ -57,6 +60,31 @@ const RESOURCE_INDEX = `${AUDIT}_resource_idx`;
 const TIME_INDEX = `${AUDIT}_time_idx`;
 const DAY = { from: "2026-01-02T00:00:00Z", to: "2026-01-03T00:00:00Z" };
 const ORDERS = ["asc", "desc"] as const;
+
+/**
+ * Databases the reader refuses. `stored` holds the bytes of two IDs, and `reads` is the text that the
+ * first of them converts to. Where `one` is true the second converts to the same text.
+ */
+const REFUSED = [
+	{ encoding: "EUC_JP", stored: ["ade2", "8fa2f1"], reads: "\u2116", one: true },
+	{ encoding: "EUC_JIS_2004", stored: ["abc4", "a9dcabdc"], reads: "\u00e6\u0300", one: true },
+	{ encoding: "WIN1252", stored: ["e9", "80"], reads: "\u00e9", one: false },
+	// The second is no UTF-8 at all.
+	{ encoding: "SQL_ASCII", stored: ["c3a9", "e9"], reads: "\u00e9", one: false },
+] as const;
+
+/** The refusal is one fixed message, with nothing of the database, a row or the request beside it. */
+function expectRefusal(caught: unknown): void {
+	expect(caught).toBeInstanceOf(Error);
+	const { name, message, cause } = caught as Error;
+	expect({ name, message, cause, own: Object.keys(caught as Error) }).toEqual({
+		name: "Error",
+		message: "The Sharing audit reader requires a UTF-8 PostgreSQL database",
+		cause: undefined,
+		own: [],
+	});
+	expect(isSharingAuditReadError(caught)).toBe(false);
+}
 
 interface Database {
 	readonly executor: ParameterizedSqlExecutor;
@@ -87,6 +115,8 @@ interface OpenOptions {
 	readonly settings?: Readonly<Record<string, string>>;
 	/** A database of its own in this encoding, instead of the shared UTF-8 one. */
 	readonly encoding?: string;
+	/** The size of the pool: 2 by default. */
+	readonly connections?: number;
 }
 
 const setupUrl = process.env.ROLEBOOK_POSTGRES_SETUP_URL?.trim() || undefined;
@@ -136,10 +166,10 @@ const TARGETS: readonly { readonly name: string; readonly server: boolean; open:
 	{
 		name: "a server through createPgExecutor",
 		server: true,
-		async open(schema, { settings = {}, encoding } = {}) {
+		async open(schema, { settings = {}, encoding, connections = 2 } = {}) {
 			const { url, drop } = await serverDatabase(encoding);
 			const pool = new Pool({
-				max: 2,
+				max: connections,
 				connectionTimeoutMillis: 2000,
 				connectionString: url,
 				options: Object.entries({ search_path: schema, ...settings })
@@ -160,10 +190,10 @@ const TARGETS: readonly { readonly name: string; readonly server: boolean; open:
 	{
 		name: "a server through createPostgresJsExecutor",
 		server: true,
-		async open(schema, { settings = {}, encoding } = {}) {
+		async open(schema, { settings = {}, encoding, connections = 2 } = {}) {
 			const { url, drop } = await serverDatabase(encoding);
 			const client = postgres(url, {
-				max: 2,
+				max: connections,
 				onnotice: () => undefined,
 				connection: { search_path: schema, ...settings },
 			});
@@ -317,7 +347,21 @@ interface PlanNode {
 	readonly "Index Name"?: string;
 	readonly "Index Cond"?: string;
 	readonly "Plan Rows": number;
+	readonly "Actual Loops"?: number;
 	readonly Plans?: readonly PlanNode[];
+}
+async function explain(
+	{ executor }: World,
+	options: "" | "ANALYZE, ",
+	sql: string,
+	values: readonly SqlValue[],
+): Promise<PlanNode> {
+	const [row] = (await executor.query(`EXPLAIN (${options}FORMAT JSON) ${sql}`, values)).rows;
+	const plan = row?.["QUERY PLAN"];
+	const [root] = (typeof plan === "string" ? JSON.parse(plan) : plan) as [
+		{ readonly Plan: PlanNode },
+	];
+	return root.Plan;
 }
 const planNodes = (node: PlanNode): readonly PlanNode[] => [
 	node,
@@ -430,7 +474,7 @@ for (const target of TARGETS)
 					).toEqual(edges);
 			});
 
-			test("an ID with a NUL names no row, and no statement is sent for it", async () => {
+			test("an ID with a NUL names no row, and is not sent", async () => {
 				await world.empty();
 				await world.insert([auditContractRow({})]);
 				world.sent.length = 0;
@@ -440,7 +484,13 @@ for (const target of TARGETS)
 						next: null,
 						exhausted: true,
 					});
-				expect(world.sent).toEqual([]);
+				expect(world.sent).toHaveLength(2);
+				const nul = ["tenant_a\0", "project_1\0"].flatMap((id) => [
+					id,
+					Buffer.from(id).toString("hex"),
+				]);
+				for (const { values } of world.sent)
+					expect(values.filter((value) => nul.includes(String(value)))).toEqual([]);
 			});
 
 			test("sends one statement per page, and binds instants only as text", async () => {
@@ -456,26 +506,50 @@ for (const target of TARGETS)
 				}
 			});
 
-			test("compares and orders the IDs of a position by their UTF-8 bytes", async () => {
-				await world.empty();
-				await world.insert([auditContractRow({}), auditContractRow({ eventId: "event_2" })]);
-				const ids = ["audit.resource_id", "audit.event_id"].map(
-					(column) => `convert_to(${column}::text, 'UTF8')`,
+			test("the order, the position and the answer all follow the UTF-8 bytes", async () => {
+				// Both ends of every length of a UTF-8 sequence, prefixes, and IDs that UTF-16, a language
+				// or Unicode normalization would order another way. No two are the same bytes.
+				const ids = [
+					..."\u0001!0AZaz\u007f\u0080\u00e9\u00ff\u07ff\u0800\ud7ff\ue000\uFEFF\uFF5E\uffff",
+					"a\u0001",
+					"aa",
+					"a\u00e9",
+					"e",
+					"e\u0301",
+					"\uFEFFa",
+					"\u{10000}",
+					"\u{1F600}",
+					"\u{10ffff}",
+				].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+				expect(new Set(ids).size).toBe(27);
+				const pairs = await world.executor.query(
+					`SELECT count(*)::text AS pairs, count(*) FILTER (WHERE
+  (a.n < b.n) = (a.id COLLATE "C" < b.id COLLATE "C")
+  AND (a.n < b.n) = (convert_to(a.id, 'UTF8') < convert_to(b.id, 'UTF8'))
+  AND (a.n < b.n) = (encode(convert_to(a.id, 'UTF8'), 'hex') COLLATE "C" < encode(convert_to(b.id, 'UTF8'), 'hex') COLLATE "C")
+)::text AS agreeing
+FROM unnest(string_to_array($1::text, ',')) WITH ORDINALITY AS a (id, n), unnest(string_to_array($1::text, ',')) WITH ORDINALITY AS b (id, n)`,
+					[ids.join()],
 				);
-				for (const [order, past, direction] of [
-					["asc", ">", "ASC"],
-					["desc", "<", "DESC"],
-				] as const) {
-					world.sent.length = 0;
-					await walk(world.reader, request({ limit: 1, order }));
-					const { sql } = world.sent[1] as World["sent"][number];
-					expect(sql).toContain(`(audit.occurred_at, ${ids.join(", ")}) ${past} (`);
-					expect(sql.match(/decode\(\$\d+::text, 'hex'\)/g)).toHaveLength(2);
-					expect(sql).toContain(
-						`ORDER BY audit.occurred_at ${direction}, ${ids.map((id) => `${id} ${direction}`).join(", ")}\n`,
-					);
-				}
-			});
+				expect(pairs.rows).toEqual([{ pairs: "729", agreeing: "729" }]);
+
+				await world.empty();
+				const rows = ids.flatMap((id) => [
+					{ resourceId: id, eventId: "event" },
+					{ resourceId: "m", eventId: id },
+				]);
+				await world.insert(rows.map((row) => auditContractRow(row)));
+				const bytes = ({ resourceId, eventId }: (typeof rows)[number]) =>
+					Buffer.from(`${resourceId}\0${eventId}`);
+				const expected = rows.toSorted((a, b) => Buffer.compare(bytes(a), bytes(b)));
+				for (const order of ORDERS)
+					for (const limit of [1, 100]) {
+						const read = await walk(world.reader, request({ order, limit }));
+						expect(read.map(({ resourceId, eventId }) => ({ resourceId, eventId }))).toEqual(
+							order === "asc" ? expected : expected.toReversed(),
+						);
+					}
+			}, 60_000);
 
 			test("a leading byte order mark stays in every column and in a position", async () => {
 				await world.empty();
@@ -610,12 +684,7 @@ FROM generate_series(1, 40000) AS n`,
 				/** The plan of the page that was just read. */
 				const explained = async () => {
 					const { sql, values } = world.sent[0] as World["sent"][number];
-					const [row] = (await world.executor.query(`EXPLAIN (FORMAT JSON) ${sql}`, values)).rows;
-					const plan = row?.["QUERY PLAN"];
-					const [root] = (typeof plan === "string" ? JSON.parse(plan) : plan) as [
-						{ readonly Plan: PlanNode },
-					];
-					return planNodes(root.Plan);
+					return planNodes(await explain(world, "", sql, values));
 				};
 				// This tenant has 500 rows, one in 80. Counting the two comparisons of its ID as two
 				// conditions would put the estimate near 6, and such an estimate favors sorting every row.
@@ -631,8 +700,7 @@ FROM generate_series(1, 40000) AS n`,
 						for (const position of [{}, { after }]) {
 							world.sent.length = 0;
 							const input = { tenantId: "tenant_0", order, limit: 20, ...filter, ...position };
-							const page = await world.reader.read(request(input));
-							expect(page.rows).toHaveLength(20);
+							expect((await world.reader.read(request(input))).rows).toHaveLength(20);
 							const nodes = await explained();
 							const scans = nodes.filter((node) => node["Node Type"].includes("Scan"));
 							expect(scans).toHaveLength(1);
@@ -642,9 +710,18 @@ FROM generate_series(1, 40000) AS n`,
 							// comparison, and once more where PostgreSQL uses the front of the row comparison.
 							const bounds = scans[0]?.["Index Cond"]?.match(/occurred_at [<>]=? /g);
 							expect(bounds?.length).toBeGreaterThanOrEqual("after" in position ? 3 : 2);
-							// Only rows of an equal instant are sorted, never the whole range.
-							expect(nodes.map((node) => node["Node Type"])).toContain("Incremental Sort");
-							expect(nodes.map((node) => node["Node Type"])).not.toContain("Sort");
+							// The IDs bound it as well: a comparison in another collation than the index's cannot.
+							expect(scans[0]?.["Index Cond"]).toMatch(/\btenant_id = /);
+							if ("resourceId" in filter)
+								expect(scans[0]?.["Index Cond"]).toMatch(/\bresource_id = /);
+							// Only rows of an equal instant are sorted, never the whole range. What is sorted above
+							// the limit is the page.
+							const types = nodes.map((node) => node["Node Type"]);
+							const page = types.indexOf("Limit");
+							expect(nodes[page]?.["Plan Rows"]).toBe(21);
+							expect(types.slice(0, page)).toEqual(["Sort", "Nested Loop", "Result"]);
+							expect(types.slice(page)).toContain("Incremental Sort");
+							expect(types.slice(page)).not.toContain("Sort");
 							if (process.env.ROLEBOOK_PRINT_EVIDENCE)
 								console.log(
 									`${target.name}: ${order}, ${"resourceId" in filter ? "one resource" : "all resources"}, ${"after" in position ? "continuation" : "first page"}: ${nodes
@@ -703,55 +780,135 @@ FROM generate_series(1, 40000) AS n`,
 				}
 			}, 60_000);
 
-		test.skipIf(target.server && !setupUrl)(
-			"a database in another encoding keeps the order of the UTF-8 bytes",
-			async () => {
-				// WIN1252 orders these IDs another way. PGlite cannot convert between encodings, so it
-				// runs in the one that needs no conversion, whose bytes are in the same order.
-				const encoding = target.server ? "WIN1252" : "SQL_ASCII";
-				const ids = ["z", "\u00e9", "\u0160", "\u201c", "\u20ac"];
-				const world = await openWorld(target.open, "text", { encoding });
-				try {
-					expect(
-						(await world.executor.query("SELECT current_setting('server_encoding') AS name")).rows,
-					).toEqual([{ name: encoding }]);
-					const inBytes = (
-						await world.executor.query(
-							"SELECT id FROM unnest(string_to_array($1::text, ',')) AS id ORDER BY id COLLATE \"C\"",
-							[ids.join()],
-						)
-					).rows.map((row) => row.id);
-					expect(inBytes).toEqual(
-						target.server ? ["z", "\u20ac", "\u0160", "\u201c", "\u00e9"] : ids,
+		test("the client encoding of the session changes nothing", async () => {
+			const world = await openWorld(target.open, "text", { connections: 1 });
+			try {
+				const tenantId = "t\u00e9nant";
+				const ids = ["\u00e9", "\uFEFF\u00e9", "\u{1F600}"];
+				for (const tenant of [tenantId, "t\u00c3\u00a9nant"])
+					await world.insert(
+						ids.map((id) =>
+							auditContractRow({ tenantId: tenant, resourceId: id, eventId: id, actorId: id }),
+						),
 					);
-					for (const tenantId of ["\u00e9", "e"])
-						await world.insert(
-							ids
-								.toReversed()
-								.flatMap((resourceId) =>
-									ids.map((eventId) =>
-										auditContractRow({ tenantId, resourceId, eventId, fromTenantId: "\u00ff" }),
-									),
-								),
-						);
-					const all = ids.flatMap((resourceId) => ids.map((eventId) => [resourceId, eventId]));
+				const read = async () => {
+					const pages = [];
 					for (const order of ORDERS)
-						for (const resourceId of [undefined, ...ids]) {
-							const expected = all.filter(([id]) => resourceId === undefined || id === resourceId);
-							const input = request({ tenantId: "\u00e9", order, limit: 1 });
-							const read = await walk(world.reader, resourceId ? { ...input, resourceId } : input);
-							expect(read.map((row) => [row.resourceId, row.eventId])).toEqual(
-								order === "asc" ? expected : expected.toReversed(),
-							);
+						for (const filter of [{}, { resourceId: "\u{1F600}" }, { resourceId: "absent" }]) {
+							const input = request({ tenantId, order, limit: 1, ...filter });
+							pages.push(await world.reader.read(input), await walk(world.reader, input));
 						}
-					const [row] = (await world.reader.read(request({ tenantId: "\u00e9" }))).rows;
-					expect(row?.otherTenantIds).toEqual(["\u00ff"]);
+					return pages;
+				};
+				const expected = await read();
+				// LATIN1 has no such emoji, and reads the bytes of any other ID here as another ID. PGlite
+				// cannot convert between encodings, and SQL_ASCII needs no conversion.
+				const encoding = target.server ? "LATIN1" : "SQL_ASCII";
+				await world.executor.query(`SET client_encoding = '${encoding}'`);
+				expect(await read()).toEqual(expected);
+				expect(
+					(await world.executor.query("SELECT current_setting('client_encoding') AS name")).rows,
+				).toEqual([{ name: encoding }]);
+			} finally {
+				await world.close();
+			}
+		}, 60_000);
+
+		describe.skipIf(target.server && !setupUrl && !postgresRequired)("refuses", () => {
+			for (const { encoding, stored, reads, one } of REFUSED.filter(
+				// PGlite cannot convert between encodings, so no other of these works there.
+				({ encoding }) => target.server || encoding === "SQL_ASCII",
+			))
+				test(`a database in ${encoding}, whether or not a row matches`, async () => {
+					const world = await openWorld(target.open, "text", { encoding });
+					try {
+						expect(
+							(
+								await world.executor.query(
+									"SELECT current_setting('server_encoding') AS name, a <> b AS two, CASE WHEN $3::boolean THEN convert_to(a, 'UTF8') = convert_to(b, 'UTF8') END AS one FROM (SELECT convert_from(decode($1::text, 'hex'), getdatabaseencoding()) AS a, convert_from(decode($2::text, 'hex'), getdatabaseencoding()) AS b) AS ids",
+									[...stored, one],
+								)
+							).rows,
+						).toEqual([{ name: encoding, two: true, one: one || null }]);
+						await world.insert([
+							// Between the two tenants. Read as one, it would name no other tenant.
+							auditContractRow({
+								tenantId: "id_0",
+								resourceId: "id_0",
+								action: "resource.moved",
+								subjectType: null,
+								subjectId: null,
+								fromTenantId: "id_0",
+								toTenantId: "id_1",
+							}),
+							// Two events, and two resources, that would have one position.
+							...["id_0", "id_1"].flatMap((id) => [
+								auditContractRow({ tenantId: "id_0", resourceId: "project", eventId: id }),
+								auditContractRow({ tenantId: "id_0", resourceId: id, eventId: "event" }),
+							]),
+							auditContractRow({ tenantId: "id_0", eventId: "actor", actorId: "id_1" }),
+							auditContractRow({ tenantId: "id_1" }),
+						]);
+						const columns = ["tenant", "resource", "event", "actor", "from_tenant", "to_tenant"];
+						for (const column of columns.map((name) => `${name}_id`))
+							for (const [index, bytes] of stored.entries())
+								await world.executor.query(
+									`UPDATE ${AUDIT} SET ${column} = convert_from(decode($1::text, 'hex'), getdatabaseencoding()) WHERE ${column} = $2::text`,
+									[bytes, `id_${index}`],
+								);
+						// PostgreSQL does not even start the scan, so no stored byte can decide the outcome.
+						expectRefusal(
+							await world.reader
+								.read(request({ tenantId: reads }))
+								.catch((error: unknown) => error),
+						);
+						const { sql, values } = world.sent.at(-1) as World["sent"][number];
+						const scans = planNodes(await explain(world, "ANALYZE, ", sql, values)).filter((node) =>
+							node["Node Type"].includes("Scan"),
+						);
+						expect(scans.map((node) => node["Actual Loops"])).toEqual([0]);
+						const { occurredAt } = auditContractRow({});
+						for (const matching of [true, false]) {
+							if (!matching) await world.empty();
+							for (const tenantId of [reads, "absent", "\u{1F600}", "nul\0"])
+								for (const order of ORDERS)
+									for (const filter of [{}, { resourceId: reads }, { resourceId: "\u{1F600}" }])
+										for (const eventId of [undefined, reads, "nul\0"]) {
+											const at = { occurredAt, resourceId: "project", ...filter };
+											const after = eventId === undefined ? {} : { after: { ...at, eventId } };
+											world.sent.length = 0;
+											expectRefusal(
+												await world.reader
+													.read(request({ tenantId, order, limit: 1, ...filter, ...after }))
+													.catch((error: unknown) => error),
+											);
+											expect(world.sent).toHaveLength(1);
+										}
+						}
+					} finally {
+						await world.close();
+					}
+				}, 60_000);
+
+			test("a database in SQL_ASCII with uuid key columns", async () => {
+				const world = await openWorld(target.open, "uuid", { encoding: "SQL_ASCII" });
+				try {
+					const tenantId = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+					await world.insert([auditContractRow({ tenantId, resourceId: tenantId })]);
+					for (const values of [
+						{ tenantId },
+						{ tenantId, resourceId: tenantId },
+						{ tenantId: tenantId.toUpperCase() },
+						{ tenantId: "not-a-uuid" },
+					])
+						expectRefusal(
+							await world.reader.read(request(values)).catch((error: unknown) => error),
+						);
 				} finally {
 					await world.close();
 				}
-			},
-			60_000,
-		);
+			}, 60_000);
+		});
 
 		test("a column collation that ignores case neither merges IDs nor changes the order", async () => {
 			const world = await openWorld(target.open);
@@ -767,7 +924,9 @@ FROM generate_series(1, 40000) AS n`,
 					await world.executor.query(
 						`ALTER TABLE ${AUDIT} ALTER COLUMN ${column} TYPE text COLLATE ignore_case`,
 					);
-				const ids = ["project_B", "project_a", "project_b"];
+				// A page of one row reads two. Ignoring case, neither end's two hold the row that is next by
+				// bytes, so an answer sorted only after the limit would not hide a wrong order before it.
+				const ids = ["project_C", "project_D", "project_a", "project_b", "project_c"];
 				let events = 0;
 				for (const tenantId of ["tenant_a", "Tenant_A"])
 					await world.insert(
@@ -782,7 +941,7 @@ FROM generate_series(1, 40000) AS n`,
 					);
 				expect(await read({})).toEqual(ids);
 				expect(await read({ order: "desc" })).toEqual(ids.toReversed());
-				expect(await read({ resourceId: "project_b" })).toEqual(["project_b"]);
+				expect(await read({ resourceId: "project_c" })).toEqual(["project_c"]);
 				expect(await read({ tenantId: "TENANT_A" })).toEqual([]);
 			} finally {
 				await world.close();
@@ -944,53 +1103,55 @@ FROM generate_series(1, 40000) AS n`,
 	});
 
 describe("the audit reader on PostgreSQL", () => {
-	test("a value that is not hex of UTF-8 text fails the page", async () => {
+	/** What the statement answers for one audit row, with `values` in place of its own. */
+	const answer = (values: Readonly<Record<string, unknown>>): SqlRow => {
 		const row = auditContractRow({
 			invitationId: "invitation",
 			fromTenantId: "tenant_a",
-			toTenantId: "tenant_b",
+			toTenantId: "tenant_a",
 		});
-		const { occurredAt, ...text } = row;
-		const columns = Object.entries(text).filter(([name]) => TEXT_COLUMNS.includes(name));
-		const answered = (values: Readonly<Record<string, string>>) => {
-			const stored = Object.fromEntries(
-				columns.map(([name, value]) => [name, Buffer.from(String(value)).toString("hex")]),
-			);
-			return readerOver(async () => ({
-				rows: [{ occurredAt, ...stored, ...values }],
-				rowCount: 1,
-			}));
-		};
-		expect((await answered({}).read(request())).rows[0]?.otherTenantIds).toEqual(["tenant_b"]);
-		expect(columns).toHaveLength(TEXT_COLUMNS.length);
-		for (const [name] of columns) {
-			const caught = await answered({ [name]: "70ff" })
-				.read(request())
-				.catch((error: unknown) => error);
-			expect(isSharingAuditReadError(caught)).toBe(true);
-		}
+		const stored = Object.entries(row)
+			.filter(([name]) => TEXT_COLUMNS.includes(name))
+			.map(([name, value]) => [name, Buffer.from(String(value)).toString("hex")]);
+		expect(stored).toHaveLength(TEXT_COLUMNS.length);
+		const { occurredAt } = row;
+		return { encoding: "UTF8", stored: true, occurredAt, ...Object.fromEntries(stored), ...values };
+	};
+	const answering = (...rows: SqlRow[]) =>
+		readerOver(async () => ({ rows, rowCount: rows.length }));
+
+	test("a value that is not whole hex of UTF-8 text fails the page", async () => {
+		expect((await answering(answer({})).read(request())).rows[0]?.otherTenantIds).toEqual([]);
+		for (const column of TEXT_COLUMNS)
+			for (const [name, value] of unreadableHex(String(answer({})[column]))) {
+				const caught = await answering(answer({ [column]: value }))
+					.read(request())
+					.catch((error: unknown) => error);
+				expect([column, name, isSharingAuditReadError(caught) && caught.code]).toEqual([
+					column,
+					name,
+					column === "tenantId" ? "READER_CONTRACT" : "INVALID_AUDIT_ROW",
+				]);
+			}
 	});
 
-	test("bytes that are not UTF-8 in a SQL_ASCII database fail the page", async () => {
-		const world = await openWorld(TARGETS[0]?.open as Open, "text", { encoding: "SQL_ASCII" });
-		try {
-			await world.insert([
-				auditContractRow({ actorId: "\u00e9" }),
-				auditContractRow({ eventId: "event_2", occurredAt: "2026-01-02T04:00:00.000000Z" }),
-			]);
-			expect((await world.reader.read(request({ limit: 1 }))).rows[0]?.event.actor.id).toBe(
-				"\u00e9",
+	test("an answer that does not say UTF-8 in every row is refused", async () => {
+		const empty = { encoding: "UTF8", stored: null, occurredAt: null };
+		expect((await answering(empty).read(request())).rows).toEqual([]);
+		for (const rows of [
+			[],
+			[{ ...empty, encoding: "SQL_ASCII" }],
+			[{ ...empty, encoding: null }],
+			[{ stored: null }],
+			[answer({ encoding: "EUC_JP" })],
+			[answer({}), answer({ encoding: undefined })],
+		] as SqlRow[][])
+			expectRefusal(
+				await answering(...rows)
+					.read(request())
+					.catch((error: unknown) => error),
 			);
-			await world.executor.query(
-				`UPDATE ${AUDIT} SET actor_id = E'\\xe9' WHERE event_id = 'event_2'`,
-			);
-			const caught = await world.reader.read(request()).catch((error: unknown) => error);
-			expect(caught).toMatchObject({ code: "22021" });
-			expect(isSharingAuditReadError(caught)).toBe(false);
-		} finally {
-			await world.close();
-		}
-	}, 60_000);
+	});
 
 	test("a rejection of the driver reaches the caller unchanged, whatever it is", async () => {
 		for (const [name, failure] of hostileRejections()) {

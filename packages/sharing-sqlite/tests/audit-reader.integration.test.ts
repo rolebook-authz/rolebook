@@ -16,7 +16,10 @@ import {
 	sharingAuditReader,
 } from "@rolebook/sharing/internal/transaction-runtime";
 import { checkAuditReaderBranches } from "../../sharing-testkit/runner/audit-reader-branches.js";
-import { hostileRejections } from "../../sharing-testkit/runner/audit-reader-rejections.js";
+import {
+	hostileRejections,
+	unreadableHex,
+} from "../../sharing-testkit/runner/audit-reader-rejections.js";
 import {
 	type AuditContractRow,
 	auditContractRow,
@@ -420,6 +423,55 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 		} finally {
 			await other.close();
 		}
+	});
+
+	test("a value that is not whole hex of UTF-8 text fails the page", async () => {
+		const { occurredAt, ...row } = auditContractRow({
+			invitationId: "invitation",
+			fromTenantId: "tenant_a",
+			toTenantId: "tenant_a",
+		});
+		const stored = Object.fromEntries(
+			Object.entries(row).map(([name, value]) => [
+				name,
+				Buffer.from(String(value)).toString("hex").toUpperCase(),
+			]),
+		);
+		const read = (values: Readonly<Record<string, unknown>>) => {
+			const audit = { ...stored, occurredAt: Date.parse(occurredAt), ...values };
+			const query = async (sql: string) => {
+				const rows = sql.includes("pragma_encoding") ? [{ encoding: "UTF-8" }] : [audit];
+				return { rows, rowCount: 1 };
+			};
+			const executor = {
+				query,
+				transaction: (_: unknown, run: (tx: unknown) => unknown) => run({ query }),
+			};
+			return readerThrough(executor as never).read(request());
+		};
+		expect((await read({})).rows[0]?.otherTenantIds).toEqual([]);
+		const columns = [
+			"tenantId",
+			"resourceId",
+			"eventId",
+			"actorType",
+			"actorId",
+			"action",
+			"subjectType",
+			"subjectId",
+			"invitationId",
+			"fromTenantId",
+			"toTenantId",
+		];
+		for (const column of columns)
+			for (const [name, value] of unreadableHex(String(stored[column]))) {
+				const caught = await read({ [column]: value }).catch((error: unknown) => error);
+				expect([column, name, isSharingAuditReadError(caught) && caught.code]).toEqual([
+					column,
+					name,
+					column === "tenantId" ? "READER_CONTRACT" : "INVALID_AUDIT_ROW",
+				]);
+			}
 	});
 
 	test("a transaction that does not start rejects with the driver's own value, whatever it is", () =>

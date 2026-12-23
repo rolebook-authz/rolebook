@@ -46,16 +46,19 @@ const ceilMilliseconds = (instant: string) =>
 	Date.parse(`${instant.slice(0, 23)}Z`) + (instant.slice(23, 26) === "000" ? 0 : 1);
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const HEX = /^(?:[0-9a-f]{2})*$/i;
 
 /**
  * A text column, read as hex. A driver may cut text at a NUL, drop a byte order mark or replace
  * invalid bytes, and each of those is another value. Bytes that are not UTF-8 are `undefined`, which
- * no column holds, so Sharing refuses the row.
+ * no column holds, so Sharing refuses the row. So is anything but whole bytes in hex, where `Buffer`
+ * would keep what comes before the fault.
  */
 function storedText(hex: unknown): string | null | undefined {
 	if (hex === null) return null;
+	if (typeof hex !== "string" || !HEX.test(hex)) return undefined;
 	try {
-		return utf8.decode(Buffer.from(String(hex), "hex"));
+		return utf8.decode(Buffer.from(hex, "hex"));
 	} catch {
 		return undefined;
 	}

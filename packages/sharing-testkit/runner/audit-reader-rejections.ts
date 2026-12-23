@@ -32,3 +32,23 @@ export function hostileRejections(): readonly (readonly [name: string, rejection
 		["undefined", undefined],
 	];
 }
+
+/**
+ * What a broken executor could answer for a column that is read as hex, given the hex of the stored
+ * value. `Buffer.from(…, "hex")` decodes most of these to that value, or to an empty one.
+ */
+export function unreadableHex(
+	stored: string,
+): readonly (readonly [name: string, value: unknown])[] {
+	return [
+		["bytes that are not UTF-8", "70ff"],
+		["other characters after the hex", `${stored}zz_tenant_b`],
+		["a line break after the hex", `${stored}\n`],
+		["an odd digit after the hex", `${stored}7`],
+		["no hex at all", "tenant_a"],
+		["a number", 6162],
+		["the bytes themselves", Buffer.from(stored, "hex")],
+		["an object that prints the hex", { toString: () => stored }],
+		["undefined", undefined],
+	];
+}

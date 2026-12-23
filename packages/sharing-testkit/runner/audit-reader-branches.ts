@@ -1,6 +1,6 @@
 /**
  * Every branch a database reader could take, against the memory reader: both orders, each resource
- * and all of them, first pages and continuations. Every page holds or continues past every audit
+ * and all of them, first pages and continuations. Each of these eight branches releases every audit
  * action, both tenants of a move, a foreign tenant on an ordinary action, and rows with and without
  * a subject. Complete pages are compared, so a branch that drops a column, an action or a row, swaps
  * two columns, changes an ID it binds, or rounds an instant differs somewhere.
@@ -56,11 +56,21 @@ const ACTIONS = Object.keys({
 	"resource.moved": true,
 } satisfies Record<SharingAuditEvent["action"], true>);
 
-/** Every action within the range, and one more row at its exclusive upper bound, `end`. */
+/** Fractions of one second. `before` is the last one the store can keep below the first `inRange`. */
+interface Fractions {
+	readonly before: string;
+	readonly inRange: readonly string[];
+	readonly end: string;
+}
+
+/**
+ * Every action within the range, and a row just outside each end of it. The last row within it
+ * repeats the action of the first: a filtered continuation never holds the row its walk starts with,
+ * so without it one action would be missing there in each direction.
+ */
 function storedRows(
 	{ tenantId, otherTenantIds, resourceIds }: AuditReaderBranchIds,
-	inRange: readonly string[],
-	end: string,
+	{ before, inRange, end }: Fractions,
 ): readonly AuditContractRow[] {
 	const tenants = [tenantId, ...otherTenantIds];
 	const row = (tenant: string, resourceId: string, action: string, index: number) => {
@@ -99,12 +109,20 @@ function storedRows(
 	return tenants.flatMap((tenant) =>
 		resourceIds.flatMap((resourceId) => [
 			...ACTIONS.map((action, index) => row(tenant, resourceId, action, index)),
-			auditContractRow({
-				tenantId: tenant,
-				resourceId,
-				eventId: "event_at_the_end",
-				occurredAt: `2026-01-02T03:04:05.${end}Z`,
-			}),
+			...(
+				[
+					["event_before", before],
+					["event_last", inRange.at(-1)],
+					["event_at_end", end],
+				] as const
+			).map(([eventId, fraction]) =>
+				auditContractRow({
+					tenantId: tenant,
+					resourceId,
+					eventId,
+					occurredAt: `2026-01-02T03:04:05.${fraction}Z`,
+				}),
+			),
 		]),
 	);
 }
@@ -114,11 +132,12 @@ export async function checkAuditReaderBranches(
 	factory: AuditReaderFactory,
 	ids: AuditReaderBranchIds = TEXT_IDS,
 ): Promise<number> {
-	const [inRange, end] =
+	const fractions: Fractions =
 		factory.precision === "microsecond"
-			? [["123001", "123002", "123999"], "124000"]
-			: [["123000", "124000", "125000"], "126000"];
-	const rows = storedRows(ids, inRange, end);
+			? { before: "123000", inRange: ["123001", "123002", "123999"], end: "124000" }
+			: { before: "122000", inRange: ["123000", "124000", "125000"], end: "126000" };
+	const { inRange, end } = fractions;
+	const rows = storedRows(ids, fractions);
 	const memory = await memoryAuditReaderFactory(undefined, factory.precision).create();
 	const fixture = await factory.create();
 	let pages = 0;
