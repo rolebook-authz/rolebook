@@ -382,6 +382,8 @@ test("committed Verify package aggregator script fails closed on missing, incons
 				EXPERIMENT_RESULT: env.FULL === "true" ? "success" : "skipped",
 				EXPERIMENT_206: env.FULL === "true" ? "true" : "false",
 				EXPERIMENT_206_RESULT: env.FULL === "true" ? "success" : "skipped",
+				EXPERIMENT_230: env.FULL === "true" ? "true" : "false",
+				EXPERIMENT_230_RESULT: env.FULL === "true" ? "success" : "skipped",
 				...env,
 			},
 			encoding: "utf8",
@@ -738,6 +740,7 @@ test("committed Verify package aggregator script fails closed on missing, incons
 		for (const [flag, outcome] of [
 			["EXPERIMENT_175", "EXPERIMENT_RESULT"],
 			["EXPERIMENT_206", "EXPERIMENT_206_RESULT"],
+			["EXPERIMENT_230", "EXPERIMENT_230_RESULT"],
 		]) {
 			const res = runScript({ ...base, [flag]: selected, [outcome]: result });
 			assert.equal(res.status === 0, passes, `full=${base.FULL} ${flag}='${selected}' ${result}`);
