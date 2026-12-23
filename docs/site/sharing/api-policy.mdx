@@ -747,12 +747,11 @@ policy audit, and tenant listing. `activate`, `writeTenantRole`, `deleteTenantRo
 `createSqlitePolicyStore`, and `createMemoryPolicyStore`; each implements the optional
 `writeTenantRoleSet`.
 
-Cursors are opaque: pass a page's `nextCursor` back unchanged. A cursor that does not decode is refused
-with [`PolicyAdministrationError`](/docs/sharing/api-errors#policyadministrationerror) and code
-`INVALID_CURSOR`. For `listVersions` and `listAudit`,
-[`createPostgresPolicyStore`](/docs/sharing-postgres/api#createpostgrespolicystore) also refuses, on
-every driver, a cursor whose timestamp field is not in the exact form it issues. Cursors it issued
-earlier keep working.
+Cursors are opaque. Pass a page's `nextCursor` back unchanged. For `listVersions` and `listAudit`,
+[`createPostgresPolicyStore`](/docs/sharing-postgres/api#createpostgrespolicystore) refuses a cursor
+whose timestamp field is not in the exact form it issues, with
+[`PolicyAdministrationError`](/docs/sharing/api-errors#policyadministrationerror) and code
+`INVALID_CURSOR`, on every driver. Cursors it issued earlier keep working.
 
 `writeTenantRoleSet` applies several role changes as one write: every `define` (insert or replace
 a live role) and `remove` (tombstone a live role), one revision bump and every audit event commit in
