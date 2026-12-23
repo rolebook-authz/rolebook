@@ -153,14 +153,15 @@ time. See [Audit reads](/docs/connect-to-rolebook-console#audit-reads).
 
 | Situation | What the connector does |
 | --- | --- |
-| `auditRead.authorize` does not answer `true` for the request's tenant. | It answers `UNSUPPORTED_COMMAND` with `NOT_AUTHORIZED` and reads nothing. |
-| The tenant is disabled, or the permission is withdrawn, while a page is read. | Both are asked again before the page is released. The page is dropped, and the answer is `TENANT_NOT_ENABLED` or `NOT_AUTHORIZED`. |
+| `auditRead.authorize` does not answer `true` for the request's tenant. | It answers `UNSUPPORTED_COMMAND` with `reason: "NOT_AUTHORIZED"` and reads nothing. |
+| The tenant is disabled, or the permission is withdrawn, while a page is read. | The tenant is checked again before the page is released, then the permission. The page is dropped, and the answer is `TENANT_NOT_ENABLED`, without asking `authorize` again, or `UNSUPPORTED_COMMAND` with `reason: "NOT_AUTHORIZED"`. |
 | An event names another tenant the console may not read. | The event is left out without a count, and the next page starts after it. |
 | A stored row does not decode. | The whole page fails with `INTERNAL` and `INVALID_AUDIT_ROW`. It is not retried and the row is not skipped: repair the row. |
-| The database does not use UTF-8. | It answers `UNSUPPORTED_COMMAND` with `DATABASE_ENCODING`. A SQLite executor that refuses a UTF-16 file by itself (`createBunSqliteQueryExecutor` does), or one that wraps the errors of its transactions, shows it as a retryable `INTERNAL` instead, although retrying does not help. |
-| The database is busy, or the read loses a race. | It tries the read three times in all, then answers a retryable `BUSY`. |
+| The database does not use UTF-8. | It answers `UNSUPPORTED_COMMAND` with `DATABASE_ENCODING`. A SQLite executor that refuses a UTF-16 file by itself (`createBunSqliteQueryExecutor` does), or one that wraps the errors of its transactions, shows it as a retryable `INTERNAL` instead, although retrying does not help. So does an adapter or `@rolebook/sharing` release that predates the reader's mark for an unsupported database. |
+| The database is busy, or the read loses a race. | It makes up to three attempts while the time for the read allows, then answers a retryable `BUSY`. |
+| A callback or a read reaches `commandTimeoutMs`. | The command fails with a retryable `BUSY`, also when rows were already collected. |
 | Another audit read is running, or the rate is exceeded. | It answers a retryable `BUSY` with `AUDIT_READ_ACTIVE`, or with `AUDIT_RATE_LIMITED` and the time to wait. |
-| The third of the window for collecting rows runs out. | The page is shorter, not an error, and has a cursor for the rest. |
+| The third of the window for collecting rows runs out after the first row. | Not an error. The page ends before a read or a check that is still pending or not started. Rows already read are still taken when they need no new check. The page has a cursor if something is left to read. |
 | The first row of a page cannot be read and checked inside the window. | It answers `BUSY`, on every retry too, until your callbacks or the database answer faster. |
 | Your checks answer more than twice as slowly before release as while the page was collected. | It can answer `BUSY`, on retries too, until the console sends a smaller `limit`. |
 | The range starts before the limit you set with `maxLookbackMs`, also in the middle of a walk. | It answers `INVALID_PARAMS` with `LOOKBACK` and `earliestFrom`. The console starts again without a cursor, from a later `from`. |

@@ -197,7 +197,9 @@ the environment, call
   IDs to remove duplicates later. A page is in the console's memory only while it is relayed to the
   browser of an authorized user. When the connector is offline, the view says so and shows nothing
   older. How far back the history goes is what your database holds: no plan or tier sets a window. The
-  only limits are the [safety limits](#limits-of-an-audit-read), which you control.
+  only limits are the [safety limits](#limits-of-an-audit-read). You set how far back a range may start
+  (`maxLookbackMs`) and can shorten how long one call is waited for (`commandTimeoutMs`). The page
+  size, the rate, one read at a time and the longest work time are fixed.
 - **The connector stores only bookkeeping.** `connectorStateMigrations()` creates five tables in your
   database: command admissions (command ID, tenant, sequence, resource, signed expiry, command hash,
   state and outcome, and on PostgreSQL whether the call was started bounded), a per-environment
@@ -381,9 +383,10 @@ For the same situations as a table of what happens and what to do, see
   that times out or loses such a race. A tenant check that throws otherwise answers `INTERNAL`,
   retryable. An audit read's calls (`auditRead.authorize`, its tenant checks and its reader calls) are
   each waited for at most `commandTimeoutMs` and at most what is left of the read's window; one given
-  up on by either answers `BUSY`. For rows after the first of a page the wait also ends with the
-  collecting third of the window, and that ends the page with what it has instead of failing it. A
-  reader call that loses a database race is tried three times in all before `BUSY`.
+  up on by either answers `BUSY`, retryable, also after rows were collected. For a read or a check
+  after the first row of a page, the wait also ends with the collecting third of the window. If that
+  comes first, the page ends before the pending work and keeps the rows it has. A reader call that
+  loses a database race gets up to three attempts while that time allows, and then answers `BUSY`.
 - **Duplicate envelopes.** Envelope IDs are remembered for 10 minutes, reads and changes apart. Reads
   are capped at 4096 entries, oldest first; changes are never forgotten inside that window, and a
   change that would exceed 4096 entries answers `BUSY`. `hello` reports custom-role revisions only for
@@ -472,8 +475,9 @@ What the connector cannot rule out, and what it does instead. None of these ever
   your application, until it settles by itself. Nothing it answers is used.
 - **The checks of one audit read are separate calls.** A change between two of them is caught by the
   next page, not by this one.
-- **Two things can keep an audit page from being read in time**: a first row that cannot be read and
-  checked inside the window, and checks that are much slower the second time. See
+- **Three things can keep an audit page from being read in time**: a first row that cannot be read and
+  checked inside the window, checks that are much slower the second time, and a call that reaches
+  `commandTimeoutMs`. See
   [Limits of an audit read](#limits-of-an-audit-read).
 
 ## Audit copies
@@ -629,10 +633,12 @@ The connector then advertises the `audit.read` capability.
   `UNSUPPORTED_COMMAND` with `DATABASE_ENCODING`, and the local `audit_read` event has the reason
   `unsupported_database`.
 
-  There is one exception. A SQLite executor that refuses a UTF-16 file by itself
+  Some setups cannot report it that way. A SQLite executor that refuses a UTF-16 file by itself
   (`createBunSqliteQueryExecutor` does), or one that wraps the errors of its transactions, never lets
   the reader say so. The console then gets a retryable `INTERNAL` and the local reason is
-  `read_failed`, although retrying does not help.
+  `read_failed`, although retrying does not help. An adapter or `@rolebook/sharing` release that has
+  the audit reader but predates its mark for an unsupported database gives the same answer, on
+  PostgreSQL too.
 - **Recommended, not required: the audit time index.** `<audit>_time_idx` is optional: audit reads are
   correct without it and slower on a large table, where a page that does not finish in time answers
   `BUSY`. Rerun the resource migrations ([PostgreSQL](/docs/sharing-postgres/migrations),
@@ -659,10 +665,12 @@ that ever had that ID. If your application cannot grant that, return `false`.
 
 - **For the request's tenant**: when the command starts and again before the page is released, each
   time after `isTenantEnabled`, and on every repeat of a command. A refusal refuses the command.
-- **For every other tenant an event names**: the same request with that tenant's ID, also after
-  `isTenantEnabled`, once while the page is collected and once before release. A refusal leaves that
-  event out. If your policy for cross-tenant events differs, return `false` whenever you cannot
-  establish the permission.
+- **For another tenant an event names**: the same request with that tenant's ID, at most once while the
+  page is collected. Before release, after the request's own tenant, only the tenants that the
+  collected events still need are asked about again. A refusal leaves the event out, and nothing more is
+  asked for that event: a tenant that `isTenantEnabled` does not allow never reaches `authorize`, and a
+  tenant refused while collecting is not asked about again for that page. If your policy for
+  cross-tenant events differs, return `false` whenever you cannot establish the permission.
 
 | Field | Meaning |
 | --- | --- |
@@ -742,7 +750,7 @@ Each is a safety limit, and none is a tier. They hold per connector instance.
 | Events per page | 100 (`limit`). |
 | Page size | 512 KiB serialized. The page ends early. |
 | Reader calls per page | 5, so a page moves past at most `5 × limit` rows: 500 at `limit: 100`. With a small `limit`, raise it on the next request to move faster; `limit` may change between pages. |
-| Work time per page | A window of 15 seconds from the moment the command is admitted, by the connector's clock and by elapsed time, and never past the command's signed expiry. The first third is for collecting rows: when it is over, the page ends with what it has. The rest is for asking every check again before release. A page that cannot be released inside the window answers `BUSY`. |
+| Work time per page | A window of 15 seconds from the moment the command is admitted, by the connector's clock and by elapsed time, and never past the command's signed expiry. The first read and the first row may use all of it. After the first third, no further read or check is started for later rows, and one still pending ends the page before it; rows already read are still taken when they need no new check, now or before release. The rest is for the checks before release. A page that cannot be released inside the window answers `BUSY`. |
 | Audit reads at a time | 1, within the 16 concurrent reads. |
 | Rate | A burst of 10 pages, then one per second (at most 70 in any 60 seconds). Counted for every admitted request, refused ones and repeats included. |
 | Range | None, unless you set `maxLookbackMs`. |
@@ -751,7 +759,7 @@ PostgreSQL may visit more rows than it returns to order a large group that share
 read given up on may still be running in the database, and a check given up on may still be running in
 your application.
 
-**Two things can keep a page from being read in time.**
+**Three things can keep a page from being read in time.**
 
 *The first row.* The first row of every page is worked on for as long as the window allows. It needs
 your two checks for the request's tenant, one read, your two checks for each other tenant the row
@@ -760,22 +768,27 @@ and at most twelve calls of your callbacks. If that does not fit in the window, 
 and it is `BUSY` again on every retry until your callbacks or the database answer faster. No request
 setting repairs it; a smaller `limit` only shortens the read.
 
-*Checks that are much slower the second time.* Before release, every check made while the page was
-collected is made again. Collecting has the first third of the window, so release has room for the
-same checks at twice the time they took at first. If your callbacks answer more than twice as slowly
-the second time, a page of several rows can answer `BUSY`, on retries too, although one row would fit.
-A request with a smaller `limit`, down to 1, gets through.
+*Checks that are much slower the second time.* Before release, the checks for the request's tenant and
+for the other tenants of the collected events are made again. Collecting has the first third of the
+window, so release has room for the same checks at twice the time they took at first. If your callbacks
+answer more than twice as slowly the second time, a page of several rows can answer `BUSY`, on retries
+too, although one row would fit. A request with a smaller `limit`, down to 1, gets through.
 
-Apart from these two, nothing makes a page fail for time once it holds a row: a later row that would
-take too long, or that would add a check to the release after the first third, is left for the next
-page.
+*A call that reaches its own timeout.* When `commandTimeoutMs` is shorter than the time a callback or a
+read has left, reaching it fails the command with a retryable `BUSY`, even after rows were collected.
+So does a read that loses a database race three times, or a callback that loses one.
+
+Otherwise a later row does not fail a page for time. One that needs a read or a check that would not
+finish in the first third, or that would add a check before release once that third is over, is left for
+the next page. The page has a `nextCursor` only if something is left to read.
 
 ### Limit how far back
 
 With `maxLookbackMs`, a request whose `range.from` is more than that many milliseconds before the
 connector's clock is refused with `INVALID_PARAMS`, details `code: "LOOKBACK"` and `earliestFrom`. The
-range is never shortened for the caller. The limit is checked after `authorize`, before and after each
-of its calls, and once more right before the page is sent.
+range is never shortened for the caller. The limit is first checked after the initial `authorize` and
+the lookup of the resource type. From then on it is checked before and after each call of your checks
+and each attempt to read, and once more right before the page is sent.
 
 A long walk can be overtaken, because each page is requested with the same range. When that happens:
 
@@ -817,7 +830,7 @@ new connector is created. With several instances, a continuation can reach anoth
 | `INVALID_PARAMS`, `code: "LOOKBACK"` | no | The range starts before the limit you set. | none |
 | `INTERNAL`, `code: "INVALID_AUDIT_ROW"` | no | A stored row does not decode. | `invalid_audit_row` |
 | `INTERNAL` | no | The adapter answered rows it must not. | `reader_contract` |
-| `INTERNAL` | yes | A database read failed. | `read_failed` |
+| `INTERNAL` | yes | A database read failed, or an older release could not say that the encoding is unsupported. | `read_failed` |
 | `INTERNAL` | yes | One of your checks threw. | none |
 | `BUSY` | yes | A timeout, a database race lost three times, the work window, or 16 reads already running. | none |
 | `BUSY`, `code: "AUDIT_READ_ACTIVE"` | yes | Another audit read is running. | none |
