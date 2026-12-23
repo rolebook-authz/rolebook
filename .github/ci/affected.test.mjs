@@ -606,6 +606,26 @@ test("the ROLEBOOK-184 experiment runs for every file it depends on, and not for
 	assert.match(gate, /\n {4}- experiment-184\n/);
 });
 
+test("typed policy acceptance fixtures select the core tests and the format check", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	for (const path of [
+		"verification/acceptance/invoice.json",
+		"verification/acceptance/cases/inv90.json",
+		"verification/acceptance/vectors/enabled/program.json",
+		"verification/acceptance/README.md",
+		"tests/v4-typed-fixtures.test.ts",
+	]) {
+		const scope = select([path], policy, manifests);
+		assert.equal(scope.full, false, path);
+		// g6 runs tests/v4-*.test.ts; paths are what oxlint and oxfmt read.
+		assert.equal(scope.g6, true, path);
+		assert.ok(scope.paths.split(" ").includes("verification"), path);
+	}
+});
+
 test("decision-service image, probe and conformance corpus changes select the container check", () => {
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
 	const manifests = {};

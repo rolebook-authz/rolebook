@@ -102,7 +102,8 @@
 		"tsconfig.examples.json",
 		"tsconfig.json",
 		"tsconfig.tests.json",
-		"typecheck"
+		"typecheck",
+		"verification"
 	],
 	"excluded": [],
 	"consumers": {

@@ -1,0 +1,1 @@
+{"definitions":{},"format":"rolebook-policy","resources":{"doc":{"actions":["read"]}},"roles":{"a":{"rules":[{"effect":"allow","permission":"doc:read","when":{"fact":"context.enabled"}}],"scope":"doc"}},"schema":{"context":{"enabled":{"nullable":false,"required":true,"type":"bool"}},"resources":{"doc":{}},"subject":{}},"version":2}

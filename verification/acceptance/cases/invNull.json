@@ -1,0 +1,67 @@
+{
+	"id": "invNull",
+	"title": "approvalLimit is null although it is declared non-null",
+	"calls": [
+		{
+			"operation": "check",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15",
+					"approvalLimit": null
+				},
+				"permission": "invoice:approve",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 40,
+								"approved": true
+							},
+							{
+								"amount": 50,
+								"approved": true
+							}
+						]
+					}
+				}
+			},
+			"result": {
+				"kind": "refused",
+				"code": "FACTS_INVALID",
+				"reason": "INVALID_DATA"
+			}
+		}
+	]
+}

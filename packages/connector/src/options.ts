@@ -61,7 +61,8 @@ export interface ConsoleAuditOptions {
 	/**
 	 * Map one committed outbox event to the console's audit shape. Return `undefined` for an event
 	 * that is not a console audit event; it is then quarantined with a fixed reason, never sent.
-	 * The returned `id` must be the outbox `eventId`, so redelivery keeps the same identity.
+	 * The returned `id` must be the outbox `eventId`, so redelivery keeps the same identity. An event
+	 * mapped to another ID or to a malformed value is quarantined too; one this throws for is retried.
 	 */
 	readonly toEvent: (event: OutboxDeliveryEvent) => OutboxEvent | undefined;
 	/** Integer 1..32. Default 32. */
@@ -193,7 +194,7 @@ export interface ConsoleConnectorOptions {
 	readonly connector?: { readonly name: string; readonly version: string };
 	readonly instanceId?: string;
 	readonly clock?: () => Date;
-	/** Jitter source for reconnect backoff, values in [0, 1]. */
+	/** Jitter source for the reconnect and audit retry backoffs, values in [0, 1]. */
 	readonly random?: () => number;
 	readonly WebSocket?: typeof WebSocket;
 	/**
