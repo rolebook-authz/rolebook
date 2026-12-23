@@ -62,6 +62,8 @@
 				"decision": {
 					"allowed": true,
 					"code": "ALLOWED",
+					"reason": "An allow rule matched.",
+					"permission": "invoice:approve",
 					"matched": {
 						"effect": "allow",
 						"role": "reviewer",

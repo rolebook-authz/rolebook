@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 
 type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
 
@@ -22,7 +22,7 @@ function encode(value: Json): string {
 	}
 	if (value === null || typeof value !== "object") return JSON.stringify(value);
 	if (isArray(value)) return `[${value.map(encode).join(",")}]`;
-	const entries = Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1));
+	const entries = Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 	return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${encode(item)}`).join(",")}}`;
 }
 
@@ -52,19 +52,29 @@ interface Case {
 	}[];
 }
 
-const CASES = [
-	"inv100",
-	"inv110",
-	"inv90",
-	"invCorrupted",
-	"invDeniedParent",
-	"invInherited",
-	"invNull",
-	"invOverflow",
-	"invOverflowReordered",
-	"invRedacted",
-	"invSuspended",
-];
+// Computed outside this repository from the reviewed case text. A changed expectation must change
+// this digest in the same commit.
+const CASES: Record<string, string> = {
+	inv100: "fd503ed461217d250c7861ca5bd84c1beba1111c1906e091aef189a99f86634a",
+	inv110: "6adbdc5e1dba8024d8f1e19fe8b1d91e3a7f0e131a0adea273cdaa1fa85a58db",
+	inv90: "ea36f1d0723f4eb5a7c4cac170d6c531834ce3ee8d5b119fb5561e0df464ae50",
+	invCorrupted: "e4b12f7d19b1e044c7691044db22af31c6c36ef77efdd90e789e9f70a3e99220",
+	invDeniedParent: "496a5a68c5713cbda78849d29cf4a38c64e7b082f57ec41e663bbd6a1d329c17",
+	invInherited: "60371a718cf5c8cccbb995b8aa210fcdc9fec9a3bca76c0bb2d9ac4b2f6ea7ee",
+	invNull: "71c35e5291044876b0df25e76d166b3edb8e0ab0e74d3050aa8e5bb21d348c50",
+	invOverflow: "d37cb0c4b7f8e1e5e224298da539a0e1704fa2594b3fa4633582f87772a35e28",
+	invOverflowReordered: "145e45a820006c568821c1ff8eac02c126f8e4c8f6868648d6e888cfbcfe6174",
+	invOverlayLimit: "cae9d732951dc934cbdb155f51df872d39e42a1d28789f64f3e380ace622bbe0",
+	invRedacted: "19ecf716a1cb6182ec0f75cd792e3213baf733f65a557a2a8c2b41312e0efcb4",
+	invSuspended: "da55a38de10e39c8f01a1d4f3da105e49d6649df62a90cf3292982c1be2418c0",
+	invWholeRead: "598ece4379f3b10bbfed3f8df7d3eb1b9afd6f1019ad250e00ecdea66a91fce6",
+};
+
+const REASONS: Record<string, string> = {
+	ALLOWED: "An allow rule matched.",
+	EXPLICIT_DENY: "A deny rule matched.",
+	NOT_GRANTED: "No allow rule matched.",
+};
 
 const INPUT_VECTOR = {
 	file: "vectors/enabled/input.json",
@@ -85,17 +95,22 @@ const VECTORS = [INPUT_VECTOR, PROGRAM_VECTOR, ORIGINS_VECTOR];
 const SCHEMA_DIGEST = "b85a0c0be6b2904c1e7ce43b22effe785d00007a6f608454b83023b237e7d2ee";
 // Computed outside this repository from the document in ROLEBOOK-189.
 const INVOICE_DIGEST = "7dd916a60a3ddcacb0bec9630efb1178e902d7a6d71f959d745ec86b5f1eb605";
+// Computed outside this repository from the document in ROLEBOOK-189.
+const INVOICE_SCHEMA = {
+	length: 561,
+	digest: "5eea761a1ab68c63cb10714b1b0aa6fd80e129eeb868a4f2e5e33fa67e5b6226",
+};
 
 describe("typed policy acceptance fixtures", () => {
 	test("the fixture set is exactly the committed one", () => {
 		const files = readdirSync(root, { recursive: true, withFileTypes: true })
 			.filter((entry) => !entry.isDirectory())
-			.map((entry) => join(entry.parentPath, entry.name).slice(root.length + 1));
+			.map((entry) => relative(root, join(entry.parentPath, entry.name)).replaceAll(sep, "/"));
 		expect(files.sort()).toEqual(
 			[
 				"README.md",
 				"invoice.json",
-				...CASES.map((id) => `cases/${id}.json`),
+				...Object.keys(CASES).map((id) => `cases/${id}.json`),
 				...VECTORS.map(({ file }) => file),
 			].sort(),
 		);
@@ -105,10 +120,21 @@ describe("typed policy acceptance fixtures", () => {
 		expect(sha256(encode(parse("invoice.json") as Json))).toBe(INVOICE_DIGEST);
 	});
 
-	test("every case is well formed and has a unique ID", () => {
+	test("the bare invoice schema has its own digest", () => {
+		const invoice = parse("invoice.json") as { schema: Json };
+		const schema = encode(invoice.schema);
+		expect(Buffer.byteLength(schema)).toBe(INVOICE_SCHEMA.length);
+		expect(sha256(schema)).toBe(INVOICE_SCHEMA.digest);
+	});
+
+	test.each(Object.entries(CASES))("case %s is the reviewed document", (id, digest) => {
+		expect(sha256(encode(parse(`cases/${id}.json`) as Json))).toBe(digest);
+	});
+
+	test("every case is well formed and its unique ID is its file name", () => {
 		const text = expect.any(String);
 		const object = expect.any(Object);
-		const ids = CASES.map((name) => {
+		for (const name of Object.keys(CASES)) {
 			const fixture = parse(`cases/${name}.json`) as Case;
 			expect(fixture).toEqual({ id: name, title: text, calls: expect.any(Array) });
 			expect(fixture.calls.length).toBeGreaterThan(0);
@@ -144,19 +170,35 @@ describe("typed policy acceptance fixtures", () => {
 					});
 					continue;
 				}
-				const { allowed, code } = result.decision as { allowed: boolean; code: string };
+				const { permission } = request as { permission: string };
+				const { code } = result.decision as { code: string };
+				expect(Object.keys(REASONS)).toContain(code);
+				const allowed = code === "ALLOWED";
 				const matched = code === "NOT_GRANTED" ? {} : { matched: object };
-				expect(["ALLOWED", "EXPLICIT_DENY", "NOT_GRANTED"]).toContain(code);
+				const review = allowed && permission === "invoice:approve";
 				expect(result).toEqual({
 					kind: "decision",
-					decision: { allowed: code === "ALLOWED", code, ...matched },
-					output: allowed ? { labels: [], obligations: ["review"] } : null,
-					...(operation === "explain" ? { trace: expect.any(Array) } : {}),
+					decision: { allowed, code, reason: REASONS[code], permission, ...matched },
+					output: review ? { labels: [], obligations: ["review"] } : null,
+					...(operation === "explain" ? { trace: expect.any(Array), traceTruncated: false } : {}),
 				});
+				if (operation !== "explain") continue;
+				for (const entry of result.trace as object[])
+					expect(entry).toEqual({
+						outcome: expect.stringMatching(/^(matched|not_matched)$/),
+						effect: expect.stringMatching(/^(allow|deny)$/),
+						role: text,
+						permission: expect.stringMatching(/^invoice:(approve|read)$/),
+					});
 			}
-			return fixture.id;
-		});
-		expect(new Set(ids).size).toBe(ids.length);
+		}
+	});
+
+	test("the redacted explanation discloses no fact value", () => {
+		const { calls } = parse("cases/invRedacted.json") as Case;
+		const result = JSON.stringify(calls.map((call) => call.result));
+		const facts = ["60", "50", "110", "100", "2026-06-15", "2026-06-01", "2026-06-30"];
+		expect(facts.filter((fact) => result.includes(fact))).toEqual([]);
 	});
 
 	test.each(VECTORS)("$file holds the frozen canonical bytes", ({ file, length, digest }) => {

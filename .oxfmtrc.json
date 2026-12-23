@@ -20,7 +20,7 @@
 		"packages/server/tests/core-equivalence.baseline.json",
 		"packages/offline/tests/fixtures/offline-v1/**",
 		"verification/acceptance/invoice.json",
-		"verification/acceptance/vectors/**",
+		"verification/acceptance/vectors/**/*.json",
 		"scripts/docs/.snippets",
 		"skills/.snippets",
 		"skills/.release",

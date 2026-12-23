@@ -63,6 +63,8 @@
 				"decision": {
 					"allowed": false,
 					"code": "EXPLICIT_DENY",
+					"reason": "A deny rule matched.",
+					"permission": "invoice:read",
 					"matched": {
 						"effect": "deny",
 						"role": "reviewer",

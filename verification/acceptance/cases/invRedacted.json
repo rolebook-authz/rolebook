@@ -61,7 +61,9 @@
 				"kind": "decision",
 				"decision": {
 					"allowed": false,
-					"code": "NOT_GRANTED"
+					"code": "NOT_GRANTED",
+					"reason": "No allow rule matched.",
+					"permission": "invoice:approve"
 				},
 				"output": null,
 				"trace": [
@@ -83,7 +85,8 @@
 						"role": "reviewer",
 						"permission": "invoice:approve"
 					}
-				]
+				],
+				"traceTruncated": false
 			}
 		}
 	]
