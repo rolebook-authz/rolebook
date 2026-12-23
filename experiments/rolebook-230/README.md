@@ -4,7 +4,9 @@ Every `@rolebook/query-postgres` operation reads the catalog again inside its ow
 it uses a source. This experiment changes only the SQL of that read, so that it looks up the
 registered tables by their ids.
 
-**Result: not measured yet.** This commit fixes the plan.
+**Result: the profile says build.** On the larger fixture the catalog call takes 57.6% of the elapsed
+median of a second page in database mode, 3.15 of 5.48 ms. The alternative SQL does not exist yet.
+[`profile.json`](./profile.json) has every sample.
 
 ## Plan
 
