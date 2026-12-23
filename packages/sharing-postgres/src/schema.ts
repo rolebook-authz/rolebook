@@ -680,6 +680,7 @@ function existingSharingSchemaSql(
 								["occurred_at"],
 							] as const,
 							[auditDeliveryIndexName(tables), ["tenant_id", "delivery_xid"]] as const,
+							[auditTimeIndexName(tables), ["tenant_id", "occurred_at"]] as const,
 						]
 					: []),
 			],
@@ -1086,6 +1087,27 @@ function auditDeliveryIndexSql(tables: SharingTableNames): string {
 /** `<audit>_dpos_idx`: 24 bytes after the prefix, the longest suffix the 39-byte prefix allows. */
 export function auditDeliveryIndexName(tables: SharingTableNames): string {
 	const name = `${tables.audit}_dpos_idx`;
+	assertIdentifierPart(name);
+	return name;
+}
+
+/**
+ * The audit reader's index, `(tenant_id, occurred_at)`: a page over all of one tenant's resources
+ * reads only the instants it needs, in either direction, and sorts the rows of an equal instant. Not
+ * partial, so it holds historical rows too. Built like `auditDeliveryIndexSql`: its own step holds
+ * only `SHARE`, and an operator can create the index first with `CREATE INDEX CONCURRENTLY`.
+ */
+function auditTimeIndexSql(tables: SharingTableNames): string {
+	return createMissingIndexSql(
+		quoteIdentifier(tables.audit),
+		auditTimeIndexName(tables),
+		"(tenant_id, occurred_at)",
+	);
+}
+
+/** `<audit>_time_idx`: as long as the delivery index's suffix, so it fits every allowed prefix. */
+function auditTimeIndexName(tables: SharingTableNames): string {
+	const name = `${tables.audit}_time_idx`;
 	assertIdentifierPart(name);
 	return name;
 }
@@ -1622,6 +1644,7 @@ ${addMissingColumnSql(quoteIdentifier(tables.invitation), "membership_expires_at
 		{ name: `${tables.owner}:incarnation-columns`, sql: incarnationColumnsSql(tables) },
 		{ name: `${tables.owner}:audit-delivery-position`, sql: auditDeliveryPositionSql(tables) },
 		{ name: `${tables.owner}:audit-delivery-index`, sql: auditDeliveryIndexSql(tables) },
+		{ name: `${tables.owner}:audit-time-index`, sql: auditTimeIndexSql(tables) },
 		{
 			name: `${tables.owner}:idempotency-policy-version`,
 			sql: `${addMissingColumnSql(quoteIdentifier(tables.idempotency), "policy_version", "text")}

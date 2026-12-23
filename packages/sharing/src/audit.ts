@@ -46,7 +46,7 @@ import { MAX_AUDIT_CURSOR_LENGTH, MAX_AUDIT_PAGE_LIMIT } from "./types.js";
 const DENIED: AuditHistoryResult = Object.freeze({ ok: false, code: "NOT_FOUND_OR_DENIED" });
 
 /** Every action a `SharingAuditEvent` may record; anything else is storage output that does not decode. */
-const AUDIT_ACTIONS: ReadonlySet<string> = new Set<SharingAuditEvent["action"]>([
+export const AUDIT_ACTIONS: ReadonlySet<string> = new Set<SharingAuditEvent["action"]>([
 	"member.granted",
 	"member.role_changed",
 	"member.revoked",
