@@ -129,3 +129,52 @@ export function malformedResults(row: object): readonly (readonly [name: string,
 		["an array whose first row throws", { rows: throwingOn([row], "0") }],
 	];
 }
+
+/**
+ * `rows` with each length that no array has. An array proxy may report any of them and still pass
+ * `Array.isArray`, and `<` or `==` would turn most of them into 1 or 2. `reads` lists what was read
+ * of the array, and `coerced()` counts how often a length was turned into a primitive.
+ */
+export function malformedLengths<T>(rows: readonly T[]): readonly {
+	readonly name: string;
+	readonly rows: readonly T[];
+	readonly reads: readonly PropertyKey[];
+	coerced(): number;
+}[] {
+	const lengths: readonly (readonly [name: string, make: (count: () => number) => unknown])[] = [
+		["0.5", () => 0.5],
+		["1.5", () => 1.5],
+		["a string", () => "1"],
+		["true", () => true],
+		["a bigint", () => 1n],
+		["a boxed number", () => new Number(1)],
+		["an object worth 1", (count) => ({ valueOf: () => count() && 1 })],
+		["an object worth 2, then 1", (count) => ({ valueOf: () => (count() === 1 ? 2 : 1) })],
+		[
+			"a primitive of 2, then 1",
+			(count) => ({ [Symbol.toPrimitive]: () => (count() === 1 ? 2 : 1) }),
+		],
+		["-1", () => -1],
+		["NaN", () => Number.NaN],
+		["Infinity", () => Number.POSITIVE_INFINITY],
+		["one more than an array can have", () => 0x1_0000_0000],
+		["undefined", () => undefined],
+		["null", () => null],
+	];
+	return lengths.map(([name, make]) => {
+		let coerced = 0;
+		const length = make(() => (coerced += 1));
+		const reads: PropertyKey[] = [];
+		return {
+			name,
+			rows: new Proxy(rows, {
+				get(target, key) {
+					reads.push(key);
+					return key === "length" ? length : Reflect.get(target, key);
+				},
+			}),
+			reads,
+			coerced: () => coerced,
+		};
+	});
+}
