@@ -85,6 +85,9 @@
 		"examples/sharing-hono-sqlite": {
 			"manifest": "examples/sharing-hono-sqlite/package.json"
 		},
+		"examples/delegated-agent-sqlite": {
+			"manifest": "examples/delegated-agent-sqlite/package.json"
+		},
 		"packages/query-postgres": {
 			"manifest": "packages/query-postgres/package.json"
 		},
@@ -160,7 +163,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		"bun.lock": [
 			"scripts/docs",
@@ -189,7 +193,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		"bun.lockb": [
 			"scripts/docs",
@@ -218,7 +223,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		"package-lock.json": [
 			"scripts/docs",
@@ -247,7 +253,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		"turbo.json": [
 			"scripts/docs",
@@ -276,7 +283,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		"tsconfig.json": [
 			"scripts/docs",
@@ -305,7 +313,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		".oxlintrc.json": [
 			"scripts/docs",
@@ -334,7 +343,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		".oxfmtrc.json": [
 			"scripts/docs",
@@ -363,7 +373,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		"packages/sharing-testkit": ["packages/sharing-testkit", "experiments"],
 		"README.md": ["scripts/docs"],
@@ -402,7 +413,8 @@
 				"packages/query-postgres",
 				"packages/react",
 				"packages/better-auth",
-				"examples/sharing-hono-sqlite"
+				"examples/sharing-hono-sqlite",
+				"examples/delegated-agent-sqlite"
 			],
 			"root": true
 		},
@@ -476,7 +488,8 @@
 				"packages/query-postgres",
 				"packages/react",
 				"packages/better-auth",
-				"examples/sharing-hono-sqlite"
+				"examples/sharing-hono-sqlite",
+				"examples/delegated-agent-sqlite"
 			],
 			"dependencies": true
 		},
@@ -557,6 +570,7 @@
 		"packages/query-postgres",
 		"packages/react",
 		"packages/better-auth",
-		"examples/sharing-hono-sqlite"
+		"examples/sharing-hono-sqlite",
+		"examples/delegated-agent-sqlite"
 	]
 }
