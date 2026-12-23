@@ -1,6 +1,7 @@
 env = false
 
 [test]
+# The driver tests load the built Sharing PostgreSQL executors, which have their own gate.
 coverageThreshold = { lines = 1.0, functions = 1.0 }
 coverageSkipTestFiles = true
-coveragePathIgnorePatterns = ["../../dist/**", "../scalars-p1/**", "tests/**"]
+coveragePathIgnorePatterns = ["../../dist/**", "../scalars-p1/**", "../sharing/**", "../sharing-postgres/**", "tests/**"]

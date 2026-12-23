@@ -11,7 +11,9 @@ records the selected version of each public package.
 
 Use the maintainer command from a reviewed checkout with Bun 1.4.3, Node 24, npm 11.17.0,
 Git, GitHub CLI and unzip. Authenticate GitHub CLI for the source, skills and website
-repositories. Keep npm tokens out of the environment. The command needs enough space for
+repositories. Creating the [GitHub Release](#github-releases) needs a fine-grained token with
+**Contents: Read and write** on the source repository, or a classic token with the `repo` scope.
+Keep npm tokens out of the environment. The command needs enough space for
 temporary source and website installs and the Chromium headless shell. It uses disposable clones and leaves the working tree alone.
 
 1. Run `bun run release:orchestrate plan`. This reads local changesets and checks published versions
@@ -67,6 +69,8 @@ installation table. It proposes signed-off commits through pull requests in depe
   rolebook.dev. It compares live Markdown and LLM files to the build and runs
   `bun run verify:release-content`. A failed live check leaves the previous verification record
   in place. Correct the deployment and resume the original candidate before announcing it.
+- After the live checks pass and the verification record is saved, an npm promotion publishes one
+  [GitHub Release](#github-releases) for the wave. A documentation-only promotion never does.
 
 Generated PRs use the repository's review requirements. The command checks the proposed tree,
 base and head, required checks and unresolved review discussions. It merges with an exact head
@@ -83,6 +87,55 @@ keeps it. The command also saves each merged pin PR and each merged skills PR. A
 version for the same candidate is proposed from the saved skills merge after tagging that merge
 with its own version, so skills `main` must still be there.
 
+### GitHub Releases
+
+Each npm wave gets one GitHub Release on its existing `npm-<date>-<short commit>` tag, titled
+`Rolebook npm packages <date>`. The body lists every package with its previous and new version,
+then the notes from the changesets at the source commit, breaking changes first. It links each
+changelog at the release record, both commits and the publish workflow run. Standalone
+`Docs unchanged:` and `Skills unchanged:` lines are left out. Put scoped package names in backticks
+in changeset prose so GitHub does not treat them as mentions. Notes that would push the body over
+100,000 characters are replaced by the table and links alone.
+
+- **Wave releases own `Latest`.** SDK releases never take it. If a newer wave already holds
+  `Latest`, a late resume publishes the older wave without it.
+- **No bare `vX.Y.Z` tags or titles.** Packages have independent versions, and Dependabot matches
+  a version at the end of a release's tag or title to any package in the repository.
+- **Stable versions only.** The command refuses invalid and prerelease versions before dispatch.
+  Stable `0.x` versions are allowed.
+- **No assets, by design.** npm serves the packages with provenance. The repository uses
+  [immutable releases](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases),
+  so a published release locks its tag and assets, and the tag name cannot be reused after the
+  release is deleted. The title and notes stay editable. The command warns if they differ and
+  leaves them alone.
+
+The command renders and scans the release before dispatch. Before creating it, the command checks
+that the remote annotated tag (`refs/tags/<tag>^{}`) still names the source commit and that no draft
+uses the tag. It submits the release once. If the result is unclear, it reads the releases back once.
+
+Before publishing, it saves the finished release as `github-release.json` in the candidate
+directory and removes the file once GitHub confirms the release. If publication fails, fix the
+cause and run `resume`. With that file present, `resume` only completes the GitHub Release, even
+if newer commits have landed on any `main` branch. Delete an unexpected draft by hand first.
+
+To publish by hand, check the saved text and verify that the remote annotated tag
+(`refs/tags/<tag>^{}`) exists and equals the saved `sha` before running `gh release create`.
+`--verify-tag` only checks that a tag ref exists, so a lightweight tag would be permanently locked by
+immutable releases and rejected by `resume`. Stop if the tag is missing, lightweight, or points
+elsewhere. Use `--latest=false` instead of `--latest` if a newer wave is already published. Then
+run `resume` to confirm the release and clear the file.
+
+```sh
+tag="$(jq -er .tag github-release.json)" &&
+  sha="$(jq -er .sha github-release.json)" &&
+  test "$(git ls-remote https://github.com/rolebook-authz/rolebook.git "refs/tags/${tag}^{}")" = "$(printf '%s\trefs/tags/%s^{}' "$sha" "$tag")" &&
+  jq -er .body github-release.json | gh release create "$tag" \
+    -R rolebook-authz/rolebook --verify-tag --latest \
+    --title "$(jq -er .title github-release.json)" --notes-file -
+```
+
+`bun run release:audit` does not check GitHub Releases, so the daily job needs no credentials.
+
 ### Recovery
 
 Run `bun run release:orchestrate resume <original-sha>` after an interruption. If the workflow ID
@@ -96,7 +149,7 @@ must match the original integrity. A mismatch needs investigation and potentiall
 release. Never retag or roll back automatically.
 
 The private local directory `~/.local/state/rolebook-releases` holds the candidate, workflow ID,
-website and skills bases and merges, verified archive and digest, and last successful site fingerprint. Preserve these files.
+website and skills bases and merges, verified archive and digest, any unpublished GitHub Release and last successful site fingerprint. Preserve these files.
 GitHub retains the archive for seven days. If both copies are gone, reconcile manually.
 The `active` directory prevents simultaneous promotion on the same machine. If a process was
 killed, confirm it exited before removing the empty lock directory. A timeout is resumable.
@@ -105,7 +158,7 @@ Read-only GitHub, Git, npm registry, and live audit requests automatically retry
 of times on recognized transient transport errors, timeouts, and HTTP 500/502/503/504 responses
 (and on HTTP 429 only when `Retry-After` is a valid delay-seconds or IMF-fixdate value at most 30
 seconds away; missing, invalid, excessive, or exhausted 429 responses fail closed immediately).
-Mutating commands (`gh workflow run`, `gh pr create`, `gh pr merge`, `git commit`, `git tag`,
+Mutating commands (`gh workflow run`, `gh pr create`, `gh pr merge`, `gh release create`, `git commit`, `git tag`,
 `git push`, and npm publication) never auto-retry. Immediately after a new dispatch, the command
 waits up to 60 seconds for the returned workflow run ID to become visible; if `resume` reports no
 matching dispatch right after dispatch, wait briefly and retry `resume` before archiving.
@@ -319,8 +372,15 @@ procedure. Never mix manual dispatches with an active coordinated release.
    per verification phase, before the CLI upload and after the batch). A visible version with a different integrity hash fails immediately. After a visibility
    timeout, rerun the failed job to verify the original artifacts. The job skips versions already
    published with matching integrity.
-5. Tag the reviewed commit only after those versions match. Tags are not created by
-   `release:prepare` or `npm-publish.yml`.
+5. Create an annotated tag on the reviewed commit only after those versions match. Tags are not
+   created by `release:prepare` or `npm-publish.yml`. Name the tag
+   `npm-<date>-<first 12 characters of the commit>`, create it with
+   `git tag -a <tag> <full-sha> -m "Rolebook <tag>"`, push it, and verify that
+   `git ls-remote origin "refs/tags/<tag>^{}"` returns `<full-sha>` before creating the
+   [GitHub Release](#github-releases). Stop if `refs/tags/<tag>^{}` is missing or differs:
+   `gh release create --verify-tag` does not reject lightweight tags, and immutable releases
+   permanently lock the tag. Then create the release with `gh release create --verify-tag --latest`,
+   or `--latest=false` if a newer wave is already published.
 
 `.github/workflows/release-prepare.yml` runs `release:prepare` alone on demand and uploads the
 patch, the plan, and the digests without publishing.
