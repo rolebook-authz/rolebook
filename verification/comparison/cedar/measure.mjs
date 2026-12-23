@@ -2,14 +2,13 @@
 // node|bun measure.mjs --session s1|s2|confirm [--allow-busy]
 // --smoke runs two pairs to check the harness itself. It prints no timing and writes nothing.
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
-import { gzipSync } from "node:zlib";
 import { cedar } from "./lib/cedar.mjs";
 import { ENGINES } from "./lib/engines.mjs";
 import { environment, hostSample, isIdle, runtime } from "./lib/host.mjs";
 import { cases, ledgerCases, matchedCases } from "./lib/parity.mjs";
 import { readJson, ROOT, verifyPins } from "./lib/pins.mjs";
 import { record } from "./lib/records.mjs";
+import { writeResult } from "./lib/results.mjs";
 
 const plan = readJson(`${ROOT}plan.json`);
 const session = process.argv[process.argv.indexOf("--session") + 1];
@@ -196,6 +195,5 @@ if (smoke) {
 	console.log(`${runtime} smoke run passed`);
 	process.exit();
 }
-const file = `results/${session}-${runtime.split(" ")[0]}.json.gz`;
-writeFileSync(`${ROOT}${file}`, gzipSync(JSON.stringify(result), { level: 9 }));
+const file = writeResult(runtime.split(" ")[0], result);
 console.log(`${runtime} ${session}: ${pairs} pairs, idle host ${result.idle}, wrote ${file}`);

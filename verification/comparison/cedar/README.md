@@ -18,7 +18,7 @@ dependency to any Rolebook package. Nothing here is a public performance claim.
 4.16.0 is the current Cedar release. This comparison stays on 4.15.0 at commit
 `5f9f92e9af79bb0314ca290a832348c30879cd86`, the version it was specified for. `pins.json` holds the
 npm integrity, the digests of the installed files, the crate checksum and the digest of every fixture
-and of the plan. All entry points stop when one of them differs.
+and of the plan. `parity.mjs`, `measure.mjs` and `native.mjs` stop when one of them differs.
 
 Policies and expected results in `fixtures/` were written by hand. An approver assigned at workspace A may
 approve its invoices at or below the approver's current limit. A true or missing hold explicitly
@@ -99,15 +99,45 @@ verdict rule.
 
 | Lane | State |
 | --- | --- |
-| Matched decisions, one-shot, bound and after an authority change | run on Node 24.0.0, 24.22.2 and 26.5.0 and Bun 1.4.3 |
-| Fresh and repeated timing on Node and Bun, sessions s1 and s2 | see the conclusion |
-| Cold start, compilation, schema setup and resident memory | see the conclusion |
-| Native release Cedar | see the conclusion |
-| 101-pair confirmation | see the conclusion |
+| Matched decisions, one-shot, bound and after an authority change | passed on Node 24.0.0, 24.22.2 and 26.5.0 and Bun 1.4.3: 636 of 636 checks each |
+| Divergence ledger and Cedar validator | passed on the same runtimes: 32 of 32 checks each |
+| Matched decisions in native Cedar | passed: 16 cases, outcome and determining policy |
+| Fresh and repeated timing on Node 24.22.2 and Bun 1.4.3, sessions s1 and s2 | recorded on a busy host, inconclusive |
+| Cold start, compilation, schema setup and resident memory | recorded on a busy host |
+| Rolebook explanation cost | recorded on a busy host. Cedar has no lane to match |
+| Native release Cedar, sessions s1 and s2 | recorded on a busy host |
+| 101-pair confirmation | unrun. It is allowed once and needs a clean session |
 | Second host | unrun |
 | Application comparison: PostgreSQL loading, point request, 50 checks, first 25 rows, local and remote | unrun. No matched Cedar application exists, so no application claim is made |
 | Sustained throughput and concurrency | unrun. The run averages are closed-loop on one thread |
+| Cedar templates, partial evaluation and Rolebook `prepareAssignments` | not compared |
 
 ## Conclusion
 
-Not measured yet.
+Recorded on 23 December 2026 at commit `46664d01938442440513ddc528a6609469e6aa16`.
+
+**The decisions are equivalent on this fixture. No speed advantage can be claimed for either library.**
+
+All 16 verdicts are inconclusive. Other work kept the host at 0% idle CPU, with a one-minute load
+average between about 590 and 740 on 10 CPUs, before and after every session. The plan requires an idle
+host. In each JavaScript comparison, between 36 and 46 of the statistics also missed the noise
+requirement. An arm compared with itself differed by more than 100% in some lanes.
+
+The individual request medians were the stable part of the data, with noise below 3% in the JavaScript lanes. They were lower for
+Rolebook in every mix in both sessions. That does not meet the rule, which also needs quiet run medians,
+95th percentiles and per-case results, on an idle host. It is a reason to repeat the measurement, not a
+result to quote.
+
+Native Cedar is a separate process and has no paired Rolebook lane. Its request medians were in the same range
+as the JavaScript Rolebook lanes, far below the WebAssembly lanes. A result against
+`cedar-wasm` therefore says nothing about native Cedar.
+
+To settle the question, run s1 and s2 again on an idle machine, then the confirmation if either is not
+accepted, and repeat on a second host before generalizing.
+
+### Revision under test
+
+`src/` is identical to `76431f04e0f2e3891052bfd85f7ee014cd48b0b2`, the commit the experiment was specified
+against. The changes since then are in other packages, tests, docs and release tooling. Of the related work items 171 to 209, only the baseline
+and pagination evidence of 172 and 173 is on this revision, and it is test code. No evaluation
+shortcut or other optimization from that range is active.

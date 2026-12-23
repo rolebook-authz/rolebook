@@ -1,16 +1,12 @@
 /* global console */
 // Recomputes every table and verdict from the stored raw samples and writes results/summary.md.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { gunzipSync } from "node:zlib";
+import { writeFileSync } from "node:fs";
 import { readJson, ROOT } from "./lib/pins.mjs";
+import { readResult } from "./lib/results.mjs";
 import { judge, noise, percent, summary } from "./lib/stats.mjs";
 
 const plan = readJson(`${ROOT}plan.json`);
 const sessions = [...plan.sessions, plan.confirmation];
-const load = (session, runtime) => {
-	const file = `${ROOT}results/${session}-${runtime}.json.gz`;
-	return existsSync(file) ? JSON.parse(gunzipSync(readFileSync(file))) : undefined;
-};
 const micro = (value) => (value < 10 ? value.toFixed(2) : value.toFixed(1));
 const lines = [
 	"# Recorded results",
@@ -110,7 +106,9 @@ function phaseTable(title, arms, fields) {
 
 const verdicts = [];
 for (const runtime of ["node", "bun", "native"]) {
-	const results = Object.fromEntries(sessions.map((session) => [session, load(session, runtime)]));
+	const results = Object.fromEntries(
+		sessions.map((session) => [session, readResult(session, runtime)]),
+	);
 	for (const [session, result] of Object.entries(results)) {
 		lines.push("", `## ${runtime}, session ${session}`, "");
 		if (!result) {

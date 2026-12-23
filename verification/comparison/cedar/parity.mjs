@@ -4,7 +4,7 @@ import { ledgerCases, matchedCases } from "./lib/parity.mjs";
 import { verifyPins } from "./lib/pins.mjs";
 
 const pins = verifyPins();
-for (const name of pins.cedarWasm.requiredExports)
+for (const name of ["preparsePolicySet", "preparseSchema", "statefulIsAuthorized"])
 	if (typeof cedar[name] !== "function")
 		throw new Error(`cedar-wasm/nodejs does not export ${name}`);
 if (cedar.getCedarVersion() !== pins.cedarWasm.version)

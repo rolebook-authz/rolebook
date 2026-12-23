@@ -16,11 +16,6 @@
 	"cedarWasm": {
 		"version": "4.15.0",
 		"integrity": "sha512-j/5dIUzaEy9MsCOGiFewmeptRTmS3lrnZSYIZlPKw6123725oLHFkIaxVSNJXkmxLNcOT/uMLYQl94RYf4i2og==",
-		"requiredExports": [
-			"preparsePolicySet",
-			"preparseSchema",
-			"statefulIsAuthorized"
-		],
 		"files": {
 			"package.json": "bcff7a69b2484b9c768d9d77d2fc53601af1a60d40aafbdd907925b9c50a5e22",
 			"nodejs/cedar_wasm.js": "663a81aa2965f2e7641559eb9ae3e31b15db2a1e79975ff41a130bdad0a1cb29",
