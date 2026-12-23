@@ -1,0 +1,107 @@
+{
+	"note": "Outside the matched comparison and never timed. The engines disagree here by design, or one has no equivalent. An observed outcome is not a recommendation.",
+	"observed": [
+		{
+			"id": "missing-hold-unguarded",
+			"policy": "unguarded",
+			"invoice": {
+				"hold": null
+			},
+			"why": "The deny reads a missing fact without a presence check. Rolebook treats an unknown deny as matching. Cedar skips a policy that errors, so the permit decides. Cedar's validator rejects this policy, which parity.mjs also checks.",
+			"rolebook-ordinary": "EXPLICIT_DENY",
+			"rolebook-constructor": "EXPLICIT_DENY",
+			"cedar-validated": "EVALUATION_ERROR:allow",
+			"cedar-unvalidated": "EVALUATION_ERROR:allow"
+		},
+		{
+			"id": "null-hold",
+			"policy": "base",
+			"invoice": {
+				"hold": "explicit-null"
+			},
+			"why": "Rolebook reads a present null, which is not `false`, so the deny matches. Cedar has no null and rejects the request.",
+			"rolebook-ordinary": "EXPLICIT_DENY",
+			"rolebook-constructor": "EXPLICIT_DENY",
+			"cedar-validated": "FAILURE",
+			"cedar-unvalidated": "FAILURE"
+		},
+		{
+			"id": "string-hold",
+			"policy": "base",
+			"invoice": {
+				"hold": "yes"
+			},
+			"why": "Only the Cedar schema rejects a wrong fact type. Without it, both engines compare the string with `false` and deny.",
+			"rolebook-ordinary": "EXPLICIT_DENY",
+			"rolebook-constructor": "EXPLICIT_DENY",
+			"cedar-validated": "FAILURE",
+			"cedar-unvalidated": "EXPLICIT_DENY"
+		},
+		{
+			"id": "string-amount",
+			"policy": "base",
+			"invoice": {
+				"amount": "90"
+			},
+			"why": "Ordering a string against a number is unknown in Rolebook and an evaluation error in Cedar.",
+			"rolebook-ordinary": "NOT_GRANTED",
+			"rolebook-constructor": "NOT_GRANTED",
+			"cedar-validated": "FAILURE",
+			"cedar-unvalidated": "EVALUATION_ERROR:deny"
+		},
+		{
+			"id": "fractional-amount",
+			"policy": "base",
+			"invoice": {
+				"amount": 89.5
+			},
+			"why": "Cedar's JSON numbers are 64-bit integers. Rolebook orders finite JavaScript numbers.",
+			"rolebook-ordinary": "ALLOWED",
+			"rolebook-constructor": "ALLOWED",
+			"cedar-validated": "FAILURE",
+			"cedar-unvalidated": "FAILURE"
+		},
+		{
+			"id": "undeclared-attribute",
+			"policy": "base",
+			"invoice": {
+				"color": "red"
+			},
+			"why": "The Cedar schema closes the attribute set. Rolebook ignores facts the policy never reads.",
+			"rolebook-ordinary": "ALLOWED",
+			"rolebook-constructor": "ALLOWED",
+			"cedar-validated": "FAILURE",
+			"cedar-unvalidated": "ALLOWED"
+		},
+		{
+			"id": "empty-invoice-id",
+			"policy": "base",
+			"invoice": {
+				"id": ""
+			},
+			"why": "Rolebook rejects an empty identifier. The constructor throws and the check fails closed. Cedar accepts it.",
+			"rolebook-ordinary": "RESOURCE_MISMATCH",
+			"rolebook-constructor": "THROWN",
+			"cedar-validated": "ALLOWED",
+			"cedar-unvalidated": "ALLOWED"
+		}
+	],
+	"unsupported": [
+		{
+			"id": "any-workspace-role",
+			"why": "One Rolebook role covers every workspace it is assigned in. The static Cedar policies name workspace A, which is the least Cedar work. Templates or attribute-based membership are not compared."
+		},
+		{
+			"id": "matched-rule-identity",
+			"why": "Every Cedar answer lists the determining policies. Rolebook `check` returns the matched effect, role and permission. The rule index needs `explain`, which is timed separately."
+		},
+		{
+			"id": "all-determining-rules",
+			"why": "Cedar evaluates every policy and lists all determining ones. Rolebook stops at the first match in an effect. The fixtures have at most one determining rule per request."
+		},
+		{
+			"id": "preparsed-entities",
+			"why": "cedar-wasm 4.15.0 can keep policy sets and schemas between calls, but not entities. Rolebook can bind the authority once."
+		}
+	]
+}

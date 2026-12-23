@@ -571,6 +571,12 @@ export function sharingTableShapes(tables: SharingTableNames): readonly SharingT
 					columns: ["tenant_id", "delivery_seq"],
 					step: "delivery-index",
 				},
+				{
+					// The audit reader's pages over one tenant's resources, in its exact order.
+					name: `${tables.audit}_time_idx`,
+					columns: ["tenant_id", "occurred_at", "resource_id", "event_id"],
+					step: "time-index",
+				},
 			],
 			live: false,
 			recipientCheck: false,

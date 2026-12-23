@@ -1,0 +1,15 @@
+[package]
+name = "rolebook-cedar-native-companion"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+cedar-policy = "=4.15.0"
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[workspace]
