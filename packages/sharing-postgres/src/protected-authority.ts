@@ -8,7 +8,11 @@ import {
 	type ResolvedOutcome,
 } from "@rolebook/sharing";
 import * as delegationRuntime from "@rolebook/sharing/internal/delegation";
-import { captureOutcomeProposal, DelegatedExpiry } from "@rolebook/sharing/internal/delegation";
+import {
+	captureOutcomeProposal,
+	DelegatedExpiry,
+	safeReport,
+} from "@rolebook/sharing/internal/delegation";
 import {
 	createAttemptAuthorityBinder,
 	prepareWriteAttempt,
@@ -3427,13 +3431,7 @@ RETURNING 1`,
 			) => {
 				type Update = Omit<ManagedUpdateIntent, "idempotencyKey">;
 				const { idempotencyKey } = invocation;
-				const safeReport =
-					report &&
-					((error: unknown) => {
-						try {
-							report(error);
-						} catch {}
-					});
+				const guardedReport = report && ((error: unknown) => safeReport(report, error));
 				return Object.freeze({
 					withManagedUpdate(update: Update): Promise<ProtectedWriteResult> {
 						if (!managed) throw new TypeError("Managed writes are not configured");
@@ -3445,7 +3443,7 @@ RETURNING 1`,
 							{ kind: "managedUpdate", captured },
 							undefined,
 							invocation,
-							safeReport,
+							guardedReport,
 						);
 					},
 					/** Always proposes an intent, so a malformed original conflicts and never voids. */
@@ -3453,7 +3451,7 @@ RETURNING 1`,
 						return resolveOpened(
 							() => invocation.open(token),
 							{ intent: update && { ...update, idempotencyKey } },
-							safeReport,
+							guardedReport,
 						);
 					},
 				});

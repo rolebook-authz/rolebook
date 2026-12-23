@@ -861,30 +861,60 @@ suite("PostgreSQL agent runs", () => {
 		expect(await run.update("turn-3", doc.update(2))).toMatchObject({ code: "REFUSED" });
 		expect(errors).toEqual([]);
 
-		// A direct caller's throwing reporter still receives the original failure without altering results.
-		let directCalls = 0;
-		const directWriter = protectedWrites
-			.agentRunAuthority()
-			.writer(attemptScope(ref, "turn-direct"), () => {
-				directCalls += 1;
-				throw new Error("logger offline");
-			});
-		failAt("before", /^BEGIN/);
-		const directError = await directWriter
-			.withManagedUpdate(doc.update(2))
-			.catch((error: unknown) => error);
-		const directHandle = (
-			directError as { attemptHandle?: Parameters<typeof directWriter.resolveOutcomeForIntent>[0] }
-		).attemptHandle;
-		expect(directError).toMatchObject({ name: "DelegatedWriteError", code: "UNAVAILABLE" });
-		if (typeof directHandle !== "string") throw new Error("Missing direct handle");
-		expect(directCalls).toBe(1);
-		failAt("before", new RegExp(`SELECT .*${delegation.tables.outcome}`, "s"));
-		expect(await directWriter.resolveOutcomeForIntent(directHandle, doc.update(2))).toEqual({
-			status: "unavailable",
-		});
-		expect(directCalls).toBe(2);
-		expect(errors).toEqual([]);
+		// A direct caller's throwing or rejecting reporter receives failures without altering results.
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			for (const [invocationId, makeReporter] of [
+				[
+					"turn-direct-sync",
+					(record: () => void) => () => {
+						record();
+						throw new Error("logger offline");
+					},
+				],
+				[
+					"turn-direct-async",
+					(record: () => void) => async () => {
+						record();
+						throw new Error("async logger offline");
+					},
+				],
+			] as const) {
+				let directCalls = 0;
+				const directWriter = protectedWrites.agentRunAuthority().writer(
+					attemptScope(ref, invocationId),
+					makeReporter(() => {
+						directCalls += 1;
+					}),
+				);
+				failAt("before", /^BEGIN/);
+				const directError = await directWriter
+					.withManagedUpdate(doc.update(2))
+					.catch((error: unknown) => error);
+				const directHandle = (
+					directError as {
+						attemptHandle?: Parameters<typeof directWriter.resolveOutcomeForIntent>[0];
+					}
+				).attemptHandle;
+				expect(directError).toMatchObject({ name: "DelegatedWriteError", code: "UNAVAILABLE" });
+				if (typeof directHandle !== "string") throw new Error("Missing direct handle");
+				expect(directCalls).toBe(1);
+				failAt("before", new RegExp(`SELECT .*${delegation.tables.outcome}`, "s"));
+				expect(await directWriter.resolveOutcomeForIntent(directHandle, doc.update(2))).toEqual({
+					status: "unavailable",
+				});
+				expect(directCalls).toBe(2);
+			}
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(unhandled).toEqual([]);
+			expect(errors).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
 	}, 60_000);
 
 	test("a changed retry can commit after the first attempt rolled back, and then settles the ID", async () => {
