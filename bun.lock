@@ -180,11 +180,11 @@
         "@rolebook/sharing": "^1.0.0 || ^2.0.0",
       },
     },
-    "packages/connector": {
-      "name": "@rolebook/connector",
+    "packages/console-connector": {
+      "name": "@rolebook/console-connector",
       "version": "1.1.0",
       "dependencies": {
-        "@rolebook/connector-protocol": "workspace:*",
+        "@rolebook/console-protocol": "workspace:*",
         "zod": "^4.6.7",
       },
       "devDependencies": {
@@ -203,8 +203,8 @@
         "@rolebook/sharing": "^1.0.0 || ^2.0.0",
       },
     },
-    "packages/connector-protocol": {
-      "name": "@rolebook/connector-protocol",
+    "packages/console-protocol": {
+      "name": "@rolebook/console-protocol",
       "version": "1.1.0",
       "dependencies": {
         "zod": "^4.6.7",
@@ -792,9 +792,9 @@
 
     "@rolebook/client": ["@rolebook/client@workspace:packages/client"],
 
-    "@rolebook/connector": ["@rolebook/connector@workspace:packages/connector"],
+    "@rolebook/console-connector": ["@rolebook/console-connector@workspace:packages/console-connector"],
 
-    "@rolebook/connector-protocol": ["@rolebook/connector-protocol@workspace:packages/connector-protocol"],
+    "@rolebook/console-protocol": ["@rolebook/console-protocol@workspace:packages/console-protocol"],
 
     "@rolebook/core": ["@rolebook/core@root:", {}],
 

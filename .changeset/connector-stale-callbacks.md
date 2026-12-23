@@ -1,5 +1,5 @@
 ---
-"@rolebook/connector": patch
+"@rolebook/console-connector": patch
 ---
 
 Keep one connection, and let no old work reach it, when a host callback stops or restarts the connector or an old connection finishes late.

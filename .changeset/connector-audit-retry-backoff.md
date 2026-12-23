@@ -1,5 +1,5 @@
 ---
-"@rolebook/connector": minor
+"@rolebook/console-connector": minor
 ---
 
 Stop re-sending a rejected audit batch in a tight loop. After an `audit.nack` the connector waits 500 to 1,000 ms before it claims again. These bounds double each time a claim ends with at least one nack, up to 150,000 to 300,000 ms; several nacks for batches of the same claim count once. They return to the start only after a claim in which the console acknowledged a batch and rejected none. An `audit.ack` for another batch does not end a wait. Sending resumes on a timer, whatever `pollMs` is. For audit retries, a `random` option that throws or returns a value outside 0 to 1 gives the longest wait of the step. A `not_primary` nack also stops audit batches until the console confirms the connection is primary. Rejected events always stay pending in the outbox.

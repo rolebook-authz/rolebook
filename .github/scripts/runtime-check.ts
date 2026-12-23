@@ -54,8 +54,8 @@ const directories: Record<string, string> = {
 	"@rolebook/http": "packages/http",
 	"@rolebook/server": "packages/server",
 	"@rolebook/client": "packages/client",
-	"@rolebook/connector-protocol": "packages/connector-protocol",
-	"@rolebook/connector": "packages/connector",
+	"@rolebook/console-protocol": "packages/console-protocol",
+	"@rolebook/console-connector": "packages/console-connector",
 	"@rolebook/cli": "packages/cli",
 	"@rolebook/sharing-sqlite": "packages/sharing-sqlite",
 	"@rolebook/sharing-postgres": "packages/sharing-postgres",
@@ -83,8 +83,12 @@ const requiredPeers: Record<string, readonly string[]> = {
 	"@rolebook/http": ["@rolebook/core", "@rolebook/sharing"],
 	"@rolebook/server": ["@rolebook/core", "@rolebook/sharing", "@rolebook/http"],
 	"@rolebook/client": ["@rolebook/core", "@rolebook/sharing", "@rolebook/http"],
-	"@rolebook/connector-protocol": ["@rolebook/http"],
-	"@rolebook/connector": ["@rolebook/core", "@rolebook/sharing", "@rolebook/connector-protocol"],
+	"@rolebook/console-protocol": ["@rolebook/http"],
+	"@rolebook/console-connector": [
+		"@rolebook/core",
+		"@rolebook/sharing",
+		"@rolebook/console-protocol",
+	],
 	"@rolebook/sharing-sqlite": ["@rolebook/core", "@rolebook/sharing"],
 	"@rolebook/sharing-postgres": ["@rolebook/core", "@rolebook/sharing"],
 	"@rolebook/sharing-better-auth": ["@rolebook/core", "@rolebook/sharing"],
@@ -158,8 +162,8 @@ const buildOrder = [
 	"@rolebook/core",
 	"@rolebook/sharing",
 	"@rolebook/http",
-	"@rolebook/connector-protocol",
-	"@rolebook/connector",
+	"@rolebook/console-protocol",
+	"@rolebook/console-connector",
 	"@rolebook/server",
 	"@rolebook/client",
 	"@rolebook/guardrails",
@@ -588,11 +592,11 @@ export async function verifyRuntimes(options: {
 			runScenario(options.nodeBin, consumer, join(localFixtures, "guardrails.mjs"));
 			report.scenarios.push({ name: "guardrails", status: "passed" });
 		}
-		// `@rolebook/connector-protocol/testing` needs `bun:test` and `Bun.serve`; it is Bun-only test
+		// `@rolebook/console-protocol/testing` needs `bun:test` and `Bun.serve`; it is Bun-only test
 		// tooling and is not executed on Node.
 		for (const name of [
-			"connector-protocol",
-			"connector",
+			"console-protocol",
+			"console-connector",
 			"scalars-p1",
 			"decision-service",
 			"offline",

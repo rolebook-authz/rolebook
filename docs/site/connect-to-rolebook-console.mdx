@@ -3,18 +3,34 @@ title: Connect to Rolebook Console
 description: The connector that lets Rolebook Console change sharing in your app, through your own Sharing instance and database.
 ---
 
-`@rolebook/connector` connects your application to Rolebook Console. The console sends
+`@rolebook/console-connector` connects your application to Rolebook Console. The console sends
 signed commands (grant a role, change a role, revoke a member, transfer ownership, issue or revoke an
 invitation, explain a decision); the connector checks each one and runs it through your application's
 own Sharing instance, in your database. Your database stays the only place where memberships live.
 
 <Callout title="Rolebook Console is coming soon">
   Rolebook Console is coming soon.
-  This page documents `@rolebook/connector`, the application side of the connection, so you can plan
+  This page documents `@rolebook/console-connector`, the application side of the connection, so you can plan
   for it. To implement the console side of the protocol, or to test a connector against it, see the
-  [`@rolebook/connector-protocol` README](https://github.com/rolebook-authz/rolebook/blob/main/packages/connector-protocol/README.md),
+  [`@rolebook/console-protocol` README](https://github.com/rolebook-authz/rolebook/blob/main/packages/console-protocol/README.md),
   which specifies the wire contract.
 </Callout>
+
+## Upgrade from `@rolebook/connector`
+
+`@rolebook/console-connector` is the new name of `@rolebook/connector`, and
+`@rolebook/console-protocol` is the new name of `@rolebook/connector-protocol`. The old packages end at
+1.1.0. To move an application:
+
+1. Remove `@rolebook/connector`, and `@rolebook/connector-protocol` if you declared it, and install
+   the new packages.
+2. Change the package names in your imports. The exported names are the same.
+3. Run `connectorStateMigrations()` again, as after every upgrade.
+
+Keep your settings, keys and `tablePrefix`. The state tables keep their names, including the default
+`rolebook_connector` prefix, so the connector finds the commands it already recorded. Without a
+`connector` option, the connector now introduces itself to the console as
+`@rolebook/console-connector`.
 
 ## What the connector does
 
@@ -159,9 +175,9 @@ import {
   createSqlConnectorStateStore,
   connectorStateMigrations,
   startConsoleConnector,
-} from "@rolebook/connector";
-import type { ConsoleSharing } from "@rolebook/connector";
-import type { AppSchema } from "@rolebook/connector-protocol";
+} from "@rolebook/console-connector";
+import type { ConsoleSharing } from "@rolebook/console-connector";
+import type { AppSchema } from "@rolebook/console-protocol";
 
 declare const sharing: ConsoleSharing; // your createVersionedSharing() instance
 declare const schema: AppSchema; // the resource types, roles and actions the console may show
@@ -507,7 +523,7 @@ The connector reuses your existing protected-write outbox
 delivery worker. You map each committed outbox event to the console's audit shape:
 
 ```ts
-import type { ConsoleAuditOptions } from "@rolebook/connector";
+import type { ConsoleAuditOptions } from "@rolebook/console-connector";
 import type { OutboxDeliveryPort } from "@rolebook/sharing";
 
 declare const outbox: OutboxDeliveryPort;
@@ -605,7 +621,7 @@ Each nack emits an `audit` event with `acknowledged: false`, the number of event
 the console does not accept something your mapping sends:
 
 ```ts
-import type { ConsoleConnector } from "@rolebook/connector";
+import type { ConsoleConnector } from "@rolebook/console-connector";
 
 declare const connector: ConsoleConnector;
 
@@ -621,8 +637,8 @@ signed command (`audit.list`). It is off unless you set the option, and independ
 ([Audit copies](#audit-copies)) and of `authorizeAdministration`:
 
 ```ts
-import { createConsoleConnector } from "@rolebook/connector";
-import type { ConsoleConnectorOptions } from "@rolebook/connector";
+import { createConsoleConnector } from "@rolebook/console-connector";
+import type { ConsoleConnectorOptions } from "@rolebook/console-connector";
 
 declare const options: ConsoleConnectorOptions; // as above
 /** Whether the console may read all of this tenant's stored history of this resource type. */
@@ -708,7 +724,7 @@ same reference arrives when the connector asks about another tenant, and one iss
 must not pass for another.
 
 ```ts
-import type { ConsoleAuditReadOptions } from "@rolebook/connector";
+import type { ConsoleAuditReadOptions } from "@rolebook/console-connector";
 
 declare function findApproval(
   id: string,
@@ -876,8 +892,8 @@ The connector records the set in its state store, and `createConsoleGuardrails()
 your processes the compiled set to run:
 
 ```ts
-import { createConsoleConnector, createConsoleGuardrails } from "@rolebook/connector";
-import type { ConsoleConnectorOptions } from "@rolebook/connector";
+import { createConsoleConnector, createConsoleGuardrails } from "@rolebook/console-connector";
+import type { ConsoleConnectorOptions } from "@rolebook/console-connector";
 import { createGuardedAuthorizer, createGuardrails } from "@rolebook/guardrails";
 import type { Authorizer } from "@rolebook/core";
 
@@ -946,11 +962,11 @@ object from the `state` function.
 
 ## API
 
-`@rolebook/connector`
+`@rolebook/console-connector`
 
 ### `createConsoleConnector`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleConnector;
 ```
 
@@ -959,7 +975,7 @@ function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleConnecto
 `maxConcurrentMutations` is a diagnostic: the highest number of state-changing commands that ran at
 once, which is always at most 1.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleConnector {
   start(): Promise<void>;
   stop(): Promise<void>;
@@ -976,13 +992,13 @@ and `ROLEBOOK_SIGNING_KEYS`. With none set it returns `undefined` and builds not
 or any malformed, it throws naming the variables, never their values. An unreachable console does not
 fail startup.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function startConsoleConnector(options: StartConsoleConnectorOptions): ConsoleConnector | undefined;
 ```
 
 ### `StartConsoleConnectorOptions`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type StartConsoleConnectorOptions = Omit<ConsoleConnectorOptions, "url" | "environmentId" | "serviceKey" | "signingKeys" | "state"> & {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly state: (environmentId: string) => ConsoleConnectorOptions["state"];
@@ -991,7 +1007,7 @@ type StartConsoleConnectorOptions = Omit<ConsoleConnectorOptions, "url" | "envir
 
 ### `ConsoleConnectorOptions`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleConnectorOptions {
   readonly url: string;
   readonly environmentId: string;
@@ -1030,7 +1046,7 @@ interface ConsoleConnectorOptions {
 
 ### `ConsoleAdministrationRequest`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConsoleAdministrationRequest = {
   readonly operation: "policy.activate";
   readonly principal: ResourceRef;
@@ -1057,7 +1073,7 @@ type ConsoleAdministrationRequest = {
 
 ### `ConsolePreviewSample`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsolePreviewSample {
   readonly tenantId: string;
   readonly subjects: readonly ResourceRef[];
@@ -1074,7 +1090,7 @@ permissions the candidate changes count their live memberships, per enabled tena
 
 ### `ConsoleDelegatedGrants`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConsoleDelegatedGrants = (input: {
   readonly tenantId: string;
   readonly actor: ResourceRef;
@@ -1090,7 +1106,7 @@ command answers unsupported.
 The guardrail set a process runs, read from the connector's state store. See
 [Guardrails](#guardrails).
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function createConsoleGuardrails<TGuardrails>(options: ConsoleGuardrailsOptions<TGuardrails>): ConsoleGuardrails<TGuardrails>;
 ```
 
@@ -1102,7 +1118,7 @@ object the connector is given. `refreshMs` is an integer from 100 to 300,000 and
 three times `refreshMs` when that is larger. `onError` is called once with each failed read. `now` is a monotonic clock in
 milliseconds and defaults to `performance.now`.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleGuardrailsOptions<TGuardrails> {
   readonly compile: (document: unknown) => TGuardrails;
   readonly state: Pick<ConnectorStateStore, "read">;
@@ -1121,7 +1137,7 @@ the set went stale. `load()` rejects when the read fails, when the record cannot
 the record is older than the set this process runs. `start()` reads now and again `refreshMs`
 after each read ends.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleGuardrails<TGuardrails> {
   readonly current: () => TGuardrails;
   readonly active: {
@@ -1139,7 +1155,7 @@ interface ConsoleGuardrails<TGuardrails> {
 Thrown by `current()` before the first successful read (`not_loaded`) and when the store last
 agreed with the running set more than `maxStaleMs` ago (`stale`).
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 class ConsoleGuardrailsUnavailable extends Error {
   readonly reason: "not_loaded" | "stale";
   constructor(reason: "not_loaded" | "stale");
@@ -1148,7 +1164,7 @@ class ConsoleGuardrailsUnavailable extends Error {
 
 ### `ConsoleSharing`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConsoleSharing = ResourceSharing<SharingResourceConfigurations> & {
   readonly policies?: PolicyAdministration;
   readonly customRoles?: CustomRoleAdministration;
@@ -1172,7 +1188,7 @@ The application's Sharing instance. A change's lost outcome is resolved through 
 Optional. With it, the connector advertises `directory` and answers the console's customer, people
 and item lookups from your handlers; every answer is validated against the protocol schema.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleDirectory {
   listCustomers(params: CommandParams<"directory.listCustomers">): Promise<CommandResult<"directory.listCustomers">>;
   getCustomer(params: CommandParams<"directory.getCustomer">): Promise<CommandResult<"directory.getCustomer"> | undefined>;
@@ -1184,7 +1200,7 @@ interface ConsoleDirectory {
 
 ### `ConsoleAuditOptions`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleAuditOptions {
   readonly outbox: OutboxDeliveryPort;
   readonly toEvent: (event: OutboxDeliveryEvent) => OutboxEvent | undefined;
@@ -1200,7 +1216,7 @@ Turns on [audit reads](#audit-reads). A plain object with these two properties o
 an accessor or another key throws `Invalid auditRead options` when the connector is created.
 `maxLookbackMs` is an integer of at least 1,000; without it there is no limit.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleAuditReadOptions {
   readonly authorize: (request: ConsoleAuditReadRequest) => boolean | Promise<boolean>;
   readonly maxLookbackMs?: number;
@@ -1212,7 +1228,7 @@ interface ConsoleAuditReadOptions {
 What `authorize` is asked. The object, its `principal` and its `range` are frozen, and every call gets
 a new object and a new `range`.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleAuditReadRequest {
   readonly operation: "audit.list";
   readonly principal: ResourceRef;
@@ -1232,7 +1248,7 @@ interface ConsoleAuditReadRequest {
 
 Reader calls one audit page makes at most, retries of a lost database race aside.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const MAX_AUDIT_READER_CALLS = 5;
 ```
 
@@ -1240,7 +1256,7 @@ const MAX_AUDIT_READER_CALLS = 5;
 
 The serialized size of one audit page, in bytes.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const MAX_AUDIT_PAGE_BYTES = 524288;
 ```
 
@@ -1248,7 +1264,7 @@ const MAX_AUDIT_PAGE_BYTES = 524288;
 
 Audit reads one connector runs at a time.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const MAX_CONCURRENT_AUDIT_READS = 1;
 ```
 
@@ -1256,7 +1272,7 @@ const MAX_CONCURRENT_AUDIT_READS = 1;
 
 Audit pages admitted at once after a pause.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const AUDIT_READ_BURST = 10;
 ```
 
@@ -1264,7 +1280,7 @@ const AUDIT_READ_BURST = 10;
 
 After a burst, one more audit page is admitted per this many milliseconds.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const AUDIT_READ_INTERVAL_MS = 1000;
 ```
 
@@ -1272,55 +1288,55 @@ const AUDIT_READ_INTERVAL_MS = 1000;
 
 The longest one audit page is worked on, in milliseconds from its admission.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const AUDIT_WORK_BUDGET_MS = 15000;
 ```
 
 ### `UNMAPPED_AUDIT_REASON`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const UNMAPPED_AUDIT_REASON = "Not a console audit event";
 ```
 
 ### `DISABLED_TENANT_AUDIT_REASON`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const DISABLED_TENANT_AUDIT_REASON = "Tenant not enabled for the console";
 ```
 
 ### `INVALID_AUDIT_REASON`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const INVALID_AUDIT_REASON = "Invalid console audit event";
 ```
 
 ### `MAX_PENDING_COMMANDS`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const MAX_PENDING_COMMANDS = 64;
 ```
 
 ### `MAX_PENDING_BYTES`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const MAX_PENDING_BYTES: number;
 ```
 
 ### `MAX_QUEUED_COMMANDS`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const MAX_QUEUED_COMMANDS: number;
 ```
 
 ### `MAX_DEDUP_ENTRIES`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const MAX_DEDUP_ENTRIES = 4096;
 ```
 
 ### `ConsoleConnectorEvent`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConsoleConnectorEvent = {
   readonly type: "connected";
   readonly primary: boolean;
@@ -1357,7 +1373,7 @@ could be sent, so neither is proof that the console received anything. See
 
 ### `ConsoleConnectorEvents`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleConnectorEvents {
   on<T extends ConsoleConnectorEventType>(type: T, listener: (event: Extract<ConsoleConnectorEvent, {
     type: T;
@@ -1367,25 +1383,25 @@ interface ConsoleConnectorEvents {
 
 ### `ConsoleConnectorEventType`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConsoleConnectorEventType = ConsoleConnectorEvent["type"];
 ```
 
 ### `validConsoleUrl`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function validConsoleUrl(value: unknown): value is string;
 ```
 
 ### `validSigningKey`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function validSigningKey(key: unknown): key is SigningPublicKey;
 ```
 
 ### `CONNECTOR_ENVIRONMENT_VARIABLES`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const CONNECTOR_ENVIRONMENT_VARIABLES: readonly [
   "ROLEBOOK_CONSOLE_URL",
   "ROLEBOOK_ENVIRONMENT_ID",
@@ -1396,7 +1412,7 @@ const CONNECTOR_ENVIRONMENT_VARIABLES: readonly [
 
 ### `ConnectorConfigurationResult`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConnectorConfigurationResult = {
   readonly enabled: false;
 } | {
@@ -1410,19 +1426,19 @@ type ConnectorConfigurationResult = {
 
 ### `parseConnectorEnvironment`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function parseConnectorEnvironment(env: Readonly<Record<string, string | undefined>>): ConnectorConfigurationResult;
 ```
 
 ### `parseSigningKeys`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function parseSigningKeys(value: string): readonly SigningPublicKey[];
 ```
 
 ### `ConnectorAdmission`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConnectorAdmission {
   readonly tenantId: string;
   readonly commandId: string;
@@ -1436,19 +1452,19 @@ interface ConnectorAdmission {
 
 ### `ConnectorAdmissionResult`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConnectorAdmissionResult = "admitted" | "exists" | "stale" | "jump";
 ```
 
 ### `ConnectorReceiptState`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConnectorReceiptState = "pending" | "started" | "committed" | "refused" | "expired" | "unknown";
 ```
 
 ### `ConnectorReceipt`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConnectorReceipt {
   readonly tenantId: string;
   readonly seq: number;
@@ -1463,7 +1479,7 @@ interface ConnectorReceipt {
 
 ### `ConnectorTransition`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConnectorTransition {
   readonly commandId: string;
   readonly payloadHash: string;
@@ -1477,7 +1493,7 @@ interface ConnectorTransition {
 
 ### `ConnectorCompletion`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConnectorCompletion {
   readonly commandId: string;
   readonly payloadHash: string;
@@ -1487,19 +1503,19 @@ interface ConnectorCompletion {
 
 ### `MAX_SEQUENCE_STEP`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const MAX_SEQUENCE_STEP: number;
 ```
 
 ### `ConnectorSqlDialect`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConnectorSqlDialect = "sqlite" | "postgres";
 ```
 
 ### `ConnectorSqlExecutor`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConnectorSqlExecutor {
   query(sql: string, values?: readonly (string | number | null)[]): Promise<{
     readonly rows: readonly Readonly<Record<string, unknown>>[];
@@ -1509,7 +1525,7 @@ interface ConnectorSqlExecutor {
 
 ### `ConnectorStateStore`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConnectorStateStore {
   readonly environmentId: string;
   highestCommittedSeq(): Promise<number>;
@@ -1532,7 +1548,7 @@ interface ConnectorStateStore {
 
 ### `connectorStateMigrations`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function connectorStateMigrations(options: {
   readonly dialect: ConnectorSqlDialect;
   readonly tablePrefix?: string;
@@ -1541,7 +1557,7 @@ function connectorStateMigrations(options: {
 
 ### `createMemoryConnectorStateStore`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function createMemoryConnectorStateStore(options: {
   readonly environmentId: string;
 }): ConnectorStateStore;
@@ -1549,7 +1565,7 @@ function createMemoryConnectorStateStore(options: {
 
 ### `createSqlConnectorStateStore`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function createSqlConnectorStateStore(options: {
   readonly executor: ConnectorSqlExecutor;
   readonly dialect: ConnectorSqlDialect;
