@@ -100,6 +100,8 @@ const CAPABILITY_OF: Readonly<Record<CommandName, Capability>> = {
 	// Appended under the existing capability, so `hello` stays readable by older consoles.
 	"governance.listRequests": "access.read",
 	"delegation.listGrants": "access.read",
+	// Not implemented here yet: the capability is never advertised and the command is refused.
+	"audit.list": "audit.read",
 	"command.lookup": "command.lookup",
 	"sharing.execute": "sharing.execute",
 	"policy.activate": "policy.console",
@@ -319,10 +321,14 @@ export async function readActivePolicy(options: ResolvedOptions) {
  * state cannot be read (reader missing or throws), the claim is suppressed rather than failing
  * open. A legacy record from before digests were kept cannot be compared and is reported as it
  * stands.
+ *
+ * The `hello` readers take `current`, whether the connection the frame is for can still carry it.
+ * They ask it before each further host call and stop there once it cannot; the caller then discards
+ * what they return.
  */
-export async function advertisedPolicy(options: ResolvedOptions) {
+export async function advertisedPolicy(options: ResolvedOptions, current: () => boolean) {
 	const stored = await readActivePolicy(options);
-	if (!stored) return null;
+	if (!stored || !current()) return null;
 	if (typeof stored.digest === "string") {
 		const sharing = options.sharing;
 		if (typeof sharing.refresh !== "function" && typeof sharing.current !== "function") return null;
@@ -342,11 +348,12 @@ export async function advertisedPolicy(options: ResolvedOptions) {
 	return { number: stored.number, hash: stored.hash };
 }
 
-export async function readTenantRoles(options: ResolvedOptions) {
+export async function readTenantRoles(options: ResolvedOptions, current: () => boolean) {
 	const entries = await options.state.list(TENANT_ROLES_PREFIX);
 	// Opaque tenant IDs are keys, so a Map: no ID can find an inherited property.
 	const found = new Map<string, { readonly revision: number; readonly hash: string }>();
 	for (const [key, value] of entries) {
+		if (!current()) break;
 		const stored = parseStored<StoredTenantRoles>(value);
 		const tenantId = tenantIdOfRolesKey(key, stored);
 		// Only a completed set is reported, and only for a tenant the console may act in; a gate that
@@ -356,11 +363,12 @@ export async function readTenantRoles(options: ResolvedOptions) {
 			typeof stored?.revision === "number" &&
 			typeof stored.hash === "string" &&
 			(await tenantEnabled(options, tenantId)) &&
+			current() &&
 			(await rolesStillInPlace(options, tenantId, stored))
 		)
 			found.set(tenantId, { revision: stored.revision, hash: stored.hash });
 	}
-	const allowed = await recheck(options, found.keys());
+	const allowed = await recheck(options, found.keys(), current);
 	const result: Record<string, { readonly revision: number; readonly hash: string }> =
 		Object.create(null);
 	for (const [tenantId, value] of found) if (allowed.has(tenantId)) result[tenantId] = value;
@@ -403,12 +411,19 @@ export function assertSupported(options: ResolvedOptions, name: CommandName) {
 
 /**
  * Approval is per tenant, not one snapshot: each tenant of a multi-tenant answer is asked again just
- * before release, so one that was disabled while the others were checked is dropped.
+ * before release, so one that was disabled while the others were checked is dropped. No further
+ * tenant is asked about once `current` says the answer has nowhere to go.
  */
-async function recheck(options: ResolvedOptions, tenantIds: Iterable<string>) {
+async function recheck(
+	options: ResolvedOptions,
+	tenantIds: Iterable<string>,
+	current: () => boolean = () => true,
+) {
 	const kept = new Set<string>();
-	for (const tenantId of new Set(tenantIds))
+	for (const tenantId of new Set(tenantIds)) {
+		if (!current()) break;
 		if (await tenantEnabled(options, tenantId)) kept.add(tenantId);
+	}
 	return kept;
 }
 
@@ -1076,9 +1091,12 @@ async function activatePolicy(
  * process has checked that the record is the document its hash names and that its compiler
  * accepts it. A record it cannot run throws, so the connector reports an error, not a guess.
  */
-export async function advertisedGuardrails(options: ResolvedOptions) {
+export async function advertisedGuardrails(options: ResolvedOptions, current: () => boolean) {
 	const guardrails = guardrailsInternals(options.guardrails) as GuardrailsInternals;
-	const active = guardrails.verify(await options.state.read(GUARDRAILS_KEY));
+	const raw = await options.state.read(GUARDRAILS_KEY);
+	// Verifying runs the host's compiler.
+	if (!current()) return null;
+	const active = guardrails.verify(raw);
 	return active && { number: active.number, hash: active.hash };
 }
 

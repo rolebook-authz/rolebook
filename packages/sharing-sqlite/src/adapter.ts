@@ -15,6 +15,7 @@ import {
 	registerHierarchyReadEntry,
 	type GovernanceDirectGate,
 } from "@rolebook/sharing/internal/transaction-runtime";
+import { registerSqliteAuditReader } from "./audit-reader.js";
 import { isBunSqliteQueryExecutor } from "./bun-query-executor.js";
 import {
 	captureSqlitePageIdentity,
@@ -474,6 +475,7 @@ export function createSqliteSharingAdapter(
 		storageToken: () => storageToken(context.options),
 	});
 	registerSqliteMutationTransactions(adapter, context);
+	registerSqliteAuditReader(adapter, context);
 	// W3: the unconditional first-party mutation sentinel (raw actor, before any generic gate).
 	registerHierarchyMutationEntry(adapter, {
 		mutate: (input) =>

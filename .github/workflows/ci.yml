@@ -33,6 +33,9 @@ jobs:
       sdk_go: ${{ steps.scope.outputs.sdk_go }}
       sdk_rust: ${{ steps.scope.outputs.sdk_rust }}
       decision_service: ${{ steps.scope.outputs.decision_service }}
+      experiment_184: ${{ steps.scope.outputs.experiment_184 }}
+      experiment_206: ${{ steps.scope.outputs.experiment_206 }}
+      experiment_230: ${{ steps.scope.outputs.experiment_230 }}
       postgres: ${{ steps.scope.outputs.postgres }}
       full: ${{ steps.scope.outputs.full }}
       code: ${{ steps.scope.outputs.code }}
@@ -57,7 +60,8 @@ jobs:
   verify-core:
     name: Verify core and packages
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
-    timeout-minutes: 45
+    # On a package-only run, Better Auth runs here instead of in the PostgreSQL matrix.
+    timeout-minutes: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'packages/better-auth') && 90 || 45 }}
     needs:
     - affected
     if: ${{ needs.affected.outputs.g15 == 'true' }}
@@ -233,7 +237,8 @@ jobs:
   verify-workspaces-postgres:
     name: Verify PostgreSQL workspaces (${{ matrix.shard }}/3)
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
-    timeout-minutes: 40
+    # Two runs hit 40 minutes while still verifying Better Auth. Keep its coverage run intact.
+    timeout-minutes: ${{ matrix.shard == 2 && 90 || 40 }}
     needs:
     - affected
     if: ${{ needs.affected.outputs.g6 == 'true' && needs.affected.outputs.g15 == 'true' }}
@@ -400,6 +405,133 @@ jobs:
           docker rm -f $ids
         fi
         docker image rm -f "$IMAGE" || true
+  # Applies the unpublished ROLEBOOK-184 patch to a temporary copy of this checkout and checks it
+  # there. Selected by experiments, Core and its tests, and direct changes to packages/sharing-testkit.
+  experiment-184:
+    name: Reproduce ROLEBOOK-184 experiment
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    needs:
+    - affected
+    if: ${{ needs.affected.outputs.experiment_184 == 'true' }}
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Install the pinned npm
+      run: |
+        prefix="${RUNNER_TEMP}/pinned-npm"
+        mkdir -p "$prefix"
+        npm install -g --prefix "$prefix" npm@10.9.9
+        test "$("${prefix}/bin/npm" --version)" = "10.9.9"
+        echo "${prefix}/bin" >> "$GITHUB_PATH"
+    # An experiments-only change does not select the core job, which lints and type-checks the rest.
+    - name: Check experiment formatting, lint and types
+      run: |
+        bunx --no-install oxlint --deny-warnings --report-unused-disable-directives experiments
+        bunx --no-install oxfmt --check experiments
+        bun run build
+        bun run typecheck:tests
+    - name: Install the hash-checked Node floor
+      run: bun .github/scripts/runtime-check-cli.ts install floor
+    - name: Reproduce the experiment
+      run: bun experiments/rolebook-184/reproduce.ts
+  # Applies the unpublished ROLEBOOK-206 patch to a temporary copy of the checkout and runs its suite
+  # there on PostgreSQL. Selected by experiments, query-postgres and the packages it builds on.
+  experiment-206:
+    name: Reproduce ROLEBOOK-206 experiment
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    needs:
+    - affected
+    if: ${{ needs.affected.outputs.experiment_206 == 'true' }}
+    services:
+      postgres:
+        # 18-alpine pinned by digest (2026-10-26), like the actions above.
+        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        env:
+          POSTGRES_DB: rolebook
+          POSTGRES_USER: rolebook_bootstrap
+          POSTGRES_PASSWORD: rolebook-bootstrap
+        options: --tmpfs /var/lib/postgresql:rw,size=2g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
+        ports:
+        - 5432
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Provision restricted PostgreSQL contract roles
+      env:
+        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+      run: |
+        sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT"
+        {
+          echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_QUERY_READER_URL=postgresql://rolebook_query_reader:rolebook-query-reader@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_POSTGRES_SETUP_URL=postgresql://rolebook_fixture_setup:rolebook-fixture-setup@127.0.0.1:${POSTGRES_PORT}/rolebook"
+        } >> "$GITHUB_ENV"
+    - name: Reproduce the experiment
+      run: bun experiments/rolebook-206/reproduce.ts
+  # Checks the committed ROLEBOOK-230 records against their fixed rules and digests. Then applies the
+  # unpublished ROLEBOOK-230 patch to a temporary copy of the checkout and runs the
+  # query-postgres suite there on PostgreSQL, with the original and with the alternative SQL. Selected
+  # like ROLEBOOK-206, whose patch also supplies two of its test files.
+  experiment-230:
+    name: Reproduce ROLEBOOK-230 experiment
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    needs:
+    - affected
+    if: ${{ needs.affected.outputs.experiment_230 == 'true' }}
+    services:
+      postgres:
+        # 18-alpine pinned by digest (2026-10-26), like the actions above.
+        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        env:
+          POSTGRES_DB: rolebook
+          POSTGRES_USER: rolebook_bootstrap
+          POSTGRES_PASSWORD: rolebook-bootstrap
+        options: --tmpfs /var/lib/postgresql:rw,size=2g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
+        ports:
+        - 5432
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Provision restricted PostgreSQL contract roles
+      env:
+        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+      run: |
+        sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT"
+        {
+          echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_QUERY_READER_URL=postgresql://rolebook_query_reader:rolebook-query-reader@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_POSTGRES_SETUP_URL=postgresql://rolebook_fixture_setup:rolebook-fixture-setup@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_POSTGRES_MAINTENANCE_URL=postgresql://rolebook_bootstrap:rolebook-bootstrap@127.0.0.1:${POSTGRES_PORT}/rolebook"
+        } >> "$GITHUB_ENV"
+    - name: Reproduce the experiment
+      run: bun experiments/rolebook-230/reproduce.ts
   verify:
     name: Verify package
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -411,6 +543,9 @@ jobs:
     - verify-workspaces-postgres
     - verify-workspaces
     - decision-service-container
+    - experiment-184
+    - experiment-206
+    - experiment-230
     if: ${{ always() }}
     steps:
     - name: Verify package results
@@ -425,14 +560,20 @@ jobs:
         WORKSPACES_RESULT: ${{ needs.verify-workspaces.result }}
         DECISION_SERVICE: ${{ needs.affected.outputs.decision_service }}
         CONTAINER_RESULT: ${{ needs.decision-service-container.result }}
+        EXPERIMENT_184: ${{ needs.affected.outputs.experiment_184 }}
+        EXPERIMENT_RESULT: ${{ needs.experiment-184.result }}
+        EXPERIMENT_206: ${{ needs.affected.outputs.experiment_206 }}
+        EXPERIMENT_206_RESULT: ${{ needs.experiment-206.result }}
+        EXPERIMENT_230: ${{ needs.affected.outputs.experiment_230 }}
+        EXPERIMENT_230_RESULT: ${{ needs.experiment-230.result }}
       run: |
         set -eu
         test "$AFFECTED_RESULT" = success
-        for flag in "$FULL" "$G6" "$G15" "$DECISION_SERVICE"; do
+        for flag in "$FULL" "$G6" "$G15" "$DECISION_SERVICE" "$EXPERIMENT_184" "$EXPERIMENT_206" "$EXPERIMENT_230"; do
           case "$flag" in
             true|false) ;;
             *)
-              echo "Invalid affected boolean output: full='$FULL' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE'" >&2
+              echo "Invalid affected boolean output: full='$FULL' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE' experiment_184='$EXPERIMENT_184' experiment_206='$EXPERIMENT_206' experiment_230='$EXPERIMENT_230'" >&2
               exit 1
               ;;
           esac
@@ -440,6 +581,24 @@ jobs:
         if [ "$FULL" = true ]; then
           test "$G6" = true
           test "$DECISION_SERVICE" = true
+          test "$EXPERIMENT_184" = true
+          test "$EXPERIMENT_206" = true
+          test "$EXPERIMENT_230" = true
+        fi
+        if [ "$EXPERIMENT_184" = true ]; then
+          test "$EXPERIMENT_RESULT" = success
+        else
+          test "$EXPERIMENT_RESULT" = skipped
+        fi
+        if [ "$EXPERIMENT_206" = true ]; then
+          test "$EXPERIMENT_206_RESULT" = success
+        else
+          test "$EXPERIMENT_206_RESULT" = skipped
+        fi
+        if [ "$EXPERIMENT_230" = true ]; then
+          test "$EXPERIMENT_230_RESULT" = success
+        else
+          test "$EXPERIMENT_230_RESULT" = skipped
         fi
         if [ "$DECISION_SERVICE" = true ]; then
           test "$G15" = true
@@ -660,7 +819,8 @@ jobs:
     timeout-minutes: 30
     needs:
     - affected
-    if: ${{ needs.affected.outputs.code == 'true' }}
+    # An experiments-only change cannot affect an installed package.
+    if: ${{ needs.affected.outputs.code == 'true' && needs.affected.outputs.selected != '["experiments"]' }}
     steps:
     - name: Check out source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -684,6 +844,26 @@ jobs:
     - name: Verify installed packages on Node 24.22.2
       if: ${{ needs.affected.outputs.full == 'true' }}
       run: bun run verify:runtimes -- --node-bin "${{ steps.current.outputs.bin }}" --channel current
+  authoring-operators:
+    name: Verify authoring operators
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 10
+    needs:
+    - affected
+    if: ${{ needs.affected.outputs.g6 == 'true' }}
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Prove that an omitted, widened, reordered or repeated operator is caught
+      run: bun verification/authoring/operator-omissions.ts
   changeset-check:
     name: Check changesets
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -882,6 +1062,49 @@ jobs:
         path: ${{ runner.temp }}/baseline-report
         if-no-files-found: error
         retention-days: 30
+  # The solver proof of Core's decision algebra (verification/decision). It runs on every pull request
+  # and full run whatever changed, and the CI Gate requires it to succeed, not to be skipped.
+  verify-decision:
+    name: Verify decision algebra
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 15
+    steps:
+    - name: Require a Linux x64 runner with glibc 2.39 or later
+      run: |
+        if [ "$RUNNER_OS" != Linux ] || [ "$RUNNER_ARCH" != X64 ]; then
+          echo "::error::The pinned Z3 build needs Linux X64, not $RUNNER_OS $RUNNER_ARCH"
+          exit 1
+        fi
+        glibc=$(getconf GNU_LIBC_VERSION)
+        case "$glibc" in
+          "glibc "[0-9]*) ;;
+          *)
+            echo "::error::The pinned Z3 build needs glibc, not '$glibc'"
+            exit 1
+            ;;
+        esac
+        if [ "$(printf '%s\n' "glibc 2.39" "$glibc" | sort -V | head -n 1)" != "glibc 2.39" ]; then
+          echo "::error::The pinned Z3 build needs glibc 2.39 or later, not $glibc"
+          exit 1
+        fi
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Download and verify the pinned Z3
+      run: |
+        z3=$(sh verification/decision/provision.sh "${RUNNER_TEMP}/z3")
+        echo "ROLEBOOK_Z3=${z3}" >> "$GITHUB_ENV"
+    - name: Test the proof runner
+      run: bun test verification/decision/run.test.ts
+    - name: Prove the decision algebra
+      run: bun verification/decision/run.ts
   ci-ok:
     name: CI Gate
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -890,28 +1113,38 @@ jobs:
     needs:
     - affected
     - changeset-check
+    - authoring-operators
     - verify-core
     - verify-consumers
     - verify-workspaces-postgres
     - verify-workspaces
     - decision-service-container
+    - experiment-184
+    - experiment-206
+    - experiment-230
     - verify
     - sdk-python
     - sdk-go
     - sdk-rust
     - docs
     - runtimes
+    - verify-decision
     if: ${{ always() }}
     steps:
     - name: Require every upstream CI job to succeed or skip
       env:
         RESULTS_JSON: ${{ toJSON(needs.*.result) }}
+        DECISION_RESULT: ${{ needs.verify-decision.result }}
       run: |
         node -e '
           const results = JSON.parse(process.env.RESULTS_JSON);
           const bad = results.filter((r) => r !== "success" && r !== "skipped");
           if (bad.length > 0) {
             console.error("Upstream CI jobs did not succeed:", results);
+            process.exit(1);
+          }
+          if (process.env.DECISION_RESULT !== "success") {
+            console.error("verify-decision must succeed, not:", process.env.DECISION_RESULT);
             process.exit(1);
           }
           console.log("All upstream CI jobs succeeded or skipped:", results);

@@ -1,0 +1,61 @@
+{
+	"version": "fixture-1",
+	"resources": {
+		"workspace": {
+			"actions": ["read"]
+		},
+		"invoice": {
+			"parent": "workspace",
+			"actions": ["approve"]
+		}
+	},
+	"roles": {
+		"approver": {
+			"scope": "workspace",
+			"rules": [
+				{
+					"effect": "deny",
+					"permission": "invoice:approve",
+					"where": {
+						"not": {
+							"all": [
+								{
+									"fact": "resource.hold",
+									"operator": "exists"
+								},
+								{
+									"fact": "resource.hold",
+									"operator": "equals",
+									"value": false
+								}
+							]
+						}
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "subject.approvalLimit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.approvalLimit"
+								}
+							}
+						]
+					}
+				}
+			]
+		}
+	}
+}

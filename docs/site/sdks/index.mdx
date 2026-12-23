@@ -15,6 +15,10 @@ Every SDK ships two clients:
 | Sharing client | The [Sharing HTTP API](/docs/http-api) you mount with `@rolebook/server` | The end user whose session the request carries | Checking, listing, and changing access to shared items on behalf of a signed-in user |
 | Decision client | The [decision service](/docs/decision-service) (`rolebook/decision-service/v1`) | A service credential with a grant | Plain Core checks on any subject the grant allows, from internal services |
 
+The Sharing clients cover nine of the ten direct operations and all seven delegated operations.
+For inherited access, use the SDK method for `sharing.describeAccessDetails`. It includes the
+inherited rows that the HTTP API also exposes through `sharing.describeInheritedAccess`.
+
 ## How the three compare
 
 | | Go | Python | Rust |
@@ -45,6 +49,9 @@ All three share one contract and one test corpus:
   Install each SDK from the matching Rolebook GitHub Release (`go get github.com/rolebook-authz/rolebook/sdks/go@v0.1.0`,
   the Python wheel asset, or the tagged Rust source dependency). Use the SDK release built from the
   same Rolebook version as your server, and upgrade them together.
+
+  GitHub's `Latest` badge tracks the npm package releases, not the SDKs. Once published, SDK releases
+  appear in the [filtered release list](https://github.com/rolebook-authz/rolebook/releases?q=sdk%2F).
 </Callout>
 
 <Cards>

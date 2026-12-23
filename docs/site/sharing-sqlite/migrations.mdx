@@ -64,6 +64,11 @@ A rerun adds, in place and without a rebuild:
   (existing rows stay permanent);
 - `incarnation_id TEXT` on the owner and audit tables, its index, an identifier for every owner row, and
   (once) the attribution of earlier history by the lifecycle events of the time;
+- the index `<prefix>_rolebook_audit_time_idx` on `(tenant_id, occurred_at, resource_id, event_id)` of
+  the audit table, for reading one tenant's audit rows by time across resources (step
+  `<owner>:audit-time-index`). The migration holds the database write lock while it builds the index.
+  Other writes may wait, retry, or fail with `SQLITE_BUSY`. On a large audit table, schedule the
+  migration for a period when writes can pause;
 - the key guard trigger and the revision-floor table, backfilled once;
 - `expected_sharing_revision INTEGER` on the lifecycle table;
 - `created_at INTEGER` on the idempotency table, stamping existing rows with the run's instant;

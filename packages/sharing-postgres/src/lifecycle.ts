@@ -986,9 +986,11 @@ async function verifyMoveDestination(
 		);
 	if (retained) {
 		// A conflicting owner the callback wrote stays, and fails the owner check below.
+		// `$5` is declared `text`, as it was read: postgres.js would send a `timestamptz` parameter
+		// through a JavaScript `Date` and drop its microseconds.
 		await transaction.query(
 			`INSERT INTO ${ownerTable} (tenant_id, resource_id, subject_type, subject_id, created_at, created_by_type, created_by_id, incarnation_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (tenant_id, resource_id) DO NOTHING`,
+VALUES ($1, $2, $3, $4, $5::text::timestamptz, $6, $7, $8) ON CONFLICT (tenant_id, resource_id) DO NOTHING`,
 			values(
 				input.toTenantId,
 				input.resourceId,

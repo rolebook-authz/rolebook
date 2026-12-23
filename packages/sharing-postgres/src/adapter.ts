@@ -14,6 +14,7 @@ import {
 	type GovernanceDirectGate,
 } from "@rolebook/sharing/internal/transaction-runtime";
 import { accountTableFor } from "./account-identity.js";
+import { registerPostgresAuditReader } from "./audit-reader.js";
 import {
 	capturePostgresPageIdentity,
 	type PostgresPageIdentity,
@@ -435,6 +436,7 @@ export function createPostgresSharingAdapter(
 	});
 	// W3: the unconditional first-party mutation sentinel (raw actor, before any generic gate).
 	registerPostgresMutationTransactions(adapter, context);
+	registerPostgresAuditReader(adapter, context);
 	registerHierarchyMutationEntry(adapter, {
 		mutate: (input) =>
 			boundAdapter(context)

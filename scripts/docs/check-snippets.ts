@@ -371,20 +371,17 @@ function prelude(name: string): { text: string; path: string } {
 	return { text: readFileSync(path, "utf8").trimEnd(), path };
 }
 
-// The README builds on one policy throughout. Only the application-owned inputs
-// come from the prelude. Keep diagnostics mapped to the original Markdown lines.
+// The README must compile without application-specific declarations.
 function readmeSnippet(text: string, directory = OUT): Snippet {
 	const file = join(REPO, "README.md");
 	const snippet: Snippet = { path: join(directory, "README.ts"), segments: [], text: "" };
-	const inputs = prelude("readme");
-	append(snippet, inputs.text, inputs.path, 1);
 	const examples = fencesOf(file, text).filter((f) => ["ts", "typescript"].includes(f.lang));
 	if (!examples.length) throw new DocsError("README.md: missing TypeScript examples");
 	for (const fence of examples) append(snippet, fence.body, file, fence.line);
 	return snippet;
 }
 
-function snippetsOf(fences: readonly Fence[]): Snippet[] {
+function snippetsOf(fences: readonly Fence[], directory = OUT): Snippet[] {
 	const snippets: Snippet[] = [];
 	const groups = new Map<string, Snippet>();
 	for (const fence of fences) {
@@ -398,7 +395,7 @@ function snippetsOf(fences: readonly Fence[]): Snippet[] {
 		let snippet = typeof group === "string" ? groups.get(group) : undefined;
 		if (!snippet) {
 			const name = typeof group === "string" ? `group-${group}` : `line-${fence.line}`;
-			snippet = { path: join(OUT, page, `${name}.ts`), segments: [], text: "" };
+			snippet = { path: join(directory, page, `${name}.ts`), segments: [], text: "" };
 			snippets.push(snippet);
 			if (typeof group === "string") groups.set(group, snippet);
 			const preludeName = fence.options.get("prelude");
@@ -418,11 +415,13 @@ function snippetsOf(fences: readonly Fence[]): Snippet[] {
 }
 
 // Exercise the same compiler and source mapping on intentionally invalid examples.
-export function checkReadmeExamples(text: string): string[] {
+export function checkExamples(text: string, page?: string): string[] {
 	const directory = mkdtempSync(join(SCRIPTS_DOCS, ".readme-test-"));
 	try {
 		prepareOutput(directory);
-		return typeCheck([readmeSnippet(text, directory)]);
+		return typeCheck(
+			page ? snippetsOf(fencesOf(page, text), directory) : [readmeSnippet(text, directory)],
+		);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}

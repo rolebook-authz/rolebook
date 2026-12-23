@@ -37,6 +37,10 @@ before merging. Do not push directly to `main`.
 
 ## Public documentation
 
+Keep the root README focused on evaluating Rolebook and running one self-contained Core example.
+Link to `docs/site/` guides for setup options, API details, compatibility and migrations.
+Put contributor commands in `docs/MAINTAINING.md`.
+
 When a feature or bug fix changes what developers can do, the results or errors they receive,
 or how they configure Rolebook, update the relevant pages under `docs/site/` in the same
 pull request. Describe the observable behavior and update affected examples. Link the

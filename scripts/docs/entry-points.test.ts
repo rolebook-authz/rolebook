@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { checkEntryPointList, checkReadmeExamples, ENTRY_POINTS } from "./check-snippets";
+import { checkEntryPointList, checkExamples, ENTRY_POINTS } from "./check-snippets";
 
 const REPO = resolve(import.meta.dir, "..", "..");
 const manifest = (location: string) =>
@@ -42,30 +42,51 @@ test("a new export without an API page, or a stale entry, is reported", () => {
 	]);
 });
 
-test("an invalid README API call is reported at its original line", () => {
-	const source = readFileSync(join(REPO, "README.md"), "utf8");
-	const changed = source.replace("authorization.check(", "authorization.missingMethod(");
-	const line = changed.slice(0, changed.indexOf("authorization.missingMethod(")).split("\n").length;
-	const diagnostics = checkReadmeExamples(changed);
-	expect(diagnostics).toHaveLength(1);
-	expect(diagnostics[0]).toContain(`README.md:${line}:`);
-	expect(diagnostics[0]).toContain("missingMethod");
-});
+// These tests each start a TypeScript compiler with the built workspace declarations.
+const compilerTimeout = 20_000;
 
-test("README SQLite examples require an owned connection", () => {
-	const source = readFileSync(join(REPO, "README.md"), "utf8");
-	for (const [valid, invalid] of [
-		['createBunSqliteExecutor("app.db")', "createBunSqliteExecutor({})"],
-		[
-			"createLibsqlExecutor(() => createClient({ url }))",
-			"createLibsqlExecutor(createClient({ url }))",
-		],
-	] as const) {
-		expect(source).toContain(valid);
-		const changed = source.replace(valid, invalid);
-		const line = changed.slice(0, changed.indexOf(invalid)).split("\n").length;
-		const diagnostics = checkReadmeExamples(changed);
+test(
+	"an invalid README API call is reported at its original line",
+	() => {
+		const source = readFileSync(join(REPO, "README.md"), "utf8");
+		const changed = source.replace("authorization.check(", "authorization.missingMethod(");
+		const line = changed
+			.slice(0, changed.indexOf("authorization.missingMethod("))
+			.split("\n").length;
+		const diagnostics = checkExamples(changed);
 		expect(diagnostics).toHaveLength(1);
 		expect(diagnostics[0]).toContain(`README.md:${line}:`);
-	}
-});
+		expect(diagnostics[0]).toContain("missingMethod");
+	},
+	compilerTimeout,
+);
+
+test(
+	"SQLite guide examples require an owned connection",
+	() => {
+		const page = join(REPO, "docs/site/sharing-sqlite/index.mdx");
+		let changed = readFileSync(page, "utf8");
+		const lines: number[] = [];
+		for (const [valid, invalid] of [
+			['createBunSqliteExecutor("app.db")', "createBunSqliteExecutor({})"],
+			[
+				"createLibsqlExecutor(() => createClient({ url }))",
+				"createLibsqlExecutor(createClient({ url }))",
+			],
+		] as const) {
+			expect(changed).toContain(valid);
+			lines.push(changed.slice(0, changed.indexOf(valid)).split("\n").length);
+			changed = changed.replace(valid, invalid);
+		}
+		const diagnostics = checkExamples(changed, page);
+		expect(diagnostics).toHaveLength(lines.length);
+		for (const line of lines) {
+			expect(
+				diagnostics.some((message) =>
+					message.includes(`docs/site/sharing-sqlite/index.mdx:${line}:`),
+				),
+			).toBe(true);
+		}
+	},
+	compilerTimeout,
+);

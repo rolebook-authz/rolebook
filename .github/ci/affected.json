@@ -87,12 +87,14 @@
 		},
 		"packages/query-postgres": {
 			"manifest": "packages/query-postgres/package.json"
-		}
+		},
+		"experiments": {}
 	},
 	"rootPaths": [
 		".oxfmtrc.json",
 		".oxlintrc.json",
 		"examples",
+		"experiments",
 		"package.json",
 		"src",
 		"tests",
@@ -100,7 +102,8 @@
 		"tsconfig.examples.json",
 		"tsconfig.json",
 		"tsconfig.tests.json",
-		"typecheck"
+		"typecheck",
+		"verification"
 	],
 	"excluded": [],
 	"consumers": {
@@ -362,6 +365,7 @@
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite"
 		],
+		"packages/sharing-testkit": ["packages/sharing-testkit", "experiments"],
 		"README.md": ["scripts/docs"],
 		"docs": ["scripts/docs"],
 		"examples/http/python": ["sdks/python"],
@@ -498,7 +502,8 @@
 				"packages/better-auth",
 				"packages/connector",
 				"packages/query-testkit",
-				"packages/query-postgres"
+				"packages/query-postgres",
+				"packages/decision-service"
 			]
 		},
 		"g20": {
@@ -515,6 +520,15 @@
 		},
 		"decision_service": {
 			"components": ["packages/decision-service"]
+		},
+		"experiment_184": {
+			"components": [".", "experiments"]
+		},
+		"experiment_206": {
+			"components": ["packages/query-postgres", "experiments"]
+		},
+		"experiment_230": {
+			"components": ["packages/query-postgres", "experiments"]
 		}
 	},
 	"workspaces": [
