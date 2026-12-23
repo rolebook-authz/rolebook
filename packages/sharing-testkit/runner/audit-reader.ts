@@ -101,8 +101,9 @@ export function auditContractRow(values: Partial<AuditContractRow>): AuditContra
 }
 
 /**
- * Rows in ascending keyset order. They tie on the instant, and on the instant and the resource. The
- * last two resource IDs order one way by UTF-8 bytes and the other way by UTF-16 units.
+ * Rows in ascending keyset order. They tie on the instant, and on the instant and the resource. Two
+ * event IDs of one resource, and the last two resource IDs of the tied instant, order one way by
+ * UTF-8 bytes and the other way by UTF-16 units.
  */
 const ORDERED = Object.freeze(
 	(
@@ -114,6 +115,8 @@ const ORDERED = Object.freeze(
 			[2, "project_a", "event_10"],
 			[2, "project_a", "event_2"],
 			[2, "project_b", "event_1"],
+			[2, "project_b", "event_\uFF5E"],
+			[2, "project_b", "event_\u{1F600}"],
 			[2, "project_\uFF5E", "event_1"],
 			[2, "project_\u{1F600}", "event_1"],
 			[3, "project_a", "event_0"],
@@ -123,7 +126,9 @@ const ORDERED = Object.freeze(
 	),
 );
 /** The same rows stored in an order that is neither ascending nor descending. */
-const SHUFFLED = [5, 0, 8, 3, 9, 1, 6, 4, 7, 2].map((index) => ORDERED[index] as AuditContractRow);
+const SHUFFLED = [5, 0, 10, 8, 3, 11, 1, 6, 9, 4, 7, 2].map(
+	(index) => ORDERED[index] as AuditContractRow,
+);
 
 const keyOf = (row: AuditContractRow): AuditReadPosition => ({
 	occurredAt: row.occurredAt,
@@ -141,12 +146,14 @@ function request(values: Partial<AuditReadRequest> = {}): AuditReadRequest {
 		range: DAY,
 		order: "asc",
 		limit: 100,
-		scanLimit: 500,
 		...values,
 	};
 }
 
-/** Follow `next` to the end. Every page keeps its limits, and the walk always moves on. */
+/**
+ * Follow `next` to the end. A page that goes on is full and continues from its last row, so no page
+ * is empty unless the stream has ended.
+ */
 async function walk(
 	reader: SharingAuditReader,
 	input: AuditReadRequest,
@@ -159,10 +166,11 @@ async function walk(
 		const page = await reader.read(after ? { ...input, after } : input);
 		pages.push(page);
 		found.push(...positions(page));
-		assert.ok(page.rows.length <= Math.min(input.limit, input.scanLimit), "page over its limits");
+		assert.ok(page.rows.length <= input.limit, "page over its limit");
 		assert.equal(page.next === null, page.exhausted, "next must be null exactly when exhausted");
 		if (page.exhausted) return { found, pages };
-		assert.notDeepEqual(page.next, after, "a page that goes on must move on");
+		assert.equal(page.rows.length, input.limit, "a page that goes on must be full");
+		assert.deepEqual(page.next, page.rows.at(-1)?.position, "next must be the last row");
 		assert.ok(pages.length < maxPages, "the walk does not end");
 		after = page.next;
 	}
@@ -273,39 +281,68 @@ const cases: Readonly<Record<string, Run>> = {
 			);
 		}
 	},
-	"pages of every size return each row once and know the last page": async ({ reader, insert }) => {
-		await insert(SHUFFLED);
-		for (const order of ORDERS)
-			for (const limit of [1, 2, 3, 5, 9, 10, 11]) {
-				const { found, pages } = await walk(reader, request({ order, limit }), 20);
-				assert.deepEqual(found, inOrder(order, ORDERED.map(keyOf)), `${order} by ${limit}`);
-				assert.equal(pages.length, Math.ceil(ORDERED.length / limit));
-				// Without a filter nothing is skipped, so `next` is the last row returned.
-				for (const page of pages)
-					if (!page.exhausted) assert.deepEqual(page.next, page.rows.at(-1)?.position);
-			}
-	},
-	"cuts the sorted stream at the scan cap, never before ties are sorted": async ({
+	"applies the limit to the fully sorted stream, whatever the page size": async ({
 		reader,
 		insert,
 	}) => {
 		await insert(SHUFFLED);
-		for (const order of ORDERS) {
-			const expected = inOrder(order, ORDERED.map(keyOf));
-			for (const scanLimit of [1, 2, 3, 4, 7]) {
-				const first = await reader.read(request({ order, scanLimit }));
-				assert.deepEqual(positions(first), expected.slice(0, scanLimit), `${order} ${scanLimit}`);
-				assert.equal(first.exhausted, false);
-				assert.deepEqual(first.next, expected[scanLimit - 1]);
-				const { found } = await walk(reader, request({ order, scanLimit }), 20);
-				assert.deepEqual(found, expected, `${order} capped at ${scanLimit}`);
+		for (const order of ORDERS)
+			for (const limit of [1, 2, 3, 4, 5, 7, 11, 12, 13]) {
+				const { found, pages } = await walk(reader, request({ order, limit }), 20);
+				assert.deepEqual(found, inOrder(order, ORDERED.map(keyOf)), `${order} by ${limit}`);
+				assert.equal(pages.length, Math.ceil(ORDERED.length / limit));
 			}
-			const exact = await reader.read(request({ order, scanLimit: ORDERED.length }));
-			assert.equal(exact.exhausted, true);
+	},
+	"finds the one row of a resource behind 501 others at once": async ({ reader, insert }) => {
+		const others = Array.from({ length: 501 }, (_, index) =>
+			auditContractRow({ resourceId: `other_${String(index).padStart(3, "0")}` }),
+		);
+		// All tie on the instant. Each match is the last row of the stream in one of the orders.
+		const first = auditContractRow({ resourceId: "a_match" });
+		const last = auditContractRow({ resourceId: "z_match" });
+		await insert([last, ...others.toReversed(), first]);
+		for (const order of ORDERS) {
+			const match = order === "asc" ? last : first;
+			const page = await reader.read(request({ order, resourceId: match.resourceId }));
+			assert.deepEqual([positions(page), page.exhausted], [[keyOf(match)], true], order);
+			// The unfiltered stream runs through all of them, 100 rows at a time.
+			const { found, pages } = await walk(reader, request({ order }), 6);
+			assert.deepEqual(found, inOrder(order, [first, ...others, last].map(keyOf)), order);
+			assert.equal(pages.length, 6);
 		}
 	},
 	"filters by exact resource ID": async ({ reader, insert }) => {
-		await insert(SHUFFLED);
+		const outside = [
+			"2026-01-01T23:59:59.999000Z",
+			"2026-01-03T00:00:00.000000Z",
+			"2026-01-04T00:00:00.000000Z",
+		].map((occurredAt, index) =>
+			auditContractRow({ occurredAt, resourceId: "project_a", eventId: `outside_${index}` }),
+		);
+		const foreign = [1, 2, 3].flatMap((second) =>
+			["TENANT_A", OTHER_TENANT].map((tenantId) =>
+				auditContractRow({
+					tenantId,
+					occurredAt: at(second),
+					resourceId: "project_a",
+					eventId: `foreign_${second}`,
+				}),
+			),
+		);
+		// One name in two normalization forms, two rows each, in ascending order.
+		const forms = ["cafe\u0301", "caf\u00e9"].map((resourceId) =>
+			[1, 2].map((index) =>
+				auditContractRow({ occurredAt: at(4), resourceId, eventId: `event_${index}` }),
+			),
+		);
+		await insert([...outside, ...foreign, ...SHUFFLED, ...forms.flat()]);
+		for (const order of ORDERS)
+			for (const form of forms) {
+				const resourceId = form[0]?.resourceId as string;
+				const { found } = await walk(reader, request({ order, resourceId, limit: 2 }), 20);
+				const name = `${order} ${encodeURI(resourceId)}`;
+				assert.deepEqual(found, inOrder(order, form.map(keyOf)), name);
+			}
 		for (const order of ORDERS)
 			for (const resourceId of ["project_a", "project_b", "project_B", `project_${EMOJI}`]) {
 				const expected = ORDERED.filter((row) => row.resourceId === resourceId).map(keyOf);
@@ -317,28 +354,83 @@ const cases: Readonly<Record<string, Run>> = {
 			assert.deepEqual(found, [], JSON.stringify(resourceId));
 		}
 	},
-	"a filtered read under the scan cap may return short or empty pages, never a gap": async ({
-		reader,
-		insert,
-	}) => {
-		const busy = Array.from({ length: 24 }, (_, index) =>
+	"filtered pages are the unfiltered stream of that resource": async ({ reader, insert }) => {
+		const rows = [0, 1, 2, 3].map((second) =>
 			auditContractRow({
-				occurredAt: at(Math.floor(index / 5)),
-				resourceId: index % 11 === 7 ? "quiet" : `busy_${index % 3}`,
-				eventId: `event_${String(index).padStart(2, "0")}`,
+				occurredAt: at(second),
+				resourceId: "project_a",
+				eventId: `range_${second}`,
 			}),
 		);
-		await insert(busy);
-		for (const order of ORDERS)
-			for (const scanLimit of [1, 2, 4]) {
-				const input = request({ order, resourceId: "quiet", scanLimit });
-				const { found } = await walk(reader, input, busy.length + 2);
-				assert.deepEqual(
-					found.map((position) => position.eventId),
-					inOrder(order, ["event_07", "event_18"]),
-					`${order} ${scanLimit}`,
-				);
+		await insert([...SHUFFLED, ...rows]);
+		const resourceIds = new Set(ORDERED.map((row) => row.resourceId));
+		for (const order of ORDERS) {
+			for (const range of [DAY, { from: at(1), to: at(3) }, { from: at(2), to: at(3) }]) {
+				const all = (await walk(reader, request({ order, range, limit: 3 }), 10)).found;
+				assert.ok(all.length > resourceIds.size, "the range must hold several rows");
+				for (const resourceId of resourceIds)
+					for (const limit of [1, 2, 100]) {
+						const input = request({ order, range, resourceId, limit });
+						assert.deepEqual(
+							(await walk(reader, input, 10)).found,
+							all.filter((position) => position.resourceId === resourceId),
+							`${order} ${range.from} ${encodeURI(resourceId)} by ${limit}`,
+						);
+					}
 			}
+		}
+	},
+	"keeps the range on every page of a filtered read": async ({ reader, insert }) => {
+		const rows = [0, 1, 2, 3].map((second) =>
+			auditContractRow({ occurredAt: at(second), eventId: `event_${second}` }),
+		);
+		await insert(rows);
+		for (const order of ORDERS) {
+			const [first, second] = inOrder(order, rows.slice(1, 3).map(keyOf));
+			const input = request({
+				order,
+				resourceId: "project_1",
+				range: { from: at(1), to: at(3) },
+				limit: 1,
+			});
+			const one = await reader.read(input);
+			assert.deepEqual([positions(one), one.next, one.exhausted], [[first], first, false], order);
+			const two = await reader.read({ ...input, after: first as AuditReadPosition });
+			assert.deepEqual([positions(two), two.next, two.exhausted], [[second], null, true], order);
+		}
+	},
+	"a resource's rows that do not decode concern no other resource": async ({ reader, insert }) => {
+		const good = [1, 3].map((second) =>
+			auditContractRow({
+				occurredAt: at(second),
+				resourceId: "project_a",
+				eventId: `event_${second}`,
+			}),
+		);
+		// PostgreSQL and SQLite can both hold these. An instant neither can hold is no case here.
+		const unusable = [
+			{ resourceId: "o".repeat(129) },
+			{ resourceId: "other_1", eventId: "e".repeat(257) },
+			{ resourceId: "other_2", action: "member.secret" },
+			{ resourceId: "other_3", actorId: "" },
+		].map((columns) => auditContractRow({ occurredAt: at(2), ...columns }));
+		const own = auditContractRow({
+			occurredAt: at(5),
+			resourceId: "project_b",
+			eventId: "e".repeat(257),
+		});
+		await insert([...unusable, ...good, own]);
+		for (const order of ORDERS) {
+			for (const limit of [1, 2, 100]) {
+				const input = request({ order, resourceId: "project_a", limit });
+				const { found } = await walk(reader, input, 4);
+				assert.deepEqual(found, inOrder(order, good.map(keyOf)), `${order} ${limit}`);
+			}
+			const range = { from: at(1), to: at(4) };
+			await refuses(reader.read(request({ order, range })), "INVALID_AUDIT_ROW", "unfiltered");
+			const itself = request({ order, resourceId: "project_b" });
+			await refuses(reader.read(itself), "INVALID_AUDIT_ROW", "its own row");
+		}
 	},
 	"includes the start of the range, excludes its end, and compares every digit": async ({
 		reader,
@@ -375,13 +467,16 @@ const cases: Readonly<Record<string, Run>> = {
 	"returns only the exact tenant": async ({ reader, insert }) => {
 		const tenants = [TENANT, "TENANT_A", OTHER_TENANT, "caf\u00e9", "cafe\u0301"];
 		await insert(tenants.map((tenantId) => auditContractRow({ tenantId })));
-		for (const tenantId of tenants) {
-			const page = await reader.read(request({ tenantId }));
-			assert.deepEqual(
-				page.rows.map((row) => row.event.tenantId),
-				[tenantId],
-			);
-		}
+		for (const tenantId of tenants)
+			// With a limit of 1, another tenant's row must not even show as one more row.
+			for (const values of [{}, { limit: 1 }, { limit: 1, resourceId: "project_1" }]) {
+				const page = await reader.read(request({ tenantId, ...values }));
+				assert.deepEqual(
+					page.rows.map((row) => row.event.tenantId),
+					[tenantId],
+				);
+				assert.equal(page.exhausted, true);
+			}
 		// The same ID in another case, form or padding names another tenant, which has no rows.
 		for (const tenantId of ["Tenant_A", "tenant_a ", " tenant_a", "CAF\u00c9", "tenant"]) {
 			const page = await reader.read(request({ tenantId }));
@@ -434,7 +529,8 @@ const cases: Readonly<Record<string, Run>> = {
 		const rows = ACTION_ROWS.map((row, index) => ({
 			...row,
 			hasDeliveryPosition: index % 2 === 1,
-			incarnationId: index % 3 === 0 ? null : row.incarnationId,
+			// The resource was deleted and made again: its history spans incarnations.
+			incarnationId: [null, "incarnation_1", "incarnation_2"][index % 3] ?? null,
 			source: null,
 			planDigest: null,
 			lineageDirect: null,
@@ -474,6 +570,35 @@ const cases: Readonly<Record<string, Run>> = {
 			page.rows.map((row) => row.otherTenantIds),
 			[...sides.map(([, , others]) => others), []],
 		);
+	},
+	"releases the types and tenants a row names, whatever its action": async ({ reader, insert }) => {
+		await insert([
+			auditContractRow({
+				actorType: "service",
+				actorId: "importer",
+				subjectType: "team",
+				subjectId: "team_1",
+				fromTenantId: OTHER_TENANT,
+				toTenantId: "tenant_c",
+			}),
+			auditContractRow({
+				...NO_SUBJECT,
+				occurredAt: at(1),
+				eventId: "event_1b",
+				action: "invitation.issued",
+			}),
+			auditContractRow({ occurredAt: at(2), eventId: "event_2", invitationId: "invitation_1" }),
+		]);
+		const [foreign, issued, granted] = (await reader.read(request())).rows;
+		assert.deepEqual(foreign?.event.actor, { type: "service", id: "importer" });
+		assert.deepEqual(foreign?.event.subject, { type: "team", id: "team_1" });
+		assert.equal(foreign?.event.fromTenantId, OTHER_TENANT);
+		assert.equal(foreign?.event.toTenantId, "tenant_c");
+		assert.deepEqual(foreign?.otherTenantIds, [OTHER_TENANT, "tenant_c"]);
+		// An action's usual fields are not required, and others are not refused.
+		assert.deepEqual(Object.keys(issued?.event ?? {}).sort(), REQUIRED_KEYS);
+		assert.equal(granted?.event.action, "member.granted");
+		assert.equal(granted?.event.invitationId, "invitation_1");
 	},
 	"one row that does not decode fails the page it is on, and only that page": async ({
 		reader,
@@ -538,9 +663,6 @@ const cases: Readonly<Record<string, Run>> = {
 			} else await refuses(reader.read(input), "INVALID_AUDIT_ROW", `ID ${index}`);
 		}
 		await refuses(reader.read(request()), "INVALID_AUDIT_ROW", "all four");
-		// The row belongs to another resource, so it cannot take this resource's history with it.
-		const { found } = await walk(reader, request({ resourceId: "r".repeat(128) }), 6);
-		assert.equal(found.length, 1);
 	},
 	"refuses a request it cannot answer": async ({ reader, insert }) => {
 		await insert(ORDERED);
@@ -550,7 +672,6 @@ const cases: Readonly<Record<string, Run>> = {
 			["an empty tenant", { tenantId: "" }],
 			["a long resource ID", { resourceId: EMOJI.repeat(65) }],
 			["no limit", { limit: 0 }],
-			["no scan", { scanLimit: 0 }],
 			["a bound without an offset", { range: { ...DAY, from: "2026-01-02T00:00:00" } }],
 			["a date that does not exist", { range: { ...DAY, to: "2026-02-30T00:00:00Z" } }],
 			["a position in milliseconds", { after: { ...position, occurredAt: at(2, "000") } }],
@@ -560,6 +681,23 @@ const cases: Readonly<Record<string, Run>> = {
 			await refuses(reader.read(request(values)), "INVALID_REQUEST", name);
 	},
 };
+
+/** The range holds exactly these rows, in both orders, on one page and on pages of one row. */
+async function readsRange(
+	reader: SharingAuditReader,
+	[from, to]: readonly [string, string],
+	rows: readonly AuditContractRow[],
+): Promise<void> {
+	for (const order of ORDERS)
+		for (const limit of [100, 1]) {
+			const { found } = await walk(reader, request({ order, limit, range: { from, to } }), 10);
+			assert.deepEqual(
+				found,
+				inOrder(order, rows.map(keyOf)),
+				`${from} to ${to} ${order} ${limit}`,
+			);
+		}
+}
 
 const microseconds: Run = async ({ reader, insert }) => {
 	const fractions = ["122999", "123000", "123001", "123456", "123457", "123999", "124000"];
@@ -579,13 +717,7 @@ const microseconds: Run = async ({ reader, insert }) => {
 		const { found } = await walk(reader, request({ order, limit: 1 }), 10);
 		assert.deepEqual(found, expected);
 	}
-	const page = await reader.read(
-		request({ range: { from: at(5, "123001"), to: at(5, "123457") } }),
-	);
-	assert.deepEqual(
-		page.rows.map((row) => row.event.occurredAt),
-		[at(5, "123001"), at(5, "123456")],
-	);
+	await readsRange(reader, [at(5, "123001"), at(5, "123457")], rows.slice(2, 4));
 };
 
 const milliseconds: Run = async ({ reader, insert }) => {
@@ -593,13 +725,11 @@ const milliseconds: Run = async ({ reader, insert }) => {
 		auditContractRow({ occurredAt: at(5, fraction), eventId: `event_${9 - index}` }),
 	);
 	await insert(rows);
-	const { found } = await walk(reader, request({ limit: 1 }), 5);
-	assert.deepEqual(found, rows.map(keyOf));
+	await readsRange(reader, [DAY.from, DAY.to], rows);
 	// A bound between two stored milliseconds is not rounded onto either of them.
-	const page = await reader.read(
-		request({ range: { from: at(5, "122001"), to: at(5, "123001") } }),
-	);
-	assert.deepEqual(positions(page), [keyOf(rows[1] as AuditContractRow)]);
+	await readsRange(reader, [at(5, "122001"), at(5, "123001")], rows.slice(1, 2));
+	await readsRange(reader, [at(5, "122001"), at(5, "124001")], rows.slice(1, 3));
+	await readsRange(reader, [at(5, "121999"), at(5, "123999")], rows.slice(0, 2));
 };
 
 /** The cases, each on fresh storage; register them with the suite's own test runner. */

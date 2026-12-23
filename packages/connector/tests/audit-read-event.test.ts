@@ -17,7 +17,6 @@ const request: AuditReadRequest = {
 	range: { from: "2026-01-01T00:00:00Z", to: "2026-02-01T00:00:00Z" },
 	order: "asc",
 	limit: 100,
-	scanLimit: 500,
 };
 
 const subject = { subjectType: "user", subjectId: "owner" };
@@ -59,7 +58,10 @@ function read(stored: readonly StoredAuditRow[], values: Partial<AuditReadReques
 }
 
 type Schema = { safeParse(value: unknown): { success: boolean; data?: unknown } };
-/** Present once the protocol has the `audit.list` command. */
+/**
+ * Present once the protocol has the `audit.list` command (pull request #124). When that is on `main`,
+ * remove this lookup and the `skipIf` below, so the check can never be skipped.
+ */
 const auditList = (
 	commandSchemas as Readonly<Record<string, { params: Schema; result: Schema } | undefined>>
 )["audit.list"];
@@ -98,7 +100,7 @@ describe("the events Sharing's audit reader releases", () => {
 	});
 });
 
-test("the reader accepts the same instants as the protocol", async () => {
+test("the reader and the protocol agree on the form of an instant", async () => {
 	const { occurredAt } = OutboxEvent.shape;
 	const samples: Readonly<Record<string, boolean>> = {
 		"2026-01-01T00:00:00Z": true,
@@ -127,5 +129,15 @@ test("the reader accepts the same instants as the protocol", async () => {
 			() => false,
 		);
 		expect([from, occurredAt.safeParse(from).success, accepted]).toEqual([from, valid, valid]);
+	}
+});
+
+test("the reader refuses two kinds of instant the protocol admits, by design", async () => {
+	// Year 0000, and a bound whose digits past the microsecond carry it into the year 10000.
+	for (const from of ["0000-06-01T00:00:00Z", "9999-12-31T23:59:59.9999999Z"]) {
+		expect(OutboxEvent.shape.occurredAt.safeParse(from).success).toBe(true);
+		await expect(read([], { range: { from, to: request.range.to } })).rejects.toMatchObject({
+			code: "INVALID_REQUEST",
+		});
 	}
 });

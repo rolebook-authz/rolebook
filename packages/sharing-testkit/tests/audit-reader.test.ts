@@ -10,6 +10,7 @@ import {
 } from "../runner/audit-reader-memory.js";
 import {
 	type AuditContractRow,
+	type AuditReaderFactory,
 	auditContractRow,
 	auditReaderContract,
 } from "../runner/audit-reader.js";
@@ -19,18 +20,38 @@ import { referenceFactory } from "./reference-fixture.js";
 const { owner, viewer, invitee } = sharingAdapterContractSubjects;
 const tenantId = sharingAdapterContractTenants.primary;
 
-for (const filter of ["select", "skip"] as const)
-	describe(`the memory reader keeps the contract (${filter})`, () => {
-		const factory = memoryAuditReaderFactory(memoryAuditScan(filter));
-		for (const contract of auditReaderContract(factory)) test(contract.name, contract.run);
-	});
+describe("the memory reader keeps the contract", () => {
+	for (const contract of auditReaderContract(memoryAuditReaderFactory()))
+		test(contract.name, contract.run);
+});
+
+test("an instant no position can hold fails its own resource's page, and no other", async () => {
+	// Neither PostgreSQL nor SQLite selects such an instant by range, so the contract has no case.
+	const at = "2026-01-02T03:04:05";
+	const row = auditContractRow({ occurredAt: `${at}.123456Z`, resourceId: "project_a" });
+	const bad = auditContractRow({ occurredAt: `${at}.1Z`, resourceId: "project_b" });
+	const reader = registerMemoryAuditReader({}, () => [bad, row]);
+	for (const order of ["asc", "desc"] as const) {
+		const request = {
+			tenantId: row.tenantId,
+			resourceType: "project",
+			range: { from: "2026-01-02T00:00:00Z", to: "2026-01-03T00:00:00Z" },
+			order,
+			limit: 10,
+		};
+		const page = await reader.read({ ...request, resourceId: "project_a" });
+		expect(page).toMatchObject({ rows: [{ event: { resourceId: "project_a" } }], exhausted: true });
+		for (const input of [request, { ...request, resourceId: "project_b" }])
+			await expect(reader.read(input)).rejects.toMatchObject({ code: "INVALID_AUDIT_ROW" });
+	}
+});
 
 describe("the contract without microseconds", () => {
 	const factory = { ...memoryAuditReaderFactory(), precision: "millisecond" } as const;
 	const all = auditReaderContract(factory);
 	const last = all.at(-1);
 	test("replaces only the precision case", async () => {
-		expect(all).toHaveLength(16);
+		expect(all).toHaveLength(19);
 		expect(last?.name).toBe("keeps milliseconds in positions, order and range");
 		await last?.run();
 	});
@@ -38,17 +59,31 @@ describe("the contract without microseconds", () => {
 
 /** Readers with one fault each, and a case that has to catch it. */
 describe("the contract rejects a reader that", () => {
-	const good = memoryAuditScan("select");
+	const good = memoryAuditScan;
 	const directed = (order: "asc" | "desc") => (order === "asc" ? 1 : -1);
 	const everything = { from: "0001-01-01T00:00:00.000000Z", to: "9999-12-31T23:59:59.999999Z" };
-	const uncapped = { scanLimit: 10_000, limit: 10_000 };
-	const faults: Readonly<Record<string, readonly [string, MemoryAuditScan]>> = {
-		"cuts at the scan cap before it sorts ties": [
-			"cuts the sorted stream at the scan cap, never before ties are sorted",
+	const uncapped = { limit: 10_000 };
+	/** The tenant's stream, as if there were no resource filter. */
+	const skipping: MemoryAuditScan = (stored, { resourceId: _, ...request }) =>
+		good(stored, request);
+	/** Selects the rows whose resource ID `matches` the wanted one. */
+	const filtered =
+		(matches: (stored: string, wanted: string) => boolean): MemoryAuditScan =>
+		(stored, { resourceId, ...request }) =>
+			good(
+				stored.filter((row) => resourceId === undefined || matches(row.resourceId, resourceId)),
+				request,
+			);
+	const cutToMilliseconds = (instant: string) => `${instant.slice(0, 23)}000Z`;
+	const faults: Readonly<
+		Record<string, readonly [string, MemoryAuditScan, AuditReaderFactory["precision"]?]>
+	> = {
+		"cuts at the limit before it sorts ties": [
+			"applies the limit to the fully sorted stream, whatever the page size",
 			(stored, request) => {
 				const byTime = (a: AuditContractRow, b: AuditContractRow) =>
 					a.occurredAt.localeCompare(b.occurredAt) * directed(request.order);
-				const cut = stored.toSorted(byTime).slice(0, request.scanLimit + 1);
+				const cut = stored.toSorted(byTime).slice(0, request.limit + 1);
 				return good(cut, request);
 			},
 		],
@@ -81,7 +116,7 @@ describe("the contract rejects a reader that", () => {
 				...stored.filter(
 					(row) => request.after !== undefined && compareStoredKeys(row, request.after) === 0,
 				),
-				...good(stored, request).slice(0, request.scanLimit),
+				...good(stored, request).slice(0, request.limit),
 			],
 		],
 		"resumes by time alone": [
@@ -91,13 +126,20 @@ describe("the contract rejects a reader that", () => {
 					(row) => !request.after || row.occurredAt !== request.after.occurredAt,
 				),
 		],
-		"gives no sign of the rows past its cap": [
-			"cuts the sorted stream at the scan cap, never before ties are sorted",
-			(stored, request) => good(stored, request).slice(0, request.scanLimit),
+		"gives no sign of the rows past the limit": [
+			"applies the limit to the fully sorted stream, whatever the page size",
+			(stored, request) => good(stored, request).slice(0, request.limit),
 		],
-		"reads past its cap": [
-			"cuts the sorted stream at the scan cap, never before ties are sorted",
+		"reads past the limit and one": [
+			"applies the limit to the fully sorted stream, whatever the page size",
 			(stored, request) => good(stored, { ...request, ...uncapped }),
+		],
+		"shows one more row where the stream ends": [
+			"applies the limit to the fully sorted stream, whatever the page size",
+			(stored, request) => {
+				const rows = good(stored, request);
+				return rows.length === request.limit ? [...rows, ...rows.slice(-1)] : rows;
+			},
 		],
 		"ignores the range": [
 			"includes the start of the range, excludes its end, and compares every digit",
@@ -145,17 +187,156 @@ describe("the contract rejects a reader that", () => {
 				good(
 					stored.map((row) => ({
 						...row,
-						occurredAt: `${row.occurredAt.slice(0, 23)}000Z`,
+						occurredAt: cutToMilliseconds(row.occurredAt),
 					})),
 					request,
 				),
 		],
+		"ignores the range when it filters by resource": [
+			"keeps the range on every page of a filtered read",
+			(stored, request) =>
+				good(stored, request.resourceId === undefined ? request : { ...request, ...everything }),
+		],
+		"ignores the range after the first page": [
+			"keeps the range on every page of a filtered read",
+			(stored, request) => good(stored, request.after ? { ...request, ...everything } : request),
+		],
+		"reads at most 100 rows": [
+			"finds the one row of a resource behind 501 others at once",
+			(stored, request) => good(stored, request).slice(0, 100),
+		],
+		"leaves other resources' rows to the port": [
+			"finds the one row of a resource behind 501 others at once",
+			skipping,
+		],
+		"cuts the stream before it filters by resource": [
+			"finds the one row of a resource behind 501 others at once",
+			(stored, request) =>
+				skipping(stored, request).filter(
+					(row) => request.resourceId === undefined || row.resourceId === request.resourceId,
+				),
+		],
+		"ignores the limit when it filters by resource": [
+			"filtered pages are the unfiltered stream of that resource",
+			(stored, request) =>
+				good(stored, request.resourceId === undefined ? request : { ...request, ...uncapped }),
+		],
+		"gives no sign of the rows past the limit when it filters by resource": [
+			"filtered pages are the unfiltered stream of that resource",
+			(stored, request) =>
+				good(stored, request).slice(
+					0,
+					request.resourceId === undefined ? undefined : request.limit,
+				),
+		],
+		"leaves out a filtered resource's rows that do not decode": [
+			"a resource's rows that do not decode concern no other resource",
+			(stored, request) =>
+				good(stored, request).filter(
+					(row) => request.resourceId === undefined || String(row.eventId).length <= 256,
+				),
+		],
+		"leaves out the tenants an action other than a move names": [
+			"releases the types and tenants a row names, whatever its action",
+			(stored, request) =>
+				good(stored, request).map((row) =>
+					row.action === "resource.moved" ? row : { ...row, fromTenantId: null, toTenantId: null },
+				),
+		],
+		"takes every actor for a user": [
+			"releases the types and tenants a row names, whatever its action",
+			(stored, request) => good(stored, request).map((row) => ({ ...row, actorType: "user" })),
+		],
+		"takes every subject for a user": [
+			"releases the types and tenants a row names, whatever its action",
+			(stored, request) =>
+				good(stored, request).map((row) => ({
+					...row,
+					subjectType: row.subjectType === null ? null : "user",
+				})),
+		],
+		"ignores the tenant when it filters by resource": [
+			"filters by exact resource ID",
+			(stored, request) =>
+				request.resourceId === undefined
+					? good(stored, request)
+					: [...new Set(stored.map((row) => row.tenantId))]
+							.flatMap((tenant) => good(stored, { ...request, tenantId: tenant }))
+							.map((row) => row as AuditContractRow)
+							.sort((a, b) => compareStoredKeys(a, b) * directed(request.order))
+							.slice(0, request.limit + 1),
+		],
+		"shows another tenant's row past the page": [
+			"returns only the exact tenant",
+			(stored, request) => {
+				const own = good(stored, request);
+				const foreign = stored.filter((row) => row.tenantId !== request.tenantId);
+				return own.length === request.limit ? [...own, ...foreign.slice(0, 1)] : own;
+			},
+		],
+		"cuts bounds to milliseconds when it reads backwards": [
+			"keeps milliseconds in positions, order and range",
+			(stored, request) =>
+				good(
+					stored,
+					request.order === "asc"
+						? request
+						: {
+								...request,
+								from: cutToMilliseconds(request.from),
+								to: cutToMilliseconds(request.to),
+							},
+				),
+			"millisecond",
+		],
+		"cuts bounds to milliseconds when it goes on backwards": [
+			"keeps milliseconds in positions, order and range",
+			(stored, request) =>
+				good(
+					stored,
+					request.order === "desc" && request.after
+						? { ...request, from: cutToMilliseconds(request.from) }
+						: request,
+				),
+			"millisecond",
+		],
+		"sorts event IDs by UTF-16 units": [
+			"orders by time, then resource ID, then event ID, by UTF-8 bytes, both ways",
+			(stored, request) =>
+				good(stored, request)
+					.map((row) => row as AuditContractRow)
+					.toSorted((a, b) => {
+						const byResource = compareStoredKeys({ ...a, eventId: "" }, { ...b, eventId: "" });
+						return (byResource || (a.eventId < b.eventId ? -1 : 1)) * directed(request.order);
+					}),
+		],
+		"reads only one incarnation": [
+			"reads rows without a delivery position or an incarnation",
+			(stored, request) => {
+				const current = stored.findLast((row) => row.incarnationId !== null)?.incarnationId;
+				return good(
+					stored.filter((row) => row.incarnationId === null || row.incarnationId === current),
+					request,
+				);
+			},
+		],
+		"normalizes the resource ID it looks for": [
+			"filters by exact resource ID",
+			filtered((stored, wanted) => stored === wanted.normalize("NFC")),
+		],
+		"matches resource IDs in another normalization form": [
+			"filters by exact resource ID",
+			filtered((stored, wanted) => stored.normalize("NFC") === wanted.normalize("NFC")),
+		],
+		"matches resource IDs without case": [
+			"filters by exact resource ID",
+			filtered((stored, wanted) => stored.toLowerCase() === wanted.toLowerCase()),
+		],
 	};
-	for (const [fault, [caughtBy, scan]] of Object.entries(faults))
+	for (const [fault, [caughtBy, scan, precision = "microsecond"]] of Object.entries(faults))
 		test(fault, async () => {
-			const contract = auditReaderContract(memoryAuditReaderFactory(scan)).find(
-				({ name }) => name === caughtBy,
-			);
+			const factory = { ...memoryAuditReaderFactory(scan), precision };
+			const contract = auditReaderContract(factory).find(({ name }) => name === caughtBy);
 			if (!contract) throw new Error(`No such case: ${caughtBy}`);
 			expect(
 				await contract.run().then(
@@ -211,7 +392,6 @@ describe("over the memory Sharing adapter", () => {
 			range: { from: "2025-01-01T00:00:00Z", to: "2025-01-02T00:00:00Z" },
 			order: "asc",
 			limit: 100,
-			scanLimit: 500,
 		});
 		expect(page.rows.map((row) => row.event.action)).toEqual([
 			"resource.initialized",

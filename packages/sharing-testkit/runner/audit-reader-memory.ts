@@ -29,33 +29,28 @@ export type MemoryAuditScan = (
 	request: AuditRowScan,
 ) => readonly StoredAuditRow[];
 
-/**
- * The two filter plans the port allows: `select` reads only the resource's rows, `skip` reads the
- * tenant's stream and leaves the other rows to the port.
- */
-export function memoryAuditScan(filter: "select" | "skip"): MemoryAuditScan {
-	return (stored, request) => {
-		const { tenantId, from, to, order, resourceId, after, scanLimit } = request;
-		const direction = order === "asc" ? 1 : -1;
-		return stored
-			.filter(
-				(row) =>
-					row.tenantId === tenantId &&
-					row.occurredAt >= from &&
-					row.occurredAt < to &&
-					(filter === "skip" || resourceId === undefined || row.resourceId === resourceId) &&
-					(!after || compareStoredKeys(row, after) * direction > 0),
-			)
-			.sort((left, right) => compareStoredKeys(left, right) * direction)
-			.slice(0, scanLimit + 1);
-	};
-}
+/** Selects, sorts the whole selection, and only then cuts it: the order every scan must keep. */
+export const memoryAuditScan: MemoryAuditScan = (stored, request) => {
+	const { tenantId, from, to, order, resourceId, after, limit } = request;
+	const direction = order === "asc" ? 1 : -1;
+	return stored
+		.filter(
+			(row) =>
+				row.tenantId === tenantId &&
+				row.occurredAt >= from &&
+				row.occurredAt < to &&
+				(resourceId === undefined || row.resourceId === resourceId) &&
+				(!after || compareStoredKeys(row, after) * direction > 0),
+		)
+		.sort((left, right) => compareStoredKeys(left, right) * direction)
+		.slice(0, limit + 1);
+};
 
 /** Register `scan` over `stored` on an adapter object and return the reader the port gives back. */
 export function registerMemoryAuditReader(
 	adapter: object,
 	stored: () => readonly AuditContractRow[],
-	scan: MemoryAuditScan = memoryAuditScan("select"),
+	scan: MemoryAuditScan = memoryAuditScan,
 	resourceType = "project",
 ): SharingAuditReader {
 	const source: AuditRowSource = {
