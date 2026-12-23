@@ -221,9 +221,9 @@ are the builder's record, and neither can prove that no other run took place.
 
 ## Limits
 
-- The stop rests on one session and one fixture, as the plan allows. Without the unrelated tables, the
-  second page was never compared. The only timed run there is the 101-pair check of `checkKey` described under
-  "Method", which cannot support a decision.
+- The stop rests on one session and one fixture, as the plan allows. Without the unrelated tables,
+  the profile timed only the original, and the two forms were never compared on the second page. The only timed
+  comparison there is the 101-pair check of `checkKey` described under "Method", which cannot support a decision.
 - **The frozen rule does not check completeness.** `verdict` in `plan.ts` counts blocks and looks at the
   outcomes it is given. Four copies of one empty block would be a go. The patch's test "only a complete pass
   in both sessions is a go" claims more than it checks, because its blocks hold one workload each. Both stay
