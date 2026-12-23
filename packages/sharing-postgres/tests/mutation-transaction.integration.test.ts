@@ -1,10 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import { mutationTransactionAdapter } from "@rolebook/sharing/internal/transaction-runtime";
-import { Pool } from "pg";
+import { Client, Pool } from "pg";
 import { registerPostgresMutationTransactions } from "../src/mutation-transaction.js";
 import {
 	createPgExecutor,
 	openPgBoundedMutationTransaction,
+	openPgBoundTransaction,
 	provenServerVersion,
 } from "../src/pg-executor.js";
 import type { PostgresAdapterContext } from "../src/statements.js";
@@ -50,7 +52,7 @@ suite("bounded mutation transactions on a real PostgreSQL server", () => {
 			(await executor.query("SELECT current_setting('transaction_timeout', true) AS t")).rows[0]?.t,
 		);
 
-	test("a committed bounded transaction restores the session's own timeout", async () => {
+	test("a committed bounded transaction leaves the session's own timeout", async () => {
 		const info = await openPgBoundedMutationTransaction(
 			executor,
 			budget(5_000),
@@ -110,6 +112,22 @@ suite("bounded mutation transactions on a real PostgreSQL server", () => {
 		expect(await sessionTimeout()).toBe("0");
 	});
 
+	test("a longer session timeout never outlasts the budget, and is kept afterwards", async () => {
+		if (!provenServerVersion(version)) return;
+		// PostgreSQL started the one-minute timer at BEGIN and would not shorten it by itself.
+		await executor.query("SET transaction_timeout = '1min'");
+		await openPgBoundedMutationTransaction(executor, budget(5_000), async () => {});
+		expect(await sessionTimeout()).toBe("1min");
+		const started = performance.now();
+		const error = await (
+			openPgBoundedMutationTransaction(executor, budget(400), async (tx) => {
+				while (performance.now() - started < 3_000) await tx.query("SELECT pg_sleep(0.05)");
+			}) as Promise<void>
+		).catch((caught: unknown) => caught);
+		expect((error as { code?: string }).code).toBe("25P04");
+		expect(performance.now() - started).toBeLessThan(3_000);
+	});
+
 	test("a rolled-back bounded transaction leaves no effect and a clean client", async () => {
 		await expect(
 			openPgBoundedMutationTransaction(executor, budget(5_000), async (tx) => {
@@ -141,4 +159,105 @@ suite("bounded mutation transactions on a real PostgreSQL server", () => {
 		);
 		expect(isolation).toBe("read committed");
 	});
+});
+
+/**
+ * What PgBouncer's transaction mode does to one client: a transaction keeps one server connection,
+ * and every statement outside a transaction may run on another. Here it always does.
+ */
+function transactionModePool(backends: readonly Client[]) {
+	let next = 0;
+	let pinned: Client | undefined;
+	const outside: string[] = [];
+	const backend = () => {
+		const chosen = backends[next++ % backends.length];
+		if (!chosen) throw new Error("no backend");
+		return chosen;
+	};
+	const status = () =>
+		(pinned as (Client & { getTransactionStatus(): string }) | undefined)?.getTransactionStatus();
+	const client = Object.assign(new EventEmitter(), {
+		pipeline: false,
+		getTransactionStatus: () => status() ?? "I",
+		async query(sql: string, values?: unknown[]) {
+			if (!pinned && !sql.startsWith("BEGIN")) outside.push(sql);
+			const server = pinned ?? backend();
+			pinned = server;
+			try {
+				return await server.query(sql, values);
+			} finally {
+				if (status() === "I") pinned = undefined;
+			}
+		},
+		release() {
+			pool.emit("release", undefined, client);
+		},
+	});
+	const pool = Object.assign(new EventEmitter(), {
+		options: {},
+		async connect() {
+			pool.emit("acquire", client);
+			return client;
+		},
+	});
+	return { pool, outside };
+}
+
+suite("bounded mutation transactions behind a transaction-mode pooler", () => {
+	const connect = async () => {
+		const client = new Client({ connectionString: postgresTestUrl });
+		client.on("error", () => {});
+		await client.connect();
+		return client;
+	};
+	const timeoutOf = async (client: Client) =>
+		(await client.query("SELECT current_setting('transaction_timeout', true) AS t")).rows[0]?.t;
+	const paths = [
+		[
+			"mutation",
+			(pool: Parameters<typeof createPgExecutor>[0], ms: number, sql: string) =>
+				openPgBoundedMutationTransaction(createPgExecutor(pool), budget(ms), async (tx) => {
+					for (let i = 0; i < 40; i++) await tx.query(sql);
+				}),
+		],
+		[
+			"membership",
+			(pool: Parameters<typeof createPgExecutor>[0], ms: number, sql: string) =>
+				openPgBoundTransaction(
+					createPgExecutor(pool),
+					async (tx) => {
+						for (let i = 0; i < 40; i++) await tx.query(sql);
+					},
+					budget(ms),
+				),
+		],
+	] as const;
+
+	for (const [name, open] of paths) {
+		test(`${name}: the bound holds on the transaction's server connection and leaks to none`, async () => {
+			const backends = [await connect(), await connect(), await connect()];
+			try {
+				const version = Number(
+					(await backends[0]?.query("SHOW server_version_num"))?.rows[0]?.server_version_num,
+				);
+				if (!provenServerVersion(version)) return;
+				const { pool, outside } = transactionModePool(backends);
+				for (let i = 0; i < backends.length + 1; i++) await open(pool, 5_000, "SELECT 1");
+				for (const backend of backends) expect(await timeoutOf(backend)).toBe("0");
+				const error = await open(pool, 300, "SELECT pg_sleep(0.05)")?.catch(
+					(caught: unknown) => caught,
+				);
+				expect((error as { code?: string }).code).toBe("25P04");
+				// Only the transaction's own connection ended; the others carry no setting of ours.
+				const left = await Promise.all(
+					backends.map((backend) => timeoutOf(backend).catch(() => "ended")),
+				);
+				expect(left.toSorted()).toEqual(["0", "0", "ended"]);
+				// The membership path synchronizes with an empty statement, which holds no state.
+				expect(outside.filter((sql) => sql !== "")).toEqual([]);
+			} finally {
+				await Promise.allSettled(backends.map((backend) => backend.end()));
+			}
+		});
+	}
 });

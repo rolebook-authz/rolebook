@@ -36,8 +36,7 @@ import {
 	openPgReadCommittedTransaction,
 	openPgReadPageLease,
 	PostgresCommitOutcomeUnknownError,
-	SESSION_BOUNDS_SQL,
-	SESSION_TRANSACTION_TIMEOUT_SQL,
+	DISARM_TRANSACTION_TIMEOUT_SQL,
 	type PgPoolConnection,
 } from "../src/pg-executor.js";
 import {
@@ -85,6 +84,14 @@ function throwingFields(...fields: readonly ("code" | "cause")[]) {
 function driver() {
 	const trace: string[] = [];
 	const released: (boolean | Error | undefined)[] = [];
+	const settings: Record<string, string> = {
+		server_version_num: "180007",
+		transaction_timeout: "0",
+		statement_timeout: "0",
+		lock_timeout: "0",
+		transaction_isolation: "serializable",
+		transaction_read_only: "off",
+	};
 	const pool = Object.assign(new EventEmitter(), {
 		options: { pipeline: false },
 		async connect(): Promise<PgPoolConnection> {
@@ -102,32 +109,18 @@ function driver() {
 			released.push(discard);
 			pool.emit("release", undefined, client);
 		},
-		async query(sql: string, values?: unknown[]) {
+		async query(sql: string, _values?: unknown[]) {
 			trace.push(sql);
 			const command = sql.split(" ")[0] as string;
 			if (command === "BEGIN") client.status = "T";
 			if (command === "ROLLBACK" || command === "COMMIT") client.status = "I";
 			const rows: Record<string, unknown>[] =
-				sql === SESSION_BOUNDS_SQL
-					? [
-							{
-								version: 180007,
-								transaction_timeout: "0",
-								statement_timeout: "0",
-								lock_timeout: "0",
-							},
-						]
-					: sql === "SHOW transaction_isolation"
-						? [{ transaction_isolation: "serializable" }]
-						: sql === "SHOW transaction_read_only"
-							? [{ transaction_read_only: "off" }]
-							: [];
-			if (sql === SESSION_TRANSACTION_TIMEOUT_SQL) trace.push(String(values?.[0]));
+				command === "SHOW" ? [{ [sql.slice(5)]: settings[sql.slice(5)] }] : [];
 			return { rows, rowCount: rows.length, command };
 		},
 	});
 	const executor = createPgExecutor(pool);
-	return { client, pool, executor, trace, released };
+	return { client, pool, executor, trace, released, settings };
 }
 
 describe("membership checkout ownership", () => {
@@ -308,43 +301,66 @@ describe("membership checkout ownership", () => {
 			expect(released).toEqual([true]);
 		}
 	});
-	test("bounds synchronization, refuses unknown servers and restores only clean sessions", async () => {
-		for (const fault of ["sync", "version", "restore", "none"]) {
-			const { client, executor, trace, released } = driver();
-			const query = client.query;
-			client.query = async (sql, values) => {
-				if (sql === "" && fault === "sync") return new Promise(() => {});
-				if (fault === "restore" && values?.[0] === "0") throw new Error("restore");
-				const result = await query(sql, values);
-				if (sql === SESSION_BOUNDS_SQL && fault === "version")
-					Object.assign(required(result.rows[0]), { version: 190000 });
-				return result;
-			};
-			const run = openPgBoundTransaction(
-				executor,
-				done,
-				fault === "sync" ? { remainingMs: () => 20 } : budget,
-			);
-			if (fault === "sync" || fault === "version") {
-				await expect(run).rejects.toThrow();
-				expect(trace.some((sql) => sql.startsWith("BEGIN"))).toBe(false);
-			} else {
-				expect(await run).toBe(true);
-				expect(trace.slice(0, 5)).toEqual([
-					"",
-					SESSION_BOUNDS_SQL,
-					SESSION_TRANSACTION_TIMEOUT_SQL,
-					"5000ms",
-					"BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE",
-				]);
-				expect(trace.filter((sql) => sql.startsWith("SET LOCAL"))).toEqual([
-					"SET LOCAL transaction_timeout = '5000ms'",
-					"SET LOCAL statement_timeout = '4999ms'",
-					"SET LOCAL lock_timeout = '4998ms'",
-				]);
-				if (fault === "none") expect(trace.at(-1)).toBe("0");
-			}
-			expect(released).toEqual([fault !== "none"]);
+	test("bounds synchronization and refuses unknown servers before any caller SQL", async () => {
+		const stalled = driver();
+		const query = stalled.client.query;
+		stalled.client.query = async (sql, values) =>
+			sql === "" ? new Promise(() => {}) : query(sql, values);
+		await expect(
+			openPgBoundTransaction(stalled.executor, done, { remainingMs: () => 20 }),
+		).rejects.toThrow();
+		expect(stalled.trace).toEqual([]);
+		expect(stalled.released).toEqual([true]);
+		for (const version of ["160004", "190000", "unknown"]) {
+			const { executor, trace, released, settings } = driver();
+			settings.server_version_num = version;
+			let entered = false;
+			await expect(
+				openPgBoundTransaction(
+					executor,
+					async () => {
+						entered = true;
+					},
+					budget,
+				),
+			).rejects.toBeInstanceOf(ConsistencyUnavailableError);
+			expect(entered).toBe(false);
+			// SHOW transaction_timeout would fail on an older server: it is never sent.
+			expect(trace).toEqual([
+				"",
+				"BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE",
+				"SHOW server_version_num",
+				"ROLLBACK",
+			]);
+			expect(released).toEqual([false]);
+		}
+	});
+	test("arms every bound inside the transaction, stopping a longer running timer first", async () => {
+		for (const [own, disarmed, armed] of [
+			["0", false, "5000ms"],
+			["2s", false, "2000ms"],
+			["1min", true, "5000ms"],
+		] as const) {
+			const { executor, trace, released, settings } = driver();
+			settings.transaction_timeout = own;
+			expect(await openPgBoundTransaction(executor, done, budget)).toBe(true);
+			const bound = Number.parseInt(armed, 10);
+			expect(trace).toEqual([
+				"",
+				"BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE",
+				"SHOW server_version_num",
+				"SHOW transaction_timeout",
+				"SHOW statement_timeout",
+				"SHOW lock_timeout",
+				...(disarmed ? [DISARM_TRANSACTION_TIMEOUT_SQL] : []),
+				`SET LOCAL transaction_timeout = '${armed}'`,
+				`SET LOCAL statement_timeout = '${bound - 1}ms'`,
+				`SET LOCAL lock_timeout = '${bound - 2}ms'`,
+				"SHOW transaction_isolation",
+				"SHOW transaction_read_only",
+				"COMMIT",
+			]);
+			expect(released).toEqual([false]);
 		}
 	});
 	test("rejects bad acknowledgements and session loss, drains before rollback", async () => {
@@ -991,7 +1007,7 @@ server("private membership bridge on a one-slot PostgreSQL pool", () => {
 			(await executor.query("SELECT version FROM project WHERE id='c'")).rows[0]?.version,
 		).toBe("1");
 	});
-	test("the pool discards a live dirty client and restores a non-default timeout after abort", async () => {
+	test("the pool discards a live dirty client and a non-default timeout survives an abort", async () => {
 		const dirty = await pool.connect();
 		await dirty.query("BEGIN");
 		dirty.release();

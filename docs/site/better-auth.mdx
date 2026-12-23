@@ -604,7 +604,8 @@ Keep `db` and `pool` pointed at the same primary database for the life of the pr
 routing: no replica routing, and no connection string or pooler target that changes after startup.
 The proof takes only transaction-scoped locks and settings, so it leaves nothing on a pooled server
 connection, but it is tested on direct connections only; a transaction-mode pooler (PgBouncer,
-Supavisor, a Neon pooled URL) must keep each transaction on one server connection. Keep the pool
+Supavisor, a Neon pooled URL) must keep each transaction on one server connection. See
+[Neon and managed PostgreSQL](/docs/sharing-postgres/managed-postgres). Keep the pool
 role's privileges. Keep Rolebook's tables out of `drizzle-kit` (`tablesFilter`, above, with your
 policy store prefix if you set one). drizzle-orm 0.45.4 does not return its connection to the pool
 when a transaction's `BEGIN` fails, for Better Auth's transactions as for any other: size and

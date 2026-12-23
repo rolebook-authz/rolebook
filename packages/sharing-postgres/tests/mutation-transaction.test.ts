@@ -14,6 +14,7 @@ import {
 } from "../src/mutation-transaction.js";
 import {
 	createPgExecutor,
+	DISARM_TRANSACTION_TIMEOUT_SQL,
 	LOCAL_BOUNDS_SQL,
 	LOCAL_INNER_BOUNDS_SQL,
 	MIN_BOUNDED_BUDGET_MS,
@@ -22,7 +23,6 @@ import {
 	type PgPoolConnection,
 	provenServerVersion,
 	SESSION_BOUNDS_SQL,
-	SESSION_TRANSACTION_TIMEOUT_SQL,
 	settingMilliseconds,
 } from "../src/pg-executor.js";
 import { asSerializablePostgresTransaction, type ParameterizedSqlExecutor } from "../src/sql.js";
@@ -117,7 +117,7 @@ describe("PostgreSQL native transaction bound", () => {
 		expect(() => settingMilliseconds(5)).toThrow();
 	});
 
-	test("PostgreSQL 18: the session bound precedes BEGIN, is pinned locally and restored", async () => {
+	test("PostgreSQL 18: the bound is armed inside the transaction, before any caller SQL", async () => {
 		const f = fixture();
 		const info = await openPgBoundedMutationTransaction(
 			f.executor,
@@ -128,19 +128,16 @@ describe("PostgreSQL native transaction bound", () => {
 			},
 		);
 		expect(info).toEqual({ bounded: true });
+		// Nothing runs outside BEGIN..COMMIT: a transaction-mode pooler could send it elsewhere.
 		expect(f.statements()).toEqual([
-			SESSION_BOUNDS_SQL,
-			SESSION_TRANSACTION_TIMEOUT_SQL,
 			"BEGIN ISOLATION LEVEL SERIALIZABLE",
+			SESSION_BOUNDS_SQL,
 			LOCAL_BOUNDS_SQL,
 			"SHOW transaction_isolation",
 			"UPDATE business",
 			"COMMIT",
-			SESSION_TRANSACTION_TIMEOUT_SQL,
 		]);
-		expect(f.calls[1]?.values).toEqual(["10000ms"]);
-		expect(f.calls[3]?.values).toEqual(["10000ms", "9999ms", "9998ms"]);
-		expect(f.calls[7]?.values).toEqual(["0"]);
+		expect(f.calls[2]?.values).toEqual(["10000ms", "9999ms", "9998ms"]);
 		expect(f.released).toEqual([false]);
 	});
 
@@ -152,9 +149,9 @@ describe("PostgreSQL native transaction bound", () => {
 			lock_timeout: "1s",
 		});
 		await openPgBoundedMutationTransaction(strict.executor, budget(10_000), async () => 1);
-		expect(strict.calls[1]?.values).toEqual(["5000ms"]);
-		expect(strict.calls[3]?.values).toEqual(["5000ms", "2000ms", "1000ms"]);
-		expect(strict.calls.at(-1)?.values).toEqual(["5s"]);
+		// The session's own timer already runs and is the stricter one: it is not restarted.
+		expect(strict.statements()).not.toContain(DISARM_TRANSACTION_TIMEOUT_SQL);
+		expect(strict.calls[2]?.values).toEqual(["5000ms", "2000ms", "1000ms"]);
 
 		const loose = fixture({
 			version: 180000,
@@ -167,8 +164,14 @@ describe("PostgreSQL native transaction bound", () => {
 			budget(10_000, 10_000, 9_000),
 			async () => 1,
 		);
-		expect(loose.calls[1]?.values).toEqual(["10000ms"]);
-		// The budget is read again after BEGIN: the local bound is the smaller remainder.
+		// The running one-minute timer is stopped first: PostgreSQL would not shorten it. The budget
+		// is read again after that, so the bound is the smaller remainder.
+		expect(loose.statements().slice(0, 4)).toEqual([
+			"BEGIN ISOLATION LEVEL SERIALIZABLE",
+			SESSION_BOUNDS_SQL,
+			DISARM_TRANSACTION_TIMEOUT_SQL,
+			LOCAL_BOUNDS_SQL,
+		]);
 		expect(loose.calls[3]?.values).toEqual(["9000ms", "8999ms", "8998ms"]);
 	});
 
@@ -185,14 +188,13 @@ describe("PostgreSQL native transaction bound", () => {
 			);
 			expect(info).toEqual({ bounded: false });
 			expect(f.statements()).toEqual([
-				SESSION_BOUNDS_SQL,
 				"BEGIN ISOLATION LEVEL SERIALIZABLE",
+				SESSION_BOUNDS_SQL,
 				LOCAL_INNER_BOUNDS_SQL,
 				"SHOW transaction_isolation",
 				"COMMIT",
 			]);
 			expect(f.calls[2]?.values).toEqual(["3999ms", "3998ms"]);
-			expect(f.statements()).not.toContain(SESSION_TRANSACTION_TIMEOUT_SQL);
 		}
 	});
 
@@ -204,38 +206,42 @@ describe("PostgreSQL native transaction bound", () => {
 		expect(f.connections()).toBe(0);
 	});
 
-	test("a budget spent after BEGIN rolls back and restores the session before a clean release", async () => {
+	test("a budget spent after BEGIN rolls back before a clean release", async () => {
 		const f = fixture();
 		let entered = false;
 		await expect(
-			openPgBoundedMutationTransaction(f.executor, budget(10_000, 10_000, 1), async () => {
+			openPgBoundedMutationTransaction(f.executor, budget(10_000, 1), async () => {
 				entered = true;
 			}) as Promise<void>,
 		).rejects.toBeInstanceOf(MutationDeadlineExceededError);
 		expect(entered).toBe(false);
 		expect(f.statements()).toEqual([
-			SESSION_BOUNDS_SQL,
-			SESSION_TRANSACTION_TIMEOUT_SQL,
 			"BEGIN ISOLATION LEVEL SERIALIZABLE",
+			SESSION_BOUNDS_SQL,
 			"ROLLBACK",
-			SESSION_TRANSACTION_TIMEOUT_SQL,
 		]);
 		expect(f.released).toEqual([false]);
 	});
 
-	test("a failed restore discards the client instead of returning it to the pool", async () => {
-		let sessionSets = 0;
-		const f = fixture(PG18, (sql) => {
-			if (sql === SESSION_TRANSACTION_TIMEOUT_SQL && ++sessionSets === 2)
-				throw new Error("connection lost");
-		});
-		expect(await openPgBoundedMutationTransaction(f.executor, budget(10_000), async () => 7)).toBe(
-			7,
-		);
-		expect(f.released).toEqual([true]);
+	test("a bound that cannot be read or armed runs no caller SQL and never commits", async () => {
+		for (const refused of [SESSION_BOUNDS_SQL, DISARM_TRANSACTION_TIMEOUT_SQL, LOCAL_BOUNDS_SQL]) {
+			const failure = new Error("setting refused");
+			const f = fixture({ ...PG18, transaction_timeout: "1min" }, (sql) => {
+				if (sql === refused) throw failure;
+			});
+			let entered = false;
+			await expect(
+				openPgBoundedMutationTransaction(f.executor, budget(10_000), async () => {
+					entered = true;
+				}) as Promise<void>,
+			).rejects.toBe(failure);
+			expect(entered).toBe(false);
+			expect(f.statements().at(-1)).toBe("ROLLBACK");
+			expect(f.statements()).not.toContain("COMMIT");
+		}
 	});
 
-	test("a session that failed is never restored and is discarded", async () => {
+	test("a session the server ended is discarded", async () => {
 		const failure = Object.assign(new Error("terminating connection due to transaction timeout"), {
 			code: "25P04",
 		});
@@ -248,7 +254,7 @@ describe("PostgreSQL native transaction bound", () => {
 				await tx.query("UPDATE slow");
 			}) as Promise<void>,
 		).rejects.toBe(failure);
-		expect(f.statements().filter((sql) => sql === SESSION_TRANSACTION_TIMEOUT_SQL)).toHaveLength(1);
+		expect(f.statements().at(-1)).toBe("ROLLBACK");
 		expect(f.released).toEqual([true]);
 	});
 
@@ -429,7 +435,7 @@ describe("hooked serializable retry", () => {
 			undefined,
 		);
 		expect(bounded).toBe(true);
-		expect(f.statements()[0]).toBe(SESSION_BOUNDS_SQL);
+		expect(f.statements()).toContain(LOCAL_BOUNDS_SQL);
 	});
 
 	test("a custom executor gets an ordinary, unbounded transaction", async () => {

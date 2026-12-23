@@ -1,0 +1,81 @@
+---
+title: Neon and managed PostgreSQL
+description: Direct and pooled endpoints, timeouts and supported drivers when Rolebook runs on Neon, Supabase or another managed PostgreSQL.
+---
+
+Rolebook works with managed PostgreSQL through the standard [`pg`](https://node-postgres.com/) driver.
+Start with a `pg.Pool` on the provider's **direct** endpoint:
+
+```ts
+import pg from "pg";
+import { createPgExecutor } from "@rolebook/sharing-postgres";
+
+const pool = new pg.Pool({
+  connectionString: process.env.DATABASE_URL, // the direct endpoint
+  connectionTimeoutMillis: 5_000,
+});
+pool.on("error", (error) => console.error("idle PostgreSQL client failed", error));
+
+export const executor = createPgExecutor(pool);
+```
+
+On Neon, the direct hostname has no `-pooler` suffix. On Supabase, use the direct connection, or the
+session-mode pooler if your network needs IPv4.
+
+## Direct or pooled
+
+A pooled endpoint usually runs PgBouncer, or a similar pooler, in **transaction mode**: your client
+keeps one server connection for the length of a transaction, and its next statement may run on another.
+Neon's `-pooler` hostname and Supabase's port `6543` work this way.
+
+| | Direct endpoint, or session-mode pooling | Transaction-mode pooling |
+| --- | --- | --- |
+| Migrations | Recommended | Use the direct endpoint |
+| Sharing reads and changes through `createPgExecutor` | Supported | Each transaction stays on one server connection, and Rolebook's settings end with it |
+| [Definitive negative lookups](/docs/sharing-postgres#postgresql-versions) | PostgreSQL 17 or 18 primary | The same |
+| Session settings, such as `SET` or a session advisory lock in your own SQL | Kept until the connection closes | Not kept, and may reach another client |
+| Rolebook's CI | Runs on PostgreSQL 18 | Simulates a pooler for bounded changes only |
+
+Statement-mode pooling is not supported, because it refuses transactions with several statements.
+
+### Timeouts on a pooled endpoint
+
+Rolebook bounds a [connector](/docs/connect-to-rolebook-console) change with `transaction_timeout`,
+`statement_timeout` and `lock_timeout`. It sets all three inside the transaction, so they apply to the
+connection doing the work and are gone when it ends. A shorter limit that you configured is kept.
+
+- **Set your own defaults on the role**, for example `ALTER ROLE app SET statement_timeout = '30s'`.
+  By default, PgBouncer refuses a connection that sends `statement_timeout`, `lock_timeout` or
+  `idle_in_transaction_session_timeout` as a `pg.Pool` option. If its administrator lists them in
+  `ignore_startup_parameters`, it accepts the connection but ignores the values.
+- **Allow for the pooler's queue.** When every server connection is busy, the pooler accepts your
+  client and holds its first statement. `connectionTimeoutMillis` does not cover that wait; PgBouncer's
+  `query_wait_timeout` does.
+
+<Callout title="Upgrading a pooled deployment">
+  `@rolebook/sharing-postgres` 1.x releases before this fix set `transaction_timeout` on the session
+  around each bounded change. Through a transaction-mode pooler, that could leave a short timeout on a
+  server connection other clients use, and leave the change itself without one. After every instance is
+  upgraded, make the pooler open new server connections, for example with PgBouncer's `RECONNECT`
+  command or by restarting the Neon compute.
+</Callout>
+
+## Drivers
+
+| Driver | Status |
+| --- | --- |
+| `pg` | Supported. Required for strict lists, named queries, protected updates and `@rolebook/query-postgres` |
+| `postgres` (postgres.js) | Supported for [membership transactions](/docs/sharing-postgres/membership-transactions#using-postgresjs) |
+| `@neondatabase/serverless` over HTTP: `neon()`, Drizzle's `neon-http` | Not supported |
+| `@neondatabase/serverless` over WebSockets: `Pool`, `Client`, Drizzle's `neon-serverless` | Not supported |
+
+**Over HTTP**, a transaction is a list of queries sent together. Rolebook has to read and lock rows,
+decide in your process, and then write in the same transaction, so it needs an interactive one.
+
+**Over WebSockets**, transactions are interactive, but the client has no `getTransactionStatus()`
+(checked in version 1.2.2). Rolebook uses that method to confirm that a connection is idle before it
+starts and that a transaction really ended before the connection is reused. Without it,
+`@rolebook/query-postgres`, membership transactions and the Better Auth membership runtime refuse the
+client. Other calls may appear to work, but this driver is not tested, so do not rely on them.
+
+Neon also accepts ordinary PostgreSQL connections, so use `pg` with the same database.
