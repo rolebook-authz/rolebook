@@ -321,8 +321,9 @@ For the same situations as a table of what happens and what to do, see
   1 second, a bound that doubles with each failed attempt to at most 60 seconds, and resets it after a
   connection that stayed up for a minute. If the `random` option throws or returns a value outside 0
   to 1, the connector still reconnects, after the longest delay of that attempt. `stop()` ends
-  reconnection, also when a `disconnected` listener calls it, and a later `start()` opens one new
-  connection. A connection on which the console sends nothing for 60 seconds is closed and reopened.
+  reconnection, also when a `disconnected` listener or your `random` or `clock` option calls it, and
+  a later `start()` opens one new connection. When one of those options calls it as a connection
+  closes, no `disconnected` event is emitted for the cancelled retry. A connection on which the console sends nothing for 60 seconds is closed and reopened.
   While disconnected, no command reaches the connector, so nothing is applied. A command that arrives
   after its expiry is refused `COMMAND_EXPIRED`, except that a delivery of a change can still read
   that change's recorded outcome.

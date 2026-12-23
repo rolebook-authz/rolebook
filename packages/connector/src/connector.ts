@@ -147,6 +147,8 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 	let socket: WebSocket | undefined;
 	let stopped = true;
 	let attempt = 0;
+	/** Counts accepted `start()` calls, so a close can tell that a host callback restarted. */
+	let run = 0;
 	let reads = 0;
 	let mutating = 0;
 	let maxMutating = 0;
@@ -308,14 +310,18 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		send(frame, target);
 	}
 
-	/** Stop for good from this side, reporting `code`, as a terminal close from the console does. */
+	/**
+	 * Stop for good from this side, reporting `code`, as a terminal close from the console does. A
+	 * socket that is no longer the current one decides nothing: its replacement sends its own hello.
+	 */
 	function halt(target: WebSocket, code: number) {
+		if (socket !== target) return;
 		stopped = true;
 		clearTimeout(reconnectTimer);
 		clearTimeout(idleTimer);
 		audit?.pause();
 		resetDecisions();
-		if (socket === target) socket = undefined;
+		socket = undefined;
 		hub.emit({ type: "disconnected", code });
 		hub.emit({ type: "halted", code });
 		target.close(CLOSE_CODES.NORMAL);
@@ -329,6 +335,8 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		let openedAt: number | undefined;
 		target.addEventListener("open", () => {
 			openedAt = now();
+			// The host's clock may have stopped the connector.
+			if (socket !== target) return;
 			armIdle(target);
 			hello(target).catch(closeUnavailable.bind(undefined, target));
 		});
@@ -365,8 +373,14 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 				hub.emit({ type: "halted", code: event.code });
 				return;
 			}
-			if (openedAt !== undefined && now() - openedAt >= STABLE_CONNECTION_MS) attempt = 0;
-			const delay = reconnectDelay(Math.min(attempt++, 32), () => reconnectJitter(options.random));
+			const closing = run;
+			const stable = openedAt !== undefined && now() - openedAt >= STABLE_CONNECTION_MS;
+			const jitter = reconnectJitter(options.random);
+			// The host's `clock` or `random` may have stopped the connector, and even started it again:
+			// this retry is then cancelled, and the backoff belongs to the new run.
+			if (stopped || run !== closing) return;
+			if (stable) attempt = 0;
+			const delay = reconnectDelay(Math.min(attempt++, 32), () => jitter);
 			// Armed before listeners run, so a listener that calls `stop()` cancels it.
 			reconnectTimer = setTimeout(connect, delay);
 			hub.emit({ type: "disconnected", code: event.code, retryInMs: Math.round(delay) });
@@ -396,6 +410,8 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 				if (!synced) {
 					synced = true;
 					sweep();
+					// Sweeping reads the host's clock and store, which may have stopped the connector.
+					if (socket !== target) return;
 				}
 				negotiated =
 					options.enableDecisionEvents === true && frame.decisionEvents === true
@@ -490,6 +506,8 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			environmentId: options.environmentId,
 			now: options.clock(),
 		});
+		// The connection may also have closed while the signature was checked.
+		if (socket !== target) return;
 		// An expired change is still signed and bound; it may only learn of its own recorded
 		// outcome, which the execute path answers from its admission.
 		const resumable =
@@ -747,6 +765,7 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		start() {
 			if (!stopped) return Promise.reject(new Error("Connector already started"));
 			stopped = false;
+			run++;
 			attempt = 0;
 			// Admissions whose executor stopped get their final state without waiting for a
 			// redelivery.
