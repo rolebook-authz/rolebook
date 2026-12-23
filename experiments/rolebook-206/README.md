@@ -20,8 +20,11 @@ check of its result stays the same.
   pooling and unknown poolers are never eligible.
 - Failures map as they do on the unnamed path, and nothing is retried. `TRANSACTION_FAILED` refuses
   the operation and discards the client. It covers a name conflict (`42P05`), a missing statement
-  (`26000`), a name that the driver knows with other text, and any other driver or server failure.
+  (`26000`), a name that the driver knows with other text, and other driver or server failures that
+  are not mapped to a more specific refusal.
 - Every other refusal, such as `SOURCE_CHANGED` or `CURSOR_INVALID`, rolls back and keeps the client.
+  Four server errors map to `SOURCE_CHANGED` when they occur in the catalog query or the statements
+  before it: `42P01`, `42703`, `42809` and `42501`.
   So if other code replaced the statement and its rows reach the decoder, the operation is refused
   with `SOURCE_CHANGED`, but the replacement can stay installed until the connection is retired.
 
@@ -32,11 +35,12 @@ check of its result stays the same.
 | `prepared-catalog.patch` | The candidate in `src/catalog.ts` and `src/lease.ts`, its tests, the decision rules, the benchmark and its checkpoint file handling |
 | `reproduce.ts` | Applies the patch to a copy of `HEAD` and runs the checks or the benchmark there |
 | `evidence.json` | Every raw sample, counter and plan of the recorded comparison |
+| `evidence.log` | The progress log of that run, as the benchmark printed it |
 
 `reproduce.ts` fails when this file does not contain the patch's SHA-256:
 
 ```text
-d2d979aba19df7dfaaaac0bb74f588258c1f06c580bbb430e09dcb82a27642f8
+d7a3402210b51b5cdc26939eaf93fa4c360e1774d9773cfb958123cfd7fb2676
 ```
 
 ## Run it
@@ -52,8 +56,17 @@ bun experiments/rolebook-206/reproduce.ts --bench --out run.json    # the timed 
 bun experiments/rolebook-206/reproduce.ts --bench --resume run.json # its pending confirmations
 ```
 
-`--resume` continues in the file it names and refuses `--out`. A confirmation is marked in that file
-before its first sample. If it is interrupted, it stays unrun and never starts again.
+`--resume` continues in the file it names and refuses `--out` and `--smoke`. A confirmation is marked in
+that file before its first sample. If it is interrupted, it stays unrun and never starts again.
+`--out` needs a new file.
+
+One benchmark process may use a checkpoint file at a time. It holds an operating system lock on
+`run.json.lock` until it ends, even by a kill, and a second process is refused. A lock file that
+stays behind means nothing. Keep the file on a local disk, because some network file systems do
+not support these locks. ROLEBOOK-171 requires serialized benchmarks anyway.
+
+A run that is interrupted during screening leaves no file, but it was an attempt. Do not simply start it
+again: a new comparison needs a newly recorded plan.
 
 CI runs the first form in its own job when query-postgres, a package it builds on, or this directory
 changes. The selection is `experiment_206` in `.github/ci/affected.json`.
@@ -116,10 +129,10 @@ Commit `5f71ad106` holds the source that was measured. Four of the patched files
 to it: `src/catalog.ts`, `src/lease.ts`, and in `tests/` the fixture `catalog-prepared-harness.ts` and
 the decision rules `catalog-prepared-plan.ts`. The rest changed in tooling, tests and wording only:
 
-- `catalog-prepared.bench.ts` can run outside a git repository, and saves and resumes through the new
-  `catalog-prepared-checkpoint.ts`. Its workloads, sampling, counters and settings are the same.
-- `catalog-prepared.test.ts` has a test for an interrupted confirmation, and one check now holds its
-  pooled client while it queries.
+- `catalog-prepared.bench.ts` can run outside a git repository, and saves, locks and resumes through the
+  new `catalog-prepared-checkpoint.ts`. Its workloads, sampling, counters and settings are the same.
+- `catalog-prepared.test.ts` has three tests for that file handling, and one check now holds its pooled
+  client while it queries.
 
 To check this from a clean checkout of this commit:
 
@@ -137,12 +150,17 @@ git restore --source=HEAD --staged --worktree -- packages/query-postgres
 ```
 
 In the measured version, `--resume` saved only to `--out`. A confirmation that was interrupted while
-resuming could then start again from the old file. The recorded run did not use `--resume`: one
-process, started with `--out` and no `--resume`, did the screening and both confirmations. Its log has one
-start line for each, at 02:56:45 and 02:57:17 UTC, after screening began at 02:51:15. In
-`evidence.json` both confirmations are complete, with 101 samples in each arm, and the named statement
-of each session ran 106 times, which is 5 warm-ups and 101 pairs. The file alone cannot show
-that no earlier confirmation was interrupted. The log does so for this run.
+resuming could then start again from the old file, and two processes could resume one file at once.
+There is no sign that this affected the recorded run. It was started once, with `--out` and without
+`--resume`:
+
+- `evidence.log` shows one sequence, with screening from 02:51:15 and one start for each confirmation, at
+  02:56:45 and 02:57:17 UTC. Its idle CPU figures are the ones in `evidence.json`.
+- In `evidence.json` both confirmations are complete, with 101 samples in each arm. The named statement
+  of each session ran 106 times, which is 5 warm-ups and 101 pairs.
+
+This is the builder's record. The log was committed after the run, and neither file can prove that no
+other run took place.
 
 ## Limits
 
@@ -155,6 +173,8 @@ that no earlier confirmation was interrupted. The log does so for this run.
   refused, but a forged statement that returns plausible rows would not be detected. This is why
   unmanaged names are never eligible.
 - Only PostgreSQL 18 and `pg` 8.23.1 over a direct connection were measured. No pooler was tested.
+- **The benchmark is not hardened against deliberate misuse.** Edited checkpoint files, file system
+  tricks, clock changes, and concurrent use that the lock does not refuse are left to the integration review.
 
 ## Gates for integration review
 

@@ -110,12 +110,13 @@ index 7cd066ad2..de8c33656 100644
  			const authority = await resolveAuthority(
 diff --git a/packages/query-postgres/tests/catalog-prepared-checkpoint.ts b/packages/query-postgres/tests/catalog-prepared-checkpoint.ts
 new file mode 100644
-index 000000000..444cea801
+index 000000000..26845cd0e
 --- /dev/null
 +++ b/packages/query-postgres/tests/catalog-prepared-checkpoint.ts
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,101 @@
 +// The saved state of one comparison. No database here.
-+import { writeFileSync } from "node:fs";
++import { Database } from "bun:sqlite";
++import { existsSync, readFileSync, writeFileSync } from "node:fs";
 +
 +export interface Result {
 +	workload: string;
@@ -132,12 +133,45 @@ index 000000000..444cea801
 +	[phase: string]: unknown;
 +}
 +
++// One process for each file. SQLite holds this lock as an advisory lock of the operating
++// system, so it ends with its process, also when that is killed. The lock file itself
++// stays behind and means nothing. A collected handle would release the lock, so keep it.
++const locks: Database[] = [];
++function lock(file: string) {
++	const handle = new Database(`${file}.lock`);
++	try {
++		handle.run("BEGIN EXCLUSIVE");
++	} catch (error) {
++		handle.close();
++		if ((error as { code?: string }).code !== "SQLITE_BUSY") throw error;
++		throw Error(`${file} is in use by another benchmark process`, { cause: error });
++	}
++	locks.push(handle);
++}
++
 +// A resumed run continues in the file it resumes. Saving anywhere else would leave a
 +// started confirmation looking pending there, and a later run could repeat it.
-+export function checkpointFile({ resume, out }: { resume?: string; out?: string }) {
++// The lock comes before the first read and is held until the process ends.
++export function openCheckpoint(options: { resume?: string; out?: string; smoke: boolean }): {
++	file?: string;
++	state?: State;
++} {
++	const { resume, out, smoke } = options;
++	if (resume === "" || out === "") throw Error("--resume and --out need a file name");
 +	if (resume !== undefined && out !== undefined)
 +		throw Error("--resume saves to the file it resumes and takes no --out");
-+	return resume ?? out;
++	if (resume !== undefined && smoke)
++		throw Error("--resume continues a timed run and takes no --smoke");
++	const file = resume ?? out;
++	if (file === undefined) return {};
++	lock(file);
++	if (resume === undefined) {
++		if (existsSync(file)) throw Error(`${file} already holds a run, and --out starts a new one`);
++		return { file };
++	}
++	const state: State = JSON.parse(readFileSync(file, "utf8"));
++	if (state.verdict === "SMOKE") throw Error(`${file} is from a smoke run and cannot be resumed`);
++	return { file, state };
 +}
 +
 +// Every finished step reaches the file before the next one starts.
@@ -490,28 +524,28 @@ index 000000000..e398a0433
 +}
 diff --git a/packages/query-postgres/tests/catalog-prepared.bench.ts b/packages/query-postgres/tests/catalog-prepared.bench.ts
 new file mode 100644
-index 000000000..ac0fb4f3e
+index 000000000..83a76b47b
 --- /dev/null
 +++ b/packages/query-postgres/tests/catalog-prepared.bench.ts
-@@ -0,0 +1,686 @@
+@@ -0,0 +1,684 @@
 +/**
 + * Whole-operation cost of naming the catalog statement, against the unchanged path.
 + * bun packages/query-postgres/tests/catalog-prepared.bench.ts [--smoke] [--wait-minutes N] [--out FILE]
 + * Needs ROLEBOOK_POSTGRES_TEST_URL and ROLEBOOK_QUERY_READER_URL on a disposable PostgreSQL 18.
 + * Both arms share one physical session. The rules are in catalog-prepared-plan.ts.
 + * --resume FILE continues in that file, with the confirmations that a busy host left pending.
-+ * It takes no --out. A confirmation that already started is never repeated.
++ * It takes no --out or --smoke. A confirmation that already started is never repeated.
++ * --out FILE has to be a new file. One process at a time may use a file.
 + * --memory-only repeats the memory phase alone, for a reader that may see server memory.
 + * A smoke run checks the harness with two pairs and withholds every timing.
 + */
 +import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
 +import { execFileSync } from "node:child_process";
-+import { readFileSync } from "node:fs";
 +import { arch, cpus, platform, release, totalmem } from "node:os";
 +import { parseArgs } from "node:util";
 +import { Pool, type PoolClient } from "pg";
 +import { quote } from "../src/sql.js";
-+import { checkpointFile, confirmPending, save, type State } from "./catalog-prepared-checkpoint.js";
++import { confirmPending, openCheckpoint, save, type State } from "./catalog-prepared-checkpoint.js";
 +import {
 +	type Call,
 +	context,
@@ -555,7 +589,7 @@ index 000000000..ac0fb4f3e
 +		schema: { type: "string" },
 +	},
 +});
-+const file = checkpointFile(args);
++const { file, state: resumed } = openCheckpoint(args);
 +const url = process.env.ROLEBOOK_POSTGRES_TEST_URL?.trim();
 +const readerUrl = process.env.ROLEBOOK_QUERY_READER_URL?.trim();
 +ok(url && readerUrl, "Both PostgreSQL test URLs are required");
@@ -1163,9 +1197,7 @@ index 000000000..ac0fb4f3e
 +		await prepare(schema, owner);
 +		if (args["memory-only"]) console.log(JSON.stringify(memoryByArm(schema), null, 2));
 +		else {
-+			const state: State = args.resume
-+				? JSON.parse(readFileSync(args.resume, "utf8"))
-+				: await screen(schema);
++			const state = resumed ?? (await screen(schema));
 +			await confirm(state, schema);
 +			if (!state.results.some((r) => r.outcome === "confirm") && !state.planChoice)
 +				state.planChoice = await planChoice(schema, owner);
@@ -1182,10 +1214,10 @@ index 000000000..ac0fb4f3e
 +}
 diff --git a/packages/query-postgres/tests/catalog-prepared.test.ts b/packages/query-postgres/tests/catalog-prepared.test.ts
 new file mode 100644
-index 000000000..dedf6af16
+index 000000000..db3ecaa5d
 --- /dev/null
 +++ b/packages/query-postgres/tests/catalog-prepared.test.ts
-@@ -0,0 +1,863 @@
+@@ -0,0 +1,940 @@
 +import { expect, test } from "bun:test";
 +import { createHash } from "node:crypto";
 +import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -1201,7 +1233,7 @@ index 000000000..dedf6af16
 +import * as entry from "../src/index.js";
 +import { registerQuerySource } from "../src/index.js";
 +import { quote } from "../src/sql.js";
-+import { checkpointFile, confirmPending, save, type State } from "./catalog-prepared-checkpoint.js";
++import { save } from "./catalog-prepared-checkpoint.js";
 +import {
 +	type Call,
 +	context,
@@ -1344,61 +1376,138 @@ index 000000000..dedf6af16
 +	expect(Object.keys(entry).sort()).toEqual(["ListError", "registerQuerySource"]);
 +});
 +
-+test("an interrupted confirmation stays unrun when its file is resumed, and never starts again", async () => {
++// Real processes, because the lock and the interruption are about processes. A child
++// prints each attempt with the marker it finds on disk, and can stop at a step until killed.
++function resume(file: string, hold: "ready" | "sample" | "never" = "never") {
++	const script = `
++import { readFileSync } from "node:fs";
++import { confirmPending, openCheckpoint, save } from "./catalog-prepared-checkpoint.ts";
++const { file, state } = openCheckpoint({ resume: ${JSON.stringify(file)}, smoke: false });
++const hold = async (step) => {
++	if (step !== "${hold}") return;
++	Bun.gc(true);
++	console.log("holding");
++	await new Promise(() => setInterval(() => {}, 1000));
++};
++await confirmPending(
++	state.results,
++	() => save(file, state, "schema", false),
++	async () => (await hold("ready"), true),
++	async ({ workload }) => {
++		const saved = JSON.parse(readFileSync(file, "utf8")).results;
++		console.log(workload, saved.find((r) => r.workload === workload).confirmation);
++		await hold("sample");
++		return { outcome: "pass" };
++	},
++);`;
++	return Bun.spawn([process.execPath, "-e", script], {
++		cwd: import.meta.dir,
++		stdout: "pipe",
++		stderr: "pipe",
++	});
++}
++type Child = ReturnType<typeof resume>;
++async function finished(child: Child) {
++	const [output, error, exit] = await Promise.all([
++		new Response(child.stdout).text(),
++		new Response(child.stderr).text(),
++		child.exited,
++	]);
++	return { attempts: output.split("\n").filter(Boolean), error, exit };
++}
++// Kill the child once it holds, and return what it printed until then.
++async function killed(child: Child, meanwhile = async () => {}) {
++	let output = "";
++	const decoder = new TextDecoder();
++	try {
++		for await (const chunk of child.stdout) {
++			output += decoder.decode(chunk, { stream: true });
++			if (!output.includes("holding\n")) continue;
++			await meanwhile();
++			break;
++		}
++	} finally {
++		child.kill("SIGKILL");
++	}
++	await child.exited;
++	expect(child.signalCode).toBe("SIGKILL");
++	return output.split("\n").filter(Boolean);
++}
++// The benchmark itself. It refuses these before it needs a database.
++const benchmark = (...options: string[]) =>
++	finished(
++		Bun.spawn([process.execPath, "catalog-prepared.bench.ts", ...options], {
++			cwd: import.meta.dir,
++			stdout: "pipe",
++			stderr: "pipe",
++		}),
++	);
++async function withCheckpoint(work: (file: string) => Promise<void>, smoke = false) {
 +	const directory = mkdtempSync(join(tmpdir(), "catalog-prepared-"));
 +	try {
 +		const file = join(directory, "run.json");
-+		const read = (): State => JSON.parse(readFileSync(file, "utf8"));
 +		const pending = (workload: string) => ({ workload, target: true, outcome: "confirm" });
++		const results = [pending("first"), pending("second")];
 +		save(
-+			checkpointFile({ out: file }),
-+			{
-+				verdict: "PENDING",
-+				idleCpuBeforeStart: {},
-+				results: [pending("first"), pending("second")],
-+				work: [],
-+				planChoice: [],
-+			},
++			file,
++			{ verdict: "PENDING", idleCpuBeforeStart: {}, results, work: [], planChoice: [] },
 +			"schema",
-+			false,
++			smoke,
 +		);
-+		const attempts: unknown[] = [];
-+		const resume = async (interrupt: boolean) => {
-+			const state = read();
-+			await confirmPending(
-+				state.results,
-+				() => save(checkpointFile({ resume: file }), state, "schema", false),
-+				async () => true,
-+				async ({ workload }) => {
-+					// The marker has to be on disk before the first sample.
-+					attempts.push([
-+						workload,
-+						read().results.find((r) => r.workload === workload)?.confirmation,
-+					]);
-+					if (interrupt) throw Error("interrupted");
-+					return { outcome: "pass" };
-+				},
-+			);
-+		};
-+		await expect(resume(true)).rejects.toThrow("interrupted");
-+		await resume(false);
-+		await resume(false);
-+		expect(attempts).toEqual([
-+			["first", "started"],
-+			["second", "started"],
-+		]);
-+		expect(read()).toMatchObject({
++		await work(file);
++	} finally {
++		rmSync(directory, { recursive: true });
++	}
++}
++
++test("a killed confirmation stays unrun when its file is resumed, and never starts again", async () => {
++	await withCheckpoint(async (file) => {
++		expect(await killed(resume(file, "sample"))).toEqual(["first started", "holding"]);
++		expect(await finished(resume(file))).toMatchObject({ attempts: ["second started"], exit: 0 });
++		expect(await finished(resume(file))).toMatchObject({ attempts: [], exit: 0 });
++		expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
 +			verdict: "INCONCLUSIVE",
 +			results: [
 +				{ outcome: "unrun", confirmation: "started" },
 +				{ outcome: "pass", confirmation: { outcome: "pass" } },
 +			],
 +		});
-+		for (const out of [file, join(directory, "other.json")])
-+			expect(() => checkpointFile({ resume: file, out })).toThrow("takes no --out");
-+	} finally {
-+		rmSync(directory, { recursive: true });
-+	}
++	});
++});
++
++test("a second process is refused until the first one ends, even by a kill", async () => {
++	await withCheckpoint(async (file) => {
++		const before = readFileSync(file, "utf8");
++		// The holder has read the file and not marked anything yet.
++		await killed(resume(file, "ready"), async () => {
++			const competitor = await finished(resume(file));
++			expect(competitor.attempts).toEqual([]);
++			expect(competitor.exit).not.toBe(0);
++			expect(competitor.error).toContain("is in use by another benchmark process");
++			expect((await benchmark("--resume", file)).error).toContain("is in use by another");
++		});
++		expect(readFileSync(file, "utf8")).toBe(before);
++		expect((await finished(resume(file))).attempts).toEqual(["first started", "second started"]);
++		expect(JSON.parse(readFileSync(file, "utf8")).verdict).toBe("GO");
++	});
++});
++
++test("the benchmark refuses options that could mix up two runs, and leaves the file alone", async () => {
++	const refused = async (file: string, message: string, ...options: string[]) => {
++		const before = readFileSync(file, "utf8");
++		const { error, exit } = await benchmark(...options);
++		expect(error).toContain(message);
++		expect(exit).not.toBe(0);
++		expect(readFileSync(file, "utf8")).toBe(before);
++	};
++	await withCheckpoint(async (file) => {
++		await refused(file, "takes no --smoke", "--smoke", "--resume", file);
++		await refused(file, "takes no --out", "--resume", file, "--out", `${file}.other`);
++		await refused(file, "need a file name", "--resume", "");
++		await refused(file, "need a file name", "--out", "");
++		await refused(file, "already holds a run", "--out", file);
++	});
++	await withCheckpoint((file) => refused(file, "is from a smoke run", "--resume", file), true);
 +});
 +
 +test("the comparison accepts, confirms, stops or stays inconclusive by the fixed rules", () => {

@@ -16,7 +16,7 @@ import { join, resolve } from "node:path";
 const ROOT = resolve(import.meta.dir, "../..");
 const PATCH = join(import.meta.dir, "prepared-catalog.patch");
 /** Update this together with the patch. A skipped test fails the run. */
-const TESTS = 18;
+const TESTS = 20;
 
 const bench = process.argv[2] === "--bench" ? process.argv.slice(3) : undefined;
 const work = mkdtempSync(join(tmpdir(), "rolebook-206-"));
