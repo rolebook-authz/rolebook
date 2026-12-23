@@ -51,7 +51,9 @@ interface QueryOptions {
 }
 ```
 
-Use a trusted `pg.Pool` dedicated to a SELECT role. No caller transaction is accepted. Supply
+Use a trusted `pg.Pool` dedicated to a SELECT role. Its clients must provide `getTransactionStatus()`,
+which [`@neondatabase/serverless` does not](/docs/sharing-postgres/managed-postgres#drivers).
+No caller transaction is accepted. Supply
 exactly 32 random server key bytes for cursor encryption. The default `scanBudget` is 10,000,
 with an allowed integer range of 1–1,000,000. Only the pool and resolver are retained by
 reference. Supply plain records and dense arrays of own enumerable data properties.
