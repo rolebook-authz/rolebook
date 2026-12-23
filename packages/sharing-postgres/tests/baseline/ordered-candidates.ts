@@ -15,6 +15,7 @@
 import { types } from "node:util";
 import { MAX_OPAQUE_ID_LENGTH } from "@rolebook/sharing";
 import { storageInheriting } from "../../src/inherited-flat-refusal.js";
+import { boundAdapter } from "../../src/membership-bridge.js";
 import { listCandidatesInTransaction, utf16UnitCountSql } from "../../src/reads.js";
 import type { ParameterizedSqlExecutor, SqlRow, SqlValue } from "../../src/sql.js";
 import type { PostgresAdapterContext } from "../../src/statements.js";
@@ -595,7 +596,10 @@ const LEGACY_UNION_BINDS = 7;
  * row (a relation drifted since the proof) sends the legacy union after all, with the same binds.
  *
  * Eligibility is settled before the call. `inherited` needs `input.hierarchy`, which is ineligible
- * by itself, and principals expand exactly when the adapter has a `groupGraph`.
+ * by itself, and principals expand exactly when the adapter has a `groupGraph`. The hints are the
+ * exception: production captures them after expansion, so the swap also needs the hint bind it
+ * sends to be empty. A bound adapter outside a strict page goes straight to production, which
+ * accepts only the bound transaction itself there, never an executor wrapped around it.
  */
 export async function listOrderedCandidatesInTransaction(
 	context: PostgresAdapterContext,
@@ -606,14 +610,22 @@ export async function listOrderedCandidatesInTransaction(
 	proof?: OrderedCandidateProof,
 ): ReturnType<typeof listCandidatesInTransaction> {
 	const expandedPrincipals = context.options.groupGraph !== undefined;
-	const relations = isOrderedCandidateEligible(context, input, keys, false, expandedPrincipals)
-		? validOrderedCandidateRelations(proof)
-		: null;
+	const relations =
+		(strictPage || !boundAdapter(context)) &&
+		isOrderedCandidateEligible(context, input, keys, false, expandedPrincipals)
+			? validOrderedCandidateRelations(proof)
+			: null;
 	if (relations === null) return listCandidatesInTransaction(context, input, keys, strictPage, sql);
 	const ordered = orderedCandidateSql({ ...context, relations });
 	const swapping = {
 		async query(text: string, values?: readonly SqlValue[]) {
-			if (values?.length !== LEGACY_UNION_BINDS || !text.startsWith(LEGACY_UNION_PREFIX))
+			const hints = values?.[4];
+			if (
+				values?.length !== LEGACY_UNION_BINDS ||
+				!text.startsWith(LEGACY_UNION_PREFIX) ||
+				!Array.isArray(hints) ||
+				hints.length > 0
+			)
 				return sql.query(text, values);
 			const result = await sql.query(ordered, values);
 			return result.rows.some((row) => row.resource_id === null) ? sql.query(text, values) : result;

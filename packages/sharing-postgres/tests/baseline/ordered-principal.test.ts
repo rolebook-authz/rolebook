@@ -9,8 +9,12 @@ import {
 	generateListingCursorKey,
 	type TenantIdentityAdapter,
 } from "@rolebook/sharing";
-import { createConsistentPageRunner } from "@rolebook/sharing/internal/transaction-runtime";
+import {
+	createConsistentPageRunner,
+	membershipBridgeV1,
+} from "@rolebook/sharing/internal/transaction-runtime";
 import { Pool, type PoolClient } from "pg";
+import { getPostgresAdapterAuthority } from "../../src/adapter.js";
 import {
 	capturePostgresPageIdentity,
 	postgresPageBackend,
@@ -22,6 +26,7 @@ import {
 	type PostgresResourceDescriptor,
 } from "../../src/index.js";
 import { claimStorage, registerStorageClaim } from "../../src/inherited-flat-refusal.js";
+import { withBoundSerializableRetry } from "../../src/membership-bridge.js";
 import { createPgExecutor } from "../../src/pg-executor.js";
 import type { ParameterizedSqlExecutor, SqlValue } from "../../src/sql.js";
 import { createAdapterContext, type PostgresAdapterContext } from "../../src/statements.js";
@@ -1058,6 +1063,26 @@ describe("ordered candidate eligibility", () => {
 		expect(proved.some(({ sql }) => sql === orderedAppSql)).toBe(false);
 	});
 
+	test("a hint that arrives while principals expand keeps the legacy statement", async () => {
+		const resourceIds: string[] = [];
+		const { sql, statements } = recording(async () => {
+			// The first statement is the expansion's graph check, before the hints are captured.
+			if (resourceIds.length === 0) resourceIds.push("proj_7");
+			return { rows: [], rowCount: 0 };
+		});
+		await listOrderedCandidatesInTransaction(
+			context,
+			listInput({ resourceIds }),
+			undefined,
+			true,
+			sql,
+			PROVED,
+		);
+		expect(statements.length).toBeGreaterThan(1);
+		expect(statements.at(-1)).toEqual({ sql: legacy, values: binds({ 4: ["proj_7"] }), rows: 0 });
+		expect(statements.some((statement) => statement.sql === orderedAppSql)).toBe(false);
+	});
+
 	test("principals expanded through a team graph ignore a proof", async () => {
 		const on = contextFor("app", {
 			groupGraph: {
@@ -1129,7 +1154,7 @@ afterAll(async () => {
 	await Promise.all([...open].map((dispose) => dispose()));
 }, CASE_TIMEOUT);
 
-async function prepare(extraGroups = 0) {
+async function prepare(extraGroups = 0, expiredPrefix = true) {
 	const schema = `rbop_${crypto.randomUUID().replaceAll("-", "")}`;
 	const pool = new Pool({
 		connectionString: postgresTestUrl,
@@ -1147,7 +1172,7 @@ async function prepare(extraGroups = 0) {
 		}
 	};
 	open.add(dispose);
-	const seed: FlatSeed = await seedFlat(pool, { schema, expiredPrefix: true, extraGroups });
+	const seed: FlatSeed = await seedFlat(pool, { schema, expiredPrefix, extraGroups });
 	const context = contextFor(schema);
 	const { accepted } = await proveOrderedCandidatePlan(poolExecutor(pool), context);
 	const counter = countingPoolSource(pool);
@@ -1256,6 +1281,39 @@ async function prepare(extraGroups = 0) {
 		};
 	};
 	return { schema, pool, seed, context, accepted, counter, listing, dispose };
+}
+
+/** The fixture's adapter with a membership kit attached, so production accepts only its own transaction. */
+function boundContext(fixture: Pick<Fixture, "pool" | "schema">): PostgresAdapterContext {
+	const refuse = async () => {
+		throw new Error("no identity is resolved here");
+	};
+	const executor = createPgExecutor(fixture.pool);
+	const resource = { ...flatDescriptor(fixture.schema) };
+	const identity = { resolvePrincipal: refuse, matchesInvitationRecipient: refuse };
+	const pageIdentity = {
+		source: identity,
+		resolver: { resolveQueryPrincipalInTransaction: refuse },
+	};
+	const fence = async () => true as const;
+	const adapter = createPostgresSharingAdapter({
+		executor,
+		resource,
+		pageIdentity,
+		lockEligibleSubjects: fence,
+	});
+	membershipBridgeV1.attachAdapter(adapter, {
+		protocol: membershipBridgeV1.protocol,
+		dialect: "postgres",
+		executor,
+		context: resource,
+		pageIdentity,
+		identity,
+		fence,
+		kitToken: membershipBridgeV1.createKitToken(),
+		dispatch: { begin: () => undefined },
+	});
+	return getPostgresAdapterAuthority(adapter);
 }
 
 type Fixture = Awaited<ReturnType<typeof prepare>>;
@@ -1662,6 +1720,36 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 					rows: 26,
 				});
 			});
+		},
+		CASE_TIMEOUT,
+	);
+
+	test(
+		"a bound adapter outside a strict page gets its own transaction, not a wrapper",
+		async () => {
+			const fixture = await main();
+			const bound = boundContext(fixture);
+			// Production checks the transaction first (STALE_FRAME for a wrapper), then the invocation,
+			// which this test never opens. So this refusal shows it was given the transaction itself.
+			await expect(
+				withBoundSerializableRetry(bound, (transaction) =>
+					listOrderedCandidatesInTransaction(
+						bound,
+						listInput(),
+						undefined,
+						false,
+						transaction,
+						PROVED,
+					),
+				),
+			).rejects.toMatchObject({ code: "NO_INVOCATION" });
+			// A strict page is verified by its own session, so a proof still applies there.
+			const { sql, statements } = recording(async (text) => {
+				expect(text).not.toBe(legacyUnionSql(fixture.schema));
+				return { rows: [], rowCount: 0 };
+			});
+			await listOrderedCandidatesInTransaction(bound, listInput(), undefined, true, sql, PROVED);
+			expect(statements.at(-1)?.sql).toBe(orderedSqlFor(bound, TEST_RELATIONS));
 		},
 		CASE_TIMEOUT,
 	);
@@ -2571,16 +2659,22 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 		CASE_TIMEOUT,
 	);
 
-	for (const extraGroups of [15, 63])
+	// A listing page has two seconds. With 65 principals, scanning the expired prefix in one page can
+	// miss that on a slow server, so 63 groups list without the prefix here. The next test takes 65
+	// principals across it, below the page deadline.
+	for (const { extraGroups, expiredPrefix, requests } of [
+		{ extraGroups: 15, expiredPrefix: true, requests: 3 },
+		{ extraGroups: 63, expiredPrefix: false, requests: 2 },
+	])
 		test(
 			`${extraGroups} more groups: the first 50 grants and requests are the same`,
 			async () => {
-				const fixture = await prepare(extraGroups);
+				const fixture = await prepare(extraGroups, expiredPrefix);
 				try {
 					const legacy = fixture.listing("legacy");
 					const ordered = fixture.listing("ordered");
 					const expected = await walk(() => legacy, 25, 50);
-					expect(expected.ids).toEqual(fixture.seed.expectedGrants.slice(0, 50));
+					expect(expected).toEqual({ ids: fixture.seed.expectedGrants.slice(0, 50), requests });
 					expect(await walk(() => ordered, 25, 50)).toEqual(expected);
 					expect(ordered.ran.ordered > 0).toBe(fixture.accepted);
 				} finally {
@@ -2589,6 +2683,59 @@ VALUES ($1, $2, 'user', 'alice', 'viewer', $3::timestamptz, 'user', 'sys')`,
 			},
 			CASE_TIMEOUT,
 		);
+
+	test(
+		"65 principals read the same candidates across the expired prefix",
+		async () => {
+			const fixture = await prepare(63);
+			try {
+				const principals = [FLAT_ACTOR, ...fixture.seed.groups];
+				expect(principals).toHaveLength(65);
+				await rolledBack(fixture, async (_client, own) => {
+					const proof = await proveOrderedCandidatePlan(own, fixture.context);
+					expect(proof.accepted).toBe(fixture.accepted);
+					const legacySql = legacyUnionSql(fixture.schema);
+					const provedSql = proof.relations
+						? orderedSqlFor(fixture.context, proof.relations)
+						: legacySql;
+					/** Follow candidate cursors from the first row to 50 rows past the prefix. */
+					const scan = async (statement: string, use?: OrderedCandidateProof) => {
+						const pages = [];
+						let cursor: string | undefined;
+						for (let read = 0; read < 3050; read += 200) {
+							const { sql, statements } = recording(own.query);
+							const page = await listOrderedCandidatesInTransaction(
+								fixture.context,
+								listInput({
+									principals,
+									limit: Math.min(200, 3050 - read),
+									...(cursor === undefined ? {} : { cursor }),
+								}),
+								undefined,
+								true,
+								sql,
+								use,
+							);
+							expect(statements.at(-1)?.sql).toBe(statement);
+							expect(page.exhausted).toBe(false);
+							pages.push(page);
+							cursor = page.nextCursor;
+						}
+						return pages;
+					};
+					const expected = await scan(legacySql);
+					expect(await scan(provedSql, proof)).toEqual(expected);
+					// Every expired row stays a candidate, then the first 50 grants follow.
+					expect(
+						expected.flatMap((page) => page.candidates.map((entry) => entry.resourceId)),
+					).toEqual([...flatAllIds().slice(0, 3000), ...fixture.seed.expectedGrants.slice(0, 50)]);
+				});
+			} finally {
+				await fixture.dispose();
+			}
+		},
+		CASE_TIMEOUT,
+	);
 
 	test(
 		"proving in every batch fails the driver-call stop check",
