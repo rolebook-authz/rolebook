@@ -724,6 +724,7 @@ async function enqueue(p: Proposal, pr: QueuePull) {
 	let cause: unknown;
 	// The entry this call created. Unknown after an unclear answer, so any entry must be adopted.
 	let submitted: string | undefined;
+	const clock = system.now() + queueTime;
 	try {
 		const answer = JSON.parse(
 			queueMutation(
@@ -743,7 +744,6 @@ async function enqueue(p: Proposal, pr: QueuePull) {
 		if (!(error instanceof SyntaxError) && !isAmbiguousQueueError(error)) throw error;
 		cause = error;
 	}
-	const clock = system.now() + queueTime;
 	const outcome = await reconcile(p, { cause });
 	return "queued" in outcome ? watch(p, outcome.queued, submitted, clock) : finish(p, outcome);
 }
@@ -770,10 +770,9 @@ function remember(p: Proposal, read: QueueRead | null, preSubmit = false) {
 	const ownPr =
 		pr &&
 		(p.id === undefined || pr.id === p.id) &&
-		pr.url === p.url &&
-		pr.repository?.nameWithOwner === p.target.repo &&
-		pr.isCrossRepository === false &&
-		pr.headRefOid === p.commit
+		(pr.url === p.url || (p.id !== undefined && pr.url === undefined)) &&
+		(pr.repository === undefined || pr.repository?.nameWithOwner === p.target.repo) &&
+		pr.isCrossRepository !== true
 			? pr
 			: undefined;
 	if (ownPr?.mergeQueueEntry) {

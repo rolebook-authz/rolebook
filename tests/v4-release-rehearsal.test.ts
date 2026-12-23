@@ -4245,6 +4245,108 @@ test("partial enqueue evidence stays unanchored and lifecycle evidence survives 
 			};
 		}),
 	).toBe(merged);
+
+	// The 135-minute queue clock starts before the enqueue command runs, not after it returns.
+	for (const answer of ["ok", "drop"] as const) {
+		for (const atMs of [minutes(135), minutes(135) + 10_000]) {
+			await expect(
+				submitRecord(() => {
+					host.builds = 1000;
+					host.onEnqueue = () => {
+						const { id, enqueuedAt } = host.enqueue();
+						host.time += 30_000;
+						if (answer === "ok")
+							return { data: { enqueuePullRequest: { mergeQueueEntry: { id, enqueuedAt } } } };
+						throw cmdErr({ status: 1, stderr: lost.transport });
+					};
+					host.respond = (read) => {
+						if (host.time < minutes(134) + 40_000) return read;
+						if (host.time < atMs)
+							return {
+								...read,
+								mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+								pullRequest: {
+									...read.pullRequest,
+									isInMergeQueue: false,
+									mergeQueueEntry: null,
+									timelineItems: { nodes: [] },
+								},
+							};
+						return {
+							...read,
+							pullRequest: {
+								...read.pullRequest,
+								mergeQueueEntry: {
+									...read.pullRequest.mergeQueueEntry,
+									baseCommit: { oid: outside },
+								},
+							},
+						};
+					};
+				}),
+			).rejects.toThrow(
+				`Still queued at ${recordUrl}. It may still merge. Keep the hold and resume.`,
+			);
+			expect(dequeues()).toBe(0);
+		}
+	}
+
+	// Pre-submission removal events stay recorded for the pinned PR even on a stale or missing head.
+	for (const badHead of [outside, undefined]) {
+		for (const answer of ["null", "drop"] as const) {
+			expect(
+				await submitRecord(() => {
+					host.time = minutes(5);
+					host.authorize = false;
+					host.beforeRead = (n) => {
+						if (n === 2) host.holdValue = pair;
+						if (n === 5) host.land();
+					};
+					host.onEnqueue = () => {
+						if (answer === "null")
+							return {
+								data: { enqueuePullRequest: { mergeQueueEntry: { id: null, enqueuedAt: null } } },
+							};
+						throw cmdErr({ status: 1, stderr: lost.transport });
+					};
+					host.respond = (read, n) => {
+						if (n === 2)
+							return {
+								...read,
+								pullRequest: {
+									...read.pullRequest,
+									isMergeQueueEnabled: false,
+									headRefOid: badHead,
+									timelineItems: {
+										nodes: [{ createdAt: "1970-01-01T00:04:00Z", reason: "manual" }],
+									},
+								},
+							};
+						if (n === 3)
+							return {
+								...read,
+								pullRequest: { ...read.pullRequest, timelineItems: { nodes: [] } },
+							};
+						if (n === 4)
+							return {
+								...read,
+								mergeQueue: { entries: { totalCount: 0, nodes: [] } },
+								pullRequest: {
+									...read.pullRequest,
+									isInMergeQueue: false,
+									mergeQueueEntry: null,
+									timelineItems: {
+										nodes: [{ createdAt: "1970-01-01T00:04:00Z", reason: "manual" }],
+									},
+								},
+							};
+						return read;
+					};
+				}),
+			).toBe(merged);
+			expect(enqueues()).toBe(1);
+		}
+	}
 });
 
 test("a queued record is watched through problems that do not change what lands", async () => {
