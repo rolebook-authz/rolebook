@@ -12,14 +12,14 @@ The SDK package names are `rolebook`; GitHub URLs and the Go module path use
 
 `Publish SDKs` is a manual workflow on `main`. Its small entry file calls the local
 `./.github/workflows/sdk-release.yml` implementation from the dispatched commit; the source to
-package is a full immutable commit SHA already merged into `qa`. Both workflow files must be
+package is a full immutable commit SHA already merged into `main`. Both workflow files must be
 merged before the first dispatch. The implementation and its tests live with the SDKs.
 
 1. Choose the release version. This initial workflow releases all three together at a stable `0.x.y`
    version; Python's `pyproject.toml` and Rust's `Cargo.toml` (and lockfile) must agree. Major versions
    require a separate Go module-path/versioning design before this workflow accepts them.
-2. Merge the release preparation PR into `qa` after its affected CI checks pass. Record its full
-   commit SHA. The workflow rejects source outside `qa` history.
+2. Merge the release preparation PR into `main` after its affected CI checks pass. Record its full
+   commit SHA. The workflow rejects source outside `main` history.
 3. Run **Actions → Publish SDKs → Run workflow** on `main`, supply the SHA and version, and leave
    `publish` unchecked. This builds and verifies the wheel, source distribution, Go module and Rust
    crate, then uploads the `sdk-release-<run>-<attempt>` artifact for inspection. It creates no tags
@@ -43,6 +43,13 @@ fails, inspect the retained draft. An operator can delete an **unpublished draft
 same commit/version; matching lightweight tags are reused. Do not delete or retag published
 versions to repair them: create a new version. A failed publish can leave version tags visible to
 repository readers even while its release remains a draft.
+
+SDK releases never become GitHub's `Latest` release. The workflow sends `"make_latest": "false"`
+when it creates the draft and when it publishes. The current validator accepts only stable `0.x.y`,
+and future `1.0` releases should keep that setting because `Latest` belongs to the
+[npm wave releases](../docs/RELEASING.md#github-releases). Before SDK `1.0`, revisit the tag
+names: Dependabot matches releases with `/(?:[^0-9\.]|\A)<ver>\z/`, so `sdk/v1.0.0` would also match
+an npm package at `1.0.0`.
 
 The automatic `GITHUB_TOKEN` provides publication access; no repository secrets are required.
 Organization rules must permit that token to create release tags and releases. No package is
@@ -96,6 +103,8 @@ listing. This SDK currently requires Rust 1.96 or later.
 ## Source references
 
 - [GitHub manual workflow dispatch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch)
+- [GitHub release API and `make_latest`](https://docs.github.com/en/rest/releases/releases#create-a-release)
+- [Dependabot release matching](https://github.com/dependabot/dependabot-core/blob/main/common/lib/dependabot/metadata_finders/base/release_finder.rb)
 - [Go private modules](https://go.dev/ref/mod#private-modules)
 - [Go module repository tags](https://go.dev/doc/modules/managing-source)
 - [pip Git dependencies and subdirectories](https://pip.pypa.io/en/stable/topics/vcs-support/)

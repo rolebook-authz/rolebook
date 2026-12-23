@@ -18,6 +18,7 @@
 	"type": "module",
 	"sideEffects": false,
 	"license": "Apache-2.0",
+	"funding": "https://rolebook.dev/sponsors",
 	"bin": {
 		"rolebook": "./dist/bin.js"
 	},

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import inventory from "../../.github/ci/release-inventory.json";
+import { SQLITE_2_FLOORS } from "../../packages/cli/src/recipes";
 import manifest from "../../skills/manifest.json";
 import { readmeProblems } from "./readme";
 
@@ -33,6 +34,27 @@ export function installationProblems(text: string, releases: readonly Release[])
 		expected.delete(name);
 	}
 	for (const name of expected.keys()) errors.push(`Missing installation row for ${name}`);
+	return errors;
+}
+
+export function sqliteProblems(text: string): string[] {
+	const errors: string[] = [];
+	// Minimum versions are historical compatibility facts, not latest pins.
+	const section = text.split("\n### SQLite compatibility\n")[1]?.split("\n#")[0] ?? "";
+	const releases = new Map(Object.entries(SQLITE_2_FLOORS));
+	for (const [, version, name] of section.matchAll(
+		/^\|[ \t]*([^|\n]+)\|[ \t]*`(@rolebook\/[\w-]+)`[ \t]*\|/gm,
+	)) {
+		if (!name || !version) continue;
+		if (releases.get(name) !== `^${version.trim()}`)
+			errors.push(`Incorrect or duplicate SQLite minimum for ${name}`);
+		releases.delete(name);
+	}
+	for (const name of releases.keys()) errors.push(`Missing SQLite minimum for ${name}`);
+	const major = manifest.requirements["sharing-sqlite"].range.match(/\d+/)?.[0];
+	const mentions = [...text.matchAll(/`@rolebook\/sharing-sqlite`\s+(\d+)\.x/g)];
+	if (!mentions.length || mentions.some(([, value]) => value !== major))
+		errors.push("Installation SQLite major differs from skills");
 	return errors;
 }
 
@@ -74,7 +96,9 @@ export function pluginProblems(plugin: Record<string, unknown>): string[] {
 }
 
 export function sourceProblems(): string[] {
-	const errors = installationProblems(read("docs/site/installation.mdx"), packages);
+	const installation = read("docs/site/installation.mdx");
+	const errors = installationProblems(installation, packages);
+	errors.push(...sqliteProblems(installation));
 	errors.push(...readmeProblems(read("README.md")));
 	errors.push(...skillsProblems(read("docs/site/agents/skills/index.mdx")));
 	if (

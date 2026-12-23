@@ -471,7 +471,7 @@ using node:sqlite should use the [node:sqlite factory](#the-factory-form) for Ro
 Using a different SQLite library in the same process can leave a reader seeing stale data
 after another connection closes. Run different libraries in separate processes.
 
-Check the [companion versions](/docs/installation#choose-the-packages-you-need) before upgrading.
+Check the [companion versions](/docs/installation#sqlite-compatibility) before upgrading.
 
 Versions before 2.0.0 accepted the application's own connection object. That form is removed in 2.0.0: it throws
 `SqliteExecutorSourceError` when the executor is created, and nothing runs.
