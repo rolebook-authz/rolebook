@@ -125,7 +125,8 @@ To check this from a clean checkout of this commit:
 
 ```bash
 git fetch origin refs/pull/132/head # has the measured commit
-git apply --index experiments/rolebook-206/prepared-catalog.patch
+git apply experiments/rolebook-206/prepared-catalog.patch
+git add packages/query-postgres
 (
   cd packages/query-postgres
   git diff --cached --exit-code 5f71ad106 -- src/catalog.ts src/lease.ts \
