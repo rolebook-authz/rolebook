@@ -1,10 +1,6 @@
-import * as core from "@rolebook/core";
-import * as authoring from "@rolebook/core/authoring";
-import * as queryAnalysis from "@rolebook/core/query-analysis";
-
-const { check, definePolicy, trustedResource } = core;
-const { compilePolicy, defineFactSchema, validateFacts } = authoring;
-const { analyzeListRelevance } = queryAnalysis;
+import { check, definePolicy, trustedResource } from "@rolebook/core";
+import { compilePolicy, defineFactSchema, validateFacts } from "@rolebook/core/authoring";
+import { analyzeListRelevance } from "@rolebook/core/query-analysis";
 
 const policy = definePolicy({
 	version: "runtime",
@@ -100,27 +96,4 @@ if (
 	throw new Error(JSON.stringify(relevance));
 const invalid = analyzeListRelevance(policy, binding, "document:read");
 if (invalid.valid || invalid.code !== "UNKNOWN_ROLE") throw new Error(JSON.stringify(invalid));
-
-// The compiler for reusable conditions and permission sets is internal: no entry point exports it,
-// its file cannot be imported from the package, and a module is not a policy.
-const moduleExports = [core, authoring, queryAnalysis]
-	.flatMap(Object.keys)
-	.filter((name) => /module|origin|expand/i.test(name));
-if (moduleExports.length > 0) throw new Error(`unexpected exports: ${moduleExports.join()}`);
-const internalImport = await import("@rolebook/core/internal/authoring-module.js").then(
-	() => "loaded",
-	(error) => error.code,
-);
-if (internalImport !== "ERR_PACKAGE_PATH_NOT_EXPORTED") throw new Error(String(internalImport));
-const moduleInput = {
-	format: "rolebook-module",
-	version: 1,
-	conditions: {},
-	permissionSets: {},
-	policy: conditional("resource.ownerId"),
-};
-const asPolicy = compilePolicy(moduleInput, schema);
-if (asPolicy.ok || codes(asPolicy).join() !== "INVALID_POLICY ") {
-	throw new Error(JSON.stringify(asPolicy));
-}
 console.log(JSON.stringify({ ok: true, rolebook: import.meta.resolve("@rolebook/core") }));

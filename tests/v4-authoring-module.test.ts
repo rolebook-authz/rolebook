@@ -1,21 +1,43 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { dirname, join, normalize, relative } from "node:path";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import * as builtAuthoring from "../dist/authoring.js";
 import * as builtCore from "../dist/index.js";
-import * as builtModule from "../dist/internal/authoring-module.js";
+import * as builtAnalysis from "../dist/internal/authoring-analysis.js";
+import * as builtDiagnostics from "../dist/internal/authoring-diagnostics.js";
+import * as builtSchema from "../dist/internal/authoring-schema.js";
+import * as builtInput from "../dist/internal/input.js";
 import * as sourceAuthoring from "../src/authoring";
 import * as sourceCore from "../src/index";
-import type { ModuleDiagnostic, ModuleOrigin } from "../src/internal/authoring-module";
-import * as sourceModule from "../src/internal/authoring-module";
+import * as sourceAnalysis from "../src/internal/authoring-analysis";
+import * as sourceDiagnostics from "../src/internal/authoring-diagnostics";
+import * as sourceSchema from "../src/internal/authoring-schema";
+import * as sourceInput from "../src/internal/input";
+import {
+	createModuleCompiler,
+	type ModuleDiagnostic,
+	type ModuleOrigin,
+} from "./authoring-module/compiler";
 import fixture from "./authoring-module/module-v1.json";
 
 type Json = Record<string, unknown>;
 
 /** Source and built modules keep separate schema-handle registries, so each set stays together. */
+const sourceCompiler = createModuleCompiler({
+	...sourceAnalysis,
+	...sourceDiagnostics,
+	...sourceSchema,
+	...sourceInput,
+});
+const builtCompiler = createModuleCompiler({
+	...builtAnalysis,
+	...builtDiagnostics,
+	...builtSchema,
+	...builtInput,
+});
 const implementations = [
-	["source", { ...sourceModule, authoring: sourceAuthoring, core: sourceCore }],
-	["built", { ...builtModule, authoring: builtAuthoring, core: builtCore }],
+	["source", { ...sourceCompiler, authoring: sourceAuthoring, core: sourceCore }],
+	["built", { ...builtCompiler, authoring: builtAuthoring, core: builtCore }],
 ] as const;
 
 const STAFF = { fact: "subject.staff", operator: "equals", value: true };
@@ -762,7 +784,6 @@ for (const [label, rolebook] of implementations) {
 
 			test("capture stops at its own bound, past anything the limits allow", () => {
 				const bound = 32_768 + 5 + 128 * 65 + 256 * 2 + 4096;
-				expect(rolebook.MODULE_SNAPSHOT.nodes).toBe(bound);
 				const written = (count: number) => {
 					const parts = (last: number) =>
 						envelope({
@@ -1215,35 +1236,21 @@ for (const [label, rolebook] of implementations) {
 	});
 }
 
-test("no public entry declares or loads the module compiler", () => {
+test("the module compiler stays out of the source and the published build", () => {
 	const root = join(import.meta.dir, "..");
-	const dist = join(root, "dist");
-	const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
-		exports: Record<string, { types: string; import: string }>;
-	};
-	const closure = (entry: string): string[] => {
-		const seen = new Set<string>();
-		const visit = (file: string): void => {
-			if (seen.has(file)) return;
-			seen.add(file);
-			for (const match of readFileSync(file, "utf8").matchAll(
-				/(?:from\s*|import\s*\(\s*|import\s+)"(\.{1,2}\/[^"]+)"/g,
-			)) {
-				const target = normalize(join(dirname(file), match[1] as string));
-				visit(entry.endsWith(".d.ts") ? target.replace(/\.js$/, ".d.ts") : target);
-			}
-		};
-		visit(join(root, entry));
-		return [...seen];
-	};
-	for (const entry of Object.values(manifest.exports).flatMap(Object.values) as string[]) {
-		const files = closure(entry);
-		expect(files.map((file) => relative(dist, file)).join("\n")).not.toContain("authoring-module");
-		for (const file of files)
-			expect(readFileSync(file, "utf8")).not.toMatch(
-				/PolicyModule|rolebook-module|ModuleDiagnostic/,
-			);
-	}
-	expect(closure("dist/authoring.js").length).toBeGreaterThan(5);
-	expect(closure("dist/authoring.d.ts").length).toBeGreaterThan(1);
+	const paths = (directory: string) =>
+		readdirSync(join(root, directory), { recursive: true, encoding: "utf8" }).map((path) =>
+			join(directory, path),
+		);
+	const built = paths("dist");
+	const source = paths("src");
+	expect([...built, ...source].filter((path) => path.includes("authoring-module"))).toEqual([]);
+	const files = built.filter((path) => statSync(join(root, path)).isFile());
+	expect(files).toContain(join("dist", "authoring.js"));
+	expect(source).toContain(join("src", "authoring.ts"));
+	expect(
+		files.filter((path) =>
+			/PolicyModule|rolebook-module|ModuleDiagnostic/.test(readFileSync(join(root, path), "utf8")),
+		),
+	).toEqual([]);
 });

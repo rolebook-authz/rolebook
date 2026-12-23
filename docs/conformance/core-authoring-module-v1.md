@@ -1,17 +1,18 @@
 # Rolebook Authoring Module - v1 (`ROLEBOOK-182`)
 
 A module lets an author name a condition once and apply one rule to an ordered list of permissions.
-`compilePolicyModule(input, schema)` in `src/internal/authoring-module.ts` expands it into an ordinary
+`compilePolicyModule(input, schema)` in `tests/authoring-module/compiler.ts` expands it into an ordinary
 1.x policy and runs the existing schema-aware compiler on the result.
 
-**This compiler is internal.** No `@rolebook/core` entry point exports or loads it, and every public
-function rejects a module as a policy. Only the expanded 1.x policy may reach a runtime path.
+**This compiler is test-only and is not part of `@rolebook/core`.** The pull request that adds its first
+production caller moves what that caller uses into `src/internal/`. Every public function rejects a
+module as a policy, and only the expanded 1.x policy may reach a runtime path.
 
 | File | Role |
 | --- | --- |
-| `src/internal/authoring-module.ts` | The compiler, its result types, and the limits, set expansion and origin index that later authoring work reuses |
+| `tests/authoring-module/compiler.ts` | `createModuleCompiler(core)`, which builds the compiler, its limits, set expansion and origin index on the Core internals it is given, and the result types |
 | `tests/authoring-module/module-v1.json` | The worked conversion and the failing example below, as data |
-| `tests/v4-authoring-module.test.ts` | Enforces the fixture and this contract against the source and the built files |
+| `tests/v4-authoring-module.test.ts` | Enforces the fixture and this contract against the source and the built Core, and keeps the compiler out of both |
 
 Run the test after a build, because it also loads `dist/`:
 
