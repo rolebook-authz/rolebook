@@ -1,0 +1,133 @@
+/**
+ * The SQLite row scan behind Sharing's internal audit-reader port. It reads one page of a resource
+ * type's audit table across resources and incarnations, for a first-party caller that authorizes
+ * the read itself. Sharing checks the request before the scan and every row after it.
+ */
+import * as sharingRuntime from "@rolebook/sharing/internal/transaction-runtime";
+import type { AuditRowScan, StoredAuditRow } from "@rolebook/sharing/internal/transaction-runtime";
+import type { SqlRow, SqlValue } from "./sql.js";
+import { withDeferredRetry } from "./sql.js";
+import type { SqliteAdapterContext } from "./statements.js";
+
+/** The stored text columns, by the name the port gives them. */
+const TEXT_COLUMNS = [
+	["tenantId", "tenant_id"],
+	["resourceId", "resource_id"],
+	["eventId", "event_id"],
+	["actorType", "actor_type"],
+	["actorId", "actor_id"],
+	["action", "action"],
+	["subjectType", "subject_type"],
+	["subjectId", "subject_id"],
+	["invitationId", "invitation_id"],
+	["fromTenantId", "from_tenant_id"],
+	["toTenantId", "to_tenant_id"],
+] as const satisfies readonly (readonly [keyof StoredAuditRow, string])[];
+
+/** What every page selects, whatever its order, filter or position. */
+const COLUMNS = [
+	`occurred_at AS "occurredAt"`,
+	...TEXT_COLUMNS.map(
+		([name, column]) => `CASE WHEN ${column} IS NOT NULL THEN hex(${column}) END AS "${name}"`,
+	),
+].join(", ");
+
+/** The keyset. The columns are BINARY already; naming it keeps the order independent of the schema. */
+const KEY = ["occurred_at", "resource_id COLLATE BINARY", "event_id COLLATE BINARY"];
+
+/**
+ * An ID bound with one ASCII character in front, which SQL takes off again by bytes. Bun drops a
+ * leading byte order mark from a bound string, and would then look up another ID.
+ */
+const BOUND_ID = "CAST(substr(CAST(? AS BLOB), 2) AS TEXT)";
+const boundId = (id: string) => `x${id}`;
+
+/** The first stored millisecond at or after an instant given with six fractional digits. */
+const ceilMilliseconds = (instant: string) =>
+	Date.parse(`${instant.slice(0, 23)}Z`) + (instant.slice(23, 26) === "000" ? 0 : 1);
+
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * A text column, read as hex. A driver may cut text at a NUL, drop a byte order mark or replace
+ * invalid bytes, and each of those is another value. Bytes that are not UTF-8 are `undefined`, which
+ * no column holds, so Sharing refuses the row.
+ */
+function storedText(hex: unknown): string | null | undefined {
+	if (hex === null) return null;
+	try {
+		return utf8.decode(Buffer.from(String(hex), "hex"));
+	} catch {
+		return undefined;
+	}
+}
+
+function storedRow(row: SqlRow): StoredAuditRow {
+	return {
+		...(Object.fromEntries(
+			TEXT_COLUMNS.map(([name]) => [name, storedText(row[name])]),
+		) as unknown as StoredAuditRow),
+		// Epoch milliseconds inside the requested range, which lies in the years 0001 to 9999.
+		occurredAt: new Date(Number(row.occurredAt)).toISOString().replace("Z", "000Z"),
+	};
+}
+
+/**
+ * One statement for every page: the same columns, predicate and order. A resource filter and a
+ * position only add their own terms, and `order` only picks the direction.
+ */
+async function scanAuditRows(
+	context: SqliteAdapterContext,
+	request: AuditRowScan,
+): Promise<readonly StoredAuditRow[]> {
+	const { tenantId, resourceId, from, to, order, after, limit } = request;
+	const ascending = order === "asc";
+	// SQLite bounds an index scan with one lower and one upper term, so a continuation tightens the
+	// bound it moves instead of adding another. `after` holds whole milliseconds within the range.
+	const position = after && ceilMilliseconds(after.occurredAt);
+	const lower = ascending && position !== undefined ? position : ceilMilliseconds(from);
+	const upper = !ascending && position !== undefined ? position + 1 : ceilMilliseconds(to);
+	const parameters: SqlValue[] = [boundId(tenantId)];
+	const where = [`tenant_id COLLATE BINARY = ${BOUND_ID}`];
+	if (resourceId !== undefined) {
+		where.push(`resource_id COLLATE BINARY = ${BOUND_ID}`);
+		parameters.push(boundId(resourceId));
+	}
+	where.push("occurred_at >= ?", "occurred_at < ?");
+	parameters.push(lower, upper);
+	if (after && position !== undefined) {
+		where.push(`(${KEY.join(", ")}) ${ascending ? ">" : "<"} (?, ${BOUND_ID}, ${BOUND_ID})`);
+		parameters.push(position, boundId(after.resourceId), boundId(after.eventId));
+	}
+	parameters.push(limit + 1);
+	const statement = `SELECT ${COLUMNS}
+FROM ${context.auditTable}
+WHERE ${where.join(" AND ")}
+ORDER BY ${KEY.map((part) => `${part} ${ascending ? "ASC" : "DESC"}`).join(", ")}
+LIMIT ?`;
+	return withDeferredRetry(
+		context.sql,
+		async (transaction) => {
+			const encoding = await transaction.query<SqlRow>("SELECT encoding FROM pragma_encoding");
+			// BINARY compares the stored bytes, which only in UTF-8 are in the order the port promises.
+			if (encoding.rows[0]?.encoding !== "UTF-8")
+				throw new Error("The Sharing audit reader requires a UTF-8 SQLite database");
+			return (await transaction.query<SqlRow>(statement, parameters)).rows.map(storedRow);
+		},
+		context.options.busyRetry,
+	);
+}
+
+/**
+ * Register the adapter's reader with Sharing. A membership-bound runtime uses this same adapter
+ * object, so one registration serves both. An older `@rolebook/sharing` peer has no such port, and
+ * the adapter then has no reader; a named import would fail to link there.
+ */
+export function registerSqliteAuditReader(adapter: object, context: SqliteAdapterContext): void {
+	const { registerSharingAuditReader } = sharingRuntime as Partial<typeof sharingRuntime>;
+	registerSharingAuditReader?.(adapter, {
+		resourceType: context.descriptor.resourceType,
+		precision: "millisecond",
+		scan: (request) => scanAuditRows(context, request),
+	});
+}
