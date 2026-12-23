@@ -146,7 +146,9 @@ git clone --shared "$root" "$clone" && cd "$clone"
 git apply "$root/experiments/rolebook-175/strict-point.patch"
 git add --all && git commit --quiet --message "ROLEBOOK-175 base"
 bun ci
-# 2. Apply the old patch without the manifest, and resolve any conflicts.
+# 2. Apply the old patch without the manifest, and resolve any conflicts. The refresh keeps Git from
+#    refusing unchanged files whose timestamps differ from the ones it recorded.
+git update-index -q --refresh
 git apply --3way --exclude="$manifest" "$patch"
 # 3. Recompute the manifest's digests after reviewing the source change.
 bun packages/sharing-testkit/prototypes/decision-contract/cli/generate-fixtures.ts --refresh-pins

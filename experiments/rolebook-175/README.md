@@ -90,7 +90,9 @@ manifest=packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json
 patch=experiments/rolebook-175/strict-point.patch
 paths=(src tests/v4-strict-policy.test.ts "$manifest")
 
-# 1. Apply the old patch without the manifest, and resolve any conflicts.
+# 1. Apply the old patch without the manifest, and resolve any conflicts. The refresh keeps Git from
+#    refusing unchanged files whose timestamps differ from the ones it recorded.
+git update-index -q --refresh
 git apply --3way --exclude="$manifest" "$patch"
 # 2. Recompute the manifest's digests after reviewing the source change.
 bun packages/sharing-testkit/prototypes/decision-contract/cli/generate-fixtures.ts --refresh-pins
