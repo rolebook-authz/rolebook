@@ -6,7 +6,6 @@
 import * as sharingRuntime from "@rolebook/sharing/internal/transaction-runtime";
 import type { AuditRowScan, StoredAuditRow } from "@rolebook/sharing/internal/transaction-runtime";
 import type { SqlRow, SqlValue } from "./sql.js";
-import { withDeferredRetry } from "./sql.js";
 import type { SqliteAdapterContext } from "./statements.js";
 
 /** The stored text columns, by the name the port gives them. */
@@ -73,8 +72,9 @@ function storedRow(row: SqlRow): StoredAuditRow {
 }
 
 /**
- * One statement for every page: the same columns, predicate and order. A resource filter and a
- * position only add their own terms, and `order` only picks the direction.
+ * One SELECT of audit rows for every page: the same columns, predicate and order. A resource filter
+ * adds its own term, a position adds one and tightens the end of the range it moves, and `order`
+ * only picks the direction. The database's encoding is read first, in the same transaction.
  */
 async function scanAuditRows(
 	context: SqliteAdapterContext,
@@ -105,17 +105,15 @@ FROM ${context.auditTable}
 WHERE ${where.join(" AND ")}
 ORDER BY ${KEY.map((part) => `${part} ${ascending ? "ASC" : "DESC"}`).join(", ")}
 LIMIT ?`;
-	return withDeferredRetry(
-		context.sql,
-		async (transaction) => {
-			const encoding = await transaction.query<SqlRow>("SELECT encoding FROM pragma_encoding");
-			// BINARY compares the stored bytes, which only in UTF-8 are in the order the port promises.
-			if (encoding.rows[0]?.encoding !== "UTF-8")
-				throw new Error("The Sharing audit reader requires a UTF-8 SQLite database");
-			return (await transaction.query<SqlRow>(statement, parameters)).rows.map(storedRow);
-		},
-		context.options.busyRetry,
-	);
+	// One attempt, without the busy retry of the adapter's other reads: a retry has to inspect the
+	// rejection first, and the port promises the caller the driver's own, whatever it is.
+	return context.sql.transaction({ behavior: "deferred" }, async (transaction) => {
+		const encoding = await transaction.query<SqlRow>("SELECT encoding FROM pragma_encoding");
+		// BINARY compares the stored bytes, which only in UTF-8 are in the order the port promises.
+		if (encoding.rows[0]?.encoding !== "UTF-8")
+			throw new Error("The Sharing audit reader requires a UTF-8 SQLite database");
+		return (await transaction.query<SqlRow>(statement, parameters)).rows.map(storedRow);
+	});
 }
 
 /**

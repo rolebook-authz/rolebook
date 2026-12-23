@@ -16,6 +16,7 @@ import {
 	sharingAuditReader,
 } from "@rolebook/sharing/internal/transaction-runtime";
 import { checkAuditReaderBranches } from "../../sharing-testkit/runner/audit-reader-branches.js";
+import { hostileRejections } from "../../sharing-testkit/runner/audit-reader-rejections.js";
 import {
 	type AuditContractRow,
 	auditContractRow,
@@ -184,6 +185,43 @@ async function walk(reader: SharingAuditReader, input: AuditReadRequest) {
 	}
 }
 
+function readerThrough(
+	executor: Pick<ParameterizedSqliteExecutor, "query" | "transaction">,
+): SharingAuditReader {
+	const adapter = createSqliteSharingAdapter({
+		executor,
+		resource,
+		lockEligibleSubjects: async () => true,
+	});
+	return sharingAuditReader(adapter) as SharingAuditReader;
+}
+
+/** Every rejection must reach the caller as it is, after one attempt. */
+async function checkRejections(
+	open: (reject: () => Promise<never>) => ParameterizedSqliteExecutor,
+): Promise<void> {
+	for (const [name, failure] of hostileRejections()) {
+		let attempts = 0;
+		const reader = readerThrough(
+			open(() => {
+				attempts += 1;
+				return Promise.reject(failure);
+			}),
+		);
+		const caught = await reader.read(request()).then(
+			() => undefined,
+			// Boxed: a promise that resolved to the value itself would look for its `then`.
+			(error: unknown) => ({ error }),
+		);
+		expect([name, caught !== undefined && caught.error === failure, attempts]).toEqual([
+			name,
+			true,
+			1,
+		]);
+		expect(isSharingAuditReadError(caught?.error)).toBe(false);
+	}
+}
+
 for (const { name, open } of EXECUTORS)
 	describe(`the audit reader through ${name}`, () => {
 		let world: World;
@@ -240,6 +278,23 @@ for (const { name, open } of EXECUTORS)
 				const caught = await world.reader.read(request()).catch((error: unknown) => error);
 				expect(isSharingAuditReadError(caught) && caught.code).toBe("INVALID_AUDIT_ROW");
 			}
+		});
+
+		test("a rejected statement rolls back and reaches the caller unchanged, whatever it is", async () => {
+			const { executor } = world;
+			await checkRejections((reject) => ({
+				query: (sql, values) => executor.query(sql, values),
+				transaction: (options, operation) =>
+					executor.transaction(options, (tx) =>
+						operation({
+							query: (sql, values) => (sql.includes(AUDIT) ? reject() : tx.query(sql, values)),
+							transaction: (inner, run) => tx.transaction(inner, run),
+						}),
+					),
+			}));
+			await factory.create();
+			await world.insert([auditContractRow({})]);
+			expect((await world.reader.read(request())).rows).toHaveLength(1);
 		});
 	});
 
@@ -312,21 +367,46 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 	});
 
 	test("an earlier install is read without the time index, and gets it on a rerun", async () => {
-		const read = () => walk(world.reader, request({ tenantId: "tenant_1", limit: 5000 }));
-		const expected = await read();
-		expect(expected).toHaveLength(10_000);
-		await world.executor.query(`DROP INDEX ${TIME_INDEX}`);
-		expect(await read()).toEqual(expected);
-		await applyResourceSharingMigrations(world.executor, resource);
-		expect(
+		await world.executor.query(`DELETE FROM ${AUDIT}`);
+		await world.insert(
+			["tenant_a", "tenant_b"].flatMap((tenantId) =>
+				Array.from({ length: 12 }, (_, index) =>
+					auditContractRow({
+						tenantId,
+						resourceId: `project_${index % 2}`,
+						eventId: `event_${(index * 5) % 12}`,
+						occurredAt: `2026-01-02T03:04:05.12${index % 3}000Z`,
+						// History from before incarnations and delivery positions existed.
+						incarnationId: null,
+						hasDeliveryPosition: false,
+					}),
+				),
+			),
+		);
+		const read = async () => {
+			const streams: (readonly AuditReadPosition[])[] = [];
+			for (const order of ORDERS)
+				for (const filter of [{}, { resourceId: "project_1" }])
+					streams.push(await walk(world.reader, request({ order, limit: 1, ...filter })));
+			return streams;
+		};
+		const definitions = async () =>
 			(await world.executor.query("SELECT sql FROM sqlite_schema WHERE name = ?", [TIME_INDEX]))
-				.rows,
-		).toEqual([
-			{
-				sql: `CREATE INDEX "${TIME_INDEX}" ON "${AUDIT}" (tenant_id, occurred_at, resource_id, event_id)`,
-			},
-		]);
+				.rows;
+		const expected = await read();
+		expect(expected.map((stream) => stream.length)).toEqual([12, 6, 12, 6]);
+		await world.executor.query(`DROP INDEX ${TIME_INDEX}`);
+		expect(await definitions()).toEqual([]);
 		expect(await read()).toEqual(expected);
+		for (const _run of ["adds the index", "changes nothing"]) {
+			await applyResourceSharingMigrations(world.executor, resource);
+			expect(await definitions()).toEqual([
+				{
+					sql: `CREATE INDEX "${TIME_INDEX}" ON "${AUDIT}" (tenant_id, occurred_at, resource_id, event_id)`,
+				},
+			]);
+			expect(await read()).toEqual(expected);
+		}
 	});
 
 	test("a UTF-16 database is refused, because its byte order is not the port's", async () => {
@@ -342,19 +422,6 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 		}
 	});
 
-	test("a failure of the driver reaches the caller unchanged", async () => {
-		const failure = new Error("driver");
-		const adapter = createSqliteSharingAdapter({
-			executor: {
-				query: () => Promise.reject(failure),
-				transaction: () => Promise.reject(failure),
-			},
-			resource,
-			lockEligibleSubjects: async () => true,
-		});
-		const caught = await sharingAuditReader(adapter)
-			?.read(request())
-			.catch((error: unknown) => error);
-		expect(caught).toBe(failure);
-	});
+	test("a transaction that does not start rejects with the driver's own value, whatever it is", () =>
+		checkRejections((reject) => ({ query: reject, transaction: reject })));
 });

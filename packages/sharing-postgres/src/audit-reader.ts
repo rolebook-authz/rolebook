@@ -16,23 +16,58 @@ import { canonicalPostgresId, type PostgresAdapterContext, validPostgresId } fro
 const storedSpelling = (id: string, type: PostgresResourceSqlType) =>
 	validPostgresId(id, type) && canonicalPostgresId(id, type) === id;
 
+/** The stored text columns, by the name the port gives them. */
+const TEXT_COLUMNS = [
+	["tenantId", "tenant_id"],
+	["resourceId", "resource_id"],
+	["eventId", "event_id"],
+	["actorType", "actor_type"],
+	["actorId", "actor_id"],
+	["action", "action"],
+	["subjectType", "subject_type"],
+	["subjectId", "subject_id"],
+	["invitationId", "invitation_id"],
+	["fromTenantId", "from_tenant_id"],
+	["toTenantId", "to_tenant_id"],
+] as const satisfies readonly (readonly [keyof StoredAuditRow, string])[];
+
+/** The UTF-8 bytes of a stored value, whatever encoding the database has. */
+const utf8Bytes = (column: string) => `convert_to(audit.${column}::text, 'UTF8')`;
+
 /** What every page selects, whatever its order, filter or position. */
-const COLUMNS = `audit.tenant_id::text AS "tenantId", audit.resource_id::text AS "resourceId",
-  audit.event_id AS "eventId",
-  to_char(audit.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "occurredAt",
-  audit.actor_type AS "actorType", audit.actor_id AS "actorId", audit.action AS "action",
-  audit.subject_type AS "subjectType", audit.subject_id AS "subjectId",
-  audit.invitation_id AS "invitationId", audit.from_tenant_id AS "fromTenantId",
-  audit.to_tenant_id AS "toTenantId"`;
+const COLUMNS = [
+	`to_char(audit.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "occurredAt"`,
+	...TEXT_COLUMNS.map(([name, column]) => `encode(${utf8Bytes(column)}, 'hex') AS "${name}"`),
+].join(",\n  ");
 
 /**
- * The keyset. Each ID has an explicit collation: the database's own need not order by UTF-8 bytes.
+ * The keyset. The port orders IDs by their UTF-8 bytes. Text compares in the column's collation, and
+ * even `COLLATE "C"` compares the bytes of the database's own encoding, which need not be UTF-8.
  */
-const KEY = [
-	"audit.occurred_at",
-	`audit.resource_id::text COLLATE "C"`,
-	`audit.event_id COLLATE "C"`,
-];
+const KEY = ["audit.occurred_at", utf8Bytes("resource_id"), utf8Bytes("event_id")];
+
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * A text column, read as hex. A driver may drop a leading byte order mark from text, which leaves
+ * another value: PGlite does. Bytes that are not UTF-8 are `undefined`, which no column holds, so
+ * Sharing refuses the row.
+ */
+function storedText(hex: unknown): string | null | undefined {
+	if (hex === null) return null;
+	try {
+		return utf8.decode(Buffer.from(String(hex), "hex"));
+	} catch {
+		return undefined;
+	}
+}
+
+const storedRow = (row: SqlRow): StoredAuditRow => ({
+	...(Object.fromEntries(
+		TEXT_COLUMNS.map(([name]) => [name, storedText(row[name])]),
+	) as unknown as StoredAuditRow),
+	occurredAt: row.occurredAt,
+});
 
 /**
  * One statement for every page: the same columns, predicate and order. A resource filter and a
@@ -51,6 +86,8 @@ async function scanAuditRows(
 	const parameters: SqlValue[] = [];
 	const bind = (value: SqlValue, type: string) => `$${parameters.push(value)}::${type}`;
 	const instant = (value: string) => `${bind(value, "text")}::timestamptz`;
+	/** The UTF-8 bytes of a position's ID, sent as hex: an ID there may hold a NUL, which text cannot. */
+	const bytes = (id: string) => `decode(${bind(Buffer.from(id).toString("hex"), "text")}, 'hex')`;
 	/**
 	 * The first comparison can use the index. The second is by bytes, whatever collation `text` has.
 	 * `COALESCE` hides it from the planner's row estimate: counted twice, the same condition makes a
@@ -79,10 +116,10 @@ async function scanAuditRows(
 		// The first comparison bounds the index scan. The second is the exact position.
 		where.push(
 			`audit.occurred_at ${past}= ${at}`,
-			`(${KEY.join(", ")}) ${past} (${at}, ${bind(after.resourceId, "text")}, ${bind(after.eventId, "text")})`,
+			`(${KEY.join(", ")}) ${past} (${at}, ${bytes(after.resourceId)}, ${bytes(after.eventId)})`,
 		);
 	}
-	const result = await context.sql.query<StoredAuditRow & SqlRow>(
+	const result = await context.sql.query<SqlRow>(
 		`SELECT ${COLUMNS}
 FROM ${context.auditTable} AS audit
 WHERE ${where.join("\n  AND ")}
@@ -90,7 +127,7 @@ ORDER BY ${KEY.map((part) => `${part} ${order === "asc" ? "ASC" : "DESC"}`).join
 LIMIT ${bind(limit + 1, "bigint")}`,
 		parameters,
 	);
-	return [...result.rows];
+	return result.rows.map(storedRow);
 }
 
 /**
