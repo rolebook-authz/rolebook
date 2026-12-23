@@ -971,16 +971,21 @@ describe("delivery", () => {
 		}),
 	);
 
-	test("of the ACK that fails runs nothing", () =>
+	test.each(["throw", "closing"] as const)("of the ACK that fails (%s) runs nothing", (how) =>
 		withAudit({ rows: many(2) }, async (s) => {
 			const seen = await unhandled(async () => {
-				s.socket.send = (frame) => {
-					if (frame.type === "command.ack") throw new Error("socket");
-				};
+				let readyReads = 0;
+				if (how === "throw")
+					s.socket.send = (frame) => {
+						if (frame.type === "command.ack") throw new Error("socket");
+					};
+				else s.socket.readyState = (actual) => (++readyReads >= 4 ? WebSocket.CLOSING : actual);
 				const id = await s.send();
 				await s.settle(50);
+				if (how === "closing") expect(readyReads).toBe(4);
 				expect([s.log, s.calls, s.world.tap.attempts]).toEqual([[], [], 0]);
 				s.socket.send = () => undefined;
+				s.socket.readyState = undefined;
 				expect((await s.resend(id)).ok).toBe(true);
 				for (let i = 0; i < 8; i++) expect((await s.list()).ok).toBe(true);
 				expect(refusalOf(await s.list())).toMatchObject({
@@ -988,5 +993,98 @@ describe("delivery", () => {
 				});
 			});
 			expect(seen).toEqual([]);
-		}));
+		}),
+	);
+});
+
+describe("when the clock interrupts an audit read", () => {
+	test.each(["stop", "restart"] as const)(
+		"at admission (%s), nothing runs and no rate token is spent",
+		(how) =>
+			withAudit({ rows: many(2) }, async (s) => {
+				const seen = await unhandled(async () => {
+					s.socket.readyState = () => WebSocket.OPEN;
+					let stopping: Promise<void> | undefined;
+					let restarted: Promise<void> | undefined;
+					const clock = clockFrom(
+						s,
+						2,
+						() => {
+							stopping = s.connector.stop();
+							if (how === "restart") restarted = s.connector.start();
+							return new Date(Number.NaN);
+						},
+						2,
+					);
+					await s.send();
+					await s.until(() => (stopping !== undefined ? true : undefined));
+					await stopping;
+					await s.settle(50);
+					if (how === "stop") expect(clock.samples).toBe(2);
+					expect(s.frames().filter((frame) => frame.type !== "hello")).toEqual([]);
+					expect([s.events("command"), s.calls, s.world.tap.attempts]).toEqual([[], [], 0]);
+					clock.restore();
+					s.socket.readyState = undefined;
+					if (how === "restart") {
+						await restarted;
+						await s.until(() => s.events("connected").at(0));
+						s.log.length = 0;
+						for (let i = 0; i < 10; i++) expect((await s.list()).ok).toBe(true);
+						expect(refusalOf(await s.list())).toMatchObject({
+							details: { code: "AUDIT_RATE_LIMITED" },
+						});
+					}
+				});
+				expect(seen).toEqual([]);
+			}),
+	);
+
+	test.each(["stop", "restart"] as const)(
+		"at final delivery (%s), no result is sent on a stale open socket",
+		(how) =>
+			withAudit({ rows: many(2) }, async (s) => {
+				const seen = await unhandled(async () => {
+					let authorizeCalls = 0;
+					let stopping: Promise<void> | undefined;
+					let restarted: Promise<void> | undefined;
+					let armed: ReturnType<typeof clockFrom> | undefined;
+					s.socket.readyState = () => WebSocket.OPEN;
+					s.host.authorize = () => {
+						authorizeCalls += 1;
+						if (authorizeCalls === 2) {
+							armed = clockFrom(
+								s,
+								2,
+								() => {
+									stopping = s.connector.stop();
+									if (how === "restart") restarted = s.connector.start();
+									return new Date(s.clock.ms);
+								},
+								2,
+							);
+						}
+						return true;
+					};
+					await s.send();
+					await s.until(() => s.events("command").at(0));
+					await stopping;
+					await s.settle(50);
+					expect(s.world.tap.attempts).toBe(1);
+					expect(
+						s
+							.frames()
+							.filter((frame) => frame.type !== "hello")
+							.map((frame) => frame.type),
+					).toEqual(["command.ack"]);
+					expect(s.events("command")).toMatchObject([{ outcome: "answered" }]);
+					armed?.restore();
+					s.socket.readyState = undefined;
+					if (how === "restart") {
+						await restarted;
+						await s.until(() => s.events("connected").at(0));
+					}
+				});
+				expect(seen).toEqual([]);
+			}),
+	);
 });

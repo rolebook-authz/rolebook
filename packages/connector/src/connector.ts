@@ -669,11 +669,15 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		current.target = target;
 		const ack: Frame = { type: "command.ack", v: 1, envelopeId: frame.id };
 		if (auditFrame) {
+			let acked = false;
 			try {
-				send(ack, target);
+				acked = send(ack, target);
 			} catch {
+				acked = false;
+			}
+			if (!acked) {
 				// Nothing ran. An entry left running would answer every redelivery `BUSY`.
-				forget(cache, frame.id);
+				if (cache.get(frame.id) === current) forget(cache, frame.id);
 				return;
 			}
 		} else send(ack, target);

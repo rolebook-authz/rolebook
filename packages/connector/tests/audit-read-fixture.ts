@@ -415,10 +415,15 @@ async function open<W extends AuditWorld>(world: W, options: AuditScenarioOption
 		send: (_frame: Frame): void => undefined,
 		/** The socket says it is closed, while its connection stays up. */
 		closed: false,
+		/** Optional override for `readyState`, receiving the underlying socket state. */
+		readyState: undefined as
+			| ((actual: WebSocket["readyState"]) => WebSocket["readyState"])
+			| undefined,
 	};
 	class RecordingSocket extends WebSocket {
 		override get readyState() {
-			return socket.closed ? WebSocket.CLOSED : super.readyState;
+			const actual = socket.closed ? WebSocket.CLOSED : super.readyState;
+			return socket.readyState ? socket.readyState(actual) : actual;
 		}
 		override send(data: string) {
 			const frame = JSON.parse(data) as Frame;
