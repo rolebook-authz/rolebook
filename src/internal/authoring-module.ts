@@ -78,10 +78,26 @@ export const MODULE_LIMITS = Object.freeze({
 	snapshotDepth: POLICY_SNAPSHOT.depth,
 });
 
-/** The policy profile with one more level, for the envelope around the policy. */
-const MODULE_SNAPSHOT: SnapshotLimits = Object.freeze({
+/**
+ * The policy profile with one more level, for the envelope around the policy, and with room for the
+ * nodes a module writes that its expansion does not contain. Reachability puts everything a
+ * condition definition writes in place into the expansion at least once, so only these are extra:
+ * - the envelope: its root, `format`, `version` and the two definition maps;
+ * - every permission set at its longest: the list and its entries;
+ * - every `ref` object: the object and its name;
+ * - one node per rule for a `set` object, which is two nodes where the expanded permission is one.
+ * A module within `MODULE_LIMITS` is therefore never refused here for its node count. The cost phase
+ * still holds the expanded policy to `MODULE_LIMITS.snapshotNodes`.
+ */
+export const MODULE_SNAPSHOT: SnapshotLimits = Object.freeze({
 	...POLICY_SNAPSHOT,
 	depth: POLICY_SNAPSHOT.depth + 1,
+	nodes:
+		MODULE_LIMITS.snapshotNodes +
+		5 +
+		MODULE_LIMITS.definitions * (1 + MODULE_LIMITS.setEntries) +
+		MODULE_LIMITS.references * 2 +
+		MODULE_LIMITS.totalRules,
 });
 
 /** Depth of a rule's `where` in a policy: policy, roles, role, rules, rule, where. */
@@ -363,8 +379,8 @@ function checkReachability(module: Module, graph: Graph, collector: ModuleCollec
 class ExpansionOverflow extends Error {
 	constructor(
 		readonly at: string,
-		/** Whether `at` is a reference rather than something written in place. */
-		readonly reference: boolean,
+		/** Whether only the snapshot overflowed, at something written in place in a condition. */
+		readonly inPlace = false,
 	) {
 		super(MODULE_MESSAGES.EXPANSION_LIMIT);
 	}
@@ -425,11 +441,11 @@ function conditionCost(
 		if (
 			total.depth > MODULE_LIMITS.conditionDepth ||
 			total.conditionNodes > MODULE_LIMITS.conditionNodes ||
-			total.snapshotNodes > snapshotBudget ||
 			WHERE_SNAPSHOT_DEPTH + total.snapshotDepth > MODULE_LIMITS.snapshotDepth ||
 			total.hops > MODULE_LIMITS.hops
 		)
-			throw new ExpansionOverflow(where, reference);
+			throw new ExpansionOverflow(where);
+		if (total.snapshotNodes > snapshotBudget) throw new ExpansionOverflow(where, !reference);
 	};
 	const walk = (node: unknown, where: string, depth: number, snapshotDepth: number): void => {
 		const name = marked(node, "ref");
@@ -483,11 +499,10 @@ function checkWrittenLimits(module: Module, graph: Graph): void {
 	if (conditions + sets > MODULE_LIMITS.definitions)
 		throw new ExpansionOverflow(
 			pointer([conditions > MODULE_LIMITS.definitions ? "conditions" : "permissionSets"]),
-			false,
 		);
 	const references = [...graph.definitions.values(), graph.ruleReferences].flat();
 	const overflowing = references[MODULE_LIMITS.references];
-	if (overflowing !== undefined) throw new ExpansionOverflow(overflowing.at, true);
+	if (overflowing !== undefined) throw new ExpansionOverflow(overflowing.at);
 }
 
 /** Charges the expanded policy in the order it would be emitted, without building it. */
@@ -518,7 +533,7 @@ class PolicyCost {
 
 	private add(nodes: number, base: string): void {
 		this.snapshotNodes = saturate(MODULE_LIMITS.snapshotNodes, this.snapshotNodes + nodes);
-		if (this.snapshotNodes > MODULE_LIMITS.snapshotNodes) throw new ExpansionOverflow(base, false);
+		if (this.snapshotNodes > MODULE_LIMITS.snapshotNodes) throw new ExpansionOverflow(base);
 	}
 
 	private role(role: unknown, base: string): void {
@@ -541,11 +556,16 @@ class PolicyCost {
 				const ruleBase = at(keyBase, index);
 				const use = marked(granted, "set") === undefined ? undefined : at(ruleBase, "permission");
 				const copies = expandPermission(granted, this.module.permissionSets).length;
-				emitted = saturate(MODULE_LIMITS.rulesPerRole, emitted + copies);
-				this.rules = saturate(MODULE_LIMITS.totalRules, this.rules + copies);
-				if (emitted > MODULE_LIMITS.rulesPerRole || this.rules > MODULE_LIMITS.totalRules)
-					throw new ExpansionOverflow(use ?? keyBase, use !== undefined);
-				this.rule(rule, ruleBase, use, copies);
+				// Copies emitted before the rule count runs out can pass another limit first.
+				const fitting = Math.min(
+					copies,
+					MODULE_LIMITS.rulesPerRole - emitted,
+					MODULE_LIMITS.totalRules - this.rules,
+				);
+				if (fitting > 0) this.rule(rule, ruleBase, use, fitting);
+				if (fitting < copies) throw new ExpansionOverflow(use ?? keyBase);
+				emitted += copies;
+				this.rules += copies;
 			}
 		}
 	}
@@ -555,38 +575,37 @@ class PolicyCost {
 			this.add(dataCost(rule).nodes, base);
 			return;
 		}
-		const costs = Object.keys(rule).map((key) => {
-			if (key === "where")
-				return {
-					key,
-					nodes: conditionCost(rule.where, at(base, key), this.conditions).snapshotNodes,
-				};
-			// An expanded permission is one string, however it was written.
-			return { key, nodes: key === "permission" && use ? 1 : dataCost(rule[key]).nodes };
-		});
-		const limit = MODULE_LIMITS.snapshotNodes;
-		const perCopy = costs.reduce((sum, cost) => saturate(limit, sum + cost.nodes), 1);
-		const total = saturate(limit, this.snapshotNodes + saturate(limit, copies * perCopy));
-		if (total <= limit) {
-			this.snapshotNodes = total;
-			return;
-		}
-		// Skip the copies that fit, then find where the next one overflows.
-		let budget = ((limit - this.snapshotNodes) % perCopy) - 1;
-		for (const { key, nodes } of costs) {
-			if (budget < 0) break;
-			if (key === "where" && nodes > budget) this.locate(rule.where, at(base, key), use, budget);
-			budget -= nodes;
-		}
-		throw new ExpansionOverflow(use ?? base, use !== undefined);
+		const left = MODULE_LIMITS.snapshotNodes - this.snapshotNodes;
+		const perCopy = this.copy(rule, base, use, left);
+		// Every copy costs the same, so skip the ones that fit and find where the next overflows.
+		if (copies * perCopy > left) this.copy(rule, base, use, left % perCopy);
+		this.add(copies * perCopy, base);
 	}
 
-	/** Prefer the condition reference that overflows, then the set that repeats the rule. */
-	private locate(where: unknown, base: string, use: string | undefined, budget: number): void {
+	/** Snapshot nodes of one emitted copy. Throws at the first part, in key order, over a limit. */
+	private copy(rule: Plain, base: string, use: string | undefined, budget: number): number {
+		let nodes = 0;
+		const spend = (count: number): void => {
+			nodes = saturate(budget, nodes + count);
+			if (nodes > budget) throw new ExpansionOverflow(use ?? base);
+		};
+		spend(1);
+		for (const key of Object.keys(rule)) {
+			if (key === "where") spend(this.where(rule.where, at(base, key), use, budget - nodes));
+			// An expanded permission is one string, however it was written.
+			else spend(key === "permission" && use ? 1 : dataCost(rule[key]).nodes);
+		}
+		return nodes;
+	}
+
+	/** When a repeated rule fills the snapshot, blame a condition reference or else the set. */
+	private where(where: unknown, base: string, use: string | undefined, budget: number): number {
 		try {
-			conditionCost(where, base, this.conditions, budget);
+			return conditionCost(where, base, this.conditions, budget).snapshotNodes;
 		} catch (error) {
-			if (use === undefined || (error as ExpansionOverflow).reference) throw error;
+			if (use !== undefined && (error as ExpansionOverflow).inPlace)
+				throw new ExpansionOverflow(use);
+			throw error;
 		}
 	}
 }
@@ -651,7 +670,8 @@ export function createOriginIndex(): OriginIndex {
 
 /**
  * The permissions one rule expands to, in listed order. `sourcePointer` is the set entry, and is
- * absent when the rule names its permission directly.
+ * absent when the rule names its permission directly. A set that `value` names must be an own key of
+ * `sets`; the compiler resolves every reference before it calls this.
  */
 export function expandPermission(
 	value: unknown,
@@ -704,11 +724,15 @@ class Expander {
 			for (const entry of expandPermission(rule.permission, this.module.permissionSets)) {
 				const target = pointer([...path, expanded.length]);
 				this.origins.add(target, source, source);
-				if (entry.sourcePointer !== undefined)
+				// A permission that names no set stays as written, even when it is missing.
+				let granted: Plain = {};
+				if (entry.sourcePointer !== undefined) {
+					granted = { permission: entry.permission };
 					this.origins.add(at(target, "permission"), entry.sourcePointer, at(source, "permission"));
+				}
 				this.recordConditions(rule.where, at(target, "where"), at(source, "where"));
 				// Spreading keeps every other key as written, so Core sees unknown ones and rejects them.
-				expanded.push({ ...rule, permission: entry.permission, ...conditional });
+				expanded.push({ ...rule, ...granted, ...conditional });
 			}
 		}
 		return expanded;

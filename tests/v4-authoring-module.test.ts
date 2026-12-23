@@ -498,6 +498,20 @@ for (const [label, rolebook] of implementations) {
 				]);
 			});
 
+			test("a reference below a malformed logical condition does not count as a use", () => {
+				const input = (...rules: Json[]) =>
+					envelope({ conditions: { staff: STAFF }, policy: policyOf(editor(rules)) });
+				const malformed = (name: string) => allow(READ, { all: [ref(name)], extra: true });
+				expect(refused(input(malformed("staff")))).toEqual([["UNUSED", "/conditions/staff"]]);
+				// Used elsewhere, the definition is fine and Core reports the malformed condition.
+				expect(refused(input(malformed("staff"), allow(READ, ref("staff"))))).toEqual([
+					["INVALID_POLICY", ""],
+				]);
+				expect(refused(input(malformed("missing"), allow(READ, ref("staff"))))).toEqual([
+					["INVALID_POLICY", ""],
+				]);
+			});
+
 			test("only the first failing phase reports", () => {
 				const everything = {
 					conditions: { bad: ref("missing"), unused: STAFF },
@@ -548,6 +562,10 @@ for (const [label, rolebook] of implementations) {
 				accepted(definitions(128, 0));
 				expect(limit(definitions(100, 29))).toBe("/permissionSets");
 				expect(limit(definitions(129, 0))).toBe("/conditions");
+				expect(limit(definitions(0, 129))).toBe("/permissionSets");
+				// One map of 130 is past the snapshot's key bound, so capture refuses it first.
+				expect(refused(definitions(130, 0))).toEqual([["MODULE_SHAPE", "/conditions"]]);
+				expect(refused(definitions(0, 130))).toEqual([["MODULE_SHAPE", "/permissionSets"]]);
 			});
 
 			test("256 written references", () => {
@@ -680,7 +698,8 @@ for (const [label, rolebook] of implementations) {
 			};
 			const fields = (count: number) => range(count).map((index) => `f${index}`);
 
-			test("the policy snapshot's node limit, at and one past it", () => {
+			/** A module whose expansion has 32,768 nodes and `more`, and its last rule's leaf count. */
+			const brimming = (more = 0) => {
 				const heavyNodes = nodeCount(heavy);
 				const input = (tail: Json) =>
 					sized(
@@ -704,13 +723,137 @@ for (const [label, rolebook] of implementations) {
 				const sizes = range(leaves).map(
 					(index) => Math.floor(literals / leaves) + (index < literals % leaves ? 1 : 0),
 				);
-				const padded = (more: number) =>
-					input(
-						allow("doc:a1", { any: sizes.map((size, index) => leaf(size + (index ? 0 : more))) }),
+				const where = { any: sizes.map((size, index) => leaf(size + (index ? 0 : more))) };
+				return { module: input(allow("doc:a1", where)), leaves };
+			};
+			/** The same 32,768 nodes written out as a 1.x policy. */
+			const brimmingPolicy = () =>
+				JSON.parse(JSON.stringify(accepted(brimming().module).policy)) as {
+					roles: Record<"a" | "b", { rules: Json[] }>;
+				};
+
+			test("the policy snapshot's node limit, at and one past it", () => {
+				const { module, leaves } = brimming();
+				expect(nodeCount(accepted(module).policy)).toBe(32_768);
+				expect(limit(brimming(1).module)).toBe(`/policy/roles/b/rules/1/where/any/${leaves - 1}`);
+			});
+
+			test("wrapping a policy of 32,768 nodes in a module does not refuse it", () => {
+				const policy = brimmingPolicy();
+				expect(nodeCount(policy)).toBe(32_768);
+				expect(authoring.compilePolicy(policy, schema).ok).toBe(true);
+				expect(canonical(accepted(envelope({ policy })).policy)).toBe(canonical(policy));
+
+				// The same expansion, written with more nodes than the policy and envelope hold.
+				const shared = structuredClone(policy);
+				const [first, last] = shared.roles.b.rules as [Json, Json];
+				const { where } = last;
+				first.permission = set("first");
+				last.permission = set("last");
+				last.where = ref("last");
+				const input = envelope({
+					conditions: { last: where },
+					permissionSets: { first: ["doc:a0"], last: ["doc:a1"] },
+					policy: shared,
+				});
+				expect(nodeCount(input)).toBeGreaterThan(32_768 + 5);
+				expect(canonical(accepted(input).policy)).toBe(canonical(policy));
+			});
+
+			test("capture stops at its own bound, past anything the limits allow", () => {
+				const bound = 32_768 + 5 + 128 * 65 + 256 * 2 + 4096;
+				expect(rolebook.MODULE_SNAPSHOT.nodes).toBe(bound);
+				const written = (count: number) => {
+					const parts = (last: number) =>
+						envelope({
+							policy: { version: [...range(11).map(() => range(4000)), range(last)] },
+						});
+					return parts(count - nodeCount(parts(0)));
+				};
+				expect(nodeCount(written(bound))).toBe(bound);
+				expect(limit(written(bound))).toBe("/policy/version");
+				expect(refused(written(bound + 1))[0]?.[0]).toBe("MODULE_SHAPE");
+			});
+
+			/** 257 condition nodes, so the last leaf is one too many. */
+			const crowded = { any: [ref("staff"), ...range(255).map(() => STAFF)] };
+			const plainRules = (count: number) => range(count).map(() => allow("doc:a0"));
+
+			test("a condition limit in a copy that fits comes before the rule count", () => {
+				const role = (count: number) =>
+					sized(editor([...plainRules(count), allow(set("pair"), crowded)]), {
+						conditions: { staff: STAFF },
+						permissionSets: { pair: every.pair },
+					});
+				for (const count of [254, 255])
+					expect(limit(role(count))).toBe(`${AT}/${count}/where/any/255`);
+				// No copy fits, so there is no condition to charge.
+				expect(limit(role(256))).toBe(`${AT}/256/permission`);
+
+				const total = (count: number) =>
+					sized(
+						{
+							...named(
+								"r",
+								range(15).map(() => full),
+							),
+							s: { scope: "doc", rules: plainRules(100) },
+							t: { scope: "doc", rules: [...plainRules(count), allow(set("pair"), crowded)] },
+						},
+						{ conditions: { staff: STAFF } },
 					);
-				const result = accepted(padded(0));
-				expect(nodeCount(result.policy)).toBe(32_768);
-				expect(limit(padded(1))).toBe(`/policy/roles/b/rules/1/where/any/${leaves - 1}`);
+				expect(limit(total(155))).toBe("/policy/roles/t/rules/155/where/any/255");
+				expect(limit(total(156))).toBe("/policy/roles/t/rules/156/permission");
+			});
+
+			test("the snapshot limit counts only the copies that fit the rule count", () => {
+				const role = (count: number, where: unknown) =>
+					sized(
+						editor([
+							allow(set("every"), ref("heavy")),
+							...plainRules(count),
+							allow(set("every"), where),
+						]),
+						{ conditions: { heavy }, permissionSets: { every: every.every } },
+					);
+				// Twelve copies fit the role and pass the snapshot limit; four copies pass neither.
+				expect(limit(role(180, ref("heavy")))).toBe(`${AT}/181/where`);
+				expect(limit(role(188, ref("heavy")))).toBe(`${AT}/189/permission`);
+				expect(limit(role(180, heavy))).toBe(`${AT}/181/permission`);
+			});
+
+			test("within one copy the first limit passed is the one reported", () => {
+				const wide = { fact: "subject.staff", operator: "oneOf", value: range(4000) };
+				const after = (rule: Json) =>
+					sized(
+						{
+							a: { scope: "doc", rules: [allow(set("every"), ref("heavy"))] },
+							b: { scope: "doc", rules: [rule] },
+						},
+						{ conditions: { heavy, staff: STAFF }, permissionSets: { every: every.every } },
+					);
+				const rule = "/policy/roles/b/rules/0";
+				const wideFirst = { any: [ref("staff"), wide, ...range(255).map(() => STAFF)] };
+				expect(limit(after(allow("doc:a0", crowded)))).toBe(`${rule}/where/any/255`);
+				expect(limit(after(allow("doc:a0", wideFirst)))).toBe(`${rule}/where/any/1`);
+				expect(limit(after(allow(set("every"), wideFirst)))).toBe(`${rule}/permission`);
+			});
+
+			test("cost follows written role order, unlike the reference count", () => {
+				const role = (where: unknown) => ({ scope: "doc", rules: [allow("doc:a0", where)] });
+				const input = (roles: Json) =>
+					envelope({ conditions: { staff: STAFF }, policy: policyOf(roles, actions) });
+				const a = role(crowded);
+				const z = role(crowded);
+				expect(limit(input({ a, z }))).toBe("/policy/roles/a/rules/0/where/any/255");
+				expect(limit(input({ z, a }))).toBe("/policy/roles/z/rules/0/where/any/255");
+
+				const uses = (count: number) => role({ any: range(count).map(() => ref("staff")) });
+				for (const roles of [
+					{ a: uses(129), z: uses(128) },
+					{ z: uses(128), a: uses(129) },
+				])
+					expect(limit(input(roles))).toBe("/policy/roles/z/rules/0/where/any/127");
 			});
 
 			test("a node overflow is reported at the reference, set, rule or key that causes it", () => {
