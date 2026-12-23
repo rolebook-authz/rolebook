@@ -1,5 +1,5 @@
 /** Reconnect backoff, the bound on unanswered commands, and an invalid clock. */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { generateSigningKeyPair } from "@rolebook/connector-protocol";
 import { FakeCloud } from "@rolebook/connector-protocol/testing";
 import {
@@ -131,53 +131,48 @@ describe("reconnect backoff", () => {
 		expect(delays).toEqual([1, 2, 4, 1]);
 	});
 
-	test("a random option that throws or leaves [0, 1] waits the step's longest delay and reconnects", async () => {
+	test("a random option that throws or returns anything but a number in [0, 1] waits the step's longest delay and reconnects", async () => {
 		const { signingKeys } = await keys();
-		const sources: Record<string, () => number> = {
+		const sources: Record<string, () => unknown> = {
 			throws: () => {
 				throw new Error("no entropy");
 			},
 			Infinity: () => Number.POSITIVE_INFINITY,
+			"-Infinity": () => Number.NEGATIVE_INFINITY,
 			NaN: () => Number.NaN,
 			"above 1": () => 1.5,
 			negative: () => -0.5,
+			undefined: () => undefined,
+			// These two compare as inside [0, 1]; only their type rules them out.
+			"numeric string": () => "0.5",
+			bigint: () => 1n,
 		};
-		// Side by side, each with its own sockets, so the real one-second wait is spent once.
-		const delays = await Promise.all(
-			Object.entries(sources).map(async ([name, random]) => {
-				const made: ScriptedSocket[] = [];
-				class OwnSocket extends ScriptedSocket {
-					constructor(url: string) {
-						super(url);
-						made.push(this);
-					}
-				}
-				const seen: (number | undefined)[] = [];
-				const own = createConsoleConnector(
-					base(signingKeys, { random, WebSocket: OwnSocket as unknown as typeof WebSocket }),
+		// The scripted sockets need no real I/O, so the fake clock drives every reconnect.
+		jest.useFakeTimers();
+		try {
+			for (const [name, random] of Object.entries(sources)) {
+				ScriptedSocket.made.length = 0;
+				const delays: (number | undefined)[] = [];
+				connector = createConsoleConnector(
+					base(signingKeys, {
+						random: random as () => number,
+						WebSocket: ScriptedSocket as unknown as typeof WebSocket,
+					}),
 				);
-				own.events.on("disconnected", (event) => seen.push(event.retryInMs));
-				void own.start().catch(() => undefined);
-				try {
-					await until(() => made.length === 1);
-					made[0]?.fail();
-					await until(() => made.length === 2);
-					made[1]?.fail();
-				} catch {
-					// Never reconnected: the delays seen so far are compared below.
-				} finally {
-					await own.stop();
-				}
-				return [name, seen] as const;
-			}),
-		);
-		expect(Object.fromEntries(delays)).toEqual({
-			throws: [1_000, 2_000],
-			Infinity: [1_000, 2_000],
-			NaN: [1_000, 2_000],
-			"above 1": [1_000, 2_000],
-			negative: [1_000, 2_000],
-		});
+				connector.events.on("disconnected", (event) => delays.push(event.retryInMs));
+				void connector.start().catch(() => undefined);
+				ScriptedSocket.made[0]?.fail();
+				jest.advanceTimersByTime(999);
+				expect([name, ScriptedSocket.made.length]).toEqual([name, 1]);
+				jest.advanceTimersByTime(1);
+				expect([name, ScriptedSocket.made.length]).toEqual([name, 2]);
+				ScriptedSocket.made[1]?.fail();
+				expect([name, delays]).toEqual([name, [1_000, 2_000]]);
+				await connector.stop();
+			}
+		} finally {
+			jest.useRealTimers();
+		}
 	});
 });
 
