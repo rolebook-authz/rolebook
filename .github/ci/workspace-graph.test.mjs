@@ -373,9 +373,15 @@ test("committed Verify package aggregator script fails closed on missing, incons
 	const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 	const workflowText = readFileSync(join(repoRoot, ".github/workflows/ci.yml"), "utf8");
 	const script = extractVerifyAggregatorScript(workflowText);
+	// The experiment job is consistent unless a case overrides it, so each case fails for its own reason.
 	const runScript = (env) =>
 		spawnSync("sh", ["-c", script], {
-			env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...env },
+			env: {
+				PATH: process.env.PATH ?? "/usr/bin:/bin",
+				EXPERIMENT_175: env.FULL === "true" ? "true" : "false",
+				EXPERIMENT_RESULT: env.FULL === "true" ? "success" : "skipped",
+				...env,
+			},
 			encoding: "utf8",
 		});
 
@@ -691,5 +697,47 @@ test("committed Verify package aggregator script fails closed on missing, incons
 	]) {
 		const res = runScript(env);
 		assert.notEqual(res.status, 0, `${label} must fail closed`);
+	}
+
+	const experimentOnly = {
+		AFFECTED_RESULT: "success",
+		FULL: "false",
+		G6: "false",
+		G15: "false",
+		CORE_RESULT: "skipped",
+		CONSUMERS_RESULT: "skipped",
+		POSTGRES_RESULT: "skipped",
+		WORKSPACES_RESULT: "skipped",
+		DECISION_SERVICE: "false",
+		CONTAINER_RESULT: "skipped",
+	};
+	const fullRun = {
+		AFFECTED_RESULT: "success",
+		FULL: "true",
+		G6: "true",
+		G15: "true",
+		CORE_RESULT: "success",
+		CONSUMERS_RESULT: "success",
+		POSTGRES_RESULT: "success",
+		WORKSPACES_RESULT: "success",
+		DECISION_SERVICE: "true",
+		CONTAINER_RESULT: "success",
+	};
+	for (const [base, selected, result, passes] of [
+		[experimentOnly, "true", "success", true],
+		[experimentOnly, "true", "skipped", false],
+		[experimentOnly, "true", "failure", false],
+		[experimentOnly, "true", "cancelled", false],
+		[experimentOnly, "false", "success", false],
+		[experimentOnly, "", "skipped", false],
+		[fullRun, "true", "success", true],
+		[fullRun, "false", "skipped", false],
+	]) {
+		const res = runScript({ ...base, EXPERIMENT_175: selected, EXPERIMENT_RESULT: result });
+		assert.equal(
+			res.status === 0,
+			passes,
+			`full=${base.FULL} experiment_175='${selected}' ${result}`,
+		);
 	}
 });

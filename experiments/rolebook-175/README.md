@@ -33,7 +33,7 @@ From the repository root:
 ```bash
 bun ci
 bun .github/scripts/runtime-check-cli.ts install floor
-bun run experiment:175
+bun experiments/rolebook-175/reproduce.ts
 ```
 
 The copy runs the full Core coverage gate, so it needs what `bun run test:coverage` needs: Bun
@@ -43,15 +43,20 @@ in your working tree. In the copy, the reproducer runs:
 
 ```bash
 git apply --check strict-point.patch && git apply strict-point.patch
-bun ci
+bun ci --offline
 bun run build
 bun test tests/v4-strict-policy.test.ts
-bun run test:coverage --timeout 60000
 bun packages/sharing-testkit/prototypes/decision-contract/cli/generate-fixtures.ts --check
+bun run test:coverage --timeout 60000
 ```
 
-It also fails if `dist/index.d.ts` or `dist/authoring.d.ts` mentions the experiment, or if the
-case counts below change. It removes the temporary copy when it ends.
+It also runs every strict case against the built compiler, and fails if the case counts below
+change, if a strict test is skipped or missing, or if `dist/index.d.ts` or `dist/authoring.d.ts`
+mentions the experiment. The expected numbers are in `EXPECTED` in `reproduce.ts`. When it ends or is
+interrupted, it stops its commands and removes the temporary copy.
+
+CI runs it in its own job when a pull request changes this directory, Core or its tests, the shared
+testkit, or the CI configuration. The selection is `experiment_175` in `.github/ci/affected.json`.
 
 ## Results
 
@@ -88,18 +93,19 @@ bun packages/sharing-testkit/prototypes/decision-contract/cli/generate-fixtures.
 bunx --no-install oxfmt "$manifest"
 # 3. Write the new patch, then put the production files back.
 git add -- "${paths[@]}"
-git diff --cached HEAD -- "${paths[@]}" > "$patch"
+git diff --cached --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD -- "${paths[@]}" > "$patch"
 git restore --source=HEAD --staged --worktree -- "${paths[@]}"
-# 4. Record the new digest above, then run the reproducer.
+# 4. Record the new digest above and any new counts in reproduce.ts. Commit the pull request's
+#    source change, then run the reproducer.
 shasum -a 256 "$patch"
-bun run experiment:175
+bun experiments/rolebook-175/reproduce.ts
 ```
 
 ## Promotion
 
 - ROLEBOOK-187 applies the patch to `src` together with its real caller. The review of the pinned
-  `src/internal/runtime.ts` and the manifest happens there, and this directory, its package script
-  and its CI step are removed in the same change.
+  `src/internal/runtime.ts` and the manifest happens there, and this directory, its CI job
+  and its entries in `.github/ci/affected.json` are removed in the same change.
 - ROLEBOOK-184 extends the patch, not `src`.
 - Until ROLEBOOK-187, production reports `strictExecuted: 0`, and the strict entry in
   `.github/scripts/rolebook-baseline.ts` stays pending.
