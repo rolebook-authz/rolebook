@@ -267,7 +267,12 @@ type QueueRead = {
 	mergeQueue: {
 		entries: {
 			totalCount: number;
-			nodes: ({ id: string; position: number; pullRequest: { url: string } | null } | null)[];
+			nodes: ({
+				id: string;
+				position: number;
+				enqueuedAt?: string;
+				pullRequest: { url: string } | null;
+			} | null)[];
 		};
 	} | null;
 	pullRequest?: QueuePull | null;
@@ -276,7 +281,7 @@ const listedEntries = 5;
 // One query, so the pull request and the queue are never read at different moments.
 const queueQuery = `query($owner:String!,$name:String!,$number:Int!,$pull:Boolean!){repository(owner:$owner,name:$name){
 nameWithOwner
-mergeQueue(branch:"main"){entries(first:${listedEntries}){totalCount nodes{id position pullRequest{id url}}}}
+mergeQueue(branch:"main"){entries(first:${listedEntries}){totalCount nodes{id position enqueuedAt pullRequest{id url}}}}
 pullRequest(number:$number)@include(if:$pull){
 id url title body state isDraft reviewDecision mergeStateStatus isCrossRepository repository{nameWithOwner}
 headRefOid headRefName baseRefName mergeCommit{oid}
@@ -738,28 +743,77 @@ async function enqueue(p: Proposal, pr: QueuePull) {
 }
 
 type Outcome = { merged: string } | { removed: string } | { queued: Live };
-// What one read proves about the record, or undefined. `after` is GitHub's time of the latest
-// known entry, or of the last removal before it. A missing entry alone proves nothing, and GitHub
-// records a removal with the reason `merged` shortly before the merge itself.
-function outcomeOf(
-	{ url }: Proposal,
-	now: Live,
-	after: number,
-	seen: Set<string>,
-): Outcome | undefined {
+type ReconcileState = {
+	seen: Set<string>;
+	unanchored: Set<string>;
+	after: number;
+};
+
+function recordEntry(id: unknown, enqueuedAt: unknown, state: ReconcileState) {
+	const hasId = isText(id);
+	const known = hasId && state.seen.has(id);
+	if (hasId) state.seen.add(id);
+	if (isTime(enqueuedAt)) {
+		if (hasId) state.unanchored.delete(id);
+		state.after = Math.max(state.after, Date.parse(enqueuedAt));
+	} else if (!known) state.unanchored.add(hasId ? id : "");
+}
+
+// Records every valid entry ID and removal-event lower bound seen for this proposal, even on reads
+// that are too inconsistent to establish an outcome. Strictly monotonic and fail-closed.
+function remember(p: Proposal, read: QueueRead | null, state: ReconcileState) {
+	if (read?.nameWithOwner !== p.target.repo) return;
+	let queued = false;
+	const nodes = read.mergeQueue?.entries?.nodes;
+	if (Array.isArray(nodes)) {
+		for (const node of nodes) {
+			if (
+				!node ||
+				(node.pullRequest?.url !== p.url && !(isText(node.id) && state.seen.has(node.id)))
+			)
+				continue;
+			queued = true;
+			recordEntry(node.id, node.enqueuedAt, state);
+		}
+	}
+	const pr = read.pullRequest;
+	if (
+		pr &&
+		(p.id === undefined || pr.id === p.id) &&
+		pr.url === p.url &&
+		pr.repository?.nameWithOwner === p.target.repo &&
+		pr.isCrossRepository === false &&
+		pr.headRefOid === p.commit
+	) {
+		if (pr.mergeQueueEntry) {
+			queued = true;
+			recordEntry(pr.mergeQueueEntry.id, pr.mergeQueueEntry.enqueuedAt, state);
+		}
+		const event = Array.isArray(pr.timelineItems?.nodes) ? pr.timelineItems.nodes[0] : undefined;
+		if (queued && isTime(event?.createdAt))
+			state.after = Math.max(state.after, Date.parse(event.createdAt));
+	}
+}
+
+// What one read proves about the record, or undefined. `state.after` is GitHub's time of the
+// latest known entry, or of a removal event already visible before or while it was queued.
+// A missing entry alone proves nothing, and GitHub records `merged` shortly before the merge.
+function outcomeOf({ url }: Proposal, now: Live, state: ReconcileState): Outcome | undefined {
 	const pr = now.read.pullRequest;
 	if (pr?.state === "CLOSED")
 		throw new Error(`${url} was closed without merging. Keep the hold and review it.`);
 	if (pr?.state === "MERGED") return pr.mergeCommit ? { merged: pr.mergeCommit.oid } : undefined;
 	if (pr?.mergeQueueEntry) return { queued: now };
 	// The queue still lists a seen entry or the pull request, so it has not left.
-	const listed = now.read.mergeQueue?.entries.nodes.find(
-		(n) => n?.pullRequest?.url === url || (isText(n?.id) && seen.has(n.id)),
-	);
-	if (isText(listed?.id)) seen.add(listed.id);
-	if (listed) return undefined;
+	if (
+		now.read.mergeQueue?.entries.nodes.some(
+			(n) => n?.pullRequest?.url === url || (isText(n?.id) && state.seen.has(n.id)),
+		)
+	)
+		return undefined;
+	if (state.unanchored.size > 0) return undefined;
 	const event = pr?.timelineItems.nodes[0];
-	return event && event.reason !== "merged" && Date.parse(event.createdAt) > after
+	return event && event.reason !== "merged" && Date.parse(event.createdAt) > state.after
 		? { removed: event.reason || "no reason given" }
 		: undefined;
 }
@@ -779,11 +833,15 @@ async function reconcile(
 	const { repo } = p.target;
 	const clock = system.now() + minute;
 	let { first: now, cause } = options;
-	let after = since === undefined ? Number.NEGATIVE_INFINITY : Date.parse(since);
-	const seen = new Set(options.entryId ? [options.entryId] : []);
+	const state: ReconcileState = {
+		seen: new Set(options.entryId ? [options.entryId] : []),
+		unanchored: new Set(),
+		after: since === undefined ? Number.NEGATIVE_INFINITY : Date.parse(since),
+	};
 	do {
 		try {
 			const read = now?.read ?? queue(repo, p.number, clock);
+			remember(p, read, state);
 			const problem = unclear(read, repo, true);
 			if (!read || problem) throw new Error(problem);
 			now ??= { mode: read.mergeQueue ? "queue" : "direct", read, rules: undefined };
@@ -794,12 +852,8 @@ async function reconcile(
 		if (now) {
 			const pr = identify(p, now.read);
 			if (pr.state === "OPEN" && !pr.mergeQueueEntry) assertUnarmed(p, pr, true);
-			const outcome = outcomeOf(p, now, after, seen);
+			const outcome = outcomeOf(p, now, state);
 			if (outcome && !(options.leaving && "queued" in outcome)) return outcome;
-			if (pr.mergeQueueEntry) {
-				seen.add(pr.mergeQueueEntry.id);
-				after = Math.max(after, Date.parse(pr.mergeQueueEntry.enqueuedAt));
-			}
 		}
 		now = undefined;
 		await system.delay(Math.min(5 * second, Math.max(0, clock - system.now())));

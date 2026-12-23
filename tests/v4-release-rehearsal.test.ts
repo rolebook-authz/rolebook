@@ -236,16 +236,24 @@ class Rehearsal {
 		const on = this.queues.has(repo);
 		const own =
 			repo === core && this.entry
-				? [{ id: this.entry.id, position: this.entry.position, url: String(pr?.url) }]
+				? [
+						{
+							id: this.entry.id,
+							position: this.entry.position,
+							enqueuedAt: this.entry.enqueuedAt,
+							url: String(pr?.url),
+						},
+					]
 				: [];
 		const others = this.others.map((url, n) => ({
 			id: `MQE_other_${n}`,
 			position: n + 1 + (this.entry && this.entry.position <= n + 1 ? 1 : 0),
 			url,
 		}));
-		const nodes = [...own, ...others].map(({ id, position, url }) => ({
+		const nodes = [...own, ...others].map(({ id, position, url, ...rest }) => ({
 			id,
 			position,
+			...rest,
 			pullRequest: { id: "PR", url },
 		}));
 		const totalCount = Math.max(
@@ -3612,6 +3620,162 @@ test("a removal is reported only once GitHub confirms it", async () => {
 				};
 			}),
 		).rejects.toThrow(now);
+		expect(dequeues()).toBe(1);
+	}
+	// Contradictory reads rejected by `unclear()` still preserve replacement entry evidence.
+	for (const listedNull of [true, false]) {
+		await expect(
+			submitRecord(() => {
+				jump();
+				let stage = 0;
+				let removedAt = "";
+				let replacedAt = "";
+				host.onDequeue = () => {
+					stage = 1;
+					removedAt = new Date(host.time + 1000).toISOString();
+					replacedAt = new Date(host.time + 2000).toISOString();
+					throw cmdErr({ status: 1, stderr: "gh: Forbidden (HTTP 403)" });
+				};
+				host.respond = (read) => {
+					if (stage === 0) return read;
+					if (stage++ === 1)
+						return {
+							...read,
+							mergeQueue: {
+								entries: {
+									totalCount: 1,
+									nodes: [{ id: "MQE_2", position: 1, pullRequest: null }],
+								},
+							},
+							pullRequest: {
+								...read.pullRequest,
+								isInMergeQueue: true,
+								mergeQueueEntry: {
+									...read.pullRequest.mergeQueueEntry,
+									id: "MQE_2",
+									position: 1,
+									enqueuedAt: replacedAt,
+								},
+								timelineItems: { nodes: [{ createdAt: removedAt, reason: "manual" }] },
+							},
+						};
+					return {
+						...read,
+						mergeQueue: {
+							entries: listedNull
+								? { totalCount: 1, nodes: [{ id: "MQE_2", position: 1, pullRequest: null }] }
+								: { totalCount: 0, nodes: [] },
+						},
+						pullRequest: {
+							...read.pullRequest,
+							isInMergeQueue: false,
+							mergeQueueEntry: null,
+							timelineItems: {
+								nodes: [
+									{
+										createdAt: listedNull ? new Date(host.time + 1000).toISOString() : removedAt,
+										reason: "manual",
+									},
+								],
+							},
+						},
+					};
+				};
+			}),
+		).rejects.toThrow(now);
+		expect(dequeues()).toBe(1);
+	}
+	// Multiple matching listed nodes retain every entry ID and block removal until anchored.
+	for (const mode of ["listedNull", "staleEvent", "lateEvent", "anchored"] as const) {
+		await expect(
+			submitRecord(() => {
+				jump();
+				let stage = 0;
+				let removedAt = "";
+				let replacedAt = "";
+				host.onDequeue = () => {
+					stage = 1;
+					removedAt = new Date(host.time + 1000).toISOString();
+					replacedAt = new Date(host.time + 2000).toISOString();
+					throw cmdErr({ status: 1, stderr: "gh: Forbidden (HTTP 403)" });
+				};
+				host.respond = (read) => {
+					if (stage === 0) return read;
+					const step = stage++;
+					if (step === 1)
+						return {
+							...read,
+							mergeQueue: {
+								entries: {
+									totalCount: 2,
+									nodes: [
+										{ id: "MQE_1", position: 1, pullRequest: null },
+										{ id: "MQE_2", position: 2, pullRequest: { id: "PR", url: recordUrl } },
+									],
+								},
+							},
+							pullRequest: {
+								...read.pullRequest,
+								isInMergeQueue: false,
+								mergeQueueEntry: null,
+								timelineItems: {
+									nodes: mode === "lateEvent" ? [] : [{ createdAt: removedAt, reason: "manual" }],
+								},
+							},
+						};
+					if (mode === "anchored" && step === 2)
+						return {
+							...read,
+							mergeQueue: {
+								entries: {
+									totalCount: 1,
+									nodes: [
+										{
+											id: "MQE_2",
+											position: 1,
+											enqueuedAt: replacedAt,
+											pullRequest: { id: "PR", url: recordUrl },
+										},
+									],
+								},
+							},
+							pullRequest: {
+								...read.pullRequest,
+								isInMergeQueue: false,
+								mergeQueueEntry: null,
+								timelineItems: { nodes: [] },
+							},
+						};
+					return {
+						...read,
+						mergeQueue: {
+							entries:
+								mode === "listedNull"
+									? { totalCount: 1, nodes: [{ id: "MQE_2", position: 1, pullRequest: null }] }
+									: { totalCount: 0, nodes: [] },
+						},
+						pullRequest: {
+							...read.pullRequest,
+							isInMergeQueue: false,
+							mergeQueueEntry: null,
+							timelineItems: {
+								nodes: [
+									{
+										createdAt:
+											mode === "staleEvent"
+												? removedAt
+												: mode === "anchored"
+													? new Date(Date.parse(replacedAt) + 1000).toISOString()
+													: new Date(host.time + 1000).toISOString(),
+										reason: "manual",
+									},
+								],
+							},
+						},
+					};
+				};
+			}),
+		).rejects.toThrow(mode === "anchored" ? /^Removed / : now);
 		expect(dequeues()).toBe(1);
 	}
 	// The answer was lost, but the entry is gone.
