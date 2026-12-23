@@ -25,7 +25,7 @@ The patch applies to `main` at `9ad03f023` with `../rolebook-175/strict-point.pa
 SHA-256 is:
 
 ```text
-709d9dba002a07574176393818b2d32718d653fe32ffe8c6845b456fad63f320
+ffe80a8c31e7a34dd5705d6e9f1e4455f1d86a5c5e26bae12e70b01ff81cd538
 ```
 
 `reproduce.ts` fails when this file does not contain the patch's SHA-256.
@@ -106,8 +106,8 @@ bun run test:coverage --timeout 60000
 ```
 
 It also runs every strict case against the built strict compiler, which this patch must not change,
-and compares the names of the passing tests in both suites with the recorded lists. CI runs it after
-ROLEBOOK-175's reproducer, in the same job.
+compares the names of the passing tests in both suites with the recorded lists, and fails if either
+suite reports a skipped test. CI runs it after ROLEBOOK-175's reproducer, in the same job.
 
 ## Results
 
@@ -118,12 +118,12 @@ Recorded on 2026-12-23 with Bun 1.4.3, on `main` at `9ad03f023` plus this experi
 | V1 arithmetic | 37 |
 | V2 dates | 28 |
 | V3 collections | 17 |
-| Common: compiling, comparing, checking, the preparation seam and private entries | 99 |
+| Common: compiling, comparing, checking, the preparation seam and private entries | 107 |
 
 - Strict cases on the unchanged strict entry: 75 executed, 45 unchanged, 30 refused.
 - `tests/v4-strict-policy.test.ts`: the same 86 tests pass. The patch only widens the names that its
   public entry test looks for.
-- `test:coverage`: 1,838 tests pass, with 100% of functions and lines covered.
+- `test:coverage`: 1,846 tests pass, with 100% of functions and lines covered.
 - Decision-contract fixtures: 1,712 files up to date. Compared with ROLEBOOK-175's patch, only the
   manifest's `sourceDigest` and the digest of `src/internal/runtime.ts` differ.
 

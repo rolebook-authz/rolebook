@@ -38,10 +38,10 @@ index ec460bb36..a231ec56f 100644
  		if (!plain(current) || !hasOwn(current, segment)) return undefined;
 diff --git a/src/internal/derived-point.ts b/src/internal/derived-point.ts
 new file mode 100644
-index 000000000..d9da4abc7
+index 000000000..ee528d530
 --- /dev/null
 +++ b/src/internal/derived-point.ts
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,461 @@
 +import {
 +	defineFactSchema,
 +	type DiagnosticCode,
@@ -296,8 +296,8 @@ index 000000000..d9da4abc7
 +
 +/**
 + * Every use of the reserved namespace, by sorted role, rule and depth-first position, which is the
-+ * order the strict analysis reports in. The policy is captured but not validated yet, so anything
-+ * misshapen is passed over: the strict analysis rejects it.
++ * order the strict analysis reports in. The policy is captured but not validated yet, so a misshapen
++ * node that does not name the namespace is passed over: the strict analysis rejects it.
 + */
 +function derivedUses(policy: Plain): readonly DerivedUse[] {
 +	const uses: DerivedUse[] = [];
@@ -339,7 +339,13 @@ index 000000000..d9da4abc7
 +	schema: FactSchema,
 +): DiagnosticCode | undefined {
 +	const derived = facts.filter((fact) => within(fact, NAMESPACE));
-+	if (leaf.operator === "exists" || !derived.every((fact) => outputs.has(fact)))
++	if (
++		typeof leaf.fact !== "string" ||
++		leaf.operator === "exists" ||
++		!derived.every((fact) => outputs.has(fact)) ||
++		// Core reads an object with a `fact` key as a mistyped reference, never as a literal.
++		(plain(leaf.value) && hasOwn(leaf.value, "fact") && !factReference(leaf.value))
++	)
 +		return "INVALID_POLICY";
 +	const type = outputs.get(derived[0] as string) as DerivedType;
 +	const comparable =
@@ -368,13 +374,19 @@ index 000000000..d9da4abc7
 +	);
 +}
 +
-+/** Whether the augmented resource still fits the bounds the captured one had to fit. */
++/**
++ * Whether the augmented resource still fits the bounds the captured one had to fit. The outputs can
++ * only exceed its keys or its nodes. Any other failure is a fault, not the caller's facts, so it is
++ * thrown on.
++ */
 +function fits(resource: TrustedResource): boolean {
++	const state = { nodes: 0, seen: new Set<object>() };
 +	try {
-+		snapshot(resource);
++		snapshot(resource, undefined, state);
 +		return true;
-+	} catch {
-+		return false;
++	} catch (error) {
++		if (state.nodes > MAX.nodes || Object.keys(resource.attributes).length > MAX.keys) return false;
++		throw error;
 +	}
 +}
 +
@@ -946,10 +958,10 @@ index cf078fb6d..dc3e914ba 100644
  		return Object.freeze({ ok: false, diagnostics, truncated });
 diff --git a/tests/v4-derived-point.test.ts b/tests/v4-derived-point.test.ts
 new file mode 100644
-index 000000000..9031f093f
+index 000000000..979f8eb61
 --- /dev/null
 +++ b/tests/v4-derived-point.test.ts
-@@ -0,0 +1,1778 @@
+@@ -0,0 +1,1901 @@
 +import { describe, expect, spyOn, test } from "bun:test";
 +import {
 +	existsSync,
@@ -1061,6 +1073,43 @@ index 000000000..9031f093f
 +
 +const findings = (result: StrictCompile) =>
 +	result.diagnostics.map((entry) => [entry.code, entry.pointer]);
++
++/**
++ * Adds one getter to a copy of `target`. It would answer with a usable value, so only the count shows
++ * that it ran.
++ */
++function getterCounter() {
++	let reads = 0;
++	return {
++		reads: () => reads,
++		add: (key: PropertyKey, target: object, value = Reflect.get(target, key)): object =>
++			Object.defineProperty(Array.isArray(target) ? [...target] : { ...target }, key, {
++				enumerable: true,
++				configurable: true,
++				get: () => {
++					reads++;
++					return value;
++				},
++			}),
++	};
++}
++
++/** Counts what is done to an object, as `name.trap`. */
++function watcher(counts: Record<string, number>) {
++	return <T extends object>(name: string, target: T): T =>
++		new Proxy(
++			target,
++			Object.fromEntries(
++				(["get", "ownKeys", "getOwnPropertyDescriptor"] as const).map((trap) => [
++					trap,
++					(...args: unknown[]) => {
++						counts[`${name}.${trap}`] = (counts[`${name}.${trap}`] ?? 0) + 1;
++						return (Reflect[trap] as (...args: unknown[]) => unknown)(...args);
++					},
++				]),
++			),
++		);
++}
 +
 +/** The code of a decision, or of a refusal. */
 +const codeOf = (point: StrictPoint) =>
@@ -1252,7 +1301,7 @@ index 000000000..9031f093f
 +		);
 +	});
 +
-+	test("ordinals agree with an independent day count for every day of the calendar", () => {
++	test("ordinals agree with an independent day count at both ends of every month and around centuries", () => {
 +		const start = "0001-01-01";
 +		const lengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 +		const digits = (part: number, width: number) => String(part).padStart(width, "0");
@@ -1652,12 +1701,6 @@ index 000000000..9031f093f
 +
 +	test("the envelope is exact, and its first fault in code-unit order is reported", () => {
 +		const { format, version, definitions, policy } = EXAMPLE;
-+		const getter = Object.defineProperty({ ...EXAMPLE }, "policy", {
-+			enumerable: true,
-+			get: () => {
-+				throw new Error("getter invoked");
-+			},
-+		});
 +		const sparse = ["a", "a"];
 +		delete sparse[0];
 +		for (const [envelope, at] of [
@@ -1666,7 +1709,6 @@ index 000000000..9031f093f
 +			[[EXAMPLE], ""],
 +			["rolebook-derived", ""],
 +			[policy, "/resources"],
-+			[getter, ""],
 +			[{ version, definitions, policy }, ""],
 +			[{ format, definitions, policy }, ""],
 +			[{ format, version, policy }, ""],
@@ -1683,6 +1725,42 @@ index 000000000..9031f093f
 +		] as const)
 +			expect(findings(compileDerivedPoint(envelope, exampleSchema()))).toEqual([
 +				["INVALID_POLICY", at],
++			]);
++	});
++
++	test("no getter in the envelope runs, and the envelope is captured once", () => {
++		const { definitions, policy } = EXAMPLE;
++		const getters = getterCounter();
++		const withTotal = (total: unknown) => ({ ...EXAMPLE, definitions: { total } });
++		for (const envelope of [
++			...Object.keys(EXAMPLE).map((key) => getters.add(key, EXAMPLE)),
++			{ ...EXAMPLE, definitions: getters.add("total", definitions as object) },
++			withTotal(getters.add("op", TOTAL)),
++			withTotal(getters.add("args", TOTAL)),
++			withTotal({ ...TOTAL, args: getters.add(0, TOTAL.args) }),
++			withTotal({ ...TOTAL, args: [getters.add("fact", fact("resource.base")), literal(1)] }),
++			{ ...EXAMPLE, policy: getters.add("roles", policy) },
++		])
++			expect(findings(compileDerivedPoint(envelope, exampleSchema()))).toEqual([
++				["INVALID_POLICY", ""],
++			]);
++		expect(getters.reads()).toBe(0);
++
++		const counts: Record<string, number> = {};
++		const watch = watcher(counts);
++		const watched = {
++			...EXAMPLE,
++			definitions: watch("definitions", {
++				total: watch("definition", { ...TOTAL, args: watch("args", [...TOTAL.args]) }),
++			}),
++			policy: watch("policy", { ...policy }),
++		};
++		compiled(compileDerivedPoint(watch("envelope", watched), exampleSchema()));
++		for (const name of ["envelope", "definitions", "definition", "args", "policy"])
++			expect([name, counts[`${name}.ownKeys`], counts[`${name}.get`]]).toEqual([
++				name,
++				1,
++				undefined,
 +			]);
 +	});
 +
@@ -1930,6 +2008,23 @@ index 000000000..9031f093f
 +				"the bare operand",
 +				{ fact: "resource.base", operator: "equals", value: fact("resource.derived") },
 +			],
++			["a derived operand but no fact", { operator: "equals", value: fact(total) }],
++			[
++				"a derived operand and a fact that is not a string",
++				{ fact: 1, operator: "equals", value: fact(total) },
++			],
++			[
++				"an output and a reference with a second key",
++				{ fact: total, operator: "equals", value: { ...fact("resource.base"), extra: 1 } },
++			],
++			[
++				"an output and a reference that is not a string",
++				{ fact: total, operator: "equals", value: { fact: 1 } },
++			],
++			[
++				"an output and a reference that is not a fact path",
++				{ fact: total, operator: "equals", value: fact("base") },
++			],
 +		])("a condition reading %s is an invalid policy", (_name, leaf) => {
 +			expect(findings(judge(leaf))).toEqual([["INVALID_POLICY", at]]);
 +		});
@@ -2138,6 +2233,54 @@ index 000000000..9031f093f
 +		expect(authorizer.check(nodes(1025))).toMatchObject({
 +			decision: { code: "RESOURCE_MISMATCH" },
 +		});
++	});
++
++	test("a fault while the augmented resource is measured is an internal error", () => {
++		const authorizer = granted();
++		const request = requestOf({ base: 90, fee: 10 });
++		const { snapshot } = input;
++		const capture = spyOn(input, "snapshot").mockImplementation((...args) => {
++			const value = args[0] as { attributes?: { derived?: unknown } } | undefined;
++			if (value?.attributes?.derived !== undefined) throw new Error("injected fault");
++			return snapshot(...args);
++		});
++		try {
++			expect(authorizer.check(request)).toEqual({ kind: "refused", code: "INTERNAL_ERROR" });
++		} finally {
++			capture.mockRestore();
++		}
++		expect(codeOf(authorizer.check(request))).toBe("ALLOWED");
++	});
++
++	test("facts that only a resource or an action declares keep their rules", () => {
++		const { authorizer } = compiled(
++			compileDerivedPoint(
++				envelopeOf(
++					{ total: TOTAL },
++					{
++						...allow,
++						where: {
++							all: [
++								WITHIN_BUDGET.where,
++								{ fact: "resource.group", operator: "equals", value: "g" },
++								{ fact: "context.zone", operator: "equals", value: "z" },
++							],
++						},
++					},
++				),
++				schemaOf(EXAMPLE_FACTS, {
++					doc: {
++						facts: required({ "resource.group": "string" }),
++						actions: { read: required({ "context.zone": "string" }) },
++					},
++				}),
++			),
++		);
++		const attributes = { base: 1, fee: 2, group: "g" };
++		const context = { zone: "z" };
++		expect(codeOf(authorizer.check(requestOf(attributes, { context })))).toBe("ALLOWED");
++		expect(authorizer.check(requestOf(attributes))).toEqual(refused);
++		expect(authorizer.check(requestOf({ base: 1, fee: 2 }, { context }))).toEqual(refused);
 +	});
 +
 +	test("each request is recorded at the last stage it reached", () => {
@@ -2453,40 +2596,32 @@ index 000000000..9031f093f
 +	});
 +
 +	test("no getter runs, and every caller object is read once, as by the ordinary check", () => {
-+		const throwing = (key: string, rest: object = {}) =>
-+			Object.defineProperty({ ...rest }, key, {
-+				enumerable: true,
-+				get: () => {
-+					throw new Error("getter invoked");
-+				},
-+			});
++		const getters = getterCounter();
++		const facts = { base: 1, fee: 2 };
 +		for (const request of [
-+			throwing("resource", requestOf()),
-+			requestOf(throwing("base", { fee: 1 })),
-+			requestOf({ base: 1, fee: 1, note: throwing("x") }),
-+			requestOf({ base: 1, fee: 1 }, { subject: throwing("attributes", subject) }),
-+			requestOf({ base: 1, fee: 1 }, { context: throwing("x") }),
-+		])
-+			expect(granted().check(request as never)).toEqual({
++			...["subject", "assignments", "permission", "resource"].map((key) =>
++				getters.add(key, requestOf(facts)),
++			),
++			requestOf({}, { resource: getters.add("attributes", requestOf(facts).resource) }),
++			requestOf(getters.add("base", facts) as never),
++			requestOf(getters.add("fee", facts) as never),
++			requestOf(getters.add("derived", facts, { total: 3 }) as never),
++			requestOf({ ...facts, note: getters.add("x", {}) }),
++			requestOf(facts, { subject: getters.add("attributes", subject, {}) }),
++			requestOf(facts, { context: getters.add("x", {}) }),
++		]) {
++			const point = granted().check(request as never);
++			expect(point).toEqual({
 +				kind: "decision",
 +				decision: createAuthorizer(policyOf(allow) as never).check(request as never),
 +			});
++			expect(codeOf(point)).not.toBe("ALLOWED");
++		}
++		expect(getters.reads()).toBe(0);
 +
 +		const observe = (check: (request: AuthorizationRequest) => unknown) => {
 +			const counts: Record<string, number> = {};
-+			const watch = <T extends object>(name: string, target: T): T =>
-+				new Proxy(
-+					target,
-+					Object.fromEntries(
-+						(["get", "ownKeys", "getOwnPropertyDescriptor"] as const).map((trap) => [
-+							trap,
-+							(...args: unknown[]) => {
-+								counts[`${name}.${trap}`] = (counts[`${name}.${trap}`] ?? 0) + 1;
-+								return (Reflect[trap] as (...args: unknown[]) => unknown)(...args);
-+							},
-+						]),
-+					),
-+				);
++			const watch = watcher(counts);
 +			const attributes = watch("attributes", { base: 1, fee: 2 });
 +			check(
 +				watch(

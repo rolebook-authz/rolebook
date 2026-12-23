@@ -57,7 +57,7 @@ V2 dates > addDays(9999-12-31, 1) is undefined
 V2 dates > addDays(0001-01-01, 3652059) is undefined
 V2 dates > addDays(2000-01-01, 9007199254740991) is undefined
 V2 dates > addDays(2000-01-01, -9007199254740991) is undefined
-V2 dates > ordinals agree with an independent day count for every day of the calendar
+V2 dates > ordinals agree with an independent day count at both ends of every month and around centuries
 V2 dates > daysBetween counts from the first date to the second
 V2 dates > anything but a real calendar date has no result
 V2 dates > a relative deadline compares with a declared context.today, never a clock
@@ -83,6 +83,7 @@ V3 collections > operands must be array facts of one supported element type
 common: compiling the envelope > the schema handle is judged first, and only this module's own handle passes
 common: compiling the envelope > results are frozen and hold exactly their keys
 common: compiling the envelope > the envelope is exact, and its first fault in code-unit order is reported
+common: compiling the envelope > no getter in the envelope runs, and the envelope is captured once
 common: compiling the envelope > one to 32 definitions compile
 common: compiling the envelope > a definition with a definition that is not an object fails where it is wrong
 common: compiling the envelope > a definition with a missing op fails where it is wrong
@@ -152,6 +153,11 @@ common: comparing outputs > common: compiling the envelope > a condition reading
 common: comparing outputs > common: compiling the envelope > a condition reading a malformed path is an invalid policy
 common: comparing outputs > common: compiling the envelope > a condition reading an unknown operand is an invalid policy
 common: comparing outputs > common: compiling the envelope > a condition reading the bare operand is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading a derived operand but no fact is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading a derived operand and a fact that is not a string is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading an output and a reference with a second key is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading an output and a reference that is not a string is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading an output and a reference that is not a fact path is an invalid policy
 common: comparing outputs > common: compiling the envelope > each failing leaf is one finding, in the strict order, and stops before the analysis
 common: comparing outputs > common: compiling the envelope > the strict analysis keeps its findings, order and cap below /policy
 common: compiling the envelope > a policy Core refuses is refused without a location
@@ -163,6 +169,8 @@ common: compiling the envelope > without the envelope a derived path is ordinary
 common: checking a request > a fact that is missing, null or wrong refuses beside an unconditional grant
 common: checking a request > a supplied derived attribute is refused, even one that is correct
 common: checking a request > the derived namespace needs one of the resource's 64 keys and its share of nodes
+common: checking a request > a fault while the augmented resource is measured is an internal error
+common: checking a request > facts that only a resource or an action declares keep their rules
 common: checking a request > each request is recorded at the last stage it reached
 common: checking a request > an invalid request keeps the ordinary denial, before any fact is judged
 common: checking a request > optional facts keep the strict rules, and a missing one can satisfy a negative test

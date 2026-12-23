@@ -213,8 +213,9 @@ function attribute(element: string, name: string): string {
 }
 
 /**
- * Runs one suite and compares the names of the tests that passed with the recorded list. `bun test`
- * exits 0 when tests are skipped or missing, so its exit code alone does not show that each one ran.
+ * Runs one suite, compares the names of the tests that passed with the recorded list, and checks the
+ * report's totals. `bun test` exits 0 when tests are skipped or missing, so its exit code alone does
+ * not show that each one ran, and the names alone do not show a skipped test that is not listed.
  */
 async function runSuite({ suite, tests }: Experiment): Promise<void> {
 	const report = join(work, `${basename(suite)}.xml`);
@@ -238,6 +239,15 @@ async function runSuite({ suite, tests }: Experiment): Promise<void> {
 			].join("\n"),
 		);
 	}
+	const root = /<testsuites\b[^>]*>/.exec(xml)?.[0] ?? "";
+	// An attribute that is missing reads as "", which equals no total.
+	const totals = { tests: "", failures: "", skipped: "" };
+	for (const key of ["tests", "failures", "skipped"] as const) totals[key] = attribute(root, key);
+	const complete = { tests: String(expected.length), failures: "0", skipped: "0" };
+	if (!isDeepStrictEqual(totals, complete))
+		throw new Error(
+			`${suite}: expected ${JSON.stringify(complete)}, got ${JSON.stringify(totals)}`,
+		);
 	const counts = new Map<string, number>();
 	for (const name of ran) {
 		const group = name.split(" > ", 1)[0] as string;
