@@ -18,7 +18,9 @@ import {
 } from "@rolebook/sharing/internal/transaction-runtime";
 import { checkAuditReaderBranches } from "../../sharing-testkit/runner/audit-reader-branches.js";
 import {
+	arrayReadableOnce,
 	hostileRejections,
+	malformedResults,
 	readableOnce,
 	unreadableHex,
 } from "../../sharing-testkit/runner/audit-reader-rejections.js";
@@ -471,12 +473,12 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 		}
 	});
 
-	/** What a read gives when the database answers `rows` for its encoding, and holds no audit row. */
-	const encodingAnswer = async (rows: readonly unknown[]) => {
+	/** What a read gives for this result of the encoding query, when there is no audit row. */
+	const encodingResult = async (encoding: unknown) => {
 		const sent: string[] = [];
 		const query = async (sql: string) => {
 			sent.push(sql);
-			return sql.includes(AUDIT) ? { rows: [], rowCount: 0 } : { rows, rowCount: rows.length };
+			return sql.includes(AUDIT) ? { rows: [], rowCount: 0 } : encoding;
 		};
 		const executor = {
 			query,
@@ -492,6 +494,8 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 		expect(sent.filter((sql) => sql.includes(AUDIT))).toHaveLength(Array.isArray(result) ? 1 : 0);
 		return result;
 	};
+	const encodingAnswer = (rows: readonly unknown[]) =>
+		encodingResult({ rows, rowCount: rows.length });
 
 	test("an answer that names no encoding is refused without the mark", async () => {
 		const read = encodingAnswer;
@@ -533,6 +537,27 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 			}),
 			false,
 		);
+	});
+
+	test("an encoding result without an array of rows is refused without the mark", async () => {
+		for (const encoding of ["UTF-8", "UTF-16le", "UTF-16be"])
+			for (const [name, result] of malformedResults({ encoding })) {
+				const caught = await encodingResult(result);
+				expect([name, caught instanceof Error]).toEqual([name, true]);
+				expectRefusal(caught, false);
+			}
+	});
+
+	test("the encoding result and its rows are read once, by length and index", async () => {
+		for (const encoding of ["UTF-8", "UTF-16be"]) {
+			const once = arrayReadableOnce([{ encoding }]);
+			const result = readableOnce({}, "rows", () => once.rows);
+			const read = await encodingResult(result.row);
+			if (encoding === "UTF-8") expect(read).toEqual([]);
+			else expectRefusal(read);
+			expect(result.reads()).toBe(1);
+			expect(once.reads).toEqual(["length", "0"]);
+		}
 	});
 
 	test("an executor that wraps what its transaction throws loses the mark", async () => {
@@ -613,6 +638,12 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 				]);
 			}
 	});
+
+	test("a rejected encoding query reaches the caller unchanged, whatever it is", () =>
+		checkRejections((reject) => ({
+			query: reject,
+			transaction: (_, run) => run({ query: reject, transaction: reject }),
+		})));
 
 	test("a transaction that does not start rejects with the driver's own value, whatever it is", () =>
 		checkRejections((reject) => ({ query: reject, transaction: reject })));

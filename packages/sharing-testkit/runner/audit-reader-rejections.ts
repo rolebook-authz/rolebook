@@ -75,3 +75,57 @@ export function readableOnce(
 		reads: () => reads,
 	};
 }
+
+/**
+ * `rows` as a broken executor could hold it: every property gives its value once and throws after
+ * that. `reads` lists what was read, in order.
+ */
+export function arrayReadableOnce<T>(rows: readonly T[]): {
+	readonly rows: readonly T[];
+	readonly reads: readonly PropertyKey[];
+} {
+	const reads: PropertyKey[] = [];
+	return {
+		rows: new Proxy(rows, {
+			get(target, key) {
+				if (reads.includes(key)) throw new Error("the property was read again");
+				reads.push(key);
+				return Reflect.get(target, key);
+			},
+		}),
+		reads,
+	};
+}
+
+/**
+ * What a broken executor could fulfill a query with, in place of a result whose `rows` is an array
+ * that holds `row` alone.
+ */
+export function malformedResults(row: object): readonly (readonly [name: string, unknown])[] {
+	const refuse = (): never => {
+		throw new Error("sentinel");
+	};
+	const throwingOn = <T extends object>(target: T, property: string): T =>
+		new Proxy(target, {
+			get: (own, key) => (key === property ? refuse() : Reflect.get(own, key)),
+		});
+	const revoked = Proxy.revocable([row], {});
+	revoked.revoke();
+	return [
+		["null", null],
+		["undefined", undefined],
+		["a string", "text"],
+		["a number", 1],
+		["the array itself", [row]],
+		["no rows", { rowCount: 1 }],
+		["null rows", { rows: null }],
+		["a rows getter that throws", Object.defineProperty({}, "rows", { get: refuse })],
+		["a proxy that throws on rows", throwingOn({ rows: [row] }, "rows")],
+		["an array-like object", { rows: { length: 1, 0: row } }],
+		["an array-like object with a map", { rows: { length: 1, 0: row, map: () => [row] } }],
+		["a set", { rows: new Set([row]) }],
+		["a revoked array", { rows: revoked.proxy }],
+		["an array whose length throws", { rows: throwingOn([row], "length") }],
+		["an array whose first row throws", { rows: throwingOn([row], "0") }],
+	];
+}

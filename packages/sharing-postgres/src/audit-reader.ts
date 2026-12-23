@@ -83,22 +83,37 @@ const OTHER_ENCODINGS: ReadonlySet<unknown> = new Set([
 ]);
 
 /**
- * What an answer says of the database, from one read of each value. Only the exact answer of a
+ * The audit rows of a UTF-8 database, or what its answer says instead. Only the exact answer of a
  * database in another encoding, which is its name and no audit row, says that it has one. Any other
- * answer that does not say UTF-8 in every row says nothing certain, nor does a value that cannot be
- * read.
+ * answer that does not say UTF-8 in every row says nothing certain, nor does a result without an
+ * array of rows, or a value that cannot be read.
+ *
+ * The result, its rows and these two columns are read once each, and the rows by index into an array
+ * of its own: what an executor's array gives a second time, or through its iterator or its methods,
+ * could be rows that were never checked.
  */
-function databaseAnswer(
-	rows: readonly SqlRow[],
-): "audit rows" | "no audit row" | "another encoding" | "nothing certain" {
+function databaseAnswer(result: {
+	readonly rows: readonly SqlRow[];
+}): readonly SqlRow[] | "another encoding" | "nothing certain" {
 	try {
-		const answers = Array.from(rows, ({ encoding, stored }) => ({ encoding, stored }));
-		const alone = answers.length === 1 && answers[0]?.stored === null;
-		if (answers.length > 0 && answers.every(({ encoding }) => encoding === "UTF8"))
-			return alone ? "no audit row" : "audit rows";
-		return alone && OTHER_ENCODINGS.has(answers[0]?.encoding)
-			? "another encoding"
-			: "nothing certain";
+		const { rows } = result;
+		if (!Array.isArray(rows)) return "nothing certain";
+		const { length } = rows;
+		const captured: {
+			readonly row: SqlRow;
+			readonly encoding: unknown;
+			readonly stored: unknown;
+		}[] = [];
+		for (let index = 0; index < length; index += 1) {
+			const row = rows[index] as SqlRow;
+			const { encoding, stored } = row;
+			captured.push({ row, encoding, stored });
+		}
+		const [first] = captured;
+		const alone = captured.length === 1 && first?.stored === null;
+		if (first && captured.every(({ encoding }) => encoding === "UTF8"))
+			return alone ? [] : captured.map(({ row }) => row);
+		return alone && OTHER_ENCODINGS.has(first.encoding) ? "another encoding" : "nothing certain";
 	} catch {
 		return "nothing certain";
 	}
@@ -227,7 +242,7 @@ async function scanAuditRows(
 	}
 	const ordered = (key: readonly string[]) =>
 		key.map((part) => `${part} ${order === "asc" ? "ASC" : "DESC"}`).join(", ");
-	const { rows } = await context.sql.query<SqlRow>(
+	const result = await context.sql.query<SqlRow>(
 		`SELECT current_setting('server_encoding') AS "encoding", page.*
 FROM (SELECT 1) AS answer
 LEFT JOIN (
@@ -241,9 +256,8 @@ LEFT JOIN (
 ORDER BY ${ordered(PAGE_KEY)}`,
 		parameters,
 	);
-	const answer = databaseAnswer(rows);
-	if (answer === "no audit row") return [];
-	if (answer !== "audit rows") throw refusal(answer === "another encoding");
+	const rows = databaseAnswer(result);
+	if (typeof rows === "string") throw refusal(rows === "another encoding");
 	return rows.map(storedRow);
 }
 

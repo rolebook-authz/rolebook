@@ -45,12 +45,14 @@ const boundId = (id: string) => `x${id}`;
 const OTHER_ENCODINGS: readonly unknown[] = ["UTF-16le", "UTF-16be"];
 
 /**
- * The encoding that an answer of exactly one row names, from one read of it. Any other answer names
- * none, nor does a value that cannot be read.
+ * The encoding that an answer of exactly one row names, from one read of the result, its rows and
+ * that value. Any other answer names none, nor does a result without an array of rows, or a value
+ * that cannot be read.
  */
-function namedEncoding(rows: readonly SqlRow[]): unknown {
+function namedEncoding(result: { readonly rows: readonly SqlRow[] }): unknown {
 	try {
-		return rows.length === 1 ? rows[0]?.encoding : undefined;
+		const { rows } = result;
+		return Array.isArray(rows) && rows.length === 1 ? rows[0]?.encoding : undefined;
 	} catch {
 		return undefined;
 	}
@@ -139,7 +141,7 @@ LIMIT ?`;
 	// rejection first, and the port promises the caller the driver's own, whatever it is.
 	return context.sql.transaction({ behavior: "deferred" }, async (transaction) => {
 		const answer = await transaction.query<SqlRow>("SELECT encoding FROM pragma_encoding");
-		const encoding = namedEncoding(answer.rows);
+		const encoding = namedEncoding(answer);
 		// BINARY compares the stored bytes, which only in UTF-8 are in the order the port promises.
 		if (encoding !== "UTF-8") throw refusal(encoding);
 		return (await transaction.query<SqlRow>(statement, parameters)).rows.map(storedRow);

@@ -22,7 +22,9 @@ import {
 	checkAuditReaderBranches,
 } from "../../sharing-testkit/runner/audit-reader-branches.js";
 import {
+	arrayReadableOnce,
 	hostileRejections,
+	malformedResults,
 	readableOnce,
 	unreadableHex,
 } from "../../sharing-testkit/runner/audit-reader-rejections.js";
@@ -1243,6 +1245,72 @@ describe("the audit reader on PostgreSQL", () => {
 		expectRefusal(await read(empty, "encoding", fail), false);
 		expectRefusal(await read(empty, "stored", fail), false);
 		expectRefusal(await read({ ...empty, encoding: "EUC_JP" }, "stored", fail), false);
+	});
+
+	/** What a read gives for exactly this result: a copy of its rows would hide what is wrong. */
+	const outcome = (result: unknown) =>
+		readerOver(async () => result as never)
+			.read(request())
+			.then(
+				(page) => page.rows.map((row) => row.position.eventId),
+				(error: unknown) => error,
+			);
+
+	test("a result without an array of rows is refused without the mark", async () => {
+		const empty = { encoding: "UTF8", stored: null, occurredAt: null };
+		for (const row of [empty, { ...empty, encoding: "EUC_JP" }, answer({})])
+			for (const [name, result] of malformedResults(row)) {
+				const caught = await outcome(result);
+				expect([name, caught instanceof Error]).toEqual([name, true]);
+				expectRefusal(caught, false);
+			}
+	});
+
+	test("the rows it checks are the rows it returns, each read once by its index", async () => {
+		const empty = { encoding: "UTF8", stored: null, occurredAt: null };
+		const other = { ...empty, encoding: "EUC_JP" };
+		// Neither the iterator nor the methods of the executor's array decide what it holds.
+		for (const [first, second] of [
+			[empty, other],
+			[other, empty],
+			[answer({}), other],
+		] as const)
+			for (const yielded of [first, second]) {
+				const rows = Object.assign([first, second], {
+					[Symbol.iterator]: () => [yielded].values(),
+					map: () => [],
+				});
+				expectRefusal(await outcome({ rows }), false);
+			}
+		// A length that shrinks between two reads.
+		for (const pair of [
+			[empty, other],
+			[other, empty],
+		]) {
+			const lengths = [2, 1];
+			const rows = new Proxy(pair, {
+				get: (own, key) => (key === "length" ? (lengths.shift() ?? 1) : Reflect.get(own, key)),
+			});
+			expectRefusal(await outcome({ rows }), false);
+		}
+		for (const [stored, events] of [
+			[[empty], []],
+			[[answer({ eventId: "6131" })], ["a1"]],
+			[
+				[answer({ eventId: "6131" }), answer({ eventId: "6132" })],
+				["a1", "a2"],
+			],
+		] as const) {
+			const once = arrayReadableOnce<SqlRow>(stored);
+			const result = readableOnce({}, "rows", () => once.rows);
+			expect(await outcome(result.row)).toEqual(events);
+			expect(result.reads()).toBe(1);
+			expect(once.reads).toEqual(["length", ...stored.keys()].map(String));
+		}
+		// A second read of the index would return a row whose encoding nothing had checked.
+		const held = [answer({ eventId: "6131" }), answer({ eventId: "6132", encoding: "EUC_JP" })];
+		const rows = Object.defineProperty([] as SqlRow[], 0, { get: () => held.shift() });
+		expect(await outcome({ rows })).toEqual(["a1"]);
 	});
 
 	test("an older Sharing without the mark gets the same refusal, unmarked", () => {
