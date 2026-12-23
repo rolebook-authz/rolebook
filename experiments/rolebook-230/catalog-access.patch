@@ -1,0 +1,624 @@
+diff --git a/packages/query-postgres/tests/catalog-access-measure.ts b/packages/query-postgres/tests/catalog-access-measure.ts
+new file mode 100644
+index 000000000..74811f355
+--- /dev/null
++++ b/packages/query-postgres/tests/catalog-access-measure.ts
+@@ -0,0 +1,218 @@
++// Fixtures, host checks and untimed replays of the catalog access benchmark. The idle CPU, replay
++// and environment code follows the ROLEBOOK-206 benchmark, which is a script and exports nothing.
++import { ok } from "node:assert/strict";
++import { execFileSync } from "node:child_process";
++import { arch, cpus, platform, release, totalmem } from "node:os";
++import { Pool, type PoolClient } from "pg";
++import driver from "pg/package.json" with { type: "json" };
++import { quote } from "../src/sql.js";
++import {
++	type Fixture,
++	FIXTURES,
++	IDLE_WINDOWS,
++	MINIMUM_IDLE,
++	rank,
++	WAIT_MINUTES,
++	WINDOW_SECONDS,
++} from "./catalog-access-plan.js";
++import {
++	type Call,
++	DOCUMENTS,
++	FOREIGN,
++	grantedKeys,
++	isCatalog,
++	PAGE,
++	seed,
++} from "./catalog-prepared-harness.js";
++
++function url(name: string) {
++	const value = process.env[name]?.trim();
++	ok(value, `${name} is required`);
++	return value;
++}
++// A connection outlives any wait for a quiet host.
++export const open = (max = 1, name = "ROLEBOOK_QUERY_READER_URL") =>
++	new Pool({ connectionString: url(name), max, idleTimeoutMillis: 0 });
++
++export const progress = (step: string) => console.error(new Date().toISOString(), step);
++export const round = (value: number) => Number(value.toFixed(3));
++export async function time(work: () => Promise<unknown>) {
++	const start = performance.now();
++	await work();
++	return performance.now() - start;
++}
++
++export function cpuTimes() {
++	const all = cpus().map(({ times }) => times);
++	const idle = all.reduce((n, t) => n + t.idle, 0);
++	return { idle, total: all.reduce((n, t) => n + t.user + t.nice + t.sys + t.idle + t.irq, 0) };
++}
++export function idleSince(start: ReturnType<typeof cpuTimes>) {
++	const end = cpuTimes();
++	return round((end.idle - start.idle) / (end.total - start.total));
++}
++// Undefined when the host stayed busy for the whole wait.
++export async function quietHost() {
++	const deadline = Date.now() + WAIT_MINUTES * 60_000;
++	const windows: number[] = [];
++	progress("waiting for a quiet host");
++	while (windows.length < IDLE_WINDOWS) {
++		if (Date.now() > deadline) {
++			progress("the host stayed busy");
++			return undefined;
++		}
++		const start = cpuTimes();
++		await Bun.sleep(WINDOW_SECONDS * 1000);
++		const idle = idleSince(start);
++		if (idle >= MINIMUM_IDLE) windows.push(idle);
++		else windows.length = 0;
++	}
++	progress(`quiet, idle ${windows.join(" ")}`);
++	return windows;
++}
++
++export const medians = <T extends object>(all: readonly T[]) =>
++	Object.fromEntries(
++		Object.keys(all[0] ?? {}).map((key) => [
++			key,
++			round(
++				rank(
++					all.map((one) => Number(one[key as keyof T])),
++					0.5,
++				),
++			),
++		]),
++	) as Record<keyof T, number>;
++
++// Every catalog that the statement reads, except the shared pg_authid behind pg_roles.
++const catalogs = `pg_am pg_attribute pg_class pg_collation pg_constraint pg_enum pg_extension
++ pg_index pg_inherits pg_namespace pg_opclass pg_policy pg_type`.split(/\s+/);
++
++// A new schema with the two registered tables, and the unrelated ones for the larger fixture.
++// The restricted roles may not analyze catalogs, so a maintenance role does. Without that the
++// plans would depend on when autovacuum last ran.
++export async function withFixture<T>(
++	fixture: Fixture,
++	work: (schema: string, catalogSizes: unknown) => Promise<T>,
++) {
++	const owner = open(1, "ROLEBOOK_POSTGRES_TEST_URL");
++	const maintenance = open(1, "ROLEBOOK_POSTGRES_MAINTENANCE_URL");
++	const reader = open();
++	const schema = `q_${crypto.randomUUID().replaceAll("-", "")}`;
++	try {
++		await maintenance.query(`vacuum ${catalogs.join(",")}`);
++		const role = (await reader.query("select current_user as name")).rows[0].name as string;
++		await owner.query(`create schema ${schema};grant usage on schema ${schema} to ${quote(role)};
++ alter default privileges in schema ${schema} grant select on tables to ${quote(role)};
++ set search_path=${schema};${seed()}`);
++		const columns = Array.from({ length: 10 }, (_, i) => `c${i + 1} ${i % 2 ? "text" : "int8"}`);
++		for (let i = 1; i <= FIXTURES[fixture]; i++)
++			await owner.query(`create table unrelated_${i}(${columns.join(",")})`);
++		await owner.query("vacuum (analyze) documents,members");
++		await maintenance.query(`vacuum (analyze) ${catalogs.join(",")}`);
++		const sizes: Record<string, unknown> = {};
++		for (const name of catalogs) {
++			const { rows } = await reader.query(
++				`select count(*)::int as rows,(pg_relation_size('${name}')/current_setting('block_size')::int)::int as pages from ${name}`,
++			);
++			sizes[name] = rows[0];
++		}
++		return await work(schema, sizes);
++	} finally {
++		try {
++			await owner.query(`drop schema if exists ${schema} cascade`);
++		} finally {
++			await Promise.all([owner.end(), maintenance.end(), reader.end()]);
++		}
++	}
++}
++
++interface Report {
++	Plan: Record<string, unknown>;
++	Planning?: Record<string, unknown>;
++	"Planning Time": number;
++	"Execution Time": number;
++}
++const blocks = (node: Record<string, unknown> = {}) =>
++	Number(node["Shared Hit Blocks"] ?? 0) + Number(node["Shared Read Blocks"] ?? 0);
++
++// Replay the unnamed reads of one or more operations with their own binds and transaction settings.
++// The root node includes its children, so its shared hits and reads count each statement once.
++export async function replay(client: PoolClient, calls: readonly Call[]) {
++	const work = {
++		rootBlocks: 0,
++		catalogBlocks: 0,
++		catalogPlanningBlocks: 0,
++		catalogPlanningMs: 0,
++		catalogExecutionMs: 0,
++	};
++	let plan: unknown;
++	let active = false;
++	try {
++		for (const { text, values } of calls) {
++			if (text.startsWith("BEGIN")) {
++				ok(!active);
++				await client.query(text);
++				active = true;
++			} else if (text === "COMMIT") {
++				await client.query("ROLLBACK");
++				active = false;
++			} else {
++				ok(active && text.trimStart().match(/^(SELECT|WITH)/));
++				const { rows } = await client.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${text}`, [
++					...values,
++				]);
++				const [report] = rows[0]["QUERY PLAN"] as Report[];
++				ok(report);
++				work.rootBlocks += blocks(report.Plan);
++				if (!isCatalog(text)) continue;
++				work.catalogBlocks += blocks(report.Plan);
++				work.catalogPlanningBlocks += blocks(report.Planning);
++				work.catalogPlanningMs += report["Planning Time"];
++				work.catalogExecutionMs += report["Execution Time"];
++				plan ??= report;
++			}
++		}
++	} finally {
++		if (active) await client.query("ROLLBACK");
++	}
++	return { work, plan };
++}
++
++export async function environment(schema: string) {
++	const pool = open();
++	try {
++		const all = async (sql: string) => (await pool.query(sql)).rows;
++		const git = (...command: string[]) => execFileSync("git", command, { encoding: "utf8" }).trim();
++		return {
++			// The reproducer runs a copy that is not a repository, and names its source instead.
++			revision: process.env.ROLEBOOK_230_REVISION ?? `${git("rev-parse", "HEAD")}, development run`,
++			runtime: `Bun ${Bun.version}`,
++			driver: `pg ${driver.version}`,
++			host: `${platform()} ${release()} ${arch()}, ${cpus()[0]?.model}, ${cpus().length} CPUs, ${round(totalmem() / 2 ** 30)} GiB`,
++			server: (await all("select version()"))[0].version,
++			database: (
++				await all(
++					"select pg_encoding_to_char(encoding) encoding,datcollate,datctype,datlocprovider from pg_database where datname=current_database()",
++				)
++			)[0],
++			settings: await all(
++				"select name,setting,source from pg_settings where source not in ('default','client') and name !~ '(file|directory|directories|socket|port|TimeZone|log_timezone)' or name in ('plan_cache_mode','jit','autovacuum','shared_buffers','work_mem','random_page_cost') order by name",
++			),
++			role: (
++				await all(
++					"select rolsuper,rolbypassrls,rolcreaterole,rolcreatedb,rolinherit from pg_roles where rolname=current_user",
++				)
++			)[0],
++			indexes: (
++				await all(`select indexdef from pg_indexes where schemaname='${schema}' order by 1`)
++			).map((r) => r.indexdef.replaceAll(schema, "fixture")),
++			transaction: "REPEATABLE READ READ ONLY, one per operation",
++			connection: "direct loopback TCP, unnamed statements, no pooler",
++			rows: { tenantA: DOCUMENTS, grantedToAlice: grantedKeys.length, foreignTenant: FOREIGN },
++			pageSize: PAGE,
++		};
++	} finally {
++		await pool.end();
++	}
++}
+diff --git a/packages/query-postgres/tests/catalog-access.bench.ts b/packages/query-postgres/tests/catalog-access.bench.ts
+new file mode 100644
+index 000000000..07fc28633
+--- /dev/null
++++ b/packages/query-postgres/tests/catalog-access.bench.ts
+@@ -0,0 +1,195 @@
++/**
++ * The cost of proving the catalog again in every operation. The rules are in catalog-access-plan.ts.
++ * bun packages/query-postgres/tests/catalog-access.bench.ts --profile [--smoke] [--out FILE]
++ * Needs ROLEBOOK_POSTGRES_TEST_URL, ROLEBOOK_QUERY_READER_URL and ROLEBOOK_POSTGRES_MAINTENANCE_URL
++ * on a disposable PostgreSQL 18. The last one is a superuser that analyzes the catalogs.
++ * --out FILE has to be a new file. A smoke run checks the harness and withholds every timing.
++ */
++import { ok } from "node:assert/strict";
++import { parseArgs } from "node:util";
++import type { Pool } from "pg";
++import { type Admission, admit } from "../src/admission.js";
++import { decodeCatalog } from "../src/catalog.js";
++import { registerExecutor } from "../src/lease.js";
++import {
++	cpuTimes,
++	environment,
++	idleSince,
++	medians,
++	open,
++	progress,
++	quietHost,
++	replay,
++	round,
++	time,
++	withFixture,
++} from "./catalog-access-measure.js";
++import {
++	type Fixture,
++	FIXTURES,
++	MODES,
++	PROFILE_SHARE,
++	rank,
++	REPLAYS,
++	SCREENING,
++	WARMUPS,
++} from "./catalog-access-plan.js";
++import { openCheckpoint, save, type State } from "./catalog-prepared-checkpoint.js";
++import { isCatalog, type Mode, observe, pageInput, register } from "./catalog-prepared-harness.js";
++
++const { values: args } = parseArgs({
++	options: {
++		smoke: { type: "boolean", default: false },
++		profile: { type: "boolean", default: false },
++		out: { type: "string" },
++	},
++});
++ok(args.profile, "--profile is required");
++const { file } = openCheckpoint(args);
++
++// One second page, split at the driver boundary. The catalog interval runs from sending its
++// statement to receiving its rows. Decoding and admission are repeated on those rows afterwards.
++async function profileOne(schema: string, fixture: Fixture, mode: Mode, churn: boolean) {
++	let pool = open();
++	const { pool: observed, calls, waits } = observe({ connect: () => pool.connect() } as Pool);
++	const samples: Record<string, number>[] = [];
++	try {
++		// The options and the admission that the handle below holds privately.
++		const { options } = await register(
++			schema,
++			observed,
++			mode,
++			undefined,
++			registerExecutor as never,
++		).then((handle) => handle as unknown as Awaited<ReturnType<typeof registerExecutor>>);
++		const registered = calls.find((c) => isCatalog(c.text))?.data;
++		ok(registered);
++		const previous: Admission = admit(
++			options,
++			registered,
++			undefined,
++			mode === "database",
++		).admission;
++		const executor = await register(schema, observed, mode);
++		const { cursor } = await executor.page(pageInput());
++		const idle = cpuTimes();
++		for (let i = -WARMUPS; i < (args.smoke ? 2 : SCREENING); i++) {
++			if (churn) {
++				await pool.end();
++				pool = open();
++			}
++			calls.length = 0;
++			waits.length = 0;
++			const total = await time(() => executor.page(pageInput(cursor)));
++			const [begin, catalog, authority, ...rest] = calls;
++			const commit = rest.pop();
++			ok(begin && catalog && authority && commit && isCatalog(catalog.text));
++			ok(authority.text.includes("LIMIT 4097") && commit.text === "COMMIT" && waits.length === 1);
++			const rows = catalog.data;
++			const decode = await time(async () => decodeCatalog(rows));
++			const decodeAndAdmit = await time(async () =>
++				admit(options, rows, previous, mode === "database"),
++			);
++			const sample = {
++				total,
++				connectionWait: waits[0] ?? 0,
++				beginSettingsAndLocks: begin.ms,
++				catalog: catalog.ms,
++				betweenCatalogAndAuthority: authority.start - catalog.start - catalog.ms,
++				authority: authority.ms,
++				candidates: rest.reduce((n, c) => n + c.ms, 0),
++				commit: commit.ms,
++			};
++			const { total: _, ...parts } = sample;
++			const measured = Object.values(parts).reduce((a, b) => a + b, 0);
++			if (i >= 0)
++				samples.push({ ...sample, otherJavaScript: total - measured, decode, decodeAndAdmit });
++		}
++		const idleCpu = idleSince(idle);
++		const operation = [...calls];
++		const client = await pool.connect();
++		const replays = [];
++		let plan: unknown;
++		try {
++			for (let i = 0; i < (args.smoke ? 1 : REPLAYS); i++) {
++				const one = await replay(client, operation);
++				replays.push(one.work);
++				plan = one.plan;
++			}
++		} finally {
++			client.release();
++		}
++		const { rootBlocks, catalogBlocks, catalogPlanningBlocks, ...explained } = medians(replays);
++		const p50 = medians(samples);
++		return {
++			fixture,
++			mode,
++			connection: churn ? "new for each call" : "one",
++			calls: operation.length,
++			rootBlocks,
++			catalogBlocks,
++			catalogPlanningBlocks,
++			...(args.smoke
++				? {}
++				: {
++						idleCpu,
++						catalogShare: round(Number(p50.catalog) / Number(p50.total)),
++						p50,
++						explained: {
++							...explained,
++							// What the driver interval holds besides planning and execution.
++							transferAndDriver: round(
++								Number(p50.catalog) - explained.catalogPlanningMs - explained.catalogExecutionMs,
++							),
++						},
++						samples: Object.fromEntries(
++							Object.keys(p50).map((key) => [key, samples.map((s) => round(Number(s[key])))]),
++						),
++						plan: churn ? undefined : plan,
++					}),
++		};
++	} finally {
++		await pool.end();
++	}
++}
++
++async function profile() {
++	const state: State = { verdict: "STARTED", idleCpuBeforeStart: {}, blocks: [] };
++	save(file, state);
++	const catalogSizes: Record<string, unknown> = {};
++	const results: Awaited<ReturnType<typeof profileOne>>[] = [];
++	for (const fixture of Object.keys(FIXTURES) as Fixture[])
++		await withFixture(fixture, async (schema, sizes) => {
++			state.environment ??= await environment(schema);
++			catalogSizes[fixture] = sizes;
++			if (!args.smoke) {
++				const idle = await quietHost();
++				ok(idle, "the host stayed busy, the profile is unrun");
++				state.idleCpuBeforeStart[fixture] = idle;
++			}
++			for (const mode of MODES)
++				for (const churn of [false, true]) {
++					progress(
++						`profiling ${fixture}, ${mode}, ${churn ? "new connections" : "one connection"}`,
++					);
++					results.push(await profileOne(schema, fixture, mode, churn));
++				}
++		});
++	const [gate] = results;
++	ok(gate?.fixture === "larger" && gate.mode === "database" && gate.connection === "one");
++	const share =
++		gate.samples && rank(gate.samples.catalog ?? [], 0.5) / rank(gate.samples.total ?? [], 0.5);
++	Object.assign(state, {
++		verdict: share === undefined ? "SMOKE" : share < PROFILE_SHARE ? "STOP" : "BUILD",
++		rules: { warmups: WARMUPS, calls: SCREENING, minimumShare: PROFILE_SHARE },
++		share,
++		catalogSizes,
++		results,
++	});
++	save(file, state);
++	console.log(
++		JSON.stringify(state, (k, v) => (["samples", "plan"].includes(k) ? undefined : v), 2),
++	);
++}
++
++await profile();
+diff --git a/packages/query-postgres/tests/catalog-prepared-checkpoint.ts b/packages/query-postgres/tests/catalog-prepared-checkpoint.ts
+index 26845cd0e..6433e8382 100644
+--- a/packages/query-postgres/tests/catalog-prepared-checkpoint.ts
++++ b/packages/query-postgres/tests/catalog-prepared-checkpoint.ts
+@@ -1,6 +1,7 @@
+ // The saved state of one comparison. No database here.
+ import { Database } from "bun:sqlite";
+ import { existsSync, readFileSync, writeFileSync } from "node:fs";
++import type { Block } from "./catalog-access-plan.js";
+ 
+ export interface Result {
+ 	workload: string;
+@@ -11,9 +12,7 @@ export interface Result {
+ export interface State {
+ 	verdict: string;
+ 	idleCpuBeforeStart: Record<string, number[] | undefined>;
+-	results: Result[];
+-	work: { stop: boolean }[];
+-	planChoice?: unknown;
++	blocks: Block[];
+ 	[phase: string]: unknown;
+ }
+ 
+@@ -59,18 +58,8 @@ export function openCheckpoint(options: { resume?: string; out?: string; smoke:
+ }
+ 
+ // Every finished step reaches the file before the next one starts.
+-export function save(file: string | undefined, state: State, schema: string, smoke: boolean) {
+-	const outcomes = state.results.map((r) => r.outcome);
+-	state.verdict = smoke
+-		? "SMOKE"
+-		: state.work.some((r) => r.stop) || outcomes.includes("stop")
+-			? "STOP"
+-			: outcomes.includes("confirm") || !state.planChoice
+-				? "PENDING"
+-				: outcomes.some((o) => o !== "pass")
+-					? "INCONCLUSIVE"
+-					: "GO";
+-	const json = JSON.stringify(state, null, "\t").replaceAll(schema, "fixture");
++export function save(file: string | undefined, state: State) {
++	const json = JSON.stringify(state, null, "\t").replace(/\bq_[a-f0-9]{32}\b/g, "fixture");
+ 	if (file) writeFileSync(file, `${json}\n`);
+ }
+ 
+diff --git a/packages/query-postgres/tests/catalog-prepared-harness.ts b/packages/query-postgres/tests/catalog-prepared-harness.ts
+index 2f0495950..ab40fcb1c 100644
+--- a/packages/query-postgres/tests/catalog-prepared-harness.ts
++++ b/packages/query-postgres/tests/catalog-prepared-harness.ts
+@@ -1,8 +1,6 @@
+ import { ok } from "node:assert/strict";
+ import type { RolebookPolicy } from "@rolebook/core";
+ import type { Pool, PoolClient, QueryArrayConfig } from "pg";
+-import driver from "pg/package.json" with { type: "json" };
+-import { type CatalogSession, qualifyCatalogSession } from "../src/catalog.js";
+ import { registerQuerySource } from "../src/index.js";
+ import type { ListContext, ListPage, QuerySource, ResolveAuthority } from "../src/types.js";
+ import { col } from "./fixtures.js";
+@@ -10,7 +8,6 @@ import { col } from "./fixtures.js";
+ export const DOCUMENTS = 20_000;
+ export const FOREIGN = 5_000;
+ export const PAGE = 25;
+-export const NAME = /^rb_catalog_v1_[a-f0-9]{32}$/;
+ export const isCatalog = (sql: string) => sql.includes("WITH RECURSIVE occupied");
+ export const grantedKeys = Array.from({ length: 400 }, (_, i) => String(DOCUMENTS - 50 * i));
+ 
+@@ -20,40 +17,29 @@ export const context = {
+ 	session: "session",
+ } satisfies ListContext;
+ 
+-// The only qualified arrangement. The installed driver reports its own version.
+-export const direct: CatalogSession = {
+-	driver: driver.version,
+-	model: "dedicated",
+-	reset: "none",
+-	statementNames: "controlled",
+-};
+-
+-// Eligibility belongs to a pool object. Two views over one pool let both arms
+-// share a physical session while only one of them names the statement.
+-export function view(pool: Pool, session?: CatalogSession) {
+-	const own = { connect: () => pool.connect() } as unknown as Pool;
+-	if (session) qualifyCatalogSession(own, session);
+-	return own;
+-}
+-
+ export interface Call {
+ 	readonly text: string;
+ 	readonly name: string | undefined;
+ 	readonly values: readonly unknown[];
+ 	rows: number;
+ 	bytes: number;
++	start: number;
+ 	ms: number;
++	data: unknown[][];
+ 	failed: boolean;
+ }
+ type Before = (call: Call, client: PoolClient) => unknown;
+ 
+ // Count every attempted driver call once, at the client the lease checked out.
+-export function observe(pool: Pool, session?: CatalogSession, before?: Before) {
++export function observe(pool: Pool, before?: Before) {
+ 	const calls: Call[] = [];
+ 	const releases: boolean[] = [];
++	const waits: number[] = [];
+ 	const observed = {
+ 		async connect() {
++			const start = performance.now();
+ 			const client = await pool.connect();
++			waits.push(performance.now() - start);
+ 			return {
+ 				on: client.on.bind(client),
+ 				removeListener: client.removeListener.bind(client),
+@@ -66,23 +52,27 @@ export function observe(pool: Pool, session?: CatalogSession, before?: Before) {
+ 						values: ("values" in config && config.values) || [],
+ 						rows: 0,
+ 						bytes: 0,
++						start: 0,
+ 						ms: 0,
++						data: [],
+ 						failed: true,
+ 					};
+ 					calls.push(call);
+ 					await before?.(call, client);
+-					const start = performance.now();
++					call.start = performance.now();
+ 					try {
+ 						const result: any = await client.query(query as QueryArrayConfig);
++						call.ms = performance.now() - call.start;
+ 						call.failed = false;
+ 						if (!Array.isArray(result)) {
+ 							call.rows = result.rowCount ?? 0;
++							call.data = result.rows;
+ 							for (const row of result.rows)
+ 								for (const value of row) call.bytes += Buffer.byteLength(value ?? "");
+ 						}
+ 						return result;
+ 					} finally {
+-						call.ms = performance.now() - start;
++						call.ms ||= performance.now() - call.start;
+ 					}
+ 				},
+ 				release(destroy: boolean) {
+@@ -92,8 +82,7 @@ export function observe(pool: Pool, session?: CatalogSession, before?: Before) {
+ 			};
+ 		},
+ 	} as unknown as Pool;
+-	if (session) qualifyCatalogSession(observed, session);
+-	return { pool: observed, calls, releases };
++	return { pool: observed, calls, releases, waits };
+ }
+ 
+ // Small copies serve the tests that do not depend on the list length.
+@@ -174,7 +163,13 @@ const resolve: ResolveAuthority = async (lease) => {
+ 
+ export type Mode = "database" | "checked";
+ const cursorKey = new Uint8Array(32).fill(0x11);
+-export function register(schema: string, pool: Pool, mode: Mode, root = source(schema)) {
++export function register(
++	schema: string,
++	pool: Pool,
++	mode: Mode,
++	root = source(schema),
++	entry = registerQuerySource,
++) {
+ 	const common = {
+ 		pool,
+ 		source: root,
+@@ -191,13 +186,13 @@ export function register(schema: string, pool: Pool, mode: Mode, root = source(s
+ 		],
+ 	};
+ 	return mode === "database"
+-		? registerQuerySource({
++		? entry({
+ 				...common,
+ 				mode,
+ 				strategy: "domain",
+ 				equalityFacts: ["ownerId"],
+ 			})
+-		: registerQuerySource({ ...common, mode, scanBudget: DOCUMENTS });
++		: entry({ ...common, mode, scanBudget: DOCUMENTS });
+ }
+ export type Executor = Awaited<ReturnType<typeof register>>;
+ 
+@@ -220,15 +215,3 @@ export async function drain(executor: Executor, next?: Executor) {
+ 	} while (after);
+ 	return pages;
+ }
+-
+-export async function statements(client: Pick<PoolClient, "query">) {
+-	const { rows } = await client.query<{
+-		name: string;
+-		generic: string;
+-		custom: string;
+-		from_sql: boolean;
+-	}>(
+-		"select name,generic_plans::text generic,custom_plans::text custom,from_sql from pg_prepared_statements order by name",
+-	);
+-	return rows;
+-}

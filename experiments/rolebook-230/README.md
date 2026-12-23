@@ -23,3 +23,18 @@ sample and does not change afterwards.
 
 A workload whose control differs by 10% or more, or that misses a time limit, gets one confirmation of 101 pairs
 in that session, on new connections. The confirmation decides alone. Go needs every workload to pass in both sessions.
+
+## Run the profile
+
+```bash
+bun experiments/rolebook-230/reproduce.ts                             # smoke run
+bun experiments/rolebook-230/reproduce.ts --profile --out profile.json  # the timed profile
+```
+
+It needs the URLs of a disposable PostgreSQL 18 in `ROLEBOOK_POSTGRES_TEST_URL`, `ROLEBOOK_QUERY_READER_URL`,
+`ROLEBOOK_POSTGRES_SETUP_URL` and `ROLEBOOK_POSTGRES_MAINTENANCE_URL`. The last one is a superuser.
+`reproduce.ts` fails when this file does not contain the SHA-256 of `catalog-access.patch`:
+
+```text
+b4f9493b63f92bf962791d93b1c5de5813c405150615c988f5b43b1532ab43d7
+```
