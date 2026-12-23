@@ -289,11 +289,45 @@ describe("PostgreSQL native transaction bound", () => {
 		expect(f.connections()).toBe(0);
 	});
 
+	test("a budget spent during pool acquisition discards the connection without BEGIN", async () => {
+		for (const spend of [5_000, 4_998]) {
+			const deadline = clock(5_000);
+			const statements: string[] = [];
+			const released: (Error | boolean | undefined)[] = [];
+			const executor = createPgExecutor({
+				async connect() {
+					deadline.spend(spend);
+					return {
+						async query(sql: string) {
+							statements.push(sql);
+							return { rows: [], rowCount: 0 };
+						},
+						release(error) {
+							released.push(error);
+						},
+					};
+				},
+			});
+			let entered = false;
+			await expect(
+				openPgBoundedMutationTransaction(executor, deadline, async () => {
+					entered = true;
+				}) as Promise<void>,
+			).rejects.toBeInstanceOf(MutationDeadlineExceededError);
+			expect(entered).toBe(false);
+			expect(statements).toEqual([]);
+			expect(released).toEqual([true]);
+		}
+	});
+
 	test("a budget spent after BEGIN rolls back before a clean release", async () => {
-		const f = fixture();
+		const deadline = clock(10_000);
+		const f = fixture(PG18, (sql) => {
+			if (sql === "BEGIN ISOLATION LEVEL SERIALIZABLE") deadline.spend(9_999);
+		});
 		let entered = false;
 		await expect(
-			openPgBoundedMutationTransaction(f.executor, budget(10_000, 1), async () => {
+			openPgBoundedMutationTransaction(f.executor, deadline, async () => {
 				entered = true;
 			}) as Promise<void>,
 		).rejects.toBeInstanceOf(MutationDeadlineExceededError);
@@ -356,6 +390,21 @@ describe("PostgreSQL native transaction bound", () => {
 			);
 			expect(f.released).toEqual([false]);
 		}
+	});
+
+	test("a budget spent after calling tx.query and before awaiting it never reaches the driver", async () => {
+		const deadline = clock(5_000);
+		const f = fixture(PG18);
+		await expect(
+			openPgBoundedMutationTransaction(f.executor, deadline, async (tx) => {
+				const pending = tx.query("UPDATE marker");
+				deadline.spend(5_000);
+				await pending.catch(() => {});
+			}) as Promise<void>,
+		).rejects.toBeInstanceOf(MutationDeadlineExceededError);
+		expect(f.statements()).not.toContain("UPDATE marker");
+		expect(f.statements().at(-1)).toBe("ROLLBACK");
+		expect(f.released).toEqual([false]);
 	});
 
 	test("a budget that runs out while COMMIT is answered keeps the committed result", async () => {

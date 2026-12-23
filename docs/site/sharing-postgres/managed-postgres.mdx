@@ -47,8 +47,9 @@ membership transactions do the same. On any other version, an ordinary change ge
 `statement_timeout` and `lock_timeout`, and a bounded membership transaction is refused.
 
 A shorter limit that you configured is kept, and time already spent in the transaction counts towards
-it. A `transaction_timeout` below 3 ms or a `statement_timeout` below 2 ms leaves no room for all the
-bounds, so Rolebook refuses the change.
+it. A positive `transaction_timeout` below 3 ms or a positive `statement_timeout` below 2 ms leaves
+no room for all three bounds, so Rolebook refuses the change. A setting of `0` disables the server
+limit, and Rolebook supplies its own bound.
 
 Rolebook sets these bounds just after `BEGIN`. To cover a client that stalls before then, set
 `idle_in_transaction_session_timeout` on the role, or PgBouncer's `idle_transaction_timeout`.

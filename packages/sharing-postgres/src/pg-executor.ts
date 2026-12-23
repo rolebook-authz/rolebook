@@ -292,10 +292,15 @@ interface LocalBounds {
 
 /**
  * The budget just before `BEGIN` is sent, rounded up: with the rounded-down budget read later, the
- * time a session's own timer has been running is never understated.
+ * time a session's own timer has been running is never understated. Fails closed before `BEGIN`
+ * when the budget is already below the minimum for a bounded transaction.
  */
 function budgetBeforeBegin(deadline: MutationDeadline | undefined): number {
-	return deadline ? Math.ceil(deadline.remainingMs()) : Number.POSITIVE_INFINITY;
+	if (!deadline) return Number.POSITIVE_INFINITY;
+	const remaining = deadline.remainingMs();
+	if (!Number.isFinite(remaining) || Math.floor(remaining) < MIN_BOUNDED_BUDGET_MS)
+		throw new MutationDeadlineExceededError();
+	return Math.ceil(remaining);
 }
 
 /**
@@ -638,7 +643,10 @@ export function createPgExecutor(
 						// Register before invoking the driver, including drivers that throw
 						// synchronously. Shutdown must drain every accepted query.
 						const parameters = captureValues(values);
-						const query = Promise.resolve().then(() => client.query(sql, parameters));
+						const query = Promise.resolve().then(() => {
+							check();
+							return client.query(sql, parameters);
+						});
 						inFlight.add(query);
 						try {
 							const answer = await query;
@@ -671,6 +679,7 @@ export function createPgExecutor(
 				active = false;
 				discard = true;
 			});
+			assertHealthy();
 			const atBegin = budgetBeforeBegin(deadline);
 			await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
 			started = true;
