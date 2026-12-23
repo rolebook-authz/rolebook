@@ -145,20 +145,85 @@ describe("the auditRead option", () => {
 			expect(Object.isFrozen(value)).toBe(true);
 	});
 
-	test("reads the principal it keeps once", () => {
-		/** Its ID is no longer valid after `good` reads; the check of the option itself takes two. */
-		const principal = (good: number) => ({
-			type: "service",
-			get id() {
-				return good-- > 0 ? "rolebook-console" : "not an ID";
-			},
-		});
-		expect(() => resolve({ authorize }, { consolePrincipal: principal(2) })).toThrow(
-			new TypeError("Invalid console principal"),
+	/** Options whose shared values come from getters, and how often each was read. */
+	const counted = (values: Record<string, (read: number) => unknown>) => {
+		const reads: Record<string, number> = {};
+		const options: object = Object.defineProperties(
+			{ ...base },
+			Object.fromEntries(
+				Object.entries(values).map(([name, value]) => [
+					name,
+					{
+						enumerable: true,
+						get: () => {
+							reads[name] = (reads[name] ?? 0) + 1;
+							return value(reads[name]);
+						},
+					},
+				]),
+			),
 		);
-		expect(
-			resolve({ authorize }, { consolePrincipal: principal(3) }).auditReadSettings?.principal,
-		).toEqual(CONSOLE);
+		return { options: options as ConsoleConnectorOptions, reads };
+	};
+
+	test("reads what audit reads share with other commands once", () => {
+		let ids = 0;
+		let types = 0;
+		const principal = {
+			get type() {
+				return ++types === 1 ? CONSOLE.type : "not a type";
+			},
+			get id() {
+				return ++ids === 1 ? CONSOLE.id : "not an ID";
+			},
+		};
+		const first = (value: unknown) => (read: number) => {
+			if (read > 1) throw new Error("read twice");
+			return value;
+		};
+		const { options, reads } = counted({
+			auditRead: first({ authorize }),
+			consolePrincipal: first(principal),
+			isTenantEnabled: first(() => true),
+			sharing: first(world.sharing),
+		});
+		const resolved = resolveOptions(options);
+		expect(reads).toEqual({ auditRead: 1, consolePrincipal: 1, isTenantEnabled: 1, sharing: 1 });
+		expect([types, ids]).toEqual([1, 1]);
+		expect(resolved.auditReadSettings?.principal).toEqual(CONSOLE);
+		// The same copy, which no later read of the caller's object can change.
+		expect(resolved.consolePrincipal).toBe(resolved.auditReadSettings?.principal as never);
+		expect(resolved.sharing).toBe(world.sharing);
+	});
+
+	test("asks the same tenant gate as every other command", async () => {
+		for (const enabled of [1, 2, 3, 4]) {
+			const { options } = counted({
+				auditRead: () => ({ authorize }),
+				isTenantEnabled: (read) => () => read === enabled,
+			});
+			const resolved = resolveOptions(options);
+			const ordinary = await resolved.isTenantEnabled(TENANT);
+			expect(resolved.auditReadSettings?.isTenantEnabled(TENANT)).toBe(ordinary);
+			const { from, to } = RANGE;
+			const outcome = await auditList(
+				resolved,
+				{ tenantId: TENANT, resourceType: "project", range: { from, to } },
+				Date.now() + 15_000,
+				Date.now(),
+				performance.now(),
+			);
+			expect(outcome.ok).toBe(ordinary);
+		}
+	});
+
+	test("looks its readers up on the instance other commands use", () => {
+		const wrapper = { ...world.sharing, forTenant: world.sharing.forTenant };
+		const { options } = counted({
+			auditRead: () => ({ authorize }),
+			sharing: (read) => (read === 1 ? wrapper : world.sharing),
+		});
+		expect(() => resolveOptions(options)).toThrow("auditRead needs the Sharing instance");
 	});
 
 	test("is not turned on by a property that only looks like its result", () => {

@@ -329,7 +329,7 @@ export async function reference(
 	values: Partial<ListParams> = {},
 ) {
 	const { rows, exhausted } = await readerOf(world.sharing).read({
-		tenantId: TENANT,
+		tenantId: values.tenantId ?? TENANT,
 		resourceType: "project",
 		range: values.range ?? RANGE,
 		order: "asc",
@@ -723,6 +723,12 @@ export const NOT_AUTHORIZED = {
 export const TENANT_NOT_ENABLED = { code: "TENANT_NOT_ENABLED", retryable: false };
 export const CLOCK_SKEW = { code: "CLOCK_SKEW", retryable: false };
 export const FAILED = { code: "INTERNAL", retryable: true };
+
+/** `cursor` with one character changed, and surely changed. */
+export function altered(cursor: string, index: number): string {
+	const at = index < 0 ? cursor.length + index : index;
+	return `${cursor.slice(0, at)}${cursor[at] === "A" ? "B" : "A"}${cursor.slice(at + 1)}`;
+}
 
 export const ids = (page: Page) => page.events.map((event) => event.id);
 export const occurred = (page: Page) => page.events.map((event) => event.occurredAt);

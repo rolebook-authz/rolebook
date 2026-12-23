@@ -8,12 +8,7 @@
  */
 import { type CommandResult, commandSchemas, READ_TTL_MS } from "@rolebook/connector-protocol";
 import * as sharingRuntime from "@rolebook/sharing/internal/transaction-runtime";
-import type {
-	AuditReadPage,
-	AuditReadPosition,
-	AuditReadRow,
-	SharingAuditReader,
-} from "@rolebook/sharing/internal/transaction-runtime";
+import type { AuditReadRequest } from "@rolebook/sharing/internal/transaction-runtime";
 import { CallTimedOut, serializationFailure } from "./bound.js";
 import { CommandFailure, seal, unseal } from "./commands.js";
 import type { ConsoleConnectorEvent } from "./events.js";
@@ -51,6 +46,46 @@ const MAX_AUDIT_INSTANT_MS = 253_402_300_799_999;
 export type SharingPort = Partial<typeof sharingRuntime>;
 const importedPort: SharingPort = sharingRuntime;
 
+/*
+ * The parts of that port which the declarations of this package name, written out here. Imported by
+ * name they would break the type check of an application on an older `@rolebook/sharing`, also with
+ * `auditRead` unset. `auditReaders` and the reader call check them against the installed release.
+ */
+
+/** A place in the audit history. It holds the stored event ID, so it leaves only sealed. */
+export interface AuditPosition {
+	/** UTC with exactly six fractional digits. */
+	readonly occurredAt: string;
+	readonly resourceId: string;
+	readonly eventId: string;
+}
+
+export interface AuditRow {
+	readonly position: AuditPosition;
+	readonly event: CommandResult<"audit.list">["events"][number];
+	/** Every tenant the event names besides the requested one. */
+	readonly otherTenantIds: readonly string[];
+}
+
+export interface AuditPage {
+	readonly rows: readonly AuditRow[];
+	/** Nothing is stored past these rows. */
+	readonly exhausted: boolean;
+}
+
+export interface AuditReader {
+	readonly resourceType: string;
+	read(request: {
+		readonly tenantId: string;
+		readonly resourceType: string;
+		readonly range: { readonly from: string; readonly to: string };
+		readonly order: "desc" | "asc";
+		readonly resourceId?: string;
+		readonly after?: AuditPosition;
+		readonly limit: number;
+	}): Promise<AuditPage>;
+}
+
 /**
  * The audit reader of every resource type that `sharing` configures. Throws when one has none: the
  * capability is then not offered at all.
@@ -58,7 +93,7 @@ const importedPort: SharingPort = sharingRuntime;
 export function auditReaders(
 	sharing: object,
 	port: SharingPort = importedPort,
-): ReadonlyMap<string, SharingAuditReader> {
+): ReadonlyMap<string, AuditReader> {
 	const { sharingAuditReader, isSharingAuditReadError } = port;
 	if (typeof sharingAuditReader !== "function" || typeof isSharingAuditReadError !== "function")
 		throw new TypeError("auditRead needs a @rolebook/sharing release with the audit reader");
@@ -74,7 +109,7 @@ export function auditReaders(
 		throw new TypeError(
 			"auditRead needs the Sharing instance createSharing or createVersionedSharing returned",
 		);
-	const readers = new Map<string, SharingAuditReader>();
+	const readers = new Map<string, AuditReader>();
 	for (const [type, { adapter }] of Object.entries(resources)) {
 		const reader = sharingAuditReader(adapter);
 		if (reader?.resourceType !== type)
@@ -126,14 +161,14 @@ const INSTANT_LENGTH = 27;
  * ID and the event ID, each after its length in UTF-16 units, then padding. The longest position
  * fills it.
  */
-export function encodeAuditCursor(position: AuditReadPosition): string {
+export function encodeAuditCursor(position: AuditPosition): string {
 	const sized = (id: string) => `${String(id.length).padStart(3, "0")}${id}`;
 	const body = `${position.occurredAt}${sized(position.resourceId)}${sized(position.eventId)}`;
 	return body + "\u0000".repeat(AUDIT_CURSOR_BYTES - Buffer.byteLength(body));
 }
 
 /** The position that `encodeAuditCursor` made `plaintext` from; `undefined` when there is none. */
-export function decodeAuditCursor(plaintext: string): AuditReadPosition | undefined {
+export function decodeAuditCursor(plaintext: string): AuditPosition | undefined {
 	if (Buffer.byteLength(plaintext) !== AUDIT_CURSOR_BYTES) return undefined;
 	const occurredAt = plaintext.slice(0, INSTANT_LENGTH);
 	if (!POSITION_INSTANT.test(occurredAt)) return undefined;
@@ -196,11 +231,11 @@ export function lookbackFailure(
 
 /** The rows a page keeps, up to `maxBytes` of serialized result. The first one always fits. */
 export function createAuditPage(maxBytes: number): {
-	readonly rows: readonly AuditReadRow[];
+	readonly rows: readonly AuditRow[];
 	/** `false` when the row would take the page past `maxBytes`; it is then not kept. */
-	add(row: AuditReadRow): boolean;
+	add(row: AuditRow): boolean;
 } {
-	const rows: AuditReadRow[] = [];
+	const rows: AuditRow[] = [];
 	let bytes = AUDIT_PAGE_OVERHEAD_BYTES;
 	return {
 		rows,
@@ -572,7 +607,7 @@ export async function auditList(
 			order,
 			resourceId ?? null,
 		]);
-		let position: AuditReadPosition | undefined;
+		let position: AuditPosition | undefined;
 		if (cursor !== undefined) {
 			try {
 				position = decodeAuditCursor(unseal(options, cursor, scope));
@@ -583,7 +618,7 @@ export async function auditList(
 		}
 
 		/** One reader call. Only a lost race is tried again: any other attempt may still be running. */
-		const readPage = async (need: Need, room: number): Promise<AuditReadPage> => {
+		const readPage = async (need: Need, room: number): Promise<AuditPage> => {
 			const wanted = Object.freeze({
 				tenantId,
 				resourceType,
@@ -592,7 +627,7 @@ export async function auditList(
 				...(resourceId === undefined ? {} : { resourceId }),
 				...(position === undefined ? {} : { after: position }),
 				limit: room,
-			});
+			}) satisfies AuditReadRequest;
 			for (let attempt = 1; ; attempt++) {
 				const outcome = await time.call("read", need, () => reader.read(wanted));
 				if ("value" in outcome) return outcome.value;
@@ -606,7 +641,7 @@ export async function auditList(
 		 * Whether every other tenant a row names may be read too, asking once per tenant and `verdicts`.
 		 * A check that throws fails the command: withholding would lose the row for the whole walk.
 		 */
-		const disclosable = async (row: AuditReadRow, need: Need, verdicts: Map<string, boolean>) => {
+		const disclosable = async (row: AuditRow, need: Need, verdicts: Map<string, boolean>) => {
 			for (const tenant of row.otherTenantIds) {
 				let verdict = verdicts.get(tenant);
 				if (verdict === undefined) {
@@ -663,7 +698,7 @@ export async function auditList(
 		if (!(await enabled(tenantId, "must"))) throw notEnabled();
 		if (!(await authorized(tenantId, "must"))) throw notAuthorized();
 		const verdicts = new Map<string, boolean>();
-		const events: AuditReadRow["event"][] = [];
+		const events: AuditRow["event"][] = [];
 		for (const row of page.rows)
 			if (await disclosable(row, "must", verdicts)) events.push(row.event);
 
@@ -671,7 +706,7 @@ export async function auditList(
 			? { events, nextCursor: null, exhausted }
 			: {
 					events,
-					nextCursor: seal(options, encodeAuditCursor(position as AuditReadPosition), scope),
+					nextCursor: seal(options, encodeAuditCursor(position as AuditPosition), scope),
 					exhausted,
 				};
 		return {
