@@ -3207,6 +3207,69 @@ test("only the entry this run created skips adoption", async () => {
 	expect(await submitRecord(unclear({}))).toBe(merged);
 	expect(times("queued by someone")).toBe(1);
 
+	// A partially valid enqueue response retains id against removal and enqueuedAt against stale
+	// removal independently, while still forcing adoption when queued.
+	await expect(
+		submitRecord(() => {
+			host.onEnqueue = () => ({
+				data: { enqueuePullRequest: { mergeQueueEntry: { id: "MQE_partial", enqueuedAt: null } } },
+			});
+			host.respond = (read, n) =>
+				n >= 2
+					? {
+							...read,
+							mergeQueue: {
+								entries: {
+									totalCount: 1,
+									nodes: [{ id: "MQE_partial", position: 1, pullRequest: null }],
+								},
+							},
+							pullRequest: {
+								...read.pullRequest,
+								isInMergeQueue: false,
+								mergeQueueEntry: null,
+								timelineItems: {
+									nodes: [
+										{ createdAt: new Date(host.time + 1000).toISOString(), reason: "manual" },
+									],
+								},
+							},
+						}
+					: read;
+		}),
+	).rejects.toThrow(/Queue outcome unknown/);
+	expect(enqueues()).toBe(1);
+	expect(host.time).toBeGreaterThanOrEqual(minutes(0.9));
+
+	await expect(
+		submitRecord(() => {
+			host.onEnqueue = () => {
+				host.enqueue("someone", "MQE_partial");
+				host.pulls.set(core, { ...host.pulls.get(core), ...review });
+				return {
+					data: {
+						enqueuePullRequest: { mergeQueueEntry: { id: "MQE_partial", enqueuedAt: null } },
+					},
+				};
+			};
+		}),
+	).rejects.toThrow(/Cannot adopt.*review required/);
+	expect([enqueues(), dequeues()]).toEqual([1, 0]);
+
+	await expect(
+		submitRecord(() => {
+			host.time = minutes(5);
+			host.removals = [{ createdAt: "1970-01-01T00:04:00Z", reason: "failed_checks" }];
+			host.respond = (read, n) =>
+				n === 1
+					? { ...read, pullRequest: { ...read.pullRequest, timelineItems: { nodes: [] } } }
+					: read;
+			host.onEnqueue = () => ({
+				data: { enqueuePullRequest: { mergeQueueEntry: { id: null, enqueuedAt: host.now() } } },
+			});
+		}),
+	).rejects.toThrow(/Queue outcome unknown/);
+
 	// The entry whose ID GitHub returned is this run's own.
 	expect(await submitRecord()).toBe(merged);
 	expect(times("queued by")).toBe(0);
@@ -3485,6 +3548,72 @@ test("a removal is reported only once GitHub confirms it", async () => {
 		}),
 	).rejects.toThrow(now);
 	expect(dequeues()).toBe(1);
+	// A replacement entry seen during dequeue reconciliation retains its identity and timestamp.
+	for (const listedNull of [true, false]) {
+		await expect(
+			submitRecord(() => {
+				jump();
+				let stage = 0;
+				let removedAt = "";
+				let replacedAt = "";
+				host.onDequeue = () => {
+					stage = 1;
+					removedAt = new Date(host.time + 1000).toISOString();
+					replacedAt = new Date(host.time + 2000).toISOString();
+					throw cmdErr({ status: 1, stderr: "gh: Forbidden (HTTP 403)" });
+				};
+				host.respond = (read) => {
+					if (stage === 0) return read;
+					if (stage++ === 1)
+						return {
+							...read,
+							mergeQueue: {
+								entries: {
+									totalCount: 2,
+									nodes: [
+										{ id: "MQE_other_0", position: 1, pullRequest: { id: "PR", url: follower } },
+										{ id: "MQE_2", position: 2, pullRequest: { id: "PR", url: recordUrl } },
+									],
+								},
+							},
+							pullRequest: {
+								...read.pullRequest,
+								isInMergeQueue: true,
+								mergeQueueEntry: {
+									...read.pullRequest.mergeQueueEntry,
+									id: "MQE_2",
+									position: 2,
+									enqueuedAt: replacedAt,
+								},
+								timelineItems: { nodes: [{ createdAt: removedAt, reason: "manual" }] },
+							},
+						};
+					return {
+						...read,
+						mergeQueue: {
+							entries: listedNull
+								? { totalCount: 1, nodes: [{ id: "MQE_2", position: 1, pullRequest: null }] }
+								: { totalCount: 0, nodes: [] },
+						},
+						pullRequest: {
+							...read.pullRequest,
+							isInMergeQueue: false,
+							mergeQueueEntry: null,
+							timelineItems: {
+								nodes: [
+									{
+										createdAt: listedNull ? new Date(host.time + 1000).toISOString() : removedAt,
+										reason: "manual",
+									},
+								],
+							},
+						},
+					};
+				};
+			}),
+		).rejects.toThrow(now);
+		expect(dequeues()).toBe(1);
+	}
 	// The answer was lost, but the entry is gone.
 	await expect(
 		submitRecord(() => {
