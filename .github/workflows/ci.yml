@@ -403,8 +403,8 @@ jobs:
           docker rm -f $ids
         fi
         docker image rm -f "$IMAGE" || true
-  # Applies the unpublished ROLEBOOK-175 patch to a temporary copy of this checkout and checks it
-  # there. Selected by experiments, Core and its tests, and direct changes to packages/sharing-testkit.
+  # Applies the unpublished ROLEBOOK-175 patch, and ROLEBOOK-184's on top of it, to temporary copies of
+  # this checkout and checks them there. Selected by experiments, Core and its tests, and direct changes to packages/sharing-testkit.
   experiment-175:
     name: Reproduce ROLEBOOK-175 experiment
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -441,6 +441,8 @@ jobs:
       run: bun .github/scripts/runtime-check-cli.ts install floor
     - name: Reproduce the experiment
       run: bun experiments/rolebook-175/reproduce.ts
+    - name: Reproduce the ROLEBOOK-184 experiment
+      run: bun experiments/rolebook-184/reproduce.ts
   verify:
     name: Verify package
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}

@@ -186,6 +186,10 @@ Experimental code without a production caller does not ship in a package. It liv
 - `bun experiments/rolebook-175/reproduce.ts` checks the ROLEBOOK-175 strict point experiment. CI runs
   it in its own job when Core, the shared testkit or the experiment changes. A pull request that changes a file its patch touches may have to
   [regenerate the patch](../experiments/rolebook-175/README.md#when-main-changes-a-patched-file).
+- `bun experiments/rolebook-184/reproduce.ts` checks the ROLEBOOK-184 derived fact experiment, whose
+  patch applies on top of ROLEBOOK-175's, and that no published pack contains either. CI runs it next
+  in the same job. [Regenerate its patch](../experiments/rolebook-184/README.md#when-main-changes-a-patched-file)
+  after ROLEBOOK-175's.
 
 ### Better Auth compatibility matrix
 

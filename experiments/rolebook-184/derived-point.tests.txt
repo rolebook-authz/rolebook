@@ -1,0 +1,181 @@
+V1 arithmetic > add(40, 50) is 90
+V1 arithmetic > add(9007199254740991, 0) is 9007199254740991
+V1 arithmetic > add(9007199254740991, -9007199254740991) is 0
+V1 arithmetic > add(9007199254740990, 1) is 9007199254740991
+V1 arithmetic > add(-9007199254740991, 0) is -9007199254740991
+V1 arithmetic > add(9007199254740991, 1) is undefined
+V1 arithmetic > add(-9007199254740991, -1) is undefined
+V1 arithmetic > add(9007199254740991, 9007199254740991) is undefined
+V1 arithmetic > sub(5, 7) is -2
+V1 arithmetic > sub(0, 0) is 0
+V1 arithmetic > sub(9007199254740991, 9007199254740991) is 0
+V1 arithmetic > sub(0, 9007199254740991) is -9007199254740991
+V1 arithmetic > sub(-9007199254740991, 1) is undefined
+V1 arithmetic > sub(9007199254740991, -1) is undefined
+V1 arithmetic > mul(-3, 4) is -12
+V1 arithmetic > mul(-3, -4) is 12
+V1 arithmetic > mul(0, -7) is 0
+V1 arithmetic > mul(-7, 0) is 0
+V1 arithmetic > mul(9007199254740991, 1) is 9007199254740991
+V1 arithmetic > mul(9007199254740991, -1) is -9007199254740991
+V1 arithmetic > mul(94906265, 94906265) is 9007199136250225
+V1 arithmetic > mul(94906266, 94906266) is undefined
+V1 arithmetic > mul(94906266, -94906266) is undefined
+V1 arithmetic > mul(9007199254740991, 9007199254740991) is undefined
+V1 arithmetic > a negative zero operand counts as zero
+V1 arithmetic > operands that are not safe integers have no result
+V1 arithmetic > the example allows a total up to 100
+V1 arithmetic > either operand may be a literal, in the order written
+V1 arithmetic > add rejects a number declaration at its argument
+V1 arithmetic > add rejects an optional integer at its argument
+V1 arithmetic > add rejects a nullable integer at its argument
+V1 arithmetic > add rejects a json declaration at its argument
+V1 arithmetic > add rejects an undeclared fact at its argument
+V1 arithmetic > add rejects a fractional literal at its argument
+V1 arithmetic > add rejects an unsafe literal at its argument
+V1 arithmetic > add rejects a numeric string at its argument
+V1 arithmetic > add rejects a null literal at its argument
+V2 dates > addDays(2000-02-28, 1) is "2000-02-29"
+V2 dates > addDays(2000-02-29, 1) is "2000-03-01"
+V2 dates > addDays(2000-02-29, 366) is "2001-03-01"
+V2 dates > addDays(1900-02-28, 1) is "1900-03-01"
+V2 dates > addDays(2024-02-28, 1) is "2024-02-29"
+V2 dates > addDays(2023-02-28, 1) is "2023-03-01"
+V2 dates > addDays(2100-02-28, 1) is "2100-03-01"
+V2 dates > addDays(1999-12-31, 1) is "2000-01-01"
+V2 dates > addDays(1899-12-31, 1) is "1900-01-01"
+V2 dates > addDays(2000-03-01, -1) is "2000-02-29"
+V2 dates > addDays(1900-03-01, -1) is "1900-02-28"
+V2 dates > addDays(2000-01-01, -1) is "1999-12-31"
+V2 dates > addDays(2026-12-23, 0) is "2026-12-23"
+V2 dates > addDays(0001-01-01, 0) is "0001-01-01"
+V2 dates > addDays(0001-01-01, 3652058) is "9999-12-31"
+V2 dates > addDays(9999-12-31, -3652058) is "0001-01-01"
+V2 dates > addDays(9999-12-30, 1) is "9999-12-31"
+V2 dates > addDays(0001-01-01, -1) is undefined
+V2 dates > addDays(9999-12-31, 1) is undefined
+V2 dates > addDays(0001-01-01, 3652059) is undefined
+V2 dates > addDays(2000-01-01, 9007199254740991) is undefined
+V2 dates > addDays(2000-01-01, -9007199254740991) is undefined
+V2 dates > ordinals agree with an independent day count for every day of the calendar
+V2 dates > daysBetween counts from the first date to the second
+V2 dates > anything but a real calendar date has no result
+V2 dates > a relative deadline compares with a declared context.today, never a clock
+V2 dates > the days between two facts may be ordered against a literal
+V2 dates > dates, strings and integers are never mixed
+V3 collections > [] against [] gives count, some, every and none [0,false,true,true]
+V3 collections > [] against ["a"] gives count, some, every and none [0,false,true,true]
+V3 collections > ["a"] against [] gives count, some, every and none [1,false,false,true]
+V3 collections > ["a","b"] against ["a","b","c"] gives count, some, every and none [2,true,true,false]
+V3 collections > ["a","x"] against ["a","b"] gives count, some, every and none [2,true,false,false]
+V3 collections > ["x","y"] against ["a","b"] gives count, some, every and none [2,false,false,true]
+V3 collections > ["a","a","a"] against ["a"] gives count, some, every and none [3,true,true,false]
+V3 collections > ["a","b"] against ["b","b"] gives count, some, every and none [2,true,false,false]
+V3 collections > ["A"] against ["a"] gives count, some, every and none [1,false,false,true]
+V3 collections > [true,false] against [true] gives count, some, every and none [2,true,false,false]
+V3 collections > [1,2] against [2,1] gives count, some, every and none [2,true,true,false]
+V3 collections > [9007199254740991] against [9007199254740990] gives count, some, every and none [1,false,false,true]
+V3 collections > every entry is judged, even after an early match
+V3 collections > a wrong entry after a match refuses the whole check
+V3 collections > 128 entries are the most a list may have
+V3 collections > an oversized or sparse request list is refused by the capture, as an ordinary check would
+V3 collections > operands must be array facts of one supported element type
+common: compiling the envelope > the schema handle is judged first, and only this module's own handle passes
+common: compiling the envelope > results are frozen and hold exactly their keys
+common: compiling the envelope > the envelope is exact, and its first fault in code-unit order is reported
+common: compiling the envelope > one to 32 definitions compile
+common: compiling the envelope > a definition with a definition that is not an object fails where it is wrong
+common: compiling the envelope > a definition with a missing op fails where it is wrong
+common: compiling the envelope > a definition with missing args fails where it is wrong
+common: compiling the envelope > a definition with an unknown key fails where it is wrong
+common: compiling the envelope > a definition with an unknown op fails where it is wrong
+common: compiling the envelope > a definition with an inherited member name as op fails where it is wrong
+common: compiling the envelope > a definition with args that are not an array fails where it is wrong
+common: compiling the envelope > a definition with both args and op wrong fails where it is wrong
+common: compiling the envelope > a definition with one argument fails where it is wrong
+common: compiling the envelope > a definition with three arguments fails where it is wrong
+common: compiling the envelope > a definition with a bare literal fails where it is wrong
+common: compiling the envelope > a definition with an empty operand fails where it is wrong
+common: compiling the envelope > a definition with an unknown operand form fails where it is wrong
+common: compiling the envelope > a definition with an operand with two forms fails where it is wrong
+common: compiling the envelope > a definition with a nested operation fails where it is wrong
+common: compiling the envelope > a definition with a path that is not a string fails where it is wrong
+common: compiling the envelope > a definition with a reserved identity fails where it is wrong
+common: compiling the envelope > a definition with its own output fails where it is wrong
+common: compiling the envelope > a definition with an inherited member name fails where it is wrong
+common: compiling the envelope > definitions are judged in code-unit order and the first fault stops
+common: compiling the envelope > an input only one resource or action declares is refused
+common: compiling the envelope > an output counts as used only in a fact slot of a condition
+common: compiling the envelope > no scope of the schema may declare the reserved namespace
+common: compiling the envelope > a schema with no room for the outputs is an invalid schema
+common: comparing outputs > common: compiling the envelope > resource.derived.total equals 0 compiles
+common: comparing outputs > common: compiling the envelope > resource.derived.total greaterThan -1 compiles
+common: comparing outputs > common: compiling the envelope > resource.derived.total lessThanOrEqual {"fact":"resource.derived.double"} compiles
+common: comparing outputs > common: compiling the envelope > resource.derived.total notEquals {"fact":"resource.base"} compiles
+common: comparing outputs > common: compiling the envelope > resource.base greaterThanOrEqual {"fact":"resource.derived.total"} compiles
+common: comparing outputs > common: compiling the envelope > resource.derived.due lessThan "2026-01-01" compiles
+common: comparing outputs > common: compiling the envelope > resource.derived.due greaterThanOrEqual {"fact":"context.today"} compiles
+common: comparing outputs > common: compiling the envelope > context.today equals {"fact":"resource.derived.due"} compiles
+common: comparing outputs > common: compiling the envelope > resource.derived.tagged equals false compiles
+common: comparing outputs > common: compiling the envelope > resource.derived.tagged notEquals {"fact":"context.flag"} compiles
+common: comparing outputs > common: compiling the envelope > resource.derived.total equals "1" has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total equals null has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total equals 1.5 has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total lessThan 9007199254740992 has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total equals {"add":[1,2]} has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total oneOf [1,2] has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total noneOf [1] has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total sizeEquals 1 has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total between 1 has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total equals  has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total equals {"fact":"resource.number"} has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total equals {"fact":"resource.nullable"} has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total equals {"fact":"resource.scoped"} has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total equals {"fact":"resource.gone"} has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.total equals {"fact":"resource.derived.due"} has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.text equals {"fact":"resource.derived.due"} has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.tags contains {"fact":"resource.derived.total"} has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.due equals "soon" has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.due lessThan "2026-02-30" has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.due equals "" has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.due startsWith "2026" has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.due equals {"fact":"resource.text"} has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.due equals {"fact":"subject.id"} has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.tagged equals 1 has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.tagged lessThan true has incompatible operands
+common: comparing outputs > common: compiling the envelope > resource.derived.tagged equals {"fact":"resource.derived.total"} has incompatible operands
+common: comparing outputs > common: compiling the envelope > a condition reading exists is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading a negative exists is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading the bare namespace is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading an unknown output is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading a path below an output is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading a malformed path is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading an unknown operand is an invalid policy
+common: comparing outputs > common: compiling the envelope > a condition reading the bare operand is an invalid policy
+common: comparing outputs > common: compiling the envelope > each failing leaf is one finding, in the strict order, and stops before the analysis
+common: comparing outputs > common: compiling the envelope > the strict analysis keeps its findings, order and cap below /policy
+common: compiling the envelope > a policy Core refuses is refused without a location
+common: compiling the envelope > the deepest policy Core accepts still fits inside the envelope
+common: compiling the envelope > an object that looks like an operation is still plain data
+common: compiling the envelope > caller mutation after compiling changes nothing
+common: compiling the envelope > no existing entry accepts the envelope as a policy
+common: compiling the envelope > without the envelope a derived path is ordinary caller data
+common: checking a request > a fact that is missing, null or wrong refuses beside an unconditional grant
+common: checking a request > a supplied derived attribute is refused, even one that is correct
+common: checking a request > the derived namespace needs one of the resource's 64 keys and its share of nodes
+common: checking a request > each request is recorded at the last stage it reached
+common: checking a request > an invalid request keeps the ordinary denial, before any fact is judged
+common: checking a request > optional facts keep the strict rules, and a missing one can satisfy a negative test
+common: checking a request > inputs come from the subject, the context and the resource
+common: checking a request > decisions and attribution equal a handwritten policy over the expected values
+common: checking a request > the reserved identity is never shadowed
+common: checking a request > points are fresh, frozen and never show a computed value
+common: checking a request > the caller's resource is unchanged after a success, an overflow and a full bag
+common: checking a request > no getter runs, and every caller object is read once, as by the ordinary check
+common: the preparation seam > the rules read only the prepared resource
+common: the preparation seam > a refusal, a fault or an unexpected answer evaluates no rule
+common: the preparation seam > an invalid request never reaches the preparation
+common: the preparation seam > an evaluation fault after the preparation is the ordinary malformed decision
+common: private entries > no source entry exports or loads the derived compiler
+common: private entries > no built entry exports or loads the derived compiler
+common: private entries > no entry of the packed package exports or loads the derived compiler
