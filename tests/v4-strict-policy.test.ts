@@ -152,13 +152,16 @@ describe("baseline strict cases", () => {
 		expect(Object.keys(pkg.exports)).toContain("./authoring");
 		for (const [subpath, entry] of Object.entries(pkg.exports)) {
 			const isAuthoring = subpath === "./authoring";
+			// The typed entry refuses invalid facts under the same code, and shares nothing else.
+			const allowed = (source: string) =>
+				subpath === "./typed" ? source.replaceAll("FACTS_INVALID", "") : source;
 			const dtsEntry = entry.types.replace(/^\.\/dist\//, "");
 			const jsEntry = entry.import.replace(/^\.\/dist\//, "");
 			const dtsFiles = closure(dtsEntry);
 			expect(dtsFiles.length, subpath).toBeGreaterThan(0);
 			for (const file of dtsFiles) {
 				const source = readFileSync(join(dist, file), "utf8");
-				expect(source, `${subpath} -> ${file}`).not.toMatch(
+				expect(allowed(source), `${subpath} -> ${file}`).not.toMatch(
 					isAuthoring ? internalNames : forbidden,
 				);
 				expect(source, `${subpath} -> ${file}`).not.toMatch(internalHook);
@@ -171,9 +174,10 @@ describe("baseline strict cases", () => {
 			).toEqual(isAuthoring ? [strictModule] : []);
 			if (!isAuthoring)
 				for (const file of jsFiles)
-					expect(readFileSync(join(dist, file), "utf8"), `${subpath} -> ${file}`).not.toMatch(
-						forbidden,
-					);
+					expect(
+						allowed(readFileSync(join(dist, file), "utf8")),
+						`${subpath} -> ${file}`,
+					).not.toMatch(forbidden);
 		}
 		const declared = readFileSync(join(dist, "authoring.d.ts"), "utf8");
 		for (const name of ["StrictPointResult", "StrictPointAuthorizer", "CompileStrictPointResult"])
@@ -186,6 +190,14 @@ describe("baseline strict cases", () => {
 		expect(readFileSync(join(dist, "internal/strict-policy.d.ts"), "utf8")).not.toMatch(
 			/from "\.\/runtime\.js"|CapturedPointRequest|evaluateOneShotPoint/,
 		);
+		// The typed hook is internal too, and the typed declarations stand on the public types alone.
+		expect(readFileSync(join(dist, "internal/runtime.js"), "utf8")).toContain("bindTyped");
+		expect(readFileSync(join(dist, "internal/runtime.d.ts"), "utf8")).not.toMatch(
+			/bindTyped|TypedCondition|TypedCompiledRule/,
+		);
+		const typed = closure("typed.d.ts");
+		expect(typed).toContain("types.d.ts");
+		expect(typed.filter((file) => file.startsWith("internal"))).toEqual([]);
 	});
 });
 

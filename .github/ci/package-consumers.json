@@ -46,7 +46,8 @@
 				"profile": "server",
 				"value": "analyzeListRelevance",
 				"type": "ListRelevance"
-			}
+			},
+			"./typed": { "profile": "server", "value": "compilePolicyV2", "type": "TypedAuthorizer" }
 		},
 		"@rolebook/client": {
 			".": { "profile": "browser", "value": "createSharingClient" }

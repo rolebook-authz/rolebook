@@ -98,6 +98,7 @@ export const ENTRY_POINTS: readonly {
 	{ module: "@rolebook/core/middleware/fastify", page: "api/fastify.mdx" },
 	{ module: "@rolebook/core/authoring", page: "api/authoring.mdx" },
 	{ module: "@rolebook/core/query-analysis", page: "api/query-analysis.mdx" },
+	{ module: "@rolebook/core/typed", page: "api/typed.mdx" },
 	{
 		module: "@rolebook/sharing",
 		page: "sharing/api.mdx",

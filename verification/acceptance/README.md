@@ -1,7 +1,9 @@
 # Typed policy acceptance fixtures
 
-Data for the typed policy format of ROLEBOOK-187. Nothing in this repository compiles or evaluates
-it yet. The expected results and bytes are written by hand, so that a later compiler is compared
+Data for the typed policy format. `compilePolicyV2` of `@rolebook/core/typed`
+compiles the first vector, and `tests/v4-typed-contract.test.ts` compares its output with these
+bytes. It refuses the invoice, whose operators, dates and annotations are not implemented, so nothing
+runs the cases yet. The expected results and bytes are written by hand, so that a later compiler is compared
 with them instead of defining them. Never regenerate them from Rolebook's own output.
 
 - `invoice.json` is the shared invoice policy of ROLEBOOK-189, unchanged.
@@ -36,7 +38,9 @@ accepts a result because the expected one is a subset of it.
 - `explain` returns the same and adds `trace` and `traceTruncated` beside `decision` and `output`.
   ROLEBOOK-187 returns "the unchanged decision" and says "Explanation adds redacted trace".
   ROLEBOOK-189 says "Keep trace, normal decision and output separate". The trace lists the evaluated
-  rules in order, each with `outcome`, `effect`, `role` and `permission`.
+  rules in order, each with `outcome`, `effect`, `role`, `permission` and `reason`. `reason` is
+  Core's fixed text for the outcome: "Rule matched all constraints." or "Rule did not match all
+  constraints."
 - A refusal is `{kind, code, reason}` and nothing else.
 - For `project`, `projected` is the projected record, compared leaf for leaf.
 
@@ -53,19 +57,18 @@ Required to be absent.
 Open, with the ticket that decides. A runner does not compare these until that ticket updates this
 file and the affected case.
 
-- `reason` on a trace entry: whether the redacted trace keeps Core's free-text reason, and its
-  value. ROLEBOOK-187, typed core. Until then an entry may carry a string `reason` or none.
 - What `project` returns around the projected record, the annotation of each leaf and the form of a
   refused projection. ROLEBOOK-187, typed projection, for the envelope and null annotations;
   ROLEBOOK-189 for other annotations. `projected` is this fixture's name for the record, not a
   member of that envelope.
-- `explain` with `{ detail: "conditions" }`. ROLEBOOK-187, typed core, then ROLEBOOK-188 and
-  ROLEBOOK-189. No case requests it.
+- The detail of `explain` with `{ detail: "conditions" }`. The typed core does not accept
+  that option: it returns the rule-only explanation with `optionsRejected: true` and no condition
+  detail. Later stages decide the detail. No case requests it.
 
 Left out of the comparison, because JSON cannot express them: that results are deeply frozen, and
 the order of members. A case's `title` describes it and is not part of any result.
 
 Disclosure. In the result of `invRedacted`, no member outside the exactly compared ones may contain
 a fact value of the request: `60`, `50`, `100`, their sum `110`, `2026-06-15`, `2026-06-01` or
-`2026-06-30`. Today that concerns `reason` on a trace entry. ROLEBOOK-189 requires "zero disclosure
+`2026-06-30`. Today every member of that result is compared exactly. The contract requires "zero disclosure
 of values through annotations, errors or traces".

@@ -140,6 +140,10 @@
 		"./query-analysis": {
 			"types": "./dist/query-analysis.d.ts",
 			"import": "./dist/query-analysis.js"
+		},
+		"./typed": {
+			"types": "./dist/typed.d.ts",
+			"import": "./dist/typed.js"
 		}
 	},
 	"overrides": {

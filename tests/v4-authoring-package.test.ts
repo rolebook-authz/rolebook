@@ -37,6 +37,7 @@ describe("@rolebook/core/authoring package entry", () => {
 			"./middleware/fastify",
 			"./authoring",
 			"./query-analysis",
+			"./typed",
 		]);
 	});
 
@@ -52,6 +53,30 @@ describe("@rolebook/core/authoring package entry", () => {
 		expect(authoring.has("define.js")).toBe(true);
 		expect(authoring.has("internal/strict-policy.js")).toBe(true);
 		expect(authoring.has("index.js")).toBe(false);
+	});
+
+	test("only the typed entry loads the typed compiler, and it loads no other entry", () => {
+		const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+			exports: Record<string, { import: string }>;
+		};
+		for (const [subpath, entry] of Object.entries(manifest.exports)) {
+			const files = [...importClosure(join(root, entry.import))];
+			const typed = files.filter((file) => /^typed\.js$|^internal\/typed\//.test(file)).sort();
+			expect(typed, subpath).toEqual(
+				subpath === "./typed"
+					? [
+							"internal/typed/capture.js",
+							"internal/typed/emit.js",
+							"internal/typed/handle.js",
+							"internal/typed/program.js",
+							"typed.js",
+						]
+					: [],
+			);
+			if (subpath !== "./typed") continue;
+			expect(files.filter((file) => /authoring|strict-policy|^index\.js$/.test(file))).toEqual([]);
+			expect(files).toContain("internal/runtime.js");
+		}
 	});
 
 	test("the built JavaScript and declarations are importable by package name", async () => {

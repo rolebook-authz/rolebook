@@ -2,44 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-
-type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
+import { encode, type Json, reverseKeys } from "./typed-canonical-json";
 
 const root = join(import.meta.dir, "../verification/acceptance");
 const bytes = (file: string) => readFileSync(join(root, file));
 const parse = (file: string): unknown => JSON.parse(bytes(file).toString("utf8"));
 const sha256 = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
-
-/**
- * Rolebook canonical JSON, written for this test and independent of `src`: keys sorted by UTF-16
- * code unit and written directly, arrays in order, no whitespace, safe integers only.
- * `JSON.stringify` escapes a lone surrogate as lowercase hex (ECMA-262, QuoteJSONString).
- */
-function encode(value: Json): string {
-	if (typeof value === "number") {
-		if (!Number.isSafeInteger(value)) throw new TypeError("not a safe integer");
-		return String(value);
-	}
-	if (value === null || typeof value !== "object") return JSON.stringify(value);
-	if (isArray(value)) return `[${value.map(encode).join(",")}]`;
-	const entries = Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-	return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${encode(item)}`).join(",")}}`;
-}
-
-function isArray(value: Json): value is readonly Json[] {
-	return Array.isArray(value);
-}
-
-/** The same value with every object's keys inserted in the opposite order. */
-function reverseKeys(value: Json): Json {
-	if (value === null || typeof value !== "object") return value;
-	if (isArray(value)) return value.map(reverseKeys);
-	return Object.fromEntries(
-		Object.entries(value)
-			.reverse()
-			.map(([key, item]) => [key, reverseKeys(item)]),
-	);
-}
 
 interface Case {
 	id: string;
@@ -65,7 +33,7 @@ const CASES: Record<string, string> = {
 	invOverflow: "d37cb0c4b7f8e1e5e224298da539a0e1704fa2594b3fa4633582f87772a35e28",
 	invOverflowReordered: "145e45a820006c568821c1ff8eac02c126f8e4c8f6868648d6e888cfbcfe6174",
 	invOverlayLimit: "cae9d732951dc934cbdb155f51df872d39e42a1d28789f64f3e380ace622bbe0",
-	invRedacted: "19ecf716a1cb6182ec0f75cd792e3213baf733f65a557a2a8c2b41312e0efcb4",
+	invRedacted: "0cdd6491215dc4586a88801119acc5294dbe3b4319744c6723cd4e4d83765cb2",
 	invSuspended: "da55a38de10e39c8f01a1d4f3da105e49d6649df62a90cf3292982c1be2418c0",
 	invWholeRead: "598ece4379f3b10bbfed3f8df7d3eb1b9afd6f1019ad250e00ecdea66a91fce6",
 };
@@ -74,6 +42,12 @@ const REASONS: Record<string, string> = {
 	ALLOWED: "An allow rule matched.",
 	EXPLICIT_DENY: "A deny rule matched.",
 	NOT_GRANTED: "No allow rule matched.",
+};
+
+/** Core's fixed text for each trace outcome. */
+const TRACE_REASONS: Record<string, string> = {
+	matched: "Rule matched all constraints.",
+	not_matched: "Rule did not match all constraints.",
 };
 
 const INPUT_VECTOR = {
@@ -183,13 +157,16 @@ describe("typed policy acceptance fixtures", () => {
 					...(operation === "explain" ? { trace: expect.any(Array), traceTruncated: false } : {}),
 				});
 				if (operation !== "explain") continue;
-				for (const entry of result.trace as object[])
+				for (const entry of result.trace as { outcome: string; [member: string]: unknown }[]) {
+					expect(Object.keys(TRACE_REASONS)).toContain(entry.outcome);
 					expect(entry).toEqual({
-						outcome: expect.stringMatching(/^(matched|not_matched)$/),
+						outcome: entry.outcome,
 						effect: expect.stringMatching(/^(allow|deny)$/),
 						role: text,
 						permission: expect.stringMatching(/^invoice:(approve|read)$/),
+						reason: TRACE_REASONS[entry.outcome],
 					});
+				}
 			}
 		}
 	});

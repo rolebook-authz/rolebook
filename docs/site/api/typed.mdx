@@ -1,0 +1,220 @@
+---
+title: "@rolebook/core/typed"
+description: The exports of the optional typed policy entry point - the compiler, its handle, results and diagnostics.
+---
+
+`import { ... } from "@rolebook/core/typed"`. An optional entry point with no peers: `@rolebook/core`
+never imports it. For usage, see [Typed policies](/docs/typed-policies). It is not in a published
+release yet.
+
+## Compile
+
+### `compilePolicyV2`
+
+```ts api="@rolebook/core/typed"
+function compilePolicyV2(document: unknown): CompilePolicyV2Result;
+```
+
+Compiles a `rolebook-policy` document of version 2. The document is read once and without running a
+getter, and changing it afterwards has no effect. The result is deeply frozen.
+
+The document has exactly the keys `format`, `version`, `schema`, `definitions`, `resources` and
+`roles`, and optionally `permissionSets`. A 1.x policy is not a typed document, and no 1.x function
+accepts a typed one. Nothing converts between them.
+
+The [limits](/docs/limits) of an ordinary policy apply to resource types, actions, roles, rules and
+the compiled size. In addition, a schema map holds at most 64 fields, `definitions` and
+`permissionSets` hold at most 128 entries each, and a literal has the limits of runtime values.
+
+### `CompilePolicyV2Result`
+
+```ts api="@rolebook/core/typed"
+type CompilePolicyV2Result =
+  | { readonly ok: true; readonly handle: TypedAuthorizer }
+  | {
+      readonly ok: false;
+      readonly diagnostics: readonly TypedDiagnostic[];
+      readonly truncated: boolean;
+    };
+```
+
+There is no handle if anything is wrong. `diagnostics` holds the first 64 in document order: map keys
+sorted by UTF-16 code unit, then array positions. `truncated` is `true` when there were more.
+
+## Diagnostics
+
+### `TypedDiagnostic`
+
+```ts api="@rolebook/core/typed"
+interface TypedDiagnostic {
+  readonly code: TypedDiagnosticCode;
+  readonly source: string;
+  readonly use: string;
+  readonly message: string;
+}
+```
+
+`source` and `use` are RFC 6901 JSON pointers: where the problem is written, and where it takes effect.
+They are equal today. The empty pointer is the document itself. `message` is a fixed text for people
+and never contains a value from the document. A pointer contains the document's own keys.
+
+### `TypedDiagnosticCode`
+
+```ts api="@rolebook/core/typed"
+type TypedDiagnosticCode =
+  | "INVALID_VERSION" | "INVALID_SHAPE" | "LIMIT_EXCEEDED" | "CYCLIC_REFERENCE"
+  | "INVALID_SCHEMA" | "INVALID_NAME" | "TYPE_MISMATCH" | "UNIMPLEMENTED_CONSTRUCT";
+```
+
+One result reports the codes of one stage. The stages, in order:
+
+| Stage | Code | Meaning |
+| --- | --- | --- |
+| 1 | `INVALID_VERSION` | `format` is not `"rolebook-policy"`, or `version` is not `2`. |
+| 2 | `INVALID_SHAPE` | A key is missing or not recognized, a value has the wrong form, or a property is an accessor. |
+| 2 | `LIMIT_EXCEEDED` | A count, a length, the nesting or the compiled size is over its limit. |
+| 2 | `CYCLIC_REFERENCE` | An object contains itself, or resource parents or inherited roles form a cycle. |
+| 3 | `INVALID_SCHEMA` | A declaration is malformed or repeated, a resource type has no map or is not declared, or a declaration replaces a built-in `type` or `id`. |
+| 3 | `INVALID_NAME` | A name is unsafe, is not declared, or is not available where it is used, such as a fact that only another action declares. |
+| 3 | `TYPE_MISMATCH` | A condition reads a declared fact that is not a `bool`. |
+| 4 | `UNIMPLEMENTED_CONSTRUCT` | The construct is well formed and known, and this version cannot run it. |
+
+`where` on a rule is `INVALID_SHAPE`, whatever its value. `where` is not part of the typed policy
+format. Write the rule's condition as `when`. A 1.x policy keeps working unchanged through
+[`definePolicy`](/docs/api#definepolicy), `createAuthorizer` and
+[`compilePolicy`](/docs/api/authoring#compilepolicy).
+
+A stage looks at the whole document, whatever a later stage would find in it. So a policy with too many
+rules is `LIMIT_EXCEEDED` even if it also has an undeclared name or a construct that is not
+implemented. There are four bounds on what one result can tell you:
+
+- Nothing is read under a key that is not recognized, or inside a value of the wrong form. When an
+  object outside `schema` has a missing or an unrecognized key, nothing else in that object is read
+  either.
+- A malformed part of the schema is reported where it is written, and not again for every rule that
+  reads a fact it may declare.
+- The condition of a rule is checked against the declared facts once the rule's permission is valid.
+- When the rules of all roles together are too large, the first limit they exceed is reported.
+
+Inside a construct that is not implemented, only the shape and the safety of names are checked. The
+outermost such construct is reported once.
+
+## The handle
+
+### `TypedAuthorizer`
+
+```ts api="@rolebook/core/typed"
+interface TypedAuthorizer {
+  readonly check: (request: AuthorizationRequest) => TypedPointResult;
+  readonly explain: (request: AuthorizationRequest, options?: ExplainOptions) => TypedExplanation;
+  readonly allowedScopes: (request: AuthorizationScopeFilterRequest) => TypedAllowedScopesResult;
+  readonly bind: (input: BindInput) => TypedBoundAuthorizer;
+  readonly constructs: TypedConstructInventory;
+}
+```
+
+The requests are Core's [`AuthorizationRequest`](/docs/api#authorizationrequest) and scope request. No
+method throws for a malformed one. Each call validates the request as Core does, then the facts
+declared for the action, and then evaluates the rules.
+
+A fact is checked whether or not a rule reads it. A fact that only another action declares is ignored:
+for the subject and the context any other permission counts, for the resource another action of the
+same type. Every other undeclared attribute refuses the request.
+
+### `TypedBoundAuthorizer`
+
+```ts api="@rolebook/core/typed"
+interface TypedBoundAuthorizer {
+  readonly check: (request: CheckRequest) => TypedPointResult;
+  readonly explain: (request: CheckRequest, options?: ExplainOptions) => TypedExplanation;
+  readonly allowedScopes: (request: ScopeFilterRequest) => TypedAllowedScopesResult;
+}
+```
+
+Captures one subject, its assignments and its context. A malformed binding is Core's denial on every
+request.
+
+## Results
+
+Every result is deeply frozen.
+
+### `TypedPointResult`
+
+```ts api="@rolebook/core/typed"
+type TypedPointResult =
+  | { readonly kind: "decision"; readonly decision: AuthorizationDecision; readonly output: null }
+  | TypedRefusal;
+```
+
+`decision` is Core's [`AuthorizationDecision`](/docs/api#authorizationdecision), without a
+`policyVersion`. It may be a denial. `output` is reserved and always `null`.
+
+### `TypedExplanation`
+
+```ts api="@rolebook/core/typed"
+type TypedExplanation =
+  | {
+      readonly kind: "decision";
+      readonly decision: AuthorizationDecision;
+      readonly output: null;
+      readonly trace: readonly DecisionTraceEntry[];
+      readonly traceTruncated: boolean;
+      readonly optionsRejected?: true;
+    }
+  | TypedRefusal;
+```
+
+`trace` lists the first 64 evaluated rules. It is empty when Core denied the request before the rules.
+Condition detail is not available: `{ detail: "conditions" }`, like any option Core does not accept,
+returns the same trace with `optionsRejected: true`.
+
+### `TypedAllowedScopesResult`
+
+```ts api="@rolebook/core/typed"
+type TypedAllowedScopesResult = AllowedScopesResult | TypedRefusal;
+```
+
+Core's [`allowedScopes`](/docs/api#allowedscopes) result, or a refusal. A refusal does not mean that
+there are no scopes. Only the subject and the context are checked, because there is no resource yet.
+
+### `TypedRefusal`
+
+```ts api="@rolebook/core/typed"
+type TypedRefusal =
+  | {
+      readonly kind: "refused";
+      readonly code: "FACTS_INVALID";
+      readonly reason: "INVALID_DATA" | "COMPUTATION_INVALID" | "EVALUATION_LIMIT";
+    }
+  | { readonly kind: "refused"; readonly code: "INTERNAL_ERROR" };
+```
+
+There is no decision, so do not perform the operation. `INVALID_DATA` means the facts do not match the
+declarations. The other two reasons belong to computed conditions, which are not implemented, so no
+request returns them today. `INTERNAL_ERROR` means that evaluation failed unexpectedly.
+
+## Constructs
+
+### `TypedConstructInventory`
+
+```ts api="@rolebook/core/typed"
+interface TypedConstructInventory {
+  readonly version: 1;
+  readonly constructs: readonly TypedConstruct[];
+}
+```
+
+Everything the compiler recognizes, as plain data.
+
+### `TypedConstruct`
+
+```ts api="@rolebook/core/typed"
+interface TypedConstruct {
+  readonly kind: "document" | "type" | "expression" | "operator";
+  readonly name: string;
+  readonly status: "implemented" | "unimplemented";
+}
+```
+
+A document may use a construct whose `status` is `"implemented"`. `fact` is implemented for a required,
+non-nullable `bool`.

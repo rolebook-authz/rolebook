@@ -6,6 +6,7 @@
 		"fastify",
 		"authoring",
 		"query-analysis",
+		"typed",
 		"query-postgres",
 		"query-testkit"
 	]

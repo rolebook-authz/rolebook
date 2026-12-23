@@ -71,19 +71,22 @@
 						"outcome": "not_matched",
 						"effect": "deny",
 						"role": "reviewer",
-						"permission": "invoice:read"
+						"permission": "invoice:read",
+						"reason": "Rule did not match all constraints."
 					},
 					{
 						"outcome": "not_matched",
 						"effect": "allow",
 						"role": "reviewer",
-						"permission": "invoice:read"
+						"permission": "invoice:read",
+						"reason": "Rule did not match all constraints."
 					},
 					{
 						"outcome": "not_matched",
 						"effect": "allow",
 						"role": "reviewer",
-						"permission": "invoice:approve"
+						"permission": "invoice:approve",
+						"reason": "Rule did not match all constraints."
 					}
 				],
 				"traceTruncated": false
