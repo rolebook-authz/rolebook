@@ -163,6 +163,7 @@ common: comparing outputs > common: compiling the envelope > a condition reading
 common: comparing outputs > common: compiling the envelope > a condition reading an output and a reference inside an object is an invalid policy
 common: comparing outputs > common: compiling the envelope > a condition reading an output and a reference inside a list is an invalid policy
 common: comparing outputs > common: compiling the envelope > a malformed fact or reference has the class the strict compiler gives it
+common: comparing outputs > common: compiling the envelope > three kinds of malformed leaf have another class than in the strict compiler
 common: comparing outputs > common: compiling the envelope > each failing leaf is one finding, in the strict order, and stops before the analysis
 common: comparing outputs > common: compiling the envelope > the strict analysis keeps its findings, order and cap below /policy
 common: compiling the envelope > a policy Core refuses is refused without a location
@@ -182,6 +183,7 @@ common: checking a request > a fault while measuring a resource with 1,023 nodes
 common: checking a request > a fault while measuring a resource with 1,024 nodes is an internal error
 common: checking a request > facts that only a resource or an action declares keep their rules
 common: checking a request > each request is recorded at the last stage it reached
+common: checking a request > a check computes in code-unit order of the names and stops at the first failure
 common: checking a request > an invalid request keeps the ordinary denial, before any fact is judged
 common: checking a request > optional facts keep the strict rules, and a missing one can satisfy a negative test
 common: checking a request > inputs come from the subject, the context and the resource
@@ -192,8 +194,11 @@ common: checking a request > the caller's resource is unchanged after a success,
 common: checking a request > no getter runs, and every caller object is read once, as by the ordinary check
 common: the preparation seam > the rules read only the prepared resource
 common: the preparation seam > a refusal, a fault or an unexpected answer evaluates no rule
+common: the preparation seam > the rules read what was captured, whatever the caller changes meanwhile
+common: the preparation seam > a second evaluation that stops before the rules is an internal error, not its denial
 common: the preparation seam > an invalid request never reaches the preparation
 common: the preparation seam > an evaluation fault after the preparation is the ordinary malformed decision
+common: private entries > the closure check finds the derived modules from the module that loads them
 common: private entries > no source entry exports or loads the derived compiler
 common: private entries > no built entry exports or loads the derived compiler
 common: private entries > no entry of the packed package exports or loads the derived compiler

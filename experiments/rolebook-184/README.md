@@ -1,31 +1,45 @@
 # ROLEBOOK-184: computed facts for strict point checks
 
 This experiment lets a policy compare values that Rolebook computes from declared facts: safe
-integer arithmetic, calendar dates and collection membership. It extends
-[ROLEBOOK-175's strict point check](../rolebook-175/README.md). Before any rule runs it validates the
+integer arithmetic, calendar dates and collection membership. It extends the strict point check that
+`compileStrictPoint` in `@rolebook/core/authoring` offers. Before any rule runs it validates the
 captured facts, computes the defined values, adds them to a copy of the resource under
 `resource.derived` and validates that copy too. If a value cannot be computed, the check is refused
 with `FACTS_INVALID`, even beside an unconditional allow.
 
-Nothing here is published. No public caller needs this yet, so it is kept as a patch on top of
-ROLEBOOK-175's patch, and `src`, the decision-contract manifest and every package are the same as if
-the experiment did not exist.
+Nothing here is published. No public caller needs this yet, so it is kept as a patch, and `src`, the
+decision-contract manifest and every package are the same as if the experiment did not exist.
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
-| `derived-point.patch` | The derived compiler, its scalar operations, the preparation hook in the point evaluator, the tests, and the two manifest digests that change with `src/internal/runtime.ts` |
+| `derived-point.patch` | Three modules under `src/internal/` and their tests |
 | `derived-point.tests.txt` | The name of every test in `tests/v4-derived-point.test.ts`, in order |
-| `reproduce.ts` | Checks the published packs, then applies both patches to a copy of `HEAD` and runs the checks |
-| [`../reproducer.ts`](../reproducer.ts) | The copy, the commands and the checks shared with ROLEBOOK-175 |
+| `reproduce.ts` | Checks the published packs, then applies the patch to a copy of `HEAD` and runs the checks |
+| [`../reproducer.ts`](../reproducer.ts) | The copy, the commands and the checks that experiments share |
 
-The patch applies to `main` at `9ad03f023` with `../rolebook-175/strict-point.patch`
-(SHA-256 `a1749764d818e7622e1fb14a4e8b6ce94d6e223f0efdd3ebbd25545d39fb2567`) already applied. Its own
-SHA-256 is:
+The patch only adds files. It edits no file of Core, pinned or not, and leaves the manifest alone:
+
+| Module | Purpose |
+| --- | --- |
+| `derived-point.ts` | Compiles the envelope and prepares the resource of one check |
+| `derived-authorizer.ts` | Runs a preparation before the rules, and the rules on the resource it returns |
+| `derived-values.ts` | The scalar operations |
+
+They import Core's internal modules, and no Core module imports them. The strict compiler is public, so
+the tests check that `./authoring` alone loads it, and that no entry exports or loads anything
+derived: as source, as built and as packed.
+
+Core's evaluator lets a hook stop a check before its rules, but not replace the resource they read.
+`derived-authorizer.ts` therefore evaluates twice. The first evaluation captures the request, gives
+every ordinary denial, prepares the resource and stops. The second runs the rules on those captured
+copies and the prepared resource, and reads nothing from the caller again.
+
+The patch applies to `main` at `38616317b`. Its SHA-256 is:
 
 ```text
-86623eb12249496a4042a006263fb3903775102671c9646245b9cc1bac331d5a
+d102409c865d7afda603b0f0b05de5aa2dcbe89eab5abdafaea641b8482e492c
 ```
 
 `reproduce.ts` fails when this file does not contain the patch's SHA-256.
@@ -83,6 +97,20 @@ The boundary of this profile:
 - Definitions are judged one at a time in code-unit order of their names, each completely: shape,
   arguments, namespace, then use. The first fault is the only one reported.
 
+## Known differences from the strict compiler
+
+A condition that reads a computed fact is judged by type before the whole policy is judged by
+structure. Three kinds of malformed leaf therefore report `INCOMPATIBLE_OPERANDS` at the leaf, where
+`compileStrictPoint` reports `INVALID_POLICY` without a location:
+
+- a leaf without a `value`
+- a literal without a `fact` key that exceeds a runtime value's limits on lists or nesting, such as a
+  list of 129 entries
+- a leaf with an unknown extra key and a literal of the wrong type
+
+Every one is still refused, and a test records them. ROLEBOOK-187's typed compiler checks structure
+before types, so they are fixed there and not here.
+
 ## Run it
 
 From the repository root:
@@ -93,91 +121,88 @@ bun .github/scripts/runtime-check-cli.ts install floor
 bun experiments/rolebook-184/reproduce.ts
 ```
 
-It needs what [ROLEBOOK-175's reproducer](../rolebook-175/README.md#run-it) needs. In an unpatched
-copy of `HEAD` it runs `bun run build`, `bun run build:packages` and `bun run pack:check`. It fails
-if Core's `dist/` contains a name from either patch, or if any published pack lists `strict-policy`,
-`derived-point`, `derived-values` or `experiments/`. It then deletes that copy, applies both patches
-to a second one and runs:
+The copy runs the full Core coverage gate, so it needs what `bun run test:coverage` needs: Bun
+1.4.3, the cached Node floor that the second command installs, and the npm version pinned in
+`.github/ci/package-consumers.json`. A copy contains committed files only, plus the patch as it is in
+your working tree.
+
+In an unpatched copy of `HEAD` it runs `bun run build`, `bun run build:packages` and
+`bun run pack:check`. It fails if Core's `dist/` contains a name from the patch, or if any published
+pack lists a derived module or `experiments/`. It then deletes that copy, applies the patch to a
+second one and runs:
 
 ```bash
-git apply --check strict-point.patch && git apply strict-point.patch
 git apply --check derived-point.patch && git apply derived-point.patch
 bun ci --offline
 bun run build
-bun test tests/v4-strict-policy.test.ts
 bun test tests/v4-derived-point.test.ts
 bun packages/sharing-testkit/prototypes/decision-contract/cli/generate-fixtures.ts --check
 bun run test:coverage --timeout 60000
 ```
 
-It also runs every strict case against the built strict compiler, which this patch must not change,
-compares the names of the passing tests in both suites with the recorded lists, and fails if either
-suite reports a skipped test. CI runs it after ROLEBOOK-175's reproducer, in the same job.
+The fixture check also proves that the patched copy still matches the manifest's pinned digests. The
+reproducer runs every strict case against the built `compileStrictPoint` as well, compares the names
+of the passing tests with the recorded list, and fails if the suite reports a skipped test or if
+`dist/index.d.ts` or `dist/authoring.d.ts` mentions the experiment. When it ends or is interrupted, it
+stops its commands and removes the temporary copies.
+
+CI runs it in its own job when a pull request changes the experiment, Core or its tests, the shared
+testkit, or the CI configuration. The selection is `experiment_184` in `.github/ci/affected.json`.
 
 ## Results
 
-Recorded on 2026-12-23 with Bun 1.4.3, on `main` at `9ad03f023` plus this experiment.
+Recorded on 2026-12-23 with Bun 1.4.3, on `main` at `38616317b` plus this experiment.
 
 | Tests in `tests/v4-derived-point.test.ts` | Passed |
 | --- | --- |
 | V1 arithmetic | 37 |
 | V2 dates | 28 |
 | V3 collections | 17 |
-| Common: compiling, comparing, checking, the preparation seam and private entries | 117 |
+| Common: compiling, comparing, checking, the preparation seam and private entries | 122 |
 
-- Strict cases on the unchanged strict entry: 75 executed, 45 unchanged, 30 refused.
-- `tests/v4-strict-policy.test.ts`: the same 86 tests pass. The patch only widens the names that its
-  public entry test looks for.
-- `test:coverage`: 1,856 tests pass, with 100% of functions and lines covered.
-- Decision-contract fixtures: 1,712 files up to date. Compared with ROLEBOOK-175's patch, only the
-  manifest's `sourceDigest` and the digest of `src/internal/runtime.ts` differ.
+- Strict cases on the published strict entry: 75 executed, 45 unchanged, 30 refused.
+- `test:coverage`: 1,872 tests pass, with 100% of functions and lines covered.
+- Decision-contract fixtures: 1,712 files up to date, with the manifest unchanged.
 
-## When `main` changes a patched file
+## When `main` changes something the patch uses
 
-The patch must apply exactly on top of ROLEBOOK-175's. When that one is regenerated, or a pull request
-changes the lines this one patches, regenerate this patch in the same pull request. Its base is a
-commit that does not exist in the repository, so work in a throwaway clone, starting from a clean
-commit of the pull request:
+The patch adds files only, so it keeps applying. It stops working when a pull request changes an
+internal module it imports, and the CI job then fails until the same pull request updates the patch.
+Work in a throwaway clone, starting from a clean commit of the pull request:
 
 ```bash
 root=$(git rev-parse --show-toplevel)
-manifest=packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json
 patch=$root/experiments/rolebook-184/derived-point.patch
-paths=(src tests/v4-strict-policy.test.ts tests/v4-derived-point.test.ts "$manifest")
+paths=(src tests/v4-derived-point.test.ts)
 
-# 1. Commit ROLEBOOK-175's patch as the base.
+# 1. Apply the patch, then change the files it added until this passes.
 clone=$(mktemp -d)/rolebook
 git clone --shared "$root" "$clone" && cd "$clone"
-git apply "$root/experiments/rolebook-175/strict-point.patch"
-git add --all && git commit --quiet --message "ROLEBOOK-175 base"
 bun ci
-# 2. Apply the old patch without the manifest, and resolve any conflicts. The refresh keeps Git from
-#    refusing unchanged files whose timestamps differ from the ones it recorded.
-git update-index -q --refresh
-git apply --3way --exclude="$manifest" "$patch"
-# 3. Recompute the manifest's digests after reviewing the source change.
-bun packages/sharing-testkit/prototypes/decision-contract/cli/generate-fixtures.ts --refresh-pins
-bunx --no-install oxfmt "$manifest"
-# 4. Write the new patch.
+git apply "$patch"
+bun run build && bun run typecheck:tests && bun test tests/v4-derived-point.test.ts
+# 2. Write the new patch.
 git add -- "${paths[@]}"
 git diff --cached --no-ext-diff --no-color --abbrev=9 --src-prefix=a/ --dst-prefix=b/ HEAD -- "${paths[@]}" > "$patch"
-# 5. Record the new digest above, and any changed test names in derived-point.tests.txt. Delete the
+# 3. Record the new digest above, and any changed test names in derived-point.tests.txt. Delete the
 #    clone, then run the reproducer.
 shasum -a 256 "$patch"
 cd "$root" && rm -rf "$(dirname "$clone")"
 bun experiments/rolebook-184/reproduce.ts
 ```
 
+`--abbrev=9` fixes the length of the short hashes in the patch, which Git otherwise picks by
+repository size, so the same change always gives the same SHA-256.
+
 ## Promotion
 
-- ROLEBOOK-187 promotes the strict path with its real caller. If that caller uses computed facts, it
-  applies this patch to `src` after ROLEBOOK-175's, reviews the pinned `src/internal/runtime.ts` and the
-  manifest once for both, and removes this directory. Otherwise it regenerates this patch against the
-  promoted strict path and drops ROLEBOOK-175's patch from `reproduce.ts`.
+- The first production caller of computed facts applies this patch to `src`. If it also lets Core's
+  evaluator replace the resource, so that one evaluation is enough, that change edits the pinned
+  `src/internal/runtime.ts` and needs its own review and pin update.
 - ROLEBOOK-189 reuses the scalar operations in `src/internal/derived-values.ts` and their test cases.
   Until a production caller exists, it extends this patch, not `src`.
-- Whichever change removes the last experiment also removes `../reproducer.ts`, the CI job and the
-  entries in `.github/ci/affected.json`.
-- To drop the experiment, delete this directory, its CI step and its lines in
-  `.github/ci/affected.test.mjs`, `docs/MAINTAINING.md` and `../rolebook-175/README.md`. No package or
-  policy depends on it.
+- To drop the experiment, delete this directory, its lines in `docs/MAINTAINING.md` and the
+  `experiment_184` selection, job and tests. Whichever change removes the last experiment also removes
+  `../reproducer.ts` and the entries for `experiments` in `.github/ci/affected.json`,
+  `.github/workflows/ci.yml`, `.gitattributes`, `tsconfig.tests.json` and
+  `tests/v4-package-consumers.test.ts`.

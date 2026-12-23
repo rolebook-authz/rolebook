@@ -1,47 +1,117 @@
-diff --git a/packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json b/packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json
-index 360e6ba24..a22ffee2b 100644
---- a/packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json
-+++ b/packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json
-@@ -11,7 +11,7 @@
- 		"package": "@rolebook/core",
- 		"version": "1.1.0",
- 		"implementationBase": "52917a2a6a56ea85287ec103eceb054a25f29f54",
--		"sourceDigest": "b94476691c906d2f26c7eb3e13e2e1fb58ce74056dade151c7e63ebd7f8f1a79",
-+		"sourceDigest": "134f2a5c829906740ccf767c12800e8f3aab9581cf7b85b280ce1671c023b0aa",
- 		"sourceFiles": [
- 			{
- 				"path": "src/authorizer.ts",
-@@ -51,7 +51,7 @@
- 			},
- 			{
- 				"path": "src/internal/runtime.ts",
--				"sha256": "298da5b054477e6898da9fb1773ab8800dd8197cfd8602719df07df6ad491c0c"
-+				"sha256": "ce7627fa6657983e5763aaeb05a70415cad60f62503898a81df015640a60ce24"
- 			},
- 			{
- 				"path": "src/resource.ts",
-diff --git a/src/internal/authoring-facts.ts b/src/internal/authoring-facts.ts
-index ec460bb36..a231ec56f 100644
---- a/src/internal/authoring-facts.ts
-+++ b/src/internal/authoring-facts.ts
-@@ -79,7 +79,10 @@ function captureFacts(input: unknown): CapturedFacts | undefined {
- }
- 
- /** Core's own-property traversal: only a plain object is ever traversed. */
--function read(root: unknown, segments: readonly string[]): { readonly value: unknown } | undefined {
-+export function read(
-+	root: unknown,
-+	segments: readonly string[],
-+): { readonly value: unknown } | undefined {
- 	let current = root;
- 	for (const segment of segments) {
- 		if (!plain(current) || !hasOwn(current, segment)) return undefined;
+diff --git a/src/internal/derived-authorizer.ts b/src/internal/derived-authorizer.ts
+new file mode 100644
+index 000000000..a01c8a70d
+--- /dev/null
++++ b/src/internal/derived-authorizer.ts
+@@ -0,0 +1,102 @@
++import type { AuthorizationDecision, AuthorizationRequest, TrustedResource } from "../types.js";
++import { type Plain, plain, shallowDataRecord, trustedResourceShape } from "./input.js";
++import type { CompiledPolicy } from "./policy.js";
++import { type CapturedPointRequest, evaluateOneShotPoint } from "./runtime.js";
++import type { StrictPoint } from "./strict-policy.js";
++
++/** The captured request a preparation judges. */
++export type PointCandidate = CapturedPointRequest;
++
++/**
++ * Computes what the rules may read before any of them runs: a frozen record holding only the
++ * frozen resource to evaluate, or the reason not to evaluate.
++ */
++export type PointFactPreparation = (
++	candidate: PointCandidate,
++) => { readonly resource: TrustedResource } | "FACTS_INVALID";
++
++/** The resource of a well-formed answer: the captured one with nothing changed but attributes. */
++function preparedResource(answer: unknown, captured: TrustedResource): TrustedResource | undefined {
++	if (!plain(answer) || !Object.isFrozen(answer) || Reflect.ownKeys(answer).length !== 1)
++		return undefined;
++	const { resource } = answer;
++	return trustedResourceShape(resource) &&
++		Object.isFrozen(resource) &&
++		Object.isFrozen(resource.attributes) &&
++		resource.ref === captured.ref &&
++		resource.ancestors === captured.ancestors
++		? resource
++		: undefined;
++}
++
++function decided(decision: AuthorizationDecision): StrictPoint {
++	return Object.freeze({ kind: "decision", decision });
++}
++
++function refused(code: "FACTS_INVALID" | "INTERNAL_ERROR"): StrictPoint {
++	return Object.freeze({ kind: "refused", code });
++}
++
++/** The request's own keys and values, read once. `undefined` is denied as any malformed request is. */
++function captureEnvelope(request: unknown): Readonly<Plain> | undefined {
++	try {
++		return shallowDataRecord(request);
++	} catch {
++		return undefined;
++	}
++}
++
++/**
++ * A one-shot point check that runs `preparation` before any rule and evaluates the rules on the
++ * resource it returns. It refuses exactly as `createStrictPointAuthorizer` does: `FACTS_INVALID`
++ * when the preparation says so, `INTERNAL_ERROR` when it throws or answers anything unexpected.
++ *
++ * Core's evaluator can stop before the rules but cannot replace the resource they read, so this
++ * evaluates twice. The first evaluation captures the request, gives every ordinary denial, prepares
++ * the resource and always stops before the rules. The second runs the rules on nothing but those
++ * captured copies and the prepared resource, so no caller object is read again.
++ */
++export function createDerivedPointAuthorizer(
++	compiled: CompiledPolicy,
++	preparation: PointFactPreparation,
++): { readonly check: (request: AuthorizationRequest) => StrictPoint } {
++	return Object.freeze({
++		check: (request: AuthorizationRequest): StrictPoint => {
++			const envelope = captureEnvelope(request);
++			let refusal: "FACTS_INVALID" | "INTERNAL_ERROR" = "INTERNAL_ERROR";
++			let prepared: AuthorizationRequest | undefined;
++			const denial = evaluateOneShotPoint(
++				compiled,
++				envelope as unknown as AuthorizationRequest,
++				(candidate) => {
++					try {
++						const answer = preparation(candidate);
++						if (answer === "FACTS_INVALID") refusal = answer;
++						const resource = preparedResource(answer, candidate.resource);
++						// The permission and the field are strings, or the request was denied before this.
++						if (resource !== undefined)
++							prepared = {
++								...candidate.input,
++								permission: envelope?.permission,
++								field: envelope?.field,
++								resource,
++							} as AuthorizationRequest;
++					} catch {
++						// Nothing was prepared, which is an internal error.
++					}
++					return false;
++				},
++			);
++			if (denial !== undefined) return decided(denial);
++			if (prepared === undefined) return refused(refusal);
++			let reached = false;
++			const decision = evaluateOneShotPoint(compiled, prepared, () => {
++				reached = true;
++				return true;
++			});
++			// The first evaluation accepted these copies, so a denial that never reached the rules is not
++			// an answer to this request.
++			return reached && decision !== undefined ? decided(decision) : refused("INTERNAL_ERROR");
++		},
++	});
++}
 diff --git a/src/internal/derived-point.ts b/src/internal/derived-point.ts
 new file mode 100644
-index 000000000..d26fe8ef8
+index 000000000..1de4cb425
 --- /dev/null
 +++ b/src/internal/derived-point.ts
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,485 @@
 +import {
 +	defineFactSchema,
 +	type DiagnosticCode,
@@ -51,8 +121,14 @@ index 000000000..d26fe8ef8
 +} from "../authoring.js";
 +import type { TrustedResource } from "../types.js";
 +import { createCollector, diagnostic, pointer } from "./authoring-diagnostics.js";
-+import { read, validateCaptured } from "./authoring-facts.js";
-+import { isFactSchemaHandle } from "./authoring-schema.js";
++import { validateCaptured } from "./authoring-facts.js";
++import { isFactSchemaHandle, isValidIsoDate } from "./authoring-schema.js";
++import { createFactReader, type FactPathParts, type FactReader, splitFact } from "./conditions.js";
++import {
++	createDerivedPointAuthorizer,
++	type PointCandidate,
++	type PointFactPreparation,
++} from "./derived-authorizer.js";
 +import {
 +	add,
 +	addDays,
@@ -79,15 +155,7 @@ index 000000000..d26fe8ef8
 +	type SnapshotLimits,
 +} from "./input.js";
 +import { compilePolicy } from "./policy.js";
-+import {
-+	analyzeStrict,
-+	capturedRoots,
-+	createDerivedPointAuthorizer,
-+	literalFits,
-+	type PointCandidate,
-+	type PointFactPreparation,
-+	type StrictCompile,
-+} from "./strict-policy.js";
++import { compileStrictPolicy, type StrictCompile } from "./strict-policy.js";
 +
 +/** The namespace this profile reserves: the outputs live below it, and nothing else may. */
 +const NAMESPACE = "resource.derived";
@@ -132,10 +200,8 @@ index 000000000..d26fe8ef8
 +	["noneIn", { parameters: ["collection", "collection"], output: "boolean", compute: noneIn }],
 +]);
 +
-+/** A frozen literal, or where to read a fact in the captured roots. */
-+type Operand =
-+	| { readonly literal: unknown }
-+	| { readonly root: "context" | "resource" | "subject"; readonly segments: readonly string[] };
++/** A frozen literal, or the path of a captured fact. */
++type Operand = { readonly literal: unknown } | { readonly path: FactPathParts };
 +
 +interface Instruction {
 +	readonly name: string;
@@ -217,6 +283,15 @@ index 000000000..d26fe8ef8
 +	return keys.length === 4 ? undefined : "";
 +}
 +
++/** Whether a literal is a value of a type that an operand or an output can have. */
++function literalFits(value: unknown, type: FactType): boolean {
++	if (typeof type === "object")
++		return Array.isArray(value) && value.every((element) => literalFits(element, type.array));
++	if (type === "integer") return Number.isSafeInteger(value);
++	if (type === "iso-date") return typeof value === "string" && isValidIsoDate(value);
++	return typeof value === type;
++}
++
 +/** One operand of exactly the expected type, resolved against the global declarations. */
 +function compileOperand(
 +	value: unknown,
@@ -233,11 +308,7 @@ index 000000000..d26fe8ef8
 +	const declaration = globalFact(schema, value.fact);
 +	if (declaration?.required !== true || !sameType(exactType(declaration), expected))
 +		return undefined;
-+	const [root, ...segments] = (value.fact as string).split(".") as [
-+		"context" | "resource" | "subject",
-+		...string[],
-+	];
-+	return Object.freeze({ root, segments: Object.freeze(segments) });
++	return Object.freeze({ path: Object.freeze(splitFact(value.fact as string)) });
 +}
 +
 +/** The instruction for one definition, or the pointer of its first fault. */
@@ -380,12 +451,24 @@ index 000000000..d26fe8ef8
 +	return defineFactSchema({ ...schema, id: "rolebook-derived", facts });
 +}
 +
-+function computeStep({ operands, compute }: Instruction, roots: object): Computation {
++/** Core's fact roots for one captured request, with the reserved identity written last. */
++function capturedRoots({
++	input: { subject, context },
++	resource: { ref, attributes },
++}: PointCandidate): Parameters<typeof validateCaptured>[1] {
++	const root = (bag: Readonly<Plain> | undefined, { type, id }: typeof ref): Plain =>
++		Object.assign(Object.create(null), bag, { type, id });
++	return Object.assign(Object.create(null), {
++		subject: root(subject.attributes, subject),
++		resource: root(attributes, ref),
++		...(context === undefined ? {} : { context }),
++	});
++}
++
++function computeStep({ operands, compute }: Instruction, facts: FactReader): Computation {
 +	return compute(
 +		...operands.map((operand) =>
-+			"literal" in operand
-+				? operand.literal
-+				: read((roots as Plain)[operand.root], operand.segments)?.value,
++			"literal" in operand ? operand.literal : facts(operand.path).value,
 +		),
 +	);
 +}
@@ -411,16 +494,16 @@ index 000000000..d26fe8ef8
 +	{ original, extended, instructions }: DerivedContext,
 +	candidate: PointCandidate,
 +): ReturnType<PointFactPreparation> {
-+	const { resource, resourceType, action } = candidate;
-+	const roots = capturedRoots(candidate);
++	const { input, resource, resourceType, action } = candidate;
 +	if (
-+		!validateCaptured(original, roots, resourceType, action).ok ||
++		!validateCaptured(original, capturedRoots(candidate), resourceType, action).ok ||
 +		hasOwn(resource.attributes, "derived")
 +	)
 +		return "FACTS_INVALID";
++	const facts = createFactReader(input, resource);
 +	const derived: Plain = Object.create(null);
 +	for (const instruction of instructions) {
-+		const result = computeStep(instruction, roots);
++		const result = computeStep(instruction, facts);
 +		if (!result.ok) return "FACTS_INVALID";
 +		derived[instruction.name] = result.value;
 +	}
@@ -494,20 +577,20 @@ index 000000000..d26fe8ef8
 +	} catch {
 +		return failure("INVALID_SCHEMA", "");
 +	}
-+	const { result, policy } = analyzeStrict(envelope.policy, extended);
-+	const { truncated } = result;
++	const strict = compileStrictPolicy(envelope.policy, extended);
++	const { truncated } = strict;
 +	const diagnostics = Object.freeze(
-+		result.diagnostics.map((entry) =>
++		strict.diagnostics.map((entry) =>
 +			// An unlocalized finding stays at the empty pointer.
 +			entry.pointer === "" ? entry : diagnostic(entry.code, `/policy${entry.pointer}`),
 +		),
 +	);
-+	if (policy === undefined || !result.ok)
-+		return Object.freeze({ ok: false, diagnostics, truncated });
++	if (!strict.ok) return Object.freeze({ ok: false, diagnostics, truncated });
 +	const context: DerivedContext = Object.freeze({ original: schema, extended, instructions });
 +	return Object.freeze({
 +		ok: true,
-+		authorizer: createDerivedPointAuthorizer(compilePolicy(policy), (candidate) =>
++		// The strict authorizer expects computed facts in the request, so only its analysis is used.
++		authorizer: createDerivedPointAuthorizer(compilePolicy(envelope.policy), (candidate) =>
 +			prepareDerived(context, candidate),
 +		),
 +		diagnostics,
@@ -680,299 +763,12 @@ index 000000000..e03a204fe
 +export function noneIn(left: unknown, right: unknown): Computation {
 +	return membership(left, right, (entries, held) => !entries.some((entry) => held.has(entry)));
 +}
-diff --git a/src/internal/runtime.ts b/src/internal/runtime.ts
-index b1ff7ee29..ee646e35c 100644
---- a/src/internal/runtime.ts
-+++ b/src/internal/runtime.ts
-@@ -926,11 +926,18 @@ export interface CapturedPointRequest {
- 	readonly action: string;
- }
- 
-+/**
-+ * Returns the resource the rules read in place of the captured one, or `undefined` to stop.
-+ * @internal
-+ */
-+export type PointPreparation = (candidate: CapturedPointRequest) => TrustedResource | undefined;
-+
- /**
-  * The one decision path behind `check`, `enforce`, `explain`, and `evaluateOneShotPoint`: the
-  * binding, then the request, permission, and resource, then the assignments, then the rules.
-  * `collector` only observes. `beforeRules`, when supplied, runs right before the rules and
-- * returning `false` stops evaluation with `undefined`.
-+ * returning `false` stops evaluation with `undefined`. `prepareResource`, when supplied, runs in
-+ * the same place and names the resource the rules read; returning `undefined` stops likewise.
-  */
- function evaluatePreparedRequest(
- 	compiled: CompiledPolicy,
-@@ -947,7 +954,8 @@ function evaluatePreparedRequest(
- 	request: PreparedRequest,
- 	conditionCache: ConditionEvaluationCache,
- 	collector: undefined,
--	beforeRules: (candidate: CapturedPointRequest) => boolean,
-+	beforeRules: ((candidate: CapturedPointRequest) => boolean) | undefined,
-+	prepareResource: PointPreparation | undefined,
- ): AuthorizationDecision | undefined;
- function evaluatePreparedRequest(
- 	compiled: CompiledPolicy,
-@@ -957,6 +965,7 @@ function evaluatePreparedRequest(
- 	conditionCache: ConditionEvaluationCache,
- 	collector: TraceCollector | undefined,
- 	beforeRules?: (candidate: CapturedPointRequest) => boolean,
-+	prepareResource?: PointPreparation,
- ): AuthorizationDecision | undefined {
- 	if (!binding)
- 		return decision(
-@@ -977,17 +986,26 @@ function evaluatePreparedRequest(
- 			request.permissionName,
- 			compiled.policy,
- 		);
--	if (
--		beforeRules !== undefined &&
--		!beforeRules({
-+	let resource: TrustedResource | undefined = target.resource;
-+	if (beforeRules !== undefined || prepareResource !== undefined) {
-+		const candidate: CapturedPointRequest = {
- 			input: binding.input,
--			resource: target.resource,
-+			resource,
- 			resourceType: target.requiredType,
- 			action: target.requiredAction,
--		})
--	)
--		return undefined;
--	return decideByRules(compiled, binding.input, target, request, conditionCache, collector);
-+		};
-+		if (beforeRules !== undefined && !beforeRules(candidate)) return undefined;
-+		if (prepareResource !== undefined) resource = prepareResource(candidate);
-+		if (resource === undefined) return undefined;
-+	}
-+	return decideByRules(
-+		compiled,
-+		binding.input,
-+		resource === target.resource ? target : { ...target, resource },
-+		request,
-+		conditionCache,
-+		collector,
-+	);
- }
- 
- function reportEvaluationFault(
-@@ -1479,13 +1497,27 @@ export function createCompiledAuthorizer(
- /**
-  * Evaluate one one-shot point request, calling `beforeRules` right after binding, target and
-  * assignment checks. Returning `false` stops before any rule runs and yields `undefined`.
-- * No decision observer or internal error reporter sees this path.
-+ * With `prepareResource` instead, that hook answers in the same place with the resource the rules
-+ * read, or with `undefined` to stop. No decision observer or internal error reporter sees this path.
-  * @internal
-  */
- export function evaluateOneShotPoint(
- 	compiled: CompiledPolicy,
- 	request: AuthorizationRequest,
- 	beforeRules: (candidate: CapturedPointRequest) => boolean,
-+): AuthorizationDecision | undefined;
-+/** @internal */
-+export function evaluateOneShotPoint(
-+	compiled: CompiledPolicy,
-+	request: AuthorizationRequest,
-+	beforeRules: undefined,
-+	prepareResource: PointPreparation,
-+): AuthorizationDecision | undefined;
-+export function evaluateOneShotPoint(
-+	compiled: CompiledPolicy,
-+	request: AuthorizationRequest,
-+	beforeRules: ((candidate: CapturedPointRequest) => boolean) | undefined,
-+	prepareResource?: PointPreparation,
- ): AuthorizationDecision | undefined {
- 	let captured: unknown;
- 	try {
-@@ -1506,6 +1538,7 @@ export function evaluateOneShotPoint(
- 			createConditionEvaluationCache(),
- 			undefined,
- 			beforeRules,
-+			prepareResource,
- 		);
- 	} catch {
- 		return malformedDecision(compiled, prepared.permissionName);
-diff --git a/src/internal/strict-policy.ts b/src/internal/strict-policy.ts
-index cf078fb6d..dc3e914ba 100644
---- a/src/internal/strict-policy.ts
-+++ b/src/internal/strict-policy.ts
-@@ -15,7 +15,7 @@ import {
- 	type NormalizedDeclaration,
- 	resolveEffectiveFacts,
- } from "./authoring-schema.js";
--import { factReference } from "./input.js";
-+import { factReference, plain, trustedResourceShape } from "./input.js";
- import { type CompiledPolicy, compilePolicy } from "./policy.js";
- import { evaluateOneShotPoint } from "./runtime.js";
- 
-@@ -59,6 +59,16 @@ function refuseFacts(
- 	});
- }
- 
-+/** The decision, or the refusal that stopped it; a stop without a reason is an internal error. */
-+function pointResult(
-+	decision: AuthorizationDecision | undefined,
-+	refusal: StrictRefusal | undefined,
-+): StrictPoint {
-+	return decision === undefined
-+		? (refusal ?? Object.freeze({ kind: "refused", code: "INTERNAL_ERROR" }))
-+		: Object.freeze({ kind: "decision", decision });
-+}
-+
- /**
-  * A one-shot point check that runs `validator` before any rule and otherwise answers with the
-  * decision `check` gives for the same request, captured once in the same way. It is private: it
-@@ -75,9 +85,60 @@ export function createStrictPointAuthorizer(
- 				refusal = refuseFacts(validator, candidate);
- 				return refusal === undefined;
- 			});
--			if (decision === undefined)
--				return refusal ?? Object.freeze({ kind: "refused", code: "INTERNAL_ERROR" });
--			return Object.freeze({ kind: "decision", decision });
-+			return pointResult(decision, refusal);
-+		},
-+	});
-+}
-+
-+/** The captured request a private point hook judges. */
-+export type PointCandidate = Parameters<StrictFactValidator>[0];
-+
-+/**
-+ * Computes what the rules may read before any of them runs: a frozen record holding only the
-+ * frozen resource to evaluate, or the reason not to evaluate.
-+ */
-+export type PointFactPreparation = (
-+	candidate: PointCandidate,
-+) => { readonly resource: TrustedResource } | "FACTS_INVALID";
-+
-+/** The resource of a well-formed answer: the captured one with nothing changed but attributes. */
-+function preparedResource(answer: unknown, captured: TrustedResource): TrustedResource | undefined {
-+	if (!plain(answer) || !Object.isFrozen(answer) || Reflect.ownKeys(answer).length !== 1)
-+		return undefined;
-+	const { resource } = answer;
-+	return trustedResourceShape(resource) &&
-+		Object.isFrozen(resource) &&
-+		Object.isFrozen(resource.attributes) &&
-+		resource.ref === captured.ref &&
-+		resource.ancestors === captured.ancestors
-+		? resource
-+		: undefined;
-+}
-+
-+/**
-+ * A one-shot point check that runs `preparation` before any rule and evaluates the rules on the
-+ * resource it returns. It refuses exactly as `createStrictPointAuthorizer` does: `FACTS_INVALID`
-+ * when the preparation says so, `INTERNAL_ERROR` when it throws or answers anything unexpected.
-+ */
-+export function createDerivedPointAuthorizer(
-+	compiled: CompiledPolicy,
-+	preparation: PointFactPreparation,
-+): { readonly check: (request: AuthorizationRequest) => StrictPoint } {
-+	return Object.freeze({
-+		check: (request: AuthorizationRequest): StrictPoint => {
-+			let refusal: StrictRefusal | undefined;
-+			const decision = evaluateOneShotPoint(compiled, request, undefined, (candidate) => {
-+				let prepared: TrustedResource | undefined;
-+				refusal = refuseFacts((captured) => {
-+					const answer = preparation(captured);
-+					if (answer === "FACTS_INVALID") return answer;
-+					prepared = preparedResource(answer, captured.resource);
-+					return undefined;
-+				}, candidate);
-+				// Any other answer prepared nothing, and stopping without a refusal is an internal error.
-+				return prepared;
-+			});
-+			return pointResult(decision, refusal);
- 		},
- 	});
- }
-@@ -120,7 +181,7 @@ function typesOverlap(left: FactType, right: FactType): boolean {
- }
- 
- /** Whether a policy literal is a value of a declared type, refinements included. */
--function literalFits(value: unknown, type: FactType): boolean {
-+export function literalFits(value: unknown, type: FactType): boolean {
- 	if (typeof type === "object")
- 		return Array.isArray(value) && value.every((element) => literalFits(element, type.array));
- 	switch (type) {
-@@ -215,23 +276,43 @@ function withDisjointOperands(
- 	};
- }
- 
--/** Validate one request's captured facts, rebuilding Core's fact roots with the identity last. */
-+/** Core's fact roots for one captured request, with the reserved identity written last. */
-+export function capturedRoots({
-+	input,
-+	resource,
-+}: PointCandidate): Parameters<typeof validateCaptured>[1] {
-+	const { subject, context } = input;
-+	return Object.assign(Object.create(null) as Record<string, unknown>, {
-+		subject: Object.assign(Object.create(null) as Record<string, unknown>, subject.attributes, {
-+			type: subject.type,
-+			id: subject.id,
-+		}),
-+		resource: Object.assign(Object.create(null) as Record<string, unknown>, resource.attributes, {
-+			type: resource.ref.type,
-+			id: resource.ref.id,
-+		}),
-+		...(context === undefined ? {} : { context }),
-+	}) as Parameters<typeof validateCaptured>[1];
-+}
-+
-+/** Validate one request's captured facts against the schema, reading only the captured copies. */
- function factValidator(schema: FactSchema): StrictFactValidator {
--	return ({ input, resource, resourceType, action }) => {
--		const { subject, context } = input;
--		const roots = Object.assign(Object.create(null) as Record<string, unknown>, {
--			subject: Object.assign(Object.create(null) as Record<string, unknown>, subject.attributes, {
--				type: subject.type,
--				id: subject.id,
--			}),
--			resource: Object.assign(Object.create(null) as Record<string, unknown>, resource.attributes, {
--				type: resource.ref.type,
--				id: resource.ref.id,
--			}),
--			...(context === undefined ? {} : { context }),
--		}) as Parameters<typeof validateCaptured>[1];
--		return validateCaptured(schema, roots, resourceType, action).ok ? undefined : "FACTS_INVALID";
--	};
-+	return (candidate) =>
-+		validateCaptured(schema, capturedRoots(candidate), candidate.resourceType, candidate.action).ok
-+			? undefined
-+			: "FACTS_INVALID";
-+}
-+
-+export type StrictAnalysis =
-+	| { readonly result: DiagnosticResult; readonly policy: RolebookPolicy }
-+	| { readonly result: DiagnosticResult; readonly policy?: undefined };
-+
-+/** The ordinary analysis plus the disjoint-operand errors; `policy` is present once Core accepts it. */
-+export function analyzeStrict(input: unknown, schema: FactSchema): StrictAnalysis {
-+	const { result, policy } = analyze(input, schema);
-+	return policy === undefined
-+		? { result }
-+		: { result: withDisjointOperands(result, policy, schema), policy };
- }
- 
- /**
-@@ -240,8 +321,7 @@ function factValidator(schema: FactSchema): StrictFactValidator {
-  * test whose sides can never share a value. Private: no public entry reaches it. Never throws.
-  */
- export function compileStrictPolicy(input: unknown, schema: FactSchema): StrictCompile {
--	const { result: legacy, policy } = analyze(input, schema);
--	const result = policy === undefined ? legacy : withDisjointOperands(legacy, policy, schema);
-+	const { result, policy } = analyzeStrict(input, schema);
- 	const { diagnostics, truncated } = result;
- 	if (policy === undefined || !result.ok)
- 		return Object.freeze({ ok: false, diagnostics, truncated });
 diff --git a/tests/v4-derived-point.test.ts b/tests/v4-derived-point.test.ts
 new file mode 100644
-index 000000000..e724adf32
+index 000000000..315e2f287
 --- /dev/null
 +++ b/tests/v4-derived-point.test.ts
-@@ -0,0 +1,1974 @@
+@@ -0,0 +1,2107 @@
 +import { describe, expect, spyOn, test } from "bun:test";
 +import {
 +	existsSync,
@@ -1001,6 +797,12 @@ index 000000000..e724adf32
 +	trustedResource,
 +} from "../src/index";
 +import * as factValidation from "../src/internal/authoring-facts.js";
++import * as schemas from "../src/internal/authoring-schema.js";
++import {
++	createDerivedPointAuthorizer,
++	type PointCandidate,
++	type PointFactPreparation,
++} from "../src/internal/derived-authorizer.js";
 +import { compileDerivedPoint } from "../src/internal/derived-point.js";
 +import {
 +	add,
@@ -1018,9 +820,6 @@ index 000000000..e724adf32
 +import { createCompiledAuthorizer } from "../src/internal/runtime.js";
 +import {
 +	compileStrictPolicy,
-+	createDerivedPointAuthorizer,
-+	type PointCandidate,
-+	type PointFactPreparation,
 +	type StrictCompile,
 +	type StrictPoint,
 +} from "../src/internal/strict-policy.js";
@@ -2075,6 +1874,20 @@ index 000000000..e724adf32
 +			}
 +		});
 +
++		test("three kinds of malformed leaf have another class than in the strict compiler", () => {
++			// Known differences, listed in the experiment's README: types are judged before structure.
++			const schema = schemaOf({ ...facts, ...required({ [total]: "integer" }) });
++			for (const leaf of [
++				{ fact: total, operator: "equals" },
++				{ fact: total, operator: "equals", value: Array.from({ length: 129 }, () => 1) },
++				{ fact: total, operator: "equals", value: "x", extra: 1 },
++			]) {
++				const strict = compileStrictPolicy(policyOf({ ...allow, where: leaf }), schema);
++				expect(findings(strict)).toEqual([["INVALID_POLICY", ""]]);
++				expect(findings(judge(leaf))).toEqual([["INCOMPATIBLE_OPERANDS", at]]);
++			}
++		});
++
 +		test("each failing leaf is one finding, in the strict order, and stops before the analysis", () => {
 +			const bad = { fact: total, operator: "equals", value: "1" };
 +			const gone = { fact: "resource.derived.gone", operator: "exists" };
@@ -2424,6 +2237,41 @@ index 000000000..e724adf32
 +			validation.mockRestore();
 +			capture.mockRestore();
 +		}
++	});
++
++	test("a check computes in code-unit order of the names and stops at the first failure", () => {
++		const overflow = { op: "add", args: [fact("resource.n"), literal(1)] };
++		const tomorrow = { op: "addDays", args: [fact("resource.day"), literal(1)] };
++		const { isValidIsoDate } = schemas;
++		/** How often a refused check looks at the date: once to validate it, and again to compute. */
++		const dateReads = (definitions: Record<string, unknown>): number => {
++			const { authorizer } = compiled(
++				compileDerivedPoint(
++					envelopeOf(
++						definitions,
++						allow,
++						...Object.keys(definitions).map((name) => ({
++							...allow,
++							where: {
++								fact: `resource.derived.${name}`,
++								operator: "equals",
++								value: definitions[name] === overflow ? 1 : "2026-12-24",
++							},
++						})),
++					),
++					schemaOf(required({ "resource.n": "integer", "resource.day": "iso-date" })),
++				),
++			);
++			const reads = spyOn(schemas, "isValidIsoDate").mockImplementation(isValidIsoDate);
++			try {
++				expect(authorizer.check(requestOf({ n: MAX_SAFE, day: "2026-12-23" }))).toEqual(refused);
++				return reads.mock.calls.length;
++			} finally {
++				reads.mockRestore();
++			}
++		};
++		expect(dateReads({ b: tomorrow, a: overflow })).toBe(1);
++		expect(dateReads({ b: overflow, a: tomorrow })).toBe(2);
 +	});
 +
 +	test("an invalid request keeps the ordinary denial, before any fact is judged", () => {
@@ -2823,6 +2671,65 @@ index 000000000..e724adf32
 +		expect(counts).toEqual({ rules: 1, preparation: 1 });
 +	});
 +
++	test("the rules read what was captured, whatever the caller changes meanwhile", () => {
++		const team = { type: "team", id: "t" };
++		const source = policyOf({
++			...allow,
++			fields: ["title"],
++			where: {
++				all: [
++					{ fact: "context.mfa", operator: "equals", value: true },
++					{ fact: "subject.level", operator: "equals", value: 1 },
++				],
++			},
++		});
++		const live = {
++			subject: { ...subject, attributes: { level: 1 } as Record<string, unknown> },
++			principals: [team],
++			assignments: [{ ...assignments[0], subject: team }],
++			context: { mfa: true },
++			permission: "doc:read",
++			field: "title",
++			resource: { ref, ancestors: [], attributes: {} },
++		};
++		const request = live as unknown as AuthorizationRequest;
++		const expected = createAuthorizer(source as never).check(request as never);
++		expect(expected).toMatchObject({ code: "ALLOWED", matched: { via: team } });
++		const authorizer = createDerivedPointAuthorizer(compilePolicy(source), ({ resource }) => {
++			live.subject.attributes.level = 2;
++			live.principals.length = 0;
++			live.assignments.length = 0;
++			live.context.mfa = false;
++			live.permission = "doc:gone";
++			live.field = "body";
++			return Object.freeze({ resource });
++		});
++		expect(authorizer.check(request)).toEqual({ kind: "decision", decision: expected });
++		// The captured field still limits the rules.
++		expect(
++			codeOf(
++				createDerivedPointAuthorizer(
++					compilePolicy(policyOf({ ...allow, fields: ["title"] })),
++					({ resource }) => Object.freeze({ resource }),
++				).check(requestOf({}, { field: "body" })),
++			),
++		).toBe("NOT_GRANTED");
++	});
++
++	test("a second evaluation that stops before the rules is an internal error, not its denial", () => {
++		const source = compilePolicy(policyOf(allow));
++		let lookups = 0;
++		const forgetful = {
++			policy: source.policy,
++			roles: { has: () => ++lookups === 1, get: (role: string) => source.roles.get(role) },
++		} as unknown as CompiledPolicy;
++		const point = createDerivedPointAuthorizer(forgetful, ({ resource }) =>
++			Object.freeze({ resource }),
++		).check(requestOf());
++		expect(point).toEqual({ kind: "refused", code: "INTERNAL_ERROR" });
++		expect(lookups).toBe(2);
++	});
++
 +	test("an invalid request never reaches the preparation", () => {
 +		const { counts, prepared } = counted();
 +		const authorizer = prepared(() => "FACTS_INVALID");
@@ -2861,7 +2768,7 @@ index 000000000..e724adf32
 +		exports: Record<string, { types: string; import: string }>;
 +	};
 +	const names =
-+		/compileDerivedPoint|createDerivedPointAuthorizer|prepareDerived|derived-point|derived-values|rolebook-derived|PointFactPreparation/;
++		/compileDerivedPoint|createDerivedPointAuthorizer|prepareDerived|preparedResource|derived-(?:authorizer|point|values)|rolebook-derived|PointFactPreparation|PointCandidate|DerivedType/;
 +
 +	/** Every file reachable from `entry` through relative imports. */
 +	function closure(entry: string): string[] {
@@ -2881,34 +2788,56 @@ index 000000000..e724adf32
 +		return [...seen];
 +	}
 +
-+	function expectPrivate(entry: string): void {
++	/** The strict compiler is public in `./authoring` alone; nothing derived is reachable anywhere. */
++	function expectPrivate(subpath: string, entry: string): void {
 +		const files = closure(entry);
 +		expect(files.length, entry).toBeGreaterThan(0);
 +		for (const file of files) {
-+			expect(relative(root, file)).not.toMatch(names);
-+			const source = readFileSync(file, "utf8");
-+			expect(source, `${entry} -> ${file}`).not.toMatch(names);
-+			// The evaluator holds the hook, so only the declarations can be free of its name.
-+			if (file.endsWith(".d.ts"))
-+				expect(source, `${entry} -> ${file}`).not.toMatch(/PointPreparation|prepareResource/);
++			expect(relative(root, file), entry).not.toMatch(/derived/i);
++			expect(readFileSync(file, "utf8"), `${entry} -> ${file}`).not.toMatch(names);
 +		}
++		if (!entry.endsWith(".d.ts"))
++			expect(
++				files.some((file) => /strict-policy\.[jt]s$/.test(file)),
++				entry,
++			).toBe(subpath === "./authoring");
 +	}
 +
++	async function expectExports(subpath: string, file: string): Promise<void> {
++		const exported = Object.keys((await import(file)) as Record<string, unknown>);
++		expect(exported.filter((name) => /derived/i.test(name))).toEqual([]);
++		expect(exported.filter((name) => /strict/i.test(name))).toEqual(
++			subpath === "./authoring" ? ["compileStrictPoint"] : [],
++		);
++	}
++
++	test("the closure check finds the derived modules from the module that loads them", () => {
++		for (const [directory, extension] of [
++			["src", "ts"],
++			["dist", "js"],
++		] as const) {
++			const loaded = closure(join(root, directory, `internal/derived-point.${extension}`));
++			for (const name of ["derived-authorizer", "derived-values"])
++				expect(loaded).toContain(join(root, directory, `internal/${name}.${extension}`));
++		}
++		for (const file of ["src/internal/derived-point.ts", "dist/internal/derived-point.d.ts"])
++			expect(() => expectPrivate("./authoring", join(root, file))).toThrow();
++	});
++
 +	test("no source entry exports or loads the derived compiler", async () => {
-+		for (const { import: target } of Object.values(manifest.exports)) {
-+			const file = target.replace("./dist/", "src/").replace(/\.js$/, ".ts");
-+			expectPrivate(join(root, file));
-+			const entry = (await import(join(root, file))) as Record<string, unknown>;
-+			expect(Object.keys(entry).filter((name) => /derived|strict/i.test(name))).toEqual([]);
++		expect(Object.keys(manifest.exports)).toContain("./authoring");
++		for (const [subpath, { import: target }] of Object.entries(manifest.exports)) {
++			const file = join(root, target.replace("./dist/", "src/").replace(/\.js$/, ".ts"));
++			expectPrivate(subpath, file);
++			await expectExports(subpath, file);
 +		}
 +	});
 +
 +	test("no built entry exports or loads the derived compiler", async () => {
-+		for (const { types, import: target } of Object.values(manifest.exports)) {
-+			expectPrivate(join(root, target));
-+			expectPrivate(join(root, types));
-+			const entry = (await import(join(root, target))) as Record<string, unknown>;
-+			expect(Object.keys(entry).filter((name) => /derived|strict/i.test(name))).toEqual([]);
++		for (const [subpath, { types, import: target }] of Object.entries(manifest.exports)) {
++			expectPrivate(subpath, join(root, target));
++			expectPrivate(subpath, join(root, types));
++			await expectExports(subpath, join(root, target));
 +		}
 +		// A root import still loads no authoring code.
 +		expect(closure(join(root, "dist/index.js")).filter((file) => /authoring/.test(file))).toEqual(
@@ -2931,43 +2860,19 @@ index 000000000..e724adf32
 +				readFileSync(join(packed, "package.json"), "utf8"),
 +			) as typeof manifest;
 +			expect(exports).toEqual(manifest.exports);
-+			for (const { types, import: target } of Object.values(exports)) {
-+				expectPrivate(join(packed, target));
-+				expectPrivate(join(packed, types));
++			for (const [subpath, { types, import: target }] of Object.entries(exports)) {
++				expectPrivate(subpath, join(packed, target));
++				expectPrivate(subpath, join(packed, types));
 +			}
 +			// The exports map is what keeps a file that is present in this copy's dist/ unreachable.
 +			const consumer = join(scratch, "node_modules/@rolebook");
 +			mkdirSync(consumer, { recursive: true });
 +			renameSync(packed, join(consumer, "core"));
 +			expect(Bun.resolveSync("@rolebook/core/authoring", scratch)).toContain("dist/authoring.js");
-+			for (const path of ["derived-point", "derived-values", "strict-policy"])
++			for (const path of ["derived-authorizer", "derived-point", "derived-values", "strict-policy"])
 +				expect(() => Bun.resolveSync(`@rolebook/core/dist/internal/${path}.js`, scratch)).toThrow();
 +		} finally {
 +			rmSync(scratch, { recursive: true, force: true });
 +		}
 +	});
 +});
-diff --git a/tests/v4-strict-policy.test.ts b/tests/v4-strict-policy.test.ts
-index b3211c6d4..78fcd9b73 100644
---- a/tests/v4-strict-policy.test.ts
-+++ b/tests/v4-strict-policy.test.ts
-@@ -133,8 +133,8 @@ describe("baseline strict cases", () => {
- 			return [...seen].map((file) => relative(dist, file));
- 		};
- 		const forbidden =
--			/compileStrictPolicy|createStrictPointAuthorizer|StrictPoint|StrictCompile|StrictFactValidator|StrictRefusal|strict-policy|FACTS_INVALID/;
--		const internalHook = /evaluateOneShotPoint|CapturedPointRequest/;
-+			/compileStrictPolicy|createStrictPointAuthorizer|StrictPoint|StrictCompile|StrictFactValidator|StrictRefusal|strict-policy|FACTS_INVALID|compileDerivedPoint|createDerivedPointAuthorizer|derived-point|derived-values/;
-+		const internalHook = /evaluateOneShotPoint|CapturedPointRequest|PointPreparation/;
- 		for (const [subpath, entry] of Object.entries(pkg.exports)) {
- 			const dtsEntry = entry.types.replace(/^\.\/dist\//, "");
- 			const jsEntry = entry.import.replace(/^\.\/dist\//, "");
-@@ -148,7 +148,7 @@ describe("baseline strict cases", () => {
- 			const jsFiles = closure(jsEntry);
- 			expect(jsFiles.length, subpath).toBeGreaterThan(0);
- 			expect(
--				jsFiles.filter((file) => file.includes("strict-policy")),
-+				jsFiles.filter((file) => /strict-policy|derived-point|derived-values/.test(file)),
- 				subpath,
- 			).toEqual([]);
- 			for (const file of jsFiles)

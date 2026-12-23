@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -496,23 +497,25 @@ test("Sharing PostgreSQL selections run in the sharded workspace jobs", () => {
 	assert.equal(query.postgres, true);
 });
 
-test("the ROLEBOOK-175 experiment runs for every file it depends on, and not for Sharing changes", () => {
+test("the ROLEBOOK-184 experiment runs for every file it depends on, and not for Sharing changes", () => {
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
 	const manifests = {};
 	for (const [folder, config] of Object.entries(policy.components))
 		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
-	const directory = "experiments/rolebook-175";
-	const patch = readFileSync(`${directory}/strict-point.patch`, "utf8");
-	const patched = [...patch.matchAll(/^diff --git a\/(\S+) b\/\S+$/gm)].map((match) => match[1]);
-	assert.ok(patched.includes("src/internal/runtime.ts"));
+	const directory = "experiments/rolebook-184";
 	const manifest = "packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json";
-	assert.ok(patched.includes(manifest));
+	const patch = readFileSync(`${directory}/derived-point.patch`, "utf8");
+	const patched = [...patch.matchAll(/^diff --git a\/(\S+) b\/\S+$/gm)].map((match) => match[1]);
+	assert.ok(patched.includes("src/internal/derived-point.ts"));
+	// The experiment may use Core but not edit it: no source, pinned or not, and no manifest changes.
+	for (const path of patched) assert.equal(existsSync(path), false, `the patch edits ${path}`);
 	const { core } = JSON.parse(readFileSync(manifest, "utf8"));
 	assert.ok(core.sourceFiles.length > 0);
 	for (const path of [
-		`${directory}/strict-point.patch`,
+		`${directory}/derived-point.patch`,
 		`${directory}/reproduce.ts`,
 		`${directory}/README.md`,
+		"experiments/reproducer.ts",
 		...patched,
 		...core.sourceFiles.map((file) => file.path),
 		"tests/rolebook-baseline/strict-cases.mjs",
@@ -525,15 +528,15 @@ test("the ROLEBOOK-175 experiment runs for every file it depends on, and not for
 		".github/workflows/ci.yml",
 		".github/scripts/runtime-check.ts",
 	])
-		assert.equal(select([path], policy, manifests).experiment_175, true, path);
-	assert.equal(select(null, policy, manifests).experiment_175, true);
+		assert.equal(select([path], policy, manifests).experiment_184, true, path);
+	assert.equal(select(null, policy, manifests).experiment_184, true);
 
 	// Its own job lints, type-checks and reproduces it; an experiments-only change needs no other job.
 	const only = select([`${directory}/reproduce.ts`], policy, manifests);
 	assert.deepEqual(only.selected, ["experiments"]);
 	assert.equal(only.paths, "experiments");
 	const selectedGroups = Object.keys(policy.groups).filter((group) => only[group]);
-	assert.deepEqual(selectedGroups, ["experiment_175"]);
+	assert.deepEqual(selectedGroups, ["experiment_184"]);
 
 	// Every Sharing change selects sharing-testkit as a dependent. Only its own files count here.
 	for (const path of [
@@ -542,7 +545,7 @@ test("the ROLEBOOK-175 experiment runs for every file it depends on, and not for
 		"packages/sharing-postgres/src/index.ts",
 		"docs/MAINTAINING.md",
 	])
-		assert.equal(select([path], policy, manifests).experiment_175, false, path);
+		assert.equal(select([path], policy, manifests).experiment_184, false, path);
 	const testkit = select([manifest], policy, manifests);
 	assert.ok(testkit.selected.includes("packages/sharing-testkit"));
 	assert.equal(testkit.g8, true);
@@ -550,21 +553,21 @@ test("the ROLEBOOK-175 experiment runs for every file it depends on, and not for
 	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
 	assert.match(
 		workflow,
-		/\n {6}experiment_175: \$\{\{ steps\.scope\.outputs\.experiment_175 \}\}\n/,
+		/\n {6}experiment_184: \$\{\{ steps\.scope\.outputs\.experiment_184 \}\}\n/,
 	);
 	const job = workflow.slice(
-		workflow.indexOf("\n  experiment-175:\n"),
+		workflow.indexOf("\n  experiment-184:\n"),
 		workflow.indexOf("\n  verify:\n"),
 	);
-	assert.match(job, /\n {4}if: \$\{\{ needs\.affected\.outputs\.experiment_175 == 'true' \}\}\n/);
+	assert.match(job, /\n {4}if: \$\{\{ needs\.affected\.outputs\.experiment_184 == 'true' \}\}\n/);
 	assert.match(job, /oxlint --deny-warnings --report-unused-disable-directives experiments\n/);
 	assert.match(job, /oxfmt --check experiments\n/);
 	assert.match(job, /bun run typecheck:tests\n/);
-	assert.match(job, /run: bun experiments\/rolebook-175\/reproduce\.ts$/);
+	assert.match(job, /run: bun experiments\/rolebook-184\/reproduce\.ts$/);
 	const runtimes = workflow.slice(workflow.indexOf("\n  runtimes:\n"));
 	assert.ok(runtimes.includes(`selected != '${JSON.stringify(only.selected)}' }}`));
 	const gate = workflow.slice(workflow.indexOf("\n  ci-ok:\n"));
-	assert.match(gate, /\n {4}- experiment-175\n/);
+	assert.match(gate, /\n {4}- experiment-184\n/);
 });
 
 test("decision-service image, probe and conformance corpus changes select the container check", () => {

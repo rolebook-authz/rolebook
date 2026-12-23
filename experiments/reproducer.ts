@@ -146,9 +146,8 @@ async function applyPatch({ ticket, patch, adds }: Experiment): Promise<void> {
 			[
 				`${basename(patch)} no longer applies to this commit.`,
 				`This check keeps the unpublished ${ticket} experiment working against the current Core`,
-				"sources, so a change to a file it patches, or to a source file that the decision-contract",
-				"manifest pins, has to update the patch in the same pull request. For the commands, see",
-				`${relative(ROOT, dirname(patch))}/README.md#when-main-changes-a-patched-file`,
+				"sources, so a change that breaks it has to update the patch in the same pull request. For the",
+				`commands, see ${relative(ROOT, dirname(patch))}/README.md.`,
 			].join("\n"),
 			{ cause },
 		);
@@ -178,20 +177,20 @@ function checkPublicDeclarations(experiments: readonly Experiment[]): void {
 	console.log("\ndist/index.d.ts and dist/authoring.d.ts do not mention the experiment");
 }
 
-/** What the strict compiler must answer for tests/rolebook-baseline/strict-cases.json. */
+/** What the published strict compiler must answer for tests/rolebook-baseline/strict-cases.json. */
 const STRICT_CASES = { baseline: 75, expectedCore: 45, expectedRefusal: 30, strictExecuted: 75 };
 
 async function countStrictCases(): Promise<void> {
 	const load = (path: string) => import(pathToFileURL(join(copy, path)).href);
-	const { compileStrictPolicy } = (await load("dist/internal/strict-policy.js")) as {
-		compileStrictPolicy: unknown;
+	const { compileStrictPoint } = (await load("dist/authoring.js")) as {
+		compileStrictPoint: unknown;
 	};
 	const { checkCases } = (await load("tests/rolebook-baseline/strict-cases.mjs")) as {
 		checkCases(compile: unknown): typeof STRICT_CASES;
 	};
-	const count = checkCases(compileStrictPolicy);
+	const count = checkCases(compileStrictPoint);
 	console.log(
-		`\nROLEBOOK-175: ${count.strictExecuted} cases executed, ${count.expectedCore} unchanged, ${count.expectedRefusal} refused`,
+		`\nstrict cases: ${count.strictExecuted} cases executed, ${count.expectedCore} unchanged, ${count.expectedRefusal} refused`,
 	);
 	if (!isDeepStrictEqual(count, STRICT_CASES))
 		throw new Error(
