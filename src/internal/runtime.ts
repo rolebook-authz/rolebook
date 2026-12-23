@@ -1552,6 +1552,10 @@ export function evaluateOneShotPoint(
  * rules do not have, so asking for it is reported as rejected options instead of silently dropped.
  */
 class TypedTraceCollector extends TraceCollector {
+	constructor(explain: { readonly options: unknown }) {
+		super(explain.options);
+	}
+
 	override verdict(): ExplainVerdict {
 		return super.verdict() === "rules" ? "rules" : "rejected";
 	}
@@ -1585,7 +1589,7 @@ export function bindTyped(
 	return {
 		/** `explain` holds the caller's options, inspected only once the request is captured. */
 		point(request: unknown, explain?: { readonly options: unknown }) {
-			const collector = explain && new TypedTraceCollector(explain.options);
+			const collector = explain && new TypedTraceCollector(explain);
 			const result = evaluatePreparedRequest(
 				compiled,
 				state,
