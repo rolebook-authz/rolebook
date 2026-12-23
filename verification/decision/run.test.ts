@@ -964,6 +964,7 @@ describe("provisioning", () => {
 					const late = provision(during, name);
 					expect(late.exitCode).toBe(1);
 					expect(late.stdout.toString()).toBe("");
+					expect(late.stderr.toString()).toContain(`${join(during, name)} is a directory`);
 					expect(readdirSync(join(during, name))).toEqual([]);
 					expect(readdirSync(during)).toEqual([name]);
 				} finally {
@@ -997,6 +998,14 @@ describe("provisioning", () => {
 					expect(readdirSync(join(out, name))).toEqual([name]);
 					expect(failed.exitCode).not.toBe(0);
 					expect(failed.stdout.toString()).toBe("");
+
+					// Refused by mv itself (macOS and GNU word it differently), not by the script's check.
+					const stderr = failed.stderr.toString();
+					expect(stderr).not.toContain("provision z3:");
+					const refusals = stderr.split("\n").filter((line) => line.startsWith("mv: "));
+					expect(refusals).toHaveLength(1);
+					expect(refusals[0]).toContain(`./${name}`);
+					expect(refusals[0]).toMatch(/Is a directory|cannot overwrite directory/);
 
 					// The archive moves first, so only it can be published without the executable.
 					const published = name === "z3";
