@@ -99,6 +99,8 @@ function databaseAnswer(result: {
 		const { rows } = result;
 		if (!Array.isArray(rows)) return "nothing certain";
 		const { length } = rows;
+		// An array proxy may report anything here, and the comparison below would turn it into a number.
+		if (!Number.isInteger(length) || length < 0 || length > 0xffff_ffff) return "nothing certain";
 		const captured: {
 			readonly row: SqlRow;
 			readonly encoding: unknown;

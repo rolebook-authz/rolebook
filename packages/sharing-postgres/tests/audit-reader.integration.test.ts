@@ -24,6 +24,7 @@ import {
 import {
 	arrayReadableOnce,
 	hostileRejections,
+	malformedLengths,
 	malformedResults,
 	readableOnce,
 	unreadableHex,
@@ -1311,6 +1312,30 @@ describe("the audit reader on PostgreSQL", () => {
 		const held = [answer({ eventId: "6131" }), answer({ eventId: "6132", encoding: "EUC_JP" })];
 		const rows = Object.defineProperty([] as SqlRow[], 0, { get: () => held.shift() });
 		expect(await outcome({ rows })).toEqual(["a1"]);
+	});
+
+	test("an array whose length is no array length is refused without the mark, and not read", async () => {
+		const empty = { encoding: "UTF8", stored: null, occurredAt: null };
+		const other = { ...empty, encoding: "EUC_JP" };
+		for (const held of [
+			[empty],
+			[other],
+			[answer({})],
+			[empty, other],
+			[other, empty],
+			[answer({}), other],
+			[answer({}), answer({})],
+		])
+			for (const { name, rows, reads, coerced } of malformedLengths(held)) {
+				const caught = await outcome({ rows });
+				expect([name, caught instanceof Error, reads, coerced()]).toEqual([
+					name,
+					true,
+					["length"],
+					0,
+				]);
+				expectRefusal(caught, false);
+			}
 	});
 
 	test("an older Sharing without the mark gets the same refusal, unmarked", () => {
