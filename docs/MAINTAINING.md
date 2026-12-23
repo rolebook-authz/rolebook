@@ -178,6 +178,15 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).
 - `bun run lint:workflows` runs the pinned, hash-checked actionlint over `.github/workflows`.
 
+### Unpublished experiments
+
+Experimental code without a production caller does not ship in a package. It lives under
+`experiments/` as a patch with a reproducer that applies it to a temporary copy of the checkout.
+
+- `bun experiments/rolebook-175/reproduce.ts` checks the ROLEBOOK-175 strict point experiment. CI runs
+  it in its own job when Core, the shared testkit or the experiment changes. A pull request that changes a file its patch touches may have to
+  [regenerate the patch](../experiments/rolebook-175/README.md#when-main-changes-a-patched-file).
+
 ### Better Auth compatibility matrix
 
 The matrix is governed by `@rolebook/better-auth`'s peer range, `better-auth >=1.7.14 <1.8`: it
