@@ -30,7 +30,10 @@ driver or Drizzle-version change for Core-only usage.
     [Neon and managed PostgreSQL](/docs/sharing-postgres/managed-postgres)), you must both switch
     `packages/db` from `neon-http` to `pg.Pool` (`drizzle-orm/node-postgres`) and move from Drizzle
     `1.0.0-rc.6` to a supported `drizzle-orm` `^0.45.2` release (Rolebook does not claim Drizzle
-    `1.0` release candidates). Alternatively, use Better Auth's built-in Kysely PostgreSQL setup
+    `1.0` release candidates; downgrading also requires revisiting the generated `drizzle-kit`
+    `1.0.0-rc.6` dependency, the `@better-auth/drizzle-adapter/relations-v2` import, and the
+    `defineRelations` / `defineRelationsPart` helpers, which are Drizzle `1.0` APIs absent from
+    `0.45.x`). Alternatively, use Better Auth's built-in Kysely PostgreSQL setup
     at [Set up on PostgreSQL](/docs/better-auth#set-up-on-postgresql).
 </Callout>
 
@@ -478,19 +481,21 @@ succeed. Keep the existing `logger()`, `/api/auth/*`, tRPC, `GET /`, and `export
 ## Expected outcomes
 
 With Alice as an organization `owner` (`workspace_admin`) and Bob as a `member`
-(`workspace_member`) whose active organization is `acme`, where `doc_1` is authored by Alice and
-`doc_2` is authored by Bob (and `PATCH` requests send `{ "title": "..." }` or
-`{ "billingStatus": "approved" }`):
+(`workspace_member`) whose active organization is `org_acme`, where `doc_1` is authored by Alice and
+`doc_2` is authored by Bob (`org_acme` and `org_other` stand for Better Auth's generated
+organization `id` values; pass the organization `id`, not its `slug`, as `:orgId`, because
+requesting the slug returns `404`), and `PATCH` requests send `{ "title": "..." }` or
+`{ "billingStatus": "approved" }`:
 
 | Request | Caller | Status | Why |
 | --- | --- | --- | --- |
-| `GET /orgs/acme/documents/doc_1` | Signed out, no active org, or not a member | `401` | `getBinding()` returned `undefined` |
-| `GET /orgs/other/documents/doc_1` | Bob (active org `acme`) | `404` | `workspace:read` denied before any document lookup, even if Bob also belongs to `other` (until he switches via `set-active`) |
-| `GET /orgs/acme/documents/doc_1` | Bob | `200` | `workspace_member` grants `document:read` |
-| `PATCH /orgs/acme/documents/doc_1/title` | Bob | `403` | `NOT_GRANTED`: `resource.authorId` condition failed (`explain()` shows the unmatched rule) |
-| `PATCH /orgs/acme/documents/doc_2/title` | Bob | `200` | `workspace_member` grants `document:update` on `title` when `authorId === subject.id` (`409` if `authorId` changed before the `UPDATE`) |
-| `PATCH /orgs/acme/documents/doc_2/billing-status` | Bob | `403` | `NOT_GRANTED`: `billingStatus` is not in `workspace_member`'s allowed `fields` |
-| `PATCH /orgs/acme/documents/doc_2/billing-status` | Alice | `200` | `workspace_admin` grants `document:*` across all fields |
+| `GET /orgs/org_acme/documents/doc_1` | Signed out, no active org, or not a member | `401` | `getBinding()` returned `undefined` |
+| `GET /orgs/org_other/documents/doc_1` | Bob (active org `org_acme`) | `404` | `workspace:read` denied before any document lookup, even if Bob also belongs to `org_other` (until he switches via `set-active`) |
+| `GET /orgs/org_acme/documents/doc_1` | Bob | `200` | `workspace_member` grants `document:read` |
+| `PATCH /orgs/org_acme/documents/doc_1/title` | Bob | `403` | `NOT_GRANTED`: `resource.authorId` condition failed (`explain()` shows the unmatched rule) |
+| `PATCH /orgs/org_acme/documents/doc_2/title` | Bob | `200` | `workspace_member` grants `document:update` on `title` when `authorId === subject.id` (`409` if `authorId` changed before the `UPDATE`) |
+| `PATCH /orgs/org_acme/documents/doc_2/billing-status` | Bob | `403` | `NOT_GRANTED`: `billingStatus` is not in `workspace_member`'s allowed `fields` |
+| `PATCH /orgs/org_acme/documents/doc_2/billing-status` | Alice | `200` | `workspace_admin` grants `document:*` across all fields |
 
 ## Growing into per-resource Sharing
 
@@ -502,6 +507,7 @@ enforcement:
   [Set up on PostgreSQL with Drizzle](/docs/better-auth#set-up-on-postgresql-with-drizzle) and
   [Neon and managed PostgreSQL](/docs/sharing-postgres/managed-postgres): switch `packages/db` from
   `drizzle-orm/neon-http` to `pg.Pool` (`drizzle-orm/node-postgres`) **and** move from Drizzle
-  `1.0.0-rc.6` to `drizzle-orm` `^0.45.2`.
+  `1.0.0-rc.6` to `drizzle-orm` `^0.45.2` (updating the generated `drizzle-kit` `1.0.0-rc.6`,
+  `relations-v2` adapter import, and `defineRelations` / `defineRelationsPart` code as well).
 - With Better Auth's built-in Kysely adapter on PostgreSQL, follow
   [Set up on PostgreSQL](/docs/better-auth#set-up-on-postgresql).
