@@ -10,12 +10,33 @@ read access.
 Giving every editor the north tenant's permissions would let Ana read the south report. To see
 where the difference comes from, put the Casbin model next to the policy rows.
 
+## Map Casbin concepts to Rolebook
+
+**The main shift is where the logic lives.** A Casbin model defines its own matcher and policy effect.
+Rolebook's evaluation is fixed: a request needs a matching allow, and any matching deny wins.
+Whatever your matcher does must become roles, assignments and trusted resources.
+
+| Casbin | Rolebook | What changes |
+| --- | --- | --- |
+| `sub` | The bound [subject](/docs/subjects-and-assignments) | Your server binds the authenticated user before any check. |
+| `dom` | A parent resource, here `tenant` | The tenant comes from the stored report and selects which assignments to load. |
+| `obj` and `act` | A [trusted resource](/docs/trusted-resources) and a permission such as `report:edit` | The type, ID and action are separate. Declare every action in the policy. |
+| A `p` row | A rule in a role, plus the scope of its assignment | The rule says what is allowed or denied. The assignment says on which resource. |
+| `g` linking a user to a role | An [assignment](/docs/roles-and-scopes#assignment-scope-self-or-descendants) | Each assignment names a concrete resource. |
+| `g` linking a role to a role | [`inherits`](/docs/roles-and-scopes#inheritance) | Inheritance belongs to the policy and cannot vary by domain. Use separate roles when domains differ. |
+| `[matchers]` and `[policy_effect]` | Fixed [evaluation](/docs/evaluation) | There are no custom matchers, priorities or rule order. |
+
 ## Read the matcher and effect first
 
 This example uses [RBAC with domains](https://casbin.apache.org/docs/rbac-with-domains/) and the
 Node.js `casbin` package. In an empty directory, install the tested versions with Bun. Save
 `model.conf`, `policy.csv` and `check.mjs` there and combine the TypeScript blocks in order
 in `report.ts`.
+
+<InstallNote>
+  Install `@rolebook/core` and `casbin`. The npm package named `rolebook` is an unrelated project, so
+  do not install it.
+</InstallNote>
 
 ```bash
 bun add --exact @rolebook/core@1.1.0 casbin@5.51.1
@@ -82,9 +103,9 @@ assert.equal(await enforcer.enforce("user:ben", "north", "report-7", "edit"), fa
 The `g` rows link Ana to editor and editor to reader in north. The first `p` row grants reader
 access to that report. In south the second link is absent, and the north policy cannot match a
 south request. The prefixes `user:` and `role:` are application conventions that distinguish
-[people from roles](https://casbin.apache.org/docs/rbac/) in these string values.
+[people from roles](https://casbin.apache.org/docs/rbac/#distinguishing-users-from-roles) in these string values.
 
-The [policy effect](https://casbin.apache.org/docs/syntax-for-models/) requires an allow and no
+The [policy effect](https://casbin.apache.org/docs/syntax-for-models/#policy-effect) requires an allow and no
 matching deny. Ben's hold therefore takes precedence over his editor grant. Check your own model
 before using this mapping.
 
@@ -236,6 +257,9 @@ Run both sets of assertions from the directory containing the model and policy.
 node check.mjs && bun report.ts
 ```
 
+Rolebook Core needs Node.js 24 or later, or Bun. On Node.js, use `npm install --save-exact` with the
+same package versions and `node report.ts` in place of `bun report.ts`.
+
 Ben loses inherited read access and keeps the edit block in both engines. The last row tests
 a Rolebook binding in isolation. Ana's north assignment cannot authorize the south report.
 Casbin would evaluate her south membership for a south request. Separately test that the app
@@ -251,6 +275,10 @@ rejects a tenant mismatch before either check.
    into assignments. The matcher and effect still need your review.
 2. Keep Casbin enforcing. Compare each real request with Rolebook at the same revision and time.
    Investigate additional grants first. Separate stale inputs and errors from genuine disagreements.
+   For each disagreement, run [`explain()`](/docs/authorization-decisions#explain) on the server with
+   the same binding and report. Its trace names the role behind each rule it evaluated. Compare it with
+   the policy row that Casbin's `enforceEx()` returns beside its decision. The row is empty when no
+   policy row decided the request. Keep both out of client responses.
    Use opaque references in the comparison log. Exercise a policy change as well as a membership
    change, including removal of the hold.
 3. Switch one tenant once the differences are resolved and revocations reach both paths. Keep
@@ -258,3 +286,14 @@ rejects a tenant mismatch before either check.
    against the authoritative revision and replay recent revocations. An up-to-date policy store
    alone cannot prove what an enforcer loaded. If either path lags, pause the rollout and block
    affected operations until it catches up. Never retry a denial through the other engine.
+
+## Next steps
+
+Once one tenant is on Rolebook, use the same policy in the rest of the app.
+
+- **Put the check in your routes.** Use the [Hono](/docs/hono), [Express](/docs/express) or
+  [Fastify](/docs/fastify) middleware, or call `check()` directly in [Next.js](/docs/nextjs).
+- **Bind your session.** [Better Auth](/docs/better-auth) can supply the user and organization roles.
+  The [Better-T-Stack recipe](/docs/recipes/better-t-stack) shows this in a Hono and Drizzle app.
+- **Let people share single items.** [Resource sharing](/docs/sharing) stores memberships, invitations
+  and ownership in your database. Try it in the [document-sharing tutorial](/tutorials/document-sharing).

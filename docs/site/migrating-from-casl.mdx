@@ -9,6 +9,20 @@ server do if her editor sends both fields in one request?
 Start the migration with that request. The server must reject the entire patch. A check that only
 asks whether Maya can update the article can miss the second field.
 
+## Map CASL concepts to Rolebook
+
+**The main shift is precedence.** In CASL the last matching rule wins, so a later `can` can reopen
+what a `cannot` closed. In Rolebook any matching deny wins, and order has no effect.
+
+| CASL | Rolebook | What changes |
+| --- | --- | --- |
+| `defineAbility()` for one user | One shared [policy](/docs/policies), plus that user's [assignments](/docs/subjects-and-assignments) | Roles are defined once. Each request binds the caller's current assignments. |
+| `"update"` on `"Article"` | The permission `article:update` | A rule can use `article:*` for every action on articles. There is no wildcard for resource types like `all`. |
+| `subject("Article", row)` | [`trustedResource()`](/docs/trusted-resources) | The article is the resource. In Rolebook, the subject is the person. |
+| Conditions such as `{ authorId: "maya" }` | A [`where` condition](/docs/conditions-and-fields#conditions) | The rule compares `resource.authorId` with `subject.id`. |
+| A field list on a rule | [`fields`](/docs/conditions-and-fields#fields) | Check each changed field. Without a field, a field-limited grant does not match. |
+| `cannot` | A rule with `effect: "deny"` | It blocks matching grants from every applicable role. Narrow the allow when you need an exception. |
+
 ## Record what CASL allows
 
 The server builds Maya's ability after verifying her roles in the article's workspace, `news`.
@@ -17,6 +31,11 @@ Start with just the writer role. Then try a second role, copy editor, that grant
 Use Node.js for CASL and Bun for the TypeScript example. In an empty directory, install the
 tested versions, save the JavaScript as `writer.mjs` and copy the TypeScript blocks in order
 into `article.ts`.
+
+<InstallNote>
+  Install `@rolebook/core` and `@casl/ability`. The npm package named `rolebook` is an unrelated project, so
+  do not install it.
+</InstallNote>
 
 ```bash
 bun add --exact @rolebook/core@1.1.0 @casl/ability@7.1.4
@@ -58,7 +77,7 @@ assert.equal(abilityFor("first").can("update", published, "body"), false);
 assert.equal(abilityFor("last").can("update", published, "body"), true);
 ```
 
-The [last matching rule](https://github.com/stalniy/casl/blob/@casl/ability@7.1.4/docs-src/src/content/pages/guide/intro/en.md)
+The [last matching rule](https://github.com/stalniy/casl/blob/@casl/ability@7.1.4/docs-src/src/content/pages/guide/intro/en.md#inverted-rules)
 wins. The writer's final `can` reopens the title. The published `cannot` blocks even the copy
 editor's body grant when that grant comes first. Move it last and the body becomes editable.
 
@@ -281,6 +300,9 @@ Run both sets of assertions from the same directory.
 node writer.mjs && bun article.ts
 ```
 
+Rolebook Core needs Node.js 24 or later, or Bun. On Node.js, use `npm install --save-exact` with the
+same package versions and `node article.ts` in place of `bun article.ts`.
+
 **Combining `writer` and `copy_editor` widens access if the copy editor grant came first in
 CASL.** The restricted variant prevents that. The fieldless result differs intentionally.
 Core requires a whole-resource grant for a request without a field.
@@ -311,9 +333,25 @@ comparisons cannot reveal these losses because rejected edits never reach either
    custom matchers and missing facts first. Treat stale snapshots and evaluation errors separately.
    [Shadow comparison](/docs/migrate#applying-rolling-back-and-cutting-over) can record comparable
    decisions once you have written the policy and supplied trusted inputs.
+   For a disagreement, run [`explain()`](/docs/authorization-decisions#explain) on the server with the
+   same binding, resource and field. Its trace names the role behind each rule it evaluated. Add
+   `{ detail: "conditions" }` to see whether a condition was false or unknown. Compare it with the rule
+   that CASL's [`relevantRuleFor()`](https://github.com/stalniy/casl/blob/@casl/ability@7.1.4/docs-src/src/content/pages/advanced/debugging-testing/en.md#debugging)
+   returns for the same action, article and field. Keep both out of client responses.
 3. Switch one workspace's update route after the cases agree or the differences have been approved.
    Keep the CASL path current for rollback. If a new grant appears, pause writes and restore the
    verified path for that workspace. Never retry a denial through the other engine.
 
 If a CASL integration also filters article lists, migrate that query separately. Compare the returned
 IDs, order and totals against [independent row checks](/docs/query-testkit) before removing it.
+
+## Next steps
+
+Once one update route is on Rolebook, use the same policy in the rest of the app.
+
+- **Put the check in your routes.** Use the [Hono](/docs/hono), [Express](/docs/express) or
+  [Fastify](/docs/fastify) middleware, or call `check()` directly in [Next.js](/docs/nextjs).
+- **Bind your session.** [Better Auth](/docs/better-auth) can supply the user and organization roles.
+  The [Better-T-Stack recipe](/docs/recipes/better-t-stack) shows this in a Hono and Drizzle app.
+- **Let people share single items.** [Resource sharing](/docs/sharing) stores memberships, invitations
+  and ownership in your database. Try it in the [document-sharing tutorial](/tutorials/document-sharing).
