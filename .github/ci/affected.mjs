@@ -6,6 +6,15 @@ import { workspaceDependencies } from "./workspace-graph.mjs";
 
 export { workspaceDependencies };
 
+/** What the affected lint reads for the selected components. The CI Gate derives the same list. */
+export function lintPaths(selected, policy) {
+	return [
+		...new Set(
+			[...selected].flatMap((folder) => (folder === "." ? (policy.rootPaths ?? []) : [folder])),
+		),
+	].filter((folder) => /^[\w./-]+$/.test(folder));
+}
+
 export function select(paths, policy, manifests) {
 	// A change to CI itself can change what any check does, so it runs every check.
 	const full = paths === null || paths.some((path) => path.startsWith(".github/"));
@@ -123,13 +132,7 @@ export function select(paths, policy, manifests) {
 			(group.root && root) ||
 			group.components.some((folder) => chosen.has(folder));
 	}
-	result.paths = [
-		...new Set(
-			[...selected].flatMap((folder) => (folder === "." ? (policy.rootPaths ?? []) : [folder])),
-		),
-	]
-		.filter((folder) => /^[\w./-]+$/.test(folder))
-		.join(" ");
+	result.paths = lintPaths(selected, policy).join(" ");
 	result.selected = [...selected].sort();
 	result.prerequisites = prerequisites.filter((folder) => /^[\w./-]+$/.test(folder)).join(" ");
 	return result;
