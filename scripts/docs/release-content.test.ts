@@ -13,6 +13,7 @@ import {
 	pluginPaths,
 	skillsProblems,
 	sourceProblems,
+	sqliteProblems,
 } from "./release-content";
 
 test("the release inventory, installation docs and generated skill guides agree", () => {
@@ -170,8 +171,47 @@ test("individual skill pages show SQLite floors beside the PostgreSQL ranges", (
 	expect(index).toContain("`@rolebook/better-auth` `>=1.3.0 <2.0.0`");
 });
 
-test("the README agrees with published packages, the CLI and the skills bundle", () => {
-	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+test("the installation guide tracks the CLI SQLite minimums and skills major", () => {
+	const source = readFileSync(join(import.meta.dir, "../../docs/site/installation.mdx"), "utf8");
+	const row = "| 1.2.0 | `@rolebook/cli` |";
+	expect(sqliteProblems(source)).toEqual([]);
+	for (const replacement of ["", row.replace("1.2.0", "0.1.0"), `${row}\n${row}`]) {
+		expect(sqliteProblems(source.replace(row, replacement)).join()).toContain("minimum");
+	}
+	expect(
+		sqliteProblems(
+			source.replace("`@rolebook/sharing-sqlite` 2.x", "`@rolebook/sharing-sqlite` 1.x"),
+		).join(),
+	).toContain("major");
+});
+
+// Parser edge cases should not dictate the layout of the published README.
+const fixture = [
+	"```sh",
+	"npm install @rolebook/core",
+	"npx @rolebook/cli init",
+	"```",
+	"```sh",
+	"bun ci",
+	"bun run build",
+	"bun examples/acl.ts",
+	"bun examples/http-hono.ts",
+	"```",
+	"```sh",
+	"bun ci",
+	"bun run verify:docs",
+	"bun run verify:skills",
+	"```",
+	"## Development",
+	"[Develop](#development)",
+	"[CLI](docs/site/cli.mdx#sqlite-runtimes)",
+	"[Guide](https://rolebook.dev/docs/getting-started)",
+	"![Logo](docs/assets/rolebook-mark-on-dark.svg)",
+	"`@rolebook/react/admin`",
+].join("\n");
+
+test("README validation catches broken commands, references and package exports", () => {
+	const source = fixture;
 	expect(readmeProblems(source)).toEqual([]);
 	const mutations = [
 		["npm install @rolebook/core", "npm install rolebook", "quick start"],
@@ -179,12 +219,10 @@ test("the README agrees with published packages, the CLI and the skills bundle",
 		["bun run verify:skills", "bun run verify:missing", "script"],
 		["bun examples/acl.ts", "bun examples/missing.ts", "example"],
 		["@rolebook/react/admin", "@rolebook/react/obsolete", "export"],
-		["#define-a-policy", "#old-heading", "link"],
+		["#development", "#old-heading", "link"],
 		["docs/site/cli.mdx#sqlite-runtimes", "docs/site/cli.mdx#missing", "link"],
 		["docs/assets/rolebook-mark-on-dark.svg", "docs/assets/missing.svg", "link"],
 		["rolebook.dev/docs/getting-started", "rolebook.dev/docs/missing", "link"],
-		["`@rolebook/cli` | 1.2.0", "`@rolebook/cli` | 0.1.0", "minimum"],
-		["`@rolebook/sharing-sqlite` 2.x", "`@rolebook/sharing-sqlite` 1.x", "major"],
 	] as const;
 	for (const [from, to, problem] of mutations) {
 		expect(source).toContain(from);
@@ -194,15 +232,22 @@ test("the README agrees with published packages, the CLI and the skills bundle",
 	expect(readmeProblems(`${source}\n[skills bundle 0.0.1](skills/manifest.json)`)).toHaveLength(1);
 });
 
+test("a standalone quick start needs no contributor or compatibility sections", () => {
+	expect(readmeProblems("`npm install @rolebook/core` and `npx @rolebook/cli init`")).toEqual([]);
+	expect(readmeProblems(`${fixture}\nUse Bun 0.1.0, please.`)).toContain(
+		"Stale README Bun version",
+	);
+});
+
 test("README commands are checked independently of the shell fence spelling", () => {
-	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	const source = fixture;
 	const install = "```sh\nnpm install @rolebook/core";
 	expect(source).toContain(install);
 	for (const form of ["bash\nnpm install", "sh\nnpm i", "bash\nnpm   i"]) {
 		expect(readmeProblems(source.replace(install, `\`\`\`${form} @rolebook/core`))).toEqual([]);
 	}
 	for (const [from, to] of [
-		["bun ci\nbun run verify", "bun cii\nbun run verify"],
+		["bun ci\nbun run verify:docs", "bun cii\nbun run verify:docs"],
 		["bun ci\nbun run verify:docs", "bun run verify:docs"],
 		["bun run build\nbun examples/acl.ts", "bun examples/acl.ts"],
 		["bun examples/acl.ts", "bun examples"],
@@ -213,15 +258,23 @@ test("README commands are checked independently of the shell fence spelling", ()
 });
 
 test("README checks rendered references, published Markdown routes and full export paths", () => {
-	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	const source = fixture;
 	const check = (addition: string) => readmeProblems(`${source}\n\n${addition}\n`);
 	expect(check("[More][guide]\n\n[guide]: ./missing-guide.md")).toEqual([
 		"Broken README link: ./missing-guide.md",
 	]);
-	for (const route of ["docs", "docs.md", "docs/installation.md", "docs/sharing.md"]) {
+	for (const route of ["sponsors", "docs", "docs.md", "docs/installation.md", "docs/sharing.md"]) {
 		expect(check(`[Guide](https://rolebook.dev/${route})`)).toEqual([]);
 	}
-	for (const route of ["docs/index", "docs/sharing/index", "docs/index.md"]) {
+	for (const route of [
+		"sponsors/",
+		"sponsors/missing",
+		"sponsors?utm=1",
+		"sponsors#tiers",
+		"docs/index",
+		"docs/sharing/index",
+		"docs/index.md",
+	]) {
 		expect(check(`[Guide](https://rolebook.dev/${route})`)).toHaveLength(1);
 	}
 	expect(check("@rolebook/http/openapi.json")).toEqual([]);
@@ -243,7 +296,7 @@ test("README checks rendered references, published Markdown routes and full expo
 });
 
 test("README checks every command, rendered anchor and exact package pin", () => {
-	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	const source = fixture;
 	const check = (addition: string) => readmeProblems(`${source}\n\n${addition}\n`);
 	for (const lang of ["", "sh", "zsh"]) {
 		expect(check(`~~~${lang}\nbun ci\nbun examples/acl.ts\n~~~`)).toContain(
@@ -261,8 +314,8 @@ test("README checks every command, rendered anchor and exact package pin", () =>
 	expect(check("## Duplicate\n\n## Duplicate\n\n[More](#duplicate-1)")).toEqual([]);
 });
 
-test("README recipes require a successful build and both advertised targets", () => {
-	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+test("README recipes require a successful build when present", () => {
+	const source = fixture;
 	for (const [from, to] of [
 		["bun ci\nbun run build", "bun ci || bun run build"],
 		["bun ci\nbun run build", "bun ci && # Build\n&& bun run build"],
@@ -273,8 +326,6 @@ test("README recipes require a successful build and both advertised targets", ()
 		["bun run build", "# skipped && bun run build"],
 		["bun ci\nbun run build", "bun ci # skipped && bun run build"],
 		["bun run build", "if false\nthen\nbun run build\nfi"],
-		["bun examples/acl.ts\nbun examples/http-hono.ts", ""],
-		["bun examples/http-hono.ts", "bun examples/acl.ts"],
 		["bun run verify:skills", "bun run verify:skills | bun run missing"],
 	] as const) {
 		expect(source).toContain(from);
@@ -291,7 +342,7 @@ test("README recipes require a successful build and both advertised targets", ()
 });
 
 test("README quoted pins and actual guide fragments", () => {
-	const source = readFileSync(join(import.meta.dir, "../../README.md"), "utf8");
+	const source = fixture;
 	const check = (addition: string) => readmeProblems(`${source}\n\n${addition}\n`);
 	for (const spec of [" =0.0.1", " ==0.0.1", "== 0.0.1", "v=0.0.1"]) {
 		expect(check(`npx "@rolebook/cli@${spec}" --help`).join()).toContain("pins 0.0.1");

@@ -3,12 +3,32 @@
  * offers bounded transactions and durable receipts: `command.lookup` proves absence after its
  * delay. Runs only when ROLEBOOK_POSTGRES_TEST_URL is set.
  */
+import { expect, test } from "bun:test";
 import { runConnectorConformance } from "@rolebook/connector-protocol/testing";
 import { createGuardrails } from "@rolebook/guardrails";
 import { sha256 } from "../src/commands.js";
 import { type ConsoleConnector, createConsoleGuardrails } from "../src/index.js";
 import { DISABLED_TENANT, document, PRIYA, PROJECT, policyHash, TENANT } from "./fixture.js";
 import { connectorForPostgres, openPostgresHarness, postgresUrl } from "./postgres-fixture.js";
+
+test.skipIf(!postgresUrl)(
+	"schema teardown drains the pool before removing outbox tables",
+	async () => {
+		const harness = await openPostgresHarness();
+		// Hold a checkout like a claim that is still in progress when the connector stops.
+		const client = await harness.pool.connect();
+		const cleanup = harness.dispose();
+		try {
+			expect(harness.pool.ending).toBe(true);
+			expect(harness.pool.ended).toBe(false);
+			await client.query("SELECT 1 FROM ops_outbox_v1 LIMIT 1");
+		} finally {
+			client.release();
+			await cleanup;
+		}
+		expect(harness.pool.ended).toBe(true);
+	},
+);
 
 /**
  * Start `connector` and wait until a console accepted its clock: only a synchronized instance may
