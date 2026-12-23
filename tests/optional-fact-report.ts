@@ -1,9 +1,11 @@
-import type { Diagnostic, FactSchema } from "../authoring.js";
-import type { PolicyCondition, RolebookPolicy, ValueOperator } from "../types.js";
-import { analyze } from "./authoring-analysis.js";
-import { pointer } from "./authoring-diagnostics.js";
-import { type NormalizedDeclaration, resolveEffectiveFacts } from "./authoring-schema.js";
-import { factReference } from "./input.js";
+import { compilePolicy, type Diagnostic, type FactSchema } from "../src/authoring";
+import { pointer } from "../src/internal/authoring-diagnostics";
+import {
+	type NormalizedDeclaration,
+	resolveEffectiveFacts,
+} from "../src/internal/authoring-schema";
+import { factReference } from "../src/internal/input";
+import type { PolicyCondition, RolebookPolicy, ValueOperator } from "../src/types";
 
 /**
  * One side of one comparison leaf that reads a fact declared with `required: false`. `pointer` is
@@ -150,7 +152,7 @@ function collectRule(
 			const declaration = facts.get(fact);
 			// The reserved identities resolve as required, so this skips them too.
 			if (declaration?.required) return;
-			// `analyze` already rejects an undeclared path; never call one unguarded regardless.
+			// `compile` already rejects an undeclared path; never call one unguarded regardless.
 			const classification: Classification =
 				declaration === undefined ? { status: "unassessed" } : classify(operator, fact, position);
 			findings.push(
@@ -172,15 +174,22 @@ function collectRule(
 
 /**
  * Report every comparison side that reads an optional fact, and whether its own `all` tests that
- * fact's presence. A private trial: no package entry point reaches it, it adds no diagnostic, and
- * it neither evaluates nor changes the policy. A rule is reported once, under the role declaring
- * it. An analysis error returns the analysis diagnostics unchanged and no findings. Never throws.
+ * fact's presence. Test-only evidence: it lives outside `src/`, so no package ships it. It neither
+ * evaluates nor changes the policy. A rule is reported once, under the role declaring it. A
+ * compile error returns the compile diagnostics unchanged and no findings. Never throws.
+ *
+ * A schema handle belongs to the module copy that made it, so a handle from the built package needs
+ * that package's `compilePolicy` as `compile`.
  */
-export function collectOptionalFactReport(policy: unknown, schema: FactSchema): OptionalFactReport {
-	const { result, policy: analyzed } = analyze(policy, schema);
+export function collectOptionalFactReport(
+	policy: unknown,
+	schema: FactSchema,
+	compile: typeof compilePolicy = compilePolicy,
+): OptionalFactReport {
+	const result = compile(policy, schema);
 	const findings: OptionalFactFinding[] = [];
 	const counts = { unguarded: 0, guarded: 0, unassessed: 0 };
-	if (result.ok && analyzed !== undefined) {
+	if (result.ok) {
 		const scopes = new Map<string, Facts>();
 		const scope = (permission: string): Facts => {
 			let facts = scopes.get(permission);
@@ -191,7 +200,9 @@ export function collectOptionalFactReport(policy: unknown, schema: FactSchema): 
 			}
 			return facts;
 		};
-		const roles = analyzed.roles as Readonly<Record<string, { readonly rules: readonly Rule[] }>>;
+		const roles = result.policy.roles as Readonly<
+			Record<string, { readonly rules: readonly Rule[] }>
+		>;
 		for (const role of Object.keys(roles).sort())
 			(roles[role] as { readonly rules: readonly Rule[] }).rules.forEach((rule, ruleIndex) => {
 				const { permission, effect, where } = rule;

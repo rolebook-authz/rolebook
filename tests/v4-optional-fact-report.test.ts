@@ -1,31 +1,23 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { analyzePolicy, defineFactSchema, type FactSchema } from "../src/authoring";
-import {
-	collectOptionalFactReport,
-	type OptionalFactFinding,
-} from "../src/internal/optional-fact-report";
 import type {
 	AuthorizationDecision,
 	ConditionTraceNode,
 	DecisionCode,
 	RuleTraceReasonCode,
 } from "../src/types";
+import { collectOptionalFactReport, type OptionalFactFinding } from "./optional-fact-report";
 
 // The demonstration runs on the built modules, so dist/ must exist. A schema handle belongs to the
 // module copy that made it: built handles go only to built functions, source handles to source ones.
-for (const entry of [
-	"../dist/index.js",
-	"../dist/authoring.js",
-	"../dist/internal/optional-fact-report.js",
-])
+for (const entry of ["../dist/index.js", "../dist/authoring.js"])
 	if (!existsSync(new URL(entry, import.meta.url)))
 		throw new Error(
 			"dist/ is missing or incomplete. Run `bun run build` from the repository root first.",
 		);
 const core = await import("../dist/index.js");
 const builtAuthoring = await import("../dist/authoring.js");
-const builtReport = await import("../dist/internal/optional-fact-report.js");
 
 type Json = Record<string, unknown>;
 
@@ -317,7 +309,7 @@ describe("synthetic Core demonstration", () => {
 			}
 	});
 
-	test("the built report calls the plain shape unguarded and both guard orders guarded", () => {
+	test("the report on built handles calls the plain shape unguarded and both guard orders guarded", () => {
 		const expected: Record<Shape, Json> = {
 			plain: { status: "unguarded", at: "" },
 			"guard-first": { status: "guarded", guardOrder: "guard-first", at: "/all/1" },
@@ -326,9 +318,10 @@ describe("synthetic Core demonstration", () => {
 		for (const side of SIDES)
 			for (const effect of EFFECTS)
 				for (const shape of SHAPES) {
-					const report = builtReport.collectOptionalFactReport(
+					const report = collectOptionalFactReport(
 						policyFor(side, effect, shape),
 						builtSchema,
+						builtAuthoring.compilePolicy,
 					);
 					const { at, ...classification } = expected[shape];
 					expect(report.ok).toBe(true);
@@ -665,15 +658,13 @@ describe("optional fact report", () => {
 		expect(report.counts).toEqual({ unguarded: 130, guarded: 0, unassessed: 0 });
 	});
 
-	test("no other built file names the report", () => {
+	test("the built package contains no report file and no built file names it", () => {
 		const distDir = new URL("../dist/", import.meta.url);
-		for (const relative of readdirSync(distDir, { recursive: true, encoding: "utf8" })) {
+		const files = readdirSync(distDir, { recursive: true, encoding: "utf8" });
+		expect(files).toContain("authoring.js");
+		expect(files.filter((relative) => relative.includes("optional-fact-report"))).toEqual([]);
+		for (const relative of files) {
 			if (!relative.endsWith(".js") && !relative.endsWith(".d.ts")) continue;
-			if (
-				relative.endsWith("optional-fact-report.js") ||
-				relative.endsWith("optional-fact-report.d.ts")
-			)
-				continue;
 			expect(readFileSync(new URL(relative, distDir), "utf8")).not.toMatch(
 				/optional-?fact-?report|collectOptionalFactReport|OptionalFactFinding|OptionalFactReport/i,
 			);
