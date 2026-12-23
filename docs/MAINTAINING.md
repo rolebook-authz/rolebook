@@ -143,9 +143,9 @@ packages (using the pinned TypeScript 6 compiler alias `typescript-v6`), and fai
 package export has no API page. `bun run verify:docs` runs the root and package builds followed by
 both checks.
 
-Pull requests run a subset that `.github/ci/affected.mjs` selects from the changed paths with
-`.github/ci/affected.json`. A change under `.github/` runs everything. The selection, the task graph
-and the CI Gate have their own tests, which CI runs before it selects anything:
+Pull requests and merge groups run a subset that `.github/ci/affected.mjs` selects from the changed
+paths with `.github/ci/affected.json`. A change under `.github/` runs everything. The selection, the
+task graph and the CI Gate have their own tests, which CI runs before it selects anything:
 
 ```bash
 node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs
@@ -157,7 +157,7 @@ The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits fo
 | Job | Must succeed when |
 | --- | --- |
 | `affected`, `verify`, `docs`, `verify-decision` | always |
-| `changeset-check` | the event is a pull request |
+| `changeset-check` | the event is a pull request or a merge group |
 | `verify-core`, `verify-consumers` | `g15` |
 | `verify-workspaces-postgres`, `verify-workspaces` | `g6` and `g15` |
 | `authoring-operators` | `g6` |
@@ -168,7 +168,14 @@ Otherwise the job must be skipped, so a selected job that did not run fails the 
 unselected job that did. The `docs` job always runs, so it also reports its lint and verification
 steps, which must have succeeded when docs were selected (the lint step only on a partial run). The gate
 fails when an output of the `affected` job is missing or malformed, or when the flags, `selected` and
-`paths` do not describe the same selection.
+`paths` do not describe the same selection. It also fails when `base`, the commit that the changes and
+changesets are compared with, is missing on a pull request or merge group.
+
+On a merge group, `base` is the first parent of the group's merge commit: the tip of `main`, or the
+merge commit of the entry ahead in the queue. So each pull request is checked for its own change, and a
+changeset that an earlier entry added does not count for it. **Affected checks** fails unless `HEAD` is
+the group's commit, it has exactly two parents, the first one is the event's `base_sha`, and the group
+targets `main`. A full run makes the same check. The error lists all of these values.
 
 When you add a job to `ci.yml`, add it to the `needs` of `ci-ok` and to `JOBS` in `gate.mjs`, with the
 job's `if:` expression. When you change a job's `if:`, change its entry too. `gate.test.mjs` fails until
@@ -248,9 +255,9 @@ bun verification/decision/run.ts
 bun test tests/v4-decision-proof.test.ts
 ```
 
-The **Verify decision algebra** job runs `run.test.ts` and `run.ts` on every pull request and full CI run,
-after the **Affected checks** job has succeeded. If that job fails, the proof is skipped. The proof needs
-a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails unless it succeeds.
+The **Verify decision algebra** job runs `run.test.ts` and `run.ts` on every pull request, merge group and
+full CI run, after the **Affected checks** job has succeeded. If that job fails, the proof is skipped. The
+proof needs a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails unless it succeeds.
 
 ### Unpublished experiments
 
