@@ -442,7 +442,12 @@ What the connector cannot rule out, and what it does instead. None of these ever
   the stored roles.
 - **Audit quarantine is permanent.** An audit event that names a tenant `isTenantEnabled` refused when
   it was checked, at collection or again at send, is quarantined and is not sent if the tenant is
-  enabled later.
+  enabled later. An event `toEvent` mapped to a malformed value or to another event's ID is
+  quarantined too, and is not sent after you correct the mapping unless you requeue it in the outbox.
+- **A rejected audit batch delays the ones behind it.** After a nack the connector claims no audit
+  events, of any tenant, until its [backoff](#when-the-console-rejects-a-batch) ends. While one event
+  is rejected in every claim, the delay grows to its ceiling, and all tenants then share one claim of
+  at most `batchSize` events (32 at most) every 150,000 to 300,000 ms.
 
 ## Audit copies
 
@@ -480,12 +485,16 @@ const audit: ConsoleAuditOptions = {
 ```
 
 - Only the primary connection sends audit batches, one at a time. Rows are acknowledged in the outbox
-  only after the console's `audit.ack`. A nack retries them; a disconnect or timeout leaves them for
+  only after the console's `audit.ack`. A nack retries them
+  [after a backoff](#when-the-console-rejects-a-batch); a disconnect or timeout leaves them for
   replay after the lease expires.
 - Delivery is at least once. The event ID is the outbox event ID, so a redelivered event has the same
   ID and the console deduplicates on it.
 - An event your mapping returns `undefined` for is quarantined with the reason
   `Not a console audit event`, visible in `inspectDeadLetters`, and never sent.
+- An event your mapping returns a malformed value for, or a value whose `id` is not the outbox
+  `eventId`, is quarantined with the reason `Invalid console audit event` and never sent. The events
+  after it are delivered. A mapping that throws leaves the event for a later attempt.
 - The outbox must be created with the connector's environment ID. An event from another environment
   is left pending: neither mapped, sent nor quarantined.
 - The lease is measured from before the claim. A batch is not sent once less than a quarter of the
@@ -502,6 +511,41 @@ const audit: ConsoleAuditOptions = {
 - Sharing's own membership changes write their audit rows to the sharing audit table, not to the
   outbox, so a console grant is not copied by this path unless your application also records it in
   the outbox.
+
+### When the console rejects a batch
+
+A nack never removes an event: the batch's events stay pending in the outbox and are sent again after
+a delay.
+
+- The first delay is random between 500 and 1,000 ms. Its bounds double each time a claim ends with at
+  least one nack, up to 150,000 to 300,000 ms: several nacks for batches of the same claim count once,
+  and the bounds return to the start only after a claim in which the console acknowledged a batch and
+  rejected none.
+- While a continuously rejected event is in every claim, the delay reaches that ceiling and stays
+  there. All tenants then share one claim of at most `batchSize` events every 150,000 to 300,000 ms.
+  `batchSize` is 32 by default and at most; a smaller value lowers this throughput further.
+- For audit retries, a `random` option that throws or returns a value outside 0 to 1 gives the longest
+  wait of the step: 1,000 ms at first, 300,000 ms at the ceiling.
+- Sending resumes shortly after the delay, whatever `pollMs` is. Polling never sends sooner. A
+  reconnect does not shorten the delay.
+- Batches already claimed for other tenants are still sent, one at a time, before the delay takes
+  effect. An `audit.ack` for one of them does not end the delay.
+- After a `not_primary` nack the connector also stops sending audit batches until the console confirms
+  that this connection is primary, in `hello.ok` or a `primary` frame.
+
+Each nack emits an `audit` event with `acknowledged: false`, the number of events, and the console's
+`reason`, `not_primary` or `invalid`. It names no event, tenant or batch. Repeated `invalid` events mean
+the console does not accept something your mapping sends:
+
+```ts
+import type { ConsoleConnector } from "@rolebook/connector";
+
+declare const connector: ConsoleConnector;
+
+connector.events.on("audit", ({ sent, acknowledged, reason }) => {
+  if (!acknowledged) console.warn("Audit batch rejected", { sent, reason });
+});
+```
 
 ## Guardrails
 
@@ -839,6 +883,12 @@ const UNMAPPED_AUDIT_REASON = "Not a console audit event";
 const DISABLED_TENANT_AUDIT_REASON = "Tenant not enabled for the console";
 ```
 
+### `INVALID_AUDIT_REASON`
+
+```ts api="@rolebook/connector"
+const INVALID_AUDIT_REASON = "Invalid console audit event";
+```
+
 ### `MAX_PENDING_COMMANDS`
 
 ```ts api="@rolebook/connector"
@@ -885,6 +935,7 @@ type ConsoleConnectorEvent = {
   readonly type: "audit";
   readonly sent: number;
   readonly acknowledged: boolean;
+  readonly reason?: "not_primary" | "invalid";
 } | {
   readonly type: "frame_rejected";
   readonly reason: "malformed" | "oversized" | "overloaded";

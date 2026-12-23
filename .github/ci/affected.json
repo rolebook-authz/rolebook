@@ -100,7 +100,8 @@
 		"tsconfig.examples.json",
 		"tsconfig.json",
 		"tsconfig.tests.json",
-		"typecheck"
+		"typecheck",
+		"verification"
 	],
 	"excluded": [],
 	"consumers": {
@@ -498,7 +499,8 @@
 				"packages/better-auth",
 				"packages/connector",
 				"packages/query-testkit",
-				"packages/query-postgres"
+				"packages/query-postgres",
+				"packages/decision-service"
 			]
 		},
 		"g20": {
