@@ -10,6 +10,23 @@ With the Cerbos policies below, she can. A literal translation of the reviewer d
 would block her. This guide moves one action, `expense:view`, from a Cerbos policy decision point
 (PDP) to `@rolebook/core` running in a TypeScript service.
 
+## Map Cerbos concepts to Rolebook
+
+**The main shift is how far a deny reaches.** In a Cerbos resource policy, a deny beats an allow for
+the same role, but an allow through another role can still win. In Rolebook a matching deny wins
+across every applicable assignment.
+
+| Cerbos | Rolebook | What changes |
+| --- | --- | --- |
+| Principal and its `roles` | A bound [subject and its assignments](/docs/subjects-and-assignments) | Each role is assigned on a concrete resource, such as a workspace. |
+| Resource `kind`, `id` and `attr` | A [trusted resource](/docs/trusted-resources) | Your server builds it from the stored row, including its parent. |
+| Action `view` on `expense` | The permission `expense:view` | Declare every action in the policy. |
+| Derived role | A [`where` condition](/docs/conditions-and-fields#conditions) on a role's rule | The relationship is checked per request, with no extra role to assign. |
+| `EFFECT_DENY` for one role | Usually a narrower allow on that role | A Rolebook deny would also block grants from the person's other roles. |
+| Policy `scope` | No direct equivalent | A Cerbos scope selects policies. A Rolebook [assignment scope](/docs/roles-and-scopes) names a resource. |
+| `engine.strictEvaluation` | Fixed [handling of missing facts](/docs/conditions-and-fields#missing-facts-and-unknown-results) | An unknown condition never satisfies an allow and always satisfies a deny. |
+| A call to the PDP | An in-process `check()` | There is no network hop. Your service supplies complete, current facts. |
+
 ## Find the policy that decided the request
 
 Replay a representative `CheckResources` request with synthetic data. Preserve the exact order of
@@ -21,7 +38,7 @@ Have your deployment record the **digest of the loaded policy artifact** and the
 configuration revision** for each running PDP, along with its version. Include
 `engine.strictEvaluation`, scope and version defaults, globals and schema enforcement.
 
-Check [Cerbos evaluation order](https://docs.cerbos.dev/cerbos/latest/policies/evaluation) before
+Check [Cerbos evaluation order](https://docs.cerbos.dev/cerbos/latest/policies/evaluation#evaluation-order) before
 selecting the YAML to translate. A principal policy can settle an action before the resource policy
 runs. Role policies can further restrict a role. A Cerbos scope selects policy definitions. A
 [Rolebook assignment scope](/docs/roles-and-scopes) identifies the concrete resource where a role
@@ -31,6 +48,11 @@ Download [Cerbos PDP 0.58.0](https://github.com/cerbos/cerbos/releases/tag/v0.58
 platform and put the extracted `cerbos` binary on your path. In an empty directory, install Core
 with Bun. Save each YAML file at the path shown and copy the TypeScript blocks in order into
 `expense.ts`.
+
+<InstallNote>
+  Install `@rolebook/core`. The npm package named `rolebook` is an unrelated project, so
+  do not install it.
+</InstallNote>
 
 ```bash
 cerbos --version
@@ -184,7 +206,7 @@ function coreView(auth: ReturnType<typeof bindNina>, expense: Expense) {
 
 ## Replay both policies
 
-The [Cerbos suite](https://docs.cerbos.dev/cerbos/latest/policies/compile) starts with three role
+The [Cerbos suite](https://docs.cerbos.dev/cerbos/latest/policies/compile#testing) starts with three role
 combinations and four valid expenses. Pairs omitted from `expected` must deny. The remaining tests
 deliberately bypass the application guard to expose the PDP's behavior on malformed rows.
 
@@ -318,6 +340,9 @@ Run the policy suite and the Core assertions from the directory containing `poli
 cerbos compile ./policies && bun expense.ts
 ```
 
+Rolebook Core needs Node.js 24 or later, or Bun. On Node.js, use `npm install --save-exact` with the
+same package version, run `npm pkg set type=module`, and use `node expense.ts` in place of `bun expense.ts`.
+
 All 12 decisions on valid rows should agree. The cross-workspace case tests scope matching.
 In the app, verify that a lookup in `west` never returns an `east` row with the same ID.
 After revoking a role, repeat the request with a fresh binding.
@@ -376,7 +401,18 @@ comparisons cannot reveal these losses. Never bypass the guard on live traffic.
    `CheckResources` probes directly against that instance. If you cannot verify the active
    release, deny `expense:view` in that workspace.
 
-A list built from [`PlanResources`](https://docs.cerbos.dev/cerbos/latest/api/) needs its own
+A list built from [`PlanResources`](https://docs.cerbos.dev/cerbos/latest/api/#resources-query-plan) needs its own
 migration. A decision about one expense cannot filter a whole result set. Keep the existing list
 until a replacement agrees on visible IDs, order, totals and page boundaries. The
 [query testkit](/docs/query-testkit) can compare it with independent point decisions.
+
+## Next steps
+
+Once `expense:view` is on Rolebook, use the same policy in the rest of the service.
+
+- **Put the check in your routes.** Use the [Hono](/docs/hono), [Express](/docs/express) or
+  [Fastify](/docs/fastify) middleware, or call `check()` directly in [Next.js](/docs/nextjs).
+- **Bind your session.** [Better Auth](/docs/better-auth) can supply the user and organization roles.
+  The [Better-T-Stack recipe](/docs/recipes/better-t-stack) shows this in a Hono and Drizzle app.
+- **Let people share single items.** [Resource sharing](/docs/sharing) stores memberships, invitations
+  and ownership in your database. Try it in the [document-sharing tutorial](/tutorials/document-sharing).
