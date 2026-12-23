@@ -1,10 +1,10 @@
 #!/bin/sh
 # Provisions the contract, query reader, legacy writer and fixture setup roles on one or more
 # disposable PostgreSQL containers listening on 127.0.0.1:<port>. rolebook_fixture_setup may create
-# databases and roles but is not a superuser. Two consumers connect as it, through
+# databases and roles but is not a superuser. Three consumers connect as it, through
 # ROLEBOOK_POSTGRES_SETUP_URL: the fixture setup of the Better Auth ORM suites, whose assertions still
-# run as rolebook_contract, and the ROLEBOOK-206 experiment, which creates the alternative role of its
-# session-role test. Each parallel worker gets its own container so cluster-wide state
+# run as rolebook_contract, and the ROLEBOOK-206 and ROLEBOOK-230 experiments, which create the
+# alternative role of their session-role tests. Each parallel worker gets its own container so cluster-wide state
 # (pg_snapshot_xmin, pg_locks, pg_stat_activity, max_connections) is isolated.
 set -eu
 

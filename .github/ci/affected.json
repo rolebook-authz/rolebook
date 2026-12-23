@@ -524,6 +524,9 @@
 		},
 		"experiment_206": {
 			"components": ["packages/query-postgres", "experiments"]
+		},
+		"experiment_230": {
+			"components": ["packages/query-postgres", "experiments"]
 		}
 	},
 	"workspaces": [
