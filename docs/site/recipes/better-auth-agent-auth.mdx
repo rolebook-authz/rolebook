@@ -196,7 +196,7 @@ const refusals = { 400: "BAD_REQUEST", 403: "FORBIDDEN", 404: "NOT_FOUND", 409: 
 
 export const auth = betterAuth({
   ...options,
-  disabledPaths: ["/host/update"],
+  disabledPaths: ["/host/update", "/host/switch-account"],
   plugins: [
     organizations(),
     agentAuth({
@@ -218,10 +218,9 @@ implements `DocumentStore`. The plugin verifies the agent's signed token and act
 calls `onExecute`. Use the plugin's `agentError()` for refusals: 0.6.2 turns an error it does not
 recognize into a `500` that includes the error's message.
 
-Disabling `/host/update` is defense in depth for multi-user organization apps. The route answers
-`404`, so it cannot be used to change a host's public key or default capabilities over HTTP. Manage
-host updates through your own server-side workflow instead. If `options` already sets
-`disabledPaths`, merge the two lists.
+Disabling `/host/update` and `/host/switch-account` is defense in depth. Both routes answer `404`.
+Manage host changes through your own server-side workflow instead. If `options` already sets
+`disabledPaths`, merge the lists.
 
 `/capability/batch-execute` also calls `onExecute` for each item. It answers `200` with a `failed`
 entry for each refused item, so read the individual results.
@@ -274,8 +273,10 @@ that the host has no default capabilities, which is the plugin's default.
 Signing Alice out does not stop the agent, because Agent Auth grants outlive the browser session. To
 end access, revoke the agent or its host, not just the grant. After an agent session expires, the
 agent's next request reactivates it and reissues the host's default capabilities as active grants.
-Keep `edit_document` out of host default capabilities, both in the plugin's `defaultHostCapabilities`
-option and in any `default_capabilities` sent to `/host/create`.
+With empty host defaults, an approved agent returns `403` after its session expires (default one
+hour idle, 24 hours maximum) and needs approval again. Keep `edit_document` out of host default
+capabilities, both in the plugin's `defaultHostCapabilities` option and in any `default_capabilities`
+sent to `/host/create`.
 
 ## Core check or durable delegated authority
 
