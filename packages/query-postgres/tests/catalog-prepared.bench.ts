@@ -3,12 +3,13 @@
  * bun packages/query-postgres/tests/catalog-prepared.bench.ts [--smoke] [--wait-minutes N] [--out FILE]
  * Needs ROLEBOOK_POSTGRES_TEST_URL and ROLEBOOK_QUERY_READER_URL on a disposable PostgreSQL 18.
  * Both arms share one physical session. The rules are in catalog-prepared-plan.ts.
+ * --resume FILE continues with the confirmations that a busy host left pending.
  * --memory-only repeats the memory phase alone, for a reader that may see server memory.
  * A smoke run checks the harness with two pairs and withholds every timing.
  */
 import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { arch, cpus, platform, release, totalmem } from "node:os";
 import { parseArgs } from "node:util";
 import { Pool, type PoolClient } from "pg";
@@ -50,6 +51,7 @@ const { values: args } = parseArgs({
 		smoke: { type: "boolean", default: false },
 		"wait-minutes": { type: "string", default: "60" },
 		out: { type: "string" },
+		resume: { type: "string" },
 		memory: { type: "string" },
 		"memory-only": { type: "boolean", default: false },
 		schema: { type: "string" },
@@ -495,9 +497,8 @@ async function environment(client: PoolClient, schema: string) {
 	};
 }
 
-async function main(schema: string, owner: Pool) {
+async function prepare(schema: string, owner: Pool) {
 	const pool = open();
-	pool.on("error", () => {});
 	try {
 		const role = (await pool.query("select current_user as name")).rows[0].name as string;
 		await owner.query(`create schema ${schema};grant usage on schema ${schema} to ${quote(role)};
@@ -505,12 +506,15 @@ async function main(schema: string, owner: Pool) {
  set search_path=${schema};${seed()}`);
 		await owner.query("vacuum (analyze) documents");
 		await owner.query("vacuum (analyze) members");
+	} finally {
+		await pool.end();
+	}
+}
 
-		if (args["memory-only"]) {
-			console.log(JSON.stringify(memoryByArm(schema), null, 2));
-			return;
-		}
-
+async function screen(schema: string) {
+	const pool = open();
+	pool.on("error", () => {});
+	try {
 		const { pid, env } = await withClient(pool, async (client) => ({
 			pid: (await client.query("select pg_backend_pid() pid")).rows[0].pid as number,
 			env: await environment(client, schema),
@@ -564,45 +568,8 @@ async function main(schema: string, owner: Pool) {
 			};
 		});
 
-		const results = [];
-		for (const [i, comparison] of comparisons.entries()) {
-			const workload = list[i];
-			ok(workload);
-			let confirmation;
-			if (comparison.screening?.outcome === "confirm") {
-				const idle = await quietHost();
-				idleCpu[`before confirming ${workload.name}`] = idle;
-				if (!idle) {
-					results.push({ ...comparison, outcome: "unrun" });
-					continue;
-				}
-				const clean = open();
-				try {
-					const start = cpuTimes();
-					const samples = await sample(workload, await arms(schema, clean), CONFIRMATION, WARMUPS);
-					confirmation = {
-						...judge(samples, workload.target, true),
-						idleCpu: idleSince(start),
-						preparation: await withClient(clean, statements),
-						samples,
-					};
-				} finally {
-					await clean.end();
-				}
-			}
-			const outcome = confirmation?.outcome ?? comparison.screening?.outcome ?? "withheld";
-			results.push({ ...comparison, confirmation, outcome });
-		}
-		const outcomes = results.map((r) => r.outcome);
-		const verdict = args.smoke
-			? "SMOKE"
-			: work.report.some((r) => r.stop) || outcomes.includes("stop")
-				? "STOP"
-				: outcomes.some((o) => o !== "pass")
-					? "INCONCLUSIVE"
-					: "GO";
-		const output = {
-			verdict,
+		const state: State = {
+			verdict: "PENDING",
 			rules: {
 				warmups: WARMUPS,
 				screeningPairs: SCREENING,
@@ -614,7 +581,10 @@ async function main(schema: string, owner: Pool) {
 			},
 			environment: env,
 			idleCpuBeforeStart: idleCpu,
-			results,
+			results: comparisons.map((comparison) => ({
+				...comparison,
+				outcome: comparison.screening?.outcome ?? "withheld",
+			})),
 			work: work.report,
 			catalogOnlyMs: args.smoke
 				? undefined
@@ -627,21 +597,92 @@ async function main(schema: string, owner: Pool) {
 			preparation,
 			cold: args.smoke ? undefined : coldStart,
 			memory: memoryByArm(schema),
-			planChoice: await planChoice(schema, owner),
 			plans: work.plans,
 		};
-		const json = JSON.stringify(output, null, "\t").replaceAll(schema, "fixture");
-		if (args.out) writeFileSync(args.out, `${json}\n`);
-		const { plans: _plans, ...summary } = output;
-		console.log(
-			JSON.stringify(summary, (k, v) => (k === "samples" ? undefined : v), 2).replaceAll(
-				schema,
-				"fixture",
-			),
-		);
+		save(state, schema);
+		return state;
 	} finally {
 		await pool.end();
 	}
+}
+
+interface Result {
+	workload: string;
+	target: boolean;
+	confirmation?: unknown;
+	outcome: string;
+}
+interface State {
+	verdict: string;
+	idleCpuBeforeStart: Record<string, number[] | undefined>;
+	results: Result[];
+	work: { stop: boolean }[];
+	planChoice?: unknown;
+	[phase: string]: unknown;
+}
+// Every finished step reaches the file before the next one starts.
+function save(state: State, schema: string) {
+	const outcomes = state.results.map((r) => r.outcome);
+	state.verdict = args.smoke
+		? "SMOKE"
+		: state.work.some((r) => r.stop) || outcomes.includes("stop")
+			? "STOP"
+			: outcomes.includes("confirm") || !state.planChoice
+				? "PENDING"
+				: outcomes.some((o) => o !== "pass")
+					? "INCONCLUSIVE"
+					: "GO";
+	const json = JSON.stringify(state, null, "\t").replaceAll(schema, "fixture");
+	if (args.out) writeFileSync(args.out, `${json}\n`);
+}
+
+// One clean session for each confirmation, and only one attempt. A started run that
+// left no samples was interrupted. It stays unrun and is never repeated.
+async function confirm(state: State, schema: string) {
+	const pool = open();
+	let list: Workload[];
+	try {
+		list = await workloads((await arms(schema, pool)).original);
+	} finally {
+		await pool.end();
+	}
+	for (const result of state.results) {
+		if (result.outcome !== "confirm") continue;
+		if (result.confirmation === "started") {
+			result.outcome = "unrun";
+			save(state, schema);
+			continue;
+		}
+		const workload = list.find((w) => w.name === result.workload);
+		ok(workload);
+		const idle = await quietHost();
+		if (!idle) return;
+		state.idleCpuBeforeStart[`before confirming ${workload.name}`] = idle;
+		result.confirmation = "started";
+		save(state, schema);
+		progress(`confirming ${workload.name}`);
+		const clean = open();
+		try {
+			const start = cpuTimes();
+			const samples = await sample(workload, await arms(schema, clean), CONFIRMATION, WARMUPS);
+			const verdict = judge(samples, workload.target, true);
+			result.confirmation = {
+				...verdict,
+				idleCpu: idleSince(start),
+				preparation: await withClient(clean, statements),
+				samples,
+			};
+			result.outcome = verdict.outcome;
+			save(state, schema);
+		} finally {
+			await clean.end();
+		}
+	}
+}
+
+function print(state: State) {
+	const { plans: _plans, ...summary } = state;
+	console.log(JSON.stringify(summary, (k, v) => (k === "samples" ? undefined : v), 2));
 }
 async function withClient<T>(pool: Pool, work: (client: PoolClient) => Promise<T>) {
 	const client = await pool.connect();
@@ -659,7 +700,18 @@ if (args.memory) {
 	const owner = new Pool({ connectionString: url, max: 1 });
 	const schema = `q_${crypto.randomUUID().replaceAll("-", "")}`;
 	try {
-		await main(schema, owner);
+		await prepare(schema, owner);
+		if (args["memory-only"]) console.log(JSON.stringify(memoryByArm(schema), null, 2));
+		else {
+			const state: State = args.resume
+				? JSON.parse(readFileSync(args.resume, "utf8"))
+				: await screen(schema);
+			await confirm(state, schema);
+			if (!state.results.some((r) => r.outcome === "confirm") && !state.planChoice)
+				state.planChoice = await planChoice(schema, owner);
+			save(state, schema);
+			print(state);
+		}
 	} finally {
 		try {
 			await owner.query(`drop schema if exists ${schema} cascade`);

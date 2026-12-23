@@ -1,4 +1,10 @@
 // The comparison rules, fixed before the first timed sample. No database here.
+//
+// Second attempt. The first one started on 2026-12-23 and was killed by a time limit
+// while it waited for a quiet host before its fourth confirmation. It wrote its file
+// only at the end, so every sample was lost and nobody saw a timing. This attempt
+// keeps the rules and workloads, runs on a newer main, saves every finished step and
+// may resume only confirmations that never started. There is no third attempt.
 export const WARMUPS = 5;
 export const SCREENING = 21;
 export const CONFIRMATION = 101;
