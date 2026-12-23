@@ -4,5 +4,5 @@
 		"noEmit": true
 	},
 	"include": ["examples/**/*.ts"],
-	"exclude": ["node_modules", "examples/sharing-hono-sqlite"]
+	"exclude": ["node_modules", "examples/sharing-hono-sqlite", "examples/delegated-agent-sqlite"]
 }
