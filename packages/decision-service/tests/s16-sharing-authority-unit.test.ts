@@ -907,7 +907,7 @@ describe("hierarchy enrollment probe and database-judged expiry", () => {
 		);
 		for (const kind of ["projection", "members"]) {
 			const statement = sql(kind);
-			expect(statement?.sql).toContain("(SELECT $1::timestamptz AS ts) AS clock");
+			expect(statement?.sql).toContain("(SELECT $1::text::timestamptz AS ts) AS clock");
 			expect(statement?.values[0]).toBe(NOW_INSTANT);
 		}
 		expect(sql("members")?.sql).toContain(
