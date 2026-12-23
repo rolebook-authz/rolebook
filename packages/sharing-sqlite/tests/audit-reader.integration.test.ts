@@ -20,6 +20,7 @@ import { checkAuditReaderBranches } from "../../sharing-testkit/runner/audit-rea
 import {
 	arrayReadableOnce,
 	hostileRejections,
+	malformedLengths,
 	malformedResults,
 	readableOnce,
 	unreadableHex,
@@ -544,6 +545,21 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 			for (const [name, result] of malformedResults({ encoding })) {
 				const caught = await encodingResult(result);
 				expect([name, caught instanceof Error]).toEqual([name, true]);
+				expectRefusal(caught, false);
+			}
+	});
+
+	test("an array whose length is no array length is refused without the mark, and not read", async () => {
+		const [utf8, other] = ["UTF-8", "UTF-16be"].map((encoding) => ({ encoding }));
+		for (const held of [[utf8], [other], [utf8, other], [other, utf8]])
+			for (const { name, rows, reads, coerced } of malformedLengths(held)) {
+				const caught = await encodingResult({ rows });
+				expect([name, caught instanceof Error, reads, coerced()]).toEqual([
+					name,
+					true,
+					["length"],
+					0,
+				]);
 				expectRefusal(caught, false);
 			}
 	});
