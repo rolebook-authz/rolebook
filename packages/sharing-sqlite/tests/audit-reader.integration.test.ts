@@ -19,6 +19,7 @@ import {
 import { checkAuditReaderBranches } from "../../sharing-testkit/runner/audit-reader-branches.js";
 import {
 	hostileRejections,
+	readableOnce,
 	unreadableHex,
 } from "../../sharing-testkit/runner/audit-reader-rejections.js";
 import {
@@ -209,8 +210,14 @@ function readerThrough(
 
 /** The refusal, marked as an unsupported store only when the database said that it is UTF-16. */
 function expectRefusal(caught: unknown, marked = true): void {
-	expect(caught).toEqual(new Error("The Sharing audit reader requires a UTF-8 SQLite database"));
-	expect((caught as Error).name).toBe("Error");
+	expect(caught).toBeInstanceOf(Error);
+	const { name, message, cause } = caught as Error;
+	expect({ name, message, cause, own: Object.keys(caught as Error) }).toEqual({
+		name: "Error",
+		message: "The Sharing audit reader requires a UTF-8 SQLite database",
+		cause: undefined,
+		own: [],
+	});
 	expect(isSharingAuditReadError(caught)).toBe(false);
 	expect(isUnsupportedAuditStore(caught)).toBe(marked);
 }
@@ -464,18 +471,32 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 		}
 	});
 
-	test("an answer that names no encoding is refused without the mark", async () => {
-		const read = (rows: readonly unknown[]) => {
-			const query = async () => ({ rows, rowCount: rows.length });
-			const executor = {
-				query,
-				transaction: (_: unknown, run: (tx: unknown) => unknown) => run({ query }),
-			};
-			return readerThrough(executor as never)
-				.read(request())
-				.catch((error: unknown) => error);
+	/** What a read gives when the database answers `rows` for its encoding, and holds no audit row. */
+	const encodingAnswer = async (rows: readonly unknown[]) => {
+		const sent: string[] = [];
+		const query = async (sql: string) => {
+			sent.push(sql);
+			return sql.includes(AUDIT) ? { rows: [], rowCount: 0 } : { rows, rowCount: rows.length };
 		};
-		const [little, big] = ["UTF-16le", "UTF-16be"].map((encoding) => ({ encoding }));
+		const executor = {
+			query,
+			transaction: (_: unknown, run: (tx: unknown) => unknown) => run({ query }),
+		};
+		const result = await readerThrough(executor as never)
+			.read(request())
+			.then(
+				(page) => page.rows,
+				(error: unknown) => error,
+			);
+		// The audit table is read only when the database says that it is UTF-8.
+		expect(sent.filter((sql) => sql.includes(AUDIT))).toHaveLength(Array.isArray(result) ? 1 : 0);
+		return result;
+	};
+
+	test("an answer that names no encoding is refused without the mark", async () => {
+		const read = encodingAnswer;
+		const [utf8, little, big] = ["UTF-8", "UTF-16le", "UTF-16be"].map((encoding) => ({ encoding }));
+		expect(await read([utf8])).toEqual([]);
 		for (const rows of [[little], [big]]) expectRefusal(await read(rows));
 		for (const rows of [
 			[],
@@ -485,9 +506,33 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 			),
 			[little, big],
 			[little, little],
-			[little, { encoding: "UTF-8" }],
+			[little, utf8],
+			[utf8, little],
+			[big, utf8],
+			[utf8, big],
+			[utf8, utf8],
+			[utf8, {}],
 		])
 			expectRefusal(await read(rows), false);
+	});
+
+	test("one read of the encoding decides, whatever a second read would give", async () => {
+		const read = async (first: () => unknown) => {
+			const once = readableOnce({}, "encoding", first);
+			const result = await encodingAnswer([once.row]);
+			expect(once.reads()).toBe(1);
+			return result;
+		};
+		expect(await read(() => "UTF-8")).toEqual([]);
+		expectRefusal(await read(() => "UTF-16be"));
+		expectRefusal(await read(() => null), false);
+		// A value that cannot be read confirms nothing, and what reading it throws goes nowhere.
+		expectRefusal(
+			await read(() => {
+				throw new Error("sentinel");
+			}),
+			false,
+		);
 	});
 
 	test("an executor that wraps what its transaction throws loses the mark", async () => {

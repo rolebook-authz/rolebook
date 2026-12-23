@@ -45,15 +45,27 @@ const boundId = (id: string) => `x${id}`;
 const OTHER_ENCODINGS: readonly unknown[] = ["UTF-16le", "UTF-16be"];
 
 /**
- * The refusal of a database that does not say it is UTF-8. Only one that says it is UTF-16 is marked
- * as an unsupported store. Any other answer confirms nothing about the database. An older
- * `@rolebook/sharing` peer has no mark.
+ * The encoding that an answer of exactly one row names, from one read of it. Any other answer names
+ * none, nor does a value that cannot be read.
  */
-function refusal(rows: readonly SqlRow[]): Error {
+function namedEncoding(rows: readonly SqlRow[]): unknown {
+	try {
+		return rows.length === 1 ? rows[0]?.encoding : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The refusal of a database that does not say it is UTF-8, marked as an unsupported store when it
+ * says that it is UTF-16. An older `@rolebook/sharing` peer has no mark.
+ */
+function refusal(encoding: unknown): Error {
 	const error = new Error("The Sharing audit reader requires a UTF-8 SQLite database");
-	const confirmed = rows.length === 1 && OTHER_ENCODINGS.includes(rows[0]?.encoding);
 	const { unsupportedAuditStore } = sharingRuntime as Partial<typeof sharingRuntime>;
-	return confirmed && unsupportedAuditStore ? unsupportedAuditStore(error) : error;
+	return OTHER_ENCODINGS.includes(encoding) && unsupportedAuditStore
+		? unsupportedAuditStore(error)
+		: error;
 }
 
 /** The first stored millisecond at or after an instant given with six fractional digits. */
@@ -126,9 +138,10 @@ LIMIT ?`;
 	// One attempt, without the busy retry of the adapter's other reads: a retry has to inspect the
 	// rejection first, and the port promises the caller the driver's own, whatever it is.
 	return context.sql.transaction({ behavior: "deferred" }, async (transaction) => {
-		const encoding = await transaction.query<SqlRow>("SELECT encoding FROM pragma_encoding");
+		const answer = await transaction.query<SqlRow>("SELECT encoding FROM pragma_encoding");
+		const encoding = namedEncoding(answer.rows);
 		// BINARY compares the stored bytes, which only in UTF-8 are in the order the port promises.
-		if (encoding.rows[0]?.encoding !== "UTF-8") throw refusal(encoding.rows);
+		if (encoding !== "UTF-8") throw refusal(encoding);
 		return (await transaction.query<SqlRow>(statement, parameters)).rows.map(storedRow);
 	});
 }

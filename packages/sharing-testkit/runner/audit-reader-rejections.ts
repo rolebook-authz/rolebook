@@ -52,3 +52,26 @@ export function unreadableHex(
 		["undefined", undefined],
 	];
 }
+
+/**
+ * A row of a broken executor, whose `column` gives `first()` when it is read the first time and
+ * throws after that. `reads()` counts, since a reader could catch what a second read throws.
+ */
+export function readableOnce(
+	row: Readonly<Record<string, unknown>>,
+	column: string,
+	first: () => unknown,
+): { readonly row: Record<string, unknown>; reads(): number } {
+	let reads = 0;
+	return {
+		row: Object.defineProperty({ ...row }, column, {
+			enumerable: true,
+			get() {
+				reads += 1;
+				if (reads > 1) throw new Error("the value was read again");
+				return first();
+			},
+		}),
+		reads: () => reads,
+	};
+}
