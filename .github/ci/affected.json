@@ -413,7 +413,8 @@
 				"packages/query-postgres",
 				"packages/react",
 				"packages/better-auth",
-				"examples/sharing-hono-sqlite"
+				"examples/sharing-hono-sqlite",
+				"examples/delegated-agent-sqlite"
 			],
 			"root": true
 		},
@@ -487,7 +488,8 @@
 				"packages/query-postgres",
 				"packages/react",
 				"packages/better-auth",
-				"examples/sharing-hono-sqlite"
+				"examples/sharing-hono-sqlite",
+				"examples/delegated-agent-sqlite"
 			],
 			"dependencies": true
 		},

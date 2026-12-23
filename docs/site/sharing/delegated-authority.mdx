@@ -402,7 +402,7 @@ example runs a deterministic seven-step delegated agent workflow on an in-proces
 3. Editing an out-of-scope document (`doc_secrets`) with the same grant is refused.
 4. Delegating a broader permission (`document:delete`) onward to a sub-agent is refused.
 5. The document owner revokes Alice's `editor` role while the agent's 10-minute grant is still live; the agent's next write is refused because Rolebook re-checks Alice's live application access inside the write transaction.
-6. Alice explicitly revokes the grant; new writes are refused.
+6. Alice regains her `editor` role and explicitly revokes the grant; new agent writes are refused.
 7. Retrying the originally committed edit with its sealed `attemptHandle` after revocation recovers the original receipt (`status = "replayed"`) with no duplicate mutation.
 
 Run it from a checkout:

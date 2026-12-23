@@ -178,13 +178,26 @@ test("representative selections still include the package that changed", () => {
 		"packages/teams/src/index.ts": "packages/teams",
 		"skills/src/rolebook-setup/SKILL.md": "skills",
 		"examples/sharing-hono-sqlite/src/app.ts": "examples/sharing-hono-sqlite",
+		"examples/delegated-agent-sqlite/src/demo.ts": "examples/delegated-agent-sqlite",
+		"examples/delegated-agent-sqlite/tests/demo.test.ts": "examples/delegated-agent-sqlite",
 		// The reference app builds against these, so a change to any of them reruns its smoke test.
 		"packages/better-auth/src/plugin.ts": "examples/sharing-hono-sqlite",
 		"packages/server/src/hono.ts": "examples/sharing-hono-sqlite",
+		"packages/sharing-sqlite/src/protected-authority.ts": "examples/delegated-agent-sqlite",
 	};
 	for (const [path, folder] of Object.entries(expectSelected)) {
 		const scope = select([path], policy, manifests);
 		assert.ok(scope.selected.includes(folder), `${path} must select ${folder}`);
+	}
+	for (const path of [
+		"examples/delegated-agent-sqlite/src/demo.ts",
+		"examples/delegated-agent-sqlite/tests/demo.test.ts",
+	]) {
+		const scope = select([path], policy, manifests);
+		assert.deepEqual(scope.selected, ["examples/delegated-agent-sqlite"]);
+		assert.equal(scope.full, false);
+		assert.equal(scope.g0, true);
+		assert.equal(scope.g15, true);
 	}
 	const docs = select(["docs/SECURITY_MODEL.md"], policy, manifests);
 	assert.ok(docs.selected.includes("scripts/docs"));

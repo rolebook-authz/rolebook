@@ -52,8 +52,11 @@ bun run test
 
 - **Authoritative inputs:** In production, populate `tenantId`, `actor`, and `identity_projection`
   from your server's authenticated session and database, never from tool arguments or request bodies.
-- **Restore epoch authority:** The demo uses a fixed in-memory `RestoreEpochAuthority`. Production
-  deployments should back it with a durable restore-epoch source so handles issued before a database
-  restore cannot be replayed.
+- **Sealing key and restore epoch coordination:** The demo uses a process-local sealing key
+  (`generateListingCursorKey()`) and a fixed in-memory `RestoreEpochAuthority`. In production,
+  persist the sealing key securely so handles can be recovered across restarts, and back the
+  restore-epoch authority with a coordinator outside the database's restore domain so handles issued
+  before a backup restore cannot be replayed. See
+  [restore epoch coordination](https://rolebook.dev/docs/sharing/checkpoints#restore-epoch-coordination).
 - **Database choice:** The same delegated-write API runs on PostgreSQL through
   `@rolebook/sharing-postgres`.

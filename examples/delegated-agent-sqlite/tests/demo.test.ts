@@ -7,10 +7,14 @@ describe("delegated AI agent authority demo (in-process SQLite)", () => {
 
 		expect(result.grantId.length).toBeGreaterThan(0);
 		expect(result.allowedEditStatus).toBe("committed");
-		expect(result.updatedTitle).toBe("Q4 Roadmap (edited by agent)");
+		expect(result.afterAllowedEditTitle).toBe("Q4 Roadmap (edited by agent)");
+		expect(result.afterAllowedEditVersion).toBe("2");
 		expect(result.outOfScopeRefusedCode).toBe("REFUSED");
 		expect(result.escalationRefusedReason).toBe("widening");
+		expect(result.grantStatusAfterLiveRoleLoss).toBe("active");
 		expect(result.afterLiveRoleLossRefusedCode).toBe("REFUSED");
+		expect(result.recoveredAfterLiveRoleLossStatus).toBe("receipt");
+		expect(result.revokedGrantCount).toBe(1);
 		expect(result.afterGrantRevocationRefusedCode).toBe("REFUSED");
 		expect(result.replayStatus).toBe("replayed");
 		expect(result.recoveredStatus).toBe("receipt");
