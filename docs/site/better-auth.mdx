@@ -376,6 +376,11 @@ Auth's migration, the application's tables, then `getRolebookMigrations(auth).ap
 Concurrent calls share one attempt. A failed call can be repeated, and a later call never seeds
 again.
 
+The sharing steps include the audit time index, for the console's
+[audit reads](/docs/connect-to-rolebook-console#audit-reads). `<audit>_time_idx` is optional: audit
+reads are correct without it and slower on a large table. Readiness does not require it, so a kit
+whose tables predate it keeps working. Run `apply()` again to create it.
+
 Until then, and after `kit.close()`:
 
 - operations, and `GET /rolebook/scope` for a session with an active organization, answer
@@ -2243,6 +2248,10 @@ interface RolebookMigrationPlan {
   }): readonly RolebookRollbackStep[];
 }
 ```
+
+The plan includes the step that creates the audit time index. `<audit>_time_idx` is optional: audit
+reads are correct without it and slower on a large table. A kit whose tables predate it works, and the
+readiness probe does not require it. Rerun the resource migrations with `apply()` to create it.
 
 ### `RolebookMigrationStep`
 

@@ -66,9 +66,16 @@ atomic `customRoles.set` call. The guide lists what remains outside the connecto
 | `tenantRoles` | Sharing has `customRoles.set` and `authorizeAdministration` is passed | `tenantRoles.set` |
 | `guardrails` | `guardrails` and `authorizeAdministration` are passed | `guardrails.activate` |
 | `audit.outbox` | `audit` is passed | audit batches |
+| `audit.read` | `auditRead` is passed | `audit.list` |
 | `decision.events` | `enableDecisionEvents: true` | decision batches |
 
 Every other command answers `UNSUPPORTED_COMMAND`.
+
+`auditRead` lets the console read the Sharing audit history in your database, one page per request, when
+your `authorize` answers `true`. It needs the original Sharing instance, a first-party PostgreSQL or
+SQLite adapter for every resource type, and a UTF-8 database: the internal audit reader refuses any
+other encoding. See
+[Audit reads](https://rolebook.dev/docs/connect-to-rolebook-console#audit-reads).
 
 `access.previewChange` answers with the application's own Sharing `previewCommand()`, so its answers
 follow the installed `@rolebook/sharing` version, which may be 1.x or 2.x. For example, Sharing 1.0

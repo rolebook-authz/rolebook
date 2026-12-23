@@ -131,6 +131,9 @@ own Sharing instance, in your database. Your database stays the only place where
 - **It copies audit events from your outbox.** With the `audit` option, the connector becomes the
   delivery worker of your protected-write outbox and sends committed events to the console. See
   [Audit copies](#audit-copies).
+- **It reads Sharing audit history on request.** With the `auditRead` option, the console can ask for
+  one page of the audit events Sharing keeps in your database. Off unless you set it. See
+  [Audit reads](#audit-reads).
 - **It reports codes and counts, not data.** The `events` surface carries command names, outcome codes
   and counts. It never carries a tenant, subject, resource or command identifier, a key, the service key
   or a signature.
@@ -187,7 +190,14 @@ the environment, call
 
 - **Your database is authoritative.** Memberships, ownership, invitations and their audit rows are
   written by Sharing in your database, in the same transaction as the change. The console does not
-  store memberships; it learns of them from command outcomes and from the audit events you map.
+  store memberships; it learns of them from command outcomes, from the audit events you map and,
+  with `auditRead`, from the audit history it reads on request.
+- **The console stores no Sharing audit content.** It keeps no copy, cache, hash, checkpoint or gap
+  record of an [audit read](#audit-reads), writes none of it to logs or traces, and retains no event
+  IDs to remove duplicates later. A page is in the console's memory only while it is relayed to the
+  browser of an authorized user. When the connector is offline, the view says so and shows nothing
+  older. How far back the history goes is what your database holds: no plan or tier sets a window. The
+  only limits are the [safety limits](#limits-of-an-audit-read), which you control.
 - **The connector stores only bookkeeping.** `connectorStateMigrations()` creates five tables in your
   database: command admissions (command ID, tenant, sequence, resource, signed expiry, command hash,
   state and outcome, and on PostgreSQL whether the call was started bounded), a per-environment
@@ -309,7 +319,9 @@ the environment, call
   command and tenant it was issued for and is the host's
   continuation sealed with a key that never leaves the connector; a cursor from another instance,
   from before a restart, or altered, answers `INVALID_PARAMS`. `directory.getCustomer` returns only
-  the customer the request named.
+  the customer the request named. An `audit.list` page is released only after its tenant is asked
+  about again, then `auditRead.authorize`, then both for every other tenant that an event of the page
+  names. A tenant disabled during the read is refused before `authorize` is asked again.
 
 ## Failure behaviour
 
@@ -355,7 +367,9 @@ For the same situations as a table of what happens and what to do, see
   closed with code 4429 and the event `frame_rejected` with reason `overloaded`. Commands queued from a
   closed connection that have not started are dropped, and the console redelivers them. One already
   running finishes on its own connection; if that connection is gone, a later delivery of the
-  change is answered from its admission.
+  change is answered from its admission. Of the 16 reads, one at a time can be an
+  [audit read](#audit-reads): a second answers `BUSY` with `AUDIT_READ_ACTIVE`, and one over the
+  rate answers `BUSY` with `AUDIT_RATE_LIMITED` and the time to wait.
 - **Bounded calls.** Every call to Sharing, the state store, `isTenantEnabled`,
   `authorizeAdministration` and the directory is waited for at most `commandTimeoutMs`; outbox calls
   are waited for at most the audit lease. A fenced change's Sharing call also has its own 30-second
@@ -365,7 +379,11 @@ For the same situations as a table of what happens and what to do, see
   reports a serialization failure, a deadlock, or SQLite busy or locked (as a code or a numeric
   result code) answers `BUSY`, and so does a tenant check, administration check or policy refresh
   that times out or loses such a race. A tenant check that throws otherwise answers `INTERNAL`,
-  retryable.
+  retryable. An audit read's calls (`auditRead.authorize`, its tenant checks and its reader calls) are
+  each waited for at most `commandTimeoutMs` and at most what is left of the read's window; one given
+  up on by either answers `BUSY`. For rows after the first of a page the wait also ends with the
+  collecting third of the window, and that ends the page with what it has instead of failing it. A
+  reader call that loses a database race is tried three times in all before `BUSY`.
 - **Duplicate envelopes.** Envelope IDs are remembered for 10 minutes, reads and changes apart. Reads
   are capped at 4096 entries, oldest first; changes are never forgotten inside that window, and a
   change that would exceed 4096 entries answers `BUSY`. `hello` reports custom-role revisions only for
@@ -448,6 +466,15 @@ What the connector cannot rule out, and what it does instead. None of these ever
   events, of any tenant, until its [backoff](#when-the-console-rejects-a-batch) ends. While one event
   is rejected in every claim, the delay grows to its ceiling, and all tenants then share one claim of
   at most `batchSize` events (32 at most) every 150,000 to 300,000 ms.
+- **An audit cursor belongs to one connector object.** With several instances, the next page of a walk
+  can reach another one and answer `INVALID_PARAMS` (`CURSOR`); the walk then starts again.
+- **An audit read given up on may still run.** The statement goes on in your database, and a check in
+  your application, until it settles by itself. Nothing it answers is used.
+- **The checks of one audit read are separate calls.** A change between two of them is caught by the
+  next page, not by this one.
+- **Two things can keep an audit page from being read in time**: a first row that cannot be read and
+  checked inside the window, and checks that are much slower the second time. See
+  [Limits of an audit read](#limits-of-an-audit-read).
 
 ## Audit copies
 
@@ -508,9 +535,25 @@ const audit: ConsoleAuditOptions = {
   quarantined with the reason `Tenant not enabled for the console` and never sent. A gate that throws
   leaves the event for a later attempt.
 - The connector becomes that outbox's consumer: do not run a second delivery worker on it.
-- Sharing's own membership changes write their audit rows to the sharing audit table, not to the
-  outbox, so a console grant is not copied by this path unless your application also records it in
-  the outbox.
+- Sharing's own membership changes, a console grant included, write their audit rows to the Sharing
+  audit table, not to the outbox. With [`auditRead`](#audit-reads) the console reads them there. The
+  two paths are independent: `auditRead` never starts the outbox path, and the outbox path never reads
+  the audit table.
+
+### Stop mirroring Sharing's own events
+
+An application that copies Sharing's own events into its outbox should stop once `auditRead` is on.
+The copy carries the outbox event ID and the read carries the access-change delivery ID. Rolebook does
+not merge them by guesswork, so the same change would show twice. In this order:
+
+1. Stop **writing** the mirror records.
+2. Deal with the ones still pending. Either keep their mapping until they have been acknowledged, or
+   return `undefined` for them on purpose. `undefined` quarantines each one with
+   `Not a console audit event`, visible in `inspectDeadLetters`, and that is
+   [permanent](#limits). Nothing is lost: the audit rows stay in the Sharing audit table.
+
+Do not park them with a mapping that throws: a `toEvent` that throws leaves its event pending, and it
+is retried without end. The connector remains that outbox's only consumer.
 
 ### When the console rejects a batch
 
@@ -546,6 +589,251 @@ connector.events.on("audit", ({ sent, acknowledged, reason }) => {
   if (!acknowledged) console.warn("Audit batch rejected", { sent, reason });
 });
 ```
+
+## Audit reads
+
+With `auditRead`, the console can read the audit events Sharing keeps in your database, one page per
+signed command (`audit.list`). It is off unless you set the option, and independent of `audit`
+([Audit copies](#audit-copies)) and of `authorizeAdministration`:
+
+```ts
+import { createConsoleConnector } from "@rolebook/connector";
+import type { ConsoleConnectorOptions } from "@rolebook/connector";
+
+declare const options: ConsoleConnectorOptions; // as above
+/** Whether the console may read all of this tenant's stored history of this resource type. */
+declare function mayReadHistory(tenantId: string, resourceType: string): Promise<boolean>;
+
+const connector = createConsoleConnector({
+  ...options,
+  auditRead: {
+    // Only a literal true allows.
+    authorize: ({ tenantId, resourceType }) => mayReadHistory(tenantId, resourceType),
+    // Optional: refuse a range that starts more than 400 days back.
+    maxLookbackMs: 400 * 24 * 60 * 60 * 1000,
+  },
+});
+```
+
+The connector then advertises the `audit.read` capability.
+
+### What it needs
+
+- **The original Sharing instance**: the object `createSharing` or `createVersionedSharing` returned,
+  or a Better Auth kit's `sharing`. A wrapper around it is refused when the connector is created.
+- **A first-party PostgreSQL or SQLite adapter for every resource type.** If one resource type has
+  another adapter, creating the connector throws and names that type.
+- **A UTF-8 database**, on both adapters: PostgreSQL with `server_encoding` `UTF8`, SQLite with
+  `PRAGMA encoding` `UTF-8` (not UTF-16). In some other encodings two different stored IDs convert to
+  the same text, so two tenants could read as one. On another encoding the console gets
+  `UNSUPPORTED_COMMAND` with `DATABASE_ENCODING`, and the local `audit_read` event has the reason
+  `unsupported_database`.
+
+  There is one exception. A SQLite executor that refuses a UTF-16 file by itself
+  (`createBunSqliteQueryExecutor` does), or one that wraps the errors of its transactions, never lets
+  the reader say so. The console then gets a retryable `INTERNAL` and the local reason is
+  `read_failed`, although retrying does not help.
+- **Recommended, not required: the audit time index.** `<audit>_time_idx` is optional: audit reads are
+  correct without it and slower on a large table, where a page that does not finish in time answers
+  `BUSY`. Rerun the resource migrations ([PostgreSQL](/docs/sharing-postgres/migrations),
+  [SQLite](/docs/sharing-sqlite/migrations)) to create it.
+
+### What `authorize` grants
+
+`auditRead.authorize` is not `auditHistory()`. `auditHistory()` answers for one live resource, for an
+actor allowed `management.inspect` on it, and only with that resource's current incarnation: a
+re-created resource, or one moved into an ID an earlier resource used, never shows the earlier one's
+history.
+
+`audit.list` reads the audit table itself: every stored row of the tenant and resource type in the
+range, including rows of deleted resources and of earlier resources that had the same ID.
+**Returning `true` says that the console principal may read the whole stored audit history of that
+resource type in that tenant for that range**, with the actors, grantees and invitation IDs of
+resources that no longer exist. Permission to inspect the resource that has an ID today is not
+enough. A `resourceId` in the request narrows what is returned; the answer still covers every resource
+that ever had that ID. If your application cannot grant that, return `false`.
+
+### How `authorize` is asked
+
+`authorize` is required, and only `true` allows. It is never replaced by `authorizeAdministration`.
+
+- **For the request's tenant**: when the command starts and again before the page is released, each
+  time after `isTenantEnabled`, and on every repeat of a command. A refusal refuses the command.
+- **For every other tenant an event names**: the same request with that tenant's ID, also after
+  `isTenantEnabled`, once while the page is collected and once before release. A refusal leaves that
+  event out. If your policy for cross-tenant events differs, return `false` whenever you cannot
+  establish the permission.
+
+| Field | Meaning |
+| --- | --- |
+| `operation` | Always `"audit.list"`. |
+| `principal` | The connector's `consolePrincipal`, copied when the connector was created. |
+| `tenantId` | The tenant this call is about: the request's own, or another one an event names. |
+| `resourceType` | The resource type whose history is read. |
+| `range` | `{ from, to }`, exactly as the console sent them. |
+| `order` | `"desc"` or `"asc"`. |
+| `resourceId` | Present only when the console asks for one resource ID. |
+| `authorizationId` | Present only when the console sent one. A reference for you to look up. |
+
+`authorizationId` grants nothing. If you use it, check it against the `tenantId` **of this call**: the
+same reference arrives when the connector asks about another tenant, and one issued for one tenant
+must not pass for another.
+
+```ts
+import type { ConsoleAuditReadOptions } from "@rolebook/connector";
+
+declare function findApproval(
+  id: string,
+): Promise<{ tenantId: string; resourceType: string; expiresAt: number } | undefined>;
+
+const auditRead: ConsoleAuditReadOptions = {
+  async authorize({ tenantId, resourceType, authorizationId }) {
+    if (authorizationId === undefined) return false;
+    const approval = await findApproval(authorizationId);
+    return (
+      approval !== undefined &&
+      approval.tenantId === tenantId && // the tenant of this call, not of the approval's request
+      approval.resourceType === resourceType &&
+      approval.expiresAt > Date.now()
+    );
+  },
+};
+```
+
+### What a page holds
+
+- One tenant and one resource type, `from <= occurredAt < to`, newest first by default. All 11 Sharing
+  audit actions, rows written before the tenant was enabled for the console included.
+- `id`, `tenantId`, `resourceType`, `resourceId`, `actor`, `action`, `occurredAt`, and `subject`,
+  `invitationId`, `fromTenantId` and `toTenantId` where the row has them. These follow what was stored:
+  do not assume a field from the action.
+- `id` is the access-change delivery ID, the one a [webhook](/docs/sharing/webhooks) carries. Match
+  events by `id`, never by timestamp.
+- `occurredAt` always has six fractional digits; SQLite's end in `000`. Do not round it.
+- **Never**: invitation tokens, email addresses, idempotency keys, stored event IDs, incarnation or
+  lineage data, or plan digests.
+
+It is a live view, not a completeness certificate: rows committed during a walk may or may not appear.
+Follow `nextCursor` until `exhausted` is `true`, through empty pages too.
+
+**One omission is silent.** An event that names another tenant (a cross-tenant move, and any older row
+that names one) is left out, unless that tenant is enabled and `authorize` allows it too. The cursor
+moves past it. The page gives no count of such events, and nothing in it, the cursor's length
+included, identifies the event, the other tenant, the resource or the actor. An authorized reader of
+the tenant can still infer something was left out, or roughly how much:
+
+- An empty page with `exhausted: false` proves that at least one row was left out, not how many.
+- A page with fewer events than `limit` is a hint, not proof: size and time also end a page early.
+- The number of pages a range takes tells roughly how many rows lie between two events, and their
+  `occurredAt` bounds when.
+- A page with rows that name other tenants costs more checks and takes longer.
+- Every page asks again, so an event left out of one read can appear in a later one.
+- Another event that is released can itself name the same tenant.
+
+A retryable failure tells nothing of this kind: the request tenant's own checks, the database and the
+window give the same answers.
+
+### Limits of an audit read
+
+Each is a safety limit, and none is a tier. They hold per connector instance.
+
+| Limit | Value |
+| --- | --- |
+| Events per page | 100 (`limit`). |
+| Page size | 512 KiB serialized. The page ends early. |
+| Reader calls per page | 5, so a page moves past at most `5 × limit` rows: 500 at `limit: 100`. With a small `limit`, raise it on the next request to move faster; `limit` may change between pages. |
+| Work time per page | A window of 15 seconds from the moment the command is admitted, by the connector's clock and by elapsed time, and never past the command's signed expiry. The first third is for collecting rows: when it is over, the page ends with what it has. The rest is for asking every check again before release. A page that cannot be released inside the window answers `BUSY`. |
+| Audit reads at a time | 1, within the 16 concurrent reads. |
+| Rate | A burst of 10 pages, then one per second (at most 70 in any 60 seconds). Counted for every admitted request, refused ones and repeats included. |
+| Range | None, unless you set `maxLookbackMs`. |
+
+PostgreSQL may visit more rows than it returns to order a large group that shares one timestamp. A
+read given up on may still be running in the database, and a check given up on may still be running in
+your application.
+
+**Two things can keep a page from being read in time.**
+
+*The first row.* The first row of every page is worked on for as long as the window allows. It needs
+your two checks for the request's tenant, one read, your two checks for each other tenant the row
+names (a row names at most two), and then every one of those checks once more before release: one read
+and at most twelve calls of your callbacks. If that does not fit in the window, the answer is `BUSY`,
+and it is `BUSY` again on every retry until your callbacks or the database answer faster. No request
+setting repairs it; a smaller `limit` only shortens the read.
+
+*Checks that are much slower the second time.* Before release, every check made while the page was
+collected is made again. Collecting has the first third of the window, so release has room for the
+same checks at twice the time they took at first. If your callbacks answer more than twice as slowly
+the second time, a page of several rows can answer `BUSY`, on retries too, although one row would fit.
+A request with a smaller `limit`, down to 1, gets through.
+
+Apart from these two, nothing makes a page fail for time once it holds a row: a later row that would
+take too long, or that would add a check to the release after the first third, is left for the next
+page.
+
+### Limit how far back
+
+With `maxLookbackMs`, a request whose `range.from` is more than that many milliseconds before the
+connector's clock is refused with `INVALID_PARAMS`, details `code: "LOOKBACK"` and `earliestFrom`. The
+range is never shortened for the caller. The limit is checked after `authorize`, before and after each
+of its calls, and once more right before the page is sent.
+
+A long walk can be overtaken, because each page is requested with the same range. When that happens:
+
+- `earliestFrom` is a hint that was true when the answer was written, and already stale when it
+  arrives: a request with exactly that `from` is refused again.
+- Start again **without a cursor**, with a `from` later than `earliestFrom` by a margin that covers
+  signing, transit and the rest of the walk.
+- To resume a newest-first walk instead of repeating it, keep the original `to` as the upper limit and
+  set the new `to` to one microsecond after the oldest `occurredAt` already shown, never later than
+  the original. Events can share a microsecond, so that instant is read again: drop events already
+  shown by `id`, in the view only. If the new `from` is not before that `to`, nothing is left to read.
+- To resume an oldest-first walk, set `from` to the later of `earliestFrom` plus the margin and the
+  newest `occurredAt` already shown, and drop events already shown by `id`.
+
+This does not recover everything: rows older than the limit can no longer be read through the console,
+and the console keeps no checkpoint.
+
+### Cursors
+
+A cursor is sealed with a key that never leaves the connector, and always has the same length. It is
+bound to the tenant, the resource type, the range (both strings exactly as first sent), the order and
+`resourceId`. `limit` and `authorizationId` may change from page to page.
+
+It is valid on the connector object that issued it, across reconnects, until the process restarts or a
+new connector is created. With several instances, a continuation can reach another instance and answer
+`INVALID_PARAMS` (`CURSOR`); the walk starts again.
+
+### Errors of an audit read
+
+| The console gets | Retryable | When | Local `audit_read` reason |
+| --- | --- | --- | --- |
+| `TENANT_NOT_ENABLED` | no | `isTenantEnabled` did not answer `true` for the request's tenant. | none |
+| `UNSUPPORTED_COMMAND` | no | The option is not set. | none |
+| `UNSUPPORTED_COMMAND`, `reason: "NOT_AUTHORIZED"` | no | `authorize` did not answer `true` for the request's tenant. | none |
+| `UNSUPPORTED_COMMAND`, `code: "DATABASE_ENCODING"` | no | The resource type's database is not UTF-8. Other resource types may still work. | `unsupported_database` |
+| `INVALID_PARAMS` | no | Sharing refused the request: an ID over its bound, or an instant that does not exist. | none |
+| `INVALID_PARAMS`, `code: "RESOURCE_TYPE"` | no | The Sharing instance does not configure that resource type. | none |
+| `INVALID_PARAMS`, `code: "CURSOR"` | no | The cursor was altered, belongs to another request, or was issued by another connector object. | none |
+| `INVALID_PARAMS`, `code: "LOOKBACK"` | no | The range starts before the limit you set. | none |
+| `INTERNAL`, `code: "INVALID_AUDIT_ROW"` | no | A stored row does not decode. | `invalid_audit_row` |
+| `INTERNAL` | no | The adapter answered rows it must not. | `reader_contract` |
+| `INTERNAL` | yes | A database read failed. | `read_failed` |
+| `INTERNAL` | yes | One of your checks threw. | none |
+| `BUSY` | yes | A timeout, a database race lost three times, the work window, or 16 reads already running. | none |
+| `BUSY`, `code: "AUDIT_READ_ACTIVE"` | yes | Another audit read is running. | none |
+| `BUSY`, `code: "AUDIT_RATE_LIMITED"` | yes | Over the rate. `retryAfterMs` says how long to wait. | none |
+| `CLOCK_SKEW`, `COMMAND_EXPIRED` | no | The connector's clock is not valid, or the command's signed window is over. | none |
+
+A database error never reaches the console: neither its message nor anything of a row or a statement
+is in an answer or an event. A page with a stored row that does not decode fails as a whole. It is not
+retried and the row is not skipped, so the row must be repaired.
+
+### Turn it on
+
+Your console must know the `audit.read` capability first. A console that does not refuses the
+connector's `hello`, because it refuses capabilities it does not know. You then see `disconnected`
+events while the connector keeps trying, or `halted` when it stops, and nothing the console offers
+works. Remove `auditRead` or update the console to recover.
 
 ## Guardrails
 
@@ -683,6 +971,7 @@ interface ConsoleConnectorOptions {
   readonly directory?: ConsoleDirectory;
   readonly inspection?: boolean;
   readonly audit?: ConsoleAuditOptions;
+  readonly auditRead?: ConsoleAuditReadOptions;
   readonly enableDecisionEvents?: boolean;
   readonly guardrails?: ConsoleGuardrails<unknown>;
   readonly authorizeAdministration?: (request: ConsoleAdministrationRequest) => boolean | Promise<boolean>;
@@ -871,6 +1160,88 @@ interface ConsoleAuditOptions {
 }
 ```
 
+### `ConsoleAuditReadOptions`
+
+Turns on [audit reads](#audit-reads). A plain object with these two properties only: a class instance,
+an accessor or another key throws `Invalid auditRead options` when the connector is created.
+`maxLookbackMs` is an integer of at least 1,000; without it there is no limit.
+
+```ts api="@rolebook/connector"
+interface ConsoleAuditReadOptions {
+  readonly authorize: (request: ConsoleAuditReadRequest) => boolean | Promise<boolean>;
+  readonly maxLookbackMs?: number;
+}
+```
+
+### `ConsoleAuditReadRequest`
+
+What `authorize` is asked. The object, its `principal` and its `range` are frozen, and every call gets
+a new object and a new `range`.
+
+```ts api="@rolebook/connector"
+interface ConsoleAuditReadRequest {
+  readonly operation: "audit.list";
+  readonly principal: ResourceRef;
+  readonly tenantId: string;
+  readonly resourceType: string;
+  readonly range: {
+    readonly from: string;
+    readonly to: string;
+  };
+  readonly order: "desc" | "asc";
+  readonly resourceId?: string;
+  readonly authorizationId?: string;
+}
+```
+
+### `MAX_AUDIT_READER_CALLS`
+
+Reader calls one audit page makes at most, retries of a lost database race aside.
+
+```ts api="@rolebook/connector"
+const MAX_AUDIT_READER_CALLS = 5;
+```
+
+### `MAX_AUDIT_PAGE_BYTES`
+
+The serialized size of one audit page, in bytes.
+
+```ts api="@rolebook/connector"
+const MAX_AUDIT_PAGE_BYTES = 524288;
+```
+
+### `MAX_CONCURRENT_AUDIT_READS`
+
+Audit reads one connector runs at a time.
+
+```ts api="@rolebook/connector"
+const MAX_CONCURRENT_AUDIT_READS = 1;
+```
+
+### `AUDIT_READ_BURST`
+
+Audit pages admitted at once after a pause.
+
+```ts api="@rolebook/connector"
+const AUDIT_READ_BURST = 10;
+```
+
+### `AUDIT_READ_INTERVAL_MS`
+
+After a burst, one more audit page is admitted per this many milliseconds.
+
+```ts api="@rolebook/connector"
+const AUDIT_READ_INTERVAL_MS = 1000;
+```
+
+### `AUDIT_WORK_BUDGET_MS`
+
+The longest one audit page is worked on, in milliseconds from its admission.
+
+```ts api="@rolebook/connector"
+const AUDIT_WORK_BUDGET_MS = 15000;
+```
+
 ### `UNMAPPED_AUDIT_REASON`
 
 ```ts api="@rolebook/connector"
@@ -937,10 +1308,18 @@ type ConsoleConnectorEvent = {
   readonly acknowledged: boolean;
   readonly reason?: "not_primary" | "invalid";
 } | {
+  readonly type: "audit_read";
+  readonly reason: "invalid_audit_row" | "reader_contract" | "unsupported_database" | "read_failed";
+} | {
   readonly type: "frame_rejected";
   readonly reason: "malformed" | "oversized" | "overloaded";
 };
 ```
+
+For `audit.list`, the `command` event and `audit_read` state what the command decided. Each command
+that ran emits one `command` event, and at most one `audit_read`, whether or not its result frame
+could be sent, so neither is proof that the console received anything. See
+[Errors of an audit read](#errors-of-an-audit-read).
 
 ### `ConsoleConnectorEvents`
 
