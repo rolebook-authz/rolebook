@@ -367,8 +367,9 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			}
 			if (openedAt !== undefined && now() - openedAt >= STABLE_CONNECTION_MS) attempt = 0;
 			const delay = reconnectDelay(Math.min(attempt++, 32), () => reconnectJitter(options.random));
-			hub.emit({ type: "disconnected", code: event.code, retryInMs: Math.round(delay) });
+			// Armed before listeners run, so a listener that calls `stop()` cancels it.
 			reconnectTimer = setTimeout(connect, delay);
+			hub.emit({ type: "disconnected", code: event.code, retryInMs: Math.round(delay) });
 		});
 		target.addEventListener("error", ignore);
 		return target;

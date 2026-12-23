@@ -320,10 +320,12 @@ For the same situations as a table of what happens and what to do, see
   and writes do not go through the connector. The connector reconnects after a random delay of up to
   1 second, a bound that doubles with each failed attempt to at most 60 seconds, and resets it after a
   connection that stayed up for a minute. If the `random` option throws or returns a value outside 0
-  to 1, the connector still reconnects, after the longest delay of that attempt. A connection on which
-  the console sends nothing for 60 seconds is closed and reopened. While disconnected, no command
-  reaches the connector, so nothing is applied. A command that arrives after its expiry is refused
-  `COMMAND_EXPIRED`, except that a delivery of a change can still read that change's recorded outcome.
+  to 1, the connector still reconnects, after the longest delay of that attempt. `stop()` ends
+  reconnection, also when a `disconnected` listener calls it, and a later `start()` opens one new
+  connection. A connection on which the console sends nothing for 60 seconds is closed and reopened.
+  While disconnected, no command reaches the connector, so nothing is applied. A command that arrives
+  after its expiry is refused `COMMAND_EXPIRED`, except that a delivery of a change can still read
+  that change's recorded outcome.
 - **Refused connection.** After an authentication, environment, replacement or protocol-version
   refusal (close codes 4401, 4403, 4409, 4426) the connector stops reconnecting and emits `halted`.
   It also stops, emitting `halted` with code 4400, when no `hello` fits the 1 MiB frame limit even

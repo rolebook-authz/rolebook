@@ -176,6 +176,56 @@ describe("reconnect backoff", () => {
 	});
 });
 
+describe("stopping from a disconnected listener", () => {
+	/** A connector on scripted sockets and fake timers whose listener runs `react` once. */
+	async function disconnectOnce(react: (own: ConsoleConnector) => void) {
+		ScriptedSocket.made.length = 0;
+		const { signingKeys } = await keys();
+		jest.useFakeTimers();
+		const own = createConsoleConnector(
+			base(signingKeys, { WebSocket: ScriptedSocket as unknown as typeof WebSocket }),
+		);
+		connector = own;
+		const delays: (number | undefined)[] = [];
+		own.events.on("disconnected", (event) => {
+			delays.push(event.retryInMs);
+			react(own);
+		});
+		void own.start().catch(() => undefined);
+		ScriptedSocket.made[0]?.fail();
+		expect(delays).toEqual([1]);
+		return own;
+	}
+	afterEach(() => {
+		jest.useRealTimers();
+	});
+
+	test("ends reconnection and leaves no timer armed", async () => {
+		await disconnectOnce((own) => void own.stop());
+		expect(jest.getTimerCount()).toBe(0);
+		jest.advanceTimersByTime(60_000);
+		expect(ScriptedSocket.made).toHaveLength(1);
+	});
+
+	test("then starting again before the old delay has passed opens one socket", async () => {
+		const own = await disconnectOnce((stopping) => void stopping.stop());
+		void own.start().catch(() => undefined);
+		expect(ScriptedSocket.made).toHaveLength(2);
+		jest.advanceTimersByTime(60_000);
+		expect(ScriptedSocket.made).toHaveLength(2);
+	});
+
+	test("and starting again inside the listener opens one socket", async () => {
+		await disconnectOnce((own) => {
+			void own.stop();
+			void own.start().catch(() => undefined);
+		});
+		expect(ScriptedSocket.made).toHaveLength(2);
+		jest.advanceTimersByTime(60_000);
+		expect(ScriptedSocket.made).toHaveLength(2);
+	});
+});
+
 describe("unanswered commands are bounded", () => {
 	test("a console that sends more than the bound has its connection closed", async () => {
 		const { key, signingKeys } = await keys();
