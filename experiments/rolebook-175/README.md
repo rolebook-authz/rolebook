@@ -14,7 +14,10 @@ checkout and runs its checks there.
 | File | Purpose |
 | --- | --- |
 | `strict-point.patch` | The strict compiler, its hook in the point evaluator, its tests, and the two manifest digests that change with `src/internal/runtime.ts` |
+| `strict-policy.tests.txt` | The name of every test in `tests/v4-strict-policy.test.ts`, in order |
 | `reproduce.ts` | Applies the patch to a copy of `HEAD` and runs the checks |
+| `experiment.ts` | Describes the patch for this reproducer and for [ROLEBOOK-184](../rolebook-184/README.md)'s |
+| [`../reproducer.ts`](../reproducer.ts) | The copy, the commands and the checks that both reproducers share |
 
 The patch comes from [pull request #106](https://github.com/rolebook-authz/rolebook/pull/106) at
 head `f47863e0018ce36241faf4742f71af7b00d511e4`, merged with `main` at
@@ -51,11 +54,12 @@ bun run test:coverage --timeout 60000
 ```
 
 It also runs every strict case against the built compiler, and fails if the case counts below
-change, if a strict test is skipped or missing, or if `dist/index.d.ts` or `dist/authoring.d.ts`
-mentions the experiment. The expected numbers are in `EXPECTED` in `reproduce.ts`. When it ends or is
-interrupted, it stops its commands and removes the temporary copy.
+change, if the strict tests that pass are not exactly the ones named in `strict-policy.tests.txt`,
+or if `dist/index.d.ts` or `dist/authoring.d.ts` mentions the experiment. The expected case counts
+are in `STRICT_CASES` in `../reproducer.ts`. When it ends or is interrupted, it stops its commands
+and removes the temporary copy.
 
-CI runs it in its own job when a pull request changes this directory, Core or its tests, the shared
+CI runs it, and ROLEBOOK-184's reproducer after it, in their own job when a pull request changes this directory, Core or its tests, the shared
 testkit, or the CI configuration. The selection is `experiment_175` in `.github/ci/affected.json`.
 
 ## Results
@@ -93,19 +97,27 @@ bun packages/sharing-testkit/prototypes/decision-contract/cli/generate-fixtures.
 bunx --no-install oxfmt "$manifest"
 # 3. Write the new patch, then put the production files back.
 git add -- "${paths[@]}"
-git diff --cached --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD -- "${paths[@]}" > "$patch"
+git diff --cached --no-ext-diff --no-color --abbrev=9 --src-prefix=a/ --dst-prefix=b/ HEAD -- "${paths[@]}" > "$patch"
 git restore --source=HEAD --staged --worktree -- "${paths[@]}"
-# 4. Record the new digest above and any new counts in reproduce.ts. Commit the pull request's
-#    source change, then run the reproducer.
+# 4. Record the new digest above, and any changed test names in strict-policy.tests.txt. Commit the
+#    pull request's source change, then run the reproducer.
 shasum -a 256 "$patch"
 bun experiments/rolebook-175/reproduce.ts
 ```
+
+`--abbrev=9` fixes the length of the short hashes in the patch, which Git otherwise picks by
+repository size, so the same change always gives the same SHA-256. Short commits in this file have
+nine characters too: `git rev-parse --short=9 <commit>`.
+
+ROLEBOOK-184's patch applies on top of this one, so
+[regenerate it](../rolebook-184/README.md#when-main-changes-a-patched-file) afterwards.
 
 ## Promotion
 
 - ROLEBOOK-187 applies the patch to `src` together with its real caller. The review of the pinned
   `src/internal/runtime.ts` and the manifest happens there, and this directory, its CI job
   and its entries in `.github/ci/affected.json` are removed in the same change.
-- ROLEBOOK-184 extends the patch, not `src`.
+- ROLEBOOK-184 extends the patch, not `src`: [its own patch](../rolebook-184/README.md) applies on top
+  of this one, which stays unchanged.
 - Until ROLEBOOK-187, production reports `strictExecuted: 0`, and the strict entry in
   `.github/scripts/rolebook-baseline.ts` stays pending.

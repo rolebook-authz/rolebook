@@ -1,0 +1,86 @@
+baseline strict cases > the built strict compiler agrees with all 75 cases
+baseline strict cases > no public entry declares or loads the strict compiler
+disjoint operands > equals and notEquals compare string and 17
+disjoint operands > equals and notEquals compare string or number and 17
+disjoint operands > equals and notEquals compare integer and 2
+disjoint operands > equals and notEquals compare integer and 1.5
+disjoint operands > equals and notEquals compare integer and a string
+disjoint operands > equals and notEquals compare integer or string and 1.5
+disjoint operands > equals and notEquals compare number and 1.5
+disjoint operands > equals and notEquals compare iso-date and a date
+disjoint operands > equals and notEquals compare iso-date and an impossible date
+disjoint operands > equals and notEquals compare iso-date and a non-date string
+disjoint operands > equals and notEquals compare iso-date and a number
+disjoint operands > equals and notEquals compare boolean and true
+disjoint operands > equals and notEquals compare boolean and null
+disjoint operands > equals and notEquals compare null and null
+disjoint operands > equals and notEquals compare null and an empty string
+disjoint operands > equals and notEquals compare nullable string and null
+disjoint operands > equals and notEquals compare object and an object
+disjoint operands > equals and notEquals compare object and null
+disjoint operands > equals and notEquals compare object and an array
+disjoint operands > equals and notEquals compare object and a string
+disjoint operands > equals and notEquals compare string and an object
+disjoint operands > equals and notEquals compare array of string and an empty array
+disjoint operands > equals and notEquals compare array of string and one string
+disjoint operands > equals and notEquals compare array of string and one number
+disjoint operands > equals and notEquals compare array of string and a mixed array
+disjoint operands > equals and notEquals compare array of string and a string
+disjoint operands > equals and notEquals compare array of json and a mixed array
+disjoint operands > equals and notEquals compare array of integer and a fraction
+disjoint operands > equals and notEquals compare string and an array of strings
+disjoint operands > equals and notEquals compare json and an array
+disjoint operands > equals and notEquals compare json and null
+disjoint operands > oneOf and noneOf compare only numbers on string
+disjoint operands > oneOf and noneOf compare one matching element
+disjoint operands > oneOf and noneOf compare a number on string or number
+disjoint operands > oneOf and noneOf compare only fractions on integer
+disjoint operands > oneOf and noneOf compare array elements on an array
+disjoint operands > oneOf and noneOf compare scalar elements on an array
+disjoint operands > oneOf and noneOf compare an empty array element on an array
+disjoint operands > an empty membership list keeps only Core's rejection
+disjoint operands > fact operands declared ["string"] and ["string"] overlap: true
+disjoint operands > fact operands declared ["string"] and ["number"] overlap: false
+disjoint operands > fact operands declared ["integer"] and ["number"] overlap: true
+disjoint operands > fact operands declared ["number"] and ["integer"] overlap: true
+disjoint operands > fact operands declared ["integer"] and ["integer"] overlap: true
+disjoint operands > fact operands declared ["iso-date"] and ["string"] overlap: true
+disjoint operands > fact operands declared ["integer"] and ["iso-date"] overlap: false
+disjoint operands > fact operands declared ["integer"] and ["string"] overlap: false
+disjoint operands > fact operands declared ["null"] and ["string","number"] overlap: false
+disjoint operands > fact operands declared ["null"] and ["string","null"] overlap: true
+disjoint operands > fact operands declared ["string","number"] and ["boolean","integer"] overlap: true
+disjoint operands > fact operands declared ["string","number"] and ["boolean","null"] overlap: false
+disjoint operands > fact operands declared ["object"] and ["object"] overlap: true
+disjoint operands > fact operands declared ["object"] and [{"array":"string"}] overlap: false
+disjoint operands > fact operands declared [{"array":"string"}] and ["string"] overlap: false
+disjoint operands > fact operands declared [{"array":"string"}] and [{"array":"number"}] overlap: true
+disjoint operands > fact operands declared ["json"] and ["null"] overlap: true
+disjoint operands > fact operands declared [{"array":"string"}] and ["json"] overlap: true
+disjoint operands > a membership list read from a fact keeps exactly the ordinary diagnostics
+disjoint operands > other operators add nothing
+disjoint operands > an undeclared operand keeps only its ordinary diagnostic
+disjoint operands > a reserved identity is a string
+disjoint operands > a rule is judged against its own permission's facts, and a wildcard against the resource's
+disjoint operands > errors follow the ordinary diagnostics by role, rule and depth-first position
+disjoint operands > warnings and errors share the 128 cap, and an omitted error still fails
+compile results > only a schema handle and a valid policy compile
+compile results > both variants and the facade are frozen and hold exactly their keys
+compile results > each compile binds its own schema, and no facade is cached
+compile results > caller mutation after compile changes nothing
+fact validation > an unused fact is validated on every root, even beside an unconditional allow
+fact validation > absent optional stays absent, and permitted null stays present
+fact validation > the reserved identity is never shadowed by an attribute
+fact validation > a fact required by one action stays out of the others
+fact validation > an empty array value satisfies its declaration and reaches Core
+fact validation > both point variants are fresh and frozen and hold exactly their keys
+the point seam > the facade is frozen and offers only check
+the point seam > invalid input keeps its legacy denial and never reaches the validator
+the point seam > target, then assignments, then facts decide a request that fails all three
+the point seam > a refusal evaluates no rule beside an unconditional allow
+the point seam > a pass returns the legacy decision after one validation of the captured target
+the point seam > an evaluation fault after validation is the legacy malformed decision
+the point seam > the request is captured once, exactly as the legacy check captures it
+the point seam > caller mutation after capture changes neither the facts nor the decision
+the point seam > no decision observer or fault reporter sees a strict check
+the point seam > inherited prototype properties neither satisfy required facts nor drop the wrapper
