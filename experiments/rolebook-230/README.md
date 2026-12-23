@@ -5,7 +5,7 @@ it uses a source. This experiment changes only the SQL of that read, so that it 
 registered tables by their ids.
 
 **Result: the profile says build.** On the larger fixture the catalog call takes 57.6% of the elapsed
-median of a second page in database mode, 3.15 of 5.48 ms. The alternative SQL does not exist yet.
+median of a second page in database mode, 3.15 of 5.48 ms. The comparison has not run yet.
 [`profile.json`](./profile.json) has every sample.
 
 ## Plan
@@ -26,11 +26,12 @@ sample and does not change afterwards.
 A workload whose control differs by 10% or more, or that misses a time limit, gets one confirmation of 101 pairs
 in that session, on new connections. The confirmation decides alone. Go needs every workload to pass in both sessions.
 
-## Run the profile
+## Run it
 
 ```bash
-bun experiments/rolebook-230/reproduce.ts                             # smoke run
-bun experiments/rolebook-230/reproduce.ts --profile --out profile.json  # the timed profile
+bun experiments/rolebook-230/reproduce.ts                       # tests, coverage, smoke runs
+bun experiments/rolebook-230/reproduce.ts --profile --out p.json  # the timed profile
+bun experiments/rolebook-230/reproduce.ts --bench --out run.json  # the timed comparison
 ```
 
 It needs the URLs of a disposable PostgreSQL 18 in `ROLEBOOK_POSTGRES_TEST_URL`, `ROLEBOOK_QUERY_READER_URL`,
@@ -38,5 +39,5 @@ It needs the URLs of a disposable PostgreSQL 18 in `ROLEBOOK_POSTGRES_TEST_URL`,
 `reproduce.ts` fails when this file does not contain the SHA-256 of `catalog-access.patch`:
 
 ```text
-b4f9493b63f92bf962791d93b1c5de5813c405150615c988f5b43b1532ab43d7
+1e7e71f7ef399b39f2117bfc88ad9621a706cd19744d79ce9639243498e8838e
 ```

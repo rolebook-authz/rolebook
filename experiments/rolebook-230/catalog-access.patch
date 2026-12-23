@@ -1,3 +1,207 @@
+diff --git a/packages/query-postgres/bunfig.toml b/packages/query-postgres/bunfig.toml
+index 386ebffc1..704561090 100644
+--- a/packages/query-postgres/bunfig.toml
++++ b/packages/query-postgres/bunfig.toml
+@@ -4,4 +4,4 @@ env = false
+ # The admission paths require the real PostgreSQL contracts.
+ coverageThreshold = { lines = 0.98, functions = 1.0 }
+ coverageSkipTestFiles = true
+-coveragePathIgnorePatterns = ["../../dist/**", "../query-testkit/dist/**", "dist/**", "tests/**"]
++coveragePathIgnorePatterns = ["../query-postgres/src/**", "../query-postgres-trial/src/**", "../../dist/**", "../query-testkit/dist/**", "dist/**", "tests/**"]
+diff --git a/packages/query-postgres/src/catalog.ts b/packages/query-postgres/src/catalog.ts
+index ca3d84a51..0eda06730 100644
+--- a/packages/query-postgres/src/catalog.ts
++++ b/packages/query-postgres/src/catalog.ts
+@@ -37,11 +37,63 @@ LOCK TABLE ${roots(registry)
+ 		.join(", ")} IN ACCESS SHARE MODE`;
+ }
+ 
++// Private experiment, unreachable from the package entry point. Each fragment has the original text
++// and an alternative that starts from the ids already found. OFFSET 0 keeps the planner from
++// merging a lookup into the outer join. Both return the same evidence.
++const original = {
++	keys: `attrs AS (
++ SELECT a.* FROM tree JOIN pg_attribute a ON attrelid=id WHERE attnum>0 AND NOT attisdropped
++), types(id) AS (
++ SELECT atttypid FROM attrs UNION SELECT t.typbasetype FROM types b JOIN pg_type t ON t.oid=b.id WHERE t.typtype='d'
++), idx AS (
++ SELECT i.* FROM pg_index i JOIN tree ON i.indrelid=id WHERE i.indisunique
++)`,
++	type: `FROM types JOIN pg_type t ON t.oid=id JOIN pg_namespace n ON n.oid=t.typnamespace`,
++	coll: `FROM pg_collation c WHERE
++ c.oid IN (SELECT attcollation FROM attrs UNION SELECT unnest(indcollation) FROM idx)`,
++	constraint: `FROM pg_constraint c WHERE conrelid IN (SELECT id FROM tree) AND contype IN ('n','c','u','p')`,
++};
++const byId = {
++	keys: `attrs AS (
++ SELECT a.* FROM tree r CROSS JOIN LATERAL (
++  SELECT * FROM pg_catalog.pg_attribute
++  WHERE attrelid=r.id AND attnum>0 AND NOT attisdropped OFFSET 0
++ ) a
++), types(id) AS (
++ SELECT atttypid FROM attrs
++ UNION
++ SELECT t.typbasetype FROM types b CROSS JOIN LATERAL (
++  SELECT typbasetype FROM pg_catalog.pg_type
++  WHERE oid=b.id AND typtype='d' OFFSET 0
++ ) t
++), idx AS (
++ SELECT i.* FROM tree r CROSS JOIN LATERAL (
++  SELECT * FROM pg_catalog.pg_index
++  WHERE indrelid=r.id AND indisunique OFFSET 0
++ ) i
++)`,
++	type: `FROM types b CROSS JOIN LATERAL (
++ SELECT * FROM pg_catalog.pg_type WHERE oid=b.id OFFSET 0
++) t JOIN pg_namespace n ON n.oid=t.typnamespace`,
++	coll: `FROM (
++ SELECT attcollation AS id FROM attrs
++ UNION SELECT unnest(indcollation) FROM idx
++) k CROSS JOIN LATERAL (
++ SELECT * FROM pg_catalog.pg_collation WHERE oid=k.id OFFSET 0
++) c`,
++	constraint: `FROM tree r CROSS JOIN LATERAL (
++ SELECT * FROM pg_catalog.pg_constraint
++ WHERE conrelid=r.id AND contype IN ('n','c','u','p') OFFSET 0
++) c`,
++};
++
+ // One catalog snapshot. Use JSON field access for release-specific columns
+ // so older parsers do not have to resolve them. Keep missing and false distinct.
+ // Registration checks occupied namespaces without setting anything. On reuse,
+ // guard set_config itself so a new collision cannot configure an extension.
+-const sql = (search: boolean) => `
++const sql = (search: boolean, access = false) => {
++	const from = access ? byId : original;
++	return `
+ WITH RECURSIVE occupied(prefix) AS MATERIALIZED (
+  SELECT lower(extname::text COLLATE pg_catalog."C") FROM pg_catalog.pg_extension
+  UNION SELECT lower(split_part(name,'.',1) COLLATE pg_catalog."C")
+@@ -56,13 +108,7 @@ WITH RECURSIVE occupied(prefix) AS MATERIALIZED (
+  JOIN pg_class c ON c.relnamespace=n.oid AND c.relname=d.n
+ ), tree(id) AS (
+  SELECT oid FROM roots UNION SELECT i.inhrelid FROM pg_inherits i JOIN tree t ON i.inhparent=t.id
+-), attrs AS (
+- SELECT a.* FROM tree JOIN pg_attribute a ON attrelid=id WHERE attnum>0 AND NOT attisdropped
+-), types(id) AS (
+- SELECT atttypid FROM attrs UNION SELECT t.typbasetype FROM types b JOIN pg_type t ON t.oid=b.id WHERE t.typtype='d'
+-), idx AS (
+- SELECT i.* FROM pg_index i JOIN tree ON i.indrelid=id WHERE i.indisunique
+-), evidence(kind,v) AS (
++), ${from.keys}, evidence(kind,v) AS (
+  SELECT 'namespace',jsonb_build_array(prefix) FROM occupied
+  UNION ALL SELECT 'relation',jsonb_build_array(c.oid::bigint,n.nspname,c.relname,c.relkind,c.relpersistence,c.relispartition,
+  c.relrowsecurity,c.relforcerowsecurity,CASE WHEN c.oid IN (SELECT oid FROM roots) THEN row_security_active(c.oid) END)
+@@ -73,13 +119,12 @@ WITH RECURSIVE occupied(prefix) AS MATERIALIZED (
+  CASE WHEN attrelid IN (SELECT oid FROM roots) THEN has_column_privilege(attrelid,attnum,'SELECT') ELSE true END) FROM attrs
+  UNION ALL SELECT 'type',jsonb_build_array(t.oid::bigint,n.nspname,t.typname,t.typtype,t.typbasetype::bigint,t.typtypmod,t.typcollation::bigint,
+  CASE WHEN t.typtype='e' THEN has_schema_privilege(n.oid,'USAGE') ELSE true END)
+- FROM types JOIN pg_type t ON t.oid=id JOIN pg_namespace n ON n.oid=t.typnamespace
+- UNION ALL SELECT 'coll',jsonb_build_array(c.oid::bigint,c.collisdeterministic) FROM pg_collation c WHERE
+- c.oid IN (SELECT attcollation FROM attrs UNION SELECT unnest(indcollation) FROM idx)
++ ${from.type}
++ UNION ALL SELECT 'coll',jsonb_build_array(c.oid::bigint,c.collisdeterministic) ${from.coll}
+  UNION ALL SELECT 'enum',jsonb_build_array(enumtypid::bigint,enumlabel,enumsortorder,oid::bigint) FROM pg_enum WHERE enumtypid IN (SELECT id FROM types)
+  UNION ALL SELECT 'constraint',jsonb_build_array(c.oid::bigint,conrelid::bigint,contype,conkey,conindid::bigint,convalidated,
+  to_jsonb(c)->'conenforced',condeferrable,connoinherit,pg_get_expr(conbin,conrelid,false))
+- FROM pg_constraint c WHERE conrelid IN (SELECT id FROM tree) AND contype IN ('n','c','u','p')
++ ${from.constraint}
+  UNION ALL SELECT 'slot',jsonb_build_array(i.indexrelid::bigint,i.indrelid::bigint,am.amname,i.indnkeyatts,i.indkey::smallint[],
+  i.indisvalid,i.indisready,i.indislive,i.indimmediate,i.indpred IS NULL,i.indexprs IS NULL,
+  k,ns.nspname,oc.opcname,i.indcollation[k]::bigint,oc.oid::bigint)
+@@ -95,11 +140,12 @@ WITH RECURSIVE occupied(prefix) AS MATERIALIZED (
+ SELECT current_setting('server_version_num'),current_setting('server_encoding'),current_setting('client_encoding'),
+  current_user,encode(timestamptz_send(transaction_timestamp()),'hex'),kind,v::text,count(*) OVER ()::text,(SELECT oid::text FROM pg_roles WHERE rolname=current_user)
+ FROM evidence CROSS JOIN settings WHERE tenant_setting IS NOT DISTINCT FROM $3::text`;
++};
+ 
+-function catalogQuery(registry: Registry, tenant?: string) {
++function catalogQuery(registry: Registry, tenant?: string, access = false) {
+ 	const names = configs(registry);
+ 	return {
+-		text: sql(names.length > 0),
++		text: sql(names.length > 0, access),
+ 		values: [
+ 			JSON.stringify(roots(registry).map(({ s, n }) => ({ s, n }))),
+ 			tenant === undefined ? null : registry.tenantSetting,
+@@ -290,9 +336,11 @@ export async function fetchCatalog(
+ 	registry: Registry,
+ 	previous?: { readonly activeRls: boolean },
+ 	authenticatedTenant?: string,
++	access = false,
+ ) {
+ 	const tenant = previous?.activeRls
+ 		? keyValue(registry.source.tenant.codec as KeyCodec, authenticatedTenant, "REQUEST_INVALID")
+ 		: undefined;
+-	return (await client.query<unknown[]>(catalogQuery(registry, tenant))).rows;
++	const query = catalogQuery(registry, tenant, previous !== undefined && access);
++	return (await client.query<unknown[]>(query)).rows;
+ }
+diff --git a/packages/query-postgres/src/lease.ts b/packages/query-postgres/src/lease.ts
+index 7cd066ad2..15ba79ea8 100644
+--- a/packages/query-postgres/src/lease.ts
++++ b/packages/query-postgres/src/lease.ts
+@@ -21,6 +21,9 @@ function failed(): never {
+ 	throw new ListError("TRANSACTION_FAILED");
+ }
+ 
++// Private experiment. The reproducer sets this literal to true in its second copy only.
++const probeAccess = false;
++
+ const commands = ["BEGIN", "SET", "SET", "SET", "SET", "SET", "LOCK"];
+ async function open(
+ 	client: PoolClient,
+@@ -28,6 +31,7 @@ async function open(
+ 	healthy: () => void,
+ 	previous?: Admission,
+ 	tenant?: string,
++	access = false,
+ ) {
+ 	try {
+ 		const results = await client.query(preamble(options));
+@@ -39,7 +43,7 @@ async function open(
+ 			client.getTransactionStatus() !== "T"
+ 		)
+ 			failed();
+-		const rows = await fetchCatalog(client, options, previous, tenant);
++		const rows = await fetchCatalog(client, options, previous, tenant, access);
+ 		healthy();
+ 		return admit(options, rows, previous, options.mode === "database");
+ 	} catch (error) {
+@@ -160,6 +164,7 @@ async function register<T extends Required<QueryOptions | DatabaseOptions>>(opti
+ 				healthy,
+ 				previous,
+ 				context.tenant,
++				probeAccess && registeredMajor === 18,
+ 			);
+ 			const instantMicros = unixMicros(clockHex);
+ 			const authority = await resolveAuthority(
+diff --git a/packages/query-postgres/tests/catalog-access-arms.ts b/packages/query-postgres/tests/catalog-access-arms.ts
+new file mode 100644
+index 000000000..49ae1c8d8
+--- /dev/null
++++ b/packages/query-postgres/tests/catalog-access-arms.ts
+@@ -0,0 +1,20 @@
++import { registerQuerySource as trialRegister } from "../../query-postgres-trial/src/index.js";
++// The two disposable copies of this package. reproduce.ts makes the second one, which differs only
++// in the probeAccess literal of src/lease.ts.
++import { registerQuerySource } from "../../query-postgres/src/index.js";
++import { isCatalog } from "./catalog-prepared-harness.js";
++
++export const arms = ["original", "trial"] as const;
++export type ArmName = (typeof arms)[number];
++export const entries: Record<ArmName, typeof registerQuerySource> = {
++	original: registerQuerySource,
++	trial: trialRegister as typeof registerQuerySource,
++};
++export const isAlternative = (sql: string) =>
++	isCatalog(sql) && sql.includes("WHERE attrelid=r.id AND attnum>0 AND NOT attisdropped OFFSET 0");
++
++// Results of both copies in one comparable form. Cursors are sealed with random bytes.
++export const comparable = (value: unknown) =>
++	JSON.stringify(value, (key, v) =>
++		typeof v === "bigint" ? `${v}n` : key === "cursor" && v ? "cursor" : v,
++	);
 diff --git a/packages/query-postgres/tests/catalog-access-measure.ts b/packages/query-postgres/tests/catalog-access-measure.ts
 new file mode 100644
 index 000000000..74811f355
@@ -224,23 +428,29 @@ index 000000000..74811f355
 +}
 diff --git a/packages/query-postgres/tests/catalog-access.bench.ts b/packages/query-postgres/tests/catalog-access.bench.ts
 new file mode 100644
-index 000000000..07fc28633
+index 000000000..7586a4c03
 --- /dev/null
 +++ b/packages/query-postgres/tests/catalog-access.bench.ts
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,584 @@
 +/**
 + * The cost of proving the catalog again in every operation. The rules are in catalog-access-plan.ts.
-+ * bun packages/query-postgres/tests/catalog-access.bench.ts --profile [--smoke] [--out FILE]
++ * bun packages/query-postgres/tests/catalog-access.bench.ts [--profile] [--smoke] [--out FILE]
 + * Needs ROLEBOOK_POSTGRES_TEST_URL, ROLEBOOK_QUERY_READER_URL and ROLEBOOK_POSTGRES_MAINTENANCE_URL
 + * on a disposable PostgreSQL 18. The last one is a superuser that analyzes the catalogs.
-+ * --out FILE has to be a new file. A smoke run checks the harness and withholds every timing.
++ * --profile times one arm, the original. Without it, both copies of the package are compared.
++ * --out FILE has to be a new file. One process at a time may use a file.
++ * --resume FILE continues a comparison in that file. It takes no --out, --smoke or --profile. A
++ * block or confirmation that already started is never repeated.
++ * A smoke run checks the harness. It reports counts, and no sample, median time or plan. It skips
++ * the checked mode of the smaller fixture.
 + */
-+import { ok } from "node:assert/strict";
++import { deepStrictEqual, ok } from "node:assert/strict";
 +import { parseArgs } from "node:util";
 +import type { Pool } from "pg";
 +import { type Admission, admit } from "../src/admission.js";
 +import { decodeCatalog } from "../src/catalog.js";
 +import { registerExecutor } from "../src/lease.js";
++import { type ArmName, comparable, entries, isAlternative } from "./catalog-access-arms.js";
 +import {
 +	cpuTimes,
 +	environment,
@@ -255,27 +465,58 @@ index 000000000..07fc28633
 +	withFixture,
 +} from "./catalog-access-measure.js";
 +import {
++	type Block,
++	CONCURRENCY,
++	CONFIRMATION,
++	CONNECTIONS,
 +	type Fixture,
 +	FIXTURES,
++	isTarget,
++	judge,
++	judgeWork,
++	MAX_BUSY_WAITS,
 +	MODES,
 +	PROFILE_SHARE,
 +	rank,
 +	REPLAYS,
 +	SCREENING,
++	SESSIONS,
++	verdict,
++	type Work,
 +	WARMUPS,
++	WORKLOADS,
 +} from "./catalog-access-plan.js";
-+import { openCheckpoint, save, type State } from "./catalog-prepared-checkpoint.js";
-+import { isCatalog, type Mode, observe, pageInput, register } from "./catalog-prepared-harness.js";
++import {
++	confirmPending,
++	openCheckpoint,
++	type Result,
++	save,
++	type State,
++} from "./catalog-prepared-checkpoint.js";
++import {
++	type Call,
++	context,
++	drain,
++	type Executor,
++	grantedKeys,
++	isCatalog,
++	type Mode,
++	observe,
++	pageInput,
++	register,
++} from "./catalog-prepared-harness.js";
 +
 +const { values: args } = parseArgs({
 +	options: {
 +		smoke: { type: "boolean", default: false },
 +		profile: { type: "boolean", default: false },
 +		out: { type: "string" },
++		resume: { type: "string" },
 +	},
 +});
-+ok(args.profile, "--profile is required");
-+const { file } = openCheckpoint(args);
++if (args.profile && args.resume !== undefined)
++	throw Error("--resume continues a comparison and takes no --profile");
++const { file, state: resumed } = openCheckpoint(args);
 +
 +// One second page, split at the driver boundary. The catalog interval runs from sending its
 +// statement to receiving its rows. Decoding and admission are repeated on those rows afterwards.
@@ -417,12 +658,1608 @@ index 000000000..07fc28633
 +		results,
 +	});
 +	save(file, state);
++	print(state);
++}
++function print(state: State) {
 +	console.log(
-+		JSON.stringify(state, (k, v) => (["samples", "plan"].includes(k) ? undefined : v), 2),
++		JSON.stringify(state, (k, v) => (["samples", "plan", "plans"].includes(k) ? undefined : v), 2),
 +	);
 +}
 +
-+await profile();
++// The timed arms record only each statement's text and each wait for a connection.
++function tally(pool: Pool) {
++	const texts: string[] = [];
++	const waits: number[] = [];
++	const own = {
++		async connect() {
++			const start = performance.now();
++			const client = await pool.connect();
++			waits.push(performance.now() - start);
++			return {
++				on: client.on.bind(client),
++				removeListener: client.removeListener.bind(client),
++				getTransactionStatus: client.getTransactionStatus.bind(client),
++				release: client.release.bind(client),
++				query(query: string | { text: string }) {
++					texts.push(typeof query === "string" ? query : query.text);
++					return client.query(query as string);
++				},
++			};
++		},
++	} as unknown as Pool;
++	return { pool: own, texts, waits };
++}
++
++type WorkloadName = (typeof WORKLOADS)[number];
++type Connections = "one" | "several" | "new";
++const connections = (name: WorkloadName): Connections =>
++	name.startsWith("cold") ? "new" : name.startsWith("concurrent") ? "several" : "one";
++
++// New connections and new handles for the original, the trial and a second handle on the original.
++async function handles<T extends { pool: Pool }>(schema: string, wrap: (pool: Pool) => T) {
++	let fresh = open();
++	const pools: Record<Connections, Pool> = {
++		one: open(),
++		several: open(CONNECTIONS),
++		new: { connect: () => fresh.connect() } as Pool,
++	};
++	const all = async (entry: (typeof entries)[ArmName]) => {
++		const own = {} as Record<
++			Connections,
++			T & { handle: Record<Mode, Executor>; register: (mode: Mode) => Promise<Executor> }
++		>;
++		for (const kind of ["one", "several", "new"] as const) {
++			const wrapped = wrap(pools[kind]);
++			const add = (mode: Mode) => register(schema, wrapped.pool, mode, undefined, entry);
++			const handle = { database: await add("database"), checked: await add("checked") };
++			own[kind] = Object.assign(wrapped, { handle, register: add });
++		}
++		return own;
++	};
++	const arms = {
++		original: await all(entries.original),
++		trial: await all(entries.trial),
++		control: await all(entries.original),
++	};
++	const cursors = {} as Record<Mode, { second: string; deep: string }>;
++	for (const mode of MODES) {
++		const pages = await drain(arms.original.one.handle[mode]);
++		deepStrictEqual(
++			pages.flatMap((p) => p.keys),
++			grantedKeys,
++		);
++		const [second, deep] = [pages[0]?.cursor, pages[13]?.cursor];
++		ok(second && deep);
++		cursors[mode] = { second, deep };
++	}
++	type Arm = (typeof arms.original)[Connections];
++	return {
++		arms,
++		run(arm: Arm, mode: Mode, name: WorkloadName): Promise<unknown> {
++			const handle = arm.handle[mode];
++			const { second, deep } = cursors[mode];
++			switch (name) {
++				case "second page":
++					return handle.page(pageInput(second));
++				case "checkKey":
++					return handle.checkKey(context, "19950");
++				case "second pageWithTotal":
++					return handle.pageWithTotal(pageInput(second));
++				case "first page":
++				case "cold first page":
++					return handle.page(pageInput());
++				case "deep continuation":
++					return handle.page(pageInput(deep));
++				case "complete traversal":
++					return drain(handle);
++				case "concurrent second page":
++					return Promise.all(
++						Array.from({ length: CONCURRENCY }, () => handle.page(pageInput(second))),
++					);
++				case "cold registration":
++					return arm.register(mode).then(() => null);
++			}
++		},
++		async renew() {
++			await fresh.end();
++			fresh = open();
++		},
++		async end() {
++			await Promise.all([pools.one.end(), pools.several.end(), fresh.end()]);
++		},
++	};
++}
++type Handles<T extends { pool: Pool }> = Awaited<ReturnType<typeof handles<T>>>;
++
++// Every round has one comparison pair and one control pair. The order inside the pairs and between
++// them alternates, so drift falls on all four samples alike.
++async function sample(
++	{ arms, run, renew }: Handles<ReturnType<typeof tally>>,
++	mode: Mode,
++	name: WorkloadName,
++	pairs: number,
++) {
++	const kind = connections(name);
++	const samples = {
++		original: [] as number[],
++		trial: [] as number[],
++		controlA: [] as number[],
++		controlB: [] as number[],
++	};
++	const waits = structuredClone(samples);
++	const statements = {
++		original: { catalog: 0, alternative: 0 },
++		trial: { catalog: 0, alternative: 0 },
++	};
++	const order = [
++		["original", arms.original[kind]],
++		["trial", arms.trial[kind]],
++		["controlA", arms.original[kind]],
++		["controlB", arms.control[kind]],
++	] as const;
++	for (let i = args.smoke ? 0 : -WARMUPS; i < pairs; i++)
++		for (const [key, arm] of i % 2 ? order.toReversed() : order) {
++			if (kind === "new") await renew();
++			arm.texts.length = 0;
++			arm.waits.length = 0;
++			const ms = await time(() => run(arm, mode, name));
++			if (i < 0) continue;
++			samples[key].push(round(ms));
++			waits[key].push(round(Math.max(...arm.waits)));
++			// Every operation of the trial has to use the alternative, and nothing else may.
++			const catalog = arm.texts.filter(isCatalog).length;
++			const alternative = arm.texts.filter(isAlternative).length;
++			ok(catalog > 0);
++			ok(alternative === (key === "trial" && name !== "cold registration" ? catalog : 0));
++			const seen = statements[key === "trial" ? "trial" : "original"];
++			seen.catalog += catalog;
++			seen.alternative += alternative;
++		}
++	const longestWait = Object.fromEntries(
++		Object.entries(waits).map(([key, all]) => [key, rank(all, 0.5)]),
++	);
++	return { samples, statements, medianOfLongestConnectionWait: longestWait };
++}
++
++// Untimed. Calls, rows and bytes of each workload, and the blocks and plans of its statements.
++async function counters(schema: string, fixture: Fixture) {
++	const { arms, run, renew, end } = await handles(schema, observe);
++	const reader = open();
++	const plans: Record<string, unknown> = {};
++	const report = [];
++	const times = <T>(n: number, work: () => Promise<T>) =>
++		Array.from({ length: args.smoke ? 1 : n }).reduce<Promise<T[]>>(
++			async (all) => [...(await all), await work()],
++			Promise.resolve([]),
++		);
++	try {
++		const client = await reader.connect();
++		// The first replay on a connection also fills its catalog caches.
++		const warm = arms.original.one;
++		warm.calls.length = 0;
++		await run(warm, "database", "second page");
++		await replay(client, warm.calls);
++		for (const mode of modes(fixture))
++			for (const name of WORKLOADS) {
++				const kind = connections(name);
++				const measured = {} as Record<keyof typeof arms, Work & Record<string, number>>;
++				for (const arm of ["original", "control", "trial"] as const) {
++					const { calls } = arms[arm][kind];
++					const counts = await times(REPLAYS, async () => {
++						if (kind === "new") await renew();
++						calls.length = 0;
++						await run(arms[arm][kind], mode, name);
++						const sum = (key: "rows" | "bytes" | "failed") =>
++							calls.reduce((n, call) => n + Number(call[key]), 0);
++						return {
++							calls: calls.length,
++							rows: sum("rows"),
++							bytes: sum("bytes"),
++							failed: sum("failed"),
++						};
++					});
++					// Concurrent calls are the operations of a second page, and are not replayed.
++					const replays = name.startsWith("concurrent")
++						? [{ rootBlocks: 0, catalogBlocks: 0 }]
++						: await times(name === "complete traversal" ? 1 : REPLAYS, async () => {
++								const { work, plan } = await replay(client, calls as readonly Call[]);
++								if (args.smoke) {
++									const { rootBlocks, catalogBlocks } = work;
++									return { rootBlocks, catalogBlocks };
++								}
++								if (name === "second page" && mode === "database" && arm !== "control")
++									plans[arm] ??= plan;
++								return work;
++							});
++					measured[arm] = { ...medians(counts), ...medians(replays) };
++				}
++				const { original, control, trial } = measured;
++				report.push({
++					workload: `${mode} ${name}`,
++					target: isTarget(fixture, mode, name),
++					outcome: judgeWork(original, control, trial, isTarget(fixture, mode, name)),
++					original,
++					control,
++					trial,
++				});
++			}
++		client.release();
++	} finally {
++		await Promise.all([end(), reader.end()]);
++	}
++	return { work: report, plans };
++}
++
++const modes = (fixture: Fixture) =>
++	args.smoke && fixture !== "larger" ? (["database"] as const) : MODES;
++
++interface Comparison extends Result {
++	readonly mode: Mode;
++	readonly name: WorkloadName;
++}
++async function screen(block: Block, schema: string) {
++	const session = await handles(schema, tally);
++	try {
++		// Equal results before any timing, including every key of the complete walks.
++		for (const mode of modes(block.fixture))
++			for (const name of WORKLOADS) {
++				const kind = connections(name);
++				const original = await session.run(session.arms.original[kind], mode, name);
++				const trial = await session.run(session.arms.trial[kind], mode, name);
++				if (comparable(trial) === comparable(original)) continue;
++				Object.assign(block, { state: "different", difference: `${mode} ${name}` });
++				return;
++			}
++		for (const mode of modes(block.fixture))
++			for (const name of WORKLOADS) {
++				const target = isTarget(block.fixture, mode, name);
++				progress(`screening session ${block.session}, ${block.fixture}, ${mode} ${name}`);
++				const idle = cpuTimes();
++				const screening = await sample(session, mode, name, args.smoke ? 2 : SCREENING);
++				const comparison = { workload: `${mode} ${name}`, mode, name, target };
++				const judged = args.smoke
++					? { statements: screening.statements }
++					: { ...judge(screening.samples, target, false), idleCpu: idleSince(idle), ...screening };
++				block.results.push(
++					Object.assign(comparison, {
++						outcome: "outcome" in judged ? judged.outcome : "withheld",
++						screening: judged,
++					}),
++				);
++			}
++	} finally {
++		await session.end();
++	}
++	progress(`untimed counters of session ${block.session}, ${block.fixture}`);
++	const { work, plans } = await counters(schema, block.fixture);
++	block.work = work;
++	Object.assign(block, { plans });
++	block.state = "done";
++}
++
++async function compare() {
++	const state: State = resumed ?? {
++		verdict: "PENDING",
++		idleCpuBeforeStart: {},
++		busyWaits: 0,
++		blocks: [],
++	};
++	const persist = () => {
++		state.verdict = args.smoke ? "SMOKE" : verdict(state.blocks, state.unrun === true);
++		save(file, state);
++	};
++	persist();
++	// A host that stays busy leaves the rest pending, and after the last allowed wait unrun.
++	let busy = false;
++	const quiet = async (step: string) => {
++		if (args.smoke) return true;
++		const idle = await quietHost();
++		if (idle) state.idleCpuBeforeStart[step] = idle;
++		else {
++			busy = true;
++			state.busyWaits = Number(state.busyWaits) + 1;
++			if (Number(state.busyWaits) >= MAX_BUSY_WAITS) state.unrun = true;
++			persist();
++		}
++		return idle !== undefined;
++	};
++	for (const session of args.smoke ? [1] : SESSIONS)
++		for (const fixture of Object.keys(FIXTURES) as Fixture[]) {
++			let block = state.blocks.find((b) => b.session === session && b.fixture === fixture);
++			if (busy || (!args.smoke && verdict(state.blocks, state.unrun === true) !== "PENDING")) break;
++			if (block && !block.results.some((r) => r.outcome === "confirm")) continue;
++			const step = `session ${session}, ${fixture}`;
++			await withFixture(fixture, async (schema, catalogSizes) => {
++				if (!block) {
++					if (!(await quiet(step))) return;
++					state.environment ??= await environment(schema);
++					block = { session, fixture, state: "started", work: [], results: [] };
++					Object.assign(block, { catalogSizes });
++					state.blocks.push(block);
++					persist();
++					await screen(block, schema);
++					persist();
++				}
++				if (args.smoke) return;
++				const pending = block.results as Comparison[];
++				if (block.state !== "done" || block.work.some((w) => w.outcome === "stop")) {
++					// These end the trial at once. What was not confirmed yet stays unrun.
++					for (const result of pending) if (result.outcome === "confirm") result.outcome = "unrun";
++					return persist();
++				}
++				await confirmPending(
++					pending,
++					persist,
++					({ workload }) => quiet(`${step}, confirming ${workload}`),
++					async (result) => {
++						const { mode, name, target, workload } = result as Comparison;
++						progress(`confirming ${step}, ${workload}`);
++						const clean = await handles(schema, tally);
++						try {
++							const idle = cpuTimes();
++							const confirmation = await sample(clean, mode, name, CONFIRMATION);
++							return {
++								...judge(confirmation.samples, target, true),
++								idleCpu: idleSince(idle),
++								...confirmation,
++							};
++						} finally {
++							await clean.end();
++						}
++					},
++				);
++			});
++		}
++	persist();
++	progress(`verdict ${state.verdict}`);
++	print(state);
++}
++
++await (args.profile ? profile() : compare());
+diff --git a/packages/query-postgres/tests/catalog-access.test.ts b/packages/query-postgres/tests/catalog-access.test.ts
+new file mode 100644
+index 000000000..ccbac2a37
+--- /dev/null
++++ b/packages/query-postgres/tests/catalog-access.test.ts
+@@ -0,0 +1,1238 @@
++import { expect, test } from "bun:test";
++import { mkdtempSync, readFileSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { Pool, type PoolClient } from "pg";
++import * as trialEntry from "../../query-postgres-trial/src/index.js";
++import * as originalEntry from "../../query-postgres/src/index.js";
++import { type Admission, admit } from "../src/admission.js";
++import { decodeCatalog, fetchCatalog, preamble } from "../src/catalog.js";
++import { registerExecutor } from "../src/lease.js";
++import { quote } from "../src/sql.js";
++import type { QueryOptions } from "../src/types.js";
++import { type ArmName, arms, comparable, entries, isAlternative } from "./catalog-access-arms.js";
++import {
++	type Block,
++	CONFIRMATION,
++	FIXTURES,
++	judge,
++	judgeWork,
++	MODES,
++	noise,
++	rank,
++	SCREENING,
++	SESSIONS,
++	verdict,
++} from "./catalog-access-plan.js";
++import { openCheckpoint, save } from "./catalog-prepared-checkpoint.js";
++import {
++	type Call,
++	context,
++	drain,
++	type Executor,
++	grantedKeys,
++	isCatalog,
++	observe,
++	pageInput,
++	register,
++	seed,
++} from "./catalog-prepared-harness.js";
++import { col, documents, options, simple, tickets } from "./fixtures.js";
++import {
++	authority,
++	config,
++	context as leaseContext,
++	readMembers,
++	tables,
++} from "./lease-fixtures.js";
++import { type Fixture, postgres, registry } from "./postgres.js";
++import { ddl as selectDdl, source as selectSource } from "./select-source.js";
++
++const readerUrl =
++	process.env.ROLEBOOK_QUERY_READER_URL?.trim() || process.env.ROLEBOOK_POSTGRES_TEST_URL?.trim();
++const code = (work: Promise<unknown>) =>
++	work.then(
++		() => null,
++		// Each copy of the package has its own ListError class.
++		(error: { name?: string; code?: string }) => error.code ?? error,
++	);
++// Thirty grants for Alice, two pages, in tenant a, and fifty foreign documents.
++const small = seed(1500, 50);
++const catalogs = (calls: readonly Call[]) => calls.filter((c) => isCatalog(c.text));
++
++// One physical session owned by the test, shared by every handle on it.
++async function session<T>(run: (pool: Pool) => Promise<T>, max = 1) {
++	const pool = new Pool({ connectionString: readerUrl, max });
++	pool.on("error", () => {});
++	try {
++		return await run(pool);
++	} finally {
++		await pool.end();
++	}
++}
++async function both<T>(open: (arm: ArmName) => Promise<T>) {
++	return { original: await open("original"), trial: await open("trial") };
++}
++
++// The SQL text.
++
++test("the alternative changes four fragments and nothing else in the query", async () => {
++	const sent: { text: string; values: unknown[]; rowMode: string }[] = [];
++	const client = {
++		async query(query: (typeof sent)[number]) {
++			sent.push(query);
++			return { rows: [] };
++		},
++	} as unknown as PoolClient;
++	const searching = {
++		...registry(documents("other"), [], "custom.tenant"),
++		source: {
++			...documents(),
++			observable: [
++				{
++					name: "title",
++					column: col("title"),
++					searchConfig: { schema: "pg_catalog", name: "simple" },
++				},
++			],
++		},
++	};
++	const branches = (text: string) => text.split("\n UNION ALL SELECT ");
++	for (const [r, parameters] of [
++		[registry(documents()), 3],
++		[searching, 4],
++	] as const)
++		for (const activeRls of [false, true]) {
++			sent.length = 0;
++			await fetchCatalog(client, r, { activeRls }, "a");
++			await fetchCatalog(client, r, { activeRls }, "a", false);
++			await fetchCatalog(client, r, { activeRls }, "a", true);
++			const [byDefault, original, alternative] = sent;
++			if (!byDefault || !original || !alternative) throw Error("missing query");
++			expect(original.text).toBe(byDefault.text);
++			expect([isAlternative(original.text), isAlternative(alternative.text)]).toEqual([
++				false,
++				true,
++			]);
++			expect(Object.keys(alternative)).toEqual(["text", "values", "rowMode", "types"]);
++			expect(alternative.values).toEqual(original.values);
++			expect(alternative.values).toHaveLength(parameters);
++			expect(alternative.rowMode).toBe(original.rowMode);
++			const [head = "", ...rest] = branches(original.text);
++			const [trialHead = "", ...trialRest] = branches(alternative.text);
++			const outside = (text: string) => [
++				text.slice(0, text.indexOf("attrs AS (")),
++				text.slice(text.indexOf(", evidence(kind,v) AS (")),
++			];
++			expect(outside(trialHead)).toEqual(outside(head));
++			expect(trialRest).toHaveLength(rest.length);
++			const changed = rest.flatMap((branch, i) => {
++				const other = trialRest[i] ?? "";
++				if (branch === other) return [];
++				// The projection in front of the outer FROM stays the same.
++				const at = branch.search(/\sFROM (types|pg_collation|pg_constraint) /);
++				expect(at).toBeGreaterThan(0);
++				expect(other.slice(0, at)).toBe(branch.slice(0, at));
++				return [branch.slice(0, branch.indexOf(","))];
++			});
++			expect(changed).toEqual(["'type'", "'coll'", "'constraint'"]);
++		}
++	// Without a previous admission this is a registration, which keeps the original text.
++	sent.length = 0;
++	await fetchCatalog(client, registry(documents()), undefined, undefined, true);
++	expect(isAlternative(sent[0]?.text ?? "")).toBe(false);
++	for (const entry of [originalEntry, trialEntry])
++		expect(Object.keys(entry).sort()).toEqual(["ListError", "registerQuerySource"]);
++});
++
++// The evidence of both texts, statement against statement.
++
++interface Capture {
++	clock: string;
++	rows: string[];
++	decoded: Record<string, unknown>;
++	admission: Admission;
++}
++const sorted = (values: readonly unknown[]) => values.map((v) => JSON.stringify(v)).sort();
++function decodedMultisets(rows: unknown[][]) {
++	const { catalog } = decodeCatalog(rows);
++	return Object.fromEntries(
++		Object.entries(catalog).map(([kind, v]) => [kind, Array.isArray(v) ? sorted(v) : v]),
++	);
++}
++// All nine columns inside one transaction. Between transactions only the clock may differ, and
++// each clock was already compared with its own transaction.
++function sameEvidence(a: Capture, b: Capture, transaction: "one" | "two") {
++	const rows = ({ rows, clock }: Capture) =>
++		transaction === "one"
++			? rows
++			: rows
++					.map((row) => JSON.parse(row) as unknown[])
++					.map((row) => JSON.stringify(row.with(4, row[4] === clock ? "clock" : row[4])))
++					.sort();
++	expect(rows(b)).toEqual(rows(a));
++	expect(b.decoded).toEqual(a.decoded);
++	expect(b.admission).toEqual(a.admission);
++}
++
++type Input = Parameters<typeof registerExecutor>[0];
++async function differential({ reader }: Fixture, input: Input, kinds: string[], tenant = "a") {
++	const { options: captured } = await registerExecutor(input);
++	const database = captured.mode === "database";
++	const inTransaction = async <T>(work: (clock: string) => Promise<T>) => {
++		try {
++			const results = await reader.query(preamble(captured));
++			expect(Array.isArray(results) && results.map((r) => r.command)).toEqual([
++				"BEGIN",
++				"SET",
++				"SET",
++				"SET",
++				"SET",
++				"SET",
++				"LOCK",
++			]);
++			const { rows } = await reader.query(
++				"select encode(timestamptz_send(transaction_timestamp()),'hex') as clock",
++			);
++			return await work(rows[0].clock);
++		} finally {
++			await reader.query("ROLLBACK");
++		}
++	};
++	const previous = await inTransaction(
++		async () =>
++			admit(captured, await fetchCatalog(reader, captured), undefined, database).admission,
++	);
++	const captures: Record<string, Capture>[] = [];
++	let raw: unknown[][] = [];
++	for (const order of [
++		[false, true],
++		[true, false],
++	]) {
++		captures.push(
++			await inTransaction(async (clock) => {
++				const pair: Record<string, Capture> = {};
++				for (const access of order) {
++					raw = await fetchCatalog(reader, captured, previous, tenant, access);
++					const result = admit(captured, raw, previous, database);
++					expect(result.clockHex).toBe(clock);
++					expect(raw.every((row) => row.length === 9 && row[4] === clock)).toBe(true);
++					pair[access ? "trial" : "original"] = {
++						clock,
++						rows: sorted(raw),
++						decoded: decodedMultisets(raw),
++						admission: result.admission,
++					};
++				}
++				return pair;
++			}),
++		);
++	}
++	const [first, second] = captures;
++	if (!first?.original || !first.trial || !second?.original || !second.trial)
++		throw Error("missing capture");
++	sameEvidence(first.original, first.trial, "one");
++	sameEvidence(second.original, second.trial, "one");
++	sameEvidence(first.original, second.trial, "two");
++	sameEvidence(second.original, first.trial, "two");
++	expect(first.trial.admission.fingerprint).toBe(previous.fingerprint);
++	expect(first.trial.clock).not.toBe(second.trial.clock);
++	const seen = new Set(raw.map((row) => String(row[5])));
++	for (const kind of ["relation", "attr", "type", "coll", "constraint", "slot", ...kinds])
++		expect([kind, seen.has(kind)]).toEqual([kind, true]);
++	return { raw, capture: second.original, captured, previous };
++}
++const listed = (input: Omit<QueryOptions, "scanBudget">): Input => input;
++
++for (const mode of MODES)
++	postgres(
++		`evidence: the two registered tables in ${mode} mode`,
++		async (fixture) => {
++			await fixture.admin.query(small);
++			await register(fixture.schema, fixture.pool, mode, undefined, (async (input: Input) => {
++				await differential(fixture, input, []);
++			}) as never);
++		},
++		"reader",
++	);
++
++postgres(
++	"evidence: enums, a schema of their own and unique identity under another name",
++	async (fixture) => {
++		const { admin, other, pool } = fixture;
++		await admin.query(`create type ${other}.priority as enum ('low','high','urgent');
++ create table ${other}.tickets(tenant uuid,ticket uuid,queue_id uuid not null,owner_id uuid,has_owner boolean not null,
++ priority ${other}.priority,subject varchar,created_at timestamptz,primary key(tenant,ticket));
++ create unique index again on ${other}.tickets(ticket,tenant)`);
++		await differential(
++			fixture,
++			listed({ ...options(tickets(other)), pool }),
++			["enum"],
++			"aaaaaaaa-0000-0000-0000-000000000000",
++		);
++	},
++	"reader",
++);
++
++postgres(
++	"evidence: nested domains, a domain over an enum, generated columns and quoted names",
++	async (fixture) => {
++		const { admin, schema, pool } = fixture;
++		await admin.query(`create domain short as varchar(256);create domain nested as short;
++ create type state as enum ('open','closed');create domain phase as state;
++ create table "Odd"".table"("Tenant" text not null,"d""oc" bigint generated always as identity primary key,title nested,
++ phase phase,stored int generated always as (1) stored)`);
++		const { raw } = await differential(
++			fixture,
++			listed({
++				...options({
++					...simple(schema),
++					table: 'Odd".table',
++					tenant: col("Tenant"),
++					key: col('d"oc', "int8"),
++					facts: [
++						{ fact: "title", value: col("title") },
++						{ fact: "phase", value: col("phase", "enum") },
++						{ fact: "stored", value: col("stored", "int4"), as: "id" },
++					],
++				}),
++				pool,
++			}),
++			["enum"],
++		);
++		const kinds = decodeCatalog(raw).catalog.type.map((t) => t.kind);
++		expect(kinds.filter((kind) => kind === "d")).toHaveLength(3);
++	},
++	"reader",
++);
++
++const partitioned = `create table documents(tenant text not null,doc bigint not null,primary key(tenant,doc)) partition by list(tenant);
++ create table sub partition of documents for values in ('a') partition by range(doc);
++ create table leaf(doc bigint not null,tenant text not null);
++ alter table sub attach partition leaf default;
++ create table rest partition of documents default;
++ create unique index backwards on documents(doc,tenant)`;
++postgres(
++	"evidence: nested partitions with unique indexes",
++	async (fixture) => {
++		const { admin, schema, pool } = fixture;
++		await admin.query(partitioned);
++		const { raw } = await differential(
++			fixture,
++			listed({ ...options({ ...simple(schema), key: col("doc", "int8") }), pool }),
++			["link"],
++		);
++		expect(decodeCatalog(raw).catalog.relation).toHaveLength(4);
++	},
++	"reader",
++);
++
++const collated = `create collation plain (locale='C');
++ create table documents(tenant text collate "C" not null,doc text collate "C" not null,a text collate plain,b text collate plain,
++ c text,d varchar collate "C",primary key(tenant,doc));
++ create unique index repeated on documents(doc collate plain,tenant collate plain);
++ create unique index mixed on documents(a collate "C",b)`;
++const collatedSource = (schema: string) => ({
++	...simple(schema),
++	facts: ["a", "b", "c", "d"].map((name) => ({ fact: name, value: col(name) })),
++});
++postgres(
++	"evidence: repeated collations are read once, and changed evidence never compares equal",
++	async (fixture) => {
++		const { admin, schema, pool } = fixture;
++		await admin.query(collated);
++		const { raw, capture } = await differential(
++			fixture,
++			listed({ ...options(collatedSource(schema)), pool }),
++			[],
++		);
++		expect(decodeCatalog(raw).catalog.coll).toHaveLength(3);
++		// Every mutation keeps the row count valid, so the decoder accepts it and only the comparison
++		// can notice.
++		const at = (kind: string) => raw.findIndex((row) => row[5] === kind);
++		const recount = (rows: unknown[][]) => rows.map((row) => row.with(7, String(rows.length)));
++		for (const changed of [
++			raw.toSpliced(at("attr"), 1),
++			raw.toSpliced(at("constraint"), 1),
++			raw.toSpliced(at("coll"), 0, raw[at("coll")] ?? []),
++		]) {
++			const rows = recount(changed);
++			const mutated = { ...capture, rows: sorted(rows), decoded: decodedMultisets(rows) };
++			expect(mutated.rows).not.toEqual(capture.rows);
++			expect(() => sameEvidence(capture, mutated, "one")).toThrow();
++			expect(() => sameEvidence(capture, mutated, "two")).toThrow();
++			// The raw rows alone already differ, with the recounted column put back.
++			const uncounted = sorted(changed);
++			expect(() => sameEvidence(capture, { ...capture, rows: uncounted }, "one")).toThrow();
++			expect(() =>
++				sameEvidence(capture, { ...capture, decoded: mutated.decoded }, "one"),
++			).toThrow();
++		}
++		// A row with a foreign clock is not excused between transactions.
++		const foreign = raw.map((row, i) => (i ? row : row.with(4, "0".repeat(16))));
++		expect(() => sameEvidence(capture, { ...capture, rows: sorted(foreign) }, "two")).toThrow();
++	},
++	"reader",
++);
++
++const policies = ["documents", "members"]
++	.map(
++		(t) => `alter table ${t} enable row level security;alter table ${t} force row level security;
++ create policy scoped on ${t} using (tenant=current_setting('app.tenant_id'));`,
++	)
++	.join("");
++postgres(
++	"evidence: active row level security with the tenant setting",
++	async (fixture) => {
++		await fixture.admin.query(`${small};${policies}`);
++		for (const mode of MODES)
++			await register(fixture.schema, fixture.pool, mode, undefined, (async (input: Input) => {
++				const { previous, raw } = await differential(fixture, input, ["policy"]);
++				expect(previous.activeRls).toBe(true);
++				expect(raw.length).toBeGreaterThan(0);
++			}) as never);
++	},
++	"reader",
++);
++
++postgres(
++	"evidence: a search configuration, joined dimensions and a relationship",
++	async (fixture) => {
++		const { admin, schema, pool } = fixture;
++		await admin.query(selectDdl);
++		const { captured } = await differential(fixture, selectSource(schema, pool) as never, [
++			"search",
++		]);
++		expect("dimensions" in captured && captured.dimensions).toHaveLength(3);
++		await admin.query(`drop table documents,labels;create type phase as enum ('live');
++ create table documents(tenant text not null,doc int primary key);
++ create table edges(tenant text not null,target int not null,person bigint not null,state phase);
++ create table coverage(tenant text primary key,ready bool not null)`);
++		const tenant = col("tenant");
++		await differential(
++			fixture,
++			listed({
++				...options({
++					...simple(schema),
++					key: col("doc", "int4"),
++					relationships: [
++						{
++							schema,
++							table: "edges",
++							tenant,
++							fact: "linked",
++							left: col("target", "int4"),
++							leftValue: { from: "key" },
++							right: col("person", "int8"),
++							rightValue: { from: "actor", type: "user" },
++							terms: [{ column: col("state", "enum"), values: ["live"] }],
++							coverage: { schema, table: "coverage", tenant, ready: "ready" },
++						},
++					],
++				}),
++				pool,
++			}),
++			["enum"],
++		);
++	},
++	"reader",
++);
++
++// The public handles of both copies.
++
++for (const mode of MODES)
++	postgres(
++		`${mode}: both copies drain the same 400 grants with interchangeable cursors and totals`,
++		async ({ admin, schema }) => {
++			await admin.query(seed());
++			await session(async (pool) => {
++				const seen = { original: observe(pool), trial: observe(pool) };
++				const { original, trial } = await both((arm) =>
++					register(schema, seen[arm].pool, mode, undefined, entries[arm]),
++				);
++				const walks: Awaited<ReturnType<typeof drain>>[] = [];
++				for (const [first, second] of [
++					[original],
++					[trial],
++					[original, trial],
++					[trial, original],
++				] as const) {
++					seen.original.calls.length = 0;
++					seen.trial.calls.length = 0;
++					const pages = await drain(first, second);
++					walks.push(pages);
++					expect(pages.flatMap((p) => p.keys)).toEqual(grantedKeys);
++					expect(pages[1]?.keys).toHaveLength(25);
++					expect(pages[1]?.keys[0]).toBe("18750");
++					expect(pages).toHaveLength(mode === "database" ? 16 : 17);
++					expect(pages.at(-1)).toEqual({
++						keys: mode === "database" ? grantedKeys.slice(375) : [],
++						state: "end",
++						cursor: null,
++					});
++					for (const arm of arms)
++						for (const call of catalogs(seen[arm].calls))
++							expect(isAlternative(call.text)).toBe(arm === "trial");
++				}
++				for (const walk of walks) expect(comparable(walk)).toBe(comparable(walks[0]));
++				const [first, second] = walks[0] ?? [];
++				const exhausted = walks[0]?.at(-2)?.cursor;
++				if (!first?.cursor || !second || !exhausted) throw Error("missing cursor");
++				for (const handle of [original, trial]) {
++					for (const [after, keys] of [
++						[null, first.keys],
++						[first.cursor, second.keys],
++					] as const) {
++						const result = await handle.pageWithTotal(pageInput(after));
++						expect([result.total, result.page.keys]).toEqual([400n, keys]);
++					}
++					const last = await handle.pageWithTotal(pageInput(exhausted));
++					expect([last.total, last.page.state, last.page.cursor]).toEqual([400n, "end", null]);
++					expect(await handle.count({ context })).toBe(400n);
++					expect(await handle.checkKey(context, "19950")).toMatchObject({ allowed: true });
++					expect(await handle.checkKey(context, "19949")).toMatchObject({ allowed: false });
++					expect(await handle.checkKey(context, "20001")).toBeNull();
++					// Bob is a member without documents. Alice is not a member of tenant b.
++					const nobody = { ...context, actor: { type: "user", id: "bob" } };
++					for (const denied of [nobody, { ...context, tenant: "b" }])
++						expect(await handle.pageWithTotal({ ...pageInput(), context: denied })).toEqual({
++							page: { keys: [], state: "end", cursor: null },
++							total: 0n,
++						});
++				}
++			});
++		},
++		"reader",
++	);
++
++postgres(
++	"every operation of the trial uses the alternative once, and registration never does",
++	async ({ admin, schema }) => {
++		await admin.query(small);
++		await session(async (pool) => {
++			for (const mode of MODES) {
++				const seen = { original: observe(pool), trial: observe(pool) };
++				const handles = await both((arm) =>
++					register(schema, seen[arm].pool, mode, undefined, entries[arm]),
++				);
++				for (const arm of arms) {
++					expect(catalogs(seen[arm].calls)).toHaveLength(1);
++					expect(seen[arm].calls.some((c) => isAlternative(c.text))).toBe(false);
++				}
++				const { cursor } = await handles.original.page(pageInput());
++				for (const operation of [
++					(e: Executor) => e.checkKey(context, "1450"),
++					(e: Executor) => e.page(pageInput()),
++					(e: Executor) => e.page(pageInput(cursor)),
++					(e: Executor) => e.pageWithTotal(pageInput(cursor)),
++					(e: Executor) => e.count({ context }),
++				]) {
++					const sent: Record<string, unknown> = {};
++					for (const arm of arms) {
++						const { calls } = seen[arm];
++						calls.length = 0;
++						await operation(handles[arm]);
++						expect(calls[0]?.text).toStartWith("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
++						expect(calls[0]?.text).toContain("IN ACCESS SHARE MODE");
++						expect(calls[1] && isCatalog(calls[1].text)).toBe(true);
++						expect(catalogs(calls)).toHaveLength(1);
++						expect(calls.filter((c) => isAlternative(c.text))).toHaveLength(
++							arm === "trial" ? 1 : 0,
++						);
++						expect(calls.at(-1)?.text).toBe("COMMIT");
++						expect(calls.every((c) => c.name === undefined && !c.failed)).toBe(true);
++						sent[arm] = calls.map(({ text, values, rows }) => [
++							isCatalog(text) ? "catalog" : text,
++							values,
++							rows,
++						]);
++					}
++					expect(sent.trial).toEqual(sent.original);
++				}
++			}
++		});
++	},
++	"reader",
++);
++
++postgres(
++	"typed selections, aggregates, projections and search return the same from both copies",
++	async ({ admin, schema }) => {
++		await admin.query(`${selectDdl};
++ insert into documents(tenant,doc,title,l,amount) values('a',1,'running',1,2),('a',2,'quiet',2,3),('a',3,'runs',1,null),('b',4,'run',1,9);
++ insert into labels values('a',1,'left'),('a',2,'right')`);
++		await session(async (pool) => {
++			const q = { context: leaseContext };
++			const seen = { original: observe(pool), trial: observe(pool) };
++			const results = await both(async (arm) => {
++				const input = selectSource(schema, seen[arm].pool);
++				const database = await entries[arm](input);
++				const { strategy: _strategy, mode: _mode, ...rest } = input;
++				const checked = await entries[arm]({ ...rest, mode: "checked" });
++				seen[arm].calls.length = 0;
++				const project = { id: "root.id", label: "documents.title" } as const;
++				return comparable([
++					await database.select(q, { project }),
++					await database.select(q, {
++						project: { id: "root.id", score: "rank" },
++						search: { field: "root.title", text: "run" },
++						order: [{ field: "rank", direction: "desc", nulls: "last" }],
++					}),
++					await database.aggregate(q, {
++						group: [],
++						project: { n: "count", total: "sum:root.amount" },
++					}),
++					await checked.projectPage({ ...q, size: 2 }, project),
++					await database.count(q),
++					await checked.count(q),
++				]);
++			});
++			expect(results.original).toContain('"label":"left"');
++			expect(results.trial).toBe(results.original);
++			const sent = catalogs(seen.trial.calls);
++			expect(sent).toHaveLength(6);
++			expect(sent.every((c) => isAlternative(c.text) && c.values.length === 4)).toBe(true);
++		});
++	},
++	"reader",
++);
++
++postgres(
++	"a cursor stays bound to its mode in both copies",
++	async ({ admin, schema }) => {
++		await admin.query(small);
++		await session(async (pool) => {
++			const handles = await both(async (arm) => ({
++				database: await register(schema, pool, "database", undefined, entries[arm]),
++				checked: await register(schema, pool, "checked", undefined, entries[arm]),
++			}));
++			for (const from of arms)
++				for (const to of arms) {
++					const { cursor } = await handles[from].database.page(pageInput());
++					expect(await code(handles[to].checked.page(pageInput(cursor)))).toBe("CURSOR_INVALID");
++				}
++		});
++	},
++	"reader",
++);
++
++// Changes between two operations. Each one starts from new registrations.
++async function drift(
++	{ admin }: Fixture,
++	open: (pool: Pool, arm: ArmName) => Promise<{ count: () => Promise<bigint> }[]>,
++	before: bigint,
++	changes: readonly (readonly [change: string, seen: string | bigint, restore: string])[],
++) {
++	await session(async (pool) => {
++		for (const [change, seen, restore] of changes) {
++			const handles = await both((arm) => open(pool, arm));
++			const observed = async (arm: ArmName) => {
++				const results: unknown[] = [];
++				for (const handle of handles[arm])
++					results.push(await handle.count().catch((error: { code: string }) => error.code));
++				return results;
++			};
++			const all = (value: unknown) => handles.original.map(() => value);
++			for (const arm of arms)
++				expect([change, arm, await observed(arm)]).toEqual([change, arm, all(before)]);
++			await admin.query(change);
++			try {
++				for (const arm of arms)
++					expect([change, arm, await observed(arm)]).toEqual([change, arm, all(seen)]);
++			} finally {
++				await admin.query(restore);
++			}
++			// A new registration accepts the restored tables again.
++			for (const arm of arms)
++				for (const handle of await open(pool, arm)) expect(await handle.count()).toBe(before);
++		}
++	});
++}
++
++postgres(
++	"membership, privilege, name, constraint, index and policy changes are seen by both copies",
++	async (fixture) => {
++		const { admin, reader, schema } = fixture;
++		await admin.query(small);
++		const user = quote((await reader.query("select current_user as name")).rows[0].name);
++		await drift(
++			fixture,
++			async (pool, arm) => {
++				const handles = [];
++				for (const mode of MODES) {
++					const handle = await register(schema, pool, mode, undefined, entries[arm]);
++					handles.push({ count: () => handle.count({ context }) });
++				}
++				return handles;
++			},
++			30n,
++			[
++				[
++					"delete from members where person='alice'",
++					0n,
++					"insert into members values('a','alice','a')",
++				],
++				[
++					`revoke select on members from ${user}`,
++					"SOURCE_CHANGED",
++					`grant select on members to ${user}`,
++				],
++				[
++					`revoke select on documents from ${user}`,
++					"SOURCE_CHANGED",
++					`grant select on documents to ${user}`,
++				],
++				[
++					"alter table documents rename column owner_id to lost",
++					"SOURCE_CHANGED",
++					"alter table documents rename column lost to owner_id",
++				],
++				[
++					"alter table documents rename to moved",
++					"SOURCE_CHANGED",
++					"alter table moved rename to documents",
++				],
++				// The same name, columns and rows with a new OID.
++				[
++					"alter table members rename to replaced;create table members(like replaced including all);insert into members select * from replaced",
++					"SOURCE_CHANGED",
++					"drop table members;alter table replaced rename to members",
++				],
++				[
++					"alter table documents alter column owner_id drop not null",
++					"SOURCE_CHANGED",
++					"alter table documents alter column owner_id set not null",
++				],
++				[
++					"alter table documents drop constraint documents_pkey",
++					"SOURCE_CHANGED",
++					"alter table documents add primary key(tenant,doc)",
++				],
++				[
++					"alter table documents drop constraint documents_pkey;create unique index documents_pkey on documents(tenant,doc) where doc>0",
++					"SOURCE_CHANGED",
++					"drop index documents_pkey;alter table documents add primary key(tenant,doc)",
++				],
++				[
++					"alter table documents alter column owner_id type varchar(64)",
++					"SOURCE_CHANGED",
++					"alter table documents alter column owner_id type varchar(128)",
++				],
++				[
++					"alter table documents enable row level security",
++					"SOURCE_CHANGED",
++					"alter table documents disable row level security",
++				],
++				// Evidence that the registration does not depend on may change.
++				[
++					"alter table documents add column unused int check(unused>0);create unique index secondary on documents(doc,tenant)",
++					30n,
++					"alter table documents drop column unused;drop index secondary",
++				],
++			],
++		);
++	},
++	"reader",
++);
++
++postgres(
++	"enum, domain, collation and partition changes are seen by both copies",
++	async (fixture) => {
++		const { admin, schema } = fixture;
++		await admin.query(`create type state as enum ('open','closed');create domain title as varchar(200);create domain nested as title;
++ create table documents(tenant text not null,doc bigint not null,state state,title nested,note text collate "C",primary key(tenant,doc)) partition by list(tenant);
++ create table mine partition of documents for values in ('a');create table rest partition of documents default;
++ insert into documents values('a',1,'open','x','y'),('a',2,'closed','x','y')`);
++		await drift(
++			fixture,
++			async (pool, arm) => {
++				const handle = await entries[arm]({
++					...options({
++						...simple(schema),
++						key: col("doc", "int8"),
++						facts: [
++							{ fact: "state", value: col("state", "enum") },
++							{ fact: "title", value: col("title") },
++							{ fact: "note", value: col("note") },
++						],
++					}),
++					mode: "checked",
++					pool,
++					resolve: async () => authority(["1", "2"]),
++				});
++				return [{ count: () => handle.count({ context: leaseContext }) }];
++			},
++			2n,
++			[
++				[
++					"alter type state rename value 'open' to 'begun'",
++					"SOURCE_CHANGED",
++					"alter type state rename value 'begun' to 'open'",
++				],
++				["alter type state add value 'late'", "SOURCE_CHANGED", "select 1"],
++				[
++					"alter table documents alter column title type varchar(200)",
++					"SOURCE_CHANGED",
++					"alter table documents alter column title type nested",
++				],
++				[
++					`alter table documents alter column note type text collate "POSIX"`,
++					"SOURCE_CHANGED",
++					`alter table documents alter column note type text collate "C"`,
++				],
++				[
++					"alter table documents detach partition rest",
++					"SOURCE_CHANGED",
++					"alter table documents attach partition rest default",
++				],
++				[
++					"create table more partition of documents for values in ('z')",
++					"SOURCE_CHANGED",
++					"drop table more",
++				],
++			],
++		);
++	},
++	"reader",
++);
++
++postgres(
++	"active RLS receives each operation's own tenant through the alternative",
++	async ({ admin, schema }) => {
++		await admin.query(`${small};insert into members values('b','alice','b');${policies}`);
++		for (const mode of MODES)
++			await session(async (pool) => {
++				const plain = await register(schema, pool, mode, undefined, entries.original);
++				const { pool: observed, calls } = observe(pool);
++				const trial = await register(schema, observed, mode, undefined, entries.trial);
++				for (let i = 0; i < 3; i++)
++					for (const [tenant, total] of [
++						["a", 30n],
++						["b", 50n],
++						["c", 0n],
++					] as const) {
++						const input = { context: { ...context, tenant } };
++						calls.length = 0;
++						expect([await trial.count(input), await plain.count(input)]).toEqual([total, total]);
++						expect(
++							catalogs(calls).map((c) => [isAlternative(c.text), ...c.values.slice(1, 3)]),
++						).toEqual([[true, "app.tenant_id", tenant]]);
++						const setting = await pool.query(
++							"select nullif(current_setting('app.tenant_id',true),'') as value",
++						);
++						expect(setting.rows).toEqual([{ value: null }]);
++					}
++				// A policy that stops isolating the tenant is refused by both copies.
++				await admin.query("create policy extra on documents using (true)");
++				for (const handle of [plain, trial])
++					expect(await code(handle.count({ context }))).toBe("SOURCE_CHANGED");
++				await admin.query("drop policy extra on documents");
++				expect(await trial.count({ context })).toBe(30n);
++			});
++	},
++	"reader",
++);
++
++const setupUrl = process.env.ROLEBOOK_POSTGRES_SETUP_URL?.trim();
++if (setupUrl)
++	postgres(
++		"a changed session role is refused by both copies",
++		async ({ admin, reader, schema }) => {
++			await admin.query(small);
++			const reading = quote((await reader.query("select current_user as name")).rows[0].name);
++			const other = `q_role_${crypto.randomUUID().replaceAll("-", "")}`;
++			const setup = new Pool({ connectionString: setupUrl, max: 1 });
++			try {
++				await setup.query(`create role ${other} nologin; grant ${other} to ${reading}`);
++				await admin.query(
++					`grant usage on schema ${schema} to ${other}; grant select on all tables in schema ${schema} to ${other}`,
++				);
++				await session(async (pool) => {
++					const handles = await both((arm) =>
++						register(schema, pool, "database", undefined, entries[arm]),
++					);
++					const all = async () => [
++						await handles.original.count({ context }).catch((e: { code: string }) => e.code),
++						await handles.trial.count({ context }).catch((e: { code: string }) => e.code),
++					];
++					expect(await all()).toEqual([30n, 30n]);
++					await pool.query(`set role ${other}`);
++					expect(await all()).toEqual(["SOURCE_CHANGED", "SOURCE_CHANGED"]);
++					await pool.query("reset role");
++					expect(await all()).toEqual([30n, 30n]);
++				});
++			} finally {
++				await admin.query(
++					`revoke all on all tables in schema ${schema} from ${other}; revoke all on schema ${schema} from ${other}`,
++				);
++				await setup.query(`drop role ${other}`);
++				await setup.end();
++			}
++		},
++		"reader",
++	);
++else test.skip("a changed session role is refused (needs ROLEBOOK_POSTGRES_SETUP_URL)", () => {});
++
++postgres(
++	"concurrent DDL waits for an operation, and an operation waits for concurrent DDL",
++	async ({ admin, schema }) => {
++		await admin.query(small);
++		await session(async (pool) => {
++			for (const arm of arms) {
++				let during: (() => Promise<void>) | undefined;
++				const { pool: observed } = observe(pool, async (call) => {
++					if (call.text.includes("LIMIT 4097")) await during?.();
++				});
++				const handle = await register(schema, observed, "database", undefined, entries[arm]);
++				const locks = async (granted: boolean) =>
++					(
++						await admin.query(
++							`select c.relname as name,l.mode from pg_locks l join pg_class c on c.oid=l.relation
++ where c.relnamespace='${schema}'::regnamespace and c.relkind='r' and l.pid<>pg_backend_pid() and l.granted=$1 order by 1`,
++							[granted],
++						)
++					).rows.map((r) => `${r.name} ${r.mode}`);
++				// The operation holds its locks while it runs, so the change has to wait.
++				let refused: unknown;
++				during = async () => {
++					expect(await locks(true)).toEqual([
++						"documents AccessShareLock",
++						"members AccessShareLock",
++					]);
++					await admin.query("set lock_timeout='50ms'");
++					refused = await code(admin.query("alter table documents rename column owner_id to lost"));
++					await admin.query("reset lock_timeout");
++				};
++				expect(await handle.count({ context })).toBe(30n);
++				expect(refused).toBe("55P03");
++				during = undefined;
++				expect(await locks(true)).toEqual([]);
++				// The operation waits for an open change, and then sees whether it was committed.
++				for (const [end, seen] of [
++					["rollback", 30n],
++					["commit", "SOURCE_CHANGED"],
++				] as const) {
++					await admin.query("begin;alter table documents rename column owner_id to lost");
++					const waiting = handle.count({ context }).catch((e: { code: string }) => e.code);
++					while ((await locks(false)).length === 0) await Bun.sleep(5);
++					await admin.query(end);
++					expect([arm, end, await waiting]).toEqual([arm, end, seen]);
++				}
++				await admin.query("alter table documents rename column lost to owner_id");
++				expect(await handle.count({ context })).toBe(30n);
++			}
++		});
++	},
++	"reader",
++);
++
++postgres(
++	"failed statements keep the original codes, rollback and connection handling",
++	async ({ admin, schema }) => {
++		await admin.query(small);
++		const outcomes = await both((arm) =>
++			session(async (pool) => {
++				let fault = "";
++				const {
++					pool: observed,
++					calls,
++					releases,
++				} = observe(pool, async (call, client) => {
++					const at = isCatalog(call.text)
++						? "catalog"
++						: call.text.includes("LIMIT 4097")
++							? "authority"
++							: call.text.startsWith("SELECT count")
++								? "candidate"
++								: call.text;
++					if (!fault.startsWith(at)) return;
++					if (fault.endsWith("server")) await client.query("select 1/0").catch(() => {});
++					else if (fault.endsWith("lost")) client.emit("error", Error("connection detail"));
++					else throw Error("driver detail");
++				});
++				const handle = await register(schema, observed, "database", undefined, entries[arm]);
++				const seen: unknown[] = [];
++				for (const at of ["catalog", "authority", "candidate", "COMMIT", "ROLLBACK"])
++					for (const kind of ["driver", "server", "lost"]) {
++						calls.length = 0;
++						releases.length = 0;
++						fault = `${at}-${kind}`;
++						// Reaching ROLLBACK needs a refusal first.
++						const result = await code(
++							at === "ROLLBACK"
++								? handle.page({ ...pageInput(), after: "invalid" })
++								: handle.count({ context }),
++						);
++						fault = "";
++						// A rollback also ends a transaction that the server already failed.
++						const kept = at === "ROLLBACK" && kind === "server";
++						expect([at, kind, result, [...releases]]).toEqual([
++							at,
++							kind,
++							kept ? "CURSOR_INVALID" : "TRANSACTION_FAILED",
++							[!kept],
++						]);
++						seen.push([
++							at,
++							kind,
++							calls.map((c) => [isCatalog(c.text) ? "catalog" : c.text, c.failed]),
++							[...releases],
++						]);
++						expect(await handle.count({ context })).toBe(30n);
++					}
++				// A refusal that is not a fault keeps the connection.
++				releases.length = 0;
++				expect(await code(handle.page(pageInput("invalid")))).toBe("CURSOR_INVALID");
++				expect(releases).toEqual([false]);
++				return seen;
++			}),
++		);
++		expect(outcomes.trial).toEqual(outcomes.original);
++	},
++	"reader",
++);
++
++postgres(
++	"two connections run overlapping operations with the alternative",
++	async ({ admin, schema }) => {
++		await admin.query(tables);
++		await admin.query(
++			"insert into documents values('a','x'); insert into members values('a','u','x')",
++		);
++		await session(async (pool) => {
++			const waiting = [Promise.withResolvers<undefined>(), Promise.withResolvers<undefined>()];
++			const arrived = [...waiting];
++			const { pool: observed, calls } = observe(pool);
++			const handle = await entries.trial(
++				config(schema, observed, async (lease) => {
++					const rows = await readMembers(lease);
++					arrived.shift()?.resolve(undefined);
++					await Promise.all(waiting.map((w) => w.promise));
++					return authority(rows.map((r) => String(r.doc)));
++				}),
++			);
++			calls.length = 0;
++			const totals = Array.from({ length: 2 }, () => handle.count({ context: leaseContext }));
++			expect(await Promise.all(totals)).toEqual([1n, 1n]);
++			expect(pool.totalCount).toBe(2);
++			expect(calls.filter((c) => isAlternative(c.text))).toHaveLength(2);
++		}, 2);
++	},
++	"reader",
++);
++
++postgres(
++	"unsupported registrations keep their refusal and never reach the alternative",
++	async ({ admin, schema }) => {
++		await session(async (pool) => {
++			for (const ddl of [
++				"create view documents as select 'a'::text tenant,'b'::text doc",
++				"create table documents(tenant text not null,wrong text primary key)",
++				"create table documents(tenant text,doc text primary key)",
++				"create table documents(tenant text not null,doc text unique)",
++				"create table documents(tenant text not null,doc text not null);create unique index partial on documents(doc) where doc<>''",
++				"create table documents(tenant text not null,doc text not null unique deferrable)",
++				"create table documents(tenant text not null,doc char(10) primary key)",
++				"create unlogged table documents(tenant text not null,doc text primary key)",
++				"create table documents(tenant text not null,doc text primary key);create table derived() inherits(documents)",
++				"create table documents(tenant text,doc text primary key);alter table documents add constraint required not null tenant not valid",
++			]) {
++				await admin.query(ddl);
++				for (const arm of arms) {
++					const { pool: observed, calls } = observe(pool);
++					const input = { ...options(simple(schema)), mode: "checked", pool: observed } as const;
++					expect([ddl, arm, await code(entries[arm](input))]).toEqual([ddl, arm, "SOURCE_INVALID"]);
++					expect(calls.some((c) => isAlternative(c.text))).toBe(false);
++				}
++				await admin.query(
++					ddl.includes("view") ? "drop view documents" : "drop table documents cascade",
++				);
++			}
++		});
++	},
++	"reader",
++);
++
++postgres(
++	"a server that is not PostgreSQL 18 keeps the original text",
++	async ({ admin, schema }) => {
++		await admin.query(small);
++		await session(async (pool) => {
++			// The rows of this server, relabelled as version 17, which has no enforced flag.
++			const older = {
++				async connect() {
++					const client = await pool.connect();
++					return {
++						on: client.on.bind(client),
++						removeListener: client.removeListener.bind(client),
++						getTransactionStatus: client.getTransactionStatus.bind(client),
++						release: client.release.bind(client),
++						async query(query: string | { text: string }) {
++							const result: any = await client.query(query as string);
++							if (typeof query === "string" || !isCatalog(query.text)) return result;
++							return {
++								...result,
++								rows: result.rows.map((row: string[]) => {
++									const values = JSON.parse(row[6] ?? "");
++									if (row[5] === "constraint") values[6] = null;
++									return row.with(0, "170007").with(6, JSON.stringify(values));
++								}),
++							};
++						},
++					};
++				},
++			} as unknown as Pool;
++			const { pool: observed, calls } = observe(older);
++			const handle = await register(schema, observed, "database", undefined, entries.trial);
++			expect(await handle.count({ context })).toBe(30n);
++			expect(catalogs(calls)).toHaveLength(2);
++			expect(calls.some((c) => isAlternative(c.text))).toBe(false);
++		});
++	},
++	"reader",
++);
++
++// The rules and the saved state of the comparison.
++
++test("the comparison passes, confirms, stops or stays inconclusive by the fixed rules", () => {
++	const flat = (n: number, value: number) => Array.from({ length: n }, () => value);
++	const run = (n: number, original: number, trial: number, controlB = original) => ({
++		original: flat(n, original),
++		trial: flat(n, trial),
++		controlA: flat(n, original),
++		controlB: flat(n, controlB),
++	});
++	const ordered = (n: number) => Array.from({ length: n }, (_, i) => n - i);
++	expect([rank(ordered(21), 0.5), rank(ordered(21), 0.95)]).toEqual([11, 20]);
++	expect([rank(ordered(101), 0.5), rank(ordered(101), 0.95)]).toEqual([51, 96]);
++	expect([noise(0, 0), noise(0, 1), noise(95, 105)]).toEqual([0, 2, 0.1]);
++	for (const [trial, controlB, target, screened, confirmed] of [
++		[90, 100, true, "pass", "pass"],
++		[90.1, 100, true, "confirm", "stop"],
++		[110, 100, false, "pass", "pass"],
++		[110.1, 100, false, "confirm", "stop"],
++		// A noisy control outranks both a good and a bad ratio.
++		[50, 111, true, "confirm", "inconclusive"],
++		[200, 111, false, "confirm", "inconclusive"],
++	] as const) {
++		expect(judge(run(SCREENING, 100, trial, controlB), target, false).outcome).toBe(screened);
++		expect(judge(run(CONFIRMATION, 100, trial, controlB), target, true).outcome).toBe(confirmed);
++	}
++	expect(() => judge(run(20, 1, 1), false, false)).toThrow("incomplete");
++	const work = (calls: number, rootBlocks: number, catalogBlocks: number) => ({
++		calls,
++		rootBlocks,
++		catalogBlocks,
++	});
++	const base = work(5, 100, 100);
++	for (const [trial, target, outcome, control] of [
++		[work(5, 100, 80), true, "pass", base],
++		[work(5, 100, 81), true, "stop", base],
++		[work(5, 100, 81), false, "pass", base],
++		[work(5, 111, 80), false, "stop", base],
++		[work(4, 100, 80), false, "stop", base],
++		[work(6, 100, 80), false, "stop", base],
++		[work(5, 100, 80), true, "inconclusive", work(5, 100, 111)],
++	] as const)
++		expect(judgeWork(base, control, trial, target)).toBe(outcome);
++});
++
++const blocks = (...outcomes: string[]): Block[] =>
++	SESSIONS.flatMap((session, i) =>
++		(Object.keys(FIXTURES) as Block["fixture"][]).map((fixture, j) => ({
++			session,
++			fixture,
++			state: "done" as const,
++			work: [{ outcome: "pass" as const }],
++			results: [
++				{ workload: "database checkKey", outcome: outcomes[2 * i + j] ?? "pass", mode: "database" },
++			],
++		})),
++	);
++test("only a complete pass in both sessions is a go", () => {
++	expect(verdict([])).toBe("PENDING");
++	expect(verdict(blocks())).toBe("GO");
++	expect(verdict(blocks().slice(0, 3))).toBe("PENDING");
++	expect(verdict(blocks("pass", "confirm"))).toBe("PENDING");
++	expect(verdict(blocks("pass", "inconclusive"))).toBe("INCONCLUSIVE");
++	expect(verdict(blocks("unrun"))).toBe("INCONCLUSIVE");
++	expect(verdict(blocks("inconclusive", "stop", "confirm"))).toBe("STOP");
++	expect(verdict(blocks("pass", "confirm"), true)).toBe("INCONCLUSIVE");
++	const [first, ...rest] = blocks();
++	if (!first) throw Error("missing block");
++	expect(verdict([{ ...first, state: "started", results: [] }])).toBe("INCONCLUSIVE");
++	expect(verdict([{ ...first, state: "different" }, ...rest])).toBe("STOP");
++	expect(verdict([{ ...first, work: [{ outcome: "stop" }] }])).toBe("STOP");
++});
++
++async function benchmark(...options: string[]) {
++	const child = Bun.spawn([process.execPath, "catalog-access.bench.ts", ...options], {
++		cwd: import.meta.dir,
++		stdout: "pipe",
++		stderr: "pipe",
++	});
++	const [error, exit] = await Promise.all([new Response(child.stderr).text(), child.exited]);
++	return { error, exit };
++}
++async function withRun(saved: Block[], work: (file: string) => Promise<void>, smoke = false) {
++	const directory = mkdtempSync(join(tmpdir(), "catalog-access-"));
++	try {
++		const file = join(directory, "run.json");
++		const state = { verdict: smoke ? "SMOKE" : "PENDING", idleCpuBeforeStart: {}, blocks: saved };
++		save(file, state);
++		await work(file);
++	} finally {
++		rmSync(directory, { recursive: true });
++	}
++}
++
++test("the benchmark refuses options that could mix up two runs, and leaves the file alone", async () => {
++	const refused = async (file: string, message: string, ...options: string[]) => {
++		const before = readFileSync(file, "utf8");
++		const { error, exit } = await benchmark(...options);
++		expect(error).toContain(message);
++		expect(exit).not.toBe(0);
++		expect(readFileSync(file, "utf8")).toBe(before);
++	};
++	await withRun(blocks("confirm"), async (file) => {
++		await Promise.all([
++			refused(file, "takes no --smoke", "--smoke", "--resume", file),
++			refused(file, "takes no --profile", "--profile", "--resume", file),
++			refused(file, "takes no --out", "--resume", file, "--out", `${file}.other`),
++			refused(file, "need a file name", "--resume", ""),
++			refused(file, "need a file name", "--out", ""),
++		]);
++		await refused(file, "already holds a run", "--out", file);
++		await refused(file, "already holds a run", "--profile", "--out", file);
++		// This process now holds the lock, and keeps it until it ends.
++		openCheckpoint({ resume: file, smoke: false });
++		await refused(file, "is in use by another benchmark process", "--resume", file);
++	});
++	await withRun([], (file) => refused(file, "is from a smoke run", "--resume", file), true);
++});
++
++postgres(
++	"an interrupted block or confirmation stays unrun when its file is resumed",
++	async () => {
++		const [first] = blocks();
++		if (!first) throw Error("missing block");
++		await withRun([{ ...first, state: "started", results: [] }], async (file) => {
++			expect(await benchmark("--resume", file)).toMatchObject({ exit: 0 });
++			const after = JSON.parse(readFileSync(file, "utf8"));
++			expect([after.verdict, after.blocks.length]).toEqual(["INCONCLUSIVE", 1]);
++		});
++		const interrupted = blocks("pass", "pass", "pass", "confirm");
++		Object.assign(interrupted[3]?.results[0] ?? {}, { confirmation: "started" });
++		await withRun(interrupted, async (file) => {
++			const { error, exit } = await benchmark("--resume", file);
++			expect([exit, error.includes("confirming")]).toEqual([0, false]);
++			const after = JSON.parse(readFileSync(file, "utf8"));
++			expect(after.verdict).toBe("INCONCLUSIVE");
++			expect(after.blocks[3].results[0]).toMatchObject({
++				outcome: "unrun",
++				confirmation: "started",
++			});
++		});
++	},
++	"reader",
++);
 diff --git a/packages/query-postgres/tests/catalog-prepared-checkpoint.ts b/packages/query-postgres/tests/catalog-prepared-checkpoint.ts
 index 26845cd0e..6433e8382 100644
 --- a/packages/query-postgres/tests/catalog-prepared-checkpoint.ts
