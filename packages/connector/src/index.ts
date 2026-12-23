@@ -1,4 +1,8 @@
-export { DISABLED_TENANT_AUDIT_REASON, UNMAPPED_AUDIT_REASON } from "./audit.js";
+export {
+	DISABLED_TENANT_AUDIT_REASON,
+	INVALID_AUDIT_REASON,
+	UNMAPPED_AUDIT_REASON,
+} from "./audit.js";
 export {
 	type ConsoleConnector,
 	createConsoleConnector,
