@@ -87,12 +87,14 @@
 		},
 		"packages/query-postgres": {
 			"manifest": "packages/query-postgres/package.json"
-		}
+		},
+		"experiments": {}
 	},
 	"rootPaths": [
 		".oxfmtrc.json",
 		".oxlintrc.json",
 		"examples",
+		"experiments",
 		"package.json",
 		"src",
 		"tests",
@@ -363,6 +365,7 @@
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite"
 		],
+		"packages/sharing-testkit": ["packages/sharing-testkit", "experiments"],
 		"README.md": ["scripts/docs"],
 		"docs": ["scripts/docs"],
 		"examples/http/python": ["sdks/python"],
@@ -517,6 +520,9 @@
 		},
 		"decision_service": {
 			"components": ["packages/decision-service"]
+		},
+		"experiment_184": {
+			"components": [".", "experiments"]
 		}
 	},
 	"workspaces": [

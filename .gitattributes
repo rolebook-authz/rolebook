@@ -1,2 +1,4 @@
 # Compatibility observations bind exact fixture bytes, including intentional CRLF models.
 packages/migrate/tests/fixtures/** -text
+# Archived patches are applied and hashed byte for byte; their context lines start with a space.
+experiments/**/*.patch -text -whitespace
