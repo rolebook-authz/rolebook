@@ -20,6 +20,8 @@ import type {
 	ResourceSharing,
 	SharingResourceConfigurations,
 } from "@rolebook/sharing";
+import type { SharingAuditReader } from "@rolebook/sharing/internal/transaction-runtime";
+import { auditReaders } from "./audit-read.js";
 import { bounded } from "./bound.js";
 import { type ConsoleGuardrails, guardrailsInternals } from "./guardrails.js";
 import {
@@ -71,6 +73,45 @@ export interface ConsoleAuditOptions {
 	readonly leaseMs?: number;
 	/** Integer 100..60_000. Default 2_000. */
 	readonly pollMs?: number;
+}
+
+/** What `auditRead.authorize` is asked. A fresh frozen object, with a fresh frozen `range`, for every call. */
+export interface ConsoleAuditReadRequest {
+	readonly operation: "audit.list";
+	/** Always the connector's `consolePrincipal`, copied and frozen when the connector was created. */
+	readonly principal: ResourceRef;
+	/** The requested tenant, or another tenant that an event of the page names. */
+	readonly tenantId: string;
+	readonly resourceType: string;
+	/** As the console sent them. */
+	readonly range: { readonly from: string; readonly to: string };
+	readonly order: "desc" | "asc";
+	/** Present only when the request filters by resource. It narrows the answer, not the authority asked for. */
+	readonly resourceId?: string;
+	/** Present only when the console sent one. A reference for the host; it grants nothing. */
+	readonly authorizationId?: string;
+}
+
+/** Let the console read Sharing audit history from this application's database, page by page. */
+export interface ConsoleAuditReadOptions {
+	/**
+	 * Decide whether the console principal may read the whole stored audit history of this resource
+	 * type in this tenant for this range: deleted resources and earlier resources that had the same
+	 * ID included. Required. Only a literal `true` allows.
+	 *
+	 * Asked for the request's tenant when the command starts and again before the page is released.
+	 * Asked for every other tenant that an event names, with the same request and that tenant's ID:
+	 * once while the page is collected and once more before release. A refusal for another tenant
+	 * leaves that event out; a refusal for the request's tenant refuses the command.
+	 *
+	 * A timeout or a lost database race answers `BUSY`, another throw `INTERNAL`, both retryable.
+	 */
+	readonly authorize: (request: ConsoleAuditReadRequest) => boolean | Promise<boolean>;
+	/**
+	 * Refuse a request whose `range.from` is more than this many milliseconds before the connector's
+	 * clock. Integer 1_000..Number.MAX_SAFE_INTEGER. No default: without it any range is read.
+	 */
+	readonly maxLookbackMs?: number;
 }
 
 export type ConsoleSharing = ResourceSharing<SharingResourceConfigurations> & {
@@ -146,6 +187,13 @@ export interface ConsoleConnectorOptions {
 	 */
 	readonly inspection?: boolean;
 	readonly audit?: ConsoleAuditOptions;
+	/**
+	 * Advertise `audit.read` and answer `audit.list`. Off unless set. Independent of `audit` (the
+	 * outbox copies) and of `authorizeAdministration`. Needs the Sharing instance that
+	 * `createSharing` or `createVersionedSharing` returned, with a first-party SQL adapter for every
+	 * resource type; otherwise construction throws.
+	 */
+	readonly auditRead?: ConsoleAuditReadOptions;
 	readonly enableDecisionEvents?: boolean;
 	/**
 	 * The guardrail set this application runs, from `createConsoleGuardrails()` over the same
@@ -286,6 +334,59 @@ export interface ResolvedOptions extends ConsoleConnectorOptions {
 	 */
 	readonly stateSql: ConnectorSqlInternals | undefined;
 	readonly auditSettings?: { batchSize: number; leaseMs: number; pollMs: number };
+	/** The validated `auditRead`. Only this turns `audit.list` on; `auditRead` is not read again. */
+	readonly auditReadSettings:
+		| {
+				/** The callback as captured at construction. `audit-read.ts` bounds every call. */
+				readonly authorize: (request: ConsoleAuditReadRequest) => unknown;
+				/** The caller's own `isTenantEnabled`, not the bounded wrapper, so each call has one timer. */
+				readonly isTenantEnabled: (tenantId: string) => unknown;
+				readonly maxLookbackMs: number | undefined;
+				/** By resource type. Never empty. */
+				readonly readers: ReadonlyMap<string, SharingAuditReader>;
+				/** A frozen copy of the console principal's type and ID. */
+				readonly principal: Readonly<{ type: string; id: string }>;
+		  }
+		| undefined;
+}
+
+const AUDIT_READ_KEYS: readonly PropertyKey[] = ["authorize", "maxLookbackMs"];
+
+/**
+ * Check `auditRead` and find the reader of every resource type. An unknown key is refused: a
+ * misspelled `maxLookbackMs` would be a limit that is silently not applied. An accessor is refused
+ * because it could answer differently on a later read.
+ */
+function resolveAuditRead(options: ConsoleConnectorOptions): ResolvedOptions["auditReadSettings"] {
+	const auditRead: unknown = options.auditRead;
+	if (auditRead === undefined) return undefined;
+	const invalid = () => new TypeError("Invalid auditRead options");
+	if (auditRead === null || typeof auditRead !== "object") throw invalid();
+	const prototype: unknown = Object.getPrototypeOf(auditRead);
+	if (prototype !== Object.prototype && prototype !== null) throw invalid();
+	const values = new Map<PropertyKey, unknown>();
+	for (const key of Reflect.ownKeys(auditRead)) {
+		const property = Object.getOwnPropertyDescriptor(auditRead, key);
+		if (!AUDIT_READ_KEYS.includes(key) || !property || !("value" in property)) throw invalid();
+		values.set(key, property.value);
+	}
+	const authorize = values.get("authorize");
+	if (typeof authorize !== "function") throw new TypeError("Invalid auditRead authorize");
+	const lookback = values.get("maxLookbackMs");
+	const { type, id } = options.consolePrincipal;
+	if (typeof type !== "string" || typeof id !== "string" || !ID.test(type) || !ID.test(id))
+		throw new TypeError("Invalid console principal");
+	return Object.freeze({
+		authorize: authorize as (request: ConsoleAuditReadRequest) => unknown,
+		isTenantEnabled: options.isTenantEnabled,
+		// Without a fallback, so that `null` is refused instead of meaning some limit.
+		maxLookbackMs:
+			lookback === undefined
+				? undefined
+				: integer(lookback, Number.NaN, 1_000, Number.MAX_SAFE_INTEGER, "audit lookback"),
+		readers: auditReaders(options.sharing),
+		principal: Object.freeze({ type, id }),
+	});
 }
 
 /** Every option is checked once, before any connection; a malformed value throws. */
@@ -361,6 +462,7 @@ export function resolveOptions(options: ConsoleConnectorOptions): ResolvedOption
 			))
 	)
 		throw new TypeError("Invalid audit options");
+	const auditReadSettings = resolveAuditRead(options);
 	const instanceId = options.instanceId ?? `rbc_${crypto.randomUUID().replaceAll("-", "")}`;
 	if (typeof instanceId !== "string" || !ID.test(instanceId))
 		throw new TypeError("Invalid instance ID");
@@ -432,5 +534,7 @@ export function resolveOptions(options: ConsoleConnectorOptions): ResolvedOption
 					},
 				}
 			: {}),
+		// Always written, after the spread: a property of that name on the caller's object is nothing.
+		auditReadSettings,
 	};
 }

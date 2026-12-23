@@ -26,6 +26,8 @@ export type {
 export type {
 	ConsoleAdministrationRequest,
 	ConsoleAuditOptions,
+	ConsoleAuditReadOptions,
+	ConsoleAuditReadRequest,
 	ConsoleConnectorOptions,
 	ConsoleDelegatedGrants,
 	ConsoleDirectory,
