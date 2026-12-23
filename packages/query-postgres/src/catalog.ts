@@ -1,5 +1,4 @@
-import { createHash } from "node:crypto";
-import type { Pool, PoolClient } from "pg";
+import type { PoolClient } from "pg";
 import { keyValue } from "./codecs.js";
 import { relationshipTables } from "./relationships.js";
 import { configs, searchEvidence } from "./search-evidence.js";
@@ -96,38 +95,6 @@ WITH RECURSIVE occupied(prefix) AS MATERIALIZED (
 SELECT current_setting('server_version_num'),current_setting('server_encoding'),current_setting('client_encoding'),
  current_user,encode(timestamptz_send(transaction_timestamp()),'hex'),kind,v::text,count(*) OVER ()::text,(SELECT oid::text FROM pg_roles WHERE rolname=current_user)
 FROM evidence CROSS JOIN settings WHERE tenant_setting IS NOT DISTINCT FROM $3::text`;
-
-// Private experiment, unreachable from the package entry point. A name covers one
-// of the two fixed SQL texts above and nothing else, so it cannot carry a tenant,
-// a role, a value or an identifier.
-const statementNames = new Map(
-	[sql(false), sql(true)].map((text) => [
-		text,
-		`rb_catalog_v1_${createHash("sha256").update(text, "utf8").digest("hex").slice(0, 32)}`,
-	]),
-);
-
-export interface CatalogSession {
-	readonly driver: string;
-	readonly model: "dedicated" | "session-affine" | "transaction" | "unknown";
-	readonly reset: "none" | "unverified";
-	readonly statementNames: "controlled" | "unmanaged";
-}
-const sessions = new WeakMap<Pool, CatalogSession>();
-export function qualifyCatalogSession(pool: Pool, session: CatalogSession) {
-	sessions.set(pool, Object.freeze({ ...session }));
-}
-// Every condition has to be stated and match. Anything else keeps the unnamed query.
-export function preparesCatalog(pool: Pool, major: number) {
-	const session = sessions.get(pool);
-	return (
-		major === 18 &&
-		session?.driver === "8.23.1" &&
-		(session.model === "dedicated" || session.model === "session-affine") &&
-		session.reset === "none" &&
-		session.statementNames === "controlled"
-	);
-}
 
 function catalogQuery(registry: Registry, tenant?: string) {
 	const names = configs(registry);
@@ -323,12 +290,9 @@ export async function fetchCatalog(
 	registry: Registry,
 	previous?: { readonly activeRls: boolean },
 	authenticatedTenant?: string,
-	prepared = false,
 ) {
 	const tenant = previous?.activeRls
 		? keyValue(registry.source.tenant.codec as KeyCodec, authenticatedTenant, "REQUEST_INVALID")
 		: undefined;
-	const query = catalogQuery(registry, tenant);
-	const name = prepared && previous ? statementNames.get(query.text) : undefined;
-	return (await client.query<unknown[]>(name ? { ...query, name } : query)).rows;
+	return (await client.query<unknown[]>(catalogQuery(registry, tenant))).rows;
 }

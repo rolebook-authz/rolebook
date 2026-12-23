@@ -34,6 +34,7 @@ jobs:
       sdk_rust: ${{ steps.scope.outputs.sdk_rust }}
       decision_service: ${{ steps.scope.outputs.decision_service }}
       experiment_175: ${{ steps.scope.outputs.experiment_175 }}
+      experiment_206: ${{ steps.scope.outputs.experiment_206 }}
       postgres: ${{ steps.scope.outputs.postgres }}
       full: ${{ steps.scope.outputs.full }}
       code: ${{ steps.scope.outputs.code }}
@@ -441,6 +442,49 @@ jobs:
       run: bun .github/scripts/runtime-check-cli.ts install floor
     - name: Reproduce the experiment
       run: bun experiments/rolebook-175/reproduce.ts
+  # Applies the unpublished ROLEBOOK-206 patch to a temporary copy of the checkout and runs its suite
+  # there on PostgreSQL. Selected by experiments, query-postgres and the packages it builds on.
+  experiment-206:
+    name: Reproduce ROLEBOOK-206 experiment
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    needs:
+    - affected
+    if: ${{ needs.affected.outputs.experiment_206 == 'true' }}
+    services:
+      postgres:
+        # 18-alpine pinned by digest (2026-10-26), like the actions above.
+        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        env:
+          POSTGRES_DB: rolebook
+          POSTGRES_USER: rolebook_bootstrap
+          POSTGRES_PASSWORD: rolebook-bootstrap
+        options: --tmpfs /var/lib/postgresql:rw,size=2g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
+        ports:
+        - 5432
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Provision restricted PostgreSQL contract roles
+      env:
+        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+      run: |
+        sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT"
+        {
+          echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_QUERY_READER_URL=postgresql://rolebook_query_reader:rolebook-query-reader@127.0.0.1:${POSTGRES_PORT}/rolebook"
+          echo "ROLEBOOK_POSTGRES_SETUP_URL=postgresql://rolebook_fixture_setup:rolebook-fixture-setup@127.0.0.1:${POSTGRES_PORT}/rolebook"
+        } >> "$GITHUB_ENV"
+    - name: Reproduce the experiment
+      run: bun experiments/rolebook-206/reproduce.ts
   verify:
     name: Verify package
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -453,6 +497,7 @@ jobs:
     - verify-workspaces
     - decision-service-container
     - experiment-175
+    - experiment-206
     if: ${{ always() }}
     steps:
     - name: Verify package results
@@ -469,14 +514,16 @@ jobs:
         CONTAINER_RESULT: ${{ needs.decision-service-container.result }}
         EXPERIMENT_175: ${{ needs.affected.outputs.experiment_175 }}
         EXPERIMENT_RESULT: ${{ needs.experiment-175.result }}
+        EXPERIMENT_206: ${{ needs.affected.outputs.experiment_206 }}
+        EXPERIMENT_206_RESULT: ${{ needs.experiment-206.result }}
       run: |
         set -eu
         test "$AFFECTED_RESULT" = success
-        for flag in "$FULL" "$G6" "$G15" "$DECISION_SERVICE" "$EXPERIMENT_175"; do
+        for flag in "$FULL" "$G6" "$G15" "$DECISION_SERVICE" "$EXPERIMENT_175" "$EXPERIMENT_206"; do
           case "$flag" in
             true|false) ;;
             *)
-              echo "Invalid affected boolean output: full='$FULL' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE' experiment_175='$EXPERIMENT_175'" >&2
+              echo "Invalid affected boolean output: full='$FULL' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE' experiment_175='$EXPERIMENT_175' experiment_206='$EXPERIMENT_206'" >&2
               exit 1
               ;;
           esac
@@ -485,11 +532,17 @@ jobs:
           test "$G6" = true
           test "$DECISION_SERVICE" = true
           test "$EXPERIMENT_175" = true
+          test "$EXPERIMENT_206" = true
         fi
         if [ "$EXPERIMENT_175" = true ]; then
           test "$EXPERIMENT_RESULT" = success
         else
           test "$EXPERIMENT_RESULT" = skipped
+        fi
+        if [ "$EXPERIMENT_206" = true ]; then
+          test "$EXPERIMENT_206_RESULT" = success
+        else
+          test "$EXPERIMENT_206_RESULT" = skipped
         fi
         if [ "$DECISION_SERVICE" = true ]; then
           test "$G15" = true
@@ -947,6 +1000,7 @@ jobs:
     - verify-workspaces
     - decision-service-container
     - experiment-175
+    - experiment-206
     - verify
     - sdk-python
     - sdk-go

@@ -373,13 +373,15 @@ test("committed Verify package aggregator script fails closed on missing, incons
 	const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 	const workflowText = readFileSync(join(repoRoot, ".github/workflows/ci.yml"), "utf8");
 	const script = extractVerifyAggregatorScript(workflowText);
-	// The experiment job is consistent unless a case overrides it, so each case fails for its own reason.
+	// The experiment jobs are consistent unless a case overrides one, so each case fails for its own reason.
 	const runScript = (env) =>
 		spawnSync("sh", ["-c", script], {
 			env: {
 				PATH: process.env.PATH ?? "/usr/bin:/bin",
 				EXPERIMENT_175: env.FULL === "true" ? "true" : "false",
 				EXPERIMENT_RESULT: env.FULL === "true" ? "success" : "skipped",
+				EXPERIMENT_206: env.FULL === "true" ? "true" : "false",
+				EXPERIMENT_206_RESULT: env.FULL === "true" ? "success" : "skipped",
 				...env,
 			},
 			encoding: "utf8",
@@ -733,11 +735,12 @@ test("committed Verify package aggregator script fails closed on missing, incons
 		[fullRun, "true", "success", true],
 		[fullRun, "false", "skipped", false],
 	]) {
-		const res = runScript({ ...base, EXPERIMENT_175: selected, EXPERIMENT_RESULT: result });
-		assert.equal(
-			res.status === 0,
-			passes,
-			`full=${base.FULL} experiment_175='${selected}' ${result}`,
-		);
+		for (const [flag, outcome] of [
+			["EXPERIMENT_175", "EXPERIMENT_RESULT"],
+			["EXPERIMENT_206", "EXPERIMENT_206_RESULT"],
+		]) {
+			const res = runScript({ ...base, [flag]: selected, [outcome]: result });
+			assert.equal(res.status === 0, passes, `full=${base.FULL} ${flag}='${selected}' ${result}`);
+		}
 	}
 });
