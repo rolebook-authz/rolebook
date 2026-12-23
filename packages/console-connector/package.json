@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/console-connector",
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"description": "Connect Rolebook Sharing to Rolebook Console over an outbound connection and verify signed commands before applying them in your app.",
 	"keywords": [
 		"rolebook",
