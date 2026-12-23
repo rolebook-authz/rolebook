@@ -313,6 +313,49 @@ describe("the auditRead option", () => {
 			);
 	});
 
+	test.each([
+		["nothing", 0],
+		["nine keys", 9],
+		["another key", 1],
+	])("takes signing keys by index when the iterator yields %s", async (_, count) => {
+		const [good] = base.signingKeys as [ConsoleConnectorOptions["signingKeys"][number]];
+		const others = await Promise.all(Array.from({ length: 9 }, () => generateSigningKeyPair()));
+		const signingKeys = Object.assign([good], {
+			*[Symbol.iterator]() {
+				yield* others.slice(0, count);
+			},
+		});
+		expect(resolveOptions({ ...base, signingKeys }).signingKeys).toEqual([
+			{ kid: good.kid, publicKey: good.publicKey },
+		]);
+	});
+
+	test("refuses a signing key that is not an object", () => {
+		const [good] = base.signingKeys as [ConsoleConnectorOptions["signingKeys"][number]];
+		const callable = Object.assign(() => {}, { kid: good.kid, publicKey: good.publicKey });
+		expect(() => resolveOptions({ ...base, signingKeys: [callable] })).toThrow(
+			new TypeError("Invalid signing keys"),
+		);
+	});
+
+	test("stops at the first invalid signing key", () => {
+		const throwing = {
+			get kid(): string {
+				throw new Error("later getter");
+			},
+		};
+		const signingKeys = [null, throwing] as unknown as ConsoleConnectorOptions["signingKeys"];
+		expect(() => resolveOptions({ ...base, signingKeys })).toThrow(
+			new TypeError("Invalid signing keys"),
+		);
+	});
+
+	test("refuses a hole in the signing keys", () => {
+		expect(() => resolveOptions({ ...base, signingKeys: Array(1) })).toThrow(
+			new TypeError("Invalid signing keys"),
+		);
+	});
+
 	test("asks the same tenant gate as every other command", async () => {
 		for (const enabled of [1, 2, 3, 4]) {
 			const { options } = counted({

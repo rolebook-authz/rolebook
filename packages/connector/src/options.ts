@@ -453,13 +453,19 @@ export function resolveOptions(input: ConsoleConnectorOptions): ResolvedOptions 
 	if (typeof options.serviceKey !== "string" || !/^\S{1,4096}$/.test(options.serviceKey))
 		throw new TypeError("Invalid service key");
 	const given: unknown = options.signingKeys;
-	if (!Array.isArray(given) || given.length < 1 || given.length > 8)
+	if (!Array.isArray(given)) throw new TypeError("Invalid signing keys");
+	const count = given.length;
+	if (!Number.isInteger(count) || count < 1 || count > 8)
 		throw new TypeError("Invalid signing keys");
-	// Copied before the check, so that the keys that verify commands are the keys that were checked.
-	const keys = Array.from(given, (key: Partial<SigningPublicKey> | null | undefined) =>
-		Object.freeze({ kid: key?.kid, publicKey: key?.publicKey }),
-	);
-	if (!keys.every(validSigningKey)) throw new TypeError("Invalid signing keys");
+	const keys: SigningPublicKey[] = [];
+	for (let index = 0; index < count; index++) {
+		const entry: unknown = given[index];
+		if (!entry || typeof entry !== "object") throw new TypeError("Invalid signing keys");
+		const { kid, publicKey } = entry as Partial<SigningPublicKey>;
+		const copy = Object.freeze({ kid, publicKey });
+		if (!validSigningKey(copy)) throw new TypeError("Invalid signing keys");
+		keys.push(copy);
+	}
 	if (new Set(keys.map((key) => key.kid)).size !== keys.length)
 		throw new TypeError("Duplicate signing key");
 	if (!sharing || typeof sharing.forTenant !== "function") throw new TypeError("Invalid sharing");
