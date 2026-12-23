@@ -396,10 +396,12 @@ export async function live(
 	{ repo, checks }: Pick<Target, "repo" | "checks">,
 	number?: number,
 	deadline = Number.POSITIVE_INFINITY,
+	observe?: (read: QueueRead | null) => void,
 ): Promise<Live> {
 	const clock = Math.min(deadline, system.now() + minute);
 	for (;;) {
 		const read = queue(repo, number, clock);
+		observe?.(read);
 		const open = number === undefined || read?.pullRequest?.state === "OPEN";
 		const found = checks.length && open ? rules(repo, clock) : undefined;
 		const problem = unclear(read, repo, number !== undefined, found);
@@ -437,6 +439,12 @@ export function assertHeld(repo: string, record: string, pair: string) {
 		throw new Error(`The release tag is not created yet. ${fixes.join(" ")}\nThen resume.`);
 }
 
+type ReconcileState = {
+	seen: Set<string>;
+	unanchored: Set<string>;
+	after: number;
+};
+
 type Proposal = {
 	dir: string;
 	target: Target;
@@ -452,6 +460,7 @@ type Proposal = {
 	pair: string;
 	// The pull request ID, pinned on first sight.
 	id?: string;
+	evidence: ReconcileState;
 	said: Set<string>;
 };
 function sayOnce({ said }: Proposal, text: string) {
@@ -687,7 +696,7 @@ function blocker(p: Proposal, now: Live, pr: QueuePull, deadline: number): Block
 async function mergeThroughQueue(p: Proposal): Promise<string> {
 	const review = system.now() + reviewTime;
 	while (system.now() < review) {
-		const now = await live(p.target, p.number, review);
+		const now = await live(p.target, p.number, review, (read) => remember(p, read));
 		const pr = identify(p, now.read);
 		// Already merged, or queued by an earlier run or by someone else.
 		if (pr.state !== "OPEN" || pr.mergeQueueEntry)
@@ -715,9 +724,8 @@ async function enqueue(p: Proposal, pr: QueuePull) {
 	let cause: unknown;
 	// The entry this call created. Unknown after an unclear answer, so any entry must be adopted.
 	let submitted: string | undefined;
-	// Any entry ID returned, even without a valid timestamp, so removal checks still see it.
-	let entryId: string | undefined;
-	let since = pr.timelineItems.nodes[0]?.createdAt;
+	const priorEvent = pr.timelineItems.nodes[0]?.createdAt;
+	if (isTime(priorEvent)) p.evidence.after = Math.max(p.evidence.after, Date.parse(priorEvent));
 	try {
 		const answer = JSON.parse(
 			queueMutation(
@@ -728,9 +736,9 @@ async function enqueue(p: Proposal, pr: QueuePull) {
 			),
 		);
 		const entry = answer?.data?.enqueuePullRequest?.mergeQueueEntry;
-		if (isText(entry?.id)) entryId = entry.id;
-		if (isTime(entry?.enqueuedAt)) since = entry.enqueuedAt;
-		if (entryId && isTime(entry?.enqueuedAt)) submitted = entryId;
+		if (isText(entry?.id) || isTime(entry?.enqueuedAt))
+			recordEntry(entry.id, entry.enqueuedAt, p.evidence);
+		if (isText(entry?.id) && isTime(entry?.enqueuedAt)) submitted = entry.id;
 		else cause = new Error("GitHub did not return the queue entry");
 	} catch (error) {
 		// An empty or cut off response is as unclear as a lost one.
@@ -738,16 +746,11 @@ async function enqueue(p: Proposal, pr: QueuePull) {
 		cause = error;
 	}
 	const clock = system.now() + queueTime;
-	const outcome = await reconcile(p, since, { cause, entryId });
+	const outcome = await reconcile(p, { cause });
 	return "queued" in outcome ? watch(p, outcome.queued, submitted, clock) : finish(p, outcome);
 }
 
 type Outcome = { merged: string } | { removed: string } | { queued: Live };
-type ReconcileState = {
-	seen: Set<string>;
-	unanchored: Set<string>;
-	after: number;
-};
 
 function recordEntry(id: unknown, enqueuedAt: unknown, state: ReconcileState) {
 	const hasId = isText(id);
@@ -761,9 +764,24 @@ function recordEntry(id: unknown, enqueuedAt: unknown, state: ReconcileState) {
 
 // Records every valid entry ID and removal-event lower bound seen for this proposal, even on reads
 // that are too inconsistent to establish an outcome. Strictly monotonic and fail-closed.
-function remember(p: Proposal, read: QueueRead | null, state: ReconcileState) {
+function remember(p: Proposal, read: QueueRead | null) {
 	if (read?.nameWithOwner !== p.target.repo) return;
+	const state = p.evidence;
 	let queued = false;
+	const pr = read.pullRequest;
+	const ownPr =
+		pr &&
+		(p.id === undefined || pr.id === p.id) &&
+		pr.url === p.url &&
+		pr.repository?.nameWithOwner === p.target.repo &&
+		pr.isCrossRepository === false &&
+		pr.headRefOid === p.commit
+			? pr
+			: undefined;
+	if (ownPr?.mergeQueueEntry) {
+		queued = true;
+		recordEntry(ownPr.mergeQueueEntry.id, ownPr.mergeQueueEntry.enqueuedAt, state);
+	}
 	const nodes = read.mergeQueue?.entries?.nodes;
 	if (Array.isArray(nodes)) {
 		for (const node of nodes) {
@@ -776,29 +794,17 @@ function remember(p: Proposal, read: QueueRead | null, state: ReconcileState) {
 			recordEntry(node.id, node.enqueuedAt, state);
 		}
 	}
-	const pr = read.pullRequest;
-	if (
-		pr &&
-		(p.id === undefined || pr.id === p.id) &&
-		pr.url === p.url &&
-		pr.repository?.nameWithOwner === p.target.repo &&
-		pr.isCrossRepository === false &&
-		pr.headRefOid === p.commit
-	) {
-		if (pr.mergeQueueEntry) {
-			queued = true;
-			recordEntry(pr.mergeQueueEntry.id, pr.mergeQueueEntry.enqueuedAt, state);
-		}
-		const event = Array.isArray(pr.timelineItems?.nodes) ? pr.timelineItems.nodes[0] : undefined;
-		if (queued && isTime(event?.createdAt))
-			state.after = Math.max(state.after, Date.parse(event.createdAt));
-	}
+	const event = Array.isArray(ownPr?.timelineItems?.nodes)
+		? ownPr.timelineItems.nodes[0]
+		: undefined;
+	if (queued && isTime(event?.createdAt))
+		state.after = Math.max(state.after, Date.parse(event.createdAt));
 }
 
 // What one read proves about the record, or undefined. `state.after` is GitHub's time of the
 // latest known entry, or of a removal event already visible before or while it was queued.
 // A missing entry alone proves nothing, and GitHub records `merged` shortly before the merge.
-function outcomeOf({ url }: Proposal, now: Live, state: ReconcileState): Outcome | undefined {
+function outcomeOf({ url, evidence: state }: Proposal, now: Live): Outcome | undefined {
 	const pr = now.read.pullRequest;
 	if (pr?.state === "CLOSED")
 		throw new Error(`${url} was closed without merging. Keep the hold and review it.`);
@@ -822,26 +828,19 @@ function outcomeOf({ url }: Proposal, now: Live, state: ReconcileState): Outcome
 // A rate limit outlasts that minute, so it ends the reads at once.
 async function reconcile(
 	p: Proposal,
-	since: string | undefined,
 	options: {
 		first?: Live;
 		cause?: unknown;
 		leaving?: boolean;
-		entryId?: string | undefined;
 	} = {},
 ): Promise<Outcome> {
 	const { repo } = p.target;
 	const clock = system.now() + minute;
 	let { first: now, cause } = options;
-	const state: ReconcileState = {
-		seen: new Set(options.entryId ? [options.entryId] : []),
-		unanchored: new Set(),
-		after: since === undefined ? Number.NEGATIVE_INFINITY : Date.parse(since),
-	};
 	do {
 		try {
 			const read = now?.read ?? queue(repo, p.number, clock);
-			remember(p, read, state);
+			remember(p, read);
 			const problem = unclear(read, repo, true);
 			if (!read || problem) throw new Error(problem);
 			now ??= { mode: read.mergeQueue ? "queue" : "direct", read, rules: undefined };
@@ -852,7 +851,7 @@ async function reconcile(
 		if (now) {
 			const pr = identify(p, now.read);
 			if (pr.state === "OPEN" && !pr.mergeQueueEntry) assertUnarmed(p, pr, true);
-			const outcome = outcomeOf(p, now, state);
+			const outcome = outcomeOf(p, now);
 			if (outcome && !(options.leaving && "queued" in outcome)) return outcome;
 		}
 		now = undefined;
@@ -884,7 +883,7 @@ function misplaced({ base, commit, tree }: Proposal, entry: Entry, verified?: st
 	return group.tree.oid === tree ? undefined : `the queue commit ${group.oid} has other content`;
 }
 
-async function remove(p: Proposal, id: string, entry: Entry, why: string) {
+async function remove(p: Proposal, id: string, why: string) {
 	console.log(`Removing ${p.url} from the merge queue: ${why}`);
 	let cause: unknown;
 	try {
@@ -892,7 +891,7 @@ async function remove(p: Proposal, id: string, entry: Entry, why: string) {
 	} catch (error) {
 		cause = error;
 	}
-	const outcome = await reconcile(p, entry.enqueuedAt, { cause, leaving: true, entryId: entry.id });
+	const outcome = await reconcile(p, { cause, leaving: true });
 	if ("merged" in outcome) return landed(p, outcome.merged);
 	throw new Error(
 		`Removed ${p.url} from the merge queue: ${why}. Keep the hold, fix the cause and resume.`,
@@ -931,16 +930,13 @@ async function watch(
 		const pr = identify(p, now.read);
 		const entry = pr.mergeQueueEntry;
 		if (pr.state !== "OPEN" || !entry) {
-			const outcome = await reconcile(p, pinned?.enqueuedAt, {
-				first: now,
-				entryId: pinned?.id ?? submitted,
-			});
+			const outcome = await reconcile(p, { first: now });
 			if (!("queued" in outcome)) return finish(p, outcome);
 			now = outcome.queued;
 			continue;
 		}
 		const why = misplaced(p, entry, verified);
-		if (why) return remove(p, pr.id, entry, why);
+		if (why) return remove(p, pr.id, why);
 		verified = entry.headCommit?.oid;
 		assertUnarmed(p, pr);
 		if (entry.id !== pinned?.id) {
@@ -950,7 +946,7 @@ async function watch(
 				if (blocked?.moved) {
 					// The record itself may have moved `main` since it was read.
 					const cause = new Error(blocked.reason);
-					const outcome = await reconcile(p, entry.enqueuedAt, { cause, entryId: entry.id });
+					const outcome = await reconcile(p, { cause });
 					if (!("queued" in outcome)) return finish(p, outcome);
 				}
 				if (blocked)
@@ -975,7 +971,9 @@ async function watch(
 			sayOnce(p, `${holdVariable} changed. Run ${holdCommand(target.repo, p.pair)}`);
 		await system.delay(Math.min(20 * second, Math.max(0, clock - system.now())));
 		// Fails with `stillQueued` once the clock has ended.
-		now = await known(() => live({ repo: target.repo, checks: [] }, p.number, clock));
+		now = await known(() =>
+			live({ repo: target.repo, checks: [] }, p.number, clock, (read) => remember(p, read)),
+		);
 	}
 }
 
@@ -1046,6 +1044,7 @@ export async function propose(
 		url,
 		number: Number(url.split("/").at(-1)),
 		pair: `record:${base}:${commit}`,
+		evidence: { seen: new Set(), unanchored: new Set(), after: Number.NEGATIVE_INFINITY },
 		said: new Set(),
 	};
 	if (target.mode === "direct") return mergeDirectly(proposal);
