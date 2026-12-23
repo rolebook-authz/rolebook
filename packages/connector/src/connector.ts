@@ -268,15 +268,17 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		primary = false;
 		pending?.finish(new Error("Decision session ended"));
 	}
-	function send(frame: Frame, target: WebSocket | undefined = socket): boolean {
-		if (target?.readyState !== options.WebSocket.OPEN) return false;
+	function send(frame: Frame, target: WebSocket | undefined): boolean {
+		if (!target || !usable(target)) return false;
 		target.send(JSON.stringify(frame));
 		return true;
 	}
 
 	/**
 	 * Whether `target` is the current connection and can still carry a frame. A connection being
-	 * closed stays current until its `close` event, but takes no more frames.
+	 * closed stays current until its `close` event, but takes no more frames. `send` depends on this:
+	 * a connection that is no longer the current one gets nothing, whatever its class reports as its
+	 * state.
 	 */
 	function usable(target: WebSocket) {
 		return socket === target && target.readyState === options.WebSocket.OPEN;

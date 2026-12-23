@@ -1,11 +1,12 @@
 /** Reconnect backoff, the bound on unanswered commands, and an invalid clock. */
-import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
 import {
 	generateSigningKeyPair,
 	MAX_FRAME_BYTES,
 	signEnvelope,
 } from "@rolebook/connector-protocol";
 import { FakeCloud } from "@rolebook/connector-protocol/testing";
+import { createDecisionEvent } from "@rolebook/core";
 import { GUARDRAILS_KEY, guardrailsHash, storedGuardrails } from "../src/guardrails.js";
 import {
 	type ConnectorStateStore,
@@ -34,6 +35,10 @@ class ScriptedSocket extends EventTarget {
 	static readonly OPEN = 1;
 	static readonly made: ScriptedSocket[] = [];
 	readyState = 0;
+	/** Whether the connector called `close()`. */
+	closed = false;
+	/** Whether the connection is over, whatever `readyState` says. */
+	ended = false;
 	readonly sent: string[] = [];
 	constructor(readonly url: string) {
 		super();
@@ -51,7 +56,17 @@ class ScriptedSocket extends EventTarget {
 		this.dispatchEvent(new Event("error"));
 		this.dispatchEvent(Object.assign(new Event("close"), { code: 1006 }));
 	}
+	/** The connection closes from the other side. */
+	drop(code: number) {
+		this.readyState = 3;
+		this.over(code);
+	}
+	protected over(code: number) {
+		this.ended = true;
+		this.dispatchEvent(Object.assign(new Event("close"), { code }));
+	}
 	close(code = 1000) {
+		this.closed = true;
 		if (this.readyState === 3) return;
 		this.readyState = 3;
 		this.dispatchEvent(Object.assign(new Event("close"), { code }));
@@ -61,13 +76,19 @@ class ScriptedSocket extends EventTarget {
 /** Like a real socket, it stays CLOSING until a later `close` event. */
 class ClosingSocket extends ScriptedSocket {
 	override close() {
+		this.closed = true;
 		if (this.readyState < 2) this.readyState = 2;
 	}
 }
 
-/** A host's own class whose state changes only some time after `close()`. */
+/** A host's own class whose state still reads as open after `close()` or the `close` event. */
 class DelayedSocket extends ScriptedSocket {
-	override close() {}
+	override close() {
+		this.closed = true;
+	}
+	override drop(code: number) {
+		this.over(code);
+	}
 }
 
 async function keys() {
@@ -290,6 +311,7 @@ describe("a host callback or an old connection never disturbs the current run", 
 			"disconnected",
 			"halted",
 			"command",
+			"audit",
 			"frame_rejected",
 		] as const)
 			own.events.on(type, (event) => events.push(event));
@@ -334,7 +356,7 @@ describe("a host callback or an old connection never disturbs the current run", 
 	const receive = (socket: ScriptedSocket, data: string) =>
 		socket.dispatchEvent(Object.assign(new Event("message"), { data }));
 	/** The console accepts the connection. */
-	const accepted = (socket: ScriptedSocket, primary = false) =>
+	const accepted = (socket: ScriptedSocket, primary = false, decisionEvents = false) =>
 		receive(
 			socket,
 			JSON.stringify({
@@ -346,6 +368,7 @@ describe("a host callback or an old connection never disturbs the current run", 
 				primary,
 				desiredPolicy: null,
 				signingKeys: [],
+				...(decisionEvents ? { decisionEvents } : {}),
 			}),
 		);
 	const grant = { kind: "grantRole", resource: PROJECT, subject: PRIYA, role: "viewer" };
@@ -655,158 +678,6 @@ describe("a host callback or an old connection never disturbs the current run", 
 					expect(events).toEqual([...reported]);
 				});
 
-	describe("a hello asks the host nothing more once its connection has ended", () => {
-		/** Every host call of one hello, in order. Asynchronous ones can be held. */
-		const CALLS = [
-			"clock",
-			"read policy",
-			"highestCommittedSeq",
-			"read guardrails",
-			"compile",
-			"refresh",
-			"list",
-			`gate ${TENANT}`,
-			`roles ${TENANT}`,
-			"gate tnt_two",
-			"roles tnt_two",
-			`gate ${TENANT}`,
-			"gate tnt_two",
-			"clock",
-		];
-		const SYNCHRONOUS = ["clock", "compile"];
-
-		/** Connects with every host call logged; `at` runs on the call with that index. */
-		async function logged(
-			index: number,
-			at: () => void | Promise<void>,
-			socketClass: typeof ScriptedSocket = ScriptedSocket,
-		) {
-			const calls: string[] = [];
-			const call = (name: string) => {
-				calls.push(name);
-				return calls.length - 1 === index ? at() : undefined;
-			};
-			const real = createMemoryConnectorStateStore({ environmentId: ENVIRONMENT });
-			const document = { format: "rolebook.guardrails/1", policies: [] };
-			const stored: Record<string, string> = {
-				policy: JSON.stringify({ number: 3, hash: "a".repeat(64), digest: "d1" }),
-				[GUARDRAILS_KEY]: storedGuardrails({
-					number: 1,
-					hash: guardrailsHash(document),
-					document,
-				} as never),
-			};
-			const roles = JSON.stringify({ revision: 2, hash: "b".repeat(64), sharingRevision: "r1" });
-			const state: ConnectorStateStore = {
-				...real,
-				read: async (key) => {
-					await call(`read ${key}`);
-					return stored[key];
-				},
-				highestCommittedSeq: async () => {
-					await call("highestCommittedSeq");
-					return 7;
-				},
-				list: async () => {
-					await call("list");
-					return [
-						[`tenantRoles/${TENANT}`, roles],
-						["tenantRoles/tnt_two", roles],
-					];
-				},
-			};
-			const first = await started({
-				WebSocket: socketClass as unknown as typeof WebSocket,
-				clock: () => {
-					void call("clock");
-					return new Date();
-				},
-				authorizeAdministration: () => true,
-				isTenantEnabled: async (tenantId) => {
-					await call(`gate ${tenantId}`);
-					return true;
-				},
-				guardrails: createConsoleGuardrails({
-					state,
-					compile: () => {
-						void call("compile");
-						return {};
-					},
-				}),
-				sharing: {
-					forTenant: () => ({}) as never,
-					refresh: async () => {
-						await call("refresh");
-						return { digest: "d1" };
-					},
-					customRoles: {
-						list: async ({ tenantId }: { tenantId: string }) => {
-							await call(`roles ${tenantId}`);
-							return { ok: true, revision: "r1", roles: [] };
-						},
-					},
-				} as never,
-				state,
-			});
-			return { first, calls };
-		}
-
-		test("and sends everything it read while the connection stays", async () => {
-			const { first, calls } = await logged(-1, () => undefined);
-			first.open();
-			await settle();
-			expect(calls).toEqual(CALLS);
-			expect(JSON.parse(first.sent[0] as string)).toMatchObject({
-				type: "hello",
-				activePolicy: { number: 3, hash: "a".repeat(64) },
-				activeGuardrails: { number: 1 },
-				highestAppliedSeq: 7,
-				tenantRoles: { [TENANT]: { revision: 2 }, tnt_two: { revision: 2 } },
-			});
-		});
-
-		for (const [index, name] of CALLS.entries()) {
-			test(`when call ${index + 1} (${name}) restarts the connector`, async () => {
-				const { first, calls } = await logged(index, restart);
-				first.open();
-				await settle();
-				expect(calls).toEqual(CALLS.slice(0, index + 1));
-				expect({ sent: first.sent, connecting: connecting(), events }).toEqual({
-					sent: [],
-					connecting: 1,
-					events: [],
-				});
-			});
-			if (SYNCHRONOUS.includes(name)) continue;
-			for (const end of ["is replaced", "begins to close"] as const)
-				test(`when the connection ${end} during call ${index + 1} (${name})`, async () => {
-					let release: () => void = () => undefined;
-					const gate = new Promise<void>((resolve) => {
-						release = resolve;
-					});
-					const { first, calls } = await logged(
-						index,
-						() => gate,
-						end === "is replaced" ? ScriptedSocket : ClosingSocket,
-					);
-					first.open();
-					await settle();
-					if (end === "is replaced") {
-						first.fail();
-						jest.advanceTimersByTime(1);
-					} else receive(first, "{}");
-					calls.length = 0;
-					release();
-					await settle();
-					expect({ calls, sent: first.sent, connecting: connecting() }).toEqual({
-						calls: [],
-						sent: [],
-						connecting: end === "is replaced" ? 1 : 0,
-					});
-				});
-		}
-	});
-
 	for (const [ended, socketClass, end] of ENDS)
 		test(`a stored result whose connection ${ended} during its tenant check reads no clock`, async () => {
 			const { key, signingKeys } = await keys();
@@ -983,6 +854,20 @@ describe("a host callback or an old connection never disturbs the current run", 
 		expect({ events, connecting: connecting() }).toEqual({ events: [], connecting: 1 });
 	});
 
+	test("a hello is not sent on the old socket when its last clock read restarts the connector", async () => {
+		const first = await started({
+			clock,
+			WebSocket: DelayedSocket as unknown as typeof WebSocket,
+		});
+		first.open();
+		// The next read is the one for the hello frame itself.
+		react = restart;
+		await settle();
+		expect(react).toBeUndefined();
+		expect({ state: first.readyState, sent: first.sent }).toEqual({ state: 1, sent: [] });
+		expect(ScriptedSocket.made).toHaveLength(2);
+	});
+
 	test("a disconnected listener that starts again on a terminal close still gets halted, and its run keeps sweeping", async () => {
 		const first = await started();
 		connector?.events.on("disconnected", () => void connector?.start().catch(() => undefined));
@@ -1156,6 +1041,45 @@ describe("a host callback or an old connection never disturbs the current run", 
 			expect(jest.getTimerCount()).toBe(1);
 		});
 
+		test("is not sent on the old socket after stop() and start(), though it still reads as open", async () => {
+			const { first, release } = await inviting({
+				WebSocket: DelayedSocket as unknown as typeof WebSocket,
+			});
+			const stopping = connector?.stop();
+			void connector?.start().catch(() => undefined);
+			release();
+			await stopping;
+			expect(first.readyState).toBe(1);
+			expect(sentTypes(first)).toEqual(["hello", "command.ack"]);
+			// The new run's sweep interval, and no token deadline.
+			expect(jest.getTimerCount()).toBe(1);
+		});
+
+		test("is not redelivered on the old socket when the last clock read restarts the connector", async () => {
+			let left = Number.POSITIVE_INFINITY;
+			const { first, release, invitation } = await inviting({
+				WebSocket: DelayedSocket as unknown as typeof WebSocket,
+				clock: () => {
+					if (--left === 0) restart();
+					return new Date();
+				},
+			});
+			first.drop(1006);
+			release();
+			await settle();
+			jest.advanceTimersByTime(1);
+			const second = await reopened();
+			// The signature check, the duplicate check, the choice of the result, then its delivery.
+			left = 4;
+			receive(second, invitation);
+			await turns(() => left <= 0);
+			await settle();
+			expect(second.readyState).toBe(1);
+			expect(sentTypes(second)).toEqual(["hello"]);
+			expect(ScriptedSocket.made).toHaveLength(3);
+			expect(jest.getTimerCount()).toBe(1);
+		});
+
 		test("is not kept after a terminal close", async () => {
 			const { first, release } = await inviting();
 			first.close(4401);
@@ -1189,6 +1113,499 @@ describe("a host callback or an old connection never disturbs the current run", 
 			// Completion, the release check and the token's own deadline each read it.
 			expect(reached).toBeGreaterThanOrEqual(3);
 		});
+	});
+
+	/**
+	 * Every flow is driven once with each host call recorded, and that trace must equal its `calls`.
+	 * Each entry is then interrupted in every way the host or the console can: a host call added
+	 * later fails the trace until it is listed, and listing it creates its cases.
+	 */
+	describe("interrupted at every host call", () => {
+		const SYNCHRONOUS = /^(clock|random|compile|toEvent|forTenant|event )/;
+		type Interruption = "stop" | "restart" | "replaced" | "terminal" | "closing";
+		/** What an interruption itself reports, and how many connections it leaves. */
+		const OUTCOME: Record<Interruption, { events: ConsoleConnectorEvent["type"][]; live: number }> =
+			{
+				stop: { events: [], live: 0 },
+				restart: { events: [], live: 1 },
+				replaced: { events: ["disconnected"], live: 1 },
+				terminal: { events: ["disconnected", "halted"], live: 0 },
+				closing: { events: [], live: 0 },
+			};
+
+		let signer: Promise<Awaited<ReturnType<typeof keys>>> | undefined;
+		/** Signature checks under way: the only work here that is not a microtask or a fake timer. */
+		let checking = 0;
+		const spies: { mockRestore(): void }[] = [];
+		beforeEach(() => {
+			checking = 0;
+			for (const name of ["importKey", "verify"] as const) {
+				const real = crypto.subtle[name].bind(crypto.subtle) as (...args: unknown[]) => unknown;
+				const spy = spyOn(crypto.subtle, name) as unknown as {
+					mockImplementation(fn: (...args: unknown[]) => unknown): void;
+					mockRestore(): void;
+				};
+				spy.mockImplementation(async (...args) => {
+					checking++;
+					try {
+						return await real(...args);
+					} finally {
+						checking--;
+					}
+				});
+				spies.push(spy);
+			}
+		});
+		afterEach(() => {
+			for (const spy of spies.splice(0)) spy.mockRestore();
+		});
+		/** Runs until nothing is left to do but wait for the console, the host or a long timer. */
+		async function drain() {
+			for (let ms = 0; ms < 5; ms++) {
+				await settle();
+				while (checking > 0) {
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					await settle();
+				}
+				jest.advanceTimersByTime(1);
+			}
+			await settle();
+		}
+
+		type Host = Awaited<ReturnType<typeof hosted>>;
+		/** A connector all of whose host callbacks are recorded, connecting on `socketClass`. */
+		async function hosted(socketClass: typeof ScriptedSocket) {
+			const { key, signingKeys } = await (signer ??= keys());
+			const calls: string[] = [];
+			const control = {
+				/** Whether calls are recorded: not while a flow is prepared. */
+				recording: () => false,
+				index: -1,
+				act: (): void | Promise<void> => undefined,
+				/** Sharing's answer waits for it. */
+				answer: Promise.resolve(),
+				rows: [] as unknown[],
+			};
+			const call = (name: string) => {
+				if (!control.recording()) return undefined;
+				calls.push(name);
+				if (calls.length - 1 !== control.index) return undefined;
+				control.index = -1;
+				return control.act();
+			};
+			/** Every method of a host object, recorded under its name. */
+			const recorded = <T extends object>(object: T, prefix = ""): T =>
+				Object.fromEntries(
+					Object.entries(object).map(([name, method]) => [
+						name,
+						typeof method !== "function"
+							? method
+							: async (...args: unknown[]) => {
+									await call(prefix + (name === "read" ? `read ${String(args[0])}` : name));
+									return (method as (...args: unknown[]) => unknown)(...args);
+								},
+					]),
+				) as T;
+			const document = { format: "rolebook.guardrails/1", policies: [] };
+			const stored: Record<string, string> = {
+				policy: JSON.stringify({ number: 3, hash: "a".repeat(64), digest: "d1" }),
+				[GUARDRAILS_KEY]: storedGuardrails({
+					number: 1,
+					hash: guardrailsHash(document),
+					document,
+				} as never),
+			};
+			const roles = JSON.stringify({ revision: 2, hash: "b".repeat(64), sharingRevision: "r1" });
+			const state: ConnectorStateStore = recorded({
+				...createMemoryConnectorStateStore({ environmentId: ENVIRONMENT }),
+				read: async (name: string) => stored[name],
+				list: async () =>
+					[
+						[`tenantRoles/${TENANT}`, roles],
+						["tenantRoles/tnt_two", roles],
+					] as const,
+			});
+			await started({
+				signingKeys,
+				WebSocket: socketClass as unknown as typeof WebSocket,
+				state,
+				exportInvitationTokens: true,
+				enableDecisionEvents: true,
+				clock: () => {
+					void call("clock");
+					return new Date();
+				},
+				random: () => {
+					void call("random");
+					return 0.001;
+				},
+				authorizeAdministration: async () => {
+					await call("authorizeAdministration");
+					return true;
+				},
+				isTenantEnabled: async (tenantId) => {
+					await call(`isTenantEnabled ${tenantId}`);
+					return true;
+				},
+				guardrails: createConsoleGuardrails({
+					state,
+					compile: () => {
+						void call("compile");
+						return {};
+					},
+				}),
+				sharing: {
+					forTenant: () => {
+						void call("forTenant");
+						return recorded({
+							execute: async () => {
+								await control.answer;
+								return {
+									ok: true,
+									code: "APPLIED",
+									sharingRevision: "r1",
+									invitation: { id: "inv_1", token: "tok_secret" },
+								};
+							},
+						});
+					},
+					...recorded({ refresh: async () => ({ digest: "d1" }) }),
+					customRoles: recorded(
+						{ list: async () => ({ ok: true, revision: "r1", roles: [] }) },
+						"customRoles.",
+					),
+				} as never,
+				audit: {
+					outbox: recorded(
+						{
+							claim: async () => control.rows.splice(0),
+							acknowledge: async () => true,
+							retry: async () => true,
+							quarantine: async () => true,
+						},
+						"outbox.",
+					) as never,
+					toEvent: (event) => {
+						void call("toEvent");
+						return {
+							id: event.eventId,
+							tenantId: TENANT,
+							resourceType: PROJECT.type,
+							resourceId: PROJECT.id,
+							actor: PRIYA,
+							action: "member.granted",
+							occurredAt: "2026-01-01T00:00:00.000Z",
+						};
+					},
+				},
+			});
+			for (const type of [
+				"connected",
+				"disconnected",
+				"halted",
+				"command",
+				"audit",
+				"frame_rejected",
+			] as const)
+				connector?.events.on(type, () => void call(`event ${type}`));
+			return {
+				calls,
+				control,
+				key,
+				/** The connection made last. */
+				get socket() {
+					return ScriptedSocket.made.at(-1) as ScriptedSocket;
+				},
+				/** The last frame of `type` sent on it. */
+				frame(type: string) {
+					const sent = this.socket.sent.map((data) => JSON.parse(data) as Record<string, unknown>);
+					return sent.findLast((frame) => frame["type"] === type) as Record<string, unknown>;
+				},
+			};
+		}
+
+		async function connected(host: Host, primary = false) {
+			host.socket.open();
+			await drain();
+			accepted(host.socket, primary, true);
+			await drain();
+			expect(sentTypes(host.socket)).toEqual(["hello"]);
+		}
+		const answer = (host: Host, type: string, batch: string) =>
+			receive(
+				host.socket,
+				JSON.stringify({ type, v: 1, batchId: host.frame(batch)["batchId"] as string }),
+			);
+
+		interface Flow {
+			/** Brings the connector to where the flow begins. */
+			prepare(host: Host): Promise<unknown>;
+			/** What the console or the clock does, one after another, until an interruption. */
+			readonly steps: readonly ((host: Host) => unknown)[];
+			/** Until when calls belong to the flow; to its end by default. */
+			recording?(host: Host): boolean;
+			/** Every host call of the flow, in order. */
+			readonly calls: readonly string[];
+			/** Shows that the flow did what its name says. */
+			check(host: Host): unknown;
+			/**
+			 * Host calls that still follow an interruption, by interruption and call. `undefined`
+			 * where the connector promises that none does.
+			 */
+			readonly gaps?: Readonly<Record<string, readonly string[]>>;
+		}
+		/** The same further calls after each kind of interruption at one call. */
+		const everyWay = (at: number, further: readonly string[]) =>
+			Object.fromEntries(Object.keys(OUTCOME).map((how) => [`${how} at ${at}`, further]));
+		let change = "";
+		let delivery: Promise<string> = Promise.resolve("");
+		const FLOWS: Record<string, Flow> = {
+			"a connection, its hello and its acceptance": {
+				prepare: async () => undefined,
+				steps: [(host) => host.socket.open(), (host) => accepted(host.socket)],
+				calls: [
+					"clock",
+					"read policy",
+					"highestCommittedSeq",
+					"read guardrails",
+					"compile",
+					"refresh",
+					"list",
+					`isTenantEnabled ${TENANT}`,
+					"customRoles.list",
+					"isTenantEnabled tnt_two",
+					"customRoles.list",
+					`isTenantEnabled ${TENANT}`,
+					"isTenantEnabled tnt_two",
+					"clock",
+					"clock",
+					"sweep",
+					"event connected",
+				],
+				check: (host) =>
+					expect(host.frame("hello")).toMatchObject({
+						activePolicy: { number: 3, hash: "a".repeat(64) },
+						activeGuardrails: { number: 1 },
+						highestAppliedSeq: 0,
+						tenantRoles: { [TENANT]: { revision: 2 }, tnt_two: { revision: 2 } },
+					}),
+			},
+			"a command up to its acknowledgement": {
+				prepare: async (host) => {
+					await connected(host);
+					change = await signedChange(host.key);
+				},
+				steps: [(host) => receive(host.socket, change)],
+				recording: (host) => !sentTypes(host.socket).includes("command.ack"),
+				calls: ["clock", "clock"],
+				check: (host) => expect(sentTypes(host.socket)).toContain("command.ack"),
+			},
+			"the redelivery of a kept token": {
+				prepare: async (host) => {
+					await connected(host);
+					change = await signedChange(host.key, {
+						kind: "issueInvitation",
+						resource: PROJECT,
+						recipient: { type: "email", email: "guest@northwind.example" },
+						role: "viewer",
+						expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+					});
+					let release: () => void = () => undefined;
+					host.control.answer = new Promise<void>((resolve) => {
+						release = resolve;
+					});
+					receive(host.socket, change);
+					await drain();
+					expect(sentTypes(host.socket)).toEqual(["hello", "command.ack"]);
+					host.socket.drop(1006);
+					release();
+					await drain();
+					await connected(host);
+				},
+				steps: [(host) => receive(host.socket, change)],
+				calls: ["clock", "clock", `isTenantEnabled ${TENANT}`, "clock", "clock"],
+				check: (host) =>
+					expect(JSON.stringify(host.frame("command.result"))).toContain("tok_secret"),
+				// The last read finds the token still valid, then the result is not sent and not kept.
+				gaps: { "stop at 5": ["clock"], "restart at 5": ["clock"] },
+			},
+			"a decision delivery of two batches": {
+				prepare: (host) => connected(host, true),
+				steps: [
+					() => {
+						const event = createDecisionEvent({
+							surface: "core",
+							tenantId: TENANT,
+							operation: "project:read",
+							evaluatedAt: 1,
+							actor: PRIYA,
+							resource: PROJECT,
+							guarantee: "best-effort",
+							code: "ALLOWED",
+							outcome: "allowed",
+						});
+						delivery = (connector as ConsoleConnector)
+							.sendDecisionEvents(
+								TENANT,
+								Array.from({ length: 501 }, () => event),
+							)
+							.then(
+								() => "delivered",
+								() => "refused",
+							);
+					},
+					(host) => answer(host, "decision.ack", "decision.batch"),
+					(host) => answer(host, "decision.ack", "decision.batch"),
+				],
+				calls: [`isTenantEnabled ${TENANT}`, `isTenantEnabled ${TENANT}`],
+				check: (host) => {
+					expect(sentTypes(host.socket)).toEqual(["hello", "decision.batch", "decision.batch"]);
+					return expect(delivery).resolves.toBe("delivered");
+				},
+				gaps: {},
+			},
+			"an audit claim, its batch and its acknowledgement": {
+				prepare: async (host) => {
+					await connected(host);
+					host.control.rows.push({
+						eventId: "evt_1",
+						kind: "console.member.granted",
+						payload: {},
+						deliveryToken: { environmentId: ENVIRONMENT, eventId: "evt_1", generation: "1" },
+					});
+				},
+				steps: [
+					(host) => receive(host.socket, JSON.stringify({ type: "primary", v: 1, primary: true })),
+					(host) => answer(host, "audit.ack", "audit.batch"),
+				],
+				calls: [
+					"outbox.claim",
+					"toEvent",
+					`isTenantEnabled ${TENANT}`,
+					`isTenantEnabled ${TENANT}`,
+					"event audit",
+					"outbox.acknowledge",
+					"outbox.claim",
+				],
+				check: () => expect(events.at(-1)).toEqual({ type: "audit", sent: 1, acknowledged: true }),
+				gaps: {
+					// A claim in flight is still mapped and its tenant asked about; nothing is sent.
+					...everyWay(1, ["toEvent", `isTenantEnabled ${TENANT}`, `isTenantEnabled ${TENANT}`]),
+					"stop at 2": [`isTenantEnabled ${TENANT}`, `isTenantEnabled ${TENANT}`],
+					"restart at 2": [`isTenantEnabled ${TENANT}`, `isTenantEnabled ${TENANT}`],
+					...everyWay(3, [`isTenantEnabled ${TENANT}`]),
+					// The console has acknowledged the batch, so its rows are still settled.
+					"stop at 5": ["outbox.acknowledge"],
+					"restart at 5": ["outbox.acknowledge"],
+					// The stream pauses at the `close` event, not when the connection begins to close.
+					"closing at 6": ["outbox.claim"],
+				},
+			},
+			"a close and its reconnect": {
+				prepare: (host) => connected(host),
+				steps: [(host) => host.socket.drop(1006)],
+				calls: ["clock", "random", "event disconnected"],
+				check: () => expect(connecting()).toBe(1),
+			},
+			"a sweep": {
+				prepare: (host) => connected(host),
+				steps: [() => jest.advanceTimersByTime(10_000)],
+				calls: ["clock", "sweep"],
+				check: () => undefined,
+			},
+		};
+
+		for (const [title, flow] of Object.entries(FLOWS))
+			describe(title, () => {
+				async function prepared(socketClass: typeof ScriptedSocket) {
+					const host = await hosted(socketClass);
+					await flow.prepare(host);
+					host.control.recording = () => flow.recording?.(host) ?? true;
+					events.length = 0;
+					return host;
+				}
+
+				test("makes the listed host calls", async () => {
+					const host = await prepared(ScriptedSocket);
+					for (const step of flow.steps) {
+						step(host);
+						await drain();
+					}
+					expect(host.calls).toEqual([...flow.calls]);
+					await flow.check(host);
+				});
+
+				async function interrupted(
+					how: Interruption,
+					index: number,
+					socketClass: typeof ScriptedSocket,
+				) {
+					const host = await prepared(socketClass);
+					const socket = host.socket;
+					let before: { sent: number; events: number } | undefined;
+					const mark = () => {
+						before = { sent: socket.sent.length, events: events.length };
+					};
+					let release: () => void = () => undefined;
+					const held = new Promise<void>((resolve) => {
+						release = resolve;
+					});
+					host.control.index = index;
+					host.control.act = () => {
+						mark();
+						if (how === "stop") return stop();
+						if (how === "restart") return restart();
+						return held;
+					};
+					try {
+						for (const step of flow.steps) {
+							step(host);
+							await drain();
+							if (before) break;
+						}
+						expect(before).toBeDefined();
+						if (how === "stop" || how === "restart") host.calls.splice(0, index + 1);
+						else {
+							mark();
+							if (how === "closing") socket.readyState = 2;
+							else socket.drop(how === "terminal" ? 4401 : 1006);
+							// The close makes its own host calls, and a reconnect follows, while the call is held.
+							await drain();
+							host.calls.length = 0;
+						}
+					} finally {
+						release();
+					}
+					await drain();
+					const later = ScriptedSocket.made.slice(ScriptedSocket.made.indexOf(socket) + 1);
+					expect({
+						sent: socket.sent.slice(before?.sent),
+						events: events.slice(before?.events).map((event) => event.type),
+						live: ScriptedSocket.made.filter(
+							(made) => !made.closed && !made.ended && made.readyState < 2,
+						).length,
+						closedLater: later.filter((made) => made.closed).length,
+						further: host.calls,
+					}).toEqual({
+						sent: [],
+						...OUTCOME[how],
+						closedLater: 0,
+						further: [...(flow.gaps?.[`${how} at ${index + 1}`] ?? [])],
+					});
+					if (how === "stop") expect(jest.getTimerCount()).toBe(0);
+				}
+
+				for (const [index, name] of flow.calls.entries())
+					for (const how of Object.keys(OUTCOME) as Interruption[]) {
+						if (how !== "stop" && how !== "restart" && SYNCHRONOUS.test(name)) continue;
+						// A socket that reads as open does not begin to close.
+						for (const socketClass of how === "closing"
+							? [ClosingSocket]
+							: [ScriptedSocket, DelayedSocket])
+							test(`${how} at ${index + 1} (${name}), ${socketClass.name}`, () =>
+								interrupted(how, index, socketClass));
+					}
+			});
 	});
 });
 
@@ -1410,7 +1827,6 @@ test("negotiated decision batches split within frame bounds and await session ac
 	await connector.start();
 	expect((await cloud.nextFrame("hello")).capabilities).toContain("decision.events");
 	await until(() => connected);
-	const { createDecisionEvent } = await import("@rolebook/core");
 	const event = createDecisionEvent({
 		surface: "core",
 		tenantId: TENANT,
