@@ -1,0 +1,197 @@
+{
+  "format": "rolebook-policy",
+  "version": 2,
+  "definitions": {},
+  "resources": {
+    "workspace": {
+      "actions": [
+        "read"
+      ]
+    },
+    "invoice": {
+      "parent": "workspace",
+      "actions": [
+        "read",
+        "approve"
+      ]
+    }
+  },
+  "schema": {
+    "subject": {},
+    "context": {
+      "today": {
+        "type": "date",
+        "required": true,
+        "nullable": false
+      }
+    },
+    "resources": {
+      "workspace": {},
+      "invoice": {
+        "start": {
+          "type": "date",
+          "required": true,
+          "nullable": false
+        },
+        "end": {
+          "type": "date",
+          "required": true,
+          "nullable": false
+        },
+        "lines": {
+          "type": {
+            "array": {
+              "record": {
+                "amount": {
+                  "type": "int",
+                  "required": true,
+                  "nullable": false
+                },
+                "approved": {
+                  "type": "bool",
+                  "required": true,
+                  "nullable": false
+                }
+              }
+            }
+          },
+          "required": true,
+          "nullable": false
+        }
+      }
+    },
+    "actions": {
+      "invoice:approve": {
+        "subject": {},
+        "context": {
+          "approvalLimit": {
+            "type": "int",
+            "required": true,
+            "nullable": false
+          }
+        },
+        "resource": {}
+      }
+    }
+  },
+  "roles": {
+    "reviewer": {
+      "scope": "workspace",
+      "rules": [
+        {
+          "effect": "deny",
+          "permission": "invoice:read",
+          "fields": [
+            "bank.iban"
+          ]
+        },
+        {
+          "effect": "allow",
+          "permission": "invoice:read"
+        },
+        {
+          "effect": "allow",
+          "permission": "invoice:approve",
+          "when": {
+            "op": "all",
+            "args": [
+              {
+                "op": "greaterThan",
+                "args": [
+                  {
+                    "op": "count",
+                    "args": [
+                      {
+                        "fact": "resource.lines"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "int",
+                    "lit": 0
+                  }
+                ]
+              },
+              {
+                "op": "every",
+                "items": {
+                  "fact": "resource.lines"
+                },
+                "as": "line",
+                "body": {
+                  "get": "approved",
+                  "from": {
+                    "var": "line"
+                  }
+                }
+              },
+              {
+                "op": "greaterThanOrEqual",
+                "args": [
+                  {
+                    "fact": "context.today"
+                  },
+                  {
+                    "fact": "resource.start"
+                  }
+                ]
+              },
+              {
+                "op": "lessThanOrEqual",
+                "args": [
+                  {
+                    "fact": "context.today"
+                  },
+                  {
+                    "fact": "resource.end"
+                  }
+                ]
+              },
+              {
+                "op": "lessThanOrEqual",
+                "args": [
+                  {
+                    "op": "sum",
+                    "args": [
+                      {
+                        "op": "map",
+                        "items": {
+                          "fact": "resource.lines"
+                        },
+                        "as": "line",
+                        "body": {
+                          "get": "amount",
+                          "from": {
+                            "var": "line"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "fact": "context.approvalLimit"
+                  }
+                ]
+              }
+            ]
+          },
+          "output": {
+            "labels": [],
+            "obligations": [
+              "review"
+            ]
+          }
+        }
+      ]
+    },
+    "suspended": {
+      "scope": "workspace",
+      "rules": [
+        {
+          "effect": "deny",
+          "permission": "invoice:approve"
+        }
+      ]
+    }
+  }
+}

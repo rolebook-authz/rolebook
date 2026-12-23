@@ -145,6 +145,7 @@ describe("packed package consumers", () => {
 
 	test("selection files skip the apps and native SDKs that affected.json declares", () => {
 		expect([...nonWorkspaceDirectories()].sort()).toEqual([
+			"experiments",
 			"scripts/docs",
 			"sdks/go",
 			"sdks/python",

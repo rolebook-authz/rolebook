@@ -1,0 +1,1 @@
+{"env":{"resources":{"doc":{"actions":["read"]}},"roles":{"a":{"inherits":[],"scope":"doc"}},"schema":{"context":{"enabled":{"nullable":false,"required":true,"type":"bool"}},"resources":{"doc":{}},"subject":{}}},"format":"rolebook-ir","rules":[["a",0,"allow","doc:read",null,0,null]],"sites":[["fact","bool",0,"context.enabled",[],["context.enabled"],1,[]]],"version":1}

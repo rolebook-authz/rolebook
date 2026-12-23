@@ -21,9 +21,12 @@ request, against that schema.
 - Core's decision does not change. `check`, `enforce`, and `explain` decide exactly as they would
   without a schema. A policy that `definePolicy()` accepts stays accepted by Core, even when the
   authoring checks reject it.
+- One function returns an authorizer: [`compileStrictPoint()`](#strict-point-checks). Its check can
+  refuse a request whose facts do not match the schema. Otherwise it returns Core's own decision, so
+  it never allows a request that `check` denies.
 
-Use the checks to stop a bad policy at deployment and to notice a broken fact loader. Do not use
-them to decide who may do what.
+Use the other checks to stop a bad policy at deployment and to notice a broken fact loader. Do not
+use them to decide who may do what.
 
 ## Declare a fact schema
 
@@ -380,6 +383,73 @@ as an `undefined` value anywhere in the facts, a malformed subject, or a value o
 [limits](/docs/limits), is one `INVALID_FACTS` error at the empty pointer instead of per-fact
 diagnostics.
 
+## Strict point checks
+
+`compileStrictPoint()` binds a policy to its schema, so you cannot forget to validate before you
+check. Its authorizer validates every declared fact in scope for the request, whether or not a rule
+reads it, before any rule runs:
+
+```ts group=facts
+import { compileStrictPoint } from "@rolebook/core/authoring";
+
+const strict = compileStrictPoint(
+  {
+    resources: { project: { actions: ["read", "update"] } },
+    roles: {
+      reader: { scope: "project", rules: [{ effect: "allow", permission: "project:read" }] },
+    },
+  },
+  projectFacts,
+);
+if (!strict.ok) throw new Error("The policy failed its authoring checks");
+const strictAuthorizer = strict.authorizer;
+
+function readProject(subject: Subject, project: TrustedResource): Outcome {
+  const result = strictAuthorizer.check({
+    subject,
+    assignments: [
+      {
+        subject: { type: subject.type, id: subject.id },
+        role: "reader",
+        scope: { resource: project.ref, appliesTo: "self" },
+      },
+    ],
+    permission: "project:read",
+    resource: project,
+  });
+  // "FACTS_INVALID" or "INTERNAL_ERROR". There is no decision, so nothing is allowed.
+  if (result.kind === "refused") return "unavailable";
+  return result.decision.allowed ? "allowed" : "denied";
+}
+
+readProject(alice, broken); // "unavailable": resource.ownerId is missing
+readProject(alice, trustedResource({ type: "project", id: "p1" }, [], { ownerId: "bob" })); // "allowed"
+```
+
+The rule here is an unconditional allow, so Core's own `check` allows the read of `broken`. The
+strict check refuses it. `p1` has no `status`, `tags`, or `priority` either, but those facts are
+optional, so leaving them out is not a refusal.
+
+- `{ kind: "decision", decision }` holds the same decision `check` returns for the same request,
+  allowed or denied. Read `decision.allowed`.
+- `{ kind: "refused", code }` is **not a decision**. `FACTS_INVALID` means a required fact is missing,
+  or a declared fact that is present matches none of its types. `INTERNAL_ERROR` means the facts could
+  not be judged. Do not perform the operation. To find out which fact is wrong, call `validateFacts()`
+  with the same facts and action.
+- A malformed request, an unknown role, or a resource of the wrong type is still Core's ordinary
+  denial, returned as a decision before the facts are validated.
+
+Compilation reports what `compilePolicy()` reports. It also rejects an `equals` or `notEquals`
+comparison whose two sides can never hold the same value, such as a `string` fact compared with `17`,
+and a `oneOf` or `noneOf` whose literal list holds no value the fact can have. The error does not
+mean that the comparison is always false: when the `string` fact is present, `notEquals` `17` is true.
+`compilePolicy()` accepts these comparisons. Both functions record at most 128 diagnostics.
+
+The authorizer has one method, `check`, for one request at a time. It has no binding, explanation,
+enforcement, or decision observer. The policy must be an ordinary Core policy. An object that wraps
+one in a versioned format of its own, such as a typed, derived, or module envelope, is
+`INVALID_POLICY`.
+
 ## What the checks deliberately do not do
 
 - **An `object` or `json` fact does not declare its children.** Declaring `resource.metadata` as
@@ -393,6 +463,8 @@ diagnostics.
 - **No rule is rewritten or removed.** Duplicates are reported and kept. Branches are never
   simplified by type.
 - **A policy Core accepts stays accepted by Core.** The checks run only where you call them.
+- **Core's own authorizer stays unbound.** `createAuthorizer()` does not validate declared facts,
+  even for a policy that `compileStrictPoint()` accepted. Only the strict authorizer does.
 - **No duplicate-key detection.** The functions take parsed objects. If your schema or policy comes
   from JSON text, duplicate keys are your parser's concern.
 
@@ -403,11 +475,11 @@ Every result has the same shape: `ok`, a frozen list of `diagnostics`, and `trun
 | Code | Severity | Reported by | Meaning |
 | --- | --- | --- | --- |
 | `INVALID_SCHEMA` | error | `defineFactSchema` (thrown), the others | A malformed schema or declaration, or a schema that did not come from `defineFactSchema`. |
-| `INVALID_POLICY` | error | `analyzePolicy`, `compilePolicy` | `definePolicy()` rejects the policy. The error's text is not included. |
-| `UNKNOWN_FACT` | error | `analyzePolicy`, `compilePolicy` | A fact path, or a fact-reference operand, is not declared. |
-| `INCOMPATIBLE_OPERANDS` | error | `analyzePolicy`, `compilePolicy` | No declared type pair can satisfy the operator. |
-| `POSSIBLY_UNSUPPORTED_OPERANDS` | warning | `analyzePolicy`, `compilePolicy` | Some declared type pairs may not satisfy the operator. |
-| `DUPLICATE_RULE` | warning | `analyzePolicy`, `compilePolicy` | A direct rule repeats an earlier rule of the same role. |
+| `INVALID_POLICY` | error | `analyzePolicy`, `compilePolicy`, `compileStrictPoint` | `definePolicy()` rejects the policy. The error's text is not included. |
+| `UNKNOWN_FACT` | error | `analyzePolicy`, `compilePolicy`, `compileStrictPoint` | A fact path, or a fact-reference operand, is not declared. |
+| `INCOMPATIBLE_OPERANDS` | error | `analyzePolicy`, `compilePolicy`, `compileStrictPoint` | No declared type of the fact is compatible with the operator and operand. For `compileStrictPoint`, also an equality or literal membership test whose two sides can never hold the same value. |
+| `POSSIBLY_UNSUPPORTED_OPERANDS` | warning | `analyzePolicy`, `compilePolicy`, `compileStrictPoint` | Some declared type pairs may not satisfy the operator. |
+| `DUPLICATE_RULE` | warning | `analyzePolicy`, `compilePolicy`, `compileStrictPoint` | A direct rule repeats an earlier rule of the same role. |
 | `INVALID_FACTS` | error | `validateFacts` | The facts are structurally invalid. |
 | `MISSING_REQUIRED_FACT` | error | `validateFacts` | A required fact does not resolve. |
 | `FACT_TYPE_MISMATCH` | error | `validateFacts` | A fact's value matches none of its declared types. |

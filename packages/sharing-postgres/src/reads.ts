@@ -1137,14 +1137,18 @@ export async function listAuditEvents(
 		// can probe `(tenant_id, resource_id, incarnation_id, occurred_at DESC)` with it, and the range
 		// bound `occurred_at <= $3` in front of the exact keyset predicate bounds the index scan. No
 		// owner row makes the identifier NULL, so nothing is listed and no cursor is anchored.
+		// `$3` is declared `text`: postgres.js serializes a parameter PostgreSQL describes as
+		// `timestamptz` through a JavaScript `Date`, which drops the position's microseconds. The null
+		// tests stay on the bare text, because the planner folds those but not the STABLE cast, and an
+		// unfolded `OR` would keep `occurred_at <= $3` out of the index condition.
 		const result = await sql.query<SqlRow>(
 			`WITH anchor AS (
   SELECT (SELECT incarnation_id FROM ${ownerTable} WHERE tenant_id = $1 AND resource_id = $2) AS live_incarnation_id,
-    CASE WHEN $3::timestamptz IS NULL OR EXISTS (
+    CASE WHEN $3::text IS NULL OR EXISTS (
       SELECT 1 FROM ${auditTable} AS audit
       WHERE audit.tenant_id = $1 AND audit.resource_id = $2
         AND audit.incarnation_id = (SELECT incarnation_id FROM ${ownerTable} WHERE tenant_id = $1 AND resource_id = $2)
-        AND audit.occurred_at = $3::timestamptz AND audit.event_id COLLATE "C" = $4::text
+        AND audit.occurred_at = $3::text::timestamptz AND audit.event_id COLLATE "C" = $4::text
     ) THEN 1 END AS anchored
 )
 SELECT anchor.live_incarnation_id, anchor.anchored, page.* FROM anchor LEFT JOIN LATERAL (
@@ -1157,9 +1161,9 @@ SELECT anchor.live_incarnation_id, anchor.anchored, page.* FROM anchor LEFT JOIN
   FROM ${auditTable} AS audit
   WHERE anchor.anchored IS NOT NULL AND audit.tenant_id = $1 AND audit.resource_id = $2
     AND audit.incarnation_id = (SELECT incarnation_id FROM ${ownerTable} WHERE tenant_id = $1 AND resource_id = $2)
-    AND ($3::timestamptz IS NULL OR (audit.occurred_at <= $3::timestamptz
-      AND (audit.occurred_at < $3::timestamptz
-        OR (audit.occurred_at = $3::timestamptz AND audit.event_id COLLATE "C" < $4::text))))
+    AND ($3::text IS NULL OR (audit.occurred_at <= $3::text::timestamptz
+      AND (audit.occurred_at < $3::text::timestamptz
+        OR (audit.occurred_at = $3::text::timestamptz AND audit.event_id COLLATE "C" < $4::text))))
   ORDER BY audit.occurred_at DESC, audit.event_id COLLATE "C" DESC
   LIMIT $5
 ) AS page ON true

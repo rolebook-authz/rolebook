@@ -68,7 +68,10 @@ export function createPostgresLocalIdentityProjection(options: {
 	const groupTypes = new Set(options.groupSubjectTypes ?? ["team"]);
 	/**
 	 * `at` is the instant expiry is judged against: `undefined` for `transaction_timestamp()` (the
-	 * existing methods), or a captured ISO 8601 UTC millisecond instant (named queries).
+	 * existing methods), or a supplied ISO 8601 UTC instant: a captured millisecond one for named
+	 * queries, or whatever the caller of `readEligibleSubjects` passes, microseconds included. It is
+	 * bound as `text`: postgres.js would send a `timestamptz` parameter through a JavaScript `Date`
+	 * and judge an account that expired within that millisecond as still eligible.
 	 */
 	const read = async (
 		executor: ParameterizedSqlExecutor,
@@ -77,7 +80,7 @@ export function createPostgresLocalIdentityProjection(options: {
 		lock: boolean,
 		at?: string,
 	) => {
-		const now = at === undefined ? "transaction_timestamp()" : "$4::timestamptz";
+		const now = at === undefined ? "transaction_timestamp()" : "$4::text::timestamptz";
 		const result = await executor.query(
 			`SELECT tenant_id, subject_type, id, eligible, revision::text AS revision,
  assignments, groups, attributes, (expires_at IS NOT NULL AND expires_at <= ${now}) AS expired, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS expiry
