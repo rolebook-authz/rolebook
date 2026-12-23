@@ -184,9 +184,11 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
 Experimental code without a production caller does not ship in a package. It lives under
 `experiments/` as a patch with a reproducer that applies it to a temporary copy of the checkout.
 
-- `bun experiments/rolebook-175/reproduce.ts` checks the ROLEBOOK-175 strict point experiment. CI runs
-  it in its own job when Core, the shared testkit or the experiment changes. A pull request that changes a file its patch touches may have to
-  [regenerate the patch](../experiments/rolebook-175/README.md#when-main-changes-a-patched-file).
+- `bun experiments/rolebook-184/reproduce.ts` checks the ROLEBOOK-184 derived fact experiment, and that
+  no published pack contains it. CI runs it in its own job when Core, the shared testkit or the
+  experiment changes. Its patch only adds files, but a pull request that changes the internal modules
+  they import may have to
+  [update the patch](../experiments/rolebook-184/README.md#when-main-changes-something-the-patch-uses).
 - `bun experiments/rolebook-206/reproduce.ts` checks the ROLEBOOK-206 prepared catalog statement on a
   disposable PostgreSQL 18, with the three URLs above. CI runs it in its own job when query-postgres, a package
   it builds on, or the experiment changes. The [same rule](../experiments/rolebook-206/README.md#when-main-changes-a-patched-file) applies to its patch.

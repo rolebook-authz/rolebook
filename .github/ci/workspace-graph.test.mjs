@@ -378,7 +378,7 @@ test("committed Verify package aggregator script fails closed on missing, incons
 		spawnSync("sh", ["-c", script], {
 			env: {
 				PATH: process.env.PATH ?? "/usr/bin:/bin",
-				EXPERIMENT_175: env.FULL === "true" ? "true" : "false",
+				EXPERIMENT_184: env.FULL === "true" ? "true" : "false",
 				EXPERIMENT_RESULT: env.FULL === "true" ? "success" : "skipped",
 				EXPERIMENT_206: env.FULL === "true" ? "true" : "false",
 				EXPERIMENT_206_RESULT: env.FULL === "true" ? "success" : "skipped",
@@ -738,7 +738,7 @@ test("committed Verify package aggregator script fails closed on missing, incons
 		[fullRun, "false", "skipped", false],
 	]) {
 		for (const [flag, outcome] of [
-			["EXPERIMENT_175", "EXPERIMENT_RESULT"],
+			["EXPERIMENT_184", "EXPERIMENT_RESULT"],
 			["EXPERIMENT_206", "EXPERIMENT_206_RESULT"],
 			["EXPERIMENT_230", "EXPERIMENT_230_RESULT"],
 		]) {
