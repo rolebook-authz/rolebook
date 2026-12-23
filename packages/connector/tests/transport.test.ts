@@ -130,6 +130,55 @@ describe("reconnect backoff", () => {
 		await until(() => delays.length === 4);
 		expect(delays).toEqual([1, 2, 4, 1]);
 	});
+
+	test("a random option that throws or leaves [0, 1] waits the step's longest delay and reconnects", async () => {
+		const { signingKeys } = await keys();
+		const sources: Record<string, () => number> = {
+			throws: () => {
+				throw new Error("no entropy");
+			},
+			Infinity: () => Number.POSITIVE_INFINITY,
+			NaN: () => Number.NaN,
+			"above 1": () => 1.5,
+			negative: () => -0.5,
+		};
+		// Side by side, each with its own sockets, so the real one-second wait is spent once.
+		const delays = await Promise.all(
+			Object.entries(sources).map(async ([name, random]) => {
+				const made: ScriptedSocket[] = [];
+				class OwnSocket extends ScriptedSocket {
+					constructor(url: string) {
+						super(url);
+						made.push(this);
+					}
+				}
+				const seen: (number | undefined)[] = [];
+				const own = createConsoleConnector(
+					base(signingKeys, { random, WebSocket: OwnSocket as unknown as typeof WebSocket }),
+				);
+				own.events.on("disconnected", (event) => seen.push(event.retryInMs));
+				void own.start().catch(() => undefined);
+				try {
+					await until(() => made.length === 1);
+					made[0]?.fail();
+					await until(() => made.length === 2);
+					made[1]?.fail();
+				} catch {
+					// Never reconnected: the delays seen so far are compared below.
+				} finally {
+					await own.stop();
+				}
+				return [name, seen] as const;
+			}),
+		);
+		expect(Object.fromEntries(delays)).toEqual({
+			throws: [1_000, 2_000],
+			Infinity: [1_000, 2_000],
+			NaN: [1_000, 2_000],
+			"above 1": [1_000, 2_000],
+			negative: [1_000, 2_000],
+		});
+	});
 });
 
 describe("unanswered commands are bounded", () => {

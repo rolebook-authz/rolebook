@@ -50,6 +50,18 @@ const TERMINAL: ReadonlySet<number> = new Set([
 const MAX_CONCURRENT_READS = 16;
 /** A connection that stayed open this long resets the backoff attempt counter. */
 const STABLE_CONNECTION_MS = 60_000;
+
+/** The host's jitter, or 1, the step's longest delay, when it throws or leaves [0, 1]. */
+function reconnectJitter(random: () => number): number {
+	try {
+		const value: unknown = random();
+		if (typeof value === "number" && value >= 0 && value <= 1) return value;
+	} catch {
+		// Reconnecting must not depend on the host's source.
+	}
+	return 1;
+}
+
 /**
  * Commands one connection has sent that are not answered yet, verification included. A connection
  * that sends more is closed instead of holding more work; its queued commands that have not started
@@ -354,7 +366,7 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 				return;
 			}
 			if (openedAt !== undefined && now() - openedAt >= STABLE_CONNECTION_MS) attempt = 0;
-			const delay = reconnectDelay(Math.min(attempt++, 32), options.random);
+			const delay = reconnectDelay(Math.min(attempt++, 32), () => reconnectJitter(options.random));
 			hub.emit({ type: "disconnected", code: event.code, retryInMs: Math.round(delay) });
 			reconnectTimer = setTimeout(connect, delay);
 		});
