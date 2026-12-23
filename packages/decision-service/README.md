@@ -355,8 +355,10 @@ and id, owner and member tenant and resource) is read back and compared with `==
 is used, so a case-insensitive collation or a cast never serves one identity as another.
 
 Expiry is judged by the database at its own precision against the one captured instant. PostgreSQL
-passes the instant back as microsecond UTC text (`$1::timestamptz`) and evaluates
-`expires_at <= instant`. SQLite compares its integer milliseconds. Only `observedAtMs` is rounded
+passes the instant back as microsecond UTC text (`$1::text::timestamptz`) and evaluates
+`expires_at <= instant`. Every value the provider casts is bound as `text`, so postgres.js, which
+serializes a parameter by the type PostgreSQL describes for it, sends it unchanged as `pg` and
+PGlite do. SQLite compares its integer milliseconds. Only `observedAtMs` is rounded
 down to milliseconds. Projection JSON (`assignments`, `groups`, `attributes`) and the policy
 document are admitted only as P1, so duplicate keys and numbers outside P1 fail closed.
 
@@ -389,25 +391,26 @@ of the policy generation, projection revision, owner and member rows.
 
 Qualification evidence: `tests/fixtures/sharing-authority-contract.ts` is an executable contract
 whose oracle is computed from its declarative seed, run by `tests/s16-sharing-authority-postgres`
-(PGlite) and `-sqlite` (bun:sqlite) against tables, hierarchy control tables included, created by
-the real Sharing migrations. Two tenants reuse user, team and resource ids with conflicting owners,
-memberships, deny roles and attributes. A third tenant carries the hierarchy barrier enrollment
-mark: its folder parent holds an ancestor deny while the child resource shows only a direct allow.
-Clauses: existing pairs complete and P1; assignments exact including denies; principals exact;
-subject and resource attributes exact; flat ancestry; scope echo; `observedAtMs` within
-database-clock readings around the load; stable `sourceRevision`; isolation under id reuse;
-confirmed absence; `unavailable` for generation, digest and unknown-scope mismatches, custom roles,
-unprojected subjects, expired projections (an expired ineligible one included), the enrolled
-tenant under its own id and an alias, missing control tables and an unreachable database; expired
-memberships omitted. Each clause has a faulty-adapter negative witness the contract catches
-(omitted denies, cross-tenant fallback, ignored live policy, ignored enrollment, a projection gap
-or an ineligible row read as absence before its expiry, unavailable reported as `not_found`, stale
-clock, and more). An end-to-end test through `createDecisionService` shows `ALLOWED`,
-`EXPLICIT_DENY`, 403 `subject_or_resource_unavailable` for another tenant's resource and 503
-`authority_unavailable` after a policy activation. Further tests serve a PGlite deny membership
-expiring 500 microseconds after the load's instant, in the same millisecond, and refuse
-case-variant tenant, subject and resource keys against real SQLite `COLLATE NOCASE` columns. A
-deployment still owns its identity projection writer's completeness.
+(PGlite, PGlite with the installed postgres.js serializers, and `createPgExecutor` and
+`createPostgresJsExecutor` on a real server) and `-sqlite` (bun:sqlite) against tables, hierarchy
+control tables included, created by the real Sharing migrations. Two tenants reuse user, team and
+resource ids with conflicting owners, memberships, deny roles and attributes. A third tenant carries
+the hierarchy barrier enrollment mark: its folder parent holds an ancestor deny while the child
+resource shows only a direct allow. Clauses: existing pairs complete and P1; assignments exact
+including denies; principals exact; subject and resource attributes exact; flat ancestry; scope
+echo; `observedAtMs` within database-clock readings around the load; stable `sourceRevision`;
+isolation under id reuse; confirmed absence; `unavailable` for generation, digest and unknown-scope
+mismatches, custom roles, unprojected subjects, expired projections (an expired ineligible one
+included), the enrolled tenant under its own id and an alias, missing control tables and an
+unreachable database; expired memberships omitted. Each clause has a faulty-adapter negative witness
+the contract catches (omitted denies, cross-tenant fallback, ignored live policy, ignored
+enrollment, a projection gap or an ineligible row read as absence before its expiry, unavailable
+reported as `not_found`, stale clock, and more). An end-to-end test through `createDecisionService`
+shows `ALLOWED`, `EXPLICIT_DENY`, 403 `subject_or_resource_unavailable` for another tenant's
+resource and 503 `authority_unavailable` after a policy activation. Further tests serve a PGlite
+deny membership expiring 500 microseconds after the load's instant, in the same millisecond, and
+refuse case-variant tenant, subject and resource keys against real SQLite `COLLATE NOCASE` columns.
+A deployment still owns its identity projection writer's completeness.
 
 ## Outcomes
 
@@ -670,7 +673,8 @@ bun run --cwd packages/decision-service verify
 `verify` runs `typecheck`, `typecheck:tests`, `build` and `test:coverage`. It needs the built Core
 (`bun run build` at the root) and the built `@rolebook/scalars-p1`; the Sharing authority
 qualification tests also need the built `@rolebook/sharing`, `@rolebook/sharing-postgres` and
-`@rolebook/sharing-sqlite`, whose real migrations create their tables.
+`@rolebook/sharing-sqlite`, whose real migrations create their tables. The cases that need a
+PostgreSQL server skip unless `ROLEBOOK_POSTGRES_TEST_URL` is set.
 
 An optional `decisionTelemetry` configuration accepts a host `sink`, `bufferSize`
 (default 4,096), `maxInFlightSinks` (default 4), and `timeoutMs` (default 5,000).

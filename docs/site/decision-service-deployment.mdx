@@ -166,8 +166,8 @@ This first version supports a static policy only, flat resources and no custom r
 | Scope missing from `scopeBindings` | `unavailable` |
 | Live policy generation or digest differs from the scope's | `unavailable` |
 | Resource missing from the bound tenant | `not_found` |
-| No projection row for the subject, or not eligible | `not_found` |
-| Projection expired, custom role, missing owner, malformed or unencodable row | `unavailable` |
+| Projection row not eligible | `not_found` |
+| No projection row for the subject, projection expired, custom role, missing owner, malformed or unencodable row | `unavailable` |
 | Membership expired | Left out |
 | Database error, closed connection or aborted request | `unavailable` |
 
