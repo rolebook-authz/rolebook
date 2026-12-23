@@ -206,6 +206,23 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
   `ValueOperator`, update the handwritten lists in the script and in
   `tests/v4-authoring-introspector.test.ts`.
 
+### Decision algebra proof
+
+[`verification/decision`](../verification/decision/README.md) proves the logic Core uses to combine
+condition results and rules, with a pinned Z3 that no package depends on. Its README states the claim
+and what it leaves out. After changing how `src/internal/conditions.ts` or `src/internal/runtime.ts`
+combines results, run:
+
+```bash
+export ROLEBOOK_Z3="$(sh verification/decision/provision.sh "${TMPDIR:-/tmp}/rolebook-z3")"
+bun test verification/decision/run.test.ts
+bun verification/decision/run.ts
+bun test tests/v4-decision-proof.test.ts
+```
+
+The **Verify decision algebra** job runs `run.test.ts` and `run.ts` on every pull request and full CI run. It
+needs a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails unless it succeeds.
+
 ### Unpublished experiments
 
 Experimental code without a production caller does not ship in a package. It lives under
