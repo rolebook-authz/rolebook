@@ -42,25 +42,38 @@ matches() {
 }
 
 mkdir -p -- "$1"
-cd -- "$1"
-rm -f z3
-if [ ! -f "$archive.zip" ]; then
-  # Only a complete download gets the archive's name, so an aborted one is never taken for the archive.
-  if ! curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 \
-    -o "$archive.zip.tmp" "$release/$archive.zip"; then
-    rm -f "$archive.zip.tmp"
-    fail "could not download $release/$archive.zip"
-  fi
-  mv "$archive.zip.tmp" "$archive.zip"
+CDPATH='' cd -- "$1"
+
+# Everything is downloaded, extracted and verified in a directory of this process alone, inside the
+# destination so that each mv is an atomic rename. Runs that share the destination never see each
+# other's partial files, and an aborted or interrupted run leaves nothing behind.
+work=
+trap '[ -z "$work" ] || rm -rf -- "$work"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+work=$(mktemp -d ./.provision.XXXXXX) || fail "could not create a temporary directory"
+
+cached=
+if [ -f "$archive.zip" ]; then
+  cached=yes
+  cp "$archive.zip" "$work/$archive.zip"
+elif ! curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 \
+  -o "$work/$archive.zip" "$release/$archive.zip"; then
+  fail "could not download $release/$archive.zip"
 fi
-if ! matches "$archive_sha256" "$archive.zip"; then
-  rm -f "$archive.zip"
+if ! matches "$archive_sha256" "$work/$archive.zip"; then
+  [ -z "$cached" ] || rm -f "$archive.zip"
   fail "$archive.zip does not match its pinned SHA-256; it was not extracted"
 fi
-unzip -q -o -j "$archive.zip" "$archive/bin/z3" -d . >&2 || fail "could not extract $archive/bin/z3"
-if ! matches "$executable_sha256" z3; then
-  rm -f z3
+unzip -q -o -j "$work/$archive.zip" "$archive/bin/z3" -d "$work" >&2 ||
+  fail "could not extract $archive/bin/z3"
+matches "$executable_sha256" "$work/z3" ||
   fail "$archive/bin/z3 does not match its pinned SHA-256; it was not run"
-fi
-chmod +x z3
+chmod +x "$work/z3"
+
+# mv would move into a directory of that name instead of replacing it.
+[ ! -d z3 ] || fail "$(pwd)/z3 is a directory"
+[ -n "$cached" ] || mv -f "$work/$archive.zip" "$archive.zip"
+mv -f "$work/z3" z3
 printf '%s\n' "$(pwd)/z3"

@@ -8,6 +8,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -663,6 +664,40 @@ if [ -n "$FAKE_CURL_ABORTS" ]; then printf PK > "$2"; exit 18; fi
 cp "$FAKE_CURL_ARCHIVE" "$2"
 `;
 
+// Returns only once two downloads are complete, so both runs hold a finished file at the same time.
+const SYNCHRONIZED_DOWNLOAD = `#!/bin/sh
+while [ "$1" != -o ]; do shift; done
+cp "$FAKE_CURL_ARCHIVE" "$2"
+: > "$FAKE_CURL_ARRIVALS/$$"
+tries=0
+while [ "$(ls "$FAKE_CURL_ARRIVALS" | wc -l)" -lt 2 ]; do
+	tries=$((tries + 1))
+	if [ "$tries" -gt 200 ]; then exit 28; fi
+	sleep 0.05
+done
+`;
+
+// A release with a small archive, its manifest, and the given script in place of curl.
+const fakeRelease = (root: string, curl: string) => {
+	const archive = "z3-fixture";
+	const zip = join(root, `${archive}.zip`);
+	const executable = join(root, archive, "bin/z3");
+	mkdirSync(join(root, archive, "bin"), { recursive: true });
+	mkdirSync(join(root, "tools"));
+	writeFileSync(executable, "not a solver\n");
+	expect(Bun.spawnSync(["zip", "-qr", zip, archive], { cwd: root }).exitCode).toBe(0);
+	writeFileSync(join(root, "tools/curl"), curl, { mode: 0o755 });
+	copyFileSync(join(sources, "provision.sh"), join(root, "provision.sh"));
+	const pin = { archive, archiveSha256: sha256(zip), executableSha256: sha256(executable) };
+	writeFileSync(
+		join(root, "manifest.json"),
+		JSON.stringify({
+			solver: { release: "https://release.invalid", platforms: { [platform]: pin } },
+		}),
+	);
+	return { archive, zip, pin, path: `${join(root, "tools")}:${process.env.PATH}` };
+};
+
 const pinned = ["linux-x64", "darwin-arm64"].includes(platform);
 describe("provisioning", () => {
 	test("the Linux x64 pins are the reviewed release hashes", () => {
@@ -787,6 +822,67 @@ describe("provisioning", () => {
 				expect(requests).toHaveLength(2);
 				for (const request of requests)
 					expect(request).toContain("--proto =https --proto-redir =https ");
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		},
+		60_000,
+	);
+
+	test.if(pinned)(
+		"two simultaneous cold runs share one directory and print the same verified path",
+		async () => {
+			const root = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-concurrent-")));
+			try {
+				const { archive, zip, pin, path } = fakeRelease(root, SYNCHRONIZED_DOWNLOAD);
+				const arrivals = join(root, "arrivals");
+				mkdirSync(arrivals);
+				const out = join(root, "out");
+				const provision = async () => {
+					const child = Bun.spawn(["sh", join(root, "provision.sh"), out], {
+						env: { PATH: path, FAKE_CURL_ARCHIVE: zip, FAKE_CURL_ARRIVALS: arrivals },
+						stdout: "pipe",
+						stderr: "pipe",
+					});
+					const [stdout, stderr, exitCode] = await Promise.all([
+						new Response(child.stdout).text(),
+						new Response(child.stderr).text(),
+						child.exited,
+					]);
+					return { exitCode, stdout, stderr };
+				};
+				const runs = await Promise.all([provision(), provision()]);
+				for (const result of runs)
+					expect(result).toMatchObject({ exitCode: 0, stdout: `${join(out, "z3")}\n` });
+				expect(readdirSync(arrivals)).toHaveLength(2);
+				expect(sha256(join(out, "z3"))).toBe(pin.executableSha256);
+				expect(sha256(join(out, `${archive}.zip`))).toBe(pin.archiveSha256);
+				expect(readdirSync(out).sort()).toEqual(["z3", `${archive}.zip`]);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		},
+		60_000,
+	);
+
+	test.if(pinned)(
+		"CDPATH neither redirects a relative directory nor adds a line to the output",
+		() => {
+			const root = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-cdpath-")));
+			try {
+				const { archive, zip, path } = fakeRelease(root, "#!/bin/sh\nexit 1\n");
+				const elsewhere = join(root, "elsewhere");
+				mkdirSync(join(elsewhere, "out"), { recursive: true });
+				mkdirSync(join(root, "out"));
+				for (const directory of [root, elsewhere])
+					copyFileSync(zip, join(directory, "out", `${archive}.zip`));
+				const result = Bun.spawnSync(["sh", join(root, "provision.sh"), "out"], {
+					cwd: root,
+					env: { PATH: path, CDPATH: elsewhere },
+				});
+				expect(result.exitCode).toBe(0);
+				expect(result.stdout.toString()).toBe(`${join(root, "out/z3")}\n`);
+				expect(readdirSync(join(elsewhere, "out"))).toEqual([`${archive}.zip`]);
 			} finally {
 				rmSync(root, { recursive: true, force: true });
 			}
