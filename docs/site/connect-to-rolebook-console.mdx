@@ -55,9 +55,9 @@ own Sharing instance, in your database. Your database stays the only place where
   state:
   - `committed`: Sharing committed it. The exact envelope that delivered it gets its original
     `APPLIED` result again only if that result was cached: from the same process, within the
-    10-minute dedup window. Any other delivery (another envelope, another instance, after a restart,
-    later, or after a first delivery that timed out and whose commit was recorded late), before or
-    after its expiry, gets `ALREADY_APPLIED`.
+    10-minute dedup window and without a `stop()` or `start()` in between. Any other delivery (another
+    envelope, another instance, after a restart, later, or after a first delivery that timed out and
+    whose commit was recorded late), before or after its expiry, gets `ALREADY_APPLIED`.
   - `refused`: Sharing refused the one call, or the call rolled back because a change with a higher
     sequence committed first (`STALE`); every later delivery gets the same refusal. A refusal
     code the wire cannot carry is answered `INTERNAL` with that code as its message and is final
@@ -117,12 +117,16 @@ own Sharing instance, in your database. Your database stays the only place where
   with the same reason, and the admission is started elsewhere or expires. With
   `exportInvitationTokens: true` the first result carries the token with `delivery: "not_configured"`
   so the console can hand it to the recipient. A token is sent only while the clock is valid and the
-  command's signed window is open; otherwise the result goes without it. If no open connection
-  accepted that result, the connector keeps it in memory until that deadline. A redelivery receives it
-  after `isTenantEnabled` is asked again and the deadline checked again: a refusal drops the token, a
-  failing check keeps it for a later try. `stop()` drops every kept token, and so does a restart. A
-  redelivery of a committed change after its tenant was disabled answers `TENANT_NOT_ENABLED`, by
-  design.
+  command's signed window is open; otherwise the result goes without it. A result is sent only on the
+  current connection, never on one that was stopped or replaced. If no open connection accepted that
+  result, the connector keeps it in memory until that deadline. A redelivery receives it after
+  `isTenantEnabled` is asked again and the deadline checked again: a refusal drops the token, a failing
+  check keeps it for a later try. A close by itself does not discard a kept token, but a tenant check
+  still pending at that moment drops it if it refuses access. Otherwise a kept token can be redelivered
+  after an ordinary reconnect, subject to its deadline. `stop()` and the next `start()` you call forget
+  every remembered result and token, so a redelivery after them gets the receipt without the token. A
+  change that finishes after `stop()`, or after the connector halted, keeps no token. A redelivery of a
+  committed change after its tenant was disabled answers `TENANT_NOT_ENABLED`, by design.
 - **It answers explain only when you enable inspection.** `access.explain` is advertised only when you
   pass `inspection: true` and your Sharing instance was created with an `inspection` configuration. It
   runs `TenantSharing.explain` as the console principal, so it needs the resource's configured inspect
@@ -321,13 +325,20 @@ For the same situations as a table of what happens and what to do, see
   1 second, a bound that doubles with each failed attempt to at most 60 seconds, and resets it after a
   connection that stayed up for a minute. If the `random` option throws or returns a value outside 0
   to 1, the connector still reconnects, after the longest delay of that attempt. `stop()` ends
-  reconnection, also when a `disconnected` listener calls it, and a later `start()` opens one new
-  connection. A connection on which the console sends nothing for 60 seconds is closed and reopened.
-  While disconnected, no command reaches the connector, so nothing is applied. A command that arrives
-  after its expiry is refused `COMMAND_EXPIRED`, except that a delivery of a change can still read
-  that change's recorded outcome.
+  reconnection, also when a `disconnected` listener or your `random` or `clock` option calls it, and
+  a later `start()` opens one new connection. When one of those options calls it as a connection
+  closes, no `disconnected` event is emitted for the cancelled retry. If your `WebSocket` constructor
+  stops or restarts the connector, the interrupted `start()` rejects with `Connection failed`. A
+  replacement started by that constructor continues independently. A connection on which the console
+  sends nothing for 60 seconds is closed and reopened.
+  While disconnected, no command reaches the connector, so nothing is applied. A command that was
+  received but not yet acknowledged when its connection closed, or began to close, is not started;
+  the console delivers it again. One already acknowledged finishes, and `stop()` waits for it. A
+  command that arrives after its expiry is refused `COMMAND_EXPIRED`, except that a delivery of a
+  change can still read that change's recorded outcome.
 - **Refused connection.** After an authentication, environment, replacement or protocol-version
-  refusal (close codes 4401, 4403, 4409, 4426) the connector stops reconnecting and emits `halted`.
+  refusal (close codes 4401, 4403, 4409, 4426) the connector stops reconnecting and sweeping, and emits
+  `disconnected` and then `halted`, also when a `disconnected` listener has called `start()` again.
   It also stops, emitting `halted` with code 4400, when no `hello` fits the 1 MiB frame limit even
   without custom-role revisions (an oversized application schema), since the console would refuse
   every attempt.
@@ -370,9 +381,11 @@ For the same situations as a table of what happens and what to do, see
   that times out or loses such a race. A tenant check that throws otherwise answers `INTERNAL`,
   retryable.
 - **Duplicate envelopes.** Envelope IDs are remembered for 10 minutes, reads and changes apart. Reads
-  are capped at 4096 entries, oldest first; changes are never forgotten inside that window, and a
-  change that would exceed 4096 entries answers `BUSY`. `hello` reports custom-role revisions only for
-  tenants `isTenantEnabled` allows.
+  are capped at 4096 entries, oldest first. Changes are kept for the whole window unless you call
+  `stop()` or `start()`, which forget every remembered result; a redelivery of a committed change
+  after that is answered from the durable record (`ALREADY_APPLIED`). A change that would exceed 4096
+  entries answers `BUSY`. `hello` reports custom-role revisions only for tenants `isTenantEnabled`
+  allows.
 - **What `hello` reports.** `hello` reports the console's policy as active only while Sharing still
   runs the policy it was published as: after a local publish it reports none, and a repeat of that
   `policy.activate` answers `STALE` (`POLICY_CHANGED`). A tenant's custom-role set is reported only while
