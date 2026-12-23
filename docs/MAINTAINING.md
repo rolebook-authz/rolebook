@@ -191,12 +191,15 @@ Experimental code without a production caller does not ship in a package. It liv
   [update the patch](../experiments/rolebook-184/README.md#when-main-changes-something-the-patch-uses).
 - `bun experiments/rolebook-206/reproduce.ts` checks the ROLEBOOK-206 prepared catalog statement on a
   disposable PostgreSQL 18, with the three URLs above. CI runs it in its own job when query-postgres, a package
-  it builds on, or the experiment changes. The [same rule](../experiments/rolebook-206/README.md#when-main-changes-a-patched-file) applies to its patch.
+  it builds on, or the experiment changes. A pull request that changes the lines its patch changes in
+  query-postgres's `src/catalog.ts` or `src/lease.ts` must
+  [regenerate the patch](../experiments/rolebook-206/README.md#when-main-changes-a-patched-file).
 - `bun experiments/rolebook-230/reproduce.ts` checks the ROLEBOOK-230 catalog SQL on a disposable PostgreSQL 18.
   It needs the three URLs above and `ROLEBOOK_POSTGRES_MAINTENANCE_URL`, a superuser that vacuums and analyzes
   the system catalogs. CI runs it in its own job for the same changes as ROLEBOOK-206. The
   [same rule](../experiments/rolebook-230/README.md#when-main-changes-a-patched-file) applies to its patch, which
-  also needs two test files from the ROLEBOOK-206 patch. It first checks the committed profile and
+  changes those two files, the package's `bunfig.toml`, and two test files that the ROLEBOOK-206 patch
+  adds: `catalog-prepared-checkpoint.ts` and `catalog-prepared-harness.ts`. It first checks the committed profile and
   comparison against their fixed rules and digests. `bun experiments/rolebook-230/evidence.ts` runs only
   that check, without a database.
 
