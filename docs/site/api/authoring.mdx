@@ -1,14 +1,17 @@
 ---
 title: "@rolebook/core/authoring"
-description: The exports of the optional authoring entry point - fact schemas, policy diagnostics, and fact validation.
+description: The exports of the optional authoring entry point - fact schemas, policy diagnostics, fact validation, and strict point checks.
 ---
 
 `import { ... } from "@rolebook/core/authoring"`. An optional entry point with no peers: `@rolebook/core` never
 imports it, so an application that does not use it does not load it. For usage, see
 [Fact schemas](/docs/fact-schemas).
 
-Nothing on this page changes what `check`, `enforce`, or `explain` decide, and nothing here is a
-grant. Validation checks the shape of facts. It cannot prove they are fresh or where they came from.
+Nothing on this page changes what `check`, `enforce`, or `explain` decide.
+[`compileStrictPoint`](#compilestrictpoint) is the only export that authorizes: its authorizer can
+refuse a request before any rule runs, and otherwise returns the decision `check` gives, so it never
+grants more than `check` does. No other result here is a grant. Validation checks the shape of facts.
+It cannot prove they are fresh or where they came from.
 
 ## Schemas
 
@@ -238,6 +241,86 @@ type CompilePolicyResult =
 ```
 
 A failed result has no `policy` property.
+
+## Strict point checks
+
+### `compileStrictPoint`
+
+```ts api="@rolebook/core/authoring"
+function compileStrictPoint(policy: unknown, schema: FactSchema): CompileStrictPointResult;
+```
+
+Binds a policy to a fact schema and returns an authorizer that validates the declared facts of each
+request before any rule runs. Never throws. For usage, see
+[Strict point checks](/docs/fact-schemas#strict-point-checks).
+
+It first reports what [`analyzePolicy`](#analyzepolicy) reports, in the same order. It then visits
+the same comparisons again and reports `INCOMPATIBLE_OPERANDS` at the operator of each `equals` or
+`notEquals`, and each `oneOf` or `noneOf` with a literal list, whose two sides can never share a
+value. A literal is compared with the declared types, refinements included, so `17` against a
+`string` fact and `1.5` against an `integer` fact are errors here. An empty array fits any array
+type. A comparison with an undeclared fact keeps only its `UNKNOWN_FACT`.
+
+A schema that is not a handle is one `INVALID_SCHEMA` diagnostic. A policy that `definePolicy`
+rejects is one `INVALID_POLICY` diagnostic. That includes any object with top-level keys other than
+`version`, `resources`, and `roles`, such as a typed, derived, or module envelope.
+
+### `CompileStrictPointResult`
+
+```ts api="@rolebook/core/authoring"
+type CompileStrictPointResult =
+  | {
+      readonly ok: true;
+      readonly authorizer: StrictPointAuthorizer;
+      readonly diagnostics: readonly Diagnostic[];
+      readonly truncated: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly diagnostics: readonly Diagnostic[];
+      readonly truncated: boolean;
+    };
+```
+
+Frozen, with the 128-diagnostic cap of [`PolicyAnalysis`](#policyanalysis). Warnings do not prevent
+success. A failed result has no `authorizer` property.
+
+### `StrictPointAuthorizer`
+
+```ts api="@rolebook/core/authoring"
+interface StrictPointAuthorizer {
+  readonly check: (request: AuthorizationRequest) => StrictPointResult;
+}
+```
+
+`check` takes the same request as the one-shot [`check`](/docs/api#check) of an authorizer and captures it
+once. It validates the binding, the permission and resource, and the assignments as Core does, and
+returns Core's denial for any of them as a decision. Then it validates the global facts, the facts of
+the resource's type, and the facts of the permission's action, by the rules of
+[`validateFacts`](#validatefacts), so an optional fact that is missing passes. Rules run only when
+every declared fact passes. Never throws.
+
+The authorizer has no `bind`, `explain`, or `enforce`, and no decision observer or internal error
+reporter sees its checks.
+
+### `StrictPointResult`
+
+```ts api="@rolebook/core/authoring"
+type StrictPointResult =
+  | {
+      readonly kind: "decision";
+      readonly decision: AuthorizationDecision;
+    }
+  | {
+      readonly kind: "refused";
+      readonly code: "FACTS_INVALID" | "INTERNAL_ERROR";
+    };
+```
+
+`decision` is the decision `check` returns for the same request, allowed or denied. A refusal is not
+a decision: no rule ran, so do not perform the operation. `FACTS_INVALID` means a required fact in
+scope is missing, or a declared fact that is present matches none of its types. A missing optional
+fact is not a refusal. `INTERNAL_ERROR` means the facts could not be judged. Every result is frozen.
 
 ## Fact validation
 

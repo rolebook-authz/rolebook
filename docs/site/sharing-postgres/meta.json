@@ -1,6 +1,7 @@
 {
 	"title": "@rolebook/sharing-postgres",
 	"pages": [
+		"managed-postgres",
 		"migrations",
 		"fences",
 		"lifecycle",

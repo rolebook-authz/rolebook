@@ -1,4 +1,5 @@
-// Real PostgreSQL (PGlite) and SQLite (bun:sqlite) databases for the Sharing authority contract:
+// Real PostgreSQL (PGlite, or a server through pg and postgres.js) and SQLite (bun:sqlite)
+// databases for the Sharing authority contract:
 // the application table and the complete local identity projection table are created here (the
 // projection is application-owned; its columns are the ones the Sharing projection adapters
 // document), every Sharing table and the policy store come from the REAL Sharing migrations, and
@@ -6,18 +7,22 @@
 // own executor interfaces, which proves the providers accept them unchanged.
 
 import { Database } from "bun:sqlite";
-import { PGlite, type Transaction } from "@electric-sql/pglite";
-import type {
-	ParameterizedSqlExecutor,
-	SerializablePostgresTransaction,
-	SqlResult,
-	SqlRow,
-	SqlValue,
+import { PGlite, type QueryOptions, type Transaction } from "@electric-sql/pglite";
+import {
+	createPgExecutor,
+	type ParameterizedSqlExecutor,
+	type SerializablePostgresTransaction,
+	type SqlResult,
+	type SqlRow,
+	type SqlValue,
 } from "@rolebook/sharing-postgres";
+import { createPostgresJsExecutor } from "@rolebook/sharing-postgres/postgres-js";
 import type {
 	ParameterizedSqliteExecutor,
 	SqlValue as SqliteValue,
 } from "@rolebook/sharing-sqlite";
+import { Pool } from "pg";
+import postgres from "postgres";
 import type { AuthorityProvider } from "../../src/index.js";
 import {
 	createPostgresSharingAuthorityProvider,
@@ -28,6 +33,7 @@ import {
 	createSqliteSharingAuthorityProvider,
 	type SqliteSharingAuthorityOptions,
 } from "../../src/sharing-sqlite.js";
+import { postgresTestUrl } from "./postgres-gate.js";
 import {
 	ATTRIBUTE_COLUMNS,
 	type ContractSource,
@@ -157,18 +163,35 @@ export function rewriting<TExecutor>(
 	} as unknown as TExecutor;
 }
 
-// --- PostgreSQL (PGlite) --------------------------------------------------------------------
+// --- PostgreSQL -----------------------------------------------------------------------------
+
+/** How the provider's statements reach PostgreSQL. The first two need no server. */
+export type PostgresDriver =
+	| "PGlite"
+	| "PGlite with postgres.js serializers"
+	| "pg"
+	| "postgres.js";
+
+/**
+ * The installed postgres.js serializers by type OID. The driver picks one by the type PostgreSQL
+ * describes for a parameter, and so does PGlite with these in its query options. The client is
+ * never queried, so it never connects.
+ */
+export const postgresJsSerializers = postgres({ max: 1 }).options.serializers as NonNullable<
+	QueryOptions["serializers"]
+>;
 
 function pgQueryExecutor(
 	queryable: Pick<PGlite, "query"> | Pick<Transaction, "query">,
 	transaction: ParameterizedSqlExecutor["transaction"],
+	options: QueryOptions,
 ): ParameterizedSqlExecutor {
 	return {
 		async query<TRow extends SqlRow = SqlRow>(
 			sql: string,
 			values: readonly SqlValue[] = [],
 		): Promise<SqlResult<TRow>> {
-			const result = await queryable.query<TRow>(sql, [...values]);
+			const result = await queryable.query<TRow>(sql, [...values], options);
 			return { rows: result.rows, rowCount: result.rows.length };
 		},
 		transaction,
@@ -176,16 +199,102 @@ function pgQueryExecutor(
 }
 
 /** A ParameterizedSqlExecutor over PGlite: every transaction is SERIALIZABLE, never nested. */
-export function pgliteExecutor(database: PGlite): ParameterizedSqlExecutor {
+export function pgliteExecutor(
+	database: PGlite,
+	options: QueryOptions = {},
+): ParameterizedSqlExecutor {
 	const nested: ParameterizedSqlExecutor["transaction"] = async () => {
 		throw new Error("nested transactions are not supported");
 	};
 	const transaction: ParameterizedSqlExecutor["transaction"] = async (_options, operation) =>
 		database.transaction(async (current) => {
 			await current.exec("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
-			return operation(pgQueryExecutor(current, nested) as SerializablePostgresTransaction);
+			return operation(
+				pgQueryExecutor(current, nested, options) as SerializablePostgresTransaction,
+			);
 		});
-	return pgQueryExecutor(database, transaction);
+	return pgQueryExecutor(database, transaction, options);
+}
+
+/** An open PostgreSQL database and the executor under test. */
+interface PostgresConnection {
+	/** Holds the application tables; the session's `search_path` finds the Sharing tables. */
+	readonly schema: string;
+	readonly executor: ParameterizedSqlExecutor;
+	/** The same kind of executor over a connection that was closed. */
+	readonly closed: ParameterizedSqlExecutor;
+	/** Runs one statement outside the executor under test. */
+	query(sql: string, values: readonly unknown[]): Promise<readonly SqlRow[]>;
+	/** Runs literal SQL, possibly several statements. */
+	script(sql: string): Promise<unknown>;
+	close(): Promise<void>;
+}
+
+async function connectPglite(options: QueryOptions): Promise<PostgresConnection> {
+	const database = new PGlite();
+	const closed = new PGlite();
+	await closed.close();
+	await database.exec("CREATE SCHEMA app");
+	return {
+		schema: "app",
+		executor: pgliteExecutor(database, options),
+		closed: pgliteExecutor(closed, options),
+		query: async (sql, values) => (await database.query<SqlRow>(sql, [...values])).rows,
+		script: (sql) => database.exec(sql),
+		close: () => database.close(),
+	};
+}
+
+/** A private schema on the test server, dropped on close. Seeding always goes through `pg`. */
+async function connectServer(driver: "pg" | "postgres.js"): Promise<PostgresConnection> {
+	if (postgresTestUrl === undefined) throw new Error("a PostgreSQL test URL is required");
+	const connectionString = postgresTestUrl;
+	const schema = `rb_ds_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+	const openPool = () =>
+		new Pool({ connectionString, max: 2, options: `-c search_path=${schema}` });
+	const openClient = () =>
+		postgres(connectionString, { max: 2, connection: { search_path: schema } });
+	const pool = openPool();
+	await pool.query(`CREATE SCHEMA ${schema}`);
+	const connection = {
+		schema,
+		query: async (sql: string, values: readonly unknown[]) =>
+			(await pool.query<SqlRow>(sql, [...values])).rows,
+		script: (sql: string) => pool.query(sql),
+	};
+	const drop = async () => {
+		await pool.query(`DROP SCHEMA ${schema} CASCADE`);
+		await pool.end();
+	};
+	if (driver === "pg") {
+		const closed = openPool();
+		await closed.end();
+		return {
+			...connection,
+			executor: createPgExecutor(pool),
+			closed: createPgExecutor(closed),
+			close: drop,
+		};
+	}
+	const client = openClient();
+	const closed = openClient();
+	await closed.end();
+	return {
+		...connection,
+		executor: createPostgresJsExecutor(client),
+		closed: createPostgresJsExecutor(closed),
+		async close() {
+			await client.end();
+			await drop();
+		},
+	};
+}
+
+function connect(driver: PostgresDriver): Promise<PostgresConnection> {
+	if (driver === "PGlite") return connectPglite({});
+	if (driver === "PGlite with postgres.js serializers")
+		return connectPglite({ serializers: postgresJsSerializers });
+	return connectServer(driver);
 }
 
 /** A hierarchy control prefix whose tables no migration created. */
@@ -193,20 +302,27 @@ const UNMIGRATED_CONTROL = { hierarchyControl: { prefix: "rolebook_unmigrated" }
 
 export function postgresOptions(
 	executor: ParameterizedSqlExecutor,
+	schema: string,
 	patch: Partial<SharingAuthorityResource> = {},
 ): PostgresSharingAuthorityOptions {
 	return {
 		executor,
 		scopeBindings: scopeBindings("postgres"),
-		resources: { project: { ...RESOURCE, table: ["app", "project"], ...patch } },
-		identityProjection: { table: "app.identity_projection", groupSubjectTypes: ["team"] },
+		resources: { project: { ...RESOURCE, table: [schema, "project"], ...patch } },
+		identityProjection: { table: [schema, "identity_projection"], groupSubjectTypes: ["team"] },
 	};
 }
 
-export async function openPostgres(): Promise<EngineDatabase> {
-	const database = new PGlite();
-	await database.exec(`CREATE SCHEMA app;
-CREATE TABLE app.project (
+export interface PostgresDatabase extends EngineDatabase {
+	/** The schema of the application tables. */
+	readonly schema: string;
+	/** Runs one statement outside the executor under test and returns its rows. */
+	query(sql: string, values?: readonly unknown[]): Promise<readonly SqlRow[]>;
+}
+
+export async function openPostgres(driver: PostgresDriver = "PGlite"): Promise<PostgresDatabase> {
+	const { schema, executor, closed, query, script, close } = await connect(driver);
+	await script(`CREATE TABLE ${schema}.project (
   tenant_id text NOT NULL,
   id text NOT NULL,
   version text NOT NULL,
@@ -215,7 +331,7 @@ CREATE TABLE app.project (
   priority integer NOT NULL,
   PRIMARY KEY (tenant_id, id)
 );
-CREATE TABLE app.identity_projection (
+CREATE TABLE ${schema}.identity_projection (
   tenant_id text NOT NULL,
   subject_type text NOT NULL,
   id text NOT NULL,
@@ -227,18 +343,18 @@ CREATE TABLE app.identity_projection (
   expires_at timestamptz,
   PRIMARY KEY (tenant_id, subject_type, id)
 );`);
-	for (const sql of realSharingMigrations("postgres")) await database.exec(sql);
+	for (const sql of realSharingMigrations("postgres", schema)) await script(sql);
 	const exec = async (sql: string, values: readonly unknown[] = []) => {
-		await database.query(sql, [...values]);
+		await query(sql, values);
 	};
 	const placeholders = (count: number) =>
 		Array.from({ length: count }, (_, index) => `$${index + 1}`).join(", ");
 	for (const row of seedRows(
 		placeholders,
 		{
-			project: "app.project",
-			projection: "app.identity_projection",
-			barrier: "app.rolebook_control_tenant_writer_barrier",
+			project: `${schema}.project`,
+			projection: `${schema}.identity_projection`,
+			barrier: `${schema}.rolebook_control_tenant_writer_barrier`,
 		},
 		(ms) => (ms === null ? null : new Date(ms).toISOString()),
 		(value) => JSON.stringify(value),
@@ -256,30 +372,27 @@ CREATE TABLE app.identity_projection (
 			[generation, `sha256:${POLICY_DIGEST}`],
 		);
 	await activate(Number(LIVE_GENERATION));
-	const offlineDatabase = new PGlite();
-	await offlineDatabase.close();
 	return {
 		engine: "postgres",
-		provider: createPostgresSharingAuthorityProvider(postgresOptions(pgliteExecutor(database))),
-		offline: createPostgresSharingAuthorityProvider(
-			postgresOptions(pgliteExecutor(offlineDatabase)),
-		),
+		schema,
+		provider: createPostgresSharingAuthorityProvider(postgresOptions(executor, schema)),
+		offline: createPostgresSharingAuthorityProvider(postgresOptions(closed, schema)),
 		uncontrolled: createPostgresSharingAuthorityProvider(
-			postgresOptions(pgliteExecutor(database), UNMIGRATED_CONTROL),
+			postgresOptions(executor, schema, UNMIGRATED_CONTROL),
 		),
 		async dbNowMs() {
-			const result = await database.query<{ now_ms: number }>(
+			const rows = await query(
 				"SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::float8 AS now_ms",
+				[],
 			);
-			return (result.rows[0] as { now_ms: number }).now_ms;
+			return (rows[0] as { now_ms: number }).now_ms;
 		},
+		query: (sql, values = []) => query(sql, values),
 		exec,
 		activate,
 		rewritten: (rewrite) =>
-			createPostgresSharingAuthorityProvider(
-				postgresOptions(rewriting(pgliteExecutor(database), rewrite)),
-			),
-		close: () => database.close(),
+			createPostgresSharingAuthorityProvider(postgresOptions(rewriting(executor, rewrite), schema)),
+		close,
 	};
 }
 

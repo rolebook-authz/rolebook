@@ -63,14 +63,17 @@ const POSTGRES: SharingDialect<PostgresSharingExecutor> = {
 	// UTC ISO text with all six fractional digits: independent of DateStyle and TimeZone, and read
 	// back by `instant` to the exact microsecond, so expiry is judged at PostgreSQL's precision.
 	clockInstant: (ts) => instantText(ts),
-	instant: (param) => `${param}::timestamptz`,
+	// Both casts below go through `text` because postgres.js serializes a parameter by the type
+	// PostgreSQL describes for it: a `timestamptz` one through a JavaScript `Date`, which drops the
+	// microseconds, and a `jsonb` one through `JSON.stringify`, which encodes this text twice.
+	instant: (param) => `${param}::text::timestamptz`,
 	expired: (expression, now) => `(${expression} IS NOT NULL AND ${expression} <= ${now})`,
 	instantText: (expression) => instantText(expression),
 	param: (index) => `$${index}`,
 	text: (expression) => `(${expression})::text`,
 	jsonText: (expression) => `(${expression})::text`,
 	holderMatch: (alias, param) =>
-		`EXISTS (SELECT 1 FROM jsonb_array_elements(${param}::jsonb) AS holder(value) WHERE holder.value->>0 = ${alias}.subject_type AND holder.value->>1 = ${alias}.subject_id)`,
+		`EXISTS (SELECT 1 FROM jsonb_array_elements(${param}::text::jsonb) AS holder(value) WHERE holder.value->>0 = ${alias}.subject_type AND holder.value->>1 = ${alias}.subject_id)`,
 	boolean: (value) => (typeof value === "boolean" ? value : undefined),
 };
 

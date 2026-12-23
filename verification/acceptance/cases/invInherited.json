@@ -1,0 +1,146 @@
+{
+	"id": "invInherited",
+	"title": "the workspace assignment reaches the invoice through descendants, and does not reach it through self",
+	"calls": [
+		{
+			"operation": "check",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15",
+					"approvalLimit": 100
+				},
+				"permission": "invoice:approve",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 40,
+								"approved": true
+							},
+							{
+								"amount": 50,
+								"approved": true
+							}
+						]
+					}
+				}
+			},
+			"result": {
+				"kind": "decision",
+				"decision": {
+					"allowed": true,
+					"code": "ALLOWED",
+					"reason": "An allow rule matched.",
+					"permission": "invoice:approve",
+					"matched": {
+						"effect": "allow",
+						"role": "reviewer",
+						"permission": "invoice:approve"
+					}
+				},
+				"output": {
+					"labels": [],
+					"obligations": ["review"]
+				}
+			}
+		},
+		{
+			"operation": "check",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "self"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15",
+					"approvalLimit": 100
+				},
+				"permission": "invoice:approve",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 40,
+								"approved": true
+							},
+							{
+								"amount": 50,
+								"approved": true
+							}
+						]
+					}
+				}
+			},
+			"result": {
+				"kind": "decision",
+				"decision": {
+					"allowed": false,
+					"code": "NOT_GRANTED",
+					"reason": "No allow rule matched.",
+					"permission": "invoice:approve"
+				},
+				"output": null
+			}
+		}
+	]
+}

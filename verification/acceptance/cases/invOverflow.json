@@ -1,0 +1,71 @@
+{
+	"id": "invOverflow",
+	"title": "MAX, 1, -1: the first addition leaves the safe range, so the check refuses even though the total would return to it",
+	"calls": [
+		{
+			"operation": "check",
+			"request": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"today": "2026-06-15",
+					"approvalLimit": 100
+				},
+				"permission": "invoice:approve",
+				"resource": {
+					"ref": {
+						"type": "invoice",
+						"id": "d"
+					},
+					"ancestors": [
+						{
+							"type": "workspace",
+							"id": "w"
+						}
+					],
+					"attributes": {
+						"start": "2026-06-01",
+						"end": "2026-06-30",
+						"lines": [
+							{
+								"amount": 9007199254740991,
+								"approved": true
+							},
+							{
+								"amount": 1,
+								"approved": true
+							},
+							{
+								"amount": -1,
+								"approved": true
+							}
+						]
+					}
+				}
+			},
+			"result": {
+				"kind": "refused",
+				"code": "FACTS_INVALID",
+				"reason": "COMPUTATION_INVALID"
+			}
+		}
+	]
+}

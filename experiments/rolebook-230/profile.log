@@ -1,0 +1,12 @@
+2026-12-23T03:56:22.675Z waiting for a quiet host
+2026-12-23T03:58:02.693Z quiet, idle 0.682 0.683 0.647
+2026-12-23T03:58:02.693Z profiling larger, database, one connection
+2026-12-23T03:58:02.909Z profiling larger, database, new connections
+2026-12-23T03:58:03.363Z profiling larger, checked, one connection
+2026-12-23T03:58:06.178Z profiling larger, checked, new connections
+2026-12-23T03:58:09.300Z waiting for a quiet host
+2026-12-23T04:02:39.354Z quiet, idle 0.677 0.667 0.631
+2026-12-23T04:02:39.357Z profiling two tables, database, one connection
+2026-12-23T04:02:39.552Z profiling two tables, database, new connections
+2026-12-23T04:02:39.931Z profiling two tables, checked, one connection
+2026-12-23T04:02:42.663Z profiling two tables, checked, new connections

@@ -1,0 +1,2160 @@
+diff --git a/packages/query-postgres/src/catalog.ts b/packages/query-postgres/src/catalog.ts
+index ca3d84a51..0e5bb1fe9 100644
+--- a/packages/query-postgres/src/catalog.ts
++++ b/packages/query-postgres/src/catalog.ts
+@@ -1,4 +1,5 @@
+-import type { PoolClient } from "pg";
++import { createHash } from "node:crypto";
++import type { Pool, PoolClient } from "pg";
+ import { keyValue } from "./codecs.js";
+ import { relationshipTables } from "./relationships.js";
+ import { configs, searchEvidence } from "./search-evidence.js";
+@@ -96,6 +97,38 @@ SELECT current_setting('server_version_num'),current_setting('server_encoding'),
+  current_user,encode(timestamptz_send(transaction_timestamp()),'hex'),kind,v::text,count(*) OVER ()::text,(SELECT oid::text FROM pg_roles WHERE rolname=current_user)
+ FROM evidence CROSS JOIN settings WHERE tenant_setting IS NOT DISTINCT FROM $3::text`;
+ 
++// Private experiment, unreachable from the package entry point. A name covers one
++// of the two fixed SQL texts above and nothing else, so it cannot carry a tenant,
++// a role, a value or an identifier.
++const statementNames = new Map(
++	[sql(false), sql(true)].map((text) => [
++		text,
++		`rb_catalog_v1_${createHash("sha256").update(text, "utf8").digest("hex").slice(0, 32)}`,
++	]),
++);
++
++export interface CatalogSession {
++	readonly driver: string;
++	readonly model: "dedicated" | "session-affine" | "transaction" | "unknown";
++	readonly reset: "none" | "unverified";
++	readonly statementNames: "controlled" | "unmanaged";
++}
++const sessions = new WeakMap<Pool, CatalogSession>();
++export function qualifyCatalogSession(pool: Pool, session: CatalogSession) {
++	sessions.set(pool, Object.freeze({ ...session }));
++}
++// Every condition has to be stated and match. Anything else keeps the unnamed query.
++export function preparesCatalog(pool: Pool, major: number) {
++	const session = sessions.get(pool);
++	return (
++		major === 18 &&
++		session?.driver === "8.23.1" &&
++		(session.model === "dedicated" || session.model === "session-affine") &&
++		session.reset === "none" &&
++		session.statementNames === "controlled"
++	);
++}
++
+ function catalogQuery(registry: Registry, tenant?: string) {
+ 	const names = configs(registry);
+ 	return {
+@@ -290,9 +323,12 @@ export async function fetchCatalog(
+ 	registry: Registry,
+ 	previous?: { readonly activeRls: boolean },
+ 	authenticatedTenant?: string,
++	prepared = false,
+ ) {
+ 	const tenant = previous?.activeRls
+ 		? keyValue(registry.source.tenant.codec as KeyCodec, authenticatedTenant, "REQUEST_INVALID")
+ 		: undefined;
+-	return (await client.query<unknown[]>(catalogQuery(registry, tenant))).rows;
++	const query = catalogQuery(registry, tenant);
++	const name = prepared && previous ? statementNames.get(query.text) : undefined;
++	return (await client.query<unknown[]>(name ? { ...query, name } : query)).rows;
+ }
+diff --git a/packages/query-postgres/src/lease.ts b/packages/query-postgres/src/lease.ts
+index 7cd066ad2..de8c33656 100644
+--- a/packages/query-postgres/src/lease.ts
++++ b/packages/query-postgres/src/lease.ts
+@@ -1,7 +1,7 @@
+ import type { Pool, PoolClient } from "pg";
+ import { admit, type Admission } from "./admission.js";
+ import { resolveAuthority } from "./authority.js";
+-import { fetchCatalog, preamble } from "./catalog.js";
++import { fetchCatalog, preamble, preparesCatalog } from "./catalog.js";
+ import { captureContext, captureOptions, captureRegistration } from "./descriptor.js";
+ import { validateOperands, relationshipAuthority } from "./relationship-sql.js";
+ import {
+@@ -28,6 +28,7 @@ async function open(
+ 	healthy: () => void,
+ 	previous?: Admission,
+ 	tenant?: string,
++	prepared = false,
+ ) {
+ 	try {
+ 		const results = await client.query(preamble(options));
+@@ -39,7 +40,7 @@ async function open(
+ 			client.getTransactionStatus() !== "T"
+ 		)
+ 			failed();
+-		const rows = await fetchCatalog(client, options, previous, tenant);
++		const rows = await fetchCatalog(client, options, previous, tenant, prepared);
+ 		healthy();
+ 		return admit(options, rows, previous, options.mode === "database");
+ 	} catch (error) {
+@@ -151,6 +152,7 @@ async function register<T extends Required<QueryOptions | DatabaseOptions>>(opti
+ 			return result;
+ 		},
+ 	);
++	const prepared = preparesCatalog(pool, registeredMajor);
+ 	async function operation<T>(input: ListContext, work: (snapshot: Snapshot) => Promise<T>) {
+ 		const context = captureContext(input, source.tenant.codec as KeyCodec);
+ 		return transaction(pool, async (client, healthy) => {
+@@ -160,6 +162,7 @@ async function register<T extends Required<QueryOptions | DatabaseOptions>>(opti
+ 				healthy,
+ 				previous,
+ 				context.tenant,
++				prepared,
+ 			);
+ 			const instantMicros = unixMicros(clockHex);
+ 			const authority = await resolveAuthority(
+diff --git a/packages/query-postgres/tests/catalog-prepared-checkpoint.ts b/packages/query-postgres/tests/catalog-prepared-checkpoint.ts
+new file mode 100644
+index 000000000..26845cd0e
+--- /dev/null
++++ b/packages/query-postgres/tests/catalog-prepared-checkpoint.ts
+@@ -0,0 +1,101 @@
++// The saved state of one comparison. No database here.
++import { Database } from "bun:sqlite";
++import { existsSync, readFileSync, writeFileSync } from "node:fs";
++
++export interface Result {
++	workload: string;
++	target: boolean;
++	confirmation?: unknown;
++	outcome: string;
++}
++export interface State {
++	verdict: string;
++	idleCpuBeforeStart: Record<string, number[] | undefined>;
++	results: Result[];
++	work: { stop: boolean }[];
++	planChoice?: unknown;
++	[phase: string]: unknown;
++}
++
++// One process for each file. SQLite holds this lock as an advisory lock of the operating
++// system, so it ends with its process, also when that is killed. The lock file itself
++// stays behind and means nothing. A collected handle would release the lock, so keep it.
++const locks: Database[] = [];
++function lock(file: string) {
++	const handle = new Database(`${file}.lock`);
++	try {
++		handle.run("BEGIN EXCLUSIVE");
++	} catch (error) {
++		handle.close();
++		if ((error as { code?: string }).code !== "SQLITE_BUSY") throw error;
++		throw Error(`${file} is in use by another benchmark process`, { cause: error });
++	}
++	locks.push(handle);
++}
++
++// A resumed run continues in the file it resumes. Saving anywhere else would leave a
++// started confirmation looking pending there, and a later run could repeat it.
++// The lock comes before the first read and is held until the process ends.
++export function openCheckpoint(options: { resume?: string; out?: string; smoke: boolean }): {
++	file?: string;
++	state?: State;
++} {
++	const { resume, out, smoke } = options;
++	if (resume === "" || out === "") throw Error("--resume and --out need a file name");
++	if (resume !== undefined && out !== undefined)
++		throw Error("--resume saves to the file it resumes and takes no --out");
++	if (resume !== undefined && smoke)
++		throw Error("--resume continues a timed run and takes no --smoke");
++	const file = resume ?? out;
++	if (file === undefined) return {};
++	lock(file);
++	if (resume === undefined) {
++		if (existsSync(file)) throw Error(`${file} already holds a run, and --out starts a new one`);
++		return { file };
++	}
++	const state: State = JSON.parse(readFileSync(file, "utf8"));
++	if (state.verdict === "SMOKE") throw Error(`${file} is from a smoke run and cannot be resumed`);
++	return { file, state };
++}
++
++// Every finished step reaches the file before the next one starts.
++export function save(file: string | undefined, state: State, schema: string, smoke: boolean) {
++	const outcomes = state.results.map((r) => r.outcome);
++	state.verdict = smoke
++		? "SMOKE"
++		: state.work.some((r) => r.stop) || outcomes.includes("stop")
++			? "STOP"
++			: outcomes.includes("confirm") || !state.planChoice
++				? "PENDING"
++				: outcomes.some((o) => o !== "pass")
++					? "INCONCLUSIVE"
++					: "GO";
++	const json = JSON.stringify(state, null, "\t").replaceAll(schema, "fixture");
++	if (file) writeFileSync(file, `${json}\n`);
++}
++
++// Only one attempt for each confirmation. A started one that left no samples was
++// interrupted. It stays unrun and is never repeated. A host that stays busy leaves
++// the rest pending.
++export async function confirmPending(
++	results: readonly Result[],
++	persist: () => void,
++	ready: (result: Result) => Promise<boolean>,
++	sample: (result: Result) => Promise<{ outcome: string }>,
++) {
++	for (const result of results) {
++		if (result.outcome !== "confirm") continue;
++		if (result.confirmation !== undefined) {
++			result.outcome = "unrun";
++			persist();
++			continue;
++		}
++		if (!(await ready(result))) return;
++		result.confirmation = "started";
++		persist();
++		const confirmation = await sample(result);
++		result.confirmation = confirmation;
++		result.outcome = confirmation.outcome;
++		persist();
++	}
++}
+diff --git a/packages/query-postgres/tests/catalog-prepared-harness.ts b/packages/query-postgres/tests/catalog-prepared-harness.ts
+new file mode 100644
+index 000000000..2f0495950
+--- /dev/null
++++ b/packages/query-postgres/tests/catalog-prepared-harness.ts
+@@ -0,0 +1,234 @@
++import { ok } from "node:assert/strict";
++import type { RolebookPolicy } from "@rolebook/core";
++import type { Pool, PoolClient, QueryArrayConfig } from "pg";
++import driver from "pg/package.json" with { type: "json" };
++import { type CatalogSession, qualifyCatalogSession } from "../src/catalog.js";
++import { registerQuerySource } from "../src/index.js";
++import type { ListContext, ListPage, QuerySource, ResolveAuthority } from "../src/types.js";
++import { col } from "./fixtures.js";
++
++export const DOCUMENTS = 20_000;
++export const FOREIGN = 5_000;
++export const PAGE = 25;
++export const NAME = /^rb_catalog_v1_[a-f0-9]{32}$/;
++export const isCatalog = (sql: string) => sql.includes("WITH RECURSIVE occupied");
++export const grantedKeys = Array.from({ length: 400 }, (_, i) => String(DOCUMENTS - 50 * i));
++
++export const context = {
++	tenant: "a",
++	actor: { type: "user", id: "alice" },
++	session: "session",
++} satisfies ListContext;
++
++// The only qualified arrangement. The installed driver reports its own version.
++export const direct: CatalogSession = {
++	driver: driver.version,
++	model: "dedicated",
++	reset: "none",
++	statementNames: "controlled",
++};
++
++// Eligibility belongs to a pool object. Two views over one pool let both arms
++// share a physical session while only one of them names the statement.
++export function view(pool: Pool, session?: CatalogSession) {
++	const own = { connect: () => pool.connect() } as unknown as Pool;
++	if (session) qualifyCatalogSession(own, session);
++	return own;
++}
++
++export interface Call {
++	readonly text: string;
++	readonly name: string | undefined;
++	readonly values: readonly unknown[];
++	rows: number;
++	bytes: number;
++	ms: number;
++	failed: boolean;
++}
++type Before = (call: Call, client: PoolClient) => unknown;
++
++// Count every attempted driver call once, at the client the lease checked out.
++export function observe(pool: Pool, session?: CatalogSession, before?: Before) {
++	const calls: Call[] = [];
++	const releases: boolean[] = [];
++	const observed = {
++		async connect() {
++			const client = await pool.connect();
++			return {
++				on: client.on.bind(client),
++				removeListener: client.removeListener.bind(client),
++				getTransactionStatus: client.getTransactionStatus.bind(client),
++				async query(query: string | QueryArrayConfig) {
++					const config = typeof query === "string" ? { text: query } : query;
++					const call: Call = {
++						text: config.text,
++						name: "name" in config ? config.name : undefined,
++						values: ("values" in config && config.values) || [],
++						rows: 0,
++						bytes: 0,
++						ms: 0,
++						failed: true,
++					};
++					calls.push(call);
++					await before?.(call, client);
++					const start = performance.now();
++					try {
++						const result: any = await client.query(query as QueryArrayConfig);
++						call.failed = false;
++						if (!Array.isArray(result)) {
++							call.rows = result.rowCount ?? 0;
++							for (const row of result.rows)
++								for (const value of row) call.bytes += Buffer.byteLength(value ?? "");
++						}
++						return result;
++					} finally {
++						call.ms = performance.now() - start;
++					}
++				},
++				release(destroy: boolean) {
++					releases.push(destroy);
++					client.release(destroy);
++				},
++			};
++		},
++	} as unknown as Pool;
++	if (session) qualifyCatalogSession(observed, session);
++	return { pool: observed, calls, releases };
++}
++
++// Small copies serve the tests that do not depend on the list length.
++export const seed = (
++	documents = DOCUMENTS,
++	foreign = FOREIGN,
++) => `create table documents(tenant text not null,doc int8 not null,created_at timestamptz not null,
++ owner_id varchar(128) not null,primary key(tenant,doc));
++ create table members(tenant text not null,person text not null,org text not null,primary key(tenant,person));
++ insert into documents select 'a',i,timestamptz '2026-01-01 00:00Z'+i*interval '1 minute',
++ case when i%50=0 then 'alice' else 'other'||(i%97) end from generate_series(1,${documents}) i;
++ insert into documents select 'b',i,timestamptz '2026-01-01 00:00Z'+i*interval '1 minute','alice' from generate_series(1,${foreign}) i;
++ insert into members values('a','alice','a'),('b','bob','b');
++ create index documents_newest on documents(tenant,(owner_id::text collate "C"),created_at desc nulls last,doc asc);
++ analyze documents;
++ analyze members`;
++
++export function source(schema: string): QuerySource {
++	const tenant = col("tenant");
++	return {
++		schema,
++		table: "documents",
++		name: "documents",
++		revision: "v1",
++		tenant,
++		key: col("doc", "int8"),
++		type: "document",
++		permission: "document:read",
++		ancestors: [{ type: "organization", id: tenant }],
++		facts: [{ fact: "ownerId", value: col("owner_id") }],
++		observable: [{ name: "created", column: col("created_at", "timestamptz") }],
++		orders: [{ name: "newest", parts: [{ column: "created", direction: "desc", nulls: "last" }] }],
++	};
++}
++
++const policy: RolebookPolicy = {
++	resources: {
++		document: { actions: ["read"], parent: "organization" },
++		organization: { actions: ["read"] },
++	},
++	roles: {
++		member: {
++			scope: "organization",
++			rules: [
++				{
++					permission: "document:read",
++					effect: "allow",
++					where: {
++						fact: "resource.ownerId",
++						operator: "equals",
++						value: { fact: "subject.id" },
++					},
++				},
++			],
++		},
++	},
++};
++
++// One tenant-scoped membership lookup for every authority resolution.
++const resolve: ResolveAuthority = async (lease) => {
++	const subject = { ...lease.context.actor };
++	const rows = await lease.read("members", [{ column: "person", equals: subject.id }]);
++	return {
++		policy,
++		binding: {
++			subject,
++			assignments: rows.map((row) => ({
++				subject,
++				role: "member",
++				scope: {
++					resource: { type: "organization", id: String(row.org) },
++					appliesTo: "descendants" as const,
++				},
++			})),
++		},
++	};
++};
++
++export type Mode = "database" | "checked";
++const cursorKey = new Uint8Array(32).fill(0x11);
++export function register(schema: string, pool: Pool, mode: Mode, root = source(schema)) {
++	const common = {
++		pool,
++		source: root,
++		resolve,
++		cursorKey,
++		authorityTables: [
++			{
++				schema,
++				table: "members",
++				name: "members",
++				tenant: root.tenant,
++				columns: [col("person"), col("org")],
++			},
++		],
++	};
++	return mode === "database"
++		? registerQuerySource({
++				...common,
++				mode,
++				strategy: "domain",
++				equalityFacts: ["ownerId"],
++			})
++		: registerQuerySource({ ...common, mode, scanBudget: DOCUMENTS });
++}
++export type Executor = Awaited<ReturnType<typeof register>>;
++
++export const pageInput = (after: string | null = null) => ({
++	context,
++	size: PAGE,
++	order: "newest",
++	...(after ? { after } : {}),
++});
++export async function drain(executor: Executor, next?: Executor) {
++	const pages: ListPage[] = [];
++	let after: string | null = null;
++	do {
++		// With a second arm, every cursor crosses to the other one.
++		const arm: Executor = next && pages.length % 2 ? next : executor;
++		const page: ListPage = await arm.page(pageInput(after));
++		pages.push(page);
++		after = page.cursor;
++		ok(pages.length <= 20, "the listing did not end");
++	} while (after);
++	return pages;
++}
++
++export async function statements(client: Pick<PoolClient, "query">) {
++	const { rows } = await client.query<{
++		name: string;
++		generic: string;
++		custom: string;
++		from_sql: boolean;
++	}>(
++		"select name,generic_plans::text generic,custom_plans::text custom,from_sql from pg_prepared_statements order by name",
++	);
++	return rows;
++}
+diff --git a/packages/query-postgres/tests/catalog-prepared-plan.ts b/packages/query-postgres/tests/catalog-prepared-plan.ts
+new file mode 100644
+index 000000000..e398a0433
+--- /dev/null
++++ b/packages/query-postgres/tests/catalog-prepared-plan.ts
+@@ -0,0 +1,61 @@
++// The comparison rules, fixed before the first timed sample. No database here.
++//
++// Second attempt. The first one started on 2026-12-23 and was killed by a time limit
++// while it waited for a quiet host before its fourth confirmation. It wrote its file
++// only at the end, so every sample was lost and nobody saw a timing. This attempt
++// keeps the rules and workloads, runs on a newer main, saves every finished step and
++// may resume only confirmations that never started. There is no third attempt.
++export const WARMUPS = 5;
++export const SCREENING = 21;
++export const CONFIRMATION = 101;
++export const REGRESSION_LIMIT = 1.1;
++export const NOISE_CEILING = 0.1;
++export const TARGET_RATIO = 0.75;
++// Share of idle CPU in three consecutive ten-second windows before timed work.
++export const MINIMUM_IDLE = 0.6;
++
++export interface Samples {
++	readonly original: readonly number[];
++	readonly named: readonly number[];
++	readonly controlA: readonly number[];
++	readonly controlB: readonly number[];
++}
++// Nearest rank. 21 samples use sorted observations 11 and 20, 101 use 51 and 96.
++export function rank(samples: readonly number[], p: number) {
++	const value = [...samples].sort((a, b) => a - b)[Math.ceil(p * samples.length) - 1];
++	if (value === undefined) throw Error("no samples");
++	return value;
++}
++const noise = (a: number, b: number) => (a + b === 0 ? 0 : Math.abs(a - b) / ((a + b) / 2));
++const ratio = (candidate: number, baseline: number) =>
++	baseline === 0 ? (candidate === 0 ? 1 : Infinity) : candidate / baseline;
++
++export function judge(samples: Samples, target: boolean, confirmation: boolean) {
++	const wanted = confirmation ? CONFIRMATION : SCREENING;
++	for (const arm of Object.values(samples)) if (arm.length !== wanted) throw Error("incomplete");
++	const at = (p: number) => {
++		const original = rank(samples.original, p);
++		const named = rank(samples.named, p);
++		return {
++			original,
++			named,
++			ratio: ratio(named, original),
++			noise: noise(rank(samples.controlA, p), rank(samples.controlB, p)),
++		};
++	};
++	const p50 = at(0.5);
++	const p95 = at(0.95);
++	const quiet = p50.noise < NOISE_CEILING && p95.noise < NOISE_CEILING;
++	const within =
++		p50.ratio <= REGRESSION_LIMIT &&
++		p95.ratio <= REGRESSION_LIMIT &&
++		(!target || p50.ratio <= TARGET_RATIO);
++	const outcome =
++		quiet && within ? "pass" : !confirmation ? "confirm" : quiet ? "stop" : "inconclusive";
++	return { p50, p95, outcome } as const;
++}
++
++// Calls and root blocks need no confirmation. Targets may not change at all.
++export function workStops(original: number, named: number, target: boolean) {
++	return target ? named !== original : ratio(named, original) > REGRESSION_LIMIT;
++}
+diff --git a/packages/query-postgres/tests/catalog-prepared.bench.ts b/packages/query-postgres/tests/catalog-prepared.bench.ts
+new file mode 100644
+index 000000000..83a76b47b
+--- /dev/null
++++ b/packages/query-postgres/tests/catalog-prepared.bench.ts
+@@ -0,0 +1,684 @@
++/**
++ * Whole-operation cost of naming the catalog statement, against the unchanged path.
++ * bun packages/query-postgres/tests/catalog-prepared.bench.ts [--smoke] [--wait-minutes N] [--out FILE]
++ * Needs ROLEBOOK_POSTGRES_TEST_URL and ROLEBOOK_QUERY_READER_URL on a disposable PostgreSQL 18.
++ * Both arms share one physical session. The rules are in catalog-prepared-plan.ts.
++ * --resume FILE continues in that file, with the confirmations that a busy host left pending.
++ * It takes no --out or --smoke. A confirmation that already started is never repeated.
++ * --out FILE has to be a new file. One process at a time may use a file.
++ * --memory-only repeats the memory phase alone, for a reader that may see server memory.
++ * A smoke run checks the harness with two pairs and withholds every timing.
++ */
++import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
++import { execFileSync } from "node:child_process";
++import { arch, cpus, platform, release, totalmem } from "node:os";
++import { parseArgs } from "node:util";
++import { Pool, type PoolClient } from "pg";
++import { quote } from "../src/sql.js";
++import { confirmPending, openCheckpoint, save, type State } from "./catalog-prepared-checkpoint.js";
++import {
++	type Call,
++	context,
++	direct,
++	DOCUMENTS,
++	drain,
++	type Executor,
++	FOREIGN,
++	grantedKeys,
++	isCatalog,
++	type Mode,
++	observe,
++	PAGE,
++	pageInput,
++	register,
++	seed,
++	statements,
++	view,
++} from "./catalog-prepared-harness.js";
++import {
++	CONFIRMATION,
++	judge,
++	MINIMUM_IDLE,
++	NOISE_CEILING,
++	rank,
++	REGRESSION_LIMIT,
++	SCREENING,
++	TARGET_RATIO,
++	WARMUPS,
++	workStops,
++} from "./catalog-prepared-plan.js";
++
++const { values: args } = parseArgs({
++	options: {
++		smoke: { type: "boolean", default: false },
++		"wait-minutes": { type: "string", default: "60" },
++		out: { type: "string" },
++		resume: { type: "string" },
++		memory: { type: "string" },
++		"memory-only": { type: "boolean", default: false },
++		schema: { type: "string" },
++	},
++});
++const { file, state: resumed } = openCheckpoint(args);
++const url = process.env.ROLEBOOK_POSTGRES_TEST_URL?.trim();
++const readerUrl = process.env.ROLEBOOK_QUERY_READER_URL?.trim();
++ok(url && readerUrl, "Both PostgreSQL test URLs are required");
++// The session outlives any wait for a quiet host.
++const open = () => new Pool({ connectionString: readerUrl, max: 1, idleTimeoutMillis: 0 });
++const progress = (step: string) => console.error(new Date().toISOString(), step);
++const round = (value: number) => Number(value.toFixed(3));
++async function time(work: () => Promise<unknown>) {
++	const start = performance.now();
++	await work();
++	return performance.now() - start;
++}
++
++function cpuTimes() {
++	const all = cpus().map(({ times }) => times);
++	const idle = all.reduce((n, t) => n + t.idle, 0);
++	return { idle, total: all.reduce((n, t) => n + t.user + t.nice + t.sys + t.idle + t.irq, 0) };
++}
++function idleSince(start: ReturnType<typeof cpuTimes>) {
++	const end = cpuTimes();
++	return round((end.idle - start.idle) / (end.total - start.total));
++}
++// Timed work starts only on a quiet host, judged by CPU idle time because the load
++// average resets on a saturated machine. Waiting never discards a sample. A host
++// that stays busy leaves the comparison unrun.
++async function quietHost() {
++	if (args.smoke) return [];
++	const deadline = Date.now() + Number(args["wait-minutes"]) * 60_000;
++	const windows: number[] = [];
++	progress("waiting for a quiet host");
++	while (windows.length < 3) {
++		const start = cpuTimes();
++		await Bun.sleep(10_000);
++		const idle = idleSince(start);
++		if (idle >= MINIMUM_IDLE) windows.push(idle);
++		else windows.length = 0;
++		if (Date.now() > deadline) return undefined;
++	}
++	progress(`quiet, idle ${windows.join(" ")}`);
++	return windows;
++}
++
++interface Workload {
++	readonly name: string;
++	readonly mode: Mode;
++	readonly target: boolean;
++	readonly run: (executor: Executor) => Promise<unknown>;
++}
++async function workloads(executors: Record<Mode, Executor>): Promise<Workload[]> {
++	const list: Workload[] = [];
++	for (const mode of ["database", "checked"] as const) {
++		const target = mode === "database";
++		const pages = await drain(executors[mode]);
++		const second = pageInput(pages[0]?.cursor);
++		const deep = pageInput(pages[13]?.cursor);
++		ok(second.after && deep.after);
++		const add = (name: string, gate: boolean, run: Workload["run"]) =>
++			list.push({ name: `${mode} ${name}`, mode, target: gate, run });
++		add("checkKey", target, (e) => e.checkKey(context, "19950"));
++		add("second page", target, (e) => e.page(second));
++		add("second pageWithTotal", target, (e) => e.pageWithTotal(second));
++		add("first page", false, (e) => e.page(pageInput()));
++		add("deep continuation", false, (e) => e.page(deep));
++		add("complete traversal", false, (e) => drain(e));
++	}
++	return list;
++}
++
++type Arms = Record<"original" | "named" | "control", Record<Mode, Executor>>;
++// The control is a second handle on the unchanged path.
++async function arms(schema: string, pool: Pool): Promise<Arms> {
++	const both = async (session?: typeof direct) => ({
++		database: await register(schema, view(pool, session), "database"),
++		checked: await register(schema, view(pool, session), "checked"),
++	});
++	return { original: await both(), named: await both(direct), control: await both() };
++}
++
++// Every round has one comparison pair and one control pair. The order inside the
++// pairs and between them alternates, so drift falls on all four arms alike.
++async function sample({ mode, run }: Workload, handles: Arms, pairs: number, warmups: number) {
++	const samples = {
++		original: [] as number[],
++		named: [] as number[],
++		controlA: [] as number[],
++		controlB: [] as number[],
++	};
++	const order = [
++		["original", handles.original],
++		["named", handles.named],
++		["controlA", handles.original],
++		["controlB", handles.control],
++	] as const;
++	for (let i = -warmups; i < pairs; i++)
++		for (const [arm, handle] of i % 2 ? order.toReversed() : order) {
++			const ms = await time(() => run(handle[mode]));
++			if (i >= 0) samples[arm].push(round(ms));
++		}
++	return samples;
++}
++
++function bucket({ text }: Call) {
++	if (/^(BEGIN|COMMIT|ROLLBACK)/.test(text)) return "transactionControl";
++	if (isCatalog(text)) return "other: catalog revalidation";
++	if (text.includes("LIMIT 4097")) return "authority";
++	return text.startsWith("SELECT") ? "candidate" : "unclassified";
++}
++
++interface Report {
++	Plan: Record<string, unknown>;
++	"Planning Time": number;
++	"Execution Time": number;
++}
++// Replay each read under the operation's own transaction settings. A named call
++// replays the plan its session holds, an unnamed one is planned as it was.
++async function replay(client: PoolClient, calls: readonly Call[]) {
++	const [preamble, ...rest] = calls;
++	ok(preamble);
++	await client.query(preamble.text);
++	const work = { rootBlocks: 0, catalogBlocks: 0, catalogPlanningMs: 0, catalogExecutionMs: 0 };
++	let plan: unknown;
++	try {
++		for (const { text, name, values } of rest) {
++			if (text === "COMMIT") continue;
++			const explain = "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ";
++			const literals = values.map((v) => (v === null ? "NULL" : client.escapeLiteral(String(v))));
++			const { rows } = await (name
++				? client.query(`${explain}EXECUTE ${name}(${literals.join(",")})`)
++				: client.query(explain + text, [...values]));
++			const [report] = rows[0]["QUERY PLAN"] as Report[];
++			ok(report);
++			const root = report.Plan;
++			const blocks = Number(root["Shared Hit Blocks"]) + Number(root["Shared Read Blocks"]);
++			work.rootBlocks += blocks;
++			if (!isCatalog(text)) continue;
++			work.catalogBlocks += blocks;
++			work.catalogPlanningMs = report["Planning Time"];
++			work.catalogExecutionMs = report["Execution Time"];
++			plan = report;
++		}
++	} finally {
++		await client.query("ROLLBACK");
++	}
++	return { work, plan };
++}
++const medians = <T extends Record<string, number>>(all: readonly T[]) =>
++	Object.fromEntries(
++		Object.keys(all[0] ?? {}).map((k) => [
++			k,
++			round(
++				rank(
++					all.map((one) => one[k] ?? 0),
++					0.5,
++				),
++			),
++		]),
++	) as T;
++
++// Untimed. Same session and same warmed statement as the timed comparison.
++async function counters(schema: string, pool: Pool, list: readonly Workload[]) {
++	const report = [];
++	const plans: Record<string, unknown> = {};
++	const catalogMs = { original: [] as number[], named: [] as number[] };
++	const observed = { original: observe(pool), named: observe(pool, direct) };
++	const handles = {} as Record<keyof typeof observed, Record<Mode, Executor>>;
++	for (const arm of ["original", "named"] as const)
++		handles[arm] = {
++			database: await register(schema, observed[arm].pool, "database"),
++			checked: await register(schema, observed[arm].pool, "checked"),
++		};
++	for (const { name, mode, target, run } of list) {
++		const arms: Record<string, any> = {};
++		for (const arm of ["original", "named"] as const) {
++			const { calls } = observed[arm];
++			const counts: { calls: number; rows: number; bytes: number; failed: number }[] = [];
++			for (let i = 0; i < (args.smoke ? 1 : 5); i++) {
++				calls.length = 0;
++				await run(handles[arm][mode]);
++				counts.push({
++					calls: calls.length,
++					rows: calls.reduce((n, c) => n + c.rows, 0),
++					bytes: calls.reduce((n, c) => n + c.bytes, 0),
++					failed: calls.filter((c) => c.failed).length,
++				});
++			}
++			const buckets: Record<string, number> = {};
++			for (const call of calls) buckets[bucket(call)] = (buckets[bucket(call)] ?? 0) + 1;
++			strictEqual(
++				Object.values(buckets).reduce((a, b) => a + b, 0),
++				calls.length,
++			);
++			ok(!buckets.unclassified);
++			// One transaction per operation, replayed one by one.
++			const operations: Call[][] = [];
++			for (const call of calls) {
++				if (call.text.startsWith("BEGIN")) operations.push([]);
++				operations.at(-1)?.push(call);
++			}
++			const client = await pool.connect();
++			try {
++				const replays = [];
++				for (let i = 0; i < (args.smoke ? 1 : name.includes("traversal") ? 1 : 5); i++) {
++					const all = [];
++					for (const operation of operations) {
++						const { work, plan } = await replay(client, operation);
++						all.push(work);
++						plans[arm] ??= plan;
++					}
++					replays.push({
++						...medians(all),
++						rootBlocks: all.reduce((n, w) => n + w.rootBlocks, 0),
++						catalogBlocks: all.reduce((n, w) => n + w.catalogBlocks, 0),
++					});
++				}
++				arms[arm] = { ...medians(counts), buckets, ...medians(replays) };
++			} finally {
++				client.release();
++			}
++		}
++		const { original, named } = arms;
++		report.push({
++			workload: name,
++			original,
++			named,
++			stop:
++				named.calls > original.calls ||
++				workStops(original.calls, named.calls, target) ||
++				workStops(original.rootBlocks, named.rootBlocks, target),
++		});
++	}
++	// The catalog call alone, at the driver boundary.
++	const [first] = list;
++	ok(first);
++	for (let i = -WARMUPS; i < (args.smoke ? 2 : SCREENING); i++)
++		for (const arm of i % 2 ? (["named", "original"] as const) : (["original", "named"] as const)) {
++			observed[arm].calls.length = 0;
++			await first.run(handles[arm].database);
++			const call = observed[arm].calls.find((c) => isCatalog(c.text));
++			ok(call);
++			if (i >= 0) catalogMs[arm].push(round(call.ms));
++		}
++	return { report, plans, catalogMs };
++}
++
++// Fresh sessions. Registration always runs unnamed, so report it apart from the
++// first operation on that session and the first one on a session it never touched.
++async function cold(schema: string) {
++	const samples: Record<string, { registration: number[]; first: number[]; coldClient: number[] }> =
++		{};
++	for (let i = 0; i < (args.smoke ? 1 : SCREENING); i++)
++		for (const arm of i % 2 ? ["named", "original"] : ["original", "named"]) {
++			let pool = open();
++			const own = { connect: () => pool.connect() } as unknown as Pool;
++			const handle = view(own, arm === "named" ? direct : undefined);
++			samples[arm] ??= { registration: [], first: [], coldClient: [] };
++			const into = samples[arm];
++			try {
++				let executor: Executor | undefined;
++				into.registration.push(
++					round(
++						await time(async () => {
++							executor = await register(schema, handle, "database");
++						}),
++					),
++				);
++				into.first.push(round(await time(async () => executor?.page(pageInput()))));
++				await pool.end();
++				pool = open();
++				into.coldClient.push(round(await time(async () => executor?.page(pageInput()))));
++			} finally {
++				await pool.end();
++			}
++		}
++	return Object.fromEntries(
++		Object.entries(samples).map(([arm, phases]) => [
++			arm,
++			Object.fromEntries(
++				Object.entries(phases).map(([phase, ms]) => [
++					phase,
++					{ p50: rank(ms, 0.5), p95: rank(ms, 0.95), samples: ms },
++				]),
++			),
++		]),
++	);
++}
++
++// One process and one session per arm, so the peaks do not mix.
++async function memory(schema: string, arm: string) {
++	const pool = open();
++	try {
++		const executor = await register(
++			schema,
++			view(pool, arm === "named" ? direct : undefined),
++			"database",
++		);
++		const { cursor } = await executor.page(pageInput());
++		for (let i = 0; i < (args.smoke ? 2 : 200); i++) {
++			await executor.checkKey(context, "19950");
++			await executor.page(pageInput(cursor));
++			await executor.pageWithTotal(pageInput(cursor));
++		}
++		Bun.gc(true);
++		const {
++			rows: [backend],
++		} = await pool.query("select pg_backend_pid() as pid");
++		let serverContexts: unknown;
++		try {
++			const result = await pool.query(
++				"select sum(total_bytes)::float8 total,sum(total_bytes) filter (where name like 'CachedPlan%')::float8 plans from pg_backend_memory_contexts",
++			);
++			serverContexts = result.rows[0];
++		} catch {
++			serverContexts = "unrun: the restricted reader may not read pg_backend_memory_contexts";
++		}
++		let serverRssKiB: unknown;
++		try {
++			serverRssKiB = Number(
++				execFileSync("ps", ["-o", "rss=", "-p", String(backend.pid)], { encoding: "utf8" }),
++			);
++		} catch {
++			serverRssKiB = "unrun: no local server process is visible";
++		}
++		return {
++			arm,
++			clientPeakRssKiB: process.resourceUsage().maxRSS,
++			clientRetainedHeapBytes: process.memoryUsage().heapUsed,
++			serverRssKiB,
++			serverContexts,
++		};
++	} finally {
++		await pool.end();
++	}
++}
++function memoryByArm(schema: string) {
++	return (["original", "named"] as const).map((arm) =>
++		JSON.parse(
++			execFileSync(
++				process.execPath,
++				[import.meta.path, "--memory", arm, "--schema", schema, ...(args.smoke ? ["--smoke"] : [])],
++				{ encoding: "utf8" },
++			),
++		),
++	);
++}
++
++// PostgreSQL compares the generic plan with the running average of custom plans.
++// Growing catalogs raise the first but not the second, so a warm session can plan
++// every call again for a while. Runs last because it adds unrelated tables.
++async function planChoice(schema: string, owner: Pool) {
++	const pool = open();
++	const extra = `${schema}_x`;
++	const steps: { operations: number; tables: number; generic: number; custom: number }[] = [];
++	try {
++		const executor = await register(schema, view(pool, direct), "database");
++		let operations = 0;
++		const advance = async (count: number, tables: number) => {
++			for (let i = 0; i < count; i++) await executor.checkKey(context, "19950");
++			operations += count;
++			const [statement] = await withClient(pool, statements);
++			const step = {
++				operations,
++				tables,
++				generic: Number(statement?.generic),
++				custom: Number(statement?.custom),
++			};
++			steps.push(step);
++			return step;
++		};
++		let last = await advance(20, 0);
++		await owner.query(`create schema ${extra}`);
++		for (const tables of args.smoke ? [10] : [100, 300, 900]) {
++			const create = [];
++			for (let i = steps.at(-1)?.tables ?? 0; i < tables; i++)
++				create.push(`create table ${extra}.t${i}(a int primary key,b text)`);
++			for (let i = 0; i < create.length; i += 50)
++				await owner.query(create.slice(i, i + 50).join(";"));
++			// Continue until ten operations in a row used the generic plan again.
++			for (let round = 0; round < 100; round++) {
++				const next = await advance(10, tables);
++				const settled = next.custom === last.custom;
++				last = next;
++				if (settled) break;
++			}
++		}
++	} finally {
++		await pool.end();
++		const { rows } = await owner.query("select tablename from pg_tables where schemaname=$1", [
++			extra,
++		]);
++		for (let i = 0; i < rows.length; i += 50)
++			await owner.query(
++				`drop table ${rows
++					.slice(i, i + 50)
++					.map((r) => `${extra}.${r.tablename}`)
++					.join(",")}`,
++			);
++		await owner.query(`drop schema if exists ${extra}`);
++	}
++	return steps;
++}
++
++async function environment(client: PoolClient, schema: string) {
++	const one = async (sql: string) => (await client.query(sql)).rows;
++	const git = (...command: string[]) => execFileSync("git", command, { encoding: "utf8" }).trim();
++	// The reproducer runs a copy that is not a repository, and names its source instead.
++	const revision = process.env.ROLEBOOK_206_REVISION;
++	const source = [import.meta.dir, `${import.meta.dir}/../src`];
++	return {
++		revision: revision ?? git("rev-parse", "HEAD"),
++		uncommittedSource: revision ? "" : git("status", "--porcelain", "--", ...source),
++		runtime: `Bun ${Bun.version}`,
++		driver: `pg ${direct.driver}`,
++		host: `${platform()} ${release()} ${arch()}, ${cpus()[0]?.model}, ${cpus().length} CPUs, ${round(totalmem() / 2 ** 30)} GiB`,
++		server: (await one("select version()"))[0].version,
++		database: (
++			await one(
++				"select pg_encoding_to_char(encoding) encoding,datcollate,datctype,datlocprovider from pg_database where datname=current_database()",
++			)
++		)[0],
++		settings: await one(
++			"select name,setting,source from pg_settings where source not in ('default','client') and name !~ '(file|directory|socket)' or name in ('plan_cache_mode','jit','autovacuum','shared_buffers','work_mem','random_page_cost') order by name",
++		),
++		role: (
++			await one(
++				"select rolsuper,rolbypassrls,rolcreaterole,rolcreatedb,rolinherit from pg_roles where rolname=current_user",
++			)
++		)[0],
++		indexes: (
++			await one(`select indexdef from pg_indexes where schemaname='${schema}' order by 1`)
++		).map((r) => r.indexdef.replaceAll(schema, "fixture")),
++		transaction: "REPEATABLE READ READ ONLY, one per operation",
++		connection: "one direct loopback TCP session, pg.Pool max 1, no pooler, no reset query",
++		rows: { tenantA: DOCUMENTS, grantedToAlice: grantedKeys.length, foreignTenant: FOREIGN },
++		pageSize: PAGE,
++	};
++}
++
++async function prepare(schema: string, owner: Pool) {
++	const pool = open();
++	try {
++		const role = (await pool.query("select current_user as name")).rows[0].name as string;
++		await owner.query(`create schema ${schema};grant usage on schema ${schema} to ${quote(role)};
++ alter default privileges in schema ${schema} grant select on tables to ${quote(role)};
++ set search_path=${schema};${seed()}`);
++		await owner.query("vacuum (analyze) documents");
++		await owner.query("vacuum (analyze) members");
++	} finally {
++		await pool.end();
++	}
++}
++
++async function screen(schema: string) {
++	const pool = open();
++	pool.on("error", () => {});
++	try {
++		const { pid, env } = await withClient(pool, async (client) => ({
++			pid: (await client.query("select pg_backend_pid() pid")).rows[0].pid as number,
++			env: await environment(client, schema),
++		}));
++		const idleCpu: Record<string, number[] | undefined> = { beforeCold: await quietHost() };
++		ok(idleCpu.beforeCold, "the host stayed busy, the comparison is unrun");
++		const coldStart = await cold(schema);
++
++		const handles = await arms(schema, pool);
++		const list = await workloads(handles.original);
++		// Equal results before any timing, including every key of the complete walks.
++		for (const { name, run, mode } of list) {
++			const [a, b] = [await run(handles.original[mode]), await run(handles.named[mode])];
++			const comparable = (value: unknown) =>
++				JSON.stringify(value, (k, v) =>
++					typeof v === "bigint" ? `${v}n` : k === "cursor" && v ? "cursor" : v,
++				);
++			strictEqual(comparable(b), comparable(a), name);
++			if (name.includes("traversal"))
++				deepStrictEqual(
++					(b as { keys: string[] }[]).flatMap((p) => p.keys),
++					grantedKeys,
++				);
++		}
++
++		const comparisons = [];
++		idleCpu.beforeScreening = await quietHost();
++		ok(idleCpu.beforeScreening, "the host stayed busy, the comparison is unrun");
++		const before = await withClient(pool, statements);
++		const pairs = args.smoke ? 2 : SCREENING;
++		for (const workload of list) {
++			progress(`screening ${workload.name}`);
++			const start = cpuTimes();
++			const samples = await sample(workload, handles, pairs, args.smoke ? 1 : WARMUPS);
++			comparisons.push({
++				workload: workload.name,
++				target: workload.target,
++				idleCpu: idleSince(start),
++				screening: args.smoke ? undefined : { ...judge(samples, workload.target, false), samples },
++			});
++		}
++		const after = await withClient(pool, statements);
++		progress("untimed counters");
++		const work = await counters(schema, pool, list);
++		const preparation = await withClient(pool, async (client) => {
++			strictEqual((await client.query("select pg_backend_pid() pid")).rows[0].pid, pid);
++			return {
++				beforeScreening: before,
++				afterScreening: after,
++				afterCounters: await statements(client),
++			};
++		});
++
++		const state: State = {
++			verdict: "PENDING",
++			rules: {
++				warmups: WARMUPS,
++				screeningPairs: SCREENING,
++				confirmationPairs: CONFIRMATION,
++				regressionLimit: REGRESSION_LIMIT,
++				noiseCeiling: NOISE_CEILING,
++				targetMedianRatio: TARGET_RATIO,
++				minimumIdleCpuToStart: MINIMUM_IDLE,
++			},
++			environment: env,
++			idleCpuBeforeStart: idleCpu,
++			results: comparisons.map((comparison) => ({
++				...comparison,
++				outcome: comparison.screening?.outcome ?? "withheld",
++			})),
++			work: work.report,
++			catalogOnlyMs: args.smoke
++				? undefined
++				: Object.fromEntries(
++						Object.entries(work.catalogMs).map(([arm, ms]) => [
++							arm,
++							{ p50: rank(ms, 0.5), p95: rank(ms, 0.95), samples: ms },
++						]),
++					),
++			preparation,
++			cold: args.smoke ? undefined : coldStart,
++			memory: memoryByArm(schema),
++			plans: work.plans,
++		};
++		save(file, state, schema, args.smoke);
++		return state;
++	} finally {
++		await pool.end();
++	}
++}
++
++// Each confirmation gets one clean session.
++async function confirm(state: State, schema: string) {
++	const pool = open();
++	let list: Workload[];
++	try {
++		list = await workloads((await arms(schema, pool)).original);
++	} finally {
++		await pool.end();
++	}
++	await confirmPending(
++		state.results,
++		() => save(file, state, schema, args.smoke),
++		async ({ workload }) => {
++			const idle = await quietHost();
++			if (idle) state.idleCpuBeforeStart[`before confirming ${workload}`] = idle;
++			return idle !== undefined;
++		},
++		async (result) => {
++			const workload = list.find((w) => w.name === result.workload);
++			ok(workload);
++			progress(`confirming ${workload.name}`);
++			const clean = open();
++			try {
++				const start = cpuTimes();
++				const samples = await sample(workload, await arms(schema, clean), CONFIRMATION, WARMUPS);
++				return {
++					...judge(samples, workload.target, true),
++					idleCpu: idleSince(start),
++					preparation: await withClient(clean, statements),
++					samples,
++				};
++			} finally {
++				await clean.end();
++			}
++		},
++	);
++}
++
++function print(state: State) {
++	const { plans: _plans, ...summary } = state;
++	console.log(JSON.stringify(summary, (k, v) => (k === "samples" ? undefined : v), 2));
++}
++async function withClient<T>(pool: Pool, work: (client: PoolClient) => Promise<T>) {
++	const client = await pool.connect();
++	try {
++		return await work(client);
++	} finally {
++		client.release();
++	}
++}
++
++if (args.memory) {
++	ok(args.schema);
++	console.log(JSON.stringify(await memory(args.schema, args.memory)));
++} else {
++	const owner = new Pool({ connectionString: url, max: 1 });
++	const schema = `q_${crypto.randomUUID().replaceAll("-", "")}`;
++	try {
++		await prepare(schema, owner);
++		if (args["memory-only"]) console.log(JSON.stringify(memoryByArm(schema), null, 2));
++		else {
++			const state = resumed ?? (await screen(schema));
++			await confirm(state, schema);
++			if (!state.results.some((r) => r.outcome === "confirm") && !state.planChoice)
++				state.planChoice = await planChoice(schema, owner);
++			save(file, state, schema, args.smoke);
++			print(state);
++		}
++	} finally {
++		try {
++			await owner.query(`drop schema if exists ${schema} cascade`);
++		} finally {
++			await owner.end();
++		}
++	}
++}
+diff --git a/packages/query-postgres/tests/catalog-prepared.test.ts b/packages/query-postgres/tests/catalog-prepared.test.ts
+new file mode 100644
+index 000000000..db3ecaa5d
+--- /dev/null
++++ b/packages/query-postgres/tests/catalog-prepared.test.ts
+@@ -0,0 +1,940 @@
++import { expect, test } from "bun:test";
++import { createHash } from "node:crypto";
++import { mkdtempSync, readFileSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { Pool, type PoolClient } from "pg";
++import {
++	type CatalogSession,
++	fetchCatalog,
++	preparesCatalog,
++	qualifyCatalogSession,
++} from "../src/catalog.js";
++import * as entry from "../src/index.js";
++import { registerQuerySource } from "../src/index.js";
++import { quote } from "../src/sql.js";
++import { save } from "./catalog-prepared-checkpoint.js";
++import {
++	type Call,
++	context,
++	direct,
++	drain,
++	type Executor,
++	grantedKeys,
++	isCatalog,
++	type Mode,
++	NAME,
++	observe,
++	pageInput,
++	register,
++	seed,
++	statements,
++	view,
++} from "./catalog-prepared-harness.js";
++import { CONFIRMATION, judge, rank, SCREENING, workStops } from "./catalog-prepared-plan.js";
++import { col, documents } from "./fixtures.js";
++import {
++	authority,
++	config,
++	context as leaseContext,
++	readMembers,
++	tables,
++} from "./lease-fixtures.js";
++import { postgres, registry } from "./postgres.js";
++import { ddl, source as selectSource } from "./select-source.js";
++
++const readerUrl =
++	process.env.ROLEBOOK_QUERY_READER_URL?.trim() || process.env.ROLEBOOK_POSTGRES_TEST_URL?.trim();
++const modes = ["database", "checked"] as const satisfies readonly Mode[];
++const code = (work: Promise<unknown>) =>
++	work.then(
++		() => null,
++		(error: unknown) => (error instanceof entry.ListError ? error.code : error),
++	);
++// Thirty grants for Alice, two pages, in tenant a, and fifty foreign documents.
++const small = seed(1500, 50);
++const catalogs = (calls: readonly Call[]) => calls.filter((c) => isCatalog(c.text));
++
++// One physical session owned by the test, so its statements stay observable.
++async function session<T>(run: (pool: Pool) => Promise<T>, max = 1) {
++	const pool = new Pool({ connectionString: readerUrl, max });
++	pool.on("error", () => {});
++	try {
++		return await run(pool);
++	} finally {
++		await pool.end();
++	}
++}
++
++test("a name is the digest of one fixed template and the query is otherwise unchanged", async () => {
++	const sent: Record<string, unknown>[] = [];
++	const client = {
++		async query(query: Record<string, unknown>) {
++			sent.push(query);
++			return { rows: [] };
++		},
++	} as unknown as PoolClient;
++	const plain = registry(documents());
++	const base = documents();
++	const search = {
++		...registry(documents("other"), [], "custom.tenant"),
++		source: {
++			...base,
++			observable: [
++				{
++					name: "title",
++					column: col("title"),
++					searchConfig: { schema: "pg_catalog", name: "simple" },
++				},
++			],
++		},
++	};
++	const names = new Set<unknown>();
++	for (const [r, tenant] of [
++		[plain, "a"],
++		[plain, "secret-tenant"],
++		[search, "a"],
++	] as const) {
++		for (const activeRls of [false, true]) {
++			sent.length = 0;
++			await fetchCatalog(client, r, { activeRls }, tenant);
++			await fetchCatalog(client, r, { activeRls }, tenant, true);
++			const [original, named] = sent;
++			if (!original || !named) throw Error("missing query");
++			expect(Object.keys(original)).toEqual(["text", "values", "rowMode", "types"]);
++			const { name, types, ...rest } = named;
++			const { types: originalTypes, ...originalRest } = original;
++			expect(rest).toEqual(originalRest);
++			for (const t of [types, originalTypes] as { getTypeParser(): (v: string) => unknown }[])
++				expect(t.getTypeParser()("1")).toBe("1");
++			expect(name).toBe(
++				`rb_catalog_v1_${createHash("sha256").update(String(named.text)).digest("hex").slice(0, 32)}`,
++			);
++			expect(name).toMatch(NAME);
++			names.add(name);
++		}
++	}
++	expect(names.size).toBe(2);
++	// Registration has no previous admission and never names its query.
++	sent.length = 0;
++	await fetchCatalog(client, plain, undefined, undefined, true);
++	expect(Object.hasOwn(sent[0] ?? {}, "name")).toBe(false);
++});
++
++test("only a completely stated direct session on PostgreSQL 18 with pg 8.23.1 is eligible", () => {
++	const eligible = (session: unknown, major = 18) => {
++		const pool = view({} as Pool);
++		qualifyCatalogSession(pool, session as CatalogSession);
++		return preparesCatalog(pool, major);
++	};
++	expect(direct.driver).toBe("8.23.1");
++	expect(eligible(direct)).toBe(true);
++	expect(eligible({ ...direct, model: "session-affine" })).toBe(true);
++	for (const change of [
++		{ driver: "8.23.2" },
++		{ driver: undefined },
++		{ model: "transaction" },
++		{ model: "unknown" },
++		{ model: undefined },
++		{ reset: "unverified" },
++		{ reset: undefined },
++		{ statementNames: "unmanaged" },
++		{ statementNames: undefined },
++	])
++		expect([change, eligible({ ...direct, ...change })]).toEqual([change, false]);
++	for (const major of [13, 14, 15, 16, 17, 19]) expect(eligible(direct, major)).toBe(false);
++	expect(preparesCatalog(view({} as Pool), 18)).toBe(false);
++	// The caller cannot widen a session after stating it.
++	const mutable: { -readonly [K in keyof CatalogSession]: CatalogSession[K] } = {
++		...direct,
++		model: "transaction",
++	};
++	const pool = view({} as Pool);
++	qualifyCatalogSession(pool, mutable);
++	mutable.model = "dedicated";
++	expect(preparesCatalog(pool, 18)).toBe(false);
++	expect(Object.keys(entry).sort()).toEqual(["ListError", "registerQuerySource"]);
++});
++
++// Real processes, because the lock and the interruption are about processes. A child
++// prints each attempt with the marker it finds on disk, and can stop at a step until killed.
++function resume(file: string, hold: "ready" | "sample" | "never" = "never") {
++	const script = `
++import { readFileSync } from "node:fs";
++import { confirmPending, openCheckpoint, save } from "./catalog-prepared-checkpoint.ts";
++const { file, state } = openCheckpoint({ resume: ${JSON.stringify(file)}, smoke: false });
++const hold = async (step) => {
++	if (step !== "${hold}") return;
++	Bun.gc(true);
++	console.log("holding");
++	await new Promise(() => setInterval(() => {}, 1000));
++};
++await confirmPending(
++	state.results,
++	() => save(file, state, "schema", false),
++	async () => (await hold("ready"), true),
++	async ({ workload }) => {
++		const saved = JSON.parse(readFileSync(file, "utf8")).results;
++		console.log(workload, saved.find((r) => r.workload === workload).confirmation);
++		await hold("sample");
++		return { outcome: "pass" };
++	},
++);`;
++	return Bun.spawn([process.execPath, "-e", script], {
++		cwd: import.meta.dir,
++		stdout: "pipe",
++		stderr: "pipe",
++	});
++}
++type Child = ReturnType<typeof resume>;
++async function finished(child: Child) {
++	const [output, error, exit] = await Promise.all([
++		new Response(child.stdout).text(),
++		new Response(child.stderr).text(),
++		child.exited,
++	]);
++	return { attempts: output.split("\n").filter(Boolean), error, exit };
++}
++// Kill the child once it holds, and return what it printed until then.
++async function killed(child: Child, meanwhile = async () => {}) {
++	let output = "";
++	const decoder = new TextDecoder();
++	try {
++		for await (const chunk of child.stdout) {
++			output += decoder.decode(chunk, { stream: true });
++			if (!output.includes("holding\n")) continue;
++			await meanwhile();
++			break;
++		}
++	} finally {
++		child.kill("SIGKILL");
++	}
++	await child.exited;
++	expect(child.signalCode).toBe("SIGKILL");
++	return output.split("\n").filter(Boolean);
++}
++// The benchmark itself. It refuses these before it needs a database.
++const benchmark = (...options: string[]) =>
++	finished(
++		Bun.spawn([process.execPath, "catalog-prepared.bench.ts", ...options], {
++			cwd: import.meta.dir,
++			stdout: "pipe",
++			stderr: "pipe",
++		}),
++	);
++async function withCheckpoint(work: (file: string) => Promise<void>, smoke = false) {
++	const directory = mkdtempSync(join(tmpdir(), "catalog-prepared-"));
++	try {
++		const file = join(directory, "run.json");
++		const pending = (workload: string) => ({ workload, target: true, outcome: "confirm" });
++		const results = [pending("first"), pending("second")];
++		save(
++			file,
++			{ verdict: "PENDING", idleCpuBeforeStart: {}, results, work: [], planChoice: [] },
++			"schema",
++			smoke,
++		);
++		await work(file);
++	} finally {
++		rmSync(directory, { recursive: true });
++	}
++}
++
++test("a killed confirmation stays unrun when its file is resumed, and never starts again", async () => {
++	await withCheckpoint(async (file) => {
++		expect(await killed(resume(file, "sample"))).toEqual(["first started", "holding"]);
++		expect(await finished(resume(file))).toMatchObject({ attempts: ["second started"], exit: 0 });
++		expect(await finished(resume(file))).toMatchObject({ attempts: [], exit: 0 });
++		expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
++			verdict: "INCONCLUSIVE",
++			results: [
++				{ outcome: "unrun", confirmation: "started" },
++				{ outcome: "pass", confirmation: { outcome: "pass" } },
++			],
++		});
++	});
++});
++
++test("a second process is refused until the first one ends, even by a kill", async () => {
++	await withCheckpoint(async (file) => {
++		const before = readFileSync(file, "utf8");
++		// The holder has read the file and not marked anything yet.
++		await killed(resume(file, "ready"), async () => {
++			const competitor = await finished(resume(file));
++			expect(competitor.attempts).toEqual([]);
++			expect(competitor.exit).not.toBe(0);
++			expect(competitor.error).toContain("is in use by another benchmark process");
++			expect((await benchmark("--resume", file)).error).toContain("is in use by another");
++		});
++		expect(readFileSync(file, "utf8")).toBe(before);
++		expect((await finished(resume(file))).attempts).toEqual(["first started", "second started"]);
++		expect(JSON.parse(readFileSync(file, "utf8")).verdict).toBe("GO");
++	});
++});
++
++test("the benchmark refuses options that could mix up two runs, and leaves the file alone", async () => {
++	const refused = async (file: string, message: string, ...options: string[]) => {
++		const before = readFileSync(file, "utf8");
++		const { error, exit } = await benchmark(...options);
++		expect(error).toContain(message);
++		expect(exit).not.toBe(0);
++		expect(readFileSync(file, "utf8")).toBe(before);
++	};
++	await withCheckpoint(async (file) => {
++		await refused(file, "takes no --smoke", "--smoke", "--resume", file);
++		await refused(file, "takes no --out", "--resume", file, "--out", `${file}.other`);
++		await refused(file, "need a file name", "--resume", "");
++		await refused(file, "need a file name", "--out", "");
++		await refused(file, "already holds a run", "--out", file);
++	});
++	await withCheckpoint((file) => refused(file, "is from a smoke run", "--resume", file), true);
++});
++
++test("the comparison accepts, confirms, stops or stays inconclusive by the fixed rules", () => {
++	const flat = (n: number, value: number) => Array.from({ length: n }, () => value);
++	const run = (n: number, original: number, named: number, controlB = original) => ({
++		original: flat(n, original),
++		named: flat(n, named),
++		controlA: flat(n, original),
++		controlB: flat(n, controlB),
++	});
++	const ordered = (n: number) => Array.from({ length: n }, (_, i) => n - i);
++	expect([rank(ordered(21), 0.5), rank(ordered(21), 0.95)]).toEqual([11, 20]);
++	expect([rank(ordered(101), 0.5), rank(ordered(101), 0.95)]).toEqual([51, 96]);
++	for (const [named, controlB, target, screened, confirmed] of [
++		[75, 100, true, "pass", "pass"],
++		[75.1, 100, true, "confirm", "stop"],
++		[110, 100, false, "pass", "pass"],
++		[110.1, 100, false, "confirm", "stop"],
++		// A noisy control outranks both a good and a bad ratio.
++		[50, 111, true, "confirm", "inconclusive"],
++		[200, 111, false, "confirm", "inconclusive"],
++	] as const) {
++		expect(judge(run(SCREENING, 100, named, controlB), target, false).outcome).toBe(screened);
++		expect(judge(run(CONFIRMATION, 100, named, controlB), target, true).outcome).toBe(confirmed);
++	}
++	expect(() => judge(run(20, 1, 1), false, false)).toThrow("incomplete");
++	expect([workStops(5, 6, true), workStops(5, 4, true), workStops(5, 5, true)]).toEqual([
++		true,
++		true,
++		false,
++	]);
++	expect([workStops(100, 110, false), workStops(100, 111, false)]).toEqual([false, true]);
++	expect([workStops(0, 0, false), workStops(0, 1, false)]).toEqual([false, true]);
++});
++
++for (const mode of modes)
++	postgres(
++		`${mode}: both arms drain the same 400 grants with interchangeable cursors and totals`,
++		async ({ admin, schema }) => {
++			await admin.query(seed());
++			await session(async (pool) => {
++				const plain = observe(pool);
++				const named = observe(pool, direct);
++				const original = await register(schema, plain.pool, mode);
++				const candidate = await register(schema, named.pool, mode);
++				const walks: Awaited<ReturnType<typeof drain>>[] = [];
++				for (const [first, second] of [[original], [candidate], [original, candidate]] as const) {
++					plain.calls.length = 0;
++					named.calls.length = 0;
++					const pages = await drain(first, second);
++					walks.push(pages);
++					expect(pages.flatMap((p) => p.keys)).toEqual(grantedKeys);
++					expect(pages[1]?.keys[0]).toBe("18750");
++					expect(pages).toHaveLength(mode === "database" ? 16 : 17);
++					expect(pages.at(-1)).toEqual({
++						keys: mode === "database" ? grantedKeys.slice(375) : [],
++						state: "end",
++						cursor: null,
++					});
++					for (const c of plain.calls) expect(c.name).toBeUndefined();
++					for (const c of named.calls)
++						expect([isCatalog(c.text), c.name !== undefined]).toEqual([
++							isCatalog(c.text),
++							isCatalog(c.text),
++						]);
++				}
++				const shape = (pages: (typeof walks)[number]) => pages.map((p) => [p.keys, p.state]);
++				for (const walk of walks) expect(shape(walk)).toEqual(shape(walks[0] ?? []));
++
++				const [first, second] = walks[0] ?? [];
++				if (!first?.cursor || !second?.cursor) throw Error("missing cursor");
++				const exhausted = walks[0]?.at(-2)?.cursor;
++				if (!exhausted) throw Error("missing last cursor");
++				for (const arm of [original, candidate]) {
++					for (const [after, keys] of [
++						[null, first.keys],
++						[first.cursor, second.keys],
++					] as const) {
++						const result = await arm.pageWithTotal(pageInput(after));
++						expect([result.total, result.page.keys]).toEqual([400n, keys]);
++					}
++					const last = await arm.pageWithTotal(pageInput(exhausted));
++					expect([last.total, last.page.state, last.page.cursor]).toEqual([400n, "end", null]);
++					expect(await arm.count({ context })).toBe(400n);
++					expect(await arm.checkKey(context, "19950")).toMatchObject({ allowed: true });
++					expect(await arm.checkKey(context, "19949")).toMatchObject({ allowed: false });
++					expect(await arm.checkKey(context, "20001")).toBeNull();
++					// Bob is a member without documents. Alice is not a member of tenant b.
++					const nobody = { ...context, actor: { type: "user", id: "bob" } };
++					for (const denied of [nobody, { ...context, tenant: "b" }])
++						expect(await arm.pageWithTotal({ ...pageInput(), context: denied })).toEqual({
++							page: { keys: [], state: "end", cursor: null },
++							total: 0n,
++						});
++				}
++				expect(await onSession(pool, statements)).toMatchObject([
++					{ name: expect.stringMatching(NAME), from_sql: false },
++				]);
++			});
++		},
++		"reader",
++	);
++
++postgres(
++	"a cursor stays bound to its mode in either arm",
++	async ({ admin, schema }) => {
++		await admin.query(small);
++		await session(async (pool) => {
++			const database = await register(schema, view(pool, direct), "database");
++			const checked = await register(schema, view(pool, direct), "checked");
++			const { cursor } = await database.page(pageInput());
++			const refusals = [];
++			for (const arm of [checked, await register(schema, view(pool), "checked")])
++				refusals.push(await code(arm.page(pageInput(cursor))));
++			expect(refusals).toEqual(["CURSOR_INVALID", "CURSOR_INVALID"]);
++		});
++	},
++	"reader",
++);
++
++async function onSession<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
++	const client = await pool.connect();
++	try {
++		return await work(client);
++	} finally {
++		client.release();
++	}
++}
++
++postgres(
++	"every operation revalidates and sends the same calls, in the same order, as the original",
++	async ({ admin, schema }) => {
++		await admin.query(small);
++		await session(async (pool) => {
++			for (const mode of modes) {
++				const plain = observe(pool);
++				const named = observe(pool, direct);
++				const arms = [
++					[plain, await register(schema, plain.pool, mode)],
++					[named, await register(schema, named.pool, mode)],
++				] as const;
++				// Registration stays on the ordinary path in both arms.
++				for (const [{ calls }] of arms) {
++					expect(catalogs(calls)).toHaveLength(1);
++					expect(calls.every((c) => c.name === undefined)).toBe(true);
++				}
++				const { cursor } = await arms[0][1].page(pageInput());
++				for (const operation of [
++					(e: Executor) => e.checkKey(context, "1450"),
++					(e: Executor) => e.page(pageInput()),
++					(e: Executor) => e.page(pageInput(cursor)),
++					(e: Executor) => e.pageWithTotal(pageInput(cursor)),
++					(e: Executor) => e.count({ context }),
++				]) {
++					// Past the point where PostgreSQL settles on a generic plan.
++					for (let i = 0; i < 7; i++) {
++						const sent = [];
++						for (const [{ calls }, executor] of arms) {
++							calls.length = 0;
++							await operation(executor);
++							expect(calls[0]?.text).toStartWith("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
++							expect(calls[0]?.text).toContain("IN ACCESS SHARE MODE");
++							expect(calls[1] && isCatalog(calls[1].text)).toBe(true);
++							expect(catalogs(calls)).toHaveLength(1);
++							expect(calls.at(-1)?.text).toBe("COMMIT");
++							sent.push(calls.map(({ text, values, rows }) => ({ text, values, rows })));
++						}
++						expect(sent[1]).toEqual(sent[0]);
++					}
++				}
++			}
++			const [statement] = await onSession(pool, statements);
++			expect(Number(statement?.custom)).toBe(5);
++			expect(Number(statement?.generic)).toBeGreaterThan(5);
++		});
++	},
++	"reader",
++);
++
++postgres(
++	"unqualified sessions stay unnamed before execution",
++	async ({ admin, schema }) => {
++		await admin.query(small);
++		for (const session_ of [
++			undefined,
++			{ ...direct, model: "unknown" },
++			{ ...direct, model: "transaction" },
++			{ ...direct, reset: "unverified" },
++			{ ...direct, statementNames: "unmanaged" },
++			{ ...direct, driver: "8.22.0" },
++		] as (CatalogSession | undefined)[]) {
++			await session(async (pool) => {
++				const { pool: observed, calls } = observe(pool, session_);
++				const executor = await register(schema, observed, "database");
++				expect(await executor.count({ context })).toBe(30n);
++				expect(catalogs(calls)).toHaveLength(2);
++				expect(calls.every((c) => c.name === undefined)).toBe(true);
++				expect(await onSession(pool, statements)).toEqual([]);
++			});
++		}
++	},
++	"reader",
++);
++
++postgres(
++	"tied orders keep the key as the tie break in both arms",
++	async ({ admin, schema }) => {
++		await admin.query(`${small.split("insert into documents")[0]}
++ insert into documents select 'a',i,timestamptz '2026-01-01 00:00Z'+(i/40)*interval '1 minute','alice' from generate_series(1,120) i;
++ insert into members values('a','alice','a')`);
++		const expected = (
++			await admin.query("select doc::text from documents order by created_at desc,documents.doc")
++		).rows.map((r) => r.doc);
++		for (const mode of modes)
++			await session(async (pool) => {
++				const original = await register(schema, view(pool), mode);
++				const candidate = await register(schema, view(pool, direct), mode);
++				for (const arms of [
++					[original],
++					[candidate],
++					[original, candidate],
++					[candidate, original],
++				] as const)
++					expect((await drain(arms[0], arms[1])).flatMap((p) => p.keys)).toEqual(expected);
++			});
++	},
++	"reader",
++);
++
++postgres(
++	"typed selections, aggregates, projections and search share the two bounded names",
++	async ({ admin, schema }) => {
++		await admin.query(`${ddl};
++ insert into documents(tenant,doc,title,l,amount) values('a',1,'running',1,2),('a',2,'quiet',2,3),('a',3,'runs',1,null),('b',4,'run',1,9);
++ insert into labels values('a',1,'left'),('a',2,'right')`);
++		await session(async (pool) => {
++			const q = { context: leaseContext };
++			const results = [];
++			for (const qualification of [undefined, direct]) {
++				const input = selectSource(schema, view(pool, qualification));
++				const database = await registerQuerySource(input);
++				const { strategy: _strategy, mode: _mode, ...rest } = input;
++				const checked = await registerQuerySource({ ...rest, mode: "checked" });
++				const searchless = await registerQuerySource({
++					...input,
++					source: { ...input.source, observable: [input.source.observable[0]] },
++					dimensions: [],
++				});
++				const project = { id: "root.id", label: "documents.title" } as const;
++				results.push([
++					await database.select(q, { project }),
++					await database.select(q, {
++						project: { id: "root.id", score: "rank" },
++						search: { field: "root.title", text: "run" },
++						order: [{ field: "rank", direction: "desc", nulls: "last" }],
++					}),
++					await database.aggregate(q, {
++						group: [],
++						project: { n: "count", total: "sum:root.amount" },
++					}),
++					await checked.projectPage({ ...q, size: 2 }, project),
++					await database.count(q),
++					await checked.count(q),
++					await searchless.count(q),
++				]);
++			}
++			const comparable = JSON.stringify(results[0], (k, v) =>
++				typeof v === "bigint" ? `${v}n` : k === "cursor" && v ? "cursor" : v,
++			);
++			expect(comparable).toContain('"label":"left"');
++			expect(
++				JSON.stringify(results[1], (k, v) =>
++					typeof v === "bigint" ? `${v}n` : k === "cursor" && v ? "cursor" : v,
++				),
++			).toBe(comparable);
++			const names = (await onSession(pool, statements)).map((s) => s.name);
++			expect(names).toHaveLength(2);
++			for (const name of names) expect(name).toMatch(NAME);
++		});
++	},
++	"reader",
++);
++
++postgres(
++	"membership, privilege, policy and column changes are seen by the next operation",
++	async ({ admin, reader, schema }) => {
++		await admin.query(small);
++		const {
++			rows: [role],
++		} = await reader.query("select current_user as name");
++		const user = quote(role.name);
++		await session(async (pool) => {
++			const arms = [
++				await register(schema, view(pool), "database"),
++				await register(schema, view(pool, direct), "database"),
++				await register(schema, view(pool), "checked"),
++				await register(schema, view(pool, direct), "checked"),
++			];
++			const observed = async () => {
++				const seen: (string | bigint)[] = [];
++				for (const arm of arms)
++					seen.push(
++						await arm
++							.count({ context })
++							.catch((error: unknown) => (error as { code: string }).code),
++					);
++				return seen;
++			};
++			const all = (value: string | bigint) => arms.map(() => value);
++			// Reach the generic plan before the first change.
++			for (let i = 0; i < 4; i++) expect(await observed()).toEqual(all(30n));
++			for (const [change, seen, restore] of [
++				[
++					"delete from members where person='alice'",
++					0n,
++					"insert into members values('a','alice','a')",
++				],
++				[
++					"alter table documents rename column owner_id to lost",
++					"SOURCE_CHANGED",
++					"alter table documents rename column lost to owner_id",
++				],
++				[
++					`revoke select on members from ${user}`,
++					"SOURCE_CHANGED",
++					`grant select on members to ${user}`,
++				],
++				[
++					"alter table documents rename to moved",
++					"SOURCE_CHANGED",
++					"alter table moved rename to documents",
++				],
++				[
++					"alter table documents enable row level security",
++					"SOURCE_CHANGED",
++					"alter table documents disable row level security",
++				],
++			] as const) {
++				await admin.query(change);
++				expect([change, await observed()]).toEqual([change, all(seen)]);
++				await admin.query(restore);
++				expect([restore, await observed()]).toEqual([restore, all(30n)]);
++			}
++			const [statement] = await onSession(pool, statements);
++			expect(Number(statement?.generic)).toBeGreaterThan(0);
++		});
++	},
++	"reader",
++);
++
++postgres(
++	"active RLS receives each operation's own tenant through the prepared statement",
++	async ({ admin, schema }) => {
++		await admin.query(`${small};
++ insert into members values('b','alice','b');
++ ${["documents", "members"]
++		.map(
++			(t) => `alter table ${t} enable row level security;alter table ${t} force row level security;
++ create policy scoped on ${t} using (tenant=current_setting('app.tenant_id'));`,
++		)
++		.join("")}`);
++		for (const mode of modes)
++			await session(async (pool) => {
++				const plain = await register(schema, view(pool), mode);
++				const { pool: observed, calls } = observe(pool, direct);
++				const named = await register(schema, observed, mode);
++				for (let i = 0; i < 8; i++)
++					for (const [tenant, total] of [
++						["a", 30n],
++						["b", 50n],
++						["c", 0n],
++					] as const) {
++						const input = { context: { ...context, tenant } };
++						calls.length = 0;
++						expect([await named.count(input), await plain.count(input)]).toEqual([total, total]);
++						expect(catalogs(calls).map((c) => c.values.slice(1, 3))).toEqual([
++							["app.tenant_id", tenant],
++						]);
++						const setting = await onSession(pool, (client) =>
++							client.query("select nullif(current_setting('app.tenant_id',true),'') as value"),
++						);
++						expect(setting.rows).toEqual([{ value: null }]);
++					}
++				const [statement] = await onSession(pool, statements);
++				expect(Number(statement?.generic)).toBeGreaterThan(0);
++				// A policy that stops isolating the tenant is refused by both arms.
++				await admin.query("create policy extra on documents using (true)");
++				for (const arm of [plain, named])
++					expect(await code(arm.count({ context }))).toBe("SOURCE_CHANGED");
++				await admin.query("drop policy extra on documents");
++				expect(await named.count({ context })).toBe(30n);
++			});
++	},
++	"reader",
++);
++
++const setupUrl = process.env.ROLEBOOK_POSTGRES_SETUP_URL?.trim();
++if (setupUrl)
++	postgres(
++		"a changed session role is refused although the statement stays prepared",
++		async ({ admin, reader, schema }) => {
++			await admin.query(small);
++			const {
++				rows: [reading],
++			} = await reader.query("select current_user as name");
++			const other = `q_role_${crypto.randomUUID().replaceAll("-", "")}`;
++			const setup = new Pool({ connectionString: setupUrl, max: 1 });
++			try {
++				await setup.query(`create role ${other} nologin; grant ${other} to ${quote(reading.name)}`);
++				await admin.query(
++					`grant usage on schema ${schema} to ${other}; grant select on all tables in schema ${schema} to ${other}`,
++				);
++				await session(async (pool) => {
++					const arms = [
++						await register(schema, view(pool), "database"),
++						await register(schema, view(pool, direct), "database"),
++					];
++					const results = async () => {
++						const seen = [];
++						for (const arm of arms)
++							seen.push((await code(arm.count({ context }))) ?? (await arm.count({ context })));
++						return seen;
++					};
++					for (let i = 0; i < 6; i++) expect(await results()).toEqual([30n, 30n]);
++					await onSession(pool, (client) => client.query(`set role ${other}`));
++					expect(await results()).toEqual(["SOURCE_CHANGED", "SOURCE_CHANGED"]);
++					// The refusal comes from the role itself. A fresh registration accepts it.
++					const fresh = await register(schema, view(pool, direct), "database");
++					expect(await fresh.count({ context })).toBe(30n);
++					await onSession(pool, (client) => client.query("reset role"));
++					expect(await results()).toEqual([30n, 30n]);
++					expect(await code(fresh.count({ context }))).toBe("SOURCE_CHANGED");
++				});
++			} finally {
++				await admin.query(`drop owned by ${other}`).catch(() => {});
++				await admin.query(
++					`revoke all on all tables in schema ${schema} from ${other}; revoke all on schema ${schema} from ${other}`,
++				);
++				await setup.query(`drop role ${other}`);
++				await setup.end();
++			}
++		},
++		"reader",
++	);
++else test.skip("a changed session role is refused (needs ROLEBOOK_POSTGRES_SETUP_URL)", () => {});
++
++postgres(
++	"each physical session prepares its own statement and a retired one takes it along",
++	async ({ admin, schema }) => {
++		await admin.query(tables);
++		await admin.query(
++			"insert into documents values('a','x'); insert into members values('a','u','x')",
++		);
++		await session(async (pool) => {
++			let gate: Promise<unknown> = Promise.resolve();
++			const arrived: ((value: undefined) => void)[] = [];
++			const { pool: observed, calls, releases } = observe(pool, direct);
++			const executor = await registerQuerySource(
++				config(schema, observed, async (lease) => {
++					const rows = await readMembers(lease);
++					arrived.shift()?.(undefined);
++					await gate;
++					return authority(rows.map((r) => String(r.doc)));
++				}),
++			);
++			const both = async () => {
++				const waiting = [Promise.withResolvers<undefined>(), Promise.withResolvers<undefined>()];
++				arrived.push(...waiting.map((w) => w.resolve));
++				gate = Promise.all(waiting.map((w) => w.promise));
++				return Promise.all([
++					executor.count({ context: leaseContext }),
++					executor.count({ context: leaseContext }),
++				]);
++			};
++			const pids = async () => {
++				const clients = [await pool.connect(), await pool.connect()];
++				const seen = [];
++				for (const client of clients) {
++					const { rows } = await client.query("select pg_backend_pid() as pid");
++					const prepared = await statements(client);
++					seen.push([rows[0].pid, prepared.map((s) => [NAME.test(s.name), Number(s.custom)])]);
++				}
++				for (const client of clients) client.release();
++				return seen.sort((x, y) => x[0] - y[0]);
++			};
++			expect(await both()).toEqual([1n, 1n]);
++			const cold = await pids();
++			expect(cold.map(([, s]) => s)).toEqual([[[true, 1]], [[true, 1]]]);
++			expect(await both()).toEqual([1n, 1n]);
++			const warm = await pids();
++			expect(warm.map(([pid]) => pid)).toEqual(cold.map(([pid]) => pid));
++			expect(warm.map(([, s]) => s)).toEqual([[[true, 2]], [[true, 2]]]);
++			// Retire both sessions. The next ones are cold again and still correct.
++			const retired = [await pool.connect(), await pool.connect()];
++			for (const client of retired) client.release(true);
++			expect(await both()).toEqual([1n, 1n]);
++			const churned = await pids();
++			expect(churned.map(([, s]) => s)).toEqual([[[true, 1]], [[true, 1]]]);
++			for (const [pid] of churned) expect(warm.map(([p]) => p)).not.toContain(pid);
++			expect(
++				new Set(
++					catalogs(calls)
++						.slice(1)
++						.map((c) => c.name),
++				).size,
++			).toBe(1);
++			expect(releases.every((destroyed) => !destroyed)).toBe(true);
++		}, 2);
++	},
++	"reader",
++);
++
++postgres(
++	"a conflicting name or a reset session is refused once, discarded and never retried",
++	async ({ admin, schema }) => {
++		await admin.query(small);
++		for (const fault of [
++			"server-name",
++			"driver-name",
++			"discard-all",
++			"deallocate-all",
++			"replaced",
++		] as const)
++			await session(async (pool) => {
++				const { pool: observed, calls, releases } = observe(pool, direct);
++				const executor = await register(schema, observed, "database");
++				const reset = !fault.endsWith("name");
++				if (reset) expect(await executor.count({ context })).toBe(30n);
++				const name =
++					catalogs(calls).at(-1)?.name ??
++					// The first operation has not run yet. Learn the name on another session.
++					(await session(async (another) => {
++						const learned = observe(another, direct);
++						await (await register(schema, learned.pool, "database")).count({ context });
++						return catalogs(learned.calls).at(-1)?.name;
++					}));
++				if (!name) throw Error("missing name");
++				await onSession(pool, async (client) => {
++					if (fault === "server-name") await client.query(`prepare ${name} as select 1`);
++					if (fault === "driver-name") await client.query({ name, text: "select 1" });
++					if (fault === "discard-all") await client.query("discard all");
++					if (fault === "deallocate-all") await client.query("deallocate all");
++					if (fault === "replaced")
++						await client.query(`deallocate ${name}; prepare ${name}(jsonb,text,text) as select 1`);
++				});
++				calls.length = 0;
++				releases.length = 0;
++				// The driver still believes in a replaced statement, so its foreign rows reach
++				// the decoder. They are refused as a source change on every later operation.
++				expect([fault, await code(executor.count({ context }))]).toEqual([
++					fault,
++					fault === "replaced" ? "SOURCE_CHANGED" : "TRANSACTION_FAILED",
++				]);
++				expect(calls.map((c) => [c.text.slice(0, 5), c.name, c.failed])).toEqual([
++					["BEGIN", undefined, false],
++					[calls[1]?.text.slice(0, 5) ?? "", name, fault !== "replaced"],
++					["ROLLB", undefined, false],
++				]);
++				expect(releases).toEqual([fault !== "replaced"]);
++				if (fault === "replaced") {
++					expect(await code(executor.count({ context }))).toBe("SOURCE_CHANGED");
++					(await pool.connect()).release(true);
++				}
++				expect(await executor.count({ context })).toBe(30n);
++				expect(await onSession(pool, statements)).toMatchObject([{ name, custom: "1" }]);
++			});
++	},
++	"reader",
++);
++
++postgres(
++	"failed statements keep the original codes, rollback and connection handling",
++	async ({ admin, schema }) => {
++		await admin.query(small);
++		const outcomes: unknown[] = [];
++		for (const qualification of [undefined, direct])
++			await session(async (pool) => {
++				let fault = "";
++				const {
++					pool: observed,
++					calls,
++					releases,
++				} = observe(pool, qualification, async (call, client) => {
++					const at = isCatalog(call.text)
++						? "catalog"
++						: call.text.includes("LIMIT 4097")
++							? "authority"
++							: call.text.startsWith("SELECT count")
++								? "candidate"
++								: call.text;
++					if (!fault.startsWith(at)) return;
++					if (fault.endsWith("server")) await client.query("select 1/0").catch(() => {});
++					else if (fault.endsWith("lost")) client.emit("error", Error("connection detail"));
++					else throw Error("driver detail");
++				});
++				const executor = await register(schema, observed, "database");
++				const seen: unknown[] = [];
++				for (const warm of [false, true])
++					for (const at of ["catalog", "authority", "candidate", "COMMIT", "ROLLBACK"])
++						for (const kind of ["driver", "server", "lost"]) {
++							if (warm) for (let i = 0; i < 6; i++) await executor.count({ context });
++							calls.length = 0;
++							releases.length = 0;
++							fault = `${at}-${kind}`;
++							// Reaching ROLLBACK needs a refusal first.
++							const result = await code(
++								at === "ROLLBACK"
++									? executor.page({ ...pageInput(), context, after: "invalid" })
++									: executor.count({ context }),
++							);
++							fault = "";
++							seen.push([
++								`${at}-${kind}`,
++								result,
++								calls.map((c) => [c.text.slice(0, 40), c.failed]),
++								[...releases],
++							]);
++							expect(result).not.toBeNull();
++							expect(await executor.count({ context })).toBe(30n);
++						}
++				outcomes.push(seen);
++			});
++		expect(outcomes[1]).toEqual(outcomes[0]);
++	},
++	"reader",
++);
++
++postgres(
++	"a policy refusal keeps the healthy session and its statement for the next operation",
++	async ({ admin, schema }) => {
++		await admin.query(small);
++		await session(async (pool) => {
++			const { pool: observed, releases } = observe(pool, direct);
++			const executor = await register(schema, observed, "checked");
++			await executor.count({ context });
++			expect(await code(executor.page(pageInput("invalid")))).toBe("CURSOR_INVALID");
++			await executor.count({ context });
++			expect(releases.every((destroyed) => !destroyed)).toBe(true);
++			expect(await onSession(pool, statements)).toMatchObject([{ custom: "3", generic: "0" }]);
++			// Rollback is an ordinary handle on the same session. Retiring drops the name.
++			const { pool: ordinary, calls } = observe(pool);
++			expect(await (await register(schema, ordinary, "checked")).count({ context })).toBe(30n);
++			expect(calls.every((c) => c.name === undefined)).toBe(true);
++			expect(await onSession(pool, statements)).toMatchObject([{ custom: "3", generic: "0" }]);
++			(await pool.connect()).release(true);
++			expect(await onSession(pool, statements)).toEqual([]);
++		});
++	},
++	"reader",
++);
