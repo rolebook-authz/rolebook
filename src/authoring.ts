@@ -131,8 +131,10 @@ export type CompilePolicyResult =
 /**
  * What a strict point check answers. `decision` holds the decision Core's `check` gives for the
  * same request, allowed or denied. `refused` means no rule ran and there is no decision, so it is
- * never a grant: `FACTS_INVALID` when a declared fact in scope is missing or has another type, and
- * `INTERNAL_ERROR` when the facts could not be judged.
+ * never a grant: `FACTS_INVALID` when a required fact in scope is missing, or a declared fact that is
+ * present matches none of its types, and `INTERNAL_ERROR` when the facts could not be judged. A
+ * missing optional fact is not a refusal. A malformed request, a wrong target or an invalid
+ * assignment is Core's ordinary denial, returned as a `decision` before the facts are validated.
  */
 export type StrictPointResult =
 	| { readonly kind: "decision"; readonly decision: AuthorizationDecision }

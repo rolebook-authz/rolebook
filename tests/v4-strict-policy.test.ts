@@ -674,6 +674,43 @@ describe("the public entry", () => {
 		expectFrozen(refused, ["kind", "code"]);
 		expect(refused).toEqual({ kind: "refused", code: "FACTS_INVALID" });
 	});
+
+	test("a missing optional fact is no refusal, and a present one must match its types", () => {
+		const optional = schemaOf({ "resource.left": { types: ["string"] } });
+		const { authorizer } = compiled(compileStrictPoint(policyOf(allow), optional));
+		expect(authorizer.check(requestOf())).toMatchObject({
+			kind: "decision",
+			decision: { allowed: true, code: "ALLOWED" },
+		});
+		expect(authorizer.check(requestOf({ left: 1 }))).toEqual({
+			kind: "refused",
+			code: "FACTS_INVALID",
+		});
+	});
+
+	test.each<[string, unknown, string]>([
+		["equals", 17, "NOT_GRANTED"],
+		["notEquals", 17, "ALLOWED"],
+		["oneOf", [17], "NOT_GRANTED"],
+		["noneOf", [17], "ALLOWED"],
+	])("a disjoint %s is rejected with a message that holds for it", (operator, value, code) => {
+		const policy = policyOf({ ...allow, where: { fact: "resource.left", operator, value } });
+		// Core accepts the comparison, and a negative one is true, so the message may not say otherwise.
+		const request = requestOf({ left: "a" });
+		expect(createAuthorizer(policy as never).check(request as never).code).toBe(code as never);
+		expect(compileStrictPoint(policy, schema)).toEqual({
+			ok: false,
+			diagnostics: [
+				{
+					severity: "error",
+					code: "INCOMPATIBLE_OPERANDS",
+					pointer: OPERATOR,
+					message: "No declared type of the fact is compatible with this operator and operand.",
+				},
+			],
+			truncated: false,
+		});
+	});
 });
 
 describe("the point seam", () => {
