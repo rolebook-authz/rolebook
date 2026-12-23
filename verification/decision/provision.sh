@@ -46,8 +46,8 @@ matches() {
 mkdir -p -- "$1"
 CDPATH='' cd -- "$1"
 
-# mv would move into a directory of either name instead of replacing it. Checked now, so that a run
-# that cannot finish downloads nothing, and again before the first mv.
+# A directory of either name cannot be replaced. Checked now, so that a run that cannot finish
+# downloads nothing, and again before the first mv, so that it publishes nothing.
 refuse_directories() {
   for destination in z3 "$archive.zip"; do
     [ ! -d "$destination" ] || fail "$(pwd)/$destination is a directory"
@@ -90,7 +90,9 @@ matches "$executable_sha256" "$work/z3" ||
   fail "$archive/bin/z3 does not match its pinned SHA-256; it was not run"
 chmod +x "$work/z3"
 
+# The target is this directory, not the final name: if a directory of that name appears after the
+# check, the rename fails, where "mv file name" would move the file into it.
 refuse_directories
-[ -z "$downloaded" ] || mv -f "$work/$archive.zip" "$archive.zip"
-mv -f "$work/z3" z3
+[ -z "$downloaded" ] || mv -f "$work/$archive.zip" .
+mv -f "$work/z3" .
 printf '%s\n' "$(pwd)/z3"

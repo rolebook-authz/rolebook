@@ -700,6 +700,17 @@ while [ ! -e "$FAKE_CP_HOLD/release" ]; do
 done
 `;
 
+// Puts a directory at the destination of one file after the script's last check, then runs the real mv.
+const LATE_DIRECTORY = `#!/bin/sh
+PATH=\${PATH#*:}
+name=\${2##*/}
+if [ "$name" = "\${FAKE_MV_MKDIR:-}" ]; then
+	mkdir "$name"
+	echo unrelated > "$name/$name"
+fi
+exec mv "$@"
+`;
+
 // A release with a small archive, its manifest, and the given script in place of curl.
 const fakeRelease = (root: string, curl: string) => {
 	const archive = "z3-fixture";
@@ -955,6 +966,52 @@ describe("provisioning", () => {
 					expect(late.stdout.toString()).toBe("");
 					expect(readdirSync(join(during, name))).toEqual([]);
 					expect(readdirSync(during)).toEqual([name]);
+				} finally {
+					rmSync(root, { recursive: true, force: true });
+				}
+			},
+			60_000,
+		);
+	}
+
+	for (const name of ["z3-fixture.zip", "z3"]) {
+		test.if(pinned)(
+			`a directory named ${name} that appears just before the move is not written into`,
+			() => {
+				const root = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-late-")));
+				try {
+					const { archive, zip, pin, path } = fakeRelease(root, DOWNLOAD);
+					writeFileSync(join(root, "tools/mv"), LATE_DIRECTORY, { mode: 0o755 });
+					const out = join(root, "out");
+					const provision = (served: string, late: string) =>
+						Bun.spawnSync(["sh", join(root, "provision.sh"), out], {
+							env: {
+								PATH: path,
+								FAKE_CURL_ARCHIVE: served,
+								FAKE_CURL_LOG: join(root, "curl.log"),
+								FAKE_MV_MKDIR: late,
+							},
+						});
+					const failed = provision(zip, name);
+					expect(readFileSync(join(out, name, name), "utf8")).toBe("unrelated\n");
+					expect(readdirSync(join(out, name))).toEqual([name]);
+					expect(failed.exitCode).not.toBe(0);
+					expect(failed.stdout.toString()).toBe("");
+
+					// The archive moves first, so only it can be published without the executable.
+					const published = name === "z3";
+					const cached = join(out, `${archive}.zip`);
+					expect(readdirSync(out).sort()).toEqual(published ? ["z3", `${archive}.zip`] : [name]);
+					if (published) expect(sha256(cached)).toBe(pin.archiveSha256);
+
+					// Once the directory is gone the next run completes, offline if the archive is there.
+					rmSync(join(out, name), { recursive: true });
+					const recovered = provision(published ? "" : zip, "");
+					expect(recovered.exitCode).toBe(0);
+					expect(recovered.stdout.toString()).toBe(`${join(out, "z3")}\n`);
+					expect(sha256(join(out, "z3"))).toBe(pin.executableSha256);
+					expect(sha256(cached)).toBe(pin.archiveSha256);
+					expect(readdirSync(out).sort()).toEqual(["z3", `${archive}.zip`]);
 				} finally {
 					rmSync(root, { recursive: true, force: true });
 				}
