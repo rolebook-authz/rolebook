@@ -1,7 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 import { admit, type Admission } from "./admission.js";
 import { resolveAuthority } from "./authority.js";
-import { fetchCatalog, preamble } from "./catalog.js";
+import { fetchCatalog, preamble, preparesCatalog } from "./catalog.js";
 import { captureContext, captureOptions, captureRegistration } from "./descriptor.js";
 import { validateOperands, relationshipAuthority } from "./relationship-sql.js";
 import {
@@ -28,6 +28,7 @@ async function open(
 	healthy: () => void,
 	previous?: Admission,
 	tenant?: string,
+	prepared = false,
 ) {
 	try {
 		const results = await client.query(preamble(options));
@@ -39,7 +40,7 @@ async function open(
 			client.getTransactionStatus() !== "T"
 		)
 			failed();
-		const rows = await fetchCatalog(client, options, previous, tenant);
+		const rows = await fetchCatalog(client, options, previous, tenant, prepared);
 		healthy();
 		return admit(options, rows, previous, options.mode === "database");
 	} catch (error) {
@@ -151,6 +152,7 @@ async function register<T extends Required<QueryOptions | DatabaseOptions>>(opti
 			return result;
 		},
 	);
+	const prepared = preparesCatalog(pool, registeredMajor);
 	async function operation<T>(input: ListContext, work: (snapshot: Snapshot) => Promise<T>) {
 		const context = captureContext(input, source.tenant.codec as KeyCodec);
 		return transaction(pool, async (client, healthy) => {
@@ -160,6 +162,7 @@ async function register<T extends Required<QueryOptions | DatabaseOptions>>(opti
 				healthy,
 				previous,
 				context.tenant,
+				prepared,
 			);
 			const instantMicros = unixMicros(clockHex);
 			const authority = await resolveAuthority(
