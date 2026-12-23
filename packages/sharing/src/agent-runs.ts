@@ -2,8 +2,9 @@
  * Agent runs (`@rolebook/sharing/agent-runs`): one owner delegates one task to one agent.
  *
  * A run is an ordinary delegated root grant with one anchor and no onward hops, issued under a
- * reserved idempotency key. The facade adds no authority of its own: every check and write goes
- * through the adapter's delegated authority transaction, which locks and re-evaluates the grant.
+ * derived idempotency key that no generic path accepts. The facade adds no authority of its own:
+ * every check and write goes through the adapter's delegated authority transaction, which locks
+ * and re-evaluates the grant.
  */
 import type { ResourceRef } from "@rolebook/core";
 import type { AgentRunAttemptScope } from "./agent-run-attempt.js";
@@ -28,7 +29,7 @@ import {
 } from "./delegated-grants.js";
 import type { ResolvedOutcome } from "./delegated-outcome.js";
 import { DelegatedWriteError } from "./delegated-write.js";
-import type { AdmittedRestoreEpochGate } from "./restore-epoch.js";
+import { isLeaseGate, type AdmittedRestoreEpochGate } from "./restore-epoch.js";
 import { safeReport } from "./safe-report.js";
 import { isStrictDelegatedCheck } from "./strict-delegated-check.js";
 import type { TenantContext } from "./types.js";
@@ -163,7 +164,14 @@ export interface AgentRunAuthority<Tx, Receipt> {
 	readonly resourceType: string;
 	readonly authorityEpoch: string;
 	admitRestoreEpoch(tenantId: string): Promise<AdmittedRestoreEpochGate | null>;
-	writer(scope: AgentRunAttemptScope): {
+	/**
+	 * `onInternalError` never throws. It receives the original error behind an `UNAVAILABLE` that the
+	 * writer itself answers, and never an error that carries an attempt token.
+	 */
+	writer(
+		scope: AgentRunAttemptScope,
+		onInternalError?: (error: unknown) => void,
+	): {
 		/** Throws `TypeError` synchronously for a malformed update, before any database access. */
 		withManagedUpdate(update: RunUpdate): Promise<{
 			readonly status: "committed" | "replayed";
@@ -333,6 +341,7 @@ function captureCheck(value: unknown, resourceType: string): RunCheck | undefine
 		isRef(request.resource) &&
 		request.resource.type === resourceType &&
 		concretePermission(request.permission) &&
+		request.permission.startsWith(`${resourceType}:`) &&
 		(!Object.hasOwn(request, "field") || concreteField(request.field))
 		? (request as unknown as RunCheck)
 		: undefined;
@@ -457,7 +466,11 @@ export function createAgentRuns<Tx, Credential, Receipt>(
 	};
 	const admit = async (tenantId: string) => {
 		const gate = await admitRestoreEpoch(tenantId);
-		if (!gate || gate.epoch !== authorityEpoch) throw new RunRollback("UNAVAILABLE");
+		if (!gate) throw new RunRollback("UNAVAILABLE");
+		// A miswired port is a fault to report, not an epoch that is merely unavailable.
+		if (!isLeaseGate(gate) || gate.lease.authority.tenant !== tenantId)
+			throw new Error("Restore epoch gate does not belong to this tenant");
+		if (gate.epoch !== authorityEpoch) throw new RunRollback("UNAVAILABLE");
 		return gate;
 	};
 	/** The last statement of a transaction: the lease still holds on both clocks. */
@@ -524,7 +537,7 @@ export function createAgentRuns<Tx, Credential, Receipt>(
 				const scope = scopeOf(invocationId);
 				return settle<RunUpdateResult<Receipt>>(
 					async () => {
-						const run = writer(scope);
+						const run = writer(scope, report);
 						let pending: ReturnType<typeof run.withManagedUpdate>;
 						try {
 							pending = run.withManagedUpdate(update);
@@ -562,7 +575,7 @@ export function createAgentRuns<Tx, Credential, Receipt>(
 				return settle<RunRecovery<Receipt>>(async () => {
 					const token = openAttempt(scope, captured);
 					if (typeof token !== "string") return unavailable();
-					const outcome = await writer(scope).resolveOutcomeForIntent(token, update);
+					const outcome = await writer(scope, report).resolveOutcomeForIntent(token, update);
 					// The journals authenticated this receipt as the one `update()` returned.
 					return outcome.status === "receipt"
 						? { status: "receipt", receipt: outcome.receipt as Receipt }

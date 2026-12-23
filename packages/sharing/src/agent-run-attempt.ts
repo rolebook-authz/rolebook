@@ -12,7 +12,7 @@ import { createAgentRunAttemptCursorSealer, createAttemptCursorSealer } from "./
 import { bindAttemptAuthority, type DelegatedAttemptHandle } from "./delegated-attempt.js";
 import { captureUntrusted } from "./delegated-capture.js";
 import { captureOutcomeIdentity, type DelegatedOutcomeIdentity } from "./delegated-outcome.js";
-import { prepareAttempt } from "./delegated-write.js";
+import { prepareWriteAttempt } from "./delegated-write.js";
 import { toRestoreEpochGate, type RestoreEpochAuthority } from "./restore-epoch.js";
 
 /** Everything one invocation is bound to. Built by the facade from a verified run. */
@@ -49,7 +49,7 @@ export function createAgentRunAttemptRuntime(options: {
 		idempotencyKey: invokeKey(scope),
 	});
 	const lookupKeyOf = (scope: AgentRunAttemptScope) =>
-		captureOutcomeIdentity(identityOf(scope)).lookupKey;
+		captureOutcomeIdentity(identityOf(scope), isAgentRunKey).lookupKey;
 	/** The payload belongs to exactly this invocation. Throws on anything unreadable. */
 	const assertPayload = (payload: string, scope: AgentRunAttemptScope) => {
 		const {
@@ -60,7 +60,7 @@ export function createAgentRunAttemptRuntime(options: {
 			...identity
 		} = JSON.parse(payload);
 		if (
-			captureOutcomeIdentity(identity).lookupKey !== lookupKeyOf(scope) ||
+			captureOutcomeIdentity(identity, isAgentRunKey).lookupKey !== lookupKeyOf(scope) ||
 			originatingRestoreEpoch !== scope.restoreEpoch ||
 			canonicalValueJson(originatingAuthority) !== canonicalValueJson(authorityOf(scope.tenantId))
 		)
@@ -106,7 +106,7 @@ export function createAgentRunAttemptRuntime(options: {
 			return Object.freeze({
 				idempotencyKey,
 				prepare: (epoch: string, intent: unknown) =>
-					prepareAttempt(sealer, context, epoch, "managed.update", idempotencyKey, intent, {
+					prepareWriteAttempt(sealer, context, epoch, "managed.update", idempotencyKey, intent, {
 						dispatch: { mode: "delegated", representedSubject, actor, grantId: runId, audience },
 					}),
 				async open(token: DelegatedAttemptHandle) {

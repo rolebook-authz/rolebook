@@ -71,7 +71,9 @@
 		"@types/pg": "^8.23.1",
 		"drizzle-orm": "0.45.4",
 		"pg": "^8.23.1",
-		"postgres": "3.4.9"
+		"postgres": "3.4.9",
+		"published-sharing": "https://registry.npmjs.org/@rolebook/sharing/-/sharing-2.0.1.tgz",
+		"published-sharing-postgres": "https://registry.npmjs.org/@rolebook/sharing-postgres/-/sharing-postgres-1.3.0.tgz"
 	},
 	"author": "Amakinto",
 	"repository": {

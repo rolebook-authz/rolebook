@@ -381,17 +381,6 @@ Pass an `idempotencyKey` beside `request` to `issueRoot` or `issueChild`. A succ
 
 For a role-specific page, set `request.role` to `issuer` or `representedSubject` and choose a limit from 1 to 200. The independent flags `includeRevoked` and `includeExpired` default to false. Scheduled grants appear on role-specific pages. Keep the same filters when passing the returned cursor. The [Sharing HTTP API](/docs/http-api#delegated-operations) exposes these operations alongside delegated checks and sealed outcome recovery.
 
-## Reserved keys
-
-Idempotency keys of the form `agrun.v<n>.` followed by 64 lowercase hexadecimal characters, where
-`<n>` is any positive integer, belong to [agent runs](/docs/sharing/agent-runs). `agrun.v1.` is the
-format issued today. The exact set is `/^agrun\.v[1-9][0-9]*\.[0-9a-f]{64}$/`. `issueRoot()` and `issueChild()` answer `INVALID_REQUEST`
-for such a key, in process and over HTTP, before any grant or receipt is read. A delegated write
-throws `DelegatedWriteError` with code `REFUSED` and no attempt handle, and the attempt sealer
-neither issues nor opens a handle for it. Before the first agent run starts, upgrade every process
-that shares the database, as described in
-[Reserved keys and rollout](/docs/sharing/agent-runs#reserved-keys-and-rollout).
-
 ## Over HTTP
 
 Over HTTP, `createDelegatedDispatch()` lets a server check delegated authority, manage grants (issue

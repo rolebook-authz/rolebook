@@ -12,9 +12,8 @@ delegation. It adds no authority of its own. Every check and every update evalua
 agent and the owner again in a database transaction. The agent acts with the owner's access and
 needs no role of its own, but a policy rule that denies the agent still applies.
 
-Agent runs need `@rolebook/sharing` 2.1.0 or later and a `@rolebook/sharing-postgres` version whose
-protected write adapter has `agentRunAuthority()`. They are available on PostgreSQL only. Before
-you start the first run, read [Reserved keys and rollout](#reserved-keys-and-rollout).
+Agent runs need `@rolebook/sharing` 2.1.0 or later and `@rolebook/sharing-postgres` 1.4.0 or later.
+They are available on PostgreSQL only.
 
 ## Setup
 
@@ -42,7 +41,8 @@ export const agentRuns = createAgentRuns({
 
 A wrong configuration throws `TypeError` at startup. After that, expected failures are returned as
 codes and never thrown. `onInternalError` receives unexpected failures that the result reports only
-as `UNAVAILABLE`.
+as `UNAVAILABLE`. `update()` makes one attempt, so contention and a lease that ends during
+`update()` or `recover()` can also be reported. Check the error's SQLSTATE before you alert on it.
 
 ### Use a dedicated audience
 
@@ -156,8 +156,10 @@ adapter's own resource type.
 
 The invocation ID identifies one intended update within one run. Repeating it with the same update
 returns the first receipt with status `replayed`. Repeating it with a different update answers
-`CONFLICT`. Two runs can use the same invocation ID independently. Save the invocation ID with the
-exact update before you call `update()`, as [described below](#save-the-invocation-first).
+`CONFLICT` once the invocation has a durable outcome: a committed receipt, or a void from
+`recover()`. An attempt that rolled back leaves no record, so a different update under the same ID
+can then commit. Save the invocation ID with the exact update before you call `update()`, as
+[described below](#save-the-invocation-first). Two runs can use the same invocation ID independently.
 
 `stop()` answers `APPLIED` when the run is stopped, also when it was stopped before.
 
@@ -165,7 +167,7 @@ exact update before you call `update()`, as [described below](#save-the-invocati
 | --- | --- |
 | `INVALID_REQUEST` | The input is malformed. Nothing was read or written. |
 | `REFUSED` | The run, agent or owner does not have this authority now. |
-| `CONFLICT` | The key or invocation ID already belongs to a different request, or `recordBinding` refused the run. |
+| `CONFLICT` | Another request already owns the key, or another update already settled this invocation ID, or `recordBinding` refused the run. An update that answers `CONFLICT` did not commit and cannot commit under this ID. |
 | `UNAVAILABLE` | The answer could not be established. An update may have committed. |
 | `OUTCOME_VOID` | `recover()` closed this invocation ID. It can never apply its update. |
 
@@ -232,7 +234,8 @@ have the same invocation ID and the same update:
    carries one.
 
 Do not rebuild a saved update. If you load the resource again and put in its new `expectedVersion`,
-the update is a different one and answers `CONFLICT`.
+the update is a different one. It answers `CONFLICT` if the first one settled, and can commit in its
+place if the first one rolled back.
 
 Agent frameworks repeat work on their own. An automatic retry of the same tool execution reuses
 `toolCallId`, so looking up `(tenantId, runId, toolCallId)` keeps it idempotent. Model-call retries
@@ -253,15 +256,15 @@ one terminal void, never both.
 2. To give up, call `recover()` with the same invocation ID, the original update and the handle.
    It returns the receipt if the update committed. Otherwise it records a void.
 
-Retry before you recover. A void is permanent: later calls with that invocation ID answer
-`OUTCOME_VOID`, and a new attempt needs a new ID. Without a handle, retrying is the only way to
+Retry before you recover. A void is permanent: the same update answers `OUTCOME_VOID`, a different
+one `CONFLICT`, and a new attempt needs a new ID. Without a handle, retrying is the only way to
 settle the invocation.
 
 | Recovery status | Meaning |
 | --- | --- |
 | `receipt` | The update committed. This is its receipt. |
 | `void` | The update did not commit and never will. |
-| `conflict` | The original does not match the attempt. Nothing was voided. |
+| `conflict` | The original does not match the handle, or a different update already settled this invocation ID. This call voided nothing. |
 | `unknown` | The agent is not currently eligible in the tenant. Nothing was voided. |
 | `unavailable` | The handle belongs to another invocation, or the evidence could not be read. |
 
@@ -422,29 +425,14 @@ move the service to a new epoch:
 
 Issue a new credential for every new run.
 
-## Reserved keys and rollout
+## Storage and rollout
 
-Runs and invocations are stored under idempotency keys of the form `agrun.v1.` followed by 64
-lowercase hexadecimal characters. That is the format issued today. The same form with any other
-positive version number, `agrun.v<n>.`, is reserved for later formats. The whole reserved set is
-`/^agrun\.v[1-9][0-9]*\.[0-9a-f]{64}$/`. The generic interfaces refuse every key in it:
-
-| Interface | Answer |
-| --- | --- |
-| `issueRoot()` and `issueChild()`, in process or over HTTP | `INVALID_REQUEST` |
-| Delegated protected and managed writes | `DelegatedWriteError` with code `REFUSED` and no attempt handle |
-| `createDelegatedAttemptSealer()` | `null` |
-| `createPostgresProtectedWriteReceipts().forScope().lookup()` | Rejects with `TypeError` |
-
-Do not generate application keys in this form, whatever the version number. If you already have, change them before you upgrade.
-
-Older versions do not refuse these keys. Before you start the first run, upgrade every process that
-uses the same database to `@rolebook/sharing` 2.1.0 or later and the matching
-`@rolebook/sharing-postgres`. This includes processes that never use agent runs but serve
-`ProtectedWriteReceipts.lookup()` or the generic delegated routes. Otherwise an older process could
-return the receipt of a run's update, or issue a grant under a reserved key. With an older
-`@rolebook/sharing`, `agentRunAuthority()` throws
-`TypeError: agentRunAuthority requires @rolebook/sharing >= 2.1.0`.
+Runs use the existing delegation and protected-write tables. There is no migration to run and no new
+privilege to grant. Their internal keys are longer than any application idempotency key can be, so
+no key is reserved, and generic writes and receipt lookups cannot reach a run's records. Processes
+on older versions can keep running against the same database during an upgrade or rollback. Only
+processes that call `agentRunAuthority()` need the versions above. With an older
+`@rolebook/sharing` it throws `TypeError: agentRunAuthority requires @rolebook/sharing >= 2.1.0`.
 
 ## Exports
 
@@ -693,7 +681,7 @@ interface AgentRunAuthority<Tx, Receipt> {
   readonly resourceType: string;
   readonly authorityEpoch: string;
   admitRestoreEpoch(tenantId: string): Promise<AdmittedRestoreEpochGate | null>;
-  writer(scope: AgentRunAttemptScope): {
+  writer(scope: AgentRunAttemptScope, onInternalError?: (error: unknown) => void): {
     withManagedUpdate(update: RunUpdate): Promise<{
       readonly status: "committed" | "replayed";
       readonly receipt: Receipt;
@@ -706,7 +694,7 @@ interface AgentRunAuthority<Tx, Receipt> {
 }
 ```
 
-The storage port. `agentRunAuthority()` of a first-party adapter returns it. Applications do not implement it.
+The storage port. `agentRunAuthority()` of a first-party adapter returns it. Applications do not implement it. `onInternalError` receives the original error behind an `UNAVAILABLE` that the writer itself answers.
 
 ### `AgentRunAttemptScope`
 

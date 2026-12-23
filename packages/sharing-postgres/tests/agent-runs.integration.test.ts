@@ -8,6 +8,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { inspect } from "node:util";
 import { createSharingClient } from "@rolebook/client";
 import { definePolicy, trustedResource, type ResourceRef } from "@rolebook/core";
 import { createDelegatedDispatch, createSharingHandler } from "@rolebook/server";
@@ -345,10 +346,10 @@ suite("PostgreSQL agent runs", () => {
 		await pool.query(`CREATE SCHEMA ${schema}`);
 		for (const sql of [
 			"CREATE TABLE folder(tenant_id TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,incarnation TEXT NOT NULL,PRIMARY KEY(tenant_id,id))",
-			"INSERT INTO folder VALUES ('tenant','home','1','inc-home'),('tenant','archive','1','inc-archive')",
+			"INSERT INTO folder VALUES ('tenant','home','1','inc-home'),('tenant','archive','1','inc-archive'),('tenant-2','home','1','inc-home')",
 			"CREATE TABLE document(tenant_id TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,parent_id TEXT NOT NULL DEFAULT 'home',title TEXT NOT NULL,PRIMARY KEY(tenant_id,id))",
 			"CREATE TABLE identity_projection(tenant_id TEXT NOT NULL,subject_type TEXT NOT NULL,id TEXT NOT NULL,eligible BOOLEAN NOT NULL,revision BIGINT NOT NULL,assignments JSONB NOT NULL,groups JSONB NOT NULL,attributes JSONB NOT NULL,expires_at TIMESTAMPTZ,PRIMARY KEY(tenant_id,subject_type,id))",
-			"INSERT INTO identity_projection VALUES ('tenant','user','alice',true,1,'[]','[]','{}',NULL),('tenant','user','bob',true,1,'[]','[]','{}',NULL),('tenant','agent','writer',true,1,'[]','[]','{}',NULL),('tenant','agent','other',true,1,'[]','[]','{}',NULL)",
+			"INSERT INTO identity_projection VALUES ('tenant','user','alice',true,1,'[]','[]','{}',NULL),('tenant','user','bob',true,1,'[]','[]','{}',NULL),('tenant','agent','writer',true,1,'[]','[]','{}',NULL),('tenant','agent','other',true,1,'[]','[]','{}',NULL),('tenant-2','user','alice',true,1,'[]','[]','{}',NULL),('tenant-2','agent','writer',true,1,'[]','[]','{}',NULL)",
 			...createResourceSharingMigrations(descriptor).map((migration) => migration.sql),
 			...createPolicyStoreMigrations().map((migration) => migration.sql),
 			JOB_SCHEMA,
@@ -428,14 +429,14 @@ suite("PostgreSQL agent runs", () => {
 	/** One committed edit: its outcome, receipt, decision and document change. */
 	const EDITED = { outcomes: 1, receipts: 1, decisions: 1, version: "2", title: "edit 1" };
 	const one = async (sql: string, values: string[] = []) => (await pool.query(sql, values)).rows[0];
-	async function document() {
+	async function document({ tenantId = "tenant", parentId = "home" } = {}) {
 		const id = crypto.randomUUID();
 		await pool.query(
-			"INSERT INTO document(tenant_id,id,version,title) VALUES ('tenant',$1,'1','before')",
-			[id],
+			"INSERT INTO document(tenant_id,id,version,parent_id,title) VALUES ($1,$2,'1',$3,'before')",
+			[tenantId, id, parentId],
 		);
 		await adapter.initializeResource({
-			tenantId: "tenant",
+			tenantId,
 			resourceId: id,
 			actor: alice,
 			owner: alice,
@@ -507,7 +508,7 @@ suite("PostgreSQL agent runs", () => {
 	const addMember = (doc: Doc, subject: ResourceRef, role: "editor" | "blocked") =>
 		pool.query(
 			`INSERT INTO ${tables.member}(tenant_id,resource_id,subject_type,subject_id,role,created_at,created_by_type,created_by_id)
-			 VALUES ('tenant',$1,$2,$3,$4,now(),'user','alice')`,
+			 SELECT tenant_id,id,$2,$3,$4,now(),'user','alice' FROM document WHERE id=$1`,
 			[doc.id, subject.type, subject.id, role],
 		);
 	const attemptScope = (run: AgentRunRef, invocationId: string) => ({
@@ -522,20 +523,40 @@ suite("PostgreSQL agent runs", () => {
 	const DISABLE = /^UPDATE identity_projection/;
 	const setEligible = (subject: ResourceRef, eligible: boolean) =>
 		executor.query(
-			"UPDATE identity_projection SET eligible=$1,revision=revision+1 WHERE subject_type=$2 AND id=$3",
+			"UPDATE identity_projection SET eligible=$1,revision=revision+1 WHERE tenant_id='tenant' AND subject_type=$2 AND id=$3",
 			[eligible, subject.type, subject.id],
 		);
-	/** One attempt that fails before COMMIT, leaving a handle and nothing durable. */
+	/** One attempt that fails before COMMIT, leaving a handle, one report and nothing durable. */
 	const uncertain = async (
 		run: Awaited<ReturnType<typeof bind>>["run"],
 		invocationId: string,
 		update: RunUpdate,
 	) => {
 		failAt("before", OUTCOME_INSERT);
+		const reported = errors.length;
 		const failed = await run.update(invocationId, update);
 		expect(failed).toEqual({ ok: false, code: "UNAVAILABLE", attemptHandle: expect.any(String) });
 		if (!failed.attemptHandle) throw new Error("Missing handle");
+		expect(errors.splice(reported)).toMatchObject([{ message: "injected connection failure" }]);
 		return failed.attemptHandle;
+	};
+	/** The real port, recording every server-side token that passes through it. */
+	const tokenRecorder = () => {
+		const port = protectedWrites.agentRunAuthority();
+		const tokens: string[] = [];
+		const authority: typeof port = {
+			...port,
+			sealAttempt(scope, token) {
+				tokens.push(token);
+				return port.sealAttempt(scope, token);
+			},
+			openAttempt(scope, handle) {
+				const token = port.openAttempt(scope, handle);
+				if (token !== undefined) tokens.push(token);
+				return token;
+			},
+		};
+		return { tokens, runs: makeRuns({ authority }) };
 	};
 
 	test("starts, checks, updates, replays, recovers and stops", async () => {
@@ -788,6 +809,181 @@ suite("PostgreSQL agent runs", () => {
 			status: "receipt",
 		});
 		expect(await doc.counts()).toEqual(state(EDITED));
+		expect(errors.splice(0)).toMatchObject([{ name: "PostgresCommitOutcomeUnknownError" }]);
+	}, 60_000);
+
+	test("internal failures are reported once, and expected outcomes and secrets never", async () => {
+		const doc = await document();
+		const ref = await start(doc);
+		const recorder = tokenRecorder();
+		const bound = await recorder.runs.bind({ ...ref, agent });
+		if (!bound.ok) throw new Error(bound.code);
+		const { run } = bound;
+		hooks.push({
+			at: "after",
+			match: OUTCOME_INSERT,
+			times: 1,
+			run: async () => {
+				failAt("after", /^COMMIT$/);
+			},
+		});
+		const lost = await run.update("turn-1", doc.update());
+		expect(lost).toMatchObject({ ok: false, code: "UNAVAILABLE" });
+		if (!lost.attemptHandle) throw new Error("Missing handle");
+		expect(errors).toMatchObject([{ name: "PostgresCommitOutcomeUnknownError" }]);
+		// The database fails while the outcome is being read.
+		failAt("before", new RegExp(`SELECT .*${delegation.tables.outcome}`, "s"));
+		expect(await run.recover("turn-1", doc.update(), lost.attemptHandle)).toEqual({
+			status: "unavailable",
+		});
+		expect(errors).toHaveLength(2);
+		expect(errors[1]).toMatchObject({ message: "injected connection failure" });
+		expect(recorder.tokens.length).toBeGreaterThanOrEqual(2);
+		const disclosed = inspect(errors.splice(0), {
+			depth: null,
+			maxStringLength: null,
+			showHidden: true,
+		});
+		for (const secret of [lost.attemptHandle, ...recorder.tokens])
+			expect(disclosed.includes(secret)).toBe(false);
+
+		// Expected outcomes are answers, not faults.
+		expect(await run.recover("turn-1", doc.update(), lost.attemptHandle)).toMatchObject({
+			status: "receipt",
+		});
+		expect(await run.update("turn-1", doc.update(1, "changed"))).toMatchObject({
+			code: "CONFLICT",
+		});
+		const absent = await uncertain(run, "turn-2", doc.update(2));
+		expect(await run.recover("turn-2", doc.update(2), absent)).toEqual({ status: "void" });
+		expect(await run.update("turn-2", doc.update(2))).toMatchObject({ code: "OUTCOME_VOID" });
+		expect(await runs.stop(owner, ref)).toEqual(STOPPED);
+		expect(await run.update("turn-3", doc.update(2))).toMatchObject({ code: "REFUSED" });
+		expect(errors).toEqual([]);
+	}, 60_000);
+
+	test("a changed retry can commit after the first attempt rolled back, and then settles the ID", async () => {
+		const doc = await document();
+		const { run } = await bind(doc);
+		const first = doc.update(1, "first");
+		const second = doc.update(1, "second");
+		const handle = await uncertain(run, "turn-1", first);
+		expect(await doc.counts()).toEqual(state());
+		expect(await run.update("turn-1", second)).toMatchObject({ ok: true, status: "committed" });
+		expect(await run.recover("turn-1", first, handle)).toEqual({ status: "conflict" });
+		expect(await run.update("turn-1", first)).toMatchObject({ ok: false, code: "CONFLICT" });
+		expect(await run.update("turn-1", second)).toMatchObject({ status: "replayed" });
+		expect(await doc.counts()).toEqual(state({ ...EDITED, title: "second" }));
+		expect(errors).toEqual([]);
+	}, 60_000);
+
+	test("a gate for another tenant starts, binds and checks nothing", async () => {
+		const doc = await document();
+		const { ref } = await bind(doc);
+		const port = protectedWrites.agentRunAuthority();
+		let tenant = "tenant";
+		const miswired = makeRuns({
+			authority: { ...port, admitRestoreEpoch: () => port.admitRestoreEpoch(tenant) },
+		});
+		const bound = await miswired.bind({ ...ref, agent });
+		if (!bound.ok) throw new Error(bound.code);
+		tenant = "tenant-2";
+		statements = 0;
+		for (const call of [
+			() => miswired.start(owner, doc.mandate({ idempotencyKey: `other-${doc.id}` })),
+			() => miswired.bind({ ...ref, agent }),
+			() => bound.run.check({ resource: doc.resource, permission: "document:read" }),
+		]) {
+			expect(await call()).toMatchObject({ code: "UNAVAILABLE" });
+			expect(errors.splice(0)).toMatchObject([
+				{ message: "Restore epoch gate does not belong to this tenant" },
+			]);
+		}
+		expect(statements).toBe(0);
+		expect(await doc.counts()).toEqual(state());
+	}, 60_000);
+
+	test("a permission of another resource type is refused without a statement", async () => {
+		const doc = await document();
+		const { run } = await bind(doc);
+		statements = 0;
+		expect(await run.check({ resource: doc.resource, permission: "folder:read" })).toEqual({
+			allowed: false,
+			code: "REFUSED",
+		});
+		expect(statements).toBe(0);
+		expect(await doc.counts()).toEqual(state());
+		expect(errors).toEqual([]);
+	}, 60_000);
+
+	test("the same grant ID in another tenant is a different grant", async () => {
+		const doc = await document();
+		const foreign = await document({ tenantId: "tenant-2" });
+		const { ref } = await bind(doc);
+		const other = await start(doc, { idempotencyKey: `other-${doc.id}` });
+		const { grant } = delegation.tables;
+		await pool.query(
+			`INSERT INTO ${grant} SELECT (jsonb_populate_record(g, '{"tenant_id":"tenant-2"}')).*
+			 FROM ${grant} g WHERE tenant_id='tenant' AND id=$1`,
+			[ref.runId],
+		);
+		const copies = async () =>
+			(
+				await pool.query(
+					`SELECT tenant_id, revoked_at IS NOT NULL AS revoked FROM ${grant} WHERE id=$1 ORDER BY tenant_id`,
+					[ref.runId],
+				)
+			).rows;
+		expect(await copies()).toEqual([
+			{ tenant_id: "tenant", revoked: false },
+			{ tenant_id: "tenant-2", revoked: false },
+		]);
+		const bound = await runs.bind({ ...ref, agent });
+		if (!bound.ok) throw new Error(bound.code);
+		const read = { resource: doc.resource, permission: "document:read" };
+		expect(await bound.run.check(read)).toEqual({ allowed: true, code: "ALLOWED" });
+		expect(await bound.run.check({ ...read, resource: foreign.resource })).toEqual({
+			allowed: false,
+			code: "REFUSED",
+		});
+		expect(await bound.run.update("turn-1", doc.update())).toMatchObject({ status: "committed" });
+		// A run that exists only in the first tenant is not found from the second.
+		expect(await runs.bind({ ...other, tenantId: "tenant-2", agent })).toEqual({
+			ok: false,
+			code: "REFUSED",
+		});
+		expect(await runs.stop(owner, ref)).toEqual(STOPPED);
+		expect(await bound.run.check(read)).toEqual({ allowed: false, code: "REFUSED" });
+		expect(await copies()).toEqual([
+			{ tenant_id: "tenant", revoked: true },
+			{ tenant_id: "tenant-2", revoked: false },
+		]);
+		expect((await foreign.counts()).document).toEqual({ version: "1", title: "before" });
+		expect(errors).toEqual([]);
+	}, 60_000);
+
+	test("a descendants anchor covers the documents in its folder and no others", async () => {
+		const inside = await document();
+		const outside = await document({ parentId: "archive" });
+		const { run } = await bind(inside, {
+			anchor: {
+				resource: { type: "folder", id: "home" },
+				incarnationId: "inc-home",
+				appliesTo: "descendants",
+			},
+		});
+		const read = (doc: Doc) => run.check({ resource: doc.resource, permission: "document:read" });
+		expect(await read(inside)).toEqual({ allowed: true, code: "ALLOWED" });
+		expect(await run.update("turn-1", inside.update())).toMatchObject({ status: "committed" });
+		const before = await outside.counts();
+		expect(await run.update("turn-2", outside.update())).toMatchObject({
+			ok: false,
+			code: "REFUSED",
+		});
+		expect(await outside.counts()).toEqual(before);
+		expect(before.document).toEqual({ version: "1", title: "before" });
+		expect(await read(outside)).toEqual({ allowed: false, code: "REFUSED" });
+		expect(errors).toEqual([]);
 	}, 60_000);
 
 	test("a malformed or different original conflicts behind the fences and never voids", async () => {
@@ -907,14 +1103,24 @@ suite("PostgreSQL agent runs", () => {
 		}
 	}, 60_000);
 
-	describe("reserved keys", () => {
-		const reserved = `agrun.v1.${"a".repeat(64)}`;
+	describe("storage isolation", () => {
+		/** Never derived for any run. */
+		const UNUSED = `agrun.v1.${"a".repeat(128)}`;
 		const lookup = (idempotencyKey: string) =>
 			createPostgresProtectedWriteReceipts({ receiptRoute: protectedWrites.receiptRoute() })
 				.forScope(agentContext)
 				.lookup({ idempotencyKey });
+		/** Some paths throw synchronously and others reject. Both are the same refusal. */
+		const rejection = async (call: () => unknown) => {
+			try {
+				await call();
+			} catch (error) {
+				return error;
+			}
+			throw new Error("Expected a rejection");
+		};
 
-		test("no generic write, sealer or receipt lookup reaches a run's journal", async () => {
+		test("no generic write, sealer or receipt lookup accepts a run's key", async () => {
 			const doc = await document();
 			const { ref, run } = await bind(doc);
 			const committed = await run.update("turn-1", doc.update());
@@ -923,47 +1129,18 @@ suite("PostgreSQL agent runs", () => {
 				"SELECT idempotency_key FROM doc_receipt_v1 WHERE metadata::text LIKE '%' || $1 || '%'",
 				[doc.id],
 			);
-			expect(key).toMatch(/^agrun\.v1\.[0-9a-f]{64}$/);
+			expect(key).toMatch(/^agrun\.v1\.[0-9a-f]{128}$/);
 			const before = await doc.counts();
-			statements = 0;
-			await expect(lookup(key)).rejects.toThrow("Invalid receipt idempotency key");
 			const writer = makeAuthority({ managedMove }).forScope(agentContext);
-			const dispatch = {
-				mode: "delegated" as const,
-				actor: agent,
-				representedSubject: alice,
-				grantId: ref.runId,
-				audience: AUDIENCE,
+			const delegated = {
+				dispatch: {
+					mode: "delegated" as const,
+					actor: agent,
+					representedSubject: alice,
+					grantId: ref.runId,
+					audience: AUDIENCE,
+				},
 			};
-			const { resource, incarnationId } = doc;
-			const update = { ...doc.update(), idempotencyKey: key };
-			const { idempotencyKey: _key, ...item } = update;
-			const base = { resource, incarnationId, action: "edit", idempotencyKey: key };
-			for (const write of [
-				() => writer.withManagedUpdate(update, { dispatch }),
-				() => writer.withManagedUpdates({ idempotencyKey: key, updates: [item] }, { dispatch }),
-				() => writer.withManagedDelete({ ...base, expectedVersion: "2" }, { dispatch }),
-				() =>
-					writer.withManagedMove(
-						{
-							...base,
-							expectedVersion: "2",
-							postVersion: "3",
-							sourceParent: { id: "home", incarnationId: "inc-home", version: "1" },
-							destinationParent: { id: "archive", incarnationId: "inc-archive", version: "1" },
-						},
-						{ dispatch },
-					),
-				() =>
-					writer.withAuthorizedTransaction(
-						{ ...base, postVersion: "3", payload: {} },
-						{ dispatch },
-						async () => ({}),
-					),
-			]) {
-				const error = await write().catch((caught: unknown) => caught);
-				expect(error).toMatchObject({ code: "REFUSED", attemptHandle: undefined });
-			}
 			const sealer = createDelegatedAttemptSealer({
 				...delegatedAttempts,
 				authority: {
@@ -973,23 +1150,80 @@ suite("PostgreSQL agent runs", () => {
 					tenant: "tenant",
 				},
 			});
-			expect(
-				await sealer.issue(
-					{
-						tenantId: "tenant",
-						actor: agent,
-						representedSubject: alice,
-						profile: "managed.update",
-						idempotencyKey: key,
-					},
-					item,
-				),
-			).toBeNull();
+			const item = doc.update();
+			const calls = (idempotencyKey: string): Record<string, () => unknown> => {
+				const { resource, incarnationId } = doc;
+				const base = { resource, incarnationId, action: "edit", idempotencyKey };
+				const update = { ...item, idempotencyKey };
+				const updates = { idempotencyKey, updates: [item] };
+				const removal = { ...base, expectedVersion: "2" };
+				const move = {
+					...removal,
+					postVersion: "3",
+					sourceParent: { id: "home", incarnationId: "inc-home", version: "1" },
+					destinationParent: { id: "archive", incarnationId: "inc-archive", version: "1" },
+				};
+				const callback = { ...base, postVersion: "3", payload: {} };
+				return {
+					withManagedUpdate: () => writer.withManagedUpdate(update),
+					withManagedUpdates: () => writer.withManagedUpdates(updates),
+					withManagedDelete: () => writer.withManagedDelete(removal),
+					withManagedMove: () => writer.withManagedMove(move),
+					withAuthorizedTransaction: () =>
+						writer.withAuthorizedTransaction(callback, async () => ({})),
+					"delegated withManagedUpdate": () => writer.withManagedUpdate(update, delegated),
+					"delegated withManagedUpdates": () => writer.withManagedUpdates(updates, delegated),
+					"delegated withManagedDelete": () => writer.withManagedDelete(removal, delegated),
+					"delegated withManagedMove": () => writer.withManagedMove(move, delegated),
+					"delegated withAuthorizedTransaction": () =>
+						writer.withAuthorizedTransaction(callback, delegated, async () => ({})),
+					lookupReceipt: () => writer.lookupReceipt(callback),
+					lookupManagedReceipt: () => writer.lookupManagedReceipt(update),
+					lookupManagedUpdatesReceipt: () => writer.lookupManagedUpdatesReceipt(updates),
+					lookupManagedDeleteReceipt: () => writer.lookupManagedDeleteReceipt(removal),
+					lookupManagedMoveReceipt: () => writer.lookupManagedMoveReceipt(move),
+					lookup: () => lookup(idempotencyKey),
+					issue: () =>
+						sealer.issue(
+							{
+								tenantId: "tenant",
+								actor: agent,
+								representedSubject: alice,
+								profile: "managed.update",
+								idempotencyKey,
+							},
+							item,
+						),
+				};
+			};
+			statements = 0;
+			const unused = calls(UNUSED);
+			for (const [name, call] of Object.entries(calls(key))) {
+				const taken = await rejection(call);
+				expect([name, taken]).toEqual([name, expect.any(TypeError)]);
+				// Whether the key exists makes no difference to the answer.
+				expect([name, String(await rejection(unused[name] as () => unknown))]).toEqual([
+					name,
+					String(taken),
+				]);
+			}
 			expect(statements).toBe(0);
-			// Near misses stay in the generic keyspace.
-			expect(await lookup(`sha256:${"a".repeat(64)}`)).toBeUndefined();
-			expect(await lookup(`agrun.v0.${"a".repeat(64)}`)).toBeUndefined();
 			expect(await doc.counts()).toEqual(before);
+		}, 60_000);
+
+		test("the shorter form stays an ordinary application key", async () => {
+			const doc = await document();
+			await addMember(doc, agent, "editor");
+			const idempotencyKey = `agrun.v1.${doc.id.replaceAll("-", "").repeat(2)}`;
+			expect(idempotencyKey).toMatch(/^agrun\.v1\.[0-9a-f]{64}$/);
+			const writer = protectedWrites.forScope(agentContext);
+			const input = { ...doc.update(), idempotencyKey };
+			expect(await lookup(idempotencyKey)).toBeUndefined();
+			const direct = await writer.withManagedUpdate(input);
+			expect(direct.status).toBe("committed");
+			expect(await writer.withManagedUpdate(input)).toEqual({ ...direct, status: "replayed" });
+			expect(await writer.lookupManagedReceipt(input)).toEqual(direct.receipt);
+			expect(await lookup(idempotencyKey)).toEqual(direct.receipt);
 		}, 60_000);
 
 		test("no generic recovery opens a run's handle or its inner token", async () => {
@@ -1045,7 +1279,7 @@ suite("PostgreSQL agent runs", () => {
 			expect(errors).toEqual([]);
 		}, 60_000);
 
-		test("a direct write in an invocation's slot blocks the run and discloses nothing", async () => {
+		test("a direct write cannot take an invocation's slot", async () => {
 			const doc = await document();
 			const { ref, run } = await bind(doc);
 			const { idempotencyKey } = delegationRuntime
@@ -1053,49 +1287,32 @@ suite("PostgreSQL agent runs", () => {
 				.forInvocation(attemptScope(ref, "turn-1"));
 			// The agent's own direct access, which has nothing to do with the run.
 			await addMember(doc, agent, "editor");
-			const direct = await protectedWrites
-				.forScope(agentContext)
-				.withManagedUpdate({ ...doc.update(1, "direct"), idempotencyKey });
-			expect(direct.status).toBe("committed");
-			const occupied = await doc.counts();
-			expect(occupied).toMatchObject({
-				receipts: 1,
-				outcomes: 0,
-				document: { version: "2", title: "direct" },
-			});
-			const stored = () =>
-				one("SELECT * FROM doc_receipt_v1 WHERE idempotency_key=$1", [idempotencyKey]);
-			const receipt = await stored();
-			for (const update of [doc.update(1, "direct"), doc.update(2)]) {
-				const blocked = await run.update("turn-1", update);
-				expect(blocked).toEqual({
-					ok: false,
-					code: "CONFLICT",
-					attemptHandle: expect.any(String),
-				});
-				if (!blocked.attemptHandle) throw new Error("Missing handle");
-				expect(await run.recover("turn-1", update, blocked.attemptHandle)).toEqual({
-					status: "conflict",
-				});
-			}
-			expect(await stored()).toEqual(receipt);
-			expect(await doc.counts()).toEqual(occupied);
-			expect(await run.update("turn-2", doc.update(2))).toMatchObject({ status: "committed" });
+			const writer = protectedWrites.forScope(agentContext);
+			statements = 0;
+			expect(
+				await rejection(() =>
+					writer.withManagedUpdate({ ...doc.update(1, "direct"), idempotencyKey }),
+				),
+			).toBeInstanceOf(TypeError);
+			expect(statements).toBe(0);
+			expect(await doc.counts()).toEqual(state());
+			expect(await run.update("turn-1", doc.update())).toMatchObject({ status: "committed" });
+			expect(
+				await one("SELECT COUNT(*)::int AS n FROM doc_receipt_v1 WHERE idempotency_key=$1", [
+					idempotencyKey,
+				]),
+			).toEqual({ n: 1 });
+			expect(await doc.counts()).toEqual(state(EDITED));
 			expect(errors).toEqual([]);
 		}, 60_000);
 
-		test("an older Sharing peer keeps the lookup guard and cannot build the authority", async () => {
+		test("an older Sharing peer cannot build the authority", () => {
 			// Bun merges a module mock into the loaded exports, so an absent helper is `undefined`.
 			mock.module(DELEGATION, () => ({
 				...originalRuntime,
 				createAgentRunAttemptRuntime: undefined,
-				isAgentRunKey: undefined,
 			}));
 			try {
-				statements = 0;
-				await expect(lookup(reserved)).rejects.toThrow("Invalid receipt idempotency key");
-				expect(statements).toBe(0);
-				expect(await lookup(`agrun.v0.${"a".repeat(64)}`)).toBeUndefined();
 				expect(() => protectedWrites.agentRunAuthority()).toThrow(
 					new TypeError("agentRunAuthority requires @rolebook/sharing >= 2.1.0"),
 				);

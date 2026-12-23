@@ -656,7 +656,7 @@ type AgentRunRootIssuer = (input: KeyedIssueInput) => Promise<IdempotentGrantWri
 const agentRunRootIssuers = new WeakMap<DelegationGrantService, AgentRunRootIssuer>();
 
 /**
- * Internal seam of the agent-run facade: `issueRoot` for the reserved keyspace only, or
+ * Internal seam of the agent-run facade: `issueRoot` for derived agent-run keys only, or
  * `undefined` for a service this copy of the package did not create.
  */
 export function agentRunRootIssuer(
@@ -925,16 +925,11 @@ function buildDelegationGrantService(
 		request: ReturnType<typeof captureUntrusted>,
 		loadFacts: ReturnType<typeof issueFacts>,
 		parentId?: string,
-		agentRun = false,
+		admits: (value: unknown) => value is string = validOpaqueId,
 	) {
 		if (!("idempotencyKey" in input)) return undefined;
 		const idempotencyKey: unknown = Object.getOwnPropertyDescriptor(input, "idempotencyKey")?.value;
-		// Generic issuance never reads or writes a reserved agent-run receipt, and vice versa.
-		if (
-			!validOpaqueId(idempotencyKey) ||
-			request === undefined ||
-			isAgentRunKey(idempotencyKey) !== agentRun
-		)
+		if (!admits(idempotencyKey) || request === undefined)
 			return failure("INVALID_REQUEST", "malformed_request");
 		const { readWrite, claimWrite } = session;
 		if (typeof readWrite !== "function" || typeof claimWrite !== "function")
@@ -1005,14 +1000,14 @@ function buildDelegationGrantService(
 	function issueRoot(
 		input: IssueInput | KeyedIssueInput,
 	): Promise<IdempotentGrantWriteResult | GrantWriteResult> {
-		return issueRootWithin(input, false);
+		return issueRootWithin(input, validOpaqueId);
 	}
 	/** A keyed input always answers with a keyed result, so the narrowing below is sound. */
 	const issueAgentRunRoot: AgentRunRootIssuer = (input) =>
-		issueRootWithin(input, true) as Promise<IdempotentGrantWriteResult>;
+		issueRootWithin(input, isAgentRunKey) as Promise<IdempotentGrantWriteResult>;
 	async function issueRootWithin(
 		input: IssueInput | KeyedIssueInput,
-		agentRun: boolean,
+		admits: (value: unknown) => value is string,
 	): Promise<IdempotentGrantWriteResult | GrantWriteResult> {
 		// Capture all input fields once synchronously before any await so mutating the caller's
 		// options object while pending cannot redirect tenant, session, or callbacks.
@@ -1029,7 +1024,7 @@ function buildDelegationGrantService(
 			request,
 			loadFacts,
 			undefined,
-			agentRun,
+			admits,
 		);
 		if (claim && typeof claim !== "function") return claim;
 		const { policy, eligible: eligibleFn, resolveAnchor, expiry } = await loadFacts();

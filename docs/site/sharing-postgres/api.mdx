@@ -1956,7 +1956,7 @@ function createPostgresProtectedWriteAdapter(options: CreatePostgresProtectedWri
       readonly runId: string;
       readonly restoreEpoch: string;
       readonly invocationId: string;
-    }): {
+    }, onInternalError?: (error: unknown) => void): {
       withManagedUpdate(update: Omit<ManagedUpdateIntent, "idempotencyKey">): Promise<ProtectedWriteResult>;
       resolveOutcomeForIntent(token: DelegatedAttemptHandle, update: Omit<ManagedUpdateIntent, "idempotencyKey"> | undefined): Promise<ResolvedOutcome>;
     };
@@ -1982,7 +1982,7 @@ function createPostgresProtectedWriteAdapter(options: CreatePostgresProtectedWri
 }>;
 ```
 
-Creates the embedded PostgreSQL resource/action facade. `forScope()` captures namespace and actor. `withAuthorizedTransaction()` owns a SERIALIZABLE transaction, admits only a resource-wide allow, invokes the callback once without automatic replay, seals authority and commits the application result, receipt and outbox event together. Returns `committed` or an exact durable `replayed` receipt. `lookupReceipt()` is trusted server recovery for the exact original intent; absence does not prove an in-flight commit cannot succeed. HTTP SDK calls do not extend this SQL transaction. `agentRunAuthority()` is the storage port of [agent runs](/docs/sharing/agent-runs): it throws `TypeError` unless `managed`, `delegatedAttempts`, `delegatedWriteAuthority` and a delegation store are configured and `@rolebook/sharing` is 2.1.0 or later. See [Protected application updates](/docs/sharing-postgres/protected-updates) for setup, supported postconditions and operational boundaries.
+Creates the embedded PostgreSQL resource/action facade. `forScope()` captures namespace and actor. `withAuthorizedTransaction()` owns a SERIALIZABLE transaction, admits only a resource-wide allow, invokes the callback once without automatic replay, seals authority and commits the application result, receipt and outbox event together. Returns `committed` or an exact durable `replayed` receipt. `lookupReceipt()` is trusted server recovery for the exact original intent; absence does not prove an in-flight commit cannot succeed. HTTP SDK calls do not extend this SQL transaction. `agentRunAuthority()` is the storage port of [agent runs](/docs/sharing/agent-runs): it throws `TypeError` unless `managed`, `delegatedAttempts`, `delegatedWriteAuthority` and a delegation store are configured and `@rolebook/sharing` is 2.1.0 or later. Its `writer()` passes the original error behind an `UNAVAILABLE` answer to the optional `onInternalError`. An update makes one attempt, so contention and a lease that ends during an update or recovery can also be reported. See [Protected application updates](/docs/sharing-postgres/protected-updates) for setup, supported postconditions and operational boundaries.
 
 ### `ManagedScalarCodec`
 
@@ -2360,7 +2360,7 @@ function createPostgresProtectedWriteReceipts(options: {
 }>;
 ```
 
-Trusted server lookup of a committed outcome by key. `receiptRoute` is the opaque object from `createPostgresProtectedWriteAdapter(...).receiptRoute()`. It captures that adapter's resource type, journal prefix and environment. A missing, cloned or foreign route throws before any journal read. Bind tenant and actor from authenticated server context and enforce application access policy before calling `lookup`. Every query includes environment, tenant, actor type, actor ID and key. It returns an immutable receipt or `undefined`; absence does not prove rollback. This does not validate a proposed retry payload: use the protected adapter’s exact-intent receipt lookup for that. Receipt access can expose sensitive historical business results. A key [reserved for agent runs](/docs/sharing/agent-runs#reserved-keys-and-rollout) rejects with `TypeError` before any read.
+Trusted server lookup of a committed outcome by key. `receiptRoute` is the opaque object from `createPostgresProtectedWriteAdapter(...).receiptRoute()`. It captures that adapter's resource type, journal prefix and environment. A missing, cloned or foreign route throws before any journal read. Bind tenant and actor from authenticated server context and enforce application access policy before calling `lookup`. Every query includes environment, tenant, actor type, actor ID and key. It returns an immutable receipt or `undefined`; absence does not prove rollback. This does not validate a proposed retry payload: use the protected adapter’s exact-intent receipt lookup for that. Receipt access can expose sensitive historical business results.
 
 
 ### `ProtectedWriteDeadLetter`

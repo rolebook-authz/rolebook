@@ -1,22 +1,27 @@
 /**
- * The reserved idempotency keyspace of agent runs (`agrun.v<n>.<64 hex>`).
+ * The internal idempotency keys of agent runs (`agrun.v1.<128 hex>`, 137 characters).
  *
- * Agent runs share the grant receipts and write journals of delegated authority. A derived key can
- * be written, sealed or recovered only through the agent-run facade: every generic path refuses the
- * whole keyspace, so a caller-chosen key can never occupy, replay or void an agent run's slot.
+ * Agent runs share the grant receipts and write journals of delegated authority. Their keys are
+ * longer than an opaque ID can be, so they lie outside the domain of application keys: every
+ * generic path, in every published version, rejects one before any database access. Nothing is
+ * reserved, and every key an application could use before stays an ordinary key.
  */
 import { createHash } from "node:crypto";
 import { canonicalValueJson } from "@rolebook/core";
+import { validOpaqueId } from "./commands.js";
 
-const RESERVED = /^agrun\.v[1-9][0-9]*\.[0-9a-f]{64}$/;
+const PATTERN = /^agrun\.v1\.[0-9a-f]{128}$/;
 
-/** Whether `value` is a derived agent-run key of any version. */
+/**
+ * Whether `value` is a derived agent-run key. A value that is also a valid opaque ID never is: if
+ * that limit were raised, runs would fail closed instead of sharing keys with applications.
+ */
 export function isAgentRunKey(value: unknown): value is string {
-	return typeof value === "string" && RESERVED.test(value);
+	return typeof value === "string" && !validOpaqueId(value) && PATTERN.test(value);
 }
 
 const derive = (value: Readonly<Record<string, string>>) =>
-	`agrun.v1.${createHash("sha256").update(canonicalValueJson(value)).digest("hex")}`;
+	`agrun.v1.${createHash("sha512").update(canonicalValueJson(value)).digest("hex")}`;
 
 /** The grant receipt key of one mandate: the owner and tenant are part of the receipt's own key. */
 export function startKey(input: {

@@ -189,7 +189,7 @@ test("authenticated delegated dispatch loads only trusted transaction facts and 
 	expect(errors).toHaveLength(17);
 });
 
-test("reserved agent-run keys are refused over HTTP before any grant or receipt access", async () => {
+test("an agent run's key is malformed over HTTP and reaches no store method", async () => {
 	const service = createDelegationGrantService({
 		receivingAudience: "app",
 		registry: createDelegationFactRegistry({ version: "wire", entries: [] }),
@@ -233,28 +233,27 @@ test("reserved agent-run keys are refused over HTTP before any grant or receipt 
 			protectedWriter: () => ({ resolveOutcomeForIntent: async () => ({ status: "unknown" }) }),
 		}),
 	});
-	const issue = async (op: string, body: unknown) => {
-		const response = await post(handler, "owner", `sharing.delegated.${op}`, body);
-		expect(response.status).toBe(200);
-		return response.json();
-	};
+	const issue = (op: string, body: unknown) =>
+		post(handler, "owner", `sharing.delegated.${op}`, body);
 	const root = { ...cases.issueRoot.request, delegate: viewer };
 	const child = { ...cases.issueChild.request, parentGrantId: "g", delegate: editor };
-	const reserved = `agrun.v1.${"0a".repeat(32)}`;
+	const hex = "0a".repeat(32);
+	// 137 characters: longer than the wire schema lets any idempotency key be.
+	const runKey = `agrun.v1.${hex}${hex}`;
 	for (const [op, body] of [
 		["issueRoot", root],
 		["issueChild", child],
-	] as const)
-		expect(await issue(op, { ...body, idempotencyKey: reserved })).toEqual({
-			ok: false,
-			code: "INVALID_REQUEST",
-		});
+	] as const) {
+		const response = await issue(op, { ...body, idempotencyKey: runKey });
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({ error: { code: "INVALID_REQUEST" } });
+	}
 	expect(calls).toEqual([]);
 	expect(memory.auditEvents()).toEqual([]);
-	// Only the exact reserved shape is refused.
-	expect(await issue("issueRoot", { ...root, idempotencyKey: `${reserved}0` })).toMatchObject({
-		code: "APPLIED",
-	});
+	// The shorter form is an ordinary application key.
+	const issued = await issue("issueRoot", { ...root, idempotencyKey: `agrun.v1.${hex}` });
+	expect(issued.status).toBe(200);
+	expect(await issued.json()).toMatchObject({ code: "APPLIED" });
 	expect(calls).toEqual(expect.arrayContaining(["readWrite", "claimWrite", "insertGrant"]));
 });
 

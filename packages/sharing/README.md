@@ -8,8 +8,7 @@ accessible-resource queries while delegating every final policy decision to Role
 
 `@rolebook/sharing/agent-runs` lets an authenticated owner delegate one task to one agent: named
 operations, on one resource or its descendants, until a fixed time. `createAgentRuns()` takes the
-`agentRunAuthority()` of a `@rolebook/sharing-postgres` protected write adapter. Before the first
-run starts, upgrade every process that shares the database. See the
+`agentRunAuthority()` of a `@rolebook/sharing-postgres` protected write adapter. See the
 [agent runs reference](https://rolebook.dev/docs/sharing/agent-runs).
 
 ## Optional consistency checkpoints

@@ -27,6 +27,7 @@ import {
 	type TaskMandate,
 	type VerifiedRun,
 } from "../src/agent-runs.js";
+import { validOpaqueId } from "../src/commands.js";
 import {
 	createAgentRunAttemptCursorSealer,
 	createAttemptCursorSealer,
@@ -64,7 +65,9 @@ const owner = { tenantId: "t1", actor: { type: "user", id: "alice" } } as const;
 const agent: ResourceRef = { type: "agent", id: "writer" };
 const resource: ResourceRef = { type: "doc", id: "d1" };
 const HEX = "a".repeat(64);
-const RESERVED = `agrun.v1.${HEX}`;
+const RUN_KEY = `agrun.v1.${HEX}${HEX}`;
+/** Short enough for an application key, so it is one. */
+const SHORT_FORM = `agrun.v1.${HEX}`;
 
 const policy = definePolicy({
 	version: "runs-v1",
@@ -158,6 +161,8 @@ function harness() {
 		onSeal: undefined as ((count: number) => void) | undefined,
 		/** The next write's behaviour; by default the write commits. */
 		write: undefined as ((token: DelegatedAttemptHandle) => Promise<never>) | undefined,
+		/** An error the writer reports itself, behind the `UNAVAILABLE` it answers. */
+		internal: undefined as Error | undefined,
 		missing: false,
 		allow: true,
 		/** The agent holds a role that denies it. */
@@ -263,7 +268,7 @@ function harness() {
 		admitRestoreEpoch: runtime.admitRestoreEpoch,
 		sealAttempt: runtime.sealAttempt,
 		openAttempt: runtime.openAttempt,
-		writer(scope) {
+		writer(scope, report) {
 			const invocation = runtime.forInvocation(scope);
 			return {
 				withManagedUpdate(input) {
@@ -271,6 +276,10 @@ function harness() {
 					return (async () => {
 						const attempt = await invocation.prepare(EPOCH, input);
 						if (state.write) await state.write(attempt.token);
+						if (state.internal) {
+							report?.(state.internal);
+							throw new DelegatedWriteError("UNAVAILABLE", attempt.token);
+						}
 						const { lookupKey } = attempt.handle.identity;
 						const found = committed.get(lookupKey);
 						if (found && found.digest !== attempt.handle.intentDigest)
@@ -286,7 +295,8 @@ function harness() {
 				},
 				async resolveOutcomeForIntent(token, input) {
 					const opened = await invocation.open(token);
-					if (!opened) return { status: "unavailable" };
+					if (state.internal) report?.(state.internal);
+					if (!opened || state.internal) return { status: "unavailable" };
 					if (!input) return { status: "conflict" };
 					const found = committed.get(opened.handle.identity.lookupKey);
 					return found ? { status: "receipt", receipt: found.receipt } : { status: "void" };
@@ -343,13 +353,14 @@ function harness() {
 	};
 }
 
-describe("reserved keys", () => {
-	test("derive from the documented canonical values and match one closed pattern", () => {
+describe("internal keys", () => {
+	test("derive from the documented canonical values and are never application keys", () => {
 		const sha = (value: unknown) =>
-			createHash("sha256")
+			createHash("sha512")
 				.update(canonicalValueJson(value as never))
 				.digest("hex");
-		expect(startKey({ audience: "a", restoreEpoch: "e", key: "k" })).toBe(
+		const start = startKey({ audience: "a", restoreEpoch: "e", key: "k" });
+		expect(start).toBe(
 			`agrun.v1.${sha({ v: "rolebook/agent-run-start/v1", audience: "a", restoreEpoch: "e", key: "k" })}`,
 		);
 		const scope = { tenantId: "t", audience: "a", runId: "r", invocationId: "i" };
@@ -357,27 +368,29 @@ describe("reserved keys", () => {
 		expect(key).toBe(
 			`agrun.v1.${sha({ v: "rolebook/agent-run-invocation/v1", tenant: "t", audience: "a", runId: "r", invocationId: "i" })}`,
 		);
-		expect(key).toHaveLength(73);
 		for (const field of ["tenantId", "audience", "runId", "invocationId"] as const)
 			expect(invokeKey({ ...scope, [field]: "other" })).not.toBe(key);
-		for (const reserved of [key, RESERVED, `agrun.v12.${HEX}`])
-			expect(isAgentRunKey(reserved)).toBe(true);
-		for (const free of [
-			`sha256:${HEX}`,
-			`agrun.v0.${HEX}`,
-			`agrun.v01.${HEX}`,
-			`agrun.v1.${HEX.toUpperCase()}`,
-			`agrun.v1.${HEX}0`,
-			`agrun.v1.${HEX.slice(1)}`,
-			`agrun.v1.${HEX}\n`,
-			` ${RESERVED}`,
-			`agrun_v1_${HEX}`,
+		for (const derived of [start, key, RUN_KEY]) {
+			expect(derived).toHaveLength(137);
+			expect(isAgentRunKey(derived)).toBe(true);
+			expect(validOpaqueId(derived)).toBe(false);
+		}
+		expect(validOpaqueId(SHORT_FORM)).toBe(true);
+		for (const other of [
+			SHORT_FORM,
+			`sha512:${HEX}${HEX}`,
+			`agrun.v2.${HEX}${HEX}`,
+			`agrun.v1.${HEX}${HEX.toUpperCase()}`,
+			`${RUN_KEY}0`,
+			RUN_KEY.slice(0, -1),
+			`${RUN_KEY}\n`,
+			` ${RUN_KEY}`,
 			"agrun.v1.",
 			"agrun",
 			undefined,
 			42,
 		])
-			expect(isAgentRunKey(free)).toBe(false);
+			expect(isAgentRunKey(other)).toBe(false);
 	});
 
 	test("generic issuance refuses them before any fact, grant or receipt read", async () => {
@@ -397,7 +410,7 @@ describe("reserved keys", () => {
 				tenantId: "t1",
 				trustedActor: owner.actor,
 				dispatch: { mode: "direct" } as const,
-				idempotencyKey: RESERVED,
+				idempotencyKey: RUN_KEY,
 				request: { delegate: agent },
 				loadAuthority: async () => {
 					touched.push("loadAuthority");
@@ -408,6 +421,14 @@ describe("reserved keys", () => {
 			expect(await service.issueRoot(input)).toEqual(refused);
 			expect(await service.issueChild({ ...input, parentId: "p" })).toEqual(refused);
 			expect(touched).toEqual([]);
+			// The shorter form is an ordinary key: it gets as far as the receipt store.
+			for (const issue of [
+				() => service.issueRoot({ ...input, idempotencyKey: SHORT_FORM }),
+				() => service.issueChild({ ...input, idempotencyKey: SHORT_FORM, parentId: "p" }),
+			]) {
+				expect(await issue()).toMatchObject({ code: "UNAVAILABLE", reason: "missing_write_store" });
+				expect(touched.splice(0)).toEqual(["readWrite", "claimWrite"]);
+			}
 			// The runs facade accepts either kind of genuine service.
 			const { authority, build } = harness();
 			expect(
@@ -445,13 +466,13 @@ describe("reserved keys", () => {
 			profile: "managed.update" as const,
 			idempotencyKey,
 		});
-		const reserved = identity(invocation.idempotencyKey);
-		expect(await generic.issue(reserved, update)).toBeNull();
-		expect(await generic.issueForExecution(reserved, update)).toBeNull();
+		const run = identity(invocation.idempotencyKey);
+		await expect(generic.issue(run, update)).rejects.toBeInstanceOf(TypeError);
+		await expect(generic.issueForExecution(run, update)).rejects.toBeInstanceOf(TypeError);
+		await expect(generic.openForExecution(token, run, update)).rejects.toBeInstanceOf(TypeError);
 		expect(await generic.open(token, { tenantId: "t1", actor: agent })).toBeNull();
-		expect(await generic.openForExecution(token, reserved, update)).toBeNull();
-		// The same sealer still serves near-miss keys, and the run's runtime never opens those.
-		const free = await generic.issue(identity(`sha256:${HEX}`), update);
+		// The same sealer serves every application key, and the run's runtime never opens those.
+		const free = await generic.issue(identity(SHORT_FORM), update);
 		if (!free) throw new Error("Missing generic token");
 		expect(await generic.open(free, { tenantId: "t1", actor: agent })).not.toBeNull();
 		expect(await invocation.open(free)).toBeNull();
@@ -459,25 +480,6 @@ describe("reserved keys", () => {
 		expect(runtime.sealAttempt(scope, free)).toBeUndefined();
 
 		const context = { tenantId: "t1", actor: agent };
-		for (const profile of [
-			"protected.update",
-			"managed.update",
-			"managed.updates",
-			"managed.delete",
-			"managed.move",
-		] as const) {
-			const error = await prepareWriteAttempt(
-				generic,
-				context,
-				EPOCH,
-				profile,
-				RESERVED,
-				update,
-				{} as never,
-			).catch((caught: unknown) => caught);
-			expect(error).toBeInstanceOf(DelegatedWriteError);
-			expect(error).toMatchObject({ code: "REFUSED", attemptHandle: undefined });
-		}
 		const dispatch = {
 			mode: "delegated" as const,
 			actor: agent,
@@ -485,11 +487,23 @@ describe("reserved keys", () => {
 			grantId: "g",
 			audience: AUDIENCE,
 		};
-		expect(
-			await prepareWriteAttempt(generic, context, EPOCH, "managed.update", "free", update, {
-				dispatch,
-			}),
-		).toMatchObject({ dispatch });
+		for (const profile of [
+			"protected.update",
+			"managed.update",
+			"managed.updates",
+			"managed.delete",
+			"managed.move",
+		] as const) {
+			const prepare = (key: string) =>
+				prepareWriteAttempt(generic, context, EPOCH, profile, key, update, { dispatch });
+			for (const key of [RUN_KEY, invocation.idempotencyKey])
+				await expect(prepare(key)).rejects.toBeInstanceOf(TypeError);
+			for (const key of ["free", SHORT_FORM])
+				expect(await prepare(key)).toMatchObject({
+					dispatch,
+					handle: { identity: { profile, idempotencyKey: key } },
+				});
+		}
 		expect(state.transactions).toBe(0);
 	});
 });
@@ -555,6 +569,22 @@ describe("attempt handles", () => {
 		await expect(runtime.forInvocation(scope).prepare(EPOCH, update)).rejects.toMatchObject({
 			code: "UNAVAILABLE",
 		});
+	});
+
+	test("authenticate every part of their scope", () => {
+		const sealer = createAgentRunAttemptCursorSealer(generateListingCursorKey());
+		const handle = sealer.seal("payload", scope);
+		expect(sealer.unseal(handle, scope)).toBe("payload");
+		for (const changed of [
+			{ tenantId: "t2" },
+			{ actor: { ...agent, type: "user" } },
+			{ actor: { ...agent, id: "other" } },
+			{ audience: "other" },
+			{ runId: "other" },
+			{ restoreEpoch: "epoch-2" },
+			{ invocationId: "i2" },
+		])
+			expect(() => sealer.unseal(handle, { ...scope, ...changed })).toThrow();
 	});
 
 	test("need an explicit sealing key", () => {
@@ -1200,6 +1230,7 @@ describe("check", () => {
 			undefined,
 			{},
 			{ resource, permission: "doc:*" },
+			{ resource, permission: "space:read" },
 			{ resource, permission: 1 },
 			{ resource: { type: "space", id: "s" }, permission: "space:read" },
 			{ resource: { type: "doc" }, permission: "doc:read" },
@@ -1579,6 +1610,107 @@ describe("update and recover", () => {
 	});
 });
 
+describe("internal failures behind an answered outcome", () => {
+	test("reach onInternalError once, without the token", async () => {
+		const h = harness();
+		const run = await h.boundRun();
+		const { attemptHandle } = await run.update("i1", update);
+		if (!attemptHandle) throw new Error("Missing handle");
+		const lost = new Error("connection reset");
+		h.state.internal = lost;
+		const failed = await run.update("i1", update);
+		expect(failed).toEqual({
+			ok: false,
+			code: "UNAVAILABLE",
+			attemptHandle: expect.any(String),
+		});
+		expect(h.state.errors.splice(0)).toEqual([lost]);
+		expect(await run.recover("i1", update, attemptHandle)).toEqual({ status: "unavailable" });
+		expect(h.state.errors).toEqual([lost]);
+	});
+
+	test("a throwing or absent callback changes no result", async () => {
+		const h = harness();
+		const credential = await h.started();
+		h.state.internal = new Error("connection reset");
+		let calls = 0;
+		for (const onInternalError of [
+			() => {
+				calls += 1;
+				throw new Error("logger offline");
+			},
+			undefined,
+		]) {
+			const bound = await h.build({ onInternalError }).bind(credential);
+			if (!bound.ok) throw new Error(bound.code);
+			const failed = await bound.run.update("i1", update);
+			expect(failed).toMatchObject({ ok: false, code: "UNAVAILABLE" });
+			if (!failed.attemptHandle) throw new Error("Missing handle");
+			expect(await bound.run.recover("i1", update, failed.attemptHandle)).toEqual({
+				status: "unavailable",
+			});
+		}
+		expect(calls).toBe(2);
+	});
+});
+
+describe("the admitted gate", () => {
+	test("must be a genuine lease for the caller's tenant", async () => {
+		const h = harness();
+		const credential = await h.started();
+		const { source, now, application, environment, authoritySet } = h.attempts;
+		const gateFor = async (tenant: string) => {
+			const gate = await toRestoreEpochGate({
+				source,
+				now,
+				authority: { application, environment, tenant, authoritySet },
+			});
+			if (!gate) throw new Error("Missing gate");
+			return gate;
+		};
+		const bindings: unknown[] = [];
+		let admitRestoreEpoch = h.authority.admitRestoreEpoch;
+		const runs = h.build({
+			authority: { ...h.authority, admitRestoreEpoch: (tenant) => admitRestoreEpoch(tenant) },
+			recordBinding: async (_tx, binding) => {
+				bindings.push(binding);
+			},
+		});
+		const bound = await runs.bind(credential);
+		if (!bound.ok) throw new Error(bound.code);
+		h.state.transactions = 0;
+		// Both name the configured epoch, so only the tenant or the brand gives them away.
+		const foreign = await gateFor("t2");
+		const copied = { ...(await gateFor("t1")) };
+		for (const gate of [foreign, copied]) {
+			expect(gate.epoch).toBe(EPOCH);
+			admitRestoreEpoch = async () => gate;
+			for (const call of [
+				() => runs.start(owner, mandate({ idempotencyKey: "job-2" })),
+				() => runs.bind(credential),
+				() => bound.run.check({ resource, permission: "doc:read" }),
+			]) {
+				expect(await call()).toMatchObject({ code: "UNAVAILABLE" });
+				expect(h.state.errors.splice(0)).toEqual([
+					new Error("Restore epoch gate does not belong to this tenant"),
+				]);
+			}
+		}
+		// An epoch that is unavailable or has moved is an expected answer, so it is not reported.
+		h.state.epoch = "epoch-2";
+		const moved = await gateFor("t1");
+		for (const gate of [null, moved]) {
+			admitRestoreEpoch = async () => gate;
+			expect(await runs.bind(credential)).toEqual({ ok: false, code: "UNAVAILABLE" });
+		}
+		expect(h.state.errors).toEqual([]);
+		expect(h.state.transactions).toBe(0);
+		expect(bindings).toEqual([]);
+		expect(h.state.events).toEqual([]);
+		expect(await h.grants()).toHaveLength(1);
+	});
+});
+
 describe("stop", () => {
 	test("revokes for the owner only, repeatedly and across epochs", async () => {
 		const h = harness();
@@ -1630,15 +1762,28 @@ describe("stop", () => {
 	});
 });
 
-test("the invocation key and the delegated lookup key are the ones recovery reads", () => {
-	const scope = { tenantId: "t1", audience: AUDIENCE, runId: "run", invocationId: "i1" };
-	expect(
-		delegatedLookupKey({
-			tenantId: "t1",
-			actor: agent,
-			representedSubject: owner.actor,
-			profile: "managed.update",
-			idempotencyKey: invokeKey(scope),
-		}),
-	).toMatch(/^[0-9a-f:sha]+$/);
+test("only the agent-run runtime derives a lookup key for an invocation key", async () => {
+	const { runtime } = harness();
+	const scope: AgentRunAttemptScope = {
+		tenantId: "t1",
+		actor: agent,
+		representedSubject: owner.actor,
+		audience: AUDIENCE,
+		runId: "run",
+		restoreEpoch: EPOCH,
+		invocationId: "i1",
+	};
+	const identity = {
+		tenantId: "t1",
+		actor: agent,
+		representedSubject: owner.actor,
+		profile: "managed.update" as const,
+		idempotencyKey: invokeKey(scope),
+	};
+	expect(() => delegatedLookupKey(identity)).toThrow(TypeError);
+	const { handle } = await runtime.forInvocation(scope).prepare(EPOCH, update);
+	expect(delegatedLookupKey(identity, isAgentRunKey)).toBe(handle.identity.lookupKey);
+	expect(() =>
+		delegatedLookupKey({ ...identity, idempotencyKey: SHORT_FORM }, isAgentRunKey),
+	).toThrow(TypeError);
 });
