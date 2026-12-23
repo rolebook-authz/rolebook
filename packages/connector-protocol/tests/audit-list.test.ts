@@ -50,6 +50,7 @@ describe("audit.list parameters", () => {
 		["order asc", { order: "asc" }],
 		["a resourceId of 128 code points", { resourceId: "r".repeat(128) }],
 		["a 2,048-character cursor", { cursor: "c".repeat(2048) }],
+		["a cursor with a supplementary code point", { cursor: "a😀" }],
 	];
 	test.each(accepted)("accepts %s", (_name, change) => {
 		expect(schemas.params.safeParse({ ...required, ...change }).success).toBe(true);
@@ -61,8 +62,11 @@ describe("audit.list parameters", () => {
 		["an unknown order", { order: "newest" }],
 		["a resourceId of 129 code points", { resourceId: "r".repeat(129) }],
 		["an empty resourceId", { resourceId: "" }],
-		["a 129-character authorizationId", { authorizationId: "a".repeat(129) }],
+		["an authorizationId of 129 code points", { authorizationId: "a".repeat(129) }],
 		["a 2,049-character cursor", { cursor: "c".repeat(2049) }],
+		["an empty cursor", { cursor: "" }],
+		["a cursor with an isolated high surrogate", { cursor: "a\ud800" }],
+		["a cursor with an isolated low surrogate", { cursor: "a\udc00" }],
 		["an unknown field", { includeTotal: true }],
 		["an actions filter", { actions: ["member.granted"] }],
 		["an actor filter", { actor: person.subject }],
@@ -91,8 +95,9 @@ describe("audit.list result", () => {
 			const { [field]: _left, ...rest } = page;
 			expect([field, schemas.result.safeParse(rest).success]).toEqual([field, false]);
 		}
-		for (const extra of [{ total: 1 }, { count: 1 }, { scanned: 1 }])
-			expect(schemas.result.safeParse({ ...page, ...extra }).success).toBe(false);
+		for (const base of [page, partial])
+			for (const extra of [{ total: 1 }, { count: 1 }, { scanned: 1 }])
+				expect(schemas.result.safeParse({ ...base, ...extra }).success).toBe(false);
 	});
 	const inconsistent: [string, object][] = [
 		["the last page with a cursor", { ...page, nextCursor: "c2VhbGVk" }],
@@ -103,6 +108,8 @@ describe("audit.list result", () => {
 			"an empty page that is not the last, with a null cursor",
 			{ ...page, events: [], exhausted: false },
 		],
+		["a cursor with an isolated high surrogate", { ...partial, nextCursor: "a\ud800" }],
+		["a cursor with an isolated low surrogate", { ...partial, nextCursor: "a\udc00" }],
 		["an exhausted that is not a boolean", { ...page, exhausted: "true" }],
 	];
 	test.each(inconsistent)("refuses %s", (_name, result) => {
@@ -118,20 +125,57 @@ describe("audit.list result", () => {
 		expect(schemas.result.safeParse(cursor(2048)).success).toBe(true);
 		expect(schemas.result.safeParse(cursor(2049)).success).toBe(false);
 	});
+	const refusal = (run: () => unknown): string => {
+		try {
+			run();
+		} catch (error) {
+			return (error as Error).message;
+		}
+		return "accepted";
+	};
+	test("a page has no more events than the request's limit", () => {
+		const message = "Audit page larger than the requested limit";
+		const params = { ...example.params, limit: 2 };
+		for (const base of [page, partial]) {
+			const parse = (count: number) =>
+				parseCommandResult("audit.list", params, {
+					...base,
+					events: Array.from({ length: count }, () => auditEvent),
+				});
+			expect(parse(2).events).toHaveLength(2);
+			expect(refusal(() => parse(3))).toBe(message);
+		}
+	});
+	test("a page that is not the last has another cursor than the request", () => {
+		const message = "Audit page repeats the requested cursor";
+		const params = { ...example.params, cursor: "abc" };
+		for (const events of [[], [auditEvent]]) {
+			const parse = (nextCursor: string) =>
+				parseCommandResult("audit.list", params, { events, nextCursor, exhausted: false });
+			expect(refusal(() => parse("abc"))).toBe(message);
+			expect(parse("abd").nextCursor).toBe("abd");
+		}
+	});
+	test("a page is refused when the context is not an audit.list request", () => {
+		const { range: _range, ...withoutRange } = example.params;
+		for (const params of [
+			withoutRange,
+			commandExamples["directory.getCustomer"].params,
+			commandExamples["delegation.listGrants"].params,
+			{},
+			undefined,
+		])
+			for (const result of [page, partial, { ...page, events: [] }])
+				expect(refusal(() => parseCommandResult("audit.list", params as never, result))).toBe(
+					"Audit result without an audit.list request",
+				);
+	});
 	describe("the requested scope", () => {
 		const { resourceId: _filter, ...unfiltered } = example.params;
 		const filtered = { ...unfiltered, resourceId: auditEvent.resourceId };
 		const parse = (params: typeof unfiltered & { resourceId?: string }, events: object[]) =>
 			parseCommandResult("audit.list", params, { ...page, events });
 		const other = { ...auditEvent, resourceId: "another_resource" };
-		const refusal = (run: () => unknown): string => {
-			try {
-				run();
-			} catch (error) {
-				return (error as Error).message;
-			}
-			return "accepted";
-		};
 		const message = "Audit event outside the requested scope";
 		test("without a filter, a page may name several resources", () => {
 			expect(parse(unfiltered, [auditEvent, other]).events).toEqual([auditEvent, other]);
@@ -147,7 +191,6 @@ describe("audit.list result", () => {
 				);
 			}
 			expect(refusal(() => parse(filtered, [other]))).toBe(message);
-			expect(message).not.toContain("ws_2");
 		});
 		test("one event outside the scope refuses the whole page", () => {
 			const events = [auditEvent, auditEvent, { ...auditEvent, tenantId: "ws_2" }];
@@ -319,6 +362,30 @@ describe("audit.list on the wire", () => {
 				ok: false,
 				code: "BAD_SIGNATURE",
 			});
+	});
+	test("a cursor accepted in a result can be sent back in a signed request", async () => {
+		const key = await generateSigningKeyPair();
+		for (const nextCursor of ["c", "c".repeat(2048), "😀".repeat(2048)]) {
+			const frame = parseFrame(
+				JSON.stringify({
+					type: "command.result",
+					v: 1,
+					envelopeId: "cmd_1",
+					ok: true,
+					result: { events: [], nextCursor, exhausted: false },
+				}),
+			) as { result: unknown };
+			const answer = parseCommandResult("audit.list", schemas.params.parse(required), frame.result);
+			const params = { ...required, cursor: answer.nextCursor };
+			const signed = await signEnvelope(
+				UnsignedEnvelope.parse({ ...read, params, kid: key.kid }),
+				key.privateKey,
+			);
+			const received = parseFrame(JSON.stringify(signed)) as Command;
+			expect(received.params).toEqual(params);
+			const options = { environmentId: "env_test", now: new Date(time) };
+			expect(await verifyEnvelope(received, [key], options)).toEqual({ ok: true });
+		}
 	});
 	test("a command ID is a malformed frame, on this read only", async () => {
 		const command = { ...read, sig: envelope.sig };

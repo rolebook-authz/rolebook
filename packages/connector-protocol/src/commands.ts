@@ -43,10 +43,15 @@ const GovernanceStatus = z.enum([
 ]);
 /**
  * A sealed `audit.list` cursor. It carries a time, a resource ID and a stored event ID of up to 256
- * characters, which outgrows the 1,024 characters the other sealed cursors get. The result has the
- * same bound, so a cursor a connector returns can always be sent back.
+ * characters, which outgrows the 1,024 characters the other sealed cursors get. The request and the
+ * result share this schema, so a cursor a connector returns can always be sent back. It must be
+ * well-formed Unicode, because the canonical encoding refuses to sign half of a surrogate pair.
  */
-const AuditCursor = z.string().max(2048);
+const AuditCursor = z
+	.string()
+	.min(1)
+	.max(2048)
+	.refine((value) => value.isWellFormed(), "Must be well-formed Unicode");
 const AuditEvents = z.array(AuditEvent).max(100);
 export const commandSchemas = {
 	"directory.listCustomers": { params: z.strictObject(paging), result: page(Customer) },
@@ -202,7 +207,7 @@ export const commandSchemas = {
 			}),
 			z.strictObject({
 				events: AuditEvents,
-				nextCursor: AuditCursor.min(1),
+				nextCursor: AuditCursor,
 				exhausted: z.literal(false),
 			}),
 		]),
@@ -286,10 +291,34 @@ export function commandTtlMs(name: CommandName): number {
 	return ttl;
 }
 /**
+ * Refuse a page that does not answer its request. The messages are fixed, because an event or a
+ * cursor may hold another tenant's data. A move's `fromTenantId` and `toTenantId`, the range and the
+ * order are not compared.
+ */
+function assertAuditPage(params: unknown, page: CommandResult<"audit.list">): void {
+	const request = commandSchemas["audit.list"].params.safeParse(params);
+	// Without its request a page cannot be checked, so it is refused rather than returned unchecked.
+	if (!request.success) throw new Error("Audit result without an audit.list request");
+	const { tenantId, resourceType, resourceId, cursor, limit } = request.data;
+	if (page.events.length > limit) throw new Error("Audit page larger than the requested limit");
+	// The same cursor again would have a console ask for this page forever.
+	if (!page.exhausted && page.nextCursor === cursor)
+		throw new Error("Audit page repeats the requested cursor");
+	for (const event of page.events)
+		if (
+			event.tenantId !== tenantId ||
+			event.resourceType !== resourceType ||
+			(resourceId !== undefined && event.resourceId !== resourceId)
+		)
+			throw new Error("Audit event outside the requested scope");
+}
+/**
  * The command context is required to enforce the invitation-only result field, that a
- * `guardrails.activate` success names the set that was asked for, and that every `audit.list` event
- * belongs to the requested tenant and resource type, and to the requested resource when `resourceId`
- * is set. One event outside that scope refuses the whole page.
+ * `guardrails.activate` success names the set that was asked for, and that an `audit.list` page
+ * answers its request. Such a page has no more events than the requested `limit`, does not repeat
+ * the requested `cursor`, and has only events of the requested tenant and resource type, and of the
+ * requested resource when `resourceId` is set. Otherwise the whole page is refused, as it is when
+ * `params` are not `audit.list` parameters.
  */
 export function parseCommandResult<N extends CommandName>(
 	name: N,
@@ -315,15 +344,6 @@ export function parseCommandResult<N extends CommandName>(
 		(result.number !== params.number || result.hash !== params.hash)
 	)
 		throw new Error("Guardrails result for another set");
-	// A page answers one tenant and one resource type, and one resource when the filter is set.
-	// A move's fromTenantId and toTenantId, the range and the order are not compared.
-	if (name === "audit.list" && "events" in result && "range" in params)
-		for (const event of result.events)
-			if (
-				event.tenantId !== params.tenantId ||
-				event.resourceType !== params.resourceType ||
-				(params.resourceId !== undefined && event.resourceId !== params.resourceId)
-			)
-				throw new Error("Audit event outside the requested scope");
+	if (name === "audit.list") assertAuditPage(params, result as CommandResult<"audit.list">);
 	return result as CommandResult<N>;
 }

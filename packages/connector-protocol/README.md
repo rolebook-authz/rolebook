@@ -135,7 +135,7 @@ parse its signed, outgoing frame with `Command` before it sends it.
 | `order` | `"desc"` (newest first, the default) or `"asc"`, by time, then resource ID, then event ID |
 | `resourceId` | Optional. Only this resource's events. It is the only filter |
 | `authorizationId` | Optional. A reference for the application's own authorization check. It grants nothing by itself |
-| `cursor` | Optional. The `nextCursor` of an earlier page, unchanged, with the same other parameters. At most 2,048 characters |
+| `cursor` | Optional. The `nextCursor` of an earlier page, unchanged, with the same other parameters. 1 to 2,048 characters, well-formed Unicode. Left out of the first request |
 | `limit` | 1 to 100, 100 when left out |
 
 The signature covers the parameters as sent. `order` and `limit` get their defaults when a connector
@@ -159,7 +159,7 @@ A success is exactly `{ events, nextCursor, exhausted }`, without counts, in one
 | `exhausted` | `nextCursor` |
 | --- | --- |
 | `true`: this is the last page | `null` |
-| `false`: ask again | A string of 1 to 2,048 characters that only the connector can read |
+| `false`: ask again | A string of 1 to 2,048 characters, well-formed Unicode, that only the connector can read |
 
 Any other combination does not parse. A connector may stop early, so a page with fewer than `limit`
 events, or none, is the last one only when `exhausted` is `true`. Each page gives the cursor for the
@@ -174,10 +174,20 @@ next request:
 { "events": [/* … */], "nextCursor": null, "exhausted": true }
 ```
 
-`parseCommandResult` refuses the whole page when an event has another `tenantId` or `resourceType`
-than the request, or another `resourceId` when the request has one. IDs are compared as exact strings,
-so a connector returns them exactly as requested. The range, the order and a move's `fromTenantId` and
-`toTenantId` are not compared.
+`parseCommandResult` checks a page against the parameters of its request and refuses the whole page
+when:
+
+- it has more events than the requested `limit`;
+- it is not the last page and its `nextCursor` is the requested `cursor`, which would have a console
+  ask for the same page forever;
+- an event has another `tenantId` or `resourceType` than the request, or another `resourceId` when the
+  request has one;
+- the parameters passed to it are not those of an `audit.list` request.
+
+IDs are compared as exact strings, so a connector returns them exactly as requested. The range, the
+order and a move's `fromTenantId` and `toTenantId` are not compared. The cursor check does not prove
+progress: two different sealed strings can name the same position, so a connector must still make sure
+that every `nextCursor` is past the position it was asked to continue from.
 
 A `resource.moved` event that names a tenant that is not enabled, in `fromTenantId` or `toTenantId`,
 is withheld whole. The result gives no count of withheld events, and the cursor advances past them.
