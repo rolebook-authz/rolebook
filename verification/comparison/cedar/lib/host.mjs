@@ -29,8 +29,9 @@ export async function hostSample() {
 	};
 }
 
-export const isIdle = (sample, { minimumIdleCpu, maximumLoadPerCpu }) =>
-	sample.idleCpu >= minimumIdleCpu && sample.load[0] / cpus().length <= maximumLoadPerCpu;
+/** The CPU count is the one of the sampled host, which need not be the host that reads the sample. */
+export const isIdle = (sample, { minimumIdleCpu, maximumLoadPerCpu }, logicalCpus) =>
+	sample.idleCpu >= minimumIdleCpu && sample.load[0] / logicalCpus <= maximumLoadPerCpu;
 
 export function environment() {
 	const git = (...args) => execFileSync("git", ["-C", REPO, ...args], { encoding: "utf8" }).trim();

@@ -2,13 +2,15 @@
 
 Written by `node report.mjs` from the raw samples in this directory. Do not edit by hand.
 Times are microseconds unless a column says otherwise. Noise compares an arm with itself.
+The [verdicts](#verdicts) are at the end. Tables of a rejected session are kept as a record and
+support no comparison between the engines.
 
 ## node, session s1
 
 node 24.22.2, Cedar 4.15.0, Apple M1 Max, 32 GiB, Darwin 27.2.0 arm64.
 Rolebook `46664d01938442440513ddc528a6609469e6aa16`, `src` tree `b7b3b4f42d5a4d6c8efb2fe9e99ae5e44c037f59`.
 21 pairs. Before: 0.0% idle CPU, load 591.57 on 10 CPUs. After: 0.0% idle CPU, load 736.96 on 10 CPUs.
-Idle host: **no**.
+Idle host: **no, session rejected**.
 
 | Lane | Variant | Run p50 (noise) | Run p95 (noise) | Request p50 (noise) | Request p95 (noise) |
 | --- | --- | --- | --- | --- | --- |
@@ -46,6 +48,8 @@ Idle host: **no**.
 
 **Cold process, 16 rules**
 
+Taken with earlier code that set the engine up twice, before the first request and the memory reading. Not comparable until rerun.
+
 | Variant | Phase | p50 (noise) | p95 (noise) | Observations |
 | --- | --- | --- | --- | --- |
 | rolebook-ordinary | load | 10.7 ms (12.0%) | 113.0 ms (6.6%) | 21 |
@@ -66,7 +70,7 @@ Idle host: **no**.
 node 24.22.2, Cedar 4.15.0, Apple M1 Max, 32 GiB, Darwin 27.2.0 arm64.
 Rolebook `46664d01938442440513ddc528a6609469e6aa16`, `src` tree `b7b3b4f42d5a4d6c8efb2fe9e99ae5e44c037f59`.
 21 pairs. Before: 0.0% idle CPU, load 723.52 on 10 CPUs. After: 0.0% idle CPU, load 707.42 on 10 CPUs.
-Idle host: **no**.
+Idle host: **no, session rejected**.
 
 | Lane | Variant | Run p50 (noise) | Run p95 (noise) | Request p50 (noise) | Request p95 (noise) |
 | --- | --- | --- | --- | --- | --- |
@@ -104,6 +108,8 @@ Idle host: **no**.
 
 **Cold process, 16 rules**
 
+Taken with earlier code that set the engine up twice, before the first request and the memory reading. Not comparable until rerun.
+
 | Variant | Phase | p50 (noise) | p95 (noise) | Observations |
 | --- | --- | --- | --- | --- |
 | rolebook-ordinary | load | 8.18 ms (1.7%) | 13.6 ms (1.7%) | 21 |
@@ -128,7 +134,7 @@ Unrun.
 bun 1.4.3, Cedar 4.15.0, Apple M1 Max, 32 GiB, Darwin 27.2.0 arm64.
 Rolebook `46664d01938442440513ddc528a6609469e6aa16`, `src` tree `b7b3b4f42d5a4d6c8efb2fe9e99ae5e44c037f59`.
 21 pairs. Before: 0.0% idle CPU, load 733.76 on 10 CPUs. After: 0.0% idle CPU, load 719.68 on 10 CPUs.
-Idle host: **no**.
+Idle host: **no, session rejected**.
 
 | Lane | Variant | Run p50 (noise) | Run p95 (noise) | Request p50 (noise) | Request p95 (noise) |
 | --- | --- | --- | --- | --- | --- |
@@ -166,6 +172,8 @@ Idle host: **no**.
 
 **Cold process, 16 rules**
 
+Taken with earlier code that set the engine up twice, before the first request and the memory reading. Not comparable until rerun.
+
 | Variant | Phase | p50 (noise) | p95 (noise) | Observations |
 | --- | --- | --- | --- | --- |
 | rolebook-ordinary | load | 3.17 ms (23.6%) | 17.9 ms (54.3%) | 21 |
@@ -186,7 +194,7 @@ Idle host: **no**.
 bun 1.4.3, Cedar 4.15.0, Apple M1 Max, 32 GiB, Darwin 27.2.0 arm64.
 Rolebook `46664d01938442440513ddc528a6609469e6aa16`, `src` tree `b7b3b4f42d5a4d6c8efb2fe9e99ae5e44c037f59`.
 21 pairs. Before: 0.0% idle CPU, load 706.82 on 10 CPUs. After: 0.0% idle CPU, load 722.51 on 10 CPUs.
-Idle host: **no**.
+Idle host: **no, session rejected**.
 
 | Lane | Variant | Run p50 (noise) | Run p95 (noise) | Request p50 (noise) | Request p95 (noise) |
 | --- | --- | --- | --- | --- | --- |
@@ -224,6 +232,8 @@ Idle host: **no**.
 
 **Cold process, 16 rules**
 
+Taken with earlier code that set the engine up twice, before the first request and the memory reading. Not comparable until rerun.
+
 | Variant | Phase | p50 (noise) | p95 (noise) | Observations |
 | --- | --- | --- | --- | --- |
 | rolebook-ordinary | load | 5.68 ms (12.1%) | 25.6 ms (10.3%) | 21 |
@@ -248,7 +258,7 @@ Unrun.
 native rustc 1.99.1 (58cf8f9c3 2026-10-13), Cedar 4.15.0, Apple M1 Max, 32 GiB, Darwin 27.2.0 arm64.
 Rolebook `46664d01938442440513ddc528a6609469e6aa16`, `src` tree `b7b3b4f42d5a4d6c8efb2fe9e99ae5e44c037f59`.
 21 pairs. Before: 0.0% idle CPU, load 716.91 on 10 CPUs. After: 0.0% idle CPU, load 719.91 on 10 CPUs.
-Idle host: **no**.
+Idle host: **no, session rejected**.
 
 | Lane | Variant | Run p50 (noise) | Run p95 (noise) | Request p50 (noise) | Request p95 (noise) |
 | --- | --- | --- | --- | --- | --- |
@@ -264,7 +274,7 @@ Idle host: **no**.
 native rustc 1.99.1 (58cf8f9c3 2026-10-13), Cedar 4.15.0, Apple M1 Max, 32 GiB, Darwin 27.2.0 arm64.
 Rolebook `46664d01938442440513ddc528a6609469e6aa16`, `src` tree `b7b3b4f42d5a4d6c8efb2fe9e99ae5e44c037f59`.
 21 pairs. Before: 0.0% idle CPU, load 722.37 on 10 CPUs. After: 0.0% idle CPU, load 720.5 on 10 CPUs.
-Idle host: **no**.
+Idle host: **no, session rejected**.
 
 | Lane | Variant | Run p50 (noise) | Run p95 (noise) | Request p50 (noise) | Request p95 (noise) |
 | --- | --- | --- | --- | --- | --- |
@@ -281,23 +291,43 @@ Unrun.
 
 ## Verdicts
 
-`plan.json` states the rule. A verdict covers only the runtime and host above.
+`plan.json` states the rule. A verdict covers only the runtime and host it names.
 
-| Runtime | Claim | s1 | s2 | confirm | Verdict |
+### Evidence check
+
+Every recorded session holds the complete frozen matrix, and the sessions agree on build and host.
+
+### Engines
+
+A lead needs all four variant pairs of the engine. This is the only table that can state one.
+
+| Runtime | Host | Engine | Pairs that meet the rule | Verdict |
+| --- | --- | --- | --- | --- |
+| node 24.22.2 | Apple M1 Max, Darwin 27.2.0 arm64 | rolebook | 0 of 4 | inconclusive |
+| node 24.22.2 | Apple M1 Max, Darwin 27.2.0 arm64 | cedar | 0 of 4 | inconclusive |
+| bun 1.4.3 | Apple M1 Max, Darwin 27.2.0 arm64 | rolebook | 0 of 4 | inconclusive |
+| bun 1.4.3 | Apple M1 Max, Darwin 27.2.0 arm64 | cedar | 0 of 4 | inconclusive |
+
+### Variant pairs
+
+Intermediate evidence. A raw threshold compares the numbers without the noise and host rules, so
+in a rejected session it says nothing about the engines.
+
+| Runtime | Claim | s1 | s2 | confirm | Pair result |
 | --- | --- | --- | --- | --- | --- |
-| node | rolebook-ordinary over cedar-validated | not ahead, 46 noisy statistics, busy host | ahead, 44 noisy statistics, busy host | unrun | inconclusive |
-| node | cedar-validated over rolebook-ordinary | not ahead, 46 noisy statistics, busy host | not ahead, 44 noisy statistics, busy host | unrun | inconclusive |
-| node | rolebook-ordinary over cedar-unvalidated | ahead, 42 noisy statistics, busy host | ahead, 46 noisy statistics, busy host | unrun | inconclusive |
-| node | cedar-unvalidated over rolebook-ordinary | not ahead, 42 noisy statistics, busy host | not ahead, 46 noisy statistics, busy host | unrun | inconclusive |
-| node | rolebook-constructor over cedar-validated | not ahead, 41 noisy statistics, busy host | not ahead, 45 noisy statistics, busy host | unrun | inconclusive |
-| node | cedar-validated over rolebook-constructor | not ahead, 41 noisy statistics, busy host | not ahead, 45 noisy statistics, busy host | unrun | inconclusive |
-| node | rolebook-constructor over cedar-unvalidated | not ahead, 40 noisy statistics, busy host | not ahead, 45 noisy statistics, busy host | unrun | inconclusive |
-| node | cedar-unvalidated over rolebook-constructor | not ahead, 40 noisy statistics, busy host | not ahead, 45 noisy statistics, busy host | unrun | inconclusive |
-| bun | rolebook-ordinary over cedar-validated | ahead, 42 noisy statistics, busy host | ahead, 42 noisy statistics, busy host | unrun | inconclusive |
-| bun | cedar-validated over rolebook-ordinary | not ahead, 42 noisy statistics, busy host | not ahead, 42 noisy statistics, busy host | unrun | inconclusive |
-| bun | rolebook-ordinary over cedar-unvalidated | ahead, 36 noisy statistics, busy host | ahead, 40 noisy statistics, busy host | unrun | inconclusive |
-| bun | cedar-unvalidated over rolebook-ordinary | not ahead, 36 noisy statistics, busy host | not ahead, 40 noisy statistics, busy host | unrun | inconclusive |
-| bun | rolebook-constructor over cedar-validated | ahead, 43 noisy statistics, busy host | ahead, 44 noisy statistics, busy host | unrun | inconclusive |
-| bun | cedar-validated over rolebook-constructor | not ahead, 43 noisy statistics, busy host | not ahead, 44 noisy statistics, busy host | unrun | inconclusive |
-| bun | rolebook-constructor over cedar-unvalidated | ahead, 36 noisy statistics, busy host | ahead, 39 noisy statistics, busy host | unrun | inconclusive |
-| bun | cedar-unvalidated over rolebook-constructor | not ahead, 36 noisy statistics, busy host | not ahead, 39 noisy statistics, busy host | unrun | inconclusive |
+| node | rolebook-ordinary over cedar-validated | raw threshold not met, session rejected (busy host, 46 of 82 statistics at or above the noise ceiling) | raw threshold met, session rejected (busy host, 44 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| node | rolebook-ordinary over cedar-unvalidated | raw threshold met, session rejected (busy host, 42 of 82 statistics at or above the noise ceiling) | raw threshold met, session rejected (busy host, 46 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| node | rolebook-constructor over cedar-validated | raw threshold not met, session rejected (busy host, 41 of 82 statistics at or above the noise ceiling) | raw threshold not met, session rejected (busy host, 45 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| node | rolebook-constructor over cedar-unvalidated | raw threshold not met, session rejected (busy host, 40 of 82 statistics at or above the noise ceiling) | raw threshold not met, session rejected (busy host, 45 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| node | cedar-validated over rolebook-ordinary | raw threshold not met, session rejected (busy host, 46 of 82 statistics at or above the noise ceiling) | raw threshold not met, session rejected (busy host, 44 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| node | cedar-unvalidated over rolebook-ordinary | raw threshold not met, session rejected (busy host, 42 of 82 statistics at or above the noise ceiling) | raw threshold not met, session rejected (busy host, 46 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| node | cedar-validated over rolebook-constructor | raw threshold not met, session rejected (busy host, 41 of 82 statistics at or above the noise ceiling) | raw threshold not met, session rejected (busy host, 45 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| node | cedar-unvalidated over rolebook-constructor | raw threshold not met, session rejected (busy host, 40 of 82 statistics at or above the noise ceiling) | raw threshold not met, session rejected (busy host, 45 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| bun | rolebook-ordinary over cedar-validated | raw threshold met, session rejected (busy host, 42 of 82 statistics at or above the noise ceiling) | raw threshold met, session rejected (busy host, 42 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| bun | rolebook-ordinary over cedar-unvalidated | raw threshold met, session rejected (busy host, 36 of 82 statistics at or above the noise ceiling) | raw threshold met, session rejected (busy host, 40 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| bun | rolebook-constructor over cedar-validated | raw threshold met, session rejected (busy host, 43 of 82 statistics at or above the noise ceiling) | raw threshold met, session rejected (busy host, 44 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| bun | rolebook-constructor over cedar-unvalidated | raw threshold met, session rejected (busy host, 36 of 82 statistics at or above the noise ceiling) | raw threshold met, session rejected (busy host, 39 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| bun | cedar-validated over rolebook-ordinary | raw threshold not met, session rejected (busy host, 42 of 82 statistics at or above the noise ceiling) | raw threshold not met, session rejected (busy host, 42 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| bun | cedar-unvalidated over rolebook-ordinary | raw threshold not met, session rejected (busy host, 36 of 82 statistics at or above the noise ceiling) | raw threshold not met, session rejected (busy host, 40 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| bun | cedar-validated over rolebook-constructor | raw threshold not met, session rejected (busy host, 43 of 82 statistics at or above the noise ceiling) | raw threshold not met, session rejected (busy host, 44 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |
+| bun | cedar-unvalidated over rolebook-constructor | raw threshold not met, session rejected (busy host, 36 of 82 statistics at or above the noise ceiling) | raw threshold not met, session rejected (busy host, 39 of 82 statistics at or above the noise ceiling) | unrun | inconclusive |

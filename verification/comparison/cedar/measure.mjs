@@ -1,14 +1,16 @@
 /* global console, process */
-// node|bun measure.mjs --session s1|s2|confirm [--allow-busy]
+// node|bun measure.mjs --session s1|s2|confirm [--allow-busy | --retry]
+// Recorded evidence is never overwritten. --retry records a further attempt after a busy one.
 // --smoke runs two pairs to check the harness itself. It prints no timing and writes nothing.
 import { execFileSync } from "node:child_process";
+import { cpus } from "node:os";
 import { cedar } from "./lib/cedar.mjs";
 import { ENGINES } from "./lib/engines.mjs";
 import { environment, hostSample, isIdle, runtime } from "./lib/host.mjs";
 import { cases, ledgerCases, matchedCases } from "./lib/parity.mjs";
 import { readJson, ROOT, verifyPins } from "./lib/pins.mjs";
 import { record } from "./lib/records.mjs";
-import { writeResult } from "./lib/results.mjs";
+import { reserveResult, writeResult } from "./lib/results.mjs";
 
 const plan = readJson(`${ROOT}plan.json`);
 const session = process.argv[process.argv.indexOf("--session") + 1];
@@ -21,11 +23,21 @@ const pairs = smoke
 		? plan.confirmationPairs
 		: plan.sessionPairs;
 
+const allowBusyFlag = process.argv.includes("--allow-busy");
+// Refused here, before anything is sampled, when the evidence already exists or is out of order.
+const file = smoke
+	? undefined
+	: reserveResult(session, runtime.split(" ")[0], {
+			plan,
+			retry: process.argv.includes("--retry"),
+			allowBusy: allowBusyFlag,
+		});
 verifyPins();
+const idle = (sample) => isIdle(sample, plan.idleHost, cpus().length);
 const started = await hostSample();
 // The single confirmation run is only valid in a clean session, so a busy host cannot spend it.
-const allowBusy = process.argv.includes("--allow-busy") && session !== plan.confirmation;
-if (!isIdle(started, plan.idleHost) && !allowBusy)
+const allowBusy = allowBusyFlag && session !== plan.confirmation;
+if (!idle(started) && !allowBusy)
 	throw new Error(`The host is not idle: ${JSON.stringify(started)}`);
 // Every outcome is established before any lane is timed.
 const parity = [matchedCases(), ledgerCases()];
@@ -185,7 +197,7 @@ const result = {
 	pairs,
 	environment: { ...environment(), cedar: cedar.getCedarVersion() },
 	host: { started, finished },
-	idle: isIdle(started, plan.idleHost) && isIdle(finished, plan.idleHost),
+	idle: idle(started) && idle(finished),
 	parityChecks: parity.map(({ checks }) => checks),
 	lanes,
 	explanation,
@@ -195,5 +207,5 @@ if (smoke) {
 	console.log(`${runtime} smoke run passed`);
 	process.exit();
 }
-const file = writeResult(runtime.split(" ")[0], result);
+writeResult(file, result);
 console.log(`${runtime} ${session}: ${pairs} pairs, idle host ${result.idle}, wrote ${file}`);

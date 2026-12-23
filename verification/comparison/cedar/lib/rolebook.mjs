@@ -23,12 +23,14 @@ export function rolebookResource(invoice, constructor) {
 	return constructor ? trustedResource(ref, ancestors, attributes) : { ref, ancestors, attributes };
 }
 
-export function rolebookAuthorizer(policy) {
+function rolebookAuthorizer(policy) {
 	return createAuthorizer(definePolicy(fixtureJson(`${policy}.rolebook.json`)));
 }
 
-export const rolebookEngine = (constructor) => (policy) => {
+/** `mark` names each finished setup phase, so cold.mjs can time the setup of the engine it uses. */
+export const rolebookEngine = (constructor) => (policy, mark) => {
 	const authorizer = rolebookAuthorizer(policy);
+	mark?.("compile");
 	return {
 		fresh: ({ authority, invoice }) =>
 			authorizer.check({

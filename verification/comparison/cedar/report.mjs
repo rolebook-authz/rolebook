@@ -1,18 +1,33 @@
 /* global console */
 // Recomputes every table and verdict from the stored raw samples and writes results/summary.md.
 import { writeFileSync } from "node:fs";
-import { readJson, ROOT } from "./lib/pins.mjs";
-import { readResult } from "./lib/results.mjs";
-import { judge, noise, percent, summary } from "./lib/stats.mjs";
+import { fixtureJson, readJson, ROOT } from "./lib/pins.mjs";
+import { readEvidence, RESULTS } from "./lib/results.mjs";
+import {
+	engineOf,
+	INCONCLUSIVE,
+	judgeRuntime,
+	LEAD,
+	noise,
+	percent,
+	summary,
+} from "./lib/stats.mjs";
 
 const plan = readJson(`${ROOT}plan.json`);
-const sessions = [...plan.sessions, plan.confirmation];
+const inputs = {
+	plan,
+	cases: fixtureJson("cases.json"),
+	cedar: readJson(`${ROOT}pins.json`).cedarWasm.version,
+};
+const names = [...plan.sessions, plan.confirmation];
 const micro = (value) => (value < 10 ? value.toFixed(2) : value.toFixed(1));
 const lines = [
 	"# Recorded results",
 	"",
 	"Written by `node report.mjs` from the raw samples in this directory. Do not edit by hand.",
 	"Times are microseconds unless a column says otherwise. Noise compares an arm with itself.",
+	"The [verdicts](#verdicts) are at the end. Tables of a rejected session are kept as a record and",
+	"support no comparison between the engines.",
 ];
 const table = (header, rows) =>
 	lines.push(
@@ -22,24 +37,6 @@ const table = (header, rows) =>
 		...rows.map((row) => `| ${row.join(" | ")} |`),
 	);
 
-/** Run averages and individual requests stay separate statistics. */
-function arm(observations, caseOrder) {
-	const byCase = {};
-	for (const { requests } of observations)
-		for (const [index, tenths] of requests.entries())
-			(byCase[caseOrder[index]] ??= []).push(tenths / 10);
-	return {
-		run: summary(observations.map(({ averageNs }) => averageNs / 1_000)),
-		request: summary(Object.values(byCase).flat()),
-		cases: Object.fromEntries(
-			Object.entries(byCase).map(([id, latencies]) => [id, summary(latencies)]),
-		),
-	};
-}
-const engineOf = ({ arms, caseOrder }, variant) => ({
-	main: arm(arms[variant].main, caseOrder),
-	control: ["control-1", "control-2"].map((each) => arm(arms[variant][each], caseOrder)),
-});
 const controlNoise = ({ control }, group, p) => noise(control[0][group][p], control[1][group][p]);
 
 function lanesTable(result) {
@@ -48,7 +45,7 @@ function lanesTable(result) {
 		for (const variant of Object.keys(samples.arms).sort()) {
 			const engine = engineOf(samples, variant);
 			const cell = (group, p) =>
-				`${micro(engine.main[group][p])} (${percent(controlNoise(engine, group, p))})`;
+				`${micro(engine.main[group][p] / 1_000)} (${percent(controlNoise(engine, group, p))})`;
 			rows.push([
 				lane,
 				variant,
@@ -71,20 +68,9 @@ function lanesTable(result) {
 	);
 }
 
-/** All six workloads of one session for one ordered pair of variants. */
-function pairVerdict(result, leader, other) {
-	const reasons = [];
-	const noisy = [];
-	for (const [lane, samples] of Object.entries(result.lanes)) {
-		const verdict = judge(engineOf(samples, leader), engineOf(samples, other), plan);
-		reasons.push(...verdict.reasons.map((reason) => `${lane}: ${reason}`));
-		noisy.push(...verdict.noisy.map((reason) => `${lane}: ${reason}`));
-	}
-	return { ahead: reasons.length === 0, noisy };
-}
-
-function phaseTable(title, arms, fields) {
+function phaseTable(title, arms, fields, note) {
 	lines.push("", `**${title}**`);
+	if (note) lines.push("", note);
 	const rows = [];
 	for (const [variant, { main, "control-1": first, "control-2": second }] of Object.entries(arms))
 		for (const [field, unit, pick] of fields) {
@@ -104,74 +90,130 @@ function phaseTable(title, arms, fields) {
 	table(["Variant", "Phase", "p50 (noise)", "p95 (noise)", "Observations"], rows);
 }
 
-const verdicts = [];
-for (const runtime of ["node", "bun", "native"]) {
-	const results = Object.fromEntries(
-		sessions.map((session) => [session, readResult(session, runtime)]),
+/** Results from before the cold start was corrected have no build count. */
+const coldNote = ({ cold }) =>
+	Object.values(cold).every(({ main }) => main.every(({ engineBuilds }) => engineBuilds === 1))
+		? undefined
+		: "Taken with earlier code that set the engine up twice, before the first request and the memory " +
+			"reading. Not comparable until rerun.";
+
+function sessionSection(runtime, name, evidence) {
+	lines.push("", `## ${runtime}, session ${name}`, "");
+	const session = evidence.sessions[name];
+	if (!session) {
+		lines.push("Unrun.");
+		return;
+	}
+	for (const { name: file } of session.earlier)
+		lines.push(`Earlier attempt \`${file}\`: rejected, not judged.`, "");
+	if (!session.valid) {
+		lines.push(`\`${session.name}\` is incomplete or inconsistent and is not shown.`);
+		return;
+	}
+	const { result, idle } = session;
+	const { environment: host, host: samples } = result;
+	const busy = (sample) =>
+		`${percent(sample.idleCpu)} idle CPU, load ${sample.load[0]} on ${host.logicalCpus} CPUs`;
+	lines.push(
+		`${host.runtime}, Cedar ${host.cedar}, ${host.cpu}, ${host.memoryGiB} GiB, ${host.os}.`,
+		`Rolebook \`${host.rolebookCommit}\`, \`src\` tree \`${host.rolebookSourceTree}\`.`,
+		`${result.pairs} pairs. Before: ${busy(samples.started)}. After: ${busy(samples.finished)}.`,
+		`Idle host: **${idle ? "yes" : "no, session rejected"}**.`,
 	);
-	for (const [session, result] of Object.entries(results)) {
-		lines.push("", `## ${runtime}, session ${session}`, "");
-		if (!result) {
-			lines.push("Unrun.");
-			continue;
-		}
-		const { environment: host, host: samples } = result;
-		const busy = (sample) =>
-			`${percent(sample.idleCpu)} idle CPU, load ${sample.load[0]} on ${host.logicalCpus} CPUs`;
-		lines.push(
-			`${host.runtime}, Cedar ${host.cedar}, ${host.cpu}, ${host.memoryGiB} GiB, ${host.os}.`,
-			`Rolebook \`${host.rolebookCommit}\`, \`src\` tree \`${host.rolebookSourceTree}\`${host.rolebookSourceClean ? "" : " with local changes"}.`,
-			`${result.pairs} pairs. Before: ${busy(samples.started)}. After: ${busy(samples.finished)}.`,
-			`Idle host: **${result.idle ? "yes" : "no"}**.`,
-		);
-		lanesTable(result);
-		if (runtime === "native") continue;
-		phaseTable("Rolebook decision and explanation, fresh, 16 rules", result.explanation, [
-			["run average", "us", (value) => value / 1_000],
-		]);
-		phaseTable("Cold process, 16 rules", result.cold, [
+	lanesTable(result);
+	if (runtime === "native") return;
+	phaseTable("Rolebook decision and explanation, fresh, 16 rules", result.explanation, [
+		["run average", "us", (value) => value / 1_000],
+	]);
+	phaseTable(
+		"Cold process, 16 rules",
+		result.cold,
+		[
 			["load", "ms", ({ loadMs }) => loadMs],
 			["compile", "ms", ({ compileMs }) => compileMs],
 			["schema", "ms", ({ schemaMs }) => schemaMs],
 			["first request", "ms", ({ firstRequestMs }) => firstRequestMs],
 			["startup total", "ms", ({ startupMs }) => startupMs],
 			["resident memory", "MiB", ({ rssMiB }) => rssMiB],
-		]);
-	}
+		],
+		coldNote(result),
+	);
+}
+
+function sessionCell(judged, recorded) {
+	if (!recorded) return "unrun";
+	if (!judged) return "not judged";
+	const { accepted, ahead, idle, thresholds, noisy, unresolved, statistics } = judged;
+	const ceiling = `${noisy.length} of ${statistics} statistics at or above the noise ceiling`;
+	if (accepted)
+		return `${ahead ? "ahead" : "not ahead"}, ${unresolved.length} of ${statistics} statistics not improved beyond noise`;
+	const raw = `raw threshold ${thresholds.length === 0 ? "met" : "not met"}, session rejected`;
+	return `${raw} (${idle ? "idle" : "busy"} host, ${ceiling})`;
+}
+
+const pairRows = [];
+const engineRows = [];
+const problems = [];
+const bold = (verdict) => (verdict === LEAD ? "**lead on this host**" : verdict);
+for (const runtime of ["node", "bun", "native"]) {
+	const evidence = readEvidence(runtime, inputs);
+	problems.push(...evidence.problems.map((problem) => `${runtime}: ${problem}`));
+	for (const name of names) sessionSection(runtime, name, evidence);
 	if (runtime === "native") continue;
-	for (const pair of plan.pairs)
-		for (const [leader, other] of [pair, [...pair].reverse()]) {
-			const cells = sessions.map((session) => {
-				const result = results[session];
-				if (!result) return { text: "unrun" };
-				const { ahead, noisy } = pairVerdict(result, leader, other);
-				const accepted = result.idle && noisy.length === 0;
-				return {
-					lead: ahead && accepted,
-					accepted,
-					text: `${ahead ? "ahead" : "not ahead"}, ${noisy.length} noisy statistics, ${result.idle ? "idle" : "busy"} host`,
-				};
-			});
-			const [first, second, confirmation] = cells;
-			const settled = first.accepted && second.accepted;
-			const lead = settled
-				? first.lead && second.lead
-				: Boolean(confirmation.lead && (first.lead || second.lead));
-			const decided = settled || confirmation.accepted;
-			verdicts.push([
+	const host = Object.values(evidence.sessions).find(({ valid }) => valid)?.result.environment;
+	for (const { engine, pairs, verdict } of judgeRuntime(evidence, plan)) {
+		for (const { leader, other, sessions, verdict: pairVerdict } of pairs)
+			pairRows.push([
 				runtime,
 				`${leader} over ${other}`,
-				...cells.map(({ text }) => text),
-				lead ? "**lead on this host**" : decided ? "no lead" : "inconclusive",
+				...sessions.map((judged, index) => sessionCell(judged, evidence.sessions[names[index]])),
+				pairVerdict === LEAD ? "pair requirement met" : pairVerdict,
 			]);
-		}
+		const met = pairs.filter((pair) => pair.verdict === LEAD).length;
+		engineRows.push([
+			host?.runtime ?? runtime,
+			host ? `${host.cpu}, ${host.os}` : "unknown",
+			engine,
+			`${met} of ${pairs.length}`,
+			bold(verdict),
+		]);
+	}
 }
 lines.push(
 	"",
 	"## Verdicts",
 	"",
-	"`plan.json` states the rule. A verdict covers only the runtime and host above.",
+	"`plan.json` states the rule. A verdict covers only the runtime and host it names.",
+	"",
+	"### Evidence check",
+	"",
+	...(problems.length === 0
+		? [
+				"Every recorded session holds the complete frozen matrix, and the sessions agree on build and host.",
+			]
+		: [
+				"Every verdict of a runtime listed here is inconclusive.",
+				"",
+				...problems.map((each) => `- ${each}`),
+			]),
+	"",
+	"### Engines",
+	"",
+	"A lead needs all four variant pairs of the engine. This is the only table that can state one.",
 );
-table(["Runtime", "Claim", ...sessions, "Verdict"], verdicts);
-writeFileSync(`${ROOT}results/summary.md`, `${lines.join("\n")}\n`);
-console.log(`Wrote results/summary.md with ${verdicts.length} verdicts`);
+table(["Runtime", "Host", "Engine", "Pairs that meet the rule", "Verdict"], engineRows);
+lines.push(
+	"",
+	"### Variant pairs",
+	"",
+	"Intermediate evidence. A raw threshold compares the numbers without the noise and host rules, so",
+	"in a rejected session it says nothing about the engines.",
+);
+table(["Runtime", "Claim", ...names, "Pair result"], pairRows);
+writeFileSync(`${RESULTS}summary.md`, `${lines.join("\n")}\n`);
+const inconclusive = (rows) => rows.filter((row) => row.at(-1) === INCONCLUSIVE).length;
+for (const problem of problems) console.log(`Evidence problem: ${problem}`);
+console.log(
+	`Wrote results/summary.md: ${inconclusive(pairRows)} of ${pairRows.length} pair verdicts and ` +
+		`${inconclusive(engineRows)} of ${engineRows.length} engine verdicts are inconclusive`,
+);

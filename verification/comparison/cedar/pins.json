@@ -24,6 +24,8 @@
 		}
 	},
 	"cedarRust": {
+		"name": "cedar-policy",
+		"source": "registry+https://github.com/rust-lang/crates.io-index",
 		"version": "4.15.0",
 		"commit": "5f9f92e9af79bb0314ca290a832348c30879cd86",
 		"crateSha256": "a4298ed812e86a2e1cab931b184891e73c011b128af45c9c9a75f9bf89dbaaef"

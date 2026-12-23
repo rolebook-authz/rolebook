@@ -11,7 +11,39 @@ export const fixtureText = (name) => readText(`${ROOT}fixtures/${name}`);
 export const fixtureJson = (name) => JSON.parse(fixtureText(name));
 export const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
-/** Compare every frozen input and the installed Cedar package with pins.json. Throws on drift. */
+/**
+ * Compares the one locked `cedar-policy` entry with the pin. Name, version, registry and checksum are
+ * read from the same entry, so a checksum elsewhere in the lockfile does not count.
+ */
+export function lockedCrateProblems(lock, pin) {
+	const field = (entry, key) => new RegExp(`^${key} = "(.*)"$`, "m").exec(entry)?.[1];
+	const entries = lock.split("[[package]]").filter((entry) => field(entry, "name") === pin.name);
+	if (entries.length !== 1)
+		return [`native/Cargo.lock holds ${entries.length} entries for ${pin.name}`];
+	return [
+		["version", pin.version],
+		["source", pin.source],
+		["checksum", pin.crateSha256],
+	]
+		.filter(([key, expected]) => field(entries[0], key) !== expected)
+		.map(
+			([key, expected]) =>
+				`native/Cargo.lock ${pin.name} ${key}: expected ${expected}, found ${field(entries[0], key)}`,
+		);
+}
+
+/** Compares the crate Cargo built from with the pin. `vcs` is the commit record inside the crate. */
+export const builtCrateProblems = (crate, vcs, pin) =>
+	[
+		["name", crate.name, pin.name],
+		["version", crate.version, pin.version],
+		["source", crate.source, pin.source],
+		["commit", vcs.git?.sha1, pin.commit],
+	]
+		.filter(([, actual, expected]) => actual !== expected)
+		.map(([key, actual, expected]) => `crate ${key}: expected ${expected}, found ${actual}`);
+
+/** Compare every frozen input and the Cedar pins with the installed and locked files. */
 export function verifyPins() {
 	const pins = readJson(`${ROOT}pins.json`);
 	const problems = [];
@@ -31,6 +63,7 @@ export function verifyPins() {
 		expect(`cedar-wasm/${name}`, sha256(`${installed}${name}`), digest);
 	if (!readText(`${ROOT}bun.lock`).includes(`"${pins.cedarWasm.integrity}"`))
 		problems.push("bun.lock does not hold the pinned cedar-wasm integrity");
+	problems.push(...lockedCrateProblems(readText(`${ROOT}native/Cargo.lock`), pins.cedarRust));
 	if (problems.length > 0) throw new Error(`Pinned inputs changed:\n${problems.join("\n")}`);
 	return pins;
 }

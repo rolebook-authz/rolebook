@@ -16,9 +16,20 @@ dependency to any Rolebook package. Nothing here is a public performance claim.
 | Variants | ordinary resource object, `trustedResource()` | request and entities validated by the schema, or no schema |
 
 4.16.0 is the current Cedar release. This comparison stays on 4.15.0 at commit
-`5f9f92e9af79bb0314ca290a832348c30879cd86`, the version it was specified for. `pins.json` holds the
-npm integrity, the digests of the installed files, the crate checksum and the digest of every fixture
-and of the plan. `parity.mjs`, `measure.mjs` and `native.mjs` stop when one of them differs.
+`5f9f92e9af79bb0314ca290a832348c30879cd86`, the version it was specified for. `pins.json` holds
+the pins, and each entry point stops when a check it runs fails:
+
+| Check | `parity.mjs` | `measure.mjs` | `native.mjs` |
+| --- | --- | --- | --- |
+| Digest of every fixture and of the plan | yes | yes | yes |
+| `cedar-wasm` version, npm integrity and installed file digests | yes | yes | yes |
+| `cedar-policy` name, version, registry and checksum, from its one `native/Cargo.lock` entry | yes | yes | yes |
+| Version that `cedar-wasm` reports, and its required exports | yes | no | no |
+| Commit recorded inside the crate that Cargo built from, and its name, version and registry | no | no | yes |
+| Version that the native binary reports, and native outcomes | no | no | yes, before any timing |
+
+`report.mjs` recomputes verdicts from the stored files. It checks the evidence and the recorded Cedar
+version, not the installed packages.
 
 Policies and expected results in `fixtures/` were written by hand. An approver assigned at workspace A may
 approve its invoices at or below the approver's current limit. A true or missing hold explicitly
@@ -35,9 +46,11 @@ bun ci
 bun run build
 cd verification/comparison/cedar
 bun install --frozen-lockfile --ignore-scripts
-node --test stats.test.mjs
+node --test stats.test.mjs cold.test.mjs
 node parity.mjs
 bun parity.mjs
+node native.mjs --parity-only
+node originals.mjs
 
 # On an idle host, one at a time. Repeat with --session s2.
 node measure.mjs --session s1
@@ -54,8 +67,25 @@ node report.mjs
 
 `measure.mjs` and `native.mjs` refuse a busy host. `--allow-busy` records evidence from one, but such a
 session can never support a lead, and the confirmation run does not accept the flag. `--smoke` checks
-the harness without printing or writing a timing. Run `node pin.mjs` only after a reviewed change to a
-fixture or to the plan.
+the harness without printing or writing a timing. `native.mjs --parity-only` builds the companion and
+verifies its pins and outcomes without timing anything. Run `node pin.mjs` only after a reviewed change
+to a fixture or to the plan.
+
+Recorded evidence is never overwritten:
+
+- A session whose file exists is refused before anything is sampled. The write refuses it as well.
+- `--retry` records a further attempt as `results/<session>-<runtime>-attempt-<n>.jsonl`, and needs an
+  idle host. It is allowed only when the recorded observations of every earlier attempt show a busy host.
+  The earlier files stay. The report lists them and judges the last attempt.
+- The confirmation needs s1 and s2 of the same runtime first and runs once, whatever its outcome. No
+  regular session can follow it.
+- `results/` holds one host. Files from two hosts are inconsistent evidence, so a second host needs its
+  own copy of this directory without the recorded sessions.
+
+The committed s1 and s2 files are busy-host attempts, so sessions on an idle host need `--retry`.
+
+No CI job runs this harness. Before trusting a regenerated report on a later revision, rerun `parity.mjs`
+and the statistics tests.
 
 ## Method
 
@@ -77,6 +107,34 @@ verdict rule.
   and first request.
 - **Native** Cedar runs in its own release process, with and without entity construction. It is not
   paired with a JavaScript lane, so no ratio between them is reported.
+
+### How the rule is read
+
+The plan is frozen. Where its wording allows two readings, the code takes the stricter one:
+
+- **Noise below the improvement, for every statistic.** This covers the four aggregate statistics and
+  every case at p50 and p95. A statistic that is equal or slower has no improvement, so its noise cannot
+  be below it, and it blocks a lead. This makes the separate limit of 10% for a slower case redundant for
+  a lead. The report still applies it to the raw threshold.
+- **At least 10% lower.** Exactly 10% passes.
+- **Accepted session.** The host was idle, and every statistic of the two variants has noise below 10%.
+  This does not depend on which variant is faster. An accepted session that misses another requirement
+  counts against a lead. It does not open the confirmation.
+- **Sessions.** Two accepted sessions settle a pair, and a lead needs both. Otherwise the confirmation
+  decides. An accepted confirmation without a lead, or one that disagrees with an accepted session, gives no
+  lead. An accepted confirmation with a lead, but without an accepted session that agrees, stays
+  inconclusive.
+- **All four pairs.** Pair results are intermediate. Only the engine table of the report can state a lead,
+  and it needs all four pairs. One pair without a lead gives the engine no lead.
+- **Evidence.** The report requires the exact frozen matrix, separate sessions, and one build and host. It
+  recomputes host eligibility from the recorded observations and ignores the stored flag, except to check
+  that they agree. Any problem makes every verdict of that runtime inconclusive and is printed.
+
+### Known properties of the frozen fixture
+
+- In `base/fresh`, `at-limit` and `limit-restored` have the same input, so that input has double weight.
+- In `base/repeated`, the request that includes `bind()` is never `other-workspace`. The four groups of a
+  run start at the first four of the five cases.
 
 ## Differences the timings do not remove
 
@@ -101,14 +159,14 @@ verdict rule.
 | --- | --- |
 | Matched decisions, one-shot, bound and after an authority change | passed on Node 24.0.0, 24.22.2 and 26.5.0 and Bun 1.4.3: 636 of 636 checks each |
 | Divergence ledger and Cedar validator | passed on the same runtimes: 32 of 32 checks each |
-| Matched decisions in native Cedar | passed: 16 cases, outcome and determining policy |
-| Fresh and repeated timing on Node 24.22.2 and Bun 1.4.3, sessions s1 and s2 | recorded on a busy host, inconclusive |
-| Cold start, compilation, schema setup and resident memory | recorded on a busy host |
+| Matched decisions in native Cedar | passed: 32 of 32 checks, outcome and determining policy of 16 cases |
+| Fresh and repeated timing on Node 24.22.2 and Bun 1.4.3, sessions s1 and s2 | recorded on a busy host, rejected, inconclusive |
+| Cold start, compilation, schema setup and resident memory | recorded on a busy host with code that set each engine up twice. Not comparable until rerun, see [Deviations](#deviations) |
 | Rolebook explanation cost | recorded on a busy host. Cedar has no lane to match |
 | Native release Cedar, sessions s1 and s2 | recorded on a busy host |
-| 101-pair confirmation | unrun. It is allowed once and needs a clean session |
+| 101-pair confirmation | unrun. It is allowed once and needs an idle host |
 | Second host | unrun |
-| Application comparison: PostgreSQL loading, point request, 50 checks, first 25 rows, local and remote | unrun. No matched Cedar application exists, so no application claim is made |
+| Application comparison: PostgreSQL loading, point request, 50 checks, first 25 rows, local and remote | **required and outstanding.** No matched Cedar application exists, so the specification requires Rolebook-only measurements. They must be taken on an idle host, together with the session reruns. No application claim is made |
 | Sustained throughput and concurrency | unrun. The run averages are closed-loop on one thread |
 | Cedar templates, partial evaluation and Rolebook `prepareAssignments` | not compared |
 
@@ -118,22 +176,56 @@ Recorded on 23 December 2026 at commit `46664d01938442440513ddc528a6609469e6aa16
 
 **The decisions are equivalent on this fixture. No speed advantage can be claimed for either library.**
 
-All 16 verdicts are inconclusive. Other work kept the host at 0% idle CPU, with a one-minute load
-average between about 590 and 740 on 10 CPUs, before and after every session. The plan requires an idle
-host. In each JavaScript comparison, between 36 and 46 of the statistics also missed the noise
-requirement. An arm compared with itself differed by more than 100% in some lanes.
+All 16 pair verdicts are inconclusive, and so are the four engine verdicts. Other work kept the host at 0%
+idle CPU, with a one-minute load average between about 590 and 740 on 10 CPUs, before and after every
+session. The plan requires an idle host, so every session is rejected. In each JavaScript comparison,
+between 36 and 46 of the 82 statistics also reached the noise ceiling. An arm compared with itself differed
+by more than 100% in some lanes.
 
-The individual request medians were the stable part of the data, with noise below 3% in the JavaScript lanes. They were lower for
-Rolebook in every mix in both sessions. That does not meet the rule, which also needs quiet run medians,
-95th percentiles and per-case results, on an idle host. It is a reason to repeat the measurement, not a
-result to quote.
+The raw tables stay in the summary as a record of these discarded sessions, and they support no
+inference. One descriptive note: the individual request medians had low self-control noise, below 3% in
+the JavaScript lanes. That does not make them reliable. An arm compared with itself on a saturated host
+cannot rule out contention that affects the two engines differently, for example through memory use,
+garbage collection or the WebAssembly bridge.
 
-Native Cedar is a separate process and has no paired Rolebook lane. Its request medians were in the same range
-as the JavaScript Rolebook lanes, far below the WebAssembly lanes. A result against
-`cedar-wasm` therefore says nothing about native Cedar.
+The native Cedar numbers come from the same busy host and are rejected for the same reason. Native Cedar
+runs in a separate process without a paired Rolebook lane, so its numbers are not compared with any
+JavaScript lane. A future result against `cedar-wasm` would not extend to native Cedar.
 
 To settle the question, run s1 and s2 again on an idle machine, then the confirmation if either is not
 accepted, and repeat on a second host before generalizing.
+
+### Deviations
+
+What changed around the freeze and after sampling. The plan and the fixtures are unchanged since the
+freeze commit `46664d01938442440513ddc528a6609469e6aa16`. No sample was added, altered or removed after
+the six sessions were recorded.
+
+- **Hold rule, before the freeze.** The first draft denied when `hold` was missing or `true`. It was
+  rewritten to deny unless `hold` is present and `false`, in all matched policies of both engines. The
+  expected outcomes of the matched cases stayed the same. The ledger outcomes for a null and a
+  string `hold` changed. This happened before the plan was committed and before any timed sample. The draft is not in the
+  repository history.
+- **Raw sample format, after sampling.** The harness first wrote gzip files. They were converted to plain
+  text before they were committed. The gzip files were never committed, and no digest was recorded at the
+  time. `results/originals.json` now holds their digests, computed later from the retained files. `node originals.mjs`
+  rebuilds the original JSON from each plain-text file, and all six match byte for byte. The repository
+  alone cannot prove that the digests came from the original files. Anyone who has those files can pass
+  their directory to `originals.mjs`.
+- **`pins.json`, after sampling.** The list `requiredExports` moved into `parity.mjs`. The crate name and
+  registry were added later. No pinned version or digest changed.
+- **Judging code, after sampling.** `results/summary.md` was regenerated by corrected judging code from
+  unchanged samples. The earlier code could give both engines a lead, because it judged each pair alone.
+  It rejected an improvement of exactly 10%, did not compare case noise with the improvement, skipped that
+  comparison for a slower statistic, reported "no lead" where the plan leaves the result open, and
+  trusted the stored idle flag and an incomplete matrix. The 16 verdicts did not change.
+- **Cold start, after sampling.** The recorded cold and memory numbers come from code that measured the
+  setup, discarded the engine and repeated the setup before the first request and the memory reading.
+  `cold.mjs` now builds each engine once. The numbers were not taken again and are not comparable until
+  they are.
+- **Harness safeguards, after sampling.** The refusals to overwrite evidence, `--retry` and `--parity-only`
+  were added. The timed code paths did not change. `measure.mjs` and `cold.mjs` have not been run from start to
+  finish since these edits.
 
 ### Revision under test
 

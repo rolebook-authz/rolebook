@@ -1,7 +1,9 @@
 //! Native Cedar on the frozen fixtures. Reads the same policies, schema and cases as the
 //! JavaScript lanes, verifies every outcome first, then times two variants of the fresh mix:
 //! `fresh` builds entities, hierarchy and request from a plain record; `prebuilt` only evaluates.
-//! Usage: companion <fixtures dir> <pairs> <warmups> <requests per run>. Prints one JSON object.
+//! Usage: companion <fixtures dir> <pairs> <warmups> <requests per run>, or
+//! companion <fixtures dir> --parity-only to verify the outcomes and time nothing.
+//! Prints one JSON object.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hint::black_box;
@@ -180,7 +182,12 @@ fn main() {
         std::fs::read_to_string(format!("{}/{name}", args[0])).expect("readable fixture")
     };
     let number = |index: usize| args[index].parse::<usize>().expect("a count");
-    let (pairs, warmups, per_run) = (number(1), number(2), number(3));
+    let parity_only = args[1] == "--parity-only";
+    let (pairs, warmups, per_run) = if parity_only {
+        (0, 0, 0)
+    } else {
+        (number(1), number(2), number(3))
+    };
     let cases: Value = serde_json::from_str(&read("cases.json")).expect("cases");
     let (schema, _) = Schema::from_cedarschema_str(&read("schema.cedarschema")).expect("schema");
     let kind = |name: &str| EntityTypeName::from_str(name).expect("entity type");
@@ -223,6 +230,9 @@ fn main() {
                 .collect();
             assert_eq!(reason, determining, "{mix_id}/{}", input.case);
             verified += 2;
+        }
+        if parity_only {
+            continue;
         }
         let records = |run: usize| -> Vec<Record> {
             (0..per_run)

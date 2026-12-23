@@ -25,7 +25,7 @@ export function cedarResource(invoice) {
 	};
 }
 
-export function prepareCedar(policy) {
+function prepareCedar(policy) {
 	const parsed = cedar.preparsePolicySet(policy, {
 		staticPolicies: fixtureText(`${policy}.cedar`),
 	});
@@ -33,15 +33,20 @@ export function prepareCedar(policy) {
 		throw new Error(`Cedar rejected ${policy}: ${JSON.stringify(parsed)}`);
 }
 
-export function prepareCedarSchema() {
+function prepareCedarSchema() {
 	const parsed = cedar.preparseSchema(SCHEMA, fixtureText("schema.cedarschema"));
 	if (parsed.type !== "success")
 		throw new Error(`Cedar rejected the schema: ${JSON.stringify(parsed)}`);
 }
 
-export const cedarEngine = (validated) => (policy) => {
+/** `mark` names each finished setup phase, so cold.mjs can time the setup of the engine it uses. */
+export const cedarEngine = (validated) => (policy, mark) => {
 	prepareCedar(policy);
-	if (validated) prepareCedarSchema();
+	mark?.("compile");
+	if (validated) {
+		prepareCedarSchema();
+		mark?.("schema");
+	}
 	const call = (principal, resource) => {
 		const request = {
 			principal: principal.uid,
