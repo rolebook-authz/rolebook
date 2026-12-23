@@ -135,17 +135,15 @@ export class SharingAuditReadError extends Error {
 		constructed.set(this, new.target);
 	}
 
-	static override [Symbol.hasInstance](
-		this: unknown,
-		value: unknown,
-	): value is SharingAuditReadError {
+	/** Not a type predicate: subclasses inherit it, and `instanceof` must narrow to the subclass. */
+	static override [Symbol.hasInstance](this: unknown, value: unknown): boolean {
 		const made = constructed.get(value as object);
 		// Subclasses inherit this method, so `this` may be one. Only classes are walked, never `value`.
 		return (
 			made !== undefined &&
 			(this === SharingAuditReadError ||
-				this === made ||
-				Object.prototype.isPrototypeOf.call(this as object, made))
+				(typeof this === "function" &&
+					(this === made || Object.prototype.isPrototypeOf.call(this, made))))
 		);
 	}
 }

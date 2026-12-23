@@ -176,6 +176,27 @@ async function walk(
 	}
 }
 
+/**
+ * `rows`, a whole ascending page of `project_1`, are the same rows field by field in both orders,
+ * filtered by that resource or not, on one page and on pages of one row.
+ */
+async function sameEveryWay(
+	reader: SharingAuditReader,
+	rows: AuditReadPage["rows"],
+): Promise<void> {
+	for (const order of ORDERS)
+		for (const filter of [{}, { resourceId: "project_1" }])
+			for (const limit of [100, 1]) {
+				const input = request({ order, limit, ...filter });
+				const { pages } = await walk(reader, input, rows.length + 1);
+				assert.deepEqual(
+					pages.flatMap((page) => page.rows),
+					inOrder(order, rows),
+					`${order} by ${limit} ${JSON.stringify(filter)}`,
+				);
+			}
+}
+
 async function refuses(
 	operation: Promise<unknown>,
 	code: "INVALID_AUDIT_ROW" | "INVALID_REQUEST",
@@ -555,8 +576,7 @@ const cases: Readonly<Record<string, Run>> = {
 			);
 		}
 		assert.equal(new Set(page.rows.map((row) => row.event.id)).size, 11);
-		// A filter by resource leaves out no action and changes no field.
-		assert.deepEqual(await reader.read(request({ resourceId: "project_1" })), page);
+		await sameEveryWay(reader, page.rows);
 	},
 	"releases no secret, no other column and no stored event ID": async ({ reader, insert }) => {
 		await insert(ACTION_ROWS);
@@ -646,7 +666,8 @@ const cases: Readonly<Record<string, Run>> = {
 			}),
 			auditContractRow({ occurredAt: at(2), eventId: "event_2", invitationId: "invitation_1" }),
 		]);
-		const [foreign, issued, granted] = (await reader.read(request())).rows;
+		const { rows } = await reader.read(request());
+		const [foreign, issued, granted] = rows;
 		assert.deepEqual(foreign?.event.actor, { type: "service", id: "importer" });
 		assert.deepEqual(foreign?.event.subject, { type: "team", id: "team_1" });
 		assert.equal(foreign?.event.fromTenantId, OTHER_TENANT);
@@ -656,6 +677,7 @@ const cases: Readonly<Record<string, Run>> = {
 		assert.deepEqual(Object.keys(issued?.event ?? {}).sort(), REQUIRED_KEYS);
 		assert.equal(granted?.event.action, "member.granted");
 		assert.equal(granted?.event.invitationId, "invitation_1");
+		await sameEveryWay(reader, rows);
 	},
 	"one row that does not decode fails the page it is on, and only that page": async ({
 		reader,
@@ -805,37 +827,53 @@ const milliseconds: Run = async ({ reader, insert }) => {
 const continuations =
 	(fractions: readonly [string, string, string]): Run =>
 	async ({ reader, insert }) => {
-		// A name in decomposed form. Its composed form is another resource, with a row of its own.
+		// Names in decomposed form. Each composed form is another name, with a row of its own.
+		const tenantId = "te\u0301nant";
 		const resourceId = "cafe\u0301";
-		const service = { actorType: "service", actorId: "importer" };
 		const columns: readonly Partial<AuditContractRow>[] = [
 			{},
-			{ ...service, fromTenantId: OTHER_TENANT, toTenantId: "tenant_c" },
-			{ ...NO_SUBJECT, ...MOVED, action: "resource.moved" },
+			{
+				actorType: "service",
+				actorId: "importer",
+				subjectType: "team",
+				subjectId: "team_1",
+				invitationId: "invitation_1",
+				fromTenantId: OTHER_TENANT,
+				toTenantId: "tenant_c",
+			},
+			{ ...NO_SUBJECT, ...MOVED, action: "resource.moved", fromTenantId: tenantId },
 		];
 		const rows = fractions.map((fraction, index) =>
 			// The event IDs run against the time, so an order by truncated instants shows.
 			auditContractRow({
 				...columns[index],
+				tenantId,
 				resourceId,
 				occurredAt: at(0, fraction),
 				eventId: `event_${3 - index}`,
 			}),
 		);
-		const composed = { resourceId: resourceId.normalize("NFC"), eventId: "event_0" };
-		await insert([auditContractRow({ ...composed, occurredAt: at(0, fractions[1]) }), ...rows]);
+		const composed = [
+			{ tenantId, resourceId: resourceId.normalize("NFC") },
+			{ tenantId: tenantId.normalize("NFC"), resourceId },
+		].map((names) =>
+			auditContractRow({ ...names, occurredAt: at(0, fractions[1]), eventId: "event_0" }),
+		);
+		await insert([...composed, ...rows]);
 		const others = [[], [OTHER_TENANT, "tenant_c"], [OTHER_TENANT]];
 		const expected = rows.map((row, index) => ({
 			position: keyOf(row),
 			occurredAt: row.occurredAt,
 			action: row.action,
 			actor: { type: row.actorType, id: row.actorId },
+			subject: row.subjectId === null ? null : { type: row.subjectType, id: row.subjectId },
+			invitationId: row.invitationId,
 			tenants: [row.fromTenantId, row.toTenantId],
 			otherTenantIds: others[index],
 		}));
-		const range = { from: at(0, "123000"), to: at(0, "126000") };
+		const range = { from: at(0, fractions[0]), to: at(0, "126000") };
 		for (const order of ORDERS) {
-			const input = request({ order, range, resourceId, limit: 1 });
+			const input = request({ order, range, tenantId, resourceId, limit: 1 });
 			const { pages } = await walk(reader, input, 4);
 			assert.deepEqual(
 				pages.map((page) =>
@@ -844,6 +882,8 @@ const continuations =
 						occurredAt: event.occurredAt,
 						action: event.action,
 						actor: event.actor,
+						subject: event.subject ?? null,
+						invitationId: event.invitationId ?? null,
 						tenants: [event.fromTenantId ?? null, event.toTenantId ?? null],
 						otherTenantIds,
 					})),

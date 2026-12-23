@@ -696,6 +696,13 @@ describe("instanceof the reader's error class", () => {
 			expect(instanceOf(value)).toEqual([false, false, false, false]);
 	});
 
+	test("is false, and does not throw, without a class to ask about", () => {
+		const { [Symbol.hasInstance]: unbound } = SharingAuditReadError;
+		for (const receiver of [undefined, null, "text", {}, SharingAuditReadError.prototype])
+			for (const value of [new Derived("INVALID_REQUEST"), new Error("other"), null])
+				expect(Reflect.apply(unbound, receiver, [value])).toBe(false);
+	});
+
 	test("runs no code of the value, whatever its prototype has become", () => {
 		const traps: string[] = [];
 		const trapping = (target: object) =>

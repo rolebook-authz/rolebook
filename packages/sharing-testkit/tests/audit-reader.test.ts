@@ -5,6 +5,7 @@ import {
 	type SharingAuditEvent,
 } from "@rolebook/sharing";
 import {
+	type AuditRowScan,
 	sharingAuditReader,
 	type StoredAuditRow,
 } from "@rolebook/sharing/internal/transaction-runtime";
@@ -93,6 +94,22 @@ describe("the contract rejects a reader that", () => {
 		fromTenantId: row.toTenantId,
 		toTenantId: row.fromTenantId,
 	});
+	/** Leaves out the rows that `omits` names, when the request is one that `when` names. */
+	const omitting =
+		(
+			when: (request: AuditRowScan) => boolean,
+			omits: (row: AuditContractRow) => boolean,
+		): MemoryAuditScan =>
+		(stored, request) =>
+			good(when(request) ? stored.filter((row) => !omits(row)) : stored, request);
+	/** Answers with other columns than the stored ones, for the requests and rows `when` names. */
+	const changing =
+		(
+			when: (request: AuditRowScan, row: StoredAuditRow) => boolean,
+			columns: (row: StoredAuditRow) => Partial<StoredAuditRow>,
+		): MemoryAuditScan =>
+		(stored, request) =>
+			good(stored, request).map((row) => (when(request, row) ? { ...row, ...columns(row) } : row));
 	const cutToMilliseconds = (instant: string) => `${instant.slice(0, 23)}000Z`;
 	const faults: Readonly<
 		Record<string, readonly [string, MemoryAuditScan, AuditReaderFactory["precision"]?]>
@@ -531,6 +548,123 @@ describe("the contract rejects a reader that", () => {
 							stored,
 							request,
 						),
+		],
+		"leaves out invitation actions when it reads backwards": [
+			"projects all 11 actions to exactly their allowed fields",
+			omitting(
+				(request) => request.order === "desc",
+				(row) => row.action.startsWith("invitation."),
+			),
+		],
+		"normalizes the tenant it looks for when it goes on in a resource": [
+			"continues a filtered read row by row, every column intact",
+			(stored, request) =>
+				good(
+					stored,
+					request.after && request.resourceId !== undefined
+						? { ...request, tenantId: request.tenantId.normalize("NFC") }
+						: request,
+				),
+		],
+		"rounds the start of the range up to milliseconds when it filters by resource": [
+			"continues a filtered read row by row, every column intact",
+			(stored, request) =>
+				good(
+					stored,
+					request.resourceId === undefined || request.from.endsWith("000Z")
+						? request
+						: {
+								...request,
+								from: new Date(Date.parse(cutToMilliseconds(request.from)) + 1)
+									.toISOString()
+									.replace("Z", "000Z"),
+							},
+				),
+		],
+		"loses the tenants an ordinary action names when it reads backwards unfiltered": [
+			"releases the types and tenants a row names, whatever its action",
+			changing(
+				(request, row) =>
+					request.order === "desc" &&
+					request.resourceId === undefined &&
+					row.action !== "resource.moved",
+				() => ({ fromTenantId: null, toTenantId: null }),
+			),
+		],
+		"takes every subject for a user when it reads backwards": [
+			"releases the types and tenants a row names, whatever its action",
+			changing(
+				(request) => request.order === "desc",
+				({ subjectType }) => ({ subjectType: subjectType === null ? null : "user" }),
+			),
+		],
+		"takes every subject for a user when it filters by resource": [
+			"releases the types and tenants a row names, whatever its action",
+			changing(
+				(request) => request.resourceId !== undefined,
+				({ subjectType }) => ({ subjectType: subjectType === null ? null : "user" }),
+			),
+		],
+		"leaves out service actors when it reads backwards unfiltered": [
+			"releases the types and tenants a row names, whatever its action",
+			omitting(
+				(request) => request.order === "desc" && request.resourceId === undefined,
+				(row) => row.actorType === "service",
+			),
+		],
+		"leaves out four actions when it filters backwards": [
+			"projects all 11 actions to exactly their allowed fields",
+			omitting(
+				(request) => request.order === "desc" && request.resourceId !== undefined,
+				(row) =>
+					[
+						"resource.deleted",
+						"invitation.issued",
+						"invitation.revoked",
+						"resource.initialized",
+					].includes(row.action),
+			),
+		],
+		"leaves out two actions when it reads backwards unfiltered": [
+			"projects all 11 actions to exactly their allowed fields",
+			omitting(
+				(request) => request.order === "desc" && request.resourceId === undefined,
+				(row) => ["resource.deleted", "invitation.issued"].includes(row.action),
+			),
+		],
+		"loses the subject when it filters backwards": [
+			"projects all 11 actions to exactly their allowed fields",
+			changing(
+				(request, row) =>
+					request.order === "desc" &&
+					request.resourceId !== undefined &&
+					row.action !== "member.left",
+				() => ({ subjectType: null, subjectId: null }),
+			),
+		],
+		"loses the invitation when it filters backwards": [
+			"projects all 11 actions to exactly their allowed fields",
+			changing(
+				(request) => request.order === "desc" && request.resourceId !== undefined,
+				() => ({ invitationId: null }),
+			),
+		],
+		"loses the subject when it goes on in a resource": [
+			"continues a filtered read row by row, every column intact",
+			changing(
+				(request, row) =>
+					request.after !== undefined &&
+					request.resourceId !== undefined &&
+					row.action !== "member.left",
+				() => ({ subjectType: null, subjectId: null }),
+			),
+		],
+		"loses the invitation when it goes on in a resource": [
+			"continues a filtered read row by row, every column intact",
+			changing(
+				(request) => request.after !== undefined && request.resourceId !== undefined,
+				() => ({ invitationId: null }),
+			),
 		],
 	};
 	for (const [fault, [caughtBy, scan, precision = "microsecond"]] of Object.entries(faults))
