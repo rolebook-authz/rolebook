@@ -224,10 +224,10 @@ export const commandExamples = {
 			order: "asc" as const,
 			resourceId: ref.id,
 			authorizationId: "authz_1",
-			cursor: "c2VhbGVk",
+			cursor: "c2VhbGVkLTE",
 			limit: 100,
 		},
-		result: { events: [auditEvent], nextCursor: "c2VhbGVk", exhausted: false },
+		result: { events: [auditEvent], nextCursor: "c2VhbGVkLTI", exhausted: false as const },
 	},
 	"command.lookup": {
 		params: { commandId: "cmd_1", tenantId: "ws_1", resource: ref, executeExpiresAt: time },

@@ -47,6 +47,7 @@ const GovernanceStatus = z.enum([
  * same bound, so a cursor a connector returns can always be sent back.
  */
 const AuditCursor = z.string().max(2048);
+const AuditEvents = z.array(AuditEvent).max(100);
 export const commandSchemas = {
 	"directory.listCustomers": { params: z.strictObject(paging), result: page(Customer) },
 	"directory.getCustomer": {
@@ -180,7 +181,8 @@ export const commandSchemas = {
 	// time, then resource ID, then event ID. The cursor is the connector's own sealed string. An
 	// omitted `order` or `limit` parses to its default, while the signature covers the parameters as
 	// sent. No command field is trusted to authorize the read: `authorizationId` is a reference the
-	// application's own check receives.
+	// application's own check receives. `exhausted` decides `nextCursor`: the last page has none, and
+	// every other page has one, even when it holds no event.
 	"audit.list": {
 		params: z.strictObject({
 			...tenant,
@@ -192,11 +194,18 @@ export const commandSchemas = {
 			cursor: AuditCursor.optional(),
 			limit: z.number().int().min(1).max(100).default(100),
 		}),
-		result: z.strictObject({
-			events: z.array(AuditEvent).max(100),
-			nextCursor: AuditCursor.nullable(),
-			exhausted: z.boolean(),
-		}),
+		result: z.discriminatedUnion("exhausted", [
+			z.strictObject({
+				events: AuditEvents,
+				nextCursor: z.null(),
+				exhausted: z.literal(true),
+			}),
+			z.strictObject({
+				events: AuditEvents,
+				nextCursor: AuditCursor.min(1),
+				exhausted: z.literal(false),
+			}),
+		]),
 	},
 	"command.lookup": {
 		params: z.strictObject({
@@ -236,6 +245,11 @@ export const commandSchemas = {
 } as const;
 export type CommandName = keyof typeof commandSchemas;
 export const CommandName = z.enum(Object.keys(commandSchemas) as [CommandName, ...CommandName[]]);
+/**
+ * A command's parameters after parsing, with defaults filled in. A received frame holds them as they
+ * were sent, so a handler parses `frame.params` with `commandSchemas[name].params`; a cast to this
+ * type would claim defaults that are not there.
+ */
 export type CommandParams<N extends CommandName> = z.infer<(typeof commandSchemas)[N]["params"]>;
 export type CommandResult<N extends CommandName> = z.infer<(typeof commandSchemas)[N]["result"]>;
 
@@ -272,8 +286,10 @@ export function commandTtlMs(name: CommandName): number {
 	return ttl;
 }
 /**
- * The command context is required to enforce the invitation-only result field, and that a
- * `guardrails.activate` success names the set that was asked for.
+ * The command context is required to enforce the invitation-only result field, that a
+ * `guardrails.activate` success names the set that was asked for, and that every `audit.list` event
+ * belongs to the requested tenant and resource type, and to the requested resource when `resourceId`
+ * is set. One event outside that scope refuses the whole page.
  */
 export function parseCommandResult<N extends CommandName>(
 	name: N,
@@ -299,5 +315,15 @@ export function parseCommandResult<N extends CommandName>(
 		(result.number !== params.number || result.hash !== params.hash)
 	)
 		throw new Error("Guardrails result for another set");
+	// A page answers one tenant and one resource type, and one resource when the filter is set.
+	// A move's fromTenantId and toTenantId, the range and the order are not compared.
+	if (name === "audit.list" && "events" in result && "range" in params)
+		for (const event of result.events)
+			if (
+				event.tenantId !== params.tenantId ||
+				event.resourceType !== params.resourceType ||
+				(params.resourceId !== undefined && event.resourceId !== params.resourceId)
+			)
+				throw new Error("Audit event outside the requested scope");
 	return result as CommandResult<N>;
 }

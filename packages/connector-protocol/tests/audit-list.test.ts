@@ -13,7 +13,8 @@ const required = {
 	resourceType: "document",
 	range: { from: "2026-10-01T00:00:00Z", to: "2026-11-01T00:00:00Z" },
 };
-const page = { events: [auditEvent], nextCursor: null, exhausted: true };
+const page = { events: [auditEvent], nextCursor: null, exhausted: true as const };
+const partial = { events: [auditEvent], nextCursor: "c2VhbGVk", exhausted: false as const };
 
 describe("audit.list parameters", () => {
 	test("order and limit default to the newest 100", () => {
@@ -47,7 +48,7 @@ describe("audit.list parameters", () => {
 		["limit 1", { limit: 1 }],
 		["limit 100", { limit: 100 }],
 		["order asc", { order: "asc" }],
-		["a 128-character resourceId", { resourceId: "r".repeat(128) }],
+		["a resourceId of 128 code points", { resourceId: "r".repeat(128) }],
 		["a 2,048-character cursor", { cursor: "c".repeat(2048) }],
 	];
 	test.each(accepted)("accepts %s", (_name, change) => {
@@ -58,7 +59,7 @@ describe("audit.list parameters", () => {
 		["limit 101", { limit: 101 }],
 		["a fractional limit", { limit: 1.5 }],
 		["an unknown order", { order: "newest" }],
-		["a 129-character resourceId", { resourceId: "r".repeat(129) }],
+		["a resourceId of 129 code points", { resourceId: "r".repeat(129) }],
 		["an empty resourceId", { resourceId: "" }],
 		["a 129-character authorizationId", { authorizationId: "a".repeat(129) }],
 		["a 2,049-character cursor", { cursor: "c".repeat(2049) }],
@@ -75,7 +76,12 @@ describe("audit.list parameters", () => {
 
 describe("audit.list result", () => {
 	test("a page round-trips through JSON", () => {
-		for (const result of [page, example.result, { ...page, events: [], exhausted: false }])
+		for (const result of [
+			page,
+			example.result,
+			{ ...page, events: [] },
+			{ ...partial, events: [] },
+		])
 			expect(
 				parseCommandResult("audit.list", example.params, JSON.parse(JSON.stringify(result))),
 			).toEqual(result);
@@ -88,14 +94,83 @@ describe("audit.list result", () => {
 		for (const extra of [{ total: 1 }, { count: 1 }, { scanned: 1 }])
 			expect(schemas.result.safeParse({ ...page, ...extra }).success).toBe(false);
 	});
+	const inconsistent: [string, object][] = [
+		["the last page with a cursor", { ...page, nextCursor: "c2VhbGVk" }],
+		["the last page with an empty cursor", { ...page, nextCursor: "" }],
+		["another page with a null cursor", { ...partial, nextCursor: null }],
+		["another page with an empty cursor", { ...partial, nextCursor: "" }],
+		[
+			"an empty page that is not the last, with a null cursor",
+			{ ...page, events: [], exhausted: false },
+		],
+		["an exhausted that is not a boolean", { ...page, exhausted: "true" }],
+	];
+	test.each(inconsistent)("refuses %s", (_name, result) => {
+		expect(schemas.result.safeParse(result).success).toBe(false);
+	});
 	test("a page holds at most 100 events and a cursor that can be sent back", () => {
 		const events = (count: number) => Array.from({ length: count }, () => auditEvent);
-		expect(schemas.result.safeParse({ ...page, events: events(100) }).success).toBe(true);
-		expect(schemas.result.safeParse({ ...page, events: events(101) }).success).toBe(false);
-		expect(schemas.result.safeParse({ ...page, nextCursor: "c".repeat(2049) }).success).toBe(false);
+		for (const base of [page, partial]) {
+			expect(schemas.result.safeParse({ ...base, events: events(100) }).success).toBe(true);
+			expect(schemas.result.safeParse({ ...base, events: events(101) }).success).toBe(false);
+		}
+		const cursor = (length: number) => ({ ...partial, nextCursor: "c".repeat(length) });
+		expect(schemas.result.safeParse(cursor(2048)).success).toBe(true);
+		expect(schemas.result.safeParse(cursor(2049)).success).toBe(false);
 	});
-	test("the largest page fits one frame", () => {
-		// A control character is one character to the schema and six bytes in JSON, the worst case.
+	describe("the requested scope", () => {
+		const { resourceId: _filter, ...unfiltered } = example.params;
+		const filtered = { ...unfiltered, resourceId: auditEvent.resourceId };
+		const parse = (params: typeof unfiltered & { resourceId?: string }, events: object[]) =>
+			parseCommandResult("audit.list", params, { ...page, events });
+		const other = { ...auditEvent, resourceId: "another_resource" };
+		const refusal = (run: () => unknown): string => {
+			try {
+				run();
+			} catch (error) {
+				return (error as Error).message;
+			}
+			return "accepted";
+		};
+		const message = "Audit event outside the requested scope";
+		test("without a filter, a page may name several resources", () => {
+			expect(parse(unfiltered, [auditEvent, other]).events).toEqual([auditEvent, other]);
+		});
+		test("with a filter, a page of that resource is accepted", () => {
+			expect(parse(filtered, [auditEvent, auditEvent]).events).toHaveLength(2);
+		});
+		test("another tenant, resource type or filtered resource is refused, without naming it", () => {
+			for (const params of [unfiltered, filtered]) {
+				expect(refusal(() => parse(params, [{ ...auditEvent, tenantId: "ws_2" }]))).toBe(message);
+				expect(refusal(() => parse(params, [{ ...auditEvent, resourceType: "folder" }]))).toBe(
+					message,
+				);
+			}
+			expect(refusal(() => parse(filtered, [other]))).toBe(message);
+			expect(message).not.toContain("ws_2");
+		});
+		test("one event outside the scope refuses the whole page", () => {
+			const events = [auditEvent, auditEvent, { ...auditEvent, tenantId: "ws_2" }];
+			expect(refusal(() => parse(unfiltered, events))).toBe(message);
+		});
+		test("a move out of the requested tenant is in scope", () => {
+			const moved = {
+				...auditEvent,
+				action: "resource.moved",
+				tenantId: "ws_1",
+				fromTenantId: "ws_1",
+				toTenantId: "ws_2",
+			};
+			expect(parse(unfiltered, [moved]).events).toHaveLength(1);
+		});
+		test("an empty page is in scope", () => {
+			expect(parse(filtered, []).events).toEqual([]);
+		});
+	});
+	test("a full page with every ID at its limit fits one frame", () => {
+		// A control character is one character to the schema and six bytes in JSON. This is not the
+		// largest page the schema accepts: a timestamp may have any number of fractional digits. The
+		// connector will enforce its own page budget of 512 KiB, in a later pull request.
 		const id = "\u0001".repeat(128);
 		const ref = { type: id, id };
 		const event = {
@@ -160,7 +235,18 @@ describe("an audit event", () => {
 		};
 		expect(AuditEvent.parse(moved)).toEqual(moved);
 	});
-	test("its ID is a delivery ID, never a stored event ID", () => {
+	test("IDs are counted in Unicode code points, not UTF-16 units", () => {
+		// 65 of these are 130 UTF-16 units, over the bound Sharing applies. The connector enforces it.
+		for (const [count, accepted] of [
+			[65, true],
+			[129, false],
+		] as const) {
+			const resourceId = "😀".repeat(count);
+			expect(AuditEvent.safeParse({ ...auditEvent, resourceId }).success).toBe(accepted);
+			expect(schemas.params.safeParse({ ...required, resourceId }).success).toBe(accepted);
+		}
+	});
+	test("its ID has the format of a delivery ID", () => {
 		// accessChangeDeliveryId() of document doc_one in ws_1 and the stored event ID raw_1.
 		const id = "evt_5028f3e44ce55ac00cf53995d41ee57e";
 		expect(AuditEvent.safeParse({ ...auditEvent, id }).success).toBe(true);
@@ -233,6 +319,27 @@ describe("audit.list on the wire", () => {
 				ok: false,
 				code: "BAD_SIGNATURE",
 			});
+	});
+	test("a command ID is a malformed frame, on this read only", async () => {
+		const command = { ...read, sig: envelope.sig };
+		const parsed = Command.safeParse({ ...command, commandId: "cmd_1" });
+		expect(parsed.success).toBe(false);
+		expect(parsed.error?.issues.map((issue) => issue.path)).toEqual([["commandId"]]);
+		const key = await generateSigningKeyPair();
+		// `UnsignedEnvelope` does not apply the check, so such an envelope can be signed.
+		const sign = (commandId: string | null) =>
+			signEnvelope(UnsignedEnvelope.parse({ ...read, commandId, kid: key.kid }), key.privateKey);
+		expect(parseFrame(JSON.stringify(await sign(null)))).toMatchObject({ name: "audit.list" });
+		const signed = await sign("cmd_1");
+		expect(() => parseFrame(JSON.stringify(signed))).toThrow("This read has no command ID");
+		expect(
+			Command.safeParse({
+				...command,
+				commandId: "cmd_1",
+				name: "directory.getCustomer",
+				params: { tenantId: "ws_1" },
+			}).success,
+		).toBe(true);
 	});
 	test("it has the read window and no sequence, and an unknown filter is a malformed frame", () => {
 		const command = { ...read, sig: envelope.sig };

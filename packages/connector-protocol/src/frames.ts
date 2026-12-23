@@ -241,6 +241,8 @@ export const UnsignedEnvelope = z.strictObject({
 	params: SignedParams,
 });
 export type UnsignedEnvelope = z.infer<typeof UnsignedEnvelope>;
+/** Commands that carry no command ID. Earlier reads send null by convention and still accept one. */
+const NO_COMMAND_ID: ReadonlySet<CommandName> = new Set(["audit.list"]);
 export const Command = UnsignedEnvelope.extend({
 	sig: z.string().regex(/^[A-Za-z0-9_-]{86}$/),
 }).superRefine((frame, ctx) => {
@@ -248,6 +250,12 @@ export const Command = UnsignedEnvelope.extend({
 	if (!parsed.success)
 		for (const issue of parsed.error.issues)
 			ctx.addIssue({ ...issue, path: ["params", ...issue.path] });
+	if (NO_COMMAND_ID.has(frame.name) && frame.commandId !== null)
+		ctx.addIssue({
+			code: "custom",
+			path: ["commandId"],
+			message: "This read has no command ID",
+		});
 	if (frame.name !== "sharing.execute" && frame.seq !== 0)
 		ctx.addIssue({ code: "custom", path: ["seq"], message: "Only sharing.execute has a sequence" });
 });

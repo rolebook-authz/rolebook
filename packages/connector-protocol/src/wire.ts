@@ -586,8 +586,9 @@ export type OutboxEvent = z.infer<typeof OutboxEvent>;
 /**
  * One Sharing audit event as `audit.list` returns it. The fields are a closed allow-list, written
  * out rather than derived from `OutboxEvent`, so a field added there never appears here by itself.
- * `id` is the event's stable delivery ID (`accessChangeDeliveryId` in `@rolebook/sharing`), never
- * the stored audit event ID, which is unique only per resource.
+ * `id` is the event's stable delivery ID (`accessChangeDeliveryId` in `@rolebook/sharing`), not the
+ * stored audit event ID, which is unique only per resource. The pattern checks the format only: the
+ * connector must compute the ID.
  */
 export const AuditEvent = z.strictObject({
 	id: z.string().regex(/^evt_[0-9a-f]{32}$/),
