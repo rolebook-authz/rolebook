@@ -196,6 +196,8 @@ export async function openHarness(
 		readonly inspection?: boolean;
 		readonly path?: string;
 		readonly driver?: HarnessDriver;
+		/** Put something between Rolebook and its executor, such as an injected failure. */
+		readonly wrap?: (executor: ParameterizedSqliteExecutor) => ParameterizedSqliteExecutor;
 	} = {},
 ): Promise<Harness> {
 	const directory = mkdtempSync(join(tmpdir(), "rolebook-connector-"));
@@ -206,7 +208,7 @@ export async function openHarness(
 	const libsql = options.driver === "libsql" ? createClient({ url: `file:${path}` }) : undefined;
 	let bun: OwnedExecutor | undefined;
 	const driver = options.driver ?? "bun";
-	const executor: ParameterizedSqliteExecutor = libsql
+	const own: ParameterizedSqliteExecutor = libsql
 		? createLibsqlExecutor(() => libsql)
 		: (bun =
 				driver === "bun"
@@ -214,6 +216,7 @@ export async function openHarness(
 					: createBunSqliteExecutor(() =>
 							openSyncConnection(driver as "better-sqlite3" | "node:sqlite", path),
 						));
+	const executor = options.wrap ? options.wrap(own) : own;
 	const offset = { ms: 0 };
 	const clock = () => new Date(Date.now() + offset.ms);
 	const sharingClock: SharingClock = { now: clock };
