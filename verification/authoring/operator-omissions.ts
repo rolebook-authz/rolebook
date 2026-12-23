@@ -10,6 +10,7 @@
  *   it, and independently fails the handwritten order test;
  * - an entry widened to `ValueOperator` or typed `any`, or a spread of unknown or conditional length
  *   in place of an entry, counts as missing;
+ * - a spread asserted as `never`, in place of one entry or of all, leaves every operator missing;
  * - an unknown entry fails the type check;
  * - swapping two entries fails the order test, and repeating one fails the uniqueness test.
  *
@@ -85,8 +86,9 @@ const passesTypecheck: Judge = (run) =>
 		? undefined
 		: "the type check failed";
 
-const reportsMissing =
-	(...operators: readonly string[]): Judge =>
+/** Requires exactly one compiler error, the one whose missing-operator type is printed like this. */
+const reportsMissingType =
+	(missing: string): Judge =>
 	(run) => {
 		const errors = compilerErrors(run.output);
 		if (run.exitCode === 0) return "the type check passed";
@@ -94,11 +96,16 @@ const reportsMissing =
 		const [error] = errors as [string];
 		if (!error.startsWith(`${SOURCE}(`) || !error.includes(": error TS2322: "))
 			return "the compiler error is not an assignment error in the introspector";
-		const missing = operators.map(quoted).join(" | ");
 		if (!error.includes(`required in type '{ readonly missingOperator: ${missing}; }'`))
 			return `the compiler error does not name ${missing} as missing`;
 		return undefined;
 	};
+
+const reportsMissing = (...operators: readonly string[]): Judge =>
+	reportsMissingType(operators.map(quoted).join(" | "));
+
+/** The compiler prints the union of all value operators by its name. */
+const reportsAllMissing = reportsMissingType("ValueOperator");
 
 const failsTest =
 	(name: string): Judge =>
@@ -160,6 +167,16 @@ const CASES: readonly Case[] = [
 			'...(Math.random() > 0 ? (["lessThanOrEqual"] as const) : ([] as const))',
 		),
 		typecheck: reportsMissing("lessThanOrEqual"),
+	},
+	{
+		name: "replace lessThanOrEqual with a spread of never",
+		entries: replacing("lessThanOrEqual", "...([] as never)"),
+		typecheck: reportsAllMissing,
+	},
+	{
+		name: "replace every entry with a spread of never",
+		entries: ["...([] as never)"],
+		typecheck: reportsAllMissing,
 	},
 	{
 		name: "replace lessThanOrEqual with an implicit any",
