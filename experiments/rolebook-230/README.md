@@ -89,7 +89,7 @@ three.
 - `ROLEBOOK_POSTGRES_MAINTENANCE_URL`: a superuser. It only vacuums and analyzes the system catalogs,
   which the restricted roles may not do.
 
-The first form below sets `jit=off` through `PGOPTIONS`. A URL with its own `options` parameter overrides that.
+The first form below sets `jit=off` through `PGOPTIONS`. A URL with a nonempty `options` parameter overrides that.
 
 Then, from the repository root:
 
