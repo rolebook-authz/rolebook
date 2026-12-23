@@ -158,13 +158,55 @@ test("missing idle CPU, connection waits and profile counters fail", () => {
 			confirmation(e).medianOfLongestConnectionWait = {};
 		}),
 	).toThrow("is not complete");
-	for (const counter of ["calls", "rootBlocks", "catalogBlocks", "idleCpu"])
+	for (const counter of [
+		"calls",
+		"rootBlocks",
+		"catalogBlocks",
+		"catalogPlanningBlocks",
+		"idleCpu",
+	])
 		expect(profile((p) => delete p.results[0][counter])).toThrow(invalid);
 	expect(
 		profile((p) => {
 			p.results[0].explained = {};
 		}),
 	).toThrow("is not complete");
+});
+
+// A number in quotes passes a loose comparison, and looks the same in a log.
+const quote = (record: Json, key: string | number) => {
+	record[key] = String(record[key]);
+};
+
+test("a statement count that is no number fails", () => {
+	const invalid = "the statement counts of session 1, larger, database";
+	const counts = (e: Json, index: number, phase: string) =>
+		e.blocks[0].results[index][phase].statements;
+	expect(
+		evidence((e) => {
+			const { trial } = counts(e, 0, "confirmation"); // second page
+			quote(trial, "catalog");
+			quote(trial, "alternative");
+		}),
+	).toThrow(invalid);
+	expect(evidence((e) => quote(counts(e, 7, "screening").trial, "catalog"))).toThrow(invalid); // cold registration
+	for (const arm of ["original", "trial"])
+		for (const count of ["catalog", "alternative"])
+			expect(evidence((e) => quote(counts(e, 0, "screening")[arm], count))).toThrow(invalid);
+});
+
+test("a pre-start idle CPU share that is no number fails", () => {
+	const invalid = "has a value that is no measurement";
+	for (const step of Object.keys(JSON.parse(files["evidence.json"]).idleCpuBeforeStart))
+		expect(evidence((e) => quote(e.idleCpuBeforeStart[step], 0))).toThrow(invalid);
+	for (const fixture of ["larger", "two tables"])
+		expect(profile((p) => quote(p.idleCpuBeforeStart[fixture], 0))).toThrow(invalid);
+});
+
+test("a session that is no number fails", () => {
+	expect(evidence((e) => quote(e.blocks[0], "session"))).toThrow(
+		"the blocks are not those of the plan",
+	);
 });
 
 test("edited samples, counters, classifications and verdicts fail", () => {

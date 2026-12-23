@@ -158,6 +158,7 @@ function checkLog(log: string, steps: string[], file: string) {
 function idle(record: Record<string, number[]>, key: string) {
 	const windows = record[key];
 	ok(windows?.length === IDLE_WINDOWS, `no idle CPU for ${key}`);
+	checkNumbers(windows, `the idle CPU before ${key}`);
 	ok(
 		windows.every((share) => share >= MINIMUM_IDLE && share <= 1),
 		`the host was busy before ${key}`,
@@ -179,6 +180,10 @@ function checkMeasurement(
 	const judged = judge(one.samples, target, confirmation);
 	deepStrictEqual({ p50, p95, outcome }, judged, `${where} differs from its samples`);
 	const { original, trial } = one.statements;
+	checkNumbers(
+		[original.catalog, original.alternative, trial.catalog, trial.alternative],
+		`the statement counts of ${where}`,
+	);
 	ok(
 		trial.catalog > 0 &&
 			original.catalog === 3 * trial.catalog && // the original and both control samples
@@ -201,10 +206,9 @@ export function checkEvidence(files: Files) {
 	ok(evidence.busyWaits === 0 && evidence.unrun === undefined, "the run was not complete");
 
 	// The recorded blocks are the first ones of the plan, each once and in order.
-	const planned = SESSIONS.flatMap((session) => fixtures.map((f) => `session ${session}, ${f}`));
-	const recorded = blocks.map((b) => `session ${b.session}, ${b.fixture}`);
+	const planned = SESSIONS.flatMap((session) => fixtures.map((fixture) => ({ session, fixture })));
 	deepStrictEqual(
-		recorded,
+		blocks.map(({ session, fixture }) => ({ session, fixture })),
 		planned.slice(0, blocks.length),
 		"the blocks are not those of the plan",
 	);

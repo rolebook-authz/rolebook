@@ -74,6 +74,9 @@ const EVIDENCE_NAMES = [
 	"a missing series of the profile fails, also without its median",
 	"a sample that is no number fails, also when no percentile changes",
 	"missing idle CPU, connection waits and profile counters fail",
+	"a statement count that is no number fails",
+	"a pre-start idle CPU share that is no number fails",
+	"a session that is no number fails",
 	"edited samples, counters, classifications and verdicts fail",
 	"an edited profile fails",
 	"other plan or patch bytes fail",
@@ -175,9 +178,10 @@ try {
 		const file = "experiments/rolebook-230/evidence.test.ts";
 		run(ROOT, "bun", "test", file, "--reporter=junit", `--reporter-outfile=${report}`);
 		checkReport(report, file, EVIDENCE_NAMES);
-		// PostgreSQL overestimates the cost of the alternative. Where it has LLVM, it then compiles the
-		// statement on every call, and tests with many calls reach their time limit. These runs check
-		// results and not time, so they go without JIT. --profile and --bench keep the server's setting.
+		// The estimated cost of the alternative is above the default jit_above_cost in some tests, and
+		// four of them reached their time limit on the hosted image. That suggests JIT compilation, but
+		// its effect was not isolated. These runs check results and not time, so they go without JIT.
+		// --profile and --bench keep the server's setting.
 		process.env.PGOPTIONS = `${process.env.PGOPTIONS ?? ""} -c jit=off`.trim();
 	}
 
