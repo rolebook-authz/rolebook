@@ -1045,7 +1045,7 @@ are ordered by `event_id` with `COLLATE BINARY`, which compares bytes: the byte 
 encoding in a UTF-8 database. The older `(tenant_id, resource_id, occurred_at DESC)` index stays
 for applications that drain the table.
 
-The internal audit reader, which `@rolebook/connector` uses for the console's audit reads, refuses a
+The internal audit reader, which `@rolebook/console-connector` uses for the console's audit reads, refuses a
 database whose `PRAGMA encoding` is not `UTF-8`.
 
 Audit rows outlive the resource, so the history is scoped by an explicit identifier rather than by
