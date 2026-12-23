@@ -119,8 +119,9 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   `rolebook_contract` (NOCREATEDB NOCREATEROLE) may not create. Their fixture setup alone connects
   with `ROLEBOOK_POSTGRES_SETUP_URL`, as the `rolebook_fixture_setup` role (CREATEDB CREATEROLE,
   not a superuser) that `.github/scripts/provision-postgres.sh` provisions and `ci.yml` and
-  `better-auth-compat.yml` pass; every assertion still runs as `rolebook_contract`, and no other
-  suite reads the variable. Without it, setup uses the test URL, which works only when that role is a superuser. With
+  `better-auth-compat.yml` pass; every assertion still runs as `rolebook_contract`. The only other
+  readers of the variable are the unpublished ROLEBOOK-206 and ROLEBOOK-230 experiments, whose
+  changed-session-role tests connect with it to create the alternative role. Without it, setup uses the test URL, which works only when that role is a superuser. With
   `ROLEBOOK_REQUIRE_POSTGRES=1` each suite fails at load when setup lacks CREATEDB or CREATEROLE or
   the server lacks citext.
 - `verify:packages` refuses an npm other than the pinned 10.9.9 in
@@ -233,6 +234,19 @@ Experimental code without a production caller does not ship in a package. It liv
   experiment changes. Its patch only adds files, but a pull request that changes the internal modules
   they import may have to
   [update the patch](../experiments/rolebook-184/README.md#when-main-changes-something-the-patch-uses).
+- `bun experiments/rolebook-206/reproduce.ts` checks the ROLEBOOK-206 prepared catalog statement on a
+  disposable PostgreSQL 18, with the three URLs above. CI runs it in its own job when query-postgres, a package
+  it builds on, or the experiment changes. A pull request that changes the lines its patch changes in
+  query-postgres's `src/catalog.ts` or `src/lease.ts` must
+  [regenerate the patch](../experiments/rolebook-206/README.md#when-main-changes-a-patched-file).
+- `bun experiments/rolebook-230/reproduce.ts` checks the ROLEBOOK-230 catalog SQL on a disposable PostgreSQL 18.
+  It needs the three URLs above and `ROLEBOOK_POSTGRES_MAINTENANCE_URL`, a superuser that vacuums and analyzes
+  the system catalogs. CI runs it in its own job for the same changes as ROLEBOOK-206. The
+  [same rule](../experiments/rolebook-230/README.md#when-main-changes-a-patched-file) applies to its patch, which
+  changes those two files, the package's `bunfig.toml`, and two test files that the ROLEBOOK-206 patch
+  adds: `catalog-prepared-checkpoint.ts` and `catalog-prepared-harness.ts`. It first checks the committed profile and
+  comparison against their fixed rules and digests. `bun experiments/rolebook-230/evidence.ts` runs only
+  that check, without a database.
 
 ### Better Auth compatibility matrix
 

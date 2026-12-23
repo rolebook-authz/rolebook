@@ -567,12 +567,13 @@ test("the ROLEBOOK-184 experiment runs for every file it depends on, and not for
 		assert.equal(select([path], policy, manifests).experiment_184, true, path);
 	assert.equal(select(null, policy, manifests).experiment_184, true);
 
-	// Its own job lints, type-checks and reproduces it; an experiments-only change needs no other job.
+	// Its own job lints, type-checks and reproduces it. An experiments-only change needs no other
+	// job than the three experiments.
 	const only = select([`${directory}/reproduce.ts`], policy, manifests);
 	assert.deepEqual(only.selected, ["experiments"]);
 	assert.equal(only.paths, "experiments");
 	const selectedGroups = Object.keys(policy.groups).filter((group) => only[group]);
-	assert.deepEqual(selectedGroups, ["experiment_184"]);
+	assert.deepEqual(selectedGroups, ["experiment_184", "experiment_206", "experiment_230"]);
 
 	// Every Sharing change selects sharing-testkit as a dependent. Only its own files count here.
 	for (const path of [
@@ -593,7 +594,7 @@ test("the ROLEBOOK-184 experiment runs for every file it depends on, and not for
 	);
 	const job = workflow.slice(
 		workflow.indexOf("\n  experiment-184:\n"),
-		workflow.indexOf("\n  verify:\n"),
+		workflow.indexOf("\n  # Applies the unpublished ROLEBOOK-206 patch"),
 	);
 	assert.match(job, /\n {4}if: \$\{\{ needs\.affected\.outputs\.experiment_184 == 'true' \}\}\n/);
 	assert.match(job, /oxlint --deny-warnings --report-unused-disable-directives experiments\n/);
@@ -624,6 +625,80 @@ test("typed policy acceptance fixtures select the core tests and the format chec
 		assert.equal(scope.g6, true, path);
 		assert.ok(scope.paths.split(" ").includes("verification"), path);
 	}
+});
+
+test("the ROLEBOOK-206 experiment runs on PostgreSQL for every file its patch touches", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const patch = readFileSync("experiments/rolebook-206/prepared-catalog.patch", "utf8");
+	const patched = [...patch.matchAll(/^diff --git a\/(\S+) b\/\S+$/gm)].map((match) => match[1]);
+	assert.ok(patched.includes("packages/query-postgres/src/catalog.ts"));
+	for (const path of [...patched, "experiments/rolebook-206/reproduce.ts", "src/index.ts"])
+		assert.equal(select([path], policy, manifests).experiment_206, true, path);
+	assert.equal(select(null, policy, manifests).experiment_206, true);
+	for (const path of ["packages/sharing/src/index.ts", "docs/MAINTAINING.md"])
+		assert.equal(select([path], policy, manifests).experiment_206, false, path);
+
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	assert.match(
+		workflow,
+		/\n {6}experiment_206: \$\{\{ steps\.scope\.outputs\.experiment_206 \}\}\n/,
+	);
+	const job = workflow.slice(
+		workflow.indexOf("\n  experiment-206:\n"),
+		workflow.indexOf("\n  # Checks the committed ROLEBOOK-230 records"),
+	);
+	assert.match(job, /\n {4}if: \$\{\{ needs\.affected\.outputs\.experiment_206 == 'true' \}\}\n/);
+	assert.match(job, /\n {8}image: postgres:18-alpine@sha256:/);
+	assert.match(job, /run: bun experiments\/rolebook-206\/reproduce\.ts$/);
+	const gate = workflow.slice(workflow.indexOf("\n  ci-ok:\n"));
+	assert.match(gate, /\n {4}- experiment-206\n/);
+});
+
+test("the ROLEBOOK-230 experiment runs on PostgreSQL for every file its patch touches", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const patch = readFileSync("experiments/rolebook-230/catalog-access.patch", "utf8");
+	const patched = [...patch.matchAll(/^diff --git a\/(\S+) b\/\S+$/gm)].map((match) => match[1]);
+	assert.ok(patched.includes("packages/query-postgres/src/catalog.ts"));
+	for (const path of [
+		...patched,
+		"experiments/rolebook-230/reproduce.ts",
+		"experiments/rolebook-230/plan.ts",
+		"experiments/rolebook-230/README.md",
+		"experiments/rolebook-230/evidence.ts",
+		"experiments/rolebook-230/evidence.test.ts",
+		"experiments/rolebook-230/evidence.json",
+		"experiments/rolebook-230/evidence.log",
+		"experiments/rolebook-230/profile.json",
+		"experiments/rolebook-230/profile.log",
+		"experiments/rolebook-206/prepared-catalog.patch",
+		"src/index.ts",
+	])
+		assert.equal(select([path], policy, manifests).experiment_230, true, path);
+	assert.equal(select(null, policy, manifests).experiment_230, true);
+	for (const path of ["packages/sharing/src/index.ts", "docs/MAINTAINING.md"])
+		assert.equal(select([path], policy, manifests).experiment_230, false, path);
+
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	assert.match(
+		workflow,
+		/\n {6}experiment_230: \$\{\{ steps\.scope\.outputs\.experiment_230 \}\}\n/,
+	);
+	const job = workflow.slice(
+		workflow.indexOf("\n  experiment-230:\n"),
+		workflow.indexOf("\n  verify:\n"),
+	);
+	assert.match(job, /\n {4}if: \$\{\{ needs\.affected\.outputs\.experiment_230 == 'true' \}\}\n/);
+	assert.match(job, /\n {8}image: postgres:18-alpine@sha256:/);
+	assert.match(job, /run: bun experiments\/rolebook-230\/reproduce\.ts$/);
+	assert.match(job, /ROLEBOOK_POSTGRES_MAINTENANCE_URL=postgresql:\/\/rolebook_bootstrap:/);
+	const gate = workflow.slice(workflow.indexOf("\n  ci-ok:\n"));
+	assert.match(gate, /\n {4}- experiment-230\n/);
 });
 
 test("decision-service image, probe and conformance corpus changes select the container check", () => {
