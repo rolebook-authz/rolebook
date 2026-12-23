@@ -2,6 +2,7 @@ import { z } from "zod";
 import { DESIRED_STATE_TTL_MS, MUTATION_TTL_MS, READ_TTL_MS } from "./constants.js";
 import {
 	AccessView,
+	AuditEvent,
 	Change,
 	ChangePreview,
 	Counter,
@@ -40,6 +41,19 @@ const GovernanceStatus = z.enum([
 	"UNAVAILABLE",
 	"UNKNOWN_REQUEST",
 ]);
+/**
+ * A sealed `audit.list` cursor. It carries a time, a resource ID and a stored event ID of up to 256
+ * characters, which outgrows the 1,024 characters the other sealed cursors get. The request and
+ * result share this schema, so any returned cursor is valid in a subsequent request and can be
+ * canonically signed. It must be well-formed Unicode, because the canonical encoding refuses to
+ * sign half of a surrogate pair.
+ */
+const AuditCursor = z
+	.string()
+	.min(1)
+	.max(2048)
+	.refine((value) => value.isWellFormed(), "Must be well-formed Unicode");
+const AuditEvents = z.array(AuditEvent).max(100);
 export const commandSchemas = {
 	"directory.listCustomers": { params: z.strictObject(paging), result: page(Customer) },
 	"directory.getCustomer": {
@@ -168,6 +182,37 @@ export const commandSchemas = {
 			nextCursor: z.string().nullable(),
 		}),
 	},
+	// Read-only: one page of Sharing audit events, read from the application's own database, for one
+	// tenant and one resource type in the half-open range `from <= occurredAt < to`. The order is by
+	// time, then resource ID, then event ID. The cursor is the connector's own sealed string. An
+	// omitted `order` or `limit` parses to its default, while the signature covers the parameters as
+	// sent. No command field is trusted to authorize the read: `authorizationId` is a reference the
+	// application's own check receives. `exhausted` decides `nextCursor`: the last page has none, and
+	// every other page has one, even when it holds no event.
+	"audit.list": {
+		params: z.strictObject({
+			...tenant,
+			resourceType: OpaqueId,
+			range: z.strictObject({ from: Timestamp, to: Timestamp }),
+			order: z.enum(["desc", "asc"]).default("desc"),
+			resourceId: OpaqueId.optional(),
+			authorizationId: OpaqueId.optional(),
+			cursor: AuditCursor.optional(),
+			limit: z.number().int().min(1).max(100).default(100),
+		}),
+		result: z.discriminatedUnion("exhausted", [
+			z.strictObject({
+				events: AuditEvents,
+				nextCursor: z.null(),
+				exhausted: z.literal(true),
+			}),
+			z.strictObject({
+				events: AuditEvents,
+				nextCursor: AuditCursor,
+				exhausted: z.literal(false),
+			}),
+		]),
+	},
 	"command.lookup": {
 		params: z.strictObject({
 			...tenant,
@@ -206,6 +251,11 @@ export const commandSchemas = {
 } as const;
 export type CommandName = keyof typeof commandSchemas;
 export const CommandName = z.enum(Object.keys(commandSchemas) as [CommandName, ...CommandName[]]);
+/**
+ * A command's parameters after parsing, with defaults filled in. A received frame holds them as they
+ * were sent, so a handler parses `frame.params` with `commandSchemas[name].params`; a cast to this
+ * type would claim defaults that are not there.
+ */
 export type CommandParams<N extends CommandName> = z.infer<(typeof commandSchemas)[N]["params"]>;
 export type CommandResult<N extends CommandName> = z.infer<(typeof commandSchemas)[N]["result"]>;
 
@@ -228,6 +278,7 @@ export const COMMAND_TTL_MS: Readonly<Record<CommandName, number>> = Object.free
 	"tenantRoles.usage": READ_TTL_MS,
 	"governance.listRequests": READ_TTL_MS,
 	"delegation.listGrants": READ_TTL_MS,
+	"audit.list": READ_TTL_MS,
 	"command.lookup": READ_TTL_MS,
 	"sharing.execute": MUTATION_TTL_MS,
 	"policy.activate": DESIRED_STATE_TTL_MS,
@@ -241,8 +292,34 @@ export function commandTtlMs(name: CommandName): number {
 	return ttl;
 }
 /**
- * The command context is required to enforce the invitation-only result field, and that a
- * `guardrails.activate` success names the set that was asked for.
+ * Refuse a page that does not answer its request. The messages are fixed, because an event or a
+ * cursor may hold another tenant's data. A move's `fromTenantId` and `toTenantId`, the range and the
+ * order are not compared.
+ */
+function assertAuditPage(params: unknown, page: CommandResult<"audit.list">): void {
+	const request = commandSchemas["audit.list"].params.safeParse(params);
+	// Without its request a page cannot be checked, so it is refused rather than returned unchecked.
+	if (!request.success) throw new Error("Audit result without an audit.list request");
+	const { tenantId, resourceType, resourceId, cursor, limit } = request.data;
+	if (page.events.length > limit) throw new Error("Audit page larger than the requested limit");
+	// The same cursor again would have a console ask for this page forever.
+	if (!page.exhausted && page.nextCursor === cursor)
+		throw new Error("Audit page repeats the requested cursor");
+	for (const event of page.events)
+		if (
+			event.tenantId !== tenantId ||
+			event.resourceType !== resourceType ||
+			(resourceId !== undefined && event.resourceId !== resourceId)
+		)
+			throw new Error("Audit event outside the requested scope");
+}
+/**
+ * The command context is required to enforce the invitation-only result field, that a
+ * `guardrails.activate` success names the set that was asked for, and that an `audit.list` page
+ * answers its request. Such a page has no more events than the requested `limit`, does not repeat
+ * the requested `cursor`, and has only events of the requested tenant and resource type, and of the
+ * requested resource when `resourceId` is set. Otherwise the whole page is refused, as it is when
+ * `params` are not `audit.list` parameters.
  */
 export function parseCommandResult<N extends CommandName>(
 	name: N,
@@ -268,5 +345,6 @@ export function parseCommandResult<N extends CommandName>(
 		(result.number !== params.number || result.hash !== params.hash)
 	)
 		throw new Error("Guardrails result for another set");
+	if (name === "audit.list") assertAuditPage(params, result as CommandResult<"audit.list">);
 	return result as CommandResult<N>;
 }
