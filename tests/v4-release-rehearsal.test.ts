@@ -42,6 +42,8 @@ const direct: Target = {
 const throughQueue: Target = { ...direct, mode: "queue", hold: true };
 const pair = `record:${sha}:${tip}`;
 const group = "f0".repeat(20);
+const goodTree = "d0".repeat(20);
+const otherTree = "d1".repeat(20);
 const pkg = "@rolebook/core";
 const version = "1.1.0";
 const plan = {
@@ -125,7 +127,7 @@ type QueueEntry = {
 	baseCommit: { oid: string } | null;
 	headCommit: { oid: string; tree: { oid: string }; parents: { nodes: { oid: string }[] } } | null;
 };
-const groupCommit = (oid = group, tree = "tree", parents = [sha, tip]) => ({
+const groupCommit = (oid = group, tree = goodTree, parents = [sha, tip]) => ({
 	oid,
 	tree: { oid: tree },
 	parents: { nodes: parents.map((parent) => ({ oid: parent })) },
@@ -232,15 +234,27 @@ class Rehearsal {
 		}
 		const pr = this.pulls.get(repo);
 		const on = this.queues.has(repo);
-		const own = repo === core && this.entry ? [{ id: this.entry.id, url: String(pr?.url) }] : [];
-		const others = this.others.map((url, n) => ({ id: `MQE_other_${n}`, url }));
-		const nodes = [...own, ...others].map(({ id, url }) => ({
+		const own =
+			repo === core && this.entry
+				? [{ id: this.entry.id, position: this.entry.position, url: String(pr?.url) }]
+				: [];
+		const others = this.others.map((url, n) => ({
+			id: `MQE_other_${n}`,
+			position: n + 1 + (this.entry && this.entry.position <= n + 1 ? 1 : 0),
+			url,
+		}));
+		const nodes = [...own, ...others].map(({ id, position, url }) => ({
 			id,
+			position,
 			pullRequest: { id: "PR", url },
 		}));
+		const totalCount = Math.max(
+			nodes.length,
+			repo === core && this.entry ? this.entry.position : 0,
+		);
 		const read = {
 			nameWithOwner: repo,
-			mergeQueue: on ? { entries: { totalCount: nodes.length, nodes } } : null,
+			mergeQueue: on ? { entries: { totalCount, nodes } } : null,
 			...(wantPull && {
 				pullRequest: {
 					id: `PR_${repo}`,
@@ -586,10 +600,10 @@ class Rehearsal {
 				return (this.parents.get(next.slice(0, -2)) ?? "").split(" ")[1] ?? "";
 			if (verb === "rev-parse") {
 				if (next === "HEAD") return this.heads.get(`commit:${repo}`) ?? this.heads.get(repo) ?? sha;
-				if (next.startsWith(merged) && this.fault === "merge-tree") return "different";
+				if (next.startsWith(merged) && this.fault === "merge-tree") return otherTree;
 				const tree = this.trees.get(next.replace(/\^\{tree\}$/, ""));
 				if (tree) return tree;
-				return this.fault === "tree" ? "different" : "tree";
+				return this.fault === "tree" ? otherTree : goodTree;
 			}
 			if (verb === "commit") {
 				this.heads.set(`parent:${repo}`, this.heads.get(`commit:${repo}`) ?? sha);
@@ -605,7 +619,7 @@ class Rehearsal {
 			const parents = verb === "show" && this.parents.get(args.at(-1) ?? "");
 			if (parents) return parents;
 			if (verb === "show") return this.heads.get(`parent:${repo}`) ?? sha;
-			if (verb === "write-tree") return "tree";
+			if (verb === "write-tree") return goodTree;
 			if (verb === "restore") source(dir);
 			if (verb === "tag") this.tags.set(`refs/tags/${third}`, args[3] ?? "");
 			if (verb === "ls-remote") {
@@ -1381,7 +1395,7 @@ test("a pin PR keeps its base through review, and a hand merge on a moved main r
 
 	// A hand merge onto the moved main brings in other content.
 	const hand = "3".repeat(40);
-	host.trees.set(hand, "other");
+	host.trees.set(hand, otherTree);
 	host.pulls.set(website, {
 		...host.pulls.get(website),
 		state: "MERGED",
@@ -2702,6 +2716,7 @@ test("a contradictory or incomplete answer is read again for a minute, then refu
 		reviewDecision: undefined,
 		mergeStateStatus: undefined,
 		mergeCommit: {},
+		headRefOid: sha.slice(0, 12),
 	}))
 		cases.push([
 			(read) => ({ ...read, pullRequest: { ...read.pullRequest, [key]: value } }),
@@ -2727,24 +2742,62 @@ test("a contradictory or incomplete answer is read again for a minute, then refu
 	for (const entries of [
 		{ totalCount: 0, nodes: [] },
 		{ totalCount: 1, nodes: [null] },
-		{ totalCount: 1, nodes: [{ id: "MQE_1", pullRequest: null }] },
-		{ totalCount: 1, nodes: [{ id: "MQE_1", pullRequest: { url: follower } }] },
-		{ totalCount: 1, nodes: [{ id: "MQE_2", pullRequest }] },
+		{ totalCount: 1, nodes: [{ id: "MQE_1", position: 1, pullRequest: null }] },
+		{ totalCount: 1, nodes: [{ id: "MQE_1", position: 1, pullRequest: { url: follower } }] },
+		{ totalCount: 1, nodes: [{ id: "MQE_2", position: 1, pullRequest }] },
+		{ totalCount: 1, nodes: [{ id: "MQE_1", pullRequest }] },
 		// More entries exist, but the first position is always listed.
-		{ totalCount: 2, nodes: [{ id: "MQE_2", pullRequest: { url: follower } }] },
+		{ totalCount: 2, nodes: [{ id: "MQE_2", position: 1, pullRequest: { url: follower } }] },
 	])
 		cases.push([listed(entries), /merge queue entries disagree/]);
+	cases.push([
+		(read) => ({
+			...listed({ totalCount: 1, nodes: [{ id: "MQE_1", position: 1, pullRequest }] })(read),
+			pullRequest: {
+				...read.pullRequest,
+				mergeQueueEntry: { ...read.pullRequest.mergeQueueEntry, position: 2 },
+			},
+		}),
+		/merge queue entries disagree/,
+	]);
+	cases.push([
+		(read) => ({
+			...listed({ totalCount: 1, nodes: [{ id: "MQE_1", position: 2, pullRequest }] })(read),
+			pullRequest: {
+				...read.pullRequest,
+				mergeQueueEntry: { ...read.pullRequest.mergeQueueEntry, position: 2 },
+			},
+		}),
+		/merge queue entries disagree/,
+	]);
 	for (const delta of [
 		{ id: undefined },
 		{ position: null },
+		{ position: 0 },
+		{ position: -1 },
 		{ enqueuedAt: null },
 		{ baseCommit: undefined },
+		{ baseCommit: { oid: sha.slice(0, 12) } },
 		{ headCommit: undefined },
 		{ headCommit: { ...groupCommit(), tree: null } },
+		{ headCommit: { ...groupCommit(), tree: { oid: goodTree.slice(0, 12) } } },
 		{ headCommit: { ...groupCommit(), parents: null } },
 		{ headCommit: { ...groupCommit(), parents: { nodes: [{ oid: sha }, {}] } } },
 		{ headCommit: { ...groupCommit(), parents: { nodes: [{ oid: sha }, null] } } },
 		{ headCommit: { ...groupCommit(), parents: { nodes: [{ oid: "" }, { oid: tip }] } } },
+		{
+			headCommit: {
+				...groupCommit(),
+				parents: { nodes: [{ oid: sha.slice(0, 12) }, { oid: tip }] },
+			},
+		},
+		{ headCommit: { ...groupCommit(), parents: { nodes: [{ oid: "   " }, { oid: tip }] } } },
+		{
+			headCommit: {
+				...groupCommit(),
+				parents: { nodes: [{ oid: sha.toUpperCase() }, { oid: tip }] },
+			},
+		},
 		{ enqueuedAt: "" },
 		{ state: undefined },
 	])
@@ -2780,23 +2833,36 @@ test("a contradictory or incomplete answer is read again for a minute, then refu
 	expect(await live(target, 1)).toMatchObject({ mode: "queue" });
 	// Only the first five entries are listed. One behind them is not a contradiction, but one missing
 	// from a shorter list is.
-	const behind = (count: number, total: number) => (read: any) => ({
-		...listed({
-			totalCount: total,
-			nodes: Array.from({ length: count }, (_, n) => ({
-				id: `MQE_other_${n}`,
-				pullRequest: { url: follower },
-			})),
-		})(read),
-		pullRequest: {
-			...read.pullRequest,
-			mergeQueueEntry: { ...read.pullRequest.mergeQueueEntry, position: total },
-		},
-	});
+	const behind =
+		(count: number, total: number, position = total, first?: Record<string, unknown>) =>
+		(read: any) => ({
+			...listed({
+				totalCount: total,
+				nodes: Array.from({ length: count }, (_, n) =>
+					n === 0 && first
+						? first
+						: {
+								id: `MQE_other_${n}`,
+								position: n + 1,
+								pullRequest: { url: follower },
+							},
+				),
+			})(read),
+			pullRequest: {
+				...read.pullRequest,
+				mergeQueueEntry: { ...read.pullRequest.mergeQueueEntry, position },
+			},
+		});
 	host.respond = behind(5, 6);
 	expect(await live(target, 1)).toMatchObject({ mode: "queue" });
-	for (const total of [2, 6]) {
-		host.respond = behind(1, total);
+	for (const respond of [
+		behind(1, 2),
+		behind(1, 6),
+		behind(5, 6, 9),
+		behind(5, 6, 5),
+		behind(5, 6, 6, { id: "MQE_1", position: 1, pullRequest: null }),
+	]) {
+		host.respond = respond;
 		await expect(live(target, 1)).rejects.toThrow(/merge queue entries disagree/);
 	}
 	// Without the rules, a queue entry on a branch without a queue is still a contradiction.
@@ -3247,10 +3313,10 @@ test("an entry that would land something else is removed once", async () => {
 	const wrong: [Partial<QueueEntry>, RegExp][] = [
 		[{ position: 2 }, /it is at position 2/],
 		[{ baseCommit: { oid: outside } }, /it builds on 7{40}/],
-		[{ headCommit: groupCommit(outside, "tree", [outside, tip]) }, /other parents/],
-		[{ headCommit: groupCommit(outside, "tree", [sha]) }, /other parents/],
-		[{ headCommit: groupCommit(outside, "tree", [sha, tip, outside]) }, /other parents/],
-		[{ headCommit: groupCommit(outside, "different") }, /other content/],
+		[{ headCommit: groupCommit(outside, goodTree, [outside, tip]) }, /other parents/],
+		[{ headCommit: groupCommit(outside, goodTree, [sha]) }, /other parents/],
+		[{ headCommit: groupCommit(outside, goodTree, [sha, tip, outside]) }, /other parents/],
+		[{ headCommit: groupCommit(outside, otherTree) }, /other content/],
 	];
 	for (const [delta, why] of wrong) {
 		await expect(submitRecord(() => change(delta))).rejects.toThrow(
@@ -3265,7 +3331,7 @@ test("an entry that would land something else is removed once", async () => {
 			host.beforeRead = (n) => {
 				if (n === 4 && host.entry) host.entry.headCommit = groupCommit("1f".repeat(20));
 				if (n === 6 && host.entry) host.entry.headCommit = null;
-				if (n === 8 && host.entry) host.entry.headCommit = groupCommit("2f".repeat(20), "other");
+				if (n === 8 && host.entry) host.entry.headCommit = groupCommit("2f".repeat(20), otherTree);
 			};
 		}),
 	).rejects.toThrow(/2f2f.* has other content/);
@@ -3298,6 +3364,76 @@ test("an incomplete queue commit is never a reason to remove the entry", async (
 		}),
 	).toBe(merged);
 	expect(dequeues()).toBe(0);
+	// Contradictory positions and malformed parent OIDs are re-read, never dequeued.
+	for (const bad of [
+		(read: any) => ({
+			...read,
+			mergeQueue: {
+				entries: {
+					totalCount: 2,
+					nodes: [
+						{ id: "MQE_1", position: 1, pullRequest: { id: "PR", url: recordUrl } },
+						{ id: "MQE_other_0", position: 2, pullRequest: { id: "PR", url: follower } },
+					],
+				},
+			},
+			pullRequest: {
+				...read.pullRequest,
+				mergeQueueEntry: { ...read.pullRequest.mergeQueueEntry, position: 2 },
+			},
+		}),
+		(read: any) => ({
+			...read,
+			mergeQueue: {
+				entries: {
+					totalCount: 6,
+					nodes: Array.from({ length: 5 }, (_, i) => ({
+						id: `MQE_other_${i}`,
+						position: i + 1,
+						pullRequest: { id: "PR", url: follower },
+					})),
+				},
+			},
+			pullRequest: {
+				...read.pullRequest,
+				mergeQueueEntry: { ...read.pullRequest.mergeQueueEntry, position: 9 },
+			},
+		}),
+		(read: any) => ({
+			...read,
+			pullRequest: {
+				...read.pullRequest,
+				mergeQueueEntry: {
+					...read.pullRequest.mergeQueueEntry,
+					headCommit: {
+						...groupCommit(outside),
+						parents: { nodes: [{ oid: sha.slice(0, 12) }, { oid: tip }] },
+					},
+				},
+			},
+		}),
+		(read: any) => ({
+			...read,
+			pullRequest: {
+				...read.pullRequest,
+				mergeQueueEntry: {
+					...read.pullRequest.mergeQueueEntry,
+					headCommit: {
+						...groupCommit(outside),
+						parents: { nodes: [{ oid: "   " }, { oid: tip }] },
+					},
+				},
+			},
+		}),
+	]) {
+		expect(
+			await submitRecord(() => {
+				host.builds = 6;
+				host.respond = (read, n) => (n === 3 ? bad(read) : read);
+			}),
+		).toBe(merged);
+		expect(dequeues()).toBe(0);
+	}
 });
 
 test("a removal is reported only once GitHub confirms it", async () => {
@@ -3315,6 +3451,40 @@ test("a removal is reported only once GitHub confirms it", async () => {
 		).rejects.toThrow(now);
 		expect(dequeues()).toBe(1);
 	}
+	// A failed dequeue stays unconfirmed while the entry ID remains listed with pullRequest: null.
+	await expect(
+		submitRecord(() => {
+			jump();
+			let failed = false;
+			host.onDequeue = () => {
+				failed = true;
+				throw cmdErr({ status: 1, stderr: "gh: Forbidden (HTTP 403)" });
+			};
+			host.respond = (read) =>
+				failed
+					? {
+							...read,
+							mergeQueue: {
+								entries: {
+									totalCount: 1,
+									nodes: [{ id: "MQE_1", position: 1, pullRequest: null }],
+								},
+							},
+							pullRequest: {
+								...read.pullRequest,
+								isInMergeQueue: false,
+								mergeQueueEntry: null,
+								timelineItems: {
+									nodes: [
+										{ createdAt: new Date(host.time + 1000).toISOString(), reason: "manual" },
+									],
+								},
+							},
+						}
+					: read;
+		}),
+	).rejects.toThrow(now);
+	expect(dequeues()).toBe(1);
 	// The answer was lost, but the entry is gone.
 	await expect(
 		submitRecord(() => {

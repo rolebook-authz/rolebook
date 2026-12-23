@@ -8,8 +8,11 @@ export const website = `${core}-website`;
 export const inventoryPath = ".github/ci/release-inventory.json";
 export const installPath = "docs/site/installation.mdx";
 
+export const isSha = (value: unknown): value is string =>
+	typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
+
 export function requireSha(value: string) {
-	if (!/^[0-9a-f]{40}$/.test(value)) throw new Error("Expected a full lowercase commit SHA");
+	if (!isSha(value)) throw new Error("Expected a full lowercase commit SHA");
 	return value;
 }
 

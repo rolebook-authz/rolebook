@@ -18,7 +18,7 @@ import {
 	scan,
 	system,
 } from "./io";
-import { core, inventoryPath, requireSha, website } from "./policy";
+import { core, inventoryPath, isSha, requireSha, website } from "./policy";
 
 const second = 1000;
 const minute = 60 * second;
@@ -267,7 +267,7 @@ type QueueRead = {
 	mergeQueue: {
 		entries: {
 			totalCount: number;
-			nodes: ({ id: string; pullRequest: { url: string } | null } | null)[];
+			nodes: ({ id: string; position: number; pullRequest: { url: string } | null } | null)[];
 		};
 	} | null;
 	pullRequest?: QueuePull | null;
@@ -305,10 +305,11 @@ function queue(repo: string, number?: number, deadline?: number) {
 const isText = (value: unknown): value is string => typeof value === "string" && value !== "";
 const isTime = (value: unknown): value is string =>
 	isText(value) && !Number.isNaN(Date.parse(value));
-const isOid = (commit: Commit | null | undefined) => isText(commit?.oid);
+const isOid = (commit: Commit | null | undefined) => isSha(commit?.oid);
 const isEntry = (entry: Entry) =>
 	isText(entry.id) &&
 	Number.isInteger(entry.position) &&
+	entry.position >= 1 &&
 	isText(entry.state) &&
 	isTime(entry.enqueuedAt) &&
 	(entry.baseCommit === null || isOid(entry.baseCommit)) &&
@@ -319,15 +320,8 @@ const isEntry = (entry: Entry) =>
 			entry.headCommit.parents.nodes.every(isOid)));
 // The fields that identify a pull request and its review, whatever its state.
 const isPull = (pr: QueuePull) =>
-	[
-		pr.id,
-		pr.url,
-		pr.title,
-		pr.headRefOid,
-		pr.headRefName,
-		pr.baseRefName,
-		pr.mergeStateStatus,
-	].every(isText) &&
+	[pr.id, pr.url, pr.title, pr.headRefName, pr.baseRefName, pr.mergeStateStatus].every(isText) &&
+	isSha(pr.headRefOid) &&
 	typeof pr.body === "string" &&
 	typeof pr.isDraft === "boolean" &&
 	(pr.reviewDecision === null || typeof pr.reviewDecision === "string") &&
@@ -377,13 +371,16 @@ function unclear(
 	if (entry && !entries) return "the pull request is queued without a merge queue";
 	if (!entry || !entries) return undefined;
 	const own = entries.nodes.find((n) => n?.pullRequest?.url === pr.url);
+	const byId = entries.nodes.find((n) => n?.id === entry.id);
+	const listed = own != null && own === byId && own.position === entry.position;
 	// Only an entry behind a full page of others can be missing from the list.
 	const beyond =
 		!own &&
+		!byId &&
 		entries.nodes.length === listedEntries &&
 		entries.totalCount > listedEntries &&
 		entry.position > listedEntries;
-	return own?.id === entry.id || beyond
+	return entry.position <= entries.totalCount && (listed || beyond)
 		? undefined
 		: "the pull request and the merge queue entries disagree";
 }
@@ -734,7 +731,7 @@ async function enqueue(p: Proposal, pr: QueuePull) {
 		cause = error;
 	}
 	const clock = system.now() + queueTime;
-	const outcome = await reconcile(p, since, { cause });
+	const outcome = await reconcile(p, since, { cause, entryId: submitted });
 	return "queued" in outcome ? watch(p, outcome.queued, submitted, clock) : finish(p, outcome);
 }
 
@@ -742,14 +739,24 @@ type Outcome = { merged: string } | { removed: string } | { queued: Live };
 // What one read proves about the record, or undefined. `since` is GitHub's time of the current
 // entry, or of the last removal before it. A missing entry alone proves nothing, and GitHub records
 // a removal with the reason `merged` shortly before the merge itself.
-function outcomeOf({ url }: Proposal, now: Live, since?: string): Outcome | undefined {
+function outcomeOf(
+	{ url }: Proposal,
+	now: Live,
+	since?: string,
+	entryId?: string,
+): Outcome | undefined {
 	const pr = now.read.pullRequest;
 	if (pr?.state === "CLOSED")
 		throw new Error(`${url} was closed without merging. Keep the hold and review it.`);
 	if (pr?.state === "MERGED") return pr.mergeCommit ? { merged: pr.mergeCommit.oid } : undefined;
 	if (pr?.mergeQueueEntry) return { queued: now };
-	// The queue still lists it, so it has not left.
-	if (now.read.mergeQueue?.entries.nodes.some((n) => n?.pullRequest?.url === url)) return undefined;
+	// The queue still lists the entry or pull request, so it has not left.
+	if (
+		now.read.mergeQueue?.entries.nodes.some(
+			(n) => n?.pullRequest?.url === url || (entryId !== undefined && n?.id === entryId),
+		)
+	)
+		return undefined;
 	const event = pr?.timelineItems.nodes[0];
 	return event &&
 		event.reason !== "merged" &&
@@ -763,7 +770,12 @@ function outcomeOf({ url }: Proposal, now: Live, since?: string): Outcome | unde
 async function reconcile(
 	p: Proposal,
 	since: string | undefined,
-	options: { first?: Live; cause?: unknown; leaving?: boolean } = {},
+	options: {
+		first?: Live;
+		cause?: unknown;
+		leaving?: boolean;
+		entryId?: string | undefined;
+	} = {},
 ): Promise<Outcome> {
 	const { repo } = p.target;
 	const clock = system.now() + minute;
@@ -781,7 +793,7 @@ async function reconcile(
 		if (now) {
 			const pr = identify(p, now.read);
 			if (pr.state === "OPEN" && !pr.mergeQueueEntry) assertUnarmed(p, pr, true);
-			const outcome = outcomeOf(p, now, since);
+			const outcome = outcomeOf(p, now, since, options.entryId);
 			if (outcome && !(options.leaving && "queued" in outcome)) return outcome;
 		}
 		now = undefined;
@@ -821,7 +833,7 @@ async function remove(p: Proposal, id: string, entry: Entry, why: string) {
 	} catch (error) {
 		cause = error;
 	}
-	const outcome = await reconcile(p, entry.enqueuedAt, { cause, leaving: true });
+	const outcome = await reconcile(p, entry.enqueuedAt, { cause, leaving: true, entryId: entry.id });
 	if ("merged" in outcome) return landed(p, outcome.merged);
 	throw new Error(
 		`Removed ${p.url} from the merge queue: ${why}. Keep the hold, fix the cause and resume.`,
@@ -860,7 +872,10 @@ async function watch(
 		const pr = identify(p, now.read);
 		const entry = pr.mergeQueueEntry;
 		if (pr.state !== "OPEN" || !entry) {
-			const outcome = await reconcile(p, pinned?.enqueuedAt, { first: now });
+			const outcome = await reconcile(p, pinned?.enqueuedAt, {
+				first: now,
+				entryId: pinned?.id ?? submitted,
+			});
 			if (!("queued" in outcome)) return finish(p, outcome);
 			now = outcome.queued;
 			continue;
@@ -876,7 +891,7 @@ async function watch(
 				if (blocked?.moved) {
 					// The record itself may have moved `main` since it was read.
 					const cause = new Error(blocked.reason);
-					const outcome = await reconcile(p, entry.enqueuedAt, { cause });
+					const outcome = await reconcile(p, entry.enqueuedAt, { cause, entryId: entry.id });
 					if (!("queued" in outcome)) return finish(p, outcome);
 				}
 				if (blocked)

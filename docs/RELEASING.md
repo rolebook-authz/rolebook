@@ -260,8 +260,10 @@ GitHub CLI rate-limit responses fail immediately without short retries so the ma
 for the reset window and run `resume`. After `gh pr merge` succeeds, the command confirms the merged
 state by polling read-only for up to three minutes. After a transient transport error or an ambiguous
 server error, it polls for up to 60 seconds. It never submits a second merge, and stops if the pull
-request was queued or set to auto-merge instead. After `enqueuePullRequest` or `dequeuePullRequest`,
-whatever GitHub answered, it reads the outcome for up to 60 seconds and never submits again. A record
+request was queued or set to auto-merge instead. A definite `enqueuePullRequest` refusal stops
+immediately without polling. After `enqueuePullRequest` succeeds or returns an ambiguous error or
+cut-off response, or after `dequeuePullRequest` returns any answer or error, it reads the outcome
+for up to 60 seconds and never submits again. A record
 that is queued by then is followed as described above. A rate limit ends these reads at once. If the
 outcome is still unclear, the record may still merge: keep the hold, wait for the limit to reset if
 there was one, and run `resume`. The final `verified.json` baseline is replaced atomically only after
