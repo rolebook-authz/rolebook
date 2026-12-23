@@ -12,6 +12,7 @@ import {
 	type AuditReadPosition,
 	type AuditReadRequest,
 	isSharingAuditReadError,
+	isUnsupportedAuditStore,
 	type SharingAuditReader,
 	sharingAuditReader,
 } from "@rolebook/sharing/internal/transaction-runtime";
@@ -25,6 +26,7 @@ import {
 	auditContractRow,
 	auditReaderContract,
 } from "../../sharing-testkit/runner/audit-reader.js";
+import { refusalWithOlderSharing } from "../../sharing-testkit/runner/older-sharing.js";
 import { createBunSqliteQueryExecutor } from "../src/bun-query.js";
 import { createBunSqliteExecutor } from "../src/bun.js";
 import {
@@ -49,10 +51,16 @@ const ORDERS = ["asc", "desc"] as const;
 
 type Executor = ParameterizedSqliteExecutor & { close(): unknown };
 
-const EXECUTORS: readonly { readonly name: string; open(file: string): Executor }[] = [
+const EXECUTORS: readonly {
+	readonly name: string;
+	/** Whether it opens a UTF-8 database only. */
+	readonly utf8Only?: boolean;
+	open(file: string): Executor;
+}[] = [
 	{ name: "createBunSqliteExecutor(path)", open: (file) => createBunSqliteExecutor(file) },
 	{
 		name: "createBunSqliteQueryExecutor",
+		utf8Only: true,
 		open: (filename) => createBunSqliteQueryExecutor({ filename }),
 	},
 	{
@@ -199,6 +207,14 @@ function readerThrough(
 	return sharingAuditReader(adapter) as SharingAuditReader;
 }
 
+/** The refusal, marked as an unsupported store only when the database said that it is UTF-16. */
+function expectRefusal(caught: unknown, marked = true): void {
+	expect(caught).toEqual(new Error("The Sharing audit reader requires a UTF-8 SQLite database"));
+	expect((caught as Error).name).toBe("Error");
+	expect(isSharingAuditReadError(caught)).toBe(false);
+	expect(isUnsupportedAuditStore(caught)).toBe(marked);
+}
+
 /** Every rejection must reach the caller as it is, after one attempt. */
 async function checkRejections(
 	open: (reject: () => Promise<never>) => ParameterizedSqliteExecutor,
@@ -225,7 +241,7 @@ async function checkRejections(
 	}
 }
 
-for (const { name, open } of EXECUTORS)
+for (const { name, open, utf8Only = false } of EXECUTORS)
 	describe(`the audit reader through ${name}`, () => {
 		let world: World;
 		beforeAll(async () => {
@@ -282,6 +298,42 @@ for (const { name, open } of EXECUTORS)
 				expect(isSharingAuditReadError(caught) && caught.code).toBe("INVALID_AUDIT_ROW");
 			}
 		});
+
+		if (utf8Only)
+			test("a UTF-16 database is refused by the executor, without the mark", async () => {
+				const directory = temporaryDirectory();
+				const file = join(directory.path, "app.db");
+				const created = new Database(file, { create: true });
+				created.exec(
+					"PRAGMA encoding = 'UTF-16le'; CREATE TABLE fixed (id); PRAGMA journal_mode = WAL",
+				);
+				created.close();
+				const executor = open(file);
+				try {
+					const caught = await readerThrough(executor)
+						.read(request())
+						.catch((error: unknown) => error);
+					// The reader's own check never runs.
+					expect(caught).toMatchObject({ code: "QUERY_CONFIGURATION_INVALID" });
+					expect(isUnsupportedAuditStore(caught)).toBe(false);
+				} finally {
+					await executor.close();
+					directory.dispose();
+				}
+			});
+		else
+			for (const encoding of ["UTF-16le", "UTF-16be"])
+				test(`a ${encoding} database is refused, because its byte order is not the port's`, async () => {
+					const other = await openWorld(open, encoding);
+					try {
+						expect(
+							(await other.executor.query("SELECT encoding FROM pragma_encoding")).rows,
+						).toEqual([{ encoding }]);
+						expectRefusal(await other.reader.read(request()).catch((error: unknown) => error));
+					} finally {
+						await other.close();
+					}
+				});
 
 		test("a rejected statement rolls back and reaches the caller unchanged, whatever it is", async () => {
 			const { executor } = world;
@@ -412,17 +464,60 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 		}
 	});
 
-	test("a UTF-16 database is refused, because its byte order is not the port's", async () => {
+	test("an answer that names no encoding is refused without the mark", async () => {
+		const read = (rows: readonly unknown[]) => {
+			const query = async () => ({ rows, rowCount: rows.length });
+			const executor = {
+				query,
+				transaction: (_: unknown, run: (tx: unknown) => unknown) => run({ query }),
+			};
+			return readerThrough(executor as never)
+				.read(request())
+				.catch((error: unknown) => error);
+		};
+		const [little, big] = ["UTF-16le", "UTF-16be"].map((encoding) => ({ encoding }));
+		for (const rows of [[little], [big]]) expectRefusal(await read(rows));
+		for (const rows of [
+			[],
+			[{}],
+			...[null, undefined, "", "UTF-16", "utf-16le", "UTF-16le\n", 16, ["UTF-16le"]].map(
+				(encoding) => [{ encoding }],
+			),
+			[little, big],
+			[little, little],
+			[little, { encoding: "UTF-8" }],
+		])
+			expectRefusal(await read(rows), false);
+	});
+
+	test("an executor that wraps what its transaction throws loses the mark", async () => {
 		const other = await openWorld(undefined, "UTF-16le");
 		try {
-			const caught = await other.reader.read(request()).catch((error: unknown) => error);
-			expect(caught).toEqual(
-				new Error("The Sharing audit reader requires a UTF-8 SQLite database"),
-			);
-			expect(isSharingAuditReadError(caught)).toBe(false);
+			const { executor } = other;
+			const wrapping = readerThrough({
+				query: (sql, values) => executor.query(sql, values),
+				transaction: (options, operation) =>
+					executor.transaction(options, operation).catch((cause: unknown) => {
+						throw new Error("The transaction failed", { cause });
+					}),
+			});
+			const caught = await wrapping.read(request()).catch((error: unknown) => error);
+			expect(isUnsupportedAuditStore(caught)).toBe(false);
+			expectRefusal((caught as Error).cause);
 		} finally {
 			await other.close();
 		}
+	});
+
+	test("an older Sharing without the mark gets the same refusal, unmarked", () => {
+		expect(
+			refusalWithOlderSharing(new URL("./audit-reader-older-sharing.ts", import.meta.url)),
+		).toEqual({
+			mark: "undefined",
+			name: "Error",
+			message: "The Sharing audit reader requires a UTF-8 SQLite database",
+			marked: false,
+		});
 	});
 
 	test("a value that is not whole hex of UTF-8 text fails the page", async () => {

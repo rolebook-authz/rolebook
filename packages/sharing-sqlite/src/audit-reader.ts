@@ -41,6 +41,21 @@ const KEY = ["occurred_at", "resource_id COLLATE BINARY", "event_id COLLATE BINA
 const BOUND_ID = "CAST(substr(CAST(? AS BLOB), 2) AS TEXT)";
 const boundId = (id: string) => `x${id}`;
 
+/** What `PRAGMA encoding` answers for a database that is not UTF-8. */
+const OTHER_ENCODINGS: readonly unknown[] = ["UTF-16le", "UTF-16be"];
+
+/**
+ * The refusal of a database that does not say it is UTF-8. Only one that says it is UTF-16 is marked
+ * as an unsupported store. Any other answer confirms nothing about the database. An older
+ * `@rolebook/sharing` peer has no mark.
+ */
+function refusal(rows: readonly SqlRow[]): Error {
+	const error = new Error("The Sharing audit reader requires a UTF-8 SQLite database");
+	const confirmed = rows.length === 1 && OTHER_ENCODINGS.includes(rows[0]?.encoding);
+	const { unsupportedAuditStore } = sharingRuntime as Partial<typeof sharingRuntime>;
+	return confirmed && unsupportedAuditStore ? unsupportedAuditStore(error) : error;
+}
+
 /** The first stored millisecond at or after an instant given with six fractional digits. */
 const ceilMilliseconds = (instant: string) =>
 	Date.parse(`${instant.slice(0, 23)}Z`) + (instant.slice(23, 26) === "000" ? 0 : 1);
@@ -113,8 +128,7 @@ LIMIT ?`;
 	return context.sql.transaction({ behavior: "deferred" }, async (transaction) => {
 		const encoding = await transaction.query<SqlRow>("SELECT encoding FROM pragma_encoding");
 		// BINARY compares the stored bytes, which only in UTF-8 are in the order the port promises.
-		if (encoding.rows[0]?.encoding !== "UTF-8")
-			throw new Error("The Sharing audit reader requires a UTF-8 SQLite database");
+		if (encoding.rows[0]?.encoding !== "UTF-8") throw refusal(encoding.rows);
 		return (await transaction.query<SqlRow>(statement, parameters)).rows.map(storedRow);
 	});
 }

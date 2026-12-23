@@ -11,6 +11,7 @@ import {
 	type AuditReadPosition,
 	type AuditReadRequest,
 	isSharingAuditReadError,
+	isUnsupportedAuditStore,
 	type SharingAuditReader,
 	sharingAuditReader,
 } from "@rolebook/sharing/internal/transaction-runtime";
@@ -29,6 +30,7 @@ import {
 	auditContractRow,
 	auditReaderContract,
 } from "../../sharing-testkit/runner/audit-reader.js";
+import { refusalWithOlderSharing } from "../../sharing-testkit/runner/older-sharing.js";
 import {
 	applyPostgresMigrations,
 	asSerializablePostgresTransaction,
@@ -73,8 +75,11 @@ const REFUSED = [
 	{ encoding: "SQL_ASCII", stored: ["c3a9", "e9"], reads: "\u00e9", one: false },
 ] as const;
 
-/** The refusal is one fixed message, with nothing of the database, a row or the request beside it. */
-function expectRefusal(caught: unknown): void {
+/**
+ * The refusal is one fixed message, with nothing of the database, a row or the request beside it.
+ * It is marked as an unsupported store only when the database said that it has another encoding.
+ */
+function expectRefusal(caught: unknown, marked = true): void {
 	expect(caught).toBeInstanceOf(Error);
 	const { name, message, cause } = caught as Error;
 	expect({ name, message, cause, own: Object.keys(caught as Error) }).toEqual({
@@ -84,6 +89,7 @@ function expectRefusal(caught: unknown): void {
 		own: [],
 	});
 	expect(isSharingAuditReadError(caught)).toBe(false);
+	expect(isUnsupportedAuditStore(caught)).toBe(marked);
 }
 
 interface Database {
@@ -1140,17 +1146,55 @@ describe("the audit reader on PostgreSQL", () => {
 		expect((await answering(empty).read(request())).rows).toEqual([]);
 		for (const rows of [
 			[],
-			[{ ...empty, encoding: "SQL_ASCII" }],
 			[{ ...empty, encoding: null }],
 			[{ stored: null }],
-			[answer({ encoding: "EUC_JP" })],
 			[answer({}), answer({ encoding: undefined })],
+			// No name of an encoding.
+			...["", "utf8", "UTF-8", "SQL_ASCII\n", " LATIN1", 6, true, ["SQL_ASCII"]].map((encoding) => [
+				{ ...empty, encoding },
+			]),
+			// In another encoding the statement answers with one row, and no audit row in it.
+			[answer({ encoding: "EUC_JP" })],
+			[{ encoding: "EUC_JP" }],
+			[answer({}), answer({ encoding: "EUC_JP" })],
+			[
+				{ ...empty, encoding: "EUC_JP" },
+				{ ...empty, encoding: "EUC_JP" },
+			],
+			[{ ...empty, encoding: "EUC_JP" }, empty],
 		] as SqlRow[][])
 			expectRefusal(
 				await answering(...rows)
 					.read(request())
 					.catch((error: unknown) => error),
+				false,
 			);
+	});
+
+	test("the answer of a database in another encoding marks the refusal, through each executor", async () => {
+		for (const { encoding } of REFUSED) {
+			const rows = [{ encoding, stored: null, occurredAt: null }];
+			const query = async () => ({ rows, rowCount: 1 });
+			const client = { query, release: () => undefined };
+			const unsafe = async () => rows;
+			for (const reader of [
+				answering(...rows),
+				readerThrough(createPgExecutor({ connect: async () => client } as never)),
+				readerThrough(createPostgresJsExecutor({ unsafe, begin: unsafe, array: unsafe } as never)),
+			])
+				expectRefusal(await reader.read(request()).catch((error: unknown) => error));
+		}
+	});
+
+	test("an older Sharing without the mark gets the same refusal, unmarked", () => {
+		expect(
+			refusalWithOlderSharing(new URL("./audit-reader-older-sharing.ts", import.meta.url)),
+		).toEqual({
+			mark: "undefined",
+			name: "Error",
+			message: "The Sharing audit reader requires a UTF-8 PostgreSQL database",
+			marked: false,
+		});
 	});
 
 	test("a rejection of the driver reaches the caller unchanged, whatever it is", async () => {

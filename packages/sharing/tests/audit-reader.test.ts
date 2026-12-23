@@ -12,10 +12,12 @@ import {
 	getStaticTransactionRuntime,
 	getVersionedTransactionRuntime,
 	isSharingAuditReadError,
+	isUnsupportedAuditStore,
 	registerSharingAuditReader,
 	SharingAuditReadError,
 	sharingAuditReader,
 	type StoredAuditRow,
+	unsupportedAuditStore,
 } from "../src/internal/transaction-runtime.js";
 import { contractPolicy, createPolicyLab, invitationKey } from "./policy-harness.js";
 
@@ -640,6 +642,63 @@ describe("what a scan throws or rejects with", () => {
 		for (const value of [undefined, null, "text", 1, Symbol("s"), () => undefined])
 			expect(isSharingAuditReadError(value)).toBe(false);
 		expect(isSharingAuditReadError(genuine) && genuine instanceof SharingAuditReadError).toBe(true);
+	});
+
+	test("keeps the mark of an unsupported store, which only the marked error itself has", async () => {
+		const message = "The store is not UTF-8";
+		for (const how of ways) {
+			const error = new Error(message);
+			expect(unsupportedAuditStore(error)).toBe(error);
+			const { reason } = await received(error, how);
+			expect(Object.is(reason, error)).toBe(true);
+			expect(isUnsupportedAuditStore(reason)).toBe(true);
+			expect(isSharingAuditReadError(reason)).toBe(false);
+			// The mark is no property, so nothing that prints or copies the error shows it.
+			expect(Reflect.ownKeys(error)).toEqual(Reflect.ownKeys(new Error(message)));
+			for (const other of [
+				new Error(message),
+				// What an executor or a wrapper makes of it is another error.
+				new Error(message, { cause: error }),
+				Object.assign(new Error(message), error),
+				Object.create(error),
+				new Proxy(error, {}),
+			]) {
+				const { reason: unmarked } = await received(other, how);
+				expect(Object.is(unmarked, other)).toBe(true);
+				expect(isUnsupportedAuditStore(unmarked)).toBe(false);
+			}
+		}
+	});
+
+	test("can be asked for that mark whatever it is, without running its code", () => {
+		const traps: string[] = [];
+		const throwing = new Proxy(
+			unsupportedAuditStore(new Error("marked")),
+			new Proxy(
+				{},
+				{
+					get(_, trap) {
+						traps.push(String(trap));
+						throw new Error("sentinel");
+					},
+				},
+			),
+		);
+		const { proxy: revoked, revoke } = Proxy.revocable({}, {});
+		revoke();
+		const values = [
+			throwing,
+			revoked,
+			"text",
+			Symbol("s"),
+			Symbol.for("s"),
+			undefined,
+			null,
+			1,
+			{},
+		];
+		expect(values.map((value) => isUnsupportedAuditStore(value))).toEqual(values.map(() => false));
+		expect(traps).toEqual([]);
 	});
 
 	test("does not include what surrounds the call", async () => {

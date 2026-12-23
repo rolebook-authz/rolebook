@@ -38,6 +38,26 @@ const TEXT_COLUMNS = [
  */
 const UTF8_DATABASE = "current_setting('server_encoding') = 'UTF8'";
 
+/** How PostgreSQL spells the name of a server encoding: `SQL_ASCII`, `EUC_JP`, `WIN1252`. */
+const ENCODING_NAME = /^[A-Z][A-Z0-9_]*$/;
+
+/**
+ * The refusal of an answer that does not say UTF-8 in every row. Only the exact answer of a database
+ * in another encoding, which is its name and no audit row, is marked as an unsupported store. Any
+ * other answer confirms nothing about the database. An older `@rolebook/sharing` peer has no mark.
+ */
+function refusal(rows: readonly SqlRow[]): Error {
+	const error = new Error("The Sharing audit reader requires a UTF-8 PostgreSQL database");
+	const [row] = rows;
+	const confirmed =
+		rows.length === 1 &&
+		row?.stored === null &&
+		typeof row.encoding === "string" &&
+		ENCODING_NAME.test(row.encoding);
+	const { unsupportedAuditStore } = sharingRuntime as Partial<typeof sharingRuntime>;
+	return confirmed && unsupportedAuditStore ? unsupportedAuditStore(error) : error;
+}
+
 /** The stored bytes of a value. In a UTF-8 database this converts nothing. */
 const storedBytes = (column: string) => `convert_to(${column}::text, 'UTF8')`;
 
@@ -165,8 +185,7 @@ LEFT JOIN (
 ORDER BY ${ordered(PAGE_KEY)}`,
 		parameters,
 	);
-	if (rows.length === 0 || rows.some((row) => row.encoding !== "UTF8"))
-		throw new Error("The Sharing audit reader requires a UTF-8 PostgreSQL database");
+	if (rows.length === 0 || rows.some((row) => row.encoding !== "UTF8")) throw refusal(rows);
 	return rows.length === 1 && rows[0]?.stored === null ? [] : rows.map(storedRow);
 }
 
