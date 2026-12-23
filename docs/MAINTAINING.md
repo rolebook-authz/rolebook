@@ -51,6 +51,24 @@ Use Bun 1.4.3 across the repository root and workspaces.
 `bun run verify` is the short local check: the Bun version check, `verify:core`, and
 `verify:workspaces`.
 
+`bun run check` lints with [oxlint](https://oxc.rs/docs/guide/usage/linter) (`.oxlintrc.json`) and
+checks formatting and import order with [oxfmt](https://oxc.rs/docs/guide/usage/formatter)
+(`.oxfmtrc.json`). `bun run check:fix` formats and applies the safe lint fixes. Markdown, YAML,
+TOML and `.astro` files are not formatted. Editor integrations are listed at
+https://oxc.rs/docs/guide/usage/linter/editors (VS Code: `oxc.oxc-vscode`).
+
+The root `bunfig.toml` and every workspace's `bunfig.toml` set `env = false`, so Bun does not load
+`.env` or `.env.local` files into scripts or tests, whether run from the repository root or a workspace.
+`tests/v4-workspace-config.test.ts` checks each workspace. Pass variables
+such as `ROLEBOOK_POSTGRES_TEST_URL` through the shell
+environment, as CI does.
+
+Run the sharing memory-adapter coverage check on its own with the following command.
+
+```bash
+bun run --cwd packages/sharing test:coverage
+```
+
 ### Clone to green
 
 The manual full CI run (`.github/workflows/full-ci.yml`, which calls `ci.yml` with `full: true`)
@@ -101,8 +119,9 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   `rolebook_contract` (NOCREATEDB NOCREATEROLE) may not create. Their fixture setup alone connects
   with `ROLEBOOK_POSTGRES_SETUP_URL`, as the `rolebook_fixture_setup` role (CREATEDB CREATEROLE,
   not a superuser) that `.github/scripts/provision-postgres.sh` provisions and `ci.yml` and
-  `better-auth-compat.yml` pass; every assertion still runs as `rolebook_contract`, and no other
-  suite reads the variable. Without it, setup uses the test URL, which works only when that role is a superuser. With
+  `better-auth-compat.yml` pass; every assertion still runs as `rolebook_contract`. The only other
+  readers of the variable are the unpublished ROLEBOOK-206 and ROLEBOOK-230 experiments, whose
+  changed-session-role tests connect with it to create the alternative role. Without it, setup uses the test URL, which works only when that role is a superuser. With
   `ROLEBOOK_REQUIRE_POSTGRES=1` each suite fails at load when setup lacks CREATEDB or CREATEROLE or
   the server lacks citext.
 - `verify:packages` refuses an npm other than the pinned 10.9.9 in
@@ -132,7 +151,7 @@ Pull requests run a subset that `.github/ci/affected.mjs` selects from the chang
 | Anything under `.github/` not listed below, known or not | everything |
 | `src/**`, root manifests, lockfiles, `tsconfig.json`, `tsconfig.build.json`, lint and format configuration, and any path no rule names | the root core checks, every JavaScript workspace, docs and the native SDKs |
 | A workspace, such as `packages/offline/**` | that workspace, its dependents, packed exports and installed runtimes. `@rolebook/sharing-postgres` also runs the root core checks and the sharded workspace jobs |
-| `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside `examples/sharing-hono-sqlite`, `examples/http/**`, and ancestor native configs | the root core checks only |
+| `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside `examples/sharing-hono-sqlite`, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
 | `governance` in `affected.json`: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/secret_scanning.yml` | no code checks |
 | `docs/**` and `README.md` | the docs checks |
 | `.changeset/*.md` | no code checks. `Check changesets` runs on every pull request and validates planned releases against `package.json` peers, `skills/manifest.json`, `packages/cli` init recipes, and `query-postgres` Core peer requirements |
@@ -147,7 +166,8 @@ reads it), and to `governance` only when no test reads it.
 `tests/rolebook-baseline/` is core-only too. Pull requests lint it and type-check its TypeScript,
 but `test:coverage` runs only `tests/v4-*.test.ts`; the baseline suites and `matrix.test.ts` run in
 the manual full CI run, as before. Run `bun test tests/rolebook-baseline/matrix.test.ts` yourself
-after changing the matrix merge test.
+after changing the matrix merge test. The exception is `precedence.json`, which the
+`packages/query-testkit` tests read: changing it runs everything an unnamed path does.
 
 The Rust and Go SDK jobs cache dependencies and build output with `actions/cache`. GitHub saves a
 pull request's cache to that pull request's merge ref (isolated from other pull requests), while
@@ -191,6 +211,75 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
   `--selection-file`, installs the packed tarballs and runs the runtime fixtures. See
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).
 - `bun run lint:workflows` runs the pinned, hash-checked actionlint over `.github/workflows`.
+- `bun verification/authoring/operator-omissions.ts` checks the operator list behind
+  `introspectAuthoring` by editing it in disposable copies. The source type check rejects an unknown
+  entry and names every operator it does not count. An operator counts only when it has a fixed,
+  exactly typed entry in every tuple type the compiler infers for the list:
+  - An entry widened to a union such as `ValueOperator`, an entry typed `any` and a spread of unknown
+    length count for no operator.
+  - Two separated spreads of unknown length merge everything between them into one rest element, so
+    the compiler reports the entries between them as missing even though they are present. It fails
+    closed.
+  - A conditional spread makes the list a union of tuples. It compiles when every branch contains the
+    operator, and an operator absent from any branch is missing.
+  - A spread asserted as `never` makes the whole list `never`, so every operator is missing. The
+    compiler cannot see a `never` in one branch of a conditional spread, as in
+    `...(condition ? (["equals"] as const) : ([] as never))`, because it reduces `T | never` to `T`
+    first. Only the script's own rule below covers that form.
+
+  The assignment that uses the list, `OFFERED_OPERATORS satisfies … as …`, needs both parts. The
+  assertion makes a list typed `never` fail, because `never` is assignable to every type,
+  including the error type. An assertion may also narrow a type, so on its own it would accept an
+  entry that is not a `ValueOperator`. `satisfies` rejects such an entry even if the list's own
+  `satisfies` is removed.
+
+  The type check accepts a swapped or repeated entry; the introspector tests catch those.
+  Independently of the compiler, the script refuses every spread and anything else that is not a
+  double-quoted operator, such as an assertion or a comment.
+  `tests/v4-authoring-operator-omissions.test.ts` checks that refusal. After adding a
+  `ValueOperator`, update the handwritten lists in the script and in
+  `tests/v4-authoring-introspector.test.ts`.
+
+### Decision algebra proof
+
+[`verification/decision`](../verification/decision/README.md) proves the logic Core uses to combine
+condition results and rules, with a pinned Z3 that no package depends on. Its README states the claim
+and what it leaves out. After changing how `src/internal/conditions.ts` or `src/internal/runtime.ts`
+combines results, run:
+
+```bash
+export ROLEBOOK_Z3="$(sh verification/decision/provision.sh "${TMPDIR:-/tmp}/rolebook-z3")"
+bun test verification/decision/run.test.ts
+bun verification/decision/run.ts
+bun test tests/v4-decision-proof.test.ts
+```
+
+The **Verify decision algebra** job runs `run.test.ts` and `run.ts` on every pull request and full CI run. It
+needs a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails unless it succeeds.
+
+### Unpublished experiments
+
+Experimental code without a production caller does not ship in a package. It lives under
+`experiments/` as a patch with a reproducer that applies it to a temporary copy of the checkout.
+
+- `bun experiments/rolebook-184/reproduce.ts` checks the ROLEBOOK-184 derived fact experiment, and that
+  no published pack contains it. CI runs it in its own job when Core, the shared testkit or the
+  experiment changes. Its patch only adds files, but a pull request that changes the internal modules
+  they import may have to
+  [update the patch](../experiments/rolebook-184/README.md#when-main-changes-something-the-patch-uses).
+- `bun experiments/rolebook-206/reproduce.ts` checks the ROLEBOOK-206 prepared catalog statement on a
+  disposable PostgreSQL 18, with the three URLs above. CI runs it in its own job when query-postgres, a package
+  it builds on, or the experiment changes. A pull request that changes the lines its patch changes in
+  query-postgres's `src/catalog.ts` or `src/lease.ts` must
+  [regenerate the patch](../experiments/rolebook-206/README.md#when-main-changes-a-patched-file).
+- `bun experiments/rolebook-230/reproduce.ts` checks the ROLEBOOK-230 catalog SQL on a disposable PostgreSQL 18.
+  It needs the three URLs above and `ROLEBOOK_POSTGRES_MAINTENANCE_URL`, a superuser that vacuums and analyzes
+  the system catalogs. CI runs it in its own job for the same changes as ROLEBOOK-206. The
+  [same rule](../experiments/rolebook-230/README.md#when-main-changes-a-patched-file) applies to its patch, which
+  changes those two files, the package's `bunfig.toml`, and two test files that the ROLEBOOK-206 patch
+  adds: `catalog-prepared-checkpoint.ts` and `catalog-prepared-harness.ts`. It first checks the committed profile and
+  comparison against their fixed rules and digests. `bun experiments/rolebook-230/evidence.ts` runs only
+  that check, without a database.
 
 ### Better Auth compatibility matrix
 

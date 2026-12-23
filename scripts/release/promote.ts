@@ -13,6 +13,16 @@ import { publishRelease, type ReleasePlan } from "../../.github/scripts/npm-publ
 import { loadReleasePlan, prepareRelease } from "../../.github/scripts/release-plan";
 import { audit, baseline, checkOutput, docsDigest } from "./audit";
 import {
+	assertStableVersions,
+	checkpointFile,
+	completeWave,
+	runLink,
+	scanRelease,
+	type WaveRelease,
+	waveRelease,
+	waveTag,
+} from "./github";
+import {
 	apiGet,
 	apiGetRaw,
 	gh,
@@ -386,6 +396,7 @@ async function start(
 			"Pending npm changes. Promote a documentation-only revision without pending releases.",
 		);
 	if (kind === "publish" && !plan.releases.length) throw new Error("No package release planned");
+	assertStableVersions(plan.releases);
 	if (plan.releases.some((r) => r.type === "major") && !major)
 		throw new Error("Review migration guidance and explicitly pass --major");
 	const snapshot: Snapshot = {
@@ -439,6 +450,17 @@ async function start(
 		const prepared = await planner.prepareRelease(dir, out);
 		if (digest(prepared) !== snapshot.digest) throw new Error("Plan changed");
 		scan(dir, readFileSync(join(out, "release.patch"), "utf8"), "surface");
+		// Render the GitHub Release before dispatch, while its changesets can still be corrected.
+		scanRelease(
+			dir,
+			await waveRelease(dir, {
+				plan: prepared,
+				date: new Date().toISOString().slice(0, 10),
+				sha,
+				releaseRecord: sha,
+				runUrl: runLink("1"),
+			}),
+		);
 		await planner.publishRelease({ releaseDir: out, expectedSha: sha, dryRun: true });
 		testInstall(tmp, out, sha);
 		applyRecord(dir, out, new Date().toISOString().slice(0, 10));
@@ -518,6 +540,14 @@ export async function main(args: string[]) {
 		assertReviewed(sha);
 		const dir = clone(tmp, core, sha);
 		git(dir, "merge-base", "--is-ancestor", sha, "origin/main");
+		const checkpoint = join(state, checkpointFile);
+		if (cmd === "resume" && existsSync(checkpoint)) {
+			// Packages, skills and site are already verified. Newer commits no longer matter.
+			const { run: saved } = read<Snapshot>(file);
+			if (option && option !== saved) throw new Error("Expected the original run ID");
+			completeWave(dir, checkpoint, sha);
+			return;
+		}
 		run(dir, ["bun", "ci"]);
 		const save = () => persist(file, snapshot);
 		const snapshot =
@@ -544,6 +574,7 @@ export async function main(args: string[]) {
 		if (snapshot.kind === "docs" && option)
 			throw new Error("A documentation promotion has no workflow run ID");
 		let record = sha;
+		let wave: WaveRelease | undefined;
 		if (snapshot.kind === "publish") {
 			if (!snapshot.run && cmd === "resume") {
 				const id = option ?? lookupRun(sha);
@@ -573,7 +604,16 @@ export async function main(args: string[]) {
 					snapshot.run
 				}) and update the [installation table](docs/site/installation.mdx).`,
 			);
-			tag(dir, core, `npm-${date}-${sha.slice(0, 12)}`, sha, record);
+			// Resume can move `record` to a newer main commit. The release keeps this one.
+			const releaseRecord = record;
+			tag(dir, core, waveTag(date, sha), sha, releaseRecord);
+			wave = await waveRelease(dir, {
+				plan: read<ReleasePlan>(join(artifacts, "release-plan.json")),
+				date,
+				sha,
+				releaseRecord,
+				runUrl: runLink(snapshot.run),
+			});
 			git(dir, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".");
 			git(dir, "checkout", "--quiet", "--detach", record);
 		}
@@ -601,7 +641,9 @@ export async function main(args: string[]) {
 		}
 		const bundle = await promoteSkills(tmp, dir, snapshot, save);
 		await promoteSite(tmp, dir, snapshot, record, bundle, save);
+		if (wave) persist(checkpoint, wave);
 		console.log("Promotion verified", record, bundle);
+		if (wave) completeWave(dir, checkpoint, sha);
 	} finally {
 		rmSync(lock, { recursive: true, force: true });
 		if (tmp) rmSync(tmp, { recursive: true, force: true });

@@ -24,6 +24,8 @@ connector or a console.
   `parseCommandResult`): the parameters and result of each command.
 - **Guardrails** (`GuardrailsDocument`, `guardrails.activate`, the `guardrails` capability): see
   [Guardrails](#guardrails).
+- **Audit reads** (`audit.list`, `AuditEvent`, the `audit.read` capability): see
+  [Audit reads](#audit-reads).
 - **Canonical encoding** (`canonicalJson`, `payloadHash`): RFC 8785 JSON over the frame without its
   `sig` field.
 - **Signing** (`generateSigningKeyPair`, `signEnvelope`, `verifyEnvelope`, `keyIdFor`): Ed25519 over
@@ -110,6 +112,109 @@ These additions keep protocol version 1, and every frame is still a strict schem
   on advertised connector capabilities, and verify Console releases against both the oldest
   supported and latest published `@rolebook/connector` versions using
   `@rolebook/connector-protocol/testing`.
+
+## Audit reads
+
+A connector that can read the application's Sharing audit history on request advertises the
+`audit.read` capability. The console then asks for one page at a time with `audit.list`, a signed
+read with `seq` 0 and a window of at most `READ_TTL_MS`. It is separate from `audit.outbox`, which
+pushes `audit.batch` frames. `@rolebook/connector` does not advertise `audit.read` yet and answers
+`audit.list` with `UNSUPPORTED_COMMAND`.
+
+`commandId` must be null. An `audit.list` frame with any other `commandId` is malformed, and a
+connector closes the connection with 4400 (`BAD_FRAME`). The other reads send null by convention, and
+their frames still parse with an ID. `UnsignedEnvelope` does not apply this check, so a console should
+parse its signed, outgoing frame with `Command` before it sends it.
+
+### Parameters
+
+| Field | Meaning |
+| --- | --- |
+| `tenantId`, `resourceType` | Required. One tenant and one resource type per request |
+| `range` | Required `{ from, to }`, RFC 3339 timestamps with `Z` or an offset and any sub-second precision. An event is in range when `from <= occurredAt < to` |
+| `order` | `"desc"` (newest first, the default) or `"asc"`, by time, then resource ID, then event ID |
+| `resourceId` | Optional. Only this resource's events. It is the only filter |
+| `authorizationId` | Optional. A reference for the application's own authorization check. It grants nothing by itself |
+| `cursor` | Optional. The `nextCursor` of an earlier page, unchanged, with the same other parameters. 1 to 2,048 Unicode code points, well-formed. Left out of the first request |
+| `limit` | 1 to 100, 100 when left out |
+
+The signature covers the parameters as sent. `order` and `limit` get their defaults when a connector
+parses them with `commandSchemas["audit.list"].params`, so use the parsed values, not the frame's.
+`CommandParams` is the parsed type: parse `frame.params`, do not cast it.
+
+The bounds are compared with `occurredAt` as instants, keeping all the sub-second digits: not as
+strings, because offsets differ, and not as millisecond dates, which drop microseconds. The schema
+does not compare `from` with `to` and sets no longest range. A connector answers a range it does not
+accept with `INVALID_PARAMS`.
+
+IDs are 1 to 128 Unicode code points on the wire. Sharing counts UTF-16 units, so an ID with
+characters outside the Basic Multilingual Plane can parse here and still be too long for Sharing. The
+connector enforces the stricter bound: a `resourceId` filter over it answers `INVALID_PARAMS`, and a
+stored row over it fails the page.
+
+### Result
+
+A success is exactly `{ events, nextCursor, exhausted }`, without counts, in one of two forms:
+
+| `exhausted` | `nextCursor` |
+| --- | --- |
+| `true`: this is the last page | `null` |
+| `false`: ask again | A string of 1 to 2,048 Unicode code points, well-formed, that only the connector can read |
+
+Any other combination does not parse. A connector may stop early, so a page with fewer than `limit`
+events, or none, is the last one only when `exhausted` is `true`. Each page gives the cursor for the
+next request:
+
+```jsonc
+// First request: no cursor
+{ "events": [/* … */], "nextCursor": "c2VhbGVkLTE", "exhausted": false }
+// Second request: "cursor": "c2VhbGVkLTE"
+{ "events": [], "nextCursor": "c2VhbGVkLTI", "exhausted": false }
+// Third request: "cursor": "c2VhbGVkLTI"
+{ "events": [/* … */], "nextCursor": null, "exhausted": true }
+```
+
+`parseCommandResult` checks a page against the parameters of its request and refuses the whole page
+when:
+
+- it has more events than the requested `limit`;
+- it is not the last page and its `nextCursor` is the requested `cursor`, which would have a console
+  ask for the same page forever;
+- an event has another `tenantId` or `resourceType` than the request, or another `resourceId` when the
+  request has one;
+- the parameters passed to it are not those of an `audit.list` request.
+
+IDs are compared as exact strings, so a connector returns them exactly as requested. The range, the
+order and a move's `fromTenantId` and `toTenantId` are not compared. The cursor check does not prove
+progress: two different sealed strings can name the same position, so a connector must still make sure
+that every `nextCursor` is past the position it was asked to continue from.
+
+A `resource.moved` event that names a tenant that is not enabled, in `fromTenantId` or `toTenantId`,
+is withheld whole. The result gives no count of withheld events, and the cursor advances past them.
+
+A page of 100 events can be larger than a frame, because a timestamp may have any number of
+fractional digits. The schema does not bound the size of a page in bytes. The connector enforces a
+separate page budget of 512 KiB, which comes with its `audit.list` handler in a later pull request.
+
+An `AuditEvent` has `id`, `tenantId`, `resourceType`, `resourceId`, `actor`, `action` and
+`occurredAt`, and, where the action has them, `subject`, `invitationId`, `fromTenantId` and
+`toTenantId`. `action` is any of the 11 Sharing audit actions. `id` is the ID
+`accessChangeDeliveryId()` in `@rolebook/sharing` gives (`evt_` and 32 lowercase hex digits), the same
+one an access-change webhook carries. The schema checks only that format, not that the ID was computed
+that way. It refuses every other field, so an event has no field for idempotency keys, invitation
+tokens, email recipients, stored event IDs or incarnation and lineage data.
+
+### Compatibility
+
+These additions keep protocol version 1 and add no frame and no `hello` or `hello.ok` field.
+
+- Deploy console support first: an older console refuses a hello with a capability it does not know.
+- A console sends `audit.list` only to a connector that advertised `audit.read`. A connector built
+  before this release does not know the command and closes the connection with 4400 (`BAD_FRAME`).
+- The parameters, the result and the event are strict. A filter, parameter or event field added
+  later is refused by a peer that predates it, and an unknown parameter closes the connection rather
+  than answering an error. Such an addition is a compatibility event and needs its own capability or
+  another way to tell that the peer knows it.
 
 ## Testing (`@rolebook/connector-protocol/testing`)
 

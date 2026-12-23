@@ -531,7 +531,7 @@ describe("results", () => {
 					severity: "error",
 					code: "INCOMPATIBLE_OPERANDS",
 					pointer: `${AT}/operator`,
-					message: "No declared operand types can satisfy this operator.",
+					message: "No declared type of the fact is compatible with this operator and operand.",
 				},
 			],
 			truncated: false,

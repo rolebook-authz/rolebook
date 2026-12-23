@@ -1,0 +1,14 @@
+entity Group;
+entity Workspace;
+entity User in [Group] {
+  approvalLimit?: Long,
+};
+entity Invoice in [Workspace] {
+  amount?: Long,
+  hold?: Bool,
+  category?: String,
+};
+action approve appliesTo {
+  principal: [User],
+  resource: [Invoice],
+};

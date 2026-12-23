@@ -592,7 +592,7 @@ LIMIT ${MAX_CUSTOM_ROLE_RECORDS_PER_TENANT + 1}`,
 				let where = "";
 				if (input.cursor !== undefined) {
 					const cursor = payloadOf("version", input.cursor);
-					values.push(textField(cursor, "createdAt"), admittedDigest(cursor, "digest"));
+					values.push(admittedInstant(cursor, "createdAt"), admittedDigest(cursor, "digest"));
 					where = `WHERE created_at < $1::timestamptz OR (created_at = $1::timestamptz AND digest > $2)`;
 				}
 				values.push(pageLimit(input.limit) + 1);
@@ -996,7 +996,7 @@ WHERE tenant_id = $1 AND resource_type = $2 AND name = $3 AND deleted_at IS NULL
 				}
 				if (input.cursor !== undefined) {
 					const cursor = payloadOf("audit", input.cursor);
-					values.push(textField(cursor, "occurredAt"), admittedAuditId(cursor, "id"));
+					values.push(admittedInstant(cursor, "occurredAt"), admittedAuditId(cursor, "id"));
 					const time = `$${values.length - 1}::timestamptz`;
 					const id = `$${values.length}`;
 					filters.push(`(occurred_at < ${time} OR (occurred_at = ${time} AND event_id < ${id}))`);
@@ -1154,6 +1154,20 @@ function admittedOpaqueId(payload: Record<string, unknown>, key: string): string
 function admittedAuditId(payload: Record<string, unknown>, key: string): string {
 	const value = textField(payload, key);
 	if (!validAuditEventId(value)) {
+		throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
+	}
+	return value;
+}
+
+/**
+ * An instant in the exact form the store issues, `Date.prototype.toISOString()`. Any other text,
+ * six fractional digits included, is refused here: drivers disagree on it (postgres.js drops the
+ * microseconds of a `timestamptz` parameter), so it could silently name another position.
+ */
+function admittedInstant(payload: Record<string, unknown>, key: string): string {
+	const value = textField(payload, key);
+	const instant = new Date(value);
+	if (Number.isNaN(instant.getTime()) || instant.toISOString() !== value) {
 		throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
 	}
 	return value;

@@ -1,0 +1,237 @@
+{
+	"solver": {
+		"version": "5.3.3",
+		"versionText": "Z3 version 5.3.3 - 64 bit - build hashcode 430d19e697e2ec9bad79ff210d41b4a7a5fcfa3e",
+		"release": "https://github.com/Z3Prover/z3/releases/download/z3-5.3.3",
+		"platforms": {
+			"linux-x64": {
+				"archive": "z3-5.3.3-x64-glibc-2.39",
+				"archiveSha256": "d56f60b06f432f33de5810f7f1a384a339131f361e2d54d08ea83eea14326880",
+				"executableSha256": "fcd0ca765d1c0b4eac776f442ec0f10294b9a6416be91fad4e52fa19012c8d01"
+			},
+			"darwin-arm64": {
+				"archive": "z3-5.3.3-arm64-osx-13.3",
+				"archiveSha256": "6957e6c75266d7ca8fa77030e86e83d78624567dcdf34cc11f4192fdc6f93c6b",
+				"executableSha256": "9b3df8db3324ac2de9ebdd2841477366ecad0626656f806c2168ebf2732745a4"
+			}
+		}
+	},
+	"obligations": [
+		{
+			"name": "domain.valid",
+			"file": "domain.valid.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["at", "af", "bt", "bf"]
+		},
+		{
+			"name": "not.table",
+			"file": "not.table.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["ct", "cf"]
+		},
+		{
+			"name": "all.base",
+			"file": "all.base.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["stop", "seen", "ct", "cf"]
+		},
+		{
+			"name": "all.step",
+			"file": "all.step.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["stop", "seen", "ct", "cf"]
+		},
+		{
+			"name": "all.final",
+			"file": "all.final.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["stop", "seen", "ct", "cf"]
+		},
+		{
+			"name": "any.base",
+			"file": "any.base.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["stop", "seen", "ct", "cf"]
+		},
+		{
+			"name": "any.step",
+			"file": "any.step.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["stop", "seen", "ct", "cf"]
+		},
+		{
+			"name": "any.final",
+			"file": "any.final.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["stop", "seen", "ct", "cf"]
+		},
+		{
+			"name": "none.base",
+			"file": "none.base.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["stop", "seen", "ct", "cf"]
+		},
+		{
+			"name": "none.step",
+			"file": "none.step.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["stop", "seen", "ct", "cf"]
+		},
+		{
+			"name": "none.final",
+			"file": "none.final.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["stop", "seen", "ct", "cf"]
+		},
+		{
+			"name": "result.valid",
+			"file": "result.valid.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["stop", "seen", "ct", "cf"]
+		},
+		{
+			"name": "rules.base",
+			"file": "rules.base.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["deny", "allow", "foundDeny", "foundAllow"]
+		},
+		{
+			"name": "rules.step",
+			"file": "rules.step.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["deny", "allow", "isDeny", "vt", "vf"]
+		},
+		{
+			"name": "rules.scan",
+			"file": "rules.scan.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["deny", "allow", "isDeny", "vt", "vf", "foundDeny", "foundAllow"]
+		},
+		{
+			"name": "rules.result-valid",
+			"file": "rules.result-valid.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["deny", "allow", "isDeny", "vt", "vf"]
+		},
+		{
+			"name": "rules.default-deny",
+			"file": "rules.default-deny.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["deny", "allow", "isDeny", "vt", "vf"]
+		},
+		{
+			"name": "rules.unknown-no-grant",
+			"file": "rules.unknown-no-grant.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["deny", "allow", "isDeny", "vt", "vf"]
+		},
+		{
+			"name": "rules.deny-monotone",
+			"file": "rules.deny-monotone.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["deny", "allow", "isDeny", "vt", "vf", "isDeny3", "wt", "wf"]
+		},
+		{
+			"name": "subst.all",
+			"file": "subst.all.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["xt", "xf", "kt", "kf", "st", "sf", "stop", "seen"]
+		},
+		{
+			"name": "subst.any",
+			"file": "subst.any.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["xt", "xf", "kt", "kf", "st", "sf", "stop", "seen"]
+		},
+		{
+			"name": "subst.none",
+			"file": "subst.none.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["xt", "xf", "kt", "kf", "st", "sf", "stop", "seen"]
+		},
+		{
+			"name": "subst.not",
+			"file": "subst.not.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["xt", "xf", "kt", "kf"]
+		},
+		{
+			"name": "subst.rule",
+			"file": "subst.rule.smt2",
+			"kind": "claim",
+			"expect": ["sat", "unsat"],
+			"inputs": ["xt", "xf", "kt", "kf", "st", "sf", "deny", "allow", "isDeny", "isDeny2"]
+		},
+		{
+			"name": "witness.allowed",
+			"file": "witness.allowed.smt2",
+			"kind": "witness",
+			"expect": ["sat"],
+			"inputs": ["d1", "vt", "vf", "d2", "wt", "wf"]
+		},
+		{
+			"name": "witness.explicit-deny",
+			"file": "witness.explicit-deny.smt2",
+			"kind": "witness",
+			"expect": ["sat"],
+			"inputs": ["d1", "vt", "vf", "d2", "wt", "wf"]
+		},
+		{
+			"name": "witness.not-granted",
+			"file": "witness.not-granted.smt2",
+			"kind": "witness",
+			"expect": ["sat"],
+			"inputs": ["d1", "vt", "vf", "d2", "wt", "wf"]
+		},
+		{
+			"name": "control.rup",
+			"file": "control.rup.smt2",
+			"kind": "control",
+			"expect": ["unsat"]
+		},
+		{
+			"name": "mutant.unknown-false",
+			"file": "mutant.unknown-false.smt2",
+			"kind": "mutant",
+			"expect": ["sat"],
+			"inputs": ["stop", "seen", "ct", "cf"]
+		},
+		{
+			"name": "mutant.unknown-allow",
+			"file": "mutant.unknown-allow.smt2",
+			"kind": "mutant",
+			"expect": ["sat"],
+			"inputs": ["deny", "allow", "isDeny", "vt", "vf"]
+		},
+		{
+			"name": "mutant.allow-despite-deny",
+			"file": "mutant.allow-despite-deny.smt2",
+			"kind": "mutant",
+			"expect": ["sat"],
+			"inputs": ["deny", "allow", "isDeny", "vt", "vf"]
+		}
+	]
+}

@@ -316,6 +316,26 @@ describe("guardrails", () => {
 	});
 });
 
+describe("audit reads", () => {
+	test("audit.read is not offered, and audit.list is refused without closing the connection", async () => {
+		const s = await start({ authorizeAdministration: () => true, accessRead: true });
+		expect(s.hello.capabilities).toContain("access.read");
+		expect(s.hello.capabilities).not.toContain("audit.read");
+		await s.cloud.signAndSend("audit.list", {
+			tenantId: TENANT,
+			resourceType: PROJECT.type,
+			range: { from: "2026-01-01T00:00:00Z", to: "2026-02-01T00:00:00Z" },
+			order: "desc",
+			limit: 100,
+		});
+		expect(await s.result()).toMatchObject({
+			ok: false,
+			error: { code: "UNSUPPORTED_COMMAND", retryable: false },
+		});
+		expect(s.events.some((event) => event.type === "frame_rejected")).toBe(false);
+	});
+});
+
 describe("policy source", () => {
 	test("a code-defined policy refuses activation", async () => {
 		const s = await start({ schema: { ...schema, policySource: "code" } });
