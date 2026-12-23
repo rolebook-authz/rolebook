@@ -121,10 +121,11 @@ own Sharing instance, in your database. Your database stays the only place where
   current connection, never on one that was stopped or replaced. If no open connection accepted that
   result, the connector keeps it in memory until that deadline. A redelivery receives it after
   `isTenantEnabled` is asked again and the deadline checked again: a refusal drops the token, a failing
-  check keeps it for a later try. A kept token survives an ordinary reconnect, and also a
-  terminal close, until its deadline, `stop()` or the next `start()` you call: both calls forget every
-  remembered result and token, so a redelivery after them gets the receipt without the token. A change
-  that finishes after `stop()`, or after the connector halted, keeps no token. A redelivery of a
+  check keeps it for a later try. A close by itself does not discard a kept token, but a tenant check
+  still pending at that moment drops it if it refuses access. Otherwise a kept token can be redelivered
+  after an ordinary reconnect, subject to its deadline. `stop()` and the next `start()` you call forget
+  every remembered result and token, so a redelivery after them gets the receipt without the token. A
+  change that finishes after `stop()`, or after the connector halted, keeps no token. A redelivery of a
   committed change after its tenant was disabled answers `TENANT_NOT_ENABLED`, by design.
 - **It answers explain only when you enable inspection.** `access.explain` is advertised only when you
   pass `inspection: true` and your Sharing instance was created with an `inspection` configuration. It

@@ -13,7 +13,7 @@ Keep one connection, and let no old work reach it, when a host callback stops or
 - Sweeping ends when the connector halts. It used to continue until `stop()`.
 - If a connection ends while the tenant of a remembered result is checked again, `clock` is no longer read for that result.
 - An invitation token whose change finished after `stop()` was kept in memory until its deadline. It is now dropped, also when the connector has halted.
-- A `start()` after a terminal close now forgets every remembered result and invitation token of the run before it, as `stop()` does. A token kept before a terminal close stays until its deadline, `stop()` or that `start()`. Ordinary reconnects still deliver a kept token.
+- A `start()` after a terminal close now forgets every remembered result and invitation token of the run before it, as `stop()` does. A close by itself does not discard a kept token. A pending tenant check that refuses access still drops it. Otherwise a kept token can be redelivered after an ordinary reconnect, subject to its deadline.
 
 Some host callbacks can still run after `stop()` or after a connection ended; their answers send nothing on the old connection:
 
