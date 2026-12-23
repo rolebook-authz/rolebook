@@ -60,6 +60,7 @@ const readerUrl = process.env.ROLEBOOK_QUERY_READER_URL?.trim();
 ok(url && readerUrl, "Both PostgreSQL test URLs are required");
 // The session outlives any wait for a quiet host.
 const open = () => new Pool({ connectionString: readerUrl, max: 1, idleTimeoutMillis: 0 });
+const progress = (step: string) => console.error(new Date().toISOString(), step);
 const round = (value: number) => Number(value.toFixed(3));
 async function time(work: () => Promise<unknown>) {
 	const start = performance.now();
@@ -83,6 +84,7 @@ async function quietHost() {
 	if (args.smoke) return [];
 	const deadline = Date.now() + Number(args["wait-minutes"]) * 60_000;
 	const windows: number[] = [];
+	progress("waiting for a quiet host");
 	while (windows.length < 3) {
 		const start = cpuTimes();
 		await Bun.sleep(10_000);
@@ -91,6 +93,7 @@ async function quietHost() {
 		else windows.length = 0;
 		if (Date.now() > deadline) return undefined;
 	}
+	progress(`quiet, idle ${windows.join(" ")}`);
 	return windows;
 }
 
@@ -539,6 +542,7 @@ async function main(schema: string, owner: Pool) {
 		const before = await withClient(pool, statements);
 		const pairs = args.smoke ? 2 : SCREENING;
 		for (const workload of list) {
+			progress(`screening ${workload.name}`);
 			const start = cpuTimes();
 			const samples = await sample(workload, handles, pairs, args.smoke ? 1 : WARMUPS);
 			comparisons.push({
@@ -549,6 +553,7 @@ async function main(schema: string, owner: Pool) {
 			});
 		}
 		const after = await withClient(pool, statements);
+		progress("untimed counters");
 		const work = await counters(schema, pool, list);
 		const preparation = await withClient(pool, async (client) => {
 			strictEqual((await client.query("select pg_backend_pid() pid")).rows[0].pid, pid);

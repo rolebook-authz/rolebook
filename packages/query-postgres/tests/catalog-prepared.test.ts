@@ -185,11 +185,11 @@ test("the comparison accepts, confirms, stops or stays inconclusive by the fixed
 	expect([workStops(0, 0, false), workStops(0, 1, false)]).toEqual([false, true]);
 });
 
-postgres(
-	"both arms drain the same 400 grants with interchangeable cursors and complete totals",
-	async ({ admin, schema }) => {
-		await admin.query(seed());
-		for (const mode of modes) {
+for (const mode of modes)
+	postgres(
+		`${mode}: both arms drain the same 400 grants with interchangeable cursors and totals`,
+		async ({ admin, schema }) => {
+			await admin.query(seed());
 			await session(async (pool) => {
 				const plain = observe(pool);
 				const named = observe(pool, direct);
@@ -249,8 +249,14 @@ postgres(
 					{ name: expect.stringMatching(NAME), from_sql: false },
 				]);
 			});
-		}
-		// A cursor stays bound to its mode in either arm.
+		},
+		"reader",
+	);
+
+postgres(
+	"a cursor stays bound to its mode in either arm",
+	async ({ admin, schema }) => {
+		await admin.query(small);
 		await session(async (pool) => {
 			const database = await register(schema, view(pool, direct), "database");
 			const checked = await register(schema, view(pool, direct), "checked");
