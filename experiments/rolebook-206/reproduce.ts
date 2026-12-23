@@ -9,14 +9,14 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const PATCH = join(import.meta.dir, "prepared-catalog.patch");
 /** Update this together with the patch. A skipped test fails the run. */
-const TESTS = 17;
+const TESTS = 18;
 
 const bench = process.argv[2] === "--bench" ? process.argv.slice(3) : undefined;
 const work = mkdtempSync(join(tmpdir(), "rolebook-206-"));
@@ -35,8 +35,16 @@ function run(cwd: string, ...command: string[]) {
 		env: {
 			...process.env,
 			ROLEBOOK_REQUIRE_POSTGRES: "1",
-			// The copy is not a repository, so git must not find one above it.
-			...(cwd === ROOT ? {} : { GIT_CEILING_DIRECTORIES: work, GIT_DIR: undefined }),
+			// The copy is not a repository. Git must neither find one above it nor use the caller's.
+			...(cwd === ROOT
+				? {}
+				: {
+						GIT_CEILING_DIRECTORIES: work,
+						GIT_DIR: undefined,
+						GIT_WORK_TREE: undefined,
+						GIT_INDEX_FILE: undefined,
+						GIT_COMMON_DIR: undefined,
+					}),
 		},
 	});
 	if (status !== 0) throw Error(`\`${command.join(" ")}\` ended with ${signal ?? status}`);
@@ -58,12 +66,17 @@ try {
 	run(ROOT, "tar", "-xf", join(work, "head.tar"), "-C", copy);
 	// When this fails, README.md explains how to regenerate the patch.
 	run(copy, "git", "apply", "--verbose", PATCH);
+	// `git apply` can skip every file and still exit 0 when it resolves paths against another root.
+	if (!existsSync(join(suite, "tests/catalog-prepared.test.ts")))
+		throw Error("git apply exited 0 without applying the patch");
 	run(copy, "bun", "ci", "--offline");
 	run(copy, "bun", "run", "build");
 	run(join(copy, "packages/query-testkit"), "bun", "run", "build");
-	if (bench) run(copy, "bun", join(suite, "tests/catalog-prepared.bench.ts"), ...bench);
+	// The benchmark runs in the caller's directory, so a relative --out or --resume outlives the copy.
+	if (bench) run(process.cwd(), "bun", join(suite, "tests/catalog-prepared.bench.ts"), ...bench);
 	else {
-		run(copy, "bunx", "--no-install", "oxlint", "--deny-warnings", "packages/query-postgres");
+		const lint = ["oxlint", "--deny-warnings", "--report-unused-disable-directives"];
+		run(copy, "bunx", "--no-install", ...lint, "packages/query-postgres");
 		run(copy, "bunx", "--no-install", "oxfmt", "--check", "packages/query-postgres");
 		run(suite, "bun", "run", "typecheck");
 		run(suite, "bun", "run", "typecheck:tests");

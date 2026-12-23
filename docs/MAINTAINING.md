@@ -119,8 +119,9 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   `rolebook_contract` (NOCREATEDB NOCREATEROLE) may not create. Their fixture setup alone connects
   with `ROLEBOOK_POSTGRES_SETUP_URL`, as the `rolebook_fixture_setup` role (CREATEDB CREATEROLE,
   not a superuser) that `.github/scripts/provision-postgres.sh` provisions and `ci.yml` and
-  `better-auth-compat.yml` pass; every assertion still runs as `rolebook_contract`, and no other
-  suite reads the variable. Without it, setup uses the test URL, which works only when that role is a superuser. With
+  `better-auth-compat.yml` pass; every assertion still runs as `rolebook_contract`. The only other
+  reader of the variable is the unpublished ROLEBOOK-206 experiment, whose changed-session-role test
+  connects with it to create the alternative role. Without it, setup uses the test URL, which works only when that role is a superuser. With
   `ROLEBOOK_REQUIRE_POSTGRES=1` each suite fails at load when setup lacks CREATEDB or CREATEROLE or
   the server lacks citext.
 - `verify:packages` refuses an npm other than the pinned 10.9.9 in
@@ -187,8 +188,8 @@ Experimental code without a production caller does not ship in a package. It liv
   it in its own job when Core, the shared testkit or the experiment changes. A pull request that changes a file its patch touches may have to
   [regenerate the patch](../experiments/rolebook-175/README.md#when-main-changes-a-patched-file).
 - `bun experiments/rolebook-206/reproduce.ts` checks the ROLEBOOK-206 prepared catalog statement on a
-  disposable PostgreSQL 18, with the three URLs above. CI runs it in its own job when query-postgres or the
-  experiment changes. The [same rule](../experiments/rolebook-206/README.md#when-main-changes-a-patched-file) applies to its patch.
+  disposable PostgreSQL 18, with the three URLs above. CI runs it in its own job when query-postgres, a package
+  it builds on, or the experiment changes. The [same rule](../experiments/rolebook-206/README.md#when-main-changes-a-patched-file) applies to its patch.
 
 ### Better Auth compatibility matrix
 

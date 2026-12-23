@@ -18,21 +18,25 @@ check of its result stays the same.
   8.23.1, a dedicated or session-affine connection, no reset query, and statement names that nothing
   else on the session uses. Any other or missing statement keeps the unnamed query. Transaction
   pooling and unknown poolers are never eligible.
-- A name conflict, a missing statement or any other failure refuses the operation and discards the
-  client. There is no retry.
+- Failures map as they do on the unnamed path, and nothing is retried. `TRANSACTION_FAILED` refuses
+  the operation and discards the client. It covers a name conflict (`42P05`), a missing statement
+  (`26000`), a name that the driver knows with other text, and any other driver or server failure.
+- Every other refusal, such as `SOURCE_CHANGED` or `CURSOR_INVALID`, rolls back and keeps the client.
+  So if other code replaced the statement and its rows reach the decoder, the operation is refused
+  with `SOURCE_CHANGED`, but the replacement can stay installed until the connection is retired.
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
-| `prepared-catalog.patch` | The candidate in `src/catalog.ts` and `src/lease.ts`, its tests, the decision rules and the benchmark |
+| `prepared-catalog.patch` | The candidate in `src/catalog.ts` and `src/lease.ts`, its tests, the decision rules, the benchmark and its checkpoint file handling |
 | `reproduce.ts` | Applies the patch to a copy of `HEAD` and runs the checks or the benchmark there |
 | `evidence.json` | Every raw sample, counter and plan of the recorded comparison |
 
 `reproduce.ts` fails when this file does not contain the patch's SHA-256:
 
 ```text
-f38ac9fd0fbdbf78a833a34d484c7f1d4f6f529959652718e8e7992da349d34a
+d2d979aba19df7dfaaaac0bb74f588258c1f06c580bbb430e09dcb82a27642f8
 ```
 
 ## Run it
@@ -43,9 +47,13 @@ repository root:
 
 ```bash
 bun ci
-bun experiments/rolebook-206/reproduce.ts                               # tests, coverage, smoke run
-bun experiments/rolebook-206/reproduce.ts --bench --out "$PWD/run.json" # the timed comparison
+bun experiments/rolebook-206/reproduce.ts                         # tests, coverage, smoke run
+bun experiments/rolebook-206/reproduce.ts --bench --out run.json    # the timed comparison
+bun experiments/rolebook-206/reproduce.ts --bench --resume run.json # its pending confirmations
 ```
+
+`--resume` continues in the file it names and refuses `--out`. A confirmation is marked in that file
+before its first sample. If it is interrupted, it stays unrun and never starts again.
 
 CI runs the first form in its own job when query-postgres, a package it builds on, or this directory
 changes. The selection is `experiment_206` in `.github/ci/affected.json`.
@@ -96,10 +104,44 @@ confirmation (25.9%), so its margin is thin.
 This was the second attempt. The first was killed by a time limit before it wrote its file, so its
 samples were lost unseen. The second kept the rules and saved each phase. Before the rules were fixed, a
 41-pair probe on a busy host gave medians of 0.66, 0.76 and 0.71 of the original for the three
-targets. It is not evidence.
+targets. It is not evidence. Before the second attempt, a check of the resume code ran 101 pairs of
+`checkKey` on another cluster. Nobody read its timings.
 
 Timed work started only after 30 seconds with at least 60% idle CPU. Other work on the host was not
 stopped, and idle CPU during single workloads fell to 42%. `evidence.json` records it for each one.
+
+### What changed after the measurement
+
+Commit `5f71ad106` holds the source that was measured. Four of the patched files are byte-identical
+to it: `src/catalog.ts`, `src/lease.ts`, and in `tests/` the fixture `catalog-prepared-harness.ts` and
+the decision rules `catalog-prepared-plan.ts`. The rest changed in tooling, tests and wording only:
+
+- `catalog-prepared.bench.ts` can run outside a git repository, and saves and resumes through the new
+  `catalog-prepared-checkpoint.ts`. Its workloads, sampling, counters and settings are the same.
+- `catalog-prepared.test.ts` has a test for an interrupted confirmation, and one check now holds its
+  pooled client while it queries.
+
+To check this from a clean checkout of this commit:
+
+```bash
+git fetch origin refs/pull/132/head # has the measured commit
+git apply --index experiments/rolebook-206/prepared-catalog.patch
+(
+  cd packages/query-postgres
+  git diff --cached --exit-code 5f71ad106 -- src/catalog.ts src/lease.ts \
+    tests/catalog-prepared-harness.ts tests/catalog-prepared-plan.ts && echo identical
+  git diff --cached 5f71ad106 -- tests/catalog-prepared.bench.ts # what changed in the benchmark
+)
+git restore --source=HEAD --staged --worktree -- packages/query-postgres
+```
+
+In the measured version, `--resume` saved only to `--out`. A confirmation that was interrupted while
+resuming could then start again from the old file. The recorded run did not use `--resume`: one
+process, started with `--out` and no `--resume`, did the screening and both confirmations. Its log has one
+start line for each, at 02:56:45 and 02:57:17 UTC, after screening began at 02:51:15. In
+`evidence.json` both confirmations are complete, with 101 samples in each arm, and the named statement
+of each session ran 106 times, which is 5 warm-ups and 101 pairs. The file alone cannot show
+that no earlier confirmation was interrupted. The log does so for this run.
 
 ## Limits
 
@@ -113,6 +155,21 @@ stopped, and idle CPU during single workloads fell to 42%. `evidence.json` recor
   unmanaged names are never eligible.
 - Only PostgreSQL 18 and `pg` 8.23.1 over a direct connection were measured. No pooler was tested.
 
+## Gates for integration review
+
+The recorded go covers one configuration. Before the candidate moves into `src`:
+
+- **Establish what the caller only states today.** The driver version and the ownership of the session
+  are taken from the caller, once for a pool. They must be established for every physical connection,
+  including replacements, with the driver version checked directly.
+- **Decide what a decode failure does.** On a named statement it keeps the client today, as on the
+  unnamed path. Decide whether it should discard the client.
+- **Measure again, independently.** The second `pageWithTotal` passed by 0.9 percentage points while the
+  host was busy (41.6% idle CPU).
+- **Add a regression test** for a session whose `search_path` changed before the operation.
+- **Qualify other configurations separately.** Poolers, other PostgreSQL major versions and other
+  drivers are unqualified.
+
 ## When `main` changes a patched file
 
 The patch must apply exactly. A pull request that changes the patched lines of `catalog.ts` or
@@ -124,11 +181,13 @@ git apply --3way "$patch" # resolve any conflicts
 git add packages/query-postgres
 git diff --cached --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD -- packages/query-postgres > "$patch"
 git restore --source=HEAD --staged --worktree -- packages/query-postgres
-shasum -a 256 "$patch" # record it above, commit, then run the reproducer
+shasum -a 256 "$patch" # record it above, and any new test count as TESTS in reproduce.ts
+# commit, then run the reproducer
 bun experiments/rolebook-206/reproduce.ts
 ```
 
-A change to the catalog SQL or to an operation's calls makes the timings above out of date.
+A change to the catalog SQL or to an operation's calls makes the timings above out of date. Any
+regeneration may also end the byte identity described under "What changed after the measurement".
 
 ## Promotion
 

@@ -108,6 +108,79 @@ index 7cd066ad2..de8c33656 100644
  			);
  			const instantMicros = unixMicros(clockHex);
  			const authority = await resolveAuthority(
+diff --git a/packages/query-postgres/tests/catalog-prepared-checkpoint.ts b/packages/query-postgres/tests/catalog-prepared-checkpoint.ts
+new file mode 100644
+index 000000000..444cea801
+--- /dev/null
++++ b/packages/query-postgres/tests/catalog-prepared-checkpoint.ts
+@@ -0,0 +1,67 @@
++// The saved state of one comparison. No database here.
++import { writeFileSync } from "node:fs";
++
++export interface Result {
++	workload: string;
++	target: boolean;
++	confirmation?: unknown;
++	outcome: string;
++}
++export interface State {
++	verdict: string;
++	idleCpuBeforeStart: Record<string, number[] | undefined>;
++	results: Result[];
++	work: { stop: boolean }[];
++	planChoice?: unknown;
++	[phase: string]: unknown;
++}
++
++// A resumed run continues in the file it resumes. Saving anywhere else would leave a
++// started confirmation looking pending there, and a later run could repeat it.
++export function checkpointFile({ resume, out }: { resume?: string; out?: string }) {
++	if (resume !== undefined && out !== undefined)
++		throw Error("--resume saves to the file it resumes and takes no --out");
++	return resume ?? out;
++}
++
++// Every finished step reaches the file before the next one starts.
++export function save(file: string | undefined, state: State, schema: string, smoke: boolean) {
++	const outcomes = state.results.map((r) => r.outcome);
++	state.verdict = smoke
++		? "SMOKE"
++		: state.work.some((r) => r.stop) || outcomes.includes("stop")
++			? "STOP"
++			: outcomes.includes("confirm") || !state.planChoice
++				? "PENDING"
++				: outcomes.some((o) => o !== "pass")
++					? "INCONCLUSIVE"
++					: "GO";
++	const json = JSON.stringify(state, null, "\t").replaceAll(schema, "fixture");
++	if (file) writeFileSync(file, `${json}\n`);
++}
++
++// Only one attempt for each confirmation. A started one that left no samples was
++// interrupted. It stays unrun and is never repeated. A host that stays busy leaves
++// the rest pending.
++export async function confirmPending(
++	results: readonly Result[],
++	persist: () => void,
++	ready: (result: Result) => Promise<boolean>,
++	sample: (result: Result) => Promise<{ outcome: string }>,
++) {
++	for (const result of results) {
++		if (result.outcome !== "confirm") continue;
++		if (result.confirmation !== undefined) {
++			result.outcome = "unrun";
++			persist();
++			continue;
++		}
++		if (!(await ready(result))) return;
++		result.confirmation = "started";
++		persist();
++		const confirmation = await sample(result);
++		result.confirmation = confirmation;
++		result.outcome = confirmation.outcome;
++		persist();
++	}
++}
 diff --git a/packages/query-postgres/tests/catalog-prepared-harness.ts b/packages/query-postgres/tests/catalog-prepared-harness.ts
 new file mode 100644
 index 000000000..2f0495950
@@ -417,26 +490,28 @@ index 000000000..e398a0433
 +}
 diff --git a/packages/query-postgres/tests/catalog-prepared.bench.ts b/packages/query-postgres/tests/catalog-prepared.bench.ts
 new file mode 100644
-index 000000000..29b29f3e5
+index 000000000..ac0fb4f3e
 --- /dev/null
 +++ b/packages/query-postgres/tests/catalog-prepared.bench.ts
-@@ -0,0 +1,719 @@
+@@ -0,0 +1,686 @@
 +/**
 + * Whole-operation cost of naming the catalog statement, against the unchanged path.
 + * bun packages/query-postgres/tests/catalog-prepared.bench.ts [--smoke] [--wait-minutes N] [--out FILE]
 + * Needs ROLEBOOK_POSTGRES_TEST_URL and ROLEBOOK_QUERY_READER_URL on a disposable PostgreSQL 18.
 + * Both arms share one physical session. The rules are in catalog-prepared-plan.ts.
-+ * --resume FILE continues with the confirmations that a busy host left pending.
++ * --resume FILE continues in that file, with the confirmations that a busy host left pending.
++ * It takes no --out. A confirmation that already started is never repeated.
 + * --memory-only repeats the memory phase alone, for a reader that may see server memory.
 + * A smoke run checks the harness with two pairs and withholds every timing.
 + */
 +import { deepStrictEqual, ok, strictEqual } from "node:assert/strict";
 +import { execFileSync } from "node:child_process";
-+import { readFileSync, writeFileSync } from "node:fs";
++import { readFileSync } from "node:fs";
 +import { arch, cpus, platform, release, totalmem } from "node:os";
 +import { parseArgs } from "node:util";
 +import { Pool, type PoolClient } from "pg";
 +import { quote } from "../src/sql.js";
++import { checkpointFile, confirmPending, save, type State } from "./catalog-prepared-checkpoint.js";
 +import {
 +	type Call,
 +	context,
@@ -480,6 +555,7 @@ index 000000000..29b29f3e5
 +		schema: { type: "string" },
 +	},
 +});
++const file = checkpointFile(args);
 +const url = process.env.ROLEBOOK_POSTGRES_TEST_URL?.trim();
 +const readerUrl = process.env.ROLEBOOK_QUERY_READER_URL?.trim();
 +ok(url && readerUrl, "Both PostgreSQL test URLs are required");
@@ -1019,45 +1095,14 @@ index 000000000..29b29f3e5
 +			memory: memoryByArm(schema),
 +			plans: work.plans,
 +		};
-+		save(state, schema);
++		save(file, state, schema, args.smoke);
 +		return state;
 +	} finally {
 +		await pool.end();
 +	}
 +}
 +
-+interface Result {
-+	workload: string;
-+	target: boolean;
-+	confirmation?: unknown;
-+	outcome: string;
-+}
-+interface State {
-+	verdict: string;
-+	idleCpuBeforeStart: Record<string, number[] | undefined>;
-+	results: Result[];
-+	work: { stop: boolean }[];
-+	planChoice?: unknown;
-+	[phase: string]: unknown;
-+}
-+// Every finished step reaches the file before the next one starts.
-+function save(state: State, schema: string) {
-+	const outcomes = state.results.map((r) => r.outcome);
-+	state.verdict = args.smoke
-+		? "SMOKE"
-+		: state.work.some((r) => r.stop) || outcomes.includes("stop")
-+			? "STOP"
-+			: outcomes.includes("confirm") || !state.planChoice
-+				? "PENDING"
-+				: outcomes.some((o) => o !== "pass")
-+					? "INCONCLUSIVE"
-+					: "GO";
-+	const json = JSON.stringify(state, null, "\t").replaceAll(schema, "fixture");
-+	if (args.out) writeFileSync(args.out, `${json}\n`);
-+}
-+
-+// One clean session for each confirmation, and only one attempt. A started run that
-+// left no samples was interrupted. It stays unrun and is never repeated.
++// Each confirmation gets one clean session.
 +async function confirm(state: State, schema: string) {
 +	const pool = open();
 +	let list: Workload[];
@@ -1066,38 +1111,33 @@ index 000000000..29b29f3e5
 +	} finally {
 +		await pool.end();
 +	}
-+	for (const result of state.results) {
-+		if (result.outcome !== "confirm") continue;
-+		if (result.confirmation === "started") {
-+			result.outcome = "unrun";
-+			save(state, schema);
-+			continue;
-+		}
-+		const workload = list.find((w) => w.name === result.workload);
-+		ok(workload);
-+		const idle = await quietHost();
-+		if (!idle) return;
-+		state.idleCpuBeforeStart[`before confirming ${workload.name}`] = idle;
-+		result.confirmation = "started";
-+		save(state, schema);
-+		progress(`confirming ${workload.name}`);
-+		const clean = open();
-+		try {
-+			const start = cpuTimes();
-+			const samples = await sample(workload, await arms(schema, clean), CONFIRMATION, WARMUPS);
-+			const verdict = judge(samples, workload.target, true);
-+			result.confirmation = {
-+				...verdict,
-+				idleCpu: idleSince(start),
-+				preparation: await withClient(clean, statements),
-+				samples,
-+			};
-+			result.outcome = verdict.outcome;
-+			save(state, schema);
-+		} finally {
-+			await clean.end();
-+		}
-+	}
++	await confirmPending(
++		state.results,
++		() => save(file, state, schema, args.smoke),
++		async ({ workload }) => {
++			const idle = await quietHost();
++			if (idle) state.idleCpuBeforeStart[`before confirming ${workload}`] = idle;
++			return idle !== undefined;
++		},
++		async (result) => {
++			const workload = list.find((w) => w.name === result.workload);
++			ok(workload);
++			progress(`confirming ${workload.name}`);
++			const clean = open();
++			try {
++				const start = cpuTimes();
++				const samples = await sample(workload, await arms(schema, clean), CONFIRMATION, WARMUPS);
++				return {
++					...judge(samples, workload.target, true),
++					idleCpu: idleSince(start),
++					preparation: await withClient(clean, statements),
++					samples,
++				};
++			} finally {
++				await clean.end();
++			}
++		},
++	);
 +}
 +
 +function print(state: State) {
@@ -1129,7 +1169,7 @@ index 000000000..29b29f3e5
 +			await confirm(state, schema);
 +			if (!state.results.some((r) => r.outcome === "confirm") && !state.planChoice)
 +				state.planChoice = await planChoice(schema, owner);
-+			save(state, schema);
++			save(file, state, schema, args.smoke);
 +			print(state);
 +		}
 +	} finally {
@@ -1142,12 +1182,15 @@ index 000000000..29b29f3e5
 +}
 diff --git a/packages/query-postgres/tests/catalog-prepared.test.ts b/packages/query-postgres/tests/catalog-prepared.test.ts
 new file mode 100644
-index 000000000..abe4377d0
+index 000000000..dedf6af16
 --- /dev/null
 +++ b/packages/query-postgres/tests/catalog-prepared.test.ts
-@@ -0,0 +1,808 @@
+@@ -0,0 +1,863 @@
 +import { expect, test } from "bun:test";
 +import { createHash } from "node:crypto";
++import { mkdtempSync, readFileSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
 +import { Pool, type PoolClient } from "pg";
 +import {
 +	type CatalogSession,
@@ -1158,6 +1201,7 @@ index 000000000..abe4377d0
 +import * as entry from "../src/index.js";
 +import { registerQuerySource } from "../src/index.js";
 +import { quote } from "../src/sql.js";
++import { checkpointFile, confirmPending, save, type State } from "./catalog-prepared-checkpoint.js";
 +import {
 +	type Call,
 +	context,
@@ -1300,6 +1344,63 @@ index 000000000..abe4377d0
 +	expect(Object.keys(entry).sort()).toEqual(["ListError", "registerQuerySource"]);
 +});
 +
++test("an interrupted confirmation stays unrun when its file is resumed, and never starts again", async () => {
++	const directory = mkdtempSync(join(tmpdir(), "catalog-prepared-"));
++	try {
++		const file = join(directory, "run.json");
++		const read = (): State => JSON.parse(readFileSync(file, "utf8"));
++		const pending = (workload: string) => ({ workload, target: true, outcome: "confirm" });
++		save(
++			checkpointFile({ out: file }),
++			{
++				verdict: "PENDING",
++				idleCpuBeforeStart: {},
++				results: [pending("first"), pending("second")],
++				work: [],
++				planChoice: [],
++			},
++			"schema",
++			false,
++		);
++		const attempts: unknown[] = [];
++		const resume = async (interrupt: boolean) => {
++			const state = read();
++			await confirmPending(
++				state.results,
++				() => save(checkpointFile({ resume: file }), state, "schema", false),
++				async () => true,
++				async ({ workload }) => {
++					// The marker has to be on disk before the first sample.
++					attempts.push([
++						workload,
++						read().results.find((r) => r.workload === workload)?.confirmation,
++					]);
++					if (interrupt) throw Error("interrupted");
++					return { outcome: "pass" };
++				},
++			);
++		};
++		await expect(resume(true)).rejects.toThrow("interrupted");
++		await resume(false);
++		await resume(false);
++		expect(attempts).toEqual([
++			["first", "started"],
++			["second", "started"],
++		]);
++		expect(read()).toMatchObject({
++			verdict: "INCONCLUSIVE",
++			results: [
++				{ outcome: "unrun", confirmation: "started" },
++				{ outcome: "pass", confirmation: { outcome: "pass" } },
++			],
++		});
++		for (const out of [file, join(directory, "other.json")])
++			expect(() => checkpointFile({ resume: file, out })).toThrow("takes no --out");
++	} finally {
++		rmSync(directory, { recursive: true });
++	}
++});
++
 +test("the comparison accepts, confirms, stops or stays inconclusive by the fixed rules", () => {
 +	const flat = (n: number, value: number) => Array.from({ length: n }, () => value);
 +	const run = (n: number, original: number, named: number, controlB = original) => ({
@@ -1393,7 +1494,7 @@ index 000000000..abe4377d0
 +							total: 0n,
 +						});
 +				}
-+				expect(await statements(await checkout(pool))).toMatchObject([
++				expect(await onSession(pool, statements)).toMatchObject([
 +					{ name: expect.stringMatching(NAME), from_sql: false },
 +				]);
 +			});
@@ -1418,12 +1519,6 @@ index 000000000..abe4377d0
 +	"reader",
 +);
 +
-+// Read from the pooled session without leaving it checked out.
-+async function checkout(pool: Pool) {
-+	const client = await pool.connect();
-+	client.release();
-+	return client;
-+}
 +async function onSession<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
 +	const client = await pool.connect();
 +	try {
