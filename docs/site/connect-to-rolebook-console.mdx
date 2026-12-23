@@ -120,9 +120,9 @@ own Sharing instance, in your database. Your database stays the only place where
   command's signed window is open; otherwise the result goes without it. If no open connection
   accepted that result, the connector keeps it in memory until that deadline. A redelivery receives it
   after `isTenantEnabled` is asked again and the deadline checked again: a refusal drops the token, a
-  failing check keeps it for a later try. `stop()` drops every kept token, and so does a restart. A
-  redelivery of a committed change after its tenant was disabled answers `TENANT_NOT_ENABLED`, by
-  design.
+  failing check keeps it for a later try. `stop()` drops every kept token, and so does a restart; a
+  change that finishes after `stop()`, or after the connector halted, keeps none. A redelivery of a
+  committed change after its tenant was disabled answers `TENANT_NOT_ENABLED`, by design.
 - **It answers explain only when you enable inspection.** `access.explain` is advertised only when you
   pass `inspection: true` and your Sharing instance was created with an `inspection` configuration. It
   runs `TenantSharing.explain` as the console principal, so it needs the resource's configured inspect
@@ -323,12 +323,16 @@ For the same situations as a table of what happens and what to do, see
   to 1, the connector still reconnects, after the longest delay of that attempt. `stop()` ends
   reconnection, also when a `disconnected` listener or your `random` or `clock` option calls it, and
   a later `start()` opens one new connection. When one of those options calls it as a connection
-  closes, no `disconnected` event is emitted for the cancelled retry. A connection on which the console sends nothing for 60 seconds is closed and reopened.
-  While disconnected, no command reaches the connector, so nothing is applied. A command that arrives
-  after its expiry is refused `COMMAND_EXPIRED`, except that a delivery of a change can still read
-  that change's recorded outcome.
+  closes, no `disconnected` event is emitted for the cancelled retry. A connection on which the console
+  sends nothing for 60 seconds is closed and reopened.
+  While disconnected, no command reaches the connector, so nothing is applied. A command that was
+  received but not yet acknowledged when its connection closed, or began to close, is not started;
+  the console delivers it again. One already acknowledged finishes, and `stop()` waits for it. A
+  command that arrives after its expiry is refused `COMMAND_EXPIRED`, except that a delivery of a
+  change can still read that change's recorded outcome.
 - **Refused connection.** After an authentication, environment, replacement or protocol-version
-  refusal (close codes 4401, 4403, 4409, 4426) the connector stops reconnecting and emits `halted`.
+  refusal (close codes 4401, 4403, 4409, 4426) the connector stops reconnecting and sweeping, and emits
+  `disconnected` and then `halted`, also when a `disconnected` listener has called `start()` again.
   It also stops, emitting `halted` with code 4400, when no `hello` fits the 1 MiB frame limit even
   without custom-role revisions (an oversized application schema), since the console would refuse
   every attempt.

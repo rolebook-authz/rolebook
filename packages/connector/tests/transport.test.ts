@@ -239,8 +239,9 @@ describe("a host callback or an old connection never disturbs the current run", 
 		react = undefined;
 		run?.();
 	};
+	const stop = () => void connector?.stop();
 	const restart = () => {
-		void connector?.stop();
+		stop();
 		void connector?.start().catch(() => undefined);
 	};
 	const connecting = () => ScriptedSocket.made.filter((made) => made.readyState === 0).length;
@@ -250,12 +251,18 @@ describe("a host callback or an old connection never disturbs the current run", 
 		for (let i = 0; i < 100; i++) await Promise.resolve();
 	};
 
-	async function started(overrides: Partial<ConsoleConnectorOptions> = {}) {
+	async function started(
+		overrides: Partial<ConsoleConnectorOptions> = {},
+		timers: "fake" | "real" = "fake",
+	) {
 		ScriptedSocket.made.length = 0;
 		events.length = 0;
 		react = undefined;
 		const { signingKeys } = await keys();
-		jest.useFakeTimers();
+		if (timers === "fake") {
+			jest.useFakeTimers();
+			expect(jest.getTimerCount()).toBe(0);
+		}
 		const own = createConsoleConnector(
 			base(signingKeys, {
 				WebSocket: ScriptedSocket as unknown as typeof WebSocket,
@@ -274,7 +281,9 @@ describe("a host callback or an old connection never disturbs the current run", 
 		void own.start().catch(() => undefined);
 		return ScriptedSocket.made[0] as ScriptedSocket;
 	}
-	afterEach(() => {
+	afterEach(async () => {
+		// While its timers are still the fake ones, so none is left for the next test.
+		await connector?.stop();
 		jest.useRealTimers();
 	});
 
@@ -286,6 +295,73 @@ describe("a host callback or an old connection never disturbs the current run", 
 		once();
 		return new Date();
 	};
+
+	const sentTypes = (socket: ScriptedSocket) =>
+		socket.sent.map((data) => (JSON.parse(data) as { type: string }).type);
+	const receive = (socket: ScriptedSocket, data: string) =>
+		socket.dispatchEvent(Object.assign(new Event("message"), { data }));
+	/** The console accepts the connection. */
+	const accepted = (socket: ScriptedSocket, primary = false) =>
+		receive(
+			socket,
+			JSON.stringify({
+				type: "hello.ok",
+				v: 1,
+				sessionId: "ses_1",
+				serverTime: new Date().toISOString(),
+				heartbeatMs: 20_000,
+				primary,
+				desiredPolicy: null,
+				signingKeys: [],
+			}),
+		);
+	const grant = { kind: "grantRole", resource: PROJECT, subject: PRIYA, role: "viewer" };
+	/** A signed change, as the console sends it. */
+	async function signedChange(
+		key: Awaited<ReturnType<typeof generateSigningKeyPair>>,
+		change: Record<string, unknown> = grant,
+	) {
+		const at = Date.now();
+		return JSON.stringify(
+			await signEnvelope(
+				{
+					type: "command",
+					v: 1,
+					id: "rcmd_stale",
+					commandId: "rcmd_stale",
+					environmentId: ENVIRONMENT,
+					seq: 1,
+					issuedAt: new Date(at).toISOString(),
+					expiresAt: new Date(at + 30_000).toISOString(),
+					kid: key.kid,
+					name: "sharing.execute",
+					params: { tenantId: TENANT, change } as never,
+				},
+				key.privateKey,
+			),
+		);
+	}
+	/** A Sharing instance that counts the changes it applies. */
+	function counting() {
+		const applied = { count: 0 };
+		const execute = async () => {
+			applied.count++;
+			return { ok: true, code: "APPLIED", sharingRevision: "r1" };
+		};
+		return { applied, sharing: { forTenant: () => ({ execute }) as never } };
+	}
+	const outbox = (claim: () => void) => ({
+		outbox: {
+			claim: async () => {
+				claim();
+				return [];
+			},
+			acknowledge: async () => true,
+			retry: async () => true,
+			quarantine: async () => true,
+		} as never,
+		toEvent: () => undefined,
+	});
 
 	for (const [name, overrides] of [
 		["random", { random }],
@@ -343,38 +419,11 @@ describe("a host callback or an old connection never disturbs the current run", 
 
 	test("a clock that stops the connector as the console accepts it starts no audit delivery", async () => {
 		let claims = 0;
-		const first = await started({
-			clock,
-			audit: {
-				outbox: {
-					claim: async () => {
-						claims++;
-						return [];
-					},
-					acknowledge: async () => true,
-					retry: async () => true,
-					quarantine: async () => true,
-				} as never,
-				toEvent: () => undefined,
-			},
-		});
+		const first = await started({ clock, audit: outbox(() => claims++) });
 		first.open();
 		await settle();
-		react = () => void connector?.stop();
-		first.dispatchEvent(
-			Object.assign(new Event("message"), {
-				data: JSON.stringify({
-					type: "hello.ok",
-					v: 1,
-					sessionId: "ses_1",
-					serverTime: new Date().toISOString(),
-					heartbeatMs: 20_000,
-					primary: true,
-					desiredPolicy: null,
-					signingKeys: [],
-				}),
-			}),
-		);
+		react = stop;
+		accepted(first, true);
 		await settle();
 		// The clock ran: the frame was accepted and reached the sweep.
 		expect(react).toBeUndefined();
@@ -420,49 +469,400 @@ describe("a host callback or an old connection never disturbs the current run", 
 
 	test("a change whose connection closed while its signature was checked is not started", async () => {
 		const { key, signingKeys } = await keys();
-		let ran = 0;
-		const first = await started({
-			signingKeys,
-			sharing: {
-				forTenant: () =>
-					({
-						execute: async () => {
-							ran++;
-							return { ok: true, code: "APPLIED", sharingRevision: "r1" };
-						},
-					}) as never,
-			},
-		});
-		jest.useRealTimers();
+		const { applied, sharing } = counting();
+		const first = await started({ signingKeys, sharing }, "real");
 		first.open();
-		const at = Date.now();
-		const frame = await signEnvelope(
-			{
-				type: "command",
-				v: 1,
-				id: "rcmd_stale",
-				commandId: "rcmd_stale",
-				environmentId: ENVIRONMENT,
-				seq: 1,
-				issuedAt: new Date(at).toISOString(),
-				expiresAt: new Date(at + 30_000).toISOString(),
-				kid: key.kid,
-				name: "sharing.execute",
-				params: {
-					tenantId: TENANT,
-					change: { kind: "grantRole", resource: PROJECT, subject: PRIYA, role: "viewer" },
-				},
-			},
-			key.privateKey,
-		);
-		first.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) }));
+		receive(first, await signedChange(key));
 		// The change is taken from the queue, and its signature check begins, in microtasks.
 		await Promise.resolve();
 		first.fail();
 		// Stopping waits for every command that was started.
 		await connector?.stop();
-		expect(ran).toBe(0);
+		expect(applied.count).toBe(0);
+		// Neither `command.ack` nor `command.result`.
+		expect(sentTypes(first)).toEqual(["hello"]);
 		expect(events.filter((event) => event.type === "command")).toEqual([]);
+	});
+
+	test("a change nobody signed is not reported once its connection closed during the check", async () => {
+		const { key, signingKeys } = await keys();
+		const first = await started({ signingKeys }, "real");
+		first.open();
+		const forged = { ...JSON.parse(await signedChange(key)), seq: 2 };
+		receive(first, JSON.stringify(forged));
+		await Promise.resolve();
+		first.fail();
+		await connector?.stop();
+		expect(events.filter((event) => event.type === "command")).toEqual([]);
+	});
+
+	test("a change is not started when the clock read before it is remembered stops the connector", async () => {
+		const { key, signingKeys } = await keys();
+		const { applied, sharing } = counting();
+		const first = await started({ signingKeys, sharing, clock }, "real");
+		first.open();
+		await settle();
+		const change = await signedChange(key);
+		let stopping = false;
+		// The first read is for the signature check, the second for the duplicate check.
+		react = () => {
+			react = () => {
+				stopping = true;
+				stop();
+			};
+		};
+		receive(first, change);
+		await until(() => stopping);
+		await connector?.stop();
+		expect(applied.count).toBe(0);
+		// Neither `command.ack` nor `command.result`.
+		expect(sentTypes(first)).toEqual(["hello"]);
+		expect(events).toEqual([]);
+	});
+
+	test("a change is not started on a connection that is being closed", async () => {
+		/** Like a real socket, it stays CLOSING until a later `close` event. */
+		class ClosingSocket extends ScriptedSocket {
+			override close() {
+				this.readyState = 2;
+			}
+		}
+		const { key, signingKeys } = await keys();
+		const { applied, sharing } = counting();
+		let reads = 0;
+		const first = await started(
+			{
+				signingKeys,
+				sharing,
+				WebSocket: ClosingSocket as unknown as typeof WebSocket,
+				clock: () => {
+					reads++;
+					return new Date();
+				},
+			},
+			"real",
+		);
+		first.open();
+		await settle();
+		const change = await signedChange(key);
+		reads = 0;
+		receive(first, change);
+		await Promise.resolve();
+		receive(first, "{}");
+		expect(first.readyState).toBe(2);
+		// The signature check and the duplicate check both read the clock; what follows is synchronous.
+		await until(() => reads === 2);
+		await connector?.stop();
+		expect(applied.count).toBe(0);
+		// Neither `command.ack` nor `command.result`.
+		expect(sentTypes(first)).toEqual(["hello"]);
+		expect(events).toEqual([{ type: "frame_rejected", reason: "malformed" }]);
+	});
+
+	for (const [name, act, sockets] of [
+		["stops", stop, 1],
+		["restarts", restart, 2],
+	] as const) {
+		test(`a clock that ${name} the connector as a connection closes keeps random from being asked`, async () => {
+			let asked = 0;
+			const first = await started({
+				clock,
+				random: () => {
+					asked++;
+					stop();
+					return 0.001;
+				},
+			});
+			first.open();
+			await settle();
+			react = act;
+			first.fail();
+			expect({ asked, sockets: ScriptedSocket.made.length, connecting: connecting() }).toEqual({
+				asked: 0,
+				sockets,
+				connecting: sockets - 1,
+			});
+		});
+
+		test(`a clock that ${name} the connector before a sweep keeps the store from being swept`, async () => {
+			let sweeps = 0;
+			const first = await started({
+				clock,
+				state: {
+					...createMemoryConnectorStateStore({ environmentId: ENVIRONMENT }),
+					sweep: async () => void sweeps++,
+				},
+			});
+			first.open();
+			await settle();
+			react = act;
+			accepted(first);
+			expect(react).toBeUndefined();
+			expect({ sweeps, events, connecting: connecting() }).toEqual({
+				sweeps: 0,
+				events: [],
+				connecting: sockets - 1,
+			});
+		});
+
+		test(`a WebSocket class that ${name} the connector while constructed leaves no extra socket`, async () => {
+			class ReentrantSocket extends ScriptedSocket {
+				constructor(url: string) {
+					super(url);
+					once();
+				}
+			}
+			const first = await started({ WebSocket: ReentrantSocket as unknown as typeof WebSocket });
+			first.fail();
+			react = act;
+			jest.advanceTimersByTime(1);
+			// The reconnect's own socket is closed; only a restart's is left.
+			expect(ScriptedSocket.made.slice(1).map((made) => made.readyState)).toEqual(
+				[3, 0].slice(0, sockets),
+			);
+			// The same during `start()`, which then opened nothing and says so.
+			await connector?.stop();
+			ScriptedSocket.made.length = 0;
+			react = act;
+			let failed: unknown;
+			connector?.start().catch((error) => {
+				failed = error;
+			});
+			await settle();
+			expect(failed).toEqual(new Error("Connection failed"));
+			expect(ScriptedSocket.made.map((made) => made.readyState)).toEqual([3, 0].slice(0, sockets));
+		});
+	}
+
+	for (const held of ["highestCommittedSeq", "list"] as const)
+		for (const end of ["replaced", "stopped"] as const)
+			test(`a hello waiting for ${held} asks the host nothing more once its connection is ${end}`, async () => {
+				let release: () => void = () => undefined;
+				const gate = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				const asked: string[] = [];
+				const real = createMemoryConnectorStateStore({ environmentId: ENVIRONMENT });
+				const first = await started({
+					clock: () => {
+						asked.push("clock");
+						once();
+						return new Date();
+					},
+					state: {
+						...real,
+						highestCommittedSeq: async () => {
+							if (held === "highestCommittedSeq") await gate;
+							return real.highestCommittedSeq();
+						},
+						list: async (prefix) => {
+							asked.push("list");
+							if (held === "list") await gate;
+							return real.list(prefix);
+						},
+					},
+				});
+				first.open();
+				await settle();
+				if (end === "replaced") {
+					first.fail();
+					jest.advanceTimersByTime(1);
+				} else await connector?.stop();
+				asked.length = 0;
+				react = stop;
+				release();
+				await settle();
+				expect({ asked, sent: first.sent, connecting: connecting() }).toEqual({
+					asked: [],
+					sent: [],
+					connecting: end === "replaced" ? 1 : 0,
+				});
+			});
+
+	test("an audit outbox that stops the connector while it is claimed from is not reported connected", async () => {
+		const first = await started({ audit: outbox(once) });
+		first.open();
+		await settle();
+		react = stop;
+		accepted(first, true);
+		await settle();
+		expect(react).toBeUndefined();
+		expect([events, jest.getTimerCount()]).toEqual([[], 0]);
+	});
+
+	test("a terminal close from the console ends sweeping", async () => {
+		let sweeps = 0;
+		const first = await started({
+			state: {
+				...createMemoryConnectorStateStore({ environmentId: ENVIRONMENT }),
+				sweep: async () => void sweeps++,
+			},
+		});
+		first.open();
+		await settle();
+		accepted(first);
+		jest.advanceTimersByTime(10_000);
+		expect(sweeps).toBe(2);
+		first.close(4401);
+		// Each sweep call's own time limit is cleared once the call has settled.
+		await settle();
+		expect(jest.getTimerCount()).toBe(0);
+		jest.advanceTimersByTime(20_000);
+		expect(sweeps).toBe(2);
+	});
+
+	test("halting because no hello fits leaves no timer", async () => {
+		const first = await started({
+			schema: { ...schema, app: { name: "x".repeat(MAX_FRAME_BYTES) } } as never,
+		});
+		first.open();
+		await settle();
+		expect(events.at(-1)).toEqual({ type: "halted", code: 4400 });
+		expect(jest.getTimerCount()).toBe(0);
+	});
+
+	test("a clock that restarts the connector while a hello is built does not halt the new run", async () => {
+		const first = await started({
+			clock,
+			schema: { ...schema, app: { name: "x".repeat(MAX_FRAME_BYTES) } } as never,
+		});
+		first.open();
+		// The next read is the one for the hello frame itself, which then fits no frame.
+		react = restart;
+		await settle();
+		expect(react).toBeUndefined();
+		expect({ events, connecting: connecting() }).toEqual({ events: [], connecting: 1 });
+	});
+
+	test("a disconnected listener that starts again on a terminal close still gets halted, and its run keeps sweeping", async () => {
+		const first = await started();
+		connector?.events.on("disconnected", () => void connector?.start().catch(() => undefined));
+		first.open();
+		await settle();
+		first.close(4401);
+		expect(events).toEqual([
+			{ type: "disconnected", code: 4401 },
+			{ type: "halted", code: 4401 },
+		]);
+		expect({ sockets: ScriptedSocket.made.length, connecting: connecting() }).toEqual({
+			sockets: 2,
+			connecting: 1,
+		});
+		// The new run's sweep interval.
+		expect(jest.getTimerCount()).toBe(1);
+	});
+
+	test("an open event from a connection that was stopped does not read the clock", async () => {
+		let reads = 0;
+		const first = await started({
+			clock: () => {
+				reads++;
+				return new Date();
+			},
+		});
+		await connector?.stop();
+		first.open();
+		expect(reads).toBe(0);
+	});
+
+	describe("an invitation token whose change finishes late", () => {
+		/** A connection on which Sharing is running an invitation until `release` is called. */
+		async function inviting(overrides: Partial<ConsoleConnectorOptions> = {}) {
+			const { key, signingKeys } = await keys();
+			let release: () => void = () => undefined;
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			let called: () => void = () => undefined;
+			const running = new Promise<void>((resolve) => {
+				called = resolve;
+			});
+			const execute = async () => {
+				called();
+				await gate;
+				return {
+					ok: true,
+					code: "APPLIED",
+					sharingRevision: "r1",
+					invitation: { id: "inv_1", token: "tok_secret" },
+				};
+			};
+			const first = await started({
+				signingKeys,
+				exportInvitationTokens: true,
+				sharing: { forTenant: () => ({ execute }) as never },
+				...overrides,
+			});
+			first.open();
+			await settle();
+			receive(
+				first,
+				await signedChange(key, {
+					kind: "issueInvitation",
+					resource: PROJECT,
+					recipient: { type: "email", email: "guest@northwind.example" },
+					role: "viewer",
+					expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+				}),
+			);
+			await running;
+			return { first, release };
+		}
+		const applied = { type: "command", name: "sharing.execute", outcome: "applied" };
+
+		test("is not kept after stop()", async () => {
+			const { release } = await inviting();
+			const stopping = connector?.stop();
+			release();
+			await stopping;
+			expect(events).toMatchObject([applied]);
+			expect(jest.getTimerCount()).toBe(0);
+		});
+
+		test("is not kept after stop() and start()", async () => {
+			const { release } = await inviting();
+			const stopping = connector?.stop();
+			void connector?.start().catch(() => undefined);
+			release();
+			await stopping;
+			expect(events).toMatchObject([applied]);
+			// The new run's sweep interval.
+			expect(jest.getTimerCount()).toBe(1);
+		});
+
+		test("is not kept after a terminal close", async () => {
+			const { first, release } = await inviting();
+			first.close(4401);
+			release();
+			await settle();
+			expect(events.at(-1)).toMatchObject(applied);
+			expect(jest.getTimerCount()).toBe(0);
+		});
+
+		test("is not kept when any clock read after Sharing answered stops the connector", async () => {
+			let reached = 0;
+			for (let nth = 1; ; nth++) {
+				let left = Number.POSITIVE_INFINITY;
+				const { first, release } = await inviting({
+					clock: () => {
+						if (--left === 0) stop();
+						return new Date();
+					},
+				});
+				first.fail();
+				left = nth;
+				release();
+				await settle();
+				const stoppedByClock = left <= 0;
+				await connector?.stop();
+				expect([nth, jest.getTimerCount()]).toEqual([nth, 0]);
+				jest.useRealTimers();
+				if (!stoppedByClock) break;
+				reached = nth;
+			}
+			// Completion, the release check and the token's own deadline each read it.
+			expect(reached).toBeGreaterThanOrEqual(3);
+		});
 	});
 });
 
