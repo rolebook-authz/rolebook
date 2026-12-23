@@ -432,13 +432,11 @@ describe("PR-base changeset check", () => {
 	});
 
 	test("checkChangesets accepts the actual checkout's planned releases", async () => {
-		const head = execFileSync("git", ["rev-parse", "HEAD"], {
-			cwd: repoRoot,
-			encoding: "utf8",
-		}).trim();
+		// With every file list given, the base is never read. The experiment jobs run this suite in a
+		// copy of the checkout that is not a Git repository.
 		const result = await checkChangesets({
 			repoRoot,
-			baseSha: head,
+			baseSha: "0".repeat(40),
 			changedFiles: [],
 			addedOrModifiedChangesets: [],
 			deletedChangesets: [],
