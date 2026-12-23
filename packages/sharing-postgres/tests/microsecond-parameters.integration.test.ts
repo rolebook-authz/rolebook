@@ -6,6 +6,10 @@ import postgres from "postgres";
 import {
 	asSerializablePostgresTransaction,
 	createPgExecutor,
+	createPolicyStoreMigrations,
+	createPostgresLocalIdentityAdapter,
+	createPostgresLocalIdentityProjection,
+	createPostgresPolicyStore,
 	createPostgresSharingAdapter,
 	createResourceSharingMigrations,
 	InvalidPostgresAuditCursorError,
@@ -279,9 +283,117 @@ async function keepsMovedOwnerCreation({ adapter, executor, exec }: Fixture): Pr
 	expect(stored.rows).toEqual([{ tenant_id: "B", created_at: "2026-03-01T00:00:00.123456Z" }]);
 }
 
+/** The public eligibility reader takes its instant from the caller, so it must judge six digits. */
+async function judgesEligibilityAtTheExactExpiry({ executor, exec }: Fixture): Promise<void> {
+	await exec(`CREATE TABLE account (tenant_id text NOT NULL, subject_type text NOT NULL, id text NOT NULL,
+  eligible boolean NOT NULL, revision bigint NOT NULL, assignments jsonb NOT NULL, groups jsonb NOT NULL,
+  attributes jsonb NOT NULL, expires_at timestamptz, PRIMARY KEY (tenant_id, subject_type, id));
+INSERT INTO account VALUES ('A', 'user', 'owner', true, 1, '[]', '[]', '{}', '2026-01-01T00:00:01.000500Z');`);
+	const projection = createPostgresLocalIdentityProjection({ table: "account" });
+	const pinned = createPostgresLocalIdentityAdapter({ executor, table: "account", tenantId: "A" });
+	for (const read of [
+		projection.readEligibleSubjects,
+		pinned.projection.readEligibleSubjects,
+		pinned.adapterOptions.readEligibleSubjects,
+	]) {
+		const at = (evaluatedAt: string) =>
+			read({ executor, tenantId: "A", subjects: [owner], evaluatedAt });
+		const live = await at("2026-01-01T00:00:01.000499Z");
+		expect(live).toEqual({
+			eligible: true,
+			expiryDependencies: ["2026-01-01T00:00:01.000500Z"],
+		});
+		// The reader's own evidence names the first instant at which the account is no longer eligible.
+		expect(await at(live.expiryDependencies[0] ?? "")).toEqual({
+			eligible: false,
+			expiryDependencies: [],
+		});
+	}
+	// The other public reads that take an instant accept only the millisecond form.
+	for (const { identity } of [projection, pinned.projection])
+		await expect(
+			identity.resolveQueryPrincipalInTransaction({
+				executor,
+				tenantId: "A",
+				subject: owner,
+				evaluatedAt: "2026-01-01T00:00:01.000500Z",
+			}),
+		).rejects.toMatchObject({ code: "CONSISTENCY_UNAVAILABLE" });
+}
+
+const older = `sha256:${"a".repeat(64)}`;
+const newer = `sha256:${"b".repeat(64)}`;
+
+async function policyHistory({ executor, exec }: Fixture) {
+	for (const migration of createPolicyStoreMigrations()) await exec(migration.sql);
+	const store = createPostgresPolicyStore({ executor });
+	for (const [digest, id, at] of [
+		[older, "audit-1", "2026-01-01T00:00:01.000Z"],
+		[newer, "audit-2", "2026-01-01T00:00:02.000Z"],
+	] as const) {
+		const instant = new Date(at);
+		await store.saveVersion({
+			version: { digest, document: "{}", createdAt: instant, createdBy: owner },
+			audit: { id, action: "policy.version_saved", digest, actor: owner, occurredAt: instant },
+		});
+	}
+	return store;
+}
+
+/** A policy cursor the store did not issue, in the envelope it opens. */
+const policyCursor = (kind: "audit" | "version", payload: unknown) =>
+	Buffer.from(JSON.stringify({ v: 1, kind, payload })).toString("base64url");
+
+/** Not the exact `Date` form the store issues. The first lies between the two rows. */
+const foreignInstants = [
+	"2026-01-01T00:00:01.000500Z",
+	"2026-01-01T00:00:01Z",
+	"2026-01-01T01:00:01.000+01:00",
+	"yesterday",
+];
+
+async function refusesForeignVersionInstants(built: Fixture): Promise<void> {
+	const store = await policyHistory(built);
+	const first = await store.listVersions({ limit: 1 });
+	expect(first.versions.map((version) => version.digest)).toEqual([newer]);
+	expect(first.nextCursor).toBe(
+		policyCursor("version", { createdAt: "2026-01-01T00:00:02.000Z", digest: newer }),
+	);
+	const rest = await store.listVersions({ limit: 1, cursor: first.nextCursor ?? "" });
+	expect(rest.versions.map((version) => version.digest)).toEqual([older]);
+	for (const createdAt of foreignInstants) {
+		const cursor = policyCursor("version", { createdAt, digest: newer });
+		await expect(store.listVersions({ limit: 1, cursor })).rejects.toMatchObject({
+			name: "PolicyAdministrationError",
+			code: "INVALID_CURSOR",
+		});
+	}
+}
+
+async function refusesForeignAuditInstants(built: Fixture): Promise<void> {
+	const store = await policyHistory(built);
+	const first = await store.listAudit({ limit: 1 });
+	expect(first.events.map((event) => event.id)).toEqual(["audit-2"]);
+	expect(first.nextCursor).toBe(
+		policyCursor("audit", { occurredAt: "2026-01-01T00:00:02.000Z", id: "audit-2" }),
+	);
+	const rest = await store.listAudit({ limit: 1, cursor: first.nextCursor ?? "" });
+	expect(rest.events.map((event) => event.id)).toEqual(["audit-1"]);
+	for (const occurredAt of foreignInstants) {
+		const cursor = policyCursor("audit", { occurredAt, id: "audit-0" });
+		await expect(store.listAudit({ limit: 1, cursor })).rejects.toMatchObject({
+			name: "PolicyAdministrationError",
+			code: "INVALID_CURSOR",
+		});
+	}
+}
+
 const cases = [
 	["pages audit history across instants inside one millisecond", pagesAuditHistory],
 	["a cross-tenant move keeps the owner's exact creation instant", keepsMovedOwnerCreation],
+	["an account is ineligible from its exact expiry", judgesEligibilityAtTheExactExpiry],
+	["a policy version cursor must hold an issued instant", refusesForeignVersionInstants],
+	["a policy audit cursor must hold an issued instant", refusesForeignAuditInstants],
 ] as const;
 
 describe("microsecond parameters without a server", () => {
@@ -334,9 +446,10 @@ describe("microsecond parameters without a server", () => {
 			`EXPLAIN (COSTS OFF) ${statement?.sql}`,
 			[...(statement?.values ?? [])],
 		);
-		expect(plan.rows.map((row) => row["QUERY PLAN"]).join("\n")).toMatch(
-			/Index Cond: .*occurred_at <= /,
-		);
+		const text = plan.rows.map((row) => row["QUERY PLAN"]).join("\n");
+		expect(text).toMatch(/Index Cond: .*occurred_at <= /);
+		// Both null tests, the anchor's and the page's, were decided while planning.
+		expect(text).not.toMatch(/timestamp with time zone IS NULL/);
 	});
 });
 
