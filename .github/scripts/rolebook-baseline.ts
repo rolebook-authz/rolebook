@@ -295,8 +295,6 @@ const G0_TEST_FILES = [
 ];
 const BUILD = ["bun", "run", "build"];
 const BUILD_PACKAGES = ["bun", "run", "build:packages"];
-const STRICT_PENDING =
-	"unexecuted: the private strict compiler is not built, so the 75 strict checks have not run (strictExecuted 0)";
 
 export const MANIFEST: readonly SuiteSpec[] = [
 	{
@@ -355,10 +353,14 @@ export const MANIFEST: readonly SuiteSpec[] = [
 		fixtureFiles: [
 			"tests/rolebook-baseline/strict-cases.json",
 			"tests/rolebook-baseline/strict-cases.mjs",
+			"tests/rolebook-baseline/strict-executed.mjs",
 		],
-		fixtureDigest: "sha256:33b99155e15f52803883c0020f6888aef0999a3ef85e0c2a14f0fc67570f8512",
+		fixtureDigest: "sha256:8abadac51f807a92d248d42982c1691a8873be5ba941635306cbf457e76a8733",
 		setup: [BUILD],
-		commands: [["bun", "tests/rolebook-baseline/strict-cases.mjs"]],
+		commands: [
+			["bun", "tests/rolebook-baseline/strict-cases.mjs"],
+			["bun", "tests/rolebook-baseline/strict-executed.mjs"],
+		],
 		configurations: [core],
 		cases: [
 			single("GF/strict-cases", "gf.strict-cases", "point", "core", {
@@ -367,16 +369,12 @@ export const MANIFEST: readonly SuiteSpec[] = [
 				expectedRefusal: 30,
 				strictExecuted: 0,
 			}),
-			single(
-				"GF/strict-executed",
-				"gf.strict-executed",
-				"point",
-				"strict",
-				{ strictExecuted: 75 },
-				{
-					pending: STRICT_PENDING,
-				},
-			),
+			single("GF/strict-executed", "gf.strict-executed", "point", "strict", {
+				baseline: 75,
+				expectedCore: 45,
+				expectedRefusal: 30,
+				strictExecuted: 75,
+			}),
 		],
 	},
 	{
@@ -1040,7 +1038,7 @@ export function mergeRows(
 					only.attempts !== 0 ||
 					!sameJson(only.results, { passed: 0, failed: 0, unrun: 1 }) ||
 					only.refusalCode !== null ||
-					(only.actual !== null && !sameJson(only.actual, { strictExecuted: 0 }))
+					only.actual !== null
 				) {
 					status = "failed";
 					reason = "the record claims execution of a pending case";
@@ -1703,6 +1701,16 @@ export function sharingObservation(
 	return judge(c, reportedObservation(c, raw ?? null), failure, refusalCode);
 }
 
+/** One GF row: the runner must exit 0 and print exactly the counts the manifest expects. */
+export function strictRow(
+	spec: CaseSpec,
+	runner: string,
+	run: { readonly exitCode: number; readonly output: string },
+): [CaseSpec, Outcome] {
+	const failure = run.exitCode === 0 ? null : `${runner} runner exited ${run.exitCode}`;
+	return [spec, judge(spec, parseJsonOutput(run.output), failure)];
+}
+
 const EXECUTORS: Readonly<Record<SuiteName, Executor>> = {
 	G0({ spec, env, scratch }) {
 		const out = new Map<CaseSpec, Outcome>();
@@ -1742,32 +1750,11 @@ const EXECUTORS: Readonly<Record<SuiteName, Executor>> = {
 		return out;
 	},
 	GF({ spec, env }) {
-		const out = new Map<CaseSpec, Outcome>();
-		const result = execute(spec.commands[0] as string[], env);
-		const counts = parseJsonOutput(result.output);
-		const failure = result.exitCode === 0 ? null : `strict-cases runner exited ${result.exitCode}`;
-		out.set(
-			caseOf(spec, "GF/strict-cases"),
-			judge(caseOf(spec, "GF/strict-cases"), counts, failure),
-		);
-		const executed =
-			counts !== null && typeof counts === "object" && !Array.isArray(counts)
-				? (counts.strictExecuted ?? null)
-				: null;
-		const pending = caseOf(spec, "GF/strict-executed");
-		out.set(
-			pending,
-			failure === null && executed === 0
-				? outcome("unrun", { strictExecuted: 0 }, pending.pending)
-				: failure === null
-					? outcome(
-							"failed",
-							{ strictExecuted: executed },
-							"strict checks executed; update the manifest",
-						)
-					: outcome("unrun", null, failure),
-		);
-		return out;
+		const [cases, strict] = spec.commands as [string[], string[]];
+		return new Map([
+			strictRow(caseOf(spec, "GF/strict-cases"), "strict-cases", execute(cases, env)),
+			strictRow(caseOf(spec, "GF/strict-executed"), "strict-executed", execute(strict, env)),
+		]);
 	},
 	GN({ spec, env, scratch }) {
 		const run = bunTest(spec.commands[0] as string[], env, scratch);

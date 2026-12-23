@@ -33,7 +33,7 @@ jobs:
       sdk_go: ${{ steps.scope.outputs.sdk_go }}
       sdk_rust: ${{ steps.scope.outputs.sdk_rust }}
       decision_service: ${{ steps.scope.outputs.decision_service }}
-      experiment_175: ${{ steps.scope.outputs.experiment_175 }}
+      experiment_184: ${{ steps.scope.outputs.experiment_184 }}
       postgres: ${{ steps.scope.outputs.postgres }}
       full: ${{ steps.scope.outputs.full }}
       code: ${{ steps.scope.outputs.code }}
@@ -403,15 +403,15 @@ jobs:
           docker rm -f $ids
         fi
         docker image rm -f "$IMAGE" || true
-  # Applies the unpublished ROLEBOOK-175 patch, and ROLEBOOK-184's on top of it, to temporary copies of
-  # this checkout and checks them there. Selected by experiments, Core and its tests, and direct changes to packages/sharing-testkit.
-  experiment-175:
-    name: Reproduce ROLEBOOK-175 and ROLEBOOK-184 experiments
+  # Applies the unpublished ROLEBOOK-184 patch to a temporary copy of this checkout and checks it
+  # there. Selected by experiments, Core and its tests, and direct changes to packages/sharing-testkit.
+  experiment-184:
+    name: Reproduce ROLEBOOK-184 experiment
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 30
     needs:
     - affected
-    if: ${{ needs.affected.outputs.experiment_175 == 'true' }}
+    if: ${{ needs.affected.outputs.experiment_184 == 'true' }}
     steps:
     - name: Check out source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -440,8 +440,6 @@ jobs:
     - name: Install the hash-checked Node floor
       run: bun .github/scripts/runtime-check-cli.ts install floor
     - name: Reproduce the experiment
-      run: bun experiments/rolebook-175/reproduce.ts
-    - name: Reproduce the ROLEBOOK-184 experiment
       run: bun experiments/rolebook-184/reproduce.ts
   verify:
     name: Verify package
@@ -454,7 +452,7 @@ jobs:
     - verify-workspaces-postgres
     - verify-workspaces
     - decision-service-container
-    - experiment-175
+    - experiment-184
     if: ${{ always() }}
     steps:
     - name: Verify package results
@@ -469,16 +467,16 @@ jobs:
         WORKSPACES_RESULT: ${{ needs.verify-workspaces.result }}
         DECISION_SERVICE: ${{ needs.affected.outputs.decision_service }}
         CONTAINER_RESULT: ${{ needs.decision-service-container.result }}
-        EXPERIMENT_175: ${{ needs.affected.outputs.experiment_175 }}
-        EXPERIMENT_RESULT: ${{ needs.experiment-175.result }}
+        EXPERIMENT_184: ${{ needs.affected.outputs.experiment_184 }}
+        EXPERIMENT_RESULT: ${{ needs.experiment-184.result }}
       run: |
         set -eu
         test "$AFFECTED_RESULT" = success
-        for flag in "$FULL" "$G6" "$G15" "$DECISION_SERVICE" "$EXPERIMENT_175"; do
+        for flag in "$FULL" "$G6" "$G15" "$DECISION_SERVICE" "$EXPERIMENT_184"; do
           case "$flag" in
             true|false) ;;
             *)
-              echo "Invalid affected boolean output: full='$FULL' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE' experiment_175='$EXPERIMENT_175'" >&2
+              echo "Invalid affected boolean output: full='$FULL' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE' experiment_184='$EXPERIMENT_184'" >&2
               exit 1
               ;;
           esac
@@ -486,9 +484,9 @@ jobs:
         if [ "$FULL" = true ]; then
           test "$G6" = true
           test "$DECISION_SERVICE" = true
-          test "$EXPERIMENT_175" = true
+          test "$EXPERIMENT_184" = true
         fi
-        if [ "$EXPERIMENT_175" = true ]; then
+        if [ "$EXPERIMENT_184" = true ]; then
           test "$EXPERIMENT_RESULT" = success
         else
           test "$EXPERIMENT_RESULT" = skipped
@@ -948,7 +946,7 @@ jobs:
     - verify-workspaces-postgres
     - verify-workspaces
     - decision-service-container
-    - experiment-175
+    - experiment-184
     - verify
     - sdk-python
     - sdk-go

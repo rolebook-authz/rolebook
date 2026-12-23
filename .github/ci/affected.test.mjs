@@ -496,34 +496,23 @@ test("Sharing PostgreSQL selections run in the sharded workspace jobs", () => {
 	assert.equal(query.postgres, true);
 });
 
-test("the ROLEBOOK-175 and ROLEBOOK-184 experiments run for every file they depend on, and not for Sharing changes", () => {
+test("the ROLEBOOK-175 experiment runs for every file it depends on, and not for Sharing changes", () => {
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
 	const manifests = {};
 	for (const [folder, config] of Object.entries(policy.components))
 		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
 	const directory = "experiments/rolebook-175";
+	const patch = readFileSync(`${directory}/strict-point.patch`, "utf8");
+	const patched = [...patch.matchAll(/^diff --git a\/(\S+) b\/\S+$/gm)].map((match) => match[1]);
+	assert.ok(patched.includes("src/internal/runtime.ts"));
 	const manifest = "packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json";
-	const patches = [
-		`${directory}/strict-point.patch`,
-		"experiments/rolebook-184/derived-point.patch",
-	];
-	const patched = patches.flatMap((file) => {
-		const paths = [...readFileSync(file, "utf8").matchAll(/^diff --git a\/(\S+) b\/\S+$/gm)].map(
-			(match) => match[1],
-		);
-		assert.ok(paths.includes("src/internal/runtime.ts"), file);
-		assert.ok(paths.includes(manifest), file);
-		return paths;
-	});
+	assert.ok(patched.includes(manifest));
 	const { core } = JSON.parse(readFileSync(manifest, "utf8"));
 	assert.ok(core.sourceFiles.length > 0);
 	for (const path of [
-		...patches,
+		`${directory}/strict-point.patch`,
 		`${directory}/reproduce.ts`,
 		`${directory}/README.md`,
-		"experiments/reproducer.ts",
-		"experiments/rolebook-184/reproduce.ts",
-		"experiments/rolebook-184/README.md",
 		...patched,
 		...core.sourceFiles.map((file) => file.path),
 		"tests/rolebook-baseline/strict-cases.mjs",
@@ -539,7 +528,7 @@ test("the ROLEBOOK-175 and ROLEBOOK-184 experiments run for every file they depe
 		assert.equal(select([path], policy, manifests).experiment_175, true, path);
 	assert.equal(select(null, policy, manifests).experiment_175, true);
 
-	// Their own job lints, type-checks and reproduces them; an experiments-only change needs no other job.
+	// Its own job lints, type-checks and reproduces it; an experiments-only change needs no other job.
 	const only = select([`${directory}/reproduce.ts`], policy, manifests);
 	assert.deepEqual(only.selected, ["experiments"]);
 	assert.equal(only.paths, "experiments");
@@ -571,8 +560,7 @@ test("the ROLEBOOK-175 and ROLEBOOK-184 experiments run for every file they depe
 	assert.match(job, /oxlint --deny-warnings --report-unused-disable-directives experiments\n/);
 	assert.match(job, /oxfmt --check experiments\n/);
 	assert.match(job, /bun run typecheck:tests\n/);
-	assert.match(job, /run: bun experiments\/rolebook-175\/reproduce\.ts\n/);
-	assert.match(job, /run: bun experiments\/rolebook-184\/reproduce\.ts$/);
+	assert.match(job, /run: bun experiments\/rolebook-175\/reproduce\.ts$/);
 	const runtimes = workflow.slice(workflow.indexOf("\n  runtimes:\n"));
 	assert.ok(runtimes.includes(`selected != '${JSON.stringify(only.selected)}' }}`));
 	const gate = workflow.slice(workflow.indexOf("\n  ci-ok:\n"));

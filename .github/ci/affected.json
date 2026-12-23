@@ -501,7 +501,8 @@
 				"packages/better-auth",
 				"packages/connector",
 				"packages/query-testkit",
-				"packages/query-postgres"
+				"packages/query-postgres",
+				"packages/decision-service"
 			]
 		},
 		"g20": {
@@ -519,7 +520,7 @@
 		"decision_service": {
 			"components": ["packages/decision-service"]
 		},
-		"experiment_175": {
+		"experiment_184": {
 			"components": [".", "experiments"]
 		}
 	},

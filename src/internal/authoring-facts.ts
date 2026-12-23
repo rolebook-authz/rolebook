@@ -1,4 +1,4 @@
-import type { FactType } from "../authoring.js";
+import type { FactSchema, FactType } from "../authoring.js";
 import type { Subject, TrustedResource } from "../types.js";
 import {
 	createCollector,
@@ -111,20 +111,24 @@ function matches(value: unknown, type: FactType): boolean {
 }
 
 /**
- * Validate copied facts against a schema handle. This performs no authorization and proves neither
- * freshness nor provenance; a passing result is never a grant.
+ * Validate already-captured fact roots against the facts in scope for one resource type and, when
+ * given, one concrete action, whether or not a rule reads them. The roots are only read: a caller
+ * must have snapshotted them and written the reserved identity last. A passing result is never a
+ * grant.
  */
-export function validate(schema: unknown, input: unknown): DiagnosticResult {
-	if (!isFactSchemaHandle(schema)) return structuralFailure("INVALID_SCHEMA");
-	const captured = captureFacts(input);
-	if (captured === undefined) return structuralFailure("INVALID_FACTS");
+export function validateCaptured(
+	schema: FactSchema,
+	roots: FactRoots,
+	resourceType: string,
+	action?: string,
+): DiagnosticResult {
 	const collector = createCollector();
-	const effective = resolveEffectiveFacts(schema, captured.resourceType, captured.action);
+	const effective = resolveEffectiveFacts(schema, resourceType, action);
 	for (const [path, declaration] of effective) {
-		// The reserved identities are validated structurally above.
+		// The reserved identities are validated structurally when the roots are captured.
 		if (IMPLICIT_FACTS.has(path)) continue;
 		const [root, ...segments] = path.split(".") as [keyof FactRoots, ...string[]];
-		const found = read(captured.roots[root], segments);
+		const found = hasOwn(roots, root) ? read(roots[root], segments) : undefined;
 		const at = pointer([root, ...segments]);
 		if (found === undefined) {
 			if (declaration.required) collector.add("MISSING_REQUIRED_FACT", at);
@@ -132,4 +136,15 @@ export function validate(schema: unknown, input: unknown): DiagnosticResult {
 			collector.add("FACT_TYPE_MISMATCH", at);
 	}
 	return collector.result();
+}
+
+/**
+ * Validate copied facts against a schema handle. This performs no authorization and proves neither
+ * freshness nor provenance; a passing result is never a grant.
+ */
+export function validate(schema: unknown, input: unknown): DiagnosticResult {
+	if (!isFactSchemaHandle(schema)) return structuralFailure("INVALID_SCHEMA");
+	const captured = captureFacts(input);
+	if (captured === undefined) return structuralFailure("INVALID_FACTS");
+	return validateCaptured(schema, captured.roots, captured.resourceType, captured.action);
 }

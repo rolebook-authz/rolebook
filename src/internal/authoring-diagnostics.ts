@@ -18,7 +18,7 @@ export const DIAGNOSTIC_DEFINITIONS: Readonly<
 	UNKNOWN_FACT: { severity: "error", message: "The fact path is not declared in the fact schema." },
 	INCOMPATIBLE_OPERANDS: {
 		severity: "error",
-		message: "No declared operand types can satisfy this operator.",
+		message: "No declared type of the fact is compatible with this operator and operand.",
 	},
 	POSSIBLY_UNSUPPORTED_OPERANDS: {
 		severity: "warning",
