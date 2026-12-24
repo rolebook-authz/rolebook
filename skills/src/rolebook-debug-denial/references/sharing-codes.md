@@ -26,6 +26,11 @@
 - `INVITATION_RECIPIENT_MISMATCH`: the accepting principal is not the invited subject.
 - `MEMBERSHIP_EXPIRY_INVALID`: the date is invalid, not in the future, or `membershipExpiresAt` is not after the invitation `expiresAt`.
 - `CONFLICT`: the key was reused with a different command or fingerprint, or a revision conflict remained after retries.
+- `SHARING_REVISION_CHANGED`: the command's `expectedSharingRevision` is no longer the resource's revision. Nothing was applied. Read the access again before asking the user to repeat the change.
+- `GOVERNANCE_REQUIRED`: the command needs an approved request. Nothing was applied, and a direct `execute()` never bypasses the approval.
+- `HIERARCHY_UNAVAILABLE`: the tenant's hierarchy state cannot be used, so nothing was decided or applied. Over HTTP this is usually a 503 with a `reason`. It is not a denial.
+- `DELEGATION_UNAVAILABLE`: whether the actor may give this role could not be proven from complete evidence, for example because the role is unknown or there are too many assignments. Nothing was applied. It is not `FORBIDDEN`, which means the proof failed.
+- `INHERITED_SCOPE_UNSUPPORTED`: this command does not support a resource type that inherits access, for example `transferOwnership`. It never falls back to the direct members alone. Retrying does not help.
 
 With `createVersionedSharing()`:
 

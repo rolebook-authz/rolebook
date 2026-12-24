@@ -1,10 +1,16 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { SharingHttpError } from "@rolebook/client";
 import { createAuthClient } from "better-auth/client";
-import { organizationClient } from "better-auth/client/plugins";
+import {
+	adminClient,
+	multiSessionClient,
+	organizationClient,
+	twoFactorClient,
+} from "better-auth/client/plugins";
+import { admin, multiSession, organization, twoFactor } from "better-auth/plugins";
 import { createScopeController, rolebookClient } from "../src/client/index.js";
 import { fetchScope, type BetterAuthFetch } from "../src/client/transport.js";
-import { createBetterAuthSharing } from "../src/index.js";
+import { createBetterAuthSharing, rolebook } from "../src/index.js";
 import { createBrowser, withoutGlobalFetch } from "./browser.js";
 import {
 	cleanupAll,
@@ -245,5 +251,164 @@ describe("scope transport", () => {
 		await d.client.organization.setActive({ organizationId: second.data.id });
 		await Bun.sleep(50);
 		expect(seen).toEqual([]);
+	});
+
+	describe("identity changes through Better Auth's client plugins", () => {
+		const PASSWORD = "correct-horse-battery-staple";
+
+		async function pluginDeployment() {
+			const { database } = fileDatabase();
+			const kit = await createBetterAuthSharing(sqliteKitOptions(database));
+			onCleanup(() => kit.close());
+			const auth = createAuth(kit, database, {
+				baseURL: CUSTOM_BASE,
+				trustedOrigins: [CUSTOM_ORIGIN],
+				plugins: [
+					organization(),
+					admin(),
+					twoFactor({ skipVerificationOnEnable: true }),
+					multiSession(),
+					rolebook(kit),
+				],
+			});
+			await (await auth.$context).runMigrations();
+			database.exec(PROJECT_TABLE_SQLITE);
+			await kit.migrations.apply();
+			const browser = createBrowser(auth.handler, CUSTOM_ORIGIN);
+			const client = createAuthClient({
+				baseURL: CUSTOM_BASE,
+				fetchOptions: { customFetchImpl: browser.fetch },
+				plugins: [
+					organizationClient(),
+					adminClient(),
+					twoFactorClient(),
+					multiSessionClient(),
+					rolebookClient(),
+				],
+			});
+			const signUp = async (name: string) => {
+				const { data, error } = await client.signUp.email({
+					email: `${name}@example.test`,
+					password: PASSWORD,
+					name,
+				});
+				if (error) throw new Error(JSON.stringify(error));
+				return data.user.id;
+			};
+			const controller = createScopeController({ rolebook: client.rolebook, env: {} });
+			onCleanup(() => controller.stop());
+			const settled = async (expected: string) => {
+				const shown = () => {
+					const state = controller.getSnapshot();
+					return state.status === "ready" ? `ready:${state.server.actor}` : state.status;
+				};
+				for (let waited = 0; waited < 2_000 && shown() !== expected; waited += 10)
+					await Bun.sleep(10);
+				expect(shown()).toBe(expected);
+			};
+			/** Exactly `expected` scope reads so far, and none that follows on its own. */
+			const reads = async (expected: number) => {
+				await Bun.sleep(100);
+				expect(browser.count("/rolebook/scope")).toBe(expected);
+			};
+			return { browser, client, database, signUp, controller, settled, reads };
+		}
+
+		test("a backup code that completes a two-factor sign-in shows the signed-in scope", async () => {
+			const d = await pluginDeployment();
+			const userId = await d.signUp("alice");
+			await d.client.organization.create({ name: "Acme", slug: "acme" });
+			const enabled = await d.client.twoFactor.enable({ password: PASSWORD });
+			const code = (enabled.data as { readonly backupCodes: readonly string[] }).backupCodes[0];
+			d.controller.start();
+			await d.settled(`ready:${userId}`);
+			await d.client.signOut();
+			await d.settled("signed_out");
+			const signIn = await d.client.signIn.email({
+				email: "alice@example.test",
+				password: PASSWORD,
+			});
+			expect(signIn.data).toMatchObject({ twoFactorRedirect: true });
+			// The password alone is no session: its own re-read still answers signed out.
+			await Bun.sleep(50);
+			await d.settled("signed_out");
+			const verified = await d.client.twoFactor.verifyBackupCode({ code: code as string });
+			expect(verified.error).toBeNull();
+			// A new session has no active organization yet; it is no longer a signed-out one.
+			await d.settled("no_active_organization");
+		});
+
+		test("impersonating a user and stopping replace the previous identity's scope", async () => {
+			const d = await pluginDeployment();
+			const rootId = await d.signUp("root");
+			d.database.run("UPDATE user SET role = 'admin' WHERE id = ?", [rootId]);
+			await d.client.organization.create({ name: "Root", slug: "root" });
+			await d.client.signOut();
+			const bobId = await d.signUp("bob");
+			await d.client.signOut();
+			await d.client.signIn.email({ email: "root@example.test", password: PASSWORD });
+			const organizations = await d.client.organization.list();
+			await d.client.organization.setActive({
+				organizationId: organizations.data?.[0]?.id as string,
+			});
+			d.controller.start();
+			await d.settled(`ready:${rootId}`);
+			const impersonated = await d.client.admin.impersonateUser({ userId: bobId });
+			expect(impersonated.error).toBeNull();
+			// Bob has no active organization: root's view must not stay.
+			await d.settled("no_active_organization");
+			const stopped = await d.client.admin.stopImpersonating();
+			expect(stopped.error).toBeNull();
+			await d.settled(`ready:${rootId}`);
+		});
+
+		test("revoking the current device session shows the session Better Auth falls back to, then none", async () => {
+			const d = await pluginDeployment();
+			const aliceId = await d.signUp("alice");
+			await d.client.organization.create({ name: "Acme", slug: "acme" });
+			await d.signUp("bob");
+			d.controller.start();
+			await d.settled("no_active_organization");
+			const before = d.browser.count("/rolebook/scope");
+			const revokeCurrent = async () => {
+				const current = await d.client.getSession();
+				const sessionToken = current.data?.session.token as string;
+				expect((await d.client.multiSession.revoke({ sessionToken })).error).toBeNull();
+			};
+			await revokeCurrent();
+			await d.settled(`ready:${aliceId}`);
+			await d.reads(before + 1);
+			await revokeCurrent();
+			await d.settled("signed_out");
+			await d.reads(before + 2);
+		});
+
+		// `@better-auth/passkey` needs a browser authenticator, so its two session-creating routes are
+		// answered here as its server does: a success that sets the session cookie.
+		for (const route of ["/passkey/verify-authentication", "/passkey/verify-registration"])
+			test(`${route} shows the signed-in scope, and a failed one reads nothing`, async () => {
+				const d = await pluginDeployment();
+				const userId = await d.signUp("alice");
+				await d.client.organization.create({ name: "Acme", slug: "acme" });
+				const session = [...d.browser.cookies];
+				d.browser.cookies.clear();
+				d.controller.start();
+				await d.settled("signed_out");
+				const before = d.browser.count("/rolebook/scope");
+				let status = 401;
+				d.browser.intercept((request) => {
+					if (!request.url.endsWith(route)) return undefined;
+					if (status === 200)
+						for (const [name, value] of session) d.browser.cookies.set(name, value);
+					return Response.json({}, { status });
+				});
+				const verify = () => d.client.$fetch(route, { method: "POST", body: { response: {} } });
+				expect((await verify()).error).toMatchObject({ status: 401 });
+				await d.reads(before);
+				status = 200;
+				expect((await verify()).error).toBeNull();
+				await d.settled(`ready:${userId}`);
+				await d.reads(before + 1);
+			});
 	});
 });

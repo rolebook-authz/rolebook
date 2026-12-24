@@ -421,6 +421,71 @@ describe("cache states", () => {
 		store.clear();
 	});
 
+	for (const [label, freshForMs] of [
+		["25 days", 25 * 86_400_000],
+		["30 days", 30 * 86_400_000],
+		["MAX_SAFE_INTEGER", Number.MAX_SAFE_INTEGER],
+	] as const)
+		test(`freshForMs ${label}: past the longest timer, the answer stays fresh and is not re-read`, async () => {
+			const { client } = live(owner);
+			let reads = 0;
+			const store = createSharingAccessStore({
+				client: {
+					...client,
+					permissions: (input) => {
+						reads += 1;
+						return client.permissions(input);
+					},
+				},
+				actions,
+				freshForMs,
+			});
+			const key = scopeKey(scope, project);
+			const unsubscribe = store.subscribe(key, () => {});
+			await store.load(scope, project);
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(reads).toBe(1);
+			expect(store.get(key).status).toBe("fresh");
+			unsubscribe();
+			store.clear();
+		});
+
+	test("a freshForMs past the longest timer runs its full length in capped steps", async () => {
+		const { client } = live(owner);
+		const native = globalThis.setTimeout;
+		const armed: { readonly run: () => void; readonly ms: number }[] = [];
+		const store = createSharingAccessStore({
+			client,
+			actions,
+			freshForMs: 30 * 86_400_000,
+			now: () => 5_000,
+		});
+		const key = scopeKey(scope, project);
+		try {
+			globalThis.setTimeout = ((run: () => void, ms: number) => {
+				if (ms <= 86_400_000) return native(run, ms);
+				armed.push({ run, ms });
+				return armed.length;
+			}) as never;
+			await store.load(scope, project);
+			expect(armed.map(({ ms }) => ms)).toEqual([2_147_483_647]);
+			armed[0]?.run();
+			expect(armed.map(({ ms }) => ms)).toEqual([2_147_483_647, 444_516_353]);
+			expect(store.get(key).status).toBe("fresh");
+			armed[1]?.run();
+			expect(store.get(key).status).toBe("stale");
+		} finally {
+			globalThis.setTimeout = native;
+			store.clear();
+		}
+	});
+
+	test("freshForMs that is not a finite, non-negative number is refused", () => {
+		const { client } = live(owner);
+		for (const freshForMs of [Number.POSITIVE_INFINITY, Number.NaN, -1])
+			expect(() => createSharingAccessStore({ client, actions, freshForMs })).toThrow(RangeError);
+	});
+
 	test("a late timer after the clock already expired the answer still re-reads once", async () => {
 		const { client } = live(owner);
 		let reads = 0;

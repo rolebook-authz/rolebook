@@ -1,8 +1,19 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { minVersion } from "semver";
+import { readChangesets } from "@changesets/read";
+import type { NewChangeset } from "@changesets/types";
+import { gt, gte, inc, minVersion } from "semver";
 import {
 	discoverReleasePackages,
 	loadReleasePlan,
@@ -11,7 +22,9 @@ import {
 } from "./release-plan";
 
 const SHA_RE = /^[a-f0-9]{40}$/;
-const CHANGESET_FILE_RE = /^\.changeset\/(?!README\.md$)[^/]+\.md$/;
+// A release record writes the new Core version into this unpublished fixture.
+const CORE_VERSION_PIN = "packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json";
+const CHANGESET_FILE_RE = /^\.changeset\/(?!README\.md$)[^/]+\.md$/i;
 
 export type ChangesetCheckResult = {
 	ok: true;
@@ -87,6 +100,145 @@ export function findAffectedPublishedPackages(
 	return [...affected].sort();
 }
 
+/** Reads files of the commit this change starts from, the one `gitChangedPaths` compares with. */
+function baseReader(repoRoot: string, baseSha: string): (path: string) => string | undefined {
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: repoRoot, encoding: "utf8" });
+	const commit = git("merge-base", baseSha, "HEAD").trim();
+	return (path) =>
+		git("ls-tree", "--name-only", commit, "--", path).trim() === ""
+			? undefined
+			: git("show", `${commit}:${path}`);
+}
+
+/**
+ * Parses one changeset file. The reader skips some file names, such as those that start with a dot,
+ * and no release would ever consume such a file.
+ */
+async function parseChangeset(path: string, text: string): Promise<NewChangeset> {
+	const root = mkdtempSync(join(tmpdir(), "rolebook-changesets-"));
+	try {
+		mkdirSync(join(root, ".changeset"));
+		writeFileSync(join(root, path), text);
+		const [changeset, ...others] = await readChangesets(root);
+		if (!changeset || others.length > 0)
+			throw new Error(
+				[
+					`changeset check failed: ${path} is not read as a changeset because of its name.`,
+					"Use a name that `bun run changeset` writes, such as .changeset/fix-sharing.md.",
+				].join("\n"),
+			);
+		return changeset;
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+}
+
+type PackageVersion = { base: string | undefined; current: string };
+
+/** The packages an inventory records as published, by name. */
+function publishedVersions(inventory: string | undefined): Map<string, string> {
+	const { packages = [] } = JSON.parse(inventory ?? "{}") as {
+		packages?: Array<{ name: string; latestPublished?: string | null }>;
+	};
+	return new Map(
+		packages.flatMap(({ name, latestPublished }) =>
+			latestPublished ? [[name, latestPublished] as const] : [],
+		),
+	);
+}
+
+/**
+ * The packages this change releases, after refusing any deleted changeset that no release consumed.
+ * A release bumps each package a changeset names by at least the bump it asks for, or publishes it
+ * for the first time, and records the new version in the inventory. A changeset without either is
+ * only deleted with a release: the plan skips a `none` entry unless the note is marked `initial:`.
+ */
+async function consumedReleases(
+	repoRoot: string,
+	baseSha: string,
+	deleted: readonly string[],
+	packages: ReadonlyArray<{ name: string; directory: string; version: string }>,
+): Promise<Set<string>> {
+	const atBase = baseReader(repoRoot, baseSha);
+	const versions = new Map<string, PackageVersion>();
+	for (const { name, directory, version } of packages) {
+		const manifest = atBase(join(directory, "package.json"));
+		const base = manifest && (JSON.parse(manifest) as PackageManifest);
+		versions.set(name, {
+			base: base && base.name === name ? base.version : undefined,
+			current: version,
+		});
+	}
+	const inventoryPath = ".github/ci/release-inventory.json";
+	const publishedBefore = publishedVersions(atBase(inventoryPath));
+	const publishedNow = publishedVersions(
+		existsSync(join(repoRoot, inventoryPath))
+			? readFileSync(join(repoRoot, inventoryPath), "utf8")
+			: undefined,
+	);
+	const isRecorded = (name: string, version: string) =>
+		publishedNow.get(name) === version && publishedBefore.get(name) !== version;
+	const released = new Set(
+		[...versions]
+			.filter(
+				([name, { base, current }]) =>
+					isRecorded(name, current) &&
+					(!publishedBefore.has(name) || (base !== undefined && gt(current, base))),
+			)
+			.map(([name]) => name),
+	);
+
+	const problems: string[] = [];
+	for (const path of deleted) {
+		const { id, releases: noted, summary } = await parseChangeset(path, atBase(path) ?? "");
+		const initial = summary.trim().startsWith("initial:");
+		const releases = noted.filter(({ type }) => type !== "none" || initial);
+		if (releases.length === 0 && released.size === 0)
+			problems.push(`${id}.md: nothing is released`);
+		for (const { name, type } of releases) {
+			const { base, current } = versions.get(name) ?? {};
+			const minimum = type === "none" ? base : base && inc(base, type);
+			if (!released.has(name) || !current || !minimum || !gte(current, minimum))
+				problems.push(`${id}.md: ${name} has no ${type === "none" ? "" : `${type} `}release`);
+		}
+	}
+	if (problems.length > 0)
+		throw new Error(
+			[
+				"changeset check failed: a pending changeset was deleted without the release that consumes it:",
+				...problems.map((problem) => `  ${problem}`),
+				"Restore the file. To withdraw or replace a note, edit it in place. An intentional no-release",
+				"note is a changeset without packages.",
+			].join("\n"),
+		);
+	return released;
+}
+
+/**
+ * The packages the added and edited changesets cover, or `undefined` when an added empty one records
+ * that the whole change releases nothing. Emptying a pending changeset withdraws only that note, so
+ * it covers the packages the note named at the base.
+ */
+async function coveredPackages(
+	repoRoot: string,
+	baseSha: string,
+	paths: readonly string[],
+): Promise<Set<string> | undefined> {
+	const covered = new Set<string>();
+	let releasesNothing = false;
+	for (const path of paths) {
+		const text = readFileSync(join(repoRoot, path), "utf8");
+		let { releases } = await parseChangeset(path, text);
+		if (releases.length === 0) {
+			const before = baseReader(repoRoot, baseSha)(path);
+			if (before === undefined) releasesNothing = true;
+			else ({ releases } = await parseChangeset(path, before));
+		}
+		for (const { name } of releases) covered.add(name);
+	}
+	return releasesNothing ? undefined : covered;
+}
+
 export async function checkChangesets(
 	options: ChangesetCheckOptions,
 ): Promise<ChangesetCheckResult> {
@@ -111,7 +263,21 @@ export async function checkChangesets(
 	).filter(isChangesetMarkdown);
 
 	const { packages } = await discoverReleasePackages(options.repoRoot);
-	const affectedPackages = findAffectedPublishedPackages(changedFiles, packages);
+	const released =
+		deletedChangesets.length > 0
+			? await consumedReleases(options.repoRoot, options.baseSha, deletedChangesets, packages)
+			: new Set<string>();
+	const affectedPackages = findAffectedPublishedPackages(
+		changedFiles.filter((file) => file !== CORE_VERSION_PIN || !released.has("@rolebook/core")),
+		packages,
+	);
+
+	// Also without a package change: a file that is not a changeset must not reach the base branch.
+	const covered = await coveredPackages(
+		options.repoRoot,
+		options.baseSha,
+		addedOrModifiedChangesets,
+	);
 
 	if (affectedPackages.length === 0) {
 		return {
@@ -123,33 +289,29 @@ export async function checkChangesets(
 		};
 	}
 
-	if (addedOrModifiedChangesets.length > 0) {
+	const uncovered =
+		covered === undefined
+			? []
+			: affectedPackages.filter((name) => !covered.has(name) && !released.has(name));
+
+	if (uncovered.length === 0) {
+		const present = addedOrModifiedChangesets.length > 0;
 		return {
 			ok: true,
-			reason: "changeset-present",
+			reason: present ? "changeset-present" : "release-consumption",
 			affectedPackages,
-			changesetFiles: addedOrModifiedChangesets,
+			changesetFiles: present ? addedOrModifiedChangesets : deletedChangesets,
 			plannedReleases,
 		};
 	}
 
-	if (deletedChangesets.length > 0) {
-		return {
-			ok: true,
-			reason: "release-consumption",
-			affectedPackages,
-			changesetFiles: deletedChangesets,
-			plannedReleases,
-		};
-	}
-
-	const examplePkg = affectedPackages[0];
+	const examplePkg = uncovered[0];
 	throw new Error(
 		[
-			`changeset check failed: published package changes require a changeset for: ${affectedPackages.join(", ")}`,
+			`changeset check failed: published package changes require a changeset for: ${uncovered.join(", ")}`,
 			"Add one with:",
 			`  bun run changeset -- --package ${examplePkg} --type patch --summary "Describe the change"`,
-			"Or record an intentional no-release change with:",
+			"Or record that the whole change releases nothing with a new empty changeset:",
 			'  bun run changeset -- --empty --summary "Why no package release is needed"',
 		].join("\n"),
 	);

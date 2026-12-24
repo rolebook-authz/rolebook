@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, spyOn } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -740,6 +740,7 @@ beforeEach(() => {
 		publishRelease: async (options: { dryRun: boolean }) => {
 			expect(options.dryRun).toBe(true);
 		},
+		checkChangesets: async () => {},
 	});
 });
 afterEach(() => {
@@ -858,6 +859,58 @@ test("rehearse a full release from the protected workflow through the production
 	expect(host.releases[0]?.body).toContain("Add a thing.");
 	expect(host.releases[0]?.body).toContain(`/actions/runs/10)`);
 	expect(existsSync(join(host.state, "github-release.json"))).toBe(false);
+});
+
+test("the staged release record passes the changeset check before anything is dispatched", async () => {
+	const seen: unknown[] = [];
+	const orig = host.execute;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		const filter = args.find((arg) => arg.startsWith("--diff-filter="));
+		if (tool === "git" && args[0] === "diff" && filter !== undefined) {
+			expect(args.slice(0, 5)).toEqual(["diff", "--cached", "--name-only", "--no-renames", "-z"]);
+			return filter === "--diff-filter=D" ? ".changeset/core-minor.md\0" : "package.json\0";
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	planner.checkChangesets = async (options) => {
+		// The record is written and not yet restored.
+		expect(host.calls).toContain("bun .github/scripts/check-manifest-lock.ts");
+		expect(host.calls.some((c) => c.startsWith("git restore"))).toBe(false);
+		seen.push({ ...options, repoRoot: basename(options.repoRoot) });
+		throw new Error("changeset check failed");
+	};
+	await expect(main(["publish", sha])).rejects.toThrow("changeset check failed");
+	expect(seen).toEqual([
+		{
+			repoRoot: "rolebook",
+			baseSha: sha,
+			changedFiles: ["package.json", "CHANGELOG.md"],
+			addedOrModifiedChangesets: ["package.json"],
+			deletedChangesets: [".changeset/core-minor.md"],
+		},
+	]);
+	expect(host.calls.some((c) => c.startsWith("gh workflow"))).toBe(false);
+	expect(existsSync(host.state)).toBe(false);
+});
+
+test("release content that the staged record breaks stops before anything is dispatched", async () => {
+	const orig = host.execute;
+	const versions: string[] = [];
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "bun" && args[0] === "scripts/docs/release-content.ts") {
+			// It reads the inventory with the new version, before the restore.
+			const { packages } = read<{ packages: { latestPublished: string }[] }>(
+				join(options.cwd ?? "", inventoryPath),
+			);
+			versions.push(packages[0]?.latestPublished ?? "");
+			throw new Error("release content failed");
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await expect(main(["publish", sha])).rejects.toThrow("release content failed");
+	expect(versions).toEqual([version]);
+	expect(host.calls.some((c) => c.startsWith("gh workflow"))).toBe(false);
+	expect(existsSync(host.state)).toBe(false);
 });
 
 test("a failed GitHub Release resumes from its checkpoint after every main branch moves", async () => {
@@ -2205,6 +2258,98 @@ test("initial post-dispatch 404 grace applies only to publish before first GET",
 	} finally {
 		rmSync(inflightRateLimitDir, { recursive: true, force: true });
 	}
+});
+
+describe("a dispatched run whose title is not rendered yet", () => {
+	const untitled = { ...run, conclusion: null, display_title: "Publish npm packages" };
+	const titled = { ...run, conclusion: null };
+	/** Answers the reads of the run in order, and the last one from then on. */
+	function answer(...reads: (object | "404")[]) {
+		const orig = host.execute;
+		const seen = { reads: 0, artifacts: 0 };
+		system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+			if (tool === "gh" && args[0] === "api" && args[1]?.endsWith("/runs/10")) {
+				const read = reads[Math.min(seen.reads++, reads.length - 1)];
+				if (read === "404") throw cmdErr({ status: 1, stderr: "gh: Not Found (HTTP 404)" });
+				host.published = seen.reads >= reads.length;
+				return JSON.stringify(read);
+			}
+			if (tool === "gh" && args[1]?.endsWith("/artifacts")) seen.artifacts++;
+			return orig(tool, args, options);
+		}) as typeof system.execFileSync;
+		return seen;
+	}
+	const approve = (options?: { allowInitialNotFound: boolean }) =>
+		approvedRun(host.home, host.home, "10", sha, digest(plan), options);
+
+	for (const [name, reads] of [
+		["the first poll sees no title", [untitled, titled, run]],
+		["the run appears after a 404 without a title", ["404", untitled, titled, run]],
+	] as const)
+		test(`publish keeps polling when ${name}`, async () => {
+			const seen = answer(...reads);
+			await expect(approve({ allowInitialNotFound: true })).resolves.toMatchObject({
+				date: "2026-01-10",
+			});
+			expect(seen).toEqual({ reads: reads.length, artifacts: 1 });
+		});
+
+	test("the archive is not read before the title is verified, and the wait ends after 60 seconds", async () => {
+		const seen = answer(untitled);
+		await expect(approve({ allowInitialNotFound: true })).rejects.toThrow(
+			`Workflow run 10 did not show its title within 60s. Wait briefly and run resume ${sha} 10.`,
+		);
+		expect(host.time).toBe(60_000);
+		expect(seen.artifacts).toBe(0);
+	});
+
+	test("a run that becomes visible late still gets the full wait for its title", async () => {
+		// Visible after 55 seconds, titled 15 seconds later.
+		const late = Array.from({ length: 12 }, () => "404" as const);
+		answer(...late, ...Array.from({ length: 5 }, () => untitled), titled, run);
+		await expect(approve({ allowInitialNotFound: true })).resolves.toMatchObject({
+			date: "2026-01-10",
+		});
+		expect(host.time).toBeGreaterThan(60_000);
+	});
+
+	test("a dry run, another run or a finished run without the live title is refused at once", async () => {
+		for (const wrong of [
+			{ ...titled, display_title: run.display_title.replace("false", "true") },
+			{ ...untitled, head_sha: "b".repeat(40) },
+			{ ...untitled, id: 99 },
+			{ ...untitled, conclusion: "success" },
+		]) {
+			host.time = 0;
+			const seen = answer(untitled, wrong, run);
+			await expect(approve({ allowInitialNotFound: true })).rejects.toThrow(
+				/Expected a successful live npm workflow/,
+			);
+			expect(seen).toEqual({ reads: 2, artifacts: 0 });
+		}
+		// The title is checked again at the conclusion, after the archive was accepted.
+		host.time = 0;
+		answer(titled, { ...run, display_title: untitled.display_title });
+		await expect(approve()).rejects.toThrow(/Expected a successful live npm workflow/);
+	});
+
+	test("resume with a run ID waits for the title before it saves the ID", async () => {
+		host.fault = "dispatch";
+		await expect(main(["publish", sha])).rejects.toThrow(/outcome unknown/);
+		host.fault = "";
+		const candidate = () => read<{ run?: string }>(join(host.state, "candidate.json")).run;
+
+		answer(untitled);
+		await expect(main(["resume", sha, "10"])).rejects.toThrow(/did not show its title within 60s/);
+		answer({ ...untitled, event: "push" });
+		await expect(main(["resume", sha, "10"])).rejects.toThrow(/Expected a successful live npm/);
+		expect(candidate()).toBeUndefined();
+
+		answer(untitled, untitled, titled, run);
+		await main(["resume", sha, "10"]);
+		expect(candidate()).toBe("10");
+		expect(host.calls.filter((c) => c.startsWith("gh workflow"))).toHaveLength(1);
+	});
 });
 
 test("propose polls post-merge transient states without merging twice", async () => {

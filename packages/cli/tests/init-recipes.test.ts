@@ -272,6 +272,51 @@ describe("init recipes", () => {
 		expect(betterAuth.files.has("lib/authz/context.ts")).toBe(false);
 	}, 60_000);
 
+	test('a migration step that runs under tsx says when package.json lacks "type": "module"', async () => {
+		const plan = async (type: string | undefined, flags: readonly string[]) => {
+			const dir = project({
+				"package.json": { name: "my-app", private: true, ...(type === undefined ? {} : { type }) },
+			});
+			scratch.push(dir);
+			const argv = ["init", "--dry-run", "--mode", "sharing", "--framework", "next", ...flags];
+			const text = await run(argv, { cwd: dir });
+			const json = await run([...argv, "--json"], { cwd: dir });
+			expect({ code: text.code, stderr: text.stderr }).toEqual({ code: 0, stderr: "" });
+			const { notes, nextSteps } = JSON.parse(json.stdout) as Record<string, string[]>;
+			const step = nextSteps?.find((line) => line.includes("migrate.ts")) ?? "";
+			return { text: text.stdout, step, note: notes?.find((line) => line.includes('"type"')) };
+		};
+		const postgres = (manager: string) => [
+			"--db",
+			"postgres",
+			"--auth",
+			"custom",
+			"--package-manager",
+			manager,
+		];
+		for (const manager of ["npm", "pnpm", "yarn"])
+			for (const type of [undefined, "commonjs"]) {
+				const { text, step, note } = await plan(type, postgres(manager));
+				expect(note).toStartWith('Add "type": "module" to package.json before you run');
+				expect(step).toContain("npx tsx lib/authz/migrate.ts");
+				expect(step).toContain('it fails until package.json has "type": "module"');
+				expect(text).toContain(note as string);
+				expect(text).toContain(step);
+			}
+		// Nothing to add: the project is a module already, or Bun runs the file.
+		const bunOnly = ["--db", "sqlite", "--auth", "better-auth", "--package-manager", "npm"];
+		for (const [type, flags, command] of [
+			["module", postgres("npm"), "npx tsx lib/authz/migrate.ts"],
+			[undefined, postgres("bun"), "bun lib/authz/migrate.ts"],
+			[undefined, bunOnly, "bun lib/authz/migrate.ts"],
+		] as const) {
+			const { text, step, note } = await plan(type, flags);
+			expect(note).toBeUndefined();
+			expect(step).toContain(`${command} (add --print to review the SQL first)`);
+			expect(text).not.toContain('"type": "module"');
+		}
+	});
+
 	test("--adapter-tests adds the testkit as a dev dependency and points at sharing add", () => {
 		const packages = recipePackages({
 			mode: "sharing",

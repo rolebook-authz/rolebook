@@ -356,7 +356,7 @@ class HierarchyUnavailableError extends Error {
 }
 ```
 
-Thrown by any client operation when the server answers HTTP 503 with the closed `HIERARCHY_UNAVAILABLE` body of [`WireError`](/docs/http-api/http#wireerror): the tenant's hierarchy state could not be used and nothing was decided, listed or applied. `reason` is the server's allowlisted cause. Like `AccessListingUnavailableError`, it is the client's own class, not `instanceof` the `@rolebook/sharing` class and not a `SharingHttpError`; a body that does not match the closed schema throws `SharingHttpError` with `UNEXPECTED_RESPONSE`.
+Thrown by any client operation when the server answers HTTP 503 with the closed `HIERARCHY_UNAVAILABLE` body of [`WireError`](/docs/http-api/http#wireerror): the tenant's hierarchy state could not be used and nothing was decided, listed or applied. `reason` is the server's allowlisted cause. `serialization_conflict` can also come from a tenant without a hierarchy, when concurrent writers outlast the server's retries: send the same request again, a command with the same `idempotencyKey`. Like `AccessListingUnavailableError`, it is the client's own class, not `instanceof` the `@rolebook/sharing` class and not a `SharingHttpError`; a body that does not match the closed schema throws `SharingHttpError` with `UNEXPECTED_RESPONSE`.
 
 ### `AuditHistoryError`
 
