@@ -69,8 +69,9 @@ target and never acts or owns. A nonempty base assignment still needs its own su
 fact before any lineage fact is added. The graph token is the graph row's lifecycle generation
 from that same transaction, not a caller-chosen string. The storage adapter recomputes the
 lineage and byte-compares it; a different valid lineage conflicts, and duplicate, over-cap, or
-malformed evidence is unavailable. On PostgreSQL the membership read takes `LOCK TABLE ... IN
-SHARE MODE` because `FOR SHARE` cannot be combined with `DISTINCT`.
+malformed evidence is unavailable. On PostgreSQL a write takes `LOCK TABLE ... IN SHARE MODE` on
+the membership table before its first read, because `FOR SHARE` cannot be combined with `DISTINCT`
+and a later lock would not refresh the snapshot.
 
 The directory has to be a transaction-local registry. `createPostgresTeamLineageDirectory()` and
 the optional `@rolebook/teams/sqlite` export `createSqliteTeamLineageDirectory()` qualify.

@@ -25,6 +25,7 @@ import {
 } from "@rolebook/sharing-postgres";
 import { Client, Pool } from "pg";
 import {
+	encodeTeamSet,
 	resolveTeamLineage,
 	TEAM_MEMBERSHIP_AUTHORIZATION_FACT,
 	TEAM_SET_AUTHORIZATION_FACT,
@@ -69,8 +70,27 @@ interface IdColumns {
 	readonly prepare: readonly string[];
 }
 const TEXT: IdColumns = { name: "text", type: "text", prepare: [] };
+const CASE_INSENSITIVE: readonly IdColumns[] = [
+	{
+		name: "text with a case-insensitive ICU collation",
+		type: "text COLLATE ci",
+		prepare: [
+			"CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+		],
+	},
+	{ name: "citext", type: "citext", prepare: ["CREATE EXTENSION citext"] },
+];
 
-async function open(columns: IdColumns = TEXT) {
+async function open(
+	columns: IdColumns = TEXT,
+	teamIds: {
+		/** The type of both team ID columns. */
+		readonly type: string;
+		/** `team_member` has no tenant column, and `teamIdsGloballyUnique` is declared. */
+		readonly global?: boolean;
+	} = { type: "text" },
+	prepare: readonly string[] = columns.prepare,
+) {
 	const schema = `rb_nested_${randomBytes(6).toString("hex")}`;
 	const session = {
 		connectionString: url,
@@ -83,16 +103,16 @@ async function open(columns: IdColumns = TEXT) {
 	await admin.connect();
 	const run = async (sql: string, values: unknown[] = []) => (await admin.query(sql, values)).rows;
 	await run(`CREATE SCHEMA ${schema}`);
-	for (const statement of columns.prepare) await run(statement);
+	for (const statement of prepare) await run(statement);
 	await run(
 		"CREATE TABLE document (workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (workspace_id, id))",
 	);
 	await run(
 		"CREATE TABLE org_member (organization_id text NOT NULL, user_id text NOT NULL, PRIMARY KEY (organization_id, user_id))",
 	);
-	await run(`CREATE TABLE team (tenant_id ${columns.type} NOT NULL, id text NOT NULL)`);
+	await run(`CREATE TABLE team (tenant_id ${columns.type} NOT NULL, id ${teamIds.type} NOT NULL)`);
 	await run(
-		`CREATE TABLE team_member (tenant_id ${columns.type} NOT NULL, team_id text NOT NULL, user_id ${columns.type} NOT NULL)`,
+		`CREATE TABLE team_member (${teamIds.global ? "" : `tenant_id ${columns.type} NOT NULL, `}team_id ${teamIds.type} NOT NULL, user_id ${columns.type} NOT NULL)`,
 	);
 	const profile = { schema, prefix: "rolebook_control" } as const;
 	const resource = {
@@ -117,8 +137,9 @@ async function open(columns: IdColumns = TEXT) {
 			table: [schema, "team_member"],
 			teamIdColumn: "team_id",
 			subjectIdColumn: "user_id",
-			tenantColumn: "tenant_id",
+			...(teamIds.global ? {} : { tenantColumn: "tenant_id" }),
 		},
+		...(teamIds.global ? { teamIdsGloballyUnique: true } : {}),
 	};
 	const flat = createSqlTeamDirectory({ executor, tables });
 	const nested = createPostgresTeamLineageDirectory(tables, {
@@ -361,6 +382,34 @@ postgresDescribe("a team change that commits while a nested-team mutation waits 
 			code: "FORBIDDEN",
 		}));
 
+	test("an offboarding that locks the membership table first decides the grant without a deadlock", async () => {
+		const world = await open();
+		const other = await world.connect();
+		try {
+			await world.run(
+				"INSERT INTO org_member VALUES ('acme', 'owner'), ('acme', 'bob'), ('acme', 'mallory')",
+			);
+			await world.run("INSERT INTO team VALUES ('acme', 'eng')");
+			await world.run("INSERT INTO team_member VALUES ('acme', 'eng', 'bob')");
+			const sharing = world.sharingOver("nested");
+			expect(await sharing.initialize()).toBe("applied");
+			expect(await sharing.grant(owner, team("eng"), "manager")).toMatchObject({ code: "APPLIED" });
+
+			await other.query("BEGIN");
+			await other.query("LOCK TABLE team_member IN ROW EXCLUSIVE MODE");
+			await other.query("DELETE FROM org_member WHERE user_id = 'bob'");
+			const mutation = sharing.grant(bob, mallory, "viewer");
+			await world.blockedStatement();
+			await other.query("DELETE FROM team_member WHERE user_id = 'bob'");
+			await other.query("COMMIT");
+			expect((await mutation).ok).toBe(false);
+			expect(await world.storedRole(mallory)).toBeUndefined();
+		} finally {
+			await other.end();
+			await world.close();
+		}
+	});
+
 	test("a change that arrives later waits for the grant to commit", async () => {
 		const world = await open();
 		const other = await world.connect();
@@ -384,17 +433,7 @@ postgresDescribe("a team change that commits while a nested-team mutation waits 
 	});
 });
 
-for (const columns of [
-	TEXT,
-	{
-		name: "text with a case-insensitive ICU collation",
-		type: "text COLLATE ci",
-		prepare: [
-			"CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
-		],
-	},
-	{ name: "citext", type: "citext", prepare: ["CREATE EXTENSION citext"] },
-] satisfies IdColumns[]) {
+for (const columns of [TEXT, ...CASE_INSENSITIVE]) {
 	postgresDescribe(`team rows match the exact user and tenant (${columns.name})`, () => {
 		let world: Awaited<ReturnType<typeof open>>;
 		const inTransaction = <T>(work: (tx: ParameterizedSqlExecutor) => Promise<T>) =>
@@ -514,5 +553,155 @@ for (const columns of [
 					code: "APPLIED",
 				});
 			});
+	});
+}
+
+for (const columns of CASE_INSENSITIVE) {
+	postgresDescribe(`team IDs match exactly (${columns.name})`, () => {
+		const teamsOf = async (
+			world: Awaited<ReturnType<typeof open>>,
+			tenantId: string,
+			subject: ResourceRef,
+		) => {
+			const flat = (await world.flat.teamsOf({ tenantId, subject })).map((ref) => ref.id);
+			for (const lock of ["none", "share"] as const)
+				expect(
+					await world.executor.transaction({ isolationLevel: "serializable" }, async (tx) =>
+						(await world.nested.readDirectTeams({ executor: tx, tenantId, subject, lock })).map(
+							(ref) => ref.id,
+						),
+					),
+				).toEqual(flat);
+			return flat;
+		};
+		/** Whether the fact fence confirms that `subject` is in `teamId` and in exactly `teamIds`. */
+		const holds = (
+			world: Awaited<ReturnType<typeof open>>,
+			subject: ResourceRef,
+			teamId: string,
+			teamIds: readonly string[],
+		) =>
+			world.executor.transaction({ isolationLevel: "serializable" }, (tx) =>
+				world.fences.revalidateAuthorizationFacts({
+					executor: tx,
+					tenantId: "acme",
+					facts: [
+						{
+							type: TEAM_MEMBERSHIP_AUTHORIZATION_FACT,
+							tenantId: "acme",
+							subject,
+							group: team(teamId),
+							values: { teamType: "team", teamId },
+						},
+						{
+							type: TEAM_SET_AUTHORIZATION_FACT,
+							tenantId: "acme",
+							subject,
+							values: { teamType: "team", teamIds: encodeTeamSet(teamIds) },
+						},
+					],
+				} as unknown as Parameters<typeof world.fences.revalidateAuthorizationFacts>[0]),
+			);
+		const people =
+			"INSERT INTO org_member VALUES ('acme', 'owner'), ('acme', 'bob'), ('acme', 'carol'), ('acme', 'mallory')";
+
+		test("another tenant's ENG gives no access to eng when team IDs are globally unique", async () => {
+			const world = await open(TEXT, { type: columns.type, global: true }, columns.prepare);
+			try {
+				await world.run(people);
+				await world.run("INSERT INTO team VALUES ('acme', 'eng'), ('globex', 'ENG')");
+				await world.run("INSERT INTO team_member VALUES ('eng', 'carol'), ('ENG', 'bob')");
+				expect(await teamsOf(world, "acme", bob)).toEqual([]);
+				expect(await teamsOf(world, "globex", bob)).toEqual(["ENG"]);
+				expect(await teamsOf(world, "acme", user("carol"))).toEqual(["eng"]);
+				expect(await teamsOf(world, "globex", user("carol"))).toEqual([]);
+				const members = await world.flat.membersOf({
+					tenantId: "acme",
+					group: team("eng"),
+					limit: 10,
+				});
+				expect(members.members.map((ref) => ref.id)).toEqual(["carol"]);
+				expect(await holds(world, user("carol"), "eng", ["eng"])).toBe(true);
+				expect(await holds(world, bob, "eng", ["eng"])).toBe(false);
+				for (const mode of ["flat", "nested"] as const) {
+					for (const table of ["member", "owner"])
+						await world.run(`DELETE FROM document_rolebook_${table}`);
+					const sharing = world.sharingOver(mode);
+					expect(await sharing.initialize()).toBe("applied");
+					expect(await sharing.grant(owner, team("eng"), "manager")).toMatchObject({
+						code: "APPLIED",
+					});
+					expect(await sharing.canManage(user("carol"))).toBe(true);
+					expect(await sharing.canManage(bob)).toBe(false);
+					expect(await sharing.grant(bob, mallory, "viewer")).toEqual({
+						ok: false,
+						code: "NOT_FOUND_OR_DENIED",
+					});
+				}
+			} finally {
+				await world.close();
+			}
+		});
+
+		test("ENG and eng in one tenant stay two teams, so neither one's deny is lost", async () => {
+			const world = await open(TEXT, { type: columns.type }, columns.prepare);
+			try {
+				await world.run(people);
+				await world.run("INSERT INTO team VALUES ('acme', 'eng'), ('acme', 'ENG')");
+				await world.run(
+					"INSERT INTO team_member VALUES ('acme', 'eng', 'bob'), ('acme', 'ENG', 'bob'), ('acme', 'eng', 'carol')",
+				);
+				expect(await teamsOf(world, "acme", bob)).toEqual(["ENG", "eng"]);
+				expect(await teamsOf(world, "acme", user("carol"))).toEqual(["eng"]);
+				for (const [id, expected] of [
+					["eng", ["bob", "carol"]],
+					["ENG", ["bob"]],
+					["Eng", []],
+				] as const) {
+					const input = { tenantId: "acme", group: team(id) };
+					const present = expected.length > 0;
+					expect(await world.flat.teamExists({ tenantId: "acme", team: team(id) })).toBe(present);
+					expect(
+						(await world.nested.readEndpoint({ ...input, executor: world.executor })).present,
+					).toBe(present);
+					expect(
+						await world.executor.transaction({ isolationLevel: "serializable" }, (tx) =>
+							world.fences.lockEligibleSubjects({
+								executor: tx,
+								tenantId: "acme",
+								subjects: [team(id)],
+							} as Parameters<PostgresEligibilityFence>[0]),
+						),
+					).toBe(present);
+					const page = await world.flat.membersOf({ ...input, limit: 10 });
+					expect(page.members.map((ref) => ref.id)).toEqual([...expected]);
+				}
+				expect(await holds(world, bob, "ENG", ["ENG", "eng"])).toBe(true);
+				expect(await holds(world, bob, "ENG", ["eng"])).toBe("conflict");
+				expect(await holds(world, user("carol"), "eng", ["eng"])).toBe(true);
+				expect(await holds(world, user("carol"), "ENG", ["eng"])).toBe(false);
+				for (const mode of ["flat", "nested"] as const)
+					for (const [allowed, denied] of [
+						["eng", "ENG"],
+						["ENG", "eng"],
+					] as const) {
+						for (const table of ["member", "owner"])
+							await world.run(`DELETE FROM document_rolebook_${table}`);
+						const sharing = world.sharingOver(mode);
+						expect(await sharing.initialize()).toBe("applied");
+						expect(await sharing.grant(owner, team(allowed), "manager")).toMatchObject({
+							code: "APPLIED",
+						});
+						expect(await sharing.canManage(bob)).toBe(true);
+						expect(await sharing.canManage(user("carol"))).toBe(allowed === "eng");
+						expect(await sharing.grant(owner, team(denied), "blocked")).toMatchObject({
+							code: "APPLIED",
+						});
+						expect(await sharing.canManage(bob)).toBe(false);
+					}
+			} finally {
+				await world.close();
+			}
+		});
 	});
 }

@@ -597,14 +597,20 @@ test.skipIf(!SETUP_CAPS.createdb)(
 				if (seen.has(client)) return;
 				seen.add(client);
 				const run = client.query.bind(client) as (...args: unknown[]) => Promise<pg.QueryResult>;
+				// The executor sets its own waits between BEGIN and its isolation check; a caller's
+				// statements follow that check.
+				let opened = false;
 				let bound = false;
 				const open: { depth: number; inside: string; after?: string }[] = [];
 				const path = async () => String((await run("SHOW search_path")).rows[0]?.search_path);
 				client.query = (async (...args: unknown[]) => {
 					const text =
 						typeof args[0] === "string" ? args[0] : String((args[0] as { text: string }).text);
-					if (text === "BEGIN ISOLATION LEVEL SERIALIZABLE") bound = true;
-					else if (/^(COMMIT|ROLLBACK)\b/.test(text)) bound = false;
+					if (text === "BEGIN ISOLATION LEVEL SERIALIZABLE") opened = true;
+					else if (/^(COMMIT|ROLLBACK)\b/.test(text)) {
+						opened = false;
+						bound = false;
+					} else if (opened && text === "SHOW transaction_isolation") bound = true;
 					else if (bound && !boundStatement(text)) rejected.push(text);
 					const result = await Reflect.apply(run, client, args);
 					if (bound && (text.includes("AS pinned") || text.includes("SET LOCAL search_path"))) {

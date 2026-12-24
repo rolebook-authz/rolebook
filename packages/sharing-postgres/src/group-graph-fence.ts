@@ -75,6 +75,21 @@ export interface PostgresGroupGraphOption {
 	readonly integrity?: PostgresBootstrapIntegrity;
 }
 
+const WARNED_DIRECTORIES = new WeakSet<PostgresGroupDirectory>();
+
+/** Say once per directory that it cannot lock membership; it keeps working as it did without. */
+function warnMissingMembershipLock(directory: PostgresGroupDirectory): void {
+	if (WARNED_DIRECTORIES.has(directory)) return;
+	WARNED_DIRECTORIES.add(directory);
+	try {
+		console.warn(
+			"PostgreSQL sharing adapter: groupGraph.directory has no lockMembership(), so a team change that commits after a write's first read is not seen by that write. Upgrade @rolebook/teams, or add lockMembership() to a custom directory.",
+		);
+	} catch {
+		// A diagnostic must not fail the write.
+	}
+}
+
 /**
  * The nested directory's membership lock, before the transaction's first snapshot. Every
  * transaction that later authorizes an actor through team lineage must call this first.
@@ -88,7 +103,11 @@ export async function lockPostgresGraphMembership(
 	tx: ParameterizedSqlExecutor,
 ): Promise<void> {
 	const directory = context.options.groupGraph?.directory;
-	if (!directory?.lockMembership) return;
+	if (!directory) return;
+	if (!directory.lockMembership) {
+		warnMissingMembershipLock(directory);
+		return;
+	}
 	await directory.lockMembership({ executor: tx });
 	try {
 		await tx.query("SET TRANSACTION NOT DEFERRABLE");

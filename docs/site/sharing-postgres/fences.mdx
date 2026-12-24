@@ -97,6 +97,39 @@ With [teams](/docs/teams), use `createPostgresTeamFences()` from `@rolebook/team
 team-member rows, refuses a team as an owner candidate, and returns `"conflict"` when the actor's team set
 changed since preflight. Keep `groupSubjectTypes` equal to the `teamType` you give `withTeams()`.
 
+### Nested teams: lock order
+
+With [nested teams](/docs/teams#nested-lineage) (`groupGraph`), every transaction that can write first
+runs `LOCK TABLE <team_member> IN SHARE MODE` through the directory's
+[`lockMembership`](/docs/teams/api#createpostgresteamlineagedirectory), before its first read. The
+snapshot then includes every team change the lock waited for. Organization member rows are locked after
+that. Two things in your application have to fit this order.
+
+**Offboarding.** A transaction that deletes the organization member first, and the team memberships after
+it or through `ON DELETE CASCADE`, takes the same locks in the opposite order. PostgreSQL can end it, or
+the sharing write, with a deadlock error (`40P01`). The adapter retries its own mutations; your
+transaction has to do one of these:
+
+- Retry the whole transaction on `40P01`.
+- Lock the team membership table first, so it waits before it holds anything else:
+
+```sql
+BEGIN;
+LOCK TABLE team_member IN ROW EXCLUSIVE MODE;
+DELETE FROM org_member WHERE organization_id = 'org_1' AND user_id = 'user_789';
+-- team_member rows go through ON DELETE CASCADE, or delete them here
+COMMIT;
+```
+
+**Custom executor wrappers.** Nothing may read before the membership lock. A wrapper that runs a query
+right after `BEGIN`, such as `SELECT set_config('app.tenant_id', $1, true)` for row-level security, takes
+the snapshot too early, and the adapter refuses the transaction with `ConsistencyUnavailableError`
+(`unsupported_isolation`). Use `SET LOCAL`, which takes no snapshot, or let `createPgExecutor()` set the
+tenant with [`tenantRlsContext`](/docs/sharing-postgres/tenant-rls).
+
+A custom directory without `lockMembership` keeps working, but a write does not see a team change that
+commits after its first read. The adapter logs one warning for such a directory.
+
 ## Policy fence
 
 For [versioned sharing](/docs/sharing/versioned), store policy versions in the same database and fence

@@ -98,7 +98,9 @@ function governanceMembershipWitnessId(subject: {
 ```
 
 The `membershipId` of a subject's membership, for `GovernanceMembershipPrior`. It is derived from the
-subject alone, so it needs no read. See the [governed `revokeMember` example](/docs/sharing/commands#governance).
+subject alone, so it needs no read. Always build the ID with this function. `request` does not check it:
+a request with another value, such as your own membership row's ID, is filed as `PENDING` and can be
+approved, but `apply` answers `REFUSED`, and you have to file a new request. See the [governed `revokeMember` example](/docs/sharing/commands#governance).
 
 ### `GovernanceCommand`
 

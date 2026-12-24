@@ -1307,10 +1307,13 @@ The profile id is `JSON.stringify([schema, prefix])`, unmodified. Identifier lim
 longest legal id at 95 characters, inside the 128-character opaque-id bound.
 `ids_never_reused` is an explicit declaration; `teamIdsGloballyUnique` does not imply it.
 
-A nested write share-locks the graph row before the resource lock, then, after eligibility,
-locks the membership table in `SHARE` mode and `FOR SHARE`-locks registry endpoints. The
-membership read is `DISTINCT`, which cannot take `FOR SHARE`; the table lock is what excludes
-an insert into an empty membership set. A different valid lineage conflicts. Duplicate,
+A nested write takes `LOCK TABLE ... IN SHARE MODE` on the membership table before the
+transaction's first read, so the snapshot includes every team change the lock waited for. It then
+share-locks the graph row before the resource lock and, after eligibility, `FOR SHARE`-locks
+registry endpoints. The membership read is `DISTINCT`, which cannot take `FOR SHARE`; the table
+lock is what excludes an insert into an empty membership set. See
+[lock order](https://rolebook.dev/docs/sharing-postgres/fences#nested-teams-lock-order) for
+offboarding transactions and custom executor wrappers. A different valid lineage conflicts. Duplicate,
 over-cap, or malformed evidence is unavailable. Invitation audits store the canonical direct
 groups in `lineage_direct` and the lineage witness encoding in `lineage_witness`. An old PostgreSQL role must be denied on the four graph relations
 before activation. This package does not import `@rolebook/teams`.

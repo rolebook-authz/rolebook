@@ -204,7 +204,11 @@ async function world(owners: Partial<Record<`${ResourceType}:${string}`, Person>
 	const refresh = async () => {
 		for (const type of TYPES) await sharing[type].refresh();
 	};
-	const roleCommand = async (type: ResourceType, kind: "define" | "remove") => {
+	const roleCommand = async (
+		type: ResourceType,
+		kind: "define" | "remove",
+		denied: readonly string[] = [],
+	) => {
 		const { customRoles } = sharing[type];
 		const listed = await customRoles.list({ tenantId: "w" });
 		if (!listed.ok) throw new Error(listed.code);
@@ -221,7 +225,13 @@ async function world(owners: Partial<Record<`${ResourceType}:${string}`, Person>
 				: await customRoles.define({
 						...command,
 						template: "editor",
-						rules: allow(type, ["comment"]),
+						rules: [
+							...allow(type, ["comment"]),
+							...denied.map((action) => ({
+								effect: "deny" as const,
+								permission: `${type}:${action}`,
+							})),
+						],
 					});
 		expect(result.ok).toBe(true);
 		await refresh();
@@ -387,6 +397,39 @@ describe("governed sharing with custom roles (SQLite)", () => {
 			expect(await w.run("r1", revoke(dave, REVIEWER))).toEqual(APPLIED);
 			expect(await w.run("r1", revoke(carol, "manager"), { approver: nina })).toEqual(APPLIED);
 			expect(await w.role("r1", carol)).toBeUndefined();
+		}));
+
+	test("the owner's own request lifts a deny only once its custom role is removed", () =>
+		inWorld({}, async (w) => {
+			await w.roleCommand("project", "define", ["read"]);
+			for (const manager of [carol, nina]) await w.grant("project", "r1", manager, "manager");
+			for (const person of [dave, erin, mallory]) await w.grant("project", "r1", person, REVIEWER);
+			w.govern();
+			// Live: somebody else files, and the owner approves.
+			expect(await w.run("r1", revoke(dave, REVIEWER))).toEqual(["PENDING", "PENDING", "REFUSED"]);
+			expect(await w.role("r1", dave)).toBe(REVIEWER);
+			expect(
+				await w.run("r1", revoke(erin, REVIEWER), { requester: nina, approver: owner }),
+			).toEqual(APPLIED);
+			expect(await w.role("r1", erin)).toBeUndefined();
+			await w.roleCommand("project", "remove");
+			expect(await w.run("r1", revoke(dave, REVIEWER))).toEqual(APPLIED);
+			expect(await w.role("r1", dave)).toBeUndefined();
+			expect(await w.run("r1", change(mallory, REVIEWER, "viewer"))).toEqual(APPLIED);
+			expect(await w.canRead(mallory, "r1")).toBe(true);
+		}));
+
+	test("a request with another membershipId is filed, and refused when it is applied", () =>
+		inWorld({}, async (w) => {
+			await w.grant("project", "r1", carol, "manager");
+			await w.grant("project", "r1", dave, "viewer");
+			w.govern();
+			const command = revoke(dave, "viewer");
+			expect(
+				await w.run("r1", { ...command, prior: { ...command.prior, membershipId: "row-1" } }),
+			).toEqual(["PENDING", "PENDING", "REFUSED"]);
+			expect(await w.role("r1", dave)).toBe("viewer");
+			expect(await w.run("r1", command)).toEqual(APPLIED);
 		}));
 
 	for (const cause of ["removed", "exceeds_template"] as const)

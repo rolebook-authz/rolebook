@@ -615,9 +615,16 @@ duplicate, over-cap, or malformed evidence is unavailable. The profile id is the
 `[schema, prefix]` JSON text. Identifier limits keep a legal PostgreSQL id at most 95 characters
 and a legal SQLite id at most 41, both inside the 128-character opaque-id bound. Nested
 membership writes do not rely on `SERIALIZABLE` alone for an empty membership set: PostgreSQL
-takes `LOCK TABLE ... IN SHARE MODE` on the membership table after the resource lock, and
-SQLite's `BEGIN IMMEDIATE` excludes other writers for the transaction. Flat `withTeams` is
-unchanged. Clerk, WorkOS, and Better Auth directories are not lineage authorities. This is not
+takes `LOCK TABLE ... IN SHARE MODE` on the membership table before the transaction's first read,
+so the snapshot includes every team change the lock waited for, and SQLite's `BEGIN IMMEDIATE`
+excludes other writers for the transaction. A PostgreSQL transaction that read anything before that
+lock is refused (`unsupported_isolation`). The membership table is therefore locked before the
+organization member rows: an application transaction that deletes an organization member first and
+team memberships after it, or by cascade, can deadlock with a write (`40P01`). It must retry, or
+run `LOCK TABLE ... IN ROW EXCLUSIVE MODE` on the membership table before that delete. A deadlock
+only rolls one side back; it never decides from the older membership. A custom PostgreSQL directory
+without `lockMembership` does not get this guarantee, and the adapter warns once about it. Flat
+`withTeams` is unchanged. Clerk, WorkOS, and Better Auth directories are not lineage authorities. This is not
 inherited resource sharing and not a general relationship graph.
 
 Sharing grants are made by actors less trusted than the owner, so the sharing module enforces a

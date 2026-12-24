@@ -203,6 +203,15 @@ such a role, the resource owner files the request, or approves one that somebody
 number of approvals still applies. Another approver's `approve` answers `UNAVAILABLE` until then. The
 holder of the role cannot approve requests on that resource.
 
+Retiring a custom role that carries a deny changes who can lift that deny:
+
+- **While the role is live**, a request that the owner files to take it from someone else ends as
+  `REFUSED` (recorded as `EXPLICIT_DENY`). Somebody else has to file the request, and the owner has to
+  approve it.
+- **Once the role is removed or unavailable**, its rules can no longer be read. The owner's own request,
+  with the usual number of approvals, removes or replaces the membership, and with it any deny the role
+  carried. Before you remove such a role, check who still holds it.
+
 A transfer uses one of two authorized modes. Recipient acceptance is not required.
 
 - A non-owner request requires a counted direct-owner sponsor.

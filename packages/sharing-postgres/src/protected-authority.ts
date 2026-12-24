@@ -826,8 +826,8 @@ export function createPostgresProtectedWriteAdapter(
 	 * statements; `SET_LIFETIME_BOUNDS_SQL` is a SELECT and takes the snapshot, so it comes later.
 	 */
 	const lockLineageBeforeSnapshot = async (tx: ParameterizedSqlExecutor): Promise<void> => {
-		if (!context.options.groupGraph?.directory.lockMembership) return;
-		await setLocalLifetimeBounds(tx, maxLifetimeMs);
+		if (context.options.groupGraph?.directory.lockMembership)
+			await setLocalLifetimeBounds(tx, maxLifetimeMs);
 		await lockPostgresGraphMembership(context, tx);
 	};
 	const routedOutcomeLookup = async (

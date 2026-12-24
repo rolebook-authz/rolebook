@@ -106,20 +106,16 @@ function compileTables(tables: SqlTeamTables): CompiledTables {
 
 /**
  * The team row's ID as the database's canonical text: what `teamsOf()` reports, and so the only
- * spelling a membership, fact, or invitation may name. A uuid, integer, or citext column compared
- * with `=` also matches another spelling of the same team (`6F1C…`, `007`, `Design`); a grant
- * stored under that spelling would never match the team `teamsOf()` reports, so a deny granted to
- * the team would never apply.
+ * spelling a membership, fact, or invitation may name. In a uuid or integer column `6F1C…` or `007`
+ * is another spelling of the same team; in a citext column or under a case-insensitive collation
+ * `ENG` and `eng` are two teams that `=` treats as one. A grant stored under a spelling `teamsOf()`
+ * does not report would never match it, so a deny granted to the team would never apply.
  */
 function teamIdText(compiled: CompiledTables): string {
 	return `team.${compiled.teamId}::text`;
 }
 
-/**
- * Whether a lookup filtered by `teamIdText(...) = $n` found exactly `id`. `::text` keeps a text
- * column's collation, and a nondeterministic (case-insensitive) collation still matches another
- * spelling, so the exact comparison is made here.
- */
+/** Whether a lookup of one team found exactly `id`, checked again on the text the row reports. */
 function foundExactly(rows: readonly { readonly team_id?: unknown }[], id: string): boolean {
 	return rows.some((row) => row.team_id === id);
 }
@@ -130,30 +126,52 @@ function exactText(column: string): string {
 }
 
 /**
- * The rows whose `column` is `param` exactly. The plain `=` keeps the column's index usable, but it
- * follows the column's type and collation: over `citext` or a case-insensitive collation it also
- * matches `BOB` for `bob`, another user or tenant. It comes first, so PostgreSQL gives the parameter
- * the column's own type (a uuid column has no `text = uuid`); the second comparison is exact.
+ * The rows whose user or tenant `column` is `param`. The plain `=` keeps the column's index usable,
+ * but it follows the column's type and collation: over `citext` or a case-insensitive collation it
+ * also matches `BOB` for `bob`, another user or tenant, so the second comparison is of exact text.
+ *
+ * The plain `=` comes first, so PostgreSQL gives the parameter the column's own type (a uuid column
+ * has no `text = uuid`). For a uuid or integer column the second comparison is therefore between two
+ * canonical texts: `6F1C…` still matches `6f1c…`, and `007` matches `7`. Those name the same
+ * identity, not another one. Team IDs are stricter: see `teamIdText` and `teamIdEquals`.
  */
 function exactParamEquals(column: string, param: string): string {
 	return `${column} = ${param} AND ${exactText(column)} = ${param}::text`;
 }
 
-/** The join from a membership row to its team in exactly the explicit tenant `$1`. */
+/**
+ * The team row whose canonical ID text is `param` exactly. `::text` keeps a text column's index
+ * usable but also its collation, which may be case-insensitive, so the second comparison is exact.
+ */
+function teamIdEquals(compiled: CompiledTables, param: string): string {
+	return `${teamIdText(compiled)} = ${param} AND ${exactText(`team.${compiled.teamId}`)} = ${param}`;
+}
+
+/**
+ * The join from a membership row to exactly its team, in exactly the explicit tenant `$1`. Each
+ * plain `=` between columns keeps their indexes usable; the exact one beside it keeps `ENG` and
+ * `eng` apart, which matters most when `teamIdsGloballyUnique` leaves only the team ID to join on.
+ */
 function membershipJoin(compiled: CompiledTables): string {
 	const { teamTable, teamId, teamTenant, memberTable, memberTeamId, memberTenant } = compiled;
 	const team = `team.${teamTenant}`;
 	const member = `membership.${memberTenant}`;
-	return `${memberTable} AS membership JOIN ${teamTable} AS team ON team.${teamId} = membership.${memberTeamId}${
+	const id = `team.${teamId}`;
+	const memberId = `membership.${memberTeamId}`;
+	return `${memberTable} AS membership JOIN ${teamTable} AS team ON ${id} = ${memberId} AND ${exactText(id)} = ${exactText(memberId)}${
 		memberTenant === undefined
 			? ""
 			: ` AND ${member} = ${team} AND ${exactText(member)} = ${exactText(team)}`
 	} WHERE ${exactParamEquals(team, "$1")}`;
 }
 
-/** The subject's teams in the explicit tenant `$1`; `$2` is the subject ID, `$3` the row limit. */
+/**
+ * The subject's teams in the explicit tenant `$1`; `$2` is the subject ID, `$3` the row limit.
+ * `DISTINCT` compares exact text: under a case-insensitive collation it would keep one of `ENG` and
+ * `eng`, and could drop the team that carries a deny.
+ */
 function teamsQuery(compiled: CompiledTables): string {
-	return `SELECT DISTINCT ${teamIdText(compiled)} AS team_id FROM ${membershipJoin(compiled)} AND ${exactParamEquals(`membership.${compiled.memberSubjectId}`, "$2")} ORDER BY team_id LIMIT $3`;
+	return `SELECT DISTINCT ${exactText(`team.${compiled.teamId}`)} AS team_id FROM ${membershipJoin(compiled)} AND ${exactParamEquals(`membership.${compiled.memberSubjectId}`, "$2")} ORDER BY team_id LIMIT $3`;
 }
 
 /** Run `teamsQuery` and validate the answer exactly as `teamsOf()` does. */
@@ -228,7 +246,7 @@ export function createSqlTeamDirectory(
 	const { teamTable, teamTenant, subjectType, teamType } = compiled;
 	const idText = teamIdText(compiled);
 	const teams = teamsQuery(compiled);
-	const existsQuery = `SELECT ${idText} AS team_id FROM ${teamTable} AS team WHERE ${exactParamEquals(`team.${teamTenant}`, "$1")} AND ${idText} = $2`;
+	const existsQuery = `SELECT ${idText} AS team_id FROM ${teamTable} AS team WHERE ${exactParamEquals(`team.${teamTenant}`, "$1")} AND ${teamIdEquals(compiled, "$2")}`;
 	const firstMembersPage = membersQuery(compiled, false);
 	const nextMembersPage = membersQuery(compiled, true);
 
@@ -370,8 +388,8 @@ export function createPostgresTeamFences(options: PostgresTeamFenceOptions): Pos
 	};
 	const idText = teamIdText(compiled);
 	const teams = teamsQuery(compiled);
-	const teamQuery = `SELECT ${idText} AS team_id FROM ${teamTable} AS team WHERE ${exactParamEquals(`team.${teamTenant}`, "$1")} AND ${idText} = $2 FOR SHARE`;
-	const membershipQuery = `SELECT ${idText} AS team_id FROM ${membershipJoin(compiled)} AND ${idText} = $2 AND ${exactParamEquals(`membership.${memberSubjectId}`, "$3")} FOR SHARE`;
+	const teamQuery = `SELECT ${idText} AS team_id FROM ${teamTable} AS team WHERE ${exactParamEquals(`team.${teamTenant}`, "$1")} AND ${teamIdEquals(compiled, "$2")} FOR SHARE`;
+	const membershipQuery = `SELECT ${idText} AS team_id FROM ${membershipJoin(compiled)} AND ${teamIdEquals(compiled, "$2")} AND ${exactParamEquals(`membership.${memberSubjectId}`, "$3")} FOR SHARE`;
 
 	const lockEligibleSubjects: PostgresEligibilityFence = async (input) => {
 		// A team never owns, whatever the adapter's groupSubjectTypes says: refuse any team offered
@@ -535,7 +553,7 @@ export function createPostgresTeamLineageDirectory(
 				readonly team_id?: unknown;
 				readonly incarnation?: unknown;
 			}>(
-				`SELECT ${columns} FROM ${compiled.teamTable} AS team WHERE ${exactParamEquals(`team.${compiled.teamTenant}`, "$1")} AND ${teamIdText(compiled)} = $2${share(input.lock)}`,
+				`SELECT ${columns} FROM ${compiled.teamTable} AS team WHERE ${exactParamEquals(`team.${compiled.teamTenant}`, "$1")} AND ${teamIdEquals(compiled, "$2")}${share(input.lock)}`,
 				[input.tenantId, input.group.id],
 			);
 			if (!foundExactly(result.rows, input.group.id)) return { present: false as const };
