@@ -35,7 +35,7 @@ import {
 	tenantEnabled,
 } from "./commands.js";
 import { type ConsoleConnectorEvents, createEventHub, ignore } from "./events.js";
-import { fitHello } from "./hello-size.js";
+import { fitHello, fitsFrame } from "./hello-size.js";
 import { type ConsoleConnectorOptions, type ResolvedOptions, resolveOptions } from "./options.js";
 
 type ResultFrame = Extract<Frame, { type: "command.result" }>;
@@ -84,8 +84,13 @@ function countJsonNodes(value: unknown): number {
 		count += countJsonNodes(child) + (Array.isArray(value) ? 0 : 1);
 	return count;
 }
-function closeIdle(target: WebSocket) {
-	target.close(CLOSE_CODES.IDLE_TIMEOUT);
+/** Close a connection already given up on. Whatever its class does then changes nothing here. */
+function closeDetached(target: WebSocket) {
+	try {
+		target.close(CLOSE_CODES.IDLE_TIMEOUT);
+	} catch {
+		// The connection was already abandoned; there is nothing left to end.
+	}
 }
 
 /** Local state could not be read for `hello`; close and retry rather than advertise a guess. */
@@ -94,7 +99,11 @@ function closeUnavailable(target: WebSocket) {
 }
 
 export interface ConsoleConnector {
-	/** Open the outbound connection. Resolves once the first socket is open; rejects if it fails. */
+	/**
+	 * Open the outbound connection. Resolves once the first socket is open. Rejects if it fails, does
+	 * not open within `idleTimeoutMs`, or `stop()` is called first; after a failure or timeout the
+	 * connector keeps retrying.
+	 */
 	start(): Promise<void>;
 	/** Close the connection, stop reconnecting and wait for commands already running. */
 	stop(): Promise<void>;
@@ -173,6 +182,8 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			void options.state.sweep(at, MAX_INSTANCE_SKEW_MS).catch(ignore);
 	}
 	let idleTimer: ReturnType<typeof setTimeout> | undefined;
+	/** Rejects this run's `start()`; does nothing once that promise has settled. */
+	let rejectStart: () => void = ignore;
 	const audit =
 		options.audit && options.auditSettings
 			? new AuditStream(
@@ -282,17 +293,17 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 
 	/**
 	 * Whether `target` is the current connection and can still carry a frame. A connection being
-	 * closed stays current until its `close` event, but takes no more frames. `send` depends on this:
-	 * a connection that is no longer the current one gets nothing, whatever its class reports as its
-	 * state.
+	 * closed stays current until its `close` event or the idle timeout, whichever comes first, but
+	 * takes no more frames. `send` depends on this: a connection that is no longer the current one
+	 * gets nothing, whatever its class reports as its state.
 	 */
 	function usable(target: WebSocket) {
 		return socket === target && target.readyState === options.WebSocket.OPEN;
 	}
 
-	function armIdle(target: WebSocket) {
+	function armIdle(expire: () => void) {
 		clearTimeout(idleTimer);
-		idleTimer = setTimeout(closeIdle, options.idleTimeoutMs, target);
+		idleTimer = setTimeout(expire, options.idleTimeoutMs);
 	}
 
 	async function hello(target: WebSocket) {
@@ -378,17 +389,22 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		socket = target;
 		// Set only once this socket opens: a connection that never opened is never stable.
 		let openedAt: number | undefined;
+		// Node's WebSocket waits without limit for the peer's side of the opening and the closing
+		// handshake, so a silent console produces no `close` event: the timeout ends the connection
+		// itself. The socket is no longer the current one after that, so its late events are ignored.
+		const expire = () => ended(CLOSE_CODES.IDLE_TIMEOUT, true);
+		armIdle(expire);
 		target.addEventListener("open", () => {
 			if (socket !== target) return;
 			openedAt = now();
 			// The host's clock may have stopped the connector.
 			if (socket !== target) return;
-			armIdle(target);
+			armIdle(expire);
 			hello(target).catch(closeUnavailable.bind(undefined, target));
 		});
 		target.addEventListener("message", (event) => {
 			if (socket !== target) return;
-			armIdle(target);
+			armIdle(expire);
 			const data = event.data;
 			if (typeof data !== "string" || Buffer.byteLength(data) > MAX_FRAME_BYTES) {
 				hub.emit({ type: "frame_rejected", reason: "oversized" });
@@ -406,21 +422,25 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			}
 			receive(frame, target, Buffer.byteLength(data));
 		});
-		target.addEventListener("close", (event) => {
+		target.addEventListener("close", (event) => ended(event.code, false));
+		function ended(code: number, expired: boolean) {
 			if (socket !== target) return;
 			socket = undefined;
 			resetDecisions();
 			clearTimeout(idleTimer);
 			audit?.pause();
+			rejectStart();
 			if (stopped) return;
-			if (TERMINAL.has(event.code)) {
-				reportHalt(event.code);
+			if (TERMINAL.has(code)) {
+				reportHalt(code);
 				return;
 			}
 			// The host's `clock` or `random` may stop the connector, and even start it again: this
 			// retry is then cancelled, and the backoff belongs to the new run. Checked after each, so
-			// a cancelled retry does not reach the other callback.
+			// a cancelled retry does not reach the other callback. So may its WebSocket class.
 			const closing = run;
+			if (expired) closeDetached(target);
+			if (stopped || run !== closing) return;
 			const stable = openedAt !== undefined && now() - openedAt >= STABLE_CONNECTION_MS;
 			if (stopped || run !== closing) return;
 			const jitter = reconnectJitter(options.random);
@@ -429,8 +449,8 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			const delay = reconnectDelay(Math.min(attempt++, 32), () => jitter);
 			// Armed before listeners run, so a listener that calls `stop()` cancels it.
 			reconnectTimer = setTimeout(connect, delay);
-			hub.emit({ type: "disconnected", code: event.code, retryInMs: Math.round(delay) });
-		});
+			hub.emit({ type: "disconnected", code, retryInMs: Math.round(delay) });
+		}
 		return target;
 	}
 
@@ -713,6 +733,17 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			else reads--;
 			if (auditFrame) auditReads--;
 		}
+		// The console closes the connection on a frame past the protocol's limits, and with it every
+		// other command and audit batch, so such an answer is replaced. Running it again would not
+		// make it smaller.
+		if (!fitsFrame(result))
+			result = failure(
+				frame,
+				"INTERNAL",
+				false,
+				{ code: "RESULT_TOO_LARGE" },
+				"Result exceeds the frame limits",
+			);
 		if (auditFrame) {
 			// The last check of the clock, the work window and the lookback. Nothing of the host runs
 			// between it and the socket, so the events wait until the delivery was attempted.
@@ -907,14 +938,14 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			// Stopped or restarted while the socket was constructed: this call opened nothing.
 			if (!target) return Promise.reject(new Error("Connection failed"));
 			return new Promise<void>((resolve, reject) => {
+				rejectStart = () => reject(new Error("Connection failed"));
 				target.addEventListener("open", () => resolve(), { once: true });
-				target.addEventListener("error", () => reject(new Error("Connection failed")), {
-					once: true,
-				});
+				target.addEventListener("error", rejectStart, { once: true });
 			});
 		},
 		async stop() {
 			stopped = true;
+			rejectStart();
 			clearTimeout(reconnectTimer);
 			clearTimeout(idleTimer);
 			clearInterval(sweepTimer);

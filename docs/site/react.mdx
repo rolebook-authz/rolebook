@@ -530,6 +530,10 @@ interface SharingAccessStoreOptions {
 }
 ```
 
+`freshForMs` is how long an answer is `fresh`, 30,000 ms by default. It must be a finite number of 0 or
+more; anything else throws `RangeError`. A stale answer that is still shown is read again at most once a
+second. A value longer than one timer can run (about 24.8 days) is waited out in steps.
+
 ### `SharingActionHints`
 
 ```ts api="@rolebook/react/core"

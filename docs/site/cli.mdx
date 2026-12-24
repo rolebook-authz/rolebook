@@ -258,6 +258,13 @@ catalog that browser code may import as a type; `env.ts`, which stops startup wh
 is missing; `database.ts`; `sharing.ts`; and `migrate.ts`, which applies the migrations as its own
 deploy step. SQLite projects also get `sqlite-schema.ts` for their resource descriptor.
 
+Run `migrate.ts` with `bun`, or with `npx tsx` under another package manager. With `tsx`, your
+`package.json` must contain `"type": "module"`. Otherwise `tsx` compiles the file as CommonJS, which
+supports neither its top-level `await` nor the Rolebook packages, and the migration stops before it
+connects to the database. `init` does not change the field. When it is missing, the plan and the printed
+migration step say so. The field also applies to your own `.js` files, so rename any that use CommonJS to
+`.cjs`.
+
 For SQLite, `migrate.ts --print` compiles the Rolebook SQL without opening a database or changing
 its journal mode. The preview includes the resource-key index for a fresh database. If an equivalent
 primary key or unique index exists, the migration reuses it and skips that statement.
@@ -272,7 +279,8 @@ own tables separately.
   verified webhooks, with an explicit role map: organization membership alone grants nothing.
   `context.ts` verifies the provider's server session, takes the tenant from its active organization,
   refuses a request whose `x-rolebook-tenant` or `x-rolebook-actor` header names another scope, and is
-  the `getContext` of `createSharingHandler`.
+  the `getContext` of `createSharingHandler`. A WorkOS cookie that is malformed or is not a sealed
+  session answers 401.
 - **Custom.** The same `context.ts`, and an identity source, both closed until you fill them in: every
   request is refused.
 - **Better Auth with organizations.** `auth.ts` calls `betterAuth()` with `organization()` and `rolebook(kit)`. Rolebook
@@ -282,7 +290,15 @@ own tables separately.
 - **Next.js App Router.** `app/api/sharing/[...rolebook]/route.ts` exports `POST` and `OPTIONS` from
   `@rolebook/server/next`. Better Auth with organizations serves Sharing from
   `app/api/auth/[...all]/route.ts`. Clerk and WorkOS organization recipes also add a webhook route. Hono gets a route over `@rolebook/server/hono`; Express, Fastify and plain
-  Node get a Node adapter with a bounded body over the web-standard handler.
+  Node get `sharing-route.ts`, a Node adapter with a bounded body over the web-standard handler. It
+  answers 400 for a request it cannot read, such as one with a method or URL the web `Request` refuses,
+  and for a target that names a host other than `PUBLIC_ORIGIN`. It stops reading a body past 64 KiB and
+  answers 413. A client that is still sending a much larger body may see the connection reset instead of
+  the 413. An unexpected failure answers 500 and is logged. A client that disconnects does not
+  stop the server. The adapter throws at startup when `PUBLIC_ORIGIN` is missing or is not an `http:` or
+  `https:` URL such as `https://app.example.com`, so `localhost:3000` without a scheme is refused.
+  `init` never overwrites a file, so to update the adapter of an earlier CLI,
+  move `sharing-route.ts` away, run `init` again with the same options and restore your own changes.
 - **React.** `rolebook-provider.tsx` is a `"use client"` component that imports only browser
   packages, so SQL drivers, server SDKs and secrets stay out of client components.
 

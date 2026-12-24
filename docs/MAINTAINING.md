@@ -86,6 +86,7 @@ bun .github/scripts/runtime-check-cli.ts install floor
 "$(bun .github/scripts/runtime-check-cli.ts install floor)" --test examples/hono-workers/tests/workerd.node.mjs
 bun test tests/v4-*.test.ts
 bun run test:coverage
+bun run test:hono4
 bun run verify:workspaces
 bun run pack:check
 bun run verify:packages -- --all
@@ -108,6 +109,18 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   through the pinned Wrangler. It needs `dist/`, the repository root as the working directory, and Node:
   Wrangler's test harness cannot send requests under Bun. The example belongs to the root package and
   has no manifest of its own. It uses no Cloudflare account, and nothing deploys it.
+- The repository develops and tests against Hono 5. `bun run test:hono4` repeats the Hono suites on the
+  oldest supported Hono 4, installed under the alias `hono-v4`. Its preload,
+  `tests/hono4-cell/preload.ts`, points every `hono` entry point at the alias and
+  makes an entry point that only Hono 5 exports fail to import. `hono4-cell/loaded.test.ts` checks that
+  this run loads Hono 4, and `tests/v4-hono-loaded.test.ts` (`tests/hono-loaded.test.ts` in the two
+  packages below) checks that the normal run loads Hono 5. `packages/server` and
+  `packages/better-auth` have their own `test:hono4`, which their `verify` runs, because they test
+  built workspace packages. `verify:packages` covers the same version and the first supported Hono 5
+  (`externalPeerVariants` in `.github/ci/package-consumers.json`). `hoistPattern` in the root
+  `bunfig.toml` keeps `hono-v4` out of Bun's fallback directory, `node_modules/.bun/node_modules`.
+  Without it Bun links either major there as `hono`, the installed copy of Core can pick up Hono 4's
+  types, and the `packages/better-auth` type check fails intermittently.
 - `bun run test:coverage` refuses any Bun other than 1.4.3, because another Bun counts lines
   differently.
 - PostgreSQL contract tests skip unless `ROLEBOOK_POSTGRES_TEST_URL` is set. CI sets it, and sets
@@ -148,6 +161,14 @@ packages (using the pinned TypeScript 6 compiler alias `typescript-v6`), and fai
 package export has no API page. `bun run verify:docs` runs the root and package builds followed by
 both checks.
 
+The docs job in CI also runs the tests in `tests/` that read the README and the guides: the examples
+they name have to exist, and the README must not pin a package version that the next release replaces.
+
+```bash
+bun test tests/v4-http-recipe.test.ts
+bun test tests/v4-release-plan.test.ts -t "repository README"
+```
+
 Pull requests and merge groups run a subset that `.github/ci/affected.mjs` selects from the changed
 paths with `.github/ci/affected.json`:
 
@@ -158,12 +179,12 @@ paths with `.github/ci/affected.json`:
 | A workspace, such as `packages/offline/**` | that workspace, its dependents, packed exports and installed runtimes. `@rolebook/sharing-postgres` also runs the root core checks and the sharded workspace jobs |
 | `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside `examples/sharing-hono-sqlite`, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
 | `governance` in `affected.json`: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/secret_scanning.yml` | no code checks |
-| `docs/**` and `README.md` | the docs checks |
+| `docs/**` and `README.md` | the docs checks, which include the tests in `tests/` that read these pages. `docs/site/cli.mdx` also selects `packages/cli`, and `docs/site/recipes/independent-groups.mdx` also selects `packages/sharing-postgres`, because tests in those packages read them |
 | `.changeset/*.md` | no code checks. `Check changesets` runs on every pull request and merge group and validates planned releases against `package.json` peers, `skills/manifest.json`, `packages/cli` init recipes, and `query-postgres` Core peer requirements |
 
 The root core checks are the `core` output: in `Verify core and packages` they lint the changed
 paths, type-check and build Core, type-check the examples and tests, and run
-`bun run test:coverage`. The `g6` output runs the sharded workspace jobs. A pull request that changes
+`bun run test:coverage` and `bun run test:hono4`. The `g6` output runs the sharded workspace jobs. A pull request that changes
 both a core-only path and a workspace gets both sets of checks. Add a path to `coreOnly` only when
 the core checks catch every break in it (no workspace, SDK or docs check may be the only one that
 reads it), and to `governance` only when no test reads it.
@@ -172,7 +193,8 @@ reads it), and to `governance` only when no test reads it.
 but `test:coverage` runs only `tests/v4-*.test.ts`; the baseline suites and `matrix.test.ts` run in
 the manual full CI run, as before. Run `bun test tests/rolebook-baseline/matrix.test.ts` yourself
 after changing the matrix merge test. The exception is `precedence.json`, which the
-`packages/query-testkit` tests read: changing it runs everything an unnamed path does.
+`packages/query-testkit` tests read: changing it runs everything an unnamed path does. So does
+`tests/hono4-cell/preload.ts`, which the server and better-auth packages load.
 
 The Rust and Go SDK jobs cache dependencies and build output with `actions/cache`. GitHub saves a
 pull request's cache to that pull request's merge ref (isolated from other pull requests), while

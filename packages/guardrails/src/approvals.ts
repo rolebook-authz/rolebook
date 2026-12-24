@@ -467,7 +467,8 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
 								status: "pending",
 								...operation,
 								approvers: effect.approvers,
-								...(input.reason === undefined ? {} : { reason: input.reason }),
+								// An empty reason, such as an untouched form field, is no reason.
+								...(input.reason ? { reason: input.reason } : {}),
 								createdAt: now.toISOString(),
 								expiresAt: new Date(now.getTime() + effect.requestTtlSeconds * 1000).toISOString(),
 								grantTtlSeconds: effect.grantTtlSeconds,

@@ -3,7 +3,7 @@
 # Independently administered groups
 
 Use this pattern for flat groups in one tenant with [local accounts](identity.md#local-accounts).
-Use `@rolebook/sharing` 2.x with `@rolebook/sharing-postgres` 1.2.x.
+Use `@rolebook/sharing` 2.x with `@rolebook/sharing-postgres` `>=1.3.1 <2.0.0`.
 The [club recipe](https://rolebook.dev/docs/recipes/independent-groups) shows the whole module.
 
 ## Choose who owns the group

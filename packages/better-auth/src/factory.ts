@@ -2990,10 +2990,23 @@ function boundBuilt(built: Built, arm: BoundArm): Built {
 }
 
 /**
+ * A bound mutation reads its membership evidence and its journal in the transaction that writes
+ * them. PostgreSQL tracks those reads by index page, so while the tables are small, parallel
+ * mutations of different resources abort each other with `40001`, and the adapter's default of
+ * three attempts runs out under a handful of them. This is the most attempts it allows, with pauses
+ * that grow well past one mutation's own duration: losers that all return at once lose again.
+ */
+const BOUND_SERIALIZABLE_RETRY = Object.freeze({
+	attempts: 10,
+	backoffMs: (retry: number) => Math.floor(Math.random() * Math.min(1_000, 25 * 2 ** retry)),
+});
+
+/**
  * The bound split, taken before any member SQL: no member eligibility fence, workspace-role fact
  * fence, email recipient fence, member page eligibility, absence guard or Teams. Each adapter gets
  * exactly the kit's executor, the caller's captured descriptor object itself, a fresh fence closure,
- * the bound page reader and the one frozen page identity, and nothing else (no recipient fence,
+ * the bound page reader and the one frozen page identity, on PostgreSQL also the retry limit above,
+ * and nothing else (no recipient fence,
  * fact revalidation, group graph, policy fence, governance, `beforeMutationSnapshot` or
  * delegation), so the backend registers it with the membership bridge. Migrations, schema
  * registration and readiness are the organization kit's for the same descriptors.
@@ -3018,6 +3031,7 @@ async function buildBound(
 				lockEligibleSubjects: arm.fenceFor(type) as never,
 				readEligibleSubjects: arm.readEligibleSubjects as never,
 				pageIdentity: arm.pageIdentity as never,
+				serializableRetry: BOUND_SERIALIZABLE_RETRY,
 			});
 			for (const name of Object.values(pg.sharingTables(descriptor))) names.add(name);
 		}

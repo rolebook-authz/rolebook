@@ -2071,7 +2071,7 @@ export function defineTenancyReactMatrix(cell: string, expectedMajor: number): v
 				server.allow(BOUND_A.tenant, PROJECT.id, true);
 				server.allow(BOUND_A.tenant, OTHER.id, false);
 				const log = newLog();
-				const freshForMs = trigger === "freshness timer" ? 40 : undefined;
+				const freshForMs = trigger === "freshness timer" ? 1_000 : undefined;
 				const options = {
 					authClient: server.client,
 					...(freshForMs === undefined ? {} : { freshForMs }),
@@ -2362,5 +2362,31 @@ export function defineTenancyReactMatrix(cell: string, expectedMajor: number): v
 			expect(log.unmounts).toBe(1);
 			await view.unmount();
 		});
+
+		for (const [label, freshForMs, reads] of [
+			["0", 0, 2],
+			["a negative number", -5, 2],
+			["NaN", Number.NaN, 1],
+			["25 days", 25 * 86_400_000, 1],
+			["30 days", 30 * 86_400_000, 1],
+			["MAX_SAFE_INTEGER", Number.MAX_SAFE_INTEGER, 1],
+			["Infinity", Number.POSITIVE_INFINITY, 1],
+		] as const)
+			test(`useCan: freshForMs ${label} never turns into a request loop`, async () => {
+				const server = fakeServer();
+				server.allow(BOUND_A.tenant, PROJECT.id, true);
+				const log = newLog();
+				const view = await mount(log, { authClient: server.client, freshForMs });
+				await settleUntil(
+					() => log.renders.at(-1)?.hint === "allowed",
+					() => JSON.stringify(log.renders.slice(-3)),
+					"allowed",
+				);
+				await wait(200);
+				expect(server.count("sharing.permissions")).toBe(1);
+				await wait(1_000);
+				expect(server.count("sharing.permissions")).toBe(reads);
+				await view.unmount();
+			});
 	});
 }

@@ -196,6 +196,9 @@ jobs:
     - name: Run core tests and enforce coverage thresholds
       run: bun run test:coverage
       if: ${{ needs.affected.outputs.core == 'true' }}
+    - name: Run the Hono tests on the oldest supported Hono 4
+      run: bun run test:hono4
+      if: ${{ needs.affected.outputs.core == 'true' }}
     - name: Verify selected workspaces
       env:
         SELECTED: ${{ needs.affected.outputs.selected }}
@@ -886,7 +889,8 @@ jobs:
       id: verify
       run: |
         bun run check:docs
-        bun test scripts/docs/entry-points.test.ts
+        bun test scripts/docs/entry-points.test.ts tests/v4-http-recipe.test.ts
+        bun test tests/v4-release-plan.test.ts -t "repository README"
       if: ${{ needs.affected.outputs.docs == 'true' }}
     needs:
     - affected
