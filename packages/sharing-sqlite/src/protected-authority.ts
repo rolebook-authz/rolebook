@@ -3287,13 +3287,20 @@ RETURNING 1`,
 	});
 }
 
-/** A COMMIT whose outcome the driver could not report (`COMMIT_OUTCOME_UNKNOWN`). */
+/**
+ * A COMMIT whose outcome the driver could not report (`COMMIT_OUTCOME_UNKNOWN`). An error that
+ * throws when it is read is not one, so the caller passes that error on instead of the throw.
+ */
 function commitOutcomeUnknown(error: unknown): boolean {
-	return (
-		typeof error === "object" &&
-		error !== null &&
-		(error as { readonly code?: unknown }).code === "COMMIT_OUTCOME_UNKNOWN"
-	);
+	try {
+		return (
+			typeof error === "object" &&
+			error !== null &&
+			(error as { readonly code?: unknown }).code === "COMMIT_OUTCOME_UNKNOWN"
+		);
+	} catch {
+		return false;
+	}
 }
 
 async function assertProtectedConnection(

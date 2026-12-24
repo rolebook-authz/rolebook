@@ -391,6 +391,18 @@ export async function validateSqliteQueryAdmission(
 	);
 }
 
+/**
+ * Whether the flat probe refused the read because its tenant is enrolled. An error that throws when
+ * it is read (a proxy) is the driver's own, which the caller passes on.
+ */
+function refusedAsEnrolled(error: unknown): boolean {
+	try {
+		return isHierarchyUnavailableError(error) && error.reason === "enrolled";
+	} catch {
+		return false;
+	}
+}
+
 /** Whether this tenant's hierarchy enrollment has started (profile binding validated first). */
 export async function sqliteTenantEnrolled(
 	context: SqliteAdapterContext,
@@ -401,7 +413,7 @@ export async function sqliteTenantEnrolled(
 		await flatReadProbe(context, transaction, tenantId);
 		return false;
 	} catch (error) {
-		if (isHierarchyUnavailableError(error) && error.reason === "enrolled") return true;
+		if (refusedAsEnrolled(error)) return true;
 		throw error;
 	}
 }
@@ -428,12 +440,7 @@ export async function sqliteReadMode(
 		return { kind: "flat" };
 	} catch (error) {
 		const configuration = configurations.get(context.options);
-		if (
-			!isHierarchyUnavailableError(error) ||
-			error.reason !== "enrolled" ||
-			hierarchy === undefined ||
-			configuration === undefined
-		)
+		if (!refusedAsEnrolled(error) || hierarchy === undefined || configuration === undefined)
 			throw error;
 		return {
 			kind: "inherited",
