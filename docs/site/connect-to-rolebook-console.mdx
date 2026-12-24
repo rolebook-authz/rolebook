@@ -377,8 +377,12 @@ For the same situations as a table of what happens and what to do, see
   a later `start()` opens one new connection. When one of those options calls it as a connection
   closes, no `disconnected` event is emitted for the cancelled retry. If your `WebSocket` constructor
   stops or restarts the connector, the interrupted `start()` rejects with `Connection failed`. A
-  replacement started by that constructor continues independently. A connection on which the console
-  sends nothing for 60 seconds is closed and reopened.
+  replacement started by that constructor continues independently. A connection that does not open, or
+  on which the console sends nothing, for `idleTimeoutMs` (60 seconds by default) is given up on: the
+  connector emits `disconnected` with code 4408 and reconnects, without waiting for the console to
+  answer the close. If the first connection fails or times out, `start()` rejects with
+  `Connection failed` while the connector keeps retrying. `stop()` rejects a `start()` that is still
+  waiting the same way.
   While disconnected, no command reaches the connector, so nothing is applied. A command that was
   received but not yet acknowledged when its connection closed, or began to close, is not started;
   the console delivers it again. One already acknowledged finishes, and `stop()` waits for it. A
@@ -420,6 +424,11 @@ For the same situations as a table of what happens and what to do, see
   change is answered from its admission. Of the 16 reads, one at a time can be an
   [audit read](#audit-reads): a second answers `BUSY` with `AUDIT_READ_ACTIVE`, and one over the
   rate answers `BUSY` with `AUDIT_RATE_LIMITED` and the time to wait.
+- **Oversized results.** A command result over the protocol's frame limits (1 MiB of UTF-8, 65,536
+  JSON values or 64 levels of nesting) is not sent. The command answers `INTERNAL`, not retryable,
+  with the message `Result exceeds the frame limits` and `details.code` `RESULT_TOO_LARGE`, and the
+  connection stays open. An `access.describe` of an item with several thousand members can reach the
+  limit.
 - **Bounded calls.** Every call to Sharing, the state store, `isTenantEnabled`,
   `authorizeAdministration` and the directory is waited for at most `commandTimeoutMs`; outbox calls
   are waited for at most the audit lease. A fenced change's Sharing call also has its own 30-second

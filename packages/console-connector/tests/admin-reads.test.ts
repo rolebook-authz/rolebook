@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { MAX_FRAME_BYTES } from "@rolebook/console-protocol";
 import type { ResourceRef } from "@rolebook/core";
 import type { ConsoleAdministrationRequest } from "../src/index.js";
 import {
@@ -12,7 +13,7 @@ import {
 	PROJECT,
 	TENANT,
 } from "./fixture.js";
-import { scenario } from "./support.js";
+import { scenario, until } from "./support.js";
 
 let current: Awaited<ReturnType<typeof scenario>> | undefined;
 afterEach(async () => {
@@ -84,6 +85,60 @@ describe("console preview and inspection commands", () => {
 		expect(asked).toHaveLength(READS.length);
 		expect(asked.every((request) => request.operation === "access.read")).toBe(true);
 		expect(asked[0]).toEqual({ operation: "access.read", principal: CONSOLE, tenantId: TENANT });
+	});
+
+	test("an item with 5,001 members is refused, and the connection stays", async () => {
+		const s = await start({ overrides: { accessRead: true } });
+		const extra = 5_000;
+		// Copies of a stored membership, each with its own subject: Sharing itself reads them back.
+		const columns = (
+			s.harness.db.query("PRAGMA table_info(project_rolebook_member)").all() as { name: string }[]
+		).map((column) => column.name);
+		s.harness.db.run(
+			`WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < ${extra})
+			INSERT INTO project_rolebook_member (${columns.join(", ")})
+			SELECT ${columns.map((name) => (name === "subject_id" ? "'usr_' || n.value" : name)).join(", ")}
+			FROM project_rolebook_member, n WHERE subject_id = ?`,
+			[PRIYA.id],
+		);
+		const read = await s.harness.sharing
+			.forTenant({ tenantId: TENANT, actor: CONSOLE })
+			.describeAccess({ resource: PROJECT });
+		if (!read.ok) throw new Error(read.code);
+		// Within the byte limit: only the number of JSON values is past the protocol's.
+		expect(read.access.members).toHaveLength(extra + 1);
+		expect(Buffer.byteLength(JSON.stringify(read))).toBeLessThan(MAX_FRAME_BYTES);
+		await until(() => s.events.some((event) => event.type === "connected"));
+		s.events.length = 0;
+
+		const frame = await s.cloud.signAndSend("access.describe", params["access.describe"]);
+		const refused = {
+			ok: false,
+			error: {
+				code: "INTERNAL",
+				message: "Result exceeds the frame limits",
+				retryable: false,
+				details: { code: "RESULT_TOO_LARGE" },
+			},
+		};
+		expect(await s.result()).toEqual({
+			type: "command.result",
+			v: 1,
+			envelopeId: frame.id,
+			...refused,
+		} as never);
+		// A redelivery is answered the same way, and the same connection still answers other commands.
+		s.cloud.resend(frame.id);
+		expect(await s.result()).toMatchObject(refused);
+		await s.cloud.signAndSend("access.previewChange", params["access.previewChange"]);
+		await s.result();
+		expect(s.events.map((event) => event.type)).toEqual(["command", "command", "command"]);
+		expect(s.events[0]).toEqual({
+			type: "command",
+			name: "access.describe",
+			outcome: "failed",
+			code: "INTERNAL",
+		});
 	});
 
 	test("describe, list a person's access and preview a change as the console principal", async () => {
