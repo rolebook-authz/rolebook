@@ -190,6 +190,25 @@ describe("the membership lock before the snapshot", () => {
 		await database.close();
 	});
 
+	test("a query after BEGIN is refused when only the governance direct table is locked", async () => {
+		const database = new PGlite();
+		await database.exec("CREATE TABLE gov_direct_group (subject_id text NOT NULL)");
+		const executor = pgliteExecutor(database);
+		const context = { options: {} } as unknown as Parameters<typeof lockPostgresGraphMembership>[0];
+		const after = (statement: string) =>
+			executor.transaction({ isolationLevel: "serializable" }, async (tx) => {
+				await tx.query(statement);
+				await lockPostgresGraphMembership(context, tx, "gov_direct_group");
+				return "locked";
+			});
+		await expect(after("SELECT 1")).rejects.toMatchObject({
+			code: "CONSISTENCY_UNAVAILABLE",
+			reason: "unsupported_isolation",
+		});
+		expect(await after("SET LOCAL app.tenant_id = 'acme'")).toBe("locked");
+		await database.close();
+	});
+
 	test("a directory without the lock works, and is reported once", async () => {
 		const statements: string[] = [];
 		const tx = {

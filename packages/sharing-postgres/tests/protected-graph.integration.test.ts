@@ -1740,6 +1740,84 @@ combined(
 );
 
 combined(
+	"checking a delegated grant decides from a team change that commits while it waits",
+	async ({ authority, executor, incarnation, memberTable, schema, sharing }) => {
+		const delegatedFor = (actor: ResourceRef) => {
+			const handler = createSharingHandler({
+				sharing,
+				getContext: () => ({ tenantId: TENANT, actor }),
+				delegatedDispatch: createDelegatedDispatch(authority.delegatedDispatchOptions()),
+			});
+			return createSharingClient({
+				baseUrl: "http://rolebook.test",
+				fetch: (url, init) => handler(new Request(url, init)),
+			}).delegated;
+		};
+		const issued = await delegatedFor(BEA).issueRoot({
+			delegate: ADA,
+			audience: "writes",
+			bounds: {
+				operations: [
+					{ profile: "check", permission: "project:update", fields: { resourceWide: true } },
+				],
+				modes: ["check"],
+				anchors: [
+					{
+						resource: { type: "project", id: "project-1" },
+						incarnationId: incarnation,
+						appliesTo: "self",
+					},
+				],
+				notBefore: 0,
+				expiresAt: Date.now() + 60_000,
+			},
+			maxOnwardHops: 0,
+			idempotencyKey: "check-root",
+		});
+		if (!issued.ok) throw new Error("Expected an issued grant");
+		const ada = delegatedFor(ADA);
+		const check = async () =>
+			(
+				await ada.check({
+					dispatch: { grantId: issued.grantId, representedSubject: BEA, audience: "writes" },
+					resource: { type: "project", id: "project-1" },
+					permission: "project:update",
+				})
+			).code;
+		const lastEvent = async () =>
+			(
+				await executor.query(
+					`SELECT code, outcome FROM ${quoteIdentifier([schema, "delegated_decision_event_v1"])} ORDER BY created_at DESC, evaluated_at DESC LIMIT 1`,
+				)
+			).rows[0];
+		// The deny on team blocker reaches Bea once she is in leaf, which is linked below blocker.
+		const projection = quoteIdentifier([schema, "identity_projection"]);
+		await executor.query(
+			`UPDATE ${projection} SET assignments = (SELECT assignments FROM ${projection} WHERE id = 'ned'), revision = revision + 1 WHERE id = 'bea'`,
+		);
+		expect(await check()).toBe("ALLOWED");
+		expect(
+			await commitWhileWorkWaits(
+				memberTable,
+				`INSERT INTO ${memberTable} VALUES ('${TENANT}', 'leaf', 'bea')`,
+				check,
+			),
+		).toEqual({ status: "fulfilled", value: "REFUSED" });
+		expect(await lastEvent()).toEqual({ code: "REFUSED", outcome: "denied" });
+		await executor.query(`DELETE FROM ${memberTable} WHERE team_id = 'leaf' AND user_id = 'bea'`);
+		expect(await check()).toBe("ALLOWED");
+		expect(
+			await commitWhileWorkWaits(
+				memberTable,
+				`DELETE FROM ${memberTable} WHERE team_id = 'child' AND user_id = 'bea'`,
+				check,
+			),
+		).toEqual({ status: "fulfilled", value: "REFUSED" });
+		expect(await lastEvent()).toEqual({ code: "REFUSED", outcome: "denied" });
+	},
+);
+
+combined(
 	"the wait for the team membership lock ends in the database within the protected lifetime",
 	async ({ authorityWithin, incarnation, memberTable }) => {
 		const lifetimeMs = 200;

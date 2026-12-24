@@ -38,7 +38,10 @@ import {
 	createSqlTeamDirectory,
 	type SqlTeamTables,
 } from "../src/sql.js";
-import { documentedMismatchQuery } from "./documented-mismatch-query.js";
+import {
+	documentedGlobalMismatchQuery,
+	documentedMismatchQuery,
+} from "./documented-mismatch-query.js";
 
 const url = process.env.ROLEBOOK_POSTGRES_TEST_URL?.trim();
 const required = /^(1|true|yes|on)$/i.test(process.env.ROLEBOOK_REQUIRE_POSTGRES?.trim() ?? "");
@@ -171,8 +174,16 @@ async function open(
 	};
 	const sharingOver = (
 		mode: "flat" | "nested",
-		directory: Pick<typeof nested, "lockMembership"> = nested,
+		/** Runs before each transaction the adapter opens. */
+		beforeTransaction?: () => Promise<void>,
 	) => {
+		const hooked: ParameterizedSqlExecutor = {
+			query: (sql, values) => executor.query(sql, values),
+			async transaction(options, operation) {
+				await beforeTransaction?.();
+				return executor.transaction(options, operation);
+			},
+		};
 		const profileId = hierarchyControlTables(profile).profileId;
 		const identity =
 			mode === "flat"
@@ -235,7 +246,7 @@ async function open(
 			return users.length === 0 || eligibility({ ...input, subjects: users });
 		};
 		const adapter = createPostgresSharingAdapter({
-			executor,
+			executor: hooked,
 			resource,
 			groupSubjectTypes: ["team"],
 			...(mode === "flat"
@@ -245,7 +256,7 @@ async function open(
 						groupGraph: {
 							teamType: "team",
 							identityStability: "ids_never_reused" as const,
-							directory: { ...nested, ...directory },
+							directory: nested,
 						},
 					}),
 		});
@@ -407,18 +418,16 @@ postgresDescribe("a team change that commits while a nested-team mutation waits 
 				);
 				await world.run("INSERT INTO team VALUES ('acme', 'eng'), ('acme', 'frozen')");
 				await world.run("INSERT INTO team_member VALUES ('acme', 'eng', 'bob')");
-				// The first lock belongs to the routing transaction. The team change starts right before
-				// the second one, in the transaction that writes.
-				let locks = Number.NEGATIVE_INFINITY;
-				const sharing = world.sharingOver("nested", {
-					async lockMembership(input) {
-						locks += 1;
-						if (locks === 2) {
-							await other.query("BEGIN");
-							await other.query(change);
-						}
-						await world.nested.lockMembership(input);
-					},
+				// The first transaction routes the mutation. The team change starts right before the
+				// second one, which writes: without its own lock before the snapshot, that transaction
+				// would wait at the later fence and then decide from the membership before the change.
+				let transactions = Number.NEGATIVE_INFINITY;
+				const sharing = world.sharingOver("nested", async () => {
+					transactions += 1;
+					if (transactions === 2) {
+						await other.query("BEGIN");
+						await other.query(change);
+					}
 				});
 				expect(await sharing.initialize()).toBe("applied");
 				expect(await sharing.grant(owner, team("eng"), "manager")).toMatchObject({
@@ -427,7 +436,7 @@ postgresDescribe("a team change that commits while a nested-team mutation waits 
 				expect(await sharing.grant(owner, team("frozen"), "blocked")).toMatchObject({
 					code: "APPLIED",
 				});
-				locks = 0;
+				transactions = 0;
 				const mutation = sharing.grant(bob, mallory, "viewer");
 				expect(await world.blockedStatement()).toMatch(
 					/^LOCK TABLE .*"team_member" IN SHARE MODE$/,
@@ -809,26 +818,43 @@ postgresDescribe("a share lock on a team that only differs by case", () => {
 
 for (const columns of CASE_INSENSITIVE)
 	postgresDescribe(`the documented check for rows stored in another case (${columns.name})`, () => {
+		// Keyless, so that two spellings of one member can both be stored.
+		const widen = `ALTER TABLE org_member DROP CONSTRAINT org_member_pkey, ALTER COLUMN organization_id TYPE ${columns.type}, ALTER COLUMN user_id TYPE ${columns.type}`;
+		const members =
+			"INSERT INTO org_member VALUES ('acme', 'ada'), ('acme', 'bob'), ('acme', 'carol'), ('globex', 'dave'), ('globex', 'DAVE'), ('globex', 'erin'), ('GLOBEX', 'ERIN')";
+		const teams =
+			"INSERT INTO team VALUES ('acme', 'eng'), ('acme', 'ops'), ('globex', 'web'), ('globex', 'WEB')";
 		test("lists exactly the rows that no longer match", async () => {
 			const world = await open(columns, { type: columns.type });
 			try {
+				for (const statement of [widen, members, teams]) await world.run(statement);
 				await world.run(
-					`ALTER TABLE org_member ALTER COLUMN organization_id TYPE ${columns.type}, ALTER COLUMN user_id TYPE ${columns.type}`,
-				);
-				await world.run(
-					"INSERT INTO org_member VALUES ('acme', 'ada'), ('acme', 'bob'), ('acme', 'carol'), ('globex', 'dave')",
-				);
-				await world.run(
-					"INSERT INTO team VALUES ('acme', 'eng'), ('acme', 'ops'), ('globex', 'web')",
-				);
-				await world.run(
-					"INSERT INTO team_member VALUES ('acme', 'eng', 'ada'), ('acme', 'ops', 'carol'), ('globex', 'web', 'dave'), ('acme', 'ops', 'guest'), ('acme', 'ENG', 'bob'), ('ACME', 'eng', 'carol'), ('acme', 'ops', 'ADA')",
+					"INSERT INTO team_member VALUES ('acme', 'eng', 'ada'), ('acme', 'ops', 'carol'), ('globex', 'web', 'dave'), ('acme', 'ops', 'guest'), ('acme', 'ghost', 'ADA'), ('globex', 'eng', 'dave'), ('acme', 'ops', 'dave'), ('globex', 'WEB', 'DAVE'), ('globex', 'web', 'DAVE'), ('globex', 'WEB', 'dave'), ('globex', 'web', 'erin'), ('acme', 'ENG', 'bob'), ('ACME', 'eng', 'carol'), ('acme', 'ops', 'ADA'), ('ACME', 'ops', 'guest'), ('globex', 'web', 'ERIN')",
 				);
 				const rows = await world.run(documentedMismatchQuery("postgres"));
 				expect(rows.map((row) => Object.values(row)).sort()).toEqual([
 					["ACME", "eng", "carol"],
+					["ACME", "ops", "guest"],
 					["acme", "ENG", "bob"],
 					["acme", "ops", "ADA"],
+					["globex", "web", "ERIN"],
+				]);
+			} finally {
+				await world.close();
+			}
+		});
+		test("lists them without a membership tenant column, for team IDs unique across tenants", async () => {
+			const world = await open(columns, { type: columns.type, global: true });
+			try {
+				for (const statement of [widen, members, teams]) await world.run(statement);
+				await world.run(
+					"INSERT INTO team_member VALUES ('eng', 'ada'), ('ops', 'carol'), ('web', 'dave'), ('ops', 'guest'), ('ghost', 'ADA'), ('ops', 'dave'), ('WEB', 'DAVE'), ('web', 'DAVE'), ('WEB', 'dave'), ('web', 'erin'), ('ENG', 'bob'), ('ops', 'ADA'), ('web', 'ERIN')",
+				);
+				const rows = await world.run(documentedGlobalMismatchQuery("postgres"));
+				expect(rows.map((row) => Object.values(row)).sort()).toEqual([
+					["ENG", "bob"],
+					["ops", "ADA"],
+					["web", "ERIN"],
 				]);
 			} finally {
 				await world.close();

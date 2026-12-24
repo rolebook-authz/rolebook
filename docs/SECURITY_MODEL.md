@@ -618,7 +618,7 @@ membership writes do not rely on `SERIALIZABLE` alone for an empty membership se
 takes `LOCK TABLE ... IN SHARE MODE` on the membership table before the transaction's first read,
 so the snapshot includes every team change the lock waited for, and SQLite's `BEGIN IMMEDIATE`
 excludes other writers for the transaction. A PostgreSQL transaction that read anything before that
-lock is refused (`unsupported_isolation`). A governance attachment with a group source also locks
+lock is refused (`unsupported_isolation`). A delegated check takes the same lock before its first read, so its answer and its decision event include every team change it waited for. A governance attachment with a group source also locks
 the direct table its principal closure reads, right after the membership table, and compares its
 tenant, subject, and group IDs as exact text; `listRequests()` never commits and takes neither lock.
 If that direct table is a separate projection, the writer must update it and the membership table in

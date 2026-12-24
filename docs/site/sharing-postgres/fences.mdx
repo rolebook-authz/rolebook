@@ -106,8 +106,14 @@ snapshot then includes every team change the lock waited for. These transactions
 
 - a sharing mutation, and the routing read that precedes it;
 - a protected write, and the lookup that settles an uncertain outcome;
-- issuing or changing a delegated grant (checking one does not take it);
+- issuing, changing, listing, or checking a delegated grant, and an agent run's `bind()` and `check()`;
 - every governance command except `listRequests()`, which reads without the lock and never waits for it.
+
+While one of these transactions is open, a change to the team membership table waits for it, and each
+of them waits for a change that is not committed yet. This applies to every tenant on an adapter with
+`groupGraph` (including tenants without an active graph), and adds that wait to delegated checks on a
+custom row-lock directory that implements `lockMembership`. Delegated checks run often, so keep the
+transactions that change team membership short.
 
 A governance attachment with its own `groupGraph` also locks its `directTable`, right after the team
 membership table. Organization member rows are locked after both. If the direct table is a projection of
@@ -117,8 +123,20 @@ from the older membership.
 
 **Privilege.** `LOCK TABLE ... IN SHARE MODE` needs table-level `UPDATE`, `DELETE`, `TRUNCATE`, or
 (PostgreSQL 17 and later) `MAINTAIN` on each locked table. `SELECT`, `INSERT`, or `UPDATE` on some columns
-is not enough: the write fails with `42501`. Check this for the application's role before you upgrade. For
-a view, the role needs the privilege on the view, and the view's owner needs it on the tables below it
+is not enough. This also holds for delegated checks on a custom row-lock directory that implements
+`lockMembership`. Check this for the application's role before you upgrade. Without the privilege the
+lock fails with `42501`, and each command reports that in its own way:
+
+- A sharing mutation, a direct protected write, and `checkDelegatedWithTelemetry()` throw the database
+  error (`42501`).
+- A delegated protected write throws `DelegatedWriteError` (`UNAVAILABLE`).
+- Delegated grant commands through `createDelegatedDispatch()`, and `agentRuns`, answer `UNAVAILABLE`
+  and report the `42501` to `onInternalError`.
+- Outcome resolution, including `recover()`, answers `unavailable`.
+- Governance commands other than `listRequests()` answer `UNAVAILABLE`, and the `42501` is only in the
+  PostgreSQL log. `listRequests()` still answers.
+
+For a view, the role needs the privilege on the view, and the view's owner needs it on the tables below it
 (with `security_invoker`, the role itself does). PostgreSQL cannot lock a materialized view or a foreign
 table this way.
 
@@ -158,7 +176,10 @@ the snapshot too early, and the adapter refuses the transaction with `Consistenc
 (`unsupported_isolation`). Use `SET LOCAL`, which takes no snapshot, or let `createPgExecutor()` set the
 tenant with [`tenantRlsContext`](/docs/sharing-postgres/tenant-rls).
 
-This also applies to the executor of a governance attachment with a `groupGraph`.
+This also applies to the executor of a governance attachment with a `groupGraph`. Governance commands
+other than `listRequests()`, delegated grant commands through `createDelegatedDispatch()`, and agent runs
+report the refusal as `UNAVAILABLE` (outcome resolution answers `unavailable`, delegated protected writes
+throw `DelegatedWriteError`, and `listRequests()` still answers).
 
 A custom directory without `lockMembership` keeps working, but a write does not see a team change that
 commits after its first read. The adapter logs one warning for such a directory.

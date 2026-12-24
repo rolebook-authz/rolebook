@@ -187,13 +187,19 @@ the `search_path`:
 ```sql
 SELECT m.tenant_id::text, m.team_id::text, m.user_id::text
 FROM team_member AS m
-JOIN team AS t ON t.id = m.team_id AND t.tenant_id = m.tenant_id
-LEFT JOIN org_member AS u ON u.organization_id = m.tenant_id AND u.user_id = m.user_id
-WHERE (m.team_id::text) COLLATE "C" <> (t.id::text) COLLATE "C"
-   OR (m.tenant_id::text) COLLATE "C" <> (t.tenant_id::text) COLLATE "C"
-   OR (u.user_id IS NOT NULL AND (
-        (m.user_id::text) COLLATE "C" <> (u.user_id::text) COLLATE "C"
-        OR (m.tenant_id::text) COLLATE "C" <> (u.organization_id::text) COLLATE "C"));
+WHERE EXISTS (
+    SELECT 1 FROM team AS t
+    WHERE t.id = m.team_id AND t.tenant_id = m.tenant_id)
+  AND NOT EXISTS (
+    SELECT 1 FROM team AS t
+    LEFT JOIN org_member AS u
+      ON u.organization_id = t.tenant_id AND u.user_id = m.user_id
+    WHERE t.id = m.team_id AND t.tenant_id = m.tenant_id
+      AND (t.id::text) COLLATE "C" = (m.team_id::text) COLLATE "C"
+      AND (t.tenant_id::text) COLLATE "C" = (m.tenant_id::text) COLLATE "C"
+      AND (u.user_id IS NULL
+        OR ((u.user_id::text) COLLATE "C" = (m.user_id::text) COLLATE "C"
+          AND (u.organization_id::text) COLLATE "C" = (t.tenant_id::text) COLLATE "C")));
 ```
 
 On SQLite, for `COLLATE NOCASE` columns:
@@ -201,23 +207,33 @@ On SQLite, for `COLLATE NOCASE` columns:
 ```sql
 SELECT m.tenant_id, m.team_id, m.user_id
 FROM team_member AS m
-JOIN team AS t
-  ON t.id = m.team_id COLLATE NOCASE AND t.tenant_id = m.tenant_id COLLATE NOCASE
-LEFT JOIN org_member AS u
-  ON u.organization_id = m.tenant_id COLLATE NOCASE AND u.user_id = m.user_id COLLATE NOCASE
-WHERE CAST(m.team_id AS TEXT) COLLATE BINARY <> CAST(t.id AS TEXT)
-   OR CAST(m.tenant_id AS TEXT) COLLATE BINARY <> CAST(t.tenant_id AS TEXT)
-   OR (u.user_id IS NOT NULL AND (
-        CAST(m.user_id AS TEXT) COLLATE BINARY <> CAST(u.user_id AS TEXT)
-        OR CAST(m.tenant_id AS TEXT) COLLATE BINARY <> CAST(u.organization_id AS TEXT)));
+WHERE EXISTS (
+    SELECT 1 FROM team AS t
+    WHERE t.id = m.team_id COLLATE NOCASE AND t.tenant_id = m.tenant_id COLLATE NOCASE)
+  AND NOT EXISTS (
+    SELECT 1 FROM team AS t
+    LEFT JOIN org_member AS u
+      ON u.organization_id = t.tenant_id COLLATE NOCASE AND u.user_id = m.user_id COLLATE NOCASE
+    WHERE t.id = m.team_id COLLATE NOCASE AND t.tenant_id = m.tenant_id COLLATE NOCASE
+      AND CAST(t.id AS TEXT) COLLATE BINARY = CAST(m.team_id AS TEXT)
+      AND CAST(t.tenant_id AS TEXT) COLLATE BINARY = CAST(m.tenant_id AS TEXT)
+      AND (u.user_id IS NULL
+        OR (CAST(u.user_id AS TEXT) COLLATE BINARY = CAST(m.user_id AS TEXT)
+          AND CAST(u.organization_id AS TEXT) COLLATE BINARY = CAST(t.tenant_id AS TEXT))));
 ```
 
-If your team IDs are unique across tenants and the membership table has no tenant column, leave out
-every condition on `m.tenant_id` and join `org_member` on `t.tenant_id`. If two IDs that differ only by
-case both exist, such as teams `ENG` and `eng`, a row is also listed when it already names one of them
-exactly; leave that row as it is.
+The query lists a row when its team exists but not in the row's exact spelling of tenant and team ID, or
+when the team matches exactly and the user is an organization member only in another spelling. It does
+not list a row whose team exists in no spelling, or a row with an exact team whose user is no
+organization member at all: neither gave access before the upgrade. If two IDs that differ only by case
+both exist, such as teams `ENG` and `eng`, a row for `eng` is not listed and needs no change. Before the
+upgrade it could also match `ENG`; now it counts for `eng` only.
 
-Rewrite each remaining row to the exact spelling of the team and the member before you upgrade. Do the
+If your team IDs are unique across tenants and the membership table has no tenant column, remove
+`m.tenant_id` from the select list and the three conditions that name it. `org_member` is already joined
+on `t.tenant_id`.
+
+Rewrite each listed row to the exact spelling of the team and the member before you upgrade. Do the
 same for two other places that hold these IDs:
 
 - Sharing member rows (`<prefix>_rolebook_member`) with `subject_type = 'team'` whose `subject_id`

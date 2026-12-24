@@ -439,17 +439,20 @@ suite("postgres governance narrowed projection closures", () => {
 			const elsewhere = join.replace("'w'", "'another-tenant'");
 			const other = new Client({ connectionString: url });
 			await other.connect();
+			let listing: Promise<unknown> | undefined;
 			try {
 				await other.query("BEGIN");
 				await other.query(elsewhere);
-				const listed = await Promise.race([
-					gov(viewer).listRequests(),
-					Bun.sleep(3_000).then(() => "blocked" as const),
-				]);
+				const list = gov(viewer).listRequests();
+				listing = list;
+				const listed = await Promise.race([list, Bun.sleep(3_000).then(() => "blocked" as const)]);
 				expect(listed).toMatchObject({ status: "OK" });
 				expect(listed !== "blocked" && listed.status === "OK" && listed.items.length).toBe(3);
 			} finally {
 				await other.query("ROLLBACK");
+				// A listing that did wait has to end before the schema is dropped: the drop would
+				// deadlock with it and replace the failed expectation above.
+				await listing?.catch(() => undefined);
 				await other.end();
 			}
 			expect(await raced("gov_direct_group", elsewhere, () => gov(carol).approve(waited))).toEqual({

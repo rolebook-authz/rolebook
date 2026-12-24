@@ -20,7 +20,10 @@ import {
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
 import { resolveTeamLineage, withTeamLineage } from "../src/index.js";
 import { createSqliteTeamLineageDirectory } from "../src/sqlite.js";
-import { documentedMismatchQuery } from "./documented-mismatch-query.js";
+import {
+	documentedGlobalMismatchQuery,
+	documentedMismatchQuery,
+} from "./documented-mismatch-query.js";
 
 const user = (id: string): ResourceRef => ({ type: "user", id });
 const team = (id: string): ResourceRef => ({ type: "team", id });
@@ -213,26 +216,41 @@ for (const collation of ["BINARY", "NOCASE"])
 		}
 	});
 
-test("the documented check lists exactly the rows stored in another case (COLLATE NOCASE)", async () => {
-	const executor = createBunSqliteExecutor(":memory:");
-	try {
-		const id = "TEXT COLLATE NOCASE NOT NULL";
-		for (const statement of [
-			`CREATE TABLE org_member (organization_id ${id}, user_id ${id})`,
-			`CREATE TABLE team (tenant_id ${id}, id ${id})`,
-			`CREATE TABLE team_member (tenant_id ${id}, team_id ${id}, user_id ${id})`,
-			"INSERT INTO org_member VALUES ('acme', 'ada'), ('acme', 'bob'), ('acme', 'carol'), ('globex', 'dave')",
-			"INSERT INTO team VALUES ('acme', 'eng'), ('acme', 'ops'), ('globex', 'web')",
-			"INSERT INTO team_member VALUES ('acme', 'eng', 'ada'), ('acme', 'ops', 'carol'), ('globex', 'web', 'dave'), ('acme', 'ops', 'guest'), ('acme', 'ENG', 'bob'), ('ACME', 'eng', 'carol'), ('acme', 'ops', 'ADA')",
-		])
-			await executor.query(statement);
-		const { rows } = await executor.query(documentedMismatchQuery("sqlite"));
-		expect(rows.map((row) => Object.values(row)).sort()).toEqual([
-			["ACME", "eng", "carol"],
-			["acme", "ENG", "bob"],
-			["acme", "ops", "ADA"],
-		]);
-	} finally {
-		await executor.close();
-	}
-});
+for (const global of [false, true])
+	test(`the documented check lists exactly the rows stored in another case (COLLATE NOCASE${global ? ", team IDs unique across tenants" : ""})`, async () => {
+		const executor = createBunSqliteExecutor(":memory:");
+		try {
+			const id = "TEXT COLLATE NOCASE NOT NULL";
+			for (const statement of [
+				`CREATE TABLE org_member (organization_id ${id}, user_id ${id})`,
+				`CREATE TABLE team (tenant_id ${id}, id ${id})`,
+				`CREATE TABLE team_member (${global ? "" : `tenant_id ${id}, `}team_id ${id}, user_id ${id})`,
+				"INSERT INTO org_member VALUES ('acme', 'ada'), ('acme', 'bob'), ('acme', 'carol'), ('globex', 'dave'), ('globex', 'DAVE'), ('globex', 'erin'), ('GLOBEX', 'ERIN')",
+				"INSERT INTO team VALUES ('acme', 'eng'), ('acme', 'ops'), ('globex', 'web'), ('globex', 'WEB')",
+				global
+					? "INSERT INTO team_member VALUES ('eng', 'ada'), ('ops', 'carol'), ('web', 'dave'), ('ops', 'guest'), ('ghost', 'ADA'), ('ops', 'dave'), ('WEB', 'DAVE'), ('web', 'DAVE'), ('WEB', 'dave'), ('web', 'erin'), ('ENG', 'bob'), ('ops', 'ADA'), ('web', 'ERIN')"
+					: "INSERT INTO team_member VALUES ('acme', 'eng', 'ada'), ('acme', 'ops', 'carol'), ('globex', 'web', 'dave'), ('acme', 'ops', 'guest'), ('acme', 'ghost', 'ADA'), ('globex', 'eng', 'dave'), ('acme', 'ops', 'dave'), ('globex', 'WEB', 'DAVE'), ('globex', 'web', 'DAVE'), ('globex', 'WEB', 'dave'), ('globex', 'web', 'erin'), ('acme', 'ENG', 'bob'), ('ACME', 'eng', 'carol'), ('acme', 'ops', 'ADA'), ('ACME', 'ops', 'guest'), ('globex', 'web', 'ERIN')",
+			])
+				await executor.query(statement);
+			const { rows } = await executor.query(
+				global ? documentedGlobalMismatchQuery("sqlite") : documentedMismatchQuery("sqlite"),
+			);
+			expect(rows.map((row) => Object.values(row)).sort()).toEqual(
+				global
+					? [
+							["ENG", "bob"],
+							["ops", "ADA"],
+							["web", "ERIN"],
+						]
+					: [
+							["ACME", "eng", "carol"],
+							["ACME", "ops", "guest"],
+							["acme", "ENG", "bob"],
+							["acme", "ops", "ADA"],
+							["globex", "web", "ERIN"],
+						],
+			);
+		} finally {
+			await executor.close();
+		}
+	});

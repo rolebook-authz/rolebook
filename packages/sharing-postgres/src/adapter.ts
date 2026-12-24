@@ -20,7 +20,10 @@ import {
 	type PostgresPageIdentity,
 	postgresPageBackend,
 } from "./consistent-page.js";
-import { createPostgresDelegationStore, type PostgresDelegationStore } from "./delegation-store.js";
+import {
+	createFencedPostgresDelegationStore,
+	type PostgresDelegationStore,
+} from "./delegation-store.js";
 import { readOnlyEligibilityOf } from "./eligibility.js";
 import type {
 	PostgresAuthorizationFactFence,
@@ -30,6 +33,7 @@ import type {
 } from "./eligibility.js";
 import { bindPostgresGovernanceEffect } from "./governance-effect-binding.js";
 import { confirmPostgresGroupGraphIntegrity } from "./group-graph-commands.js";
+import { lockPostgresGraphMembership } from "./group-graph-fence.js";
 import { registerGraphCorruptionConfirmation } from "./group-graph-fence.js";
 import {
 	claimStorage,
@@ -311,13 +315,16 @@ export function createPostgresSharingAdapter(
 	const pageIdentity = capturePostgresPageIdentity(options.pageIdentity);
 	const context = createAdapterContext(options, accountTableFor(pageIdentity?.source));
 	const delegation = options.resource.delegation
-		? createPostgresDelegationStore({
-				executor: options.executor,
-				tablePrefix: options.resource.delegation.tablePrefix,
-				schema:
-					options.resource.delegation.schema ??
-					postgresExplicitSchema(options.resource, "delegation"),
-			})
+		? createFencedPostgresDelegationStore(
+				{
+					executor: options.executor,
+					tablePrefix: options.resource.delegation.tablePrefix,
+					schema:
+						options.resource.delegation.schema ??
+						postgresExplicitSchema(options.resource, "delegation"),
+				},
+				(tx) => lockPostgresGraphMembership(context, tx),
+			)
 		: undefined;
 	if (options.governanceBinding) {
 		if (options.governanceBinding.executor !== options.executor)
