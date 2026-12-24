@@ -23,8 +23,8 @@ export const JOBS = {
 	docs: { selected: always, condition: "always()" },
 	"verify-decision": { selected: always, condition: null },
 	"changeset-check": {
-		selected: ({ event }) => event === "pull_request",
-		condition: "github.event_name == 'pull_request'",
+		selected: ({ event }) => event !== "workflow_dispatch",
+		condition: "github.event_name == 'pull_request' || github.event_name == 'merge_group'",
 	},
 	"verify-core": flag("g15"),
 	"verify-consumers": flag("g15"),
@@ -46,7 +46,7 @@ export const JOBS = {
 };
 
 /** What `github.event_name` can be in ci.yml. A reusable workflow sees its caller's event. */
-const EVENTS = ["pull_request", "workflow_dispatch"];
+const EVENTS = ["pull_request", "merge_group", "workflow_dispatch"];
 
 /** The policy groups ci.yml reads as flags. `full` and `code` are flags too, but not groups. */
 export const GROUPS = [
@@ -122,8 +122,15 @@ export function readSelection(outputs, policy) {
 export function expected({ event, outputs, policy }) {
 	if (!EVENTS.includes(event)) throw new Error(`Unknown event name: ${JSON.stringify(event)}`);
 	const selection = { event, ...readSelection(outputs, policy) };
-	if (event !== "pull_request" && !selection.flags.full)
+	const manual = event === "workflow_dispatch";
+	if (manual && !selection.flags.full)
 		throw new Error(`Output full is false, but a ${event} run checks everything`);
+	// The changeset check compares with this commit. A manual run has none, and the runner drops it.
+	const base = outputs.base ?? "";
+	if (manual ? base !== "" : !/^[a-f0-9]{40}$/.test(base))
+		throw new Error(
+			`Output base must be ${manual ? "empty" : "a full commit SHA"} on ${event}, not ${JSON.stringify(outputs.base)}`,
+		);
 	return Object.fromEntries(
 		Object.entries(JOBS).map(([job, { selected }]) => [
 			job,
