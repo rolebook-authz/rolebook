@@ -221,7 +221,7 @@ Directory and group lifecycle deliveries refresh the signed organization through
 WorkOS retries failed deliveries and does not guarantee their order. The kit orders each change as follows:
 
 - When a sweep finds that a member is absent, it records the removal at the local time the sweep began. When `refetchUser()` finds it, it records the local time the membership lookup finished. A membership event that occurred before the recorded time is accepted but does not restore the member. An event at or after it does.
-- A later sweep that lists the member restores them, even if their `sourceVersionMs` has not changed or is lower than the time of the last webhook event. The sweep must start at least one millisecond after the removal was recorded.
+- A later sweep that lists the member restores them, even if their `sourceVersionMs` has not changed or is lower than the time of the last webhook event. The sweep must start at least one millisecond after the removal was recorded. After a sweep or `refetchUser()` restores a member, events older than the last one applied before the removal are still ignored.
 - After a delivered deletion event, a listing restores the member only with a `sourceVersionMs` newer than the deletion.
 - A membership event that arrives during a sweep protects an unlisted member from that sweep only if it occurred at or after the start of the sweep. A late retry of an older event does not.
 - When `getUser` reports a deleted user, no webhook event restores them. Only an active answer from a later `refetchUser()` does.
@@ -232,7 +232,7 @@ Some changes that overlap a read wait for a later event, sweep or lookup:
 
 - An event dated between the start of a sweep and its end counts as newer than the sweep.
 - If a member rejoins while `refetchUser()` is finding them absent, the event for it can be dated before the recorded removal. The member then stays ineligible until the next sweep.
-- If `refetchUser()` confirms a member while a sweep is running, that sweep does not remove them. If they leave after the lookup, they stay eligible until their deletion event arrives or the next sweep runs.
+- If `refetchUser()` confirms a member while a sweep is running, that sweep does not remove them. On PostgreSQL, this holds only if the lookup started after the sweep began. If it started earlier, the sweep still removes a member it does not list. If a confirmed member leaves after the lookup, they stay eligible until their deletion event arrives or the next sweep runs.
 - The kit records removals only for members it has stored or looked up with `refetchUser(userId, tenantId)`. If a member joined and left before the kit stored them, a delayed event can make them eligible until their deletion event arrives or the next sweep runs.
 
 Earlier releases could leave a current member ineligible after a sweep missed them. After you upgrade, the next sweep that lists the member restores them, unless their listed `sourceVersionMs` is lower than the version already stored, which is common if a webhook event added them. For those members, call `refetchUser(userId, tenantId)` once.

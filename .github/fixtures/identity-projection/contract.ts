@@ -218,6 +218,12 @@ export function projectionContract(
 						await send(e.member("d", id, version, deleted));
 						return eligible("d", id);
 					};
+					/** An event no newer than the last one applied must change neither access nor facts. */
+					const ignores = async (id: string, version: number, deleted = false) => {
+						const before = await row("projection", `tenant_id='d' AND id='${id}'`);
+						await deliver(id, version, deleted);
+						expect(await row("projection", `tenant_id='d' AND id='${id}'`)).toEqual(before);
+					};
 
 					// Offset paging: a removal between two page reads makes the listing skip a valid member.
 					const provider = new Map([
@@ -285,6 +291,10 @@ export function projectionContract(
 					await sweep(now + 21, { late: 40 });
 					expect(await eligible("d", "late")).toBe(false);
 					expect(await deliver("late", now + 20)).toBe(true);
+					// Without an absence in between, a sweep cannot restore the deleted version either.
+					await deliver("deleted-only", 40, true);
+					await sweep(now + 22, { "deleted-only": 40 });
+					expect(await eligible("d", "deleted-only")).toBe(false);
 
 					// A sweep read before a newer authoritative absence cannot undo it. The next one can.
 					await deliver("raced", 30);
@@ -344,6 +354,10 @@ export function projectionContract(
 					expect(await deliver("hooked", now + 37)).toBe(false);
 					await sweep(now + 39, { hooked: 1000 });
 					expect(await eligible("d", "hooked")).toBe(true);
+					// The restore remembers the newest event applied before the absence, so a delayed older
+					// event can neither remove the member nor replace the listed facts.
+					expect(await deliver("hooked", 1015, true)).toBe(true);
+					for (const version of [1015, 1016]) await ignores("hooked", version);
 					expect(await deliver("hooked", 1017, true)).toBe(false);
 					// The same holds after an authoritative lookup finds the member absent.
 					await deliver("looked", 1016);
@@ -351,6 +365,58 @@ export function projectionContract(
 					expect(await deliver("looked", 1017)).toBe(false);
 					await sweep(now + 40, { looked: 1000 });
 					expect(await eligible("d", "looked")).toBe(true);
+					// A lookup that restores the member remembers that event too, also after a second absence.
+					await deliver("refound", 1016);
+					await kit.refetchUser("refound", "d");
+					await kit.refetchUser("refound", "d");
+					expect(await eligible("d", "refound")).toBe(false);
+					getMembership = async ({ tenantId, userId }) => ({
+						tenantId,
+						id: userId,
+						eligible: true,
+						sourceVersionMs: 1000,
+					});
+					await kit.refetchUser("refound", "d");
+					expect(await eligible("d", "refound")).toBe(true);
+					expect(await deliver("refound", 1015, true)).toBe(true);
+					for (const version of [1015, 1016]) await ignores("refound", version);
+					expect(await deliver("refound", 1017, true)).toBe(false);
+					getMembership = async () => undefined;
+					// An older deletion that arrives during the absence does not lower that version. One at
+					// the same version still wins the tie, so a listing of that version cannot restore it.
+					for (const id of ["outdated", "tied"]) await deliver(id, 1016);
+					await sweep(now + 40, {});
+					await deliver("outdated", 1015, true);
+					await deliver("tied", 1016, true);
+					await sweep(now + 41, { outdated: 1000, tied: 1016 });
+					expect(await eligible("d", "outdated")).toBe(true);
+					await ignores("outdated", 1015, true);
+					expect(await eligible("d", "tied")).toBe(false);
+					// An ineligible answer or a global deletion that is older than the last event keeps it.
+					await deliver("suspended", 1016);
+					await deliver("erased", 1016);
+					await sweep(now + 42, {});
+					getMembership = async ({ tenantId, userId }) => ({
+						tenantId,
+						id: userId,
+						eligible: false,
+						sourceVersionMs: 1000,
+					});
+					await kit.refetchUser("suspended", "d");
+					await send(e.user("erased", 1000, "deleted"));
+					await kit.refetchUser("erased");
+					// An older ineligible answer does not turn a delivered deletion into an absence either.
+					await deliver("inactive", 1001, true);
+					await kit.refetchUser("inactive", "d");
+					await sweep(now + 43, { suspended: 1000, erased: 1000, inactive: 1001 });
+					expect(await eligible("d", "inactive")).toBe(false);
+					for (const id of ["suspended", "erased"]) {
+						expect(await eligible("d", id)).toBe(false);
+						expect(Number((await row("sync_state", `id='${id}'`))?.source_version_or_ts)).toBe(
+							1016,
+						);
+					}
+					getMembership = async () => undefined;
 
 					// A re-add one millisecond after a deletion, missed by a sweep that starts in that same
 					// millisecond, returns with the next sweep. The deleted version itself never does.
@@ -360,6 +426,14 @@ export function projectionContract(
 					expect(await eligible("d", "readded")).toBe(false);
 					await sweep(now + 44, { readded: now + 41 });
 					expect(await eligible("d", "readded")).toBe(true);
+					// The order of arrival does not matter: here the deletion arrives after the absence.
+					await deliver("reversed", 100);
+					await sweep(now + 45, {});
+					await deliver("reversed", now + 44, true);
+					await sweep(now + 47, { reversed: now + 44 });
+					expect(await eligible("d", "reversed")).toBe(false);
+					await sweep(now + 48, { reversed: now + 45 });
+					expect(await eligible("d", "reversed")).toBe(true);
 
 					// A webhook that lands during a sweep protects the member from that sweep only if its
 					// event is at least as new as the sweep. A late retry of an older event does not.
@@ -405,7 +479,22 @@ export function projectionContract(
 					expect(await eligible("d", "ahead")).toBe(false);
 					await sweep(now + 1002, { ahead: now + 1000 });
 					expect(await eligible("d", "ahead")).toBe(true);
-					// Restoring keeps the listed version, so a removal below local time still applies.
+					// While the provider clock is ahead, repeated absences keep rejecting an event that is
+					// newer than the local clock but older than the member's last one.
+					await deliver("skewed", now + 3000);
+					await sweep(now + 1002, {});
+					await sweep(now + 1003, {});
+					expect(await deliver("skewed", now + 2000)).toBe(false);
+					// A second absence dated earlier, by a sweep that started before the first was recorded,
+					// keeps the later removal time.
+					await deliver("kept", 70);
+					getMembership = async () => undefined;
+					clock = now + 1010;
+					await kit.refetchUser("kept", "d");
+					await sweep(now + 1003, {});
+					expect(await deliver("kept", now + 1009)).toBe(false);
+					expect(await deliver("kept", now + 1010)).toBe(true);
+					// Restoring never raises the version to local time, so a removal below it still applies.
 					await deliver("healed", 70);
 					await sweep(now + 1003, {});
 					await sweep(now + 1004, { healed: 70 });
@@ -458,6 +547,18 @@ export function projectionContract(
 					expect(await eligible("d", "versioned")).toBe(false);
 					await send(e.user("versioned", 101, "active"));
 					expect(await eligible("d", "versioned")).toBe(true);
+					// Without one, a ban is ordered at the start of the lookup, so an unban during it applies.
+					await deliver("unbanned", 80);
+					const lookupStart = clock;
+					getUser = async ({ userId }) => {
+						clock = lookupStart + 5;
+						return { id: userId, banned: true, locked: false };
+					};
+					await kit.refetchUser("unbanned");
+					expect(await status("unbanned")).toBe("banned");
+					await send(e.user("unbanned", lookupStart + 1, "active"));
+					expect(await status("unbanned")).toBe("active");
+					expect(await eligible("d", "unbanned")).toBe(true);
 					// An active answer keeps the stored version, so a ban below local time still applies.
 					getUser = activeUser;
 					await kit.refetchUser("versioned");

@@ -148,17 +148,19 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 	const key = "tenant_id=? AND subject_type=? AND id=?";
 	const globalKey = "provider=? AND subject_type='user' AND id=?";
 	const max = pg ? "GREATEST" : "MAX";
-	// `tombstone_at_ms` marks a removal. `source_version_or_ts` is the highest provider version applied
-	// since the last absence. Their relation records how the member was removed:
+	// `tombstone_at_ms` marks a removal. The magnitude of `source_version_or_ts` is the highest provider
+	// version applied. Their relation records how the member was removed:
 	//   tombstone <= version: explicitly, by a provider record carrying that version.
 	//   tombstone >  version: by absence from an authoritative read, at the recorded local time.
 	// A sweep may restore a listed member without a newer version only in the second case.
 	//
-	// An absence of an active member resets the version to 0. Webhook events are stamped later than the
-	// `updated_at` that a listing reports, so keeping the event's version would block every later sweep.
-	// The tombstone alone then rejects older events, and stays above every version applied before it. If
-	// an explicit removal is also recorded, its version stays unusable: the version steps one millisecond
-	// past it and the tombstone one further, so that a re-add in that next millisecond can be listed.
+	// An absence of an active member negates the version. Webhook events are stamped later than the
+	// `updated_at` that a listing reports, so a positive version would block every later sweep. A sweep
+	// compares the signed value, so any listed version can restore the member. Events compare the
+	// magnitude, and a restore makes it positive again, so an event older than one applied before the
+	// absence never applies after it. If an explicit removal is also recorded, its version stays
+	// unusable: the version steps one millisecond past it and the tombstone at least one further, so that
+	// a re-add in that next millisecond can be listed.
 	//
 	// Absence compares the local clock with provider event times, so both must be synchronized. A local
 	// clock that runs ahead can drop a genuine re-add until the next sweep. One that runs behind leaves
@@ -166,7 +168,7 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 	// never raises the version to local time, because that could drop a later provider removal.
 	const removed = "old.tombstone_at_ms<=old.source_version_or_ts";
 	const recordAbsence = (at: string) =>
-		`source_version_or_ts=CASE WHEN old.tombstone_at_ms IS NULL THEN 0 WHEN ${removed} THEN old.source_version_or_ts+1 ELSE old.source_version_or_ts END,
+		`source_version_or_ts=CASE WHEN old.tombstone_at_ms IS NULL THEN -old.source_version_or_ts WHEN ${removed} THEN old.source_version_or_ts+1 ELSE old.source_version_or_ts END,
                tombstone_at_ms=${max}(COALESCE(old.tombstone_at_ms,0),${at},old.source_version_or_ts+CASE WHEN ${removed} THEN 2 ELSE 1 END)`;
 	const epochFor = `COALESCE((SELECT active_sweep_epoch FROM ${sweeps} WHERE tenant_id=?),0)`;
 	async function writeMember(
@@ -195,21 +197,27 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 		// Only the authoritative lookup may replace facts at an existing watermark.
 		// Preserve the watermark in either case so a delayed delivery cannot replay,
 		// and let a revocation win a millisecond tie conservatively.
-		const newer = "old.source_version_or_ts < excluded.source_version_or_ts";
+		const newer = "ABS(old.source_version_or_ts) < excluded.source_version_or_ts";
 		// A removal can be newer than the stored version, so a grant must also reach the tombstone.
 		const grant = `(${newer} AND (old.tombstone_at_ms IS NULL OR old.tombstone_at_ms <= excluded.source_version_or_ts))`;
 		// A sweep that began strictly after an absence was recorded supersedes it, even at an unchanged
-		// version. On a tie the order is unknown, so the member waits for the next sweep.
+		// version, or at a lower one if the stored version is negated. On a tie the order is unknown, so
+		// the member waits for the next sweep.
 		const relisted =
 			"(old.tombstone_at_ms > old.source_version_or_ts AND old.tombstone_at_ms < ? AND old.source_version_or_ts <= excluded.source_version_or_ts)";
+		// A removal that ties with the last applied version wins, unless one is already recorded there.
+		const tied =
+			"(ABS(old.source_version_or_ts) = excluded.source_version_or_ts AND (old.tombstone_at_ms IS NULL OR old.tombstone_at_ms > old.source_version_or_ts))";
 		const ordering = authoritative
 			? ""
 			: !eligible
-				? `WHERE ${newer} OR (old.source_version_or_ts = excluded.source_version_or_ts AND old.tombstone_at_ms IS NULL)`
+				? `WHERE ${newer} OR ${tied}`
 				: sweep
 					? `WHERE ${grant} OR ${relisted}`
 					: `WHERE ${grant}`;
-		const version = `${max}(old.source_version_or_ts,excluded.source_version_or_ts)`;
+		const version = `${max}(ABS(old.source_version_or_ts),excluded.source_version_or_ts)`;
+		// An explicit removal dated before a recorded absence: see `recordAbsence` for the two steps.
+		const predates = `${version}=excluded.source_version_or_ts AND old.tombstone_at_ms>excluded.source_version_or_ts`;
 		// `last_sweep_epoch` is the epoch in which a read last confirmed the row, or the negated epoch if
 		// only a webhook wrote it. A webhook can be a late retry, so it never replaces a confirmation from
 		// the same epoch and does not by itself exempt the row from absence. Subtract to avoid -0.
@@ -218,8 +226,8 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 			? `source_version_or_ts=${version},tombstone_at_ms=NULL`
 			: absentAtMs !== undefined
 				? recordAbsence("excluded.tombstone_at_ms")
-				: `source_version_or_ts=${version}+CASE WHEN ${version}=excluded.source_version_or_ts AND old.tombstone_at_ms>excluded.source_version_or_ts THEN 1 ELSE 0 END,
-               tombstone_at_ms=${max}(COALESCE(old.tombstone_at_ms,0),excluded.tombstone_at_ms)`;
+				: `source_version_or_ts=${version}+CASE WHEN ${predates} THEN 1 ELSE 0 END,
+               tombstone_at_ms=${max}(COALESCE(old.tombstone_at_ms,0),excluded.tombstone_at_ms+CASE WHEN ${predates} THEN 2 ELSE 0 END)`;
 		const result = await run(
 			tx,
 			`INSERT INTO ${syncState} AS old (tenant_id,subject_type,id,source_version_or_ts,last_sweep_epoch,tombstone_at_ms)
@@ -311,7 +319,7 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 		if (state === "deleted") {
 			await run(
 				tx,
-				`UPDATE ${syncState} SET tombstone_at_ms=${max}(COALESCE(tombstone_at_ms,0),?),source_version_or_ts=${max}(source_version_or_ts,?)
+				`UPDATE ${syncState} SET tombstone_at_ms=${max}(COALESCE(tombstone_at_ms,0),?),source_version_or_ts=${max}(ABS(source_version_or_ts),?)
              WHERE subject_type='user' AND id=?`,
 				[deletion, updated, id],
 			);
