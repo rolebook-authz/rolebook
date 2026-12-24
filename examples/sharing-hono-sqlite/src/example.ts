@@ -1,7 +1,9 @@
 /**
- * Wires the example together over one database file. Close order matters: the kit's Rolebook
- * connections first, then Better Auth's connection.
+ * Wires the example together over one database file. Close order matters: Rolebook's connections
+ * first, then Better Auth's connection.
  */
+import { callerOf } from "./agent-runs/caller.js";
+import { type AgentStack, createAgentStack } from "./agent-runs/stack.js";
 import { createApp } from "./app.js";
 import { createAuth } from "./auth.js";
 import type { ExampleKeys } from "./config.js";
@@ -26,19 +28,36 @@ export async function openExample(options: {
 	}
 	const auth = createAuth({ database, kit, keys: options.keys, origin: options.origin });
 	const directory = createDirectory(auth, database);
-	const app = createApp({ auth, kit, database, directory, origin: options.origin });
+	// Built on first use: it loads the active policy, whose table the migration creates.
+	let agents: Promise<AgentStack> | undefined;
+	const agentStack = () => {
+		agents ??= createAgentStack({
+			databaseFile: options.databaseFile,
+			origin: options.origin,
+			keys: options.keys,
+			getContext: (request) => callerOf(request, directory, database),
+		}).catch((error: unknown) => {
+			agents = undefined;
+			throw error;
+		});
+		return agents;
+	};
+	const app = createApp({ auth, kit, database, directory, agentStack, origin: options.origin });
 	let closed = false;
 	return {
 		app,
 		auth,
 		kit,
 		database,
+		databaseFile: options.databaseFile,
 		directory,
+		agentStack,
 		origin: options.origin,
 		keys: options.keys,
 		async close() {
 			if (closed) return;
 			closed = true;
+			await (await agents)?.close();
 			await kit.close();
 			database.close(false);
 		},

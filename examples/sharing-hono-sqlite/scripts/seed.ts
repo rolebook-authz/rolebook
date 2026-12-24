@@ -1,5 +1,5 @@
 import { cliEnvironment, runCli } from "../src/cli.js";
-/** `bun run seed`: two organizations, three users and two documents, after `bun run migrate`. */
+/** `bun run seed`: two organizations, three users, two documents and an agent with two pages, after `bun run migrate`. */
 import { DEFAULT_PORT, loopbackOrigin } from "../src/config.js";
 import { openExample } from "../src/example.js";
 import { AlreadySeededError, seed, SEED_USERS } from "../src/seed.js";

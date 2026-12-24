@@ -14,7 +14,7 @@ export class ConfigurationError extends Error {
 	override readonly name = "ConfigurationError";
 }
 
-/** The three keys the example needs, each derived from the one local secret under its own label. */
+/** The keys the example needs, each derived from the one local secret under its own label. */
 export interface ExampleKeys {
 	/** Better Auth's signing and encryption secret. */
 	readonly authSecret: string;
@@ -22,8 +22,12 @@ export interface ExampleKeys {
 	readonly invitationKey: Uint8Array;
 	/** Seals Rolebook listing and audit cursors. */
 	readonly listingCursorKey: Uint8Array;
+	/** Seals the attempt handles of agent edits. */
+	readonly attemptKey: Uint8Array;
 	/** The password of the seeded local users, so no password is written into the repository. */
 	readonly seedPassword: string;
+	/** The seeded agent's own API key. */
+	readonly seedAgentKey: string;
 }
 
 function derive(secret: string, label: string): Uint8Array {
@@ -46,6 +50,8 @@ export function deriveKeys(secret: string | undefined): ExampleKeys {
 		authSecret: Buffer.from(derive(secret, "better-auth-secret")).toString("base64url"),
 		invitationKey: derive(secret, "rolebook-invitation-key"),
 		listingCursorKey: derive(secret, "rolebook-listing-cursor-key"),
+		attemptKey: derive(secret, "rolebook-attempt-key"),
+		seedAgentKey: Buffer.from(derive(secret, "seed-agent-key")).toString("base64url"),
 		seedPassword: Buffer.from(derive(secret, "seed-user-password")).toString("base64url"),
 	});
 }

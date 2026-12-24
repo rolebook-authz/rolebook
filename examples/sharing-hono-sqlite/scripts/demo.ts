@@ -3,8 +3,9 @@
  *
  * Starts the server on 127.0.0.1 (a free port), migrates and seeds, signs Alice and Bob in through
  * Better Auth's real handler (keeping their cookies), then: Bob cannot read Alice's document; Alice
- * grants Bob viewer; Bob reads it; Alice revokes; Bob is denied again. Exits non-zero on any
- * unexpected answer, and removes its database either way.
+ * grants Bob viewer; Bob reads it; Alice revokes; Bob is denied again. Then Alice starts an agent run
+ * on a folder; the agent renames a page through its tool; Alice stops the run; the next edit is
+ * refused. Exits non-zero on any unexpected answer, and removes its database either way.
  */
 import { randomUUID } from "node:crypto";
 import { rmdirSync } from "node:fs";
@@ -113,6 +114,37 @@ await runCli(async () => {
 				decision.status === 200 && decision.body.allowed === false,
 				decision,
 			);
+
+			const jobId = randomUUID();
+			const started = await alice.request<{ credential: string }>("/api/agent-runs", {
+				organizationId: acme,
+				body: { jobId, agentId: seeded.agents.writer, folderId: seeded.folders.launch },
+			});
+			check(
+				"Alice starts an agent run on the Launch folder",
+				started.status === 201,
+				started.status,
+			);
+			const rename = (toolCallId: string, title: string) =>
+				new Agent(running.origin).request<{ ok: boolean; status?: string; code?: string }>(
+					"/api/agent/tools/rename_page",
+					{
+						origin: null,
+						headers: { authorization: `Bearer ${started.body.credential}` },
+						body: { toolCallId, pageId: seeded.pages.plan, title },
+					},
+				);
+			const renamed = await rename("call-1", "Launch plan");
+			check("the agent renames a page", renamed.body.status === "committed", renamed);
+			const repeated = await rename("call-1", "Launch plan");
+			check("a repeated tool call applies once", repeated.body.status === "replayed", repeated);
+			const stopped = await alice.request<{ ok: boolean }>(`/api/agent-runs/${jobId}/stop`, {
+				method: "POST",
+				organizationId: acme,
+			});
+			check("Alice stops the run", stopped.body.ok === true, stopped);
+			const refused = await rename("call-2", "Too late");
+			check("the agent's next edit is refused", refused.body.code === "REFUSED", refused);
 		} finally {
 			await running.stop();
 		}

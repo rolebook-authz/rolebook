@@ -3,11 +3,13 @@
  * and members, and the Rolebook adapter's `initializeResourceInTransaction` for ownership.
  *
  * - Acme: Alice (owner) and Bob (member). Alice owns the "Acme roadmap" document.
+ *   Alice also has the "Launch" folder with two pages, and Acme has the agent "writer".
  * - Globex: Oscar (owner). Oscar owns the "Globex plans" document. Oscar is an outsider to Acme.
  *
  * Bob is an Acme member, which makes him eligible to be granted a role on Acme documents. It does
  * not let him read any of them.
  */
+import { createAgent, createFolder, createPage } from "./agent-runs/seed.js";
 import { createDocument } from "./documents.js";
 import type { Example } from "./example.js";
 
@@ -23,6 +25,9 @@ export interface SeedResult {
 	readonly users: Readonly<Record<SeedUser, { readonly id: string; readonly email: string }>>;
 	readonly organizations: { readonly acme: string; readonly globex: string };
 	readonly documents: { readonly acmeRoadmap: string; readonly globexPlans: string };
+	readonly folders: { readonly launch: string };
+	readonly pages: { readonly plan: string; readonly notes: string };
+	readonly agents: { readonly writer: string };
 }
 
 export class AlreadySeededError extends Error {
@@ -71,7 +76,17 @@ export async function seed(example: Example): Promise<SeedResult> {
 		title: "Globex plans",
 		body: "Not for Acme eyes.",
 	});
+	const stack = await example.agentStack();
+	const launch = await createFolder(stack, acme.id, "Launch");
+	const page = (title: string) =>
+		createPage(stack, { organizationId: acme.id, folderId: launch, ownerId: alice.id, title });
+	const plan = await page("Launch plan (draft)");
+	const notes = await page("Launch notes (draft)");
+	await createAgent(stack, acme.id, { id: "writer", apiKey: example.keys.seedAgentKey });
 	return {
+		folders: { launch },
+		pages: { plan, notes },
+		agents: { writer: "writer" },
 		users: { alice, bob, oscar },
 		organizations: { acme: acme.id, globex: globex.id },
 		documents: { acmeRoadmap: acmeRoadmap.id, globexPlans: globexPlans.id },
