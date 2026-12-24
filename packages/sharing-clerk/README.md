@@ -129,7 +129,11 @@ Supply `mapMembership` to return the complete assignments, groups and attributes
 
 The listing must return every current member. Clerk's `getOrganizationMembershipList()` pages by `limit` and `offset`, so when someone leaves between two page reads, the next page starts one member too late and skips a valid one. The sweep then marks the skipped member as removed, and they lose access until a later `reconcileTenant()` lists them or `refetchUser(userId, tenantId)` confirms them. Run sweeps on a schedule, and run another one soon after members leave an organization of more than one page.
 
-Provide `getUser({ userId })` for `refetchUser(userId)`. Return the exact user ID and eligibility flags, or `undefined` for a confirmed missing user. Also return `updatedAtMs`, the provider's update time in epoch milliseconds, if the provider advances it on every ban, lock and deletion. Otherwise omit it, because an update time from before the ban would let an older event lift it. Propagate provider errors. A confirmed active user can clear a global deletion. To refresh tenant membership too, supply `getMembership({ tenantId, userId })` and call `refetchUser(userId, tenantId)`. Both lookups must tolerate transaction retries.
+Provide `getUser({ userId })` for `refetchUser(userId)`. Return the exact user ID and eligibility flags, or `undefined` for a confirmed missing user. Propagate provider errors. A confirmed active user can clear a global deletion. To refresh tenant membership too, supply `getMembership({ tenantId, userId })` and call `refetchUser(userId, tenantId)`. Both lookups must tolerate transaction retries.
+
+The kit treats a missing user as deleted in every tenant. If that answer was wrong, a later active answer clears the global deletion, but sweeps do not restore the user's memberships until they change. Call `refetchUser(userId, tenantId)` for each of the user's tenants to restore them.
+
+Omit the optional `updatedAtMs` from the `getUser` result by default. The kit then orders a ban, lock or deletion at the local time the lookup began, so older events cannot lift it. Do not pass Clerk's `user.updatedAt`. A webhook event can be stamped later than the change it describes, so a delayed event for a profile edit made just before a ban can carry a later time than the ban's `updatedAt` and lift the ban. Pass `updatedAtMs` only if it comes from an authoritative clock that never goes backwards and is always later than every earlier webhook event for that user.
 
 Clerk uses the Svix signing secret. An authoritative active user response must explicitly set both `locked` and `banned` to false.
 
@@ -137,9 +141,20 @@ Clerk uses the Svix signing secret. An authoritative active user response must e
 
 Clerk retries failed deliveries and does not guarantee their order. The kit orders each change as follows:
 
-- When a sweep or `refetchUser()` finds that a member is absent, it records the removal at the local time the read began. A membership event that occurred before that time is accepted but does not restore the member. An event at or after it does.
-- A later sweep that lists the member restores them, even if their `sourceVersionMs` has not changed. The sweep must start at least one millisecond after the removal was recorded.
+- When a sweep finds that a member is absent, it records the removal at the local time the sweep began. When `refetchUser()` finds it, it records the local time the membership lookup finished. A membership event that occurred before the recorded time is accepted but does not restore the member. An event at or after it does.
+- A later sweep that lists the member restores them, even if their `sourceVersionMs` has not changed or is lower than the time of the last webhook event. The sweep must start at least one millisecond after the removal was recorded.
 - After a delivered deletion event, a listing restores the member only with a `sourceVersionMs` newer than the deletion.
-- When `getUser` reports a banned, locked or deleted user, the kit orders that state by `updatedAtMs`, or by the local time of the lookup if you omit it. An older `user.updated` event cannot lift it.
+- A membership event that arrives during a sweep protects an unlisted member from that sweep only if it occurred at or after the start of the sweep. A late retry of an older event does not.
+- When `getUser` reports a banned, locked or deleted user, the kit orders that state at the local time the lookup began, or by `updatedAtMs` if you return it. An older `user.updated` event cannot lift it.
 
-These rules compare your server's clock (`now`, by default `Date.now`) with provider timestamps, so keep the server's clock synchronized. If it runs ahead, a member who has just rejoined can stay ineligible until the next sweep, and after a ban without `updatedAtMs` a newer user event, even another ban, can be ignored until you call `refetchUser()`. If it runs behind, an event up to that much older than the removal can still restore the member. An event dated between the start of a read and its end counts as newer than the read. The kit records removals only for members it has stored or looked up with `refetchUser(userId, tenantId)`. If a member joined and left before the kit stored them, a delayed event can make them eligible until their deletion event arrives or the next sweep runs.
+These rules compare your server's clock (`now`, by default `Date.now`) with provider timestamps, so keep the server's clock synchronized. If it runs ahead, a member who has just rejoined can stay ineligible until the next sweep, and after a ban a newer user event, even another ban, can be ignored until you call `refetchUser()`. If it runs behind, an event up to that much older than the removal can still restore the member.
+
+Some changes that overlap a read wait for a later event, sweep or lookup:
+
+- An event dated between the start of a sweep and its end counts as newer than the sweep.
+- If a member rejoins while `refetchUser()` is finding them absent, the event for it can be dated before the recorded removal. The member then stays ineligible until the next sweep.
+- If `refetchUser()` confirms a member while a sweep is running, that sweep does not remove them. If they leave after the lookup, they stay eligible until their deletion event arrives or the next sweep runs.
+- An active answer from `getUser` does not block older events that have not arrived yet. A late ban event can ban the user again until an unban event arrives or you call `refetchUser()` again.
+- The kit records removals only for members it has stored or looked up with `refetchUser(userId, tenantId)`. If a member joined and left before the kit stored them, a delayed event can make them eligible until their deletion event arrives or the next sweep runs.
+
+Earlier releases could leave a current member ineligible after a sweep missed them. After you upgrade, the next sweep that lists the member restores them, unless their listed `sourceVersionMs` is lower than the version already stored, which is common if a webhook event added them. For those members, call `refetchUser(userId, tenantId)` once.

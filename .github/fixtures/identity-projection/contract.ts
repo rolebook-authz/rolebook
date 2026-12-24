@@ -310,15 +310,102 @@ export function projectionContract(
 					expect(await deliver("unknown", 60)).toBe(false);
 					expect(await deliver("unknown", now + 32)).toBe(true);
 
+					// A lookup that overlaps the start of a sweep finds the member gone after the sweep read
+					// its page. The page cannot undo that, even at an unchanged version.
+					await deliver("overlapped", 35);
+					page = async ({ tenantId }) => {
+						clock = now + 33;
+						getMembership = async () => {
+							clock = now + 35;
+							return undefined;
+						};
+						await kit.refetchUser("overlapped", "d");
+						return {
+							members: [{ tenantId, id: "overlapped", eligible: true, sourceVersionMs: 35 }],
+							nextCursor: null,
+						};
+					};
+					clock = now + 34;
+					await kit.reconcileTenant("d");
+					expect(await eligible("d", "overlapped")).toBe(false);
+					expect(await deliver("overlapped", now + 34)).toBe(false);
+					await sweep(now + 36, { overlapped: 35 });
+					expect(await eligible("d", "overlapped")).toBe(true);
+					getMembership = async () => undefined;
+
+					// Webhook events are stamped after the `updated_at` that a listing reports. A member
+					// admitted by webhook and missed by any number of sweeps still returns when listed.
+					expect(await deliver("hooked", 1016)).toBe(true);
+					await sweep(now + 37, {});
+					expect(await eligible("d", "hooked")).toBe(false);
+					for (const version of [1001, 1015, 1017, now + 36])
+						expect(await deliver("hooked", version)).toBe(false);
+					await sweep(now + 38, {});
+					expect(await deliver("hooked", now + 37)).toBe(false);
+					await sweep(now + 39, { hooked: 1000 });
+					expect(await eligible("d", "hooked")).toBe(true);
+					expect(await deliver("hooked", 1017, true)).toBe(false);
+					// The same holds after an authoritative lookup finds the member absent.
+					await deliver("looked", 1016);
+					await kit.refetchUser("looked", "d");
+					expect(await deliver("looked", 1017)).toBe(false);
+					await sweep(now + 40, { looked: 1000 });
+					expect(await eligible("d", "looked")).toBe(true);
+
+					// A re-add one millisecond after a deletion, missed by a sweep that starts in that same
+					// millisecond, returns with the next sweep. The deleted version itself never does.
+					await deliver("readded", now + 40, true);
+					await sweep(now + 41, {});
+					await sweep(now + 43, { readded: now + 40 });
+					expect(await eligible("d", "readded")).toBe(false);
+					await sweep(now + 44, { readded: now + 41 });
+					expect(await eligible("d", "readded")).toBe(true);
+
+					// A webhook that lands during a sweep protects the member from that sweep only if its
+					// event is at least as new as the sweep. A late retry of an older event does not.
+					for (const id of ["removed", "confirmed", "listed"]) await deliver(id, 100);
+					page = async ({ tenantId, cursor }) => {
+						if (!cursor)
+							return {
+								members: [{ tenantId, id: "listed", eligible: true, sourceVersionMs: 100 }],
+								nextCursor: "next",
+							};
+						await deliver("removed", 105);
+						await deliver("confirmed", clock);
+						await deliver("listed", 105);
+						await deliver("unseen", clock - 1);
+						return { members: [], nextCursor: null };
+					};
+					for (const at of [now + 50, now + 51]) {
+						clock = at;
+						await kit.reconcileTenant("d");
+						expect(await eligible("d", "removed")).toBe(false);
+						expect(await eligible("d", "unseen")).toBe(false);
+						for (const id of ["confirmed", "listed"]) expect(await eligible("d", id)).toBe(true);
+					}
+					// The protection ends with that sweep.
+					await sweep(now + 52, {});
+					expect(await eligible("d", "confirmed")).toBe(false);
+					// A lookup that confirms the member during a sweep protects them from it at any version.
+					await deliver("refetched", 100);
+					getMembership = activeMembership;
+					page = async () => {
+						await kit.refetchUser("refetched", "d");
+						return { members: [], nextCursor: null };
+					};
+					clock = now + 53;
+					await kit.reconcileTenant("d");
+					expect(await eligible("d", "refetched")).toBe(true);
+
 					// A provider clock ahead of the local one delays the restore but never makes it permanent.
 					await deliver("ahead", now + 1000);
-					await sweep(now + 40, {});
+					await sweep(now + 60, {});
 					expect(await eligible("d", "ahead")).toBe(false);
 					await sweep(now + 1001, { ahead: now + 1000 });
 					expect(await eligible("d", "ahead")).toBe(false);
 					await sweep(now + 1002, { ahead: now + 1000 });
 					expect(await eligible("d", "ahead")).toBe(true);
-					// Restoring keeps the provider version, so a removal below local time still applies.
+					// Restoring keeps the listed version, so a removal below local time still applies.
 					await deliver("healed", 70);
 					await sweep(now + 1003, {});
 					await sweep(now + 1004, { healed: 70 });
@@ -346,6 +433,18 @@ export function projectionContract(
 						await kit.refetchUser(id, "d");
 						expect(await eligible("d", id)).toBe(true);
 					}
+					// A wrong missing answer counts as a deletion in every tenant. Sweeps cannot undo it, and
+					// neither can an active answer alone. A lookup per tenant restores access.
+					await deliver("mistaken", 80);
+					getUser = async () => undefined;
+					await kit.refetchUser("mistaken");
+					getUser = activeUser;
+					await kit.refetchUser("mistaken");
+					expect(await status("mistaken")).toBe("active");
+					await sweep(clock + 1, { mistaken: 80 });
+					expect(await eligible("d", "mistaken")).toBe(false);
+					await kit.refetchUser("mistaken", "d");
+					expect(await eligible("d", "mistaken")).toBe(true);
 					// A provider version is used as given, so a newer event can lift the ban.
 					await deliver("versioned", 80);
 					getUser = async ({ userId }) => ({
@@ -472,7 +571,7 @@ export function projectionContract(
 					expect(await row("projection", "id='foreign'")).toBeUndefined();
 					// A webhook accepted while an empty final page is in flight survives absence detection.
 					page = async () => {
-						await send(e.member("c", "arrived", 9));
+						await send(e.member("c", "arrived", now + 1));
 						return { members: [], nextCursor: null };
 					};
 					await kit.reconcileTenant("c");
