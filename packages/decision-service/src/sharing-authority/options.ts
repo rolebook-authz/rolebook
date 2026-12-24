@@ -19,8 +19,8 @@ export interface SharingAuthorityResource {
 	readonly attributeColumns?: Readonly<Record<string, string>>;
 	/**
 	 * The descriptor's Sharing hierarchy control profile: the schema and table prefix (default
-	 * `rolebook_control`) of the tenant writer barrier and hierarchy admission tables. PostgreSQL
-	 * defaults the schema to the resource table's schema and requires it when `table` is
+	 * `rolebook_control`) of the tenant writer barrier, hierarchy admission and team graph tables.
+	 * PostgreSQL defaults the schema to the resource table's schema and requires it when `table` is
 	 * unqualified; SQLite always reads `main`.
 	 */
 	readonly hierarchyControl?: { readonly schema?: string; readonly prefix?: string };
@@ -126,9 +126,10 @@ export interface ResourceConfig {
 	readonly idColumn: string;
 	readonly owner: string;
 	readonly member: string;
-	/** The hierarchy control tenant writer barrier and hierarchy admission tables, quoted. */
+	/** The control tenant writer barrier, hierarchy admission and team graph tables, quoted. */
 	readonly barrier: string;
 	readonly admission: string;
+	readonly groupGraph: string;
 	readonly ownershipRole: string;
 	readonly memberRoles: ReadonlyMap<string, string>;
 	/** Attribute name and quoted column, in declaration order. */
@@ -201,6 +202,7 @@ function readResource(type: string, value: unknown, rules: IdentifierRules): Res
 		member: rules.owned(identifier(`${prefix}_rolebook_member`, `${path}.sharingTablePrefix`)),
 		barrier: controlTable("tenant_writer_barrier"),
 		admission: controlTable("hierarchy_admission"),
+		groupGraph: controlTable("group_graph"),
 		ownershipRole,
 		memberRoles,
 		attributes: Object.freeze(attributes),

@@ -537,8 +537,7 @@ test("T5: hosted planning retries a busy BEGIN IMMEDIATE within its budget only"
 		expect(performance.now() - started).toBeGreaterThanOrEqual(150);
 		const short = bindReconciliation(w.c, w.seal, w.issuer, w.sharing, w.executor, 250, w.host);
 		other.exec("BEGIN IMMEDIATE");
-		const error = await short.finish(w.request("finish")).catch((e: Error) => e);
-		expect(error).toMatchObject({ code: "SQLITE_BUSY" });
+		expect(await short.finish(w.request("finish"))).toEqual({ status: "refused", reason: "busy" });
 		other.exec("ROLLBACK");
 		expect(await w.query("SELECT state FROM rblm_rec_job")).toEqual([{ state: "pending" }]);
 		expect((w.hostDb as Database).inTransaction).toBe(false);

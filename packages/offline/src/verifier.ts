@@ -2,7 +2,12 @@ import { type BundlePayload, checkProfiles, parseBundlePayload } from "./bundle.
 import { copyBytes, sha256Hex } from "./bytes.js";
 import { ClockSession, checkInterval, checkTimes } from "./clock.js";
 import { type Root, readVerifyConfig, type VerifierRuntime } from "./config.js";
-import { BUNDLE_COMPACT_MAX, BUNDLE_PAYLOAD_MAX, LEASE_COMPACT_MAX } from "./constants.js";
+import {
+	BUNDLE_COMPACT_MAX,
+	BUNDLE_PAYLOAD_MAX,
+	FINALIZE_ATTEMPTS_MAX,
+	LEASE_COMPACT_MAX,
+} from "./constants.js";
 import { type CompletedCode, compilePolicy, evaluateCore } from "./core.js";
 import { verifySignature } from "./crypto.js";
 import { reasonOf, refuse } from "./failure.js";
@@ -11,7 +16,7 @@ import { BUNDLE_FRAME, decodeCompact, LEASE_FRAME } from "./jws.js";
 import { floorOf, type LeaseKey, type Trust, verifyLeaseBytes } from "./lease.js";
 import { checkClosure } from "./manifest.js";
 import { readRecord } from "./record.js";
-import { decideSlot, finalizeSlot, nextSlotState } from "./slot.js";
+import { decideSlot, finalizeSlot, nextSlotState, sameSlot } from "./slot.js";
 import { deriveSnapshotKey } from "./snapshot.js";
 import { loadTrust, requireSameTrust } from "./state.js";
 import type {
@@ -136,11 +141,14 @@ async function admit(
 /**
  * Step 7: re-read the combined state, require the exact lease used for validation, re-apply the
  * slot relation and the time checks, and in enforcement mode atomically finalize. One slot
- * conflict retries from a full read; a changed lease never does. Time is checked once more after
- * finalization: expiry during that I/O is a no-decision even though state advanced. UI hints
- * read, relate and check time but never finalize. The durable anchor is the maximum of every slot
- * state validated or finalized in this operation, including across a conflict retry, and of the
- * namespace high-water every read returned; the final reading must still reach it.
+ * conflict retries from a full read; a changed lease never does. Every check under a lease raises
+ * the same namespace high-water, so a conflict where only that advanced says nothing about this
+ * slot: it also retries from a full read, every check again included, up to a fixed number of
+ * attempts. Time is checked once more after finalization: expiry during that I/O is a no-decision
+ * even though state advanced. UI hints read, relate and check time but never finalize. The durable
+ * anchor is the maximum of every slot state validated or finalized in this operation, including
+ * across a conflict retry, and of the namespace high-water every read returned; the final reading
+ * must still reach it.
  */
 async function settle(
 	runtime: VerifierRuntime,
@@ -156,10 +164,18 @@ async function settle(
 		snapshotKey: payload.snapshotKey,
 	};
 	let anchorMs = admitted.anchorMs;
-	for (let attempt = 0; ; attempt++) {
+	let conflicted: Trust | undefined;
+	let slotConflicts = 0;
+	for (let attempt = 1; ; attempt++) {
 		const current = await loadTrust(runtime, root, payload.snapshotKey);
 		requireSameTrust(trust, current);
 		decideSlot(current.slot, payload, payloadSha256);
+		if (conflicted !== undefined) {
+			const unrelated =
+				current.highWaterMs > conflicted.highWaterMs && sameSlot(current.slot, conflicted.slot);
+			if (!unrelated) slotConflicts++;
+			if (slotConflicts > 1 || attempt > FINALIZE_ATTEMPTS_MAX) refuse("state_unavailable");
+		}
 		anchorMs = Math.max(anchorMs, current.slot?.updatedAtMs ?? 0, current.highWaterMs);
 		const reading = clock.read();
 		checkTimes(reading, trust.lease, key, payload, anchorMs);
@@ -178,8 +194,8 @@ async function settle(
 			break;
 		}
 		if (outcome === "changed") refuse("trust_changed");
-		// Only "conflict" remains: retry once from a full read, then give up.
-		if (attempt > 0) refuse("state_unavailable");
+		// Only "conflict" remains: the next full read tells what moved.
+		conflicted = current;
 	}
 	checkTimes(clock.read(), trust.lease, key, payload, anchorMs);
 }

@@ -8,8 +8,8 @@ trusted local binding and evaluate it inside the application process.
 its session and returns the **same user's** Sharing bearer credential, or `None`. The SDK runs
 in a normal `def` dependency, which FastAPI dispatches to a thread pool. Do not change that
 dependency to `async def` while calling the synchronous SDK. Thread cancellation cannot stop an
-already-running Python HTTP call. The three-second SDK timeout applies to blocking socket
-operations; it is not a total request deadline.
+already-running Python HTTP call. The three-second SDK timeout is a wall-clock deadline for
+each attempt, covering connecting, sending and reading the whole response.
 
 `go/httpserver.RequireRead` returns `func(http.Handler) http.Handler`. Supply a host-session
 verifier and a resource-ID resolver. Mount it on a concrete route after routing has populated

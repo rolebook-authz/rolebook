@@ -11,7 +11,7 @@ const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 const SCRIPTS = {
 	postgres: (schema: string) => `
-import { createPolicyStoreMigrations, createResourceSharingMigrations } from "@rolebook/sharing-postgres";
+import { createPolicyStoreMigrations, createResourceSharingMigrations, hierarchyControlTables } from "@rolebook/sharing-postgres";
 const resource = {
 	resourceType: "project",
 	table: ["${schema}", "project"],
@@ -22,10 +22,11 @@ const resource = {
 	resourceFromRow: () => { throw new Error("not used"); },
 };
 const steps = [...createResourceSharingMigrations(resource), ...createPolicyStoreMigrations()];
-console.log(JSON.stringify(steps.map((step) => step.sql)));
+const { profileId } = hierarchyControlTables({ schema: "${schema}", prefix: "rolebook_control" });
+console.log(JSON.stringify({ migrations: steps.map((step) => step.sql), profileId }));
 `,
 	sqlite: () => `
-import { createPolicyStoreMigrations, createResourceSharingMigrations } from "@rolebook/sharing-sqlite";
+import { createPolicyStoreMigrations, createResourceSharingMigrations, hierarchyControlTables } from "@rolebook/sharing-sqlite";
 const resource = {
 	resourceType: "project",
 	table: "project",
@@ -36,18 +37,20 @@ const resource = {
 	resourceFromRow: () => { throw new Error("not used"); },
 };
 const steps = [...createResourceSharingMigrations(resource), ...createPolicyStoreMigrations()];
-console.log(JSON.stringify(steps.map((step) => step.sql)));
+const { profileId } = hierarchyControlTables();
+console.log(JSON.stringify({ migrations: steps.map((step) => step.sql), profileId }));
 `,
 } as const;
 
-/**
- * The real migration SQL for the `project` fixture resource plus the policy store, in order.
- * `schema` holds the PostgreSQL application tables; SQLite has only `main`.
- */
-export function realSharingMigrations(
-	engine: keyof typeof SCRIPTS,
-	schema = "app",
-): readonly string[] {
+export interface RealSharingSchema {
+	/** The real migration SQL for the `project` fixture resource plus the policy store, in order. */
+	readonly migrations: readonly string[];
+	/** The control profile id that every control row of those tables carries. */
+	readonly profileId: string;
+}
+
+/** `schema` holds the PostgreSQL application tables; SQLite has only `main`. */
+export function realSharingSchema(engine: keyof typeof SCRIPTS, schema = "app"): RealSharingSchema {
 	const child = Bun.spawnSync([process.execPath, "-e", SCRIPTS[engine](schema)], {
 		cwd: PACKAGE_ROOT,
 		stdout: "pipe",
@@ -58,5 +61,5 @@ export function realSharingMigrations(
 		throw new Error(
 			`could not generate the ${engine} Sharing migrations; build @rolebook/sharing and @rolebook/sharing-${engine} first:\n${child.stderr.toString()}`,
 		);
-	return JSON.parse(child.stdout.toString()) as string[];
+	return JSON.parse(child.stdout.toString()) as RealSharingSchema;
 }

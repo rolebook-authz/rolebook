@@ -44,8 +44,9 @@
 		"clean": "test ! -e dist || find dist -mindepth 1 -depth -delete",
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"typecheck:tests": "tsc -p tsconfig.tests.json",
-		"test": "bun test tests",
-		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage",
+		"test": "bun test tests && bun run test:hono4",
+		"test:hono4": "bun test --preload ../../tests/hono4-cell/preload.ts hono4-cell tests/hono.test.ts",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage && bun run test:hono4",
 		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage"
 	},
 	"dependencies": {
@@ -53,7 +54,7 @@
 	},
 	"peerDependencies": {
 		"@rolebook/sharing": "^1.0.0 || ^2.0.0",
-		"hono": ">=4.12.34 <5"
+		"hono": ">=4.12.34 <5 || >=5.0.3 <6"
 	},
 	"peerDependenciesMeta": {
 		"hono": {
@@ -62,7 +63,8 @@
 	},
 	"devDependencies": {
 		"@rolebook/sharing": "workspace:*",
-		"hono": "^4.13.23"
+		"hono": "^5.0.5",
+		"hono-v4": "npm:hono@4.12.34"
 	},
 	"author": "Amakinto",
 	"repository": {

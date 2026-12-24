@@ -82,16 +82,22 @@ A domain outcome is HTTP 200: a command answers `{ ok, code }` with `sharingRevi
 
 | Status | Code | When |
 | --- | --- | --- |
-| 400 | `INVALID_REQUEST` | The body is not UTF-8, not JSON, or not a JSON object |
+| 400 | `INVALID_REQUEST` | The body is not UTF-8, not JSON, or not a JSON object; a command has a field its schema does not declare; or `expectedSharingRevision` is missing or misplaced |
 | 400 | `INVALID_CURSOR` | A cursor does not open |
 | 400 | `INVALID_LIMIT`, `UNKNOWN_RESOURCE_TYPE`, `UNKNOWN_ACTION`, `TOO_MANY_ASSIGNMENTS` | A listing request cannot be answered |
 | 400 | `INVALID_LIMIT`, `UNKNOWN_RESOURCE_TYPE` | A history request cannot be answered |
 | 401 | `UNAUTHENTICATED` | `getContext` returned `undefined` |
 | 403 | `CSRF` | The origin check failed |
-| 404 | `UNKNOWN_OPERATION` | The path is not a known operation |
+| 404 | `UNKNOWN_OPERATION` | The path is not a known operation, the app's sharing has no `conditionalExecution` for `sharing.executeIfUnchanged`, or no `delegatedDispatch` is configured for a delegated operation |
 | 405 | `METHOD_NOT_ALLOWED` | The method is not `POST` |
 | 413 | `PAYLOAD_TOO_LARGE` | The body is longer than `maxBodyBytes` |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | The content type is not JSON |
+| 503 | `ACCESS_LISTING_UNAVAILABLE` | `sharing.listAccessible` could not read a consistent page; the body carries a `reason` |
+| 503 | `HIERARCHY_UNAVAILABLE` | The tenant's hierarchy state cannot be used, or `sharing.describeAccess` was asked about a resource with inherited access; the body carries a `reason` |
+| 503 | `POLICY_UNAVAILABLE` | The active policy or the tenant's custom roles cannot be loaded; `sharing.execute` answers the same code as a 200 result |
+| 503 | `AUDIT_UNAVAILABLE` | A strict decision audit could not record the decision, so none is returned |
 | 500 | `INTERNAL` | Anything else thrown; it goes to `onInternalError` |
+
+The 503 answers are expected refusals: nothing was decided, listed, or applied, and none reaches `onInternalError`. `sharing.describeInheritedAccess` and `sharing.describeAccessDetails` answer with the direct and the inherited members; both call `describeAccess` on the app's sharing, so `apiSharing` needs no extra method. `sharing.explain` answers its failures with its own fixed bodies at 400, 404, 429, and 503.
 
 Cursors are sealed with `listingCursorKey`. Every instance that can page the same cursor must share that key, as `rolebook-add-sharing` set it up.

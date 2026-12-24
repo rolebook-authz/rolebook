@@ -4,7 +4,7 @@ The provider directory examples require separate page identity evidence for list
 
 ## Local accounts
 
-Use this recipe for individual accounts in one PostgreSQL tenant, including apps that use a provider only for authentication. Use `@rolebook/sharing-postgres` 1.2.x with `@rolebook/sharing` 2.x. See the [complete setup](https://rolebook.dev/docs/sharing-postgres#local-accounts).
+Use this recipe for individual accounts in one PostgreSQL tenant, including apps that use a provider only for authentication. Use `@rolebook/sharing-postgres` `>=1.3.1 <2.0.0` with `@rolebook/sharing` 2.x. See the [complete setup](https://rolebook.dev/docs/sharing-postgres#local-accounts).
 
 1. Choose one stable `serverTenantId` in server configuration. Use it for resource rows, identity rows and the authenticated session's `tenantId`. Derive the actor from server authentication. A trusted job may use a non-login service principal. Never accept either value from the request body.
 2. Use `createPostgresLocalIdentityLifecycle` from `@rolebook/sharing-postgres` with the same table and tenant as the adapter. Follow [Keep accounts in sync](https://rolebook.dev/docs/sharing-postgres#keep-accounts-in-sync). On the profile transaction, use `provisionInTransaction` at sign-up, `setEligibilityInTransaction` on ban or unban, `setTenantRoleInTransaction` for tenant roles and `removeInTransaction` only after successful erasure. For a tenant role, declare its scope as `tenant` and include the tenant in the resource's policy and trusted ancestry. Other writers must also advance the [complete identity row](https://rolebook.dev/docs/sharing-postgres/protected-updates#complete-local-identity-authority) revision and maintain the earliest expiry across all facts.

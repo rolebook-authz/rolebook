@@ -16,7 +16,7 @@ import {
 	scan,
 	system,
 } from "./io";
-import { checkRegistry, checkRun, core, read, requireSha, type Run } from "./policy";
+import { awaitingTitle, checkRegistry, checkRun, core, read, requireSha, type Run } from "./policy";
 
 export function versions(plan: ReleasePlan) {
 	return plan.releases
@@ -150,6 +150,24 @@ export function lookupRun(sha: string) {
 		sha,
 	);
 }
+const TITLE_WAIT_MS = 60_000;
+async function waitForTitle(id: string, sha: string, deadline: number) {
+	const remaining = deadline - system.now();
+	if (remaining <= 0)
+		throw new Error(
+			`Workflow run ${id} did not show its title within 60s. Wait briefly and run resume ${sha} ${id}.`,
+		);
+	await system.delay(Math.min(3000, remaining));
+}
+/** Checks a run named by its ID, and waits up to 60 seconds for its title to be rendered. */
+export async function identifyRun(id: string, sha: string) {
+	const deadline = system.now() + TITLE_WAIT_MS;
+	for (;;) {
+		const run = apiGet<Run>(`repos/${core}/actions/runs/${id}`);
+		if (!awaitingTitle(run, sha, id)) return checkRun(run, sha, id, true);
+		await waitForTitle(id, sha, deadline);
+	}
+}
 export function archiveMembers(entries: string[]) {
 	if (
 		new Set(entries).size !== entries.length ||
@@ -175,6 +193,7 @@ export async function approvedRun(
 	const deadline = system.now() + 90 * 60 * 1000;
 	const notFoundDelays = [2000, 3000, 5000];
 	const notFoundDeadline = options?.allowInitialNotFound ? system.now() + 60_000 : 0;
+	let titleDeadline = 0;
 	let seenRun = false;
 	let notFoundAttempt = 0;
 	let lastNotFoundError: unknown;
@@ -210,7 +229,13 @@ export async function approvedRun(
 			}
 			throw error;
 		}
+		// The run can take most of a minute to become visible, which must not shorten this wait.
+		if (!seenRun) titleDeadline = system.now() + TITLE_WAIT_MS;
 		seenRun = true;
+		if (awaitingTitle(run, sha, id)) {
+			await waitForTitle(id, sha, titleDeadline);
+			continue;
+		}
 		checkRun(run, sha, id, true);
 		if (!existsSync(dir) && cacheArtifact(state, runPath, deadline)) {
 			mkdirSync(dir);
