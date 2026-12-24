@@ -525,6 +525,12 @@ What the connector cannot rule out, and what it does instead. None of these ever
   affected: the set is a compare-and-set on Sharing's revision. A set decided from a stale view
   conflicts and answers `BUSY`; the conflict drops that process's cached view, so the retry reads
   the stored roles.
+- **On Node, a connection the console does not answer stays open.** Node's `WebSocket` sends the close
+  and then waits for the console's side of it, with no time limit. An open connection given up on after
+  `idleTimeoutMs`, or closed by `stop()` while the console is silent, keeps its TCP socket until the
+  console or the operating system ends it. Each one holds a file descriptor, and while any is left the
+  process does not exit on its own after `stop()` resolves: call `process.exit()` then if it has to
+  end. Bun closes the socket at once.
 - **Audit quarantine is permanent.** An audit event that names a tenant `isTenantEnabled` refused when
   it was checked, at collection or again at send, is quarantined and is not sent if the tenant is
   enabled later. An event `toEvent` mapped to a malformed value or to another event's ID is
