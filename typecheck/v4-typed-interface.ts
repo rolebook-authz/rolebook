@@ -7,6 +7,7 @@ import type {
 	CheckRequest,
 	DecisionTraceEntry,
 	ExplainOptions,
+	ScopeFilterInvalidCode,
 	ScopeFilterRequest,
 } from "../src/index.js";
 import {
@@ -21,6 +22,7 @@ import {
 	type TypedDiagnosticCode,
 	type TypedExplanation,
 	type TypedPointResult,
+	type TypedProjection,
 	type TypedRefusal,
 } from "../src/typed.js";
 
@@ -93,10 +95,30 @@ assertType<
 assertType<Equal<TypedAllowedScopesResult, AllowedScopesResult | TypedRefusal>>();
 assertType<
 	Equal<
+		TypedProjection,
+		| {
+				readonly kind: "projection";
+				readonly projected: Readonly<Record<string, unknown>>;
+				readonly outputs: Readonly<Record<string, null>>;
+		  }
+		| {
+				readonly kind: "invalid";
+				readonly code: ScopeFilterInvalidCode | "RESOURCE_MISMATCH";
+				readonly reason: string;
+		  }
+		| TypedRefusal
+	>
+>();
+assertType<
+	Equal<
 		TypedBoundAuthorizer,
 		{
 			readonly check: (request: CheckRequest) => TypedPointResult;
 			readonly explain: (request: CheckRequest, options?: ExplainOptions) => TypedExplanation;
+			readonly project: (
+				request: CheckRequest & { readonly field?: never },
+				record: object,
+			) => TypedProjection;
 			readonly allowedScopes: (request: ScopeFilterRequest) => TypedAllowedScopesResult;
 		}
 	>
@@ -110,6 +132,10 @@ assertType<
 				request: AuthorizationRequest,
 				options?: ExplainOptions,
 			) => TypedExplanation;
+			readonly project: (
+				request: AuthorizationRequest & { readonly field?: never },
+				record: object,
+			) => TypedProjection;
 			readonly allowedScopes: (
 				request: AuthorizationScopeFilterRequest,
 			) => TypedAllowedScopesResult;
@@ -135,7 +161,13 @@ export function use(request: AuthorizationRequest): boolean {
 	void result.decision;
 	// @ts-expect-error The handle is read-only.
 	compiled.handle.check = () => result;
-	// @ts-expect-error Projection is not part of this version.
-	void compiled.handle.project;
+	const { permission, resource, subject, assignments } = request;
+	const projection = compiled.handle.project({ subject, assignments, permission, resource }, {});
+	// @ts-expect-error Only a projection holds data.
+	void projection.projected;
+	// @ts-expect-error The leaves of the record are the fields.
+	compiled.handle.project({ subject, assignments, permission, resource, field: "a" }, {});
+	// @ts-expect-error A record is an object.
+	compiled.handle.project({ subject, assignments, permission, resource }, "a");
 	return result.kind === "decision" && result.decision.allowed;
 }

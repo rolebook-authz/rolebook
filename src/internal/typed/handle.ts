@@ -1,12 +1,14 @@
+import { projectRecord, recordLeaves, STRUCTURAL } from "../../projection.js";
 import type {
 	TypedAllowedScopesResult,
 	TypedAuthorizer,
 	TypedExplanation,
 	TypedPointResult,
+	TypedProjection,
 	TypedRefusal,
 } from "../../typed.js";
 import type { DecisionExplanation } from "../../types.js";
-import { shallowDataRecord } from "../input.js";
+import { shallowDataRecord, snapshot } from "../input.js";
 import type { CompiledPolicy } from "../policy.js";
 import { bindTyped } from "../runtime.js";
 import { CONSTRUCTS } from "./capture.js";
@@ -17,6 +19,12 @@ const INVALID_FACTS: TypedRefusal = Object.freeze({
 	reason: "INVALID_DATA",
 });
 const INTERNAL_ERROR: TypedRefusal = Object.freeze({ kind: "refused", code: "INTERNAL_ERROR" });
+
+const INVALID_RECORD: TypedProjection = Object.freeze({
+	kind: "invalid",
+	code: "INVALID_REQUEST",
+	reason: "The record cannot be projected.",
+});
 
 type Binding = ReturnType<typeof bindTyped>;
 type FactsCheck = Parameters<typeof bindTyped>[3];
@@ -30,8 +38,49 @@ function refuseFaults<T>(answer: () => T | undefined): T | TypedRefusal {
 	}
 }
 
+/** The result of `answer`, or `undefined` when it throws. */
+function attempt<T>(answer: () => T): T | undefined {
+	try {
+		return answer();
+	} catch {
+		return undefined;
+	}
+}
+
 /**
- * `check`, `explain` and `allowedScopes`. `capture` reads the caller's request once, and `binding`
+ * Check every leaf of `record` as a field of its own and copy the allowed ones. The first leaf that
+ * is not decided by a rule ends the projection without data: `undefined` for refused facts.
+ */
+function projection(
+	binding: Binding,
+	request: Readonly<Record<string, unknown>> | undefined,
+	record: unknown,
+): TypedProjection | undefined {
+	// One frozen copy serves every leaf. Core rejects a missing resource as it does a malformed one.
+	const resource = attempt(() => snapshot(request?.resource));
+	const leaves = attempt(() => recordLeaves(record));
+	const permitted: string[] = [];
+	// Without a leaf to ask about, the request is still judged: only a valid one projects nothing.
+	for (const leaf of leaves?.length ? leaves : [undefined]) {
+		// The leaves are the fields. A `field` in the request is malformed, and `null` never is one.
+		const field = request?.field === undefined ? leaf : null;
+		const decision = binding.point({ ...request, resource, field })?.decision;
+		if (decision === undefined) return undefined;
+		if (STRUCTURAL.has(decision.code)) {
+			const code = decision.code as Extract<TypedProjection, { kind: "invalid" }>["code"];
+			return Object.freeze({ kind: "invalid", code, reason: decision.reason });
+		}
+		if (decision.allowed && leaf !== undefined) permitted.push(leaf);
+	}
+	const projected = leaves && attempt(() => projectRecord(record as object, permitted));
+	if (projected === undefined) return INVALID_RECORD;
+	const outputs: Record<string, null> = Object.create(null);
+	for (const leaf of permitted) outputs[leaf] = null;
+	return Object.freeze({ kind: "projection", projected, outputs: Object.freeze(outputs) });
+}
+
+/**
+ * `check`, `explain`, `project` and `allowedScopes`. `capture` reads the caller's request once, and `binding`
  * supplies what it is answered against.
  */
 function questions(
@@ -66,6 +115,11 @@ function questions(
 				});
 			});
 		},
+		project: (request: unknown, record: unknown): TypedProjection => {
+			// Each leaf asks with this one copy, so it is taken for a bound request too.
+			const captured = captureEnvelope(request);
+			return refuseFaults(() => projection(binding(captured, "point"), captured, record));
+		},
 		allowedScopes: (request: unknown): TypedAllowedScopesResult => {
 			const captured = capture(request);
 			return refuseFaults(() => binding(captured, "scopes").scopes(captured));
@@ -74,12 +128,8 @@ function questions(
 }
 
 /** One read of a caller's envelope. Core answers for a malformed one as it does for any policy. */
-function captureEnvelope(request: unknown): unknown {
-	try {
-		return shallowDataRecord(request);
-	} catch {
-		return undefined;
-	}
+function captureEnvelope(request: unknown): Readonly<Record<string, unknown>> | undefined {
+	return attempt(() => shallowDataRecord(request));
 }
 
 /** The public handle over a compiled typed policy and the check of its declared facts. */

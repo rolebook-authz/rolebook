@@ -4,6 +4,7 @@ import {
 	MAX,
 	type Plain,
 	plain,
+	safeKey,
 	shallowDataRecord,
 	snapshot,
 } from "./internal/input.js";
@@ -80,9 +81,12 @@ function refuse(reason: string): never {
 const REQUEST_KEYS = ["permission", "resource", "fields"] as const;
 const BINDING_KEYS = ["subject", "principals", "assignments", "context"] as const;
 const TARGET_KEYS = ["resources", "roles", "bind", "check"] as const;
-// Codes that mean the request, binding, or resource could not be evaluated at all. Any of them
-// fails the whole call closed: a partial field list would be an answer to a different question.
-const STRUCTURAL: ReadonlySet<string> = new Set<DecisionCode>([
+/**
+ * Codes that mean the request, binding, or resource could not be evaluated at all. Any of them
+ * fails the whole call closed: a partial field list would be an answer to a different question.
+ * @internal
+ */
+export const STRUCTURAL: ReadonlySet<string> = new Set<DecisionCode>([
 	"INVALID_REQUEST",
 	"INVALID_SUBJECT",
 	"INVALID_ASSIGNMENT",
@@ -245,7 +249,44 @@ function install(output: Plain, segments: readonly string[], value: unknown, mad
 	});
 }
 
-function project(record: object, allowed: readonly string[]): Readonly<Record<string, unknown>> {
+/**
+ * The path of every leaf of `record`, for a caller that names no fields. Anything but a plain object
+ * is a leaf, an array included, as `projectRecord` copies it. No getter runs: an accessor is a leaf
+ * that `projectRecord` refuses when it is allowed. A name that is not one segment of a field path is
+ * refused, because no rule could be asked about it.
+ * @internal
+ */
+export function recordLeaves(record: unknown): readonly string[] {
+	if (!plain(record)) refuse("the record must be a plain object");
+	const leaves: string[] = [];
+	let nodes = 0;
+	const visit = (parent: object, prefix: string): void => {
+		for (const key of Object.keys(parent)) {
+			if (++nodes > MAX.nodes) refuse("the record exceeds the maximum size");
+			const path = `${prefix}${key}`;
+			// A name with a dot is safe to Core, but would share its path with a nested leaf.
+			if (key.includes(".") || !safeKey(key) || !fieldPath(path))
+				refuse("record names must form field paths");
+			const descriptor = Object.getOwnPropertyDescriptor(parent, key);
+			const value: unknown = descriptor?.value;
+			if (plain(value)) visit(value, `${path}.`);
+			// An `undefined` value is an absent one. An accessor has no value to look at.
+			else if (value !== undefined || descriptor?.get || descriptor?.set) leaves.push(path);
+			if (leaves.length > MAX.fields) refuse("the record has too many leaves");
+		}
+	};
+	visit(record, "");
+	return leaves;
+}
+
+/**
+ * Copy the allowed leaves present in `record`. Any value that cannot be copied fails the whole copy.
+ * @internal
+ */
+export function projectRecord(
+	record: object,
+	allowed: readonly string[],
+): Readonly<Record<string, unknown>> {
 	const output: Plain = {};
 	const made: object[] = [output];
 	const state: CopyState = { nodes: 0, seen: new Set() };
@@ -346,7 +387,7 @@ function evaluate(target: unknown, request: unknown, withRecord: boolean): Evalu
 			allowed: Object.freeze(allowed),
 			denied: Object.freeze(denied),
 			decisions: Object.freeze(decisions),
-			projected: withRecord ? project(record as object, allowed) : undefined,
+			projected: withRecord ? projectRecord(record as object, allowed) : undefined,
 		};
 	} catch (error) {
 		return failure(error);

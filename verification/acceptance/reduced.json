@@ -1,0 +1,1791 @@
+{
+	"policy": {
+		"format": "rolebook-policy",
+		"version": 2,
+		"definitions": {},
+		"resources": {
+			"workspace": {
+				"actions": ["read"]
+			},
+			"invoice": {
+				"parent": "workspace",
+				"actions": ["read", "approve"]
+			}
+		},
+		"schema": {
+			"subject": {},
+			"context": {},
+			"resources": {
+				"workspace": {},
+				"invoice": {
+					"locked": {
+						"type": "bool",
+						"required": true,
+						"nullable": false
+					},
+					"lines": {
+						"type": {
+							"array": {
+								"record": {
+									"amount": {
+										"type": "int",
+										"required": true,
+										"nullable": false
+									},
+									"approved": {
+										"type": "bool",
+										"required": true,
+										"nullable": false
+									}
+								}
+							}
+						},
+						"required": true,
+						"nullable": false
+					},
+					"note": {
+						"type": "string",
+						"required": false,
+						"nullable": false
+					},
+					"dueDays": {
+						"type": "int",
+						"required": true,
+						"nullable": true
+					}
+				}
+			},
+			"actions": {
+				"invoice:approve": {
+					"subject": {},
+					"context": {
+						"withinLimit": {
+							"type": "bool",
+							"required": true,
+							"nullable": false
+						}
+					},
+					"resource": {}
+				}
+			}
+		},
+		"roles": {
+			"reader": {
+				"scope": "workspace",
+				"rules": [
+					{
+						"effect": "deny",
+						"permission": "invoice:read",
+						"fields": ["bank.iban"]
+					},
+					{
+						"effect": "allow",
+						"permission": "invoice:read"
+					}
+				]
+			},
+			"reviewer": {
+				"scope": "workspace",
+				"inherits": ["reader"],
+				"rules": [
+					{
+						"effect": "deny",
+						"permission": "invoice:approve",
+						"when": {
+							"fact": "resource.locked"
+						}
+					},
+					{
+						"effect": "allow",
+						"permission": "invoice:approve",
+						"when": {
+							"fact": "context.withinLimit"
+						}
+					}
+				]
+			},
+			"suspended": {
+				"scope": "workspace",
+				"rules": [
+					{
+						"effect": "deny",
+						"permission": "invoice:approve"
+					}
+				]
+			}
+		}
+	},
+	"cases": [
+		{
+			"id": "redApproved",
+			"title": "within the limit: approval, its explanation and a read projection without bank.iban",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": true,
+							"code": "ALLOWED",
+							"reason": "An allow rule matched.",
+							"permission": "invoice:approve",
+							"matched": {
+								"effect": "allow",
+								"role": "reviewer",
+								"permission": "invoice:approve"
+							}
+						},
+						"output": null
+					}
+				},
+				{
+					"operation": "explain",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": true,
+							"code": "ALLOWED",
+							"reason": "An allow rule matched.",
+							"permission": "invoice:approve",
+							"matched": {
+								"effect": "allow",
+								"role": "reviewer",
+								"permission": "invoice:approve"
+							}
+						},
+						"output": null,
+						"trace": [
+							{
+								"outcome": "not_matched",
+								"effect": "deny",
+								"role": "reader",
+								"permission": "invoice:read",
+								"reason": "Rule did not match all constraints."
+							},
+							{
+								"outcome": "not_matched",
+								"effect": "deny",
+								"role": "reviewer",
+								"permission": "invoice:approve",
+								"reason": "Rule did not match all constraints."
+							},
+							{
+								"outcome": "not_matched",
+								"effect": "allow",
+								"role": "reader",
+								"permission": "invoice:read",
+								"reason": "Rule did not match all constraints."
+							},
+							{
+								"outcome": "matched",
+								"effect": "allow",
+								"role": "reviewer",
+								"permission": "invoice:approve",
+								"reason": "Rule matched all constraints."
+							}
+						],
+						"traceTruncated": false
+					}
+				},
+				{
+					"operation": "project",
+					"permission": "invoice:read",
+					"record": {
+						"bank": {
+							"iban": "placeholder-iban",
+							"name": "placeholder-bank"
+						},
+						"number": "placeholder-number"
+					},
+					"result": {
+						"kind": "projection",
+						"projected": {
+							"bank": {
+								"name": "placeholder-bank"
+							},
+							"number": "placeholder-number"
+						},
+						"outputs": {
+							"bank.name": null,
+							"number": null
+						}
+					}
+				}
+			]
+		},
+		{
+			"id": "redOverLimit",
+			"title": "over the limit: approval is not granted",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": false
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": false,
+							"code": "NOT_GRANTED",
+							"reason": "No allow rule matched.",
+							"permission": "invoice:approve"
+						},
+						"output": null
+					}
+				}
+			]
+		},
+		{
+			"id": "redLocked",
+			"title": "a locked invoice: the deny wins over the grant",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": true,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": false,
+							"code": "EXPLICIT_DENY",
+							"reason": "A deny rule matched.",
+							"permission": "invoice:approve",
+							"matched": {
+								"effect": "deny",
+								"role": "reviewer",
+								"permission": "invoice:approve"
+							}
+						},
+						"output": null
+					}
+				},
+				{
+					"operation": "project",
+					"permission": "invoice:read",
+					"record": {
+						"bank": {
+							"iban": "placeholder-iban",
+							"name": "placeholder-bank"
+						},
+						"number": "placeholder-number"
+					},
+					"result": {
+						"kind": "projection",
+						"projected": {
+							"bank": {
+								"name": "placeholder-bank"
+							},
+							"number": "placeholder-number"
+						},
+						"outputs": {
+							"bank.name": null,
+							"number": null
+						}
+					}
+				}
+			]
+		},
+		{
+			"id": "redSuspended",
+			"title": "a group deny on suspension overrides the grant and names the group",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"principals": [
+					{
+						"type": "team",
+						"id": "g"
+					}
+				],
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					},
+					{
+						"subject": {
+							"type": "team",
+							"id": "g"
+						},
+						"role": "suspended",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": false,
+							"code": "EXPLICIT_DENY",
+							"reason": "A deny rule matched.",
+							"permission": "invoice:approve",
+							"matched": {
+								"effect": "deny",
+								"role": "suspended",
+								"permission": "invoice:approve",
+								"via": {
+									"type": "team",
+									"id": "g"
+								}
+							}
+						},
+						"output": null
+					}
+				}
+			]
+		},
+		{
+			"id": "redWholeRead",
+			"title": "a read of the whole invoice, or of bank, could expose bank.iban",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:read",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": false,
+							"code": "EXPLICIT_DENY",
+							"reason": "A deny rule matched.",
+							"permission": "invoice:read",
+							"matched": {
+								"effect": "deny",
+								"role": "reader",
+								"permission": "invoice:read"
+							}
+						},
+						"output": null
+					}
+				},
+				{
+					"operation": "check",
+					"permission": "invoice:read",
+					"field": "bank",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": false,
+							"code": "EXPLICIT_DENY",
+							"reason": "A deny rule matched.",
+							"permission": "invoice:read",
+							"matched": {
+								"effect": "deny",
+								"role": "reader",
+								"permission": "invoice:read"
+							}
+						},
+						"output": null
+					}
+				},
+				{
+					"operation": "check",
+					"permission": "invoice:read",
+					"field": "bank.iban",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": false,
+							"code": "EXPLICIT_DENY",
+							"reason": "A deny rule matched.",
+							"permission": "invoice:read",
+							"matched": {
+								"effect": "deny",
+								"role": "reader",
+								"permission": "invoice:read"
+							}
+						},
+						"output": null
+					}
+				},
+				{
+					"operation": "check",
+					"permission": "invoice:read",
+					"field": "bank.name",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": true,
+							"code": "ALLOWED",
+							"reason": "An allow rule matched.",
+							"permission": "invoice:read",
+							"matched": {
+								"effect": "allow",
+								"role": "reader",
+								"permission": "invoice:read"
+							}
+						},
+						"output": null
+					}
+				}
+			]
+		},
+		{
+			"id": "redNothingPermitted",
+			"title": "a role without a read grant projects nothing",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "suspended",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30
+				}
+			},
+			"calls": [
+				{
+					"operation": "project",
+					"permission": "invoice:read",
+					"record": {
+						"bank": {
+							"iban": "placeholder-iban",
+							"name": "placeholder-bank"
+						},
+						"number": "placeholder-number"
+					},
+					"result": {
+						"kind": "projection",
+						"projected": {},
+						"outputs": {}
+					}
+				}
+			]
+		},
+		{
+			"id": "redOptionalPresent",
+			"title": "the optional note, which no rule reads, is present",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30,
+					"note": "placeholder-note"
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": true,
+							"code": "ALLOWED",
+							"reason": "An allow rule matched.",
+							"permission": "invoice:approve",
+							"matched": {
+								"effect": "allow",
+								"role": "reviewer",
+								"permission": "invoice:approve"
+							}
+						},
+						"output": null
+					}
+				}
+			]
+		},
+		{
+			"id": "redOptionalMistyped",
+			"title": "the optional note has the wrong type",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30,
+					"note": 1
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:read",
+					"field": "number",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "explain",
+					"permission": "invoice:read",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "project",
+					"permission": "invoice:read",
+					"record": {
+						"bank": {
+							"iban": "placeholder-iban",
+							"name": "placeholder-bank"
+						},
+						"number": "placeholder-number"
+					},
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "check",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				}
+			]
+		},
+		{
+			"id": "redOptionalNull",
+			"title": "the optional note is null, which is not absence",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30,
+					"note": null
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:read",
+					"field": "number",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "explain",
+					"permission": "invoice:read",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "project",
+					"permission": "invoice:read",
+					"record": {
+						"bank": {
+							"iban": "placeholder-iban",
+							"name": "placeholder-bank"
+						},
+						"number": "placeholder-number"
+					},
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "check",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				}
+			]
+		},
+		{
+			"id": "redNullable",
+			"title": "a nullable field is null",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": null
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": true,
+							"code": "ALLOWED",
+							"reason": "An allow rule matched.",
+							"permission": "invoice:approve",
+							"matched": {
+								"effect": "allow",
+								"role": "reviewer",
+								"permission": "invoice:approve"
+							}
+						},
+						"output": null
+					}
+				}
+			]
+		},
+		{
+			"id": "redNullableAbsent",
+			"title": "a nullable field is absent, which is not null",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					]
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:read",
+					"field": "number",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "explain",
+					"permission": "invoice:read",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "project",
+					"permission": "invoice:read",
+					"record": {
+						"bank": {
+							"iban": "placeholder-iban",
+							"name": "placeholder-bank"
+						},
+						"number": "placeholder-number"
+					},
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "check",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				}
+			]
+		},
+		{
+			"id": "redCorrupted",
+			"title": "the amount of the last line is text",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": "50",
+							"approved": true
+						}
+					],
+					"dueDays": 30
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:read",
+					"field": "number",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "explain",
+					"permission": "invoice:read",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "project",
+					"permission": "invoice:read",
+					"record": {
+						"bank": {
+							"iban": "placeholder-iban",
+							"name": "placeholder-bank"
+						},
+						"number": "placeholder-number"
+					},
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "check",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				}
+			]
+		},
+		{
+			"id": "redEmptyLines",
+			"title": "an empty array is valid",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [],
+					"dueDays": 30
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": true,
+							"code": "ALLOWED",
+							"reason": "An allow rule matched.",
+							"permission": "invoice:approve",
+							"matched": {
+								"effect": "allow",
+								"role": "reviewer",
+								"permission": "invoice:approve"
+							}
+						},
+						"output": null
+					}
+				}
+			]
+		},
+		{
+			"id": "redOverlayAbsent",
+			"title": "withinLimit is required to approve and plays no part in reading",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "check",
+					"permission": "invoice:read",
+					"field": "number",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": true,
+							"code": "ALLOWED",
+							"reason": "An allow rule matched.",
+							"permission": "invoice:read",
+							"matched": {
+								"effect": "allow",
+								"role": "reader",
+								"permission": "invoice:read"
+							}
+						},
+						"output": null
+					}
+				},
+				{
+					"operation": "project",
+					"permission": "invoice:read",
+					"record": {
+						"bank": {
+							"iban": "placeholder-iban",
+							"name": "placeholder-bank"
+						},
+						"number": "placeholder-number"
+					},
+					"result": {
+						"kind": "projection",
+						"projected": {
+							"bank": {
+								"name": "placeholder-bank"
+							},
+							"number": "placeholder-number"
+						},
+						"outputs": {
+							"bank.name": null,
+							"number": null
+						}
+					}
+				}
+			]
+		},
+		{
+			"id": "redOverlayMistyped",
+			"title": "a mistyped withinLimit refuses approval only",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": "yes"
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:approve",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				},
+				{
+					"operation": "project",
+					"permission": "invoice:read",
+					"record": {
+						"bank": {
+							"iban": "placeholder-iban",
+							"name": "placeholder-bank"
+						},
+						"number": "placeholder-number"
+					},
+					"result": {
+						"kind": "projection",
+						"projected": {
+							"bank": {
+								"name": "placeholder-bank"
+							},
+							"number": "placeholder-number"
+						},
+						"outputs": {
+							"bank.name": null,
+							"number": null
+						}
+					}
+				}
+			]
+		},
+		{
+			"id": "redUnknownRole",
+			"title": "an unknown role is Core's denial, although the facts are invalid too",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "auditor",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30
+				}
+			},
+			"calls": [
+				{
+					"operation": "check",
+					"permission": "invoice:read",
+					"result": {
+						"kind": "decision",
+						"decision": {
+							"allowed": false,
+							"code": "UNKNOWN_ROLE",
+							"reason": "An assignment names an unknown role (assignment 0).",
+							"permission": "invoice:read"
+						},
+						"output": null
+					}
+				},
+				{
+					"operation": "project",
+					"permission": "invoice:read",
+					"record": {
+						"bank": {
+							"iban": "placeholder-iban",
+							"name": "placeholder-bank"
+						},
+						"number": "placeholder-number"
+					},
+					"result": {
+						"kind": "invalid",
+						"code": "UNKNOWN_ROLE",
+						"reason": "An assignment names an unknown role (assignment 0)."
+					}
+				}
+			]
+		},
+		{
+			"id": "redScopes",
+			"title": "the scopes that can hold an invoice to approve",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {
+					"withinLimit": true
+				}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30
+				}
+			},
+			"calls": [
+				{
+					"operation": "allowedScopes",
+					"permission": "invoice:approve",
+					"scopeType": "workspace",
+					"result": {
+						"kind": "scoped",
+						"scopeType": "workspace",
+						"scopeIds": ["w"]
+					}
+				}
+			]
+		},
+		{
+			"id": "redScopesRefused",
+			"title": "refused facts are never an empty set of scopes",
+			"binding": {
+				"subject": {
+					"type": "user",
+					"id": "u"
+				},
+				"assignments": [
+					{
+						"subject": {
+							"type": "user",
+							"id": "u"
+						},
+						"role": "reviewer",
+						"scope": {
+							"resource": {
+								"type": "workspace",
+								"id": "w"
+							},
+							"appliesTo": "descendants"
+						}
+					}
+				],
+				"context": {}
+			},
+			"resource": {
+				"ref": {
+					"type": "invoice",
+					"id": "i"
+				},
+				"ancestors": [
+					{
+						"type": "workspace",
+						"id": "w"
+					}
+				],
+				"attributes": {
+					"locked": false,
+					"lines": [
+						{
+							"amount": 40,
+							"approved": true
+						},
+						{
+							"amount": 50,
+							"approved": true
+						}
+					],
+					"dueDays": 30
+				}
+			},
+			"calls": [
+				{
+					"operation": "allowedScopes",
+					"permission": "invoice:approve",
+					"scopeType": "workspace",
+					"result": {
+						"kind": "refused",
+						"code": "FACTS_INVALID",
+						"reason": "INVALID_DATA"
+					}
+				}
+			]
+		}
+	]
+}

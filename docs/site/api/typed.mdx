@@ -107,6 +107,10 @@ outermost such construct is reported once.
 interface TypedAuthorizer {
   readonly check: (request: AuthorizationRequest) => TypedPointResult;
   readonly explain: (request: AuthorizationRequest, options?: ExplainOptions) => TypedExplanation;
+  readonly project: (
+    request: AuthorizationRequest & { readonly field?: never },
+    record: object,
+  ) => TypedProjection;
   readonly allowedScopes: (request: AuthorizationScopeFilterRequest) => TypedAllowedScopesResult;
   readonly bind: (input: BindInput) => TypedBoundAuthorizer;
   readonly constructs: TypedConstructInventory;
@@ -127,6 +131,10 @@ same type. Every other undeclared attribute refuses the request.
 interface TypedBoundAuthorizer {
   readonly check: (request: CheckRequest) => TypedPointResult;
   readonly explain: (request: CheckRequest, options?: ExplainOptions) => TypedExplanation;
+  readonly project: (
+    request: CheckRequest & { readonly field?: never },
+    record: object,
+  ) => TypedProjection;
   readonly allowedScopes: (request: ScopeFilterRequest) => TypedAllowedScopesResult;
 }
 ```
@@ -136,7 +144,7 @@ request.
 
 ## Results
 
-Every result is deeply frozen.
+Every result is deeply frozen, except a `Date` in a projection, which is a copy of its own.
 
 ### `TypedPointResult`
 
@@ -167,6 +175,46 @@ type TypedExplanation =
 `trace` lists the first 64 evaluated rules. It is empty when Core denied the request before the rules.
 Condition detail is not available: `{ detail: "conditions" }`, like any option Core does not accept,
 returns the same trace with `optionsRejected: true`.
+
+### `TypedProjection`
+
+```ts api="@rolebook/core/typed"
+type TypedProjection =
+  | {
+      readonly kind: "projection";
+      readonly projected: Readonly<Record<string, unknown>>;
+      readonly outputs: Readonly<Record<string, null>>;
+    }
+  | {
+      readonly kind: "invalid";
+      readonly code: ScopeFilterInvalidCode | "RESOURCE_MISMATCH";
+      readonly reason: string;
+    }
+  | TypedRefusal;
+```
+
+`projected` is a fresh copy with the leaves of the record that a `check` of their own path allows. A
+denied leaf is left out, and an empty object means that nothing is allowed. `outputs` has one entry per
+copied leaf, by its path such as `"owner.name"`. It is reserved for annotations: every value is `null`,
+as `output` is elsewhere.
+
+A leaf is any value that is not a plain object. An array is one leaf. The request must not have a
+`field`, because the leaves are the fields.
+
+No other result holds data, and one leaf is enough to end the projection:
+
+- `invalid` with Core's code and reason when Core denies the request before it evaluates a rule.
+- A [`TypedRefusal`](#typedrefusal) when the facts are refused or evaluation fails. A record without a
+  leaf does not skip these checks.
+- `invalid` with `INVALID_REQUEST` and the reason `The record cannot be projected.` when the record is at
+  fault. The request is judged first.
+
+A record is a plain object with at most 64 leaves, 16 levels and 1,024 names. A name is one segment of a
+[field path](/docs/conditions-and-fields#fields), so it holds no dot. Allowed leaves may be `null`,
+booleans, finite numbers, strings, valid plain `Date` values, or dense arrays of these, as in
+[`projectAllowedFields`](/docs/api#projectallowedfields). A denied leaf is never copied, so any value is
+accepted there. No getter runs. A leaf that is `undefined` counts as absent, and an object without
+leaves is left out.
 
 ### `TypedAllowedScopesResult`
 

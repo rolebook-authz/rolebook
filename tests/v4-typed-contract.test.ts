@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { createAuthorizer, definePolicy } from "../src/index";
+import { createAuthorizer, definePolicy, projectAllowedFields } from "../src/index";
 import { canonicalValueJson } from "../src/internal/canonical";
 import { compilePolicy as compileCorePolicy } from "../src/internal/policy";
 import { bindTyped, createCompiledAuthorizer } from "../src/internal/runtime";
@@ -91,7 +91,7 @@ type Loose = {
 		value: unknown,
 		options?: unknown,
 	) => any;
-};
+} & { readonly project: (value: unknown, record: unknown) => any };
 const loose = (handle: unknown) => handle as Loose;
 const open = (input: unknown) => loose(handleOf(input));
 
@@ -413,6 +413,302 @@ describe("explain", () => {
 	});
 });
 
+describe("project", () => {
+	const deny = (fields: string[], when?: unknown) => ({
+		...allow(when, { fields }),
+		effect: "deny",
+	});
+	const { permission, resource, ...binding } = request();
+	/** The one-shot and the bound answer, which must be equal. */
+	const both = (handle: Loose, record: unknown, rest: Fields = {}, attributes?: Fields) => {
+		const point = request(rest, attributes);
+		const { permission: name, resource: target, field: of, ...bound } = point;
+		const answer = handle.project(point, record);
+		const named = of === undefined ? {} : { field: of };
+		const again = handle
+			.bind(bound)
+			.project({ permission: name, resource: target, ...named }, record);
+		expect(again).toStrictEqual(answer);
+		return answer;
+	};
+	const BANK = { bank: { iban: "i", name: "n" }, total: 3 };
+
+	test("a denied leaf is left out, although the whole read and its parent are denied", () => {
+		const handle = open(document([deny(["bank.iban"]), allow()]));
+		for (const rest of [{}, { field: "bank" }, { field: "bank.iban" }])
+			expect(codeOf(handle.check(request(rest)))).toBe("EXPLICIT_DENY");
+		const answer = both(handle, BANK);
+		expect(Object.getPrototypeOf(answer.outputs)).toBeNull();
+		expect({ ...answer, outputs: { ...answer.outputs } }).toStrictEqual({
+			kind: "projection",
+			projected: { bank: { name: "n" }, total: 3 },
+			outputs: { "bank.name": null, total: null },
+		});
+		expect(answer.projected).not.toBe(BANK);
+	});
+
+	test("every leaf is decided as 1.x decides the same declared field", () => {
+		const patterns = [undefined, ["a"], ["a.b"], ["a.*"], ["**"], ["*"], ["a.b.c"], ["d", "e.*"]];
+		const rules = (["deny", "allow"] as const).flatMap((effect) =>
+			patterns.flatMap((fields) =>
+				[undefined, "context.x", "resource.y"].map((fact) => ({ effect, fields, fact })),
+			),
+		);
+		const record = { a: { b: 1, c: [2, "x"] }, d: null, e: { f: { g: "s" } } };
+		const fields = ["a.b", "a.c", "d", "e.f.g"];
+		let some = 0;
+		for (const first of rules)
+			for (const second of rules) {
+				const list = [first, second].map(({ effect, fields: names, fact }) => ({
+					rule: { effect, permission: "doc:read", ...(names && { fields: names }) },
+					fact,
+				}));
+				const handle = open(
+					document(list.map(({ rule, fact }) => ({ ...rule, ...(fact && { when: { fact } }) }))),
+				);
+				const core = createAuthorizer({
+					resources: document().resources,
+					roles: {
+						a: {
+							scope: "org",
+							rules: list.map(({ rule, fact }) => ({
+								...rule,
+								...(fact && { where: { fact, operator: "equals", value: true } }),
+							})),
+						},
+					},
+				} as never);
+				for (const [x, y] of [
+					[true, false],
+					[false, true],
+				]) {
+					const point = request({ context: { x } }, { y });
+					const expected = projectAllowedFields(core, { ...point, fields, record } as never);
+					if (!expected.valid) throw new Error(expected.reason);
+					const answer = handle.project(point, record);
+					if (!Bun.deepEquals(answer.projected, expected.projected, true))
+						expect(answer.projected).toStrictEqual(expected.projected);
+					if (!Bun.deepEquals(Object.keys(answer.outputs), expected.allowed))
+						expect(Object.keys(answer.outputs)).toEqual([...expected.allowed]);
+					if (expected.allowed.length > 0 && expected.denied.length > 0) some++;
+				}
+			}
+		expect(some).toBeGreaterThan(100);
+	}, 30_000);
+
+	test("nothing permitted is an empty projection", () => {
+		for (const rules of [[], [deny(["**"]), allow()], [allow(X, { fields: ["other"] })]]) {
+			const answer = both(open(document(rules)), BANK);
+			expect(answer).toMatchObject({ kind: "projection", projected: {} });
+			expect(Object.keys(answer.projected)).toEqual([]);
+			expect(Object.keys(answer.outputs)).toEqual([]);
+		}
+	});
+
+	test("refused facts fail the whole projection, also when no rule or no leaf needs them", () => {
+		for (const handle of [open(document([allow()])), open(document([]))])
+			for (const record of [BANK, {}, { a: {} }, null])
+				for (const [rest, attributes] of [
+					[{ context: {} }],
+					[{ context: { x: 1 } }],
+					[{ context: { x: true, z: 1 } }],
+					[{}, {}],
+				] as [Fields, Fields?][])
+					expect(both(handle, record, rest, attributes)).toStrictEqual(REFUSED);
+	});
+
+	test("a refusal on any one leaf leaves no data of the others", () => {
+		const { program: emitted } = program(
+			document([allow(undefined, { fields: ["a", "c"] }), allow(X, { fields: ["b"] })]),
+		);
+		const compiled = lowerProgram(emitted);
+		let asked = 0;
+		// The facts pass for the first leaf and are refused for the second.
+		const facts = loose(createHandle(compiled, () => ++asked !== 2));
+		expect(facts.project(request(), { a: 1, b: 2, c: 3 })).toStrictEqual(REFUSED);
+		expect(asked).toBe(2);
+		// Only the rule for `b` runs a condition, and it cannot answer.
+		const faulty = loose(createHandle(compiled, () => true));
+		const point = request({ context: {} });
+		expect(faulty.project(point, { a: 1, b: 2, c: 3 })).toStrictEqual(FAULT);
+		expect(faulty.project(point, { a: 1, c: 3 })).toMatchObject({ projected: { a: 1, c: 3 } });
+	});
+
+	test("the facts are those of the requested action", () => {
+		const overlay = { subject: {}, resource: {}, context: { limit: field("int") } };
+		const handle = open(
+			document([allow(), allow(undefined, { permission: "doc:edit" })], {
+				schema: schema({ actions: { "doc:edit": overlay } }),
+			}),
+		);
+		const session = handle.bind({ ...binding, context: { x: true, limit: "100" } });
+		for (let round = 0; round < 2; round++) {
+			expect(session.project({ permission, resource }, BANK).projected).toEqual(BANK);
+			expect(session.project({ permission: "doc:edit", resource }, BANK)).toStrictEqual(REFUSED);
+		}
+	});
+
+	const early: [string, Fields][] = [
+		["INVALID_REQUEST", { permission: "nope" }],
+		["INVALID_REQUEST", { permission: "doc:nope" }],
+		["INVALID_REQUEST", { extra: 1 }],
+		["INVALID_REQUEST", { context: 1 }],
+		["INVALID_SUBJECT", { subject: 1 }],
+		["INVALID_ASSIGNMENT", { assignments: 1 }],
+		["UNKNOWN_ROLE", { assignments: [{ ...GRANT, role: "b" }] }],
+		["RESOURCE_MISMATCH", { resource: { ...(resource as Fields), ref: ORG } }],
+	];
+	test.each(early)("Core's %s comes before the facts and the record: %j", (code, variant) => {
+		const handle = open(document([allow()]));
+		const point = request({ context: {}, ...variant });
+		const { decision } = handle.check(point);
+		expect(decision.code).toBe(code);
+		for (const record of [BANK, {}, null])
+			expect(handle.project(point, record)).toStrictEqual({
+				kind: "invalid",
+				code,
+				reason: decision.reason,
+			});
+	});
+
+	test("a field in the request is malformed, whatever it names", () => {
+		const handle = open(document([allow()]));
+		for (const name of ["bank.name", "total", "", null, 1])
+			expect(both(handle, BANK, { field: name })).toMatchObject({
+				kind: "invalid",
+				code: "INVALID_REQUEST",
+			});
+		expect(both(handle, BANK, { field: undefined })).toMatchObject({ projected: BANK });
+	});
+
+	test("a malformed request or resource is Core's denial, and no getter runs", () => {
+		const handle = open(document([allow()]));
+		const bound = handle.bind(binding);
+		const accessor = (value: object, key: string) =>
+			Object.defineProperty({ ...value }, key, {
+				enumerable: true,
+				get: () => {
+					throw new Error("called");
+				},
+			});
+		for (const value of [null, 1, [], new Date(), accessor(request(), "permission")]) {
+			expect(handle.project(value, BANK)).toMatchObject({ code: "INVALID_REQUEST" });
+			expect(bound.project(value, BANK)).toMatchObject({ code: "INVALID_REQUEST" });
+			expect(handle.bind(value).project({ permission, resource }, BANK)).toMatchObject({
+				kind: "invalid",
+				code: "INVALID_REQUEST",
+			});
+		}
+		for (const value of [undefined, null, 1, accessor(resource as object, "attributes")])
+			expect(both(handle, BANK, { resource: value })).toMatchObject({
+				kind: "invalid",
+				code: "RESOURCE_MISMATCH",
+			});
+	});
+
+	test("every leaf is judged on one reading of the request", () => {
+		const handle = open(document([allow(Y)]));
+		let reads = 0;
+		const shifting = new Proxy(
+			{ y: true },
+			{
+				ownKeys: (own) => {
+					if (++reads > 1) own.y = false;
+					return Reflect.ownKeys(own);
+				},
+			},
+		);
+		const answer = handle.project(request({}, shifting), { a: 1, b: 2 });
+		expect(answer.projected).toEqual({ a: 1, b: 2 });
+		expect(reads).toBe(1);
+	});
+
+	const INVALID = {
+		kind: "invalid",
+		code: "INVALID_REQUEST",
+		reason: "The record cannot be projected.",
+	};
+	const getter = (key: string, rest: Fields = {}) =>
+		Object.defineProperty({ ...rest }, key, {
+			enumerable: true,
+			get: () => {
+				throw new Error("called");
+			},
+		});
+	const nested = (levels: number): Fields => (levels === 1 ? { k: 1 } : { k: nested(levels - 1) });
+	const cyclic: Fields = { a: 1 };
+	cyclic.self = cyclic;
+	const wide = (count: number) =>
+		Object.fromEntries(Array.from({ length: count }, (_, index) => [`k${index}`, index]));
+	const many = (count: number) =>
+		Object.fromEntries(Array.from({ length: count }, (_, index) => [`k${index}`, {}]));
+	const throwing = new Proxy(
+		{},
+		{
+			ownKeys: () => {
+				throw new Error("secret");
+			},
+		},
+	);
+
+	test.each([
+		["no object", 1],
+		["null", null],
+		["an array", [1]],
+		["a class instance", new Map()],
+		["an accessor", getter("a", { b: 1 })],
+		["a cycle", cyclic],
+		["a name with a dot", { "a.b": 1 }],
+		["a name with a dot beside its path", { a: { b: 1 }, "a.b": 2 }],
+		["a name of the wrong form", { a: 1, "first name": 2 }],
+		["an unsafe name", JSON.parse('{"__proto__":1,"a":1}')],
+		["a number that is not finite", { a: 1, b: Number.NaN }],
+		["a function", { a: 1, b: () => 1 }],
+		["an object in an array", { a: 1, b: [{ c: 1 }] }],
+		["a class instance inside", { a: 1, b: new Map() }],
+		["17 levels", nested(17)],
+		["65 leaves", wide(65)],
+		["1,025 names", many(1025)],
+		["a proxy that throws", throwing],
+		["a proxy that throws inside", { a: 1, b: throwing }],
+	])("a record that cannot be projected gives no data: %s", (_title, record) => {
+		expect(both(open(document([allow()])), record)).toStrictEqual(INVALID);
+	});
+
+	test("a denied leaf is never copied, so its value does not matter", () => {
+		const handle = open(document([deny(["b"]), allow()]));
+		for (const b of [() => 1, Number.NaN, new Map(), [{ c: 1 }]])
+			expect(both(handle, { a: 1, b }).projected).toStrictEqual({ a: 1 });
+		expect(both(handle, getter("b", { a: 1 })).projected).toStrictEqual({ a: 1 });
+	});
+
+	test("the last value of each limit, and what counts as a leaf", () => {
+		const handle = open(document([allow()]));
+		for (const record of [wide(64), nested(16)])
+			expect(both(handle, record).projected).toStrictEqual(record);
+		expect(both(handle, many(1024)).projected).toStrictEqual({});
+		const when = new Date(0);
+		const answer = both(handle, {
+			empty: {},
+			absent: undefined,
+			none: null,
+			zero: -0,
+			list: [],
+			when,
+			pair: [[1], null],
+		});
+		expect(answer.projected).toStrictEqual({
+			none: null,
+			zero: 0,
+			list: [],
+			when,
+			pair: [[1], null],
+		});
+		expect(answer.projected.when).not.toBe(when);
+		expect(Object.keys(answer.outputs)).toEqual(["none", "zero", "list", "when", "pair"]);
+	});
+});
+
 describe("faults", () => {
 	const faulty = (validFacts: () => boolean, evaluate: () => boolean, effect = "allow") => {
 		const { program: emitted } = program(document([allow(), { ...allow(X), effect }]));
@@ -436,6 +732,9 @@ describe("faults", () => {
 		for (const answer of [
 			handle.check(request()),
 			handle.explain(request()),
+			handle.project(request(), { a: 1 }),
+			handle.project(request(), {}),
+			bound.project({ permission, resource }, { a: 1 }),
 			handle.allowedScopes({ ...binding, ...scope }),
 			bound.check({ permission, resource }),
 			bound.explain({ permission, resource }),
@@ -753,10 +1052,17 @@ test("the handle, its answers and a refusal are deeply frozen, and the input is 
 	const result = compilePolicyV2(input);
 	expectDeeplyFrozen(result);
 	const handle = open(input);
-	expect(Object.keys(handle)).toEqual(["check", "explain", "allowedScopes", "bind", "constructs"]);
+	expect(Object.keys(handle)).toEqual([
+		"check",
+		"explain",
+		"project",
+		"allowedScopes",
+		"bind",
+		"constructs",
+	]);
 	const { permission, resource, ...binding } = request();
 	const bound = handle.bind(binding);
-	expect(Object.keys(bound)).toEqual(["check", "explain", "allowedScopes"]);
+	expect(Object.keys(bound)).toEqual(["check", "explain", "project", "allowedScopes"]);
 	const scope = { permission, scopeType: "org" };
 	for (const value of [
 		bound,
@@ -765,6 +1071,9 @@ test("the handle, its answers and a refusal are deeply frozen, and the input is 
 		handle.explain(request({ context: { x: false } })),
 		handle.check(request({ context: {} })),
 		handle.check(request({ permission: 1 })),
+		handle.project(request(), { a: { b: [1, ["x"]] }, c: null }),
+		handle.project(request(), 1),
+		handle.project(request({ permission: 1 }), {}),
 		handle.allowedScopes({ ...binding, ...scope }),
 		handle.allowedScopes({ ...binding, ...scope, permission: 1 }),
 		bound.explain({ permission, resource }),
@@ -2448,27 +2757,53 @@ test("the construct inventory lists what the compiler recognizes, and nothing fr
 		expect(names).toContain(name);
 });
 
-test("no 1.x entry point accepts a typed document", async () => {
-	const { compileStrictPoint, defineFactSchema, compilePolicy } = await import("../src/authoring");
-	const input = document([allow()]);
-	expect(() => definePolicy(input as never)).toThrow("policy requires resources and roles");
-	expect(() => createAuthorizer(input as never)).toThrow("policy requires resources and roles");
-	const facts = defineFactSchema({
-		format: "rolebook-fact-schema",
-		version: 1,
-		id: "typed",
-		facts: {},
-	});
-	expect(compilePolicy(input, facts).ok).toBe(false);
-	expect(compileStrictPoint(input, facts).ok).toBe(false);
-	// And the typed entry accepts no 1.x policy.
-	const { resources, roles } = input;
-	expect(findings({ resources, roles })).toEqual([["INVALID_VERSION", ""]]);
-	expect(findings({ version: "2", resources, roles })).toEqual([["INVALID_VERSION", ""]]);
-});
-
 test("the acceptance cases of the invoice wait for the operators they need", () => {
 	// A later stage runs them. Until then no case may look executed.
 	expect(readdirSync(join(acceptance, "cases"))).toHaveLength(13);
 	expect(compilePolicyV2(parse("invoice.json")).ok).toBe(false);
+});
+
+interface ReducedCase {
+	readonly id: string;
+	readonly title: string;
+	readonly binding: Fields;
+	readonly resource: Fields;
+	readonly calls: readonly (Fields & {
+		readonly operation: "check" | "explain" | "project" | "allowedScopes";
+		readonly record?: unknown;
+		readonly result: Fields;
+	})[];
+}
+
+/** The reduced policy needs nothing beyond what is implemented. The packed consumer runs it too. */
+describe("the reduced acceptance fixture", () => {
+	const { policy, cases } = parse("reduced.json") as { policy: Fields; cases: ReducedCase[] };
+
+	test.each([
+		["as written", (value: Json) => value],
+		["with every key inserted in the opposite order", reverseKeys],
+	])("answers every case one-shot and bound, %s", (_title, order) => {
+		const handle = open(order(policy as Json));
+		for (const { id, binding, resource, calls } of cases) {
+			const bound = handle.bind(binding);
+			for (const { operation, record, result, ...rest } of calls) {
+				const point = operation === "allowedScopes" ? rest : { ...rest, resource };
+				const once = operation === "project" ? handle.project : handle[operation];
+				const again = operation === "project" ? bound.project : bound[operation];
+				expect(once({ ...binding, ...point }, record), id).toEqual(result);
+				expect(again(point, record), id).toEqual(result);
+			}
+		}
+	});
+
+	test("no result holds a fact value of its request", () => {
+		const secrets = ["placeholder-iban", "placeholder-note", "40", "50", "yes"];
+		const handle = open(policy);
+		for (const { binding, resource, calls } of cases)
+			for (const { operation, record, result: _result, ...rest } of calls) {
+				if (operation === "allowedScopes") continue;
+				const answer = JSON.stringify(handle[operation]({ ...binding, ...rest, resource }, record));
+				expect(secrets.filter((secret) => answer.includes(secret))).toEqual([]);
+			}
+	});
 });

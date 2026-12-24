@@ -161,6 +161,39 @@ mayPublish({ businessHours: true }); // false: refused with FACTS_INVALID
 Core's own checks come first. A malformed request, an unknown role or a resource of the wrong type is
 the same ordinary denial as everywhere else, even if the facts are invalid too.
 
+## Return only the permitted fields
+
+`project()` takes a request and a record. It checks every leaf of the record as a field of its own,
+and copies the allowed ones:
+
+```ts group=typed
+const row = { title: "Q3", owner: { name: "Alice", salary: 90000 } };
+
+const visible = reports.project(
+  { ...binding, context: { businessHours: true }, permission: "report:read", resource: report },
+  row,
+);
+if (visible.kind !== "projection") throw new Error("Nothing may be shown");
+visible.projected; // { title: "Q3", owner: { name: "Alice", salary: 90000 } }
+```
+
+With an additional rule
+`{ effect: "deny", permission: "report:read", fields: ["owner.salary"] }`, the same call returns
+`{ title: "Q3", owner: { name: "Alice" } }`. A `check` of the whole report, or of the field `owner`, is
+then denied, because [it could expose the salary](/docs/conditions-and-fields#fields).
+
+- A denied leaf is left out. If nothing is allowed, `projected` is an empty object.
+- If the facts are refused or evaluation fails for any leaf, there is no projection at all. You never
+  get a part of the record beside a refusal.
+- A malformed request, or a record that cannot be copied, returns `kind: "invalid"` without data.
+- You do not list the fields, unlike with
+  [`projectAllowedFields`](/docs/conditions-and-fields#projecting-allowed-fields). A rule without
+  `fields` allows everything in the record that no rule denies, also a column added later. Give `allow`
+  rules a list of `fields` when new data must stay hidden until a rule names it.
+
+Load the record from the same row and version as the resource. The limits and the accepted values are
+in the [API reference](/docs/api/typed#typedprojection).
+
 ## Bind, explain and list scopes
 
 `bind()` captures the subject, its assignments and the context once. The facts are then checked again
@@ -171,6 +204,9 @@ const session = reports.bind({ ...binding, context: { businessHours: true } });
 
 session.check({ permission: "report:read", resource: report }); // a decision: ALLOWED
 session.check({ permission: "report:publish", resource: report }); // refused: no `approved`
+
+const shown = session.project({ permission: "report:read", resource: report }, row);
+if (shown.kind === "projection") console.log(shown.projected);
 
 const explained = session.explain({ permission: "report:read", resource: report });
 if (explained.kind === "decision") {
