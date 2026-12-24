@@ -547,6 +547,31 @@ explains how to give Rolebook its own connection and reconcile existing access.
 The major-version requirement and all other release rules still apply. Publication
 requires separate approval.
 
+### Security fix exception for the December 2026 audit release
+
+On 24 December 2026, the release owner approved shipping the security fixes below without a major
+version, although each can change results or need a database privilege on upgrade.
+
+- `@rolebook/decision-service` 1.0.2. The Sharing authority providers answer `unavailable` for a
+  tenant with a team graph and need `SELECT` on `<prefix>_group_graph`
+  (`rolebook_control_group_graph` by default). The listener refuses pipelined requests past a
+  quarter of `maxInFlight` (between 2 and 8) on one connection and closes that connection, and
+  closes a connection whose client does not read an answer within `requestDeadlineMs`. TLS files
+  named in the environment keep the configuration module's `ca` and client-certificate requirement,
+  and requiring certificates without a CA from either place is a startup error.
+- `@rolebook/sharing-sqlite` 2.0.3, `@rolebook/sharing-postgres` 1.4.0 and `@rolebook/teams` 1.3.0.
+  Tenant, team and subject IDs are compared as exact text on `citext`, case-insensitive collations
+  and SQLite `COLLATE NOCASE`, so a row stored in another case no longer matches. On PostgreSQL,
+  nested teams and governance attachments with a `groupGraph` need a table-level lock privilege on
+  the team membership table and on the governance direct table, and refuse executor wrappers that
+  run a query after `BEGIN`.
+
+A major version would keep these fixes from applications on the current release lines. The release
+notes list what to check before upgrading.
+
+The exception covers only these changes. All other release rules still apply. Publication
+requires separate approval.
+
 ## Verify release content
 
 Keep the installation table in [the installation guide](site/installation.mdx) in sync with
