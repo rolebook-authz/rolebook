@@ -102,7 +102,7 @@ The [query testkit](/docs/query-testkit) also works with Core 1.0.0.
 
 | Package | Version | Entry points | Peer dependencies |
 | --- | --- | --- | --- |
-| `@rolebook/core` | 1.2.0 | `@rolebook/core`, `/authoring`, `/query-analysis`, `/middleware/hono`, `/middleware/express`, `/middleware/fastify` | All optional, each only for its own middleware: `hono` `>=4.12.34 <5`, `express` `>=5.1.0 <6`, `fastify` `>=5.0.0 <6` |
+| `@rolebook/core` | 1.2.0 | `@rolebook/core`, `/authoring`, `/query-analysis`, `/middleware/hono`, `/middleware/express`, `/middleware/fastify` | All optional, each only for its own middleware: `hono` `>=4.12.34 <5 \|\| >=5.0.3 <6` (Hono 5 from 1.3.0), `express` `>=5.1.0 <6`, `fastify` `>=5.0.0 <6` |
 | `@rolebook/query-postgres` | 1.0.0 | `@rolebook/query-postgres` | `@rolebook/core` `^1.1.0`, `pg` `^8.23.1` |
 | `@rolebook/query-testkit` | 1.0.0 | `@rolebook/query-testkit` | `@rolebook/core` `^1.0.0` |
 | `@rolebook/sharing` | 2.0.2 | `@rolebook/sharing`, `/agent-runs` (from 2.1.0), `/checkpoints` | `@rolebook/core` `^1.0.0` |
@@ -115,7 +115,7 @@ The [query testkit](/docs/query-testkit) also works with Core 1.0.0.
 | `@rolebook/sharing-workos` | 1.2.0 | `@rolebook/sharing-workos`, `/postgres`, `/sqlite` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`, `@workos-inc/node` `>=11.0.0 <13`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` (see [SQLite compatibility](#sqlite-compatibility)), each optional (only for its projection kit) |
 | `@rolebook/sharing-testkit` | 1.2.0 | `@rolebook/sharing-testkit` | `@rolebook/sharing` `^1.1.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0` |
 | `@rolebook/http` | 1.2.0 | `@rolebook/http`, `/webhooks`, `@rolebook/http/openapi.json` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0` |
-| `@rolebook/server` | 1.2.0 | `@rolebook/server`, `/webhooks`, `/hono`, `/next`, `/core` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`; `hono` `>=4.12.34 <5`, optional (only for `/hono`) |
+| `@rolebook/server` | 1.2.0 | `@rolebook/server`, `/webhooks`, `/hono`, `/next`, `/core` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`; `hono` `>=4.12.34 <5 \|\| >=5.0.3 <6` (Hono 5 from 1.3.0), optional (only for `/hono`) |
 | `@rolebook/client` | 1.2.0 | `@rolebook/client` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0` |
 | `@rolebook/react` | 1.2.0 | `@rolebook/react`, `/core`, `/admin` | `@rolebook/client` `^1.0.0`, `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `react` `>=18.3.0 <20` |
 | `@rolebook/cli` | 1.3.1 | `@rolebook/cli` (`rolebook` binary) | `@rolebook/core` `^1.0.0`, `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`; optional, each only for the commands that use it: `@rolebook/sharing-postgres` `^1.2.0`, `@rolebook/sharing-sqlite` (see [SQLite compatibility](#sqlite-compatibility)), `@rolebook/guardrails` `^1.0.0`, `@rolebook/migrate` `^1.0.0` |

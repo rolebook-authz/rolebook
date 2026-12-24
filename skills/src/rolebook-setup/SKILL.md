@@ -18,7 +18,7 @@ Add Rolebook to a Next.js or Hono app: a policy file, a session-to-binding loade
 3. If it depends on `hono`, follow `references/hono.md`.
 4. If it depends on both, ask which server code to protect.
 5. If it depends on neither, or there is no `tsconfig.json`, stop. Say that this skill supports TypeScript apps on Next.js or Hono.
-6. For Hono, the installed `hono` version must satisfy `>=4.12.34 <5` (Rolebook's peer range). If it does not, stop as in Before you start step 2.
+6. For Hono, the installed `hono` version must satisfy `>=4.12.34 <5 || >=5.0.3 <6` (Rolebook's peer range). Hono 5 also needs `@rolebook/core` 1.3.0 or later. If either does not hold, stop as in Before you start step 2.
 
 ## Agree the model with the user
 

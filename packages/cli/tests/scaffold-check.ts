@@ -17,7 +17,7 @@ import { dirname, join, resolve } from "node:path";
 const REPO = resolve(import.meta.dir, "../../..");
 const STORE = join(REPO, "node_modules/.bun");
 
-/** The third-party packages the recipes import, found in Bun's isolated store. */
+/** The third-party packages the recipes import, from the root install or Bun's isolated store. */
 const THIRD_PARTY = [
 	"pg",
 	"@types/pg",
@@ -34,7 +34,10 @@ const THIRD_PARTY = [
 	"hono",
 ];
 
-function storePath(name: string): string {
+function installedPath(name: string): string {
+	// The store can hold several versions of a package, so prefer the one the root depends on.
+	const direct = join(REPO, "node_modules", name);
+	if (existsSync(direct)) return direct;
 	const prefix = `${name.replace("/", "+")}@`;
 	const entries = readdirSync(STORE)
 		.filter((entry) => entry.startsWith(prefix))
@@ -60,7 +63,7 @@ export function linkBuiltPackages(dir: string): void {
 		const { name } = JSON.parse(readFileSync(path, "utf8")) as { name: string };
 		if (name.startsWith("@rolebook/")) link(nodeModules, name, join(REPO, "packages", entry));
 	}
-	for (const name of THIRD_PARTY) link(nodeModules, name, storePath(name));
+	for (const name of THIRD_PARTY) link(nodeModules, name, installedPath(name));
 }
 
 export function writeFiles(dir: string, files: readonly { path: string; contents: string }[]) {

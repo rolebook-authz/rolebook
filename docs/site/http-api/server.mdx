@@ -90,7 +90,8 @@ The bodies are listed under [Inspection](/docs/http-api/http#inspection).
 The constructor throws a `TypeError` for a missing `sharing` or `getContext`, a `basePath` that is not `""` or a
 path starting with `/` and not ending with one, a `maxBodyBytes` outside 1 to 1,048,576, or an invalid origin.
 
-`import { ... } from "@rolebook/server"`, `"@rolebook/server/hono"` (needs `hono` `>=4.12.34 <5`), and
+`import { ... } from "@rolebook/server"`, `"@rolebook/server/hono"` (needs `hono`
+`>=4.12.34 <5 || >=5.0.3 <6`; Hono 5 needs `@rolebook/server` and `@rolebook/core` 1.3.0 or later), and
 `"@rolebook/server/next"`. Signatures are checked against the built declarations.
 
 ## @rolebook/server
@@ -168,7 +169,13 @@ interface TenantAdminHandlerOptions<TResources extends SharingResourceConfigurat
 admitted actor acts through when deciding approvals. `guardrails.approvals.list` checks its filter
 before the queue sees it: a `status` that is not an approval status, a `subject` that is not a
 `{ type, id }` reference, an empty `policyId`, or a `limit` outside 1 to 100 answers `400`
-`INVALID_REQUEST`.
+`INVALID_REQUEST`. `governance.listRequests` checks its `cursor`, `limit`, `status` and `resource`
+the same way.
+
+A failure past those checks is never the caller's fault: an error from your queue or from Sharing,
+including the `TypeError` of a failed `fetch` or of a result JSON cannot carry (a `BigInt`), answers
+`500` `INTERNAL` and is reported to `onInternalError`. A decision can already be stored when its
+answer fails, so read the queue again before repeating it.
 
 ### `TenantAdminApprovals`
 

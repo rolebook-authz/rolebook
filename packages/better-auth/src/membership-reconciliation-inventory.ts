@@ -98,6 +98,16 @@ function requireSupportedInvitation(row: Row): asserts row is Row & { invitation
 
 const canonicalUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+// Compares a native `resource_id` with one bound resource. A uuid column is compared as uuid: cast
+// to text it cannot use the key's index, and reads (under SERIALIZABLE, locks) the whole tenant.
+// Only a canonical id is the same value either way, so any other is refused first.
+function nativeResource(f: PlannedFamily, resourceId: string, alias = ""): string {
+	const column = `${alias && `${alias}.`}resource_id`;
+	if (f.storage.resourceSqlType !== "uuid") return `CAST(${column} AS text)=?`;
+	requireFact(canonicalUuid.test(resourceId));
+	return `${column}=CAST(? AS pg_catalog.uuid)`;
+}
+
 // Cast only the outer key. The inner relation must remain searchable by its
 // native composite index, including families with just one UUID column.
 function probeNative(f: PlannedFamily, alias: string) {
@@ -419,11 +429,14 @@ export async function actionEvidence(
 ) {
 	const { q, rec } = s;
 	const key = row ? [row.resourceId, row.nativeKey] : [];
+	// Under SERIALIZABLE a read of other resources' rows would conflict with every writer of the
+	// tenant, so one action's proof reads its own resource only.
+	const sameResource = row ? " AND resource_id=?" : "";
 	const only = (alias = "") =>
 		row ? ` AND ${alias && `${alias}.`}resource_id=? AND ${alias && `${alias}.`}native_key=?` : "";
 	const native = (alias = "") =>
 		row
-			? ` AND CAST(${alias && `${alias}.`}resource_id AS text)=? AND ${alias && `${alias}.`}idempotency_key=?`
+			? ` AND ${nativeResource(f, row.resourceId, alias)} AND ${alias && `${alias}.`}idempotency_key=?`
 			: "";
 	const a = f.sharing;
 	const audit = table(a.audit);
@@ -587,7 +600,7 @@ export async function actionEvidence(
 				`WITH transfers AS MATERIALIZED (
  SELECT resource_id,incarnation,subject_id AS owner_id,expected_revision,CAST(result_revision AS ${int}) AS revision
  FROM ${rec.action} WHERE tenant_id=? AND family=? AND state='committed'
- AND namespace='mutation' AND kind='transferOwnership' AND event_id IS NOT NULL)
+ AND namespace='mutation' AND kind='transferOwnership' AND event_id IS NOT NULL${sameResource})
  SELECT 1 FROM transfers WHERE revision<=expected_revision
  UNION ALL
  SELECT 1 FROM ${rec.action} x WHERE x.tenant_id=? AND x.family=? AND x.state='committed' AND x.event_id IS NULL${only("x")}
@@ -603,7 +616,7 @@ export async function actionEvidence(
  OR (NOT EXISTS (SELECT 1 FROM ${mutation} n WHERE ${probeNative(f, "n")} AND ${receipt})
  AND NOT EXISTS (SELECT 1 FROM ${rec.action} d WHERE d.tenant_id=x.tenant_id AND d.family=x.family AND d.resource_id=x.resource_id
  AND d.incarnation=x.incarnation AND d.expected_revision>=x.expected_revision AND d.namespace='lifecycle:delete' AND d.state='committed'))) LIMIT 1`,
-				[...scoped, ...scoped, ...key],
+				[...scoped, ...key.slice(0, 1), ...scoped, ...key],
 			)
 		).length,
 	);
@@ -705,7 +718,7 @@ export async function invitationEvidence(
 		!(
 			await q(
 				`SELECT 1 FROM ${table(a.invitation)} i
- WHERE i.tenant_id=?${row ? " AND CAST(i.resource_id AS text)=? AND i.invitation_id=?" : ""} AND (i.revoked_at IS NOT NULL OR i.consumed_at IS NOT NULL)
+ WHERE i.tenant_id=?${row ? ` AND ${nativeResource(f, row.resourceId, "i")} AND i.invitation_id=?` : ""} AND (i.revoked_at IS NOT NULL OR i.consumed_at IS NOT NULL)
  AND (i.recipient_email IS NOT NULL OR NOT EXISTS (SELECT 1 FROM ${rec.invitation} x
  JOIN ${table(a.owner)} o ON o.tenant_id=i.tenant_id AND o.resource_id=i.resource_id AND o.incarnation_id=x.incarnation
  JOIN ${table(a.audit)} e ON e.tenant_id=i.tenant_id AND e.resource_id=i.resource_id AND e.event_id=x.settlement

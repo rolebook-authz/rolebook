@@ -35,8 +35,12 @@ type Matrix = {
 	readonly npmVersionFloor: string;
 	readonly typesNode: string;
 	readonly externalPeers: Readonly<Record<string, string>>;
+	/** Further versions of an external peer to check beside its pin, such as the ends of its range. */
+	readonly externalPeerVariants?: PeerVariants;
 	readonly exports: Readonly<Record<string, Readonly<Record<string, ExportFixture>>>>;
 };
+
+type PeerVariants = Readonly<Record<string, readonly string[]>>;
 
 type Manifest = {
 	name?: string;
@@ -275,6 +279,26 @@ function renderTemplate(template: string, values: Readonly<Record<string, string
 	return template.replace(/\{\{(\w+)\}\}/g, (_, key: string) => values[key] ?? "");
 }
 
+/**
+ * The external peer versions to install for `names`: every pin, then one set for each variant with
+ * the other peers at their pins. The suffix tells the consumers apart and is empty for the pins.
+ */
+export function peerVersionSets(
+	names: readonly string[],
+	matrix: Pick<Matrix, "externalPeers" | "externalPeerVariants">,
+): { readonly suffix: string; readonly versions: Readonly<Record<string, string>> }[] {
+	const pins = Object.fromEntries(names.map((name) => [name, matrix.externalPeers[name] ?? ""]));
+	return [
+		{ suffix: "", versions: pins },
+		...names.flatMap((name) =>
+			(matrix.externalPeerVariants?.[name] ?? []).map((version) => ({
+				suffix: `-${version}`,
+				versions: { ...pins, [name]: version },
+			})),
+		),
+	];
+}
+
 type ConsumerFile = {
 	name: string;
 	contents: string;
@@ -430,6 +454,17 @@ export function peerWarningFailures(label: string, output: string): string[] {
 		.map((line) => `${label}: npm install reported a peer problem: ${line.trim()}`);
 }
 
+/** Checks that `npm install` stopped on a peer conflict; `output` is undefined when it succeeded. */
+export function refusedInstallFailures(
+	label: string,
+	peer: string,
+	output: string | undefined,
+): string[] {
+	if (output === undefined) return [`${label}: npm installed an unsupported ${peer}`];
+	if (/^npm (?:error|ERR!) code ERESOLVE$/m.test(output) && output.includes(`${peer}@`)) return [];
+	return [`${label}: npm install did not end in ERESOLVE for ${peer}\n${output}`];
+}
+
 type InstalledNode = { readonly version?: string; readonly resolved?: string };
 
 /**
@@ -437,12 +472,17 @@ type InstalledNode = { readonly version?: string; readonly resolved?: string };
  * (`node_modules/.package-lock.json`): every `@rolebook/*` copy resolved from a
  * packed tarball rather than the registry, each is installed once, the unrelated unscoped `rolebook`
  * is not installed at all, every `required` package is at
- * the top level, and no `absent` package is anywhere in the tree.
+ * the top level, each package in `versions` is there at that version, and no `absent` package is
+ * anywhere in the tree.
  */
 export function recipeTreeFailures(
 	label: string,
 	packages: Readonly<Record<string, InstalledNode>>,
-	expected: { readonly required: readonly string[]; readonly absent: readonly string[] },
+	expected: {
+		readonly required: readonly string[];
+		readonly absent: readonly string[];
+		readonly versions?: Readonly<Record<string, string>>;
+	},
 ): string[] {
 	const failures: string[] = [];
 	const copies = new Map<string, string[]>();
@@ -464,6 +504,11 @@ export function recipeTreeFailures(
 	for (const name of expected.required)
 		if (!packages[`node_modules/${name}`])
 			failures.push(`${label}: ${name} is not installed at the top level`);
+	for (const [name, version] of Object.entries(expected.versions ?? {})) {
+		const installed = packages[`node_modules/${name}`]?.version;
+		if (installed !== version)
+			failures.push(`${label}: ${name} is ${installed ?? "not installed"}, expected ${version}`);
+	}
 	for (const name of expected.absent)
 		for (const path of copies.get(name) ?? [])
 			failures.push(`${label}: ${name} was installed at ${path}; the recipe must not pull it in`);
@@ -481,7 +526,10 @@ export type NormalPeerRecipe = {
 	readonly trigger: string;
 	/** The application's direct dependencies from this checkout, as the docs advertise them. */
 	readonly packages: readonly string[];
-	/** Pinned registry packages (`externalPeers`) the application installs beside them. */
+	/**
+	 * Registry packages the application installs beside them, at their pin (`externalPeers`). The
+	 * recipe runs again for each of their variants (`externalPeerVariants`).
+	 */
 	readonly externals: readonly string[];
 	/** Matrix entry fixtures that must typecheck. */
 	readonly entries: readonly EntryRef[];
@@ -489,6 +537,8 @@ export type NormalPeerRecipe = {
 	readonly fixtures: readonly string[];
 	/** Matrix entry fixtures that must fail with `text`, proving the check sees a missing peer. */
 	readonly control?: { readonly entries: readonly EntryRef[]; readonly text: string };
+	/** A version of one external that npm must refuse with `ERESOLVE`, proving it reads the range. */
+	readonly refused?: { readonly peer: string; readonly version: string };
 	readonly compilerOptions?: Readonly<Record<string, unknown>>;
 	/** Packages that must not be anywhere in the installed tree. */
 	readonly absent: readonly string[];
@@ -572,6 +622,33 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 			"@rolebook/teams",
 			...UI_PACKAGES,
 		],
+	},
+	{
+		// npm never installs an optional peer by itself, so the application lists hono directly.
+		label: "recipe-core-hono",
+		trigger: "@rolebook/core",
+		packages: ["@rolebook/core"],
+		externals: ["hono"],
+		entries: [["@rolebook/core", "./middleware/hono"]],
+		fixtures: [],
+		// Hono 5 is supported from 5.0.3.
+		refused: { peer: "hono", version: "5.0.2" },
+		absent: [
+			"@rolebook/query-postgres",
+			"@rolebook/sharing",
+			"@rolebook/guardrails",
+			"@rolebook/teams",
+			...UI_PACKAGES,
+		],
+	},
+	{
+		label: "recipe-server-hono",
+		trigger: "@rolebook/server",
+		packages: ["@rolebook/core", "@rolebook/sharing", "@rolebook/server"],
+		externals: ["hono"],
+		entries: [["@rolebook/server", "./hono"]],
+		fixtures: [],
+		absent: ["@rolebook/query-postgres", "@rolebook/guardrails", "@rolebook/teams", ...UI_PACKAGES],
 	},
 	{
 		label: "recipe-query-postgres",
@@ -675,7 +752,9 @@ export async function verifyPackageConsumers(options: {
 		// Check the same Core version that the disposable consumer tarball will contain.
 		if (candidate && core) core.manifest.version = candidate;
 		if (!skipped) {
-			failures.push(...peerRangeFailures(selected, matrix.externalPeers));
+			failures.push(
+				...peerRangeFailures(selected, matrix.externalPeers, matrix.externalPeerVariants),
+			);
 			failures.push(...dependencyRangeFailures(packages, selected));
 			if (failures.length > 0) throw new Error(failures.join("\n"));
 		}
@@ -890,7 +969,6 @@ export async function verifyPackageConsumers(options: {
 		}
 		for (const [key, group] of peerGroups) {
 			const extra: Record<string, string> = {};
-			for (const peer of key.split("+")) extra[peer] = matrix.externalPeers[peer] ?? "";
 			const withTypes = [...group];
 			const compilerOptions: Record<string, unknown> = {};
 			if (key.includes("better-auth")) {
@@ -924,14 +1002,16 @@ export async function verifyPackageConsumers(options: {
 					optionalPeers: [],
 				});
 			}
-			await installAndCheck(
-				`peers-${key.replaceAll("@", "").replaceAll("/", "-")}`,
-				closureNames,
-				{ ...peers, ...extra },
-				withTypes,
-				false,
-				Object.keys(compilerOptions).length > 0 ? compilerOptions : undefined,
-			);
+			for (const { suffix, versions } of peerVersionSets(key.split("+"), matrix)) {
+				await installAndCheck(
+					`peers-${key.replaceAll("@", "").replaceAll("/", "-")}${suffix}`,
+					closureNames,
+					{ ...peers, ...versions, ...extra },
+					withTypes,
+					false,
+					Object.keys(compilerOptions).length > 0 ? compilerOptions : undefined,
+				);
+			}
 		}
 		if (selected.some((pkg) => pkg.name === "@rolebook/client")) {
 			const clientOnly = files.filter((file) => file.name.includes("rolebook-client"));
@@ -1003,54 +1083,71 @@ export async function verifyPackageConsumers(options: {
 					.filter((pkg) => !direct.has(pkg.name))
 					.map((pkg) => [pkg.name, `file:${pkg.tarball}`]),
 			);
-			const extra: Record<string, string> = { "@types/node": matrix.typesNode };
-			for (const name of recipe.externals) extra[name] = matrix.externalPeers[name] ?? "";
-			const { consumer, output } = await install(
-				recipe.label,
-				recipe.packages,
-				extra,
-				"normal",
-				overrides,
-			);
-			failures.push(...peerWarningFailures(recipe.label, output));
-			const listed = spawn("npm", ["ls", "--all"], consumer);
-			exitCodes[`${recipe.label}:npm-ls`] = listed.exitCode;
-			if (listed.exitCode !== 0)
-				failures.push(`${recipe.label}: npm ls --all failed\n${listed.stdout}\n${listed.stderr}`);
-			const hidden = join(consumer, "node_modules/.package-lock.json");
-			if (!existsSync(hidden)) failures.push(`${recipe.label}: npm wrote no hidden lockfile`);
-			else
-				failures.push(
-					...recipeTreeFailures(
-						recipe.label,
-						readJson<{ packages?: Record<string, InstalledNode> }>(hidden).packages ?? {},
-						{ required: recipe.packages, absent: recipe.absent },
-					),
+			for (const { suffix, versions } of peerVersionSets(recipe.externals, matrix)) {
+				const label = `${recipe.label}${suffix}`;
+				const { consumer, output } = await install(
+					label,
+					recipe.packages,
+					{ "@types/node": matrix.typesNode, ...versions },
+					"normal",
+					overrides,
 				);
-			check(
-				recipe.label,
-				consumer,
-				[
-					...entryFixtures(recipe.entries),
-					...recipe.fixtures.map((name) => ({
-						name,
-						contents: readFileSync(join(fixtureRoot, name), "utf8"),
-						profile: "server" as const,
-						json: false,
-					})),
-				],
-				false,
-				recipe.compilerOptions,
-			);
-			if (recipe.control)
+				failures.push(...peerWarningFailures(label, output));
+				const listed = spawn("npm", ["ls", "--all"], consumer);
+				exitCodes[`${label}:npm-ls`] = listed.exitCode;
+				if (listed.exitCode !== 0)
+					failures.push(`${label}: npm ls --all failed\n${listed.stdout}\n${listed.stderr}`);
+				const hidden = join(consumer, "node_modules/.package-lock.json");
+				if (!existsSync(hidden)) failures.push(`${label}: npm wrote no hidden lockfile`);
+				else {
+					const tree =
+						readJson<{ packages?: Record<string, InstalledNode> }>(hidden).packages ?? {};
+					failures.push(
+						...recipeTreeFailures(label, tree, {
+							required: recipe.packages,
+							absent: recipe.absent,
+							versions,
+						}),
+					);
+				}
 				check(
-					`${recipe.label}-control`,
+					label,
 					consumer,
-					entryFixtures(recipe.control.entries),
-					true,
+					[
+						...entryFixtures(recipe.entries),
+						...recipe.fixtures.map((name) => ({
+							name,
+							contents: readFileSync(join(fixtureRoot, name), "utf8"),
+							profile: "server" as const,
+							json: false,
+						})),
+					],
+					false,
 					recipe.compilerOptions,
-					recipe.control.text,
 				);
+				if (recipe.control)
+					check(
+						`${label}-control`,
+						consumer,
+						entryFixtures(recipe.control.entries),
+						true,
+						recipe.compilerOptions,
+						recipe.control.text,
+					);
+			}
+			if (recipe.refused) {
+				const { peer, version } = recipe.refused;
+				const label = `${recipe.label}-${version}-refused`;
+				let refusal: string | undefined;
+				try {
+					const dependencies = { "@types/node": matrix.typesNode, [peer]: version };
+					await install(label, recipe.packages, dependencies, "normal", overrides);
+				} catch (error) {
+					refusal = String(error);
+				}
+				exitCodes[`${label}:npm-install`] = refusal === undefined ? 0 : 1;
+				failures.push(...refusedInstallFailures(label, peer, refusal));
+			}
 		}
 		if (failures.length > 0) throw new Error(failures.join("\n"));
 		const result: PackageConsumerResult = {
@@ -1127,15 +1224,18 @@ export function dependencyRangeFailures(
 export function peerRangeFailures(
 	packages: readonly PackageInfo[],
 	externalPeers: Readonly<Record<string, string>>,
+	externalPeerVariants: PeerVariants = {},
 ): string[] {
 	const versions = new Map(packages.map((pkg) => [pkg.name, pkg.manifest.version ?? ""]));
 	const failures: string[] = [];
 	for (const pkg of packages) {
 		for (const [dep, range] of Object.entries(pkg.manifest.peerDependencies ?? {})) {
 			if (range.startsWith("workspace:") || range.startsWith("file:")) continue;
-			const version = versions.get(dep) ?? externalPeers[dep];
-			if (!version || !satisfies(version, range, { includePrerelease: true })) {
-				if (!version) continue;
+			const local = versions.get(dep);
+			const checked =
+				local === undefined ? [externalPeers[dep], ...(externalPeerVariants[dep] ?? [])] : [local];
+			for (const version of checked) {
+				if (!version || satisfies(version, range, { includePrerelease: true })) continue;
 				failures.push(`${pkg.name} peer ${dep} ${range} excludes ${version}`);
 			}
 		}

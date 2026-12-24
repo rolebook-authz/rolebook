@@ -15,13 +15,14 @@ authoritative `getSession` and `getActiveMember` APIs, adds zero Rolebook tables
 driver or Drizzle-version change for Core-only usage.
 
 <Callout title="Two generated-template details to know upfront">
-  - **Hono 5 and optional peers:** `create-better-t-stack@3.49.7` installs `hono` `^5.0.3` and
-    `drizzle-orm` `1.0.0-rc.6`. `@rolebook/core` declares optional peer `hono` `>=4.12.34 <5` (for
-    `/middleware/hono`) and `@rolebook/better-auth` declares optional peer `drizzle-orm` `^0.45.2`
-    (for `/drizzle` Sharing). This recipe imports neither optional subpath: it passes `c.req.raw`
-    directly to `getBinding()` and `authorizer.bind(input)` and installs with `bun add`. If you use
-    `npm install`, npm stops with `ERESOLVE` on those unused optional peers unless you pass
-    `--legacy-peer-deps`.
+  - **Drizzle 1.0, Hono 5 and optional peers:** `create-better-t-stack@3.49.7` installs `hono`
+    `^5.0.3` and `drizzle-orm` `1.0.0-rc.6`. `@rolebook/better-auth` declares optional peer
+    `drizzle-orm` `^0.45.2` (for `/drizzle` Sharing), which excludes that release candidate. This
+    recipe does not import that subpath and installs with `bun add`. If you use `npm install`, npm
+    stops with `ERESOLVE` on the unused `drizzle-orm` peer unless you pass `--legacy-peer-deps`. Hono
+    5 causes the same error only with `@rolebook/core` or `@rolebook/server` 1.2.0 or earlier; 1.3.0
+    and later accept it. The recipe passes `c.req.raw` directly to `getBinding()` and
+    `authorizer.bind(input)`, so it does not need `/middleware/hono`.
   - **Core-only on Neon HTTP vs Sharing upgrade:** Better-T-Stack's Neon template uses
     `drizzle-orm/neon-http` (`@neondatabase/serverless`) and `drizzle-orm` `1.0.0-rc.6`, which works
     for Core-only usage without changing the driver (swap `sqliteTable` for `pgTable` in step 3).
@@ -52,7 +53,8 @@ bun add @rolebook/core @rolebook/better-auth
 ```
 
 (On npm with a flat manifest matching the generated versions, `npm install` fails with `ERESOLVE`
-on the unused optional `drizzle-orm` and `hono` peers unless `--legacy-peer-deps` is passed.)
+on the unused optional `drizzle-orm` peer unless `--legacy-peer-deps` is passed. With
+`@rolebook/core` or `@rolebook/server` 1.2.0 or earlier, it fails on the `hono` peer too.)
 
 ## 2. Enable Better Auth's `organization()` plugin
 

@@ -7,6 +7,7 @@
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,6 +56,23 @@ const LEDGER = { deployment: "rb_deployment", families: "rb_family", bindings: "
 const runtimeUrl = process.env.ROLEBOOK_POSTGRES_LEGACY_ROLE_URL;
 const runtimeName = "rolebook_legacy_writer";
 const SEARCH_PATH = "-c search_path=auth,pg_catalog";
+/** Inspection that admits every caller and keeps no record. */
+const INSPECTION = {
+	audit: { async append() {} },
+	limiter: {
+		async acquire() {
+			return { allowed: true as const, release() {} };
+		},
+	},
+};
+/** The whole body of a Sharing request that lost to concurrent writers on every attempt. */
+const CONTENDED = {
+	error: {
+		code: "HIERARCHY_UNAVAILABLE",
+		message: "Hierarchy unavailable",
+		reason: "serialization_conflict",
+	},
+};
 
 /** Better Auth's user fields the kits read: the account incarnation and the eligibility flag. */
 const USER_FIELDS = {
@@ -94,6 +112,23 @@ const common = (seed: number) => ({
 	deploymentId: "deployment-p1",
 });
 
+interface Client {
+	query(...args: unknown[]): unknown;
+}
+
+interface Deployment {
+	readonly engine: Engine;
+	readonly handler: (request: Request) => Promise<Response>;
+	readonly ownerId: string;
+	readonly memberId: string;
+	readonly owner: Agent;
+	readonly members: ReturnType<typeof getRolebookMembership>;
+	/** The same deployment on a pool of its own, as in another process. */
+	replica(): Promise<ReturnType<typeof getRolebookMembership>>;
+	/** Create a document the owner owns. */
+	document(id: string): Promise<void>;
+}
+
 /** One engine: an empty database, its query function, the kit. */
 interface Engine {
 	readonly dialect: Dialect;
@@ -104,6 +139,7 @@ interface Engine {
 		activation?: string,
 		database?: unknown,
 		lifecycle?: RolebookLifecycleHooks,
+		inspection?: boolean,
 	): Promise<AnyBetterAuthSharingKit>;
 	close(): Promise<void>;
 }
@@ -177,7 +213,9 @@ async function sqliteEngine(withIncarnation = true): Promise<Engine> {
 	};
 }
 
-async function postgresEngine(): Promise<Engine & { readonly url: string }> {
+async function postgresEngine(
+	resourceSqlType: "text" | "uuid" = "text",
+): Promise<Engine & { readonly url: string }> {
 	const { createScratchDatabase } = await import("./pg-setup.js");
 	const scratch = await createScratchDatabase(`p1e2e_${crypto.randomUUID().replaceAll("-", "")}`);
 	// Better Auth shares this single checkout with admission, reads, pages and writes.
@@ -208,6 +246,7 @@ async function postgresEngine(): Promise<Engine & { readonly url: string }> {
 				...sqliteDescriptor(),
 				table: ["app", "documents"] as const,
 				resourceColumns: ["id", "tenant_id", "version"],
+				resourceSqlType,
 			},
 		},
 		ledger: { ...LEDGER, schema: "ledger" },
@@ -220,13 +259,16 @@ async function postgresEngine(): Promise<Engine & { readonly url: string }> {
 		url: scratch.url,
 		database: pool,
 		query,
-		async kit(mode, activation, database = pool, lifecycle) {
+		async kit(mode, activation, database = pool, lifecycle, inspection = false) {
 			const pin = {
 				...(lifecycle ? { lifecycle } : {}),
 				...(runtimeUrl ? { runtimeRole: runtimeName } : {}),
 				...(activation === undefined ? {} : { activation }),
 			};
-			const given = optionsOf(mode, database as pg.Pool);
+			const given = {
+				...optionsOf(mode, database as pg.Pool),
+				...(inspection ? { inspection: INSPECTION } : {}),
+			};
 			const kit =
 				mode === "single"
 					? await createPostgresBetterAuthSharing({
@@ -336,7 +378,7 @@ async function settled<T>(promise: Promise<T>): Promise<{ value?: T; error?: unk
 
 const ENGINES: readonly [Dialect, () => Promise<Engine>, boolean][] = [
 	["sqlite", sqliteEngine, false],
-	["postgres", postgresEngine, POSTGRES_URL === undefined],
+	["postgres", () => postgresEngine(), POSTGRES_URL === undefined],
 ];
 
 function start(
@@ -1028,3 +1070,355 @@ test("single without a configured account incarnation cannot prove a replacement
 		await engine.close();
 	}
 });
+
+for (const mode of ["single", "membership-table"] as const)
+	describe.skipIf(POSTGRES_URL === undefined)(`Activated kit under contention: ${mode}`, () => {
+		/** An activated kit and its Better Auth instance on their own pool of 24 connections. */
+		async function deployment(
+			run: (d: Deployment) => Promise<void>,
+			on?: (client: Client) => void,
+			resourceSqlType: "text" | "uuid" = "text",
+			inspection = false,
+		) {
+			const engine = await postgresEngine(resourceSqlType);
+			const kits: AnyBetterAuthSharingKit[] = [];
+			const pools: pg.Pool[] = [];
+			const poolOf = (max: number) => {
+				const pool = new pg.Pool({ connectionString: engine.url, max, options: SEARCH_PATH });
+				// Dropping the database ends idle connections (57P01), which is no failure of a test.
+				pool.on("error", () => {});
+				pools.push(pool);
+				return pool;
+			};
+			const pool = poolOf(24);
+			if (on) pool.on("connect", (client) => on(client as unknown as Client));
+			try {
+				await applicationTables(engine);
+				if (resourceSqlType === "uuid")
+					await engine.query("ALTER TABLE app.documents ALTER COLUMN id TYPE uuid USING id::uuid");
+				const bootstrap = await engine.kit(mode);
+				kits.push(bootstrap);
+				const admin = start(engine, bootstrap, mode);
+				await (await getMigrations(admin.options as never)).runMigrations();
+				const owner = await signUp(engine, admin.handler, mode, "owner");
+				const member = await signUp(engine, admin.handler, mode, "member");
+				await getRolebookMigrations(admin).apply();
+				await grantRuntimeAccess(engine);
+				const activated = await getRolebookMembership(admin).activate({ operationId: "activate" });
+				if (activated.status === "refused") throw new Error(activated.reason);
+				const lifecycle: RolebookLifecycleHooks = {
+					async verify(ctx) {
+						return {
+							actor: owner.id,
+							actorGeneration: 1n,
+							proof: "holdId" in ctx ? ctx.holdId : ctx.operationId,
+							verified: true,
+							independentIdentity: true,
+							authorityComplete: true,
+							targetAliases: [],
+							authoritySources: [],
+							ownershipResolved: true,
+							sessionsInvalidated: true,
+							...("reason" in ctx ? { approvedReason: ctx.reason } : {}),
+						};
+					},
+					async invalidateSessions() {},
+				};
+				const deploy = async (own: pg.Pool) => {
+					const kit = await engine.kit(mode, activated.activation, own, lifecycle, inspection);
+					kits.push(kit);
+					return { kit, auth: start(engine, kit, mode, own) };
+				};
+				const { kit, auth } = await deploy(pool);
+				await run({
+					handler: auth.handler,
+					engine,
+					ownerId: owner.id,
+					memberId: member.id,
+					owner: reconnect(auth.handler, owner.agent),
+					members: getRolebookMembership(auth),
+					replica: async () => getRolebookMembership((await deploy(poolOf(6))).auth),
+					async document(id) {
+						await engine.query(
+							"INSERT INTO app.documents(tenant_id, id, version) VALUES (?, ?, '1')",
+							[TENANT, id],
+						);
+						const actor = { type: "user", id: owner.id };
+						const { document } = kit.adapters as Record<
+							string,
+							{ initializeResource(input: object): Promise<string> }
+						>;
+						expect(
+							await document?.initializeResource({
+								tenantId: TENANT,
+								resourceId: id,
+								actor,
+								owner: actor,
+								occurredAt: new Date(),
+							}),
+						).toBe("applied");
+					},
+				});
+			} finally {
+				for (const kit of kits) await kit.close();
+				for (const each of pools) await each.end();
+				await engine.close();
+			}
+		}
+
+		test("24 first admissions started together in one tenant all succeed", () =>
+			deployment(async (d) => {
+				const ids: string[] = [];
+				for (let i = 0; i < 24; i += 1)
+					ids.push((await signUp(d.engine, d.handler, mode, `new${i}`)).id);
+				const answers = await Promise.all(
+					ids.map((subjectId) =>
+						d.members.admitFirst({ tenantId: TENANT, subjectId }).catch((error: unknown) => error),
+					),
+				);
+				expect(answers).toEqual(ids.map(() => ({ status: "admitted" })));
+			}));
+
+		test("24 first admissions in one tenant from four separate pools all succeed", () =>
+			deployment(async (d) => {
+				const ids: string[] = [];
+				for (let i = 0; i < 24; i += 1)
+					ids.push((await signUp(d.engine, d.handler, mode, `far${i}`)).id);
+				const replicas = [d.members];
+				while (replicas.length < 4) replicas.push(await d.replica());
+				const answers = await Promise.all(
+					ids.map((subjectId, i) =>
+						replicas[i % 4]
+							?.admitFirst({ tenantId: TENANT, subjectId })
+							.catch((error: unknown) => error),
+					),
+				);
+				expect(answers).toEqual(ids.map(() => ({ status: "admitted" })));
+			}));
+
+		test("20 suspensions apply while four loops provision the same tenant", () =>
+			deployment(async (d) => {
+				let done = false;
+				const provisioned = new Set<unknown>();
+				const loops = Array.from({ length: 4 }, async () => {
+					while (!done) {
+						const answer: unknown = await d.members
+							.admitFirst({ tenantId: TENANT, subjectId: d.ownerId })
+							.catch((error: unknown) => error);
+						provisioned.add((answer as { readonly status?: unknown }).status ?? answer);
+					}
+				});
+				const answers: unknown[] = [];
+				try {
+					for (let i = 0; i < 20; i += 1)
+						answers.push(
+							await d.members
+								.suspend({
+									tenantId: TENANT,
+									subjectId: d.memberId,
+									operationId: `suspend-${i}`,
+									holdId: `hold-${i}`,
+									reason: "review",
+								})
+								.catch((error: unknown) => error),
+						);
+				} finally {
+					done = true;
+					await Promise.all(loops);
+				}
+				expect(answers).toEqual(Array.from({ length: 20 }, () => ({ status: "suspended" })));
+				expect([...provisioned]).toEqual(["already_admitted"]);
+			}));
+
+		test("grants on different UUID documents of one tenant apply 4 and 6 at a time, resending on the typed 503", () =>
+			deployment(
+				async (d) => {
+					for (const parallel of [4, 6]) {
+						const ids = Array.from({ length: 18 }, () => crypto.randomUUID());
+						for (const id of ids) await d.document(id);
+						/** Every answer of one grant, sent again with its key after the typed 503. */
+						const grant = async (id: string) => {
+							const answers: unknown[] = [];
+							for (let sent = 0; sent <= 3; sent += 1) {
+								const { status, body } = await d.owner.sharing("sharing.execute", {
+									command: {
+										kind: "grantRole",
+										resource: { type: "document", id },
+										subject: { type: "user", id: d.memberId },
+										role: "viewer",
+										idempotencyKey: `grant-${id}`,
+									},
+								});
+								answers.push(status === 200 ? [status, body.code] : [status, body]);
+								if (!Bun.deepEquals([status, body], [503, CONTENDED], true)) break;
+							}
+							return answers;
+						};
+						const queue = [...ids];
+						const grants: unknown[][] = [];
+						await Promise.all(
+							Array.from({ length: parallel }, async () => {
+								for (let id = queue.shift(); id !== undefined; id = queue.shift())
+									grants.push(await grant(id));
+							}),
+						);
+						// Contention may outlast a grant's attempts. Any other answer fails here in full.
+						const applied = [200, "APPLIED"];
+						expect(grants).toEqual(
+							grants.map((answers) => [...answers.slice(1).map(() => [503, CONTENDED]), applied]),
+						);
+						// Each grant applied once, whether or not it was sent again.
+						const once = ids.map((id) => ({ id, n: "1" })).sort((a, b) => (a.id < b.id ? -1 : 1));
+						for (const from of [
+							"auth.document_rolebook_member WHERE subject_id = ?",
+							"auth.document_rolebook_audit WHERE action = 'member.granted' AND subject_id = ?",
+						])
+							expect(
+								await d.engine.query(
+									`SELECT resource_id::text AS id, count(*)::text AS n FROM ${from} AND resource_id::text = ANY(?::text[]) GROUP BY resource_id ORDER BY resource_id`,
+									[d.memberId, ids],
+								),
+							).toEqual(once);
+					}
+				},
+				undefined,
+				"uuid",
+			));
+
+		test("a check or grant that a first admission overtakes fails closed and succeeds when sent again", () => {
+			const outside = AsyncLocalStorage.snapshot();
+			let overtake: "off" | "armed" | "next" = "off";
+			let admit = async (): Promise<unknown> => undefined;
+			return deployment(
+				async (d) => {
+					await d.document("d1");
+					const document = { type: "document", id: "d1" };
+					const requests = {
+						"sharing.authorize": { resource: document, action: "read" },
+						"sharing.execute": {
+							command: {
+								kind: "grantRole",
+								resource: document,
+								subject: { type: "user", id: d.memberId },
+								role: "viewer",
+								idempotencyKey: "overtaken",
+							},
+						},
+					};
+					for (const [operation, body] of Object.entries(requests)) {
+						const { id } = await signUp(d.engine, d.handler, mode, operation.replace(".", "-"));
+						let admission: unknown;
+						admit = async () => {
+							admission = await d.members.admitFirst({ tenantId: TENANT, subjectId: id });
+						};
+						overtake = "armed";
+						const first = await d.owner.sharing(operation, body);
+						expect([operation, overtake]).toEqual([operation, "off"]);
+						expect(admission).toEqual({ status: "admitted" });
+						expect([operation, first.status, first.body]).toEqual([
+							operation,
+							500,
+							{ error: { code: "INTERNAL", message: "Internal error" } },
+						]);
+						const again = await d.owner.sharing(operation, body);
+						expect([again.status, (again.body as { readonly code?: unknown }).code]).toEqual([
+							200,
+							operation === "sharing.authorize" ? "ALLOWED" : "APPLIED",
+						]);
+					}
+				},
+				(client) => {
+					const original = client.query;
+					client.query = (...args) => {
+						const first = args[0] as string | { readonly text?: unknown } | undefined;
+						const text = String(typeof first === "string" ? first : first?.text);
+						// The request has pinned the tenant's counter once its first snapshot commits.
+						if (overtake === "next" && text !== "COMMIT") {
+							overtake = "off";
+							return outside(admit).then(() => original.apply(client, args));
+						}
+						if (overtake === "armed" && text.includes("rblm_rec_tenant_counter")) overtake = "next";
+						return original.apply(client, args);
+					};
+				},
+			);
+		});
+
+		describe("an admission a concurrent writer aborts", () => {
+			let aborts = 0;
+			const abort = (client: Client) => {
+				const original = client.query;
+				client.query = (...args) => {
+					const first = args[0] as string | { readonly text?: unknown } | undefined;
+					const text = typeof first === "string" ? first : first?.text;
+					if (aborts > 0 && typeof text === "string" && text.includes(LEDGER.bindings)) {
+						aborts -= 1;
+						return Promise.reject(Object.assign(new Error("aborted"), { code: "40001" }));
+					}
+					return original.apply(client, args);
+				};
+			};
+			/** The answer of `send` when every attempt loses. */
+			const losing = async <T>(send: () => Promise<T>): Promise<T> => {
+				aborts = Number.POSITIVE_INFINITY;
+				try {
+					return await send();
+				} finally {
+					aborts = 0;
+				}
+			};
+
+			test("is read again; when every attempt loses, an operation and the scope answer a typed 503", () =>
+				deployment(async (d) => {
+					await d.document("d1");
+					const authorize = () =>
+						d.owner.sharing("sharing.authorize", {
+							resource: { type: "document", id: "d1" },
+							action: "read",
+						});
+					const scope = () => d.owner.json("/rolebook/scope");
+					aborts = 2;
+					expect((await authorize()).body).toEqual({ allowed: true, code: "ALLOWED" });
+					expect(aborts).toBe(0);
+					aborts = 2;
+					expect((await scope()).body).toMatchObject({ status: "ready" });
+					expect(aborts).toBe(0);
+					for (const send of [authorize, scope]) {
+						const { status, body } = await losing(send);
+						expect([status, body]).toEqual([503, CONTENDED]);
+					}
+				}, abort));
+
+			for (const enabled of [false, true])
+				test(`keeps the fixed answers of sharing.explain (inspection ${enabled ? "enabled" : "disabled"})`, () =>
+					deployment(
+						async (d) => {
+							await d.document("d1");
+							const explain = async () => {
+								const { status, body } = await d.owner.sharing("sharing.explain", {
+									resource: { type: "document", id: "d1" },
+									action: "read",
+								});
+								return [status, body];
+							};
+							const disabled = [
+								404,
+								{ error: { code: "NOT_FOUND_OR_DENIED", message: "Not found or denied" } },
+							];
+							const failed = [
+								503,
+								{ error: { code: "INSPECTION_UNAVAILABLE", message: "Inspection unavailable" } },
+							];
+							expect(await losing(explain)).toEqual(enabled ? failed : disabled);
+							// Without contention the same request reaches the inspection itself.
+							const [status, body] = await explain();
+							expect([status, body.code ?? body.error.code]).toEqual(
+								enabled ? [200, "EXPLAINED"] : [404, "NOT_FOUND_OR_DENIED"],
+							);
+						},
+						abort,
+						"text",
+						enabled,
+					));
+		});
+	});

@@ -16,7 +16,7 @@ Mount the Rolebook Sharing HTTP API in the app's own server, with the tenant and
 1. Confirm `rolebook-add-sharing` is done: a module exports `sharing`, and the app's routes authorize through it.
 2. If it is not, run `rolebook-add-sharing` first and stop.
 3. Read the app's `package.json`. If it depends on `hono`, follow `references/hono.md`. If it depends on `next`, follow `references/nextjs.md`.
-4. For Hono, the installed `hono` version must satisfy `>=4.12.34 <5` (the server package's peer range). If it does not, stop as in Before you start step 2.
+4. For Hono, the installed `hono` version must satisfy `>=4.12.34 <5 || >=5.0.3 <6` (the server package's peer range). Hono 5 also needs `@rolebook/server` and `@rolebook/core` 1.3.0 or later. If either does not hold, stop as in Before you start step 2.
 5. For any other server, use the generic handler in `references/handler.md`. It needs a web-standard `Request` and returns a `Response`. If the framework cannot hand it one, stop.
 
 ## Agree the model with the user

@@ -126,7 +126,11 @@
 		"tsconfig.tests.json",
 		"typecheck"
 	],
-	"coreOnlyExclude": ["examples/http", "tests/rolebook-baseline/precedence.json"],
+	"coreOnlyExclude": [
+		"examples/http",
+		"tests/hono4-cell/preload.ts",
+		"tests/rolebook-baseline/precedence.json"
+	],
 	"excluded": [],
 	"consumers": {
 		"packages/sharing": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],

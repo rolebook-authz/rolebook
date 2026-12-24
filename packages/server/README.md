@@ -63,7 +63,7 @@ A domain outcome is HTTP 200. Every other body is `{ "error": { "code", "message
 
 | Status | Code | When |
 | --- | --- | --- |
-| 400 | `INVALID_REQUEST` | Body is not UTF-8, not strict JSON (a duplicate object key, nesting deeper than 64), or not a JSON object |
+| 400 | `INVALID_REQUEST` | Body is not UTF-8, not strict JSON (a duplicate object key, nesting deeper than 64), or not a JSON object; or the `command` of `sharing.execute` or `sharing.executeIfUnchanged` has a field its schema does not declare (an issue at `command.<field>`) |
 | 400 | `INVALID_CURSOR` | Cursor does not open |
 | 400 | `INVALID_LIMIT`, `UNKNOWN_RESOURCE_TYPE`, `UNKNOWN_ACTION`, `TOO_MANY_ASSIGNMENTS` | Listing request cannot be answered |
 | 400 | `INVALID_LIMIT`, `UNKNOWN_RESOURCE_TYPE` | Audit request cannot be answered |
@@ -77,15 +77,19 @@ A domain outcome is HTTP 200. Every other body is `{ "error": { "code", "message
 | 503 | `ACCESS_LISTING_UNAVAILABLE` (with `reason`) | `sharing.listAccessible` could not read one consistent page; see below |
 | 503 | `HIERARCHY_UNAVAILABLE` (with `reason`) | The tenant's hierarchy state cannot be used |
 | 503 | `POLICY_UNAVAILABLE` | The active policy or the tenant's custom roles cannot be loaded from the policy store. Fixed message `Policy unavailable`, no `reason`, not reported to `onInternalError` |
+| 503 | `AUDIT_UNAVAILABLE` | A strict decision audit could not record the decision, so none is returned. Fixed message `Decision audit unavailable`, no `reason`, not reported to `onInternalError` |
 
-`ACCESS_LISTING_UNAVAILABLE` is the only code with a `reason`, and it always has one:
-`capability_missing`, `identity_evidence_missing` or `policy_evidence_missing` (configuration or
+`ACCESS_LISTING_UNAVAILABLE` and `HIERARCHY_UNAVAILABLE` always carry a `reason`, and no other code
+has one. The hierarchy reasons are `WIRE_HIERARCHY_UNAVAILABLE_REASONS` of
+`@rolebook/http`; `serialization_conflict`
+means concurrent writers outlasted the storage adapter's retries, nothing was written, and the same
+request can be sent again. The listing reasons are `capability_missing`, `identity_evidence_missing` or `policy_evidence_missing` (configuration or
 evidence, answered at once), or `unrepresentable_identity`, `expiry_crossed`, `session_expired`,
 `snapshot_unavailable` or `changed` (the last of the server's bounded attempts). A later request can
 succeed once the cause is gone. The message is
 fixed (`Access listing unavailable`); no page, partial page or weaker page is returned. The Error
-schema enforces the pairing: a reason on another code, an unknown reason or this code without one
-is malformed. Only a 503 on `sharing.listAccessible` is a listing refusal; the same valid envelope
+schema enforces the pairing: a reason on any other code, an unknown reason, or either of these codes
+without its reason is malformed. Only a 503 on `sharing.listAccessible` is a listing refusal; the same valid envelope
 with another status or operation is reported as an ordinary HTTP error with that code. Clients built
 before this code existed reject the body and report a 503
 `UNEXPECTED_RESPONSE` until they are upgraded. There is no HTTP `listAccess` operation.
