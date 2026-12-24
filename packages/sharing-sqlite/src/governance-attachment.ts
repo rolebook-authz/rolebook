@@ -2137,6 +2137,7 @@ WHERE tenant_id = ? AND resource_id = ? ORDER BY subject_type, subject_id`,
 		async run<T>(
 			tenant: TenantContext,
 			work: (session: GovernanceSession) => Promise<GovernanceWork<T>>,
+			{ readOnly = false }: { readonly readOnly?: boolean } = {},
 		): Promise<T> {
 			const planned: LockHold[] = [];
 			const plans = new Map<string, GovernanceProjectionPlan>();
@@ -2206,6 +2207,7 @@ WHERE tenant_id = ? AND resource_id = ? ORDER BY subject_type, subject_id`,
 						);
 						const finished = await work({ ...session, ownershipTransferRefused });
 						if (!finished.commit) throw new GovernanceRollback(finished.result);
+						if (readOnly) throw new TypeError("A read-only governance run cannot commit");
 						return finished.result;
 					}),
 				);

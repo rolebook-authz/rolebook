@@ -307,9 +307,15 @@ export interface GovernanceAttachment {
 	readonly binding: GovernanceBinding;
 	readonly gate: GovernanceDirectGate;
 	readonly requestTtlMs: number;
+	/**
+	 * `readOnly` promises that `work` never answers `commit: true`. An adapter may then skip the
+	 * locks that only protect a write, and must refuse a commit in that run. An adapter that ignores
+	 * it is still correct.
+	 */
 	run<T>(
 		context: TenantContext,
 		work: (session: GovernanceSession) => Promise<GovernanceWork<T>>,
+		options?: { readonly readOnly?: boolean },
 	): Promise<T>;
 }
 
@@ -1318,123 +1324,130 @@ export function createGovernedSharing(
 		});
 		try {
 			return await factoryTransactionRuntime.run(factoryRuntime, () =>
-				attachment.run<GovernanceRequestPageResult>(context, async (session) => {
-					// 1. Admission. Hierarchy admission ran when the attachment opened this transaction;
-					// restore admission is next. Both precede every governance row read.
-					const epoch = await session.restoreEpoch();
-					if (epoch === "pending" || epoch === "unavailable")
-						return { commit: false, result: unavailable };
-					if (typeof session.scanRequestIds !== "function")
-						return { commit: false, result: unavailable };
-					// 2. Current tenant eligibility in this snapshot. History never bypasses it.
-					const eligibility = await session.callerEligibility();
-					if (eligibility === "unavailable") return { commit: false, result: unavailable };
-					if (eligibility !== "eligible") return { commit: false, result: empty };
-					// 3. Authorize each request before the status filter and the limit.
-					const inspect = new Map<string, "allowed" | "denied" | "unavailable">();
-					const inspectable = async (request: GovernanceFoundationRequest) => {
-						const resource = request.payload.resource;
-						const permission = listing.governanceInspect(resource.type);
-						if (permission === undefined || typeof session.governanceInspect !== "function")
-							return false;
-						const key = JSON.stringify([resource.type, resource.id, permission]);
-						let decision = inspect.get(key);
-						if (decision === undefined) {
-							decision = await session.governanceInspect(
-								{ type: resource.type, id: resource.id },
-								permission,
-							);
-							inspect.set(key, decision);
-						}
-						return decision === "allowed";
-					};
-					const items: GovernanceRequestSummary[] = [];
-					let position = after;
-					let scanned = 0;
-					let exhausted = false;
-					while (items.length < captured.limit && scanned < MAX_GOVERNANCE_REQUEST_SCAN) {
-						const batch = await session.scanRequestIds({
-							...(position === undefined ? {} : { after: position }),
-							limit: Math.min(GOVERNANCE_REQUEST_SCAN_BATCH, MAX_GOVERNANCE_REQUEST_SCAN - scanned),
-							...(captured.resource ? { resource: captured.resource } : {}),
-						});
-						if (batch === "unavailable") return { commit: false, result: unavailable };
-						let stopped = false;
-						for (const requestId of batch.requestIds) {
-							if (
-								!governanceFoundationOpaqueId(requestId) ||
-								(position !== undefined && !(requestId > position))
-							)
-								return { commit: false, result: unavailable };
-							position = requestId;
-							scanned += 1;
-							const loaded = await session.load(requestId);
-							if (loaded === "unreadable") return { commit: false, result: unavailable };
-							if (loaded !== "absent") {
-								const request = loaded.request;
+				attachment.run<GovernanceRequestPageResult>(
+					context,
+					async (session) => {
+						// 1. Admission. Hierarchy admission ran when the attachment opened this transaction;
+						// restore admission is next. Both precede every governance row read.
+						const epoch = await session.restoreEpoch();
+						if (epoch === "pending" || epoch === "unavailable")
+							return { commit: false, result: unavailable };
+						if (typeof session.scanRequestIds !== "function")
+							return { commit: false, result: unavailable };
+						// 2. Current tenant eligibility in this snapshot. History never bypasses it.
+						const eligibility = await session.callerEligibility();
+						if (eligibility === "unavailable") return { commit: false, result: unavailable };
+						if (eligibility !== "eligible") return { commit: false, result: empty };
+						// 3. Authorize each request before the status filter and the limit.
+						const inspect = new Map<string, "allowed" | "denied" | "unavailable">();
+						const inspectable = async (request: GovernanceFoundationRequest) => {
+							const resource = request.payload.resource;
+							const permission = listing.governanceInspect(resource.type);
+							if (permission === undefined || typeof session.governanceInspect !== "function")
+								return false;
+							const key = JSON.stringify([resource.type, resource.id, permission]);
+							let decision = inspect.get(key);
+							if (decision === undefined) {
+								decision = await session.governanceInspect(
+									{ type: resource.type, id: resource.id },
+									permission,
+								);
+								inspect.set(key, decision);
+							}
+							return decision === "allowed";
+						};
+						const items: GovernanceRequestSummary[] = [];
+						let position = after;
+						let scanned = 0;
+						let exhausted = false;
+						while (items.length < captured.limit && scanned < MAX_GOVERNANCE_REQUEST_SCAN) {
+							const batch = await session.scanRequestIds({
+								...(position === undefined ? {} : { after: position }),
+								limit: Math.min(
+									GOVERNANCE_REQUEST_SCAN_BATCH,
+									MAX_GOVERNANCE_REQUEST_SCAN - scanned,
+								),
+								...(captured.resource ? { resource: captured.resource } : {}),
+							});
+							if (batch === "unavailable") return { commit: false, result: unavailable };
+							let stopped = false;
+							for (const requestId of batch.requestIds) {
 								if (
-									request.tenantId === context.tenantId &&
-									request.requestId === requestId &&
-									(captured.resource === undefined ||
-										(request.payload.resource.type === captured.resource.type &&
-											request.payload.resource.id === captured.resource.id))
-								) {
-									const relation = governanceFoundationCallerRelation(
-										request,
-										context.actor,
-										context.tenantId,
-									);
-									const visible = relation !== "outsider" || (await inspectable(request));
-									if (visible) {
-										const status = governanceFoundationPublicStatus(
+									!governanceFoundationOpaqueId(requestId) ||
+									(position !== undefined && !(requestId > position))
+								)
+									return { commit: false, result: unavailable };
+								position = requestId;
+								scanned += 1;
+								const loaded = await session.load(requestId);
+								if (loaded === "unreadable") return { commit: false, result: unavailable };
+								if (loaded !== "absent") {
+									const request = loaded.request;
+									if (
+										request.tenantId === context.tenantId &&
+										request.requestId === requestId &&
+										(captured.resource === undefined ||
+											(request.payload.resource.type === captured.resource.type &&
+												request.payload.resource.id === captured.resource.id))
+									) {
+										const relation = governanceFoundationCallerRelation(
 											request,
-											relation === "outsider" ? "approver_of_record" : relation,
-											eligibility,
+											context.actor,
+											context.tenantId,
 										);
-										if (captured.status === undefined || captured.status.includes(status))
-											items.push(
-												summaryOf(
-													request,
-													status,
-													// A store that keeps no creation instant: the deadline less this
-													// attachment's request lifetime, the instant it was computed from.
-													loaded.createdAt ??
-														Math.max(0, request.deadline - attachment.requestTtlMs),
-												),
+										const visible = relation !== "outsider" || (await inspectable(request));
+										if (visible) {
+											const status = governanceFoundationPublicStatus(
+												request,
+												relation === "outsider" ? "approver_of_record" : relation,
+												eligibility,
 											);
+											if (captured.status === undefined || captured.status.includes(status))
+												items.push(
+													summaryOf(
+														request,
+														status,
+														// A store that keeps no creation instant: the deadline less this
+														// attachment's request lifetime, the instant it was computed from.
+														loaded.createdAt ??
+															Math.max(0, request.deadline - attachment.requestTtlMs),
+													),
+												);
+										}
 									}
 								}
+								if (items.length >= captured.limit) {
+									stopped = true;
+									break;
+								}
 							}
-							if (items.length >= captured.limit) {
-								stopped = true;
+							if (stopped) {
+								// More may follow the last returned request; only the next scan can say.
+								exhausted = false;
 								break;
 							}
+							if (batch.exhausted) {
+								exhausted = true;
+								break;
+							}
+							if (batch.requestIds.length === 0) return { commit: false, result: unavailable };
 						}
-						if (stopped) {
-							// More may follow the last returned request; only the next scan can say.
-							exhausted = false;
-							break;
-						}
-						if (batch.exhausted) {
-							exhausted = true;
-							break;
-						}
-						if (batch.requestIds.length === 0) return { commit: false, result: unavailable };
-					}
-					const nextCursor =
-						exhausted || position === undefined
-							? null
-							: listing.cursors.seal(position, scope, wallClock());
-					return {
-						commit: false,
-						result: Object.freeze({
-							status: "OK" as const,
-							items: Object.freeze(items),
-							nextCursor,
-							exhausted,
-						}),
-					};
-				}),
+						const nextCursor =
+							exhausted || position === undefined
+								? null
+								: listing.cursors.seal(position, scope, wallClock());
+						return {
+							commit: false,
+							result: Object.freeze({
+								status: "OK" as const,
+								items: Object.freeze(items),
+								nextCursor,
+								exhausted,
+							}),
+						};
+					},
+					{ readOnly: true },
+				),
 			);
 		} catch {
 			return unavailable;

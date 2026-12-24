@@ -236,9 +236,17 @@ interface GovernanceAttachment {
   readonly binding: GovernanceBinding;
   readonly gate: GovernanceDirectGate;
   readonly requestTtlMs: number;
-  run<T>(context: TenantContext, work: (session: GovernanceSession) => Promise<GovernanceWork<T>>): Promise<T>;
+  run<T>(
+    context: TenantContext,
+    work: (session: GovernanceSession) => Promise<GovernanceWork<T>>,
+    options?: { readonly readOnly?: boolean },
+  ): Promise<T>;
 }
 ```
+
+`readOnly: true` marks work that never commits, such as `listRequests()`. The PostgreSQL attachment then
+takes no table lock, so a listing does not wait for a team change. The PostgreSQL and SQLite attachments
+throw a `TypeError` if such work asks to commit.
 
 
 ### `GovernanceBinding`

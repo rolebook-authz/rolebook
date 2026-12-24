@@ -99,11 +99,34 @@ changed since preflight. Keep `groupSubjectTypes` equal to the `teamType` you gi
 
 ### Nested teams: lock order
 
-With [nested teams](/docs/teams#nested-lineage) (`groupGraph`), every transaction that can write first
+With [nested teams](/docs/teams#nested-lineage) (`groupGraph`), a transaction that decides a write first
 runs `LOCK TABLE <team_member> IN SHARE MODE` through the directory's
 [`lockMembership`](/docs/teams/api#createpostgresteamlineagedirectory), before its first read. The
-snapshot then includes every team change the lock waited for. Organization member rows are locked after
-that. Two things in your application have to fit this order.
+snapshot then includes every team change the lock waited for. These transactions take the lock:
+
+- a sharing mutation, and the routing read that precedes it;
+- a protected write, and the lookup that settles an uncertain outcome;
+- issuing or changing a delegated grant (checking one does not take it);
+- every governance command except `listRequests()`, which reads without the lock and never waits for it.
+
+A governance attachment with its own `groupGraph` also locks its `directTable`, right after the team
+membership table. Organization member rows are locked after both. If the direct table is a projection of
+the team membership table, change both in one transaction, the team membership table first, or make the
+direct table a view. A separate projection that is updated later leaves a governed request deciding
+from the older membership.
+
+**Privilege.** `LOCK TABLE ... IN SHARE MODE` needs table-level `UPDATE`, `DELETE`, `TRUNCATE`, or
+(PostgreSQL 17 and later) `MAINTAIN` on each locked table. `SELECT`, `INSERT`, or `UPDATE` on some columns
+is not enough: the write fails with `42501`. Check this for the application's role before you upgrade. For
+a view, the role needs the privilege on the view, and the view's owner needs it on the tables below it
+(with `security_invoker`, the role itself does). PostgreSQL cannot lock a materialized view or a foreign
+table this way.
+
+```sql
+GRANT UPDATE ON team_member TO app_role; -- or MAINTAIN on PostgreSQL 17 and later
+```
+
+Three things in your application have to fit this order.
 
 **Offboarding.** A transaction that deletes the organization member first, and the team memberships after
 it or through `ON DELETE CASCADE`, takes the same locks in the opposite order. PostgreSQL can end it, or
@@ -121,11 +144,21 @@ DELETE FROM org_member WHERE organization_id = 'org_1' AND user_id = 'user_789';
 COMMIT;
 ```
 
+**Protected writes.** A protected write that runs your callback is not retried, because a retry would
+run the callback again. Managed updates, and managed deletes and moves on a flat tenant, also get one
+attempt; on an enrolled tenant, managed deletes and moves follow the hierarchy control's
+`serializableRetry`. When a protected write ends in a deadlock, the caller receives the database error
+(`40P01`) on a flat tenant, and `HierarchyUnavailableError` with reason `serialization_conflict` on an
+enrolled one, with the database error as its `cause`. Nothing was written. Run the whole operation again
+if that is safe for your callback.
+
 **Custom executor wrappers.** Nothing may read before the membership lock. A wrapper that runs a query
 right after `BEGIN`, such as `SELECT set_config('app.tenant_id', $1, true)` for row-level security, takes
 the snapshot too early, and the adapter refuses the transaction with `ConsistencyUnavailableError`
 (`unsupported_isolation`). Use `SET LOCAL`, which takes no snapshot, or let `createPgExecutor()` set the
 tenant with [`tenantRlsContext`](/docs/sharing-postgres/tenant-rls).
+
+This also applies to the executor of a governance attachment with a `groupGraph`.
 
 A custom directory without `lockMembership` keeps working, but a write does not see a team change that
 commits after its first read. The adapter logs one warning for such a directory.

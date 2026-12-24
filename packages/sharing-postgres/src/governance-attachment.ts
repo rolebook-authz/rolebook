@@ -115,6 +115,7 @@ import {
 	postgresGovernanceTableNames,
 } from "./governance-migrations.js";
 import {
+	postgresGovernanceDirectTable,
 	postgresGovernanceIdentityScan,
 	postgresGovernanceMemberScan,
 	postgresGovernanceOwnerScan,
@@ -2174,6 +2175,7 @@ WHERE ${context.tenantColumn} = $1 AND ${context.idColumn} = $2 FOR UPDATE`,
 		async run<T>(
 			tenant: TenantContext,
 			work: (session: GovernanceSession) => Promise<GovernanceWork<T>>,
+			{ readOnly = false }: { readonly readOnly?: boolean } = {},
 		): Promise<T> {
 			const planned: LockHold[] = [];
 			const plans = new Map<string, GovernanceProjectionPlan>();
@@ -2192,8 +2194,15 @@ WHERE ${context.tenantColumn} = $1 AND ${context.idColumn} = $2 FOR UPDATE`,
 						// The session classifies on the adapter bound to this attachment for its type; without
 						// one the tenant cannot be classified, so nothing governance-side runs.
 						if (!context) throw new HierarchyUnavailableError("profile_unbound");
-						// First: every statement below reads, and the first read takes the snapshot.
-						await lockPostgresGraphMembership(context, tx);
+						// First: every statement below reads, and the first read takes the snapshot. A run that
+						// cannot commit decides nothing, so it does not wait for team changes.
+						if (!readOnly)
+							await lockPostgresGraphMembership(
+								context,
+								tx,
+								options.groupGraph &&
+									postgresGovernanceDirectTable(options.schema, options.groupGraph),
+							);
 						const enrolled = await governanceRoutePrefix(context, tx, tenant.tenantId);
 						const ownershipTransferRefused =
 							enrolled && (await admitGovernanceRuntime(tx, tenant.tenantId, context));
@@ -2226,6 +2235,7 @@ WHERE ${context.tenantColumn} = $1 AND ${context.idColumn} = $2 FOR UPDATE`,
 						);
 						const finished = await work({ ...session, ownershipTransferRefused });
 						if (!finished.commit) throw new GovernanceRollback(finished.result);
+						if (readOnly) throw new TypeError("A read-only governance run cannot commit");
 						return finished.result;
 					}),
 				);

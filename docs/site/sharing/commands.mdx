@@ -200,8 +200,8 @@ if (tenant.governance && member && stored?.incarnationId) {
 A [custom role](/docs/sharing/versioned#custom-roles) that is removed, or that no longer fits its
 template, does not stop governed requests about other members. To remove or change a member who holds
 such a role, the resource owner files the request, or approves one that somebody else filed; the usual
-number of approvals still applies. Another approver's `approve` answers `UNAVAILABLE` until then. The
-holder of the role cannot approve requests on that resource.
+number of approvals still applies. Another approver's `approve` or `reject` answers `UNAVAILABLE` until
+then. The holder of the role cannot approve requests on that resource.
 
 Retiring a custom role that carries a deny changes who can lift that deny:
 

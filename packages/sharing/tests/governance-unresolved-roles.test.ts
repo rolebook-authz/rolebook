@@ -7,12 +7,20 @@ import { describe, expect, test } from "bun:test";
 import { definePolicy, trustedResource } from "@rolebook/core";
 import {
 	evaluateGovernancePartyGuards,
+	governanceSealEvidence,
 	type GovernanceSealFacts,
 } from "../src/governance-evidence.js";
-import type {
-	GovernanceFoundationPayload,
-	GovernanceFoundationRef,
-	GovernanceFoundationRequest,
+import {
+	createGovernanceFoundationRequest,
+	evaluateGovernanceFoundationSeal,
+	readGovernanceFoundationClock,
+	recordGovernanceFoundationDecision,
+} from "../src/governance-foundation-state.js";
+import {
+	GOVERNANCE_FOUNDATION_PAYLOAD_VERSION,
+	type GovernanceFoundationPayload,
+	type GovernanceFoundationRef,
+	type GovernanceFoundationRequest,
 } from "../src/governance-foundation-types.js";
 import {
 	GOVERNANCE_UNRESOLVED_POLICY_ROLE,
@@ -20,6 +28,7 @@ import {
 	governanceRecordInheritanceProof,
 	type GovernanceProjection,
 } from "../src/governance-inheritance-proof.js";
+import { governanceMembershipWitnessId } from "../src/governance-rehydrate.js";
 import {
 	createGovernanceFactAuthority,
 	governanceOperationTuples,
@@ -277,4 +286,101 @@ describe("a party that holds a role that no longer resolves", () => {
 			"ceiling.current_role": "ALLOWED",
 		});
 	});
+});
+
+test("a member of the team that holds the role cannot approve taking it away", async () => {
+	const crew: GovernanceFoundationRef = { type: "team", id: "crew" };
+	const nina: GovernanceFoundationRef = { type: "user", id: "nina" };
+	const folder = { type: "folder", id: "f1" };
+	const pair = {
+		policyRevision: "1",
+		tenantRoleRevision: "1",
+		governanceRuleId: "rule",
+		governanceRuleRevision: "1",
+	};
+	const seal = async (approver: GovernanceFoundationRef) => {
+		const created = createGovernanceFoundationRequest({
+			tenantId: "t1",
+			requestId: "request-1",
+			executionKey: "execution-1",
+			requester: OWEN,
+			payload: {
+				version: GOVERNANCE_FOUNDATION_PAYLOAD_VERSION,
+				command: "revokeMember",
+				tenantId: "t1",
+				resource: { ...PROJECT, incarnation: "inc-1" },
+				target: crew,
+				prior: {
+					kind: "membership",
+					membershipId: governanceMembershipWitnessId(crew),
+					role: RETIRED,
+					expiresAt: null,
+				},
+			},
+			policyRolePair: pair,
+			threshold: 1,
+			deadline: NOW + 1_000,
+			restoreEpoch: "epoch-1",
+		});
+		if (!created.ok) throw new Error(created.disposition);
+		const closure = approver === CAROL ? [CAROL, crew] : [approver];
+		const decided = recordGovernanceFoundationDecision(created.request, {
+			expectedRevision: created.request.revision,
+			approver,
+			decision: "approve",
+			payloadDigest: created.request.payloadDigest,
+			policyRolePair: pair,
+			principalClosure: closure,
+			now: readGovernanceFoundationClock(() => NOW),
+		});
+		if (!decided.ok) throw new Error(decided.reason);
+		const managers = [CAROL, nina];
+		const evidence = await governanceSealEvidence(decided.request, {
+			now: NOW,
+			policy: { pair, threshold: 1 },
+			incarnation: "inc-1",
+			memberships: [
+				{ subject: crew, role: RETIRED, expiresAt: null },
+				...managers.map((subject) => ({ subject, role: "manager", expiresAt: null })),
+			],
+			owner: OWEN,
+			sharingRevision: "9",
+			targetEligibility: "eligible",
+			targetKind: "group",
+			partyEligibility: async () => "eligible",
+			groupGraphBound: true,
+			inheritingTypes: new Set(),
+			projection: {
+				memberships: [
+					{
+						scope: PROJECT,
+						subject: crew,
+						policyRole: GOVERNANCE_UNRESOLVED_POLICY_ROLE,
+						expiresAt: null,
+					},
+					...managers.map((subject) => ({
+						scope: PROJECT,
+						subject,
+						policyRole: "project_owner",
+						expiresAt: null,
+					})),
+				],
+				identityAssignments: [],
+				owners: [{ scope: PROJECT, subject: OWEN, ownershipRole: "project_owner" }],
+				resourceType: "project",
+			},
+			principalClosure: async (subject) => (subject.id === CAROL.id ? [CAROL, crew] : [subject]),
+			policyDocument: policy,
+			memberRoles: { ...memberRoles, manager: "project_owner" },
+			ownershipRole: "project_owner",
+			management: { members: MEMBERS, ownership: "project:transfer_ownership" },
+			resource: PROJECT,
+			parents: [folder],
+			attributes: {},
+		});
+		if (evidence === "unavailable") throw new Error("the evidence was unavailable");
+		return evaluateGovernanceFoundationSeal(decided.request, evidence);
+	};
+	expect(await seal(CAROL)).toMatchObject({ kind: "pending", counted: 0 });
+	expect(await seal(nina)).toMatchObject({ kind: "seal", counted: 1, countedApprovers: [nina] });
 });

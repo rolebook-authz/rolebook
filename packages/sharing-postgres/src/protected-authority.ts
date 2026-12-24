@@ -286,10 +286,11 @@ export function isPostgresWaitTimeout(error: unknown): boolean {
 }
 
 /**
- * Runs the managed paths' table-lock statements. Their waits are bounded by `SET LOCAL lock_timeout`
- * and `statement_timeout`, both set to the protected lifetime, so a lock that is not granted in time
- * ends as `ProtectedWriteTimeoutError` (with the driver error as `cause`): the same typed error the
- * JavaScript deadline raises when it fires first. Other errors pass through unchanged.
+ * Runs table-lock statements: the managed paths' and the team membership's. Their waits are bounded
+ * by `SET LOCAL lock_timeout` and `statement_timeout`, both set to the protected lifetime, so a lock
+ * that is not granted in time ends as `ProtectedWriteTimeoutError` (with the driver error as
+ * `cause`): the same typed error the JavaScript deadline raises when it fires first. Other errors
+ * pass through unchanged.
  */
 export async function acquireManagedLocks(lock: () => Promise<void>): Promise<void> {
 	try {
@@ -828,7 +829,7 @@ export function createPostgresProtectedWriteAdapter(
 	const lockLineageBeforeSnapshot = async (tx: ParameterizedSqlExecutor): Promise<void> => {
 		if (context.options.groupGraph?.directory.lockMembership)
 			await setLocalLifetimeBounds(tx, maxLifetimeMs);
-		await lockPostgresGraphMembership(context, tx);
+		await acquireManagedLocks(() => lockPostgresGraphMembership(context, tx));
 	};
 	const routedOutcomeLookup = async (
 		lookupScope: {

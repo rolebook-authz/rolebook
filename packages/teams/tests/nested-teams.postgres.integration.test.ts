@@ -38,6 +38,7 @@ import {
 	createSqlTeamDirectory,
 	type SqlTeamTables,
 } from "../src/sql.js";
+import { documentedMismatchQuery } from "./documented-mismatch-query.js";
 
 const url = process.env.ROLEBOOK_POSTGRES_TEST_URL?.trim();
 const required = /^(1|true|yes|on)$/i.test(process.env.ROLEBOOK_REQUIRE_POSTGRES?.trim() ?? "");
@@ -168,7 +169,10 @@ async function open(
 			return false;
 		},
 	};
-	const sharingOver = (mode: "flat" | "nested") => {
+	const sharingOver = (
+		mode: "flat" | "nested",
+		directory: Pick<typeof nested, "lockMembership"> = nested,
+	) => {
 		const profileId = hierarchyControlTables(profile).profileId;
 		const identity =
 			mode === "flat"
@@ -241,7 +245,7 @@ async function open(
 						groupGraph: {
 							teamType: "team",
 							identityStability: "ids_never_reused" as const,
-							directory: nested,
+							directory: { ...nested, ...directory },
 						},
 					}),
 		});
@@ -381,6 +385,61 @@ postgresDescribe("a team change that commits while a nested-team mutation waits 
 			change: "INSERT INTO team_member VALUES ('acme', 'frozen', 'bob')",
 			code: "FORBIDDEN",
 		}));
+
+	for (const { name, change, code } of [
+		{
+			name: "a removal",
+			change: "DELETE FROM team_member WHERE user_id = 'bob' AND team_id = 'eng'",
+			code: "NOT_FOUND_OR_DENIED",
+		},
+		{
+			name: "joining a denied team",
+			change: "INSERT INTO team_member VALUES ('acme', 'frozen', 'bob')",
+			code: "FORBIDDEN",
+		},
+	] as const)
+		test(`${name} that starts after the routing transaction decides the grant`, async () => {
+			const world = await open();
+			const other = await world.connect();
+			try {
+				await world.run(
+					"INSERT INTO org_member VALUES ('acme', 'owner'), ('acme', 'bob'), ('acme', 'mallory')",
+				);
+				await world.run("INSERT INTO team VALUES ('acme', 'eng'), ('acme', 'frozen')");
+				await world.run("INSERT INTO team_member VALUES ('acme', 'eng', 'bob')");
+				// The first lock belongs to the routing transaction. The team change starts right before
+				// the second one, in the transaction that writes.
+				let locks = Number.NEGATIVE_INFINITY;
+				const sharing = world.sharingOver("nested", {
+					async lockMembership(input) {
+						locks += 1;
+						if (locks === 2) {
+							await other.query("BEGIN");
+							await other.query(change);
+						}
+						await world.nested.lockMembership(input);
+					},
+				});
+				expect(await sharing.initialize()).toBe("applied");
+				expect(await sharing.grant(owner, team("eng"), "manager")).toMatchObject({
+					code: "APPLIED",
+				});
+				expect(await sharing.grant(owner, team("frozen"), "blocked")).toMatchObject({
+					code: "APPLIED",
+				});
+				locks = 0;
+				const mutation = sharing.grant(bob, mallory, "viewer");
+				expect(await world.blockedStatement()).toMatch(
+					/^LOCK TABLE .*"team_member" IN SHARE MODE$/,
+				);
+				await other.query("COMMIT");
+				expect(await mutation).toEqual({ ok: false, code });
+				expect(await world.storedRole(mallory)).toBeUndefined();
+			} finally {
+				await other.end();
+				await world.close();
+			}
+		});
 
 	test("an offboarding that locks the membership table first decides the grant without a deadlock", async () => {
 		const world = await open();
@@ -705,3 +764,74 @@ for (const columns of CASE_INSENSITIVE) {
 		});
 	});
 }
+
+postgresDescribe("a share lock on a team that only differs by case", () => {
+	test("does not lock the other team's row", async () => {
+		const [ci] = CASE_INSENSITIVE;
+		if (!ci) throw new Error("no case-insensitive column type");
+		const world = await open(TEXT, { type: ci.type }, ci.prepare);
+		const other = await world.connect();
+		try {
+			await world.run("INSERT INTO team VALUES ('acme', 'ENG')");
+			await other.query("SET lock_timeout = '200ms'");
+			const rename = () => other.query("UPDATE team SET tenant_id = 'acme' WHERE id = 'ENG'");
+			await world.executor.transaction({ isolationLevel: "serializable" }, async (tx) => {
+				const lookup = (id: string) =>
+					world.nested.readEndpoint({
+						executor: tx,
+						tenantId: "acme",
+						group: team(id),
+						lock: "share",
+					});
+				expect((await lookup("eng")).present).toBe(false);
+				await rename();
+			});
+			await world.executor.transaction({ isolationLevel: "serializable" }, async (tx) => {
+				// The exact lookup does lock the row.
+				expect(
+					(
+						await world.nested.readEndpoint({
+							executor: tx,
+							tenantId: "acme",
+							group: team("ENG"),
+							lock: "share",
+						})
+					).present,
+				).toBe(true);
+				await expect(rename()).rejects.toMatchObject({ code: "55P03" });
+			});
+		} finally {
+			await other.end();
+			await world.close();
+		}
+	});
+});
+
+for (const columns of CASE_INSENSITIVE)
+	postgresDescribe(`the documented check for rows stored in another case (${columns.name})`, () => {
+		test("lists exactly the rows that no longer match", async () => {
+			const world = await open(columns, { type: columns.type });
+			try {
+				await world.run(
+					`ALTER TABLE org_member ALTER COLUMN organization_id TYPE ${columns.type}, ALTER COLUMN user_id TYPE ${columns.type}`,
+				);
+				await world.run(
+					"INSERT INTO org_member VALUES ('acme', 'ada'), ('acme', 'bob'), ('acme', 'carol'), ('globex', 'dave')",
+				);
+				await world.run(
+					"INSERT INTO team VALUES ('acme', 'eng'), ('acme', 'ops'), ('globex', 'web')",
+				);
+				await world.run(
+					"INSERT INTO team_member VALUES ('acme', 'eng', 'ada'), ('acme', 'ops', 'carol'), ('globex', 'web', 'dave'), ('acme', 'ops', 'guest'), ('acme', 'ENG', 'bob'), ('ACME', 'eng', 'carol'), ('acme', 'ops', 'ADA')",
+				);
+				const rows = await world.run(documentedMismatchQuery("postgres"));
+				expect(rows.map((row) => Object.values(row)).sort()).toEqual([
+					["ACME", "eng", "carol"],
+					["acme", "ENG", "bob"],
+					["acme", "ops", "ADA"],
+				]);
+			} finally {
+				await world.close();
+			}
+		});
+	});

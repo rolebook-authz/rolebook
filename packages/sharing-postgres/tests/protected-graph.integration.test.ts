@@ -8,25 +8,33 @@
  *
  * Skips unless ROLEBOOK_POSTGRES_TEST_URL is set. The native runner injects that URL.
  */
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { createSharingClient } from "@rolebook/client";
 import {
 	canonicalPolicyJson,
 	definePolicy,
 	trustedResource,
 	type ResourceRef,
 } from "@rolebook/core";
+import { createDelegatedDispatch, createSharingHandler } from "@rolebook/server";
 import {
+	createDelegatedAttemptSealer,
+	createDelegationFactRegistry,
+	createDelegationGrantModel,
+	createDelegationGrantService,
 	createHmacInvitationTokens,
 	createVersionedSharing,
 	defineSharing,
+	generateListingCursorKey,
 	HierarchyUnavailableError,
 	policyDigest,
+	type RestoreEpochAuthority,
 } from "@rolebook/sharing";
 import {
 	bindHierarchyCommandConfiguration,
 	hierarchyCommandConfigurationGeneration,
 } from "@rolebook/sharing/internal/transaction-runtime";
-import { Pool } from "pg";
+import { Client, Pool } from "pg";
 import { createPostgresBootstrapIntegrity } from "../src/hierarchy-bootstrap.js";
 import {
 	createPostgresHierarchyControl,
@@ -52,6 +60,7 @@ import {
 	type ParameterizedSqlExecutor,
 	type ProtectedUpdateGuard,
 	ProtectedWriteDeniedError,
+	ProtectedWriteTimeoutError,
 } from "../src/index.js";
 import { createPgExecutor } from "../src/pg-executor.js";
 import { commitWhileWorkWaits } from "./membership-lock-race.js";
@@ -1001,361 +1010,413 @@ VALUES ($1, 'project-a', 'user', 'ned', 'editor', now(), 'user', 'ada')`,
 	120_000,
 );
 
-native(
-	"combined hierarchy and graph protected writes take Gg before effects and still refuse a flat adapter",
-	async () => {
-		if (!postgresTestUrl) throw new Error("ROLEBOOK_POSTGRES_TEST_URL is required");
-		const schema = schemaName();
-		const quotedSchema = quoteIdentifier(schema);
-		const profile = { schema, prefix: "rolebook_control" } as const;
-		const policyStoreConfig = { schema, tablePrefix: "rolebook" } as const;
-		const tables = hierarchyControlTables(profile);
-		const admin = new Bun.SQL({ url: postgresTestUrl, max: 1 });
-		const pool = new Pool({
-			connectionString: postgresTestUrl,
-			max: 2,
-			idleTimeoutMillis: 0,
-			connectionTimeoutMillis: 5_000,
-			options: `-c search_path=${schema},pg_catalog`,
-		});
-		const run = (statement: string, parameters?: readonly unknown[]) =>
-			parameters === undefined
-				? admin.unsafe(statement)
-				: admin.unsafe(statement, parameters as never[]);
-		const project = quoteIdentifier([schema, "project"]);
-		const descriptor = {
-			resourceType: "tenant_admin",
-			schema,
-			table: "tenant_admin",
-			tenantColumn: "workspace_id",
-			idColumn: "id",
-			versionColumn: "version",
-			incarnationColumn: "incarnation",
-		} as const;
-		try {
-			await run(`CREATE SCHEMA ${quotedSchema}`);
-			await run(`SET search_path TO ${quotedSchema}, pg_catalog`);
-			await run(`CREATE TABLE ${project} (
+/** An enrolled tenant with an active group graph: Bea may update `project-1` only through team child. */
+async function combinedWorld() {
+	if (!postgresTestUrl) throw new Error("ROLEBOOK_POSTGRES_TEST_URL is required");
+	const schema = schemaName();
+	const quotedSchema = quoteIdentifier(schema);
+	const profile = { schema, prefix: "rolebook_control" } as const;
+	const policyStoreConfig = { schema, tablePrefix: "rolebook" } as const;
+	const tables = hierarchyControlTables(profile);
+	const admin = new Bun.SQL({ url: postgresTestUrl, max: 1 });
+	const pool = new Pool({
+		connectionString: postgresTestUrl,
+		max: 4,
+		idleTimeoutMillis: 0,
+		connectionTimeoutMillis: 5_000,
+		options: `-c search_path=${schema},pg_catalog`,
+	});
+	const run = (statement: string, parameters?: readonly unknown[]) =>
+		parameters === undefined
+			? admin.unsafe(statement)
+			: admin.unsafe(statement, parameters as never[]);
+	const project = quoteIdentifier([schema, "project"]);
+	const descriptor = {
+		resourceType: "tenant_admin",
+		schema,
+		table: "tenant_admin",
+		tenantColumn: "workspace_id",
+		idColumn: "id",
+		versionColumn: "version",
+		incarnationColumn: "incarnation",
+	} as const;
+	const close = async () => {
+		await pool.end();
+		await run(`DROP SCHEMA IF EXISTS ${quotedSchema} CASCADE`);
+		await admin.close();
+	};
+	try {
+		await run(`CREATE SCHEMA ${quotedSchema}`);
+		await run(`SET search_path TO ${quotedSchema}, pg_catalog`);
+		await run(`CREATE TABLE ${project} (
   workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, visibility text NOT NULL,
   PRIMARY KEY (workspace_id, id))`);
-			const resource = {
-				resourceType: "project",
-				table: [schema, "project"] as const,
-				tenantColumn: "workspace_id",
-				idColumn: "id",
-				resourceVersionColumn: "version",
-				sharingTablePrefix: "project",
-				hierarchyControl: profile,
-				resourceFromRow: (row: Readonly<Record<string, unknown>>) =>
-					trustedResource({ type: "project", id: String(row.id) }, [], {
-						visibility: String(row.visibility),
-					}),
-			} as const;
-			const names = sharingTables(resource);
-			for (const migration of createResourceSharingMigrations(resource)) await run(migration.sql);
-			for (const migration of createPolicyStoreMigrations()) await run(migration.sql);
-			for (const migration of createPolicyCatalogRegistrationMigrations({
-				policyStore: policyStoreConfig,
-				profiles: [profile],
-			}))
-				await run(migration.sql);
-			await run(`CREATE TABLE ${quoteIdentifier([schema, "tenant_admin"])} (
+		const resource = {
+			resourceType: "project",
+			table: [schema, "project"] as const,
+			tenantColumn: "workspace_id",
+			idColumn: "id",
+			resourceVersionColumn: "version",
+			sharingTablePrefix: "project",
+			hierarchyControl: profile,
+			delegation: { tablePrefix: "delegated", schema },
+			resourceFromRow: (row: Readonly<Record<string, unknown>>) =>
+				trustedResource({ type: "project", id: String(row.id) }, [], {
+					visibility: String(row.visibility),
+				}),
+		} as const;
+		const names = sharingTables(resource);
+		for (const migration of createResourceSharingMigrations(resource)) await run(migration.sql);
+		for (const migration of createPolicyStoreMigrations()) await run(migration.sql);
+		for (const migration of createPolicyCatalogRegistrationMigrations({
+			policyStore: policyStoreConfig,
+			profiles: [profile],
+		}))
+			await run(migration.sql);
+		await run(`CREATE TABLE ${quoteIdentifier([schema, "tenant_admin"])} (
   workspace_id text NOT NULL, id text NOT NULL, version text NOT NULL, incarnation text NOT NULL,
   PRIMARY KEY (workspace_id, id))`);
-			await run(
-				`INSERT INTO ${quoteIdentifier([schema, "tenant_admin"])} (workspace_id, id, version, incarnation) VALUES ($1, 'admin', 'v1', '1')`,
-				[TENANT],
-			);
-			await run(`CREATE TABLE ${quoteIdentifier([schema, "team"])} (
+		await run(
+			`INSERT INTO ${quoteIdentifier([schema, "tenant_admin"])} (workspace_id, id, version, incarnation) VALUES ($1, 'admin', 'v1', '1')`,
+			[TENANT],
+		);
+		await run(`CREATE TABLE ${quoteIdentifier([schema, "team"])} (
   tenant_id text NOT NULL, id text NOT NULL, incarnation text NOT NULL, PRIMARY KEY (tenant_id, id))`);
-			await run(`CREATE TABLE ${quoteIdentifier([schema, "team_member"])} (
+		await run(`CREATE TABLE ${quoteIdentifier([schema, "team_member"])} (
   tenant_id text NOT NULL, team_id text NOT NULL, user_id text NOT NULL,
   PRIMARY KEY (tenant_id, team_id, user_id))`);
-			for (const id of ["child", "parent", "leaf", "blocker"])
-				await run(
-					`INSERT INTO ${quoteIdentifier([schema, "team"])} (tenant_id, id, incarnation) VALUES ($1, $2, '1')`,
-					[TENANT, id],
-				);
-			await run(`CREATE TABLE ${quoteIdentifier([schema, "identity_projection"])} (
+		for (const id of ["child", "parent", "leaf", "blocker"])
+			await run(
+				`INSERT INTO ${quoteIdentifier([schema, "team"])} (tenant_id, id, incarnation) VALUES ($1, $2, '1')`,
+				[TENANT, id],
+			);
+		await run(`CREATE TABLE ${quoteIdentifier([schema, "identity_projection"])} (
   tenant_id text NOT NULL, subject_type text NOT NULL, id text NOT NULL,
   eligible boolean NOT NULL, revision bigint NOT NULL,
   assignments jsonb NOT NULL, groups jsonb NOT NULL, attributes jsonb NOT NULL,
   expires_at timestamptz, PRIMARY KEY (tenant_id, subject_type, id))`);
-			await run(
-				`INSERT INTO ${quoteIdentifier([schema, "identity_projection"])}
+		await run(
+			`INSERT INTO ${quoteIdentifier([schema, "identity_projection"])}
   (tenant_id, subject_type, id, eligible, revision, assignments, groups, attributes, expires_at)
 VALUES ($1, 'user', 'ada', true, 1, $2::text::jsonb, '[]'::jsonb, '{}'::jsonb, NULL),
        ($1, 'user', 'bea', true, 1, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, NULL),
        ($1, 'user', 'ned', true, 1, $3::text::jsonb, '[]'::jsonb, '{}'::jsonb, NULL)`,
-				[
-					TENANT,
-					JSON.stringify([
-						{
-							subject: ADA,
-							role: "control",
-							scope: { resource: { type: "tenant_admin", id: "admin" }, appliesTo: "self" },
-						},
-					]),
-					JSON.stringify([
-						{
-							subject: { type: "team", id: "blocker" },
-							role: "project_blocked",
-							scope: { resource: { type: "project", id: "project-1" }, appliesTo: "self" },
-						},
-					]),
-				],
-			);
-			await run(
-				`INSERT INTO ${quoteIdentifier([schema, "team_member"])} (tenant_id, team_id, user_id) VALUES ($1, 'child', 'bea'), ($1, 'leaf', 'ned')`,
-				[TENANT],
-			);
-			const executor = createPgExecutor(pool);
-			await applyPostgresMigrations(
-				executor,
-				createProtectedWriteMigrations({ tablePrefix: "protected" }),
-			);
-			const policy = projectPolicy(true);
-			const store = createPostgresPolicyStore({ executor, ...policyStoreConfig });
-			const digest = policyDigest(policy);
-			const at = new Date("2026-01-01T00:00:00.000Z");
-			await store.saveVersion({
-				version: { digest, document: canonicalPolicyJson(policy), createdAt: at, createdBy: ADA },
+			[
+				TENANT,
+				JSON.stringify([
+					{
+						subject: ADA,
+						role: "control",
+						scope: { resource: { type: "tenant_admin", id: "admin" }, appliesTo: "self" },
+					},
+				]),
+				JSON.stringify([
+					{
+						subject: { type: "team", id: "blocker" },
+						role: "project_blocked",
+						scope: { resource: { type: "project", id: "project-1" }, appliesTo: "self" },
+					},
+				]),
+			],
+		);
+		await run(
+			`INSERT INTO ${quoteIdentifier([schema, "team_member"])} (tenant_id, team_id, user_id) VALUES ($1, 'child', 'bea'), ($1, 'leaf', 'ned')`,
+			[TENANT],
+		);
+		const executor = createPgExecutor(pool);
+		await applyPostgresMigrations(
+			executor,
+			createProtectedWriteMigrations({ tablePrefix: "protected" }),
+		);
+		const policy = projectPolicy(true);
+		const store = createPostgresPolicyStore({ executor, ...policyStoreConfig });
+		const digest = policyDigest(policy);
+		const at = new Date("2026-01-01T00:00:00.000Z");
+		await store.saveVersion({
+			version: { digest, document: canonicalPolicyJson(policy), createdAt: at, createdBy: ADA },
+			audit: {
+				id: "00000000-0000-4000-8000-0000000000b1",
+				action: "policy.version_saved",
+				digest,
+				actor: ADA,
+				occurredAt: at,
+			},
+		});
+		const pointer = await store.readActivePointer();
+		expect(
+			await store.activate({
+				digest,
+				expectedGeneration: pointer.generation,
+				activatedAt: at,
+				activatedBy: ADA,
 				audit: {
-					id: "00000000-0000-4000-8000-0000000000b1",
-					action: "policy.version_saved",
+					id: "00000000-0000-4000-8000-0000000000b2",
+					action: "policy.activated",
 					digest,
 					actor: ADA,
 					occurredAt: at,
 				},
-			});
-			const pointer = await store.readActivePointer();
-			expect(
-				await store.activate({
-					digest,
-					expectedGeneration: pointer.generation,
-					activatedAt: at,
-					activatedBy: ADA,
-					audit: {
-						id: "00000000-0000-4000-8000-0000000000b2",
-						action: "policy.activated",
-						digest,
-						actor: ADA,
-						occurredAt: at,
-					},
-				}),
-			).toMatchObject({ status: "activated" });
-			const projection = createPostgresLocalIdentityProjection({
-				table: [schema, "identity_projection"],
-			});
-			const teamTable = quoteIdentifier([schema, "team"]);
-			const memberTable = quoteIdentifier([schema, "team_member"]);
-			const directory = {
-				async lockMembership(input: { readonly executor: ParameterizedSqlExecutor }) {
-					await input.executor.query(`LOCK TABLE ${memberTable} IN SHARE MODE`);
-				},
-				async readDirectTeams(input: {
-					readonly executor: ParameterizedSqlExecutor;
-					readonly tenantId: string;
-					readonly subject: ResourceRef;
-					readonly lock?: "share" | "none";
-				}) {
-					const share = input.lock === "none" ? "" : " FOR SHARE";
-					const result = await input.executor.query<{ team_id: string }>(
-						`SELECT team_id FROM ${memberTable} WHERE tenant_id = $1 AND user_id = $2 ORDER BY team_id${share}`,
-						[input.tenantId, input.subject.id],
-					);
-					return result.rows.map((row) => ({ type: "team" as const, id: row.team_id }));
-				},
-				async readEndpoint(input: {
-					readonly executor: ParameterizedSqlExecutor;
-					readonly tenantId: string;
-					readonly group: ResourceRef;
-					readonly lock?: "share" | "none";
-				}) {
-					if (input.group.type !== "team") return { present: false as const };
-					const share = input.lock === "none" ? "" : " FOR SHARE";
-					const result = await input.executor.query<{ incarnation: string }>(
-						`SELECT incarnation FROM ${teamTable} WHERE tenant_id = $1 AND id = $2${share}`,
-						[input.tenantId, input.group.id],
-					);
-					const incarnation = result.rows[0]?.incarnation;
-					return typeof incarnation === "string" && incarnation.length > 0
-						? { present: true as const, incarnation }
-						: { present: false as const };
-				},
-			};
-			const integrity = createPostgresBootstrapIntegrity({
-				profile,
-				policyStore: policyStoreConfig,
-				descriptor,
-			});
-			const bound = bindHierarchyCommandConfiguration(
-				policy,
-				{ project: { management: { members: "project:manage" } } },
-				hierarchyCommands,
-			);
-			const generation = hierarchyCommandConfigurationGeneration("config-1", bound);
-			const adapter = createPostgresSharingAdapter({
-				executor,
-				resource,
-				lockEligibleSubjects: projection.lockEligibleSubjects,
-				revalidateAuthorizationFacts: projection.revalidateAuthorizationFacts,
-				fencePolicy: createPostgresPolicyFence(policyStoreConfig),
-				groupGraph: {
-					teamType: "team",
-					identityStability: "registry_incarnation",
-					integrity,
-					directory,
-				},
-			});
-			configurePostgresAdapterHierarchyReads(adapter, {
-				authorityEpoch: "epoch-1",
-				configurationGeneration: generation,
-				identity: projection.identity,
-				fences: projection,
-				bootstrap: integrity,
-			});
-			const sharing = await createVersionedSharing({
-				definition: defineSharing({
-					policy,
-					resources: {
-						project: {
-							adapter,
-							ownershipRole: "project_owner",
-							memberRoles: { editor: "project_editor" },
-							actions: {
-								read: "project:read",
-								update: "project:update",
-								delete: "project:delete",
-								move: "project:move",
-							},
-							management: {
-								members: "project:manage",
-								invitations: "project:manage",
-								ownership: "project:manage",
-							},
-						},
-					},
-				}),
-				policyStore: store,
-				identity: {
-					async resolvePrincipal() {
-						throw new Error("External identity forbidden");
-					},
-					async matchesInvitationRecipient() {
-						throw new Error("External identity forbidden");
-					},
-				},
-				invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
-				seed: "require-active",
-				refreshIntervalMs: 60_000,
-				maxStalenessMs: 60_000,
-			});
-			const hierarchy = createPostgresHierarchyControl({
-				sharing,
-				policy,
-				commands: hierarchyCommands,
-				bootstrap: integrity,
-				authorityEpoch: "epoch-1",
-				configurationGeneration: generation,
-			});
-			const operations = postgresHierarchyControlOperations(hierarchy);
-			if (!operations) throw new Error("missing hierarchy operations");
-			const actorControl = hierarchy.forTenant({ tenantId: TENANT, actor: ADA });
-			expect(await actorControl.enroll({ idempotencyKey: "enroll-1" })).toMatchObject({
-				status: "enrolled",
-			});
-			expect(await operations.runInventoryBatch(TENANT)).toEqual({ status: "complete" });
-			expect(await actorControl.activate({ idempotencyKey: "activate-1" })).toMatchObject({
-				status: "activated",
-			});
-			const floorBefore = await executor.query<{ protocol_floor: number }>(
-				`SELECT protocol_floor FROM ${quoteIdentifier(tables.admission)} WHERE tenant_id = $1`,
-				[TENANT],
-			);
-			expect(Number(floorBefore.rows[0]?.protocol_floor)).toBe(1);
-			expect(
-				await actorControl.structure.create({
-					resource: { type: "project", id: "project-1" },
-					parent: null,
-					occurredAt: at,
-					createResource: async (tx) => {
-						await tx.query(
-							`INSERT INTO ${project} (workspace_id, id, version, visibility) VALUES ($1, 'project-1', 'v1', 'private')`,
-							[TENANT],
-						);
-						return "applied";
-					},
-				}),
-			).toMatchObject({ status: "applied" });
-			const control = createPostgresGroupGraphControl({
-				executor,
+			}),
+		).toMatchObject({ status: "activated" });
+		const projection = createPostgresLocalIdentityProjection({
+			table: [schema, "identity_projection"],
+		});
+		const faults: { lock: unknown } = { lock: undefined };
+		const teamTable = quoteIdentifier([schema, "team"]);
+		const memberTable = quoteIdentifier([schema, "team_member"]);
+		const directory = {
+			async lockMembership(input: { readonly executor: ParameterizedSqlExecutor }) {
+				if (faults.lock !== undefined) throw faults.lock;
+				await input.executor.query(`LOCK TABLE ${memberTable} IN SHARE MODE`);
+			},
+			async readDirectTeams(input: {
+				readonly executor: ParameterizedSqlExecutor;
+				readonly tenantId: string;
+				readonly subject: ResourceRef;
+				readonly lock?: "share" | "none";
+			}) {
+				const share = input.lock === "none" ? "" : " FOR SHARE";
+				const result = await input.executor.query<{ team_id: string }>(
+					`SELECT team_id FROM ${memberTable} WHERE tenant_id = $1 AND user_id = $2 ORDER BY team_id${share}`,
+					[input.tenantId, input.subject.id],
+				);
+				return result.rows.map((row) => ({ type: "team" as const, id: row.team_id }));
+			},
+			async readEndpoint(input: {
+				readonly executor: ParameterizedSqlExecutor;
+				readonly tenantId: string;
+				readonly group: ResourceRef;
+				readonly lock?: "share" | "none";
+			}) {
+				if (input.group.type !== "team") return { present: false as const };
+				const share = input.lock === "none" ? "" : " FOR SHARE";
+				const result = await input.executor.query<{ incarnation: string }>(
+					`SELECT incarnation FROM ${teamTable} WHERE tenant_id = $1 AND id = $2${share}`,
+					[input.tenantId, input.group.id],
+				);
+				const incarnation = result.rows[0]?.incarnation;
+				return typeof incarnation === "string" && incarnation.length > 0
+					? { present: true as const, incarnation }
+					: { present: false as const };
+			},
+		};
+		const integrity = createPostgresBootstrapIntegrity({
+			profile,
+			policyStore: policyStoreConfig,
+			descriptor,
+		});
+		const bound = bindHierarchyCommandConfiguration(
+			policy,
+			{ project: { management: { members: "project:manage" } } },
+			hierarchyCommands,
+		);
+		const generation = hierarchyCommandConfigurationGeneration("config-1", bound);
+		const adapter = createPostgresSharingAdapter({
+			executor,
+			resource,
+			lockEligibleSubjects: projection.lockEligibleSubjects,
+			revalidateAuthorizationFacts: projection.revalidateAuthorizationFacts,
+			fencePolicy: createPostgresPolicyFence(policyStoreConfig),
+			groupGraph: {
 				teamType: "team",
 				identityStability: "registry_incarnation",
-				actor: ADA,
+				integrity,
+				directory,
+			},
+		});
+		configurePostgresAdapterHierarchyReads(adapter, {
+			authorityEpoch: "epoch-1",
+			configurationGeneration: generation,
+			identity: projection.identity,
+			fences: projection,
+			bootstrap: integrity,
+		});
+		const sharing = await createVersionedSharing({
+			definition: defineSharing({
 				policy,
-				bootstrapType: "tenant_admin",
-				actions: GRAPH_ACTIONS,
-				controlBindingId: "control-binding",
-				normalBindingId: "graph-binding",
-				profile,
-				policyStore: store,
-				sharing,
-				identity: projection,
-				bootstrap: { policyStore: policyStoreConfig, descriptor },
-				registry(tx, tenantId) {
-					return {
-						async readEndpoint(group) {
-							return directory.readEndpoint({ executor: tx, tenantId, group });
+				resources: {
+					project: {
+						adapter,
+						ownershipRole: "project_owner",
+						memberRoles: { editor: "project_editor" },
+						actions: {
+							read: "project:read",
+							update: "project:update",
+							delete: "project:delete",
+							move: "project:move",
 						},
-					};
+						management: {
+							members: "project:manage",
+							invitations: "project:manage",
+							ownership: "project:manage",
+						},
+					},
 				},
-			});
-			expect(await control.facade.activate(TENANT)).toMatchObject({
-				status: "applied",
-				effect: "activated",
-			});
-			const floorAfter = await executor.query<{ protocol_floor: number }>(
-				`SELECT protocol_floor FROM ${quoteIdentifier(tables.admission)} WHERE tenant_id = $1`,
-				[TENANT],
-			);
-			expect(Number(floorAfter.rows[0]?.protocol_floor)).toBe(2);
-			expect(
-				await control.facade.link(
-					TENANT,
-					{ type: "team", id: "child" },
-					{ type: "team", id: "parent" },
-				),
-			).toMatchObject({ effect: "change" });
-			expect(
-				await control.facade.link(
-					TENANT,
-					{ type: "team", id: "leaf" },
-					{ type: "team", id: "blocker" },
-				),
-			).toMatchObject({ effect: "change" });
-			const sharingMember = quoteIdentifier([schema, names.member]);
-			await executor.query(
-				`INSERT INTO ${sharingMember} (tenant_id, resource_id, subject_type, subject_id, role, created_at, created_by_type, created_by_id)
+			}),
+			policyStore: store,
+			identity: {
+				async resolvePrincipal() {
+					throw new Error("External identity forbidden");
+				},
+				async matchesInvitationRecipient() {
+					throw new Error("External identity forbidden");
+				},
+			},
+			invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
+			seed: "require-active",
+			refreshIntervalMs: 60_000,
+			maxStalenessMs: 60_000,
+		});
+		const hierarchy = createPostgresHierarchyControl({
+			sharing,
+			policy,
+			commands: hierarchyCommands,
+			bootstrap: integrity,
+			authorityEpoch: "epoch-1",
+			configurationGeneration: generation,
+		});
+		const operations = postgresHierarchyControlOperations(hierarchy);
+		if (!operations) throw new Error("missing hierarchy operations");
+		const actorControl = hierarchy.forTenant({ tenantId: TENANT, actor: ADA });
+		expect(await actorControl.enroll({ idempotencyKey: "enroll-1" })).toMatchObject({
+			status: "enrolled",
+		});
+		expect(await operations.runInventoryBatch(TENANT)).toEqual({ status: "complete" });
+		expect(await actorControl.activate({ idempotencyKey: "activate-1" })).toMatchObject({
+			status: "activated",
+		});
+		const floorBefore = await executor.query<{ protocol_floor: number }>(
+			`SELECT protocol_floor FROM ${quoteIdentifier(tables.admission)} WHERE tenant_id = $1`,
+			[TENANT],
+		);
+		expect(Number(floorBefore.rows[0]?.protocol_floor)).toBe(1);
+		expect(
+			await actorControl.structure.create({
+				resource: { type: "project", id: "project-1" },
+				parent: null,
+				occurredAt: at,
+				createResource: async (tx) => {
+					await tx.query(
+						`INSERT INTO ${project} (workspace_id, id, version, visibility) VALUES ($1, 'project-1', 'v1', 'private')`,
+						[TENANT],
+					);
+					return "applied";
+				},
+			}),
+		).toMatchObject({ status: "applied" });
+		const control = createPostgresGroupGraphControl({
+			executor,
+			teamType: "team",
+			identityStability: "registry_incarnation",
+			actor: ADA,
+			policy,
+			bootstrapType: "tenant_admin",
+			actions: GRAPH_ACTIONS,
+			controlBindingId: "control-binding",
+			normalBindingId: "graph-binding",
+			profile,
+			policyStore: store,
+			sharing,
+			identity: projection,
+			bootstrap: { policyStore: policyStoreConfig, descriptor },
+			registry(tx, tenantId) {
+				return {
+					async readEndpoint(group) {
+						return directory.readEndpoint({ executor: tx, tenantId, group });
+					},
+				};
+			},
+		});
+		expect(await control.facade.activate(TENANT)).toMatchObject({
+			status: "applied",
+			effect: "activated",
+		});
+		const floorAfter = await executor.query<{ protocol_floor: number }>(
+			`SELECT protocol_floor FROM ${quoteIdentifier(tables.admission)} WHERE tenant_id = $1`,
+			[TENANT],
+		);
+		expect(Number(floorAfter.rows[0]?.protocol_floor)).toBe(2);
+		expect(
+			await control.facade.link(
+				TENANT,
+				{ type: "team", id: "child" },
+				{ type: "team", id: "parent" },
+			),
+		).toMatchObject({ effect: "change" });
+		expect(
+			await control.facade.link(
+				TENANT,
+				{ type: "team", id: "leaf" },
+				{ type: "team", id: "blocker" },
+			),
+		).toMatchObject({ effect: "change" });
+		const sharingMember = quoteIdentifier([schema, names.member]);
+		await executor.query(
+			`INSERT INTO ${sharingMember} (tenant_id, resource_id, subject_type, subject_id, role, created_at, created_by_type, created_by_id)
 VALUES ($1, 'project-1', 'team', 'parent', 'editor', now(), 'user', 'ada'),
        ($1, 'project-1', 'user', 'ned', 'editor', now(), 'user', 'ada')`,
-				[TENANT],
-			);
-			const incarnation = String(
-				(
-					await executor.query<{ incarnation_id: string }>(
-						`SELECT incarnation_id FROM ${quoteIdentifier([schema, names.owner])} WHERE resource_id = 'project-1'`,
+			[TENANT],
+		);
+		const incarnation = String(
+			(
+				await executor.query<{ incarnation_id: string }>(
+					`SELECT incarnation_id FROM ${quoteIdentifier([schema, names.owner])} WHERE resource_id = 'project-1'`,
+				)
+			).rows[0]?.incarnation_id,
+		);
+		const delegatedAttempts = {
+			source: {
+				async admitLease({
+					authority: leased,
+				}: Parameters<RestoreEpochAuthority["admitLease"]>[0]) {
+					return {
+						authority: leased,
+						epochSequence: "1",
+						generation: "1",
+						restoreEpoch: "epoch-1",
+						observedAtMs: 0,
+						expiresAtMs: 253402300799999,
+					};
+				},
+			},
+			key: generateListingCursorKey(),
+			application: "tests",
+			authoritySet: "sharing",
+			now: Date.now,
+		};
+		const delegatedWriteAuthority = {
+			service: createDelegationGrantService({
+				model: createDelegationGrantModel({
+					delegableOperations: [{ profile: "check", permission: "project:update" }],
+				}),
+				registry: createDelegationFactRegistry({ version: "v1", entries: [] }),
+				receivingAudience: "writes",
+			}),
+			resolveAnchor: async (
+				tx: ParameterizedSqlExecutor,
+				tenantId: string,
+				ref: { readonly id: string },
+			) => {
+				const row = (
+					await tx.query<{ incarnation_id: string }>(
+						`SELECT incarnation_id FROM ${quoteIdentifier([schema, names.owner])} WHERE tenant_id = $1 AND resource_id = $2`,
+						[tenantId, ref.id],
 					)
-				).rows[0]?.incarnation_id,
-			);
-			const authority = createPostgresProtectedWriteAdapter({
+				).rows[0];
+				return row && { incarnationId: row.incarnation_id };
+			},
+		};
+		const authorityWithin = (maxLifetimeMs: number) =>
+			createPostgresProtectedWriteAdapter({
+				delegatedAttempts,
+				delegatedWriteAuthority,
 				adapter,
 				sharing,
 				identity: projection.identity,
 				environmentId: "protected-combined",
 				authorityEpoch: "epoch-1",
 				journalPrefix: "protected",
-				maxLifetimeMs: 15_000,
+				maxLifetimeMs,
 				managed: {
 					target: {
 						schema,
@@ -1371,163 +1432,377 @@ VALUES ($1, 'project-1', 'team', 'parent', 'editor', now(), 'user', 'ada'),
 					fields: [{ field: "visibility", column: "visibility", codec: "text" as const }],
 				},
 			});
-			const intent = {
-				resource: { type: "project", id: "project-1" },
-				action: "update",
-				incarnationId: incarnation,
-				idempotencyKey: "combined-ancestor",
-				payload: {},
-				postVersion: "v2",
-			};
-			const committed = await authority
-				.forScope({ tenantId: TENANT, actor: BEA })
-				.withAuthorizedTransaction(intent, async (guard) => {
-					await guard.executor.query(
-						`UPDATE ${project} SET version = 'v2' WHERE workspace_id = $1 AND id = $2`,
-						[TENANT, guard.resource.ref.id],
-					);
-					return { version: "v2" };
-				});
-			expect(committed.status).toBe("committed");
-			expect(committed.receipt.metadata.schemaVersion).toBe(2);
-			expect(
-				await authority.forScope({ tenantId: TENANT, actor: BEA }).lookupReceipt(intent),
-			).toEqual(committed.receipt);
-			// Bea may update only through team child: leaving it while the write waits refuses the write.
-			const raced = await commitWhileWorkWaits(
-				memberTable,
-				`DELETE FROM ${memberTable} WHERE team_id = 'child' AND user_id = 'bea'`,
-				() =>
-					authority
-						.forScope({ tenantId: TENANT, actor: BEA })
-						.withAuthorizedTransaction(
-							{ ...intent, idempotencyKey: "combined-left-team", postVersion: "v3" },
-							async () => ({ version: "v3" }),
-						),
-			);
-			if (raced.status === "fulfilled") throw new Error("a former team member wrote");
-			expect(raced.reason).toBeInstanceOf(ProtectedWriteDeniedError);
-			await executor.query(
-				`INSERT INTO ${memberTable} (tenant_id, team_id, user_id) VALUES ($1, 'child', 'bea')`,
-				[TENANT],
-			);
-			const denied = await refusal(
+		return {
+			schema,
+			project,
+			memberTable,
+			resource,
+			executor,
+			policy,
+			policyStoreConfig,
+			store,
+			projection,
+			adapter,
+			sharing,
+			incarnation,
+			at,
+			faults,
+			delegatedAttempts,
+			authorityWithin,
+			authority: authorityWithin(15_000),
+			close,
+		};
+	} catch (error) {
+		await close();
+		throw error;
+	}
+}
+
+/** Run `scenario` in a combined world, on real PostgreSQL. */
+function combined(
+	name: string,
+	scenario: (world: Awaited<ReturnType<typeof combinedWorld>>) => Promise<void>,
+) {
+	native(
+		name,
+		async () => {
+			const world = await combinedWorld();
+			try {
+				await scenario(world);
+			} finally {
+				await world.close();
+			}
+		},
+		120_000,
+	);
+}
+
+combined(
+	"combined hierarchy and graph protected writes take Gg before effects and still refuse a flat adapter",
+	async ({
+		schema,
+		project,
+		memberTable,
+		resource,
+		executor,
+		policy,
+		policyStoreConfig,
+		store,
+		projection,
+		adapter,
+		incarnation,
+		at,
+		authority,
+	}) => {
+		const intent = {
+			resource: { type: "project", id: "project-1" },
+			action: "update",
+			incarnationId: incarnation,
+			idempotencyKey: "combined-ancestor",
+			payload: {},
+			postVersion: "v2",
+		};
+		const committed = await authority
+			.forScope({ tenantId: TENANT, actor: BEA })
+			.withAuthorizedTransaction(intent, async (guard) => {
+				await guard.executor.query(
+					`UPDATE ${project} SET version = 'v2' WHERE workspace_id = $1 AND id = $2`,
+					[TENANT, guard.resource.ref.id],
+				);
+				return { version: "v2" };
+			});
+		expect(committed.status).toBe("committed");
+		expect(committed.receipt.metadata.schemaVersion).toBe(2);
+		expect(
+			await authority.forScope({ tenantId: TENANT, actor: BEA }).lookupReceipt(intent),
+		).toEqual(committed.receipt);
+		// Bea may update only through team child: leaving it while the write waits refuses the write.
+		const raced = await commitWhileWorkWaits(
+			memberTable,
+			`DELETE FROM ${memberTable} WHERE team_id = 'child' AND user_id = 'bea'`,
+			() =>
 				authority
-					.forScope({ tenantId: TENANT, actor: NED })
+					.forScope({ tenantId: TENANT, actor: BEA })
 					.withAuthorizedTransaction(
-						{ ...intent, idempotencyKey: "combined-deny", postVersion: "v3" },
+						{ ...intent, idempotencyKey: "combined-left-team", postVersion: "v3" },
 						async () => ({ version: "v3" }),
 					),
-			);
-			expect(denied).toBeInstanceOf(ProtectedWriteDeniedError);
-			expect(
+		);
+		if (raced.status === "fulfilled") throw new Error("a former team member wrote");
+		expect(raced.reason).toBeInstanceOf(ProtectedWriteDeniedError);
+		await executor.query(
+			`INSERT INTO ${memberTable} (tenant_id, team_id, user_id) VALUES ($1, 'child', 'bea')`,
+			[TENANT],
+		);
+		const denied = await refusal(
+			authority
+				.forScope({ tenantId: TENANT, actor: NED })
+				.withAuthorizedTransaction(
+					{ ...intent, idempotencyKey: "combined-deny", postVersion: "v3" },
+					async () => ({ version: "v3" }),
+				),
+		);
+		expect(denied).toBeInstanceOf(ProtectedWriteDeniedError);
+		expect(
+			(
+				await executor.query<{ version: string }>(
+					`SELECT version FROM ${project} WHERE id = 'project-1'`,
+				)
+			).rows[0]?.version,
+		).toBe("v2");
+		expect(
+			Number(
 				(
-					await executor.query<{ version: string }>(
-						`SELECT version FROM ${project} WHERE id = 'project-1'`,
+					await executor.query<{ n: string }>(
+						`SELECT count(*)::text AS n FROM ${quoteIdentifier([schema, "protected_receipt_v1"])} WHERE idempotency_key = 'combined-deny'`,
 					)
-				).rows[0]?.version,
-			).toBe("v2");
-			expect(
-				Number(
-					(
-						await executor.query<{ n: string }>(
-							`SELECT count(*)::text AS n FROM ${quoteIdentifier([schema, "protected_receipt_v1"])} WHERE idempotency_key = 'combined-deny'`,
-						)
-					).rows[0]?.n ?? 0,
-				),
-			).toBe(0);
-			expect(
-				await refusal(
-					authority.forScope({ tenantId: TENANT, actor: BEA }).withManagedDelete({
-						resource: intent.resource,
-						action: "delete",
-						incarnationId: incarnation,
-						idempotencyKey: "combined-delete",
-						expectedVersion: "v2",
-					}),
-				),
-			).toMatchObject({ reason: "enrolled" });
-			expect(
-				await refusal(
-					adapter.initializeResource({
-						tenantId: TENANT,
-						resourceId: "project-new",
-						owner: ADA,
-						actor: ADA,
-						occurredAt: at,
-					}),
-				),
-			).toMatchObject({ reason: "enrolled" });
-			const flat = createPostgresSharingAdapter({
-				executor,
-				resource,
-				lockEligibleSubjects: projection.lockEligibleSubjects,
-				revalidateAuthorizationFacts: projection.revalidateAuthorizationFacts,
-				fencePolicy: createPostgresPolicyFence(policyStoreConfig),
-			});
-			const flatSharing = await createVersionedSharing({
-				definition: defineSharing({
-					policy,
-					resources: {
-						project: {
-							adapter: flat,
-							ownershipRole: "project_owner",
-							memberRoles: { editor: "project_editor" },
-							actions: {
-								read: "project:read",
-								update: "project:update",
-								delete: "project:delete",
-								move: "project:move",
-							},
-							management: {
-								members: "project:manage",
-								invitations: "project:manage",
-								ownership: "project:manage",
-							},
+				).rows[0]?.n ?? 0,
+			),
+		).toBe(0);
+		expect(
+			await refusal(
+				authority.forScope({ tenantId: TENANT, actor: BEA }).withManagedDelete({
+					resource: intent.resource,
+					action: "delete",
+					incarnationId: incarnation,
+					idempotencyKey: "combined-delete",
+					expectedVersion: "v2",
+				}),
+			),
+		).toMatchObject({ reason: "enrolled" });
+		expect(
+			await refusal(
+				adapter.initializeResource({
+					tenantId: TENANT,
+					resourceId: "project-new",
+					owner: ADA,
+					actor: ADA,
+					occurredAt: at,
+				}),
+			),
+		).toMatchObject({ reason: "enrolled" });
+		const flat = createPostgresSharingAdapter({
+			executor,
+			resource,
+			lockEligibleSubjects: projection.lockEligibleSubjects,
+			revalidateAuthorizationFacts: projection.revalidateAuthorizationFacts,
+			fencePolicy: createPostgresPolicyFence(policyStoreConfig),
+		});
+		const flatSharing = await createVersionedSharing({
+			definition: defineSharing({
+				policy,
+				resources: {
+					project: {
+						adapter: flat,
+						ownershipRole: "project_owner",
+						memberRoles: { editor: "project_editor" },
+						actions: {
+							read: "project:read",
+							update: "project:update",
+							delete: "project:delete",
+							move: "project:move",
+						},
+						management: {
+							members: "project:manage",
+							invitations: "project:manage",
+							ownership: "project:manage",
 						},
 					},
-				}),
-				policyStore: store,
-				identity: {
-					async resolvePrincipal() {
-						throw new Error("External identity forbidden");
-					},
-					async matchesInvitationRecipient() {
-						throw new Error("External identity forbidden");
-					},
 				},
-				invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
-				seed: "require-active",
-				refreshIntervalMs: 60_000,
-				maxStalenessMs: 60_000,
+			}),
+			policyStore: store,
+			identity: {
+				async resolvePrincipal() {
+					throw new Error("External identity forbidden");
+				},
+				async matchesInvitationRecipient() {
+					throw new Error("External identity forbidden");
+				},
+			},
+			invitationTokens: createHmacInvitationTokens(INVITATION_KEY),
+			seed: "require-active",
+			refreshIntervalMs: 60_000,
+			maxStalenessMs: 60_000,
+		});
+		const flatAuthority = createPostgresProtectedWriteAdapter({
+			adapter: flat,
+			sharing: flatSharing,
+			identity: projection.identity,
+			environmentId: "protected-combined",
+			authorityEpoch: "epoch-1",
+			journalPrefix: "protected",
+		});
+		await executor.query(
+			`ALTER TABLE ${quoteIdentifier([schema, "protected_receipt_v1"])} RENAME TO protected_receipt_hidden`,
+		);
+		expect(
+			await refusal(flatAuthority.forScope({ tenantId: TENANT, actor: BEA }).lookupReceipt(intent)),
+		).toMatchObject({ reason: "profile_mismatch" });
+		await executor.query(
+			`ALTER TABLE ${quoteIdentifier([schema, "protected_receipt_hidden"])} RENAME TO protected_receipt_v1`,
+		);
+		expect(
+			await authority.forScope({ tenantId: TENANT, actor: BEA }).lookupReceipt(intent),
+		).toEqual(committed.receipt);
+	},
+);
+
+const updateOf = (incarnationId: string, idempotencyKey: string) => ({
+	resource: { type: "project", id: "project-1" },
+	action: "update",
+	incarnationId,
+	idempotencyKey,
+	payload: {},
+	postVersion: "v2",
+});
+
+combined(
+	"outcome resolution decides from a team change that commits while it waits",
+	async ({ authority, delegatedAttempts, executor, incarnation, memberTable }) => {
+		const { application, authoritySet } = delegatedAttempts;
+		const intent = updateOf(incarnation, "outcome");
+		const token = await createDelegatedAttemptSealer({
+			...delegatedAttempts,
+			authority: { application, authoritySet, environment: "protected-combined", tenant: TENANT },
+		}).issue(
+			{
+				tenantId: TENANT,
+				actor: BEA,
+				representedSubject: ADA,
+				idempotencyKey: intent.idempotencyKey,
+				profile: "protected.update",
+			},
+			intent,
+		);
+		if (!token) throw new Error("Expected an issued attempt");
+		const resolve = () =>
+			authority.forScope({ tenantId: TENANT, actor: BEA }).resolveOutcomeForIntent(token, intent);
+		expect(await resolve()).toEqual({ status: "void" });
+		// Bea joins a team that is not registered, so her lineage cannot be established any more.
+		expect(
+			await commitWhileWorkWaits(
+				memberTable,
+				`INSERT INTO ${memberTable} VALUES ('${TENANT}', 'unregistered', 'bea')`,
+				resolve,
+			),
+		).toEqual({ status: "fulfilled", value: { status: "unavailable" } });
+		await executor.query(`DELETE FROM ${memberTable} WHERE team_id = 'unregistered'`);
+		expect(await resolve()).toEqual({ status: "void" });
+	},
+);
+
+combined(
+	"issuing a delegated grant decides from a team change that commits while it waits",
+	async ({ authority, executor, incarnation, memberTable, sharing }) => {
+		const handler = createSharingHandler({
+			sharing,
+			getContext: () => ({ tenantId: TENANT, actor: BEA }),
+			delegatedDispatch: createDelegatedDispatch(authority.delegatedDispatchOptions()),
+		});
+		const { delegated } = createSharingClient({
+			baseUrl: "http://rolebook.test",
+			fetch: (url, init) => handler(new Request(url, init)),
+		});
+		const issue = (idempotencyKey: string) =>
+			delegated.issueRoot({
+				delegate: ADA,
+				audience: "writes",
+				bounds: {
+					operations: [
+						{ profile: "check", permission: "project:update", fields: { resourceWide: true } },
+					],
+					modes: ["check"],
+					anchors: [
+						{
+							resource: { type: "project", id: "project-1" },
+							incarnationId: incarnation,
+							appliesTo: "self",
+						},
+					],
+					notBefore: 0,
+					expiresAt: Date.now() + 60_000,
+				},
+				maxOnwardHops: 0,
+				idempotencyKey,
 			});
-			const flatAuthority = createPostgresProtectedWriteAdapter({
-				adapter: flat,
-				sharing: flatSharing,
-				identity: projection.identity,
-				environmentId: "protected-combined",
-				authorityEpoch: "epoch-1",
-				journalPrefix: "protected",
-			});
-			await executor.query(
-				`ALTER TABLE ${quoteIdentifier([schema, "protected_receipt_v1"])} RENAME TO protected_receipt_hidden`,
+		expect(await issue("before")).toMatchObject({ ok: true, code: "APPLIED" });
+		// Bea joins a team that is not registered: she has no authority left to delegate from.
+		expect(
+			await commitWhileWorkWaits(
+				memberTable,
+				`INSERT INTO ${memberTable} VALUES ('${TENANT}', 'unregistered', 'bea')`,
+				() => issue("while-joining"),
+			),
+		).toEqual({ status: "fulfilled", value: { ok: false, code: "UNAVAILABLE" } });
+		await executor.query(`DELETE FROM ${memberTable} WHERE team_id = 'unregistered'`);
+		expect(await issue("after")).toMatchObject({ ok: true, code: "APPLIED" });
+	},
+);
+
+combined(
+	"the wait for the team membership lock ends in the database within the protected lifetime",
+	async ({ authorityWithin, incarnation, memberTable }) => {
+		const lifetimeMs = 200;
+		const holder = new Client({ connectionString: postgresTestUrl });
+		await holder.connect();
+		// Hold back the JavaScript deadline, which has the same length: only the transaction's own
+		// limits can then end the wait, whichever of the two would have fired first.
+		const schedule = globalThis.setTimeout;
+		const deadline = spyOn(globalThis, "setTimeout").mockImplementation(((
+			callback: (...values: unknown[]) => void,
+			delay?: number,
+			...values: unknown[]
+		) =>
+			schedule(
+				callback,
+				delay === lifetimeMs ? 5_000 : delay,
+				...values,
+			)) as typeof globalThis.setTimeout);
+		try {
+			await holder.query("BEGIN");
+			await holder.query(`LOCK TABLE ${memberTable} IN ROW EXCLUSIVE MODE`);
+			const write = refusal(
+				authorityWithin(lifetimeMs)
+					.forScope({ tenantId: TENANT, actor: BEA })
+					.withAuthorizedTransaction(updateOf(incarnation, "bounded"), async () => ({
+						version: "v2",
+					})),
 			);
-			expect(
-				await refusal(
-					flatAuthority.forScope({ tenantId: TENANT, actor: BEA }).lookupReceipt(intent),
-				),
-			).toMatchObject({ reason: "profile_mismatch" });
-			await executor.query(
-				`ALTER TABLE ${quoteIdentifier([schema, "protected_receipt_hidden"])} RENAME TO protected_receipt_v1`,
+			// The holder keeps its lock well past the lifetime.
+			const failure = await Promise.race([write, Bun.sleep(2_000)]);
+			expect(failure).toBeInstanceOf(ProtectedWriteTimeoutError);
+			expect(["55P03", "57014"]).toContain((failure as { cause: { code: string } }).cause.code);
+			const { rows } = await holder.query(
+				"SELECT query FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1",
+				[`LOCK TABLE ${memberTable}%`],
 			);
-			expect(
-				await authority.forScope({ tenantId: TENANT, actor: BEA }).lookupReceipt(intent),
-			).toEqual(committed.receipt);
+			expect(rows).toEqual([]);
 		} finally {
-			await pool.end();
-			await run(`DROP SCHEMA IF EXISTS ${quotedSchema} CASCADE`);
-			await admin.close();
+			deadline.mockRestore();
+			await holder.query("ROLLBACK");
+			await holder.end();
 		}
 	},
-	120_000,
+);
+
+combined(
+	"a timed-out membership lock is a typed timeout, never the raw database error",
+	async ({ authority, faults, incarnation }) => {
+		for (const code of ["55P03", "57014"]) {
+			faults.lock = { code };
+			for (const failure of [
+				await refusal(
+					authority
+						.forScope({ tenantId: TENANT, actor: BEA })
+						.withAuthorizedTransaction(updateOf(incarnation, `lock-${code}`), async () => ({
+							version: "v2",
+						})),
+				),
+				await refusal(authority.delegatedDispatchOptions().transaction(async () => undefined)),
+			]) {
+				expect(failure).toBeInstanceOf(ProtectedWriteTimeoutError);
+				expect((failure as Error).cause).toEqual({ code });
+			}
+		}
+	},
 );

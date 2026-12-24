@@ -91,8 +91,11 @@ function warnMissingMembershipLock(directory: PostgresGroupDirectory): void {
 }
 
 /**
- * The nested directory's membership lock, before the transaction's first snapshot. Every
- * transaction that later authorizes an actor through team lineage must call this first.
+ * The team-membership locks, before the transaction's first snapshot. Every transaction that later
+ * authorizes an actor through team lineage must call this first. `governanceDirectTable` is the
+ * quoted table governance reads direct teams from; the sharing directory may read another one, or
+ * be absent. The order is fixed: the sharing directory's table, then the governance direct table.
+ * An application transaction that changes both must take them in that order too.
  *
  * PostgreSQL takes a SERIALIZABLE snapshot at the first query and `LOCK TABLE` after it waits
  * without refreshing it. `SET TRANSACTION` fails (25001) once a query has run, so an executor that
@@ -101,14 +104,14 @@ function warnMissingMembershipLock(directory: PostgresGroupDirectory): void {
 export async function lockPostgresGraphMembership(
 	context: PostgresAdapterContext,
 	tx: ParameterizedSqlExecutor,
+	governanceDirectTable?: string,
 ): Promise<void> {
 	const directory = context.options.groupGraph?.directory;
-	if (!directory) return;
-	if (!directory.lockMembership) {
-		warnMissingMembershipLock(directory);
-		return;
-	}
-	await directory.lockMembership({ executor: tx });
+	if (directory?.lockMembership) await directory.lockMembership({ executor: tx });
+	else if (directory) warnMissingMembershipLock(directory);
+	if (governanceDirectTable !== undefined)
+		await tx.query(`LOCK TABLE ${governanceDirectTable} IN SHARE MODE`);
+	else if (!directory?.lockMembership) return;
 	try {
 		await tx.query("SET TRANSACTION NOT DEFERRABLE");
 	} catch (error) {

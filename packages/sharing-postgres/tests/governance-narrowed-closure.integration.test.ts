@@ -19,7 +19,7 @@ import {
 	applyGroupGraphActivation,
 	applyGroupGraphLink,
 } from "@rolebook/sharing/internal/transaction-runtime";
-import { Pool } from "pg";
+import { Client, Pool } from "pg";
 import type { PostgresEligibilityFence } from "../src/eligibility.js";
 import { createPostgresGovernanceAttachment } from "../src/governance-attachment.js";
 import { applyPostgresGovernanceMigrations } from "../src/governance-migrations.js";
@@ -174,6 +174,9 @@ suite("postgres governance narrowed projection closures", () => {
 				`CREATE TABLE ${q("gov_direct_group")} (tenant_id text NOT NULL, subject_type text NOT NULL, subject_id text NOT NULL, group_type text NOT NULL, group_id text NOT NULL)`,
 			);
 			await executor.query(
+				`CREATE TABLE ${q("team_member")} (team_id text NOT NULL, user_id text NOT NULL)`,
+			);
+			await executor.query(
 				`CREATE TABLE ${q("gov_identity_assignment")} (tenant_id text NOT NULL, subject_type text NOT NULL, subject_id text NOT NULL, role text NOT NULL, scope_type text NOT NULL, scope_id text NOT NULL, applies_to text NOT NULL)`,
 			);
 			for (const migration of createResourceSharingMigrations(project))
@@ -185,7 +188,7 @@ suite("postgres governance narrowed projection closures", () => {
 			const profile = { schema, prefix: "ggraph" };
 			for (const migration of createHierarchyControlMigrations(profile))
 				await executor.query(migration.sql);
-			for (const id of [owner.id, carol.id, viewer.id, "t1", "t2", "t3", crew.id])
+			for (const id of [owner.id, carol.id, viewer.id, "t1", "t2", "t3", "t4", crew.id])
 				await executor.query(
 					`INSERT INTO ${q("member")} (organization_id, user_id) VALUES ('w', $1)`,
 					[id],
@@ -344,11 +347,12 @@ suite("postgres governance narrowed projection closures", () => {
 					invitationTokens: tokens,
 					governance: gate.attachment,
 				});
-				return (actor: { type: string; id: string }) => {
+				const as = (actor: { type: string; id: string }) => {
 					const g = governed.forTenant({ tenantId: "w", actor }).governance;
 					if (!g) throw new Error("no governance");
 					return g;
 				};
+				return Object.assign(as, { attachment: gate.attachment });
 			};
 			let gov = openGovernance();
 			const incarnation = String(
@@ -409,39 +413,92 @@ suite("postgres governance narrowed projection closures", () => {
 			expect(joined).toBe(2);
 			expect(await roleOf("t1")).toBeUndefined();
 
-			// With a directory that locks the memberships, a team joined while the approval waits is in
-			// the snapshot the approver is judged from.
+			// Governance reads direct teams from its own table, so it locks that table itself: a team
+			// joined while the approval or the apply waits is in the snapshot carol is judged from.
 			hook.onTarget = undefined;
-			await executor.query(`DELETE FROM ${q("gov_direct_group")}`);
+			const leave = () => executor.query(`DELETE FROM ${q("gov_direct_group")}`);
+			const join = `INSERT INTO ${q("gov_direct_group")} VALUES ('w', 'user', '${carol.id}', 'team', '${crew.id}')`;
+			const raced = (table: string, change: string, work: () => Promise<unknown>) =>
+				commitWhileWorkWaits(q(table), change, work);
+			await leave();
+			const waited = await ask("t3");
+			expect(await raced("gov_direct_group", join, () => gov(carol).approve(waited))).toEqual({
+				status: "fulfilled",
+				value: { status: "UNKNOWN_REQUEST" },
+			});
+			await leave();
+			expect(await gov(carol).approve(waited)).toEqual({ status: "PENDING" });
+			expect(await raced("gov_direct_group", join, () => gov(viewer).apply(waited))).toEqual({
+				status: "fulfilled",
+				value: { status: "PENDING" },
+			});
+			expect(await roleOf("t3")).toBeUndefined();
+			await leave();
+
+			// A listing never commits, so it does not wait for an uncommitted team change.
+			const elsewhere = join.replace("'w'", "'another-tenant'");
+			const other = new Client({ connectionString: url });
+			await other.connect();
+			try {
+				await other.query("BEGIN");
+				await other.query(elsewhere);
+				const listed = await Promise.race([
+					gov(viewer).listRequests(),
+					Bun.sleep(3_000).then(() => "blocked" as const),
+				]);
+				expect(listed).toMatchObject({ status: "OK" });
+				expect(listed !== "blocked" && listed.status === "OK" && listed.items.length).toBe(3);
+			} finally {
+				await other.query("ROLLBACK");
+				await other.end();
+			}
+			expect(await raced("gov_direct_group", elsewhere, () => gov(carol).approve(waited))).toEqual({
+				status: "fulfilled",
+				value: { status: "PENDING" },
+			});
+			await expect(
+				gov.attachment.run(
+					{ tenantId: "w", actor: viewer },
+					async () => ({ commit: true, result: "committed" }),
+					{ readOnly: true },
+				),
+			).rejects.toThrow("A read-only governance run cannot commit");
+
+			// The sharing adapter may read teams from a table of its own. Governance locks that one
+			// first, then its direct table, so a writer that changes both in that order cannot deadlock.
 			gov = openGovernance({
 				teamType: "team",
 				identityStability: "registry_incarnation",
 				directory: {
 					async lockMembership({ executor: tx }) {
-						await tx.query(`LOCK TABLE ${q("gov_direct_group")} IN SHARE MODE`);
+						await tx.query(`LOCK TABLE ${q("team_member")} IN SHARE MODE`);
 					},
 					async readDirectTeams({ executor: tx, subject }) {
-						const { rows } = await tx.query<{ group_id: string }>(
-							`SELECT group_id FROM ${q("gov_direct_group")} WHERE tenant_id = 'w' AND subject_id = $1`,
+						const { rows } = await tx.query<{ team_id: string }>(
+							`SELECT team_id FROM ${q("team_member")} WHERE user_id = $1`,
 							[subject.id],
 						);
-						return rows.map((row) => ({ type: "team", id: row.group_id }));
+						return rows.map((row) => ({ type: "team", id: row.team_id }));
 					},
 					async readEndpoint() {
 						return { present: true, incarnation: "1" };
 					},
 				},
 			});
-			const waited = await ask("t3");
-			expect(
-				await commitWhileWorkWaits(
-					q("gov_direct_group"),
-					`INSERT INTO ${q("gov_direct_group")} VALUES ('w', 'user', '${carol.id}', 'team', '${crew.id}')`,
-					() => gov(carol).approve(waited),
-				),
-			).toEqual({ status: "fulfilled", value: { status: "UNKNOWN_REQUEST" } });
-			await executor.query(`DELETE FROM ${q("gov_direct_group")}`);
-			expect(await gov(carol).approve(waited)).toEqual({ status: "PENDING" });
+			const separate = await ask("t4");
+			const joinBoth = `INSERT INTO ${q("team_member")} VALUES ('${crew.id}', '${carol.id}'); ${join}`;
+			for (const [table, change] of [
+				["gov_direct_group", join],
+				["team_member", joinBoth],
+			] as const) {
+				expect(await raced(table, change, () => gov(carol).approve(separate))).toEqual({
+					status: "fulfilled",
+					value: { status: "UNKNOWN_REQUEST" },
+				});
+				await leave();
+			}
+			await executor.query(`DELETE FROM ${q("team_member")}`);
+			expect(await gov(carol).approve(separate)).toEqual({ status: "PENDING" });
 		} finally {
 			try {
 				await executor.query(`DROP SCHEMA IF EXISTS ${quoteIdentifier(schema)} CASCADE`);

@@ -434,8 +434,11 @@ used inside a write. `lock: "none"` is the read-only snapshot and takes no row l
 `registry_incarnation` requires `incarnationColumn`. `ids_never_reused` rejects an incarnation column.
 `teamIdsGloballyUnique` does not imply `ids_never_reused`.
 
-`lockMembership` runs `LOCK TABLE <membership> IN SHARE MODE`. The sharing adapter calls it before the
-first read of every transaction that can write, so a team change that commits while the write waits
+`lockMembership` runs `LOCK TABLE <membership> IN SHARE MODE`. The database role needs table-level
+`UPDATE`, `DELETE`, `TRUNCATE`, or (PostgreSQL 17 and later) `MAINTAIN` on that table; without one of
+them the write fails with `42501`. The sharing adapter calls it before the
+first read of [every transaction that decides a write](/docs/sharing-postgres/fences#nested-teams-lock-order),
+so a team change that commits while the write waits
 for the lock decides that write. Other team changes wait until the write ends. A custom
 directory can supply the same optional method; it must not run a query, because the adapter refuses
 the transaction (`ConsistencyUnavailableError`, `unsupported_isolation`) when anything was read

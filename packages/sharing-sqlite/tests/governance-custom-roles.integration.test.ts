@@ -21,8 +21,8 @@ import {
 	type SqlValue,
 } from "../src/index.js";
 
-/** Two governed resource types on one binding, with tenant custom roles from a versioned policy. */
-const TYPES = ["project", "document"] as const;
+/** Resource types on one binding, with tenant custom roles from a versioned policy. */
+const TYPES = ["project", "document", "folder"] as const;
 type ResourceType = (typeof TYPES)[number];
 const ACTIONS = ["read", "comment", "manage", "transfer"];
 const REVIEWER = "custom:reviewer" as const;
@@ -39,18 +39,29 @@ const people = [owner, carol, nina, dave, erin, mallory];
 
 const allow = (type: string, actions: readonly string[]) =>
 	actions.map((action) => ({ effect: "allow" as const, permission: `${type}:${action}` }));
-const policyWithEditor = (editor: readonly string[]): RolebookPolicy => ({
-	resources: { project: { actions: ACTIONS }, document: { actions: ACTIONS } },
+const policyWithEditor = (editor: readonly string[], inheriting = false): RolebookPolicy => ({
+	resources: {
+		folder: { actions: ACTIONS },
+		project: { ...(inheriting && { parent: "folder" }), actions: ACTIONS },
+		document: { actions: ACTIONS },
+	},
 	roles: Object.fromEntries(
 		TYPES.flatMap((type) => [
-			[`${type}_owner`, { scope: type, rules: allow(type, ACTIONS) }],
-			[`${type}_manager`, { scope: type, rules: allow(type, ACTIONS) }],
+			...["owner", "manager"].map((role) => [
+				`${type}_${role}`,
+				{
+					scope: type,
+					rules: [
+						...allow(type, ACTIONS),
+						...(inheriting && type === "folder" ? allow("project", ACTIONS) : []),
+					],
+				},
+			]),
 			[`${type}_editor`, { scope: type, rules: allow(type, editor) }],
 			[`${type}_viewer`, { scope: type, rules: allow(type, ["read"]) }],
 		]),
 	),
 });
-const policy = policyWithEditor(["read", "comment"]);
 const configuration = (type: ResourceType) => ({
 	memberRoles: { manager: `${type}_manager`, editor: `${type}_editor`, viewer: `${type}_viewer` },
 	ownershipRole: `${type}_owner`,
@@ -75,8 +86,15 @@ const identity: TenantIdentityAdapter = {
 	},
 };
 
-/** Every resource starts with `owner`, except the listed ones. */
-async function world(owners: Partial<Record<`${ResourceType}:${string}`, Person>> = {}) {
+/**
+ * Every resource starts with `owner`, except the listed ones. With `inheriting`, the projects are
+ * in folder `r1` and take its members' access; otherwise no project has a folder.
+ */
+async function world(
+	owners: Partial<Record<`${ResourceType}:${string}`, Person>> = {},
+	inheriting = false,
+) {
+	const policy = policyWithEditor(["read", "comment"], inheriting);
 	const executor = createBunSqliteExecutor(":memory:");
 	const query = async (sql: string, values: readonly SqlValue[] = []) =>
 		(await executor.query<Record<string, unknown>>(sql.replace(/\$(\d)/g, "?$1"), values)).rows;
@@ -90,7 +108,11 @@ async function world(owners: Partial<Record<`${ResourceType}:${string}`, Person>
 		sharingTablePrefix: type,
 		governance: { tablePrefix: "gov" },
 		resourceFromRow: (row: Readonly<Record<string, unknown>>) =>
-			trustedResource({ type, id: String(row.id) }, [], {}),
+			trustedResource(
+				{ type, id: String(row.id) },
+				inheriting && type === "project" ? [{ type: "folder", id: "r1" }] : [],
+				{},
+			),
 	});
 	const migrate = (resource: ReturnType<typeof descriptor>) =>
 		applyResourceSharingMigrations(executor, resource);
@@ -150,6 +172,7 @@ async function world(owners: Partial<Record<`${ResourceType}:${string}`, Person>
 						memberRoles,
 						ownershipRole,
 						management: { members: management.members, ownership: management.ownership },
+						...(inheriting ? { inheritingTypes: ["project"] } : {}),
 					},
 				}),
 			];
@@ -173,6 +196,7 @@ async function world(owners: Partial<Record<`${ResourceType}:${string}`, Person>
 				resources: {
 					project: { ...configuration("project"), adapter: adapters.project },
 					document: { ...configuration("document"), adapter: adapters.document },
+					folder: { ...configuration("folder"), adapter: adapters.folder },
 				},
 			}),
 			identity,
@@ -180,7 +204,11 @@ async function world(owners: Partial<Record<`${ResourceType}:${string}`, Person>
 			governance: attachments[type].attachment,
 			policyStore: store,
 		});
-	const sharing = { project: await open("project"), document: await open("document") };
+	const sharing = {
+		project: await open("project"),
+		document: await open("document"),
+		folder: await open("folder"),
+	};
 	for (const type of TYPES)
 		for (const id of ["r1", "r2"]) {
 			const by = owners[`${type}:${id}`] ?? owner;
@@ -224,9 +252,11 @@ async function world(owners: Partial<Record<`${ResourceType}:${string}`, Person>
 				? await customRoles.remove(command)
 				: await customRoles.define({
 						...command,
-						template: "editor",
+						template: type === "folder" ? "manager" : "editor",
 						rules: [
-							...allow(type, ["comment"]),
+							...(type === "folder"
+								? allow("project", ["read", "manage"])
+								: allow(type, ["comment"])),
 							...denied.map((action) => ({
 								effect: "deny" as const,
 								permission: `${type}:${action}`,
@@ -329,8 +359,9 @@ type World = Awaited<ReturnType<typeof world>>;
 async function inWorld(
 	owners: Parameters<typeof world>[0],
 	scenario: (w: World) => Promise<void>,
+	inheriting = false,
 ): Promise<void> {
-	const w = await world(owners);
+	const w = await world(owners, inheriting);
 	try {
 		await scenario(w);
 	} finally {
@@ -398,6 +429,24 @@ describe("governed sharing with custom roles (SQLite)", () => {
 			expect(await w.run("r1", revoke(carol, "manager"), { approver: nina })).toEqual(APPLIED);
 			expect(await w.role("r1", carol)).toBeUndefined();
 		}));
+
+	test("a custom role on the parent folder lets its holder approve a request on the project", () =>
+		inWorld(
+			{},
+			async (w) => {
+				await w.roleCommand("folder", "define");
+				await w.grant("folder", "r1", carol, REVIEWER);
+				w.govern();
+				const { requestId, status } = await w.file(nina, "r1", grant(erin, "viewer"));
+				expect(status).toBe("PENDING");
+				// Somebody without that role has no authority there.
+				expect(await w.governance(dave).approve(requestId)).not.toEqual({ status: "PENDING" });
+				expect(await w.governance(carol).approve(requestId)).toEqual({ status: "PENDING" });
+				expect(await w.governance(carol).apply(requestId)).toEqual({ status: "APPLIED" });
+				expect(await w.role("r1", erin)).toBe("viewer");
+			},
+			true,
+		));
 
 	test("the owner's own request lifts a deny only once its custom role is removed", () =>
 		inWorld({}, async (w) => {
@@ -473,6 +522,7 @@ describe("governed sharing with custom roles (SQLite)", () => {
 					expect(status).toBe("PENDING");
 					// Only the owner's authority reaches a role whose rules nobody can read any more.
 					expect(await w.governance(carol).approve(requestId)).toEqual({ status: "UNAVAILABLE" });
+					expect(await w.governance(carol).reject(requestId)).toEqual({ status: "UNAVAILABLE" });
 					expect(await w.governance(nina).apply(requestId)).toEqual({ status: "PENDING" });
 					expect(await w.role("r1", dave)).toBe(REVIEWER);
 					expect(await w.governance(owner).approve(requestId)).toEqual({ status: "PENDING" });
