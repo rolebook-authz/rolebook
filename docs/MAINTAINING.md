@@ -610,7 +610,7 @@ The `Protect main` ruleset holds these settings:
 
 ### Release hold
 
-While a [release is promoted](./RELEASING.md#coordinate-a-release), only its release record may land on
+While a [release is promoted](./RELEASING.md#promote-through-the-merge-queue), only its release record may land on
 `main`. The repository variable `MERGE_QUEUE_HOLD` enforces that on every merge group:
 
 | Value | Merge groups |
