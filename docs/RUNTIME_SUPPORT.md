@@ -59,7 +59,7 @@ A browser bundle is not a claim that the package runs in Deno or Workers.
 [`examples/hono-workers`](../examples/hono-workers/README.md) with the pinned Wrangler 4.176.2 and sends
 it requests in the `workerd` that Wrangler installs, with compatibility date 2026-12-01 and no
 compatibility flags. The bundle uses the repository's built `dist/`, not a packed tarball, and Hono
-4.13.23. CI runs it on the Node floor whenever the root package or examples are selected.
+5.0.5. CI runs it on the Node floor whenever the root package or examples are selected.
 
 It shows that `@rolebook/core` `.` and `./middleware/hono` load there and that the example's
 allowed, 400, 401, 403 and 404 responses are as documented. It covers nothing else: not the deployed

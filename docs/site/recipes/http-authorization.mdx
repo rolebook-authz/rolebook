@@ -178,7 +178,7 @@ app.patch(
 );
 ```
 
-Hono 4 serves `HEAD` with the `GET` route and strips the body. The request method stays `HEAD`.
+Hono serves `HEAD` with the `GET` route and strips the body. The request method stays `HEAD`.
 Prefer mapping the permission on the route. This sample has no CORS middleware and no `OPTIONS`
 handler, so a preflight or an unsupported method is the framework's ordinary 404. Configuring CORS
 does not authorize the request that follows. `GET /health` is public because it does not use the

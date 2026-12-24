@@ -15,8 +15,10 @@ import {
 	consumerFixtures,
 	NORMAL_PEER_RECIPES,
 	peerRangeFailures,
+	peerVersionSets,
 	peerWarningFailures,
 	recipeTreeFailures,
+	refusedInstallFailures,
 	selectionMode,
 	unresolvedSpecifiers,
 	unscopedCoreManifestFailures,
@@ -321,6 +323,19 @@ describe("packed package consumers", () => {
 				{},
 			),
 		).toEqual(["syn-b peer syn-a ^9.0.0 excludes 1.0.0"]);
+		const external = {
+			directory: "packages/c",
+			name: "syn-c",
+			manifest: { name: "syn-c", version: "1.0.0", peerDependencies: { hono: "^4.1.0 || ^5.0.3" } },
+		};
+		expect(peerRangeFailures([external], {})).toEqual([]);
+		expect(peerRangeFailures([external], { hono: "5.0.5" }, { hono: ["4.1.0", "5.0.3"] })).toEqual(
+			[],
+		);
+		expect(peerRangeFailures([external], { hono: "5.0.5" }, { hono: ["4.0.0", "5.0.2"] })).toEqual([
+			"syn-c peer hono ^4.1.0 || ^5.0.3 excludes 4.0.0",
+			"syn-c peer hono ^4.1.0 || ^5.0.3 excludes 5.0.2",
+		]);
 	});
 
 	test("a packed dependency range that excludes the built version fails", async () => {
@@ -639,6 +654,54 @@ describe("packed package consumers", () => {
 		}
 	}, 180_000);
 
+	test("the Hono entries install and typecheck across the supported Hono range under normal peer resolution", async () => {
+		const result = await verifyPackageConsumers({
+			root: realpathSync(join(import.meta.dir, "..")),
+			mode: { kind: "packages", names: ["@rolebook/core", "@rolebook/server"] },
+		});
+		expect(result.failures).toEqual([]);
+		expect(result.ok).toBe(true);
+		// The empty suffix is the pinned version, the newest one checked.
+		for (const suffix of ["", "-4.12.34", "-5.0.3"]) {
+			for (const consumer of ["peers-hono", "recipe-core-hono", "recipe-server-hono"])
+				for (const resolution of ["nodenext", "bundler"])
+					expect(result.exitCodes[`${consumer}${suffix}:${resolution}:server`]).toBe(0);
+			for (const recipe of ["recipe-core-hono", "recipe-server-hono"])
+				expect(result.exitCodes[`${recipe}${suffix}:npm-ls`]).toBe(0);
+		}
+		expect(result.exitCodes["recipe-core-hono-5.0.2-refused:npm-install"]).toBe(1);
+	}, 240_000);
+
+	test("the external peer versions are the pins and one set for each variant", () => {
+		const matrix = {
+			externalPeers: { hono: "5.0.5", pg: "8.0.0" },
+			externalPeerVariants: { hono: ["4.12.34", "5.0.3"] },
+		};
+		expect(peerVersionSets(["pg", "hono"], matrix)).toEqual([
+			{ suffix: "", versions: { pg: "8.0.0", hono: "5.0.5" } },
+			{ suffix: "-4.12.34", versions: { pg: "8.0.0", hono: "4.12.34" } },
+			{ suffix: "-5.0.3", versions: { pg: "8.0.0", hono: "5.0.3" } },
+		]);
+		expect(peerVersionSets([], matrix)).toEqual([{ suffix: "", versions: {} }]);
+		expect(peerVersionSets(["pg"], { externalPeers: { pg: "8.0.0" } })).toHaveLength(1);
+	});
+
+	test("a refused install counts only when npm stops on the peer conflict", () => {
+		const conflict =
+			'npm error code ERESOLVE\nnpm error Found: hono@5.0.2\nnpm error peerOptional hono@"<5"\n';
+		expect(refusedInstallFailures("r", "hono", conflict)).toEqual([]);
+		expect(refusedInstallFailures("r", "hono", undefined)).toEqual([
+			"r: npm installed an unsupported hono",
+		]);
+		for (const other of [
+			"npm error code E404\nnpm error hono@5.0.2\n",
+			"npm error code ERESOLVE\n",
+		])
+			expect(refusedInstallFailures("r", "hono", other)).toEqual([
+				`r: npm install did not end in ERESOLVE for hono\n${other}`,
+			]);
+	});
+
 	test("no non-guardrails entry of a SQL adapter reaches @rolebook/guardrails", () => {
 		// Declarations mirror the source's imports, type-only ones included, so a source module
 		// reachable from an entry other than /guardrails must not name the optional peer.
@@ -716,6 +779,13 @@ describe("packed package consumers", () => {
 			"r: @rolebook/sharing-postgres is not installed at the top level",
 			"r: react was installed at node_modules/react; the recipe must not pull it in",
 		]);
+		expect(
+			recipeTreeFailures(
+				"r",
+				{ "node_modules/hono": { version: "5.0.5" } },
+				{ required: [], absent: [], versions: { hono: "5.0.3", pg: "8.0.0" } },
+			),
+		).toEqual(["r: hono is 5.0.5, expected 5.0.3", "r: pg is not installed, expected 8.0.0"]);
 		expect(peerWarningFailures("r", "added 8 packages in 1s\n")).toEqual([]);
 		expect(
 			peerWarningFailures("r", "npm warn ERESOLVE overriding peer dependency\nadded 8 packages\n"),
@@ -724,12 +794,14 @@ describe("packed package consumers", () => {
 		]);
 	});
 
-	test("the normal-peer recipes cover each SQL backend with and without guardrails and Better Auth", () => {
+	test("the normal-peer recipes cover Hono, and each SQL backend with and without guardrails and Better Auth", () => {
 		expect(NORMAL_PEER_RECIPES.map((recipe) => recipe.label).sort()).toEqual([
 			"recipe-better-auth-postgres",
 			"recipe-better-auth-sqlite",
+			"recipe-core-hono",
 			"recipe-core-query-analysis",
 			"recipe-query-postgres",
+			"recipe-server-hono",
 			"recipe-sharing-postgres",
 			"recipe-sharing-postgres-guardrails",
 			"recipe-sharing-sqlite",
@@ -780,6 +852,19 @@ describe("packed package consumers", () => {
 			"recipe-sharing-postgres-guardrails: @rolebook/core, @rolebook/sharing, @rolebook/guardrails was not packed",
 		);
 	}, 120_000);
+});
+
+// The refused-version control installs Core, so it cannot see a wider range in the server package.
+test("the server package declares the same hono peer range as Core", () => {
+	const honoRange = (path: string) =>
+		(
+			JSON.parse(readFileSync(join(import.meta.dir, "..", path), "utf8")) as {
+				peerDependencies: Record<string, string>;
+			}
+		).peerDependencies.hono;
+	const core = honoRange("package.json");
+	expect(core).toBeString();
+	expect(honoRange("packages/server/package.json")).toBe(core);
 });
 
 function writeMatrix(root: string, name: string, extra: Record<string, unknown>): string {

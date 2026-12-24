@@ -3,7 +3,8 @@ title: "@rolebook/core/middleware/hono"
 description: The exports of the optional Hono middleware entry point.
 ---
 
-`import { ... } from "@rolebook/core/middleware/hono"`. Requires `hono` `>=4.12.34 <5`. For usage, see the
+`import { ... } from "@rolebook/core/middleware/hono"`. Requires `hono`
+`>=4.12.34 <5 || >=5.0.3 <6`; Hono 5 needs `@rolebook/core` 1.3.0 or later. For usage, see the
 [Hono middleware guide](/docs/hono).
 
 ### `createRolebookMiddleware`
@@ -48,7 +49,10 @@ returns a frozen object with:
   `HTTPException`) keeps that response. Anything else is reported to `onInternalError` and answered
   with `context.text("Internal Server Error", 500)`. When classifying the error or building the
   response throws, both errors are reported and the answer is the same 500. It always returns a
-  promise.
+  promise. Hono 5 passes a thrown value that is not an `Error` as an `Error` wrapper with the value as
+  its `cause`; the wrapper is reported and answered with the 500, even when the value is a `Response`
+  or has a `getResponse()` method. Hono 4 does not call `onError` for such a value, and it leaves the
+  app unreported.
 
 ### `RolebookMiddlewareOptions`
 
