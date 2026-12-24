@@ -1,0 +1,19 @@
+---
+"@rolebook/sharing": patch
+"@rolebook/sharing-clerk": patch
+"@rolebook/sharing-workos": patch
+---
+
+Fix the order in which the Clerk and WorkOS identity projection kits apply removals.
+
+- A delayed membership event no longer restores a member whom `reconcileTenant()` or `refetchUser()` has since found absent. If it arrives during a sweep, it no longer protects a member whom the sweep does not list or lists with `eligible: false`.
+- A sweep that lists a member with `eligible: false` now removes them as of its start, also when a webhook event with a later timestamp had added them. A delayed older event no longer restores them or protects them during the sweep.
+- A sweep that overlaps `refetchUser()` no longer undoes the absence it found.
+- `refetchUser()` finding a member ineligible while a sweep is running no longer exempts them from that sweep, so a delayed older event no longer restores them.
+- A ban, lock or deletion that `getUser` reports without `updatedAtMs` is now ordered at the local time the lookup finished, so a delayed `user.updated` event—including one stamped while the lookup was in flight—no longer lifts it. Omit `updatedAtMs` by default, and do not set it to the user's last update time.
+- A `user.deleted` event dated before a recorded absence no longer lets a later listing of the unchanged membership restore the member once the deletion is cleared.
+- A member whom one sweep missed regains access when a later sweep lists them, even if their membership has not changed or a webhook event with a later timestamp added them. Events older than the last one applied before the absence stay ignored after the member is restored.
+
+No migration is needed. If a member lost access this way before you upgraded and their listed `sourceVersionMs` is lower than the stored version, which is common if a webhook event added them, call `refetchUser(userId, tenantId)` once. After you upgrade, the next sweep removes members whom your listing reports with `eligible: false` and whom the projection still held eligible.
+
+Skills unchanged: the skills do not describe how the projection kits order identity events.
