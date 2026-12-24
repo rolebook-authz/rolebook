@@ -1,5 +1,20 @@
 # @rolebook/console-connector
 
+## 1.2.1
+
+### Patch Changes
+
+- Reconnect promptly when the console goes silent, also on Node, where the connector stayed on the dead connection. A connection that does not open within `idleTimeoutMs` is now given up on and retried, and `stop()` rejects a `start()` that is still waiting. A command result over the protocol's frame limits is answered with a non-retryable `INTERNAL` error (`RESULT_TOO_LARGE`) instead of costing the connection.
+
+  Skills unchanged: no skill describes the connector's connection handling or its result errors.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/core@1.3.0
+  - @rolebook/sharing@2.1.0
+  - @rolebook/console-protocol@1.2.0
+
 ## 1.2.0
 
 ### Minor Changes

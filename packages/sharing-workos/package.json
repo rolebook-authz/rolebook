@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/sharing-workos",
-	"version": "1.2.0",
+	"version": "1.2.1",
 	"description": "Use WorkOS users and organization memberships to resolve identities for Rolebook Sharing.",
 	"keywords": [
 		"rolebook",
