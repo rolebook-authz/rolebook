@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/sharing",
-	"version": "2.0.1",
+	"version": "2.0.2",
 	"description": "Share individual resources with users and teams. Manage invitations, expiring access, ownership transfers and audit history with Rolebook.",
 	"keywords": [
 		"rolebook",

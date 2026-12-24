@@ -2,33 +2,33 @@
 	"registry": "https://registry.npmjs.org",
 	"repository": "https://github.com/rolebook-authz/rolebook",
 	"defaultBranch": "main",
-	"checkedOn": "2026-12-21",
+	"checkedOn": "2026-12-23",
 	"publication": "npm-oidc",
 	"notes": "Each @rolebook/* package listed below with a latestPublished version is published to npm at that version via GitHub Actions OIDC trusted publishing with Sigstore provenance. A package whose latestPublished is null has not been published; listing it authorizes no publication. The root Core package is scoped as @rolebook/core because the unscoped npm package name rolebook belongs to an unrelated project. This file tracks intended package versions and latest published versions; it does not publish anything.",
 	"packages": [
 		{
 			"name": "@rolebook/core",
 			"directory": ".",
-			"intendedVersion": "1.1.0",
-			"latestPublished": "1.1.0"
+			"intendedVersion": "1.2.0",
+			"latestPublished": "1.2.0"
 		},
 		{
 			"name": "@rolebook/sharing",
 			"directory": "packages/sharing",
-			"intendedVersion": "2.0.1",
-			"latestPublished": "2.0.1"
+			"intendedVersion": "2.0.2",
+			"latestPublished": "2.0.2"
 		},
 		{
 			"name": "@rolebook/sharing-postgres",
 			"directory": "packages/sharing-postgres",
-			"intendedVersion": "1.3.0",
-			"latestPublished": "1.3.0"
+			"intendedVersion": "1.3.1",
+			"latestPublished": "1.3.1"
 		},
 		{
 			"name": "@rolebook/sharing-sqlite",
 			"directory": "packages/sharing-sqlite",
-			"intendedVersion": "2.0.1",
-			"latestPublished": "2.0.1"
+			"intendedVersion": "2.0.2",
+			"latestPublished": "2.0.2"
 		},
 		{
 			"name": "@rolebook/sharing-better-auth",
@@ -75,20 +75,20 @@
 		{
 			"name": "@rolebook/console-protocol",
 			"directory": "packages/console-protocol",
-			"intendedVersion": "1.1.0",
-			"latestPublished": null
+			"intendedVersion": "1.2.0",
+			"latestPublished": "1.2.0"
 		},
 		{
 			"name": "@rolebook/console-connector",
 			"directory": "packages/console-connector",
-			"intendedVersion": "1.1.0",
-			"latestPublished": null
+			"intendedVersion": "1.2.0",
+			"latestPublished": "1.2.0"
 		},
 		{
 			"name": "@rolebook/cli",
 			"directory": "packages/cli",
-			"intendedVersion": "1.3.0",
-			"latestPublished": "1.3.0"
+			"intendedVersion": "1.3.1",
+			"latestPublished": "1.3.1"
 		},
 		{
 			"name": "@rolebook/react",
@@ -123,8 +123,8 @@
 		{
 			"name": "@rolebook/decision-service",
 			"directory": "packages/decision-service",
-			"intendedVersion": "1.0.0",
-			"latestPublished": "1.0.0"
+			"intendedVersion": "1.0.1",
+			"latestPublished": "1.0.1"
 		},
 		{
 			"name": "@rolebook/offline",
