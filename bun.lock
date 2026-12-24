@@ -132,7 +132,7 @@
     },
     "packages/cli": {
       "name": "@rolebook/cli",
-      "version": "1.3.0",
+      "version": "1.3.1",
       "bin": {
         "rolebook": "./dist/bin.js",
       },
@@ -180,11 +180,11 @@
         "@rolebook/sharing": "^1.0.0 || ^2.0.0",
       },
     },
-    "packages/connector": {
-      "name": "@rolebook/connector",
-      "version": "1.1.0",
+    "packages/console-connector": {
+      "name": "@rolebook/console-connector",
+      "version": "1.2.0",
       "dependencies": {
-        "@rolebook/connector-protocol": "workspace:*",
+        "@rolebook/console-protocol": "workspace:*",
         "zod": "^4.6.7",
       },
       "devDependencies": {
@@ -203,9 +203,9 @@
         "@rolebook/sharing": "^1.0.0 || ^2.0.0",
       },
     },
-    "packages/connector-protocol": {
-      "name": "@rolebook/connector-protocol",
-      "version": "1.1.0",
+    "packages/console-protocol": {
+      "name": "@rolebook/console-protocol",
+      "version": "1.2.0",
       "dependencies": {
         "zod": "^4.6.7",
       },
@@ -220,7 +220,7 @@
     },
     "packages/decision-service": {
       "name": "@rolebook/decision-service",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": {
         "@rolebook/scalars-p1": "workspace:*",
       },
@@ -343,7 +343,7 @@
     },
     "packages/sharing": {
       "name": "@rolebook/sharing",
-      "version": "2.0.1",
+      "version": "2.0.2",
       "dependencies": {
         "canonicalize": "5.1.0",
         "jose": "6.3.0",
@@ -391,7 +391,7 @@
     },
     "packages/sharing-postgres": {
       "name": "@rolebook/sharing-postgres",
-      "version": "1.3.0",
+      "version": "1.3.1",
       "devDependencies": {
         "@electric-sql/pglite": "^0.5.8",
         "@prisma/client-runtime-utils": "7.10.1",
@@ -418,7 +418,7 @@
     },
     "packages/sharing-sqlite": {
       "name": "@rolebook/sharing-sqlite",
-      "version": "2.0.1",
+      "version": "2.0.2",
       "devDependencies": {
         "@libsql/client": "^0.17.0",
         "@prisma/client-runtime-utils": "7.10.1",
@@ -792,9 +792,9 @@
 
     "@rolebook/client": ["@rolebook/client@workspace:packages/client"],
 
-    "@rolebook/connector": ["@rolebook/connector@workspace:packages/connector"],
+    "@rolebook/console-connector": ["@rolebook/console-connector@workspace:packages/console-connector"],
 
-    "@rolebook/connector-protocol": ["@rolebook/connector-protocol@workspace:packages/connector-protocol"],
+    "@rolebook/console-protocol": ["@rolebook/console-protocol@workspace:packages/console-protocol"],
 
     "@rolebook/core": ["@rolebook/core@root:", {}],
 

@@ -73,7 +73,9 @@ export const SHARING_2_FLOORS: Readonly<Record<string, string>> = Object.freeze(
 	"@rolebook/better-auth": "^1.2.0",
 	"@rolebook/cli": "^1.1.0",
 	"@rolebook/client": "^1.2.0",
+	// The Console connector's name up to 1.1.0; a project may still declare it.
 	"@rolebook/connector": "^1.1.0",
+	"@rolebook/console-connector": "^1.2.0",
 	"@rolebook/http": "^1.2.0",
 	"@rolebook/react": "^1.2.0",
 	"@rolebook/server": "^1.2.0",

@@ -100,7 +100,7 @@
 				"type": "WebhookDeliveryOptions"
 			}
 		},
-		"@rolebook/connector-protocol": {
+		"@rolebook/console-protocol": {
 			".": { "profile": "server", "value": "verifyEnvelope", "type": "SigningKeyPair" },
 			"./testing": {
 				"profile": "server",
@@ -108,7 +108,7 @@
 				"type": "FakeCloudOptions"
 			}
 		},
-		"@rolebook/connector": {
+		"@rolebook/console-connector": {
 			".": {
 				"profile": "server",
 				"value": "createConsoleConnector",
