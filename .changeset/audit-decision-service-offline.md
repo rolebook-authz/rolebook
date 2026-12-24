@@ -7,7 +7,7 @@ Harden the decision service listener, credential and Sharing authority paths, an
 
 `@rolebook/decision-service`:
 
-- The Sharing authority providers answer `unavailable` for a tenant with a team graph. They read direct memberships only, so a deny held by a parent team was missing and the check could be allowed.
+- The Sharing authority providers answer `unavailable` for a tenant with a team graph. They read direct memberships only, so a deny held by a parent team was missing and the check could be allowed. The enrollment probe now also reads `<prefix>_group_graph`; database roles with per-table `SELECT` grants need `SELECT` on that table or every tenant will answer `unavailable`.
 - The listener destroys a connection whose client has not read an answer within `requestDeadlineMs` of its turn to be sent, and refuses pipelined requests past a quarter of `maxInFlight` (between 2 and 8) on one connection. One client could hold every request slot.
 - TLS files named in the environment keep the configuration module's `ca` and `requestCert`. They dropped a client-certificate requirement before. Requiring certificates without a CA is a configuration error, and the container health probe follows the same rule.
 - A JWKS download continues under its own 5 second limit after the request that started it times out, so a key server slower than 500 ms is cached.

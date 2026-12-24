@@ -184,8 +184,8 @@ assignments, the ownership role, and every live mapped membership, denies includ
 
 This first version supports a static policy only, flat resources and no custom roles. It does not
 support [nested teams](/docs/teams#nested-lineage): the provider reads memberships of the subject and
-its projected groups, and a deny held by a parent team would be missing. A tenant with an active team
-graph is therefore `unavailable`, as is one enrolled in a Sharing hierarchy.
+its projected groups, and a deny held by a parent team would be missing. A tenant with a team graph,
+in any state, is therefore `unavailable`, as is one enrolled in a Sharing hierarchy.
 
 | Source state | Result |
 | --- | --- |
