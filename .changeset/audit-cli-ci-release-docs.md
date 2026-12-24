@@ -7,8 +7,9 @@ writes for Express, Fastify and plain Node left errors unhandled, so a client th
 its request, or sent a method or URL the web `Request` refuses, could stop the process. The adapter now
 answers 400 for a request it cannot read and 500 for an unexpected failure, which it logs. It also
 answers 400 for a target that names another host, such as `//other.example/path`, which replaced
-`PUBLIC_ORIGIN` in the same-origin check. The WorkOS `context.ts` now treats a cookie that is malformed
-or is not a sealed session as no session.
+`PUBLIC_ORIGIN` in the same-origin check. It now throws at startup when `PUBLIC_ORIGIN` is not an
+`http:` or `https:` URL, such as `localhost:3000`, which made it refuse every request. The WorkOS
+`context.ts` now treats a cookie that is malformed or is not a sealed session as no session.
 
 **Update existing projects.** `init` never overwrites a file, so upgrading the CLI does not change the
 files it wrote earlier. Move `sharing-route.ts`, and `context.ts` if you use WorkOS, out of the way. Run

@@ -292,9 +292,12 @@ own tables separately.
   `app/api/auth/[...all]/route.ts`. Clerk and WorkOS organization recipes also add a webhook route. Hono gets a route over `@rolebook/server/hono`; Express, Fastify and plain
   Node get `sharing-route.ts`, a Node adapter with a bounded body over the web-standard handler. It
   answers 400 for a request it cannot read, such as one with a method or URL the web `Request` refuses,
-  and for a target that names a host other than `PUBLIC_ORIGIN`. It answers 413 for a
-  body over 64 KiB and 500 for an unexpected failure, which it logs. A client that disconnects does not
-  stop the server. `init` never overwrites a file, so to update the adapter of an earlier CLI,
+  and for a target that names a host other than `PUBLIC_ORIGIN`. It stops reading a body past 64 KiB and
+  answers 413. A client that is still sending a much larger body may see the connection reset instead of
+  the 413. An unexpected failure answers 500 and is logged. A client that disconnects does not
+  stop the server. The adapter throws at startup when `PUBLIC_ORIGIN` is missing or is not an `http:` or
+  `https:` URL such as `https://app.example.com`, so `localhost:3000` without a scheme is refused.
+  `init` never overwrites a file, so to update the adapter of an earlier CLI,
   move `sharing-route.ts` away, run `init` again with the same options and restore your own changes.
 - **React.** `rolebook-provider.tsx` is a `"use client"` component that imports only browser
   packages, so SQL drivers, server SDKs and secrets stay out of client components.

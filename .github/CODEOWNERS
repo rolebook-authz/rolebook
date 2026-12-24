@@ -19,6 +19,7 @@
 /packages/query-postgres/ @rodrck
 /packages/migrate/ @rodrck
 /packages/cli/ @rodrck
+/packages/scalars-p1/ @rodrck
 /skills/ @rodrck
 /sdks/ @rodrck
 /docs/site/ @rodrck

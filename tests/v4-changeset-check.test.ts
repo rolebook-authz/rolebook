@@ -43,6 +43,10 @@ const gitIn = (cwd: string) => (args: string[]) =>
 		},
 	}).trim();
 
+const recorded = (name: string, latestPublished: string | null) => ({
+	".github/ci/release-inventory.json": JSON.stringify({ packages: [{ name, latestPublished }] }),
+});
+
 function initFixtureRepo(): { dir: string; baseSha: string } {
 	const dir = mkdtempSync(join(tmpdir(), "rolebook-changeset-check-"));
 	writeFile(
@@ -92,6 +96,7 @@ describe("PR-base changeset check", () => {
 	test("isChangesetMarkdown matches only .changeset/*.md except README.md", () => {
 		expect(isChangesetMarkdown(".changeset/fix-core.md")).toBe(true);
 		expect(isChangesetMarkdown(".changeset/README.md")).toBe(false);
+		expect(isChangesetMarkdown(".changeset/readme.md")).toBe(false);
 		expect(isChangesetMarkdown(".changeset/config.json")).toBe(false);
 		expect(isChangesetMarkdown(".changeset/nested/file.md")).toBe(false);
 		expect(isChangesetMarkdown("docs/README.md")).toBe(false);
@@ -200,6 +205,8 @@ describe("PR-base changeset check", () => {
 				"packages/sharing/package.json",
 				JSON.stringify({ name: "@rolebook/sharing", version: "1.0.1" }, null, 2),
 			);
+			for (const [path, text] of Object.entries(recorded("@rolebook/sharing", "1.0.1")))
+				writeFile(dir, path, text);
 			git(["add", "-A"]);
 			git(["commit", "-m", "release 1.0.1"]);
 			const consumed = await checkChangesets({ repoRoot: dir, baseSha: releaseBase });
@@ -224,15 +231,13 @@ describe("PR-base changeset check", () => {
 			JSON.stringify({ name: "@rolebook/sharing", version }, null, 2);
 		const core = { "src/index.ts": "export const ok = 2;\n" };
 		const sharing = { "packages/sharing/src/index.ts": "export const sharing = 2;\n" };
-		const release = { "packages/sharing/package.json": sharingVersion("1.0.1") };
+		const inventory = (latestPublished: string | null) =>
+			recorded("@rolebook/sharing", latestPublished);
+		const bump = { "packages/sharing/package.json": sharingVersion("1.0.1") };
+		const release = { ...bump, ...inventory("1.0.1") };
 		const pending = { ".changeset/pending.md": changeset({ "@rolebook/sharing": "patch" }) };
 		const empty = { ".changeset/pending.md": changeset({}) };
 		const dropped = { ".changeset/pending.md": null };
-		const inventory = (latestPublished: string | null) => ({
-			".github/ci/release-inventory.json": JSON.stringify({
-				packages: [{ name: "@rolebook/sharing", latestPublished }],
-			}),
-		});
 		const initial = {
 			...inventory(null),
 			".changeset/pending.md": changeset({ "@rolebook/sharing": "none" }, "initial: Publish 1.0.0"),
@@ -302,6 +307,24 @@ describe("PR-base changeset check", () => {
 				/pending\.md: @rolebook\/core has no patch release/,
 			],
 			["when empty and nothing is released", empty, dropped, /pending\.md: nothing is released/],
+			[
+				"when empty beside a version bump the inventory does not record",
+				{ ...empty, ...inventory("1.0.0") },
+				{ ...bump, ...dropped },
+				/pending\.md: nothing is released/,
+			],
+			[
+				"with a version bump the inventory does not record",
+				{ ...pending, ...inventory("1.0.0") },
+				{ ...bump, ...dropped },
+				notReleased,
+			],
+			[
+				"with a version bump the inventory had already recorded",
+				{ ...pending, ...inventory("1.0.1") },
+				{ ...bump, ...dropped },
+				notReleased,
+			],
 			["when it only says none", none, dropped, /pending\.md: nothing is released/],
 			["with none for one package and no release of the other", mixed, dropped, notReleased],
 			[
@@ -351,6 +374,7 @@ describe("PR-base changeset check", () => {
 					version: "1.0.1",
 					workspaces: ["packages/*", "skills"],
 				}),
+				...recorded("@rolebook/core", "1.0.1"),
 			};
 			const before = {
 				...testkit,
@@ -369,6 +393,38 @@ describe("PR-base changeset check", () => {
 			await expect(check({}, release)).rejects.toThrow(
 				/require a changeset for: @rolebook\/sharing\n/,
 			);
+		});
+
+		test("a file the changeset reader skips does not count as a changeset", async () => {
+			const hidden = { ".changeset/.hidden.md": changeset({ "@rolebook/sharing": "patch" }) };
+			const skipped = /\.changeset\/\.hidden\.md is not read as a changeset/;
+			for (const change of [
+				hidden,
+				{ ...sharing, ...hidden },
+				{ ...core, ".changeset/.hidden.md": changeset({}) },
+			])
+				await expect(check({}, change)).rejects.toThrow(skipped);
+			await expect(
+				check({ ...pending, ...hidden }, { ...release, ...dropped, ".changeset/.hidden.md": null }),
+			).rejects.toThrow(skipped);
+		});
+
+		test("a readme in any letter case does not count as a changeset", async () => {
+			// Given as a list: on a case-insensitive disk this path is the fixture's README.md.
+			const { dir, baseSha } = initFixtureRepo();
+			try {
+				await expect(
+					checkChangesets({
+						repoRoot: dir,
+						baseSha,
+						changedFiles: ["packages/sharing/src/index.ts", ".changeset/readme.md"],
+						addedOrModifiedChangesets: [".changeset/readme.md"],
+						deletedChangesets: [],
+					}),
+				).rejects.toThrow(/require a changeset for: @rolebook\/sharing\n/);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
 		});
 
 		test("refuses a changeset that names another package only", async () => {
@@ -426,6 +482,7 @@ describe("PR-base changeset check", () => {
 				rmSync(join(dir, ".changeset/pending.md"));
 				const record = (version: string) => {
 					writeFile(dir, "packages/sharing/package.json", sharingVersion(version));
+					for (const [path, text] of Object.entries(inventory(version))) writeFile(dir, path, text);
 					git(["add", "-A"]);
 					return checkChangesets({
 						repoRoot: dir,
@@ -800,6 +857,7 @@ describe("changeset check on merge groups", () => {
 				".changeset/fix.md": null,
 				[MANIFEST]: JSON.stringify({ name: "@rolebook/sharing", version: "1.0.1" }, null, 2),
 				"packages/sharing/CHANGELOG.md": "# @rolebook/sharing\n\n## 1.0.1\n",
+				...recorded("@rolebook/sharing", "1.0.1"),
 			});
 			expect(check(candidate, record)).toMatchObject({
 				exitCode: 0,

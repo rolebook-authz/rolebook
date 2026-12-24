@@ -1,6 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { satisfies, validRange } from "semver";
 import inventory from "../../.github/ci/release-inventory.json";
 import mcpListing from "../../packages/cli/server.json";
 import { SQLITE_2_FLOORS } from "../../packages/cli/src/recipes";
@@ -39,7 +38,7 @@ export function installationProblems(text: string, releases: readonly Release[])
 	return errors;
 }
 
-/** An install command must not hold readers back from the release the page lists as current. */
+/** Install commands pin the published major alone, the only form a release record moves forward. */
 export function installPinProblems(text: string, releases: readonly Release[]): string[] {
 	const published = new Map(releases.map(({ name, latestPublished }) => [name, latestPublished]));
 	const errors: string[] = [];
@@ -47,8 +46,8 @@ export function installPinProblems(text: string, releases: readonly Release[]): 
 		if (!name || !spec) continue;
 		const latest = published.get(name);
 		if (!latest) errors.push(`${pin} is not a published package`);
-		else if (!validRange(spec) || !satisfies(latest, spec))
-			errors.push(`${pin} does not install the published ${latest}`);
+		else if (spec !== latest.split(".")[0])
+			errors.push(`${pin} does not pin the major of the published ${latest}`);
 	}
 	return errors;
 }

@@ -24,7 +24,7 @@ import {
 const SHA_RE = /^[a-f0-9]{40}$/;
 // A release record writes the new Core version into this unpublished fixture.
 const CORE_VERSION_PIN = "packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json";
-const CHANGESET_FILE_RE = /^\.changeset\/(?!README\.md$)[^/]+\.md$/;
+const CHANGESET_FILE_RE = /^\.changeset\/(?!README\.md$)[^/]+\.md$/i;
 
 export type ChangesetCheckResult = {
 	ok: true;
@@ -110,12 +110,24 @@ function baseReader(repoRoot: string, baseSha: string): (path: string) => string
 			: git("show", `${commit}:${path}`);
 }
 
-async function parseChangesets(files: ReadonlyMap<string, string>): Promise<NewChangeset[]> {
+/**
+ * Parses one changeset file. The reader skips some file names, such as those that start with a dot,
+ * and no release would ever consume such a file.
+ */
+async function parseChangeset(path: string, text: string): Promise<NewChangeset> {
 	const root = mkdtempSync(join(tmpdir(), "rolebook-changesets-"));
 	try {
 		mkdirSync(join(root, ".changeset"));
-		for (const [path, text] of files) writeFileSync(join(root, path), text);
-		return await readChangesets(root);
+		writeFileSync(join(root, path), text);
+		const [changeset, ...others] = await readChangesets(root);
+		if (!changeset || others.length > 0)
+			throw new Error(
+				[
+					`changeset check failed: ${path} is not read as a changeset because of its name.`,
+					"Use a name that `bun run changeset` writes, such as .changeset/fix-sharing.md.",
+				].join("\n"),
+			);
+		return changeset;
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -137,9 +149,9 @@ function publishedVersions(inventory: string | undefined): Map<string, string> {
 
 /**
  * The packages this change releases, after refusing any deleted changeset that no release consumed.
- * A release bumps each package a changeset names by at least the bump it asks for, or records its
- * first publication in the inventory. A changeset without either is only deleted with a release:
- * the plan skips a `none` entry unless the note is marked `initial:`.
+ * A release bumps each package a changeset names by at least the bump it asks for, or publishes it
+ * for the first time, and records the new version in the inventory. A changeset without either is
+ * only deleted with a release: the plan skips a `none` entry unless the note is marked `initial:`.
  */
 async function consumedReleases(
 	repoRoot: string,
@@ -164,22 +176,21 @@ async function consumedReleases(
 			? readFileSync(join(repoRoot, inventoryPath), "utf8")
 			: undefined,
 	);
-	const isFirstPublication = (name: string) =>
-		!publishedBefore.has(name) && publishedNow.get(name) === versions.get(name)?.current;
+	const isRecorded = (name: string, version: string) =>
+		publishedNow.get(name) === version && publishedBefore.get(name) !== version;
 	const released = new Set(
 		[...versions]
 			.filter(
 				([name, { base, current }]) =>
-					(base !== undefined && gt(current, base)) || isFirstPublication(name),
+					isRecorded(name, current) &&
+					(!publishedBefore.has(name) || (base !== undefined && gt(current, base))),
 			)
 			.map(([name]) => name),
 	);
 
 	const problems: string[] = [];
-	const changesets = await parseChangesets(
-		new Map(deleted.map((path) => [path, atBase(path) ?? ""])),
-	);
-	for (const { id, releases: noted, summary } of changesets) {
+	for (const path of deleted) {
+		const { id, releases: noted, summary } = await parseChangeset(path, atBase(path) ?? "");
 		const initial = summary.trim().startsWith("initial:");
 		const releases = noted.filter(({ type }) => type !== "none" || initial);
 		if (releases.length === 0 && released.size === 0)
@@ -214,19 +225,18 @@ async function coveredPackages(
 	paths: readonly string[],
 ): Promise<Set<string> | undefined> {
 	const covered = new Set<string>();
-	const withdrawn = new Map<string, string>();
+	let releasesNothing = false;
 	for (const path of paths) {
 		const text = readFileSync(join(repoRoot, path), "utf8");
-		const releases = (await parseChangesets(new Map([[path, text]]))).flatMap((c) => c.releases);
+		let { releases } = await parseChangeset(path, text);
+		if (releases.length === 0) {
+			const before = baseReader(repoRoot, baseSha)(path);
+			if (before === undefined) releasesNothing = true;
+			else ({ releases } = await parseChangeset(path, before));
+		}
 		for (const { name } of releases) covered.add(name);
-		if (releases.length > 0) continue;
-		const before = baseReader(repoRoot, baseSha)(path);
-		if (before === undefined) return undefined;
-		withdrawn.set(path, before);
 	}
-	for (const { releases } of await parseChangesets(withdrawn))
-		for (const { name } of releases) covered.add(name);
-	return covered;
+	return releasesNothing ? undefined : covered;
 }
 
 export async function checkChangesets(
@@ -262,6 +272,13 @@ export async function checkChangesets(
 		packages,
 	);
 
+	// Also without a package change: a file that is not a changeset must not reach the base branch.
+	const covered = await coveredPackages(
+		options.repoRoot,
+		options.baseSha,
+		addedOrModifiedChangesets,
+	);
+
 	if (affectedPackages.length === 0) {
 		return {
 			ok: true,
@@ -272,11 +289,6 @@ export async function checkChangesets(
 		};
 	}
 
-	const covered = await coveredPackages(
-		options.repoRoot,
-		options.baseSha,
-		addedOrModifiedChangesets,
-	);
 	const uncovered =
 		covered === undefined
 			? []

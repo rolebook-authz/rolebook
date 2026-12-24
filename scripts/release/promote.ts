@@ -211,7 +211,7 @@ export function applyRecord(dir: string, artifacts: string, date: string) {
 	run(dir, ["bun", ".github/scripts/check-manifest-lock.ts"]);
 }
 
-/** Runs the check that the release-record pull request has to pass, on the staged record. */
+/** Runs the checks that the release-record pull request has to pass, on the staged record. */
 async function checkRecord(dir: string, sha: string) {
 	const staged = (...filter: string[]) =>
 		git(dir, "diff", "--cached", "--name-only", "--no-renames", "-z", ...filter)
@@ -224,6 +224,7 @@ async function checkRecord(dir: string, sha: string) {
 		addedOrModifiedChangesets: staged("--diff-filter=AM"),
 		deletedChangesets: staged("--diff-filter=D"),
 	});
+	run(dir, ["bun", "scripts/docs/release-content.ts"]);
 }
 
 async function promoteSkills(tmp: string, source: string, snapshot: Snapshot, save: Save) {

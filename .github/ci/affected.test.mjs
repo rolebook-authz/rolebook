@@ -561,6 +561,7 @@ test("code owners cover the release scripts, root manifests and trust-boundary p
 		"/packages/client/",
 		"/packages/migrate/",
 		"/packages/query-postgres/",
+		"/packages/scalars-p1/",
 		"/packages/teams/",
 		"/skills/",
 	])

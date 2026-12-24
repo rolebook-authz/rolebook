@@ -902,7 +902,10 @@ export const sharingHandler = createSharingHandler({ basePath: "/api/sharing", s
 
 // Your public origin, for example https://app.example.com. Requests are built against it rather
 // than the Host header, so the same-origin CSRF check compares with the origin you serve.
-const PUBLIC_ORIGIN = new URL(requiredEnv("PUBLIC_ORIGIN")).origin;
+const publicUrl = new URL(requiredEnv("PUBLIC_ORIGIN"));
+if (publicUrl.protocol !== "https:" && publicUrl.protocol !== "http:")
+	throw new Error("Set PUBLIC_ORIGIN to an HTTP(S) origin, for example https://app.example.com");
+const PUBLIC_ORIGIN = publicUrl.origin;
 
 ${mount}
 export async function serveSharing(request: IncomingMessage, response: ServerResponse): Promise<void> {

@@ -33,7 +33,7 @@ test("reject stale, missing, repeated and unexpected rows without confusing peer
 	expect(installationProblems(row, [...releases, ...releases])).toHaveLength(1);
 });
 
-test("reject install commands that cannot install the published release", () => {
+test("reject install commands that do not pin the published major alone", () => {
 	const releases = [
 		{ name: "@rolebook/core", latestPublished: "1.3.1" },
 		{ name: "@rolebook/teams", latestPublished: null },
@@ -43,9 +43,12 @@ test("reject install commands that cannot install the published release", () => 
 			`npm install @rolebook/core@${spec} pg@8\nAdd \`@rolebook/core@1\`.`,
 			releases,
 		);
-	for (const spec of ["1", "^1.3.1", "1.3", "1.3.1", ">=1.2.0"]) expect(check(spec)).toEqual([]);
-	for (const spec of ["1.2", "1.2.0", "~1.2.0", "2", "^1.4.0", "next"])
-		expect(check(spec)).toEqual([`@rolebook/core@${spec} does not install the published 1.3.1`]);
+	expect(check("1")).toEqual([]);
+	// A release record moves only bare majors, so another range would go stale after publication.
+	for (const spec of ["1.3", "1.3.1", "^1.3.1", "^1", "1.x", ">=1.2.0", "1.2.0", "2", "next"])
+		expect(check(spec)).toEqual([
+			`@rolebook/core@${spec} does not pin the major of the published 1.3.1`,
+		]);
 	expect(installPinProblems("`@rolebook/core` and `@rolebook/core/sub`", releases)).toEqual([]);
 	for (const name of ["teams", "missing"])
 		expect(installPinProblems(`\`@rolebook/${name}@1\``, releases)).toEqual([

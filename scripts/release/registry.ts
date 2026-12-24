@@ -193,7 +193,7 @@ export async function approvedRun(
 	const deadline = system.now() + 90 * 60 * 1000;
 	const notFoundDelays = [2000, 3000, 5000];
 	const notFoundDeadline = options?.allowInitialNotFound ? system.now() + 60_000 : 0;
-	const titleDeadline = system.now() + TITLE_WAIT_MS;
+	let titleDeadline = 0;
 	let seenRun = false;
 	let notFoundAttempt = 0;
 	let lastNotFoundError: unknown;
@@ -229,6 +229,8 @@ export async function approvedRun(
 			}
 			throw error;
 		}
+		// The run can take most of a minute to become visible, which must not shorten this wait.
+		if (!seenRun) titleDeadline = system.now() + TITLE_WAIT_MS;
 		seenRun = true;
 		if (awaitingTitle(run, sha, id)) {
 			await waitForTitle(id, sha, titleDeadline);

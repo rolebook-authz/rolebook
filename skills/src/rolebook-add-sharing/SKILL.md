@@ -23,7 +23,7 @@ If each club or community has its own admins, make each group a resource with it
 
 <!-- rolebook:requires sharing-postgres -->
 
-For Clerk or Better Auth without organizations on PostgreSQL, check that the CLI supports `--accounts individual` and the adapter exports `createPostgresAccountIdentity`. Follow the [individual account recipe](https://rolebook.dev/docs/recipes/individual-accounts). Keep one server-configured namespace per app and sign-in deployment. Use the verified user ID from the session, never the session ID. Provision accounts explicitly. Require `@rolebook/sharing-postgres` >=1.3.0 and `@rolebook/sharing` >=2.0.1. For Better Auth, add the generated `accountSession` plugin to the instance handling sign-in. Never use a custom session projection for the actor. Skip the organization adapters.
+For Clerk or Better Auth without organizations on PostgreSQL, check that the CLI supports `--accounts individual` and the adapter exports `createPostgresAccountIdentity`. Follow the [individual account recipe](https://rolebook.dev/docs/recipes/individual-accounts). Keep one server-configured namespace per app and sign-in deployment. Use the verified user ID from the session, never the session ID. Provision accounts explicitly. Require `@rolebook/sharing-postgres` `>=1.3.1 <2.0.0` and `@rolebook/sharing` >=2.0.1. For Better Auth, add the generated `accountSession` plugin to the instance handling sign-in. Never use a custom session projection for the actor. Skip the organization adapters.
 
 For independently administered groups with local accounts on PostgreSQL, read `references/independent-groups.md` before choosing an owner or exposing any routes. Its membership and admission checks replace the generic write routes for that resource.
 

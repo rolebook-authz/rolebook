@@ -37,7 +37,11 @@ function documentedMount(route: string): string {
 }
 
 /** Serves the generated route, unmodified, with the mount from its own comment. */
-async function serve(framework: "express" | "fastify" | "node", runtime: string) {
+async function serve(
+	framework: "express" | "fastify" | "node",
+	runtime: string,
+	publicOrigin = "https://app.example.com",
+) {
 	const read = await scaffold(framework, "custom");
 	const route = read("sharing-route");
 	const mount = documentedMount(route);
@@ -69,7 +73,7 @@ async function serve(framework: "express" | "fastify" | "node", runtime: string)
 			symlinkSync(join(REPO, "node_modules", name), join(dir, "node_modules", name), "dir");
 	const child = spawn(runtime, ["server.js"], {
 		cwd: dir,
-		env: { PATH: process.env.PATH, PUBLIC_ORIGIN: "https://app.example.com" },
+		env: { PATH: process.env.PATH, PUBLIC_ORIGIN: publicOrigin },
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 	servers.push(child);
@@ -78,7 +82,7 @@ async function serve(framework: "express" | "fastify" | "node", runtime: string)
 		stderr += chunk;
 	});
 	const port = await new Promise<number>((done, fail) => {
-		child.once("exit", (code) => fail(new Error(`the server exited with ${code}: ${stderr}`)));
+		child.once("close", (code) => fail(new Error(`the server exited with ${code}: ${stderr}`)));
 		child.stdout.on("data", (chunk) => {
 			const found = /port (\d+)/.exec(String(chunk))?.[1];
 			if (found !== undefined) done(Number(found));
@@ -173,6 +177,24 @@ describe("the generated Node route keeps the server running", () => {
 				await alive("a body over the limit");
 			}, 30_000);
 });
+
+test("the generated Node route refuses a PUBLIC_ORIGIN that is not an HTTP(S) URL at startup", async () => {
+	for (const runtime of Object.values(RUNTIMES)) {
+		for (const value of ["localhost:3000", "file:///srv/app", "ws://app.example.com"])
+			await expect(serve("node", runtime, value)).rejects.toThrow(
+				"Set PUBLIC_ORIGIN to an HTTP(S) origin",
+			);
+		// Only the origin is used, so a trailing slash or a path stays accepted.
+		for (const value of ["http://localhost:3000/", "https://app.example.com/app"]) {
+			const { send } = await serve("node", runtime, value);
+			const origin = `Origin: ${new URL(value).origin}\r\n`;
+			const answer = await send(
+				`POST /api/sharing/v1/sharing.execute HTTP/1.1\r\n${HEAD}${origin}Content-Length: 2\r\n\r\n{}`,
+			);
+			expect({ value, status: status(answer) }).toEqual({ value, status: "401" });
+		}
+	}
+}, 30_000);
 
 test("a failure after the request was read answers a fixed 500", async () => {
 	const read = await scaffold("node", "custom");

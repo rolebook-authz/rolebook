@@ -893,6 +893,26 @@ test("the staged release record passes the changeset check before anything is di
 	expect(existsSync(host.state)).toBe(false);
 });
 
+test("release content that the staged record breaks stops before anything is dispatched", async () => {
+	const orig = host.execute;
+	const versions: string[] = [];
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		if (tool === "bun" && args[0] === "scripts/docs/release-content.ts") {
+			// It reads the inventory with the new version, before the restore.
+			const { packages } = read<{ packages: { latestPublished: string }[] }>(
+				join(options.cwd ?? "", inventoryPath),
+			);
+			versions.push(packages[0]?.latestPublished ?? "");
+			throw new Error("release content failed");
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	await expect(main(["publish", sha])).rejects.toThrow("release content failed");
+	expect(versions).toEqual([version]);
+	expect(host.calls.some((c) => c.startsWith("gh workflow"))).toBe(false);
+	expect(existsSync(host.state)).toBe(false);
+});
+
 test("a failed GitHub Release resumes from its checkpoint after every main branch moves", async () => {
 	const checkpoint = join(host.state, "github-release.json");
 	host.fault = "release";
@@ -2281,6 +2301,16 @@ describe("a dispatched run whose title is not rendered yet", () => {
 		);
 		expect(host.time).toBe(60_000);
 		expect(seen.artifacts).toBe(0);
+	});
+
+	test("a run that becomes visible late still gets the full wait for its title", async () => {
+		// Visible after 55 seconds, titled 15 seconds later.
+		const late = Array.from({ length: 12 }, () => "404" as const);
+		answer(...late, ...Array.from({ length: 5 }, () => untitled), titled, run);
+		await expect(approve({ allowInitialNotFound: true })).resolves.toMatchObject({
+			date: "2026-01-10",
+		});
+		expect(host.time).toBeGreaterThan(60_000);
 	});
 
 	test("a dry run, another run or a finished run without the live title is refused at once", async () => {

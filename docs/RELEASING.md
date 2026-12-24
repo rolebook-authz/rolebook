@@ -37,8 +37,8 @@ temporary source and website installs and the Chromium headless shell. It uses d
    changes to examples alongside the package changes.
 3. For npm, run `bun run release:orchestrate publish <full-main-sha>`. A breaking release also
    requires `--major`. This command performs local checks, prepares the release in isolation,
-   tests a strict install, performs a dry run, runs the changeset check on the release record it
-   would propose, and requests the protected publish workflow. Wait for
+   tests a strict install, performs a dry run, runs the changeset and release-content checks on the
+   release record it would propose, and requests the protected publish workflow. Wait for
    **Verified and cached release artifact** in the terminal before approving **Release**. GitHub may show its approval button sooner.
    Review the package list, patch and hashes at the link the command prints after scanning
    the GitHub build. Keep the command running. It never approves an environment or a review.
@@ -424,7 +424,8 @@ Dependabot pull requests that do not touch published package files pass without 
 - **Withdraw or replace.** Edit a pending changeset in place. Emptying it covers only the packages it
   named before the change. Editing one that was already empty covers none.
 - **Delete.** Only a release record deletes changesets. Each package a deleted changeset bumps needs at
-  least that bump in the same change, and an `initial:` note needs its publication in the inventory.
+  least that bump in the same change, and an `initial:` note needs its first publication. Both count
+  only with the new version recorded as published in the release inventory.
   An empty changeset, or one with only `none` entries, can be deleted with any release.
 
 ## Publication
