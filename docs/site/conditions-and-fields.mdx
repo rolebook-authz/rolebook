@@ -84,7 +84,7 @@ The rule's effect decides what unknown means:
 
 - An **allow** matches only when its condition is true. A missing fact never grants access.
 - A **deny** matches when its condition is true **or unknown**. A conditional deny fires when Rolebook
-  cannot tell, so a missing `subject.suspended` blocks a `suspended`-conditioned deny.
+  cannot tell, so a deny conditioned on `subject.suspended` applies when that fact is missing.
 
 `exists` is the one operator that tests presence itself, so it is never unknown: `exists: false` is a
 known match when the fact is absent.

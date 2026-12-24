@@ -106,7 +106,10 @@ reset-and-accept path.
    notification is `internal_fault`, overriding any code.
 6. Re-read state; the lease must be exactly the one used (else `trust_changed`); re-apply the slot
    relation and time; atomically finalize (enforcement only; one slot-conflict retry); check time
-   again after finalization.
+   again after finalization. Every check under a lease raises the same `highWaterMs`, so checks that
+   run together conflict there without touching each other's slot. Such a conflict repeats this whole
+   step without spending the slot-conflict retry, up to 128 attempts, then `state_unavailable`. A
+   high-water the clock cannot reach is still `clock_unqualified`.
 
 Admission limits (profile v1): compact bundle 1,400,000 bytes; decoded header 1,024; decoded
 payload 1,048,576; P1 depth 64, 32,768 values, 8,192 members per object, 4,096 entries per array,

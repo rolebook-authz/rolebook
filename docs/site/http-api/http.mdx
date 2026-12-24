@@ -869,7 +869,7 @@ The `reason` of a `HIERARCHY_UNAVAILABLE` error: the tenant-level cause of `Hier
 const WIRE_HIERARCHY_UNAVAILABLE_REASONS: readonly WireHierarchyUnavailableReason[];
 ```
 
-Every `WireHierarchyUnavailableReason` the server may send. Any sharing operation except `sharing.explain` (including `execute`) that hits a tenant-level `HierarchyUnavailableError` answers HTTP 503 `HIERARCHY_UNAVAILABLE` with a fixed message and a reason from this list; a reason outside it is a reported 500. An ordinary domain rejection, including an adapter-returned `HIERARCHY_UNAVAILABLE` result, stays a 200 result.
+Every `WireHierarchyUnavailableReason` the server may send. Any sharing operation except `sharing.explain` (including `execute`) that hits a tenant-level `HierarchyUnavailableError` answers HTTP 503 `HIERARCHY_UNAVAILABLE` with a fixed message and a reason from this list; a reason outside it is a reported 500. `serialization_conflict` also applies to a tenant without a hierarchy: concurrent writers outlasted the storage adapter's retries. Nothing was written, so the same request can be sent again, a command with the same `idempotencyKey`. An ordinary domain rejection, including an adapter-returned `HIERARCHY_UNAVAILABLE` result, stays a 200 result.
 
 ### `WireErrorCode`
 

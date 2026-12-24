@@ -24,8 +24,9 @@
 //   custom (unmapped) member role, an unprojected subject (the projection is complete, so a gap
 //   is never absence), an expired projection (eligible or not: freshness is judged before
 //   eligibility), a tenant whose Sharing hierarchy enrollment has started (also under an alias
-//   spelling of its id), missing hierarchy control tables, and an unreachable database are each
-//   `unavailable`, never `not_found` and never a complete document.
+//   spelling of its id), a tenant with a team graph (nested teams, also under an alias),
+//   missing hierarchy control tables, and an unreachable database are each `unavailable`, never
+//   `not_found` and never a complete document.
 
 import { createHash } from "node:crypto";
 import { canonicalPolicyJson, definePolicy, type RolebookPolicy } from "@rolebook/core";
@@ -282,10 +283,51 @@ export const ENROLLED: SeedTenant & {
 };
 export const ENROLLED_SCOPES = Object.keys(ENROLLED.scopes);
 
-/** Every tenant the engines seed: the two contract tenants and the enrolled one. */
+/**
+ * A tenant with nested teams and no hierarchy enrollment: team `design` is linked under team
+ * `contractors`, which holds a deny on `p1`. A projection names at most the direct team, so the
+ * flat tables show only each user's own `viewer` allow. Sharing refuses direct-only reads of such a
+ * tenant, and so must the provider, whether or not the projection repeats the direct team.
+ */
+export const NESTED: SeedTenant & {
+	readonly scopes: Readonly<Record<string, string>>;
+	readonly edge: { readonly child: string; readonly parent: string };
+} = {
+	tenantId: "tenant-nested",
+	scopes: { nested: "tenant-nested", "nested-alias": "TENANT-Nested" },
+	edge: { child: "design", parent: "contractors" },
+	users: {
+		alice: {
+			eligible: true,
+			revision: 1,
+			groups: ["design"],
+			assignments: [],
+			attributes: {},
+			expires: null,
+		},
+		cy: {
+			eligible: true,
+			revision: 1,
+			groups: [],
+			assignments: [],
+			attributes: {},
+			expires: null,
+		},
+	},
+	projects: { p1: { title: "Contract work", archived: false, priority: 1, owner: "olga" } },
+	members: [
+		{ project: "p1", subject: user("alice"), role: "viewer", expires: null },
+		{ project: "p1", subject: user("cy"), role: "viewer", expires: null },
+		{ project: "p1", subject: team("contractors"), role: "blocked", expires: null },
+	],
+};
+export const NESTED_SCOPES = Object.keys(NESTED.scopes);
+
+/** Every tenant the engines seed: the two contract tenants, the enrolled and the nested one. */
 export const SEEDED_TENANTS: readonly SeedTenant[] = [
 	...SCOPES.map((scopeId) => SEED[scopeId]),
 	ENROLLED,
+	NESTED,
 ];
 
 export const profileFor = (engine: Engine, scopeId: string): string =>
@@ -297,10 +339,12 @@ export function scopeBindings(engine: Engine): Map<string, SharingScopeBinding> 
 			scopeId,
 			{ tenantId: SEED[scopeId].tenantId, authorityProfileId: profileFor(engine, scopeId) },
 		]),
-		...Object.entries(ENROLLED.scopes).map(([scopeId, tenantId]): [string, SharingScopeBinding] => [
-			scopeId,
-			{ tenantId, authorityProfileId: profileFor(engine, scopeId) },
-		]),
+		...Object.entries({ ...ENROLLED.scopes, ...NESTED.scopes }).map(
+			([scopeId, tenantId]): [string, SharingScopeBinding] => [
+				scopeId,
+				{ tenantId, authorityProfileId: profileFor(engine, scopeId) },
+			],
+		),
 	]);
 }
 
@@ -624,6 +668,14 @@ export async function runSharingAuthorityContract(source: ContractSource): Promi
 		if (result.kind !== "unavailable")
 			violations.push(`hierarchy enrollment: ${scopeId}/dana/p1 is ${result.kind}`);
 	}
+
+	// Nested teams: never served from direct memberships alone.
+	for (const scopeId of NESTED_SCOPES)
+		for (const userId of Object.keys(NESTED.users)) {
+			const result = await source.provider.load(loadInput(scopeId, user(userId), project("p1")));
+			if (result.kind !== "unavailable")
+				violations.push(`nested teams: ${scopeId}/${userId}/p1 is ${result.kind}`);
+		}
 	return violations;
 }
 
@@ -646,6 +698,7 @@ export type Fault =
 	| "unstable_revision"
 	| "malformed_bytes"
 	| "ignore_enrollment"
+	| "ignore_group_graph"
 	| "unprojected_as_absent"
 	| "eligibility_before_freshness";
 
@@ -669,12 +722,14 @@ export const FAULT_CLAUSES: Readonly<Record<Fault, readonly string[]>> = {
 		"unavailable source:",
 		"missing control tables:",
 		"hierarchy enrollment: umbrella/dana/p1",
+		"nested teams: nested/alice/p1",
 	],
 	unavailable_as_empty: [
 		"custom role: acme/alice/pc",
 		"unavailable source:",
 		"missing control tables:",
 		"hierarchy enrollment: umbrella/dana/p1",
+		"nested teams: nested/alice/p1",
 	],
 	stale_observed_at: ["observedAtMs:"],
 	unstable_revision: ["sourceRevision: not stable"],
@@ -682,6 +737,11 @@ export const FAULT_CLAUSES: Readonly<Record<Fault, readonly string[]>> = {
 	ignore_enrollment: [
 		"hierarchy enrollment: umbrella/dana/p1",
 		"hierarchy enrollment: umbrella-alias/dana/p1",
+	],
+	ignore_group_graph: [
+		"nested teams: nested/alice/p1",
+		"nested teams: nested/cy/p1",
+		"nested teams: nested-alias/alice/p1",
 	],
 	unprojected_as_absent: [
 		"unprojected subject: acme/nobody/p1",
@@ -818,6 +878,15 @@ export function faultyProvider(
 						member.project,
 					),
 				);
+				return complete(document);
+			}
+			case "ignore_group_graph": {
+				// An adapter that never looks for a team graph: it serves the user's own allow and
+				// misses the parent team's deny.
+				const result = await inner.load(input);
+				if (!NESTED_SCOPES.includes(input.scopeId) || result.kind !== "unavailable") return result;
+				const document = emptyDocument(input, engine) as Document;
+				document.binding.assignments = [self({ ...input.subject }, MEMBER_ROLES.viewer, "p1")];
 				return complete(document);
 			}
 			case "unprojected_as_absent": {

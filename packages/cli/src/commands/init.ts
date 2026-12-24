@@ -754,15 +754,29 @@ const FILE_LABEL: Readonly<Record<FileStatus, string>> = {
 	"would-create": "would create",
 };
 
-/** The command that runs a scaffolded TypeScript file once, for the migration step. */
-function runScript(manager: PackageManager, path: string): string {
-	return manager === "bun" ? `bun ${path}` : `npx tsx ${path}`;
+/** What runs a scaffolded TypeScript file once, for the migration step. */
+function scriptRunner(choices: InitChoices): "bun" | "npx tsx" {
+	const bunOnly = choices.auth?.value === "better-auth" && choices.db?.value === "sqlite";
+	return bunOnly || choices.packageManager.value === "bun" ? "bun" : "npx tsx";
+}
+
+/**
+ * tsx compiles a .ts file as CommonJS unless its package.json says "type": "module". The generated
+ * migration uses top-level await and the Rolebook packages export no CommonJS, so it cannot run then.
+ */
+function needsModuleType(choices: InitChoices, manifest: Manifest): boolean {
+	return (
+		choices.mode.value === "sharing" &&
+		scriptRunner(choices) === "npx tsx" &&
+		manifest.type !== "module"
+	);
 }
 
 function sharingSteps(
 	choices: InitChoices,
 	authz: string,
 	files: readonly { readonly path: string; readonly contents: string }[],
+	moduleType: boolean,
 ): string[] {
 	const steps: string[] = [];
 	const at = (name: string) => posix.join(authz, name);
@@ -817,7 +831,7 @@ function sharingSteps(
 				: `Wrap the pages that share in RolebookProvider from ${at("rolebook-provider.tsx")}, passing the scope from the same verified session`,
 		);
 	steps.push(
-		`Create your resource tables, then apply the Rolebook migrations as their own deploy step: ${runScript(auth === "better-auth" && choices.db?.value === "sqlite" ? "bun" : choices.packageManager.value, at("migrate.ts"))} (add --print to review the SQL first)`,
+		`Create your resource tables, then apply the Rolebook migrations as their own deploy step: ${scriptRunner(choices)} ${at("migrate.ts")} (add --print to review the SQL first${moduleType ? '; it fails until package.json has "type": "module"' : ""})`,
 	);
 	if (choices.adapterTests)
 		steps.push(
@@ -960,6 +974,10 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	let dependencies = await planPackages(root, manifest, packages.dependencies, ranges);
 	const devDependencies = await planPackages(root, manifest, packages.devDependencies, ranges);
 	const notes = [...choices.notes];
+	if (needsModuleType(choices, manifest))
+		notes.push(
+			'Add "type": "module" to package.json before you run the migration step. tsx otherwise compiles migrate.ts as CommonJS, which cannot load it or the Rolebook packages. The field also applies to your own .js files: rename the CommonJS ones to .cjs.',
+		);
 	const sharing = dependencies.find((pkg) => pkg.name === "@rolebook/sharing");
 	const postgres =
 		sharing !== undefined &&
@@ -1119,7 +1137,8 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		nextSteps.push(
 			`Install the packages: ${commands.map(displayCommand).join(" && ")} (or run init again with --install)`,
 		);
-	if (choices.mode.value === "sharing") nextSteps.push(...sharingSteps(choices, authz, scaffold));
+	if (choices.mode.value === "sharing")
+		nextSteps.push(...sharingSteps(choices, authz, scaffold, needsModuleType(choices, manifest)));
 	nextSteps.push(`Check the setup: npx --no rolebook doctor --policy ${policyPath}`);
 
 	const choice = <T>(value: Choice<T> | undefined) =>

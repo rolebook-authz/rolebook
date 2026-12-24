@@ -69,10 +69,19 @@ those addresses may supply a certificate, and only through that one header.
 | Header fields | 128, then 431 |
 | Headers deadline (`headersTimeoutMs`) | 10 seconds |
 | Request deadline (`requestDeadlineMs`) | 10 seconds, then 504 |
+| Time for the client to read an answer (`requestDeadlineMs` again) | 10 seconds, then the connection is closed |
 | Keep-alive idle (`keepAliveTimeoutMs`) | 5 seconds |
 | Requests in flight (`maxInFlight`) | 64, then 503 `service_busy` |
+| Unanswered requests on one connection (a quarter of `maxInFlight`, between 2 and 8) | 8, then 503 `service_busy` and the connection is closed |
 | Graceful drain (`drainTimeoutMs`) | 10 seconds |
 | Readiness wait per `/readyz` request (`readinessTimeoutMs`) | 2 seconds, then 503 |
+
+A request holds its place in `maxInFlight` until its answer has left the socket or its connection
+closes. The time to read an answer starts when it is written and every earlier answer on the
+connection has been sent. The limits on
+reading an answer and on unanswered requests per connection keep one client that pipelines requests
+or stops reading from holding every place. A client that opens many connections can still fill
+them, so limit connections per client in front of the listener if you do not trust its callers.
 
 `GET /healthz` answers 200 while the process serves. `GET /readyz` answers 200 only while the
 listener is open, not draining, and an optional `readiness()` hook resolves `true`. Concurrent
@@ -99,6 +108,12 @@ whose default export is `{ service, server? }`. The entry point reads `PORT`, `H
 `ROLEBOOK_TLS_CA_FILE` and `ROLEBOOK_TLS_CLIENT_CERT=require`, logs only startup and shutdown
 lines, and drains on SIGTERM. `runDecisionServer({ env })` is the same entry point for embedding.
 
+TLS files named in the environment replace the module's `server.tls` key and certificate. The
+module's `ca`, `requestCert` and `minVersion` still apply unless the environment sets them. The
+environment can add a client-certificate requirement, with `ROLEBOOK_TLS_CLIENT_CERT=require`, but it
+cannot remove one the module makes. Requiring certificates without a CA from either place stops the
+start with `invalid_configuration`.
+
 ## Verify callers
 
 ### Certificates
@@ -121,7 +136,15 @@ identity comes from `sub` and `azp` unless you name other claims.
 Every token problem is `null` (401). A key-source problem (network failure, non-200, redirect,
 oversize or malformed key set) throws, which the service answers with 503
 `authentication_unavailable`. Keys are cached in a bounded set for `cacheTtlMs`, and an unknown
-`kid` refetches the set at most once per `minRefreshIntervalMs`.
+`kid` refetches the set at most once per `minRefreshIntervalMs`. Stepping the host's clock back does
+not extend either interval.
+
+A download of the key set has its own limit of 5 seconds. It continues after the request that
+started it reaches the 500 ms authentication deadline, so a slow key server fails the first requests
+with 504 and the keys it returns serve the ones after them. During a key rotation, the first request
+with the new `kid` starts the download. Until it completes, later requests with that `kid` are checked
+against the cached keys and can return 401, because `minRefreshIntervalMs` allows no second download
+yet.
 
 ## Load authority from Sharing
 
@@ -159,12 +182,16 @@ policy, the resource row, the subject's local identity projection, the owner row
 memberships of the subject and its projected groups. The document holds the projection's
 assignments, the ownership role, and every live mapped membership, denies included.
 
-This first version supports a static policy only, flat resources and no custom roles.
+This first version supports a static policy only, flat resources and no custom roles. It does not
+support [nested teams](/docs/teams#nested-lineage): the provider reads memberships of the subject and
+its projected groups, and a deny held by a parent team would be missing. A tenant with a team graph,
+in any state, is therefore `unavailable`, as is one enrolled in a Sharing hierarchy.
 
 | Source state | Result |
 | --- | --- |
 | Scope missing from `scopeBindings` | `unavailable` |
 | Live policy generation or digest differs from the scope's | `unavailable` |
+| Tenant has a team graph (nested teams) or is enrolled in a Sharing hierarchy | `unavailable` |
 | Resource missing from the bound tenant | `not_found` |
 | Unexpired projection row with `eligible = false` | `not_found` |
 | No projection row for the subject, projection expired, custom role, missing owner, malformed or unencodable row | `unavailable` |

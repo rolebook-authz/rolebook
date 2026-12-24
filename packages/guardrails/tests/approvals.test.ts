@@ -463,4 +463,13 @@ describe("approvals", () => {
 			]),
 		).toBe(120);
 	});
+
+	test("an empty reason is stored as no reason", async () => {
+		const { approvals, check, store } = setup();
+		const [request] = await approvals.request({ decision: await check(), reason: "" });
+		expect(request).toMatchObject({ id: "apr_1", status: "pending" });
+		expect(Object.hasOwn(request as object, "reason")).toBe(false);
+		const stored = await store.get("apr_1");
+		expect(Object.hasOwn(stored as object, "reason")).toBe(false);
+	});
 });

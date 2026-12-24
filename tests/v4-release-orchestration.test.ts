@@ -17,11 +17,13 @@ import {
 } from "../scripts/release/io";
 import {
 	approvalSummary,
+	awaitingTitle,
 	checkRegistry,
 	checkRun,
 	core,
 	coverage,
 	installPath,
+	mcpManifestPath,
 	inventoryPath,
 	recordRelease,
 	requireSha,
@@ -186,6 +188,50 @@ test("installation and inventory follow verified versions, failing on stale or u
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+test("a CLI release also moves the MCP listing and the install commands to the new major", () => {
+	const dir = mkdtempSync(join(tmpdir(), "record-cli-"));
+	const cli = "@rolebook/cli";
+	try {
+		for (const path of [".github/ci", "docs/site", "packages/cli"])
+			mkdirSync(join(dir, path), { recursive: true });
+		const put = (path: string, value: unknown) =>
+			writeFileSync(join(dir, path), JSON.stringify(value));
+		put(inventoryPath, {
+			packages: [{ name: cli, directory: "packages/cli", latestPublished: "1.3.1" }],
+		});
+		put("packages/cli/package.json", { name: cli, version: "2.0.0" });
+		writeFileSync(
+			join(dir, installPath),
+			"npm install @rolebook/cli@1 @rolebook/cli-extra@1 @rolebook/core@1\n`@rolebook/cli@1.2`\n| `@rolebook/cli` | 1.3.1 | `rolebook` |\n",
+		);
+		const release = {
+			name: cli,
+			directory: "packages/cli",
+			type: "major",
+			oldVersion: "1.3.1",
+			newVersion: "2.0.0",
+		};
+		const record = () => recordRelease(dir, { ...plan, releases: [release] }, "2026-02-01");
+		put(mcpManifestPath, { version: "1.3.1", packages: [] });
+		expect(record).toThrow(/one @rolebook\/cli package in the MCP listing/);
+		put(mcpManifestPath, {
+			title: "Rolebook",
+			version: "1.3.1",
+			packages: [{ identifier: cli, version: "1.3.1" }],
+		});
+		record();
+		expect(JSON.parse(readFileSync(join(dir, mcpManifestPath), "utf8"))).toEqual({
+			title: "Rolebook",
+			version: "2.0.0",
+			packages: [{ identifier: cli, version: "2.0.0" }],
+		});
+		expect(readFileSync(join(dir, installPath), "utf8")).toBe(
+			"npm install @rolebook/cli@2 @rolebook/cli-extra@1 @rolebook/core@1\n`@rolebook/cli@1.2`\n| `@rolebook/cli` | 2.0.0 | `rolebook` |\n",
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 test("live audit rejects stale aliases, missing and duplicate entries", () => {
 	const index = "- [Install](/docs/installation)\n  - [Skills](/docs/agents/skills)";
 	expect(indexPages(index, index)).toHaveLength(2);
@@ -325,6 +371,42 @@ test("recover exactly one live dispatch and never guess from an unrelated or amb
 	expect(() => recoverRun([candidate, { ...candidate, id: 11 }], sha)).toThrow(/Ambiguous/);
 	checkRun(candidate, sha, "10", true);
 	expect(() => checkRun(candidate, sha, "10")).toThrow();
+});
+
+test("only a pending run whose title is not rendered yet may be waited for", () => {
+	const pending = { ...run, conclusion: null, display_title: "Publish npm packages" };
+	for (const display_title of [
+		pending.display_title,
+		"",
+		`Publish npm \${{ inputs.expected_sha }} (dry run \${{ inputs.dry_run }})`,
+	]) {
+		expect(awaitingTitle({ ...pending, display_title }, sha, "10")).toBe(true);
+		expect(() => checkRun({ ...pending, display_title }, sha, "10", true)).toThrow();
+	}
+	// Rendered titles and finished runs are left to checkRun, which accepts only the live title.
+	for (const [delta, valid] of [
+		[{ display_title: run.display_title }, true],
+		[{ display_title: run.display_title.replace("false", "true") }, false],
+		[{ display_title: run.display_title.replace(sha, "b".repeat(40)) }, false],
+		[{ conclusion: "success" }, false],
+		[{ conclusion: "failure" }, false],
+	] as const) {
+		const other = { ...pending, ...delta };
+		expect(awaitingTitle(other, sha, "10")).toBe(false);
+		if (valid) checkRun(other, sha, "10", true);
+		else expect(() => checkRun(other, sha, "10", true)).toThrow();
+	}
+	for (const delta of [
+		{ id: 11 },
+		{ head_branch: "next" },
+		{ head_sha: "b".repeat(40) },
+		{ event: "push" },
+		{ path: "other" },
+		{ repository: { full_name: "other" } },
+	])
+		expect(() => awaitingTitle({ ...pending, ...delta }, sha, "10")).toThrow(/Expected a success/);
+	// A lookup without a run ID never guesses from an unrendered title.
+	expect(() => recoverRun([pending], sha)).toThrow(/wait briefly and retry resume/);
 });
 
 test("reject ambiguous release archives and never prompt for approval after a digest failure", () => {

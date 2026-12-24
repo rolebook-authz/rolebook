@@ -285,6 +285,9 @@ const DEFAULT_FRESH_FOR_MS = 30_000;
  */
 const MIN_AUTO_REFRESH_MS = 1_000;
 
+/** The longest delay a timer keeps (2^31 - 1 ms, about 24.8 days); a longer one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+
 export interface SharingAccessStoreOptions {
 	readonly client: SharingKitClient;
 	readonly actions: SharingActionMap;
@@ -398,11 +401,13 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 
 	function schedule(entry: Entry, delay: number, run: () => void): void {
 		cancelTimer(entry);
+		const step = Math.min(delay, MAX_TIMER_MS);
 		const timer = setTimeout(() => {
 			if (entry.timer !== timer) return;
 			delete entry.timer;
-			run();
-		}, delay);
+			if (delay > step) schedule(entry, delay - step, run);
+			else run();
+		}, step);
 		// Never keep a server-side or test process alive for a cache timer.
 		(timer as { unref?: () => void }).unref?.();
 		entry.timer = timer;

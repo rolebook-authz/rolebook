@@ -219,7 +219,8 @@ export function guardrailHold(value: unknown): GuardrailHold | undefined {
 	const expiresAt = isoTime(fields.expiresAt) === undefined ? undefined : text(fields.expiresAt);
 	const grantTtlSeconds = count(fields.grantTtlSeconds);
 	const field = optionalText(fields.field);
-	const reason = optionalText(fields.reason);
+	// Free text the requester may leave empty: an empty reason is no reason, not a malformed hold.
+	const reason = fields.reason === "" ? undefined : optionalText(fields.reason);
 	const revision = fields.revision === undefined ? undefined : count(fields.revision);
 	if (
 		id === undefined ||

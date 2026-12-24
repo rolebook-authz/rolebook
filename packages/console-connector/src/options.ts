@@ -250,8 +250,8 @@ export interface ConsoleConnectorOptions {
 	readonly random?: () => number;
 	readonly WebSocket?: typeof WebSocket;
 	/**
-	 * Close and reconnect when the console sends nothing for this long. Integer
-	 * 1_000..60_000; default 60_000, the protocol's idle timeout.
+	 * Give up on the connection and reconnect when it does not open, or the console sends nothing on
+	 * it, for this long. Integer 1_000..60_000; default 60_000, the protocol's idle timeout.
 	 */
 	readonly idleTimeoutMs?: number;
 	/**

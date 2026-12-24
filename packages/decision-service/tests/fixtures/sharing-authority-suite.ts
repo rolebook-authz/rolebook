@@ -48,6 +48,13 @@ function registry(database: EngineDatabase): Registry {
 				subjectSelector: { kind: "any_in_scope" },
 			},
 			{
+				credentialId: "cred-alice",
+				actorId: "svc-alice",
+				scopeId: "nested",
+				operations: ["check", "check_batch"],
+				subjectSelector: { kind: "any_in_scope" },
+			},
+			{
 				credentialId: "cred-globex",
 				actorId: "svc-globex",
 				scopeId: "globex",
@@ -55,7 +62,7 @@ function registry(database: EngineDatabase): Registry {
 				subjectSelector: { kind: "any_in_scope" },
 			},
 		],
-		scopes: [scope("acme"), scope("globex")],
+		scopes: [scope("acme"), scope("globex"), scope("nested")],
 	};
 }
 
@@ -126,6 +133,12 @@ export function sharingAuthorityQualification(
 				expect(await check(service, "acme", "p9")).toMatchObject({
 					status: 403,
 					body: { kind: "no_decision", error: "subject_or_resource_unavailable" },
+				});
+				// alice may read p1 herself, but a parent of her team is blocked. The provider does not
+				// read team graphs, so it has no answer rather than an allow without that deny.
+				expect(await check(service, "nested", "p1")).toMatchObject({
+					status: 503,
+					body: { kind: "no_decision", error: "authority_unavailable" },
 				});
 				// A policy activation moves the live generation away from the pinned one.
 				await database.activate(Number(LIVE_GENERATION) + 1);

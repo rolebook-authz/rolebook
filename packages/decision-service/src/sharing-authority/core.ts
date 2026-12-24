@@ -210,7 +210,7 @@ function statements<TExecutor>(
 	for (const [type, resource] of config.resources) {
 		const columns = resource.attributes.map(([, column], index) => `, ${column} AS "a${index}"`);
 		resources.set(type, {
-			enrollment: `SELECT (EXISTS (SELECT 1 FROM ${resource.admission} WHERE ${tenantKey(1)}) OR EXISTS (SELECT 1 FROM ${resource.barrier} WHERE ${tenantKey(3)} AND enrollment_lifecycle IS NOT NULL)) AS enrolled`,
+			enrollment: `SELECT (EXISTS (SELECT 1 FROM ${resource.admission} WHERE ${tenantKey(1)}) OR EXISTS (SELECT 1 FROM ${resource.barrier} WHERE ${tenantKey(3)} AND enrollment_lifecycle IS NOT NULL) OR EXISTS (SELECT 1 FROM ${resource.groupGraph} WHERE ${tenantKey(5)})) AS enrolled`,
 			row: `SELECT ${t(resource.tenantColumn)} AS key_tenant, ${t(resource.idColumn)} AS key_id${columns.join("")} FROM ${resource.table} WHERE ${resource.tenantColumn} = ${p(1)} AND ${resource.idColumn} = ${p(2)}`,
 			owner: `SELECT ${t("o.tenant_id")} AS key_tenant, ${t("o.resource_id")} AS key_resource, o.subject_type, o.subject_id FROM ${resource.owner} AS o WHERE o.tenant_id = ${p(1)} AND o.resource_id = ${p(2)}`,
 			members: `SELECT ${t("m.tenant_id")} AS key_tenant, ${t("m.resource_id")} AS key_resource, m.subject_type, m.subject_id, m.role, ${dialect.expired("m.expires_at", "clock.ts")} AS expired, ${dialect.instantText("m.expires_at")} AS expires_key FROM ${clock(1)} CROSS JOIN ${resource.member} AS m WHERE m.tenant_id = ${p(2)} AND m.resource_id = ${p(3)} AND ${dialect.holderMatch("m", p(4))}`,
@@ -260,9 +260,18 @@ async function read<TExecutor>(
 		return UNAVAILABLE;
 
 	// A tenant whose hierarchy enrollment has started (admission row, or the sticky barrier mark)
-	// is never read flat: an ancestor's deny would be invisible. Missing control tables throw.
+	// is never read flat: an ancestor's deny would be invisible. Neither is a tenant with a team
+	// graph row, which needs no hierarchy enrollment: the projection does not carry a parent team,
+	// so its deny would be invisible too. Missing control tables throw.
 	const alias = tenantAlias(tenantId);
-	const enrollment = await query(sql.enrollment, [tenantId, alias, tenantId, alias]);
+	const enrollment = await query(sql.enrollment, [
+		tenantId,
+		alias,
+		tenantId,
+		alias,
+		tenantId,
+		alias,
+	]);
 	need(enrollment.length === 1 && truth(dialect, (enrollment[0] as Row)["enrolled"]) === false);
 	assertFlatPolicy(document, resource.type);
 
@@ -399,8 +408,8 @@ export function isSqlExecutor(value: unknown): boolean {
 
 /**
  * The dialect-neutral Sharing authority provider. v1 serves static policy only: flat resources
- * (no ancestors) of tenants never enrolled in a Sharing hierarchy, no custom roles, and the one
- * live policy generation the scope pins.
+ * (no ancestors) of tenants never enrolled in a Sharing hierarchy and without nested teams, no
+ * custom roles, and the one live policy generation the scope pins.
  */
 export function createSharingAuthorityProvider<TExecutor>(
 	dialect: SharingDialect<TExecutor>,

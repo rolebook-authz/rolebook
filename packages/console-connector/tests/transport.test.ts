@@ -247,7 +247,7 @@ describe("stopping from a disconnected listener", () => {
 		const own = await disconnectOnce((stopping) => void stopping.stop());
 		void own.start().catch(() => undefined);
 		expect(ScriptedSocket.made).toHaveLength(2);
-		jest.advanceTimersByTime(60_000);
+		jest.advanceTimersByTime(59_999);
 		expect(ScriptedSocket.made).toHaveLength(2);
 	});
 
@@ -257,7 +257,7 @@ describe("stopping from a disconnected listener", () => {
 			void own.start().catch(() => undefined);
 		});
 		expect(ScriptedSocket.made).toHaveLength(2);
-		jest.advanceTimersByTime(60_000);
+		jest.advanceTimersByTime(59_999);
 		expect(ScriptedSocket.made).toHaveLength(2);
 	});
 });
@@ -878,8 +878,155 @@ describe("a host callback or an old connection never disturbs the current run", 
 			sockets: 2,
 			connecting: 1,
 		});
-		// The new run's sweep interval.
-		expect(jest.getTimerCount()).toBe(1);
+		// The new run's sweep interval and connect timeout.
+		expect(jest.getTimerCount()).toBe(2);
+	});
+
+	describe("a connection that times out", () => {
+		/** Reads as closing, as Node's does, until a `close` event that a silent peer never causes. */
+		const silent = { WebSocket: ClosingSocket as unknown as typeof WebSocket };
+		const timedOut = { type: "disconnected", code: 4408, retryInMs: 1 } as const;
+
+		test("is replaced without its close event, and its late events are ignored", async () => {
+			const { signingKeys, key } = await keys();
+			const { applied, sharing } = counting();
+			let claims = 0;
+			const first = await started({
+				...silent,
+				signingKeys,
+				sharing,
+				enableDecisionEvents: true,
+				audit: { ...outbox(() => claims++), pollMs: 60_000 },
+			});
+			first.open();
+			await settle();
+			accepted(first, true, true);
+			await settle();
+			expect(events).toEqual([{ type: "connected", primary: true }]);
+			const event = createDecisionEvent({
+				surface: "core",
+				tenantId: TENANT,
+				operation: "project:read",
+				evaluatedAt: 1,
+				actor: PRIYA,
+				resource: PROJECT,
+				guarantee: "best-effort",
+				code: "ALLOWED",
+				outcome: "allowed",
+			});
+			// Past the acknowledgement timeout, so that only the ended session refuses it.
+			jest.advanceTimersByTime(59_000);
+			const delivery = (connector as ConsoleConnector).sendDecisionEvents(TENANT, [event]).then(
+				() => "delivered",
+				(error: Error) => error.message,
+			);
+			await settle();
+			expect(sentTypes(first)).toEqual(["hello", "decision.batch"]);
+			events.length = 0;
+			const claimed = claims;
+			jest.advanceTimersByTime(1_000);
+			expect([first.closed, first.readyState, events]).toEqual([true, 2, [timedOut]]);
+			expect(await delivery).toBe("Decision session ended");
+			jest.advanceTimersByTime(1);
+			expect(ScriptedSocket.made).toHaveLength(2);
+
+			// The old peer answers after all: nothing it says reaches the connector, not even a
+			// terminal close code.
+			accepted(first, true, true);
+			receive(first, await signedChange(key));
+			first.dispatchEvent(new Event("open"));
+			first.drop(4401);
+			await settle();
+			jest.advanceTimersByTime(59_000);
+			await settle();
+			expect([events, applied.count, claims]).toEqual([[timedOut], 0, claimed]);
+			expect(sentTypes(first)).toEqual(["hello", "decision.batch"]);
+			expect(ScriptedSocket.made).toHaveLength(2);
+
+			const second = ScriptedSocket.made[1] as ScriptedSocket;
+			second.open();
+			await settle();
+			accepted(second, true);
+			await settle();
+			expect(events).toEqual([timedOut, { type: "connected", primary: true }]);
+			expect(claims).toBeGreaterThan(claimed);
+		});
+
+		test("is replaced when the peer never answers a close the connector began", async () => {
+			const first = await started(silent);
+			first.open();
+			await settle();
+			receive(first, "not a frame");
+			expect([first.closed, first.readyState]).toEqual([true, 2]);
+			jest.advanceTimersByTime(60_001);
+			expect(events).toEqual([{ type: "frame_rejected", reason: "malformed" }, timedOut]);
+			expect(ScriptedSocket.made).toHaveLength(2);
+		});
+
+		for (const [name, react, sockets] of [
+			["throws", () => undefined, 2],
+			["stops the connector", stop, 1],
+			["restarts the connector", restart, 2],
+		] as const)
+			test(`is given up on when closing it ${name}`, async () => {
+				class HostileSocket extends ScriptedSocket {
+					override close() {
+						this.closed = true;
+						if (ScriptedSocket.made[0] !== this || this.readyState === 3) return;
+						this.readyState = 3;
+						react();
+						throw new Error("close failed");
+					}
+				}
+				const first = await started({ WebSocket: HostileSocket as unknown as typeof WebSocket });
+				first.open();
+				await settle();
+				jest.advanceTimersByTime(60_001);
+				expect(ScriptedSocket.made).toHaveLength(sockets);
+				expect(events).toEqual(name === "throws" ? [timedOut] : []);
+			});
+
+		test("before it opened rejects start(), and is retried with growing delays", async () => {
+			await started(silent);
+			await connector?.stop();
+			const opening = (connector as ConsoleConnector).start().then(
+				() => "started",
+				(error: Error) => error.message,
+			);
+			jest.advanceTimersByTime(59_999);
+			expect(events).toEqual([]);
+			jest.advanceTimersByTime(1);
+			expect(await opening).toBe("Connection failed");
+			jest.advanceTimersByTime(1);
+			expect(ScriptedSocket.made).toHaveLength(3);
+			// The abandoned socket opens late, and gets no hello.
+			ScriptedSocket.made[1]?.open();
+			await settle();
+			expect(ScriptedSocket.made[1]?.sent).toEqual([]);
+			jest.advanceTimersByTime(60_000);
+			expect(events).toEqual([timedOut, { ...timedOut, retryInMs: 2 }]);
+		});
+	});
+
+	test("stop() rejects a start() whose socket reports nothing, and not the next one", async () => {
+		await started({ WebSocket: ClosingSocket as unknown as typeof WebSocket });
+		const own = connector as ConsoleConnector;
+		await own.stop();
+		const outcomes: string[] = [];
+		const start = (name: string) =>
+			own.start().then(
+				() => outcomes.push(`${name} started`),
+				(error: Error) => outcomes.push(`${name}: ${error.message}`),
+			);
+		void start("first");
+		void own.stop();
+		void start("second");
+		await settle();
+		expect(outcomes).toEqual(["first: Connection failed"]);
+		ScriptedSocket.made[2]?.open();
+		await settle();
+		expect(outcomes).toEqual(["first: Connection failed", "second started"]);
+		expect(events).toEqual([]);
 	});
 
 	test("an open event from a connection that was stopped does not read the clock", async () => {
@@ -972,8 +1119,8 @@ describe("a host callback or an old connection never disturbs the current run", 
 			release();
 			await turns(() => events.some((event) => event.type === "command"));
 			await settle();
-			// The new run's sweep interval, and no token deadline.
-			expect(jest.getTimerCount()).toBe(1);
+			// The new run's sweep interval and connect timeout, and no token deadline.
+			expect(jest.getTimerCount()).toBe(2);
 			const answer = await redelivered(await reopened(), invitation);
 			expect(JSON.parse(answer)).toMatchObject({
 				ok: true,
@@ -1011,8 +1158,8 @@ describe("a host callback or an old connection never disturbs the current run", 
 			expect(jest.getTimerCount()).toBe(1);
 			expect(sentTypes(second)).toEqual(["hello"]);
 			void connector?.start().catch(() => undefined);
-			// The new run's sweep interval has taken its place.
-			expect(jest.getTimerCount()).toBe(1);
+			// The new run's sweep interval and connect timeout have taken its place.
+			expect(jest.getTimerCount()).toBe(2);
 			const answer = await redelivered(await reopened(), invitation);
 			expect(answer).not.toContain("tok_secret");
 		});
@@ -1033,8 +1180,8 @@ describe("a host callback or an old connection never disturbs the current run", 
 			release();
 			await stopping;
 			expect(events).toMatchObject([applied]);
-			// The new run's sweep interval.
-			expect(jest.getTimerCount()).toBe(1);
+			// The new run's sweep interval and connect timeout.
+			expect(jest.getTimerCount()).toBe(2);
 		});
 
 		test("is not sent on the old socket after stop() and start(), though it still reads as open", async () => {
@@ -1047,8 +1194,8 @@ describe("a host callback or an old connection never disturbs the current run", 
 			await stopping;
 			expect(first.readyState).toBe(1);
 			expect(sentTypes(first)).toEqual(["hello", "command.ack"]);
-			// The new run's sweep interval, and no token deadline.
-			expect(jest.getTimerCount()).toBe(1);
+			// The new run's sweep interval and connect timeout, and no token deadline.
+			expect(jest.getTimerCount()).toBe(2);
 		});
 
 		test("is not redelivered on the old socket when the last clock read restarts the connector", async () => {
@@ -1073,7 +1220,7 @@ describe("a host callback or an old connection never disturbs the current run", 
 			expect(second.readyState).toBe(1);
 			expect(sentTypes(second)).toEqual(["hello"]);
 			expect(ScriptedSocket.made).toHaveLength(3);
-			expect(jest.getTimerCount()).toBe(1);
+			expect(jest.getTimerCount()).toBe(2);
 		});
 
 		test("is not kept after a terminal close", async () => {

@@ -4,6 +4,12 @@
 # opt in explicitly with --env-file.
 env = false
 
+[install]
+# Two majors of hono are installed: `hono`, and `hono-v4` for `test:hono4`. Bun links both under the
+# package name `hono` in its fallback directory (node_modules/.bun/node_modules), and either can win.
+# The installed copy of @rolebook/core resolves its Hono types there, so keep the alias out of it.
+hoistPattern = ["*", "!hono-v4"]
+
 [test]
 # The core evaluator is fully covered today; this keeps it that way. Thresholds are enforced per
 # file, so a new uncovered branch in any one source file fails `bun run test:coverage` rather than

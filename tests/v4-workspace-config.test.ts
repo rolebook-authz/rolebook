@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
 const root = join(import.meta.dir, "..");
@@ -35,4 +35,16 @@ describe("workspace Bun configuration", () => {
 			expect(topLevelKeys(readFileSync(file, "utf8")).get("env")).toBe("false");
 		},
 	);
+
+	// Bun links every package into its fallback directory, so without the exclusion either Hono major
+	// can win there. A fresh install can still pick the right one, so check the setting and the link.
+	test("keeps the hono-v4 alias out of Bun's fallback directory", () => {
+		const config = Bun.TOML.parse(readFileSync(join(root, "bunfig.toml"), "utf8")) as {
+			install?: { hoistPattern?: string[] };
+		};
+		expect(config.install?.hoistPattern).toContain("!hono-v4");
+		expect(realpathSync(join(root, "node_modules/.bun/node_modules/hono"))).toBe(
+			realpathSync(join(root, "node_modules/hono")),
+		);
+	});
 });

@@ -2,6 +2,7 @@ import { expect, test, setDefaultTimeout } from "bun:test";
 import { lifecycleSchema } from "../src/membership-lifecycle-schema.js";
 import { createMembershipAdmitter } from "../src/membership-reconciliation.js";
 import { createSharingBindingRuntime } from "../src/membership-runtime.js";
+import { turnsOf } from "../src/membership-turns.js";
 import {
 	createMembershipLifecycle,
 	type RolebookLifecycleHooks,
@@ -620,10 +621,7 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 						return result;
 					},
 				});
-				expect(await expired.retire(cancel)).toEqual({
-					status: "refused",
-					reason: "unproven",
-				});
+				expect(await expired.retire(cancel)).toEqual({ status: "refused", reason: "busy" });
 				expect(checks).toBeGreaterThanOrEqual(4);
 				expect(
 					await w.query(`SELECT state FROM ${w.rec}job WHERE operation_id='return-t'`),
@@ -694,7 +692,7 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 					return result;
 				},
 			});
-			expect(await expired.suspend(hold)).toEqual({ status: "refused", reason: "unproven" });
+			expect(await expired.suspend(hold)).toEqual({ status: "refused", reason: "busy" });
 			expect(checks).toBe(2);
 			expect(await state(w)).toEqual({ state: "active", g: "1" });
 			expect(await w.query(`SELECT 1 FROM ${w.rec}lifecycle`)).toHaveLength(0);
@@ -772,7 +770,7 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 						},
 					);
 					if (mode === "expire")
-						expect(await l.suspend(hold)).toEqual({ status: "refused", reason: "unproven" });
+						expect(await l.suspend(hold)).toEqual({ status: "refused", reason: "busy" });
 					else {
 						// Capture explicitly: Bun 1.4.3 expect().rejects hangs on reused worker threads.
 						const closed = await l.suspend(hold).then(
@@ -825,7 +823,7 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 							admitter.admit({ tenantId: "t3", subjectId: "alice" }),
 						);
 					if (mode === "expire")
-						expect(await runAdmit()).toEqual({ status: "refused", reason: "unproven" });
+						expect(await runAdmit()).toEqual({ status: "refused", reason: "busy" });
 					else {
 						// Capture explicitly: Bun 1.4.3 expect().rejects hangs on reused worker threads.
 						const closed = await runAdmit().then(
@@ -1880,4 +1878,134 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 			}
 		},
 	);
+	run(`${dialect}: 20 suspensions apply while four loops provision the same tenant`, async () => {
+		const w = await setup();
+		try {
+			if (!w.host) throw Error();
+			const l = lifecycle(w);
+			const admitter = createMembershipAdmitter(w.c, w.seal, w.host.connection, w.executor);
+			let done = false;
+			const provisioned = new Set<unknown>();
+			const loops = Array.from({ length: 4 }, async () => {
+				while (!done) {
+					const answer = await admitter
+						.admit({ tenantId: "t", subjectId: "boss" })
+						.catch((error: unknown) => error);
+					provisioned.add((answer as { readonly status?: unknown }).status ?? answer);
+				}
+			});
+			const answers: unknown[] = [];
+			try {
+				for (let i = 0; i < 20; i += 1)
+					answers.push(
+						await l
+							.suspend({ ...hold, operationId: `op-${i}`, holdId: `hold-${i}` })
+							.catch((error: unknown) => error),
+					);
+			} finally {
+				done = true;
+				await Promise.all(loops);
+			}
+			expect(answers).toEqual(Array.from({ length: 20 }, () => ({ status: "suspended" })));
+			expect([...provisioned]).toEqual(["already_admitted"]);
+		} finally {
+			await w.close();
+		}
+	});
+	if (dialect === "sqlite") continue;
+	run(
+		"postgres: slow, queued approvals in one tenant leave another tenant's admissions alone",
+		async () => {
+			const w = await setup(true);
+			try {
+				if (!w.host || !w.pool) throw Error();
+				const slow = lifecycle(w, {
+					...hooks,
+					async verify(ctx) {
+						await Bun.sleep(150);
+						return hooks.verify(ctx);
+					},
+				});
+				const admitter = createMembershipAdmitter(w.c, w.seal, w.host.connection, w.executor);
+				const newcomers = Array.from({ length: 6 }, (_, i) => `new-${i}`);
+				for (const id of newcomers) {
+					await w.query(`INSERT INTO ${w.app}"user" VALUES (?,?)`, [id, `a-${id}`]);
+					await w.query(`INSERT INTO ${w.app}member VALUES ('u',?,?,'on')`, [id, `m-${id}`]);
+				}
+				// More suspensions than the pool has connections, each asking twice for approval.
+				let left = 12;
+				const suspensions = Array.from({ length: left }, (_, i) =>
+					slow.suspend({ ...hold, operationId: `slow-${i}`, holdId: `slow-${i}` }).finally(() => {
+						left--;
+					}),
+				);
+				await Bun.sleep(100);
+				expect(w.pool.waitingCount).toBe(0);
+				expect(turnsOf(w.pool).size).toBe(1);
+				for (const subjectId of newcomers)
+					expect(await admitter.admit({ tenantId: "u", subjectId })).toEqual({
+						status: "admitted",
+						generation: 2n,
+					});
+				// Every admission was answered while the other tenant's queue was still at work.
+				expect(left).toBeGreaterThan(0);
+				expect(await Promise.all(suspensions)).toEqual(
+					Array.from({ length: 12 }, () => ({ status: "suspended" })),
+				);
+				expect(turnsOf(w.pool).size).toBe(0);
+			} finally {
+				await w.close();
+			}
+		},
+	);
+	run("postgres: cancelling a rejoin waits for its own tenant's turn only", async () => {
+		const w = await setup(true);
+		const holders: Promise<void>[] = [];
+		const release: Record<string, () => void> = {};
+		try {
+			const { account, member, l, paused } = rotation(w);
+			if (!w.pool) throw Error();
+			const turns = turnsOf(w.pool);
+			await member("t", "m-alice", "off");
+			expect(await l.retire(retireT)).toEqual({ status: "retired" });
+			await account("u2");
+			await member("t", "m2");
+			expect(await paused.readmit(rejoinT)).toEqual({ status: "progress" });
+			await member("t", "m2", "off");
+			const cancelling = lifecycle(w, {
+				...departure,
+				// Runs between the retirement's planning turn and the cancellation's own turn.
+				async invalidateSessions() {
+					for (const tenant of ["t", "u"])
+						holders.push(
+							turns.run(
+								tenant,
+								() => 15_000,
+								() =>
+									new Promise<void>((resolve) => {
+										release[tenant] = resolve;
+									}),
+							),
+						);
+				},
+			});
+			let answer: unknown;
+			const cancelled = cancelling
+				.retire({ ...request, operationId: "cancel-in-turn" })
+				.then((result) => {
+					answer = result;
+				});
+			await Bun.sleep(400);
+			expect(Object.keys(release)).toEqual(["t", "u"]);
+			expect(answer).toBeUndefined();
+			release.t?.();
+			await cancelled;
+			expect(answer).toEqual({ status: "retired" });
+			expect(turns.size).toBe(1);
+		} finally {
+			for (const done of Object.values(release)) done();
+			await Promise.all(holders);
+			await w.close();
+		}
+	});
 }
