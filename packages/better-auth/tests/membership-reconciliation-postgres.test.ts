@@ -10,6 +10,7 @@ import {
 } from "../src/membership-reconciliation-journal.js";
 import { one, Refusal, session } from "../src/membership-reconciliation-layout.js";
 import { postgresLayout, withPinnedSearchPath } from "../src/membership-reconciliation-postgres.js";
+import { turnsOf } from "../src/membership-turns.js";
 import { fixture } from "./membership-reconciliation-fixtures.js";
 import { requireSetupCapabilities, SETUP_CAPS } from "./pg-setup.js";
 requireSetupCapabilities("membership reconciliation");
@@ -346,7 +347,10 @@ test.skipIf(!SETUP_CAPS.createdb)(
 				void held.query("ROLLBACK");
 			}, 3000);
 			try {
-				await expect(short.start(w.request("start"))).rejects.toThrow(/timeout/);
+				expect(await short.start(w.request("start"))).toEqual({
+					status: "refused",
+					reason: "busy",
+				});
 				expect(performance.now() - started).toBeLessThan(2000);
 			} finally {
 				clearTimeout(fallback);
@@ -823,7 +827,7 @@ for (const mutation of [
 }
 
 test.skipIf(!SETUP_CAPS.createdb)(
-	"postgres T4: hosted planning retries 40001 and 40P01 within its budget, queued after the first loss",
+	"postgres T4: hosted planning retries 40001 and 40P01 within its budget",
 	async () => {
 		const w = await fixture("postgres", { hosted: true });
 		try {
@@ -831,9 +835,7 @@ test.skipIf(!SETUP_CAPS.createdb)(
 			if (!pool) throw Error();
 			const inject: unknown[] = [];
 			let begins = 0;
-			let queued = 0;
 			let delay = 0;
-			let refuseQueue: unknown;
 			const seen = new WeakSet<object>();
 			pool.on("acquire", (client) => {
 				if (seen.has(client)) return;
@@ -842,10 +844,6 @@ test.skipIf(!SETUP_CAPS.createdb)(
 				client.query = (async (...args: unknown[]) => {
 					const sql = typeof args[0] === "string" ? args[0] : "";
 					if (sql.startsWith("BEGIN ISOLATION LEVEL SERIALIZABLE")) begins++;
-					if (sql.startsWith("LOCK TABLE ONLY") && sql.includes("ctl_tenant_writer_barrier")) {
-						queued++;
-						if (refuseQueue) throw refuseQueue;
-					}
 					if (
 						sql.startsWith("UPDATE") &&
 						sql.includes("ctl_tenant_writer_barrier") &&
@@ -862,7 +860,6 @@ test.skipIf(!SETUP_CAPS.createdb)(
 			inject.push(failure("40001"), new Error("wrapped", { cause: failure("40P01") }));
 			expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
 			expect(begins).toBe(3);
-			expect(queued).toBe(2);
 			expect(inject).toEqual([]);
 			const brief = (budgetMs: number) =>
 				bindReconciliation(w.c, w.seal, w.issuer, w.sharing, w.executor, budgetMs, w.host);
@@ -873,21 +870,23 @@ test.skipIf(!SETUP_CAPS.createdb)(
 			expect(await brief(400).finish(w.request("finish"))).toEqual(busy);
 			expect(begins).toBeGreaterThan(3);
 			inject.length = 0;
-			// So is a queue whose head does not finish in time.
-			const holder = await pool.connect();
-			try {
-				await holder.query("BEGIN");
-				await holder.query(
-					"LOCK TABLE ONLY ctl.ctl_tenant_writer_barrier IN SHARE UPDATE EXCLUSIVE MODE",
-				);
-				// This pool lost an attempt moments ago, so the first attempt queues already.
-				queued = 0;
-				expect(await brief(400).finish(w.request("finish"))).toEqual(busy);
-				expect(queued).toBe(1);
-			} finally {
-				await holder.query("ROLLBACK");
-				holder.release();
-			}
+			// So is a turn that does not come in time, before any connection is taken.
+			let release = () => {};
+			const turns = turnsOf(pool);
+			const holder = turns.run(
+				"t",
+				() => 0,
+				() =>
+					new Promise<void>((resolve) => {
+						release = resolve;
+					}),
+			);
+			begins = 0;
+			expect(await brief(100).finish(w.request("finish"))).toEqual(busy);
+			expect(begins).toBe(0);
+			release();
+			await holder;
+			expect(turns.size).toBe(0);
 			// Anything else, including a cyclic cause, is never retried.
 			const cyclic: Error & { cause?: unknown } = new Error("cyclic");
 			cyclic.cause = cyclic;
@@ -906,16 +905,109 @@ test.skipIf(!SETUP_CAPS.createdb)(
 			inject.length = 0;
 			delay = 0;
 			expect(await w.query(`SELECT state FROM ${w.rec}job`)).toEqual([{ state: "pending" }]);
-			// A role that may not lock the table retries without the queue, and asks for it once only.
-			refuseQueue = failure("42501");
-			inject.push(failure("40001"), failure("40001"));
-			queued = 0;
 			expect(await w.gate.finish(w.request("finish"))).toEqual({ status: "retired" });
-			expect(inject).toEqual([]);
-			expect(queued).toBe(1);
 		} finally {
 			await w.close();
 		}
 	},
 	20000,
 );
+
+test.skipIf(!SETUP_CAPS.createdb)(
+	"postgres: a server timeout is busy only once the budget is spent and nothing was committed",
+	async () => {
+		const w = await fixture("postgres", { hosted: true });
+		try {
+			const pool = w.pool;
+			if (!pool) throw Error();
+			let fail: { code: string; at: "statement" | "COMMIT"; rollback: boolean } | undefined;
+			let delay = 0;
+			const seen = new WeakSet<object>();
+			pool.on("acquire", (client) => {
+				if (seen.has(client)) return;
+				seen.add(client);
+				const run = client.query.bind(client) as (...args: unknown[]) => Promise<unknown>;
+				client.query = (async (...args: unknown[]) => {
+					const sql = typeof args[0] === "string" ? args[0] : "";
+					if (sql === "ROLLBACK" && fail && !fail.rollback) throw Error("connection ended");
+					const answer = await run(...args);
+					if (
+						fail &&
+						(fail.at === "COMMIT"
+							? sql === "COMMIT"
+							: sql.startsWith("UPDATE") && sql.includes("ctl_tenant_writer_barrier"))
+					) {
+						await Bun.sleep(delay);
+						throw Object.assign(Error(fail.code), { code: fail.code });
+					}
+					return answer;
+				}) as typeof client.query;
+			});
+			const start = (budgetMs: number) =>
+				bindReconciliation(w.c, w.seal, w.issuer, w.sharing, w.executor, budgetMs, w.host)
+					.start(w.request("start"))
+					.catch((error: { code?: unknown }) => error.code);
+			const busy = { status: "refused", reason: "busy" };
+			const at = "statement";
+			for (const code of ["57014", "55P03", "25P04"]) {
+				// The budget is spent and the server confirmed the rollback.
+				delay = 200;
+				fail = { code, at, rollback: true };
+				expect([code, await start(150)]).toEqual([code, busy]);
+				// Budget is left, so another limit or an operator ended the statement.
+				delay = 0;
+				expect([code, await start(5_000)]).toEqual([code, code]);
+				// No rollback was confirmed. Only `transaction_timeout` proves the session ended.
+				delay = 200;
+				fail = { code, at, rollback: false };
+				expect([code, await start(150)]).toEqual([code, code === "25P04" ? busy : code]);
+			}
+			expect(await w.query(`SELECT 1 FROM ${w.rec}job`)).toEqual([]);
+			// The answer to a COMMIT was lost: the transaction did commit, so it is never `busy`.
+			fail = { code: "25P04", at: "COMMIT", rollback: false };
+			expect(await start(400)).toBe("25P04");
+			fail = undefined;
+			expect(await w.query(`SELECT state FROM ${w.rec}job`)).toEqual([{ state: "pending" }]);
+		} finally {
+			await w.close();
+		}
+	},
+	20_000,
+);
+
+for (const hosted of [true, false])
+	test.skipIf(!SETUP_CAPS.createdb)(
+		`postgres: a step behind a held resource is busy at its deadline (hosted=${hosted})`,
+		async () => {
+			const w = await fixture("postgres", { hosted });
+			const held = await w.pool?.connect();
+			if (!held) throw Error();
+			try {
+				await w.initialize();
+				await w.seed("grantRole");
+				expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
+				await held.query("BEGIN");
+				await held.query("SELECT 1 FROM res.items FOR UPDATE");
+				const step = (budgetMs: number) =>
+					bindReconciliation(
+						w.c,
+						w.seal,
+						w.issuer,
+						w.sharing,
+						w.executor,
+						budgetMs,
+						...(w.host ? [w.host] : []),
+					).step(w.request("step"));
+				// Three server timeouts end within milliseconds of each other: any may come first.
+				for (let i = 0; i < 5; i++)
+					expect(await step(500)).toEqual({ status: "refused", reason: "busy" });
+				await held.query("ROLLBACK");
+				expect(await w.query("SELECT subject_id FROM rb_item_rolebook_member")).toHaveLength(1);
+				expect(await w.gate.step(w.request("step"))).toEqual({ status: "progress" });
+			} finally {
+				held.release(true);
+				await w.close();
+			}
+		},
+		20_000,
+	);

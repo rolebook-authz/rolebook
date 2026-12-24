@@ -139,7 +139,10 @@ export type FirstAdmission =
 	| Readonly<{ status: "admitted" | "already_admitted"; generation: bigint }>
 	| Readonly<{
 			status: "refused";
-			/** `busy`: other writers of the tenant held it for the whole retry budget. Try again. */
+			/**
+			 * `busy`: the attempts or the time budget ended first, usually because other writers of this
+			 * tenant were ahead. Nothing was written. Try again.
+			 */
 			reason:
 				| "not_found"
 				| "bound"
@@ -187,7 +190,11 @@ export type Reconciliation =
 				| "authorization_required"
 				| "unsupported"
 				| "exhausted"
-				/** Other writers of the tenant held it for the whole retry budget. Try again. */
+				/**
+				 * The attempts or the time budget of this phase ended first, usually because other
+				 * writers of this tenant were ahead. This phase wrote nothing; earlier ones may have.
+				 * Try again.
+				 */
 				| "busy";
 	  }>;
 

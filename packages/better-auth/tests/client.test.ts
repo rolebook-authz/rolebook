@@ -1,8 +1,13 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { SharingHttpError } from "@rolebook/client";
 import { createAuthClient } from "better-auth/client";
-import { adminClient, organizationClient, twoFactorClient } from "better-auth/client/plugins";
-import { admin, organization, twoFactor } from "better-auth/plugins";
+import {
+	adminClient,
+	multiSessionClient,
+	organizationClient,
+	twoFactorClient,
+} from "better-auth/client/plugins";
+import { admin, multiSession, organization, twoFactor } from "better-auth/plugins";
 import { createScopeController, rolebookClient } from "../src/client/index.js";
 import { fetchScope, type BetterAuthFetch } from "../src/client/transport.js";
 import { createBetterAuthSharing, rolebook } from "../src/index.js";
@@ -262,6 +267,7 @@ describe("scope transport", () => {
 					organization(),
 					admin(),
 					twoFactor({ skipVerificationOnEnable: true }),
+					multiSession(),
 					rolebook(kit),
 				],
 			});
@@ -272,7 +278,13 @@ describe("scope transport", () => {
 			const client = createAuthClient({
 				baseURL: CUSTOM_BASE,
 				fetchOptions: { customFetchImpl: browser.fetch },
-				plugins: [organizationClient(), adminClient(), twoFactorClient(), rolebookClient()],
+				plugins: [
+					organizationClient(),
+					adminClient(),
+					twoFactorClient(),
+					multiSessionClient(),
+					rolebookClient(),
+				],
 			});
 			const signUp = async (name: string) => {
 				const { data, error } = await client.signUp.email({
@@ -294,7 +306,12 @@ describe("scope transport", () => {
 					await Bun.sleep(10);
 				expect(shown()).toBe(expected);
 			};
-			return { client, database, signUp, controller, settled };
+			/** Exactly `expected` scope reads so far, and none that follows on its own. */
+			const reads = async (expected: number) => {
+				await Bun.sleep(100);
+				expect(browser.count("/rolebook/scope")).toBe(expected);
+			};
+			return { browser, client, database, signUp, controller, settled, reads };
 		}
 
 		test("a backup code that completes a two-factor sign-in shows the signed-in scope", async () => {
@@ -344,5 +361,54 @@ describe("scope transport", () => {
 			expect(stopped.error).toBeNull();
 			await d.settled(`ready:${rootId}`);
 		});
+
+		test("revoking the current device session shows the session Better Auth falls back to, then none", async () => {
+			const d = await pluginDeployment();
+			const aliceId = await d.signUp("alice");
+			await d.client.organization.create({ name: "Acme", slug: "acme" });
+			await d.signUp("bob");
+			d.controller.start();
+			await d.settled("no_active_organization");
+			const before = d.browser.count("/rolebook/scope");
+			const revokeCurrent = async () => {
+				const current = await d.client.getSession();
+				const sessionToken = current.data?.session.token as string;
+				expect((await d.client.multiSession.revoke({ sessionToken })).error).toBeNull();
+			};
+			await revokeCurrent();
+			await d.settled(`ready:${aliceId}`);
+			await d.reads(before + 1);
+			await revokeCurrent();
+			await d.settled("signed_out");
+			await d.reads(before + 2);
+		});
+
+		// `@better-auth/passkey` needs a browser authenticator, so its two session-creating routes are
+		// answered here as its server does: a success that sets the session cookie.
+		for (const route of ["/passkey/verify-authentication", "/passkey/verify-registration"])
+			test(`${route} shows the signed-in scope, and a failed one reads nothing`, async () => {
+				const d = await pluginDeployment();
+				const userId = await d.signUp("alice");
+				await d.client.organization.create({ name: "Acme", slug: "acme" });
+				const session = [...d.browser.cookies];
+				d.browser.cookies.clear();
+				d.controller.start();
+				await d.settled("signed_out");
+				const before = d.browser.count("/rolebook/scope");
+				let status = 401;
+				d.browser.intercept((request) => {
+					if (!request.url.endsWith(route)) return undefined;
+					if (status === 200)
+						for (const [name, value] of session) d.browser.cookies.set(name, value);
+					return Response.json({}, { status });
+				});
+				const verify = () => d.client.$fetch(route, { method: "POST", body: { response: {} } });
+				expect((await verify()).error).toMatchObject({ status: 401 });
+				await d.reads(before);
+				status = 200;
+				expect((await verify()).error).toBeNull();
+				await d.settled(`ready:${userId}`);
+				await d.reads(before + 1);
+			});
 	});
 });

@@ -873,12 +873,25 @@ describe("refreshScope", () => {
 			"/admin/impersonate-user",
 			"/admin/stop-impersonating",
 			"/multi-session/set-active",
+			"/multi-session/revoke",
+			"/passkey/verify-authentication",
+			"/passkey/verify-registration",
 			"/phone-number/verify",
 			"/email-otp/verify-email",
 			"/verify-email",
 		])
 			expect([path, changesScope(path)]).toEqual([path, true]);
-		for (const path of ["/rolebook/scope", "/get-session", "/two-factor", "/admin/list-users"])
+		for (const path of [
+			"/rolebook/scope",
+			"/get-session",
+			"/two-factor",
+			"/admin/list-users",
+			"/multi-session/list-device-sessions",
+			"/passkey/generate-authenticate-options",
+			"/passkey/generate-register-options",
+			"/passkey/list-user-passkeys",
+			"/passkey/update-passkey",
+		])
 			expect([path, changesScope(path)]).toEqual([path, false]);
 		// Every `fetchPlugins` read is a fresh plugin for the next client.
 		const fetchPlugins = plugin.fetchPlugins;

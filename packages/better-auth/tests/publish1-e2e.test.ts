@@ -7,6 +7,7 @@
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -105,6 +106,8 @@ interface Deployment {
 	readonly memberId: string;
 	readonly owner: Agent;
 	readonly members: ReturnType<typeof getRolebookMembership>;
+	/** The same deployment on a pool of its own, as in another process. */
+	replica(): Promise<ReturnType<typeof getRolebookMembership>>;
 	/** Create a document the owner owns. */
 	document(id: string): Promise<void>;
 }
@@ -1057,7 +1060,15 @@ for (const mode of ["single", "membership-table"] as const)
 		) {
 			const engine = await postgresEngine(resourceSqlType);
 			const kits: AnyBetterAuthSharingKit[] = [];
-			const pool = new pg.Pool({ connectionString: engine.url, max: 24, options: SEARCH_PATH });
+			const pools: pg.Pool[] = [];
+			const poolOf = (max: number) => {
+				const pool = new pg.Pool({ connectionString: engine.url, max, options: SEARCH_PATH });
+				// Dropping the database ends idle connections (57P01), which is no failure of a test.
+				pool.on("error", () => {});
+				pools.push(pool);
+				return pool;
+			};
+			const pool = poolOf(24);
 			if (on) pool.on("connect", (client) => on(client as unknown as Client));
 			try {
 				await applicationTables(engine);
@@ -1073,7 +1084,7 @@ for (const mode of ["single", "membership-table"] as const)
 				await grantRuntimeAccess(engine);
 				const activated = await getRolebookMembership(admin).activate({ operationId: "activate" });
 				if (activated.status === "refused") throw new Error(activated.reason);
-				const kit = await engine.kit(mode, activated.activation, pool, {
+				const lifecycle: RolebookLifecycleHooks = {
 					async verify(ctx) {
 						return {
 							actor: owner.id,
@@ -1090,9 +1101,13 @@ for (const mode of ["single", "membership-table"] as const)
 						};
 					},
 					async invalidateSessions() {},
-				});
-				kits.push(kit);
-				const auth = start(engine, kit, mode, pool);
+				};
+				const deploy = async (own: pg.Pool) => {
+					const kit = await engine.kit(mode, activated.activation, own, lifecycle);
+					kits.push(kit);
+					return { kit, auth: start(engine, kit, mode, own) };
+				};
+				const { kit, auth } = await deploy(pool);
 				await run({
 					handler: auth.handler,
 					engine,
@@ -1100,6 +1115,7 @@ for (const mode of ["single", "membership-table"] as const)
 					memberId: member.id,
 					owner: reconnect(auth.handler, owner.agent),
 					members: getRolebookMembership(auth),
+					replica: async () => getRolebookMembership((await deploy(poolOf(6))).auth),
 					async document(id) {
 						await engine.query(
 							"INSERT INTO app.documents(tenant_id, id, version) VALUES (?, ?, '1')",
@@ -1123,7 +1139,7 @@ for (const mode of ["single", "membership-table"] as const)
 				});
 			} finally {
 				for (const kit of kits) await kit.close();
-				await pool.end();
+				for (const each of pools) await each.end();
 				await engine.close();
 			}
 		}
@@ -1136,6 +1152,23 @@ for (const mode of ["single", "membership-table"] as const)
 				const answers = await Promise.all(
 					ids.map((subjectId) =>
 						d.members.admitFirst({ tenantId: TENANT, subjectId }).catch((error: unknown) => error),
+					),
+				);
+				expect(answers).toEqual(ids.map(() => ({ status: "admitted" })));
+			}));
+
+		test("24 first admissions in one tenant from four separate pools all succeed", () =>
+			deployment(async (d) => {
+				const ids: string[] = [];
+				for (let i = 0; i < 24; i += 1)
+					ids.push((await signUp(d.engine, d.handler, mode, `far${i}`)).id);
+				const replicas = [d.members];
+				while (replicas.length < 4) replicas.push(await d.replica());
+				const answers = await Promise.all(
+					ids.map((subjectId, i) =>
+						replicas[i % 4]
+							?.admitFirst({ tenantId: TENANT, subjectId })
+							.catch((error: unknown) => error),
 					),
 				);
 				expect(answers).toEqual(ids.map(() => ({ status: "admitted" })));
@@ -1205,6 +1238,65 @@ for (const mode of ["single", "membership-table"] as const)
 				undefined,
 				"uuid",
 			));
+
+		test("a check or grant that a first admission overtakes fails closed and succeeds when sent again", () => {
+			const outside = AsyncLocalStorage.snapshot();
+			let overtake: "off" | "armed" | "next" = "off";
+			let admit = async (): Promise<unknown> => undefined;
+			return deployment(
+				async (d) => {
+					await d.document("d1");
+					const document = { type: "document", id: "d1" };
+					const requests = {
+						"sharing.authorize": { resource: document, action: "read" },
+						"sharing.execute": {
+							command: {
+								kind: "grantRole",
+								resource: document,
+								subject: { type: "user", id: d.memberId },
+								role: "viewer",
+								idempotencyKey: "overtaken",
+							},
+						},
+					};
+					for (const [operation, body] of Object.entries(requests)) {
+						const { id } = await signUp(d.engine, d.handler, mode, operation.replace(".", "-"));
+						let admission: unknown;
+						admit = async () => {
+							admission = await d.members.admitFirst({ tenantId: TENANT, subjectId: id });
+						};
+						overtake = "armed";
+						const first = await d.owner.sharing(operation, body);
+						expect([operation, overtake]).toEqual([operation, "off"]);
+						expect(admission).toEqual({ status: "admitted" });
+						expect([operation, first.status, first.body]).toEqual([
+							operation,
+							500,
+							{ error: { code: "INTERNAL", message: "Internal error" } },
+						]);
+						const again = await d.owner.sharing(operation, body);
+						expect([again.status, (again.body as { readonly code?: unknown }).code]).toEqual([
+							200,
+							operation === "sharing.authorize" ? "ALLOWED" : "APPLIED",
+						]);
+					}
+				},
+				(client) => {
+					const original = client.query;
+					client.query = (...args) => {
+						const first = args[0] as string | { readonly text?: unknown } | undefined;
+						const text = String(typeof first === "string" ? first : first?.text);
+						// The request has pinned the tenant's counter once its first snapshot commits.
+						if (overtake === "next" && text !== "COMMIT") {
+							overtake = "off";
+							return outside(admit).then(() => original.apply(client, args));
+						}
+						if (overtake === "armed" && text.includes("rblm_rec_tenant_counter")) overtake = "next";
+						return original.apply(client, args);
+					};
+				},
+			);
+		});
 
 		test("an admission a concurrent writer aborts is read again; when every attempt loses, a typed 503", () => {
 			let aborts = 0;
