@@ -333,6 +333,18 @@ describe("PR-base changeset check", () => {
 				dropped,
 				/pending\.md: @rolebook\/sharing has no release/,
 			],
+			[
+				"when empty beside a newly recorded version with no version bump",
+				{ ...empty, ...inventory("0.9.0") },
+				{ ...inventory("1.0.0"), ...dropped },
+				/pending\.md: nothing is released/,
+			],
+			[
+				"for an initial publication of a published package recorded again with no version bump",
+				{ ...initial, ...inventory("0.9.0") },
+				{ ...inventory("1.0.0"), ...dropped },
+				/pending\.md: @rolebook\/sharing has no release/,
+			],
 		] as Array<[string, Files, Files, RegExp]>)(
 			"refuses to drop a pending changeset %s",
 			async (_name, before, change, error) => {
@@ -342,6 +354,11 @@ describe("PR-base changeset check", () => {
 
 		test.each([
 			["a release that bumps the package", pending, { ...release, ...dropped }],
+			[
+				"a release of a package the inventory already lists",
+				{ ...pending, ...inventory("1.0.0") },
+				{ ...release, ...dropped },
+			],
 			[
 				"an empty changeset in a release",
 				{ ...empty, ".changeset/real.md": pending[".changeset/pending.md"] },
