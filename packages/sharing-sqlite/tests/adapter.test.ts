@@ -311,6 +311,7 @@ describe("SQLite sharing migrations", () => {
 			"project_rolebook_owner:audit-index",
 			"project_rolebook_owner:audit-incarnation-index",
 			"project_rolebook_owner:audit-delivery-index",
+			"project_rolebook_owner:audit-time-index",
 			"project_rolebook_owner:idempotency",
 			"project_rolebook_owner:idempotency-created-index",
 			"project_rolebook_owner:idempotency-tenant-index",

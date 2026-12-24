@@ -223,14 +223,17 @@ export function provenServerVersion(version: unknown): boolean {
  */
 export const MIN_BOUNDED_BUDGET_MS = 3;
 
-/** The session's version and its own waits, read before `BEGIN` on the transaction's client. */
-export const SESSION_BOUNDS_SQL =
-	"SELECT current_setting('server_version_num')::int AS version, current_setting('transaction_timeout', true) AS transaction_timeout, current_setting('statement_timeout') AS statement_timeout, current_setting('lock_timeout') AS lock_timeout";
-/** Session (not transaction-local) `transaction_timeout`: set before `BEGIN`, restored after. */
-export const SESSION_TRANSACTION_TIMEOUT_SQL =
-	"SELECT set_config('transaction_timeout', $1, false)";
-export const LOCAL_BOUNDS_SQL =
-	"SELECT set_config('transaction_timeout', $1, true), set_config('statement_timeout', $2, true), set_config('lock_timeout', $3, true)";
+/**
+ * The server's version, read inside the transaction before the waits the session already has. A
+ * transaction-mode pooler may run anything sent before `BEGIN` on another server connection.
+ */
+export const SERVER_VERSION_SQL = "SHOW server_version_num";
+/**
+ * Stops a `transaction_timeout` timer the session's own setting started at `BEGIN`. PostgreSQL 17
+ * and 18 start the timer when the setting becomes positive inside a transaction, but never restart
+ * a running one, so a shorter `SET LOCAL` alone would leave the longer timer in force.
+ */
+export const DISARM_TRANSACTION_TIMEOUT_SQL = "SET LOCAL transaction_timeout = 0";
 export const LOCAL_INNER_BOUNDS_SQL =
 	"SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $2, true)";
 
@@ -255,20 +258,16 @@ export function settingMilliseconds(value: unknown): number {
 
 interface SessionBounds {
 	readonly proven: boolean;
-	/** The session's own `transaction_timeout` as printed, restored after the transaction. */
-	readonly transaction: string;
 	readonly transactionMs: number;
 	readonly statementMs: number;
 	readonly lockMs: number;
 }
 
-async function readSessionBounds(client: PgPoolConnection): Promise<SessionBounds> {
-	const row = (await client.query(SESSION_BOUNDS_SQL)).rows[0];
+function sessionBounds(row: Record<string, unknown> | undefined): SessionBounds {
 	const version = typeof row?.version === "string" ? Number(row.version) : row?.version;
 	const proven = provenServerVersion(version) && typeof row?.transaction_timeout === "string";
 	return {
 		proven,
-		transaction: proven ? (row?.transaction_timeout as string) : "0",
 		transactionMs: proven ? settingMilliseconds(row?.transaction_timeout) : 0,
 		statementMs: settingMilliseconds(row?.statement_timeout),
 		lockMs: settingMilliseconds(row?.lock_timeout),
@@ -278,6 +277,93 @@ async function readSessionBounds(client: PgPoolConnection): Promise<SessionBound
 /** The stricter of an existing setting (0: none) and the budget's bound. */
 function clamp(existing: number, bound: number): number {
 	return existing > 0 ? Math.min(existing, bound) : bound;
+}
+
+interface LocalBounds {
+	readonly transactionMs: number;
+	readonly statementMs: number;
+	readonly lockMs: number;
+	/** The session's own timer is running and would outlast the budget: stop it, then set ours. */
+	readonly disarm: boolean;
+}
+
+/**
+ * The budget just before `BEGIN` is sent, rounded up: with the rounded-down budget read later, the
+ * time a session's own timer has been running is never understated. Fails closed before `BEGIN`
+ * when the budget is already below the minimum for a bounded transaction.
+ */
+function budgetBeforeBegin(deadline: MutationDeadline | undefined): number {
+	if (!deadline) return Number.POSITIVE_INFINITY;
+	const remaining = deadline.remainingMs();
+	if (!Number.isFinite(remaining) || Math.floor(remaining) < MIN_BOUNDED_BUDGET_MS)
+		throw new MutationDeadlineExceededError();
+	return Math.ceil(remaining);
+}
+
+/**
+ * The transaction-local bounds for what is left now of the budget and of the session's own timer,
+ * which has run since `BEGIN`. That timer is replaced only while it would outlast the budget, so a
+ * shorter configured limit is never extended. PostgreSQL reads `0` as no limit: when the limits
+ * leave no room for three positive, strictly ordered bounds, the transaction is refused.
+ */
+function localBounds(
+	session: SessionBounds,
+	deadline: MutationDeadline,
+	atBegin: number,
+): LocalBounds {
+	const budget = remainingMutationBudget(deadline, MIN_BOUNDED_BUDGET_MS);
+	const own =
+		session.transactionMs > 0
+			? session.transactionMs - Math.max(0, atBegin - budget)
+			: Number.POSITIVE_INFINITY;
+	const transactionMs = Math.min(own, budget);
+	const statementMs = clamp(session.statementMs, transactionMs - 1);
+	const lockMs = clamp(session.lockMs, statementMs - 1);
+	if (!(transactionMs >= 1 && statementMs >= 1 && lockMs >= 1)) unsupported();
+	return {
+		transactionMs,
+		statementMs,
+		lockMs,
+		disarm: session.transactionMs > 0 && own > budget,
+	};
+}
+
+/**
+ * Read the session's own waits and set the transaction-local ones; `true` when the native
+ * `transaction_timeout` is armed. Every statement is `SHOW` or `SET LOCAL`: unlike `SELECT`,
+ * neither takes the SERIALIZABLE snapshot, so the caller can still lock a table before its first
+ * read. A server that is not verified has no `transaction_timeout` to rely on, and `SHOW` of it
+ * could fail: it gets the inner bounds only, or `unproven` refuses it.
+ */
+async function armLocalBounds(
+	run: (sql: string) => Promise<{ readonly rows: readonly Record<string, unknown>[] }>,
+	deadline: MutationDeadline,
+	atBegin: number,
+	unproven?: () => never,
+): Promise<boolean> {
+	const show = async (name: string) => (await run(`SHOW ${name}`)).rows[0]?.[name];
+	const version = Number((await run(SERVER_VERSION_SQL)).rows[0]?.server_version_num);
+	const verified = provenServerVersion(version);
+	if (!verified) unproven?.();
+	const session = sessionBounds({
+		version,
+		...(verified ? { transaction_timeout: await show("transaction_timeout") } : {}),
+		statement_timeout: await show("statement_timeout"),
+		lock_timeout: await show("lock_timeout"),
+	});
+	if (!session.proven) unproven?.();
+	// Read after BEGIN and the settings: our timer starts now, not when BEGIN ran.
+	let local = localBounds(session, deadline, atBegin);
+	if (session.proven) {
+		if (local.disarm) {
+			await run(DISARM_TRANSACTION_TIMEOUT_SQL);
+			local = localBounds(session, deadline, atBegin);
+		}
+		await run(`SET LOCAL transaction_timeout = '${local.transactionMs}ms'`);
+	}
+	await run(`SET LOCAL statement_timeout = '${local.statementMs}ms'`);
+	await run(`SET LOCAL lock_timeout = '${local.lockMs}ms'`);
+	return session.proven;
 }
 
 /**
@@ -470,10 +556,6 @@ function assertBoundStatement(sql: string): void {
 		unsupported();
 }
 
-function assertTimeout(ms: number): void {
-	if (!Number.isSafeInteger(ms) || ms < 1) unsupported();
-}
-
 async function synchronize(client: BoundClient, deadline?: MutationDeadline) {
 	const limit = Math.min(2000, remainingMutationBudget(deadline));
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -546,8 +628,11 @@ export function createPgExecutor(
 	/**
 	 * One transaction on one checked-out client. With `deadline` it is the bounded mutation path:
 	 * the connection wait is bounded by the budget, and on a verified PostgreSQL 17 or 18 server a
-	 * session `transaction_timeout` no longer than the budget is set before `BEGIN`, then pinned
-	 * with `SET LOCAL` beside a shorter `statement_timeout` and a shorter still `lock_timeout`.
+	 * transaction-local `transaction_timeout` no longer than the budget is armed beside a shorter
+	 * `statement_timeout` and a shorter still `lock_timeout`, before any caller SQL. The budget is
+	 * checked again around every statement and before COMMIT. Nothing is set
+	 * on the session: under a transaction-mode pooler, statements outside the transaction can run
+	 * on a server connection that other clients use.
 	 */
 	async function runTransaction<T>(
 		operation: (
@@ -566,20 +651,42 @@ export function createPgExecutor(
 		const assertHealthy = () => {
 			if (failed) throw failed.error;
 		};
+		/** Healthy and within the budget; a spent budget is sticky, so it can never commit. */
+		const check = () => {
+			assertHealthy();
+			try {
+				remainingMutationBudget(deadline);
+			} catch (error) {
+				failed ??= { error };
+				throw error;
+			}
+		};
+		/** One of the transaction's own statements after BEGIN, before any caller SQL. */
+		const setup = async (sql: string, values?: unknown[]) => {
+			check();
+			const answer = await client.query(sql, values);
+			check();
+			return answer;
+		};
 		let stopObserving: (() => void) | undefined;
 		const tx = asSerializablePostgresTransaction(
 			Object.freeze({
 				query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
 					const run = (async () => {
 						if (!active) throw new DetachedPostgresTransactionError();
-						if (failed) throw failed.error;
+						check();
 						// Register before invoking the driver, including drivers that throw
 						// synchronously. Shutdown must drain every accepted query.
 						const parameters = captureValues(values);
-						const query = Promise.resolve().then(() => client.query(sql, parameters));
+						const query = Promise.resolve().then(() => {
+							check();
+							return client.query(sql, parameters);
+						});
 						inFlight.add(query);
 						try {
-							return result<TRow>(await query);
+							const answer = await query;
+							check();
+							return result<TRow>(answer);
 						} catch (error) {
 							failed ??= { error };
 							throw error;
@@ -600,43 +707,19 @@ export function createPgExecutor(
 				},
 			}),
 		);
-		let restoreSession: string | undefined;
 		let info: PgMutationTransactionInfo = UNBOUNDED;
-		let bounds: SessionBounds | undefined;
 		try {
 			stopObserving = observeClientErrors(client, (error) => {
 				failed ??= { error };
 				active = false;
 				discard = true;
 			});
-			if (deadline) {
-				bounds = await readSessionBounds(client);
-				const budget = remainingMutationBudget(deadline, MIN_BOUNDED_BUDGET_MS);
-				if (bounds.proven) {
-					// Before BEGIN: the transaction's own timer is armed from its first statement, so no
-					// statement of it runs unbounded. `0` would disable it and is never sent.
-					restoreSession = bounds.transaction;
-					await client.query(SESSION_TRANSACTION_TIMEOUT_SQL, [
-						`${clamp(bounds.transactionMs, budget)}ms`,
-					]);
-				}
-			}
+			assertHealthy();
+			const atBegin = budgetBeforeBegin(deadline);
 			await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
 			started = true;
-			if (deadline && bounds) {
-				const budget = remainingMutationBudget(deadline, MIN_BOUNDED_BUDGET_MS);
-				const transactionMs = bounds.proven ? clamp(bounds.transactionMs, budget) : budget;
-				const statementMs = clamp(bounds.statementMs, transactionMs - 1);
-				const lockMs = clamp(bounds.lockMs, statementMs - 1);
-				await client.query(
-					bounds.proven ? LOCAL_BOUNDS_SQL : LOCAL_INNER_BOUNDS_SQL,
-					bounds.proven
-						? [`${transactionMs}ms`, `${statementMs}ms`, `${lockMs}ms`]
-						: [`${statementMs}ms`, `${lockMs}ms`],
-				);
-				info = bounds.proven ? BOUNDED : UNBOUNDED;
-			}
-			const isolation = await client.query(TRANSACTION_ISOLATION_SQL);
+			if (deadline && (await armLocalBounds(setup, deadline, atBegin))) info = BOUNDED;
+			const isolation = await setup(TRANSACTION_ISOLATION_SQL);
 			if (isolation.rows[0]?.transaction_isolation !== "serializable") {
 				throw new ConsistencyUnavailableError("unsupported_isolation");
 			}
@@ -649,16 +732,16 @@ export function createPgExecutor(
 					discard = true;
 					throw error;
 				}
-				// Before any snapshot: SET LOCAL leaves SET TRANSACTION available to the callback.
-				await client.query(setLocalSql);
+				// SET LOCAL takes no snapshot, so the callback can still lock a table before its first read.
+				await setup(setLocalSql);
 			}
-			assertHealthy();
+			check();
 			active = true;
 			checkedTransactions.add(tx);
 			const value = await operation(tx, info);
 			active = false;
 			if (inFlight.size > 0) throw new TypeError("Transaction queries must be awaited");
-			assertHealthy();
+			check();
 			committing = true;
 			const completion = await client.query("COMMIT");
 			assertHealthy();
@@ -690,15 +773,6 @@ export function createPgExecutor(
 			throw error;
 		} finally {
 			active = false;
-			// The session's own `transaction_timeout` is restored before a clean release; a client
-			// whose restore failed (or whose session ended) is never returned to the pool.
-			if (restoreSession !== undefined && !discard) {
-				try {
-					await client.query(SESSION_TRANSACTION_TIMEOUT_SQL, [restoreSession]);
-				} catch {
-					discard = true;
-				}
-			}
 			try {
 				client.release(discard);
 			} finally {
@@ -721,7 +795,6 @@ export function createPgExecutor(
 		let started = false;
 		let committing = false;
 		let discard = false;
-		let restore: string | undefined;
 		let stop: (() => void) | undefined;
 		let failed: { error: unknown } | undefined;
 		let scopedFailure: { error: unknown } | undefined;
@@ -793,25 +866,12 @@ export function createPgExecutor(
 			check("I");
 			await synchronize(client, deadline);
 			check("I");
-			let bounds: SessionBounds | undefined;
-			let ceiling = 0;
-			if (deadline) {
-				bounds = await readSessionBounds(client);
-				check("I");
-				if (!bounds.proven) unsupported();
-				ceiling = clamp(
-					bounds.transactionMs,
-					remainingMutationBudget(deadline, MIN_BOUNDED_BUDGET_MS),
-				);
-				assertTimeout(ceiling);
-				restore = bounds.transaction;
-				await client.query(SESSION_TRANSACTION_TIMEOUT_SQL, [`${ceiling}ms`]);
-				check("I");
-			}
+			const atBegin = budgetBeforeBegin(deadline);
 			const begin = await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE");
 			if (begin.command !== "BEGIN") unsupported();
 			status("T");
 			started = true;
+			if (deadline) await armLocalBounds(statement, deadline, atBegin, unsupported);
 			const isolation = await statement(TRANSACTION_ISOLATION_SQL);
 			const mode = await statement("SHOW transaction_read_only");
 			if (
@@ -821,23 +881,6 @@ export function createPgExecutor(
 				mode.rows[0]?.transaction_read_only !== "off"
 			)
 				unsupported();
-			if (bounds) {
-				const transactionMs = Math.min(
-					ceiling,
-					remainingMutationBudget(deadline, MIN_BOUNDED_BUDGET_MS),
-				);
-				const statementMs = clamp(bounds.statementMs, transactionMs - 1);
-				const lockMs = clamp(bounds.lockMs, statementMs - 1);
-				// Utility SET LOCAL does not select the serializable snapshot before admission.
-				for (const [name, ms] of [
-					["transaction", transactionMs],
-					["statement", statementMs],
-					["lock", lockMs],
-				] as const) {
-					assertTimeout(ms);
-					await statement(`SET LOCAL ${name}_timeout = '${ms}ms'`);
-				}
-			}
 			if (tenantSql) await statement(tenantSql());
 			active = true;
 			healthy();
@@ -897,14 +940,6 @@ export function createPgExecutor(
 		} finally {
 			active = false;
 			boundOwners.delete(tx);
-			if (restore !== undefined && !discard && owns()) {
-				try {
-					await client.query(SESSION_TRANSACTION_TIMEOUT_SQL, [restore]);
-					status("I");
-				} catch {
-					discard = true;
-				}
-			}
 			try {
 				checkout.release(discard);
 			} finally {

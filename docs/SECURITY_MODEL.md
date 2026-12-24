@@ -52,6 +52,36 @@ inputs are both omitted, and reads with caller-selected IDs suppress candidate c
 could reveal existence. A direct membership must remain live through the final expiry check
 even when the permission comes from another assignment.
 
+### Audit reads by Rolebook Console
+
+With the connector's `auditRead` option, the console can read the Sharing audit table, one tenant and
+one resource type at a time. See [Audit reads](site/connect-to-rolebook-console.mdx#audit-reads).
+
+- **The application authorizes the read, not Rolebook.** `isTenantEnabled` and `auditRead.authorize`
+  must both answer `true`, before the read and again before the page is released. The console's
+  signature proves which console asks; it grants nothing.
+- **That authority is wider than `auditHistory()`.** It covers every stored row of the tenant and
+  resource type in the range, including deleted resources and earlier incarnations of an ID.
+  Permission to inspect the resource that has an ID today is not enough to answer `true`.
+- **What crosses to the console is an allow-list:** the event's delivery ID, tenant, resource type and
+  ID, actor, action and time, and the subject, invitation ID and move tenants where the row has them.
+  Invitation tokens, email addresses, idempotency keys, stored event IDs, incarnation and lineage data
+  and plan digests cannot cross. The cursor is sealed and has one length, so it does not reveal the
+  position it holds.
+- **Errors are redacted at the connector.** No database message, statement or row reaches an answer,
+  an event or a log. The application sees only a reason code in the `audit_read` event.
+- **The console stores none of it:** no copy, cache, hash, checkpoint or gap record.
+- **Events that name another tenant** are withheld unless the application allows that tenant too. There
+  is no count of withheld events, and no field identifies one, the other tenant, the resource or the
+  actor. This does not make a withheld event undetectable. An empty page that is not the last one
+  proves at least one was left out, and short pages, the number of pages and the time they take are
+  hints. Someone who may not know that such events exist must not be authorized to read that tenant.
+- **The database must use UTF-8.** In some other encodings two different stored IDs convert to the same
+  text, so two tenants could read as one. The reader refuses every other encoding.
+- **Limits on page size, rate, concurrency and time are safety limits, not tiers.** They hold per
+  connector instance. No plan sets how far back the history goes; only the application can, with
+  `maxLookbackMs`.
+
 ## Resource provenance
 
 `trustedResource(ref, ancestors, attributes)` makes an immutable caller-attested snapshot
@@ -585,9 +615,20 @@ duplicate, over-cap, or malformed evidence is unavailable. The profile id is the
 `[schema, prefix]` JSON text. Identifier limits keep a legal PostgreSQL id at most 95 characters
 and a legal SQLite id at most 41, both inside the 128-character opaque-id bound. Nested
 membership writes do not rely on `SERIALIZABLE` alone for an empty membership set: PostgreSQL
-takes `LOCK TABLE ... IN SHARE MODE` on the membership table after the resource lock, and
-SQLite's `BEGIN IMMEDIATE` excludes other writers for the transaction. Flat `withTeams` is
-unchanged. Clerk, WorkOS, and Better Auth directories are not lineage authorities. This is not
+takes `LOCK TABLE ... IN SHARE MODE` on the membership table before the transaction's first read,
+so the snapshot includes every team change the lock waited for, and SQLite's `BEGIN IMMEDIATE`
+excludes other writers for the transaction. A PostgreSQL transaction that read anything before that
+lock is refused (`unsupported_isolation`). A delegated check takes the same lock before its first read, so its answer and its decision event include every team change it waited for. A governance attachment with a group source also locks
+the direct table its principal closure reads, right after the membership table, and compares its
+tenant, subject, and group IDs as exact text; `listRequests()` never commits and takes neither lock.
+If that direct table is a separate projection, the writer must update it and the membership table in
+one transaction. The membership table is therefore locked before the
+organization member rows: an application transaction that deletes an organization member first and
+team memberships after it, or by cascade, can deadlock with a write (`40P01`). It must retry, or
+run `LOCK TABLE ... IN ROW EXCLUSIVE MODE` on the membership table before that delete. A deadlock
+only rolls one side back; it never decides from the older membership. A custom PostgreSQL directory
+without `lockMembership` does not get this guarantee, and the adapter warns once about it. Flat
+`withTeams` is unchanged. Clerk, WorkOS, and Better Auth directories are not lineage authorities. This is not
 inherited resource sharing and not a general relationship graph.
 
 Sharing grants are made by actors less trusted than the owner, so the sharing module enforces a

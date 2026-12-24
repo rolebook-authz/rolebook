@@ -14,12 +14,16 @@ import {
 	type GovernanceDirectGate,
 } from "@rolebook/sharing/internal/transaction-runtime";
 import { accountTableFor } from "./account-identity.js";
+import { registerPostgresAuditReader } from "./audit-reader.js";
 import {
 	capturePostgresPageIdentity,
 	type PostgresPageIdentity,
 	postgresPageBackend,
 } from "./consistent-page.js";
-import { createPostgresDelegationStore, type PostgresDelegationStore } from "./delegation-store.js";
+import {
+	createFencedPostgresDelegationStore,
+	type PostgresDelegationStore,
+} from "./delegation-store.js";
 import { readOnlyEligibilityOf } from "./eligibility.js";
 import type {
 	PostgresAuthorizationFactFence,
@@ -29,6 +33,7 @@ import type {
 } from "./eligibility.js";
 import { bindPostgresGovernanceEffect } from "./governance-effect-binding.js";
 import { confirmPostgresGroupGraphIntegrity } from "./group-graph-commands.js";
+import { lockPostgresGraphMembership } from "./group-graph-fence.js";
 import { registerGraphCorruptionConfirmation } from "./group-graph-fence.js";
 import {
 	claimStorage,
@@ -106,7 +111,8 @@ export interface CreatePostgresSharingAdapterOptions {
 	 * Optional hook invoked at the start of `applyMutation`'s direct flat `SERIALIZABLE`
 	 * transaction before any snapshot-taking query executes (for example, to acquire a table lock
 	 * that conflicts with concurrent identity writes on the same connection before the transaction
-	 * snapshot is taken). Not invoked on governed effects or enrolled hierarchy writers.
+	 * snapshot is taken). Not invoked on governed effects or enrolled hierarchy writers. Nested teams
+	 * do not need it: `groupGraph.directory.lockMembership` runs first on every writing path.
 	 */
 	readonly beforeMutationSnapshot?: (input: {
 		readonly executor: ParameterizedSqlExecutor;
@@ -309,13 +315,16 @@ export function createPostgresSharingAdapter(
 	const pageIdentity = capturePostgresPageIdentity(options.pageIdentity);
 	const context = createAdapterContext(options, accountTableFor(pageIdentity?.source));
 	const delegation = options.resource.delegation
-		? createPostgresDelegationStore({
-				executor: options.executor,
-				tablePrefix: options.resource.delegation.tablePrefix,
-				schema:
-					options.resource.delegation.schema ??
-					postgresExplicitSchema(options.resource, "delegation"),
-			})
+		? createFencedPostgresDelegationStore(
+				{
+					executor: options.executor,
+					tablePrefix: options.resource.delegation.tablePrefix,
+					schema:
+						options.resource.delegation.schema ??
+						postgresExplicitSchema(options.resource, "delegation"),
+				},
+				(tx) => lockPostgresGraphMembership(context, tx),
+			)
 		: undefined;
 	if (options.governanceBinding) {
 		if (options.governanceBinding.executor !== options.executor)
@@ -435,6 +444,7 @@ export function createPostgresSharingAdapter(
 	});
 	// W3: the unconditional first-party mutation sentinel (raw actor, before any generic gate).
 	registerPostgresMutationTransactions(adapter, context);
+	registerPostgresAuditReader(adapter, context);
 	registerHierarchyMutationEntry(adapter, {
 		mutate: (input) =>
 			boundAdapter(context)

@@ -4,6 +4,13 @@ The first-party resource-sharing module built on Rolebook v4. It manages tenant-
 resource membership, ownership transfer, resource invitations, revocation, audit events, and
 accessible-resource queries while delegating every final policy decision to Rolebook.
 
+## Agent runs
+
+`@rolebook/sharing/agent-runs` lets an authenticated owner delegate one task to one agent: named
+operations, on one resource or its descendants, until a fixed time. `createAgentRuns()` takes the
+`agentRunAuthority()` of a `@rolebook/sharing-postgres` protected write adapter. See the
+[agent runs reference](https://rolebook.dev/docs/sharing/agent-runs).
+
 ## Optional consistency checkpoints
 
 `@rolebook/sharing/checkpoints` provides server-side checkpoint capture, comparable-floor

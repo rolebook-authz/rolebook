@@ -28,10 +28,27 @@ import {
 	type ProofResult,
 } from "./hierarchy-inheritance.js";
 import { hierarchyTypeGraph } from "./hierarchy-structure.js";
+import { CUSTOM_ROLE_LABEL } from "./policy-store.js";
+
+/**
+ * The policy role of a live membership whose custom role the tenant removed, or whose rules no
+ * longer compile (for example, they exceed a narrowed template). No policy can define this name,
+ * so every rule lookup on it is unavailable: the row is kept and counted, never read as harmless.
+ */
+export const GOVERNANCE_UNRESOLVED_POLICY_ROLE = "\u0000unresolved";
+
+/** Whether `label` is a custom role with no policy role in `memberRoles`. */
+export function governanceUnresolvedRole(
+	memberRoles: Readonly<Record<string, string>>,
+	label: string,
+): boolean {
+	return !Object.hasOwn(memberRoles, label) && CUSTOM_ROLE_LABEL.test(label);
+}
 
 export interface GovernanceProjectionMembership {
 	readonly scope: { readonly type: string; readonly id: string };
 	readonly subject: GovernanceFoundationRef;
+	/** The mapped policy role, or `GOVERNANCE_UNRESOLVED_POLICY_ROLE`. */
 	readonly policyRole: string;
 	/** Exact finite expiry relied on when this membership was admitted, if any. */
 	readonly expiresAt: number | null;
@@ -129,7 +146,11 @@ function appendMemberships(
 			if (!Number.isFinite(end)) return "unavailable";
 			if (end <= now) continue;
 		}
-		const policyRole = mapped(memberRoles, row.role);
+		// A custom role that no longer resolves is kept as unknown: only a decision that depends on
+		// this row is unavailable. Any other unmapped label is a configuration fault.
+		const policyRole = governanceUnresolvedRole(memberRoles, row.role)
+			? GOVERNANCE_UNRESOLVED_POLICY_ROLE
+			: mapped(memberRoles, row.role);
 		if (
 			!policyRole ||
 			row.resourceId.length === 0 ||
@@ -379,13 +400,21 @@ interface CheckedProof {
 	readonly owner: GovernanceFoundationRef;
 	readonly removedDenyOnF: boolean;
 	readonly removedDenyElsewhere: boolean;
+	/**
+	 * The command removes or replaces a custom role that no longer resolves. Whether that lifts a
+	 * deny is unknown, so only the current owner's own request or counted approval completes it, as
+	 * on the direct path.
+	 */
+	readonly removedUnresolvedOnF: boolean;
 	readonly transferRemovesDeny: boolean;
 	/**
-	 * Who can stand for the owner when a deny on F is lifted. `possible`: the owner may still count
-	 * as an approver. `requested`: the deny binds the owner (as its target or through the denied
-	 * group) and the owner asked to lift it; the owner can never count as a beneficiary, so its own
-	 * request is its part (delegation ceiling rule 3: the owner can always recover). `excluded`:
-	 * the owner asked for a deny that does not bind it, or is bound and someone else asked.
+	 * Who can stand for the owner when a deny on F, or an unresolved role on F, is lifted.
+	 * `possible`: the owner may still count as an approver. `requested`: the deny binds the owner (as
+	 * its target or through the denied group) and the owner asked to lift it; the owner can never
+	 * count as a beneficiary, so its own request is its part (delegation ceiling rule 3: the owner can
+	 * always recover). An unresolved role the owner asked to remove is `requested` whether or not it
+	 * binds the owner. `excluded`: the owner asked for a deny that does not bind it, or is bound and
+	 * someone else asked.
 	 */
 	readonly ownerRecovery: "possible" | "requested" | "excluded" | "not_granted" | "unavailable";
 	/**
@@ -565,6 +594,11 @@ export function governanceRecordInheritanceProof(
 	}
 	let removedDenyOnF = false;
 	let removedDenyElsewhere = false;
+	// Read from the command too: an expired row is not in the projection.
+	const priorUnresolved =
+		(payload.command === "changeRole" || payload.command === "revokeMember") &&
+		governanceUnresolvedRole(input.memberRoles, payload.prior.role);
+	let removedUnresolvedOnF = priorUnresolved;
 	// The first post-state row per (scope, subject), as a linear search would find it: one pass,
 	// so the comparison below stays linear in the projection size.
 	const postKey = (row: GovernanceProjectionMembership) =>
@@ -577,6 +611,12 @@ export function governanceRecordInheritanceProof(
 	for (const row of input.projection.memberships) {
 		const next = postByKey.get(postKey(row));
 		if (next && next.policyRole === row.policyRole) continue;
+		if (row.policyRole === GOVERNANCE_UNRESOLVED_POLICY_ROLE && onScope(row, scope)) {
+			// An ownership transfer has no owner recovery: the unknown deny cannot be ruled out.
+			if (payload.command === "transferOwnership") return "unavailable";
+			removedUnresolvedOnF = true;
+			continue;
+		}
 		const deny = denies(input.policy, row.policyRole);
 		if (deny === "unavailable") return "unavailable";
 		if (deny !== true) continue;
@@ -587,6 +627,7 @@ export function governanceRecordInheritanceProof(
 	// though the role name stays the same.
 	if (
 		payload.command === "changeRole" &&
+		!priorUnresolved &&
 		payload.expiresAt !== null &&
 		(payload.prior.expiresAt === null || payload.expiresAt < payload.prior.expiresAt)
 	) {
@@ -728,18 +769,20 @@ export function governanceRecordInheritanceProof(
 				ownerClosure.some((principal) => sameRef(principal, payload.target)));
 		const asked = sameRef(input.owner, request.requester);
 		if (bound) ownerRecovery = asked ? "requested" : "excluded";
-		else if (asked) ownerRecovery = "excluded";
-		if (ownerRecovery === "requested" && removedDenyOnF) {
+		else if (asked) ownerRecovery = removedUnresolvedOnF ? "requested" : "excluded";
+		if (ownerRecovery === "requested" && (removedDenyOnF || removedUnresolvedOnF)) {
 			if (input.recoveryEligibility === "ineligible") ownerRecovery = "not_granted";
 			else if (input.recoveryEligibility === "unavailable") ownerRecovery = "unavailable";
-			else if (input.inheritingTypes.has(scope.type)) {
-				const bound = governanceClosurePostBound({
-					closure: ownerClosure,
-					memberships: post,
-					identityAssignments: input.projection.identityAssignments,
-					owners: ownerRows,
-				});
-				const standing = bound === "ok" ? input.recoveryStanding?.(ownerClosure) : "not_granted";
+			else if (removedUnresolvedOnF || input.inheritingTypes.has(scope.type)) {
+				const withinBound =
+					!input.inheritingTypes.has(scope.type) ||
+					governanceClosurePostBound({
+						closure: ownerClosure,
+						memberships: post,
+						identityAssignments: input.projection.identityAssignments,
+						owners: ownerRows,
+					}) === "ok";
+				const standing = withinBound ? input.recoveryStanding?.(ownerClosure) : "not_granted";
 				switch (standing) {
 					case "ok":
 						break;
@@ -769,6 +812,7 @@ export function governanceRecordInheritanceProof(
 		owner: input.owner,
 		removedDenyOnF,
 		removedDenyElsewhere,
+		removedUnresolvedOnF,
 		transferRemovesDeny,
 		ownerRecovery,
 		groupDeny,
@@ -784,7 +828,9 @@ export function governanceRecoveryOwner(
 	request: GovernanceFoundationRequest,
 ): GovernanceFoundationRef | undefined {
 	const proof = PROOFS.get(request);
-	return proof?.kind === "checked" && proof.removedDenyOnF && proof.ownerRecovery === "requested"
+	return proof?.kind === "checked" &&
+		(proof.removedDenyOnF || proof.removedUnresolvedOnF) &&
+		proof.ownerRecovery === "requested"
 		? proof.owner
 		: undefined;
 }
@@ -827,7 +873,7 @@ export function governanceAdmitInheritance(
 	if (proof.groupDeny === "unavailable") return "unavailable";
 	if (proof.groupDeny === "excluded") return { kind: "forbidden", code: "NOT_GRANTED" };
 	if (proof.groupDeny === "owner_approval" && !ownerPasses) return "pending";
-	if (!proof.removedDenyOnF) return "ok";
+	if (!proof.removedDenyOnF && !proof.removedUnresolvedOnF) return "ok";
 	if (ownerPasses && governanceFoundationRecoveryQualified(request, decision, proof.owner))
 		return "ok";
 	if (proof.ownerRecovery === "requested") return "ok";

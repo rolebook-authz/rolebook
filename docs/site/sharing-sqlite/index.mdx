@@ -184,7 +184,7 @@ transaction Rolebook hands you, never on a connection of your own:
   [lifecycle](/docs/sharing-sqlite/operations#lifecycle));
 - `withImmediateTransaction(executor, operation)`, for caller-owned application and sharing work in
   one busy-retried `BEGIN IMMEDIATE` transaction;
-- for integrations that record their own row with a Sharing write (as `@rolebook/connector` and
+- for integrations that record their own row with a Sharing write (as `@rolebook/console-connector` and
   `@rolebook/better-auth` do), the mutation's `hooks.beforeCommit(tx, sharingRevision)`, which runs
   inside the write's transaction once the write is known to be fresh.
 

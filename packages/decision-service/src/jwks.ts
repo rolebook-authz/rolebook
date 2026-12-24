@@ -58,6 +58,8 @@ const OPTION_NAMES = new Set([
 	"credentialIdClaim",
 ]);
 const DAY_MS = 86_400_000;
+/** How long one key set download may take, whoever is still waiting for it. */
+const LOAD_TIMEOUT_MS = 5_000;
 const PRINTABLE = /^[\x20-\x7e]{1,128}$/;
 const KID = /^[\x20-\x7e]{1,256}$/;
 const BASE64URL = /^[A-Za-z0-9_-]*$/;
@@ -300,87 +302,96 @@ async function fetchSet(settings: Settings, signal: AbortSignal): Promise<readon
 	return importSet(described);
 }
 
-interface Inflight {
-	readonly controller: AbortController;
-	readonly promise: Promise<readonly UsableKey[]>;
-	waiters: number;
+/**
+ * Downloads the key set under its own time limit, never a caller's signal. The limit holds even
+ * for a `fetch` that ignores its signal, so a stuck download cannot block the next one.
+ */
+function timedFetchSet(settings: Settings): Promise<readonly UsableKey[]> {
+	const controller = new AbortController();
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			reject(sourceError("key set request timed out"));
+			controller.abort();
+		}, LOAD_TIMEOUT_MS);
+		timer.unref?.();
+		void fetchSet(settings, controller.signal)
+			.then(resolve, reject)
+			.finally(() => clearTimeout(timer));
+	});
 }
 
-/** Waits for a shared load. The load is aborted only once every waiter has gone. */
-function join(inflight: Inflight, signal: AbortSignal): Promise<readonly UsableKey[]> {
-	inflight.waiters++;
+/** Waits for a shared load. A caller that aborts only stops waiting; the load goes on. */
+function join(
+	load: Promise<readonly UsableKey[]>,
+	signal: AbortSignal,
+): Promise<readonly UsableKey[]> {
 	return new Promise((resolve, reject) => {
-		let done = false;
-		const leave = (): void => {
-			done = true;
-			signal.removeEventListener("abort", onAbort);
-			inflight.waiters--;
-		};
-		const onAbort = (): void => {
-			leave();
-			if (inflight.waiters === 0) inflight.controller.abort();
-			reject(sourceError("request aborted"));
-		};
+		const onAbort = (): void => reject(sourceError("request aborted"));
 		signal.addEventListener("abort", onAbort, { once: true });
-		inflight.promise.then(
-			(keys) => {
-				if (done) return;
-				leave();
-				resolve(keys);
-			},
-			(error: unknown) => {
-				if (done) return;
-				leave();
-				reject(error);
-			},
-		);
+		void load.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
 	});
+}
+
+/** One instant on both clocks. */
+interface Instant {
+	readonly wallMs: number;
+	readonly monotonicMs: number;
+}
+
+/**
+ * Time since `since`: the larger of the two clocks' answers, because the wall clock can be stepped
+ * and the monotonic one can stop while the host sleeps. A wall clock behind `since` was stepped
+ * back, so the time is unknown and counts as unlimited.
+ */
+function elapsedMs(since: Instant, now: Instant): number {
+	if (now.wallMs < since.wallMs) return Number.POSITIVE_INFINITY;
+	return Math.max(now.wallMs - since.wallMs, now.monotonicMs - since.monotonicMs);
 }
 
 class KeyCache {
 	#keys: readonly UsableKey[] | undefined;
-	#loadedAt = 0;
-	#lastStart = Number.NEGATIVE_INFINITY;
-	#inflight: Inflight | undefined;
+	/** When the download of `#keys` started, and when the latest download did. */
+	#loadedAt: Instant | undefined;
+	#lastStart: Instant | undefined;
+	#inflight: Promise<readonly UsableKey[]> | undefined;
 	readonly #settings: Settings;
-	readonly #ttl: number;
-	readonly #minRefresh: number;
 
 	constructor(settings: Settings) {
 		this.#settings = settings;
-		const remote = settings.staticKeys === undefined;
-		this.#ttl = remote ? settings.cacheTtlMs : Number.POSITIVE_INFINITY;
-		this.#minRefresh = remote ? settings.minRefreshIntervalMs : Number.POSITIVE_INFINITY;
 	}
 
 	get(nowMs: number, signal: AbortSignal, refresh: boolean): Promise<readonly UsableKey[]> {
-		const fresh = this.#keys !== undefined && nowMs - this.#loadedAt < this.#ttl;
-		const due = refresh && nowMs - this.#lastStart >= this.#minRefresh;
-		if (fresh && !due) return Promise.resolve(this.#keys as readonly UsableKey[]);
+		const now: Instant = { wallMs: nowMs, monotonicMs: performance.now() };
+		if (this.#keys !== undefined && !this.#stale(now, refresh)) return Promise.resolve(this.#keys);
 		if (signal.aborted) return Promise.reject(sourceError("request aborted"));
-		return join(this.#inflight ?? this.#start(nowMs), signal);
+		return join(this.#inflight ?? this.#start(now), signal);
 	}
 
-	#start(nowMs: number): Inflight {
-		const controller = new AbortController();
+	/** Whether the cached keys expired, or an unknown `kid` may refetch them. Static keys never do. */
+	#stale(now: Instant, refresh: boolean): boolean {
+		const { staticKeys, cacheTtlMs, minRefreshIntervalMs } = this.#settings;
+		if (staticKeys !== undefined) return false;
+		return (
+			elapsedMs(this.#loadedAt as Instant, now) >= cacheTtlMs ||
+			(refresh && elapsedMs(this.#lastStart as Instant, now) >= minRefreshIntervalMs)
+		);
+	}
+
+	#start(now: Instant): Promise<readonly UsableKey[]> {
 		const settings = this.#settings;
-		this.#lastStart = nowMs;
+		this.#lastStart = now;
 		const load =
-			settings.staticKeys === undefined
-				? fetchSet(settings, controller.signal)
-				: importSet(settings.staticKeys);
-		const promise = load
+			settings.staticKeys === undefined ? timedFetchSet(settings) : importSet(settings.staticKeys);
+		this.#inflight = load
 			.then((keys) => {
 				this.#keys = keys;
-				this.#loadedAt = nowMs;
+				this.#loadedAt = now;
 				return keys;
 			})
 			.finally(() => {
 				this.#inflight = undefined;
 			});
-		const inflight: Inflight = { controller, promise, waiters: 0 };
-		this.#inflight = inflight;
-		return inflight;
+		return this.#inflight;
 	}
 }
 

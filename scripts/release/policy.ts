@@ -7,9 +7,13 @@ export const skills = `${core}-skills`;
 export const website = `${core}-website`;
 export const inventoryPath = ".github/ci/release-inventory.json";
 export const installPath = "docs/site/installation.mdx";
+export const mcpManifestPath = "packages/cli/server.json";
+
+export const isSha = (value: unknown): value is string =>
+	typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
 
 export function requireSha(value: string) {
-	if (!/^[0-9a-f]{40}$/.test(value)) throw new Error("Expected a full lowercase commit SHA");
+	if (!isSha(value)) throw new Error("Expected a full lowercase commit SHA");
 	return value;
 }
 
@@ -43,6 +47,21 @@ export type Run = {
 	display_title: string;
 	created_at: string;
 };
+const runTitle = (sha: string) => `Publish npm ${sha} (dry run false)`;
+/**
+ * GitHub can return a dispatched run before it applies the workflow's `run-name`. True for the
+ * expected run, still pending, whose title is not a rendered `run-name`. A rendered title that
+ * differs, a dry run included, is another run and is left to `checkRun`. Any other mismatch throws.
+ */
+export function awaitingTitle(run: Run, sha: string, expectedId: string) {
+	if (
+		run.conclusion !== null ||
+		/^Publish npm \S+ \(dry run (true|false)\)$/.test(run.display_title)
+	)
+		return false;
+	checkRun({ ...run, display_title: runTitle(sha) }, sha, expectedId, true);
+	return true;
+}
 export function checkRun(run: Run, sha: string, expectedId: string, allowPending = false) {
 	if (
 		!/^[1-9]\d*$/.test(expectedId) ||
@@ -54,7 +73,7 @@ export function checkRun(run: Run, sha: string, expectedId: string, allowPending
 		run.event !== "workflow_dispatch" ||
 		run.head_branch !== "main" ||
 		run.head_sha !== requireSha(sha) ||
-		run.display_title !== `Publish npm ${sha} (dry run false)` ||
+		run.display_title !== runTitle(sha) ||
 		(run.conclusion !== "success" && !(allowPending && run.conclusion === null))
 	) {
 		throw new Error("Expected a successful live npm workflow on the selected main commit");
@@ -99,6 +118,21 @@ type Inventory = {
 	}[];
 };
 
+/** The MCP Registry listing names the published CLI version twice. */
+function recordMcpVersion(dir: string, version: string) {
+	const path = join(dir, mcpManifestPath);
+	const listing = read<{
+		version: string;
+		packages: { identifier: string; version: string }[];
+	}>(path);
+	const entries = listing.packages.filter((entry) => entry.identifier === "@rolebook/cli");
+	if (entries.length !== 1)
+		throw new Error("Expected one @rolebook/cli package in the MCP listing");
+	listing.version = version;
+	for (const entry of entries) entry.version = version;
+	write(path, listing);
+}
+
 export function recordRelease(dir: string, plan: ReleasePlan, date: string) {
 	const inventory = read<Inventory>(join(dir, inventoryPath));
 	let guide = readFileSync(join(dir, installPath), "utf8");
@@ -126,6 +160,13 @@ export function recordRelease(dir: string, plan: ReleasePlan, date: string) {
 				} with the previous version or unpublished`,
 			);
 		guide = guide.replace(previous, `${prefix + pkg.version} |`);
+		// The install commands pin majors, so a new major would otherwise leave them on the old one.
+		const major = (version: string) => version.split(".")[0];
+		guide = guide.replace(
+			new RegExp(`(${row.name}@)${major(release.oldVersion)}(?![\\w.-])`, "g"),
+			`$1${major(pkg.version)}`,
+		);
+		if (row.name === "@rolebook/cli") recordMcpVersion(dir, pkg.version);
 		row.latestPublished = pkg.version;
 		row.intendedVersion = pkg.version;
 	}

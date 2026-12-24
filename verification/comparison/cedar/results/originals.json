@@ -1,0 +1,29 @@
+{
+	"note": "SHA-256 of the six gzip files the harness wrote on 23 December 2026 and of the JSON inside them. Recorded after the conversion to plain text, from the retained files. The gzip files are not in the repository.",
+	"files": {
+		"s1-node": {
+			"gzipSha256": "4259164608b36666d76d970528b63cf86fcbb39b52a44042fb1b175031140d12",
+			"payloadSha256": "9bf101076091919d862ab7f77eeb0e57748df06fddbf7e3fd30e850cbad7ca1b"
+		},
+		"s1-bun": {
+			"gzipSha256": "de7d9a7f16d2e7ad7e5f281634252051345f7e585bfcae3bf10826b61f229d5b",
+			"payloadSha256": "e5aef78647e1a75084fac82bc638c9e741890ce73519bf64f02b913f75bd632b"
+		},
+		"s1-native": {
+			"gzipSha256": "6186636c01b4a78b1520e831bf52269d8747d4da63e1af4dcf793011b4430884",
+			"payloadSha256": "e21abb415e9a966b54f12e2b206dc1e0a80c25b80f5462bb6f4e5ad0532e6d20"
+		},
+		"s2-node": {
+			"gzipSha256": "d67e275351e5219e9ce71a49bfd7b232ad1adbb962b11da2f1604ed472f72891",
+			"payloadSha256": "a5629047ece32a59a8d1385f82e2caca00a283d9e05eed7ec7de0ac71e8a46fb"
+		},
+		"s2-bun": {
+			"gzipSha256": "13ab82766a625ca3ef1a5a5a3cf6440c96bfa404a9768eb1bb53ced6adad8034",
+			"payloadSha256": "bdf95615c34c98c0f289b152f39e522619ea11359207cb5e9d724c23962f0750"
+		},
+		"s2-native": {
+			"gzipSha256": "60999547e94048eb6716ac5e28b90c37f5e20b41fd516eaa000134689101a12f",
+			"payloadSha256": "92544f51fb46d68bf5002d4baac9d03ecc252f09f79ecfc16efe5264f4cb02ae"
+		}
+	}
+}

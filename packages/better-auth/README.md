@@ -245,6 +245,11 @@ invalidation and reconciliation.
 Omit unused activation, runtime role and lifecycle settings entirely. Explicit `undefined` is invalid.
 
 Call `getRolebookMembership(auth).admitFirst({ tenantId, subjectId })` for newly eligible users.
+Admissions and lifecycle commands take turns within a tenant and retry conflicts with other writers,
+up to 100 attempts within a time budget, then answer `refused` with the reason `busy`: repeat the
+call. The refused phase wrote nothing, but earlier phases of `retire` or `readmit` can already be
+committed. A check or command that overlaps a membership change in its tenant can answer
+`500 INTERNAL`; send it again. See [Concurrent writers](https://rolebook.dev/docs/better-auth#concurrent-writers).
 In either mode, call `getRolebookMembership(auth).pinPeer(headers, { tenantId })` on the runtime
 before a peer-approved job. A pin establishes identity only. Authenticate a short-lived approval
 separately from deployment credentials. Bind the peer, decimal generation, deployment, epochs,
@@ -635,7 +640,10 @@ headers. What it depends on differs by kit:
 
 A missing session is `401` and no active organization is `{ status: "no_active_organization" }` for
 both kinds of kit. An operation, or a versioned scope request, whose readiness probe is still in flight
-when the kit closes also answers `503 SHARING_SCHEMA_UNAVAILABLE`, not a server error.
+when the kit closes also answers `503 SHARING_SCHEMA_UNAVAILABLE`, not a server error. On a `single` or
+`membership-table` kit on PostgreSQL, scope and every operation except `sharing.explain` answer
+`503 HIERARCHY_UNAVAILABLE` with the reason `serialization_conflict` when concurrent writers outlast the
+retries. `sharing.explain` keeps its own fixed `503 INSPECTION_UNAVAILABLE` or `404 NOT_FOUND_OR_DENIED`.
 
 Rate-limit rules cover `/rolebook/v1/*` (120 per minute) and `sharing.explain` (10 per minute)
 when Better Auth rate limiting is enabled; `sharing.explain` also always uses the Sharing
@@ -841,7 +849,8 @@ is rethrown unchanged.
 `inert`, `verifying`, `ready`, `signed_out`, `no_active_organization`, `unavailable`. Its
 constructor touches nothing. `start()` listens for window focus, the page becoming visible, an
 optional same-origin `BroadcastChannel` message, and session or organization changes made through
-this auth client (sign-in, sign-out, set-active, leave and the others), then reads the scope. Each
+this auth client (sign-in, sign-out, set-active, leave, a second factor, a passkey, impersonation,
+an account switch and the others), then reads the scope. Each
 trigger publishes `verifying` before it reads; an older read's answer is discarded; a failure never
 restores the previous scope; terminal states do not retry on their own. A tab posts a
 `scope-changed` message only when it saw its own scope change. `stop()` removes everything.

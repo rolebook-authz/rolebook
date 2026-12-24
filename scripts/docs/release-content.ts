@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import inventory from "../../.github/ci/release-inventory.json";
+import mcpListing from "../../packages/cli/server.json";
 import { SQLITE_2_FLOORS } from "../../packages/cli/src/recipes";
 import manifest from "../../skills/manifest.json";
 import { readmeProblems } from "./readme";
@@ -35,6 +36,33 @@ export function installationProblems(text: string, releases: readonly Release[])
 	}
 	for (const name of expected.keys()) errors.push(`Missing installation row for ${name}`);
 	return errors;
+}
+
+/** Install commands pin the published major alone, the only form a release record moves forward. */
+export function installPinProblems(text: string, releases: readonly Release[]): string[] {
+	const published = new Map(releases.map(({ name, latestPublished }) => [name, latestPublished]));
+	const errors: string[] = [];
+	for (const [pin, name, spec] of text.matchAll(/(@rolebook\/[\w-]+)@([^\s`"']+)/g)) {
+		if (!name || !spec) continue;
+		const latest = published.get(name);
+		if (!latest) errors.push(`${pin} is not a published package`);
+		else if (spec !== latest.split(".")[0])
+			errors.push(`${pin} does not pin the major of the published ${latest}`);
+	}
+	return errors;
+}
+
+type McpListing = { version: string; packages: { identifier: string; version: string }[] };
+
+export function mcpListingProblems(listing: McpListing, releases: readonly Release[]): string[] {
+	const name = "@rolebook/cli";
+	const latest = releases.find((release) => release.name === name)?.latestPublished;
+	const entries = listing.packages.filter(({ identifier }) => identifier === name);
+	if (!latest || entries.length !== 1)
+		return [`The MCP listing must name the published ${name} once`];
+	return [listing, ...entries]
+		.filter(({ version }) => version !== latest)
+		.map(({ version }) => `packages/cli/server.json lists ${version}, expected ${name} ${latest}`);
 }
 
 export function sqliteProblems(text: string): string[] {
@@ -98,6 +126,8 @@ export function pluginProblems(plugin: Record<string, unknown>): string[] {
 export function sourceProblems(): string[] {
 	const installation = read("docs/site/installation.mdx");
 	const errors = installationProblems(installation, packages);
+	errors.push(...installPinProblems(installation, packages));
+	errors.push(...mcpListingProblems(mcpListing, packages));
 	errors.push(...sqliteProblems(installation));
 	errors.push(...readmeProblems(read("README.md")));
 	errors.push(...skillsProblems(read("docs/site/agents/skills/index.mdx")));
@@ -134,7 +164,7 @@ export function sourceProblems(): string[] {
 }
 
 const htmlPages = new Map<string, { heading: string; marker: string }>([
-	["/", { heading: "Your app's permissions,", marker: "Rolebook checks" }],
+	["/", { heading: "Your app's permissions,", marker: "Rolebook decides what they can do." }],
 	[
 		"/agents",
 		{ heading: "Set up Rolebook with your coding agent", marker: "rolebook-authz/rolebook-skills" },
@@ -235,7 +265,10 @@ export async function liveProblems(
 	};
 	const raw = "https://raw.githubusercontent.com/rolebook-authz/rolebook-skills/main";
 	const tasks = [
-		check(`${site}/docs/installation.md`, (body) => installationProblems(body, packages)),
+		check(`${site}/docs/installation.md`, (body) => [
+			...installationProblems(body, packages),
+			...installPinProblems(body, packages),
+		]),
 		check(`${site}${skillsPath}.md`, skillsProblems),
 		check(`${site}/docs/better-auth.md`, guideProblems),
 		check(`${site}/llms-full.txt`, (body) => [

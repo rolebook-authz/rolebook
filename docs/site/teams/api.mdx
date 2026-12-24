@@ -397,6 +397,9 @@ function createPostgresTeamLineageDirectory(tables: SqlTeamTables, options: {
   readonly identityStability: "registry_incarnation" | "ids_never_reused";
   readonly incarnationColumn?: string;
 }): Readonly<{
+  lockMembership(input: {
+    readonly executor: ParameterizedSqlExecutor;
+  }): Promise<void>;
   readDirectTeams(input: {
     readonly executor: ParameterizedSqlExecutor;
     readonly tenantId: string;
@@ -430,6 +433,24 @@ A malformed registry team id throws `registry_unavailable`. A driver error propa
 used inside a write. `lock: "none"` is the read-only snapshot and takes no row lock.
 `registry_incarnation` requires `incarnationColumn`. `ids_never_reused` rejects an incarnation column.
 `teamIdsGloballyUnique` does not imply `ids_never_reused`.
+
+`lockMembership` runs `LOCK TABLE <membership> IN SHARE MODE`. The database role needs table-level
+`UPDATE`, `DELETE`, `TRUNCATE`, or (PostgreSQL 17 and later) `MAINTAIN` on that table; without one of
+them the statement fails with `42501`, which
+[each command reports in its own way](/docs/sharing-postgres/fences#nested-teams-lock-order). The sharing adapter calls it before the
+first read of [every transaction that decides a write or a delegated check](/docs/sharing-postgres/fences#nested-teams-lock-order),
+so a team change that commits while the transaction waits
+for the lock decides it. Other team changes wait until the transaction ends. A custom
+directory can supply the same optional method; it must not run a query, because the adapter refuses
+the transaction (`ConsistencyUnavailableError`, `unsupported_isolation`) when anything was read
+before the lock. A custom directory without it does not see a team change that commits after the
+transaction's first read, and the adapter logs one warning about it.
+
+The lock comes before any organization member row lock. An offboarding transaction that deletes the
+organization member first, with team memberships deleted after it or through `ON DELETE CASCADE`, can
+therefore deadlock with a write (`40P01`). Retry it on `40P01`, or run
+`LOCK TABLE <membership> IN ROW EXCLUSIVE MODE` before you delete the organization member. See
+[lock order](/docs/sharing-postgres/fences#nested-teams-lock-order).
 
 `readEndpoint` answers whether that team id exists in the tenant. Under `registry_incarnation` the
 incarnation is the column text; a missing or empty incarnation is `{ present: false }`.

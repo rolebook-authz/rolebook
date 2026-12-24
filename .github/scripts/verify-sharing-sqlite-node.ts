@@ -11,6 +11,7 @@ const files = [
 	"tests/executor-factory-drivers.node.mjs",
 	"tests/executor-path-form.node.mjs",
 	"tests/libsql-busy.node.mjs",
+	"tests/audit-reader.node.mjs",
 ];
 const { floor } = readMatrix();
 const node = installPinnedNode(floor);

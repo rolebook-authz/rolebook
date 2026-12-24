@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/sharing",
-	"version": "2.0.1",
+	"version": "2.0.2",
 	"description": "Share individual resources with users and teams. Manage invitations, expiring access, ownership transfers and audit history with Rolebook.",
 	"keywords": [
 		"rolebook",
@@ -22,6 +22,10 @@
 		".": {
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
+		},
+		"./agent-runs": {
+			"types": "./dist/agent-runs.d.ts",
+			"import": "./dist/agent-runs.js"
 		},
 		"./checkpoints": {
 			"types": "./dist/checkpoints.d.ts",

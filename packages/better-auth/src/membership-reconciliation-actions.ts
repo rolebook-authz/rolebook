@@ -6,6 +6,7 @@ import {
 	readAdapterCapabilities,
 	type MutationSqlTransaction,
 } from "@rolebook/sharing/internal/transaction-runtime";
+import { contended, outOfTime } from "./contention.js";
 import type { CapturedBinding } from "./membership-binding-config.js";
 import { checkReadmission } from "./membership-lifecycle-plan.js";
 import { inspectJob } from "./membership-reconciliation-history.js";
@@ -118,12 +119,22 @@ export function bindReconciliation(
 	const journal = createActionJournal(c, seal);
 
 	async function run(phase: Phase, input: ReconcileRequest): Promise<ReconcileResult> {
+		// Set while a Sharing transaction is at work: whether its failure is one to answer `busy`.
+		let abandoned: ((error: unknown) => boolean) | undefined;
 		try {
 			const r = captureRequest(input);
 			const authorize = () => authenticate(issuer, c.deploymentId, seal.epoch, r, phase);
 			const m = authorize();
 			const deadline = performance.now() + Math.min(budgetMs, 15000);
 			const remainingMs = () => Math.floor(deadline - performance.now());
+			// Sharing reports any COMMIT with an uncertain outcome as `COMMIT_OUTCOME_UNKNOWN`, so any
+			// other abort or timeout it throws committed nothing. A server timeout (`57014`, `55P03`,
+			// `25P04`) with budget left is a limit someone else set, such as the role's: calling again
+			// meets it again, so it propagates unchanged. The reconciliation owner answers for its own
+			// transactions, where a raw error can be a COMMIT.
+			const sharingAbandoned = (error: unknown) =>
+				contended(c.dialect, error) || outOfTime(error, remainingMs());
+			if (!owned) abandoned = sharingAbandoned;
 			const ticket: PhaseTicket = Object.freeze({
 				phase,
 				request: r,
@@ -221,6 +232,7 @@ export function bindReconciliation(
 				},
 			});
 			approve?.(hooks);
+			abandoned = sharingAbandoned;
 			const answer = await port.execute(
 				work.kind === "revokeMember"
 					? { ...command, kind: "revokeMember", subject: { type: "user", id: work.target } }
@@ -233,6 +245,7 @@ export function bindReconciliation(
 		} catch (error) {
 			if (error instanceof Refusal)
 				return Object.freeze({ status: "refused", reason: error.reason });
+			if (abandoned?.(error)) return Object.freeze({ status: "refused", reason: "busy" });
 			throw error;
 		}
 	}

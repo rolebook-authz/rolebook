@@ -5,6 +5,7 @@
 		"commands",
 		"delegation",
 		"delegated-authority",
+		"agent-runs",
 		"inheritance",
 		"reads",
 		"inspection",

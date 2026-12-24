@@ -21,6 +21,13 @@ export const MAX_ALLOWED_POLICIES = 256;
 export const MAX_MANIFEST_ENTRIES = 256;
 export const MAX_MANIFEST_PATHS = 256;
 
+/**
+ * Finalizations one check may attempt while only unrelated checks move the namespace high-water.
+ * Of the checks that conflict with each other one always succeeds, so this bounds how many can
+ * finalize together. A host limit, not part of the wire profile.
+ */
+export const FINALIZE_ATTEMPTS_MAX = 128;
+
 export const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$/;
 export const KID = /^[A-Za-z0-9._-]{1,128}$/;
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

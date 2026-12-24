@@ -41,13 +41,14 @@ import {
 	expiryMs,
 	LIVE_GENERATION,
 	MEMBER_ROLES,
+	NESTED,
 	OWNERSHIP_ROLE,
 	POLICY_DIGEST,
 	POLICY_TEXT,
 	SEEDED_TENANTS,
 	scopeBindings,
 } from "./sharing-authority-contract.js";
-import { realSharingMigrations } from "./sharing-authority-migrations.js";
+import { realSharingSchema } from "./sharing-authority-migrations.js";
 
 export interface EngineDatabase extends ContractSource {
 	/** Runs one statement with the engine's own placeholders (`$n` or `?`). */
@@ -76,7 +77,13 @@ interface SeedRow {
 /** Engine-native seed statements. `at` renders an epoch-ms instant (or null) for the engine. */
 function seedRows(
 	placeholders: (count: number) => string,
-	tables: { readonly project: string; readonly projection: string; readonly barrier: string },
+	tables: {
+		readonly project: string;
+		readonly projection: string;
+		/** The control table names up to their suffix. */
+		readonly control: string;
+		readonly profileId: string;
+	},
 	at: (ms: number | null) => unknown,
 	json: (value: unknown) => unknown,
 	boolean: (value: boolean) => unknown,
@@ -134,8 +141,45 @@ function seedRows(
 	}
 	// The enrolled tenant's sticky barrier mark: its Sharing hierarchy enrollment has started.
 	rows.push({
-		sql: `INSERT INTO ${tables.barrier} (tenant_id, revision, enrollment_lifecycle) VALUES (${placeholders(3)})`,
+		sql: `INSERT INTO ${tables.control}tenant_writer_barrier (tenant_id, revision, enrollment_lifecycle) VALUES (${placeholders(3)})`,
 		values: [ENROLLED.tenantId, 0, 1],
+	});
+	// The nested tenant's team graph, as activating it and linking its one edge leave it. Neither
+	// writes an admission row or an enrollment mark.
+	const digest = `sha256:${"a".repeat(64)}`;
+	const { child, parent } = NESTED.edge;
+	rows.push({
+		sql: `INSERT INTO ${tables.control}group_graph (tenant_id, profile_id, team_type, state, lifecycle_generation, lock_token, structural_allocator, bootstrap_descriptor, bootstrap_type, bootstrap_id, bootstrap_incarnation, policy_store_id, control_binding_id, normal_binding_id, control_configuration, identity_stability) VALUES (${placeholders(16)})`,
+		values: [
+			NESTED.tenantId,
+			tables.profileId,
+			"team",
+			"active",
+			"1",
+			"1",
+			"2",
+			digest,
+			"tenant_admin",
+			"admin",
+			"1",
+			"store",
+			"control",
+			"normal",
+			digest,
+			"ids_never_reused",
+		],
+	});
+	for (const [id, down] of [
+		[child, 0],
+		[parent, 1],
+	])
+		rows.push({
+			sql: `INSERT INTO ${tables.control}group_node (tenant_id, group_type, group_id, down, parent_set_revision) VALUES (${placeholders(5)})`,
+			values: [NESTED.tenantId, "team", id, down, "1"],
+		});
+	rows.push({
+		sql: `INSERT INTO ${tables.control}group_edge (tenant_id, child_type, child_id, parent_type, parent_id, child_down) VALUES (${placeholders(6)})`,
+		values: [NESTED.tenantId, "team", child, "team", parent, 0],
 	});
 	return rows;
 }
@@ -343,7 +387,8 @@ CREATE TABLE ${schema}.identity_projection (
   expires_at timestamptz,
   PRIMARY KEY (tenant_id, subject_type, id)
 );`);
-	for (const sql of realSharingMigrations("postgres", schema)) await script(sql);
+	const { migrations, profileId } = realSharingSchema("postgres", schema);
+	for (const sql of migrations) await script(sql);
 	const exec = async (sql: string, values: readonly unknown[] = []) => {
 		await query(sql, values);
 	};
@@ -354,7 +399,8 @@ CREATE TABLE ${schema}.identity_projection (
 		{
 			project: `${schema}.project`,
 			projection: `${schema}.identity_projection`,
-			barrier: `${schema}.rolebook_control_tenant_writer_barrier`,
+			control: `${schema}.rolebook_control_`,
+			profileId,
 		},
 		(ms) => (ms === null ? null : new Date(ms).toISOString()),
 		(value) => JSON.stringify(value),
@@ -467,7 +513,8 @@ export async function openSqlite(): Promise<EngineDatabase> {
   expires_at INTEGER,
   PRIMARY KEY (tenant_id, subject_type, id)
 )`);
-	for (const sql of realSharingMigrations("sqlite")) database.exec(sql);
+	const { migrations, profileId } = realSharingSchema("sqlite");
+	for (const sql of migrations) database.exec(sql);
 	const exec = async (sql: string, values: readonly unknown[] = []) => {
 		database.query(sql).run(...(values as never[]));
 	};
@@ -477,7 +524,8 @@ export async function openSqlite(): Promise<EngineDatabase> {
 		{
 			project: "project",
 			projection: "identity_projection",
-			barrier: "rolebook_control_tenant_writer_barrier",
+			control: "rolebook_control_",
+			profileId,
 		},
 		(ms) => ms,
 		(value) => JSON.stringify(value),

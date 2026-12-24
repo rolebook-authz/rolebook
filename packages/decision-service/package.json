@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/decision-service",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"description": "Serve Rolebook authorization checks over HTTP from a Fetch handler or a standalone sidecar so services can share a TypeScript policy.",
 	"keywords": [
 		"rolebook",

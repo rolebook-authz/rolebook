@@ -20,6 +20,11 @@ import {
 	type SharingClock,
 	type TenantIdentityAdapter,
 } from "../src/index.js";
+import {
+	registerSharingAuditReader,
+	type SharingAuditReadError,
+	sharingAuditReader,
+} from "../src/internal/transaction-runtime.js";
 import { staticPageIdentity } from "./page-hooks.js";
 
 const tenantId = "workspace-a";
@@ -666,4 +671,147 @@ describe("mutation audit event IDs", () => {
 			expect(memory.readAudit().map((event) => event.action)).toEqual(["resource.initialized"]);
 		});
 	}
+});
+
+describe("the audit reader's decoder", () => {
+	/**
+	 * Shapes a stored row can have, whatever its action. Only the reader refuses the `stricter` ones.
+	 * Only auditHistory refuses the `unselected` ones: a scan does not select `source` or `planDigest`.
+	 */
+	const shapes: Readonly<Record<string, Readonly<Record<string, string | null>>>> = {
+		"no optional field": {},
+		"a subject": { subjectType: "user", subjectId: "viewer" },
+		"the actor as subject": { subjectType: "user", subjectId: "owner" },
+		"a subject of another type": { subjectType: "team", subjectId: "owner" },
+		"a subject without an ID": { subjectType: "user" },
+		"a subject without a type": { subjectId: "viewer" },
+		"a long subject": { subjectType: "user", subjectId: "s".repeat(MAX_OPAQUE_ID_LENGTH + 1) },
+		"an invitation": { invitationId: "invitation-1" },
+		"an empty invitation": { invitationId: "" },
+		"two tenants": { fromTenantId: "workspace-x", toTenantId: "workspace-y" },
+		"one tenant": { fromTenantId: "workspace-x" },
+		"a long tenant": { fromTenantId: tenantId, toTenantId: "t".repeat(MAX_OPAQUE_ID_LENGTH + 1) },
+		"every field": {
+			subjectType: "user",
+			subjectId: "owner",
+			invitationId: "invitation-1",
+			fromTenantId: tenantId,
+			toTenantId: "workspace-y",
+		},
+		"an actor without an ID": { actorId: "" },
+		"a long event ID": { eventId: "e".repeat(MAX_AUDIT_EVENT_ID_LENGTH + 1) },
+		"stricter: an ID that UTF-8 cannot hold": { actorId: "\ud800" },
+		"stricter: an instant before the year 1": { occurredAt: "0000-06-01T00:00:00.000000Z" },
+		"a source and a plan digest": { source: "import", planDigest: "sha256:0" },
+		"unselected: an empty source": { source: "" },
+		"unselected: a long source": { source: "s".repeat(MAX_OPAQUE_ID_LENGTH + 1) },
+		"unselected: an empty plan digest": { planDigest: "" },
+		"unselected: a long plan digest": { planDigest: "d".repeat(MAX_OPAQUE_ID_LENGTH + 1) },
+	};
+	const actions = [
+		"member.granted",
+		"member.role_changed",
+		"member.revoked",
+		"member.left",
+		"ownership.transferred",
+		"invitation.issued",
+		"invitation.consumed",
+		"invitation.revoked",
+		"resource.initialized",
+		"resource.deleted",
+		"resource.moved",
+		"member.unknown",
+	];
+
+	test("refuses what auditHistory refuses in the columns it reads, and three things more", async () => {
+		const seen = { both: 0, neither: 0, onlyReader: 0, onlyHistory: 0 };
+		for (const action of actions)
+			for (const [shape, columns] of Object.entries(shapes)) {
+				const row = {
+					tenantId,
+					resourceId: project.id,
+					eventId: "event-1",
+					occurredAt: "2025-01-01T00:00:00.000000Z",
+					actorType: "user",
+					actorId: "owner",
+					action,
+					subjectType: null,
+					subjectId: null,
+					invitationId: null,
+					fromTenantId: null,
+					toTenantId: null,
+					source: null,
+					planDigest: null,
+					...columns,
+				};
+				const { subjectType, subjectId, invitationId, fromTenantId, toTenantId } = row;
+				const { source, planDigest, ...selected } = row;
+				const event = {
+					id: row.eventId,
+					tenantId,
+					resourceType: project.type,
+					resourceId: project.id,
+					actor: { type: row.actorType, id: row.actorId },
+					action,
+					...(subjectType === null && subjectId === null
+						? {}
+						: { subject: { type: subjectType, id: subjectId } }),
+					...(invitationId === null ? {} : { invitationId }),
+					...(fromTenantId === null ? {} : { fromTenantId }),
+					...(toTenantId === null ? {} : { toTenantId }),
+					...(source === null ? {} : { source }),
+					...(planDigest === null ? {} : { planDigest }),
+					occurredAt: new Date(row.occurredAt),
+					idempotencyKey: "key",
+				} as unknown as SharingAuditEvent;
+				const { as } = setup({
+					withAdapter: (memory) => ({
+						...memory,
+						listAuditEvents: async () => ({ events: [event], exhausted: true }),
+					}),
+				});
+				const history = await as(owner)
+					.auditHistory({ resource: project, limit: 1 })
+					.then(
+						(result) => (result.ok ? "reads" : "denied"),
+						(error: unknown) =>
+							error instanceof InvalidCandidatePageError ? "refuses" : "fails otherwise",
+					);
+				const adapter = {};
+				registerSharingAuditReader(adapter, {
+					resourceType: "project",
+					scan: async () => [selected],
+				});
+				const reader = await sharingAuditReader(adapter)
+					?.read({
+						tenantId,
+						resourceType: "project",
+						range: { from: "2025-01-01T00:00:00Z", to: "2025-01-02T00:00:00Z" },
+						order: "desc",
+						limit: 1,
+					})
+					.then(
+						() => "reads",
+						(error: unknown) =>
+							(error as SharingAuditReadError).code === "INVALID_AUDIT_ROW"
+								? "refuses"
+								: "fails otherwise",
+					);
+				// The three: an incomplete move, an ID UTF-8 cannot hold, an instant out of bounds.
+				const stricter =
+					shape.startsWith("stricter") ||
+					(action === "resource.moved" && (fromTenantId === null || toTenantId === null));
+				const unselected = shape.startsWith("unselected");
+				if (unselected) expect([action, shape, history]).toEqual([action, shape, "refuses"]);
+				// Without its two columns, such a row has no optional field. These actions refuse that too.
+				const refusesPlain = action === "member.unknown" || action === "member.left";
+				const refused = stricter || (unselected ? refusesPlain : history === "refuses");
+				expect(["reads", "refuses"]).toContain(history);
+				expect([action, shape, reader]).toEqual([action, shape, refused ? "refuses" : "reads"]);
+				if (history === "reads") seen[reader === "reads" ? "neither" : "onlyReader"] += 1;
+				else seen[reader === "reads" ? "onlyHistory" : "both"] += 1;
+			}
+		// Every outcome occurred, so the table compares something.
+		expect(Math.min(...Object.values(seen))).toBeGreaterThan(5);
+	});
 });

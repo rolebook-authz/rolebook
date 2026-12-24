@@ -22,6 +22,7 @@ import {
 } from "@rolebook/server/core";
 import type { TenantContext, TenantSharing } from "@rolebook/sharing";
 import { getAuthoritativeSessionFromCtx, isStateful } from "better-auth/api";
+import { contended } from "./contention.js";
 import {
 	kitClosedError,
 	RolebookConfigurationError,
@@ -670,7 +671,9 @@ const INVALID_RESOLVER_OUTPUT = "resolveTenant returned an invalid tenant id";
 
 /**
  * A thrown admission or admitted run: `503` when the kit is closed, migrations are pending or the
- * independent readiness probe says the schema is unavailable; otherwise reported once and `500`.
+ * independent readiness probe says the schema is unavailable, or for exhausted PostgreSQL
+ * contention; otherwise reported once and `500`. `sharing.explain` answers exhausted contention with
+ * its own fixed bodies: the private `404` when inspection is disabled, else its `503`.
  * A code on an error the application's resolver threw says nothing about this kit, so that error
  * is judged by the kit's own state alone.
  */
@@ -680,6 +683,7 @@ async function classifyAdmissionFailure(
 	error: unknown,
 	request: Request,
 	headers: Headers,
+	operation?: DirectOperation,
 ): Promise<Response> {
 	const { kit } = binding;
 	const known =
@@ -695,6 +699,22 @@ async function classifyAdmissionFailure(
 		ready = false;
 	}
 	if (!ready || boundClosed(kit)) return unavailable(kit, request, headers);
+	// Admission's snapshot lost to concurrent writers on every attempt: nothing was written, and the
+	// same request can succeed later. Answered as when the operation itself loses.
+	if (state.resolverFailure?.error !== error && contended("postgres", error)) {
+		if (operation === "sharing.explain")
+			return kit.core.inspectionEnabled
+				? errorResponse(503, "INSPECTION_UNAVAILABLE", "Inspection unavailable", headers)
+				: errorResponse(404, "NOT_FOUND_OR_DENIED", "Not found or denied", headers);
+		return errorResponse(
+			503,
+			"HIERARCHY_UNAVAILABLE",
+			"Hierarchy unavailable",
+			headers,
+			undefined,
+			"serialization_conflict",
+		);
+	}
 	report(kit, error, request);
 	return refusal("internal", headers);
 }
@@ -739,7 +759,7 @@ export async function boundOperation(
 	try {
 		admitted = await admitRequest(binding, facts, undefined, state);
 	} catch (error) {
-		return classifyAdmissionFailure(binding, state, error, request, headers);
+		return classifyAdmissionFailure(binding, state, error, request, headers, operation);
 	}
 	if (admitted.kind === "none") {
 		if (state.invalidResolverOutput) report(kit, new TypeError(INVALID_RESOLVER_OUTPUT), request);
@@ -761,7 +781,7 @@ export async function boundOperation(
 			core.run({ operation, request, context, headers }),
 		);
 	} catch (error) {
-		return classifyAdmissionFailure(binding, state, error, request, headers);
+		return classifyAdmissionFailure(binding, state, error, request, headers, operation);
 	}
 }
 

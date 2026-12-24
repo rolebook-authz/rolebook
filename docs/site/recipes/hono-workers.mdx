@@ -1,0 +1,180 @@
+---
+title: Hono on Workers, locally
+description: Run the Hono adapter in the local Workers runtime with workspace-scoped lookups and a status condition.
+---
+
+This recipe runs the [Hono middleware](/docs/hono) in `workerd`, the Workers runtime, on your own
+machine. The runnable program is
+[`examples/hono-workers`](https://github.com/rolebook-authz/rolebook/tree/main/examples/hono-workers).
+It needs no Cloudflare account, and it is not published in the npm package.
+
+<Callout type="warn" title="Local evidence and demo identity only">
+  The repository tests this example in local `workerd`. That is not a claim about deployed Workers or
+  D1. The bearer values below are public demo strings that authenticate nobody. Do not deploy them.
+</Callout>
+
+## Run it
+
+You need Bun 1.4.3 and Node 24 or later. From a checkout of the repository:
+
+```sh
+bun ci
+bun run build
+bunx --no-install wrangler dev --config examples/hono-workers/wrangler.jsonc --ip 127.0.0.1
+```
+
+`wrangler.jsonc` names the entry point and a compatibility date. It sets no compatibility flags: the
+example needs no `nodejs_compat`.
+
+| Bearer value | Workspace | Role | Projects in that workspace |
+| --- | --- | --- | --- |
+| `viewer-a` | A | `viewer` | `active-a`, `archived-a` |
+| `editor-a` | A | `editor` | `active-a`, `archived-a` |
+| `editor-b` | B | `editor` | `active-b` |
+
+```sh
+curl -i -H 'Authorization: Bearer viewer-a' http://127.0.0.1:8787/projects/active-a
+
+curl -i -X PATCH -H 'Authorization: Bearer editor-a' -H 'Content-Type: application/json' \
+  -d '{"title":"Renamed"}' http://127.0.0.1:8787/projects/active-a
+```
+
+| Request | Result |
+| --- | --- |
+| Any project, with no credential or an unknown one | 401, and no lookup |
+| `GET` a project in the caller's workspace, active or archived | 200 |
+| `PATCH` as a `viewer` | 403 |
+| `PATCH` an active project as its workspace's `editor` | 200 with the new title |
+| `PATCH` an archived project, whatever status the body claims | 403 |
+| Another workspace's project, or a missing one | the same 404 |
+| Authorized `PATCH` with malformed JSON, an extra field, or no non-empty string `title` | 400 |
+
+`PATCH` stores nothing: it returns the renamed project, and the next `GET` returns the original title.
+
+## The Worker
+
+The order matters. The credential selects the workspace, the workspace and the route ID select the
+row, the row supplies the facts, and the body is read only after the check.
+
+```ts
+import { type Context, Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { definePolicy, trustedResource, type RoleAssignment } from "@rolebook/core";
+import { createRolebookMiddleware, type RolebookEnv } from "@rolebook/core/middleware/hono";
+
+const policy = definePolicy({
+  resources: {
+    workspace: { actions: ["read"] },
+    project: { parent: "workspace", actions: ["read", "update"] },
+  },
+  roles: {
+    viewer: { scope: "workspace", rules: [{ effect: "allow", permission: "project:read" }] },
+    editor: {
+      scope: "workspace",
+      inherits: ["viewer"],
+      rules: [
+        {
+          effect: "allow",
+          permission: "project:update",
+          where: { fact: "resource.status", operator: "equals", value: "active" },
+        },
+      ],
+    },
+  },
+});
+
+interface Session {
+  workspaceId: string;
+  subject: { type: "user"; id: string };
+  assignments: readonly RoleAssignment<"viewer" | "editor">[];
+}
+interface Project {
+  workspaceId: string;
+  id: string;
+  title: string;
+  status: "active" | "archived";
+}
+
+// Yours: verify the credential, and load its workspace and assignments from storage.
+declare function verifySession(authorization: string | undefined): Promise<Session | undefined>;
+// Yours: one query that filters by workspace and ID.
+declare function findProject(workspaceId: string, id: string): Promise<Project | undefined>;
+
+type AppEnv = {
+  Variables: RolebookEnv<typeof policy>["Variables"] & { workspaceId: string; project: Project };
+};
+const app = new Hono<AppEnv>();
+const middleware = createRolebookMiddleware({
+  policy,
+  getBinding: async (context: Context<AppEnv>) => {
+    const session = await verifySession(context.req.header("authorization"));
+    if (session === undefined) return undefined;
+    context.set("workspaceId", session.workspaceId);
+    return { subject: session.subject, assignments: session.assignments };
+  },
+});
+app.onError(middleware.onError);
+
+const requireProject = (permission: "project:read" | "project:update") =>
+  middleware.requirePermission(async (context: Context<AppEnv>) => {
+    const id = context.req.param("id");
+    const project = id === undefined ? undefined : await findProject(context.get("workspaceId"), id);
+    if (project === undefined) {
+      throw new HTTPException(404, { res: Response.json({ error: "Not Found" }, { status: 404 }) });
+    }
+    context.set("project", project);
+    return {
+      permission,
+      resource: trustedResource(
+        { type: "project", id: project.id },
+        [{ type: "workspace", id: project.workspaceId }],
+        { status: project.status },
+      ),
+    };
+  });
+
+app.get("/projects/:id", requireProject("project:read"), (context) => {
+  const { id, title, status } = context.get("project");
+  return context.json({ id, title, status });
+});
+
+export default app;
+```
+
+The runnable example adds the `PATCH` route, its body validation, and the demo fixtures.
+
+Here a denial inside the caller's own workspace is a 403, because the caller may already read that
+project. To hide existence from a member who may not read it either, set `onForbidden` as the
+[HTTP authorization recipe](/docs/recipes/http-authorization) does.
+
+## Before production
+
+- **Authentication.** Replace the demo map with verification of a real session or token, and load
+  workspace membership and assignments from your own storage. Return `undefined` from `getBinding` when
+  verification fails. Never take a role or a workspace from the route, query, body or another header.
+- **Workspace-scoped storage.** Filter by workspace and ID in one query. Do not load by ID and compare
+  afterwards.
+- **Writes.** Repeat the workspace, status and row version in the statement or transaction that
+  writes. The check decided on a snapshot, and it is not a lock.
+
+## Test it
+
+```sh
+node --test examples/hono-workers/tests/workerd.node.mjs
+```
+
+It bundles the Worker and sends it requests through Wrangler's `createTestHarness()`, which has to run
+on Node rather than Bun. It checks the status of every row in the table above. A second suite,
+`tests/v4-hono-workers.test.ts`, runs the app factory on Bun with recording functions, and checks that
+a 401 performs no lookup and that no rejected request reaches the rename.
+
+## Read next
+
+<Cards>
+  <Card title="Hono middleware" href="/docs/hono">
+    Binding reuse, errors, and the default responses.
+  </Card>
+  <Card title="Trusted resources" href="/docs/trusted-resources">
+    What a resource snapshot does and does not attest.
+  </Card>
+</Cards>

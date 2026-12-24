@@ -149,6 +149,69 @@ team member on the team's behalf, and the membership is the team's.
 
 Before calling `request`, import `createGovernanceRequestId` from `@rolebook/sharing` and call it with the requester’s authenticated tenant context. Put the returned ID in `command.requestId` and keep it for retries and later calls; the response contains only the status.
 
+A governed `revokeMember` names the membership it removes in `prior`, so the approvers decide on
+exactly that membership. Read it with `describeAccess()`, and take `membershipId` from
+[`governanceMembershipWitnessId()`](/docs/sharing/api-delegation#governancemembershipwitnessid):
+
+```ts prelude=sharing
+import { createGovernanceRequestId, governanceMembershipWitnessId } from "@rolebook/sharing";
+
+const resource = { type: "project", id: projectId } as const;
+const target = { type: "user", id: "user_789" };
+
+const described = await tenant.describeAccess({ resource });
+const member = described.ok
+  ? described.access.members.find(
+      ({ subject }) => subject.type === target.type && subject.id === target.id,
+    )
+  : undefined;
+// The resource's current incarnation, from the trusted server-side storage adapter.
+const stored = await projectAdapter.readAccess({
+  tenantId,
+  resourceId: projectId,
+  requiredEligibleSubjects: [],
+});
+
+if (tenant.governance && member && stored?.incarnationId) {
+  const requestId = createGovernanceRequestId({ tenantId, actor });
+  const requested = await tenant.governance.request({
+    kind: "revokeMember",
+    requestId,
+    resource: { ...resource, incarnation: stored.incarnationId },
+    target,
+    prior: {
+      kind: "membership",
+      membershipId: governanceMembershipWitnessId(target),
+      role: member.role,
+      expiresAt: member.expiresAt?.getTime() ?? null,
+    },
+  });
+  console.log(requested.status); // "PENDING"
+
+  // In each approver's own session: `approverTenant.governance.approve(requestId)`.
+  // Then, once enough approvers have approved:
+  const applied = await tenant.governance.apply(requestId);
+  console.log(applied.status); // "APPLIED", or still "PENDING" without enough approvals
+}
+```
+
+`changeRole` takes the same `prior`, plus the new `role` and `expiresAt`.
+
+A [custom role](/docs/sharing/versioned#custom-roles) that is removed, or that no longer fits its
+template, does not stop governed requests about other members. To remove or change a member who holds
+such a role, the resource owner files the request, or approves one that somebody else filed; the usual
+number of approvals still applies. Another approver's `approve` or `reject` answers `UNAVAILABLE` until
+then. The holder of the role cannot approve requests on that resource.
+
+Retiring a custom role that carries a deny changes who can lift that deny:
+
+- **While the role is live**, a request that the owner files to take it from someone else ends as
+  `REFUSED` (recorded as `EXPLICIT_DENY`). Somebody else has to file the request, and the owner has to
+  approve it.
+- **Once the role is removed or unavailable**, its rules can no longer be read. The owner's own request,
+  with the usual number of approvals, removes or replaces the membership, and with it any deny the role
+  carried. Before you remove such a role, check who still holds it.
+
 A transfer uses one of two authorized modes. Recipient acceptance is not required.
 
 - A non-owner request requires a counted direct-owner sponsor.

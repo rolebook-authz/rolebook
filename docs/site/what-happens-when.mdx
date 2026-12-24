@@ -97,7 +97,7 @@ to do with each answer.
 | A change that was never started arrives after its signed expiry. | `COMMAND_EXPIRED`. It never ran. | Issues a new command if the change is still wanted. |
 | A change whose Sharing call was already started or finished is delivered again after its expiry. | It answers from the recorded outcome (`ALREADY_APPLIED`, the recorded refusal, `Outcome unknown` or `BUSY`), not `COMMAND_EXPIRED`. | Records that outcome. |
 | The console is not enabled for that tenant. | `TENANT_NOT_ENABLED`. | Nothing until your application enables the tenant. |
-| The same change is delivered twice. | Sharing is called at most once per change. The exact envelope that delivered it gets `APPLIED` again from the same process within 10 minutes; any other delivery gets `ALREADY_APPLIED`. A duplicate that arrives while the first is still running answers `BUSY`. | Records the change as applied once. |
+| The same change is delivered twice. | Sharing is called at most once per change. The exact envelope that delivered it gets `APPLIED` again only if that result was cached: from the same process, within 10 minutes and without a `stop()` or `start()` in between. Any other delivery gets `ALREADY_APPLIED`. A duplicate that arrives while the first is still running answers `BUSY`. | Records the change as applied once. |
 | The same command ID arrives with different parameters. | `DUPLICATE_MISMATCH`. | The command fails. |
 | The connection drops after Sharing committed, before the answer was sent. | A redelivery answers from the cached result or the recorded outcome: `APPLIED` or `ALREADY_APPLIED`. | Redelivers the same command and records the answer. |
 | The Sharing call fails. | The change is recorded `unknown` and Sharing's own record is read at once: if it proves the commit, the answer is `ALREADY_APPLIED`; otherwise `Outcome unknown`. The change is never run again to find out. | Redelivers the same command ID, which reads Sharing's record again. If it stays unknown, the membership is checked and a new command issued if still needed. |
@@ -145,6 +145,27 @@ See [Audit copies](/docs/connect-to-rolebook-console#audit-copies).
 | --- | --- |
 | An audit event names a tenant the console is not enabled for. | It is quarantined and is not sent, also if the tenant is enabled later. |
 | An event is sent and the acknowledgement is lost. | It is sent again: delivery is at least once. |
+
+### Audit reads
+
+With the `auditRead` option, the console reads Sharing's audit history from your database one page at a
+time. See [Audit reads](/docs/connect-to-rolebook-console#audit-reads).
+
+| Situation | What the connector does |
+| --- | --- |
+| `auditRead.authorize` does not answer `true` for the request's tenant. | It answers `UNSUPPORTED_COMMAND` with `reason: "NOT_AUTHORIZED"` and reads nothing. |
+| The tenant is disabled, or the permission is withdrawn, while a page is read. | The tenant is checked again before the page is released, then the permission. The page is dropped, and the answer is `TENANT_NOT_ENABLED`, without asking `authorize` again, or `UNSUPPORTED_COMMAND` with `reason: "NOT_AUTHORIZED"`. |
+| An event names another tenant the console may not read. | The event is left out without a count, and the next page starts after it. |
+| A stored row does not decode. | The whole page fails with `INTERNAL` and `INVALID_AUDIT_ROW`. It is not retried and the row is not skipped: repair the row. |
+| The database does not use UTF-8. | It answers `UNSUPPORTED_COMMAND` with `DATABASE_ENCODING`. A SQLite executor that refuses a UTF-16 file by itself (`createBunSqliteQueryExecutor` does), or one that wraps the errors of its transactions, shows it as a retryable `INTERNAL` instead, although retrying does not help. So does an adapter or `@rolebook/sharing` release that predates the reader's mark for an unsupported database. |
+| The database is busy, or the read loses a race. | A reader call gets up to three attempts after database contention, counting the first attempt. A third loss returns a retryable `BUSY`. If a retry or its pause cannot fit, the first reader call returns a retryable `BUSY`. On a later reader call, the connector ends collection and checks the page for release with a cursor at the last consumed row. |
+| The timeout of a callback or a read fires before the call answers. | If the `commandTimeoutMs` timer wins the wait for a callback or reader, the command fails with a retryable `BUSY`, even after collecting rows. A timer cannot interrupt synchronous work. The connector checks the work window again when the call settles. |
+| Another audit read is running, or the rate is exceeded. | It answers a retryable `BUSY` with `AUDIT_READ_ACTIVE`, or with `AUDIT_RATE_LIMITED` and the time to wait. |
+| The third of the window for collecting rows runs out after the first row. | Not an error. The page ends before a read or a check that is still pending or not started. Rows already read are still taken when they need no new check. The page has a cursor if something is left to read. |
+| The first row of a page cannot be read and checked inside the window. | It answers `BUSY`, on every retry too, until your callbacks or the database answer faster. |
+| Your checks answer more than twice as slowly before release as while the page was collected. | It can answer `BUSY`, on retries too, until the console sends a smaller `limit`. |
+| The range starts before the limit you set with `maxLookbackMs`, also in the middle of a walk. | It answers `INVALID_PARAMS` with `LOOKBACK` and `earliestFrom`. The console starts again without a cursor, from a later `from`. |
+| The cursor comes from another instance, or from before a restart. | It answers `INVALID_PARAMS` with `CURSOR`. The walk starts again. |
 
 ## An access change is announced by webhook
 

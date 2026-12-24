@@ -16,7 +16,7 @@ import {
 	openSqlite,
 	sqliteOptions,
 } from "./fixtures/sharing-authority-engines.js";
-import { realSharingMigrations } from "./fixtures/sharing-authority-migrations.js";
+import { realSharingSchema } from "./fixtures/sharing-authority-migrations.js";
 import { sharingAuthorityQualification } from "./fixtures/sharing-authority-suite.js";
 
 sharingAuthorityQualification("SQLite", openSqlite);
@@ -50,7 +50,7 @@ describe("SQLite keys under COLLATE NOCASE", () => {
   expires_at INTEGER,
   PRIMARY KEY (tenant_id, subject_type, id)
 )`);
-		for (const sql of realSharingMigrations("sqlite")) database.exec(sql);
+		for (const sql of realSharingSchema("sqlite").migrations) database.exec(sql);
 		const run = (sql: string, ...values: unknown[]) =>
 			database.query(sql).run(...(values as never[]));
 		run(

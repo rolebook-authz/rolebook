@@ -480,6 +480,41 @@ test("R6: tenant-level hierarchy unavailability is a typed 503 with an allowlist
 	expect(seen).toEqual([odd]);
 });
 
+test("an adapter whose retries end on a serialization failure answers a retryable 503", async () => {
+	const body = { resource: project, action: "read" };
+	for (const code of ["40001", "40P01"]) {
+		const driver = Object.assign(new Error("could not serialize tenant_a"), { code });
+		for (const error of [driver, new Error("query failed", { cause: driver })]) {
+			const seen: unknown[] = [];
+			const handler = tenantThrows("authorize", error, seen);
+			const response = await post(handler, "owner", "sharing.authorize", body);
+			expect(response.status).toBe(503);
+			expect(await jsonBody(response)).toEqual({
+				error: {
+					code: "HIERARCHY_UNAVAILABLE",
+					message: "Hierarchy unavailable",
+					reason: "serialization_conflict",
+				},
+			});
+			expect(seen).toEqual([]);
+			expectCommon(response);
+		}
+	}
+	// A COMMIT whose outcome is unknown may have been applied: never presented as rolled back.
+	const unknown = Object.assign(new Error("commit", { cause: { code: "40001" } }), {
+		code: "COMMIT_OUTCOME_UNKNOWN",
+	});
+	const cyclic: Error & { cause?: unknown } = new Error("cyclic");
+	cyclic.cause = cyclic;
+	for (const error of [unknown, cyclic, Object.assign(new Error("dup"), { code: "23505" })]) {
+		const seen: unknown[] = [];
+		const handler = tenantThrows("authorize", error, seen);
+		const response = await post(handler, "owner", "sharing.authorize", body);
+		expect(response.status).toBe(500);
+		expect(seen).toEqual([error]);
+	}
+});
+
 test("sharing.inheritance/1: an inherited describeAccess answer is the unchanged 503 enrolled refusal, never a member list without its inherited members", async () => {
 	const fixture = createFixture();
 	let described = 0;

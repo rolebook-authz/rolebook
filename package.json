@@ -1,6 +1,6 @@
 {
 	"peerDependencies": {
-		"hono": ">=4.12.34 <5",
+		"hono": ">=4.12.34 <5 || >=5.0.3 <6",
 		"express": ">=5.1.0 <6",
 		"fastify": ">=5.0.0 <6"
 	},
@@ -44,7 +44,8 @@
 	"workspaces": [
 		"packages/*",
 		"skills",
-		"examples/sharing-hono-sqlite"
+		"examples/sharing-hono-sqlite",
+		"examples/delegated-agent-sqlite"
 	],
 	"peerDependenciesMeta": {
 		"hono": {
@@ -61,13 +62,14 @@
 		"clean:dist": "test ! -e dist || find dist -mindepth 1 -depth -delete",
 		"build": "bun run clean:dist && tsc -p tsconfig.build.json && test ! -e dist/cache.js && test ! -e dist/cache.d.ts && test ! -e dist/conditions.js && test ! -e dist/conditions.d.ts && test ! -e dist/override.js && test ! -e dist/override.d.ts",
 		"test": "bun test",
+		"test:hono4": "bun test --preload ./tests/hono4-cell/preload.ts tests/hono4-cell tests/v4-hono-middleware.test.ts tests/v4-http-recipe.test.ts tests/v4-hono-workers.test.ts tests/v4-adapter-contract.test.ts tests/v4-middleware-parity.test.ts",
 		"test:coverage": "bun .github/scripts/check-bun-version.ts && bun test tests/v4-*.test.ts --coverage",
 		"typecheck": "tsc --noEmit",
 		"typecheck:examples": "tsc -p tsconfig.examples.json",
 		"typecheck:tests": "tsc -p tsconfig.tests.json",
 		"check": "oxlint --deny-warnings --report-unused-disable-directives && oxfmt --check",
 		"check:fix": "oxfmt && oxlint --fix --deny-warnings --report-unused-disable-directives",
-		"verify:core": "bun run check && bun run typecheck && bun run build && bun run typecheck:examples && bun run typecheck:tests && bun test tests/v4-*.test.ts",
+		"verify:core": "bun run check && bun run typecheck && bun run build && bun run typecheck:examples && bun run typecheck:tests && bun test tests/v4-*.test.ts && bun run test:hono4",
 		"workspaces": "bun .github/scripts/workspaces.ts",
 		"verify:workspaces": "bun .github/scripts/workspaces.ts verify --preset workspaces",
 		"verify:skills": "bun .github/scripts/check-bun-version.ts && bun .github/scripts/workspaces.ts verify --package @rolebook/skills-bundle",
@@ -91,7 +93,7 @@
 	},
 	"name": "@rolebook/core",
 	"sideEffects": false,
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"devDependencies": {
 		"@arethetypeswrong/cli": "0.18.5",
 		"@changesets/apply-release-plan": "8.2.0",
@@ -105,7 +107,8 @@
 		"@types/node": "^26.6.11",
 		"@types/semver": "7.8.0",
 		"bun-types": "1.4.3",
-		"hono": "^4.13.23",
+		"hono": "^5.0.5",
+		"hono-v4": "npm:hono@4.12.34",
 		"oxfmt": "0.81.0",
 		"oxlint": "1.96.0",
 		"publint": "0.3.25",
@@ -114,7 +117,8 @@
 		"typescript-v6": "npm:typescript@~6.0.3",
 		"express": "^5.1.0",
 		"@types/express": "^5.0.0",
-		"fastify": "^5.0.0"
+		"fastify": "^5.0.0",
+		"wrangler": "4.176.2"
 	},
 	"exports": {
 		".": {

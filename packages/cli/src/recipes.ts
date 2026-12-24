@@ -73,7 +73,9 @@ export const SHARING_2_FLOORS: Readonly<Record<string, string>> = Object.freeze(
 	"@rolebook/better-auth": "^1.2.0",
 	"@rolebook/cli": "^1.1.0",
 	"@rolebook/client": "^1.2.0",
+	// The Console connector's name up to 1.1.0; a project may still declare it.
 	"@rolebook/connector": "^1.1.0",
+	"@rolebook/console-connector": "^1.2.0",
 	"@rolebook/http": "^1.2.0",
 	"@rolebook/react": "^1.2.0",
 	"@rolebook/server": "^1.2.0",
@@ -492,14 +494,23 @@ const cookiePassword = requiredEnv("WORKOS_COOKIE_PASSWORD");
 // The cookie your AuthKit sign-in stores the sealed session in.
 const SESSION_COOKIE = "wos-session";
 
+// The shape of a sealed session: a numeric key ID and expiry, and a base64url SHA-256 signature.
+const SEALED_SESSION =
+	/^Fe26\\.2\\*\\d*(?:\\*[^*~]*){3}\\*(?:[1-9]\\d*)?\\*[^*~]*\\*[\\w-]{43}(?:~.*)?$/s;
+
 ${CONTEXT_DOC}
 export async function getContext(request: Request): Promise<TenantContext | undefined> {
 	const sessionData = readCookie(request.headers.get("cookie"), SESSION_COOKIE);
 	if (sessionData === undefined) return undefined;
 	const session = workos.userManagement.loadSealedSession({ sessionData, cookiePassword });
-	const result = await session.authenticate();
+	const result = await session.authenticate().catch((error: unknown) => {
+		// The SDK throws, rather than refusing, when it cannot parse a forged cookie: the request
+		// answers 401. For a sealed session the failure is a real one, such as an unreachable WorkOS.
+		if (SEALED_SESSION.test(sessionData)) throw error;
+		return undefined;
+	});
 	// No active organization means no tenant: nothing is shared outside one.
-	if (!result.authenticated || !result.organizationId) return undefined;
+	if (!result?.authenticated || !result.organizationId) return undefined;
 	return matchesExpectedScope(request, {
 		tenantId: result.organizationId,
 		actor: { type: "user", id: result.user.id },
@@ -509,7 +520,13 @@ export async function getContext(request: Request): Promise<TenantContext | unde
 function readCookie(header: string | null, name: string): string | undefined {
 	for (const part of (header ?? "").split(";")) {
 		const [key, ...value] = part.trim().split("=");
-		if (key === name && value.length > 0) return decodeURIComponent(value.join("="));
+		if (key !== name || value.length === 0) continue;
+		try {
+			return decodeURIComponent(value.join("="));
+		} catch {
+			// A value that cannot be decoded is no session: the request answers 401.
+			return undefined;
+		}
 	}
 	return undefined;
 }
@@ -885,38 +902,58 @@ export const sharingHandler = createSharingHandler({ basePath: "/api/sharing", s
 
 // Your public origin, for example https://app.example.com. Requests are built against it rather
 // than the Host header, so the same-origin CSRF check compares with the origin you serve.
-const PUBLIC_ORIGIN = requiredEnv("PUBLIC_ORIGIN");
+const publicUrl = new URL(requiredEnv("PUBLIC_ORIGIN"));
+if (publicUrl.protocol !== "https:" && publicUrl.protocol !== "http:")
+	throw new Error("Set PUBLIC_ORIGIN to an HTTP(S) origin, for example https://app.example.com");
+const PUBLIC_ORIGIN = publicUrl.origin;
 
 ${mount}
 export async function serveSharing(request: IncomingMessage, response: ServerResponse): Promise<void> {
-	const headers = new Headers();
-	for (const [name, value] of Object.entries(request.headers)) {
-		for (const item of Array.isArray(value) ? value : value === undefined ? [] : [value])
-			headers.append(name, item);
-	}
-	const method = request.method ?? "GET";
-	const body = method === "GET" || method === "HEAD" ? undefined : await readBody(request);
-	if (body === null) {
-		response.writeHead(413, { "content-type": "application/json" });
-		response.end(TOO_LARGE);
-		return;
-	}
-	const answer = await sharingHandler(
-		new Request(new URL(request.url ?? "/", PUBLIC_ORIGIN), {
+	// Never rejects: the mount does not await it, and Node ends the process on an unhandled rejection.
+	let received = false;
+	try {
+		const url = new URL(request.url ?? "/", PUBLIC_ORIGIN);
+		// A target such as //evil.example/path names its own host, which would replace the origin.
+		if (url.origin !== PUBLIC_ORIGIN)
+			return refuse(response, 400, "INVALID_REQUEST", "Invalid request");
+		const headers = new Headers();
+		for (const [name, value] of Object.entries(request.headers)) {
+			for (const item of Array.isArray(value) ? value : value === undefined ? [] : [value])
+				headers.append(name, item);
+		}
+		const method = request.method ?? "GET";
+		const body = method === "GET" || method === "HEAD" ? undefined : await readBody(request);
+		if (body === null) return refuse(response, 413, "PAYLOAD_TOO_LARGE", "Payload too large");
+		const input = new Request(url, {
 			method,
 			headers,
 			...(body === undefined ? {} : { body }),
-		}),
-	);
-	response.writeHead(answer.status, Object.fromEntries(answer.headers));
-	response.end(Buffer.from(await answer.arrayBuffer()));
+		});
+		received = true;
+		const answer = await sharingHandler(input);
+		const content = Buffer.from(await answer.arrayBuffer());
+		response.writeHead(answer.status, Object.fromEntries(answer.headers));
+		response.end(content);
+	} catch (error) {
+		// Before the request is complete, the client is at fault: it disconnected, or sent a method
+		// or target that a web Request cannot hold.
+		if (!received) return refuse(response, 400, "INVALID_REQUEST", "Invalid request");
+		console.error(error);
+		refuse(response, 500, "INTERNAL", "Internal error");
+	}
+}
+
+function refuse(response: ServerResponse, status: number, code: string, message: string): void {
+	if (response.headersSent || response.destroyed) {
+		response.destroy();
+		return;
+	}
+	response.writeHead(status, { "content-type": "application/json" });
+	response.end(JSON.stringify({ error: { code, message } }));
 }
 
 // The handler's own default limit. A longer body is refused before it is held in memory.
 const MAX_BODY_BYTES = 65_536;
-const TOO_LARGE = JSON.stringify({
-	error: { code: "PAYLOAD_TOO_LARGE", message: "Payload too large" },
-});
 
 async function readBody(request: IncomingMessage) {
 	const chunks: Buffer[] = [];

@@ -42,14 +42,17 @@ import {
 } from "./governance-foundation-types.js";
 import {
 	governanceActorKey,
+	GOVERNANCE_UNRESOLVED_POLICY_ROLE,
 	governanceDsActorResult,
 	governanceRecordInheritanceProof,
+	governanceUnresolvedRole,
 	type GovernanceLockedResource,
 	type GovernanceProjection,
 } from "./governance-inheritance-proof.js";
 import { governanceMembershipWitnessId } from "./governance-rehydrate.js";
 import {
 	createGovernanceFactAuthority,
+	governanceOmitUnresolvedRole,
 	governanceOperationTuples,
 	governanceSessionFactGate,
 	governanceSessionFreeAttributes,
@@ -251,6 +254,11 @@ interface GuardInput {
 	readonly command: GovernanceFoundationPayload;
 	readonly trusted: TrustedResource;
 	readonly principals?: readonly GovernanceFoundationRef[];
+	/**
+	 * The current owner asked for this command or approved it. Only then can another approver pass
+	 * the ceiling of a role that no longer resolves; the inheritance admission rechecks the owner.
+	 */
+	readonly ownerBacked?: boolean;
 }
 
 function sameSubject(left: GovernanceFoundationRef, right: GovernanceFoundationRef): boolean {
@@ -572,6 +580,8 @@ function operationRoles(
 		if (!addSharing(payload.role)) return "unavailable";
 	}
 	if (includeRemoved && (payload.command === "changeRole" || payload.command === "revokeMember")) {
+		if (governanceUnresolvedRole(facts.memberRoles, payload.prior.role))
+			return governanceOmitUnresolvedRole(roles);
 		if (!addSharing(payload.prior.role)) return "unavailable";
 	}
 	if (payload.command === "transferOwnership") {
@@ -665,11 +675,11 @@ function partyGuards(input: GuardInput):
 	if (!first || !sameSubject(first, input.party)) return "unavailable";
 	const resolved = resolvedResource(input.facts);
 	if (resolved === "unavailable") return "unavailable";
-	const binding = partyGuardAssignments(input.facts, principals, resolved.parents);
-	if (binding === "unavailable") return "unavailable";
 	const recovery =
 		sameSubject(input.party, input.facts.owner) &&
 		(input.command.command === "changeRole" || input.command.command === "revokeMember");
+	const binding = partyGuardAssignments(input.facts, principals, resolved.parents, recovery);
+	if (binding === "unavailable") return "unavailable";
 	const assignments = recovery
 		? binding.assignments.filter((assignment) => {
 				const scope = assignmentScope(assignment);
@@ -706,9 +716,12 @@ function partyGuards(input: GuardInput):
 		nextSharing === undefined ? undefined : mappedRole(input.facts.memberRoles, nextSharing);
 	const current =
 		currentSharing === undefined ? undefined : mappedRole(input.facts.memberRoles, currentSharing);
+	const currentUnresolved =
+		currentSharing !== undefined &&
+		governanceUnresolvedRole(input.facts.memberRoles, currentSharing);
 	if (
 		(nextSharing !== undefined && next === undefined) ||
-		(currentSharing !== undefined && current === undefined)
+		(currentSharing !== undefined && current === undefined && !currentUnresolved)
 	)
 		return "unavailable";
 	const grantedRoles = operationRoles(input.facts, input.command, false);
@@ -761,6 +774,9 @@ function partyGuards(input: GuardInput):
 	};
 	const ceiling = (roleName: string | undefined, lift: boolean): string => {
 		if (owner) return "ALLOWED";
+		// No rules to cover: only the owner's authority reaches a role that no longer resolves.
+		if (lift && currentUnresolved)
+			return input.ownerBacked === true ? "ALLOWED" : "AUTHORITY_UNAVAILABLE";
 		if (roleName === undefined || !effectiveRules(actor.policy, roleName))
 			return "AUTHORITY_UNAVAILABLE";
 		try {
@@ -915,11 +931,17 @@ export async function governanceInspectDecision(
  * `unseen` is the number of identity rows held by a group outside the closure when the evidence is
  * subject-only. The direct check binds them for a member of that group, so the party's true count
  * lies between `counted` and `counted + unseen`.
+ *
+ * A row that reaches this resource and whose custom role no longer resolves could allow or deny
+ * anything, so the party's authority is unavailable. `recovery` is the owner changing or revoking
+ * a member: rows stored on the resource itself never bind the owner there, so an unresolved one
+ * is skipped.
  */
 function partyGuardAssignments(
 	facts: GovernanceSealFacts,
 	principals: readonly GovernanceFoundationRef[],
 	ancestors: readonly GovernanceFoundationRef[],
+	recovery = false,
 ):
 	| {
 			readonly assignments: readonly RoleAssignment[];
@@ -949,6 +971,10 @@ function partyGuardAssignments(
 		const onResource = sameSubject(row.scope, resource);
 		const onAncestor = inherits && ancestors.some((ancestor) => sameSubject(ancestor, row.scope));
 		if (!onResource && !onAncestor) continue;
+		if (row.policyRole === GOVERNANCE_UNRESOLVED_POLICY_ROLE) {
+			if (recovery && onResource) continue;
+			return "unavailable";
+		}
 		if (row.policyRole.length === 0) return "unavailable";
 		const assignment = {
 			subject: { type: row.subject.type, id: row.subject.id },
@@ -995,6 +1021,7 @@ function partyGuardAssignments(
 			if (!validEpochMs(membership.expiresAt)) return "unavailable";
 			if (preciseEnd(membership.expiresAt, membership.expiryRemainderMicros) <= facts.now) continue;
 		}
+		if (recovery && governanceUnresolvedRole(facts.memberRoles, membership.role)) continue;
 		const role = mappedRole(facts.memberRoles, membership.role);
 		if (!role) return "unavailable";
 		const represented = assignments.some((assignment) => {
@@ -1214,6 +1241,11 @@ export async function governanceSealEvidence(
 	if (proveCommandFacts(facts, request.payload) !== "ok") return "unavailable";
 	const mode = governanceFoundationTransferInitiation(request);
 	const groupTargetUnresolved = unresolvedGroupTarget(facts);
+	const ownerBacked =
+		sameSubject(request.requester, liveOwner) ||
+		request.decisions.some(
+			(decision) => decision.decision === "approve" && sameSubject(decision.approver, liveOwner),
+		);
 	const closures = new Map<string, readonly GovernanceFoundationRef[] | "unavailable">();
 	const unconfirmed = new Set<string>();
 	const built: (GovernanceCountedSealParty & {
@@ -1267,6 +1299,7 @@ export async function governanceSealEvidence(
 			command: request.payload,
 			trusted,
 			principals: closure,
+			ownerBacked,
 		});
 		if (evaluated === "unavailable") {
 			if (failClosed) return "unavailable";
@@ -1318,9 +1351,13 @@ export async function governanceSealEvidence(
 	if (request.payload.command === "revokeMember") {
 		const sharingRole = request.payload.prior.role;
 		const mapped = mappedRole(facts.memberRoles, sharingRole);
-		const roleClosure = mapped
-			? governanceRoleClosure(facts.policyDocument, sharingRole, mapped)
-			: undefined;
+		// The rules of a role that no longer resolves are unknown: assume it carries a deny, so the
+		// target counts as the beneficiary and cannot approve its own removal through a group.
+		const roleClosure = governanceUnresolvedRole(facts.memberRoles, sharingRole)
+			? [{ role: sharingRole, effects: ["deny" as const] }]
+			: mapped
+				? governanceRoleClosure(facts.policyDocument, sharingRole, mapped)
+				: undefined;
 		if (!roleClosure) return "unavailable";
 		revokedEffect = classifyGovernanceFoundationRevokedEffect(sharingRole, roleClosure);
 		if (!revokedEffect) return "unavailable";

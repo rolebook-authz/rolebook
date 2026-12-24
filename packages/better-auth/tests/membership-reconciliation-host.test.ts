@@ -433,7 +433,7 @@ test("sqlite T8: hosted start inside the caller's own Sharing transaction is ref
 });
 
 test.skipIf(!SETUP_CAPS.createdb)(
-	"postgres T8: hosted start behind a held barrier ends at its lock timeout with no write",
+	"postgres T8: hosted start behind a held barrier is busy at its server timeout, with no write",
 	async () => {
 		const w = await fixture("postgres", { hosted: true });
 		const pool = w.pool as pg.Pool;
@@ -450,11 +450,7 @@ test.skipIf(!SETUP_CAPS.createdb)(
 				).rows,
 			).toHaveLength(1);
 			const started = performance.now();
-			const outcome = await gate.start(w.request("start")).then(
-				(r) => r,
-				(error: { code?: unknown }) => error.code,
-			);
-			expect(["55P03", "57014"]).toContain(outcome as string);
+			expect(await gate.start(w.request("start"))).toEqual({ status: "refused", reason: "busy" });
 			expect(performance.now() - started).toBeLessThan(3000);
 			await held.query("ROLLBACK");
 			expect(await jobs(w)).toEqual([]);

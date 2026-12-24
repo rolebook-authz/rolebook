@@ -8,6 +8,7 @@ import {
 	cleanEnv,
 	ghGraphqlRead,
 	isAmbiguousMergeError,
+	isAmbiguousQueueError,
 	isFetchRateLimit,
 	isGhNotFound,
 	isGhRateLimit,
@@ -16,11 +17,13 @@ import {
 } from "../scripts/release/io";
 import {
 	approvalSummary,
+	awaitingTitle,
 	checkRegistry,
 	checkRun,
 	core,
 	coverage,
 	installPath,
+	mcpManifestPath,
 	inventoryPath,
 	recordRelease,
 	requireSha,
@@ -185,6 +188,50 @@ test("installation and inventory follow verified versions, failing on stale or u
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+test("a CLI release also moves the MCP listing and the install commands to the new major", () => {
+	const dir = mkdtempSync(join(tmpdir(), "record-cli-"));
+	const cli = "@rolebook/cli";
+	try {
+		for (const path of [".github/ci", "docs/site", "packages/cli"])
+			mkdirSync(join(dir, path), { recursive: true });
+		const put = (path: string, value: unknown) =>
+			writeFileSync(join(dir, path), JSON.stringify(value));
+		put(inventoryPath, {
+			packages: [{ name: cli, directory: "packages/cli", latestPublished: "1.3.1" }],
+		});
+		put("packages/cli/package.json", { name: cli, version: "2.0.0" });
+		writeFileSync(
+			join(dir, installPath),
+			"npm install @rolebook/cli@1 @rolebook/cli-extra@1 @rolebook/core@1\n`@rolebook/cli@1.2`\n| `@rolebook/cli` | 1.3.1 | `rolebook` |\n",
+		);
+		const release = {
+			name: cli,
+			directory: "packages/cli",
+			type: "major",
+			oldVersion: "1.3.1",
+			newVersion: "2.0.0",
+		};
+		const record = () => recordRelease(dir, { ...plan, releases: [release] }, "2026-02-01");
+		put(mcpManifestPath, { version: "1.3.1", packages: [] });
+		expect(record).toThrow(/one @rolebook\/cli package in the MCP listing/);
+		put(mcpManifestPath, {
+			title: "Rolebook",
+			version: "1.3.1",
+			packages: [{ identifier: cli, version: "1.3.1" }],
+		});
+		record();
+		expect(JSON.parse(readFileSync(join(dir, mcpManifestPath), "utf8"))).toEqual({
+			title: "Rolebook",
+			version: "2.0.0",
+			packages: [{ identifier: cli, version: "2.0.0" }],
+		});
+		expect(readFileSync(join(dir, installPath), "utf8")).toBe(
+			"npm install @rolebook/cli@2 @rolebook/cli-extra@1 @rolebook/core@1\n`@rolebook/cli@1.2`\n| `@rolebook/cli` | 2.0.0 | `rolebook` |\n",
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 test("live audit rejects stale aliases, missing and duplicate entries", () => {
 	const index = "- [Install](/docs/installation)\n  - [Skills](/docs/agents/skills)";
 	expect(indexPages(index, index)).toHaveLength(2);
@@ -256,7 +303,28 @@ case "$1 $2" in
  "pr create") echo ${url} ;;
  "pr checks") echo '[{"name":"CI Gate","bucket":"pass"},{"name":"Affected checks","bucket":"pass"}]' ;;
  "pr merge") echo merged > "$DONE" ;;
- "api graphql") echo '${JSON.stringify({ data: { repository: { pullRequest: discussion } } })}' ;;
+ "api graphql") case "$*" in
+   *"mergeQueue("*) echo '${JSON.stringify({
+			data: {
+				repository: {
+					nameWithOwner: core,
+					mergeQueue: null,
+					pullRequest: {
+						...pr,
+						id: "PR_1",
+						mergeCommit: null,
+						isMergeQueueEnabled: false,
+						isInMergeQueue: false,
+						autoMergeRequest: null,
+						mergeQueueEntry: null,
+						timelineItems: { nodes: [] },
+					},
+				},
+			},
+		})}' ;;
+   *) echo '${JSON.stringify({ data: { repository: { pullRequest: discussion } } })}' ;;
+  esac ;;
+ "api --paginate") echo '[[{"type":"deletion"}]]' ;;
  "api repos/${core}/commits/main") if [ -f "$DONE" ]; then echo '{"sha":"${"d".repeat(40)}"}'; else echo '{"sha":"${sha}"}'; fi ;;
  *) exit 21 ;;
 esac`,
@@ -266,7 +334,7 @@ esac`,
 			[
 				process.execPath,
 				"-e",
-				`import {propose} from ${JSON.stringify(file)};for(const i of [1,2]) await propose(process.cwd(),"${core}","${sha}","release/test","Record","Guide");`,
+				`import {propose} from ${JSON.stringify(file)};for(const i of [1,2]) await propose(process.cwd(),{repo:"${core}",mode:"direct",checks:["Affected checks","CI Gate"],hold:false},"${sha}","release/test","Record","Guide");`,
 			],
 			{
 				cwd: dir,
@@ -303,6 +371,42 @@ test("recover exactly one live dispatch and never guess from an unrelated or amb
 	expect(() => recoverRun([candidate, { ...candidate, id: 11 }], sha)).toThrow(/Ambiguous/);
 	checkRun(candidate, sha, "10", true);
 	expect(() => checkRun(candidate, sha, "10")).toThrow();
+});
+
+test("only a pending run whose title is not rendered yet may be waited for", () => {
+	const pending = { ...run, conclusion: null, display_title: "Publish npm packages" };
+	for (const display_title of [
+		pending.display_title,
+		"",
+		`Publish npm \${{ inputs.expected_sha }} (dry run \${{ inputs.dry_run }})`,
+	]) {
+		expect(awaitingTitle({ ...pending, display_title }, sha, "10")).toBe(true);
+		expect(() => checkRun({ ...pending, display_title }, sha, "10", true)).toThrow();
+	}
+	// Rendered titles and finished runs are left to checkRun, which accepts only the live title.
+	for (const [delta, valid] of [
+		[{ display_title: run.display_title }, true],
+		[{ display_title: run.display_title.replace("false", "true") }, false],
+		[{ display_title: run.display_title.replace(sha, "b".repeat(40)) }, false],
+		[{ conclusion: "success" }, false],
+		[{ conclusion: "failure" }, false],
+	] as const) {
+		const other = { ...pending, ...delta };
+		expect(awaitingTitle(other, sha, "10")).toBe(false);
+		if (valid) checkRun(other, sha, "10", true);
+		else expect(() => checkRun(other, sha, "10", true)).toThrow();
+	}
+	for (const delta of [
+		{ id: 11 },
+		{ head_branch: "next" },
+		{ head_sha: "b".repeat(40) },
+		{ event: "push" },
+		{ path: "other" },
+		{ repository: { full_name: "other" } },
+	])
+		expect(() => awaitingTitle({ ...pending, ...delta }, sha, "10")).toThrow(/Expected a success/);
+	// A lookup without a run ID never guesses from an unrendered title.
+	expect(() => recoverRun([pending], sha)).toThrow(/wait briefly and retry resume/);
 });
 
 test("reject ambiguous release archives and never prompt for approval after a digest failure", () => {
@@ -490,6 +594,15 @@ test("classify transient vs permanent gh and git command failures strictly", () 
 			}),
 		),
 	).toBe(true);
+	// `gh api graphql`, which sends the merge queue mutations, has no "GraphQL:" prefix.
+	expect(
+		isAmbiguousMergeError(
+			err({
+				status: 1,
+				stderr: "gh: Something went wrong while executing your query. Please include `ABC:1`.\n",
+			}),
+		),
+	).toBe(true);
 	for (const sample of [
 		null,
 		{
@@ -508,8 +621,26 @@ test("classify transient vs permanent gh and git command failures strictly", () 
 			status: 1,
 			stderr: "gh: GraphQL: Something went wrong while executing your query rate limit",
 		},
+		{ status: 1, stderr: "gh: Pull request is not mergeable" },
+		{ status: 1, stderr: "Something went wrong while executing your query" },
+		{ status: 1, stderr: "gh: Something went wrong while executing your query (HTTP 403)" },
 	])
-		expect(isAmbiguousMergeError(sample === null ? null : err(sample))).toBe(false);
+		for (const ambiguous of [isAmbiguousMergeError, isAmbiguousQueueError])
+			expect(ambiguous(sample === null ? null : err(sample))).toBe(false);
+	// `gh api graphql` fails on a response it cannot parse. Only the queue mutations use it.
+	for (const stderr of [
+		"unexpected end of JSON input\n",
+		"invalid character '<' looking for beginning of value\n",
+	]) {
+		expect(isAmbiguousQueueError(err({ status: 1, stderr }))).toBe(true);
+		expect(isAmbiguousQueueError(err({ status: 1, stderr: Buffer.from(stderr) }))).toBe(true);
+		expect(isAmbiguousMergeError(err({ status: 1, stderr }))).toBe(false);
+		expect(isAmbiguousQueueError(err({ status: 4, stderr }))).toBe(false);
+		expect(isAmbiguousQueueError(err({ status: 1, stderr: `${stderr}gh: HTTP 403` }))).toBe(false);
+	}
+	expect(
+		isAmbiguousQueueError(err({ status: 1, stderr: "error connecting to api.github.com\n" })),
+	).toBe(true);
 	// Helpers
 	expect(isFetchRateLimit(Object.assign(new Error("429"), { status: 429 }))).toBe(true);
 	expect(isFetchRateLimit(Object.assign(new Error("503"), { status: 503 }))).toBe(false);
