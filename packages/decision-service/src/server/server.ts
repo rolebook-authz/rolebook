@@ -56,21 +56,36 @@ function pemBuffer(value: string | Uint8Array): string | Buffer {
 interface Exchange {
 	counted: boolean;
 	answered: boolean;
-	closed: boolean;
 }
 
 /**
  * Unanswered requests one connection may have open at once; a pipelined request past it is refused
- * 503 and the connection closes. A quarter of `maxInFlight`, at most 8, so no single connection can
- * take every slot. At least 2, which only matters for a `maxInFlight` below 8.
+ * 503 and the connection closes. A quarter of `maxInFlight`, at most 8 and at least 2, so no single
+ * connection can take every slot unless `maxInFlight` is itself 1 or 2.
  */
 export function maxPipelined(maxInFlight: number): number {
 	return Math.max(2, Math.min(8, Math.floor(maxInFlight / 4)));
 }
 
 interface Connection {
-	active: number;
+	/** The release callback of every request whose answer has not left the socket, oldest first. */
+	readonly open: Set<() => void>;
+	/** Starts the delivery deadline of a written answer, by its release callback, until it starts. */
+	readonly written: Map<() => void, () => void>;
 	watchdog: ReturnType<typeof setTimeout> | undefined;
+}
+
+/**
+ * Starts the delivery deadline of the oldest open request once its answer is written. Answers leave
+ * a connection in request order, so the ones behind it are not being sent yet.
+ */
+function startDelivery(connection: Connection): void {
+	for (const oldest of connection.open) {
+		const start = connection.written.get(oldest);
+		connection.written.delete(oldest);
+		start?.();
+		return;
+	}
 }
 
 interface CountedBody {
@@ -134,7 +149,7 @@ class Server implements DecisionServer {
 	readonly #http: HttpServer;
 	readonly #listener: NetServer;
 	readonly #metrics = new ServerMetrics();
-	/** HTTP-level connections (the TLS socket under TLS) and their active request counts. */
+	/** HTTP-level connections (the TLS socket under TLS) and their open requests. */
 	readonly #connections = new Map<Socket, Connection>();
 	/** Every accepted TCP socket, including TLS handshakes still in progress. */
 	readonly #raw = new Set<Socket>();
@@ -175,11 +190,14 @@ class Server implements DecisionServer {
 		// alike, so both modes share one code path. Under TLS the TLSSocket carries the verified
 		// peer certificate; Bun and Node expose it there.
 		const accept = (socket: Socket): void => {
-			this.#connections.set(socket, { active: 0, watchdog: undefined });
+			const connection: Connection = { open: new Set(), written: new Map(), watchdog: undefined };
+			this.#connections.set(socket, connection);
 			this.#arm(socket, options.headersTimeoutMs);
 			socket.once("close", () => {
 				this.#disarm(socket);
 				this.#connections.delete(socket);
+				// Before Node 24.16 an answer still queued behind another one never emits "close".
+				for (const release of connection.open) release();
 			});
 			this.#http.emit("connection", socket);
 		};
@@ -251,7 +269,7 @@ class Server implements DecisionServer {
 			else resolve();
 		});
 		for (const [socket, connection] of this.#connections)
-			if (connection.active === 0) socket.destroy();
+			if (connection.open.size === 0) socket.destroy();
 		// Let the not-ready answers just written reach their sockets before anything is destroyed.
 		await new Promise<void>((resolve) => setImmediate(resolve));
 		if (this.#inFlight > 0)
@@ -297,12 +315,11 @@ class Server implements DecisionServer {
 		const started = performance.now();
 		const socket = request.socket;
 		const connection = this.#connections.get(socket) as Connection;
-		connection.active++;
 		this.#disarm(socket);
 		const target = request.url as string;
 		const method = request.method as string;
 		const route = this.#classify(target, method);
-		const exchange: Exchange = { counted: false, answered: false, closed: false };
+		const exchange: Exchange = { counted: false, answered: false };
 		const abort = new AbortController();
 		const deadline = setTimeout(() => abort.abort(), this.#options.requestDeadlineMs);
 		const body = countedBody(request, this.#options.maxBodyBytes, () => {
@@ -311,15 +328,16 @@ class Server implements DecisionServer {
 			else void this.#refuse(response, exchange, "request_too_large", true);
 		});
 		let flush: ReturnType<typeof setTimeout> | undefined;
-		response.once("close", () => {
-			exchange.closed = true;
+		// Runs once, on whichever comes first: the response's "close" or the connection's.
+		const release = (): void => {
+			if (!connection.open.delete(release)) return;
+			connection.written.delete(release);
 			clearTimeout(deadline);
 			clearTimeout(flush);
 			// Whatever the service left unread is still drained, counted and capped.
 			body.discard();
 			if (!response.writableFinished) abort.abort();
-			connection.active--;
-			if (connection.active === 0 && this.#connections.has(socket))
+			if (connection.open.size === 0 && this.#connections.has(socket))
 				this.#arm(socket, this.#options.keepAliveTimeoutMs + this.#options.headersTimeoutMs);
 			if (exchange.counted) {
 				this.#inFlight--;
@@ -330,20 +348,26 @@ class Server implements DecisionServer {
 				status: response.headersSent ? response.statusCode : 0,
 				durationMs: performance.now() - started,
 			});
-		});
+			startDelivery(connection);
+		};
+		connection.open.add(release);
+		response.once("close", release);
 		try {
-			if (connection.active > this.#maxPipelined)
+			if (connection.open.size > this.#maxPipelined)
 				await this.#refuse(response, exchange, "service_busy", true);
 			else await this.#route(request, response, exchange, route, abort.signal, body);
 		} catch {
 			await this.#refuse(response, exchange, "internal_fault");
 		}
 		// The answer is written, but its slot is only freed once it leaves the socket. A peer that
-		// stops reading would hold it forever: Node has no timeout for sending. An earlier pipelined
-		// answer this one waits behind is bounded by its own deadline, which started before.
-		if (exchange.closed) return;
-		flush = setTimeout(() => socket.destroy(), this.#options.requestDeadlineMs);
-		flush.unref();
+		// stops reading would hold it forever: Node has no timeout for sending. The deadline starts
+		// once every earlier answer on the connection has left, so it never cuts one of those short.
+		if (!connection.open.has(release)) return;
+		connection.written.set(release, () => {
+			flush = setTimeout(() => socket.destroy(), this.#options.requestDeadlineMs);
+			flush.unref();
+		});
+		startDelivery(connection);
 	}
 
 	async #route(

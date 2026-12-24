@@ -76,7 +76,9 @@ those addresses may supply a certificate, and only through that one header.
 | Graceful drain (`drainTimeoutMs`) | 10 seconds |
 | Readiness wait per `/readyz` request (`readinessTimeoutMs`) | 2 seconds, then 503 |
 
-A request holds its place in `maxInFlight` until its answer has left the socket. The limits on
+A request holds its place in `maxInFlight` until its answer has left the socket or its connection
+closes. The time to read an answer starts when it is written and every earlier answer on the
+connection has been sent. The limits on
 reading an answer and on unanswered requests per connection keep one client that pipelines requests
 or stops reading from holding every place. A client that opens many connections can still fill
 them, so limit connections per client in front of the listener if you do not trust its callers.
@@ -139,7 +141,10 @@ not extend either interval.
 
 A download of the key set has its own limit of 5 seconds. It continues after the request that
 started it reaches the 500 ms authentication deadline, so a slow key server fails the first requests
-with 504 and the keys it returns serve the ones after them.
+with 504 and the keys it returns serve the ones after them. During a key rotation, the first request
+with the new `kid` starts the download. Until it completes, later requests with that `kid` are checked
+against the cached keys and can return 401, because `minRefreshIntervalMs` allows no second download
+yet.
 
 ## Load authority from Sharing
 

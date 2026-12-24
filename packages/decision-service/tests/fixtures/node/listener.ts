@@ -5,7 +5,7 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { DecisionService } from "../../../src/index.js";
 import { createJwksCredentialVerifier } from "../../../src/jwks.js";
@@ -50,6 +50,36 @@ async function slotsInUse(port: number): Promise<number> {
 	return Number(/^rolebook_decision_server_in_flight_requests (\d+)$/m.exec(body)?.[1]);
 }
 
+/** The slots in use once they reach 0, or after `withinMs`. */
+async function slotsAfter(port: number, withinMs: number): Promise<number> {
+	const deadline = performance.now() + withinMs;
+	for (;;) {
+		const inFlight = await slotsInUse(port);
+		if (inFlight === 0 || performance.now() >= deadline) return inFlight;
+		await sleep(10);
+	}
+}
+
+/** A service that answers with `answer` instead of a decision. */
+function answering(answer: (request: Request) => Promise<Response>): DecisionService {
+	const inner = setup().service;
+	return {
+		decisionTelemetryMetrics: inner.decisionTelemetryMetrics,
+		replaceRegistry: (registry) => inner.replaceRegistry(registry),
+		fetch: answer,
+		close: () => inner.close(),
+	};
+}
+
+const FAST = "Bearer fast";
+const SLOW = "Bearer slow";
+/** Answers `FAST` requests after 20 ms and every other one after 250 ms. */
+const timedService = () =>
+	answering(async (request) => {
+		await sleep(request.headers.get("authorization") === FAST ? 20 : 250);
+		return new Response("ok");
+	});
+
 /** Connects, writes `payload` in `writes` pieces and never reads a byte of the answers. */
 async function neverReads(port: number, payload: string, writes = 1): Promise<RawClient> {
 	const client = await RawClient.connect(port);
@@ -75,14 +105,10 @@ async function pipelinedFlood() {
 /** Enough connections to hold every slot, each with answers too large for the socket buffers. */
 async function unreadAnswers() {
 	const large = new Uint8Array(16 * 1024 * 1024);
-	const inner = setup().service;
-	const service: DecisionService = {
-		decisionTelemetryMetrics: inner.decisionTelemetryMetrics,
-		replaceRegistry: (registry) => inner.replaceRegistry(registry),
-		fetch: async (request) =>
+	const service = answering(
+		async (request) =>
 			new Response(request.headers.get("authorization") === ALICE_TOKEN ? "ok" : large),
-		close: () => inner.close(),
-	};
+	);
 	const requestDeadlineMs = 1000;
 	const server = createDecisionServer({
 		service,
@@ -103,6 +129,82 @@ async function unreadAnswers() {
 	for (const attacker of attackers) attacker.destroy();
 	await server.close();
 	return { during, after };
+}
+
+/** A client that pipelines requests and disconnects before any of them is answered. */
+async function pipelinedDisconnect() {
+	const server = createDecisionServer({ service: timedService(), metrics: { prometheus: true } });
+	const { port } = await server.listen({ port: 0, host: "127.0.0.1" });
+	const client = await RawClient.connect(port);
+	client.write(check(SLOW).repeat(8));
+	await sleep(50);
+	const during = await slotsInUse(port);
+	client.destroy();
+	const after = await slotsAfter(port, 500);
+	await server.close();
+	return { during, after };
+}
+
+/** One more request behind the 503 that closes a connection past its pipelining limit. */
+async function requestAfterRefusal() {
+	const server = createDecisionServer({ service: timedService(), metrics: { prometheus: true } });
+	const { port } = await server.listen({ port: 0, host: "127.0.0.1" });
+	const client = await RawClient.connect(port);
+	client.write(check(FAST).repeat(2) + check(SLOW).repeat(7));
+	await sleep(130);
+	client.write(check(SLOW));
+	const statuses: number[] = [];
+	for (let index = 0; index < 9; index++) statuses.push((await client.next()).status);
+	await client.closed;
+	const inFlight = await slotsAfter(port, 500);
+	const started = performance.now();
+	await server.close();
+	return { statuses, inFlight, closedPromptly: performance.now() - started < 1000 };
+}
+
+/**
+ * Two pipelined answers too large for the socket buffers. The second is written at once and the
+ * first after 1000 ms. The client starts reading at 2000 ms, past the 1500 ms the second answer has
+ * been waiting but within the first one's own deadline, then stops before the second.
+ */
+async function queuedAnswers() {
+	const size = 16 * 1024 * 1024;
+	const requestDeadlineMs = 1500;
+	const service = answering(async (request) => {
+		if (request.headers.get("authorization") === SLOW) await sleep(1000);
+		return new Response(new Uint8Array(size));
+	});
+	const server = createDecisionServer({
+		service,
+		requestDeadlineMs,
+		metrics: { prometheus: true },
+	});
+	const { port } = await server.listen({ port: 0, host: "127.0.0.1" });
+	// Not a `RawClient`, which keeps and recopies everything it has received.
+	const socket = connect(port, "127.0.0.1");
+	socket.on("error", () => undefined);
+	socket.pause();
+	socket.write(check(SLOW) + check(FAST));
+	await sleep(2000);
+	let received = 0;
+	const first = new Promise<boolean>((resolve) => {
+		socket.on("data", (chunk: Buffer) => {
+			received += chunk.length;
+			if (received <= size + 1024) return;
+			socket.pause();
+			resolve(true);
+		});
+		socket.once("close", () => resolve(false));
+	});
+	socket.resume();
+	const firstDelivered = await first;
+	await sleep(requestDeadlineMs / 2);
+	const secondWaiting = await slotsInUse(port);
+	await sleep(requestDeadlineMs);
+	const secondExpired = await slotsInUse(port);
+	socket.destroy();
+	await server.close();
+	return { firstDelivered, secondWaiting, secondExpired };
 }
 
 /** A client that reads its answers keeps its connection past the delivery deadline. */
@@ -264,6 +366,9 @@ async function slowKeyServer() {
 const scenarios: Readonly<Record<string, () => Promise<unknown>>> = {
 	pipelinedFlood,
 	unreadAnswers,
+	pipelinedDisconnect,
+	requestAfterRefusal,
+	queuedAnswers,
 	keepAlive,
 	environmentTls,
 	inheritedNames,

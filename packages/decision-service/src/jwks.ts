@@ -313,7 +313,7 @@ function timedFetchSet(settings: Settings): Promise<readonly UsableKey[]> {
 			reject(sourceError("key set request timed out"));
 			controller.abort();
 		}, LOAD_TIMEOUT_MS);
-		timer.unref();
+		timer.unref?.();
 		void fetchSet(settings, controller.signal)
 			.then(resolve, reject)
 			.finally(() => clearTimeout(timer));

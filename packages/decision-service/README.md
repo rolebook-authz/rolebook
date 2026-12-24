@@ -540,11 +540,12 @@ process.once("SIGTERM", () => void server.close());
 - Budgets (chosen, not measured): body 257 KiB counted on the wire (`maxBodyBytes`, 413), headers
   16 KiB, `headersTimeoutMs` 10 s, `requestDeadlineMs` 10 s (aborts the request's signal, as does a
   client disconnect: 504), keep-alive 5 s, `maxInFlight` 64 (then 503 `service_busy`). A request
-  keeps its slot until its answer has left the socket. A client that has not read an answer
-  `requestDeadlineMs` after it was written has its connection destroyed. One connection may have at
-  most a quarter of `maxInFlight` requests unanswered, between 2 and 8 (8 by default); a pipelined
-  request past that is 503 `service_busy` with `Connection: close`. At most 128
-  header fields: Node's own field-count cut, which silently drops fields past it, is disabled, and
+  keeps its slot until its answer has left the socket or its connection closes. A client that has
+  not read an answer within `requestDeadlineMs` has its connection destroyed; the time starts when
+  the answer is written and every earlier answer on the connection has been sent. One connection
+  may have at most a quarter of `maxInFlight` requests unanswered, between 2 and 8 (8 by default); a
+  pipelined request past that is 503 `service_busy` with `Connection: close`. At most 128 header
+  fields: Node's own field-count cut, which silently drops fields past it, is disabled, and
   the count is checked before the duplicate and proxy-field checks, so more is 431 with
   `Connection: close` rather than a truncated header list.
 - `GET /healthz` is 200 while the process serves; `GET /readyz` is 200 only while listening, not
@@ -657,7 +658,8 @@ once per `minRefreshIntervalMs` (default 30 s). Both intervals also run on a mon
 wall clock stepped back ends them, so a clock correction never keeps a withdrawn key longer than
 `cacheTtlMs`. Concurrent loads are shared. A load has its own limit of 5 seconds and does not stop
 when the requests waiting for it do: a key server slower than the 500 ms authentication deadline
-costs the first requests a 504, and later ones use the keys it returned. Fetches use
+costs the first requests a 504, and later ones use the keys it returned. While a refetch for an
+unknown `kid` runs, later requests with that `kid` see the cached keys and can get 401. Fetches use
 `redirect: "error"`. Tokens are
 limited to `maxTokenBytes` (default 8192) and never appear in errors.
 

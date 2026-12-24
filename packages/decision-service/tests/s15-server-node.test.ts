@@ -9,12 +9,12 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const local = (path: string) => fileURLToPath(new URL(path, import.meta.url));
-let directory: string;
+let directory: string | undefined;
 let nodeBin: string;
 
 beforeAll(async () => {
 	nodeBin = execFileSync(
-		"bun",
+		process.execPath,
 		[local("../../../.github/scripts/runtime-check-cli.ts"), "install", "floor"],
 		{ encoding: "utf8" },
 	).trim();
@@ -27,11 +27,14 @@ beforeAll(async () => {
 		format: "esm",
 	});
 	expect(built.success).toBe(true);
+	// The first run downloads the pinned Node.js, which takes longer than the default 5 seconds.
+}, 180_000);
+afterAll(() => {
+	if (directory !== undefined) rmSync(directory, { recursive: true, force: true });
 });
-afterAll(() => rmSync(directory, { recursive: true, force: true }));
 
 async function scenario(name: string): Promise<unknown> {
-	const child = spawn(nodeBin, [join(directory, "listener.mjs"), name], {
+	const child = spawn(nodeBin, [join(directory as string, "listener.mjs"), name], {
 		env: { ...process.env, ROLEBOOK_TEST_TLS_DIR: local("./fixtures/tls") },
 		stdio: ["ignore", "pipe", "pipe"],
 		timeout: 20_000,
@@ -68,6 +71,26 @@ describe("S15 server on Node.js", () => {
 		expect(await scenario("unreadAnswers")).toEqual({
 			during: { inFlight: 4, other: 503 },
 			after: { inFlight: 0, other: 200 },
+		});
+	}, 30_000);
+
+	test("a client that disconnects with pipelined requests open frees all their slots", async () => {
+		expect(await scenario("pipelinedDisconnect")).toEqual({ during: 8, after: 0 });
+	}, 30_000);
+
+	test("a request queued behind the refusal that closes its connection frees its slot", async () => {
+		expect(await scenario("requestAfterRefusal")).toEqual({
+			statuses: [200, 200, 200, 200, 200, 200, 200, 200, 503],
+			inFlight: 0,
+			closedPromptly: true,
+		});
+	}, 30_000);
+
+	test("an answer waiting behind a slower one does not use up its reading time", async () => {
+		expect(await scenario("queuedAnswers")).toEqual({
+			firstDelivered: true,
+			secondWaiting: 1,
+			secondExpired: 0,
 		});
 	}, 30_000);
 
