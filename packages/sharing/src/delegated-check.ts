@@ -44,6 +44,7 @@ import {
 	DELEGATION_TUPLE_CAPTURE_NODES,
 } from "./delegated-grants.js";
 import type { DelegationFactClass } from "./delegation-fact-registry.js";
+import type { AdmittedRestoreEpochGate } from "./restore-epoch.js";
 
 export { DELEGATION_DURABLE_CONTEXT_CAPTURE_NODES } from "./delegation-fact-registry.js";
 /** Explicit bounded capture limit for a trusted resource snapshot, matching Core's runtime bound. */
@@ -236,11 +237,24 @@ export async function checkDelegated(input: DelegatedCheckInput): Promise<Delega
 	return evaluateDelegated(input);
 }
 
+/**
+ * The restore epoch lease does not cover a gated check: it closed, or it names another tenant.
+ * Thrown to roll the transaction back, so no decision event is recorded; the strict check answers
+ * `UNAVAILABLE` without reporting it.
+ */
+export class RestoreEpochClosed extends Error {
+	constructor() {
+		super("Restore epoch lease does not cover this check");
+		this.name = "RestoreEpochClosed";
+	}
+}
+
 /** Internal capture callback for adapter-owned, post-commit telemetry. */
 export async function evaluateDelegated(
 	input: DelegatedCheckInput,
 	capture?: (event: DecisionEvent) => void,
 	checkpoint?: () => void,
+	epochGate?: AdmittedRestoreEpochGate,
 ): Promise<DelegatedDecision> {
 	if (input === null || typeof input !== "object") return refused();
 
@@ -290,6 +304,8 @@ export async function evaluateDelegated(
 		return unavailable();
 	}
 
+	// A genuine lease says nothing about another tenant's epoch. Refuse it before reading any grant.
+	if (epochGate && epochGate.lease.authority.tenant !== tenantId) throw new RestoreEpochClosed();
 	if (audit !== undefined && !isDecisionSession(session, audit.session)) return unavailable();
 	const resolver = getInternalDelegationResolver(service);
 	if (!resolver) return unavailable();
@@ -456,6 +472,18 @@ export async function evaluateDelegated(
 	};
 	const decision = await evaluate();
 	checkpoint?.();
+	// Before the append and outside its `try`, so the refusal is never mistaken for an audit
+	// failure. The instant read here also dates an event whose evaluation stopped before locking.
+	let gateAt: number | undefined;
+	if (epochGate) {
+		gateAt = await session.sealInstant();
+		if (
+			!(await epochGate.admitted()) ||
+			!epochGate.validAt(evaluatedAt ?? gateAt) ||
+			!epochGate.validAt(gateAt)
+		)
+			throw new RestoreEpochClosed();
+	}
 	if (audit || capture) {
 		try {
 			const resource = capturedResource?.ref ?? parseRecipientSubject(capturedTuple?.resource);
@@ -464,7 +492,7 @@ export async function evaluateDelegated(
 				actor: trustedActor,
 				surface: "sharing.checkDelegated",
 				guarantee: audit ? "strict" : "best-effort",
-				evaluatedAt: evaluatedAt ?? (await session.sealInstant()),
+				evaluatedAt: evaluatedAt ?? gateAt ?? (await session.sealInstant()),
 				code: decision.code,
 				outcome: decision.allowed
 					? "allowed"

@@ -6,16 +6,53 @@ import { workspaceDependencies } from "./workspace-graph.mjs";
 
 export { workspaceDependencies };
 
+const isUnder = (path, prefix) => path === prefix || path.startsWith(`${prefix}/`);
+
+/** What the affected lint reads for the selected components and core-only paths. */
+export function lintPaths(selected, policy, corePaths = []) {
+	return [
+		...new Set([
+			...[...selected].flatMap((folder) => (folder === "." ? (policy.rootPaths ?? []) : [folder])),
+			...corePaths,
+		]),
+	].filter((folder) => /^[\w./-]+$/.test(folder));
+}
+
 export function select(paths, policy, manifests) {
-	// A change to CI itself can change what any check does, so it runs every check.
-	const full = paths === null || paths.some((path) => path.startsWith(".github/"));
+	const governance = new Set(policy.governance ?? []);
+	const coreOnly = policy.coreOnly ?? [];
+	const coreOnlySet = new Set(coreOnly);
+	const coreOnlyExclude = policy.coreOnlyExclude ?? [];
+	// A change to CI itself can change what any check does, so it runs every check. Only the listed
+	// governance files and exact core-only files under .github/ are exempt; an unknown path is not.
+	const full =
+		paths === null ||
+		paths.some(
+			(path) => path.startsWith(".github/") && !governance.has(path) && !coreOnlySet.has(path),
+		);
 	const selected = new Set(full ? Object.keys(policy.components) : []);
 	let dependencies = full;
 	let root = full;
+	const corePaths = new Set();
 	for (const path of full ? [] : paths) {
-		const explicit = Object.entries(policy.inputs ?? {}).filter(
-			([prefix]) => path === prefix || path.startsWith(`${prefix}/`),
+		// The changeset-check job validates every changeset on every pull request.
+		if (governance.has(path) || /^\.changeset\/[^/]+\.md$/.test(path)) continue;
+		const explicit = Object.entries(policy.inputs ?? {}).filter(([prefix]) =>
+			isUnder(path, prefix),
 		);
+		const component = Object.keys(policy.components)
+			.sort((a, b) => b.length - a.length)
+			.find((prefix) => prefix !== "." && path.startsWith(`${prefix}/`));
+		// Root files no package ships or imports: the root core checks cover them completely.
+		const exactCore = coreOnlySet.has(path) ? path : undefined;
+		const prefixCore =
+			!coreOnlyExclude.some((prefix) => isUnder(path, prefix)) &&
+			coreOnly.find((prefix) => !prefix.startsWith(".github/") && isUnder(path, prefix));
+		const core = explicit.length === 0 && !component && (exactCore || prefixCore);
+		if (core) {
+			corePaths.add(core);
+			continue;
+		}
 		// Native dependency manifests belong to their own toolchain, not JavaScript dependency checks.
 		const native =
 			Object.entries(policy.components).some(
@@ -36,16 +73,11 @@ export function select(paths, policy, manifests) {
 		for (const [, targets] of explicit) for (const target of targets) selected.add(target);
 		if (explicit.length) continue;
 		if (
-			path.startsWith(".github/") ||
 			/^(docs\/|internal\/|tasks\/)/.test(path) ||
-			/^(README|AGENTS|CLAUDE|CHANGELOG|LICENSE)(\.|$)/.test(path)
+			/^(README\.md|AGENTS\.md|CHANGELOG\.md|LICENSE(\.md|\.txt)?)$/.test(path)
 		)
 			continue;
-		if ((policy.excluded ?? []).some((prefix) => path === prefix || path.startsWith(`${prefix}/`)))
-			continue;
-		const component = Object.keys(policy.components)
-			.sort((a, b) => b.length - a.length)
-			.find((prefix) => prefix !== "." && path.startsWith(`${prefix}/`));
+		if ((policy.excluded ?? []).some((prefix) => isUnder(path, prefix))) continue;
 		if (component) selected.add(component);
 		else {
 			root = true;
@@ -110,7 +142,7 @@ export function select(paths, policy, manifests) {
 	const result = {
 		full,
 		changes: full || paths.length > 0,
-		code: selected.size > 0 || root,
+		code: selected.size > 0 || root || corePaths.size > 0,
 		dependencies,
 		root,
 	};
@@ -121,30 +153,61 @@ export function select(paths, policy, manifests) {
 			(group.changes && result.changes) ||
 			(group.dependencies && dependencies) ||
 			(group.root && root) ||
+			(group.core && corePaths.size > 0) ||
 			group.components.some((folder) => chosen.has(folder));
 	}
-	result.paths = [
-		...new Set(
-			[...selected].flatMap((folder) => (folder === "." ? (policy.rootPaths ?? []) : [folder])),
-		),
-	]
-		.filter((folder) => /^[\w./-]+$/.test(folder))
-		.join(" ");
+	result.paths = lintPaths(selected, policy, corePaths).join(" ");
 	result.selected = [...selected].sort();
 	result.prerequisites = prerequisites.filter((folder) => /^[\w./-]+$/.test(folder)).join(" ");
 	return result;
 }
 
-export function changedPaths(eventName, event, cwd = process.cwd(), full = false) {
-	if (full && eventName !== "pull_request") return null;
-	if (eventName === "workflow_dispatch" || eventName === "schedule") return null;
-	const base =
-		eventName === "merge_group" ? event.merge_group?.base_sha : event.pull_request?.base?.sha;
-	if (!/^[a-f0-9]{40}$/.test(base ?? ""))
+/** The SHA of a commit, followed by the SHAs of its parents. */
+export function withParents(revision, cwd) {
+	const args = ["rev-list", "--parents", "-n", "1", revision, "--"];
+	return execFileSync("git", args, { cwd }).toString().trim().split(" ");
+}
+
+/**
+ * The commit a merge group's own change starts from: the first parent of its merge commit. The queue
+ * builds each entry on the one before it, so that parent is `main` or the previous entry. Throws
+ * unless the checkout and the payload describe the same two-parent merge into `main`. There is no
+ * fallback, because another base could hide part of the change from the checks.
+ */
+function mergeGroupBase(event, cwd) {
+	const group = event.merge_group ?? {};
+	const [head, ...parents] = withParents("HEAD", cwd);
+	if (
+		head !== group.head_sha ||
+		parents.length !== 2 ||
+		parents[0] !== group.base_sha ||
+		group.base_ref !== "refs/heads/main"
+	)
 		throw new Error(
-			"Cannot select affected checks: missing PR/merge-group base SHA. Full CI requires manual dispatch.",
+			`The checkout is not the merge group in the event: ${JSON.stringify({
+				HEAD: head,
+				parents,
+				head_sha: group.head_sha ?? null,
+				base_sha: group.base_sha ?? null,
+				base_ref: group.base_ref ?? null,
+			})}`,
 		);
-	return execFileSync(
+	return parents[0];
+}
+
+/** The paths this run has to check (null for all of them) and the commit they are compared with. */
+export function changedPaths(eventName, event, cwd = process.cwd(), full = false) {
+	// First, so that a full run cannot skip the merge group checks.
+	let base = eventName === "merge_group" ? mergeGroupBase(event, cwd) : "";
+	if (full && eventName !== "pull_request") return { paths: null, base };
+	if (eventName === "workflow_dispatch" || eventName === "schedule") return { paths: null, base };
+	base ||= event.pull_request?.base?.sha ?? "";
+	if (!/^[a-f0-9]{40}$/.test(base))
+		throw new Error(
+			"Cannot select affected checks: missing pull request base SHA. Full CI requires manual dispatch.",
+		);
+	// On a merge group the base is a parent of HEAD, so this is exactly what the entry adds to it.
+	const paths = execFileSync(
 		"git",
 		["diff", "--no-renames", "--name-only", "-z", `${base}...HEAD`, "--"],
 		{ cwd },
@@ -152,6 +215,7 @@ export function changedPaths(eventName, event, cwd = process.cwd(), full = false
 		.toString()
 		.split("\0")
 		.filter(Boolean);
+	return { paths, base };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -160,16 +224,17 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 	for (const [folder, config] of Object.entries(policy.components))
 		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
 	const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
-	const scope = select(
-		changedPaths(
-			process.env.GITHUB_EVENT_NAME,
-			event,
-			process.cwd(),
-			process.env.CI_FULL === "true",
-		),
-		policy,
-		manifests,
+	const { paths, base } = changedPaths(
+		process.env.GITHUB_EVENT_NAME,
+		event,
+		process.cwd(),
+		process.env.CI_FULL === "true",
 	);
+	if (event.merge_group) {
+		const { head_sha: head, head_ref: ref } = event.merge_group;
+		console.log(`Merge group ${JSON.stringify({ head, base, ref })}`);
+	}
+	const scope = { ...select(paths, policy, manifests), base };
 	if (policy.browserMatrix) {
 		const { browserMatrix } = await import(new URL(policy.browserMatrix, import.meta.url));
 		Object.assign(scope, browserMatrix(String(scope.website), String(scope.app)));

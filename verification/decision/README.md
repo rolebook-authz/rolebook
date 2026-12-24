@@ -133,7 +133,7 @@ reads only `ROLEBOOK_Z3`, never `PATH`, so a Z3 from a package manager is refuse
 | 2 | the proof did not run: `ROLEBOOK_Z3` is missing or relative, or the platform has no pin |
 
 An unrun proof is not a passed one. The **Verify decision algebra** job runs the unit tests and the
-proof on every pull request and full CI run, and the CI Gate requires it to succeed.
+proof on every pull request, merge group and full CI run, and the CI Gate requires it to succeed.
 
 Each file runs twice, with a 30 second limit and at most 1 MiB of output per stream: once with
 the solver checking its own proof steps, once without. Anything but the expected answers fails,

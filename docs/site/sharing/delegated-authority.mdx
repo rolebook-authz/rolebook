@@ -26,6 +26,10 @@ A batch accepts up to 32 updates and 256 expanded authorization tuples. Flat mov
 This is unrelated to the Sharing [delegation ceiling](/docs/sharing/delegation), which bounds what
 a resource manager may hand out to other members.
 
+If Better Auth's Agent Auth plugin already approves your agents and a check before the write is
+enough, see the [Agent Auth recipe](/docs/recipes/better-auth-agent-auth). Its capability grants are
+separate from the grants on this page.
+
 ## Security boundaries
 
 Delegated authority is fail-closed by default and enforces strict boundaries on every request:
@@ -390,3 +394,26 @@ scoped SQL writer, which supports the five write profiles in the table above. Ea
 the authenticated actor in the authenticated tenant, and its request schema is closed, so a body
 naming a tenant, actor, represented-subject claim or receiving audience the operation does not
 declare is refused with `400 INVALID_REQUEST`. See [delegated operations](/docs/http-api#delegated-operations).
+
+## A runnable agent demo
+
+The repository's [`examples/delegated-agent-sqlite`](https://github.com/rolebook-authz/rolebook/tree/main/examples/delegated-agent-sqlite)
+example runs a deterministic seven-step delegated agent workflow on an in-process SQLite file
+(`bun:sqlite`) with no LLM key or external service:
+
+1. Alice issues a 10-minute delegated grant to `agent_editor` for `document:update` on `doc_roadmap`'s `title` field only.
+2. The agent updates `doc_roadmap`'s title inside a managed write transaction and receives a sealed `attemptHandle` and receipt.
+3. Editing an out-of-scope document (`doc_secrets`) with the same grant is refused.
+4. Delegating a broader permission (`document:delete`) onward to a sub-agent is refused.
+5. The document owner revokes Alice's `editor` role while the agent's 10-minute grant is still live; the agent's next write is refused because Rolebook re-checks Alice's live application access inside the write transaction.
+6. Alice regains her `editor` role and explicitly revokes the grant; new agent writes are refused.
+7. Retrying the originally committed edit with its sealed `attemptHandle` after revocation recovers the original receipt (`status = "replayed"`) with no duplicate mutation.
+
+Run it from a checkout:
+
+```sh
+bun install
+bun run build && bun run build:packages
+cd examples/delegated-agent-sqlite
+bun run demo
+```

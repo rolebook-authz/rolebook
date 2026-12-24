@@ -1,12 +1,14 @@
 # Hand-maintained: no generator in this repository writes this file. Edit it directly and keep
 # step conditions in their simplest form.
-# Automatic affected checks run on pull requests; full CI is manual.
+# Automatic affected checks run on pull requests and merge groups; full CI is manual.
 # Leave ROLEBOOK_SQLITE_TEST_PARALLEL unset. Bun 1.4.3 can crash a parallel coverage
 # worker in the native SQLite suites. Keep the workspace shards parallel.
 # Jobs run on GitHub-hosted ubuntu-24.04 by default (or the optional CI_RUNNER repository variable).
 name: CI
 'on':
   pull_request: null
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch: null
   workflow_call:
     inputs:
@@ -22,11 +24,13 @@ jobs:
   affected:
     name: Affected checks
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
       g1: ${{ steps.scope.outputs.g1 }}
       docs: ${{ steps.scope.outputs.docs }}
+      core: ${{ steps.scope.outputs.core }}
       g6: ${{ steps.scope.outputs.g6 }}
       g15: ${{ steps.scope.outputs.g15 }}
       sdk_python: ${{ steps.scope.outputs.sdk_python }}
@@ -38,14 +42,20 @@ jobs:
       experiment_230: ${{ steps.scope.outputs.experiment_230 }}
       postgres: ${{ steps.scope.outputs.postgres }}
       full: ${{ steps.scope.outputs.full }}
-      code: ${{ steps.scope.outputs.code }}
       paths: ${{ steps.scope.outputs.paths }}
       selected: ${{ steps.scope.outputs.selected }}
+      base: ${{ steps.scope.outputs.base }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0
         persist-credentials: false
+    # Before the selection, so that a refused group selects and runs no affected checks.
+    - name: Check the merge queue hold
+      if: ${{ github.event_name == 'merge_group' }}
+      env:
+        HOLD: ${{ vars.MERGE_QUEUE_HOLD }}
+      run: node .github/ci/queue-hold.mjs
     - name: Test and select affected checks
       id: scope
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -56,6 +66,8 @@ jobs:
           const {execFileSync} = require('node:child_process');
           execFileSync(process.execPath, ['--test', '.github/ci/affected.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['--test', '.github/ci/workspace-graph.test.mjs'], {stdio: 'inherit'});
+          execFileSync(process.execPath, ['--test', '.github/ci/gate.test.mjs'], {stdio: 'inherit'});
+          execFileSync(process.execPath, ['--test', '.github/ci/queue-hold.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['.github/ci/affected.mjs'], {stdio: 'inherit'});
   verify-core:
     name: Verify core and packages
@@ -64,7 +76,9 @@ jobs:
     timeout-minutes: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'packages/better-auth') && 90 || 45 }}
     needs:
     - affected
-    if: ${{ needs.affected.outputs.g15 == 'true' }}
+    # core runs the root checks here; g15 verifies the selected workspaces here unless g6 sends them
+    # to the sharded workspace jobs. A pull request can need both.
+    if: ${{ needs.affected.outputs.core == 'true' || needs.affected.outputs.g15 == 'true' }}
     services:
       postgres:
         # 18-alpine pinned by digest (2026-10-26), like the actions above.
@@ -109,7 +123,7 @@ jobs:
         npm install -g --prefix "$prefix" npm@10.9.9
         test "$("${prefix}/bin/npm" --version)" = "10.9.9"
         echo "${prefix}/bin" >> "$GITHUB_PATH"
-      if: ${{ needs.affected.outputs.g6 == 'true' }}
+      if: ${{ needs.affected.outputs.core == 'true' }}
     - name: Lint GitHub Actions workflows
       run: bun run lint:workflows
       if: ${{ needs.affected.outputs.full == 'true' || needs.affected.outputs.g1 == 'true' }}
@@ -143,10 +157,10 @@ jobs:
       if: ${{ needs.affected.outputs.postgres == 'true' && needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' }}
     - name: Verify manifest and lockfile metadata
       run: bun .github/scripts/check-manifest-lock.ts
-      if: ${{ needs.affected.outputs.g6 == 'true' || needs.affected.outputs.g1 == 'true' }}
+      if: ${{ needs.affected.outputs.core == 'true' || needs.affected.outputs.g1 == 'true' }}
     - name: Check formatting and lint
       run: bun run check
-      if: ${{ needs.affected.outputs.g6 == 'true' && needs.affected.outputs.full == 'true' }}
+      if: ${{ needs.affected.outputs.full == 'true' }}
     - name: "Check formatting and lint \xB7 affected 1"
       run: |
         bunx --no-install oxlint --deny-warnings --report-unused-disable-directives --no-error-on-unmatched-pattern $CI_PATHS
@@ -154,40 +168,41 @@ jobs:
       if: ${{ needs.affected.outputs.paths != '' && needs.affected.outputs.full != 'true' }}
     - name: Type-check source
       run: bun run typecheck
-      if: ${{ needs.affected.outputs.g6 == 'true' }}
+      if: ${{ needs.affected.outputs.core == 'true' }}
     - name: Build from a clean output directory
       run: bun run build
-      if: ${{ needs.affected.outputs.g6 == 'true' }}
+      if: ${{ needs.affected.outputs.core == 'true' }}
     - name: Type-check examples and tests against the build
       run: |
         bun run typecheck:examples
         bun run typecheck:tests
-      if: ${{ needs.affected.outputs.g6 == 'true' }}
+      if: ${{ needs.affected.outputs.core == 'true' }}
     - name: Install the hash-checked Node floor
       id: node_floor
       run: |
         floor_node="$(bun .github/scripts/runtime-check-cli.ts install floor)"
         test -x "$floor_node"
         echo "path=${floor_node}" >> "$GITHUB_OUTPUT"
-      if: ${{ needs.affected.outputs.g6 == 'true' }}
-    # Runs the bundled example in local workerd, on the Node binary installed above. g6 is also true
-    # for a PostgreSQL-only selection, which cannot change the example, so the root must be selected.
+      if: ${{ needs.affected.outputs.core == 'true' }}
+    # Runs the bundled example in local workerd, on the Node binary installed above. core is also
+    # true for PostgreSQL-only or unrelated core-only selections, which cannot change the example,
+    # so either the root component or examples/ must be selected.
     - name: Test the Hono Workers example in local workerd
       env:
         FLOOR_NODE: ${{ steps.node_floor.outputs.path }}
       run: |
         "$FLOOR_NODE" --test examples/hono-workers/tests/workerd.node.mjs
-      if: ${{ needs.affected.outputs.g6 == 'true' && contains(fromJSON(needs.affected.outputs.selected), '.') }}
+      if: ${{ needs.affected.outputs.core == 'true' && contains(fromJSON(needs.affected.outputs.selected), '.') || needs.affected.outputs.core == 'true' && contains(format(' {0} ', needs.affected.outputs.paths), ' examples ') }}
     - name: Run core tests and enforce coverage thresholds
       run: bun run test:coverage
-      if: ${{ needs.affected.outputs.g6 == 'true' }}
+      if: ${{ needs.affected.outputs.core == 'true' }}
     - name: Verify selected workspaces
       env:
         SELECTED: ${{ needs.affected.outputs.selected }}
       run: |
         printf '%s\n' "$SELECTED" > "${RUNNER_TEMP}/selected.json"
         ROLEBOOK_SKIP_ROOT_VERIFY=1 bun run workspaces -- verify --selection-file "${RUNNER_TEMP}/selected.json" --json
-      if: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && needs.affected.outputs.selected != '[]' }}
+      if: ${{ needs.affected.outputs.g15 == 'true' && needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && needs.affected.outputs.selected != '[]' }}
     # The @rolebook/react demo runs the real Sharing HTTP handler; these browser flows check keyboard
     # focus, live errors, identity switches and durable unknown outcomes against it. The workspace
     # step above has already built the packages it imports.
@@ -564,6 +579,8 @@ jobs:
       env:
         AFFECTED_RESULT: ${{ needs.affected.result }}
         FULL: ${{ needs.affected.outputs.full }}
+        CORE: ${{ needs.affected.outputs.core }}
+        G1: ${{ needs.affected.outputs.g1 }}
         G6: ${{ needs.affected.outputs.g6 }}
         G15: ${{ needs.affected.outputs.g15 }}
         CORE_RESULT: ${{ needs.verify-core.result }}
@@ -571,6 +588,11 @@ jobs:
         POSTGRES_RESULT: ${{ needs.verify-workspaces-postgres.result }}
         WORKSPACES_RESULT: ${{ needs.verify-workspaces.result }}
         DECISION_SERVICE: ${{ needs.affected.outputs.decision_service }}
+        DOCS: ${{ needs.affected.outputs.docs }}
+        POSTGRES: ${{ needs.affected.outputs.postgres }}
+        SDK_PYTHON: ${{ needs.affected.outputs.sdk_python }}
+        SDK_GO: ${{ needs.affected.outputs.sdk_go }}
+        SDK_RUST: ${{ needs.affected.outputs.sdk_rust }}
         CONTAINER_RESULT: ${{ needs.decision-service-container.result }}
         EXPERIMENT_184: ${{ needs.affected.outputs.experiment_184 }}
         EXPERIMENT_RESULT: ${{ needs.experiment-184.result }}
@@ -581,11 +603,11 @@ jobs:
       run: |
         set -eu
         test "$AFFECTED_RESULT" = success
-        for flag in "$FULL" "$G6" "$G15" "$DECISION_SERVICE" "$EXPERIMENT_184" "$EXPERIMENT_206" "$EXPERIMENT_230"; do
+        for flag in "$FULL" "$CORE" "$G1" "$G6" "$G15" "$DECISION_SERVICE" "$DOCS" "$POSTGRES" "$SDK_PYTHON" "$SDK_GO" "$SDK_RUST" "$EXPERIMENT_184" "$EXPERIMENT_206" "$EXPERIMENT_230"; do
           case "$flag" in
             true|false) ;;
             *)
-              echo "Invalid affected boolean output: full='$FULL' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE' experiment_184='$EXPERIMENT_184' experiment_206='$EXPERIMENT_206' experiment_230='$EXPERIMENT_230'" >&2
+              echo "Invalid affected boolean output: full='$FULL' core='$CORE' g1='$G1' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE' docs='$DOCS' postgres='$POSTGRES' sdk_python='$SDK_PYTHON' sdk_go='$SDK_GO' sdk_rust='$SDK_RUST' experiment_184='$EXPERIMENT_184' experiment_206='$EXPERIMENT_206' experiment_230='$EXPERIMENT_230'" >&2
               exit 1
               ;;
           esac
@@ -619,16 +641,20 @@ jobs:
           test "$CONTAINER_RESULT" = skipped
         fi
         if [ "$G6" = true ]; then
+          test "$CORE" = true
           test "$G15" = true
         fi
-        if [ "$G15" = true ]; then
+        if [ "$CORE" = true ] || [ "$G15" = true ]; then
           test "$CORE_RESULT" = success
-          test "$CONSUMERS_RESULT" = success
         else
           test "$CORE_RESULT" = skipped
+        fi
+        if [ "$G15" = true ]; then
+          test "$CONSUMERS_RESULT" = success
+        else
           test "$CONSUMERS_RESULT" = skipped
         fi
-        if [ "$G6" = true ] && [ "$G15" = true ]; then
+        if [ "$G6" = true ]; then
           test "$POSTGRES_RESULT" = success
           test "$WORKSPACES_RESULT" = success
         else
@@ -695,9 +721,20 @@ jobs:
         echo "GOCACHE=$RUNNER_TEMP/rolebook-go-build" >> "$GITHUB_ENV"
         echo "GOMODCACHE=$RUNNER_TEMP/rolebook-go-modules" >> "$GITHUB_ENV"
     - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      id: go
       with:
         go-version: '1.27.3'
         cache: false
+    # Mostly the race-instrumented standard library, so the key leaves out the SDK sources: Go
+    # hashes those itself. A cache saved by a pull request is visible only to that pull request.
+    - name: Cache Go modules and build output
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ runner.temp }}/rolebook-go-build
+          ${{ runner.temp }}/rolebook-go-modules
+        key: sdk-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('sdks/go/go.*', 'examples/http/go/go.*') }}
+        restore-keys: sdk-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.13.9'
@@ -706,10 +743,12 @@ jobs:
         bun-version: 1.4.3
     - name: Check formatting
       run: test -z "$(gofmt -l sdks/go examples/http/go)"
+    # -count=1: Go does not track the wire fixtures these tests read from outside the module, so a
+    # restored cache could otherwise replay a pass from before a fixture changed.
     - name: Vet, test and build SDK and example
       run: |
         go -C sdks/go vet ./...
-        go -C sdks/go test -race ./...
+        go -C sdks/go test -race -count=1 ./...
         go -C sdks/go build ./...
         go -C examples/http/go vet ./...
         go -C examples/http/go build -o "$RUNNER_TEMP/rolebook-go-example" .
@@ -739,9 +778,31 @@ jobs:
         echo "RUSTUP_HOME=$RUNNER_TEMP/rolebook-rustup" >> "$GITHUB_ENV"
         echo "CARGO_TARGET_DIR=$RUNNER_TEMP/rolebook-rust-target" >> "$GITHUB_ENV"
     - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      id: rust
       with:
         toolchain: '1.96.0'
         components: rustfmt, clippy
+    # Compiled dependencies are most of this job, so the key follows the lockfiles, not the SDK
+    # sources. A cache saved by a pull request is visible only to that pull request.
+    - name: Cache Cargo registry and build output
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ runner.temp }}/rolebook-rust-cargo/registry/index
+          ${{ runner.temp }}/rolebook-rust-cargo/registry/cache
+          ${{ runner.temp }}/rolebook-rust-cargo/git/db
+          ${{ runner.temp }}/rolebook-rust-target
+        key: sdk-rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('sdks/rust/Cargo.lock', 'examples/http/rust/Cargo.lock') }}
+        restore-keys: sdk-rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
+    # Clean only first-party crate outputs so Cargo recompiles them (and their include_str!
+    # fixtures) regardless of restored cache mtimes or runner clock skew, while keeping
+    # compiled third-party dependencies in CARGO_TARGET_DIR.
+    - name: Clean cached first-party Rust artifacts
+      run: |
+        if [ -d "$CARGO_TARGET_DIR" ]; then
+          cargo clean --locked --manifest-path sdks/rust/Cargo.toml -p rolebook
+          cargo clean --locked --manifest-path examples/http/rust/Cargo.toml -p rolebook -p rolebook-axum-example
+        fi
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.13.9'
@@ -775,10 +836,16 @@ jobs:
         cargo build --locked
     - name: Check Axum recipe against the HTTP handler
       run: python sdks/tests/run.py --language rust --recipes
+    - name: Trim ephemeral Cargo outputs before saving cache
+      run: rm -rf "$CARGO_TARGET_DIR/doc" "$CARGO_TARGET_DIR/package"
   docs:
     name: Verify docs
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 20
+    # This job succeeds even when its work is skipped, so the CI Gate also reads these outcomes.
+    outputs:
+      lint: ${{ steps.lint.outcome }}
+      verify: ${{ steps.verify.outcome }}
     steps:
     - working-directory: ${{ github.workspace }}
       name: Verify affected-check selection
@@ -803,6 +870,7 @@ jobs:
     # The verify job's affected lint runs only when a library component is selected. A
     # docs-only change still lints scripts/docs here. A full run covers everything via bun run check.
     - name: Check docs scripts formatting and lint
+      id: lint
       run: |
         bunx --no-install oxlint --deny-warnings --report-unused-disable-directives --no-error-on-unmatched-pattern scripts/docs
         bunx --no-install oxfmt --check --no-error-on-unmatched-pattern scripts/docs
@@ -815,6 +883,7 @@ jobs:
       run: bun run build:packages
       if: ${{ needs.affected.outputs.docs == 'true' }}
     - name: Verify docs MDX, snippets, and entry-point coverage
+      id: verify
       run: |
         bun run check:docs
         bun test scripts/docs/entry-points.test.ts
@@ -832,7 +901,7 @@ jobs:
     needs:
     - affected
     # An experiments-only change cannot affect an installed package.
-    if: ${{ needs.affected.outputs.code == 'true' && needs.affected.outputs.selected != '["experiments"]' }}
+    if: ${{ needs.affected.outputs.g15 == 'true' && needs.affected.outputs.selected != '["experiments"]' }}
     steps:
     - name: Check out source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -862,7 +931,8 @@ jobs:
     timeout-minutes: 10
     needs:
     - affected
-    if: ${{ needs.affected.outputs.g6 == 'true' }}
+    # It runs a Core test and typecheck/ on edited sources, so it follows the root core checks.
+    if: ${{ needs.affected.outputs.core == 'true' }}
     steps:
     - name: Check out source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -884,7 +954,7 @@ jobs:
       contents: read
     needs:
     - affected
-    if: ${{ github.event_name == 'pull_request' }}
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
     steps:
     - name: Check out source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -897,15 +967,16 @@ jobs:
         bun-version: 1.4.3
     - name: Install locked dependencies
       run: bun ci
-    - name: Verify changesets against PR base
+    # On a merge group the base is the entry ahead in the queue, so its changeset does not count here.
+    - name: Verify changesets against the base commit
       env:
-        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      run: bun run changeset:check -- --base "$PR_BASE_SHA"
+        BASE_SHA: ${{ needs.affected.outputs.base }}
+      run: bun run changeset:check -- --base "$BASE_SHA"
   # Decision baselines (tests/rolebook-baseline and the suites the manifest in
   # .github/scripts/rolebook-baseline.ts names) run only on the manual full path that full-ci.yml
-  # calls, never on pull requests, and stay outside the CI Gate. Each suite job writes JSONL
-  # evidence and uploads it even when it fails; baseline-matrix merges whatever arrived, so a missing
-  # job stays unrun. The same `run` and `merge` commands work locally.
+  # calls, never on pull requests or merge groups, and stay outside the CI Gate. Each suite job writes
+  # JSONL evidence and uploads it even when it fails; baseline-matrix merges whatever arrived, so a
+  # missing job stays unrun. The same `run` and `merge` commands work locally.
   baseline-core:
     name: Baseline ${{ matrix.suite }}
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -1074,12 +1145,15 @@ jobs:
         path: ${{ runner.temp }}/baseline-report
         if-no-files-found: error
         retention-days: 30
-  # The solver proof of Core's decision algebra (verification/decision). It runs on every pull request
-  # and full run whatever changed, and the CI Gate requires it to succeed, not to be skipped.
+  # The solver proof of Core's decision algebra (verification/decision). It runs on every pull request,
+  # merge group and full run whatever changed, once the affected checks have been selected, and the CI
+  # Gate requires it to succeed, not to be skipped.
   verify-decision:
     name: Verify decision algebra
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 15
+    needs:
+    - affected
     steps:
     - name: Require a Linux x64 runner with glibc 2.39 or later
       run: |
@@ -1117,11 +1191,14 @@ jobs:
       run: bun test verification/decision/run.test.ts
     - name: Prove the decision algebra
       run: bun verification/decision/run.ts
+  # Every job must have exactly the result .github/ci/gate.mjs expects for the selection: success
+  # when it was selected, skipped when it was not. A new job needs an entry there.
   ci-ok:
     name: CI Gate
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     needs:
     - affected
     - changeset-check
@@ -1143,21 +1220,13 @@ jobs:
     - verify-decision
     if: ${{ always() }}
     steps:
-    - name: Require every upstream CI job to succeed or skip
+    - name: Check out the gate
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        sparse-checkout: .github/ci
+    - name: Require the expected result from every upstream CI job
       env:
-        RESULTS_JSON: ${{ toJSON(needs.*.result) }}
-        DECISION_RESULT: ${{ needs.verify-decision.result }}
-      run: |
-        node -e '
-          const results = JSON.parse(process.env.RESULTS_JSON);
-          const bad = results.filter((r) => r !== "success" && r !== "skipped");
-          if (bad.length > 0) {
-            console.error("Upstream CI jobs did not succeed:", results);
-            process.exit(1);
-          }
-          if (process.env.DECISION_RESULT !== "success") {
-            console.error("verify-decision must succeed, not:", process.env.DECISION_RESULT);
-            process.exit(1);
-          }
-          console.log("All upstream CI jobs succeeded or skipped:", results);
-        '
+        EVENT_NAME: ${{ github.event_name }}
+        NEEDS_JSON: ${{ toJSON(needs) }}
+      run: node .github/ci/gate.mjs

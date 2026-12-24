@@ -1,5 +1,44 @@
 # @rolebook/sharing-postgres
 
+## 1.3.1
+
+### Patch Changes
+
+- Mark the error with which the internal audit reader refuses a database that is confirmed to use another encoding than UTF-8, so that `@rolebook/console-connector` can tell that refusal from any other failure without matching its message. The error and its message are the same as before, and an answer that does not name the database's encoding stays an ordinary, unmarked failure. The SQL adapters keep working with an older `@rolebook/sharing` that has no such mark. This is internal: no public API changes.
+
+  Docs unchanged: the mark is internal, and the UTF-8 requirement at https://rolebook.dev/docs/sharing-postgres/migrations is the same.
+  Skills unchanged: setup and integration steps are identical.
+- Add an index over each Sharing audit table by tenant and time, and register the internal audit reader that `@rolebook/console-connector` uses to read audit history from the application's own database. That reader supports UTF-8 databases only: it refuses a PostgreSQL database with another `server_encoding`, and a UTF-16 SQLite database. Rerun the resource migrations to create the index. On PostgreSQL the new step `<owner>:audit-time-index` creates `<audit>_time_idx` in its own transaction: reads continue, and writes to the audit table are blocked until the build ends (they wait, or fail when their own timeout runs out) unless you create the index first with `CREATE INDEX CONCURRENTLY`. On SQLite the migration run builds `<audit>_time_idx` under its write lock, so other writes may wait, retry, or fail with `SQLITE_BUSY`. The adapters' public API is unchanged.
+
+  Docs changed: https://rolebook.dev/docs/sharing-postgres/migrations and https://rolebook.dev/docs/sharing-sqlite/migrations describe the new index, how it is built and what it blocks meanwhile; the PostgreSQL page also states the reader's UTF-8 requirement.
+  Skills unchanged: setup and integration steps are identical.
+- Set the bounded mutation `transaction_timeout` inside the transaction instead of on the session.
+
+  On PostgreSQL 17 and 18, the executor set `transaction_timeout` on the session before `BEGIN` and restored it after the transaction. Behind a transaction-mode pooler, such as PgBouncer or a Neon pooled endpoint, those statements could run on other server connections. That could leave a short timeout on a connection other clients use, and leave the change without its server-side bound. The bound is now transaction-local and is armed before any application SQL. A longer timeout configured on the role, database or session is replaced for that transaction only, and a shorter one is kept: time already spent in the transaction counts towards it.
+
+  A bounded mutation now also checks its deadline around every statement and before `COMMIT`, so a deadline that passes during setup rolls back before any application SQL. If the configured timeouts are too short for three positive bounds, the transaction is refused, because PostgreSQL reads `0` as no limit.
+
+  After upgrading every instance behind a transaction-mode pooler, make the pooler open new server connections, because a timeout left by an earlier version stays until its connection closes.
+
+  Docs: new "Neon and managed PostgreSQL" page on direct and pooled endpoints, timeouts and unsupported drivers.
+
+  Skills unchanged: No Skill gives guidance on connection poolers, managed PostgreSQL endpoints or timeouts.
+- Fix three places where `createPostgresJsExecutor` lost the microseconds of a timestamp passed as text, because postgres.js sends every `timestamptz` parameter through a JavaScript `Date`. Results with `pg` are unchanged for these three.
+
+  - **Audit history.** Reading the page after an event whose stored time has a sub-millisecond part threw `InvalidPostgresAuditCursorError`. The adapter records events in whole milliseconds, so this affected rows written by other SQL, such as an import using `now()`. Cursors keep their format, so ones already issued work.
+  - **Account expiry.** `readEligibleSubjects` from `createPostgresLocalIdentityProjection` and `createPostgresLocalIdentityAdapter`, called with an `evaluatedAt` that has microseconds, could report an account as eligible at or just after its exact expiry. Rolebook's own reads pass whole milliseconds, so this affected direct calls.
+  - **Cross-tenant moves.** A move now keeps the owner row's creation time to the microsecond instead of dropping its sub-millisecond part.
+
+  The policy store's `listVersions` and `listAudit` now reject a cursor whose time is not in the exact form the store issues, with `PolicyAdministrationError` and code `INVALID_CURSOR`, on every driver. Such a cursor could return an empty page with postgres.js. Cursors the store issued are unaffected.
+
+  Docs: the PostgreSQL API page (`createPostgresPolicyStore`) and the Sharing policy API page (`PolicyStore`) now describe the policy cursor refusal. The three fixes restore behavior already documented: the Sharing API page describes audit history paging, the PostgreSQL API page says the eligibility reader judges expiry at the instant it is given, and the lifecycle page says a move keeps the owner's original creation metadata.
+  Skills unchanged: setup, configuration and the calls an application makes are identical.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/sharing@2.0.2
+  - @rolebook/core@1.2.0
+
 ## 1.3.0
 
 ### Minor Changes

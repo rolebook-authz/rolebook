@@ -7,6 +7,8 @@
 		"owner-handover",
 		"http-authorization",
 		"hono-workers",
-		"orm-coexistence"
+		"orm-coexistence",
+		"better-t-stack",
+		"better-auth-agent-auth"
 	]
 }

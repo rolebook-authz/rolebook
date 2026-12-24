@@ -586,6 +586,50 @@ export function createAttemptCursorSealer(value: unknown): CursorSealer<AttemptS
 	);
 }
 
+/** Everything a sealed agent-run attempt handle is bound to besides its key. */
+export interface AgentRunAttemptCursorScope {
+	readonly tenantId: string;
+	readonly actor: { readonly type: string; readonly id: string };
+	readonly audience: string;
+	readonly runId: string;
+	readonly restoreEpoch: string;
+	readonly invocationId: string;
+}
+
+/**
+ * The delegated attempt format under its own label and a wider scope: 2 + 8,192 x 2 plaintext
+ * bytes, 16,427 sealed bytes, 21,903 base64url characters for every handle.
+ */
+export function createAgentRunAttemptCursorSealer(
+	value: unknown,
+): CursorSealer<AgentRunAttemptCursorScope> {
+	if (value === undefined)
+		throw new TypeError("Agent run attempts require an explicit sealing key");
+	return createCursorSealer<AgentRunAttemptCursorScope>(
+		{
+			...NAMED_QUERY_FORMAT,
+			bound: undefined,
+			units: 8192,
+			maxCursorLength: 22000,
+			validPosition: (position) =>
+				typeof position === "string" && position.length > 0 && position.length <= 8192,
+			label: "rolebook/sharing/agent-run-attempt/v1",
+			scope: ({ tenantId, actor, audience, runId, restoreEpoch, invocationId }) => [
+				tenantId,
+				actor.type,
+				actor.id,
+				audience,
+				runId,
+				restoreEpoch,
+				invocationId,
+			],
+			invalidPosition: "Invalid agent run attempt payload",
+			invalidCursor: "Invalid agent run attempt handle",
+		},
+		captureCursorSecrets(value),
+	);
+}
+
 function deriveCursorKey(secret: Uint8Array, label: string): Buffer {
 	return Buffer.from(hkdfSync("sha256", secret, KEY_SALT, label, KEY_BYTES));
 }

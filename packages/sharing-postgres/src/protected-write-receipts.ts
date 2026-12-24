@@ -67,11 +67,12 @@ export function createPostgresProtectedWriteReceipts(options: { readonly receipt
 			});
 			return Object.freeze({
 				lookup(input: { readonly idempotencyKey: string }): Promise<MutationReceipt | undefined> {
-					// Reject the promise. A synchronous throw breaks callers that use `rejects`.
-					// The check still finishes before `routedOutcomeLookup`, so no SQL starts.
-					if (!validOpaqueId(input?.idempotencyKey) || input.idempotencyKey.includes("\0"))
+					// Capture once so validation and routing inspect the same key, and reject the
+					// promise instead of throwing synchronously for callers that use `rejects`.
+					const key = input?.idempotencyKey;
+					if (!validOpaqueId(key) || key.includes("\0"))
 						return Promise.reject(new TypeError("Invalid receipt idempotency key"));
-					return binding.routedOutcomeLookup(captured, input.idempotencyKey);
+					return binding.routedOutcomeLookup(captured, key);
 				},
 			});
 		},

@@ -224,9 +224,10 @@ section, the plan shows the range npm installs, with `optionalDependencies` taki
 precedence over `dependencies`.
 
 The Sharing peer check is separate. The first releases that accept Sharing 2 are the
-PostgreSQL column above for the four companions, `^1.1.0` for `@rolebook/connector`,
-`@rolebook/sharing-better-auth` and `@rolebook/teams`, and `^1.2.0` for the other packages
-with a Sharing peer, including both database adapters. The check uses the installed
+PostgreSQL column above for the four companions, `^1.1.0` for `@rolebook/connector`
+(the former name of `@rolebook/console-connector`), `@rolebook/sharing-better-auth` and
+`@rolebook/teams`, and `^1.2.0` for the other packages with a Sharing peer, including
+`@rolebook/console-connector` and both database adapters. The check uses the installed
 version when available, otherwise the lowest version of a simple declared range. It
 also checks each range when a package appears in several sections. A range it cannot
 verify counts as potentially requiring Sharing 1.x.
