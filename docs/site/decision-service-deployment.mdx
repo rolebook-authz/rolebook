@@ -187,6 +187,11 @@ support [nested teams](/docs/teams#nested-lineage): the provider reads membershi
 its projected groups, and a deny held by a parent team would be missing. A tenant with a team graph,
 in any state, is therefore `unavailable`, as is one enrolled in a Sharing hierarchy.
 
+To tell, every load also reads three Sharing control tables: `<prefix>_tenant_writer_barrier`,
+`<prefix>_hierarchy_admission` and `<prefix>_group_graph`. The prefix is `rolebook_control` unless
+`hierarchyControl.prefix` sets another. The provider's database role needs `SELECT` on each, or every
+tenant is `unavailable`.
+
 | Source state | Result |
 | --- | --- |
 | Scope missing from `scopeBindings` | `unavailable` |

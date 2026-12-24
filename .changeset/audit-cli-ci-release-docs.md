@@ -3,8 +3,9 @@
 ---
 
 Keep the generated Node server running when a request fails. The `sharing-route.ts` that `rolebook init`
-writes for Express, Fastify and plain Node left errors unhandled, so a client that disconnected during
-its request, or sent a method or URL the web `Request` refuses, could stop the process. The adapter now
+writes for Express, Fastify and plain Node left errors unhandled. On Express and plain Node, a client
+that disconnected during its request, or sent a method or URL the web `Request` refuses, could stop the
+process. On Fastify such a request got no answer. The adapter now
 answers 400 for a request it cannot read and 500 for an unexpected failure, which it logs. It also
 answers 400 for a target that names another host, such as `//other.example/path`, which replaced
 `PUBLIC_ORIGIN` in the same-origin check. It now throws at startup when `PUBLIC_ORIGIN` is not an
