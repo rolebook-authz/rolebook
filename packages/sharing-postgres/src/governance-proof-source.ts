@@ -600,6 +600,31 @@ async function postgresOwnerRows(
 	return refs;
 }
 
+/**
+ * The quoted table a closure reads direct teams from. `undefined` for a name that is not a plain
+ * identifier, for which every closure answers unavailable.
+ */
+export function postgresGovernanceDirectTable(
+	schema: string,
+	group: PostgresGovernanceGroupSource,
+): string | undefined {
+	return quoteIdent(schema, group.directTable);
+}
+
+/** A column's exact text: `::text` keeps the column's collation, the binary `"C"` one replaces it. */
+function exactText(column: string): string {
+	return `(${column}::text) COLLATE "C"`;
+}
+
+/**
+ * The rows whose `column` is `param` exactly. The plain `=` gives the parameter the column's type
+ * and keeps its index usable, but over `citext` or a case-insensitive collation it also matches
+ * another subject or tenant, so the second comparison is of exact text.
+ */
+function exactParamEquals(column: string, param: string): string {
+	return `${column} = ${param} AND ${exactText(column)} = ${param}::text`;
+}
+
 export async function postgresGovernancePrincipalClosure(
 	tx: ParameterizedSqlExecutor,
 	input: {
@@ -630,12 +655,12 @@ export async function postgresGovernancePrincipalClosure(
 			input.group.identityStability,
 		);
 		if (!profile) return "unavailable";
-		const directTable = quoteIdent(input.schema, input.group.directTable);
+		const directTable = postgresGovernanceDirectTable(input.schema, input.group);
 		if (!directTable) return "unavailable";
 		const store = postgresGroupGraphStore(tx, input.group.tables, profile);
 		const admission = await store.readAdmission();
 		const directRows = await tx.query<SqlRow>(
-			`SELECT group_type, group_id FROM ${directTable} WHERE tenant_id = $1 AND subject_type = $2 AND subject_id = $3`,
+			`SELECT ${exactText("group_type")} AS group_type, ${exactText("group_id")} AS group_id FROM ${directTable} WHERE ${exactParamEquals("tenant_id", "$1")} AND ${exactParamEquals("subject_type", "$2")} AND ${exactParamEquals("subject_id", "$3")}`,
 			[input.tenantId, input.subject.type, input.subject.id],
 		);
 		const direct: { type: string; id: string }[] = [];

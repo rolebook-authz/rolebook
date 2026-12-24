@@ -83,6 +83,24 @@ interface GovernanceMembershipPrior {
 }
 ```
 
+The membership a `changeRole` or `revokeMember` request replaces, exactly as it is stored now.
+`membershipId` is [`governanceMembershipWitnessId(target)`](#governancemembershipwitnessid), `role` is
+the stored role label, and `expiresAt` is its expiry in epoch milliseconds, or `null`. A membership
+that changed before the request is applied is not overwritten.
+
+### `governanceMembershipWitnessId`
+
+```ts api="@rolebook/sharing"
+function governanceMembershipWitnessId(subject: {
+  readonly type: string;
+  readonly id: string;
+}): string;
+```
+
+The `membershipId` of a subject's membership, for `GovernanceMembershipPrior`. It is derived from the
+subject alone, so it needs no read. Always build the ID with this function. `request` does not check it:
+a request with another value, such as your own membership row's ID, is filed as `PENDING` and can be
+approved, but `apply` answers `REFUSED`, and you have to file a new request. See the [governed `revokeMember` example](/docs/sharing/commands#governance).
 
 ### `GovernanceCommand`
 
@@ -218,9 +236,17 @@ interface GovernanceAttachment {
   readonly binding: GovernanceBinding;
   readonly gate: GovernanceDirectGate;
   readonly requestTtlMs: number;
-  run<T>(context: TenantContext, work: (session: GovernanceSession) => Promise<GovernanceWork<T>>): Promise<T>;
+  run<T>(
+    context: TenantContext,
+    work: (session: GovernanceSession) => Promise<GovernanceWork<T>>,
+    options?: { readonly readOnly?: boolean },
+  ): Promise<T>;
 }
 ```
+
+`readOnly: true` marks work that never commits, such as `listRequests()`. The PostgreSQL attachment then
+takes no table lock, so a listing does not wait for a team change. The PostgreSQL and SQLite attachments
+throw a `TypeError` if such work asks to commit.
 
 
 ### `GovernanceBinding`

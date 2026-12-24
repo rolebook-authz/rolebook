@@ -49,6 +49,7 @@ import {
 import { createPostgresLocalIdentityProjection } from "../src/local-identity-projection.js";
 import { createPgExecutor } from "../src/pg-executor.js";
 import { createPolicyCatalogRegistrationMigrations } from "../src/policy-catalog.js";
+import { commitWhileWorkWaits } from "./membership-lock-race.js";
 import { postgresTestUrl } from "./postgres-gate.js";
 
 const native = postgresTestUrl ? test : test.skip;
@@ -318,7 +319,12 @@ VALUES ($1, 'user', 'ada', true, 1, $2::text::jsonb, '[]'::jsonb, '{}'::jsonb, N
 				| { readonly held: Signal; readonly release: Promise<void> }
 				| undefined;
 			let pauseDirect: { readonly held: Signal; readonly release: Promise<void> } | undefined;
+			// Off while a test commits a team change between the snapshot and the directory read.
+			let lockTeams = false;
 			const directory = {
+				async lockMembership(input: { readonly executor: typeof executor }) {
+					if (lockTeams) await input.executor.query(`LOCK TABLE ${memberTable} IN SHARE MODE`);
+				},
 				async readDirectTeams(input: {
 					readonly executor: typeof executor;
 					readonly tenantId: string;
@@ -1109,6 +1115,34 @@ VALUES ($1, 'team', $2, true, 1, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, NULL)`,
 					idempotencyKey: "grant-gio",
 				}),
 			).toMatchObject({ ok: true });
+			lockTeams = true;
+			for (const [change, undo] of [
+				[
+					`DELETE FROM ${memberTable} WHERE team_id = 'open' AND user_id = 'cy'`,
+					`INSERT INTO ${memberTable} (tenant_id, team_id, user_id) VALUES ('${TENANT}', 'open', 'cy')`,
+				],
+				[
+					`INSERT INTO ${memberTable} (tenant_id, team_id, user_id) VALUES ('${TENANT}', 'blocker', 'cy')`,
+					`DELETE FROM ${memberTable} WHERE team_id = 'blocker' AND user_id = 'cy'`,
+				],
+			] as const) {
+				const waited = await commitWhileWorkWaits(memberTable, change, () =>
+					sharing.forTenant({ tenantId: TENANT, actor: cy }).execute({
+						kind: "grantRole",
+						resource: PROJECT,
+						subject: { type: "user", id: "iva" },
+						role: "member",
+						idempotencyKey: "grant-iva-waited",
+					}),
+				);
+				if (waited.status === "rejected") throw waited.reason;
+				expect(waited.value).toMatchObject({ ok: false });
+				if (!waited.value.ok)
+					expect(["FORBIDDEN", "NOT_FOUND_OR_DENIED"]).toContain(waited.value.code);
+				expect(await sharingMemberCount("iva")).toBe(0);
+				await run(undo);
+			}
+			lockTeams = false;
 			const racedGrant = await duringIdentityFence(
 				() =>
 					sharing.forTenant({ tenantId: TENANT, actor: cy }).execute({

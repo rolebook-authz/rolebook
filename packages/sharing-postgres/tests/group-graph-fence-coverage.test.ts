@@ -20,6 +20,7 @@ import {
 	fencePostgresGroupLineage,
 	qualifyPostgresGraphPrincipal,
 	qualifyPostgresResolvedPrincipal,
+	lockPostgresGraphMembership,
 	lockPostgresGraphSubjects,
 	postgresGraphHeld,
 	refusePostgresGraphLifecycle,
@@ -157,6 +158,85 @@ function directory() {
 		},
 	};
 }
+
+describe("the membership lock before the snapshot", () => {
+	const contextOf = (groupDirectory: object) =>
+		({
+			options: { groupGraph: { directory: groupDirectory } },
+		}) as unknown as Parameters<typeof lockPostgresGraphMembership>[0];
+
+	test("a query after BEGIN is refused, and SET LOCAL is not", async () => {
+		const database = new PGlite();
+		await database.exec("CREATE TABLE team_member (team_id text NOT NULL)");
+		const executor = pgliteExecutor(database);
+		const context = contextOf({
+			...directory(),
+			async lockMembership(input: { readonly executor: ParameterizedSqlExecutor }) {
+				await input.executor.query("LOCK TABLE team_member IN SHARE MODE");
+			},
+		});
+		const after = (statement: string) =>
+			executor.transaction({ isolationLevel: "serializable" }, async (tx) => {
+				await tx.query(statement);
+				await lockPostgresGraphMembership(context, tx);
+				return (await tx.query("SELECT current_setting('app.tenant_id', true) AS tenant")).rows[0]
+					?.tenant;
+			});
+		await expect(after("SELECT set_config('app.tenant_id', 'acme', true)")).rejects.toMatchObject({
+			code: "CONSISTENCY_UNAVAILABLE",
+			reason: "unsupported_isolation",
+		});
+		expect(await after("SET LOCAL app.tenant_id = 'acme'")).toBe("acme");
+		await database.close();
+	});
+
+	test("a query after BEGIN is refused when only the governance direct table is locked", async () => {
+		const database = new PGlite();
+		await database.exec("CREATE TABLE gov_direct_group (subject_id text NOT NULL)");
+		const executor = pgliteExecutor(database);
+		const context = { options: {} } as unknown as Parameters<typeof lockPostgresGraphMembership>[0];
+		const after = (statement: string) =>
+			executor.transaction({ isolationLevel: "serializable" }, async (tx) => {
+				await tx.query(statement);
+				await lockPostgresGraphMembership(context, tx, "gov_direct_group");
+				return "locked";
+			});
+		await expect(after("SELECT 1")).rejects.toMatchObject({
+			code: "CONSISTENCY_UNAVAILABLE",
+			reason: "unsupported_isolation",
+		});
+		expect(await after("SET LOCAL app.tenant_id = 'acme'")).toBe("locked");
+		await database.close();
+	});
+
+	test("a directory without the lock works, and is reported once", async () => {
+		const statements: string[] = [];
+		const tx = {
+			async query(sql: string) {
+				statements.push(sql);
+				return { rows: [], rowCount: 0 };
+			},
+		} as unknown as ParameterizedSqlExecutor;
+		const original = console.warn;
+		const warnings: unknown[] = [];
+		console.warn = (message: unknown) => {
+			warnings.push(message);
+			throw new Error("a broken console must not fail the write");
+		};
+		try {
+			const context = contextOf(directory());
+			await lockPostgresGraphMembership(context, tx);
+			await lockPostgresGraphMembership(context, tx);
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0]).toContain("lockMembership");
+			await lockPostgresGraphMembership(contextOf(directory()), tx);
+			expect(warnings).toHaveLength(2);
+		} finally {
+			console.warn = original;
+		}
+		expect(statements).toEqual([]);
+	});
+});
 
 describe("postgres group graph fence coverage", () => {
 	test("admission stays flat until a profile and a graph option both exist", async () => {

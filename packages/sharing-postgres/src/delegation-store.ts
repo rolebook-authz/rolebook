@@ -279,6 +279,17 @@ export function createPostgresDecisionEventStore(
 export function createPostgresDelegationStore(
 	options: PostgresDelegationStoreOptions,
 ): PostgresDelegationStore {
+	return createFencedPostgresDelegationStore(options);
+}
+
+/**
+ * Not exported from the package. `beforeCheckSnapshot` runs as the first statements of a delegated
+ * check's transaction, before the relation admission read fixes the SERIALIZABLE snapshot.
+ */
+export function createFencedPostgresDelegationStore(
+	options: PostgresDelegationStoreOptions,
+	beforeCheckSnapshot?: (tx: SerializablePostgresTransaction) => Promise<void>,
+): PostgresDelegationStore {
 	const tables = postgresDelegationTables(options.tablePrefix);
 	const schema = options.schema;
 	// Fails closed at construction: no schema authority means no store.
@@ -303,15 +314,23 @@ export function createPostgresDelegationStore(
 			return fn(tx);
 		});
 	};
+	const checkTransaction = <T>(fn: (tx: SerializablePostgresTransaction) => Promise<T>) => {
+		if (!executor) throw new TypeError("Decision event store requires an executor");
+		return withSerializableRetry(executor, async (tx) => {
+			await beforeCheckSnapshot?.(tx);
+			await admitted(tx);
+			return fn(tx);
+		});
+	};
 	const evidence = eventPersistence(options);
 	const decisionEvents = evidence.store(transaction);
 	const store: PostgresDelegationStore = {
 		tables,
 		decisionEvents,
-		checkDelegatedWithTelemetry: delegatedCheckWithTelemetry(transaction, (tx) =>
+		checkDelegatedWithTelemetry: delegatedCheckWithTelemetry(checkTransaction, (tx) =>
 			store.grantSession(tx),
 		),
-		checkDelegatedStrict: strictDelegatedCheck(transaction, (tx) => store.grantSession(tx)),
+		checkDelegatedStrict: strictDelegatedCheck(checkTransaction, (tx) => store.grantSession(tx)),
 		schema,
 
 		/** Grant persistence bound to one registered SERIALIZABLE transaction. */

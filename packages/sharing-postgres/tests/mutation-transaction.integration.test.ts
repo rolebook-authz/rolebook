@@ -10,6 +10,7 @@ import {
 	provenServerVersion,
 } from "../src/pg-executor.js";
 import type { PostgresAdapterContext } from "../src/statements.js";
+import { commitWhileWorkWaits } from "./membership-lock-race.js";
 import { postgresTestUrl } from "./postgres-gate.js";
 
 const suite = postgresTestUrl ? describe : describe.skip;
@@ -87,6 +88,19 @@ suite("bounded mutation transactions on a real PostgreSQL server", () => {
 			(await executor.query(`SELECT id FROM ${schema}.effects ORDER BY id`)).rows.map((r) => r.id),
 		).toEqual(["committed"]);
 		if (provenServerVersion(version)) expect(await sessionTimeout()).toBe("0");
+	});
+
+	test("a table locked first in a bounded transaction is read as of the lock, not of BEGIN", async () => {
+		const table = `${schema}.team_member`;
+		await executor.query(`CREATE TABLE ${table} (user_id text PRIMARY KEY)`);
+		await executor.query(`INSERT INTO ${table} VALUES ('bob')`);
+		const read = await commitWhileWorkWaits(table, `DELETE FROM ${table}`, async () =>
+			openPgBoundedMutationTransaction(executor, budget(5_000), async (tx) => {
+				await tx.query(`LOCK TABLE ${table} IN SHARE MODE`);
+				return (await tx.query(`SELECT user_id FROM ${table}`)).rows;
+			}),
+		);
+		expect(read).toEqual({ status: "fulfilled", value: [] });
 	});
 
 	test("the server's own transaction_timeout ends a transaction whose statements are each short", async () => {

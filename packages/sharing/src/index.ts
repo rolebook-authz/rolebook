@@ -201,6 +201,7 @@ export {
 	GOVERNANCE_PUBLIC_STATUSES,
 	MAX_GOVERNANCE_REQUEST_PAGE,
 } from "./governance.js";
+export { governanceMembershipWitnessId } from "./governance-rehydrate.js";
 export { GOVERNANCE_REQUEST_CURSOR_TTL_MS } from "./cursors.js";
 export type {
 	SharingCommandPreviewResult,

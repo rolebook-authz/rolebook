@@ -27,6 +27,7 @@ import {
 	comparePostgresGroupLineage,
 	confirmAfterGraphCorruption,
 	isGraphFact,
+	lockPostgresGraphMembership,
 	lockPostgresGraphSubjects,
 } from "./group-graph-fence.js";
 import { runEnrolledPostgresMutation } from "./hierarchy-mutations.js";
@@ -777,6 +778,7 @@ export async function enteredMutation(
 		transaction: ParameterizedSqlExecutor,
 		hooked?: HookedTransaction,
 	): Promise<HierarchyEnteredMutation> => {
+		await lockPostgresGraphMembership(context, transaction);
 		const route = await classifyWriterTenant(context, transaction, input.tenantId);
 		if (closedKey) throw new RouteOutcome(CLOSED_MUTATION);
 		// Proved flat: the routing answer needs nothing this transaction wrote. Roll it back so
@@ -857,6 +859,10 @@ async function applyEnrolledPostgresGovernedEffect(
 	return effect.result();
 }
 
+/**
+ * One governed effect inside the governance transaction, which locked the team membership before
+ * its first read (`lockPostgresGraphMembership`).
+ */
 export async function applyPostgresGovernedEffect(
 	context: PostgresAdapterContext,
 	transaction: ParameterizedSqlExecutor,
@@ -922,6 +928,7 @@ export async function applyMutation(
 		return { status: "not_found" };
 	}
 	const write = async (transaction: ParameterizedSqlExecutor, hooked?: HookedTransaction) => {
+		await lockPostgresGraphMembership(context, transaction);
 		if (options.beforeMutationSnapshot) {
 			await options.beforeMutationSnapshot({
 				executor: transaction,

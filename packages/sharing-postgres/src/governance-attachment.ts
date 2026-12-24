@@ -115,6 +115,7 @@ import {
 	postgresGovernanceTableNames,
 } from "./governance-migrations.js";
 import {
+	postgresGovernanceDirectTable,
 	postgresGovernanceIdentityScan,
 	postgresGovernanceMemberScan,
 	postgresGovernanceOwnerScan,
@@ -130,6 +131,7 @@ import {
 	type PostgresGovernanceRequestState,
 	type PostgresGovernanceStoreSession,
 } from "./governance-store.js";
+import { lockPostgresGraphMembership } from "./group-graph-fence.js";
 import {
 	requirePostgresProtectedWriteProof,
 	postgresInheritedTargetRead,
@@ -550,6 +552,19 @@ export function createPostgresGovernanceAttachment(
 		NonNullable<ReturnType<typeof transactionGovernanceAccess>>
 	>();
 
+	/**
+	 * The static role map of every other resource type on this binding, so the live policy compiles
+	 * the tenant's custom roles for those types too: a projection reads their memberships as well.
+	 */
+	function staticMemberRoles(): Map<string, Readonly<Record<string, string>>> {
+		const profiles = postgresGovernanceSourceProfiles(binding, options.sharing.resourceType);
+		return new Map(
+			profiles === "unavailable"
+				? []
+				: profiles.map((profile) => [profile.resourceType, profile.memberRoles]),
+		);
+	}
+
 	async function checkedGovernancePolicy(
 		tx: SerializablePostgresTransaction,
 		tenantId: string,
@@ -567,6 +582,7 @@ export function createPostgresGovernanceAttachment(
 			const checked = governanceLivePolicy(
 				await policyAuthority.readInTransaction(tx, tenantId),
 				options.sharing,
+				staticMemberRoles(),
 			);
 			const access = admittedAccess.get(tx);
 			if (!access || checked === "unavailable" || checked.source !== "live") return checked;
@@ -1296,6 +1312,8 @@ WHERE tenant_id = $1 AND resource_id = $2 ORDER BY subject_type, subject_id LIMI
 		const answer = await ruledFor(tx, tenantId, resourceId, command);
 		if (answer.kind === "unavailable") return "unavailable";
 		const memberRoles = answer.checked.memberRoles;
+		const otherMemberRoles =
+			answer.checked.source === "live" ? answer.checked.otherMemberRoles : undefined;
 		const document =
 			answer.checked.source === "live" ? answer.checked.document : answer.checked.policy;
 		let evaluatedAt: string | undefined;
@@ -1451,7 +1469,10 @@ WHERE tenant_id = $1 AND resource_id = $2 ORDER BY subject_type, subject_id LIMI
 							return {
 								...profile,
 								ownershipRole: resource?.ownershipRole ?? profile.ownershipRole,
-								memberRoles: resource?.memberRoles ?? profile.memberRoles,
+								memberRoles:
+									resource?.memberRoles ??
+									otherMemberRoles?.get(profile.resourceType) ??
+									profile.memberRoles,
 							};
 						}),
 					}
@@ -1632,7 +1653,11 @@ WHERE tenant_id = $1 AND resource_id = $2 ORDER BY subject_type, subject_id`,
 				const roles = governanceBoundPolicyRoles(
 					answer.checked.memberRoles,
 					options.sharing.ownershipRole,
-					{ command, sharingRoles: sharingRoles ?? [] },
+					{
+						command,
+						sharingRoles: sharingRoles ?? [],
+						...(fieldSharingRoles ? { fieldSharingRoles } : {}),
+					},
 				);
 				if (roles === "unavailable") return "unavailable";
 				const fieldRoles = governanceBoundPolicyRoles(
@@ -2150,6 +2175,7 @@ WHERE ${context.tenantColumn} = $1 AND ${context.idColumn} = $2 FOR UPDATE`,
 		async run<T>(
 			tenant: TenantContext,
 			work: (session: GovernanceSession) => Promise<GovernanceWork<T>>,
+			{ readOnly = false }: { readonly readOnly?: boolean } = {},
 		): Promise<T> {
 			const planned: LockHold[] = [];
 			const plans = new Map<string, GovernanceProjectionPlan>();
@@ -2168,6 +2194,15 @@ WHERE ${context.tenantColumn} = $1 AND ${context.idColumn} = $2 FOR UPDATE`,
 						// The session classifies on the adapter bound to this attachment for its type; without
 						// one the tenant cannot be classified, so nothing governance-side runs.
 						if (!context) throw new HierarchyUnavailableError("profile_unbound");
+						// First: every statement below reads, and the first read takes the snapshot. A run that
+						// cannot commit decides nothing, so it does not wait for team changes.
+						if (!readOnly)
+							await lockPostgresGraphMembership(
+								context,
+								tx,
+								options.groupGraph &&
+									postgresGovernanceDirectTable(options.schema, options.groupGraph),
+							);
 						const enrolled = await governanceRoutePrefix(context, tx, tenant.tenantId);
 						const ownershipTransferRefused =
 							enrolled && (await admitGovernanceRuntime(tx, tenant.tenantId, context));
@@ -2200,6 +2235,7 @@ WHERE ${context.tenantColumn} = $1 AND ${context.idColumn} = $2 FOR UPDATE`,
 						);
 						const finished = await work({ ...session, ownershipTransferRefused });
 						if (!finished.commit) throw new GovernanceRollback(finished.result);
+						if (readOnly) throw new TypeError("A read-only governance run cannot commit");
 						return finished.result;
 					}),
 				);
