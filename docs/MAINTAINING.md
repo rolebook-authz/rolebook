@@ -83,6 +83,7 @@ bun run build
 bun run typecheck:examples
 bun run typecheck:tests
 bun .github/scripts/runtime-check-cli.ts install floor
+"$(bun .github/scripts/runtime-check-cli.ts install floor)" --test examples/hono-workers/tests/workerd.node.mjs
 bun test tests/v4-*.test.ts
 bun run test:coverage
 bun run verify:workspaces
@@ -103,6 +104,10 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   into `~/.cache/rolebook-node/24.0.0` once and prints its path. Without that cache, two tests in
   `tests/v4-runtimes.test.ts` skip (unless `ROLEBOOK_FETCH_NODE=1`), and `bun run test:coverage`
   then fails its 100% per-file gate on `.github/scripts/runtime-check.ts`.
+- `examples/hono-workers/tests/workerd.node.mjs` runs the Hono Workers example in local `workerd`
+  through the pinned Wrangler. It needs `dist/`, the repository root as the working directory, and Node:
+  Wrangler's test harness cannot send requests under Bun. The example belongs to the root package and
+  has no manifest of its own. It uses no Cloudflare account, and nothing deploys it.
 - `bun run test:coverage` refuses any Bun other than 1.4.3, because another Bun counts lines
   differently.
 - PostgreSQL contract tests skip unless `ROLEBOOK_POSTGRES_TEST_URL` is set. CI sets it, and sets

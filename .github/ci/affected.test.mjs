@@ -791,6 +791,81 @@ test("the ROLEBOOK-230 experiment runs on PostgreSQL for every file its patch to
 	assert.match(gate, /\n {4}- experiment-230\n/);
 });
 
+test("the Hono Workers example runs in workerd for example, Core and full changes only", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	// The step's condition in ci.yml, which runs inside a job that needs core or g15.
+	const runs = (paths) => {
+		const scope = select(paths, policy, manifests);
+		return (
+			(scope.core || scope.g15) &&
+			scope.core &&
+			(scope.selected.includes(".") || scope.paths.split(" ").includes("examples"))
+		);
+	};
+	for (const path of [
+		"examples/hono-workers/src/app.ts",
+		"examples/hono-workers/src/index.ts",
+		"examples/hono-workers/wrangler.jsonc",
+		"examples/hono-workers/tests/workerd.node.mjs",
+		"src/authorizer.ts",
+		"src/middleware/hono.ts",
+		"package.json",
+		"bun.lock",
+		".github/workflows/ci.yml",
+	])
+		assert.equal(runs([path]), true, path);
+	assert.equal(
+		runs(["packages/sharing-postgres/src/index.ts", "examples/hono-workers/src/app.ts"]),
+		true,
+		"PostgreSQL plus example change",
+	);
+	assert.equal(runs(null), true, "manual full run");
+	for (const path of [
+		"docs/site/recipes/hono-workers.mdx",
+		"docs/RUNTIME_SUPPORT.md",
+		"README.md",
+		"packages/react/src/index.ts",
+		"packages/query-postgres/src/index.ts",
+		"examples/sharing-hono-sqlite/src/app.ts",
+		"examples/http/python/main.py",
+		"sdks/go/client.go",
+		"tests/v4-a.test.ts",
+	])
+		assert.equal(runs([path]), false, path);
+	// core and g6 alone are not enough: a sharing-postgres change sets both without selecting the root or examples.
+	const postgres = select(["packages/sharing-postgres/src/index.ts"], policy, manifests);
+	assert.equal(postgres.core, true);
+	assert.equal(postgres.g6, true);
+	assert.equal(runs(["packages/sharing-postgres/src/index.ts"]), false);
+
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	const job = workflow.slice(
+		workflow.indexOf("\n  verify-core:\n"),
+		workflow.indexOf("\n  verify-consumers:\n"),
+	);
+	const at = (text) => {
+		const index = job.indexOf(text);
+		assert.notEqual(index, -1, text);
+		return index;
+	};
+	const step = at("- name: Test the Hono Workers example in local workerd\n");
+	assert.ok(at("- name: Build from a clean output directory\n") < step, "Core is built first");
+	assert.ok(at("\n      id: node_floor\n") < step, "the Node floor is installed first");
+	const text = job.slice(step, job.indexOf("\n    - name: ", step));
+	assert.match(text, /\n {8}FLOOR_NODE: \$\{\{ steps\.node_floor\.outputs\.path \}\}\n/);
+	assert.match(
+		text,
+		/\n {8}"\$FLOOR_NODE" --test examples\/hono-workers\/tests\/workerd\.node\.mjs\n/,
+	);
+	assert.match(
+		text,
+		/\n {6}if: \$\{\{ needs\.affected\.outputs\.core == 'true' && contains\(fromJSON\(needs\.affected\.outputs\.selected\), '\.'\) \|\| needs\.affected\.outputs\.core == 'true' && contains\(format\(' \{0\} ', needs\.affected\.outputs\.paths\), ' examples '\) \}\}(\n|$)/,
+	);
+});
+
 test("decision-service image, probe and conformance corpus changes select the container check", () => {
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
 	const manifests = {};
@@ -871,6 +946,9 @@ function holds(expression, scope) {
 			text,
 		);
 		if (contains) return JSON.parse(output("selected")).includes(contains[1]);
+		const containsPath =
+			/^contains\(format\(' \{0\} ', needs\.affected\.outputs\.paths\), ' ([^']+) '\)$/.exec(text);
+		if (containsPath) return ` ${output("paths")} `.includes(` ${containsPath[1]} `);
 		const literal = /^'([^']*)'$/.exec(text);
 		if (literal) return literal[1] !== "";
 		throw new Error(`Unsupported condition: ${text}`);

@@ -1,7 +1,8 @@
 # Runtime support
 
 `engines.node` is `>=24`. The checked floor is Node 24.0.0. Manual full CI also runs Node
-24.22.2. Bun checks use the pinned Bun 1.4.3. Deno and Cloudflare Workers are not claimed.
+24.22.2. Bun checks use the pinned Bun 1.4.3. Deno and deployed Cloudflare Workers are not claimed;
+[local `workerd`](#local-workerd) has one tested example.
 
 `bun run verify:runtimes -- --node-bin <absolute-node> --channel floor|current` packs the selected
 packages, installs those tarballs, and runs plain `.mjs` fixtures. It does not use a TypeScript
@@ -51,3 +52,15 @@ Evidence below is what that command actually runs for the default selection.
 | `@rolebook/better-auth` `.`, `./postgres`, `./sqlite`, `./client`, `./react` | Executed on Node from the packed tarballs (`better-auth.mjs`) with exactly pinned `better-auth` 1.7.14, `nanostores` 1.5.2 and `react`/`react-dom` 19.3.1 (`externalDependencies`); the application-supplied peers `@rolebook/sharing`, `@rolebook/sharing-postgres`, `@rolebook/client` and `@rolebook/react` are installed as tarballs. The fixture builds a PostgreSQL kit through `createPostgresBetterAuthSharing()` (`./postgres`) over a pool that fails on contact, checks that `createSqliteBetterAuthSharing()` (`./sqlite`) refuses PostgreSQL storage, registers `rolebook(kit)` in a real Better Auth with the organization plugin, initializes it, refuses a foreign kit, compiles the migration plan, answers unauthenticated `GET /rolebook/scope` and `POST /rolebook/v1/sharing.authorize` with 401, refuses `getRolebook(auth).forRequest` without a session, reads the scope through `rolebookClient()` and Better Auth's configured fetch (`signed_out`), runs `createScopeController` to its terminal state, and server-renders `RolebookSharingProvider` as its fallback with zero scope reads — all with zero database contacts. The five resolved entries must be inside the consumer's `node_modules`. Browser bundles of `./client` and `./react` must carry no `node:`/`bun:` import, no Sharing, server, plugin-endpoint or Better Auth code; they are bundled from a byte-identical copy of the installed `dist` in a neutral directory because the bundler writes module paths, which contain this package's name, as comments. SQLite (`bun:sqlite`, the `bun-query` worker) and real PostgreSQL are not executed here; the package's own tests cover them on Bun. |
 
 A browser bundle is not a claim that the package runs in Deno or Workers.
+
+## Local workerd
+
+`examples/hono-workers/tests/workerd.node.mjs` is separate from `verify:runtimes`. It bundles
+[`examples/hono-workers`](../examples/hono-workers/README.md) with the pinned Wrangler 4.176.2 and sends
+it requests in the `workerd` that Wrangler installs, with compatibility date 2026-12-01 and no
+compatibility flags. The bundle uses the repository's built `dist/`, not a packed tarball, and Hono
+4.13.23. CI runs it on the Node floor whenever the root package or examples are selected.
+
+It shows that `@rolebook/core` `.` and `./middleware/hono` load there and that the example's
+allowed, 400, 401, 403 and 404 responses are as documented. It covers nothing else: not the deployed
+Workers platform, D1 or any other binding, another compatibility date, or any other Rolebook package.

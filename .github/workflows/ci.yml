@@ -178,8 +178,21 @@ jobs:
         bun run typecheck:tests
       if: ${{ needs.affected.outputs.core == 'true' }}
     - name: Install the hash-checked Node floor
-      run: bun .github/scripts/runtime-check-cli.ts install floor
+      id: node_floor
+      run: |
+        floor_node="$(bun .github/scripts/runtime-check-cli.ts install floor)"
+        test -x "$floor_node"
+        echo "path=${floor_node}" >> "$GITHUB_OUTPUT"
       if: ${{ needs.affected.outputs.core == 'true' }}
+    # Runs the bundled example in local workerd, on the Node binary installed above. core is also
+    # true for PostgreSQL-only or unrelated core-only selections, which cannot change the example,
+    # so either the root component or examples/ must be selected.
+    - name: Test the Hono Workers example in local workerd
+      env:
+        FLOOR_NODE: ${{ steps.node_floor.outputs.path }}
+      run: |
+        "$FLOOR_NODE" --test examples/hono-workers/tests/workerd.node.mjs
+      if: ${{ needs.affected.outputs.core == 'true' && contains(fromJSON(needs.affected.outputs.selected), '.') || needs.affected.outputs.core == 'true' && contains(format(' {0} ', needs.affected.outputs.paths), ' examples ') }}
     - name: Run core tests and enforce coverage thresholds
       run: bun run test:coverage
       if: ${{ needs.affected.outputs.core == 'true' }}
