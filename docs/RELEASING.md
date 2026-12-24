@@ -109,10 +109,10 @@ may land until the promotion ends. The repository variable `MERGE_QUEUE_HOLD` pr
 | `all` | Nothing may. |
 | `record:<base>:<head>` | Only the commit `<head>`, directly on `<base>`, may. |
 
-One named release owner sets and clears the variable. The command reads it and never changes it. The
+Only the person running the release sets and clears the variable. The command reads it and never changes it. The
 hold prevents accidents. Anyone with write access can change it, so it is not a security boundary.
 
-1. Name the release owner. Record the candidate, the start time and how to reach the owner. Stop
+1. Agree who runs the release. Record the candidate, the start time and a contact. Stop
    other merges and rule changes in the source, skills and website repositories.
 2. Run `gh variable set MERGE_QUEUE_HOLD --body all -R rolebook-authz/rolebook` and disable auto-merge
    on every pull request that has it.
@@ -158,7 +158,7 @@ These fine-grained token permissions are **expected** to be enough. They have no
 broader token that works does not show which ones are needed.
 
 - Source repository: Contents, Pull requests, Merge queues and Actions, read and write. Variables,
-  read. The release owner also needs Variables, write.
+  read. The person running the release also needs Variables, write.
 - Skills and website repositories: Contents and Pull requests, read and write. Commit statuses, read,
   on the website.
 
@@ -531,7 +531,7 @@ patch, the plan, and the digests without publishing.
 
 ### One-time deprecation notice exception for `@rolebook/sharing-sqlite` 2.0.0
 
-On 19 December 2026, the release owner approved removing two call forms in 2.0.0
+The removal of two call forms in 2.0.0 was approved on 19 December 2026
 without the usual minor release of advance deprecation notice. The exception covers only
 the forms that accept an existing connection or client.
 
@@ -545,31 +545,6 @@ including access revocations. The [migration guide](site/sharing-sqlite/index.md
 explains how to give Rolebook its own connection and reconcile existing access.
 
 The major-version requirement and all other release rules still apply. Publication
-requires separate approval.
-
-### Security fix exception for the December 2026 audit release
-
-On 24 December 2026, the release owner approved shipping the security fixes below without a major
-version, although each can change results or need a database privilege on upgrade.
-
-- `@rolebook/decision-service` 1.0.2. The Sharing authority providers answer `unavailable` for a
-  tenant with a team graph and need `SELECT` on `<prefix>_group_graph`
-  (`rolebook_control_group_graph` by default). The listener refuses pipelined requests past a
-  quarter of `maxInFlight` (between 2 and 8) on one connection and closes that connection, and
-  closes a connection whose client does not read an answer within `requestDeadlineMs`. TLS files
-  named in the environment keep the configuration module's `ca` and client-certificate requirement,
-  and requiring certificates without a CA from either place is a startup error.
-- `@rolebook/sharing-sqlite` 2.0.3, `@rolebook/sharing-postgres` 1.4.0 and `@rolebook/teams` 1.3.0.
-  Tenant, team and subject IDs are compared as exact text on `citext`, case-insensitive collations
-  and SQLite `COLLATE NOCASE`, so a row stored in another case no longer matches. On PostgreSQL,
-  nested teams and governance attachments with a `groupGraph` need a table-level lock privilege on
-  the team membership table and on the governance direct table, and refuse executor wrappers that
-  run a query after `BEGIN`.
-
-A major version would keep these fixes from applications on the current release lines. The release
-notes list what to check before upgrading.
-
-The exception covers only these changes. All other release rules still apply. Publication
 requires separate approval.
 
 ## Verify release content

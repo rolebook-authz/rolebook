@@ -182,7 +182,7 @@ class Rehearsal {
 	required = ["Affected checks", "CI Gate"];
 	rulePages?: unknown;
 	holdValue: string | undefined;
-	// Authorizes the record as soon as its pull request exists, like a prompt release owner.
+	// Authorizes the record as soon as its pull request exists, like a person who acts promptly.
 	authorize = true;
 	entry: QueueEntry | null = null;
 	others: string[] = [];
