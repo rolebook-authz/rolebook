@@ -7,8 +7,8 @@ This checkout contains the SDK; it is not yet a published module release. Go 1.2
 required (`go 1.23.0` in `go.mod`). Tested in CI on Go 1.27.3; the declared floor 1.23 is not
 exercised in CI.
 
-The package name is `rolebook`. Its module path retains `rolebook` because the private GitHub
-repository has not been renamed. Use that exact path with the `rolebook` import name below.
+The package name is `rolebook`, and its module path is
+`github.com/rolebook-authz/rolebook/sdks/go`.
 
 To use this checkout from another Go module, add a local replacement:
 

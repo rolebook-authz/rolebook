@@ -113,13 +113,15 @@ their original closed schemas and never carry the flag on direct rows. A server 
 The direct operations drop other body keys, except for `sharing.explain`, which refuses them (see
 [Inspection](/docs/http-api/http#inspection)). The delegated operations reject unknown keys throughout
 their request schemas. `sharing.execute` and `sharing.executeIfUnchanged`
-revive RFC 3339 `expiresAt` and `membershipExpiresAt` values back into `Date`s and forward every
-other command value unchanged. `sharing.executeIfUnchanged` applies the command only while the
+revive RFC 3339 `expiresAt` and `membershipExpiresAt` values back into `Date`s and forward the
+other declared command values unchanged. A command may carry only the fields its schema declares. Any
+other field, such as `actor` or a misspelled `expires_at`, answers 400 `INVALID_REQUEST` with its path
+in `issues`, so a restriction is never dropped and the broader command applied. `sharing.executeIfUnchanged` applies the command only while the
 resource's sharing revision is still `expectedSharingRevision`, checked in the same commit, and
 answers `SHARING_REVISION_CHANGED` otherwise. A server without it, and a newer server whose
 sharing runtime does not declare `conditionalExecution`, answer 404 and apply nothing (see [Conditional commands](/docs/http-api/http#conditional-commands)). The OpenAPI schemas describe
-valid input, but the server does not enforce them: it forwards values to the sharing module, which answers
-most malformed values with a domain code.
+valid input. Apart from the field names of a command, the server does not enforce them: it forwards values
+to the sharing module, which answers most malformed values with a domain code.
 
 Pass the revision from `permissions` or `describeAccess` to Python's
 `execute_if_unchanged(command, revision)`, Go's `ExecuteIfUnchanged(ctx, command, revision)`,
@@ -144,7 +146,7 @@ failures with fixed bodies at 400, 404, 429, and 503, listed under
 
 | Status | Code | When |
 | --- | --- | --- |
-| 400 | `INVALID_REQUEST` | The body is not UTF-8, not strict JSON (a duplicate object key, nesting deeper than 64), or not a JSON object; or a command's `expectedSharingRevision` is misplaced (on `sharing.execute`, or inside the command) or missing (on `sharing.executeIfUnchanged`). |
+| 400 | `INVALID_REQUEST` | The body is not UTF-8, not strict JSON (a duplicate object key, nesting deeper than 64), or not a JSON object; a command has a field its schema does not declare; or a command's `expectedSharingRevision` is misplaced (on `sharing.execute`, or inside the command) or missing (on `sharing.executeIfUnchanged`). |
 | 400 | `INVALID_CURSOR` | A listing or audit cursor does not open. |
 | 400 | `INVALID_LIMIT`, `UNKNOWN_RESOURCE_TYPE`, `UNKNOWN_ACTION`, `TOO_MANY_ASSIGNMENTS` | A listing request cannot be answered. |
 | 400 | `INVALID_LIMIT`, `UNKNOWN_RESOURCE_TYPE` | An audit request cannot be answered. |

@@ -56,10 +56,10 @@ For [resource sharing](/docs/sharing), install the Sharing module, a storage ada
 identity integration that fits your app. For PostgreSQL, start with this combination.
 
 ```sh
-npm install @rolebook/core@1 @rolebook/sharing@2 @rolebook/sharing-postgres@1.2
+npm install @rolebook/core@1 @rolebook/sharing@2 @rolebook/sharing-postgres@1
 ```
 
-- **Better Auth serves the endpoints.** Add `@rolebook/better-auth@1.2` and choose the
+- **Better Auth serves the endpoints.** Add `@rolebook/better-auth@1` and choose the
   [Kysely, Drizzle or Prisma setup](/docs/better-auth). For session checks alone, use
   `@rolebook/better-auth/core` with Core and Better Auth. You can skip the Sharing packages.
 - **Your app serves the endpoints.** Use the [Better Auth identity adapter](/docs/sharing-better-auth)

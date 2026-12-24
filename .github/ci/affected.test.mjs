@@ -441,6 +441,133 @@ test("docs-only changes select scripts/docs lint paths without the library lint 
 	assert.match(docsJob, /oxfmt --check[^\n]* scripts\/docs\n/);
 });
 
+test("a docs page selects the tests that read it", () => {
+	const root = new URL("../../", import.meta.url);
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest)
+			manifests[folder] = JSON.parse(readFileSync(new URL(config.manifest, root), "utf8"));
+	// The docs job also runs the tests in tests/ that read pages, each a whole file or by name.
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	const docsJob = workflow.slice(
+		workflow.indexOf("\n  docs:\n"),
+		workflow.indexOf("\n  runtimes:\n"),
+	);
+	const docsTests = new Map(
+		[...docsJob.matchAll(/^ *bun test (.+?)(?: -t "(.+)")?$/gm)].flatMap(([, files, name]) =>
+			files.split(" ").map((file) => [file, name]),
+		),
+	);
+	const covers = (page, reader, name) => {
+		const scope = select([page], policy, manifests);
+		// The root core job runs every file in tests/.
+		if (reader.startsWith("tests/"))
+			return (
+				scope.core ||
+				(scope.docs && docsTests.has(reader) && [undefined, name].includes(docsTests.get(reader)))
+			);
+		return scope.selected.some((folder) => reader.startsWith(`${folder}/`));
+	};
+	const tests = execFileSync(
+		"git",
+		["ls-files", "tests", "packages", "scripts", "skills", "examples", "experiments"],
+		{ cwd: fileURLToPath(root), encoding: "utf8" },
+	)
+		.split("\n")
+		.filter((path) => /\.test\.tsx?$/.test(path) && existsSync(new URL(path, root)));
+	const reads = tests.flatMap((reader) =>
+		[
+			...readFileSync(new URL(reader, root), "utf8")
+				.replace(/^\s*(\/\/|\*|\/\*).*$/gm, "")
+				.matchAll(/["'`](?:\.\.\/)*(docs\/[\w./-]+\.mdx?)["'`]/g),
+		]
+			.map((match) => match[1])
+			.filter((page) => existsSync(new URL(page, root)))
+			// This test only classifies the path. It does not read the page.
+			.filter(
+				(page) => page !== "docs/RELEASING.md" || reader !== "tests/v4-changeset-check.test.ts",
+			)
+			.map((page) => ({ page, reader })),
+	);
+	for (const expected of [
+		["docs/site/recipes/independent-groups.mdx", "packages/sharing-postgres/"],
+		["docs/site/cli.mdx", "packages/cli/"],
+		["docs/site/recipes/http-authorization.mdx", "tests/"],
+	])
+		assert.ok(
+			reads.some(({ page, reader }) => page === expected[0] && reader.startsWith(expected[1])),
+			`expected a test under ${expected[1]} to read ${expected[0]}`,
+		);
+	assert.deepEqual(
+		reads.filter(({ page, reader }) => !covers(page, reader)),
+		[],
+		"add the page to inputs in affected.json",
+	);
+	// The README tests: the examples it names, and the package versions it pins.
+	assert.ok(covers("README.md", "tests/v4-http-recipe.test.ts"));
+	assert.ok(covers("README.md", "tests/v4-release-plan.test.ts", "repository README"));
+	assert.equal(covers("README.md", "tests/v4-release-plan.test.ts"), false);
+	assert.equal(covers("README.md", "tests/v4-core.test.ts"), false);
+
+	// These pages need only the docs job.
+	for (const page of [
+		"README.md",
+		"docs/HTTP_API_EXAMPLES.md",
+		"docs/site/fact-schemas.mdx",
+		"docs/site/getting-started.mdx",
+		"docs/site/installation.mdx",
+		"docs/site/recipes/http-authorization.mdx",
+	]) {
+		const scope = select([page], policy, manifests);
+		assert.deepEqual(scope.selected, ["scripts/docs"], page);
+		assert.equal(scope.docs, true, page);
+		assert.equal(scope.core, false, page);
+	}
+});
+
+test("only the Teams test files that the testkit's acceptance test requires select the testkit", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const teams = select(["packages/teams/src/index.ts"], policy, manifests);
+	assert.ok(teams.selected.includes("packages/teams"));
+	assert.equal(teams.selected.includes("packages/sharing-testkit"), false);
+	// A rename reports the old path too.
+	for (const path of [
+		"packages/teams/tests/lineage-hops.integration.test.ts",
+		"packages/teams/tests/lineage-hops.postgres.integration.test.ts",
+	]) {
+		assert.ok(existsSync(new URL(`../../${path}`, import.meta.url)), path);
+		const scope = select([path], policy, manifests);
+		assert.equal(scope.g8, true, path);
+		for (const folder of teams.selected) assert.ok(scope.selected.includes(folder), folder);
+		assert.ok(scope.selected.includes("packages/sharing-testkit"), path);
+	}
+});
+
+test("code owners cover the release scripts, root manifests and trust-boundary packages", () => {
+	const owned = readFileSync(new URL("../CODEOWNERS", import.meta.url), "utf8")
+		.split("\n")
+		.filter((line) => line.startsWith("/"))
+		.map((line) => line.split(" ")[0]);
+	for (const path of [
+		"/scripts/release/",
+		"/package.json",
+		"/bun.lock",
+		"/packages/better-auth/",
+		"/packages/cli/",
+		"/packages/client/",
+		"/packages/migrate/",
+		"/packages/query-postgres/",
+		"/packages/scalars-p1/",
+		"/packages/teams/",
+		"/skills/",
+	])
+		assert.ok(owned.includes(path), path);
+});
+
 test("every oxlint run in CI and the root scripts fails on warnings", () => {
 	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
 	const { scripts } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url)));
