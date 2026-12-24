@@ -224,19 +224,16 @@ export function provenServerVersion(version: unknown): boolean {
 export const MIN_BOUNDED_BUDGET_MS = 3;
 
 /**
- * The server's version and the waits the session already has, read inside the transaction. A
+ * The server's version, read inside the transaction before the waits the session already has. A
  * transaction-mode pooler may run anything sent before `BEGIN` on another server connection.
  */
-export const SESSION_BOUNDS_SQL =
-	"SELECT current_setting('server_version_num')::int AS version, current_setting('transaction_timeout', true) AS transaction_timeout, current_setting('statement_timeout') AS statement_timeout, current_setting('lock_timeout') AS lock_timeout";
+export const SERVER_VERSION_SQL = "SHOW server_version_num";
 /**
  * Stops a `transaction_timeout` timer the session's own setting started at `BEGIN`. PostgreSQL 17
  * and 18 start the timer when the setting becomes positive inside a transaction, but never restart
  * a running one, so a shorter `SET LOCAL` alone would leave the longer timer in force.
  */
 export const DISARM_TRANSACTION_TIMEOUT_SQL = "SET LOCAL transaction_timeout = 0";
-export const LOCAL_BOUNDS_SQL =
-	"SELECT set_config('transaction_timeout', $1, true), set_config('statement_timeout', $2, true), set_config('lock_timeout', $3, true)";
 export const LOCAL_INNER_BOUNDS_SQL =
 	"SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $2, true)";
 
@@ -329,6 +326,44 @@ function localBounds(
 		lockMs,
 		disarm: session.transactionMs > 0 && own > budget,
 	};
+}
+
+/**
+ * Read the session's own waits and set the transaction-local ones; `true` when the native
+ * `transaction_timeout` is armed. Every statement is `SHOW` or `SET LOCAL`: unlike `SELECT`,
+ * neither takes the SERIALIZABLE snapshot, so the caller can still lock a table before its first
+ * read. A server that is not verified has no `transaction_timeout` to rely on, and `SHOW` of it
+ * could fail: it gets the inner bounds only, or `unproven` refuses it.
+ */
+async function armLocalBounds(
+	run: (sql: string) => Promise<{ readonly rows: readonly Record<string, unknown>[] }>,
+	deadline: MutationDeadline,
+	atBegin: number,
+	unproven?: () => never,
+): Promise<boolean> {
+	const show = async (name: string) => (await run(`SHOW ${name}`)).rows[0]?.[name];
+	const version = Number((await run(SERVER_VERSION_SQL)).rows[0]?.server_version_num);
+	const verified = provenServerVersion(version);
+	if (!verified) unproven?.();
+	const session = sessionBounds({
+		version,
+		...(verified ? { transaction_timeout: await show("transaction_timeout") } : {}),
+		statement_timeout: await show("statement_timeout"),
+		lock_timeout: await show("lock_timeout"),
+	});
+	if (!session.proven) unproven?.();
+	// Read after BEGIN and the settings: our timer starts now, not when BEGIN ran.
+	let local = localBounds(session, deadline, atBegin);
+	if (session.proven) {
+		if (local.disarm) {
+			await run(DISARM_TRANSACTION_TIMEOUT_SQL);
+			local = localBounds(session, deadline, atBegin);
+		}
+		await run(`SET LOCAL transaction_timeout = '${local.transactionMs}ms'`);
+	}
+	await run(`SET LOCAL statement_timeout = '${local.statementMs}ms'`);
+	await run(`SET LOCAL lock_timeout = '${local.lockMs}ms'`);
+	return session.proven;
 }
 
 /**
@@ -683,25 +718,7 @@ export function createPgExecutor(
 			const atBegin = budgetBeforeBegin(deadline);
 			await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
 			started = true;
-			if (deadline) {
-				const session = sessionBounds((await setup(SESSION_BOUNDS_SQL)).rows[0]);
-				// Read after BEGIN and the settings: our timer starts now, not when BEGIN ran.
-				let local = localBounds(session, deadline, atBegin);
-				if (session.proven) {
-					if (local.disarm) {
-						await setup(DISARM_TRANSACTION_TIMEOUT_SQL);
-						local = localBounds(session, deadline, atBegin);
-					}
-					await setup(LOCAL_BOUNDS_SQL, [
-						`${local.transactionMs}ms`,
-						`${local.statementMs}ms`,
-						`${local.lockMs}ms`,
-					]);
-					info = BOUNDED;
-				} else {
-					await setup(LOCAL_INNER_BOUNDS_SQL, [`${local.statementMs}ms`, `${local.lockMs}ms`]);
-				}
-			}
+			if (deadline && (await armLocalBounds(setup, deadline, atBegin))) info = BOUNDED;
 			const isolation = await setup(TRANSACTION_ISOLATION_SQL);
 			if (isolation.rows[0]?.transaction_isolation !== "serializable") {
 				throw new ConsistencyUnavailableError("unsupported_isolation");
@@ -715,8 +732,7 @@ export function createPgExecutor(
 					discard = true;
 					throw error;
 				}
-				// SET LOCAL takes no snapshot. An ordinary transaction has none yet, so SET TRANSACTION
-				// stays available to its callback; a bounded one took its snapshot reading its settings.
+				// SET LOCAL takes no snapshot, so the callback can still lock a table before its first read.
 				await setup(setLocalSql);
 			}
 			check();
@@ -855,33 +871,7 @@ export function createPgExecutor(
 			if (begin.command !== "BEGIN") unsupported();
 			status("T");
 			started = true;
-			if (deadline) {
-				// SHOW and SET LOCAL are utility statements: unlike SELECT, neither selects the
-				// serializable snapshot before admission.
-				const show = async (name: string) => (await statement(`SHOW ${name}`)).rows[0]?.[name];
-				const version = await show("server_version_num");
-				// An older server has no such setting, and SHOW would fail.
-				if (!provenServerVersion(Number(version))) unsupported();
-				const session = sessionBounds({
-					version,
-					transaction_timeout: await show("transaction_timeout"),
-					statement_timeout: await show("statement_timeout"),
-					lock_timeout: await show("lock_timeout"),
-				});
-				if (!session.proven) unsupported();
-				let local = localBounds(session, deadline, atBegin);
-				if (local.disarm) {
-					await statement(DISARM_TRANSACTION_TIMEOUT_SQL);
-					local = localBounds(session, deadline, atBegin);
-				}
-				for (const [name, ms] of [
-					["transaction", local.transactionMs],
-					["statement", local.statementMs],
-					["lock", local.lockMs],
-				] as const) {
-					await statement(`SET LOCAL ${name}_timeout = '${ms}ms'`);
-				}
-			}
+			if (deadline) await armLocalBounds(statement, deadline, atBegin, unsupported);
 			const isolation = await statement(TRANSACTION_ISOLATION_SQL);
 			const mode = await statement("SHOW transaction_read_only");
 			if (

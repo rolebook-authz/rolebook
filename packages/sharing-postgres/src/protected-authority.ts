@@ -100,6 +100,7 @@ import { readPostgresAuthorizationClock } from "./authorization-clock.js";
 import {
 	admitPostgresGroupGraph,
 	comparePostgresGroupLineage,
+	lockPostgresGraphMembership,
 	lockPostgresGraphSubjects,
 	observePostgresGroupGraph,
 	qualifyPostgresGraphPrincipal,
@@ -571,6 +572,19 @@ const SET_LIFETIME_BOUNDS_SQL = `SELECT
 	set_config('lock_timeout', $1, true),
 	set_config('idle_in_transaction_session_timeout', $1, true)`;
 
+/** `SET_LIFETIME_BOUNDS_SQL` in utility statements, which leave the snapshot untaken. */
+async function setLocalLifetimeBounds(
+	tx: ParameterizedSqlExecutor,
+	maxLifetimeMs: number,
+): Promise<void> {
+	for (const setting of [
+		"statement_timeout",
+		"lock_timeout",
+		"idle_in_transaction_session_timeout",
+	])
+		await tx.query(`SET LOCAL ${setting} = '${maxLifetimeMs}ms'`);
+}
+
 const EXPIRY_DEPENDENCIES_LIVE_SQL = `SELECT NOT EXISTS (
 	SELECT 1
 	FROM unnest($1::text[]) AS expiry(at)
@@ -805,6 +819,16 @@ export function createPostgresProtectedWriteAdapter(
 		return admission.inheritingTypes.includes(resourceType)
 			? "enrolledInheriting"
 			: "enrolledNonInheriting";
+	};
+	/**
+	 * The first statements of every transaction here that authorizes a party through nested teams:
+	 * bound the wait, then lock the team membership before the snapshot. SET and LOCK are utility
+	 * statements; `SET_LIFETIME_BOUNDS_SQL` is a SELECT and takes the snapshot, so it comes later.
+	 */
+	const lockLineageBeforeSnapshot = async (tx: ParameterizedSqlExecutor): Promise<void> => {
+		if (!context.options.groupGraph?.directory.lockMembership) return;
+		await setLocalLifetimeBounds(tx, maxLifetimeMs);
+		await lockPostgresGraphMembership(context, tx);
 	};
 	const routedOutcomeLookup = async (
 		lookupScope: {
@@ -1055,12 +1079,7 @@ export function createPostgresProtectedWriteAdapter(
 				if (!managed) return;
 				const isDelete = kind === "managedDelete";
 				const isMove = kind === "managedMove";
-				for (const setting of [
-					"statement_timeout",
-					"lock_timeout",
-					"idle_in_transaction_session_timeout",
-				])
-					await tx.query(`SET LOCAL ${setting} = '${maxLifetimeMs}ms'`);
+				await setLocalLifetimeBounds(tx, maxLifetimeMs);
 				await acquireManagedLocks(async () => {
 					await managed.lock(tx, isMove);
 					if (isDelete || isMove)
@@ -1088,19 +1107,22 @@ export function createPostgresProtectedWriteAdapter(
 				enrolledStructure = false,
 				registered = false,
 			): Promise<T> => {
+				const run = (tx: SerializablePostgresTransaction) =>
+					withDeadline(maxLifetimeMs, async (signal) => {
+						await lockLineageBeforeSnapshot(tx);
+						return work(tx, signal);
+					});
 				// An enrolled delete/move retries whole attempts (fresh capture each) under the
 				// hierarchy control's policy; a flat one keeps its single attempt.
 				if (registered || kind === "managedDelete" || kind === "managedMove")
 					return withSerializableRetry(
 						context.sql,
-						(tx) => withDeadline(maxLifetimeMs, (signal) => work(tx, signal)),
+						run,
 						enrolledStructure && hierarchyAuthority
 							? (hierarchyAuthority.serializableRetry ?? {})
 							: { attempts: 1 },
 					);
-				return context.sql.transaction({ isolationLevel: "serializable" }, (tx) =>
-					withDeadline(maxLifetimeMs, (signal) => work(tx, signal)),
-				);
+				return context.sql.transaction({ isolationLevel: "serializable" }, run);
 			};
 			// A route-only probe lets enrolled moves omit the flat parent lock before the
 			// write transaction takes its snapshot. The write independently proves the route.
@@ -3172,6 +3194,7 @@ RETURNING 1`,
 						(await probeEnrolledRoute());
 					return await withSerializableRetry(context.sql, (tx) =>
 						withDeadline(maxLifetimeMs, async (signal) => {
+							await lockLineageBeforeSnapshot(tx);
 							if (profile === "protected.update" || !managed)
 								await tx.query(SET_LIFETIME_BOUNDS_SQL, [`${maxLifetimeMs}ms`]);
 							if (!(await gate.admitted())) throw new Error("Restore epoch unavailable");
@@ -3530,7 +3553,10 @@ RETURNING 1`,
 				adapter: delegationStore,
 				protectedWriter: forScope,
 				transaction: <T>(work: (tx: SerializablePostgresTransaction) => Promise<T>) =>
-					withSerializableRetry(context.sql, work),
+					withSerializableRetry(context.sql, async (tx) => {
+						await lockLineageBeforeSnapshot(tx);
+						return work(tx);
+					}),
 				grantSession: delegationStore.grantSession.bind(delegationStore),
 				loadPolicy: async (tx: SerializablePostgresTransaction, scope: TenantContext) =>
 					(await loadDispatchPolicy(tx, scope.tenantId)).access.policy,

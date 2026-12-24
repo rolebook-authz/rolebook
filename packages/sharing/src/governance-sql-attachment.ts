@@ -21,7 +21,10 @@ import type {
 	GovernanceFoundationRequest,
 	GovernanceFoundationRequestState,
 } from "./governance-foundation-types.js";
-import type { GovernanceIdentityRow } from "./governance-inheritance-proof.js";
+import {
+	governanceUnresolvedRole,
+	type GovernanceIdentityRow,
+} from "./governance-inheritance-proof.js";
 import {
 	governanceFoundationApprovalInsert,
 	governanceFoundationConsentInsert,
@@ -30,7 +33,10 @@ import {
 	type GovernanceFoundationConsentInsert,
 	type GovernanceFoundationOutcomeInsert,
 } from "./governance-rehydrate.js";
-import type { GovernanceFactSourceQuery } from "./governance-session-facts.js";
+import {
+	governanceOmitUnresolvedRole,
+	type GovernanceFactSourceQuery,
+} from "./governance-session-facts.js";
 import type {
 	GovernanceSqlInsert,
 	GovernanceSqlLoad,
@@ -636,6 +642,8 @@ export type GovernanceCheckedPolicy =
 			readonly policy: RolebookPolicy;
 			readonly document: RolebookPolicy;
 			readonly memberRoles: Readonly<Record<string, string>>;
+			/** Compiled role maps of the binding's other resource types, custom roles included. */
+			readonly otherMemberRoles?: ReadonlyMap<string, Readonly<Record<string, string>>>;
 			readonly generation: string;
 			readonly tenantRoleRevision: string;
 			readonly transactionPolicy: TransactionPolicyState;
@@ -650,8 +658,9 @@ function policyDocument(document: unknown, fallback: RolebookPolicy): RolebookPo
 }
 
 /**
- * The live policy from the policy store's in-transaction read: the active version compiled for
- * this resource type with the tenant's custom roles. A missing version, a malformed generation or
+ * The live policy from the policy store's in-transaction read: the active version compiled with the
+ * tenant's custom roles for this resource type and for every other type on the binding
+ * (`otherMemberRoles`, their static role maps). A missing version, a malformed generation or
  * role revision, or a version that does not compile is `"unavailable"`.
  */
 export function governanceLivePolicy(
@@ -660,6 +669,7 @@ export function governanceLivePolicy(
 		readonly resourceType: string;
 		readonly memberRoles: Readonly<Record<string, string>>;
 	},
+	otherMemberRoles?: ReadonlyMap<string, Readonly<Record<string, string>>>,
 ): GovernanceCheckedPolicy | "unavailable" {
 	const version = read.version;
 	const generation = read.pointer.generation;
@@ -675,6 +685,7 @@ export function governanceLivePolicy(
 		generation,
 		resourceType: sharing.resourceType,
 		memberRoles: sharing.memberRoles,
+		...(otherMemberRoles ? { otherMemberRoles } : {}),
 		tenantRoles: read.tenantRoles,
 	});
 	if (compiled === "unavailable") return "unavailable";
@@ -683,6 +694,7 @@ export function governanceLivePolicy(
 		policy: compiled.policy,
 		document: policyDocument(version.document, compiled.policy),
 		memberRoles: compiled.memberRoles,
+		otherMemberRoles: compiled.otherMemberRoles,
 		generation,
 		tenantRoleRevision,
 		transactionPolicy: {
@@ -754,24 +766,39 @@ export function governanceSealPolicy(answer: GovernanceRuledAnswer): GovernanceS
 /**
  * The policy roles a command binds: the ownership role for a transfer, then each sharing role's
  * mapped policy role. An empty or unmapped role is `"unavailable"`.
+ *
+ * With `fieldSharingRoles` (the roles the command hands out), the role a change or a revoke takes
+ * away may be a custom role that no longer resolves. It is omitted and the list is marked, so the
+ * request can be filed. This reads only the command and the tenant's roles, never the resource.
  */
 export function governanceBoundPolicyRoles(
 	memberRoles: Readonly<Record<string, string>>,
 	ownershipRole: string,
-	query: Pick<GovernanceFactSourceQuery, "command" | "sharingRoles">,
+	query: Pick<GovernanceFactSourceQuery, "command" | "sharingRoles" | "fieldSharingRoles">,
 ): readonly string[] | "unavailable" {
 	const bound: string[] = [];
+	const removes = query.command === "changeRole" || query.command === "revokeMember";
+	let unresolved = false;
 	if (query.command === "transferOwnership") {
 		if (ownershipRole.length === 0) return "unavailable";
 		bound.push(ownershipRole);
 	}
 	for (const sharingRole of query.sharingRoles) {
 		if (typeof sharingRole !== "string" || sharingRole.length === 0) return "unavailable";
+		if (
+			removes &&
+			query.fieldSharingRoles !== undefined &&
+			!query.fieldSharingRoles.includes(sharingRole) &&
+			governanceUnresolvedRole(memberRoles, sharingRole)
+		) {
+			unresolved = true;
+			continue;
+		}
 		const policyRole = memberRoles[sharingRole];
 		if (typeof policyRole !== "string" || policyRole.length === 0) return "unavailable";
 		bound.push(policyRole);
 	}
-	return bound;
+	return unresolved ? governanceOmitUnresolvedRole(bound) : bound;
 }
 
 /** The management permission a command is checked against. */

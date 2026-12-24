@@ -353,7 +353,10 @@ export function rehydrateGovernanceFoundationRequest(input: {
 	return Object.freeze({ ok: true, request, ledger: Object.freeze(ledger) });
 }
 
-/** SHA-256 hex of the canonical subject. Callers put the same witness on a membership prior. */
+/**
+ * The `prior.membershipId` of a governed `changeRole` or `revokeMember`: the SHA-256 hex digest of
+ * the target's canonical `{ id, type }`. It depends only on the subject, never on stored state.
+ */
 export function governanceMembershipWitnessId(subject: {
 	readonly type: string;
 	readonly id: string;

@@ -1,5 +1,6 @@
 import type { ResourceRef } from "@rolebook/core";
 import {
+	ConsistencyUnavailableError,
 	HierarchyUnavailableError,
 	MAX_GROUP_PRINCIPALS,
 	type TenantPrincipal,
@@ -29,6 +30,7 @@ import {
 	postgresGroupGraphStore,
 } from "./group-graph-sql.js";
 import type { PostgresBootstrapIntegrity } from "./hierarchy-bootstrap.js";
+import { sqlStateOf } from "./migrate.js";
 import type { ParameterizedSqlExecutor } from "./sql.js";
 import type { PostgresAdapterContext } from "./statements.js";
 
@@ -39,6 +41,15 @@ import type { PostgresAdapterContext } from "./statements.js";
  */
 
 export interface PostgresGroupDirectory {
+	/**
+	 * Lock the team-membership rows against every concurrent insert, update and delete until the
+	 * transaction ends, normally `LOCK TABLE ... IN SHARE MODE`. The adapter calls it as the first
+	 * statement of each SERIALIZABLE transaction that can write, so a team change the lock waited for
+	 * is in the snapshot the actor is authorized from. It must not run a query: a `SELECT` before or
+	 * in it takes the snapshot, and the adapter then refuses the transaction. Without this method, a
+	 * team change that commits after the snapshot and before `readDirectTeams` locks is not seen.
+	 */
+	lockMembership?(input: { readonly executor: ParameterizedSqlExecutor }): Promise<void>;
 	readDirectTeams(input: {
 		readonly executor: ParameterizedSqlExecutor;
 		readonly tenantId: string;
@@ -62,6 +73,29 @@ export interface PostgresGroupGraphOption {
 	readonly directory: PostgresGroupDirectory;
 	/** When set, a failed outer read confirms structural corruption without the detecting actor. */
 	readonly integrity?: PostgresBootstrapIntegrity;
+}
+
+/**
+ * The nested directory's membership lock, before the transaction's first snapshot. Every
+ * transaction that later authorizes an actor through team lineage must call this first.
+ *
+ * PostgreSQL takes a SERIALIZABLE snapshot at the first query and `LOCK TABLE` after it waits
+ * without refreshing it. `SET TRANSACTION` fails (25001) once a query has run, so an executor that
+ * read something after `BEGIN` is refused instead of deciding from a stale membership.
+ */
+export async function lockPostgresGraphMembership(
+	context: PostgresAdapterContext,
+	tx: ParameterizedSqlExecutor,
+): Promise<void> {
+	const directory = context.options.groupGraph?.directory;
+	if (!directory?.lockMembership) return;
+	await directory.lockMembership({ executor: tx });
+	try {
+		await tx.query("SET TRANSACTION NOT DEFERRABLE");
+	} catch (error) {
+		if (sqlStateOf(error) !== "25001") throw error;
+		throw new ConsistencyUnavailableError("unsupported_isolation");
+	}
 }
 
 const GRAPH_TYPES = new Set([GROUP_LINEAGE_FACT_TYPE, GROUP_MEMBER_FACT_TYPE]);
@@ -306,8 +340,10 @@ export async function comparePostgresGroupLineage(
  * then the registry endpoints the closure visits. Membership and eligibility stay rank E; G and T
  * remain the policy catalog and tenant ranks. This fence does not take a table lock itself.
  * A directory whose direct read is DISTINCT cannot use `FOR SHARE` on that statement. The supplied
- * Teams directory takes `LOCK TABLE membership IN SHARE MODE` when `lock` is `"share"`, and
- * `FOR SHARE` on the team endpoint row. Absence is that directory's own empty read under the fence.
+ * Teams directory locks the membership table instead, and `FOR SHARE` on the team endpoint row.
+ * That table lock must already be held from before this transaction's snapshot
+ * (`lockPostgresGraphMembership`): taken only here, it would wait for a concurrent change and then
+ * read the membership from before it. Absence is that directory's own empty read under the fence.
  */
 export async function lockPostgresGraphSubjects(
 	context: PostgresAdapterContext,

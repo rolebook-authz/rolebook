@@ -107,7 +107,8 @@ export interface CreatePostgresSharingAdapterOptions {
 	 * Optional hook invoked at the start of `applyMutation`'s direct flat `SERIALIZABLE`
 	 * transaction before any snapshot-taking query executes (for example, to acquire a table lock
 	 * that conflicts with concurrent identity writes on the same connection before the transaction
-	 * snapshot is taken). Not invoked on governed effects or enrolled hierarchy writers.
+	 * snapshot is taken). Not invoked on governed effects or enrolled hierarchy writers. Nested teams
+	 * do not need it: `groupGraph.directory.lockMembership` runs first on every writing path.
 	 */
 	readonly beforeMutationSnapshot?: (input: {
 		readonly executor: ParameterizedSqlExecutor;

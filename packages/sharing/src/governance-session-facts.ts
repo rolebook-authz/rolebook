@@ -113,7 +113,9 @@ export interface GovernanceOperationTuple {
  * transferOwnership binds the ownership role, and the former-owner role when sharingRoles
  * contains one. sharingRoles is empty when the former owner is not assigned a member role;
  * the ownership role is still required.
- * An unmapped sharingRoles entry is "unavailable".
+ * An unmapped sharingRoles entry is "unavailable", except the current role of changeRole or
+ * revokeMember when it is a custom role that no longer resolves: governanceBoundPolicyRoles omits
+ * it, and only the current owner's authority can then complete the command.
  *
  * Pass that same authority as GovernanceSealFacts.factAuthority when the transaction builds
  * seal evidence. Seal runs this proof for counted parties, sponsors, consenters and every
@@ -408,6 +410,19 @@ function pushTuple(
 	target.push(Object.freeze({ type: tuple.type, action: tuple.action }));
 }
 
+/** Bound role lists whose command removes a role that has no policy role in this transaction. */
+const REMOVES_UNRESOLVED_ROLE = new WeakSet<readonly string[]>();
+
+/**
+ * Marks a bound role list whose command also removes a custom role the tenant no longer has or
+ * that no longer compiles. That role has no rules to walk, so the list omits it and may be empty.
+ * The mark is on this array only: an empty list without it stays unavailable.
+ */
+export function governanceOmitUnresolvedRole(boundRoles: readonly string[]): readonly string[] {
+	REMOVES_UNRESOLVED_ROLE.add(boundRoles);
+	return boundRoles;
+}
+
 /**
  * Concrete tuples for one Core decision: the management permission, plus every permission of
  * each bound role, so a target role cannot hide outside that permission.
@@ -423,7 +438,7 @@ export function governanceOperationTuples(input: {
 		!Array.isArray(input.managementPermissions) ||
 		!Array.isArray(input.boundRoles) ||
 		input.managementPermissions.length === 0 ||
-		input.boundRoles.length === 0
+		(input.boundRoles.length === 0 && !REMOVES_UNRESOLVED_ROLE.has(input.boundRoles))
 	)
 		return "unavailable";
 	const tuples: GovernanceOperationTuple[] = [];

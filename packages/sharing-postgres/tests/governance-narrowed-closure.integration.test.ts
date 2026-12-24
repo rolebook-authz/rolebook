@@ -23,6 +23,7 @@ import { Pool } from "pg";
 import type { PostgresEligibilityFence } from "../src/eligibility.js";
 import { createPostgresGovernanceAttachment } from "../src/governance-attachment.js";
 import { applyPostgresGovernanceMigrations } from "../src/governance-migrations.js";
+import type { PostgresGroupGraphOption } from "../src/group-graph-fence.js";
 import { postgresGroupGraphProfile, postgresGroupGraphStore } from "../src/group-graph-sql.js";
 import { hierarchyControlTables } from "../src/hierarchy-profile.js";
 import {
@@ -41,6 +42,7 @@ import {
 	type PostgresResourceDescriptor,
 } from "../src/index.js";
 import type { PgPoolSource } from "../src/pg-executor.js";
+import { commitWhileWorkWaits } from "./membership-lock-race.js";
 import { postgresTestUrl } from "./postgres-gate.js";
 
 const suite = postgresTestUrl ? describe : describe.skip;
@@ -183,7 +185,7 @@ suite("postgres governance narrowed projection closures", () => {
 			const profile = { schema, prefix: "ggraph" };
 			for (const migration of createHierarchyControlMigrations(profile))
 				await executor.query(migration.sql);
-			for (const id of [owner.id, carol.id, viewer.id, "t1", "t2", crew.id])
+			for (const id of [owner.id, carol.id, viewer.id, "t1", "t2", "t3", crew.id])
 				await executor.query(
 					`INSERT INTO ${q("member")} (organization_id, user_id) VALUES ('w', $1)`,
 					[id],
@@ -293,58 +295,62 @@ suite("postgres governance narrowed projection closures", () => {
 						idempotencyKey: `seed-${subject.id}`,
 					}),
 				).toMatchObject({ ok: true, code: "APPLIED" });
-			const gate = createPostgresGovernanceAttachment({
-				identityAssignmentTable: "gov_identity_assignment",
-				groupGraph: {
-					tables,
-					teamType: "team",
-					identityStability: "registry_incarnation",
-					directTable: "gov_direct_group",
-				},
-				executor,
-				schema,
-				tablePrefix: "gov",
-				requestTtlMs: 3_600_000,
-				restoreEpoch: "epoch-1",
-				governingRule: () => rule,
-				binding: { executor, policyFence, identity },
-				eligibility,
-				policyFence,
-				policyStore: store,
-				policy,
-				sharing: {
-					resourceType: "project",
-					memberRoles: projectSharing.memberRoles,
-					ownershipRole: "project_owner",
-					management: {
-						members: projectSharing.management.members,
-						ownership: projectSharing.management.ownership,
+			const openGovernance = (groupGraph?: PostgresGroupGraphOption) => {
+				const gate = createPostgresGovernanceAttachment({
+					identityAssignmentTable: "gov_identity_assignment",
+					groupGraph: {
+						tables,
+						teamType: "team",
+						identityStability: "registry_incarnation",
+						directTable: "gov_direct_group",
 					},
-				},
-			});
-			const governed = createSharing({
-				definition: defineSharing({
+					executor,
+					schema,
+					tablePrefix: "gov",
+					requestTtlMs: 3_600_000,
+					restoreEpoch: "epoch-1",
+					governingRule: () => rule,
+					binding: { executor, policyFence, identity },
+					eligibility,
+					policyFence,
+					policyStore: store,
 					policy,
-					resources: {
-						project: {
-							...projectSharing,
-							adapter: createPostgresSharingAdapter({
-								executor,
-								resource: project,
-								...gate.adapterOptions,
-							}),
+					sharing: {
+						resourceType: "project",
+						memberRoles: projectSharing.memberRoles,
+						ownershipRole: "project_owner",
+						management: {
+							members: projectSharing.management.members,
+							ownership: projectSharing.management.ownership,
 						},
 					},
-				}),
-				identity,
-				invitationTokens: tokens,
-				governance: gate.attachment,
-			});
-			const gov = (actor: { type: string; id: string }) => {
-				const g = governed.forTenant({ tenantId: "w", actor }).governance;
-				if (!g) throw new Error("no governance");
-				return g;
+				});
+				const governed = createSharing({
+					definition: defineSharing({
+						policy,
+						resources: {
+							project: {
+								...projectSharing,
+								adapter: createPostgresSharingAdapter({
+									executor,
+									resource: project,
+									...gate.adapterOptions,
+									...(groupGraph ? { groupGraph } : {}),
+								}),
+							},
+						},
+					}),
+					identity,
+					invitationTokens: tokens,
+					governance: gate.attachment,
+				});
+				return (actor: { type: string; id: string }) => {
+					const g = governed.forTenant({ tenantId: "w", actor }).governance;
+					if (!g) throw new Error("no governance");
+					return g;
+				};
 			};
+			let gov = openGovernance();
 			const incarnation = String(
 				(
 					await executor.query(
@@ -402,6 +408,40 @@ suite("postgres governance narrowed projection closures", () => {
 			expect(begun.count).toBe(2);
 			expect(joined).toBe(2);
 			expect(await roleOf("t1")).toBeUndefined();
+
+			// With a directory that locks the memberships, a team joined while the approval waits is in
+			// the snapshot the approver is judged from.
+			hook.onTarget = undefined;
+			await executor.query(`DELETE FROM ${q("gov_direct_group")}`);
+			gov = openGovernance({
+				teamType: "team",
+				identityStability: "registry_incarnation",
+				directory: {
+					async lockMembership({ executor: tx }) {
+						await tx.query(`LOCK TABLE ${q("gov_direct_group")} IN SHARE MODE`);
+					},
+					async readDirectTeams({ executor: tx, subject }) {
+						const { rows } = await tx.query<{ group_id: string }>(
+							`SELECT group_id FROM ${q("gov_direct_group")} WHERE tenant_id = 'w' AND subject_id = $1`,
+							[subject.id],
+						);
+						return rows.map((row) => ({ type: "team", id: row.group_id }));
+					},
+					async readEndpoint() {
+						return { present: true, incarnation: "1" };
+					},
+				},
+			});
+			const waited = await ask("t3");
+			expect(
+				await commitWhileWorkWaits(
+					q("gov_direct_group"),
+					`INSERT INTO ${q("gov_direct_group")} VALUES ('w', 'user', '${carol.id}', 'team', '${crew.id}')`,
+					() => gov(carol).approve(waited),
+				),
+			).toEqual({ status: "fulfilled", value: { status: "UNKNOWN_REQUEST" } });
+			await executor.query(`DELETE FROM ${q("gov_direct_group")}`);
+			expect(await gov(carol).approve(waited)).toEqual({ status: "PENDING" });
 		} finally {
 			try {
 				await executor.query(`DROP SCHEMA IF EXISTS ${quoteIdentifier(schema)} CASCADE`);

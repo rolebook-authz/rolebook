@@ -75,6 +75,18 @@ interface CompiledDirectoryTables {
 	readonly teamType: string;
 }
 
+/** The quoted names one subject's team lookup reads, for the flat and the nested directory alike. */
+type MembershipColumns = Pick<
+	CompiledDirectoryTables,
+	| "teamTable"
+	| "teamId"
+	| "teamTenant"
+	| "memberTable"
+	| "memberTeamId"
+	| "memberSubjectId"
+	| "memberTenant"
+>;
+
 /** The largest `limit` `membersOf()` accepts. */
 const MAX_MEMBERS_PAGE_LIMIT = 100;
 
@@ -143,7 +155,7 @@ function canonicalColumnJoin(left: string, right: string): string {
 }
 
 /** The join from a membership row to its team in the explicit tenant `?1`. */
-function membershipJoin(compiled: CompiledDirectoryTables): string {
+function membershipJoin(compiled: MembershipColumns): string {
 	const { teamTable, teamId, teamTenant, memberTable, memberTeamId, memberTenant } = compiled;
 	const teamJoin = canonicalColumnJoin(`team.${teamId}`, `membership.${memberTeamId}`);
 	const tenantJoin =
@@ -158,7 +170,7 @@ function membershipJoin(compiled: CompiledDirectoryTables): string {
 }
 
 /** The subject's teams in the explicit tenant `?1`; `?2` is the subject ID, `?3` the row limit. */
-function teamsQuery(compiled: CompiledDirectoryTables): string {
+function teamsQuery(compiled: MembershipColumns): string {
 	const teamId = canonicalText(`team.${compiled.teamId}`);
 	return `SELECT DISTINCT ${teamId} AS team_id FROM ${membershipJoin(compiled)} AND ${canonicalParamEquals(`membership.${compiled.memberSubjectId}`, "?2")} ORDER BY team_id LIMIT ?3`;
 }
@@ -324,6 +336,20 @@ export function createSqliteTeamLineageDirectory(tables: SqliteTeamTables) {
 	const incarnation = tables.incarnationColumn
 		? quoteIdentifier(tables.incarnationColumn)
 		: undefined;
+	// The flat directory's exact comparisons: over a NOCASE column a plain `=` would match another
+	// user, team or tenant.
+	const teams = teamsQuery({
+		teamTable: team,
+		teamId,
+		teamTenant: tenant,
+		memberTable: member,
+		memberTeamId,
+		memberSubjectId: subjectId,
+		memberTenant,
+	});
+	const endpoint = `SELECT ${canonicalText(`team.${teamId}`)} AS team_id${
+		incarnation ? `, team.${incarnation} AS incarnation` : ""
+	} FROM ${team} AS team WHERE ${canonicalParamEquals(`team.${tenant}`, "?1")} AND ${canonicalParamEquals(`team.${teamId}`, "?2")}`;
 	return Object.freeze({
 		async readDirectTeams(input: {
 			readonly executor: ParameterizedSqliteExecutor;
@@ -333,12 +359,11 @@ export function createSqliteTeamLineageDirectory(tables: SqliteTeamTables) {
 			if (input.subject.type === teamType) return Object.freeze([]);
 			if (input.subject.type !== subjectType)
 				throw new HierarchyUnavailableError("lineage_invalid");
-			const result = await input.executor.query<{ readonly team_id?: unknown }>(
-				`SELECT DISTINCT team.${teamId} AS team_id FROM ${member} AS membership
-JOIN ${team} AS team ON team.${teamId} = membership.${memberTeamId} AND membership.${memberTenant} = team.${tenant}
-WHERE team.${tenant} = ? AND membership.${memberTenant} = ? AND membership.${subjectId} = ? ORDER BY team_id LIMIT 65`,
-				[input.tenantId, input.tenantId, input.subject.id],
-			);
+			const result = await input.executor.query<{ readonly team_id?: unknown }>(teams, [
+				input.tenantId,
+				input.subject.id,
+				65,
+			]);
 			return nestedTeamRefsFromIds(
 				result.rows.map((row) => row.team_id),
 				teamType,
@@ -354,16 +379,10 @@ WHERE team.${tenant} = ? AND membership.${memberTenant} = ? AND membership.${sub
 			| { present: true; incarnation: string }
 		> {
 			if (input.group.type !== teamType) return { present: false as const };
-			const columns = incarnation
-				? `team.${teamId} AS team_id, team.${incarnation} AS incarnation`
-				: `team.${teamId} AS team_id`;
 			const result = await input.executor.query<{
 				readonly team_id?: unknown;
 				readonly incarnation?: unknown;
-			}>(`SELECT ${columns} FROM ${team} AS team WHERE team.${tenant} = ? AND team.${teamId} = ?`, [
-				input.tenantId,
-				input.group.id,
-			]);
+			}>(endpoint, [input.tenantId, input.group.id]);
 			const row = result.rows.find((candidate) => candidate.team_id === input.group.id);
 			if (!row) return { present: false as const };
 			if (!incarnation) return { present: true as const, incarnation: null };

@@ -124,17 +124,36 @@ function foundExactly(rows: readonly { readonly team_id?: unknown }[], id: strin
 	return rows.some((row) => row.team_id === id);
 }
 
-/** The join from a membership row to its team in the explicit tenant `$1`. */
+/** A column's exact text: `::text` keeps the column's collation, the binary `"C"` one replaces it. */
+function exactText(column: string): string {
+	return `(${column}::text) COLLATE "C"`;
+}
+
+/**
+ * The rows whose `column` is `param` exactly. The plain `=` keeps the column's index usable, but it
+ * follows the column's type and collation: over `citext` or a case-insensitive collation it also
+ * matches `BOB` for `bob`, another user or tenant. It comes first, so PostgreSQL gives the parameter
+ * the column's own type (a uuid column has no `text = uuid`); the second comparison is exact.
+ */
+function exactParamEquals(column: string, param: string): string {
+	return `${column} = ${param} AND ${exactText(column)} = ${param}::text`;
+}
+
+/** The join from a membership row to its team in exactly the explicit tenant `$1`. */
 function membershipJoin(compiled: CompiledTables): string {
 	const { teamTable, teamId, teamTenant, memberTable, memberTeamId, memberTenant } = compiled;
+	const team = `team.${teamTenant}`;
+	const member = `membership.${memberTenant}`;
 	return `${memberTable} AS membership JOIN ${teamTable} AS team ON team.${teamId} = membership.${memberTeamId}${
-		memberTenant === undefined ? "" : ` AND membership.${memberTenant} = team.${teamTenant}`
-	} WHERE team.${teamTenant} = $1`;
+		memberTenant === undefined
+			? ""
+			: ` AND ${member} = ${team} AND ${exactText(member)} = ${exactText(team)}`
+	} WHERE ${exactParamEquals(team, "$1")}`;
 }
 
 /** The subject's teams in the explicit tenant `$1`; `$2` is the subject ID, `$3` the row limit. */
 function teamsQuery(compiled: CompiledTables): string {
-	return `SELECT DISTINCT ${teamIdText(compiled)} AS team_id FROM ${membershipJoin(compiled)} AND membership.${compiled.memberSubjectId} = $2 ORDER BY team_id LIMIT $3`;
+	return `SELECT DISTINCT ${teamIdText(compiled)} AS team_id FROM ${membershipJoin(compiled)} AND ${exactParamEquals(`membership.${compiled.memberSubjectId}`, "$2")} ORDER BY team_id LIMIT $3`;
 }
 
 /** Run `teamsQuery` and validate the answer exactly as `teamsOf()` does. */
@@ -189,8 +208,8 @@ const MAX_MEMBERS_PAGE_LIMIT = 100;
  * read as text, deduplicated, and ordered under `"C"`: exact strings in byte order.
  */
 function membersQuery(compiled: CompiledTables, afterCursor: boolean): string {
-	const subjectId = `(membership.${compiled.memberSubjectId}::text) COLLATE "C"`;
-	return `SELECT DISTINCT ${subjectId} AS subject_id FROM ${membershipJoin(compiled)} AND (${teamIdText(compiled)}) COLLATE "C" = $2${
+	const subjectId = exactText(`membership.${compiled.memberSubjectId}`);
+	return `SELECT DISTINCT ${subjectId} AS subject_id FROM ${membershipJoin(compiled)} AND ${exactText(`team.${compiled.teamId}`)} = $2${
 		afterCursor ? ` AND ${subjectId} > $4` : ""
 	} ORDER BY subject_id LIMIT $3`;
 }
@@ -209,7 +228,7 @@ export function createSqlTeamDirectory(
 	const { teamTable, teamTenant, subjectType, teamType } = compiled;
 	const idText = teamIdText(compiled);
 	const teams = teamsQuery(compiled);
-	const existsQuery = `SELECT ${idText} AS team_id FROM ${teamTable} AS team WHERE team.${teamTenant} = $1 AND ${idText} = $2`;
+	const existsQuery = `SELECT ${idText} AS team_id FROM ${teamTable} AS team WHERE ${exactParamEquals(`team.${teamTenant}`, "$1")} AND ${idText} = $2`;
 	const firstMembersPage = membersQuery(compiled, false);
 	const nextMembersPage = membersQuery(compiled, true);
 
@@ -351,8 +370,8 @@ export function createPostgresTeamFences(options: PostgresTeamFenceOptions): Pos
 	};
 	const idText = teamIdText(compiled);
 	const teams = teamsQuery(compiled);
-	const teamQuery = `SELECT ${idText} AS team_id FROM ${teamTable} AS team WHERE team.${teamTenant} = $1 AND ${idText} = $2 FOR SHARE`;
-	const membershipQuery = `SELECT ${idText} AS team_id FROM ${membershipJoin(compiled)} AND ${idText} = $2 AND membership.${memberSubjectId} = $3 FOR SHARE`;
+	const teamQuery = `SELECT ${idText} AS team_id FROM ${teamTable} AS team WHERE ${exactParamEquals(`team.${teamTenant}`, "$1")} AND ${idText} = $2 FOR SHARE`;
+	const membershipQuery = `SELECT ${idText} AS team_id FROM ${membershipJoin(compiled)} AND ${idText} = $2 AND ${exactParamEquals(`membership.${memberSubjectId}`, "$3")} FOR SHARE`;
 
 	const lockEligibleSubjects: PostgresEligibilityFence = async (input) => {
 		// A team never owns, whatever the adapter's groupSubjectTypes says: refuse any team offered
@@ -444,9 +463,14 @@ export function createPostgresTeamFences(options: PostgresTeamFenceOptions): Pos
 
 /**
  * Transactional directory for a nested-team profile. `teamIdsGloballyUnique` does not imply
- * `ids_never_reused`; pass that stability only as an explicit trusted declaration. `lock: "share"`
- * is the rank-E fence: it locks the membership table in SHARE mode (so an empty-set insert waits)
- * and then FOR SHARE on the rows. `lock: "none"` is the read-only snapshot.
+ * `ids_never_reused`; pass that stability only as an explicit trusted declaration.
+ *
+ * `lockMembership` locks the membership table in SHARE mode, so every concurrent insert, update and
+ * delete commits before it or waits for this transaction. The adapter calls it before the
+ * transaction's first query: PostgreSQL fixes a SERIALIZABLE snapshot there, so a lock taken later
+ * waits for a team change without making it visible. `lock: "share"` is the rank-E fence: it takes
+ * the same lock again, which is free once held, and then FOR SHARE on the endpoint rows.
+ * `lock: "none"` is the read-only snapshot.
  */
 export function createPostgresTeamLineageDirectory(
 	tables: SqlTeamTables,
@@ -465,7 +489,13 @@ export function createPostgresTeamLineageDirectory(
 		? quoteIdentifier([options.incarnationColumn])
 		: undefined;
 	const share = (lock: "share" | "none" | undefined) => (lock === "share" ? " FOR SHARE" : "");
+	const lockTable = `LOCK TABLE ${compiled.memberTable} IN SHARE MODE`;
+	const teams = teamsQuery(compiled);
 	return Object.freeze({
+		/** A utility statement: it takes no snapshot, so the first read after it sees what it waited for. */
+		async lockMembership(input: { readonly executor: ParameterizedSqlExecutor }): Promise<void> {
+			await input.executor.query(lockTable);
+		},
 		async readDirectTeams(input: {
 			readonly executor: ParameterizedSqlExecutor;
 			readonly tenantId: string;
@@ -478,13 +508,14 @@ export function createPostgresTeamLineageDirectory(
 			// SHARE conflicts with INSERT/UPDATE/DELETE, including a first membership row.
 			// The read is DISTINCT, and PostgreSQL rejects FOR SHARE on DISTINCT, so the table
 			// lock is the membership exclusion. The endpoint read below has no DISTINCT and can
-			// take FOR SHARE of the team row.
-			if (input.lock === "share")
-				await input.executor.query(`LOCK TABLE ${compiled.memberTable} IN SHARE MODE`);
-			const result = await input.executor.query<{ readonly team_id?: unknown }>(
-				teamsQuery(compiled),
-				[input.tenantId, input.subject.id, 65],
-			);
+			// take FOR SHARE of the team row. The adapter already holds this lock, from
+			// `lockMembership`; it only keeps later writers out here.
+			if (input.lock === "share") await input.executor.query(lockTable);
+			const result = await input.executor.query<{ readonly team_id?: unknown }>(teams, [
+				input.tenantId,
+				input.subject.id,
+				65,
+			]);
 			return nestedTeamRefsFromIds(
 				result.rows.map((row) => row.team_id),
 				compiled.teamType,
@@ -504,7 +535,7 @@ export function createPostgresTeamLineageDirectory(
 				readonly team_id?: unknown;
 				readonly incarnation?: unknown;
 			}>(
-				`SELECT ${columns} FROM ${compiled.teamTable} AS team WHERE team.${compiled.teamTenant} = $1 AND ${teamIdText(compiled)} = $2${share(input.lock)}`,
+				`SELECT ${columns} FROM ${compiled.teamTable} AS team WHERE ${exactParamEquals(`team.${compiled.teamTenant}`, "$1")} AND ${teamIdText(compiled)} = $2${share(input.lock)}`,
 				[input.tenantId, input.group.id],
 			);
 			if (!foundExactly(result.rows, input.group.id)) return { present: false as const };

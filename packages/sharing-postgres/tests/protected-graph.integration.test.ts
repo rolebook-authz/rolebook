@@ -54,6 +54,7 @@ import {
 	ProtectedWriteDeniedError,
 } from "../src/index.js";
 import { createPgExecutor } from "../src/pg-executor.js";
+import { commitWhileWorkWaits } from "./membership-lock-race.js";
 import { postgresTestUrl } from "./postgres-gate.js";
 
 const native = postgresTestUrl ? test : test.skip;
@@ -323,6 +324,9 @@ VALUES ($1, 'user', 'ada', true, 1, $2::text::jsonb, '[]'::jsonb, '{}'::jsonb, N
 			const teamTable = quoteIdentifier([schema, "team"]);
 			const memberTable = quoteIdentifier([schema, "team_member"]);
 			const directory = {
+				async lockMembership(input: { readonly executor: ParameterizedSqlExecutor }) {
+					await input.executor.query(`LOCK TABLE ${memberTable} IN SHARE MODE`);
+				},
 				async readDirectTeams(input: {
 					readonly executor: ParameterizedSqlExecutor;
 					readonly tenantId: string;
@@ -1146,6 +1150,9 @@ VALUES ($1, 'user', 'ada', true, 1, $2::text::jsonb, '[]'::jsonb, '{}'::jsonb, N
 			const teamTable = quoteIdentifier([schema, "team"]);
 			const memberTable = quoteIdentifier([schema, "team_member"]);
 			const directory = {
+				async lockMembership(input: { readonly executor: ParameterizedSqlExecutor }) {
+					await input.executor.query(`LOCK TABLE ${memberTable} IN SHARE MODE`);
+				},
 				async readDirectTeams(input: {
 					readonly executor: ParameterizedSqlExecutor;
 					readonly tenantId: string;
@@ -1386,6 +1393,24 @@ VALUES ($1, 'project-1', 'team', 'parent', 'editor', now(), 'user', 'ada'),
 			expect(
 				await authority.forScope({ tenantId: TENANT, actor: BEA }).lookupReceipt(intent),
 			).toEqual(committed.receipt);
+			// Bea may update only through team child: leaving it while the write waits refuses the write.
+			const raced = await commitWhileWorkWaits(
+				memberTable,
+				`DELETE FROM ${memberTable} WHERE team_id = 'child' AND user_id = 'bea'`,
+				() =>
+					authority
+						.forScope({ tenantId: TENANT, actor: BEA })
+						.withAuthorizedTransaction(
+							{ ...intent, idempotencyKey: "combined-left-team", postVersion: "v3" },
+							async () => ({ version: "v3" }),
+						),
+			);
+			if (raced.status === "fulfilled") throw new Error("a former team member wrote");
+			expect(raced.reason).toBeInstanceOf(ProtectedWriteDeniedError);
+			await executor.query(
+				`INSERT INTO ${memberTable} (tenant_id, team_id, user_id) VALUES ($1, 'child', 'bea')`,
+				[TENANT],
+			);
 			const denied = await refusal(
 				authority
 					.forScope({ tenantId: TENANT, actor: NED })

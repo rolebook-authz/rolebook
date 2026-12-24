@@ -546,6 +546,19 @@ export function createSqliteGovernanceAttachment(
 		NonNullable<ReturnType<typeof transactionGovernanceAccess>>
 	>();
 
+	/**
+	 * The static role map of every other resource type on this binding, so the live policy compiles
+	 * the tenant's custom roles for those types too: a projection reads their memberships as well.
+	 */
+	function staticMemberRoles(): Map<string, Readonly<Record<string, string>>> {
+		const profiles = sqliteGovernanceSourceProfiles(binding, options.sharing.resourceType);
+		return new Map(
+			profiles === "unavailable"
+				? []
+				: profiles.map((profile) => [profile.resourceType, profile.memberRoles]),
+		);
+	}
+
 	async function checkedGovernancePolicy(
 		tx: ImmediateSqliteTransaction,
 		tenantId: string,
@@ -563,6 +576,7 @@ export function createSqliteGovernanceAttachment(
 			const checked = governanceLivePolicy(
 				await policyAuthority.readInTransaction(tx, tenantId),
 				options.sharing,
+				staticMemberRoles(),
 			);
 			const access = admittedAccess.get(tx);
 			if (!access || checked === "unavailable" || checked.source !== "live") return checked;
@@ -1264,6 +1278,8 @@ WHERE tenant_id = ? AND resource_id = ? ORDER BY subject_type, subject_id LIMIT 
 		const answer = await ruledFor(tx, tenantId, resourceId, command);
 		if (answer.kind === "unavailable") return "unavailable";
 		const memberRoles = answer.checked.memberRoles;
+		const otherMemberRoles =
+			answer.checked.source === "live" ? answer.checked.otherMemberRoles : undefined;
 		const document =
 			answer.checked.source === "live" ? answer.checked.document : answer.checked.policy;
 		let evaluatedAt: string | undefined;
@@ -1417,7 +1433,10 @@ WHERE tenant_id = ? AND resource_id = ? ORDER BY subject_type, subject_id LIMIT 
 							return {
 								...profile,
 								ownershipRole: resource?.ownershipRole ?? profile.ownershipRole,
-								memberRoles: resource?.memberRoles ?? profile.memberRoles,
+								memberRoles:
+									resource?.memberRoles ??
+									otherMemberRoles?.get(profile.resourceType) ??
+									profile.memberRoles,
 							};
 						}),
 					}
@@ -1605,7 +1624,11 @@ WHERE tenant_id = ? AND resource_id = ? ORDER BY subject_type, subject_id`,
 				const roles = governanceBoundPolicyRoles(
 					answer.checked.memberRoles,
 					options.sharing.ownershipRole,
-					{ command, sharingRoles: sharingRoles ?? [] },
+					{
+						command,
+						sharingRoles: sharingRoles ?? [],
+						...(fieldSharingRoles ? { fieldSharingRoles } : {}),
+					},
 				);
 				if (roles === "unavailable") return "unavailable";
 				const fieldRoles = governanceBoundPolicyRoles(

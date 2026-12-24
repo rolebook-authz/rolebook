@@ -83,6 +83,22 @@ interface GovernanceMembershipPrior {
 }
 ```
 
+The membership a `changeRole` or `revokeMember` request replaces, exactly as it is stored now.
+`membershipId` is [`governanceMembershipWitnessId(target)`](#governancemembershipwitnessid), `role` is
+the stored role label, and `expiresAt` is its expiry in epoch milliseconds, or `null`. A membership
+that changed before the request is applied is not overwritten.
+
+### `governanceMembershipWitnessId`
+
+```ts api="@rolebook/sharing"
+function governanceMembershipWitnessId(subject: {
+  readonly type: string;
+  readonly id: string;
+}): string;
+```
+
+The `membershipId` of a subject's membership, for `GovernanceMembershipPrior`. It is derived from the
+subject alone, so it needs no read. See the [governed `revokeMember` example](/docs/sharing/commands#governance).
 
 ### `GovernanceCommand`
 
