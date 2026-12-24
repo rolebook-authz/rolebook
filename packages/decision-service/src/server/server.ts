@@ -196,7 +196,8 @@ class Server implements DecisionServer {
 			socket.once("close", () => {
 				this.#disarm(socket);
 				this.#connections.delete(socket);
-				// Before Node 24.16 an answer still queued behind another one never emits "close".
+				// On Node.js 24 before 24.16.0, Node.js 25 and Node.js 26.0, an answer still queued
+				// behind another one never emits "close" when the socket closes (nodejs/node#62534).
 				for (const release of connection.open) release();
 			});
 			this.#http.emit("connection", socket);
