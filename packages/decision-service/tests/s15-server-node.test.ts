@@ -1,8 +1,8 @@
 // The listener under Node.js, which the container image runs. Bun's HTTP server handles one
 // request of a connection at a time, so only Node shows what pipelined requests and unread answers
-// do. Needs `node` 24 or later on the PATH.
+// do. Uses the pinned Node.js floor installed via .github/scripts/runtime-check-cli.ts.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,8 +10,14 @@ import { fileURLToPath } from "node:url";
 
 const local = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 let directory: string;
+let nodeBin: string;
 
 beforeAll(async () => {
+	nodeBin = execFileSync(
+		"bun",
+		[local("../../../.github/scripts/runtime-check-cli.ts"), "install", "floor"],
+		{ encoding: "utf8" },
+	).trim();
 	directory = mkdtempSync(join(tmpdir(), "rolebook-listener-"));
 	const built = await Bun.build({
 		entrypoints: [local("./fixtures/node/listener.ts")],
@@ -25,7 +31,7 @@ beforeAll(async () => {
 afterAll(() => rmSync(directory, { recursive: true, force: true }));
 
 async function scenario(name: string): Promise<unknown> {
-	const child = spawn("node", [join(directory, "listener.mjs"), name], {
+	const child = spawn(nodeBin, [join(directory, "listener.mjs"), name], {
 		env: { ...process.env, ROLEBOOK_TEST_TLS_DIR: local("./fixtures/tls") },
 		stdio: ["ignore", "pipe", "pipe"],
 		timeout: 20_000,
