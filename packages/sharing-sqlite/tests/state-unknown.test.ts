@@ -14,7 +14,7 @@ import {
  * SqliteTransactionStateUnknownError at every site that throws it, from the executor itself: what
  * it carries, what was sent, whether the executor retires, and how the retry classifier and the
  * routing walk answer it. The connector's fence walk is tested on the same sites in
- * packages/connector/tests/state-unknown-fence.test.ts.
+ * packages/console-connector/tests/state-unknown-fence.test.ts.
  */
 
 // What reached the database from the call that threw, and whether its transaction is left open.

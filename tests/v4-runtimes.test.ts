@@ -173,7 +173,7 @@ describe("installed runtimes", () => {
 
 	test("the connector packages are registered, and the server does not depend on them", () => {
 		const matrix = readMatrix();
-		for (const name of ["@rolebook/connector-protocol", "@rolebook/connector"]) {
+		for (const name of ["@rolebook/console-protocol", "@rolebook/console-connector"]) {
 			expect(matrix.packages).toContain(name);
 			const fixture = `${name.slice("@rolebook/".length)}.mjs`;
 			expect(
@@ -181,22 +181,22 @@ describe("installed runtimes", () => {
 			).toBe(true);
 			expect(externalDependenciesFor([name], matrix)).toEqual({});
 		}
-		expect([...closure(["@rolebook/connector-protocol"])].sort()).toEqual([
-			"@rolebook/connector-protocol",
+		expect([...closure(["@rolebook/console-protocol"])].sort()).toEqual([
+			"@rolebook/console-protocol",
 			"@rolebook/core",
 			"@rolebook/http",
 			"@rolebook/sharing",
 		]);
-		expect([...closure(["@rolebook/connector"])].sort()).toEqual([
-			"@rolebook/connector",
-			"@rolebook/connector-protocol",
+		expect([...closure(["@rolebook/console-connector"])].sort()).toEqual([
+			"@rolebook/console-connector",
+			"@rolebook/console-protocol",
 			"@rolebook/core",
 			"@rolebook/http",
 			"@rolebook/sharing",
 		]);
 		const server = closure(["@rolebook/server"]);
-		expect(server.has("@rolebook/connector")).toBe(false);
-		expect(server.has("@rolebook/connector-protocol")).toBe(false);
+		expect(server.has("@rolebook/console-connector")).toBe(false);
+		expect(server.has("@rolebook/console-protocol")).toBe(false);
 	});
 
 	test("a client selection also installs the handler it calls", () => {
@@ -509,8 +509,8 @@ describe("installed runtimes", () => {
 				"cli",
 				"migrate",
 				"guardrails",
-				"connector-protocol",
-				"connector",
+				"console-protocol",
+				"console-connector",
 				"scalars-p1",
 				"decision-service",
 				"offline",

@@ -34,11 +34,11 @@
 		"packages/client": {
 			"manifest": "packages/client/package.json"
 		},
-		"packages/connector-protocol": {
-			"manifest": "packages/connector-protocol/package.json"
+		"packages/console-protocol": {
+			"manifest": "packages/console-protocol/package.json"
 		},
-		"packages/connector": {
-			"manifest": "packages/connector/package.json"
+		"packages/console-connector": {
+			"manifest": "packages/console-connector/package.json"
 		},
 		"packages/cli": {
 			"manifest": "packages/cli/package.json"
@@ -84,6 +84,9 @@
 		},
 		"examples/sharing-hono-sqlite": {
 			"manifest": "examples/sharing-hono-sqlite/package.json"
+		},
+		"examples/delegated-agent-sqlite": {
+			"manifest": "examples/delegated-agent-sqlite/package.json"
 		},
 		"packages/query-postgres": {
 			"manifest": "packages/query-postgres/package.json"
@@ -139,8 +142,8 @@
 		"packages/http": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
 		"packages/server": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
 		"packages/client": ["scripts/docs"],
-		"packages/connector-protocol": ["scripts/docs"],
-		"packages/connector": ["scripts/docs"],
+		"packages/console-protocol": ["scripts/docs"],
+		"packages/console-connector": ["scripts/docs"],
 		"packages/cli": ["scripts/docs"],
 		"packages/migrate": ["scripts/docs"],
 		"skills": ["scripts/docs"],
@@ -166,8 +169,8 @@
 			"packages/http",
 			"packages/server",
 			"packages/client",
-			"packages/connector-protocol",
-			"packages/connector",
+			"packages/console-protocol",
+			"packages/console-connector",
 			"packages/cli",
 			"packages/migrate",
 			".",
@@ -180,7 +183,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		"bun.lock": [
 			"scripts/docs",
@@ -195,8 +199,8 @@
 			"packages/http",
 			"packages/server",
 			"packages/client",
-			"packages/connector-protocol",
-			"packages/connector",
+			"packages/console-protocol",
+			"packages/console-connector",
 			"packages/cli",
 			"packages/migrate",
 			".",
@@ -209,7 +213,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		"bun.lockb": [
 			"scripts/docs",
@@ -224,8 +229,8 @@
 			"packages/http",
 			"packages/server",
 			"packages/client",
-			"packages/connector-protocol",
-			"packages/connector",
+			"packages/console-protocol",
+			"packages/console-connector",
 			"packages/cli",
 			"packages/migrate",
 			".",
@@ -238,7 +243,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		"package-lock.json": [
 			"scripts/docs",
@@ -253,8 +259,8 @@
 			"packages/http",
 			"packages/server",
 			"packages/client",
-			"packages/connector-protocol",
-			"packages/connector",
+			"packages/console-protocol",
+			"packages/console-connector",
 			"packages/cli",
 			"packages/migrate",
 			".",
@@ -267,7 +273,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		"turbo.json": [
 			"scripts/docs",
@@ -282,8 +289,8 @@
 			"packages/http",
 			"packages/server",
 			"packages/client",
-			"packages/connector-protocol",
-			"packages/connector",
+			"packages/console-protocol",
+			"packages/console-connector",
 			"packages/cli",
 			"packages/migrate",
 			".",
@@ -296,7 +303,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		"tsconfig.json": [
 			"scripts/docs",
@@ -311,8 +319,8 @@
 			"packages/http",
 			"packages/server",
 			"packages/client",
-			"packages/connector-protocol",
-			"packages/connector",
+			"packages/console-protocol",
+			"packages/console-connector",
 			"packages/cli",
 			"packages/migrate",
 			".",
@@ -325,7 +333,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		".oxlintrc.json": [
 			"scripts/docs",
@@ -340,8 +349,8 @@
 			"packages/http",
 			"packages/server",
 			"packages/client",
-			"packages/connector-protocol",
-			"packages/connector",
+			"packages/console-protocol",
+			"packages/console-connector",
 			"packages/cli",
 			"packages/migrate",
 			".",
@@ -354,7 +363,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		".oxfmtrc.json": [
 			"scripts/docs",
@@ -369,8 +379,8 @@
 			"packages/http",
 			"packages/server",
 			"packages/client",
-			"packages/connector-protocol",
-			"packages/connector",
+			"packages/console-protocol",
+			"packages/console-connector",
 			"packages/cli",
 			"packages/migrate",
 			".",
@@ -383,7 +393,8 @@
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
-			"examples/sharing-hono-sqlite"
+			"examples/sharing-hono-sqlite",
+			"examples/delegated-agent-sqlite"
 		],
 		"packages/sharing-testkit": ["packages/sharing-testkit", "experiments"],
 		"README.md": ["scripts/docs"],
@@ -429,8 +440,8 @@
 			"components": [
 				".",
 				"packages/client",
-				"packages/connector-protocol",
-				"packages/connector",
+				"packages/console-protocol",
+				"packages/console-connector",
 				"packages/cli",
 				"packages/http",
 				"packages/migrate",
@@ -452,7 +463,8 @@
 				"packages/query-postgres",
 				"packages/react",
 				"packages/better-auth",
-				"examples/sharing-hono-sqlite"
+				"examples/sharing-hono-sqlite",
+				"examples/delegated-agent-sqlite"
 			],
 			"root": true
 		},
@@ -507,8 +519,8 @@
 			"components": [
 				".",
 				"packages/client",
-				"packages/connector-protocol",
-				"packages/connector",
+				"packages/console-protocol",
+				"packages/console-connector",
 				"packages/cli",
 				"packages/http",
 				"packages/migrate",
@@ -530,7 +542,8 @@
 				"packages/query-postgres",
 				"packages/react",
 				"packages/better-auth",
-				"examples/sharing-hono-sqlite"
+				"examples/sharing-hono-sqlite",
+				"examples/delegated-agent-sqlite"
 			],
 			"dependencies": true
 		},
@@ -554,7 +567,7 @@
 				"packages/sharing-postgres",
 				"packages/teams",
 				"packages/better-auth",
-				"packages/connector",
+				"packages/console-connector",
 				"packages/query-testkit",
 				"packages/query-postgres",
 				"packages/decision-service"
@@ -598,8 +611,8 @@
 		"packages/http",
 		"packages/server",
 		"packages/client",
-		"packages/connector-protocol",
-		"packages/connector",
+		"packages/console-protocol",
+		"packages/console-connector",
 		"packages/cli",
 		"packages/migrate",
 		".",
@@ -612,6 +625,7 @@
 		"packages/query-postgres",
 		"packages/react",
 		"packages/better-auth",
-		"examples/sharing-hono-sqlite"
+		"examples/sharing-hono-sqlite",
+		"examples/delegated-agent-sqlite"
 	]
 }

@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	cpSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -21,6 +29,19 @@ function writeFile(root: string, rel: string, content: string): void {
 	mkdirSync(dirname(full), { recursive: true });
 	writeFileSync(full, content);
 }
+
+const gitIn = (cwd: string) => (args: string[]) =>
+	execFileSync("git", args, {
+		cwd,
+		encoding: "utf8",
+		env: {
+			...process.env,
+			GIT_AUTHOR_NAME: "Test",
+			GIT_AUTHOR_EMAIL: "test@example.com",
+			GIT_COMMITTER_NAME: "Test",
+			GIT_COMMITTER_EMAIL: "test@example.com",
+		},
+	}).trim();
 
 function initFixtureRepo(): { dir: string; baseSha: string } {
 	const dir = mkdtempSync(join(tmpdir(), "rolebook-changeset-check-"));
@@ -52,19 +73,7 @@ function initFixtureRepo(): { dir: string; baseSha: string } {
 	writeFile(dir, ".changeset/config.json", changesetConfig);
 	writeFile(dir, ".changeset/README.md", "# Changesets\n");
 
-	const git = (args: string[]) =>
-		execFileSync("git", args, {
-			cwd: dir,
-			encoding: "utf8",
-			env: {
-				...process.env,
-				GIT_AUTHOR_NAME: "Test",
-				GIT_AUTHOR_EMAIL: "test@example.com",
-				GIT_COMMITTER_NAME: "Test",
-				GIT_COMMITTER_EMAIL: "test@example.com",
-			},
-		}).trim();
-
+	const git = gitIn(dir);
 	git(["init", "-b", "main"]);
 	git(["add", "."]);
 	git(["commit", "-m", "base"]);
@@ -132,18 +141,7 @@ describe("PR-base changeset check", () => {
 	test("checkChangesets passes for non-package changes, added changesets, empty changesets, and release consumption, and fails when missing", async () => {
 		const { dir, baseSha } = initFixtureRepo();
 		try {
-			const git = (args: string[]) =>
-				execFileSync("git", args, {
-					cwd: dir,
-					encoding: "utf8",
-					env: {
-						...process.env,
-						GIT_AUTHOR_NAME: "Test",
-						GIT_AUTHOR_EMAIL: "test@example.com",
-						GIT_COMMITTER_NAME: "Test",
-						GIT_COMMITTER_EMAIL: "test@example.com",
-					},
-				}).trim();
+			const git = gitIn(dir);
 
 			// 1. Docs-only change passes without any changeset.
 			writeFile(dir, "docs/guide.md", "# Guide\n");
@@ -443,4 +441,130 @@ describe("PR-base changeset check", () => {
 		});
 		expect(result.ok).toBe(true);
 	});
+});
+
+describe("changeset check on merge groups", () => {
+	const SOURCE = "packages/sharing/src/index.ts";
+	const MANIFEST = "packages/sharing/package.json";
+	const RATIONALE =
+		"Docs unchanged: no public behavior changes.\nSkills unchanged: no public behavior changes.\n";
+	const changeset = (type: string, summary: string) =>
+		`---\n"@rolebook/sharing": ${type}\n---\n\n${summary}\n`;
+
+	/** The fixture repository with the real command in it, and the merges a queue would make. */
+	function initQueue() {
+		const { dir } = initFixtureRepo();
+		const git = gitIn(dir);
+		// Copied, because the command reads the repository it is stored in.
+		for (const source of [".github/scripts", "scripts/release"])
+			cpSync(join(repoRoot, source), join(dir, source), { recursive: true });
+		symlinkSync(join(repoRoot, "node_modules"), join(dir, "node_modules"));
+		writeFile(dir, ".gitignore", "node_modules\n");
+		writeFile(dir, SOURCE, "export const first = 1;\n\n\n\n\nexport const last = 1;\n");
+		const commit = () => {
+			git(["add", "-A"]);
+			git(["commit", "-m", "change"]);
+			return git(["rev-parse", "HEAD"]);
+		};
+		const main = commit();
+		return {
+			dir,
+			main,
+			/** The head of a pull request that branched from `from`. A null content deletes the file. */
+			branch(from: string, files: Record<string, string | null>) {
+				git(["checkout", "--quiet", "--detach", from]);
+				for (const [path, content] of Object.entries(files))
+					if (content === null) rmSync(join(dir, path));
+					else writeFile(dir, path, content);
+				return commit();
+			},
+			/** Runs the command on the commit the queue makes for `head` behind `behind`. */
+			check(behind: string, head: string, base = behind) {
+				git(["checkout", "--quiet", "--detach", behind]);
+				git(["merge", "--quiet", "--no-ff", "-m", "group", head]);
+				const { exitCode, stdout, stderr } = Bun.spawnSync(
+					[process.execPath, ".github/scripts/changeset-check-cli.ts", "--base", base],
+					{ cwd: dir },
+				);
+				return {
+					group: git(["rev-parse", "HEAD"]),
+					exitCode,
+					reason: exitCode === 0 ? JSON.parse(stdout.toString()).reason : undefined,
+					stderr: stderr.toString(),
+				};
+			},
+		};
+	}
+	const first = "export const first = 2;\n\n\n\n\nexport const last = 1;\n";
+	const last = "export const first = 1;\n\n\n\n\nexport const last = 2;\n";
+
+	test("a changeset or rationale of the entry ahead does not count for the next one", () => {
+		const { dir, main, branch, check } = initQueue();
+		try {
+			const ahead = branch(main, {
+				[SOURCE]: first,
+				".changeset/ahead.md": changeset("patch", `Fix sharing.\n\n${RATIONALE}`),
+			});
+			const { group, ...passed } = check(main, ahead);
+			expect(passed).toMatchObject({ exitCode: 0, reason: "changeset-present" });
+
+			const none = branch(main, { [SOURCE]: last });
+			const withoutChangeset = check(group, none);
+			expect(withoutChangeset.exitCode).toBe(1);
+			expect(withoutChangeset.stderr).toContain("published package changes require a changeset");
+			// Compared with main, the changeset ahead would have hidden the missing one.
+			expect(check(group, none, main)).toMatchObject({ exitCode: 0, reason: "changeset-present" });
+
+			const bare = branch(main, {
+				[SOURCE]: last,
+				".changeset/next.md": changeset("patch", "Fix sharing again."),
+			});
+			const withoutRationale = check(group, bare);
+			expect(withoutRationale.exitCode).toBe(1);
+			expect(withoutRationale.stderr).toContain("Update Docs or explain in the changeset");
+			expect(check(group, bare, main)).toMatchObject({ exitCode: 0, reason: "changeset-present" });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("two entries that pass alone fail together when their changesets conflict", () => {
+		const { dir, main, branch, check } = initQueue();
+		try {
+			const initial = branch(main, {
+				".changeset/initial.md": changeset("none", "initial: First publication."),
+			});
+			const bump = branch(main, { ".changeset/bump.md": changeset("patch", "Fix sharing.") });
+			const { group, exitCode } = check(main, initial);
+			expect(exitCode).toBe(0);
+			expect(check(main, bump).exitCode).toBe(0);
+			const combined = check(group, bump);
+			expect(combined.exitCode).toBe(1);
+			expect(combined.stderr).toContain(
+				"initial publication of @rolebook/sharing is combined with a version bump",
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("a release record that consumes changesets passes", () => {
+		const { dir, main, branch, check } = initQueue();
+		try {
+			const candidate = branch(main, {
+				".changeset/fix.md": changeset("patch", `Fix sharing.\n\n${RATIONALE}`),
+			});
+			const record = branch(candidate, {
+				".changeset/fix.md": null,
+				[MANIFEST]: JSON.stringify({ name: "@rolebook/sharing", version: "1.0.1" }, null, 2),
+				"packages/sharing/CHANGELOG.md": "# @rolebook/sharing\n\n## 1.0.1\n",
+			});
+			expect(check(candidate, record)).toMatchObject({
+				exitCode: 0,
+				reason: "release-consumption",
+			});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 30_000);
 });

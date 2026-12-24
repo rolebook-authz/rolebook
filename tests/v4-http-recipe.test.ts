@@ -218,6 +218,7 @@ test("every example the README and the guides name exists", () => {
 	const pages = [
 		"README.md",
 		"docs/HTTP_API_EXAMPLES.md",
+		"docs/site/fact-schemas.mdx",
 		"docs/site/installation.mdx",
 		"docs/site/recipes/http-authorization.mdx",
 	].map((page) => readFileSync(new URL(`../${page}`, import.meta.url), "utf8"));
@@ -225,6 +226,7 @@ test("every example the README and the guides name exists", () => {
 	const matches = pages.join("\n").matchAll(/(?<![\w./-])(?:\.{1,2}\/)?(examples\/[\w./-]*\w)/g);
 	const examples = [...new Set([...matches].map((match) => match[1]))];
 	expect(examples).toContain("examples/acl.ts");
+	expect(examples).toContain("examples/authoring.ts");
 	expect(examples).toContain("examples/http-hono.ts");
 	expect(examples).toContain("examples/http/FRAMEWORK_RECIPES.md");
 	for (const example of examples)

@@ -10,8 +10,8 @@
 /packages/server/ @rodrck
 /packages/http/ @rodrck
 /packages/offline/ @rodrck
-/packages/connector/ @rodrck
-/packages/connector-protocol/ @rodrck
+/packages/console-connector/ @rodrck
+/packages/console-protocol/ @rodrck
 /packages/guardrails/ @rodrck
 /sdks/ @rodrck
 /docs/site/ @rodrck

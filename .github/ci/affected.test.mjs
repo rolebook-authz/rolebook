@@ -16,6 +16,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { changedPaths, select, workspaceDependencies } from "./affected.mjs";
+import { groupEvent, queueRepository } from "./queue-fixture.mjs";
 
 const p = {
 	components: {
@@ -99,7 +100,7 @@ test("unknown root tooling selects JS but not unrelated native builds", () => {
 });
 test("an unavailable diff fails rather than triggering full CI", () => {
 	assert.throws(() => changedPaths("pull_request", {}));
-	assert.equal(changedPaths("workflow_dispatch", {}), null);
+	assert.deepEqual(changedPaths("workflow_dispatch", {}), { paths: null, base: "" });
 });
 test("the full PR includes earlier commits and both sides of a rename", () => {
 	const cwd = mkdtempSync(join(tmpdir(), "affected-ci-"));
@@ -120,13 +121,102 @@ test("the full PR includes earlier commits and both sides of a rename", () => {
 		renameSync(join(cwd, "apps/web/a.ts"), join(cwd, "apps/api/a.ts"));
 		git("add", "-A");
 		git("commit", "-qm", "rename");
-		assert.deepEqual(
-			changedPaths("pull_request", { pull_request: { base: { sha: base } } }, cwd).sort(),
-			["apps/api/a.ts", "apps/web/a.ts", "apps/web/b.ts"],
-		);
+		for (const full of [false, true]) {
+			const event = { pull_request: { base: { sha: base } } };
+			const changed = changedPaths("pull_request", event, cwd, full);
+			assert.equal(changed.base, base);
+			assert.deepEqual(changed.paths.sort(), ["apps/api/a.ts", "apps/web/a.ts", "apps/web/b.ts"]);
+		}
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}
+});
+
+test("a merge group is refused unless the checkout is the two-parent merge in the event", (t) => {
+	const { cwd, git, main, branch, merge } = queueRepository(t, { "a.ts": "a", "b.ts": "b" });
+	const a = branch(main, { "a.ts": "changed" });
+	const b = branch(main, { "b.ts": "changed" });
+	const first = merge(main, a);
+	const second = merge(first, b);
+	const tree = `${second}^{tree}`;
+	const octopus = git("commit-tree", tree, "-p", first, "-p", b, "-p", a, "-m", "three parents");
+	const single = git("commit-tree", tree, "-p", first, "-m", "one parent");
+
+	const run = (checkout, event, full) => {
+		git("checkout", "-q", "--detach", checkout);
+		return changedPaths("merge_group", event, cwd, full);
+	};
+	assert.deepEqual(run(second, groupEvent(second, first), false), {
+		paths: ["b.ts"],
+		base: first,
+	});
+	assert.deepEqual(run(second, groupEvent(second, first), true), { paths: null, base: first });
+
+	const refused = {
+		"HEAD is not the group's head": [first, groupEvent(second, first)],
+		"HEAD is the pull request": [b, groupEvent(second, first)],
+		"one parent": [single, groupEvent(single, first)],
+		"three parents": [octopus, groupEvent(octopus, first)],
+		"no parent": [main, groupEvent(main, undefined)],
+		"main as the base behind another entry": [second, groupEvent(second, main)],
+		"the second parent as the base": [second, groupEvent(second, b)],
+		"no base": [second, groupEvent(second, undefined)],
+		"a short base": [second, groupEvent(second, first.slice(0, 12))],
+		"no head": [second, groupEvent(undefined, first)],
+		"another target branch": [second, groupEvent(second, first, "refs/heads/release")],
+		"a short target name": [second, groupEvent(second, first, "main")],
+		"no target branch": [second, groupEvent(second, first, null)],
+		"no merge group": [second, {}],
+	};
+	for (const [name, [checkout, event]] of Object.entries(refused))
+		for (const full of [false, true])
+			assert.throws(
+				() => run(checkout, event, full),
+				/^Error: The checkout is not the merge group in the event/,
+				`${name}, full: ${full}`,
+			);
+	assert.throws(
+		() => run(second, groupEvent(a, main, "refs/heads/release")),
+		(error) =>
+			[
+				`"HEAD":"${second}"`,
+				`"parents":["${first}","${b}"]`,
+				`"head_sha":"${a}"`,
+				`"base_sha":"${main}"`,
+				'"base_ref":"refs/heads/release"',
+			].every((part) => error.message.includes(part)),
+	);
+});
+
+test("a merge group selects only what its own entry changes, with both sides of a rename", (t) => {
+	const { cwd, main, branch, merge } = queueRepository(t, {
+		"apps/web/a.ts": "a long enough file to be detected as a rename",
+		"packages/shared/a.ts": "a",
+	});
+	const a = branch(main, { "packages/shared/a.ts": "changed" });
+	const b = branch(main, {
+		"apps/web/a.ts": null,
+		"apps/api/a.ts": "a long enough file to be detected as a rename",
+	});
+	const first = merge(main, a);
+	assert.deepEqual(changedPaths("merge_group", groupEvent(first, main), cwd).paths, [
+		"packages/shared/a.ts",
+	]);
+	const second = merge(first, b);
+	assert.deepEqual(changedPaths("merge_group", groupEvent(second, first), cwd).paths, [
+		"apps/api/a.ts",
+		"apps/web/a.ts",
+	]);
+});
+
+test("a merge group selects a file that its entry changes back to what main has", (t) => {
+	const { cwd, git, main, branch, merge } = queueRepository(t, { "a.ts": "main", "b.ts": "main" });
+	const a = branch(main, { "a.ts": "changed", "b.ts": "changed" });
+	const b = branch(a, { "a.ts": "main" });
+	const first = merge(main, a);
+	const second = merge(first, b);
+	assert.equal(git("diff", "--name-only", main, second), "b.ts");
+	assert.deepEqual(changedPaths("merge_group", groupEvent(second, first), cwd).paths, ["a.ts"]);
 });
 test("project policy references real declared components", () => {
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
@@ -993,7 +1083,7 @@ test("changeset notes and governance files add no code checks", () => {
 	);
 	assert.match(
 		workflowJob("changeset-check"),
-		/\n {4}if: \$\{\{ github\.event_name == 'pull_request' \}\}\n/,
+		/\n {4}if: \$\{\{ github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group' \}\}\n/,
 	);
 });
 
