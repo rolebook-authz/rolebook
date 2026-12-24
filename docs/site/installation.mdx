@@ -102,12 +102,12 @@ The [query testkit](/docs/query-testkit) also works with Core 1.0.0.
 
 | Package | Version | Entry points | Peer dependencies |
 | --- | --- | --- | --- |
-| `@rolebook/core` | 1.1.0 | `@rolebook/core`, `/authoring`, `/query-analysis`, `/middleware/hono`, `/middleware/express`, `/middleware/fastify` | All optional, each only for its own middleware: `hono` `>=4.12.34 <5`, `express` `>=5.1.0 <6`, `fastify` `>=5.0.0 <6` |
+| `@rolebook/core` | 1.2.0 | `@rolebook/core`, `/authoring`, `/query-analysis`, `/middleware/hono`, `/middleware/express`, `/middleware/fastify` | All optional, each only for its own middleware: `hono` `>=4.12.34 <5`, `express` `>=5.1.0 <6`, `fastify` `>=5.0.0 <6` |
 | `@rolebook/query-postgres` | 1.0.0 | `@rolebook/query-postgres` | `@rolebook/core` `^1.1.0`, `pg` `^8.23.1` |
 | `@rolebook/query-testkit` | 1.0.0 | `@rolebook/query-testkit` | `@rolebook/core` `^1.0.0` |
-| `@rolebook/sharing` | 2.0.1 | `@rolebook/sharing`, `/agent-runs` (from 2.1.0), `/checkpoints` | `@rolebook/core` `^1.0.0` |
-| `@rolebook/sharing-postgres` | 1.3.0 | `@rolebook/sharing-postgres`, `/guardrails`, `/postgres-js` | `@rolebook/sharing` `^1.2.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/guardrails` `^1.0.0`, optional for `/guardrails`, and `postgres` `^3.4.9`, optional for `/postgres-js` |
-| `@rolebook/sharing-sqlite` | 2.0.1 | `@rolebook/sharing-sqlite`, `/bun`, `/bun-query` (Bun only), `/libsql`, `/guardrails` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@libsql/client` `>=0.17.0 <0.18.0`, optional (only for `/libsql`); `@rolebook/guardrails` `^1.0.0`, optional (only for `/guardrails`) |
+| `@rolebook/sharing` | 2.0.2 | `@rolebook/sharing`, `/agent-runs` (from 2.1.0), `/checkpoints` | `@rolebook/core` `^1.0.0` |
+| `@rolebook/sharing-postgres` | 1.3.1 | `@rolebook/sharing-postgres`, `/guardrails`, `/postgres-js` | `@rolebook/sharing` `^1.2.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/guardrails` `^1.0.0`, optional for `/guardrails`, and `postgres` `^3.4.9`, optional for `/postgres-js` |
+| `@rolebook/sharing-sqlite` | 2.0.2 | `@rolebook/sharing-sqlite`, `/bun`, `/bun-query` (Bun only), `/libsql`, `/guardrails` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@libsql/client` `>=0.17.0 <0.18.0`, optional (only for `/libsql`); `@rolebook/guardrails` `^1.0.0`, optional (only for `/guardrails`) |
 | `@rolebook/teams` | 1.2.0 | `@rolebook/teams`, `/sql`, `/better-auth`, `/sqlite` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` (see [SQLite compatibility](#sqlite-compatibility)), each optional |
 | `@rolebook/sharing-better-auth` | 1.1.0 | `@rolebook/sharing-better-auth` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`, `better-auth` `>=1.7.7 <2` |
 | `@rolebook/better-auth` | 1.4.0 | `@rolebook/better-auth`, `/core`, `/postgres`, `/sqlite`, `/drizzle`, `/prisma`, `/client`, `/react` | `@rolebook/core` `^1.0.0`, `better-auth` `>=1.7.14 <1.8`; optional peers per entry: `@rolebook/sharing` (every entry except `/core`), `@rolebook/sharing-postgres` `^1.2.0`, `drizzle-orm` `^0.45.2` for Drizzle, `@prisma/client` and `@prisma/adapter-pg` `~7.10.1` for Prisma, `@rolebook/sharing-sqlite` (see [SQLite compatibility](#sqlite-compatibility)), `@rolebook/teams`, `@rolebook/client`, `@rolebook/react`, `nanostores`, `react` |
@@ -118,17 +118,18 @@ The [query testkit](/docs/query-testkit) also works with Core 1.0.0.
 | `@rolebook/server` | 1.2.0 | `@rolebook/server`, `/webhooks`, `/hono`, `/next`, `/core` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`; `hono` `>=4.12.34 <5`, optional (only for `/hono`) |
 | `@rolebook/client` | 1.2.0 | `@rolebook/client` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0` |
 | `@rolebook/react` | 1.2.0 | `@rolebook/react`, `/core`, `/admin` | `@rolebook/client` `^1.0.0`, `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `react` `>=18.3.0 <20` |
-| `@rolebook/cli` | 1.3.0 | `@rolebook/cli` (`rolebook` binary) | `@rolebook/core` `^1.0.0`, `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`; optional, each only for the commands that use it: `@rolebook/sharing-postgres` `^1.2.0`, `@rolebook/sharing-sqlite` (see [SQLite compatibility](#sqlite-compatibility)), `@rolebook/guardrails` `^1.0.0`, `@rolebook/migrate` `^1.0.0` |
+| `@rolebook/cli` | 1.3.1 | `@rolebook/cli` (`rolebook` binary) | `@rolebook/core` `^1.0.0`, `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`; optional, each only for the commands that use it: `@rolebook/sharing-postgres` `^1.2.0`, `@rolebook/sharing-sqlite` (see [SQLite compatibility](#sqlite-compatibility)), `@rolebook/guardrails` `^1.0.0`, `@rolebook/migrate` `^1.0.0` |
 | `@rolebook/guardrails` | 1.0.0 | `@rolebook/guardrails` | `@rolebook/core` `^1.0.0` |
-| `@rolebook/connector` | 1.1.0 | `@rolebook/connector` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0` |
-| `@rolebook/connector-protocol` | 1.1.0 | `@rolebook/connector-protocol`, `/testing` | `@rolebook/http` `^1.0.0`, `@rolebook/core` `^1.0.0` |
-| `@rolebook/decision-service` | 1.0.0 | `@rolebook/decision-service`, `/server`, `/jwks`, `/mtls`, `/sharing-postgres`, `/sharing-sqlite` | `@rolebook/core` `^1.0.0` |
+| `@rolebook/console-connector` | 1.2.0 | `@rolebook/console-connector` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0` |
+| `@rolebook/console-protocol` | 1.2.0 | `@rolebook/console-protocol`, `/testing` | `@rolebook/http` `^1.0.0`, `@rolebook/core` `^1.0.0` |
+| `@rolebook/decision-service` | 1.0.1 | `@rolebook/decision-service`, `/server`, `/jwks`, `/mtls`, `/sharing-postgres`, `/sharing-sqlite` | `@rolebook/core` `^1.0.0` |
 | `@rolebook/offline` | 1.0.0 | `@rolebook/offline` | `@rolebook/core` `^1.0.0` |
 | `@rolebook/scalars-p1` | 1.0.0 | `@rolebook/scalars-p1`, `@rolebook/scalars-p1/fixtures/p1-v1.json` | None |
 | `@rolebook/migrate` | 1.0.0 | `@rolebook/migrate` | `@rolebook/core` `^1.0.0` |
 
-`@rolebook/server` and `@rolebook/client` depend on `@rolebook/http`, and `@rolebook/decision-service` and
-`@rolebook/offline` depend on `@rolebook/scalars-p1`; your package manager installs those for you.
+`@rolebook/server` and `@rolebook/client` depend on `@rolebook/http`, `@rolebook/console-connector`
+depends on `@rolebook/console-protocol`, and `@rolebook/decision-service` and `@rolebook/offline`
+depend on `@rolebook/scalars-p1`; your package manager installs those for you.
 
 The decision service and offline packages are independent of Sharing. Each needs code or
 configuration from you before it can answer:

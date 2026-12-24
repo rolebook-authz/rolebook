@@ -1,5 +1,20 @@
 # @rolebook/sharing
 
+## 2.0.2
+
+### Patch Changes
+
+- Mark the error with which the internal audit reader refuses a database that is confirmed to use another encoding than UTF-8, so that `@rolebook/console-connector` can tell that refusal from any other failure without matching its message. The error and its message are the same as before, and an answer that does not name the database's encoding stays an ordinary, unmarked failure. The SQL adapters keep working with an older `@rolebook/sharing` that has no such mark. This is internal: no public API changes.
+
+  Docs unchanged: the mark is internal, and the UTF-8 requirement at https://rolebook.dev/docs/sharing-postgres/migrations is the same.
+  Skills unchanged: setup and integration steps are identical.
+- Add the internal audit-reader port that the first-party SQL adapters register, so `@rolebook/console-connector` can read Sharing audit history from the application's own database. The package root exports nothing new.
+
+  Docs unchanged: the port is internal, and the Console connector page describes the option that uses it.
+  Skills unchanged: setup and integration steps are identical.
+- Updated dependencies
+  - @rolebook/core@1.2.0
+
 ## 2.0.1
 
 ### Patch Changes

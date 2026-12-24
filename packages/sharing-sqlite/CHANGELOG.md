@@ -1,5 +1,29 @@
 # @rolebook/sharing-sqlite
 
+## 2.0.2
+
+### Patch Changes
+
+- Mark the error with which the internal audit reader refuses a database that is confirmed to use another encoding than UTF-8, so that `@rolebook/console-connector` can tell that refusal from any other failure without matching its message. The error and its message are the same as before, and an answer that does not name the database's encoding stays an ordinary, unmarked failure. The SQL adapters keep working with an older `@rolebook/sharing` that has no such mark. This is internal: no public API changes.
+
+  Docs unchanged: the mark is internal, and the UTF-8 requirement at https://rolebook.dev/docs/sharing-postgres/migrations is the same.
+  Skills unchanged: setup and integration steps are identical.
+- Add an index over each Sharing audit table by tenant and time, and register the internal audit reader that `@rolebook/console-connector` uses to read audit history from the application's own database. That reader supports UTF-8 databases only: it refuses a PostgreSQL database with another `server_encoding`, and a UTF-16 SQLite database. Rerun the resource migrations to create the index. On PostgreSQL the new step `<owner>:audit-time-index` creates `<audit>_time_idx` in its own transaction: reads continue, and writes to the audit table are blocked until the build ends (they wait, or fail when their own timeout runs out) unless you create the index first with `CREATE INDEX CONCURRENTLY`. On SQLite the migration run builds `<audit>_time_idx` under its write lock, so other writes may wait, retry, or fail with `SQLITE_BUSY`. The adapters' public API is unchanged.
+
+  Docs changed: https://rolebook.dev/docs/sharing-postgres/migrations and https://rolebook.dev/docs/sharing-sqlite/migrations describe the new index, how it is built and what it blocks meanwhile; the PostgreSQL page also states the reader's UTF-8 requirement.
+  Skills unchanged: setup and integration steps are identical.
+- Add the connector's `auditRead` option. With it, the connector advertises `audit.read` and answers `audit.list`, so Rolebook Console can read the Sharing audit history in the application's own database, one page per signed request. It is off by default, and the console stores none of what it reads. `auditRead.authorize` is required and only `true` allows: it grants the whole stored audit history of one resource type in one tenant for the requested range, including deleted resources and earlier resources that had the same ID, and it is asked again before a page is released. An event that names another tenant is left out unless that tenant is enabled and authorized too. The option needs the original Sharing instance, a first-party PostgreSQL or SQLite adapter for every resource type, and a UTF-8 database. Each connector instance runs one audit read at a time, admits a burst of 10 pages and then one per second, ends a page at 100 events, 512 KiB or five calls of the audit reader, and works on a page for at most 15 seconds; `maxLookbackMs` optionally limits how far back a range may start. The new `audit_read` event reports a reason code when the reader fails: a stored row that does not decode, a broken adapter contract, an unsupported database encoding, or a failed read. `createConsoleConnector` now reads each supported top-level option exactly once, when the connector is created, so the checked value is the one that is used; this includes inherited and non-enumerable properties, unknown properties are ignored, and `undefined` counts as omitted. A console that does not know `audit.read` refuses the connection, so update the console first.
+
+  Update the `@rolebook/console-protocol` and `@rolebook/sharing-sqlite` READMEs to match the `auditRead` option.
+
+  Docs changed: https://rolebook.dev/docs/connect-to-rolebook-console describes the option, what `authorize` grants, the limits and the errors; https://rolebook.dev/docs/what-happens-when lists what happens when a read fails; https://rolebook.dev/docs/sharing-postgres/migrations, https://rolebook.dev/docs/sharing-sqlite/migrations and https://rolebook.dev/docs/better-auth say what the audit time index is for and that it is optional.
+  Skills unchanged: the option is opt-in and no setup step changes.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/sharing@2.0.2
+  - @rolebook/core@1.2.0
+
 ## 2.0.1
 
 ### Patch Changes

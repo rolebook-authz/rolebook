@@ -90,8 +90,11 @@ update keys, pause resource moves through the upgrade. Run all steps to apply th
   measured at about 10 seconds for 20,000 owners and 400,000 audit rows on PGlite. Plan a window for it.
 - **Audit time index.** The step `<owner>:audit-time-index` creates `<audit>_time_idx` on
   `(tenant_id, occurred_at)`, for reading one tenant's audit rows by time across resources.
-  `occurred_at` is `timestamptz`, so it keeps microseconds. The reader that uses this index supports only
-  a database whose `server_encoding` is `UTF8` and refuses any other; the index itself is created in
+  `occurred_at` is `timestamptz`, so it keeps microseconds. It serves the console's
+  [audit reads](/docs/connect-to-rolebook-console#audit-reads). `<audit>_time_idx` is optional: audit
+  reads are correct without it and slower on a large table. The reader supports only
+  a database whose `server_encoding` is `UTF8` and refuses any other: the console is then answered
+  `UNSUPPORTED_COMMAND` with `DATABASE_ENCODING`. The index itself is created in
   every encoding. The step has a transaction of its own and
   builds the index under a `SHARE` lock: reads continue, and writes to the audit table, which every
   sharing change makes, are blocked until the build ends. A blocked write waits, or fails when its own

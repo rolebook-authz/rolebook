@@ -8,6 +8,9 @@
  * published Sharing's retry classifier and strict delegated check on the build's errors. Both run
  * the libSQL executor too, on @libsql/client 0.17.
  *
+ * It uses the names of the releases on npm: `@rolebook/connector` and `@rolebook/connector-protocol` end
+ * at 1.1.0. Once `@rolebook/console-connector` and `@rolebook/console-protocol` are published, check those.
+ *
  * Usage, from the repository root after `bun run build`:
  *   bun .github/scripts/published-connector.ts [connector-version]
  * Needs the npm registry. Nothing is written outside a temporary directory, which is removed.

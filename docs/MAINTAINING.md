@@ -23,8 +23,8 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/query-postgres` | Checked and database-mode tenant lists and point decisions on application tables, with operation-owned authority and sealed keyset pagination | `@rolebook/core` ^1.1.0 and `pg` peers, `@types/pg` for declarations, query-testkit in tests | Node 24 or Bun, PostgreSQL 13–18 |
 | `@rolebook/query-testkit` | Differential comparison of an application's authorized list with independent point decisions (`compareAuthorizedList`), and nine broken example lists shipped as TypeScript under `fixtures/broken` (no export) | `@rolebook/core` | tests; Node or Bun |
 | `@rolebook/guardrails` | Guardrails that block, hold for approval, or notify on an allowed check, with monitor mode, simulation and the `ApprovalStore` contract | `@rolebook/core` | Node or Bun |
-| `@rolebook/connector` | Outbound Rolebook Console connector that applies signed commands through the application's own Sharing instance, with opt-in inspection and preview commands | `@rolebook/connector-protocol` and `zod`. `@rolebook/core` and `@rolebook/sharing` are peers | server |
-| `@rolebook/connector-protocol` | Connector wire protocol: frames, commands, canonical signing (`.`) and a conformance suite (`./testing`) | `zod`. `@rolebook/core` and `@rolebook/http` are peers | server and tests |
+| `@rolebook/console-connector` | Outbound Rolebook Console connector that applies signed commands through the application's own Sharing instance, with opt-in inspection and preview commands | `@rolebook/console-protocol` and `zod`. `@rolebook/core` and `@rolebook/sharing` are peers | server |
+| `@rolebook/console-protocol` | Connector wire protocol: frames, commands, canonical signing (`.`) and a conformance suite (`./testing`) | `zod`. `@rolebook/core` and `@rolebook/http` are peers | server and tests |
 | `@rolebook/teams` | Team principals. Flat `withTeams` stays the default. `./sqlite` is the optional nested-lineage directory and does not load from the package root | sharing, `@rolebook/core`, `@rolebook/sharing-postgres` for `./sql` and `./better-auth`, and optional `@rolebook/sharing-sqlite` for `./sqlite` | server |
 | `@rolebook/migrate` | Role-table import planning, plan diffs, shadow comparison. Pure, no I/O | `@rolebook/core` | Node or Bun. The built package imports `node:crypto` |
 | `@rolebook/scalars-p1` | `rolebook/scalars-p1/v1` byte parser and shared exact-byte fixtures (ROLEBOOK-88) | nothing | modern JavaScript with `Object.hasOwn`, `BigInt`, and 64-bit `DataView` operations; tested on the pinned Node/Bun matrix |
@@ -144,8 +144,35 @@ package export has no API page. `bun run verify:docs` runs the root and package 
 both checks.
 
 Pull requests run a subset that `.github/ci/affected.mjs` selects from the changed paths with
-`.github/ci/affected.json`. A change under `.github/` runs everything. The selection and the task
-graph have their own tests: `node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs`.
+`.github/ci/affected.json`. A change under `.github/` runs everything. The selection, the task graph
+and the CI Gate have their own tests, which CI runs before it selects anything:
+
+```bash
+node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs
+```
+
+The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits for has exactly the result
+`.github/ci/gate.mjs` expects:
+
+| Job | Must succeed when |
+| --- | --- |
+| `affected`, `verify`, `docs`, `verify-decision` | always |
+| `changeset-check` | the event is a pull request |
+| `verify-core`, `verify-consumers` | `g15` |
+| `verify-workspaces-postgres`, `verify-workspaces` | `g6` and `g15` |
+| `authoring-operators` | `g6` |
+| `decision-service-container`, `experiment-184`, `experiment-206`, `experiment-230`, `sdk-python`, `sdk-go`, `sdk-rust` | its own flag |
+| `runtimes` | `code`, unless `experiments` is the only selected component |
+
+Otherwise the job must be skipped, so a selected job that did not run fails the gate, and so does an
+unselected job that did. The `docs` job always runs, so it also reports its lint and verification
+steps, which must have succeeded when docs were selected (the lint step only on a partial run). The gate
+fails when an output of the `affected` job is missing or malformed, or when the flags, `selected` and
+`paths` do not describe the same selection.
+
+When you add a job to `ci.yml`, add it to the `needs` of `ci-ok` and to `JOBS` in `gate.mjs`, with the
+job's `if:` expression. When you change a job's `if:`, change its entry too. `gate.test.mjs` fails until
+they match.
 
 ### Workspace runner
 
@@ -221,8 +248,9 @@ bun verification/decision/run.ts
 bun test tests/v4-decision-proof.test.ts
 ```
 
-The **Verify decision algebra** job runs `run.test.ts` and `run.ts` on every pull request and full CI run. It
-needs a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails unless it succeeds.
+The **Verify decision algebra** job runs `run.test.ts` and `run.ts` on every pull request and full CI run,
+after the **Affected checks** job has succeeded. If that job fails, the proof is skipped. The proof needs
+a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails unless it succeeds.
 
 ### Unpublished experiments
 

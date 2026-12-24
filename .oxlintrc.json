@@ -96,7 +96,7 @@
 		{
 			// Each wire schema and the type inferred from it share one name; TypeScript keeps the
 			// value and type namespaces apart.
-			"files": ["packages/connector-protocol/src/**"],
+			"files": ["packages/console-protocol/src/**"],
 			"rules": {
 				"eslint/no-redeclare": "off"
 			}

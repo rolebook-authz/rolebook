@@ -60,8 +60,8 @@ const MODULES: Record<string, string> = {
 	"@rolebook/offline": "packages/offline",
 	"@rolebook/guardrails": "packages/guardrails",
 	"@rolebook/better-auth": "packages/better-auth",
-	"@rolebook/connector": "packages/connector",
-	"@rolebook/connector-protocol": "packages/connector-protocol",
+	"@rolebook/console-connector": "packages/console-connector",
+	"@rolebook/console-protocol": "packages/console-protocol",
 	hono: "node_modules/hono",
 	express: "node_modules/express",
 	"@types/express": "node_modules/@types/express",
@@ -167,7 +167,7 @@ export const ENTRY_POINTS: readonly {
 	{ module: "@rolebook/better-auth/prisma", page: "better-auth.mdx" },
 	{ module: "@rolebook/better-auth/client", page: "better-auth.mdx" },
 	{ module: "@rolebook/better-auth/react", page: "better-auth.mdx" },
-	{ module: "@rolebook/connector", page: "connect-to-rolebook-console.mdx" },
+	{ module: "@rolebook/console-connector", page: "connect-to-rolebook-console.mdx" },
 ];
 
 /** Package exports that have no API page, and why. Every other export must be in ENTRY_POINTS. */
@@ -179,11 +179,11 @@ export const UNDOCUMENTED_EXPORTS: ReadonlyMap<string, string> = new Map([
 		"exact-byte JSON conformance fixtures, not a TypeScript module",
 	],
 	[
-		"@rolebook/connector-protocol",
-		"the wire contract shared with Rolebook Console, documented in its README; applications use @rolebook/connector",
+		"@rolebook/console-protocol",
+		"the wire contract shared with Rolebook Console, documented in its README; applications use @rolebook/console-connector",
 	],
 	[
-		"@rolebook/connector-protocol/testing",
+		"@rolebook/console-protocol/testing",
 		"Bun test tooling for connector implementations, documented in the package README",
 	],
 	[
