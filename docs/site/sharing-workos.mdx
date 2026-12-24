@@ -368,6 +368,9 @@ Directory and group lifecycle deliveries refresh the signed organization through
 
 ### Delayed events and clocks
 
+These rules need `@rolebook/sharing` 2.1.0 or later. The kit runs the projection code of the installed
+`@rolebook/sharing`, so a newer kit alone does not change them.
+
 WorkOS retries failed deliveries and does not guarantee their order. The kit orders each change as follows:
 
 - When a sweep does not list a member, or lists them with `eligible: false`, it records the removal at the local time the sweep began. When `refetchUser()` finds the membership missing, it records the local time the membership lookup finished. A membership event that occurred before the recorded time is accepted but does not restore the member. An event at or after it does, unless a removal with its own time is also recorded (see below).

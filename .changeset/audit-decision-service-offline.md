@@ -5,6 +5,10 @@
 
 Harden the decision service listener, credential and Sharing authority paths, and let unrelated offline checks run at the same time.
 
+**Check before you upgrade `@rolebook/decision-service`**, if you use its Sharing authority providers.
+The database role needs `SELECT` on `<prefix>_group_graph` (`rolebook_control_group_graph` by default),
+or every tenant answers `unavailable`. A tenant that uses nested teams now answers `unavailable` on purpose.
+
 `@rolebook/decision-service`:
 
 - The Sharing authority providers answer `unavailable` for a tenant with a team graph. They read direct memberships only, so a deny held by a parent team was missing and the check could be allowed. The enrollment probe now also reads `<prefix>_group_graph`; database roles with per-table `SELECT` grants need `SELECT` on that table or every tenant will answer `unavailable`.
