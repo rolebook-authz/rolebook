@@ -6,6 +6,7 @@ import type { DecisionService } from "../src/index.js";
 import { createDecisionServer, type DecisionServer } from "../src/server/index.js";
 import { startupFailureLine } from "../src/server/main.js";
 import { MAX_HEADER_FIELDS, readRawHeaders, spoofable } from "../src/server/request.js";
+import { maxPipelined } from "../src/server/server.js";
 import { parseSingleResponse } from "./fixtures/sdk-response-parser.js";
 import {
 	ALICE_TOKEN,
@@ -142,6 +143,36 @@ describe("S15 server: header field count", () => {
 function fillerAfter(count: number): Field[] {
 	return Array.from({ length: count }, (_, index) => [`X-T${index}`, "v"]);
 }
+
+// `s15-server-node.test.ts` runs both limits against Node's HTTP server, which pipelines.
+describe("S15 server: unread answers and pipelined requests", () => {
+	test("an answer nobody reads closes its connection at the request deadline", async () => {
+		const built = setup();
+		const large = new Uint8Array(32 * 1024 * 1024);
+		const service: DecisionService = {
+			...built.service,
+			decisionTelemetryMetrics: built.service.decisionTelemetryMetrics,
+			fetch: async () => new Response(large),
+			close: () => built.service.close(),
+		};
+		const events: number[] = [];
+		const { port } = await start(service, {
+			requestDeadlineMs: 150,
+			maxInFlight: 1,
+			observe: (event) => void events.push(event.durationMs),
+		});
+		const client = await RawClient.connect(port);
+		client.socket.pause();
+		client.write(checkWithFields(4));
+		await until(() => events.length === 1);
+		expect(events[0]).toBeGreaterThanOrEqual(100);
+		client.destroy();
+	});
+
+	test("unit: one connection never gets more than a quarter of the slots, or 8", () => {
+		expect([1, 4, 8, 16, 31, 32, 64, 1000].map(maxPipelined)).toEqual([2, 2, 2, 4, 7, 8, 8, 8]);
+	});
+});
 
 describe("S15 server: spoofable ssl-client- fields", () => {
 	test("every ssl-client- field is stripped before the service sees the request", async () => {

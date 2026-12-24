@@ -456,6 +456,116 @@ describe("revision 3: lease and time races around Core and finalization", () => 
 		expect(world.store.finalizeCalls).toHaveLength(0);
 	});
 
+	describe("unrelated checks under one lease", () => {
+		/** `count` checks of different documents, on a clock that advances at every reading. */
+		function unrelated(count: number) {
+			const world = createWorld();
+			let ticks = 0;
+			Object.defineProperty(world.clock, "current", {
+				get: () => ({ nowMs: world.base + 1_000 + ticks++, uncertaintyMs: 0 }),
+			});
+			const bundles = Array.from({ length: count }, (_, index) => {
+				const snapshot = snapshotObject();
+				(snapshot.resource as { ref: { id: string } }).ref.id = `doc-${index}`;
+				return world.bundle(world.bundlePayload(snapshot));
+			});
+			return { world, bundles };
+		}
+
+		for (const count of [3, 10, 50])
+			test(`${count} concurrent checks all decide`, async () => {
+				const { world, bundles } = unrelated(count);
+				const verifier = world.verifier();
+				// The second round finds every slot already recorded.
+				for (let round = 0; round < 2; round++) {
+					const results = await Promise.all(
+						bundles.map((bytes) => verifier.verifySnapshot(bytes, world.enforcement)),
+					);
+					expect(results.map((result) => result.kind)).toEqual(Array(count).fill("decision"));
+				}
+				expect(world.store.slots.size).toBe(count);
+				// The high-water ends at the latest finalization, whatever order they landed in.
+				expect(world.store.highWaterMs).toBe(
+					Math.max(...[...world.store.slots.values()].map((slot) => slot.updatedAtMs)),
+				);
+			});
+
+		test("a slow store and separate verifiers over it make no difference", async () => {
+			const { world, bundles } = unrelated(12);
+			const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 1));
+			world.store.beforeRead = pause;
+			world.store.beforeFinalize = async () => {
+				await pause();
+				return undefined;
+			};
+			const results = await Promise.all(
+				bundles.map((bytes) => world.verifier().verifySnapshot(bytes, world.enforcement)),
+			);
+			expect(results.map((result) => result.kind)).toEqual(Array(12).fill("decision"));
+		});
+
+		/** Before each finalization in `advances`, another key's raises the shared high-water. */
+		function overtaken(advances: (count: number) => boolean) {
+			const world = createWorld();
+			world.clock.current = { nowMs: world.base + 1_000, uncertaintyMs: 0 };
+			world.store.beforeFinalize = async (count) => {
+				if (advances(count)) world.store.highWaterMs++;
+				return undefined;
+			};
+			return world;
+		}
+
+		test("the retries are bounded", async () => {
+			const world = overtaken(() => true);
+			expect(await world.verifier().verifySnapshot(world.bundle(), world.enforcement)).toEqual(
+				refused("state_unavailable"),
+			);
+			expect(world.store.finalizeCalls).toHaveLength(128);
+			expect(world.store.slots.size).toBe(0);
+		});
+
+		test("they leave the one slot-conflict retry unspent, and add no second one", async () => {
+			for (const [slotConflicts, kind] of [
+				[1, "decision"],
+				[2, "no_decision"],
+			] as const) {
+				const world = overtaken((count) => count <= 3);
+				const raise = world.store.beforeFinalize;
+				world.store.beforeFinalize = async (count) =>
+					count > 3 && count <= 3 + slotConflicts ? "conflict" : raise?.(count);
+				const result = await world.verifier().verifySnapshot(world.bundle(), world.enforcement);
+				expect(result.kind).toBe(kind);
+				expect(world.store.finalizeCalls).toHaveLength(5);
+			}
+		});
+
+		test("a rollback found while retrying is still refused", async () => {
+			const world = overtaken((count) => count <= 2);
+			const bytes = world.bundle(world.bundlePayload(snapshotObject(), { sequence: 2 }));
+			world.store.beforeRead = () => {
+				if (world.store.finalizeCalls.length === 2)
+					seed(world, { highestSequence: 3, updatedAtMs: world.base + 1 });
+			};
+			expect(await world.verifier().verifySnapshot(bytes, world.enforcement)).toEqual(
+				refused("rollback_detected"),
+			);
+			expect(slotOf(world)?.highestSequence).toBe(3);
+		});
+
+		test("a store whose high-water moves backwards is not an unrelated check", async () => {
+			const world = createWorld();
+			world.store.highWaterMs = world.base + 900;
+			world.store.beforeFinalize = async () => {
+				world.store.highWaterMs--;
+				return undefined;
+			};
+			expect(await world.verifier().verifySnapshot(world.bundle(), world.enforcement)).toEqual(
+				refused("state_unavailable"),
+			);
+			expect(world.store.finalizeCalls).toHaveLength(2);
+		});
+	});
+
 	test("a concurrent highWaterMs advance on another key conflicts finalize and refuses on retry", async () => {
 		const world = createWorld();
 		const verifier = world.verifier();
