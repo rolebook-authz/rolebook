@@ -56,6 +56,16 @@ function pemBuffer(value: string | Uint8Array): string | Buffer {
 interface Exchange {
 	counted: boolean;
 	answered: boolean;
+	closed: boolean;
+}
+
+/**
+ * Unanswered requests one connection may have open at once; a pipelined request past it is refused
+ * 503 and the connection closes. A quarter of `maxInFlight`, at most 8, so no single connection can
+ * take every slot. At least 2, which only matters for a `maxInFlight` below 8.
+ */
+export function maxPipelined(maxInFlight: number): number {
+	return Math.max(2, Math.min(8, Math.floor(maxInFlight / 4)));
 }
 
 interface Connection {
@@ -128,6 +138,7 @@ class Server implements DecisionServer {
 	readonly #connections = new Map<Socket, Connection>();
 	/** Every accepted TCP socket, including TLS handshakes still in progress. */
 	readonly #raw = new Set<Socket>();
+	readonly #maxPipelined: number;
 	#inFlight = 0;
 	#listenCalled = false;
 	#closing = false;
@@ -145,6 +156,7 @@ class Server implements DecisionServer {
 
 	constructor(options: ResolvedOptions) {
 		this.#options = options;
+		this.#maxPipelined = maxPipelined(options.maxInFlight);
 		this.#http = createHttpServer(
 			{
 				maxHeaderSize: options.maxHeaderBytes,
@@ -290,7 +302,7 @@ class Server implements DecisionServer {
 		const target = request.url as string;
 		const method = request.method as string;
 		const route = this.#classify(target, method);
-		const exchange: Exchange = { counted: false, answered: false };
+		const exchange: Exchange = { counted: false, answered: false, closed: false };
 		const abort = new AbortController();
 		const deadline = setTimeout(() => abort.abort(), this.#options.requestDeadlineMs);
 		const body = countedBody(request, this.#options.maxBodyBytes, () => {
@@ -298,8 +310,11 @@ class Server implements DecisionServer {
 			if (exchange.answered) socket.destroy();
 			else void this.#refuse(response, exchange, "request_too_large", true);
 		});
+		let flush: ReturnType<typeof setTimeout> | undefined;
 		response.once("close", () => {
+			exchange.closed = true;
 			clearTimeout(deadline);
+			clearTimeout(flush);
 			// Whatever the service left unread is still drained, counted and capped.
 			body.discard();
 			if (!response.writableFinished) abort.abort();
@@ -317,10 +332,18 @@ class Server implements DecisionServer {
 			});
 		});
 		try {
-			await this.#route(request, response, exchange, route, abort.signal, body);
+			if (connection.active > this.#maxPipelined)
+				await this.#refuse(response, exchange, "service_busy", true);
+			else await this.#route(request, response, exchange, route, abort.signal, body);
 		} catch {
 			await this.#refuse(response, exchange, "internal_fault");
 		}
+		// The answer is written, but its slot is only freed once it leaves the socket. A peer that
+		// stops reading would hold it forever: Node has no timeout for sending. An earlier pipelined
+		// answer this one waits behind is bounded by its own deadline, which started before.
+		if (exchange.closed) return;
+		flush = setTimeout(() => socket.destroy(), this.#options.requestDeadlineMs);
+		flush.unref();
 	}
 
 	async #route(
@@ -512,8 +535,9 @@ class Server implements DecisionServer {
 /**
  * A hardened HTTP/1.1 (optionally TLS) listener around `service.fetch`: raw-target and duplicate
  * header refusal, spoofable proxy header stripping, verified peer certificates from the TLS stack
- * only, body and header caps, per-request deadlines, an in-flight cap, `/healthz`, `/readyz`,
- * optional Prometheus `/metrics`, and graceful shutdown.
+ * only, body and header caps, per-request and response-delivery deadlines, in-flight caps for the
+ * listener and for each connection, `/healthz`, `/readyz`, optional Prometheus `/metrics`, and
+ * graceful shutdown.
  */
 export function createDecisionServer(options: CreateDecisionServerOptions): DecisionServer {
 	return new Server(readOptions(options));

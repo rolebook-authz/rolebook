@@ -94,7 +94,9 @@ export function readRawHeaders(
 	for (let index = 0; index + 1 < raw.length; index += 2) {
 		const name = (raw[index] as string).toLowerCase();
 		const value = raw[index + 1] as string;
-		const singleton = SINGLETON[name];
+		// Own entries only: `constructor` and `__proto__` are valid field names that an inherited
+		// lookup would find.
+		const singleton = Object.hasOwn(SINGLETON, name) ? SINGLETON[name] : undefined;
 		if (singleton !== undefined) {
 			if (seen.has(name)) return { kind: "refuse", error: singleton };
 			seen.add(name);

@@ -1,0 +1,21 @@
+---
+"@rolebook/decision-service": patch
+"@rolebook/offline": patch
+---
+
+Harden the decision service listener, credential and Sharing authority paths, and let unrelated offline checks run at the same time.
+
+`@rolebook/decision-service`:
+
+- The Sharing authority providers answer `unavailable` for a tenant with a team graph. They read direct memberships only, so a deny held by a parent team was missing and the check could be allowed.
+- The listener destroys a connection whose client has not read an answer within `requestDeadlineMs`, and refuses pipelined requests past a quarter of `maxInFlight` (between 2 and 8) on one connection. One client could hold every request slot.
+- TLS files named in the environment keep the configuration module's `ca` and `requestCert`. They dropped a client-certificate requirement before. Requiring certificates without a CA is a configuration error, and the container health probe follows the same rule.
+- A JWKS download continues under its own 5 second limit after the request that started it times out, so a key server slower than 500 ms is cached.
+- Stepping the wall clock back no longer extends the JWKS cache or its refresh interval.
+- Repeated header fields named `constructor` or `__proto__` are ordinary fields. They produced a 200 answer without a valid error.
+
+`@rolebook/offline`:
+
+- Three or more enforcement checks of different resources under one lease can run together. All but two answered `state_unavailable`. Rollback, equivocation and clock refusals are unchanged.
+
+Skills unchanged: the installed skills do not cover the decision service listener or offline verification.

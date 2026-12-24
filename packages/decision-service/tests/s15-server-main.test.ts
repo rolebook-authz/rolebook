@@ -11,6 +11,15 @@ import { asWire, exchange, http1, pem } from "./s15-server-wire.js";
 const CONFIG = fileURLToPath(new URL("./s15-server-config.ts", import.meta.url));
 const TLS = (name: string) => fileURLToPath(new URL(`./fixtures/tls/${name}`, import.meta.url));
 const running: RunningDecisionServer[] = [];
+/** The image's health probe, plain JavaScript without type declarations. */
+const { effectiveListener } = (await import(
+	new URL("../container/healthcheck.mjs", import.meta.url).href
+)) as {
+	effectiveListener(
+		env: Record<string, string | undefined>,
+		importConfig: () => Promise<unknown>,
+	): Promise<{ tls: boolean; clientCertificates: boolean }>;
+};
 
 afterEach(async () => {
 	await Promise.all(running.splice(0).map((server) => server.stop()));
@@ -107,6 +116,73 @@ describe("S15 runDecisionServer", () => {
 			`decision-service: listening on https://127.0.0.1:${server.address.port}`,
 		);
 		expect((await exchange(server.address.port, CHECK, { ca: pem("ca.pem") })).status).toBe(200);
+	});
+
+	// Environment TLS files, the module's client settings, and whether a certificate is required.
+	const REQUIRED = { ca: pem("ca.pem"), requestCert: true };
+	const clientSettings: readonly [string, Record<string, string>, object, boolean][] = [
+		["the module requires certificates", {}, REQUIRED, true],
+		[
+			"the module requires certificates, the environment names the CA",
+			{ ROLEBOOK_TLS_CA_FILE: TLS("ca.pem") },
+			{ ca: pem("other-ca.pem"), requestCert: true },
+			true,
+		],
+		[
+			"the environment requires certificates, the module has the CA",
+			{ ROLEBOOK_TLS_CLIENT_CERT: "require" },
+			{ ca: pem("ca.pem"), requestCert: false },
+			true,
+		],
+		["neither requires certificates", {}, { ca: pem("ca.pem"), requestCert: false }, false],
+	];
+	for (const [name, extra, tls, required] of clientSettings)
+		test(`TLS files from the environment: ${name}`, async () => {
+			const lines: string[] = [];
+			const env = base({
+				ROLEBOOK_TLS_KEY_FILE: TLS("server.key"),
+				ROLEBOOK_TLS_CERT_FILE: TLS("server.pem"),
+				...extra,
+			});
+			const importConfig = async () => ({
+				default: { ...fixture, server: { tls: { key: "unused", cert: "unused", ...tls } } },
+			});
+			const server = await runDecisionServer({
+				env,
+				importConfig,
+				log: (line) => void lines.push(line),
+				signals: new FakeSignals() as never,
+			});
+			running.push(server);
+			const { port } = server.address;
+			expect(lines[0]?.endsWith(", client certificates required")).toBe(required);
+			const anonymous = exchange(port, CHECK, { ca: pem("ca.pem") });
+			if (required) await expect(anonymous).rejects.toThrow();
+			else expect((await anonymous).status).toBe(200);
+			const client = { ca: pem("ca.pem"), key: pem("client.key"), cert: pem("client.pem") };
+			expect((await exchange(port, CHECK, client)).status).toBe(200);
+			// The image's health probe expects the listener the server opened.
+			expect(await effectiveListener(env, importConfig)).toEqual({
+				tls: true,
+				clientCertificates: required,
+			});
+		});
+
+	test("a module that requires certificates without any CA is refused", async () => {
+		await expect(
+			runDecisionServer({
+				env: base({
+					ROLEBOOK_TLS_KEY_FILE: TLS("server.key"),
+					ROLEBOOK_TLS_CERT_FILE: TLS("server.pem"),
+				}),
+				importConfig: async () => ({
+					default: {
+						...fixture,
+						server: { tls: { key: "unused", cert: "unused", requestCert: true } },
+					},
+				}),
+			}),
+		).rejects.toThrow("required client certificates need");
 	});
 
 	test("defaults: process signals, stdout logging and every interface", async () => {

@@ -41,11 +41,18 @@ export interface DecisionServerOptions {
 	readonly maxHeaderBytes?: number;
 	/** Time allowed to receive the request line and headers. Default 10 s. */
 	readonly headersTimeoutMs?: number;
-	/** Per-request deadline, wired to the `Request`'s AbortSignal. Default 10 s. */
+	/**
+	 * Per-request deadline, wired to the `Request`'s AbortSignal. A client then has the same time
+	 * again to read the answer before its connection is destroyed. Default 10 s.
+	 */
 	readonly requestDeadlineMs?: number;
 	/** Idle keep-alive connection lifetime. Default 5 s. */
 	readonly keepAliveTimeoutMs?: number;
-	/** Decision requests served at once; more are 503 `service_busy`. Default 64. */
+	/**
+	 * Decision requests served at once; more are 503 `service_busy`. Default 64. One connection may
+	 * have at most a quarter of these open (between 2 and 8); a pipelined request past that is 503
+	 * and closes the connection.
+	 */
 	readonly maxInFlight?: number;
 	/** How long `close()` waits for in-flight requests before destroying connections. Default 10 s. */
 	readonly drainTimeoutMs?: number;

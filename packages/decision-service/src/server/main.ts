@@ -99,14 +99,19 @@ async function readTls(
 	}
 	if (!keyFile || !certFile)
 		configError("ROLEBOOK_TLS_KEY_FILE and ROLEBOOK_TLS_CERT_FILE must be set together");
-	const requestCert = clientCert === "require";
-	if (requestCert && !caFile)
-		configError("ROLEBOOK_TLS_CLIENT_CERT=require needs ROLEBOOK_TLS_CA_FILE");
+	// The files replace the server's own key and certificate. What the module asks of clients stays:
+	// the environment can add or tighten a client-certificate requirement, never drop one.
+	const requestCert = clientCert === "require" ? true : configured?.requestCert;
+	const ca = caFile ? await read(caFile) : configured?.ca;
+	if (requestCert && ca === undefined)
+		configError(
+			"required client certificates need ROLEBOOK_TLS_CA_FILE or the module's server.tls.ca",
+		);
 	return {
 		key: await read(keyFile),
 		cert: await read(certFile),
-		...(caFile ? { ca: await read(caFile) } : {}),
-		requestCert,
+		...(ca === undefined ? {} : { ca }),
+		...(requestCert === undefined ? {} : { requestCert }),
 		...(configured?.minVersion === undefined ? {} : { minVersion: configured.minVersion }),
 	};
 }

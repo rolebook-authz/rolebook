@@ -1,0 +1,92 @@
+// The listener under Node.js, which the container image runs. Bun's HTTP server handles one
+// request of a connection at a time, so only Node shows what pipelined requests and unread answers
+// do. Needs `node` 24 or later on the PATH.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const local = (path: string) => fileURLToPath(new URL(path, import.meta.url));
+let directory: string;
+
+beforeAll(async () => {
+	directory = mkdtempSync(join(tmpdir(), "rolebook-listener-"));
+	const built = await Bun.build({
+		entrypoints: [local("./fixtures/node/listener.ts")],
+		outdir: directory,
+		naming: "listener.mjs",
+		target: "node",
+		format: "esm",
+	});
+	expect(built.success).toBe(true);
+});
+afterAll(() => rmSync(directory, { recursive: true, force: true }));
+
+async function scenario(name: string): Promise<unknown> {
+	const child = spawn("node", [join(directory, "listener.mjs"), name], {
+		env: { ...process.env, ROLEBOOK_TEST_TLS_DIR: local("./fixtures/tls") },
+		stdio: ["ignore", "pipe", "pipe"],
+		timeout: 20_000,
+	});
+	let stdout = "";
+	let stderr = "";
+	child.stdout.on("data", (chunk: Buffer) => {
+		stdout += chunk.toString("utf8");
+	});
+	child.stderr.on("data", (chunk: Buffer) => {
+		stderr += chunk.toString("utf8");
+	});
+	const code = await new Promise((resolve, reject) => {
+		child.once("error", reject);
+		child.once("close", resolve);
+	});
+	if (code !== 0) throw new Error(`${name} exited with ${String(code)}: ${stderr}`);
+	const { node, result } = JSON.parse(stdout) as { node: string; result: unknown };
+	expect(Number(node.split(".")[0])).toBeGreaterThanOrEqual(24);
+	return result;
+}
+
+describe("S15 server on Node.js", () => {
+	test("one connection that pipelines and never reads cannot take every slot", async () => {
+		const { inFlight, other } = (await scenario("pipelinedFlood")) as {
+			inFlight: number;
+			other: number;
+		};
+		expect(inFlight).toBeLessThanOrEqual(8);
+		expect(other).toBe(200);
+	}, 30_000);
+
+	test("answers nobody reads free their slots at the request deadline", async () => {
+		expect(await scenario("unreadAnswers")).toEqual({
+			during: { inFlight: 4, other: 503 },
+			after: { inFlight: 0, other: 200 },
+		});
+	}, 30_000);
+
+	test("a client that reads keeps its connection, and may pipeline a few requests", async () => {
+		expect(await scenario("keepAlive")).toEqual({ statuses: [200, 200, 200, 200, 200, 200] });
+	}, 30_000);
+
+	test("TLS files from the environment keep the module's client certificate requirement", async () => {
+		expect(await scenario("environmentTls")).toEqual({ without: "refused", withCertificate: 200 });
+	}, 30_000);
+
+	test("repeated fields named like inherited properties are ordinary fields", async () => {
+		expect(await scenario("inheritedNames")).toEqual({
+			"two constructor": [200, "decision"],
+			"two __proto__": [200, "decision"],
+			"two toString": [200, "decision"],
+			"two x-other": [200, "decision"],
+		});
+	}, 30_000);
+
+	test("a key server slower than the authentication deadline is downloaded once", async () => {
+		expect(await scenario("slowKeyServer")).toEqual({
+			requests: 1,
+			first: "no keys yet",
+			last: "svc-alice",
+		});
+	}, 30_000);
+});

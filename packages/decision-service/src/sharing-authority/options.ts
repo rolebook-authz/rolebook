@@ -126,9 +126,10 @@ export interface ResourceConfig {
 	readonly idColumn: string;
 	readonly owner: string;
 	readonly member: string;
-	/** The hierarchy control tenant writer barrier and hierarchy admission tables, quoted. */
+	/** The control tenant writer barrier, hierarchy admission and team graph tables, quoted. */
 	readonly barrier: string;
 	readonly admission: string;
+	readonly groupGraph: string;
 	readonly ownershipRole: string;
 	readonly memberRoles: ReadonlyMap<string, string>;
 	/** Attribute name and quoted column, in declaration order. */
@@ -201,6 +202,7 @@ function readResource(type: string, value: unknown, rules: IdentifierRules): Res
 		member: rules.owned(identifier(`${prefix}_rolebook_member`, `${path}.sharingTablePrefix`)),
 		barrier: controlTable("tenant_writer_barrier"),
 		admission: controlTable("hierarchy_admission"),
+		groupGraph: controlTable("group_graph"),
 		ownershipRole,
 		memberRoles,
 		attributes: Object.freeze(attributes),
