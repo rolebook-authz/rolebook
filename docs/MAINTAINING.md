@@ -111,11 +111,16 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   has no manifest of its own. It uses no Cloudflare account, and nothing deploys it.
 - The repository develops and tests against Hono 5. `bun run test:hono4` repeats the Hono suites on the
   oldest supported Hono 4, installed under the alias `hono-v4`. Its preload,
-  `tests/hono4-cell/preload.ts`, points every `hono` entry point at the alias, and
-  `hono4-cell/loaded.test.ts` checks which Hono was loaded. `packages/server` and
+  `tests/hono4-cell/preload.ts`, points every `hono` entry point at the alias and
+  makes an entry point that only Hono 5 exports fail to import. `hono4-cell/loaded.test.ts` checks that
+  this run loads Hono 4, and `tests/v4-hono-loaded.test.ts` (`tests/hono-loaded.test.ts` in the two
+  packages below) checks that the normal run loads Hono 5. `packages/server` and
   `packages/better-auth` have their own `test:hono4`, which their `verify` runs, because they test
   built workspace packages. `verify:packages` covers the same version and the first supported Hono 5
-  (`externalPeerVariants` in `.github/ci/package-consumers.json`).
+  (`externalPeerVariants` in `.github/ci/package-consumers.json`). `hoistPattern` in the root
+  `bunfig.toml` keeps `hono-v4` out of Bun's fallback directory, `node_modules/.bun/node_modules`.
+  Without it Bun links either major there as `hono`, the installed copy of Core can pick up Hono 4's
+  types, and the `packages/better-auth` type check fails intermittently.
 - `bun run test:coverage` refuses any Bun other than 1.4.3, because another Bun counts lines
   differently.
 - PostgreSQL contract tests skip unless `ROLEBOOK_POSTGRES_TEST_URL` is set. CI sets it, and sets

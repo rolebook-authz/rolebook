@@ -999,6 +999,7 @@ const rootCoreSteps = [
 	"Type-check examples and tests against the build",
 	"Install the hash-checked Node floor",
 	"Run core tests and enforce coverage thresholds",
+	"Run the Hono tests on the oldest supported Hono 4",
 ];
 const affectedLint = "Check formatting and lint \\xB7 affected 1";
 

@@ -854,6 +854,19 @@ describe("packed package consumers", () => {
 	}, 120_000);
 });
 
+// The refused-version control installs Core, so it cannot see a wider range in the server package.
+test("the server package declares the same hono peer range as Core", () => {
+	const honoRange = (path: string) =>
+		(
+			JSON.parse(readFileSync(join(import.meta.dir, "..", path), "utf8")) as {
+				peerDependencies: Record<string, string>;
+			}
+		).peerDependencies.hono;
+	const core = honoRange("package.json");
+	expect(core).toBeString();
+	expect(honoRange("packages/server/package.json")).toBe(core);
+});
+
 function writeMatrix(root: string, name: string, extra: Record<string, unknown>): string {
 	const path = join(root, name);
 	writeFileSync(

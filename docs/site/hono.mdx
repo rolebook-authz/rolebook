@@ -218,16 +218,23 @@ with a different pattern. Whether it runs then depends on how Hono's router comp
 patterns, and a mismatch lets the request reach the handler unchecked. This rule applies to every
 Hono version.
 
+A guard protects only the route it is attached to. Give every route that can serve protected data or
+perform a protected action its own guard or in-handler check, catch-all and wildcard routes included,
+and do not count on a more specific guarded route being matched first to keep a request away from a
+wider one. Hono's router decides which route receives a request; Rolebook enforces only the checks
+that run.
+
 <Callout type="warn" title="Keep Hono patched">
   Use the latest patch of your major: 4.13.28 or later on Hono 4, or 5.0.5 or later on Hono 5. Older
   Hono 4 releases that Rolebook still accepts have router bugs in which a request can reach a handler
-  without running middleware registered separately with `app.use(pattern, …)`. They were fixed under
-  several security advisories, including
+  without running a guard registered for another pattern. They were fixed under several security
+  advisories, including
   [GHSA-h7mg-cq63-vhpq](https://github.com/honojs/hono/security/advisories/GHSA-h7mg-cq63-vhpq)
   (fixed in 4.13.16) and
   [GHSA-4g8q-x826-x59j](https://github.com/honojs/hono/security/advisories/GHSA-4g8q-x826-x59j)
   (fixed in 4.13.27 and 5.0.3). See
-  [all Hono advisories](https://github.com/honojs/hono/security/advisories).
+  [all Hono advisories](https://github.com/honojs/hono/security/advisories). Updating Hono does not
+  replace the rules above.
 </Callout>
 
 ## Hono versions
