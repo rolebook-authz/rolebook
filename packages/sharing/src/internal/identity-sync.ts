@@ -53,7 +53,7 @@ export interface ProjectionOptions {
 				 * Omit this unless the provider reports a time that is always later than every webhook
 				 * event it sent before the reported state. A user's last update time does not qualify,
 				 * because events are stamped after it. When omitted, a non-active state is ordered at the
-				 * local time the lookup began, and an active state keeps the stored version.
+				 * local time the lookup finished, and an active state keeps the stored version.
 				 */
 				updatedAtMs?: number;
 		  }
@@ -219,9 +219,12 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 		// An explicit removal dated before a recorded absence: see `recordAbsence` for the two steps.
 		const predates = `${version}=excluded.source_version_or_ts AND old.tombstone_at_ms>excluded.source_version_or_ts`;
 		// `last_sweep_epoch` is the epoch in which a read last confirmed the row, or the negated epoch if
-		// only a webhook wrote it. A webhook can be a late retry, so it never replaces a confirmation from
-		// the same epoch and does not by itself exempt the row from absence. Subtract to avoid -0.
-		const mark = sweep || authoritative ? active : 0 - active;
+		// only a webhook wrote it or a read last found the member ineligible. A webhook can be a late
+		// retry, so it never replaces a confirmation from the same epoch and does not by itself exempt the
+		// row from absence. A read that finds the member ineligible does not confirm the row, and clears a
+		// confirmation when it is applied, so the end of the sweep removes the member as of its start.
+		// Subtract to avoid -0.
+		const mark = (sweep || authoritative) && eligible ? active : 0 - active;
 		const change = eligible
 			? `source_version_or_ts=${version},tombstone_at_ms=NULL`
 			: absentAtMs !== undefined
@@ -233,7 +236,7 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 			`INSERT INTO ${syncState} AS old (tenant_id,subject_type,id,source_version_or_ts,last_sweep_epoch,tombstone_at_ms)
              VALUES (?,?,?,?,?,?)
              ON CONFLICT(tenant_id,subject_type,id) DO UPDATE SET
-               last_sweep_epoch=CASE WHEN old.last_sweep_epoch= -excluded.last_sweep_epoch THEN ABS(old.last_sweep_epoch) ELSE excluded.last_sweep_epoch END,${change}
+               last_sweep_epoch=${(sweep || authoritative) && !eligible ? "excluded.last_sweep_epoch" : "CASE WHEN old.last_sweep_epoch= -excluded.last_sweep_epoch THEN ABS(old.last_sweep_epoch) ELSE excluded.last_sweep_epoch END"},${change}
             ${ordering} RETURNING id`,
 			[
 				tenant,
@@ -246,7 +249,7 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 			],
 		);
 		if (!result.rows.length) {
-			if (sweep)
+			if (sweep && eligible)
 				await run(tx, `UPDATE ${syncState} SET last_sweep_epoch=? WHERE ${key}`, [
 					sweep.epoch,
 					tenant,
@@ -317,11 +320,15 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 			[config.provider, id, state, updated, deletion],
 		);
 		if (state === "deleted") {
+			// A deletion dated before a recorded absence: see `recordAbsence` for the two steps. A row that
+			// already stepped past this deletion keeps its version, so a repeated delivery does not add up.
+			const version = `${max}(ABS(source_version_or_ts),?)`;
+			const predates = `(source_version_or_ts<=? AND tombstone_at_ms>${version})`;
 			await run(
 				tx,
-				`UPDATE ${syncState} SET tombstone_at_ms=${max}(COALESCE(tombstone_at_ms,0),?),source_version_or_ts=${max}(ABS(source_version_or_ts),?)
+				`UPDATE ${syncState} SET tombstone_at_ms=${max}(COALESCE(tombstone_at_ms,0),?,CASE WHEN ${predates} THEN ${version}+2 ELSE 0 END),source_version_or_ts=${version}+CASE WHEN ${predates} THEN 1 ELSE 0 END
              WHERE subject_type='user' AND id=?`,
-				[deletion, updated, id],
+				[deletion, updated, updated, updated, updated, updated, updated, id],
 			);
 		}
 		await run(
@@ -443,8 +450,7 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 					config.provider,
 					userId,
 				]);
-				const observed = milliseconds(now()),
-					user = await lookup({ userId });
+				const user = await lookup({ userId });
 				if (
 					user &&
 					(user.id !== userId || (user.deleted !== undefined && typeof user.deleted !== "boolean"))
@@ -453,14 +459,14 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 				const userVersion =
 					user?.updatedAtMs === undefined ? undefined : milliseconds(user.updatedAtMs);
 				const state = !user || user.deleted ? "deleted" : userState(config.provider, user);
-				// Without a provider version, order a revocation at the lookup, so an older delayed
-				// `user.updated` cannot lift it. Never do this for an active user: a later ban whose
-				// provider time is below the local clock must still apply.
+				// Without a provider version, order a revocation at the finish of the lookup, so a delayed
+				// `user.updated`, also one stamped during the lookup, cannot lift it. Never do this for an
+				// active user: a later ban whose provider time is below the local clock must still apply.
 				await setGlobal(
 					tx,
 					userId,
 					state,
-					userVersion ?? (state === "active" ? undefined : observed),
+					userVersion ?? (state === "active" ? undefined : milliseconds(now())),
 					true,
 				);
 				if (tenantId !== undefined && membership && state === "active") {

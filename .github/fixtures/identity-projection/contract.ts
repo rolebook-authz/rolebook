@@ -410,10 +410,13 @@ export function projectionContract(
 					await kit.refetchUser("inactive", "d");
 					await sweep(now + 43, { suspended: 1000, erased: 1000, inactive: 1001 });
 					expect(await eligible("d", "inactive")).toBe(false);
-					for (const id of ["suspended", "erased"]) {
+					for (const [id, version] of [
+						["suspended", 1016],
+						["erased", 1017],
+					] as const) {
 						expect(await eligible("d", id)).toBe(false);
 						expect(Number((await row("sync_state", `id='${id}'`))?.source_version_or_ts)).toBe(
-							1016,
+							version,
 						);
 					}
 					getMembership = async () => undefined;
@@ -501,6 +504,210 @@ export function projectionContract(
 					expect(await eligible("d", "healed")).toBe(true);
 					expect(await deliver("healed", 71, true)).toBe(false);
 
+					// A sweep that lists a member as ineligible removes them as of its start, like one that
+					// omits them. The listed version can be lower than the stored one, because webhook events
+					// are stamped after the `updated_at` that a listing reports.
+					await deliver("vanished", 1016);
+					await sweep(now + 1100, {});
+					for (const id of ["demoted", "early", "timely"]) await deliver(id, 1016);
+					await deliver("relapsed", 1016, true);
+					for (const id of ["deactivated", "checked"]) await deliver(id, 1000);
+					getMembership = activeMembership;
+					clock = now + 1102;
+					page = async ({ tenantId }) => {
+						// Before the page is read, a lookup confirms one member and two events arrive.
+						await kit.refetchUser("checked", "d");
+						await deliver("early", clock - 1);
+						await deliver("timely", clock);
+						return {
+							members: Object.entries({
+								demoted: 1010,
+								relapsed: 1010,
+								vanished: 1010,
+								early: 1010,
+								timely: 1010,
+								deactivated: 2000,
+								checked: 2000,
+								invited: 500,
+							}).map(([id, sourceVersionMs]) => ({
+								tenantId,
+								id,
+								eligible: false,
+								sourceVersionMs,
+							})),
+							nextCursor: null,
+						};
+					};
+					await kit.reconcileTenant("d");
+					getMembership = async () => undefined;
+					for (const id of [
+						"demoted",
+						"relapsed",
+						"vanished",
+						"early",
+						"deactivated",
+						"checked",
+						"invited",
+					])
+						expect(await eligible("d", id)).toBe(false);
+					// Only an event at least as new as the sweep protects a member from it.
+					expect(await eligible("d", "timely")).toBe(true);
+					// An event older than the sweep restores none of them, even if it is newer than the
+					// listed version. One at the start of the sweep does.
+					for (const id of ["demoted", "relapsed", "vanished", "deactivated", "checked", "invited"])
+						expect(await deliver(id, now + 1101)).toBe(false);
+					expect(await deliver("relapsed", now + 1102)).toBe(true);
+					// A later listing restores a member listed as ineligible only above that version. If the
+					// stored version was the newer one, the removal is an absence, and any version restores.
+					// Repeated ineligible listings keep the version fixed and advance the absence time.
+					clock = now + 1103;
+					page = async ({ tenantId }) => ({
+						members: [
+							{ tenantId, id: "deactivated", eligible: true, sourceVersionMs: 2000 },
+							{ tenantId, id: "demoted", eligible: true, sourceVersionMs: 1000 },
+							{ tenantId, id: "invited", eligible: false, sourceVersionMs: 500 },
+						],
+						nextCursor: null,
+					});
+					await kit.reconcileTenant("d");
+					expect(await eligible("d", "demoted")).toBe(true);
+					expect(await eligible("d", "deactivated")).toBe(false);
+					expect(Number((await row("sync_state", "id='invited'"))?.source_version_or_ts)).toBe(501);
+					expect(await deliver("invited", now + 1102)).toBe(false);
+					expect(await deliver("invited", now + 1103)).toBe(true);
+					await sweep(now + 1104, { deactivated: 2001, demoted: 1000 });
+					expect(await eligible("d", "deactivated")).toBe(true);
+					// A late retry dated before the sweep start cannot protect a member whom an earlier page
+					// listed as ineligible, even if a lookup had confirmed them before that page.
+					for (const id of ["retried", "rechecked"]) await deliver(id, 100);
+					getMembership = async ({ tenantId, userId }) => ({
+						tenantId,
+						id: userId,
+						eligible: true,
+						sourceVersionMs: 100,
+					});
+					clock = now + 1106;
+					page = async ({ tenantId, cursor }) => {
+						if (!cursor) {
+							await kit.refetchUser("rechecked", "d");
+							return {
+								members: [
+									{ tenantId, id: "retried", eligible: false, sourceVersionMs: 500 },
+									{ tenantId, id: "rechecked", eligible: false, sourceVersionMs: 500 },
+								],
+								nextCursor: "next",
+							};
+						}
+						for (const id of ["retried", "rechecked"]) await deliver(id, 600);
+						return { members: [], nextCursor: null };
+					};
+					await kit.reconcileTenant("d");
+					getMembership = async () => undefined;
+					for (const id of ["retried", "rechecked"]) {
+						expect(await eligible("d", id)).toBe(false);
+						expect(await deliver(id, now + 1105)).toBe(false);
+						expect(await deliver(id, now + 1106)).toBe(true);
+					}
+					// An authoritative ineligible answer during a sweep does not exempt the member from it,
+					// whether the sweep omitted them, listed them ineligible, or listed them active earlier.
+					for (const id of [
+						"refetchedFalse",
+						"refetchedFalseMid",
+						"refetchedFalseListed",
+						"refetchedFalseAfterTrue",
+					])
+						await deliver(id, 1000);
+					getMembership = async ({ tenantId, userId }) => ({
+						tenantId,
+						id: userId,
+						eligible: false,
+						sourceVersionMs: 2000,
+					});
+					clock = now + 1108;
+					page = async ({ tenantId, cursor }) => {
+						if (!cursor) {
+							return {
+								members: [
+									{ tenantId, id: "refetchedFalseListed", eligible: false, sourceVersionMs: 2000 },
+									{
+										tenantId,
+										id: "refetchedFalseAfterTrue",
+										eligible: true,
+										sourceVersionMs: 1000,
+									},
+								],
+								nextCursor: "next",
+							};
+						}
+						for (const id of [
+							"refetchedFalse",
+							"refetchedFalseMid",
+							"refetchedFalseListed",
+							"refetchedFalseAfterTrue",
+						])
+							await kit.refetchUser(id, "d");
+						for (const id of [
+							"refetchedFalseMid",
+							"refetchedFalseListed",
+							"refetchedFalseAfterTrue",
+						])
+							await deliver(id, 2010);
+						return { members: [], nextCursor: null };
+					};
+					await kit.reconcileTenant("d");
+					getMembership = async () => undefined;
+					for (const id of [
+						"refetchedFalse",
+						"refetchedFalseMid",
+						"refetchedFalseListed",
+						"refetchedFalseAfterTrue",
+					])
+						expect(await eligible("d", id)).toBe(false);
+					expect(await deliver("refetchedFalse", 2010)).toBe(false);
+					// A removal event that lands after a sweep listed the member is not an absence, because
+					// the sweep saw the member. The event for the re-add still restores them.
+					await deliver("flapped", 100);
+					clock = now + 1110;
+					page = async ({ tenantId, cursor }) => {
+						if (!cursor)
+							return {
+								members: [{ tenantId, id: "flapped", eligible: true, sourceVersionMs: now + 1050 }],
+								nextCursor: "next",
+							};
+						await deliver("flapped", now + 1056, true);
+						return { members: [], nextCursor: null };
+					};
+					await kit.reconcileTenant("d");
+					expect(await eligible("d", "flapped")).toBe(false);
+					expect(await deliver("flapped", now + 1062)).toBe(true);
+
+					// A user deletion dated before a recorded absence stays a deletion. After an active answer
+					// clears it, a listing of the deleted version, or of the last event's, restores nothing.
+					for (const id of ["purged", "wiped"]) await deliver(id, 1016);
+					await sweep(now + 1120, {});
+					await send(e.user("purged", 1500, "deleted"));
+					// A repeated delivery does not move the version again.
+					for (let i = 0; i < 2; i++) await send(e.user("wiped", 1000, "deleted"));
+					for (const id of ["purged", "wiped"]) await kit.refetchUser(id);
+					await sweep(now + 1121, { purged: 1500, wiped: 1016 });
+					for (const id of ["purged", "wiped"]) expect(await eligible("d", id)).toBe(false);
+					expect(Number((await row("sync_state", "id='wiped'"))?.source_version_or_ts)).toBe(1017);
+					await sweep(now + 1122, { purged: 1501, wiped: 1017 });
+					for (const id of ["purged", "wiped"]) expect(await eligible("d", id)).toBe(true);
+					// When the absence was only one millisecond above the stored version, the tombstone
+					// steps two milliseconds past it so a later empty sweep does not creep the version and
+					// a listing one millisecond newer restores once cleared.
+					await deliver("pinched", now + 1125);
+					await sweep(now + 1126, {});
+					await send(e.user("pinched", now + 1100, "deleted"));
+					await kit.refetchUser("pinched");
+					await sweep(now + 1127, {});
+					expect(Number((await row("sync_state", "id='pinched'"))?.source_version_or_ts)).toBe(
+						now + 1126,
+					);
+					await sweep(now + 1128, { pinched: now + 1126 });
+					expect(await eligible("d", "pinched")).toBe(true);
+
 					// Without `updatedAtMs`, an authoritative revocation is ordered at the lookup.
 					const lookups: Record<string, Awaited<ReturnType<typeof getUser>>> = {
 						banned: { id: "banned", banned: true, locked: false },
@@ -547,7 +754,8 @@ export function projectionContract(
 					expect(await eligible("d", "versioned")).toBe(false);
 					await send(e.user("versioned", 101, "active"));
 					expect(await eligible("d", "versioned")).toBe(true);
-					// Without one, a ban is ordered at the start of the lookup, so an unban during it applies.
+					// Without one, a ban is ordered at the finish of the lookup, so an event stamped during
+					// the lookup cannot lift it; only a strictly newer event does.
 					await deliver("unbanned", 80);
 					const lookupStart = clock;
 					getUser = async ({ userId }) => {
@@ -557,6 +765,11 @@ export function projectionContract(
 					await kit.refetchUser("unbanned");
 					expect(await status("unbanned")).toBe("banned");
 					await send(e.user("unbanned", lookupStart + 1, "active"));
+					expect(await status("unbanned")).toBe("banned");
+					expect(await eligible("d", "unbanned")).toBe(false);
+					await send(e.user("unbanned", lookupStart + 5, "active"));
+					expect(await status("unbanned")).toBe("banned");
+					await send(e.user("unbanned", lookupStart + 6, "active"));
 					expect(await status("unbanned")).toBe("active");
 					expect(await eligible("d", "unbanned")).toBe(true);
 					// An active answer keeps the stored version, so a ban below local time still applies.
