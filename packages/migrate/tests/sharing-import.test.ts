@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import {
 	planSharingImport,
 	planSharingImportRollback,
@@ -177,4 +178,11 @@ test("rollback binds the receipt, active deny overlap, time and restore epoch", 
 		},
 	});
 	expect(wildcardReview.ok && wildcardReview.plan.body.denyLifting).toEqual(["doc:*"]);
+});
+
+test("a typed policy envelope has no policy digest", () => {
+	const typed = JSON.parse(
+		readFileSync(new URL("../../../verification/acceptance/reduced.json", import.meta.url), "utf8"),
+	).policy;
+	expect(() => policyDigestOf(typed)).toThrow("Invalid Rolebook policy");
 });

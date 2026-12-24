@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { canonicalPolicyJson, definePolicy, type PolicyRule } from "@rolebook/core";
 import {
@@ -139,6 +140,20 @@ describe("policy versions", () => {
 			actor,
 		});
 		expect(invalid).toMatchObject({ ok: false, code: "POLICY_INVALID" });
+		const typed = JSON.parse(
+			readFileSync(
+				new URL("../../../verification/acceptance/reduced.json", import.meta.url),
+				"utf8",
+			),
+		).policy;
+		// Its numeric `version` is no label either, so name one to reach the policy itself.
+		expect(await policies.saveDraft({ policy: typed, label: "typed", actor })).toMatchObject({
+			ok: false,
+			code: "POLICY_INVALID",
+		});
+		expect(() => defineSharing({ policy: typed, resources: {} })).toThrow(
+			"Invalid Rolebook policy",
+		);
 		const filler = "x".repeat(512);
 		const rules: PolicyRule[] = Array.from({ length: 256 }, () => ({
 			effect: "allow" as const,

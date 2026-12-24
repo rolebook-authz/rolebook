@@ -236,6 +236,23 @@ describe("registry validation", () => {
 			),
 		],
 		[
+			"typed policy envelope",
+			registry(
+				[],
+				[
+					scope({
+						policyP1: p1({
+							...POLICY_DOC,
+							format: "rolebook-policy",
+							version: 2,
+							schema: { subject: {}, context: {}, resources: {} },
+							definitions: {},
+						}),
+					}),
+				],
+			),
+		],
+		[
 			"policy with duplicate key",
 			registry(
 				[],

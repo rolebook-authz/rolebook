@@ -545,6 +545,18 @@ export async function verifyRuntimes(options: {
 			const output = runScenario(options.nodeBin, consumer, join(localFixtures, "core.mjs"));
 			assertCoreResolved(output, consumer);
 			report.scenarios.push({ name: "core", status: "passed" });
+			// The typed entry answers the reduced acceptance cases on Node and on the pinned Bun.
+			cpSync(
+				join(root, "verification/acceptance/reduced.json"),
+				join(localFixtures, "reduced.json"),
+			);
+			const runs = [options.nodeBin, process.execPath].map((binary) => {
+				const typed = runScenario(binary, consumer, join(localFixtures, "core-typed.mjs"));
+				assertCoreResolved(typed, consumer);
+				const { runtime, answers } = JSON.parse(typed) as { runtime: string; answers: number };
+				return `${runtime} ${answers}`;
+			});
+			report.scenarios.push({ name: "core-typed", status: "passed", detail: runs.join("; ") });
 		}
 		if (selected.has("@rolebook/sharing")) {
 			runScenario(options.nodeBin, consumer, join(localFixtures, "sharing.mjs"));
