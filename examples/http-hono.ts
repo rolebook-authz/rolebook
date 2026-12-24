@@ -16,7 +16,7 @@ import {
 
 /**
  * Protect document routes with the existing Hono adapter.
- * Hono 4 matches HEAD to the GET route and leaves the request method as HEAD.
+ * Hono matches HEAD to the GET route and leaves the request method as HEAD.
  * This sample has no CORS middleware: a preflight does not authorize the
  * resource request that follows it. Run: `bun examples/http-hono.ts`
  */

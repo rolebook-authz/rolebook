@@ -1047,6 +1047,7 @@ test("each core-only path runs the core checks and lints itself", () => {
 		["tests/v4-principals.test.ts", "tests"],
 		["tests/rolebook-baseline/precedence.mjs", "tests"],
 		["tests/fixtures/package.json", "tests"],
+		["tests/hono4-cell/loaded.test.ts", "tests"],
 		["examples/http-hono.ts", "examples"],
 		["examples/acl.ts", "examples"],
 		["examples/authoring.ts", "examples"],
@@ -1214,6 +1215,8 @@ test("Core sources, shared configuration and unknown root files select every Jav
 		"testsuite/a.ts",
 		// The query-testkit tests read this file.
 		"tests/rolebook-baseline/precedence.json",
+		// The server and better-auth packages run their Hono 4 tests under this file.
+		"tests/hono4-cell/preload.ts",
 	]) {
 		const { scope, jobs } = planned([path]);
 		assert.equal(scope.full, false, path);

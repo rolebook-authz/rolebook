@@ -4,6 +4,13 @@ import { HTTPException } from "hono/http-exception";
 import { AuthorizationError, createAuthorizer, definePolicy, trustedResource } from "../src";
 import { createRolebookMiddleware, type RolebookEnv } from "../src/middleware/hono";
 
+/** The normal run loads Hono 5. `bun run test:hono4` loads the oldest supported Hono 4. */
+// Hono does not export its manifest, so the specifier is a variable that TypeScript does not resolve.
+const honoManifest: string = "hono/package.json";
+const { version } = (await import(honoManifest)) as { version: string };
+const honoMajor = Number.parseInt(version, 10);
+if (honoMajor !== 4 && honoMajor !== 5) throw new Error(`Unexpected Hono major ${honoMajor}`);
+
 const policy = definePolicy({
 	resources: { document: { actions: ["read", "update"] } },
 	roles: {
@@ -329,6 +336,13 @@ describe("v4 Hono middleware", () => {
 	test("reports response-construction failures without losing the original error", async () => {
 		const original = new HTTPException(409, { message: "conflict" });
 		const secondary = new Error("response construction failed");
+		// `context.newResponse(response.body, response)` reads the status of the exception's response.
+		const response = Object.defineProperty(new Response("conflict"), "status", {
+			get() {
+				throw secondary;
+			},
+		});
+		original.getResponse = () => response;
 		const reported: unknown[] = [];
 		const middleware = createRolebookMiddleware({
 			policy,
@@ -338,20 +352,122 @@ describe("v4 Hono middleware", () => {
 			},
 		});
 		const app = new Hono();
-		app.get("/", async (context) => {
-			const newResponse = spyOn(context, "newResponse").mockImplementation(() => {
-				throw secondary;
-			});
-			try {
-				return await middleware.onError(original, context);
-			} finally {
-				newResponse.mockRestore();
-			}
+		app.onError(middleware.onError);
+		app.get("/", () => {
+			throw original;
 		});
-		const response = await app.request("/");
-		expect(response.status).toBe(500);
-		expect(await response.text()).toBe("Internal Server Error");
-		expect(reported).toEqual([original, secondary]);
+		const consoleError = spyOn(console, "error").mockImplementation(() => undefined);
+		try {
+			const answered = await app.request("/");
+			expect(answered.status).toBe(500);
+			expect(await answered.text()).toBe("Internal Server Error");
+			expect(reported).toHaveLength(2);
+			expect(reported[0]).toBe(original);
+			expect(reported[1]).toBe(secondary);
+			expect(consoleError).not.toHaveBeenCalled();
+		} finally {
+			consoleError.mockRestore();
+		}
+	});
+
+	const nonErrors: Record<string, (context: Context) => unknown> = {
+		"a string": () => "downstream failure",
+		"a plain object": () => ({ code: "DOWNSTREAM" }),
+		"an object with getResponse": () => ({
+			getResponse: () => new Response("own", { status: 409 }),
+		}),
+		"a Response": (context) => context.json({ error: "conflict" }, 409),
+	};
+	for (const [label, create] of Object.entries(nonErrors)) {
+		for (const position of ["a route handler", "middleware after next()"] as const) {
+			test(`${label} thrown from ${position} never becomes its own response`, async () => {
+				let thrown: unknown;
+				const reported: unknown[] = [];
+				const middleware = createRolebookMiddleware({
+					policy,
+					getBinding: () => binding("reader"),
+					onInternalError: (error) => reported.push(error),
+				});
+				const app = new Hono();
+				app.onError(middleware.onError);
+				const fail = (context: Context): never => {
+					thrown = create(context);
+					throw thrown;
+				};
+				if (position === "a route handler")
+					app.get("/", middleware.requirePermission(readRequest), fail);
+				else
+					app.get(
+						"/",
+						middleware.requirePermission(readRequest),
+						async (context, next) => {
+							await next();
+							fail(context);
+						},
+						(context) => context.text("ok"),
+					);
+
+				const answer = app.request("/");
+				expect(answer).toBeInstanceOf(Promise);
+				const outcome = await Promise.resolve(answer).then(
+					(response) => ({ response }),
+					(escaped: unknown) => ({ escaped }),
+				);
+				if (honoMajor === 4) {
+					// Hono 4 calls onError for Error instances only, so Rolebook never sees the value.
+					if (!("escaped" in outcome)) throw new Error("expected app.request() to reject");
+					expect(outcome.escaped).toBe(thrown);
+					expect(reported).toEqual([]);
+					return;
+				}
+				// Hono 5 wraps the value in an Error, which has no response of its own.
+				if (!("response" in outcome)) throw outcome.escaped;
+				expect(outcome.response.status).toBe(500);
+				expect(await outcome.response.text()).toBe("Internal Server Error");
+				expect(reported).toHaveLength(1);
+				const [wrapper] = reported;
+				if (!(wrapper instanceof Error)) throw new Error("expected an Error wrapper");
+				expect(wrapper.cause).toBe(thrown);
+				expect(wrapper.message).toBe(typeof thrown === "string" ? thrown : "");
+			});
+		}
+	}
+
+	test("maps AuthorizationError and HTTPException thrown after next()", async () => {
+		const denial = new AuthorizationError(
+			createAuthorizer(policy).bind(binding("viewer")).check(readRequest),
+		);
+		for (const [error, status, body] of [
+			[denial, 403, JSON.stringify({ error: "Forbidden" })],
+			[new HTTPException(409, { message: "conflict" }), 409, "conflict"],
+		] as const) {
+			const reported: unknown[] = [];
+			const middleware = createRolebookMiddleware({
+				policy,
+				getBinding: () => binding("reader"),
+				onInternalError: (failure) => reported.push(failure),
+			});
+			const app = new Hono();
+			app.onError(middleware.onError);
+			let handled = false;
+			app.get(
+				"/",
+				middleware.requirePermission(readRequest),
+				async (_context, next) => {
+					await next();
+					throw error;
+				},
+				(context) => {
+					handled = true;
+					return context.text("ok");
+				},
+			);
+			const response = await app.request("/");
+			expect(handled).toBe(true);
+			expect(response.status).toBe(status);
+			expect(await response.text()).toBe(body);
+			expect(reported).toEqual([]);
+		}
 	});
 
 	test("reads an error response method once with its original receiver", async () => {

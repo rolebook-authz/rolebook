@@ -35,7 +35,7 @@ import {
 } from "./lib/mentions.js";
 import { fetchPublishedVersions } from "./lib/requirements.js";
 
-const HONO_RANGE = ">=4.12.34 <5";
+const HONO_RANGE = ">=4.12.34 <5 || >=5.0.3 <6";
 
 function fail(file: string, reason: string): never {
 	throw new BuildFailure(file, reason);
