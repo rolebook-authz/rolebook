@@ -992,6 +992,11 @@ function createSqlitePolicyStore(options: CreateSqlitePolicyStoreOptions): Polic
 
 A `PolicyStore` on SQLite, with busy retries.
 
+Pass a page's `nextCursor` back unchanged. Each list method refuses a cursor that does not decode, or
+that has a field not in the exact form the store issues, with
+[`PolicyAdministrationError`](/docs/sharing/api-errors#policyadministrationerror) and code
+`INVALID_CURSOR`, before it queries the database.
+
 ### `CreateSqlitePolicyStoreOptions`
 
 ```ts api="@rolebook/sharing-sqlite"

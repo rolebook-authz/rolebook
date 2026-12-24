@@ -54,7 +54,7 @@ test("exports immutable, named policy contracts", () => {
 	expect(Object.isFrozen(roles)).toBe(true);
 	expect(roles.length).toBe(23);
 	expect(Object.isFrozen(store)).toBe(true);
-	expect(store.length).toBe(21);
+	expect(store.length).toBe(25);
 	expect(
 		versions.every((contract) => contract.name.length > 0 && typeof contract.run === "function"),
 	).toBe(true);

@@ -586,16 +586,17 @@ LIMIT ${MAX_CUSTOM_ROLE_RECORDS_PER_TENANT + 1}`,
 
 		readVersion: (input) => run((tx) => readVersionInTransaction(tx, input.digest)),
 
-		listVersions: (input) =>
-			run(async (tx) => {
-				const values: SqlValue[] = [];
-				let where = "";
-				if (input.cursor !== undefined) {
-					const cursor = payloadOf("version", input.cursor);
-					values.push(admittedInstant(cursor, "createdAt"), admittedDigest(cursor, "digest"));
-					where = `WHERE created_at < $1::timestamptz OR (created_at = $1::timestamptz AND digest > $2)`;
-				}
-				values.push(pageLimit(input.limit) + 1);
+		listVersions: async (input) => {
+			const limit = pageLimit(input.limit);
+			const values: SqlValue[] = [];
+			let where = "";
+			if (input.cursor !== undefined) {
+				const cursor = payloadOf("version", input.cursor);
+				values.push(admittedInstant(cursor, "createdAt"), admittedDigest(cursor, "digest"));
+				where = `WHERE created_at < $1::timestamptz OR (created_at = $1::timestamptz AND digest > $2)`;
+			}
+			values.push(limit + 1);
+			return run(async (tx) => {
 				const result = await tx.query<SqlRow>(
 					`SELECT digest, label, created_at, created_by_type, created_by_id
 FROM ${tx.n.version} ${where}
@@ -605,7 +606,7 @@ LIMIT $${values.length}`,
 				);
 				return page(
 					result.rows.map((row) => versionSummary(row, tables.version)),
-					input.limit,
+					limit,
 					(item) =>
 						encodeCursor("version", {
 							createdAt: item.createdAt.toISOString(),
@@ -613,17 +614,19 @@ LIMIT $${values.length}`,
 						}),
 					(items, nextCursor) => ({ versions: items, ...(nextCursor ? { nextCursor } : {}) }),
 				);
-			}),
+			});
+		},
 
-		listActivations: (input) =>
-			run(async (tx) => {
-				const values: SqlValue[] = [];
-				let where = "";
-				if (input.cursor !== undefined) {
-					values.push(textField(payloadOf("activation", input.cursor), "generation"));
-					where = `WHERE generation < $1::bigint`;
-				}
-				values.push(pageLimit(input.limit) + 1);
+		listActivations: async (input) => {
+			const limit = pageLimit(input.limit);
+			const values: SqlValue[] = [];
+			let where = "";
+			if (input.cursor !== undefined) {
+				values.push(admittedCounter(payloadOf("activation", input.cursor), "generation"));
+				where = `WHERE generation < $1::bigint`;
+			}
+			values.push(limit + 1);
+			return run(async (tx) => {
 				const result = await tx.query<SqlRow>(
 					`SELECT generation::text AS generation, digest, activated_at, activated_by_type, activated_by_id
 FROM ${tx.n.activation} ${where}
@@ -633,11 +636,12 @@ LIMIT $${values.length}`,
 				);
 				return page(
 					result.rows.map((row) => storedActivation(row, tables.activation)),
-					input.limit,
+					limit,
 					(item) => encodeCursor("activation", { generation: item.generation }),
 					(items, nextCursor) => ({ activations: items, ...(nextCursor ? { nextCursor } : {}) }),
 				);
-			}),
+			});
+		},
 
 		saveVersion: (input) => {
 			assertPolicyDigest(input.version.digest);
@@ -986,23 +990,24 @@ WHERE tenant_id = $1 AND resource_type = $2 AND name = $3 AND deleted_at IS NULL
 			});
 		},
 
-		listAudit: (input) =>
-			run(async (tx) => {
-				const values: SqlValue[] = [];
-				const filters: string[] = [];
-				if (input.tenantId !== undefined) {
-					values.push(input.tenantId);
-					filters.push(`tenant_id = $${values.length}`);
-				}
-				if (input.cursor !== undefined) {
-					const cursor = payloadOf("audit", input.cursor);
-					values.push(admittedInstant(cursor, "occurredAt"), admittedAuditId(cursor, "id"));
-					const time = `$${values.length - 1}::timestamptz`;
-					const id = `$${values.length}`;
-					filters.push(`(occurred_at < ${time} OR (occurred_at = ${time} AND event_id < ${id}))`);
-				}
-				values.push(pageLimit(input.limit) + 1);
-				const where = filters.length === 0 ? "" : `WHERE ${filters.join(" AND ")}`;
+		listAudit: async (input) => {
+			const limit = pageLimit(input.limit);
+			const values: SqlValue[] = [];
+			const filters: string[] = [];
+			if (input.tenantId !== undefined) {
+				values.push(input.tenantId);
+				filters.push(`tenant_id = $${values.length}`);
+			}
+			if (input.cursor !== undefined) {
+				const cursor = payloadOf("audit", input.cursor);
+				values.push(admittedInstant(cursor, "occurredAt"), admittedAuditId(cursor, "id"));
+				const time = `$${values.length - 1}::timestamptz`;
+				const id = `$${values.length}`;
+				filters.push(`(occurred_at < ${time} OR (occurred_at = ${time} AND event_id < ${id}))`);
+			}
+			values.push(limit + 1);
+			const where = filters.length === 0 ? "" : `WHERE ${filters.join(" AND ")}`;
+			return run(async (tx) => {
 				const result = await tx.query<SqlRow>(
 					`SELECT event_id, tenant_id, action, digest, generation::text AS generation,
   resource_type, role_name, actor_type, actor_id, occurred_at
@@ -1013,22 +1018,24 @@ LIMIT $${values.length}`,
 				);
 				return page(
 					result.rows.map((row) => storedAudit(row, tables.audit)),
-					input.limit,
+					limit,
 					(item) =>
 						encodeCursor("audit", { occurredAt: item.occurredAt.toISOString(), id: item.id }),
 					(items, nextCursor) => ({ events: items, ...(nextCursor ? { nextCursor } : {}) }),
 				);
-			}),
+			});
+		},
 
-		listTenantsWithCustomRoles: (input) =>
-			run(async (tx) => {
-				const values: SqlValue[] = [];
-				let where = "";
-				if (input.cursor !== undefined) {
-					values.push(admittedOpaqueId(payloadOf("tenant", input.cursor), "tenantId"));
-					where = `WHERE tenant_id > $1`;
-				}
-				values.push(pageLimit(input.limit) + 1);
+		listTenantsWithCustomRoles: async (input) => {
+			const limit = pageLimit(input.limit);
+			const values: SqlValue[] = [];
+			let where = "";
+			if (input.cursor !== undefined) {
+				values.push(admittedOpaqueId(payloadOf("tenant", input.cursor), "tenantId"));
+				where = `WHERE tenant_id > $1`;
+			}
+			values.push(limit + 1);
+			return run(async (tx) => {
 				const result = await tx.query<SqlRow>(
 					`SELECT tenant_id FROM (
   SELECT DISTINCT tenant_id FROM ${tx.n.tenantRole}
@@ -1042,11 +1049,12 @@ LIMIT $${values.length}`,
 				);
 				return page(
 					tenantIds,
-					input.limit,
+					limit,
 					(tenantId) => encodeCursor("tenant", { tenantId }),
 					(items, nextCursor) => ({ tenantIds: items, ...(nextCursor ? { nextCursor } : {}) }),
 				);
-			}),
+			});
+		},
 	};
 	// A known qualified issuer is registered for inherited reads (legacy stores never are).
 	if (policyStoreId !== undefined) registerQualifiedPolicyIssuer(store, policyStoreId);
@@ -1109,8 +1117,16 @@ function encodeCursor(kind: string, payload: unknown): string {
 	return cursor;
 }
 
-function decodeCursor(kind: string, cursor: string): unknown {
-	if (cursor.length === 0 || cursor.length > MAX_POLICY_CURSOR_LENGTH) {
+/**
+ * The payload of a cursor of this kind. Every list method decodes its cursor before it opens a
+ * transaction, so a refusal does not depend on the rows.
+ */
+function decodeCursor(kind: string, cursor: unknown): unknown {
+	if (
+		typeof cursor !== "string" ||
+		cursor.length === 0 ||
+		cursor.length > MAX_POLICY_CURSOR_LENGTH
+	) {
 		throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
 	}
 	try {
@@ -1127,7 +1143,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === "object";
 }
 
-function payloadOf(kind: string, cursor: string): Record<string, unknown> {
+function payloadOf(kind: string, cursor: unknown): Record<string, unknown> {
 	const payload = decodeCursor(kind, cursor);
 	if (!isRecord(payload)) {
 		throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
@@ -1138,6 +1154,14 @@ function payloadOf(kind: string, cursor: string): Record<string, unknown> {
 function textField(payload: Record<string, unknown>, key: string): string {
 	const value = payload[key];
 	if (typeof value !== "string" || value.length === 0) {
+		throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
+	}
+	return value;
+}
+
+function admittedCounter(payload: Record<string, unknown>, key: string): string {
+	const value = textField(payload, key);
+	if (parseCounter(value) === undefined) {
 		throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
 	}
 	return value;
