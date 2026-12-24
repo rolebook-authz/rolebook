@@ -1,4 +1,5 @@
 import {
+	type AdmittedRestoreEpochGate,
 	type RestoreEpochAuthority,
 	type DelegatedAttemptHandle,
 	type DelegatedWriteOptions,
@@ -6,6 +7,7 @@ import {
 	DelegatedWriteError,
 	type ResolvedOutcome,
 } from "@rolebook/sharing";
+import * as delegationRuntime from "@rolebook/sharing/internal/delegation";
 import { captureOutcomeProposal, DelegatedExpiry } from "@rolebook/sharing/internal/delegation";
 import {
 	createAttemptAuthorityBinder,
@@ -398,6 +400,9 @@ export type ProtectedWriteResult = {
 	readonly receipt: MutationReceipt;
 };
 type WriteAttempt = Awaited<ReturnType<typeof prepareWriteAttempt>>;
+/** Named by type only: the helper is looked up at run time because older Sharing peers lack it. */
+type AgentRunRuntime = ReturnType<typeof delegationRuntime.createAgentRunAttemptRuntime>;
+type AgentRunInvocation = ReturnType<AgentRunRuntime["forInvocation"]>;
 type WriteTransaction = Extract<
 	Awaited<ReturnType<typeof beginWriteTransaction<ParameterizedSqliteExecutor, MutationReceipt>>>,
 	{ status: "new" }
@@ -678,10 +683,12 @@ export function createSqliteProtectedWriteAdapter(
 					parentIdColumn: enrolledParentColumn ?? null,
 				})
 			: undefined;
+	/** `runKey` is the one key an agent-run invocation may carry; no `forScope()` path supplies it. */
 	const captureIntent = (
 		scope: TenantContext,
 		value: ProtectedUpdateIntent,
 		kind: ProtectedRunKind = "callback",
+		runKey?: string,
 	): { intent: ProtectedUpdateIntent; receiptIntent: ReceiptIntent } => {
 		const intent = captureJson(value);
 		if (
@@ -691,7 +698,9 @@ export function createSqliteProtectedWriteAdapter(
 			!validOpaqueId(intent.action) ||
 			!validOpaqueId(intent.incarnationId) ||
 			!validOpaqueId(intent.postVersion) ||
-			!validOpaqueId(intent.idempotencyKey)
+			(runKey === undefined
+				? !validOpaqueId(intent.idempotencyKey)
+				: intent.idempotencyKey !== runKey)
 		)
 			throw new TypeError("Invalid protected update intent");
 		const receiptIntent = Object.freeze({
@@ -1015,18 +1024,27 @@ export function createSqliteProtectedWriteAdapter(
 				value: ProtectedUpdateIntent,
 				mode: ProtectedRunMode,
 				delegated?: DelegatedWriteOptions,
+				invocation?: AgentRunInvocation,
+				report?: (error: unknown) => void,
 			): Promise<ProtectedWriteResult>;
 			async function run(
 				value: ProtectedUpdateIntent,
 				mode: ProtectedRunMode,
 				delegated?: DelegatedWriteOptions,
+				invocation?: AgentRunInvocation,
+				report?: (error: unknown) => void,
 			): Promise<ProtectedWriteResult | StagedUpdate> {
 				const operation = mode.kind === "callback" ? mode.operation : undefined;
 				const managedInput = mode.kind === "managedUpdate" ? mode.captured : undefined;
 				const batch = mode.kind === "managedUpdate" ? mode.batch : undefined;
 				const deletion = mode.kind === "managedDelete" ? mode.captured : undefined;
 				let movement = mode.kind === "managedMove" ? mode.captured : undefined;
-				let { intent, receiptIntent } = captureIntent(scope, value, mode.kind);
+				let { intent, receiptIntent } = captureIntent(
+					scope,
+					value,
+					mode.kind,
+					invocation?.idempotencyKey,
+				);
 				/** The enrolled capture of a move when it differs from the flat one; used on that route. */
 				const enrolledCapture =
 					mode.kind === "managedMove" && mode.enrolled
@@ -1035,8 +1053,10 @@ export function createSqliteProtectedWriteAdapter(
 								...captureIntent(scope, mode.enrolled.intent, mode.kind),
 							}
 						: undefined;
-				const attempt =
-					delegated === undefined
+				// The invocation is a separate argument: caller-supplied options never select this path.
+				const attempt = invocation
+					? await invocation.prepare(authorityEpoch, intent)
+					: delegated === undefined
 						? undefined
 						: await prepareWriteAttempt(
 								attempts,
@@ -2455,7 +2475,10 @@ RETURNING 1`,
 							scope.tenantId,
 							error.result.start,
 						);
-						if (attempt) throw new DelegatedWriteError("UNAVAILABLE", attempt.token);
+						if (attempt) {
+							report?.(error);
+							throw new DelegatedWriteError("UNAVAILABLE", attempt.token);
+						}
 						throw new HierarchyUnavailableError("corrupt");
 					}
 					if (attempt) {
@@ -2466,14 +2489,12 @@ RETURNING 1`,
 								(error.result.status === "denied" ||
 									(error.result.status === "refused" &&
 										error.result.refusal !== "hierarchy_corrupt")));
-						throw new DelegatedWriteError(
-							error instanceof DelegatedWriteError
-								? error.code
-								: refused
-									? "REFUSED"
-									: "UNAVAILABLE",
-							attempt.token,
-						);
+						if (error instanceof DelegatedWriteError)
+							throw new DelegatedWriteError(error.code, attempt.token);
+						if (refused) throw new DelegatedWriteError("REFUSED", attempt.token);
+						// Reported, never attached as a `cause`: callers must not act on the original error.
+						report?.(error);
+						throw new DelegatedWriteError("UNAVAILABLE", attempt.token);
 					}
 					if (error instanceof HierarchyCommandOutcome) {
 						const outcome = error.result;
@@ -2905,13 +2926,16 @@ RETURNING 1`,
 						authoritySet: attemptsConfig.authoritySet,
 					},
 				});
-			const resolveOutcome = async (
-				token: DelegatedAttemptHandle,
+			const resolveOutcome = (token: DelegatedAttemptHandle, proposed?: { intent: unknown }) =>
+				resolveOpened(async () => attempts?.open(token, scope), proposed);
+			const resolveOpened = async (
+				open: () => Promise<Awaited<ReturnType<AgentRunInvocation["open"]>> | undefined>,
 				proposed?: { intent: unknown },
+				report?: (error: unknown) => void,
 			): Promise<ResolvedOutcome> => {
 				// Snapshot the entire proposal before opening the handle or yielding to caller code.
 				const value: unknown = captureOutcomeProposal(proposed);
-				const opened = await attempts?.open(token, scope);
+				const opened = await open();
 				if (!opened || !delegationStore || opened.gate.epoch !== authorityEpoch)
 					return { status: "unavailable" };
 				const { handle, gate } = opened;
@@ -3028,7 +3052,8 @@ RETURNING 1`,
 							return result;
 						}),
 					);
-				} catch {
+				} catch (error) {
+					if (!(error instanceof DelegatedWriteError)) report?.(error);
 					return { status: "unavailable" };
 				}
 			};
@@ -3193,8 +3218,42 @@ RETURNING 1`,
 					},
 				};
 			};
+			/** One agent-run invocation. Internal: never part of the public scoped writer. */
+			const agentRunWriter = (
+				invocation: AgentRunInvocation,
+				report?: (error: unknown) => void,
+			) => {
+				type Update = Omit<ManagedUpdateIntent, "idempotencyKey">;
+				const { idempotencyKey } = invocation;
+				const guardedReport =
+					report && ((error: unknown) => delegationRuntime.safeReport(report, error));
+				return Object.freeze({
+					withManagedUpdate(update: Update): Promise<ProtectedWriteResult> {
+						if (!managed) throw new TypeError("Managed writes are not configured");
+						const captured = managed.capture({ ...update, idempotencyKey });
+						// Reject a malformed intent here, synchronously, before any database access.
+						captureIntent(scope, captured.intent, "managedUpdate", idempotencyKey);
+						return run(
+							captured.intent,
+							{ kind: "managedUpdate", captured },
+							undefined,
+							invocation,
+							guardedReport,
+						);
+					},
+					/** Always proposes an intent, so a malformed original conflicts and never voids. */
+					resolveOutcomeForIntent(token: DelegatedAttemptHandle, update: Update | undefined) {
+						return resolveOpened(
+							() => invocation.open(token),
+							{ intent: update && { ...update, idempotencyKey } },
+							guardedReport,
+						);
+					},
+				});
+			};
 			return {
 				loadDispatchAuthority,
+				agentRunWriter,
 				writer: Object.freeze({
 					resolveOutcome,
 					resolveOutcomeForIntent: (token: DelegatedAttemptHandle, intent: unknown) =>
@@ -3256,33 +3315,116 @@ RETURNING 1`,
 		},
 	};
 	const forScope = (value: TenantContext) => scopes.scoped(value).writer;
+	/** Bind authenticated HTTP dispatch to the same SQL authority as protected writes. */
+	const delegatedDispatchOptions = (): DelegatedDispatchOptions<ImmediateSqliteTransaction> => {
+		if (!delegationStore || !writeAuthority || !attemptsConfig)
+			throw new TypeError(
+				"Delegated dispatch requires a grant store, write authority and attempt sealer",
+			);
+		const load = (tx: ImmediateSqliteTransaction, scope: TenantContext) =>
+			scopes.scoped(scope).loadDispatchAuthority(tx);
+		return {
+			service: writeAuthority.service,
+			adapter: delegationStore,
+			protectedWriter: forScope,
+			transaction: <T>(work: (tx: ImmediateSqliteTransaction) => Promise<T>) =>
+				withImmediateRetry(context.sql, work),
+			grantSession: delegationStore.grantSession.bind(delegationStore),
+			loadPolicy: async (tx: ImmediateSqliteTransaction, scope: TenantContext) =>
+				(await loadDispatchPolicy(tx, scope.tenantId)).access.policy,
+			loadIssue: async (tx: ImmediateSqliteTransaction, scope: TenantContext) =>
+				(await load(tx, scope)).facts,
+			loadCheck: async (tx: ImmediateSqliteTransaction, scope: TenantContext, ref: ResourceRef) =>
+				(await load(tx, scope)).check(ref),
+		};
+	};
 	return Object.freeze({
 		receiptRoute() {
 			return receiptRouteToken;
 		},
 		forScope,
-		/** Bind authenticated HTTP dispatch to the same SQL authority as protected writes. */
-		delegatedDispatchOptions(): DelegatedDispatchOptions<ImmediateSqliteTransaction> {
-			if (!delegationStore || !writeAuthority || !attemptsConfig)
-				throw new TypeError(
-					"Delegated dispatch requires a grant store, write authority and attempt sealer",
-				);
-			const load = (tx: ImmediateSqliteTransaction, scope: TenantContext) =>
-				scopes.scoped(scope).loadDispatchAuthority(tx);
-			return {
-				service: writeAuthority.service,
-				adapter: delegationStore,
-				protectedWriter: forScope,
-				transaction: <T>(work: (tx: ImmediateSqliteTransaction) => Promise<T>) =>
-					withImmediateRetry(context.sql, work),
-				grantSession: delegationStore.grantSession.bind(delegationStore),
-				loadPolicy: async (tx: ImmediateSqliteTransaction, scope: TenantContext) =>
-					(await loadDispatchPolicy(tx, scope.tenantId)).access.policy,
-				loadIssue: async (tx: ImmediateSqliteTransaction, scope: TenantContext) =>
-					(await load(tx, scope)).facts,
-				loadCheck: async (tx: ImmediateSqliteTransaction, scope: TenantContext, ref: ResourceRef) =>
-					(await load(tx, scope)).check(ref),
+		delegatedDispatchOptions,
+		/** The storage port of Sharing's agent runs facade. Requires `managed`. */
+		agentRunAuthority(): {
+			readonly dispatch: DelegatedDispatchOptions<ImmediateSqliteTransaction>;
+			readonly resourceType: string;
+			readonly authorityEpoch: string;
+			admitRestoreEpoch(tenantId: string): Promise<AdmittedRestoreEpochGate | null>;
+			writer(
+				scope: {
+					readonly tenantId: string;
+					readonly actor: ResourceRef;
+					readonly representedSubject: ResourceRef;
+					readonly audience: string;
+					readonly runId: string;
+					readonly restoreEpoch: string;
+					readonly invocationId: string;
+				},
+				onInternalError?: (error: unknown) => void,
+			): {
+				withManagedUpdate(
+					update: Omit<ManagedUpdateIntent, "idempotencyKey">,
+				): Promise<ProtectedWriteResult>;
+				resolveOutcomeForIntent(
+					token: DelegatedAttemptHandle,
+					update: Omit<ManagedUpdateIntent, "idempotencyKey"> | undefined,
+				): Promise<ResolvedOutcome>;
 			};
+			sealAttempt(
+				scope: {
+					readonly tenantId: string;
+					readonly actor: ResourceRef;
+					readonly representedSubject: ResourceRef;
+					readonly audience: string;
+					readonly runId: string;
+					readonly restoreEpoch: string;
+					readonly invocationId: string;
+				},
+				token: DelegatedAttemptHandle,
+			): string | undefined;
+			openAttempt(
+				scope: {
+					readonly tenantId: string;
+					readonly actor: ResourceRef;
+					readonly representedSubject: ResourceRef;
+					readonly audience: string;
+					readonly runId: string;
+					readonly restoreEpoch: string;
+					readonly invocationId: string;
+				},
+				handle: string,
+			): DelegatedAttemptHandle | undefined;
+		} {
+			if (!delegationStore || !writeAuthority || !attemptsConfig || !managed)
+				throw new TypeError(
+					"Agent runs require a grant store, write authority, attempt sealer and managed writes",
+				);
+			const createRuntime: unknown = Reflect.get(delegationRuntime, "createAgentRunAttemptRuntime");
+			if (typeof createRuntime !== "function")
+				throw new TypeError("agentRunAuthority requires @rolebook/sharing >= 2.1.0");
+			const runtime = (createRuntime as typeof delegationRuntime.createAgentRunAttemptRuntime)({
+				key: attemptsConfig.key,
+				source: attemptsConfig.source,
+				now: attemptsConfig.now,
+				application: attemptsConfig.application,
+				environment: environmentId,
+				authoritySet: attemptsConfig.authoritySet,
+			});
+			return Object.freeze({
+				dispatch: delegatedDispatchOptions(),
+				resourceType: context.descriptor.resourceType,
+				authorityEpoch,
+				admitRestoreEpoch: runtime.admitRestoreEpoch,
+				writer: (
+					scope: Parameters<AgentRunRuntime["forInvocation"]>[0],
+					onInternalError?: (error: unknown) => void,
+				) =>
+					scopes
+						.scoped({ tenantId: scope.tenantId, actor: scope.actor })
+						.agentRunWriter(runtime.forInvocation(scope), onInternalError),
+				sealAttempt: runtime.sealAttempt,
+				openAttempt: runtime.openAttempt,
+			});
 		},
 	});
 }
