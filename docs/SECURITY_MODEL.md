@@ -386,7 +386,8 @@ together with `@rolebook/sharing-postgres` or `@rolebook/sharing-sqlite`
 `@rolebook/client` (or the Python, Go and Rust SDKs), serves seven opt-in operations: it can check
 delegated authority (`sharing.delegated.check`), manage grants (`issueRoot`, `issueChild`, `narrow`,
 `revoke`, `listGrants`) and recover a sealed attempt (`resolveOutcome`). No HTTP operation executes a
-protected or managed resource write; that requires an in-process scoped SQL writer. Core
+protected or managed resource write; that requires an in-process scoped SQL writer, or an agent run
+(described below), which uses one. Core
 (`@rolebook/core`) remains unchanged: a caller-supplied `onBehalfOf` value or bearer token is never
 evidence of authority, and an autonomous workload can always be checked as an ordinary subject with
 its own role assignments. When an application opts in to delegated authority
@@ -449,6 +450,30 @@ its own role assignments. When an application opts in to delegated authority
 - **Diagnostic-only witnesses.** `DelegationWitness` (`rolebook/delegation-witness/v1`) carries
   only chain grant IDs, incarnations, revisions, and expiries (`chainExpiresAt`); it is
   non-authoritative metadata and must never be cached or reused as authorization evidence.
+
+Agent runs (`createAgentRuns()` from `@rolebook/sharing/agent-runs`, over `agentRunAuthority()` of the
+PostgreSQL or SQLite protected write adapter) bind one authenticated run of an agent to one stored root
+grant ([agent runs guide](https://rolebook.dev/docs/sharing/agent-runs)):
+
+- **The application authenticates the run.** It issues the run credential, and its `verifyRun` returns
+  the tenant, audience, run ID, agent and restore epoch recorded when the credential was issued.
+  Rolebook trusts that answer, issues no credential and cannot detect a wrong one. A run ID, an
+  `AgentRunRef` or an attempt handle proves nothing.
+- **The adapter's transaction owns the edit.** `update()` checks the run, the agent and the owner's
+  current access, writes the managed fields, and records the receipt in one transaction of the
+  protected write adapter (`SERIALIZABLE` on PostgreSQL, `BEGIN IMMEDIATE` on SQLite). No application
+  or agent framework transaction encloses it, and `check()` is advice, not a permit.
+- **Runs are isolated from each other.** An attempt is keyed and sealed for one run, invocation and
+  restore epoch. Two runs with the same tenant, agent, owner, resource and invocation ID cannot check,
+  write, recover or void each other's work. The generic writers, receipt lookup and
+  `resolveOutcome` refuse a run's keys and handles.
+- **Use a dedicated audience.** A run's grant is an ordinary stored grant. A generic grant service with
+  the same `receivingAudience` and store would accept its ID from the run's agent, without the checks
+  of `bind()`. Give the grant service behind agent runs an audience nothing else uses, and do not
+  accept a run credential on generic routes.
+- **Ending a run.** Stopping it, disabling the agent, an explicit deny on the agent, or removing the
+  owner's access refuses the next new update. An invocation that already committed still replays its
+  receipt.
 
 What holds for each delegated operation over HTTP (`createDelegatedDispatch()` on
 `createSharingHandler()` or `@rolebook/server/core`; the SQL adapters' `delegatedDispatchOptions()`):

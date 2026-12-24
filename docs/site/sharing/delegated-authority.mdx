@@ -397,6 +397,9 @@ declare is refused with `400 INVALID_REQUEST`. See [delegated operations](/docs/
 
 ## A runnable agent demo
 
+To give one agent one task that its owner can stop, use [agent runs](/docs/sharing/agent-runs). The demo
+below uses grants directly.
+
 The repository's [`examples/delegated-agent-sqlite`](https://github.com/rolebook-authz/rolebook/tree/main/examples/delegated-agent-sqlite)
 example runs a deterministic seven-step delegated agent workflow on an in-process SQLite file
 (`bun:sqlite`) with no LLM key or external service:
