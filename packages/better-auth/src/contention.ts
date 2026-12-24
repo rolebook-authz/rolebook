@@ -15,18 +15,22 @@ const TIMER_SLACK_MS = 10;
 
 /**
  * Whether the error or one of its causes has one of `codes`. A COMMIT whose outcome is unknown
- * never matches, whatever caused it.
+ * never matches, whatever caused it. An error that throws when it is read proves nothing.
  */
 function reports(error: unknown, codes: ReadonlySet<unknown>): boolean {
 	const seen = new Set<unknown>();
 	let current = error;
-	for (let depth = 0; depth <= 8; depth++) {
-		if (typeof current !== "object" || current === null || seen.has(current)) return false;
-		seen.add(current);
-		const { code } = current as { readonly code?: unknown };
-		if (code === "COMMIT_OUTCOME_UNKNOWN") return false;
-		if (codes.has(code)) return true;
-		current = (current as { readonly cause?: unknown }).cause;
+	try {
+		for (let depth = 0; depth <= 8; depth++) {
+			if (typeof current !== "object" || current === null || seen.has(current)) return false;
+			seen.add(current);
+			const { code } = current as { readonly code?: unknown };
+			if (code === "COMMIT_OUTCOME_UNKNOWN") return false;
+			if (codes.has(code)) return true;
+			current = (current as { readonly cause?: unknown }).cause;
+		}
+	} catch {
+		return false;
 	}
 	return false;
 }
@@ -39,10 +43,14 @@ function reports(error: unknown, codes: ReadonlySet<unknown>): boolean {
 export function contended(dialect: "postgres" | "sqlite", error: unknown): boolean {
 	if (dialect === "sqlite") {
 		if (typeof error !== "object" || error === null) return false;
-		const { code, errno } = error as { readonly code?: unknown; readonly errno?: unknown };
-		if (typeof code === "string") return /^SQLITE_BUSY(_[A-Z]+)?$/.test(code);
-		const n = typeof errno === "number" ? errno : code;
-		return typeof n === "number" && (n & 0xff) === 5;
+		try {
+			const { code, errno } = error as { readonly code?: unknown; readonly errno?: unknown };
+			if (typeof code === "string") return /^SQLITE_BUSY(_[A-Z]+)?$/.test(code);
+			const n = typeof errno === "number" ? errno : code;
+			return typeof n === "number" && (n & 0xff) === 5;
+		} catch {
+			return false;
+		}
 	}
 	return reports(error, ABORTED);
 }

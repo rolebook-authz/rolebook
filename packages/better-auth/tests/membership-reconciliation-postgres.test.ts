@@ -977,6 +977,83 @@ test.skipIf(!SETUP_CAPS.createdb)(
 
 for (const hosted of [true, false])
 	test.skipIf(!SETUP_CAPS.createdb)(
+		`postgres: a transaction_timeout set by someone else is rethrown while budget is left (hosted=${hosted})`,
+		async () => {
+			const w = await fixture("postgres", { hosted });
+			try {
+				const pool = w.pool;
+				if (!pool) throw Error();
+				await w.initialize();
+				await w.seed("grantRole");
+				let fail: ((sql: string) => boolean) | undefined;
+				let ended: Error | undefined;
+				let begins = 0;
+				const seen = new WeakSet<object>();
+				pool.on("acquire", (client) => {
+					if (seen.has(client)) return;
+					seen.add(client);
+					const run = client.query.bind(client) as (...args: unknown[]) => Promise<unknown>;
+					client.query = (async (...args: unknown[]) => {
+						const first = args[0] as string | { readonly text: string };
+						const sql = typeof first === "string" ? first : first.text;
+						if (sql.startsWith("BEGIN")) begins++;
+						const answer = await run(...args);
+						if (fail?.(sql)) {
+							fail = undefined;
+							ended = Object.assign(Error("transaction timeout"), { code: "25P04" });
+							throw ended;
+						}
+						return answer;
+					}) as typeof client.query;
+				});
+				const gate = bindReconciliation(
+					w.c,
+					w.seal,
+					w.issuer,
+					w.sharing,
+					w.executor,
+					15_000,
+					...(w.host ? [w.host] : []),
+				);
+				const answers: unknown[] = [];
+				/** What the call answers when the server ends it there, long before its budget ends. */
+				const end = async (phase: "start" | "step", at: (sql: string) => boolean) => {
+					fail = at;
+					ended = undefined;
+					begins = 0;
+					const answer = await gate[phase](w.request(phase)).catch((error: unknown) => error);
+					// Planning is the first transaction; the mutation follows it.
+					const during = begins === 1 ? "planning" : "execute";
+					answers.push([phase, during, ended && answer === ended ? "rethrown" : answer]);
+				};
+				if (!hosted)
+					await end(
+						"start",
+						(sql) => sql.startsWith("UPDATE") && sql.includes("ctl_tenant_writer_barrier"),
+					);
+				expect(await gate.start(w.request("start"))).toEqual({ status: "blocked" });
+				if (!hosted) await end("step", (sql) => sql.includes("rblm_rec_job"));
+				await end(
+					"step",
+					(sql) => sql.startsWith("INSERT INTO") && sql.includes("rblm_rec_action"),
+				);
+				const planning = [
+					["start", "planning", "rethrown"],
+					["step", "planning", "rethrown"],
+				];
+				expect(answers).toEqual([...(hosted ? [] : planning), ["step", "execute", "rethrown"]]);
+				// Nothing was committed, so the same call still has its work to do.
+				expect(await w.query("SELECT subject_id FROM rb_item_rolebook_member")).toHaveLength(1);
+				expect(await gate.step(w.request("step"))).toEqual({ status: "progress" });
+			} finally {
+				await w.close();
+			}
+		},
+		20_000,
+	);
+
+for (const hosted of [true, false])
+	test.skipIf(!SETUP_CAPS.createdb)(
 		`postgres: a step behind a held resource is busy at its deadline (hosted=${hosted})`,
 		async () => {
 			const w = await fixture("postgres", { hosted });

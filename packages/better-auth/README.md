@@ -640,7 +640,10 @@ headers. What it depends on differs by kit:
 
 A missing session is `401` and no active organization is `{ status: "no_active_organization" }` for
 both kinds of kit. An operation, or a versioned scope request, whose readiness probe is still in flight
-when the kit closes also answers `503 SHARING_SCHEMA_UNAVAILABLE`, not a server error.
+when the kit closes also answers `503 SHARING_SCHEMA_UNAVAILABLE`, not a server error. On a `single` or
+`membership-table` kit on PostgreSQL, scope and every operation except `sharing.explain` answer
+`503 HIERARCHY_UNAVAILABLE` with the reason `serialization_conflict` when concurrent writers outlast the
+retries. `sharing.explain` keeps its own fixed `503 INSPECTION_UNAVAILABLE` or `404 NOT_FOUND_OR_DENIED`.
 
 Rate-limit rules cover `/rolebook/v1/*` (120 per minute) and `sharing.explain` (10 per minute)
 when Better Auth rate limiting is enabled; `sharing.explain` also always uses the Sharing

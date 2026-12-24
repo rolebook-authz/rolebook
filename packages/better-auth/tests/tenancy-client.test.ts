@@ -881,6 +881,15 @@ describe("refreshScope", () => {
 			"/verify-email",
 		])
 			expect([path, changesScope(path)]).toEqual([path, true]);
+		// The routes that set or delete the session cookie without such a signal.
+		for (const path of [
+			"/siwe/verify",
+			"/magic-link/verify",
+			"/one-tap/callback",
+			"/one-time-token/verify",
+			"/delete-anonymous-user",
+		])
+			expect([path, changesScope(path)]).toEqual([path, true]);
 		for (const path of [
 			"/rolebook/scope",
 			"/get-session",
@@ -891,6 +900,10 @@ describe("refreshScope", () => {
 			"/passkey/generate-register-options",
 			"/passkey/list-user-passkeys",
 			"/passkey/update-passkey",
+			"/siwe/nonce",
+			"/one-time-token/generate",
+			"/callback/google",
+			"/delete-user/callback",
 		])
 			expect([path, changesScope(path)]).toEqual([path, false]);
 		// Every `fetchPlugins` read is a fresh plugin for the next client.

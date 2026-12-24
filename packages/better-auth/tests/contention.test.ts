@@ -57,6 +57,23 @@ describe("what a failed transaction reports", () => {
 			expect(sessionTimedOut(unknown)).toBe(false);
 		}
 	});
+
+	test("an error that throws when it is read is neither, and the probe does not throw", () => {
+		const unreadable = () => {
+			throw new Error("unreadable");
+		};
+		const code = Object.defineProperty(new Error("code"), "code", { get: unreadable });
+		const cause = Object.defineProperty(new Error("cause"), "cause", { get: unreadable });
+		const proxy = new Proxy({}, { get: unreadable });
+		for (const bad of [code, cause, proxy])
+			for (const error of [bad, new Error("wrapped", { cause: bad })]) {
+				expect(contended("postgres", error)).toBe(false);
+				expect(contended("sqlite", error)).toBe(false);
+				expect(sessionTimedOut(error)).toBe(false);
+				expect(outOfTime(error, 0)).toBe(false);
+				expect(outOfTime(error, 1_000)).toBe(false);
+			}
+	});
 });
 
 describe("tenant turns", () => {
@@ -115,6 +132,65 @@ describe("tenant turns", () => {
 		await head;
 		expect(await last).toBe("last");
 		expect(ran).toBe(false);
+		expect(turns.size).toBe(0);
+	});
+
+	/** Work that settles only when told to. */
+	function held() {
+		let settle = (_value: string) => {};
+		const work = new Promise<string>((resolve) => {
+			settle = resolve;
+		});
+		return { work: () => work, settle: (value: string) => settle(value) };
+	}
+
+	test("a holder that never settles hands its turn over once, after its budget and the grace", async () => {
+		const turns = new TenantTurns(20);
+		const log: string[] = [];
+		const [one, two] = [held(), held()];
+		const started = performance.now();
+		const first = turns.run("a", () => 30, one.work);
+		let entered = () => {};
+		const secondIn = new Promise<void>((resolve) => {
+			entered = resolve;
+		});
+		const second = turns.run("a", budget, () => {
+			log.push("2 in");
+			entered();
+			return two.work();
+		});
+		const third = turns.run("a", budget, async () => {
+			log.push("3 in");
+			return "third";
+		});
+		await secondIn;
+		// Timers count whole milliseconds, so one can fire just under its delay on this clock.
+		expect(performance.now() - started).toBeGreaterThanOrEqual(48);
+		// The first holder still gets its own answer, and its late end changes nothing for the others.
+		one.settle("first");
+		expect(await first).toBe("first");
+		await Bun.sleep(10);
+		expect(log).toEqual(["2 in"]);
+		expect(turns.size).toBe(1);
+		two.settle("second");
+		expect(await Promise.all([second, third])).toEqual(["second", "third"]);
+		expect(log).toEqual(["2 in", "3 in"]);
+		expect(turns.size).toBe(0);
+	});
+
+	test("a holder that never settles leaves no entry, and its late end spares a later holder's", async () => {
+		const turns = new TenantTurns(20);
+		const [one, two] = [held(), held()];
+		const first = turns.run("a", () => 10, one.work);
+		expect(turns.size).toBe(1);
+		await Bun.sleep(100);
+		expect(turns.size).toBe(0);
+		const second = turns.run("a", budget, two.work);
+		one.settle("first");
+		expect(await first).toBe("first");
+		expect(turns.size).toBe(1);
+		two.settle("second");
+		expect(await second).toBe("second");
 		expect(turns.size).toBe(0);
 	});
 

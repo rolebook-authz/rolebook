@@ -20,7 +20,9 @@ import {
  * changed. A successful call through this auth client re-reads the Rolebook scope. Beyond the core
  * and organization routes, these are the ones Better Auth's own client plugins answer with
  * `$sessionSignal`: a second factor, impersonation, an account switch, a passkey, a verified phone or
- * email. Revoking a device session signs out or switches to the next one without that signal.
+ * email. The rest change the session without that signal: revoking a device session signs out or
+ * switches to the next one, deleting an anonymous user signs out, and a SIWE message, a magic link,
+ * Google One Tap or a one-time token signs in.
  */
 export function changesScope(path: string): boolean {
 	// Better Auth's `advanced.skipTrailingSlashes` serves `/sign-out/` as `/sign-out`.
@@ -40,6 +42,11 @@ export function changesScope(path: string): boolean {
 		route === "/phone-number/verify" ||
 		route === "/email-otp/verify-email" ||
 		route === "/verify-email" ||
+		route === "/siwe/verify" ||
+		route === "/magic-link/verify" ||
+		route === "/one-tap/callback" ||
+		route === "/one-time-token/verify" ||
+		route === "/delete-anonymous-user" ||
 		route === "/sign-out" ||
 		route === "/revoke-session" ||
 		route === "/revoke-sessions" ||
