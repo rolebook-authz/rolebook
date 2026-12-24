@@ -1880,4 +1880,38 @@ for (const dialect of ["sqlite", "postgres"] as const) {
 			}
 		},
 	);
+	run(`${dialect}: 20 suspensions apply while four loops provision the same tenant`, async () => {
+		const w = await setup();
+		try {
+			if (!w.host) throw Error();
+			const l = lifecycle(w);
+			const admitter = createMembershipAdmitter(w.c, w.seal, w.host.connection, w.executor);
+			let done = false;
+			const provisioned = new Set<unknown>();
+			const loops = Array.from({ length: 4 }, async () => {
+				while (!done) {
+					const answer = await admitter
+						.admit({ tenantId: "t", subjectId: "boss" })
+						.catch((error: unknown) => error);
+					provisioned.add((answer as { readonly status?: unknown }).status ?? answer);
+				}
+			});
+			const answers: unknown[] = [];
+			try {
+				for (let i = 0; i < 20; i += 1)
+					answers.push(
+						await l
+							.suspend({ ...hold, operationId: `op-${i}`, holdId: `hold-${i}` })
+							.catch((error: unknown) => error),
+					);
+			} finally {
+				done = true;
+				await Promise.all(loops);
+			}
+			expect(answers).toEqual(Array.from({ length: 20 }, () => ({ status: "suspended" })));
+			expect([...provisioned]).toEqual(["already_admitted"]);
+		} finally {
+			await w.close();
+		}
+	});
 }

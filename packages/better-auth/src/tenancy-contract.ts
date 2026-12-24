@@ -139,7 +139,15 @@ export type FirstAdmission =
 	| Readonly<{ status: "admitted" | "already_admitted"; generation: bigint }>
 	| Readonly<{
 			status: "refused";
-			reason: "not_found" | "bound" | "conflict" | "unproven" | "unsupported" | "exhausted";
+			/** `busy`: other writers of the tenant held it for the whole retry budget. Try again. */
+			reason:
+				| "not_found"
+				| "bound"
+				| "conflict"
+				| "unproven"
+				| "unsupported"
+				| "exhausted"
+				| "busy";
 	  }>;
 
 /** The three phases of one reconciliation. */
@@ -178,7 +186,9 @@ export type Reconciliation =
 				| "owned"
 				| "authorization_required"
 				| "unsupported"
-				| "exhausted";
+				| "exhausted"
+				/** Other writers of the tenant held it for the whole retry budget. Try again. */
+				| "busy";
 	  }>;
 
 /**

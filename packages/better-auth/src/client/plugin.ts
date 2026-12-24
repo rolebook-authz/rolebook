@@ -17,7 +17,9 @@ import {
 
 /**
  * Better Auth client paths after which the session's actor or active organization may have
- * changed. A successful call through this auth client re-reads the Rolebook scope.
+ * changed. A successful call through this auth client re-reads the Rolebook scope. Beyond the core
+ * and organization routes, these are the ones Better Auth's own client plugins answer with
+ * `$sessionSignal`: a second factor, impersonation, an account switch, a verified phone or email.
  */
 export function changesScope(path: string): boolean {
 	// Better Auth's `advanced.skipTrailingSlashes` serves `/sign-out/` as `/sign-out`.
@@ -27,6 +29,13 @@ export function changesScope(path: string): boolean {
 			route,
 		) ||
 		/^\/sign-(in|up)\//.test(route) ||
+		route.startsWith("/two-factor/") ||
+		route === "/admin/impersonate-user" ||
+		route === "/admin/stop-impersonating" ||
+		route === "/multi-session/set-active" ||
+		route === "/phone-number/verify" ||
+		route === "/email-otp/verify-email" ||
+		route === "/verify-email" ||
 		route === "/sign-out" ||
 		route === "/revoke-session" ||
 		route === "/revoke-sessions" ||

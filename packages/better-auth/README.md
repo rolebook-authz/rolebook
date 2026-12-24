@@ -245,6 +245,9 @@ invalidation and reconciliation.
 Omit unused activation, runtime role and lifecycle settings entirely. Explicit `undefined` is invalid.
 
 Call `getRolebookMembership(auth).admitFirst({ tenantId, subjectId })` for newly eligible users.
+Admissions and lifecycle commands that conflict with other writers retry within a time budget, then
+answer `refused` with the reason `busy`: nothing from that attempt was written, so repeat the call.
+See [Concurrent writers](https://rolebook.dev/docs/better-auth#concurrent-writers).
 In either mode, call `getRolebookMembership(auth).pinPeer(headers, { tenantId })` on the runtime
 before a peer-approved job. A pin establishes identity only. Authenticate a short-lived approval
 separately from deployment credentials. Bind the peer, decimal generation, deployment, epochs,
@@ -841,7 +844,8 @@ is rethrown unchanged.
 `inert`, `verifying`, `ready`, `signed_out`, `no_active_organization`, `unavailable`. Its
 constructor touches nothing. `start()` listens for window focus, the page becoming visible, an
 optional same-origin `BroadcastChannel` message, and session or organization changes made through
-this auth client (sign-in, sign-out, set-active, leave and the others), then reads the scope. Each
+this auth client (sign-in, sign-out, set-active, leave, a second factor, impersonation, an account
+switch and the others), then reads the scope. Each
 trigger publishes `verifying` before it reads; an older read's answer is discarded; a failure never
 restores the previous scope; terminal states do not retry on their own. A tab posts a
 `scope-changed` message only when it saw its own scope change. `stop()` removes everything.

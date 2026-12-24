@@ -94,6 +94,21 @@ const common = (seed: number) => ({
 	deploymentId: "deployment-p1",
 });
 
+interface Client {
+	query(...args: unknown[]): unknown;
+}
+
+interface Deployment {
+	readonly engine: Engine;
+	readonly handler: (request: Request) => Promise<Response>;
+	readonly ownerId: string;
+	readonly memberId: string;
+	readonly owner: Agent;
+	readonly members: ReturnType<typeof getRolebookMembership>;
+	/** Create a document the owner owns. */
+	document(id: string): Promise<void>;
+}
+
 /** One engine: an empty database, its query function, the kit. */
 interface Engine {
 	readonly dialect: Dialect;
@@ -177,7 +192,9 @@ async function sqliteEngine(withIncarnation = true): Promise<Engine> {
 	};
 }
 
-async function postgresEngine(): Promise<Engine & { readonly url: string }> {
+async function postgresEngine(
+	resourceSqlType: "text" | "uuid" = "text",
+): Promise<Engine & { readonly url: string }> {
 	const { createScratchDatabase } = await import("./pg-setup.js");
 	const scratch = await createScratchDatabase(`p1e2e_${crypto.randomUUID().replaceAll("-", "")}`);
 	// Better Auth shares this single checkout with admission, reads, pages and writes.
@@ -208,6 +225,7 @@ async function postgresEngine(): Promise<Engine & { readonly url: string }> {
 				...sqliteDescriptor(),
 				table: ["app", "documents"] as const,
 				resourceColumns: ["id", "tenant_id", "version"],
+				resourceSqlType,
 			},
 		},
 		ledger: { ...LEDGER, schema: "ledger" },
@@ -336,7 +354,7 @@ async function settled<T>(promise: Promise<T>): Promise<{ value?: T; error?: unk
 
 const ENGINES: readonly [Dialect, () => Promise<Engine>, boolean][] = [
 	["sqlite", sqliteEngine, false],
-	["postgres", postgresEngine, POSTGRES_URL === undefined],
+	["postgres", () => postgresEngine(), POSTGRES_URL === undefined],
 ];
 
 function start(
@@ -1028,3 +1046,203 @@ test("single without a configured account incarnation cannot prove a replacement
 		await engine.close();
 	}
 });
+
+for (const mode of ["single", "membership-table"] as const)
+	describe.skipIf(POSTGRES_URL === undefined)(`Activated kit under contention: ${mode}`, () => {
+		/** An activated kit and its Better Auth instance on their own pool of 24 connections. */
+		async function deployment(
+			run: (d: Deployment) => Promise<void>,
+			on?: (client: Client) => void,
+			resourceSqlType: "text" | "uuid" = "text",
+		) {
+			const engine = await postgresEngine(resourceSqlType);
+			const kits: AnyBetterAuthSharingKit[] = [];
+			const pool = new pg.Pool({ connectionString: engine.url, max: 24, options: SEARCH_PATH });
+			if (on) pool.on("connect", (client) => on(client as unknown as Client));
+			try {
+				await applicationTables(engine);
+				if (resourceSqlType === "uuid")
+					await engine.query("ALTER TABLE app.documents ALTER COLUMN id TYPE uuid USING id::uuid");
+				const bootstrap = await engine.kit(mode);
+				kits.push(bootstrap);
+				const admin = start(engine, bootstrap, mode);
+				await (await getMigrations(admin.options as never)).runMigrations();
+				const owner = await signUp(engine, admin.handler, mode, "owner");
+				const member = await signUp(engine, admin.handler, mode, "member");
+				await getRolebookMigrations(admin).apply();
+				await grantRuntimeAccess(engine);
+				const activated = await getRolebookMembership(admin).activate({ operationId: "activate" });
+				if (activated.status === "refused") throw new Error(activated.reason);
+				const kit = await engine.kit(mode, activated.activation, pool, {
+					async verify(ctx) {
+						return {
+							actor: owner.id,
+							actorGeneration: 1n,
+							proof: "holdId" in ctx ? ctx.holdId : ctx.operationId,
+							verified: true,
+							independentIdentity: true,
+							authorityComplete: true,
+							targetAliases: [],
+							authoritySources: [],
+							ownershipResolved: true,
+							sessionsInvalidated: true,
+							...("reason" in ctx ? { approvedReason: ctx.reason } : {}),
+						};
+					},
+					async invalidateSessions() {},
+				});
+				kits.push(kit);
+				const auth = start(engine, kit, mode, pool);
+				await run({
+					handler: auth.handler,
+					engine,
+					ownerId: owner.id,
+					memberId: member.id,
+					owner: reconnect(auth.handler, owner.agent),
+					members: getRolebookMembership(auth),
+					async document(id) {
+						await engine.query(
+							"INSERT INTO app.documents(tenant_id, id, version) VALUES (?, ?, '1')",
+							[TENANT, id],
+						);
+						const actor = { type: "user", id: owner.id };
+						const { document } = kit.adapters as Record<
+							string,
+							{ initializeResource(input: object): Promise<string> }
+						>;
+						expect(
+							await document?.initializeResource({
+								tenantId: TENANT,
+								resourceId: id,
+								actor,
+								owner: actor,
+								occurredAt: new Date(),
+							}),
+						).toBe("applied");
+					},
+				});
+			} finally {
+				for (const kit of kits) await kit.close();
+				await pool.end();
+				await engine.close();
+			}
+		}
+
+		test("24 first admissions started together in one tenant all succeed", () =>
+			deployment(async (d) => {
+				const ids: string[] = [];
+				for (let i = 0; i < 24; i += 1)
+					ids.push((await signUp(d.engine, d.handler, mode, `new${i}`)).id);
+				const answers = await Promise.all(
+					ids.map((subjectId) =>
+						d.members.admitFirst({ tenantId: TENANT, subjectId }).catch((error: unknown) => error),
+					),
+				);
+				expect(answers).toEqual(ids.map(() => ({ status: "admitted" })));
+			}));
+
+		test("20 suspensions apply while four loops provision the same tenant", () =>
+			deployment(async (d) => {
+				let done = false;
+				const provisioned = new Set<unknown>();
+				const loops = Array.from({ length: 4 }, async () => {
+					while (!done) {
+						const answer: unknown = await d.members
+							.admitFirst({ tenantId: TENANT, subjectId: d.ownerId })
+							.catch((error: unknown) => error);
+						provisioned.add((answer as { readonly status?: unknown }).status ?? answer);
+					}
+				});
+				const answers: unknown[] = [];
+				try {
+					for (let i = 0; i < 20; i += 1)
+						answers.push(
+							await d.members
+								.suspend({
+									tenantId: TENANT,
+									subjectId: d.memberId,
+									operationId: `suspend-${i}`,
+									holdId: `hold-${i}`,
+									reason: "review",
+								})
+								.catch((error: unknown) => error),
+						);
+				} finally {
+					done = true;
+					await Promise.all(loops);
+				}
+				expect(answers).toEqual(Array.from({ length: 20 }, () => ({ status: "suspended" })));
+				expect([...provisioned]).toEqual(["already_admitted"]);
+			}));
+
+		test("grants on different UUID documents of one tenant succeed 4 and 6 at a time", () =>
+			deployment(
+				async (d) => {
+					for (const parallel of [4, 6]) {
+						const ids = Array.from({ length: 18 }, () => crypto.randomUUID());
+						for (const id of ids) await d.document(id);
+						const queue = [...ids];
+						const answers: unknown[] = [];
+						await Promise.all(
+							Array.from({ length: parallel }, async () => {
+								for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
+									const { status, body } = await d.owner.sharing("sharing.execute", {
+										command: {
+											kind: "grantRole",
+											resource: { type: "document", id },
+											subject: { type: "user", id: d.memberId },
+											role: "viewer",
+											idempotencyKey: `grant-${id}`,
+										},
+									});
+									answers.push([status, (body as { readonly code?: unknown }).code]);
+								}
+							}),
+						);
+						expect(answers).toEqual(ids.map(() => [200, "APPLIED"]));
+					}
+				},
+				undefined,
+				"uuid",
+			));
+
+		test("an admission a concurrent writer aborts is read again; when every attempt loses, a typed 503", () => {
+			let aborts = 0;
+			return deployment(
+				async (d) => {
+					await d.document("d1");
+					const authorize = () =>
+						d.owner.sharing("sharing.authorize", {
+							resource: { type: "document", id: "d1" },
+							action: "read",
+						});
+					aborts = 2;
+					expect((await authorize()).body).toEqual({ allowed: true, code: "ALLOWED" });
+					expect(aborts).toBe(0);
+					aborts = Number.POSITIVE_INFINITY;
+					const refused = await authorize();
+					aborts = 0;
+					expect(refused.status).toBe(503);
+					expect(refused.body).toEqual({
+						error: {
+							code: "HIERARCHY_UNAVAILABLE",
+							message: "Hierarchy unavailable",
+							reason: "serialization_conflict",
+						},
+					});
+				},
+				(client) => {
+					const original = client.query;
+					client.query = (...args) => {
+						const first = args[0] as string | { readonly text?: unknown } | undefined;
+						const text = typeof first === "string" ? first : first?.text;
+						if (aborts > 0 && typeof text === "string" && text.includes(LEDGER.bindings)) {
+							aborts -= 1;
+							return Promise.reject(Object.assign(new Error("aborted"), { code: "40001" }));
+						}
+						return original.apply(client, args);
+					};
+				},
+			);
+		});
+	});

@@ -1194,8 +1194,26 @@ to change application data. Never grant that role to end users.
 
 Use `getRolebookMembership(auth)` only in trusted server jobs. When a user first becomes eligible
 after activation, call `await getRolebookMembership(auth).admitFirst({ tenantId, subjectId })`
-with authoritative IDs. Expect `admitted` or `already_admitted`. Investigate a refusal. This
-operation cannot restore a previous membership.
+with authoritative IDs. Expect `admitted` or `already_admitted`. Investigate a refusal, except
+`busy`: call again. This operation cannot restore a previous membership.
+
+### Concurrent writers
+
+You can admit users, run lifecycle commands and change sharing in one tenant at the same time.
+PostgreSQL runs each in a `SERIALIZABLE` transaction and aborts one of two that conflict, so Rolebook
+retries the aborted one after short random pauses:
+
+- **First admissions and lifecycle commands** retry until their time budget ends and, after a first
+  conflict, take turns. If the budget ends first, the answer is `{ status: "refused", reason: "busy" }`
+  and that attempt wrote nothing. Send the same call again, for a lifecycle command with the same
+  `operationId`. SQLite answers `busy` when another connection holds the write lock for that long.
+- **Sharing requests** get ten attempts. After the last one the route answers
+  `503 HIERARCHY_UNAVAILABLE` with the reason `serialization_conflict`, and nothing was written. Send
+  the request again; for a command, keep its `idempotencyKey`.
+
+Taking turns locks the control table `<prefix>_tenant_writer_barrier` in `SHARE UPDATE EXCLUSIVE`
+mode, which never blocks ordinary reads and writes. PostgreSQL allows it to a role with table-level
+`UPDATE` or `DELETE`, as granted above. With column privileges only, Rolebook relies on the pauses.
 
 For an active binding, scope discovery returns `ready`. Without a binding in the selected tenant,
 discovery returns `no_active_organization` and `forRequest()` rejects with
@@ -1953,6 +1971,12 @@ const scope = createScopeController({ rolebook: authClient.rolebook });
 scope.subscribe(() => console.log(scope.getSnapshot().status));
 scope.start(); // focus, page visible, same-origin channel, this client's session changes, any 401
 ```
+
+This client's session changes are its successful calls to sign in, sign up, sign out, update or revoke
+a session, delete the user, and create, delete, leave, join or select an organization. With Better
+Auth's plugins they also include any two-factor call (`/two-factor/*`), starting and stopping
+impersonation, `multiSession.setActive`, and verifying a phone number or an email. After any other call that changes the
+session, call `refreshScope()`.
 
 `authClient.rolebook.fetchScope()` reads the scope through Better Auth's configured fetch and base
 URL; `sharingClientFor()` builds the existing `@rolebook/client` POST client for it, with cookies and
@@ -2982,7 +3006,7 @@ type RolebookLifecycleResult = Reconciliation | Readonly<{
 }>;
 ```
 
-A suspension, clearance or resume returns `suspended`, `cleared` or `resumed`. On `invalidation_pending`, retry session invalidation through the same operation. On `progress`, repeat the current operation until `retired` for departure or `rebound` for readmission. An exact replay can return `already_applied`. Never treat `blocked`, `retired` or `refused` as admission.
+A suspension, clearance or resume returns `suspended`, `cleared` or `resumed`. On `invalidation_pending`, retry session invalidation through the same operation. On `progress`, repeat the current operation until `retired` for departure or `rebound` for readmission. On `refused` with the reason `busy`, other writers outlasted the time budget: repeat the same operation. An exact replay can return `already_applied`. Never treat `blocked`, `retired` or `refused` as admission.
 
 ### `RolebookFirstAdmissionInput`
 
@@ -3008,7 +3032,7 @@ type RolebookFirstAdmissionResult = Readonly<{
 }>;
 ```
 
-`admitted` binds the user in the tenant; `already_admitted` changes nothing. A refusal names its reason: `not_found` (the user is not eligible in the tenant), `bound`, `conflict`, `unproven`, `unsupported` or `exhausted`.
+`admitted` binds the user in the tenant; `already_admitted` changes nothing. A refusal names its reason: `not_found` (the user is not eligible in the tenant), `bound`, `conflict`, `unproven`, `unsupported`, `exhausted` or `busy` (other writers outlasted the time budget; call again).
 
 ## Exports of `@rolebook/better-auth/core`
 
@@ -3579,3 +3603,7 @@ function useRolebookScope(): ScopeState;
 ```ts api="@rolebook/better-auth/react"
 function useCan(resource: SharingResource, action: string, options?: UseCanOptions): UseCanResult;
 ```
+
+`options.freshForMs` is how long an answer is shown before it is read again, 30,000 ms by default. It
+is kept between 1,000 ms and 2,147,483,647 ms (about 24.8 days), so `0` reads at most once a second
+and `Infinity` at the longest delay a browser timer keeps. `NaN` means the default.

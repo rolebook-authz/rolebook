@@ -823,7 +823,7 @@ for (const mutation of [
 }
 
 test.skipIf(!SETUP_CAPS.createdb)(
-	"postgres T4: hosted planning retries 40001 and 40P01 within three attempts and budget",
+	"postgres T4: hosted planning retries 40001 and 40P01 within its budget, queued after the first loss",
 	async () => {
 		const w = await fixture("postgres", { hosted: true });
 		try {
@@ -831,7 +831,9 @@ test.skipIf(!SETUP_CAPS.createdb)(
 			if (!pool) throw Error();
 			const inject: unknown[] = [];
 			let begins = 0;
+			let queued = 0;
 			let delay = 0;
+			let refuseQueue: unknown;
 			const seen = new WeakSet<object>();
 			pool.on("acquire", (client) => {
 				if (seen.has(client)) return;
@@ -840,6 +842,10 @@ test.skipIf(!SETUP_CAPS.createdb)(
 				client.query = (async (...args: unknown[]) => {
 					const sql = typeof args[0] === "string" ? args[0] : "";
 					if (sql.startsWith("BEGIN ISOLATION LEVEL SERIALIZABLE")) begins++;
+					if (sql.startsWith("LOCK TABLE ONLY") && sql.includes("ctl_tenant_writer_barrier")) {
+						queued++;
+						if (refuseQueue) throw refuseQueue;
+					}
 					if (
 						sql.startsWith("UPDATE") &&
 						sql.includes("ctl_tenant_writer_barrier") &&
@@ -856,14 +862,32 @@ test.skipIf(!SETUP_CAPS.createdb)(
 			inject.push(failure("40001"), new Error("wrapped", { cause: failure("40P01") }));
 			expect(await w.gate.start(w.request("start"))).toEqual({ status: "blocked" });
 			expect(begins).toBe(3);
+			expect(queued).toBe(2);
 			expect(inject).toEqual([]);
-			// A fourth forced failure: three attempts, then the last error itself.
-			const last = failure("40001", "third");
-			inject.push(failure("40001"), failure("40P01"), last, failure("40001"));
+			const brief = (budgetMs: number) =>
+				bindReconciliation(w.c, w.seal, w.issuer, w.sharing, w.executor, budgetMs, w.host);
+			const busy = { status: "refused", reason: "busy" } as const;
+			// Contention that outlasts the budget is a typed refusal, never the driver's error.
+			inject.push(...Array.from({ length: 200 }, () => failure("40001")));
 			begins = 0;
-			expect(await w.gate.finish(w.request("finish")).catch((error: Error) => error)).toBe(last);
-			expect(begins).toBe(3);
+			expect(await brief(400).finish(w.request("finish"))).toEqual(busy);
+			expect(begins).toBeGreaterThan(3);
 			inject.length = 0;
+			// So is a queue whose head does not finish in time.
+			const holder = await pool.connect();
+			try {
+				await holder.query("BEGIN");
+				await holder.query(
+					"LOCK TABLE ONLY ctl.ctl_tenant_writer_barrier IN SHARE UPDATE EXCLUSIVE MODE",
+				);
+				// This pool lost an attempt moments ago, so the first attempt queues already.
+				queued = 0;
+				expect(await brief(400).finish(w.request("finish"))).toEqual(busy);
+				expect(queued).toBe(1);
+			} finally {
+				await holder.query("ROLLBACK");
+				holder.release();
+			}
 			// Anything else, including a cyclic cause, is never retried.
 			const cyclic: Error & { cause?: unknown } = new Error("cyclic");
 			cyclic.cause = cyclic;
@@ -874,17 +898,21 @@ test.skipIf(!SETUP_CAPS.createdb)(
 				expect(begins).toBe(1);
 			}
 			// Without budget left no further attempt starts.
-			const short = bindReconciliation(w.c, w.seal, w.issuer, w.sharing, w.executor, 250, w.host);
-			const slow = failure("40001", "slow");
-			inject.push(slow, failure("40001"));
+			inject.push(failure("40001", "slow"), failure("40001"));
 			delay = 300;
 			begins = 0;
-			expect(await short.finish(w.request("finish")).catch((e: Error) => e)).toBe(slow);
+			expect(await brief(250).finish(w.request("finish"))).toEqual(busy);
 			expect(begins).toBe(1);
 			inject.length = 0;
 			delay = 0;
 			expect(await w.query(`SELECT state FROM ${w.rec}job`)).toEqual([{ state: "pending" }]);
+			// A role that may not lock the table retries without the queue, and asks for it once only.
+			refuseQueue = failure("42501");
+			inject.push(failure("40001"), failure("40001"));
+			queued = 0;
 			expect(await w.gate.finish(w.request("finish"))).toEqual({ status: "retired" });
+			expect(inject).toEqual([]);
+			expect(queued).toBe(1);
 		} finally {
 			await w.close();
 		}

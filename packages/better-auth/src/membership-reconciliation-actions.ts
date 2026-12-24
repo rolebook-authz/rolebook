@@ -6,6 +6,7 @@ import {
 	readAdapterCapabilities,
 	type MutationSqlTransaction,
 } from "@rolebook/sharing/internal/transaction-runtime";
+import { contended } from "./contention.js";
 import type { CapturedBinding } from "./membership-binding-config.js";
 import { checkReadmission } from "./membership-lifecycle-plan.js";
 import { inspectJob } from "./membership-reconciliation-history.js";
@@ -233,6 +234,8 @@ export function bindReconciliation(
 		} catch (error) {
 			if (error instanceof Refusal)
 				return Object.freeze({ status: "refused", reason: error.reason });
+			// The Sharing mutation of a step has its own retries: its last abort committed nothing.
+			if (contended(c.dialect, error)) return Object.freeze({ status: "refused", reason: "busy" });
 			throw error;
 		}
 	}

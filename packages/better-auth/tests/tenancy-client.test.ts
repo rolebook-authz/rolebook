@@ -865,7 +865,21 @@ describe("refreshScope", () => {
 		expect("atomListeners" in plugin).toBe(false);
 		expect(changesScope("/organization/set-active")).toBe(true);
 		expect(changesScope("/sign-out")).toBe(true);
-		expect(changesScope("/rolebook/scope")).toBe(false);
+		// The routes Better Auth's own client plugins signal as session changes.
+		for (const path of [
+			"/two-factor/verify-totp",
+			"/two-factor/verify-otp",
+			"/two-factor/verify-backup-code",
+			"/admin/impersonate-user",
+			"/admin/stop-impersonating",
+			"/multi-session/set-active",
+			"/phone-number/verify",
+			"/email-otp/verify-email",
+			"/verify-email",
+		])
+			expect([path, changesScope(path)]).toEqual([path, true]);
+		for (const path of ["/rolebook/scope", "/get-session", "/two-factor", "/admin/list-users"])
+			expect([path, changesScope(path)]).toEqual([path, false]);
 		// Every `fetchPlugins` read is a fresh plugin for the next client.
 		const fetchPlugins = plugin.fetchPlugins;
 		expect(fetchPlugins.length).toBe(1);

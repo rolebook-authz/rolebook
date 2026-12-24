@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { types } from "node:util";
 import { ConsistencyUnavailableError } from "@rolebook/sharing";
+import { contended } from "./contention.js";
 import type { QueryExecutor } from "./directory.js";
 import { activateEnrollment, type ActivationResult } from "./membership-activation-plan.js";
 import { type CapturedBinding, captureBinding, elements } from "./membership-binding-config.js";
@@ -97,7 +98,7 @@ import {
 import type { MembershipCatalogInspector } from "./membership-catalog-inspection.js";
 import { admitFirst } from "./membership-reconciliation-admission.js";
 import type { Work } from "./membership-reconciliation-inventory.js";
-import { Refusal, requireFact, type Seal } from "./membership-reconciliation-layout.js";
+import { Refusal, requireFact, type Seal, table } from "./membership-reconciliation-layout.js";
 import { checked, planPhase, type PhaseTicket } from "./membership-reconciliation-phase.js";
 import { withPinnedSearchPath } from "./membership-reconciliation-postgres.js";
 import type {
@@ -1953,59 +1954,43 @@ export function createMembershipEnroller(
 // Sharing adapters (SQLite: the database write lock; PostgreSQL: B first), so no new lock order.
 // ---------------------------------------------------------------------------------------------
 
-/** Only a serialization failure or a deadlock, on the error or its causes. */
-function retryablePostgres(error: unknown): boolean {
-	const seen = new Set<unknown>();
-	let current = error;
-	for (let depth = 0; depth <= 8; depth++) {
-		if (typeof current !== "object" || current === null || seen.has(current)) return false;
-		seen.add(current);
-		const code = (current as { readonly code?: unknown }).code;
-		if (code === "40001" || code === "40P01") return true;
-		current = (current as { readonly cause?: unknown }).cause;
-	}
-	return false;
-}
+/** The most attempts one owned unit of work makes, whatever is left of its budget. */
+const CONTENTION_ATTEMPTS = 100;
 
-/** A busy `BEGIN IMMEDIATE`: nothing ran and no transaction is open. */
-function busySqlite(error: unknown): boolean {
-	if (typeof error !== "object" || error === null) return false;
-	const { code, errno } = error as { readonly code?: unknown; readonly errno?: unknown };
-	if (typeof code === "string") return /^SQLITE_BUSY(_[A-Z]+)?$/.test(code);
-	const n = typeof errno === "number" ? errno : code;
-	return typeof n === "number" && (n & 0xff) === 5;
-}
+/** How long after a lost attempt every PostgreSQL owner on that pool queues from its first one. */
+const CROWDED_MS = 1_000;
+
+/** Per host pool, the `performance.now()` until which its owners queue from the first attempt. */
+const crowdedUntil = new WeakMap<object, number>();
 
 /**
- * Bounded retry within the caller's budget: PostgreSQL `40001`/`40P01` (three attempts), SQLite
- * busy (a hundred attempts, jittered exponential pauses never past the deadline). No attempt starts
- * without budget. Anything else, or an exhausted budget, rethrows the last error unchanged.
+ * Bounded retry within the caller's budget: PostgreSQL `40001`/`40P01` and SQLite busy, at most
+ * `CONTENTION_ATTEMPTS` attempts with jittered exponential pauses never past the deadline.
+ * `attempt` learns whether it follows a lost one. No attempt starts without budget. Every abort
+ * rolled its attempt back, so contention that outlasts the limit or the budget is the refusal
+ * `busy`; any other error is rethrown unchanged.
  */
 async function retrying<T>(
 	dialect: Dialect,
 	remainingMs: () => number,
-	attempt: () => Promise<T>,
+	attempt: (again: boolean) => Promise<T>,
 ): Promise<T> {
-	const limit = dialect === "postgres" ? 3 : 100;
 	let last: { readonly error: unknown } | undefined;
-	for (let n = 1; n <= limit; n++) {
-		if (last && dialect === "sqlite") {
+	for (let n = 1; n <= CONTENTION_ATTEMPTS; n++) {
+		if (last) {
 			const pause = Math.floor(Math.random() * (Math.min(100, 5 * 2 ** (n - 2)) + 1));
 			const ms = Math.max(0, Math.min(pause, remainingMs()));
 			await new Promise((resolve) => setTimeout(resolve, ms));
 		}
-		if (!(remainingMs() > 0)) {
-			if (last) throw last.error;
-			throw new Refusal("unproven");
-		}
+		if (!(remainingMs() > 0)) throw new Refusal(last ? "busy" : "unproven", last?.error);
 		try {
-			return await attempt();
+			return await attempt(last !== undefined);
 		} catch (error) {
-			if (!(dialect === "postgres" ? retryablePostgres(error) : busySqlite(error))) throw error;
+			if (!contended(dialect, error)) throw error;
 			last = { error };
 		}
 	}
-	throw (last as { readonly error: unknown }).error;
+	throw new Refusal("busy", last?.error);
 }
 
 /** The one `main` file of a `PRAGMA database_list` answer; anything else is not one database. */
@@ -2061,19 +2046,51 @@ export function createMembershipReconciliationOwner(
 		const pool = connection as BindingPgPool;
 		requirePool(pool, what);
 		requireUnpipelined(pool, what);
-		owned = (remainingMs, authorize, body) =>
-			retrying(dialect, remainingMs, () =>
-				ownedPostgres(
-					pool,
-					what,
-					(raw) =>
-						body({
-							query: async (text, values) => ({ rows: answerRows(await raw(text, values)) }),
-						}),
-					beforeCommit(authorize, remainingMs),
-					"serializable",
-				),
+		const { barrier } = captured.catalog.control.tables;
+		// Every writer of a tenant updates one barrier row, and a SERIALIZABLE transaction that
+		// waited for it aborts once the winner commits. After a lost attempt this pool's owners
+		// therefore queue for the barrier table before their snapshot, first attempts included, or
+		// newcomers would keep aborting the head of the queue. LOCK TABLE and SET take no snapshot,
+		// unlike an advisory lock's SELECT. The mode conflicts with itself, never with the row locks
+		// and writes of Sharing, and it ends with the transaction. A role holding only column
+		// privileges cannot take it (42501) and keeps the pauses alone.
+		let queueable = barrier !== undefined;
+		owned = <T>(remainingMs: () => number, authorize: () => void, body: Body<T>) => {
+			const attempt = async (queue: boolean): Promise<T> => {
+				try {
+					return await ownedPostgres(
+						pool,
+						what,
+						async (raw) => {
+							if (queue && barrier) {
+								authorize();
+								const ms = remainingMs();
+								requireFact(ms > 0, "busy");
+								await raw(`SET LOCAL lock_timeout = '${ms}ms'`, []);
+								await raw(`LOCK TABLE ONLY ${table(barrier)} IN SHARE UPDATE EXCLUSIVE MODE`, []);
+							}
+							return body({
+								query: async (text, values) => ({ rows: answerRows(await raw(text, values)) }),
+							});
+						},
+						beforeCommit(authorize, remainingMs),
+						"serializable",
+					);
+				} catch (error) {
+					if (contended(dialect, error)) crowdedUntil.set(pool, performance.now() + CROWDED_MS);
+					const code = queue ? (error as { readonly code?: unknown } | null)?.code : undefined;
+					// This attempt's own lock_timeout: a wait for a lock used up the budget.
+					if (code === "55P03") throw new Refusal("busy", error);
+					if (code !== "42501") throw error;
+					// Without the queue, a privilege the work itself lacks fails again, unchanged.
+					queueable = false;
+					return attempt(false);
+				}
+			};
+			return retrying(dialect, remainingMs, (again) =>
+				attempt(queueable && (again || performance.now() < (crowdedUntil.get(pool) ?? 0))),
 			);
+		};
 	} else {
 		const db = connection as InspectionSqliteDatabase;
 		const run = freshStatements(db, what);
