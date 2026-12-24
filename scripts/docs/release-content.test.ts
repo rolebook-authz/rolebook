@@ -61,7 +61,7 @@ function publicSite() {
 			return html(
 				url,
 				"<span>Your app&#39;s permissions,</span> Allow Wisely.",
-				"Rolebook checks who can view, edit, or share each resource in your TypeScript app.",
+				"Login tells you who someone is. Rolebook decides what they can do.",
 			);
 		if (path === "/agents")
 			return html(
