@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { Hono } from "hono";
 
 // The recipes run against the built `@rolebook/core` package (see bunfig.toml), so dist/ must exist.
@@ -211,4 +211,24 @@ describe("HTTP authorization recipe", () => {
 			checkDocument(bobReader.subject, [bobReader], "document:read", serverDocuments.a1).allowed,
 		).toBe(true);
 	});
+});
+
+// The docs checks read these pages, but a change to examples/ alone does not run them.
+test("every example the README and the guides name exists", () => {
+	const pages = [
+		"README.md",
+		"docs/HTTP_API_EXAMPLES.md",
+		"docs/site/fact-schemas.mdx",
+		"docs/site/installation.mdx",
+		"docs/site/recipes/http-authorization.mdx",
+	].map((page) => readFileSync(new URL(`../${page}`, import.meta.url), "utf8"));
+	// Only the root examples/ directory, so not a path such as sdks/rust/examples/.
+	const matches = pages.join("\n").matchAll(/(?<![\w./-])(?:\.{1,2}\/)?(examples\/[\w./-]*\w)/g);
+	const examples = [...new Set([...matches].map((match) => match[1]))];
+	expect(examples).toContain("examples/acl.ts");
+	expect(examples).toContain("examples/authoring.ts");
+	expect(examples).toContain("examples/http-hono.ts");
+	expect(examples).toContain("examples/http/FRAMEWORK_RECIPES.md");
+	for (const example of examples)
+		expect(existsSync(new URL(`../${example}`, import.meta.url)), example).toBe(true);
 });

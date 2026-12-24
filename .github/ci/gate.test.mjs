@@ -66,8 +66,14 @@ const FIXTURES = {
 	"docs only": {
 		event: "pull_request",
 		paths: ["docs/MAINTAINING.md"],
-		succeed: [...ALWAYS, "changeset-check", "runtimes"],
+		succeed: [...ALWAYS, "changeset-check"],
 		docs: { lint: "success", verify: "success" },
+	},
+	"core only": {
+		event: "pull_request",
+		paths: ["tests/v4-a.test.ts"],
+		succeed: [...ALWAYS, "changeset-check", "verify-core", "experiment-184", "authoring-operators"],
+		docs: { lint: "skipped", verify: "skipped" },
 	},
 	"experiments only": {
 		event: "pull_request",
@@ -78,7 +84,7 @@ const FIXTURES = {
 	"Go SDK only": {
 		event: "pull_request",
 		paths: ["sdks/go/client.go"],
-		succeed: [...ALWAYS, "changeset-check", "runtimes", "sdk-go"],
+		succeed: [...ALWAYS, "changeset-check", "sdk-go"],
 		docs: { lint: "skipped", verify: "skipped" },
 	},
 	"React source": {
@@ -141,7 +147,7 @@ for (const [name, fixture] of Object.entries(FIXTURES)) {
 	});
 
 	test(`${name}: a missing, malformed or contradictory flag is refused`, () => {
-		for (const flag of ["full", "code", ...GROUPS]) {
+		for (const flag of ["full", ...GROUPS]) {
 			const valid = run(fixture).needs.affected.outputs[flag];
 			const flipped = valid === "true" ? "false" : "true";
 			const values = [undefined, "", "TRUE", "1", " true"];
@@ -189,15 +195,18 @@ test("the fixtures select what they are named after", () => {
 	assert.deepEqual(scopes["manual full run"].selected, components);
 	assert.deepEqual(scopes["empty diff"].selected, []);
 	assert.deepEqual(scopes["docs only"].selected, ["scripts/docs"]);
+	assert.deepEqual(scopes["core only"].selected, []);
+	assert.equal(scopes["core only"].core, true);
+	assert.equal(scopes["core only"].experiment_184, true);
 	assert.deepEqual(scopes["experiments only"].selected, ["experiments"]);
 	assert.deepEqual(scopes["Go SDK only"].selected, ["sdks/go"]);
-	assert.equal(scopes["React source"].selected.length, 5);
-	assert.equal(scopes["docs only"].code, true);
+	assert.equal(scopes["React source"].selected.length, 6);
+	assert.equal(scopes["docs only"].g15, false);
 	assert.equal(scopes["React source"].postgres, true);
 });
 
 test("full with an implied flag false is refused", () => {
-	for (const flag of ["code", ...GROUPS]) {
+	for (const flag of GROUPS) {
 		const changed = run(FIXTURES["full pull request"]);
 		changed.needs.affected.outputs[flag] = "false";
 		assert.throws(() => gate(changed), {
@@ -230,19 +239,22 @@ test("a malformed or inconsistent selection is refused", () => {
 	// The workflow compares this exact text, so another spelling would start the runtime job.
 	refuse("experiments only", { selected: '["experiments" ]' }, /not a sorted list/);
 
-	refuse("docs only", { selected: "[]" }, /^Error: Output code is true/);
-	refuse("React source", { selected: "[]" }, /^Error: Output code is true/);
-	refuse("empty diff", { selected: '["scripts/docs"]' }, /^Error: Output code is false/);
+	refuse("docs only", { selected: "[]" }, /^Error: Output \w+ is /);
+	refuse("React source", { selected: "[]" }, /^Error: Output \w+ is /);
+	refuse("empty diff", { selected: '["scripts/docs"]' }, /^Error: Output \w+ is /);
 	refuse("full pull request", { selected: "[]" }, /does not list every component/);
 	refuse("full pull request", { selected: '["skills"]' }, /does not list every/);
 	refuse("docs only", { full: "true" }, /does not list every component/);
 	refuse("docs only", { selected: all }, /^Error: Output \w+ is false/);
 	refuse("React source", { selected: '["packages/react"]' }, /^Error: Output /);
 
-	for (const name of ["docs only", "Go SDK only", "React source", "full pull request"])
-		for (const value of [undefined, "", "tests"])
+	for (const name of ["docs only", "core only", "Go SDK only", "React source", "full pull request"])
+		for (const value of [undefined, "", "not-a-core-path"])
 			refuse(name, { paths: value }, /^Error: Output paths is /);
 	refuse("empty diff", { paths: "scripts/docs" }, /^Error: Output paths is /);
+	refuse("docs only", { paths: "scripts/docs tests" }, /^Error: Output paths is /);
+	refuse("core only", { paths: "tests tests" }, /^Error: Output paths is /);
+	refuse("core only", { paths: "tests unknown" }, /^Error: Output paths is /);
 });
 
 test("the gate accepts every selection the selector makes", () => {
@@ -271,7 +283,8 @@ test("the gate accepts every selection the selector makes", () => {
 	const outputs = { ...dependency, base: BASE };
 	const results = expected({ event: "pull_request", outputs, policy });
 	assert.equal(results["verify-core"], "success");
-	assert.equal(results.runtimes, "skipped");
+	// g15 follows g1, so runtimes checks the changed dependency graph too.
+	assert.equal(results.runtimes, "success");
 });
 
 test("the gate accepts what the selector writes to GITHUB_OUTPUT", (t) => {
@@ -477,7 +490,7 @@ test("the selection job publishes every output the gate reads and runs these tes
 	const outputs = bodies.affected.match(/^ {4}outputs:\n((?: {6}.+\n)+)/m)[1];
 	assert.deepEqual(
 		outputs.trimEnd().split("\n").sort(),
-		["full", "code", ...GROUPS, "paths", "selected", "base"]
+		["full", ...GROUPS, "paths", "selected", "base"]
 			.map((name) => `      ${name}: ${expression(`steps.scope.outputs.${name}`)}`)
 			.sort(),
 	);
@@ -533,7 +546,7 @@ test("the core job lints the selected paths and verifies the selected workspaces
 	assert.equal(
 		conditionOf("workspaces -- verify --selection-file"),
 		expression(
-			"needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && needs.affected.outputs.selected != '[]'",
+			"needs.affected.outputs.g15 == 'true' && needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && needs.affected.outputs.selected != '[]'",
 		),
 	);
 });

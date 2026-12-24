@@ -26,7 +26,10 @@ export const JOBS = {
 		selected: ({ event }) => event !== "workflow_dispatch",
 		condition: "github.event_name == 'pull_request' || github.event_name == 'merge_group'",
 	},
-	"verify-core": flag("g15"),
+	"verify-core": {
+		selected: ({ flags }) => flags.core || flags.g15,
+		condition: "needs.affected.outputs.core == 'true' || needs.affected.outputs.g15 == 'true'",
+	},
 	"verify-consumers": flag("g15"),
 	"verify-workspaces-postgres": sharded,
 	"verify-workspaces": sharded,
@@ -38,20 +41,21 @@ export const JOBS = {
 	"sdk-go": flag("sdk_go"),
 	"sdk-rust": flag("sdk_rust"),
 	runtimes: {
-		selected: ({ flags, selected }) => flags.code && JSON.stringify(selected) !== '["experiments"]',
+		selected: ({ flags, selected }) => flags.g15 && JSON.stringify(selected) !== '["experiments"]',
 		condition:
-			"needs.affected.outputs.code == 'true' && needs.affected.outputs.selected != '[\"experiments\"]'",
+			"needs.affected.outputs.g15 == 'true' && needs.affected.outputs.selected != '[\"experiments\"]'",
 	},
-	"authoring-operators": flag("g6"),
+	"authoring-operators": flag("core"),
 };
 
 /** What `github.event_name` can be in ci.yml. A reusable workflow sees its caller's event. */
 const EVENTS = ["pull_request", "merge_group", "workflow_dispatch"];
 
-/** The policy groups ci.yml reads as flags. `full` and `code` are flags too, but not groups. */
+/** The policy groups ci.yml reads as flags. `full` is a flag too, but not a group. */
 export const GROUPS = [
 	"g1",
 	"docs",
+	"core",
 	"g6",
 	"g15",
 	"sdk_python",
@@ -70,7 +74,7 @@ export const GROUPS = [
  */
 export function readSelection(outputs, policy) {
 	const flags = {};
-	for (const name of ["full", "code", ...GROUPS]) {
+	for (const name of ["full", ...GROUPS]) {
 		const value = outputs[name];
 		if (value !== "true" && value !== "false")
 			throw new Error(`Output ${name} must be true or false, not ${JSON.stringify(value)}`);
@@ -93,27 +97,49 @@ export function readSelection(outputs, policy) {
 	if (flags.full && selected.length !== known.length)
 		throw new Error("Output full is true, but selected does not list every component");
 
+	const coreFromComponents = policy.groups.core.components.some((component) =>
+		selected.includes(component),
+	);
+	const coreOnly = flags.core && !flags.full && !coreFromComponents;
+
+	// The runner drops empty outputs, so an empty path list arrives as a missing one.
+	const rawPaths = (outputs.paths ?? "").split(" ").filter(Boolean);
+	const pathSet = new Set(rawPaths);
+	const base = new Set(lintPaths(selected, policy));
+	const allowedCore = new Set(
+		(policy.coreOnly ?? []).filter((folder) => /^[\w./-]+$/.test(folder)),
+	);
+	const missing = [...base].filter((folder) => !pathSet.has(folder));
+	const extras = rawPaths.filter((folder) => !base.has(folder));
+	const pathsError = () =>
+		new Error(
+			`Output paths is "${[...rawPaths].sort().join(" ")}", but the selection makes it "${[...base].sort().join(" ")}"`,
+		);
+	if (
+		pathSet.size !== rawPaths.length ||
+		extras.some((folder) => !allowedCore.has(folder)) ||
+		(extras.length > 0 && (!flags.core || flags.full)) ||
+		(coreOnly && extras.length === 0)
+	)
+		throw pathsError();
+
 	const agree = (name, wanted) => {
 		if (flags[name] !== wanted)
 			throw new Error(`Output ${name} is ${flags[name]}, but the selection makes it ${wanted}`);
 	};
-	agree("code", selected.length > 0);
 	for (const name of GROUPS) {
 		// g1 is the only output that reports a dependency change. The other groups must follow it.
-		const { components, dependencies = false } = policy.groups[name];
+		const { components, dependencies = false, core = false } = policy.groups[name];
 		agree(
 			name,
 			flags.full ||
 				(dependencies && flags.g1) ||
+				(core && extras.length > 0) ||
 				components.some((component) => selected.includes(component)),
 		);
 	}
 
-	// The runner drops empty outputs, so an empty path list arrives as a missing one.
-	const paths = (outputs.paths ?? "").split(" ").filter(Boolean).sort().join(" ");
-	const wanted = lintPaths(selected, policy).sort().join(" ");
-	if (paths !== wanted)
-		throw new Error(`Output paths is "${paths}", but the selection makes it "${wanted}"`);
+	if (missing.length > 0) throw pathsError();
 
 	return { flags, selected };
 }

@@ -6,25 +6,53 @@ import { workspaceDependencies } from "./workspace-graph.mjs";
 
 export { workspaceDependencies };
 
-/** What the affected lint reads for the selected components. The CI Gate derives the same list. */
-export function lintPaths(selected, policy) {
+const isUnder = (path, prefix) => path === prefix || path.startsWith(`${prefix}/`);
+
+/** What the affected lint reads for the selected components and core-only paths. */
+export function lintPaths(selected, policy, corePaths = []) {
 	return [
-		...new Set(
-			[...selected].flatMap((folder) => (folder === "." ? (policy.rootPaths ?? []) : [folder])),
-		),
+		...new Set([
+			...[...selected].flatMap((folder) => (folder === "." ? (policy.rootPaths ?? []) : [folder])),
+			...corePaths,
+		]),
 	].filter((folder) => /^[\w./-]+$/.test(folder));
 }
 
 export function select(paths, policy, manifests) {
-	// A change to CI itself can change what any check does, so it runs every check.
-	const full = paths === null || paths.some((path) => path.startsWith(".github/"));
+	const governance = new Set(policy.governance ?? []);
+	const coreOnly = policy.coreOnly ?? [];
+	const coreOnlySet = new Set(coreOnly);
+	const coreOnlyExclude = policy.coreOnlyExclude ?? [];
+	// A change to CI itself can change what any check does, so it runs every check. Only the listed
+	// governance files and exact core-only files under .github/ are exempt; an unknown path is not.
+	const full =
+		paths === null ||
+		paths.some(
+			(path) => path.startsWith(".github/") && !governance.has(path) && !coreOnlySet.has(path),
+		);
 	const selected = new Set(full ? Object.keys(policy.components) : []);
 	let dependencies = full;
 	let root = full;
+	const corePaths = new Set();
 	for (const path of full ? [] : paths) {
-		const explicit = Object.entries(policy.inputs ?? {}).filter(
-			([prefix]) => path === prefix || path.startsWith(`${prefix}/`),
+		// The changeset-check job validates every changeset on every pull request.
+		if (governance.has(path) || /^\.changeset\/[^/]+\.md$/.test(path)) continue;
+		const explicit = Object.entries(policy.inputs ?? {}).filter(([prefix]) =>
+			isUnder(path, prefix),
 		);
+		const component = Object.keys(policy.components)
+			.sort((a, b) => b.length - a.length)
+			.find((prefix) => prefix !== "." && path.startsWith(`${prefix}/`));
+		// Root files no package ships or imports: the root core checks cover them completely.
+		const exactCore = coreOnlySet.has(path) ? path : undefined;
+		const prefixCore =
+			!coreOnlyExclude.some((prefix) => isUnder(path, prefix)) &&
+			coreOnly.find((prefix) => !prefix.startsWith(".github/") && isUnder(path, prefix));
+		const core = explicit.length === 0 && !component && (exactCore || prefixCore);
+		if (core) {
+			corePaths.add(core);
+			continue;
+		}
 		// Native dependency manifests belong to their own toolchain, not JavaScript dependency checks.
 		const native =
 			Object.entries(policy.components).some(
@@ -45,16 +73,11 @@ export function select(paths, policy, manifests) {
 		for (const [, targets] of explicit) for (const target of targets) selected.add(target);
 		if (explicit.length) continue;
 		if (
-			path.startsWith(".github/") ||
 			/^(docs\/|internal\/|tasks\/)/.test(path) ||
-			/^(README|AGENTS|CLAUDE|CHANGELOG|LICENSE)(\.|$)/.test(path)
+			/^(README\.md|AGENTS\.md|CHANGELOG\.md|LICENSE(\.md|\.txt)?)$/.test(path)
 		)
 			continue;
-		if ((policy.excluded ?? []).some((prefix) => path === prefix || path.startsWith(`${prefix}/`)))
-			continue;
-		const component = Object.keys(policy.components)
-			.sort((a, b) => b.length - a.length)
-			.find((prefix) => prefix !== "." && path.startsWith(`${prefix}/`));
+		if ((policy.excluded ?? []).some((prefix) => isUnder(path, prefix))) continue;
 		if (component) selected.add(component);
 		else {
 			root = true;
@@ -119,7 +142,7 @@ export function select(paths, policy, manifests) {
 	const result = {
 		full,
 		changes: full || paths.length > 0,
-		code: selected.size > 0 || root,
+		code: selected.size > 0 || root || corePaths.size > 0,
 		dependencies,
 		root,
 	};
@@ -130,9 +153,10 @@ export function select(paths, policy, manifests) {
 			(group.changes && result.changes) ||
 			(group.dependencies && dependencies) ||
 			(group.root && root) ||
+			(group.core && corePaths.size > 0) ||
 			group.components.some((folder) => chosen.has(folder));
 	}
-	result.paths = lintPaths(selected, policy).join(" ");
+	result.paths = lintPaths(selected, policy, corePaths).join(" ");
 	result.selected = [...selected].sort();
 	result.prerequisites = prerequisites.filter((folder) => /^[\w./-]+$/.test(folder)).join(" ");
 	return result;

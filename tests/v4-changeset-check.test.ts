@@ -17,6 +17,7 @@ import {
 	gitChangedPaths,
 	isChangesetMarkdown,
 	parseChangesetCheckArgs,
+	validatePlannedReleaseCompatibility,
 } from "../.github/scripts/changeset-check";
 
 const repoRoot = join(import.meta.dir, "..");
@@ -212,6 +213,233 @@ describe("PR-base changeset check", () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+
+	test("checkChangesets validates planned releases against skills manifest, CLI recipes, and query-postgres Core peer", async () => {
+		const { dir, baseSha } = initFixtureRepo();
+		try {
+			const git = (args: string[]) =>
+				execFileSync("git", args, {
+					cwd: dir,
+					encoding: "utf8",
+					env: {
+						...process.env,
+						GIT_AUTHOR_NAME: "Test",
+						GIT_AUTHOR_EMAIL: "test@example.com",
+						GIT_COMMITTER_NAME: "Test",
+						GIT_COMMITTER_EMAIL: "test@example.com",
+					},
+				}).trim();
+
+			writeFile(
+				dir,
+				"packages/better-auth/package.json",
+				JSON.stringify(
+					{
+						name: "@rolebook/better-auth",
+						version: "1.4.0",
+						peerDependencies: { "@rolebook/sharing": "^1.0.0" },
+					},
+					null,
+					2,
+				),
+			);
+			writeFile(
+				dir,
+				"skills/manifest.json",
+				JSON.stringify(
+					{
+						requirements: {
+							"better-auth": {
+								package: "@rolebook/better-auth",
+								range: ">=1.2.0 <2.0.0",
+								sqliteRange: ">=1.3.0 <2.0.0",
+							},
+						},
+					},
+					null,
+					2,
+				),
+			);
+			writeFile(
+				dir,
+				"packages/cli/src/recipes.ts",
+				`export const PACKAGE_RANGES = { "@rolebook/better-auth": "^1.2.0" };\n` +
+					`export const SQLITE_PACKAGE_RANGES = { "@rolebook/better-auth": "^1.3.0" };\n` +
+					`export function recipePackages() { return { dependencies: ["@rolebook/better-auth"], devDependencies: [] }; }\n`,
+			);
+			writeFile(
+				dir,
+				".github/ci/release-inventory.json",
+				JSON.stringify({ packages: [{ name: "@rolebook/better-auth", latestPublished: "1.4.0" }] }),
+			);
+			git(["add", "-A"]);
+			git(["commit", "-m", "setup compatibility fixtures"]);
+			const fixtureBase = git(["rev-parse", "HEAD"]);
+
+			writeFile(
+				dir,
+				".changeset/bump-ba.md",
+				'---\n"@rolebook/better-auth": major\n---\n\nBreaking Better Auth change.\n',
+			);
+			git(["add", ".changeset/bump-ba.md"]);
+			git(["commit", "-m", "changeset-only major bump"]);
+			expect(gitChangedPaths(dir, fixtureBase)).toEqual([".changeset/bump-ba.md"]);
+			await expect(checkChangesets({ repoRoot: dir, baseSha: fixtureBase })).rejects.toThrow(
+				/skills\/manifest\.json: @rolebook\/better-auth version 2\.0\.0 does not satisfy >=1\.2\.0 <2\.0\.0[\s\S]*skills\/manifest\.json: @rolebook\/better-auth version 2\.0\.0 does not satisfy sqliteRange >=1\.3\.0 <2\.0\.0[\s\S]*packages\/cli recipes: @rolebook\/better-auth \^1\.2\.0 does not cover the planned 2\.0\.0/,
+			);
+
+			// Deleting a required changeset on a changeset-only diff must still fail skills/manifest.json.
+			rmSync(join(dir, ".changeset/bump-ba.md"));
+			writeFile(
+				dir,
+				"skills/manifest.json",
+				JSON.stringify(
+					{
+						requirements: {
+							"better-auth": {
+								package: "@rolebook/better-auth",
+								range: ">=1.5.0 <2.0.0",
+								sqliteRange: ">=1.5.0 <2.0.0",
+							},
+						},
+					},
+					null,
+					2,
+				),
+			);
+			writeFile(
+				dir,
+				".changeset/minor-ba.md",
+				'---\n"@rolebook/better-auth": minor\n---\n\nAdd features required by skills.\n',
+			);
+			git(["add", "-A"]);
+			git(["commit", "-m", "bump skills floor with minor changeset"]);
+			const skillsBase = git(["rev-parse", "HEAD"]);
+			const withMinor = await checkChangesets({ repoRoot: dir, baseSha: skillsBase });
+			expect(withMinor).toEqual({
+				ok: true,
+				reason: "no-published-package-changes",
+				affectedPackages: [],
+				changesetFiles: [],
+				plannedReleases: ["@rolebook/better-auth"],
+			});
+
+			rmSync(join(dir, ".changeset/minor-ba.md"));
+			git(["add", "-A"]);
+			git(["commit", "-m", "delete required minor changeset"]);
+			expect(gitChangedPaths(dir, skillsBase)).toEqual([".changeset/minor-ba.md"]);
+			await expect(checkChangesets({ repoRoot: dir, baseSha: skillsBase })).rejects.toThrow(
+				/skills\/manifest\.json: @rolebook\/better-auth version 1\.4\.0 does not satisfy >=1\.5\.0 <2\.0\.0[\s\S]*skills\/manifest\.json: @rolebook\/better-auth version 1\.4\.0 does not satisfy sqliteRange >=1\.5\.0 <2\.0\.0/,
+			);
+
+			writeFile(
+				dir,
+				"skills/manifest.json",
+				JSON.stringify(
+					{
+						requirements: {
+							"better-auth": {
+								package: "@rolebook/better-auth",
+								range: ">=1.2.0 <2.0.0",
+								sqliteRange: ">=1.3.0 <2.0.0",
+							},
+						},
+					},
+					null,
+					2,
+				),
+			);
+			writeFile(
+				dir,
+				"packages/query-postgres/package.json",
+				JSON.stringify(
+					{
+						name: "@rolebook/query-postgres",
+						version: "0.2.0",
+						peerDependencies: { "@rolebook/core": "^1.1.0" },
+					},
+					null,
+					2,
+				),
+			);
+			git(["add", "-A"]);
+			git(["commit", "-m", "query-postgres requires core 1.1.0"]);
+			await expect(checkChangesets({ repoRoot: dir, baseSha })).rejects.toThrow(
+				/@rolebook\/query-postgres peer @rolebook\/core \^1\.1\.0 excludes 1\.0\.0|Missing planned Core peer for @rolebook\/query-postgres/,
+			);
+
+			writeFile(
+				dir,
+				".changeset/bump-core.md",
+				'---\n"@rolebook/core": minor\n---\n\nAdd subpath for query-postgres.\n',
+			);
+			git(["add", ".changeset/bump-core.md"]);
+			git(["commit", "-m", "plan core minor"]);
+			const ok = await checkChangesets({ repoRoot: dir, baseSha });
+			expect(ok.ok).toBe(true);
+			expect(ok.plannedReleases).toContain("@rolebook/core");
+
+			// Direct compatibility check catches missing query-postgres Core peer, missing repo packages
+			// in skills/manifest.json and CLI recipes, and incompatible recipe peers before release planning runs.
+			expect(() => validatePlannedReleaseCompatibility(dir, [])).toThrow(
+				/Missing planned Core peer for @rolebook\/query-postgres/,
+			);
+			writeFile(
+				dir,
+				"skills/manifest.json",
+				JSON.stringify(
+					{
+						requirements: {
+							missing: {
+								package: "@rolebook/missing-skill-pkg",
+								range: ">=1.0.0 <2.0.0",
+							},
+						},
+					},
+					null,
+					2,
+				),
+			);
+			writeFile(
+				dir,
+				"packages/cli/src/recipes.ts",
+				`export const PACKAGE_RANGES = { "@rolebook/better-auth": "^1.2.0", "@rolebook/sharing": "^1.0.0" };\n` +
+					`export const SQLITE_PACKAGE_RANGES = PACKAGE_RANGES;\n` +
+					`export function recipePackages() { return { dependencies: ["@rolebook/better-auth", "@rolebook/sharing", "@rolebook/missing"], devDependencies: [] }; }\n`,
+			);
+			writeFile(
+				dir,
+				"packages/better-auth/package.json",
+				JSON.stringify(
+					{
+						name: "@rolebook/better-auth",
+						version: "1.4.0",
+						peerDependencies: { "@rolebook/sharing": "^2.0.0" },
+					},
+					null,
+					2,
+				),
+			);
+			expect(() => validatePlannedReleaseCompatibility(dir, [])).toThrow(
+				/skills\/manifest\.json: @rolebook\/missing-skill-pkg is not in this repository[\s\S]*packages\/cli recipes: @rolebook\/better-auth@1\.4\.0 needs @rolebook\/sharing \^2\.0\.0, but the recipe allows 1\.0\.0[\s\S]*packages\/cli recipes: @rolebook\/missing is not in this repository/,
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("checkChangesets accepts the actual checkout's planned releases", async () => {
+		// With every file list given, the base is never read. The experiment jobs run this suite in a
+		// copy of the checkout that is not a Git repository.
+		const result = await checkChangesets({
+			repoRoot,
+			baseSha: "0".repeat(40),
+			changedFiles: [],
+			addedOrModifiedChangesets: [],
+			deletedChangesets: [],
+		});
+		expect(result.ok).toBe(true);
 	});
 });
 
