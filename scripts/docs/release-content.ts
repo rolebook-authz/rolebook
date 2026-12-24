@@ -134,7 +134,7 @@ export function sourceProblems(): string[] {
 }
 
 const htmlPages = new Map<string, { heading: string; marker: string }>([
-	["/", { heading: "Your app's permissions,", marker: "Rolebook checks" }],
+	["/", { heading: "Your app's permissions,", marker: "Rolebook decides what they can do." }],
 	[
 		"/agents",
 		{ heading: "Set up Rolebook with your coding agent", marker: "rolebook-authz/rolebook-skills" },
