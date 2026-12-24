@@ -593,26 +593,29 @@ LIMIT ${MAX_CUSTOM_ROLE_RECORDS_PER_TENANT + 1}`,
 			if (input.cursor !== undefined) {
 				const cursor = payloadOf("version", input.cursor);
 				values.push(admittedInstant(cursor, "createdAt"), admittedDigest(cursor, "digest"));
-				where = `WHERE created_at < $1::timestamptz OR (created_at = $1::timestamptz AND digest > $2)`;
+				where = `WHERE created_at < $1::text::timestamptz OR (created_at = $1::text::timestamptz AND digest > $2)`;
 			}
 			values.push(limit + 1);
 			return run(async (tx) => {
 				const result = await tx.query<SqlRow>(
-					`SELECT digest, label, created_at, created_by_type, created_by_id
+					`SELECT digest, label, created_at, created_by_type, created_by_id,
+  ${exactInstantSql("created_at")} AS exact_instant
 FROM ${tx.n.version} ${where}
 ORDER BY created_at DESC, digest ASC
 LIMIT $${values.length}`,
 					values,
 				);
 				return page(
-					result.rows.map((row) => versionSummary(row, tables.version)),
+					result.rows.map((row) => {
+						const item = versionSummary(row, tables.version);
+						return { item, createdAt: issuedInstant(row.exact_instant, item.createdAt) };
+					}),
 					limit,
-					(item) =>
-						encodeCursor("version", {
-							createdAt: item.createdAt.toISOString(),
-							digest: item.digest,
-						}),
-					(items, nextCursor) => ({ versions: items, ...(nextCursor ? { nextCursor } : {}) }),
+					({ item, createdAt }) => encodeCursor("version", { createdAt, digest: item.digest }),
+					(rows, nextCursor) => ({
+						versions: rows.map(({ item }) => item),
+						...(nextCursor ? { nextCursor } : {}),
+					}),
 				);
 			});
 		},
@@ -1001,7 +1004,7 @@ WHERE tenant_id = $1 AND resource_type = $2 AND name = $3 AND deleted_at IS NULL
 			if (input.cursor !== undefined) {
 				const cursor = payloadOf("audit", input.cursor);
 				values.push(admittedInstant(cursor, "occurredAt"), admittedAuditId(cursor, "id"));
-				const time = `$${values.length - 1}::timestamptz`;
+				const time = `$${values.length - 1}::text::timestamptz`;
 				const id = `$${values.length}`;
 				filters.push(`(occurred_at < ${time} OR (occurred_at = ${time} AND event_id < ${id}))`);
 			}
@@ -1010,18 +1013,24 @@ WHERE tenant_id = $1 AND resource_type = $2 AND name = $3 AND deleted_at IS NULL
 			return run(async (tx) => {
 				const result = await tx.query<SqlRow>(
 					`SELECT event_id, tenant_id, action, digest, generation::text AS generation,
-  resource_type, role_name, actor_type, actor_id, occurred_at
+  resource_type, role_name, actor_type, actor_id, occurred_at,
+  ${exactInstantSql("occurred_at")} AS exact_instant
 FROM ${tx.n.audit} ${where}
 ORDER BY occurred_at DESC, event_id DESC
 LIMIT $${values.length}`,
 					values,
 				);
 				return page(
-					result.rows.map((row) => storedAudit(row, tables.audit)),
+					result.rows.map((row) => {
+						const item = storedAudit(row, tables.audit);
+						return { item, occurredAt: issuedInstant(row.exact_instant, item.occurredAt) };
+					}),
 					limit,
-					(item) =>
-						encodeCursor("audit", { occurredAt: item.occurredAt.toISOString(), id: item.id }),
-					(items, nextCursor) => ({ events: items, ...(nextCursor ? { nextCursor } : {}) }),
+					({ item, occurredAt }) => encodeCursor("audit", { occurredAt, id: item.id }),
+					(rows, nextCursor) => ({
+						events: rows.map(({ item }) => item),
+						...(nextCursor ? { nextCursor } : {}),
+					}),
 				);
 			});
 		},
@@ -1184,14 +1193,43 @@ function admittedAuditId(payload: Record<string, unknown>, key: string): string 
 }
 
 /**
- * An instant in the exact form the store issues, `Date.prototype.toISOString()`. Any other text,
- * six fractional digits included, is refused here: drivers disagree on it (postgres.js drops the
- * microseconds of a `timestamptz` parameter), so it could silently name another position.
+ * A column's exact instant as text, since a `Date` drops its microseconds. NULL outside the years
+ * 0001 to 9999, which this pattern does not write as four digits of one era.
+ */
+function exactInstantSql(column: string): string {
+	return `CASE WHEN ${column} >= '0001-01-01T00:00:00Z'::timestamptz AND ${column} < '10000-01-01T00:00:00Z'::timestamptz
+    THEN to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END`;
+}
+
+/**
+ * The instant a cursor carries, from `exactInstantSql` text. Whole milliseconds, which is what
+ * Rolebook writes, keep the three digits of `toISOString()` that earlier versions issue and accept.
+ */
+function issuedInstant(exact: unknown, stored: Date): string {
+	const text = asString(exact);
+	if (text === undefined) return stored.toISOString();
+	return text.endsWith("000Z") ? `${text.slice(0, -4)}Z` : text;
+}
+
+/**
+ * An instant in one of the two forms the store issues (`issuedInstant`): three fractional digits, or
+ * six that do not end in `000`. The query binds it as text, because postgres.js sends a
+ * `timestamptz` parameter through a `Date`, which drops the microseconds.
+ *
+ * A cursor of an earlier version always has three digits, also for a row with microseconds. It
+ * continues after that millisecond, as it did when it was issued: it repeats no row, but leaves out
+ * rows not listed yet that share the millisecond and have a microsecond part.
  */
 function admittedInstant(payload: Record<string, unknown>, key: string): string {
 	const value = textField(payload, key);
-	const instant = new Date(value);
-	if (Number.isNaN(instant.getTime()) || instant.toISOString() !== value) {
+	const [, milliseconds, microseconds] =
+		/^(?!0000)(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3})(\d{3})?Z$/.exec(value) ?? [];
+	const instant = new Date(`${milliseconds}Z`);
+	if (
+		microseconds === "000" ||
+		Number.isNaN(instant.getTime()) ||
+		instant.toISOString() !== `${milliseconds}Z`
+	) {
 		throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
 	}
 	return value;

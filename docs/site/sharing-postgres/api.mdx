@@ -1339,7 +1339,12 @@ A `PolicyStore` over the policy-store tables, with serializable retries.
 Pass a page's `nextCursor` back unchanged. On every driver, each list method refuses a cursor that
 does not decode, or that has a field not in the exact form the store issues, with
 [`PolicyAdministrationError`](/docs/sharing/api-errors#policyadministrationerror) and code
-`INVALID_CURSOR`, before it queries the database. Cursors the store issued earlier keep working.
+`INVALID_CURSOR`, before it queries the database.
+
+`listVersions` and `listAudit` return every row once, also when other SQL wrote rows less than a
+millisecond apart. The store itself writes whole milliseconds. Cursors that earlier versions issued
+keep working and never repeat a row. One that stopped at a row with a microsecond part can still leave
+out rows of that millisecond; to list them, start again from the first page.
 
 ### `CreatePostgresPolicyStoreOptions`
 

@@ -344,9 +344,13 @@ async function policyHistory({ executor, exec }: Fixture) {
 const policyCursor = (kind: "audit" | "version", payload: unknown) =>
 	Buffer.from(JSON.stringify({ v: 1, kind, payload })).toString("base64url");
 
-/** Not the exact `Date` form the store issues. The first lies between the two rows. */
+/** Not a form the store issues: three fractional digits, or six when the last three are not zero. */
 const foreignInstants = [
-	"2026-01-01T00:00:01.000500Z",
+	"2026-01-01T00:00:01.000000Z",
+	"2026-02-30T00:00:01.000500Z",
+	"2026-01-01T00:00:01.0005Z",
+	"+010000-01-01T00:00:00.000Z",
+	"0000-01-01T00:00:00.000Z",
 	"2026-01-01T00:00:01Z",
 	"2026-01-01T01:00:01.000+01:00",
 	"yesterday",
@@ -388,7 +392,86 @@ async function refusesForeignAuditInstants(built: Fixture): Promise<void> {
 	}
 }
 
+/** `[digest and event letter, instant]`, newest first: instants up to a microsecond apart. */
+const policyRows = [
+	["f", "2026-01-02T00:00:00.000000Z"],
+	["d", "2026-01-01T00:00:01.000501Z"],
+	["b", "2026-01-01T00:00:01.000500Z"],
+	["c", "2026-01-01T00:00:01.000500Z"],
+	["e", "2026-01-01T00:00:01.000001Z"],
+	["a", "2026-01-01T00:00:01.000000Z"],
+] as const;
+
+/** Policy rows only another writer can store: Rolebook's own hold whole milliseconds. */
+async function seedPolicyRows({ exec }: Fixture): Promise<void> {
+	for (const migration of createPolicyStoreMigrations()) await exec(migration.sql);
+	const rows = policyRows.map(([letter, at]) => `('${letter}', '${at}')`).join(", ");
+	await exec(`INSERT INTO rolebook_policy_version (digest, document, created_at, created_by_type, created_by_id)
+SELECT 'sha256:' || repeat(letter, 64), '{}', at::timestamptz, 'user', 'owner' FROM (VALUES ${rows}) AS row(letter, at);
+INSERT INTO rolebook_policy_audit (event_id, action, actor_type, actor_id, occurred_at)
+SELECT letter, 'policy.version_saved', 'user', 'owner', at::timestamptz FROM (VALUES ${rows}) AS row(letter, at);`);
+}
+
+/** Every page of a list method, as the letters of its rows. */
+async function walkPolicy(
+	{ executor }: Fixture,
+	list: "listVersions" | "listAudit",
+	limit: number,
+	from?: string,
+): Promise<string[]> {
+	const store = createPostgresPolicyStore({ executor });
+	const pages: string[] = [];
+	let cursor = from;
+	do {
+		const input = { limit, ...(cursor === undefined ? {} : { cursor }) };
+		if (list === "listVersions") {
+			const page = await store.listVersions(input);
+			pages.push(page.versions.map(({ digest }) => digest.charAt(7)).join(""));
+			cursor = page.nextCursor;
+		} else {
+			const page = await store.listAudit(input);
+			pages.push(page.events.map(({ id }) => id).join(""));
+			cursor = page.nextCursor;
+		}
+	} while (cursor !== undefined && pages.length <= policyRows.length);
+	return pages;
+}
+
+async function pagesPolicyVersions(built: Fixture): Promise<void> {
+	await seedPolicyRows(built);
+	expect(await walkPolicy(built, "listVersions", 1)).toEqual(["f", "d", "b", "c", "e", "a"]);
+	expect(await walkPolicy(built, "listVersions", 2)).toEqual(["fd", "bc", "ea"]);
+	expect(await walkPolicy(built, "listVersions", 100)).toEqual(["fdbcea"]);
+	const store = createPostgresPolicyStore({ executor: built.executor });
+	const issued = async (limit: number) => (await store.listVersions({ limit })).nextCursor;
+	const cursorAt = (createdAt: string, letter: string) =>
+		policyCursor("version", { createdAt, digest: `sha256:${letter.repeat(64)}` });
+	// A whole millisecond keeps the form of earlier versions; only a microsecond part adds digits.
+	expect(await issued(1)).toBe(cursorAt("2026-01-02T00:00:00.000Z", "f"));
+	expect(await issued(2)).toBe(cursorAt("2026-01-01T00:00:01.000501Z", "d"));
+	// An earlier version's cursor for row `d` names only the millisecond: it repeats nothing, and
+	// leaves out the rows with a microsecond part there. The one for row `f` is exact.
+	const earlier = (createdAt: string, letter: string) =>
+		walkPolicy(built, "listVersions", 1, cursorAt(createdAt, letter));
+	expect(await earlier("2026-01-01T00:00:01.000Z", "d")).toEqual([""]);
+	expect(await earlier("2026-01-02T00:00:00.000Z", "f")).toEqual(["d", "b", "c", "e", "a"]);
+}
+
+async function pagesPolicyAudit(built: Fixture): Promise<void> {
+	await seedPolicyRows(built);
+	// Events at one instant are ordered by descending ID.
+	expect(await walkPolicy(built, "listAudit", 1)).toEqual(["f", "d", "c", "b", "e", "a"]);
+	expect(await walkPolicy(built, "listAudit", 2)).toEqual(["fd", "cb", "ea"]);
+	expect(await walkPolicy(built, "listAudit", 100)).toEqual(["fdcbea"]);
+	const earlier = (occurredAt: string, id: string) =>
+		walkPolicy(built, "listAudit", 1, policyCursor("audit", { occurredAt, id }));
+	expect(await earlier("2026-01-01T00:00:01.000Z", "d")).toEqual(["a"]);
+	expect(await earlier("2026-01-02T00:00:00.000Z", "f")).toEqual(["d", "c", "b", "e", "a"]);
+}
+
 const cases = [
+	["pages policy versions across instants inside one millisecond", pagesPolicyVersions],
+	["pages the policy audit across instants inside one millisecond", pagesPolicyAudit],
 	["pages audit history across instants inside one millisecond", pagesAuditHistory],
 	["a cross-tenant move keeps the owner's exact creation instant", keepsMovedOwnerCreation],
 	["an account is ineligible from its exact expiry", judgesEligibilityAtTheExactExpiry],
