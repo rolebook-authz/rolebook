@@ -1,7 +1,7 @@
 # Hono, SQLite and Better Auth reference app
 
 A small, runnable server that shares documents between users with Rolebook Sharing. It uses
-[Hono](https://hono.dev), [Better Auth](https://www.better-auth.com) 1.7.14 (email and password,
+[Hono](https://hono.dev), [Better Auth](https://www.better-auth.com) 1.7.29 (email and password,
 organization plugin) and one local SQLite file through `bun:sqlite`.
 
 This is a reference for reading and running on your own machine. It has no UI, it is never

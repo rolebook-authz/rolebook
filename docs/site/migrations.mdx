@@ -60,10 +60,13 @@ migrations. Rollback cannot restore deleted or moved application rows or raw inv
 
 ## The sharing packages at 1.0.0
 
-The sharing packages have not had a public release before 1.0.0, so there is no upgrade path to
-follow yet. The behaviours below are part of the 1.0.0 baseline. They are listed because each one
-differs from what an application that grew its own sharing layer may expect, and each names what to do
-when adopting the packages or when a future release changes the behaviour:
+1.0.0 was the first public release of the sharing packages. To move from 1.x to 2.x, follow
+[Upgrading to Sharing 2.0.0](/docs/sharing/delegated-authority#upgrading-to-sharing-200), and for
+`@rolebook/sharing-sqlite` also [Moving from a shared connection](/docs/sharing-sqlite#moving-from-a-shared-connection).
+
+The behaviours below are part of the 1.0.0 baseline. They are listed because each one differs from what
+an application that grew its own sharing layer may expect, and each names what to do when adopting the
+packages:
 
 | Change | What to do |
 | --- | --- |

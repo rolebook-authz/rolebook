@@ -36,12 +36,11 @@ import {
 } from "./io";
 import {
 	core,
-	checkRun,
-	type Run,
 	website,
 	skills,
 	inventoryPath,
 	installPath,
+	mcpManifestPath,
 	persist,
 	recordRelease,
 	requireSha,
@@ -49,7 +48,15 @@ import {
 	write,
 	validatePaths,
 } from "./policy";
-import { approvedRun, digest, fetchJson, inspectTarballs, lookupRun, versions } from "./registry";
+import {
+	approvedRun,
+	digest,
+	fetchJson,
+	identifyRun,
+	inspectTarballs,
+	lookupRun,
+	versions,
+} from "./registry";
 import {
 	assertHeld,
 	assertReviewed,
@@ -197,6 +204,8 @@ export function applyRecord(dir: string, artifacts: string, date: string) {
 	recordRelease(dir, plan, date);
 	recordCoreVersion(dir, plan);
 	git(dir, "add", "--", inventoryPath, installPath);
+	if (plan.releases.some(({ name }) => name === "@rolebook/cli"))
+		git(dir, "add", "--", mcpManifestPath);
 	git(dir, "diff", "--cached", "--check");
 	run(dir, ["bun", ".github/scripts/check-manifest-lock.ts"]);
 }
@@ -679,7 +688,7 @@ export async function main(args: string[]) {
 		if (snapshot.kind === "publish") {
 			if (!snapshot.run && cmd === "resume") {
 				const id = option ?? lookupRun(sha);
-				checkRun(apiGet<Run>(`repos/${core}/actions/runs/${id}`), sha, id, true);
+				await identifyRun(id, sha);
 				snapshot.run = id;
 				save();
 			}

@@ -420,7 +420,6 @@ test("docs-only changes select scripts/docs lint paths without the library lint 
 	for (const [folder, config] of Object.entries(policy.components))
 		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
 	for (const path of [
-		"README.md",
 		"docs/site/getting-started.mdx",
 		"scripts/docs/check-snippets.ts",
 		"docs/MAINTAINING.md",
@@ -439,6 +438,103 @@ test("docs-only changes select scripts/docs lint paths without the library lint 
 		/oxlint --deny-warnings --report-unused-disable-directives[^\n]* scripts\/docs\n/,
 	);
 	assert.match(docsJob, /oxfmt --check[^\n]* scripts\/docs\n/);
+});
+
+test("a docs page selects the tests that read it", () => {
+	const root = new URL("../../", import.meta.url);
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest)
+			manifests[folder] = JSON.parse(readFileSync(new URL(config.manifest, root), "utf8"));
+	const covers = (page, reader) => {
+		const scope = select([page], policy, manifests);
+		// The root core job runs every file in tests/.
+		if (reader.startsWith("tests/")) return scope.core;
+		return scope.selected.some((folder) => reader.startsWith(`${folder}/`));
+	};
+	const tests = execFileSync(
+		"git",
+		["ls-files", "tests", "packages", "scripts", "skills", "examples", "experiments"],
+		{ cwd: fileURLToPath(root), encoding: "utf8" },
+	)
+		.split("\n")
+		.filter((path) => /\.test\.tsx?$/.test(path) && existsSync(new URL(path, root)));
+	const reads = tests.flatMap((reader) =>
+		[
+			...readFileSync(new URL(reader, root), "utf8")
+				.replace(/^\s*(\/\/|\*|\/\*).*$/gm, "")
+				.matchAll(/["'`](?:\.\.\/)*(docs\/[\w./-]+\.mdx?)["'`]/g),
+		]
+			.map((match) => match[1])
+			.filter((page) => existsSync(new URL(page, root)))
+			// This test only classifies the path. It does not read the page.
+			.filter(
+				(page) => page !== "docs/RELEASING.md" || reader !== "tests/v4-changeset-check.test.ts",
+			)
+			.map((page) => ({ page, reader })),
+	);
+	for (const expected of [
+		["docs/site/recipes/independent-groups.mdx", "packages/sharing-postgres/"],
+		["docs/site/cli.mdx", "packages/cli/"],
+		["docs/site/recipes/http-authorization.mdx", "tests/"],
+	])
+		assert.ok(
+			reads.some(({ page, reader }) => page === expected[0] && reader.startsWith(expected[1])),
+			`expected a test under ${expected[1]} to read ${expected[0]}`,
+		);
+	assert.deepEqual(
+		reads.filter(({ page, reader }) => !covers(page, reader)),
+		[],
+		"add the page to inputs in affected.json",
+	);
+	assert.ok(covers("README.md", "tests/v4-http-recipe.test.ts"));
+
+	// The root checks run every test in tests/, and the docs job still runs.
+	for (const page of ["README.md", "docs/site/installation.mdx"]) {
+		const scope = select([page], policy, manifests);
+		assert.equal(scope.docs, true, page);
+		assert.equal(scope.full, false, page);
+		assert.ok(scope.selected.includes("."), page);
+	}
+	// Other pages stay in the docs job.
+	assert.deepEqual(select(["docs/site/getting-started.mdx"], policy, manifests).selected, [
+		"scripts/docs",
+	]);
+});
+
+test("Teams changes select the testkit, whose acceptance test requires a Teams test file", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const scope = select(
+		["packages/teams/tests/lineage-hops.integration.test.ts"],
+		policy,
+		manifests,
+	);
+	assert.equal(scope.g8, true);
+	assert.ok(scope.selected.includes("packages/sharing-testkit"));
+});
+
+test("code owners cover the release scripts, root manifests and trust-boundary packages", () => {
+	const owned = readFileSync(new URL("../CODEOWNERS", import.meta.url), "utf8")
+		.split("\n")
+		.filter((line) => line.startsWith("/"))
+		.map((line) => line.split(" ")[0]);
+	for (const path of [
+		"/scripts/release/",
+		"/package.json",
+		"/bun.lock",
+		"/packages/better-auth/",
+		"/packages/cli/",
+		"/packages/client/",
+		"/packages/migrate/",
+		"/packages/query-postgres/",
+		"/packages/teams/",
+		"/skills/",
+	])
+		assert.ok(owned.includes(path), path);
 });
 
 test("every oxlint run in CI and the root scripts fails on warnings", () => {
@@ -826,7 +922,7 @@ test("the Hono Workers example runs in workerd for example, Core and full change
 	for (const path of [
 		"docs/site/recipes/hono-workers.mdx",
 		"docs/RUNTIME_SUPPORT.md",
-		"README.md",
+		"docs/site/getting-started.mdx",
 		"packages/react/src/index.ts",
 		"packages/query-postgres/src/index.ts",
 		"examples/sharing-hono-sqlite/src/app.ts",

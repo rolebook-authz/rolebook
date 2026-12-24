@@ -8,7 +8,13 @@ Results differ from the in-process ones: `authorize` has no `decision`, each ent
 
 A user action builds its command once, with one key from `createIdempotencyKey()` and any date chosen in the same step. A retry sends that same command object again, so the key and the date never change (security rule 19). A replay answers `ALREADY_APPLIED`.
 
-Cursor, listing, and history failures throw the client's `InvalidCursorError`, `AccessibleListingError`, and `AuditHistoryError`. Every other HTTP failure throws `SharingHttpError` with `status` and `code`. These are the client's own classes: they are not `instanceof` the classes from the sharing package.
+Cursor, listing, and history failures throw the client's `InvalidCursorError`, `AccessibleListingError`, and `AuditHistoryError`. Three 503 answers throw their own classes, which are not `instanceof` `SharingHttpError`:
+
+- `AccessListingUnavailableError`, with a `reason`: `listAccessible` could not read a consistent page. It is not an empty list.
+- `HierarchyUnavailableError`, with a `reason`: the tenant's hierarchy state cannot be used, or `describeAccess` was asked about a resource with inherited access. Use `describeAccessDetails` for that resource.
+- `AuditUnavailableError`: the decision could not be recorded, so none was returned.
+
+Every other HTTP failure throws `SharingHttpError` with `status` and `code`, a 503 `POLICY_UNAVAILABLE` included. A command with a field its type does not declare is a 400 `INVALID_REQUEST`. All of these are the client's own classes: they are not `instanceof` the classes from the sharing package.
 
 ```ts file=authz/sharing-client.ts
 import {

@@ -215,6 +215,178 @@ describe("PR-base changeset check", () => {
 		}
 	});
 
+	describe("pending changesets and package coverage", () => {
+		const changeset = (releases: Record<string, string>, summary = "Describe the change.") =>
+			`---\n${Object.entries(releases)
+				.map(([name, type]) => `"${name}": ${type}\n`)
+				.join("")}---\n\n${summary}\n`;
+		const sharingVersion = (version: string) =>
+			JSON.stringify({ name: "@rolebook/sharing", version }, null, 2);
+		const core = { "src/index.ts": "export const ok = 2;\n" };
+		const sharing = { "packages/sharing/src/index.ts": "export const sharing = 2;\n" };
+		const release = { "packages/sharing/package.json": sharingVersion("1.0.1") };
+		const pending = { ".changeset/pending.md": changeset({ "@rolebook/sharing": "patch" }) };
+		const empty = { ".changeset/pending.md": changeset({}) };
+		const dropped = { ".changeset/pending.md": null };
+		const inventory = (latestPublished: string | null) => ({
+			".github/ci/release-inventory.json": JSON.stringify({
+				packages: [{ name: "@rolebook/sharing", latestPublished }],
+			}),
+		});
+		const initial = {
+			...inventory(null),
+			".changeset/pending.md": changeset({ "@rolebook/sharing": "none" }, "initial: Publish 1.0.0"),
+		};
+		type Files = Record<string, string | null>;
+
+		/** Checks `change` on top of a base commit holding `before`. A null file is deleted. */
+		async function check(before: Files, change: Files, afterBase?: Files) {
+			const { dir } = initFixtureRepo();
+			try {
+				const git = gitIn(dir);
+				const commit = (files: Files) => {
+					for (const [path, text] of Object.entries(files)) {
+						if (text === null) rmSync(join(dir, path));
+						else writeFile(dir, path, text);
+					}
+					git(["add", "-A"]);
+					git(["commit", "--allow-empty", "-m", "change"]);
+					return git(["rev-parse", "HEAD"]);
+				};
+				const start = commit(before);
+				let baseSha = start;
+				if (afterBase) {
+					baseSha = commit(afterBase);
+					git(["checkout", "-q", "-b", "feature", start]);
+				}
+				commit(change);
+				return await checkChangesets({ repoRoot: dir, baseSha });
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}
+
+		const notReleased = /pending\.md: @rolebook\/sharing has no patch release/;
+		test.each([
+			["with an unrelated package change", pending, { ...core, ...dropped }, notReleased],
+			["with a change to its own package", pending, { ...sharing, ...dropped }, notReleased],
+			["on its own", pending, dropped, notReleased],
+			[
+				"with an added changeset for the change",
+				pending,
+				{ ...core, ...dropped, ".changeset/new.md": changeset({ "@rolebook/core": "patch" }) },
+				notReleased,
+			],
+			[
+				"with a smaller bump than it asks for",
+				{ ".changeset/pending.md": changeset({ "@rolebook/sharing": "minor" }) },
+				{ ...release, ...dropped },
+				/pending\.md: @rolebook\/sharing has no minor release/,
+			],
+			[
+				"with a release of only one of its packages",
+				{
+					".changeset/pending.md": changeset({
+						"@rolebook/core": "patch",
+						"@rolebook/sharing": "patch",
+					}),
+				},
+				{ ...release, ...dropped },
+				/pending\.md: @rolebook\/core has no patch release/,
+			],
+			["when empty and nothing is released", empty, dropped, /pending\.md: nothing is released/],
+			[
+				"for an initial publication that is not recorded",
+				initial,
+				dropped,
+				/pending\.md: @rolebook\/sharing has no release/,
+			],
+		] as Array<[string, Files, Files, RegExp]>)(
+			"refuses to drop a pending changeset %s",
+			async (_name, before, change, error) => {
+				await expect(check(before, change)).rejects.toThrow(error);
+			},
+		);
+
+		test.each([
+			["a release that bumps the package", pending, { ...release, ...dropped }],
+			[
+				"an empty changeset in a release",
+				{ ...empty, ".changeset/real.md": pending[".changeset/pending.md"] },
+				{ ...release, ...dropped, ".changeset/real.md": null },
+			],
+			["a recorded initial publication", initial, { ...inventory("1.0.0"), ...dropped }],
+		] as Array<[string, Files, Files]>)("accepts %s", async (_name, before, change) => {
+			expect((await check(before, change)).ok).toBe(true);
+		});
+
+		test("a Core release may restamp its version in the unpublished testkit fixture", async () => {
+			const testkit = {
+				"packages/sharing-testkit/package.json": JSON.stringify({
+					name: "@rolebook/sharing-testkit",
+					version: "1.0.0",
+				}),
+			};
+			const pin = {
+				"packages/sharing-testkit/fixtures/decision-contract-v1/manifest.json": "{}\n",
+			};
+			const coreRelease = {
+				"package.json": JSON.stringify({
+					name: "@rolebook/core",
+					version: "1.0.1",
+					workspaces: ["packages/*", "skills"],
+				}),
+			};
+			const before = {
+				...testkit,
+				".changeset/pending.md": changeset({ "@rolebook/core": "patch" }),
+			};
+			expect(await check(before, { ...coreRelease, ...pin, ...dropped })).toMatchObject({
+				reason: "release-consumption",
+				affectedPackages: ["@rolebook/core"],
+			});
+			await expect(
+				check({ ...testkit, ...pending }, { ...release, ...pin, ...dropped }),
+			).rejects.toThrow(/require a changeset for: @rolebook\/sharing-testkit\n/);
+		});
+
+		test("refuses a version bump that consumes no changeset", async () => {
+			await expect(check({}, release)).rejects.toThrow(
+				/require a changeset for: @rolebook\/sharing\n/,
+			);
+		});
+
+		test("refuses a changeset that names another package only", async () => {
+			await expect(check({}, { ...core, ...pending })).rejects.toThrow(
+				/require a changeset for: @rolebook\/core\n/,
+			);
+			await expect(check({}, { ...core, ...sharing, ...pending })).rejects.toThrow(
+				/require a changeset for: @rolebook\/core\n/,
+			);
+			const both = { ".changeset/new.md": changeset({ "@rolebook/core": "patch" }) };
+			expect(await check({}, { ...core, ...sharing, ...pending, ...both })).toMatchObject({
+				reason: "changeset-present",
+				affectedPackages: ["@rolebook/core", "@rolebook/sharing"],
+			});
+		});
+
+		test("replaces a pending changeset that is edited in place", async () => {
+			expect(await check(pending, { ...sharing, ...empty })).toMatchObject({
+				reason: "changeset-present",
+				plannedReleases: [],
+			});
+		});
+
+		test("compares with the commit the branch started from, not a release that landed later", async () => {
+			await expect(
+				check(pending, { ...core, ...dropped }, { ...release, ...dropped }),
+			).rejects.toThrow(notReleased);
+			expect(
+				(await check(pending, { "docs/guide.md": "# Guide\n" }, { ...release, ...dropped })).ok,
+			).toBe(true);
+		});
+	});
+
 	test("checkChangesets validates planned releases against skills manifest, CLI recipes, and query-postgres Core peer", async () => {
 		const { dir, baseSha } = initFixtureRepo();
 		try {
@@ -369,6 +541,7 @@ describe("PR-base changeset check", () => {
 				/@rolebook\/query-postgres peer @rolebook\/core \^1\.1\.0 excludes 1\.0\.0|Missing planned Core peer for @rolebook\/query-postgres/,
 			);
 
+			const coreBase = git(["rev-parse", "HEAD"]);
 			writeFile(
 				dir,
 				".changeset/bump-core.md",
@@ -376,7 +549,11 @@ describe("PR-base changeset check", () => {
 			);
 			git(["add", ".changeset/bump-core.md"]);
 			git(["commit", "-m", "plan core minor"]);
-			const ok = await checkChangesets({ repoRoot: dir, baseSha });
+			// It does not cover the other packages that changed since the first commit.
+			await expect(checkChangesets({ repoRoot: dir, baseSha })).rejects.toThrow(
+				/require a changeset for: @rolebook\/better-auth, @rolebook\/query-postgres\n/,
+			);
+			const ok = await checkChangesets({ repoRoot: dir, baseSha: coreBase });
 			expect(ok.ok).toBe(true);
 			expect(ok.plannedReleases).toContain("@rolebook/core");
 

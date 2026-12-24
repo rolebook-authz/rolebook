@@ -57,7 +57,7 @@ Any other database: stop, and name the supported ones listed above.
 
 <!-- rolebook:requires sharing-postgres -->
 
-For other local accounts in PostgreSQL without a Clerk or Better Auth individual account setup, use the local account adapter in `references/identity.md#local-accounts`. This generic path also covers other providers that handle sign-in only. Use `@rolebook/sharing-postgres` 1.2.x with `@rolebook/sharing` 2.x. Before removing an account, follow [ownership handover](https://rolebook.dev/docs/recipes/owner-handover) and the deletion steps in `references/identity.md` while the owner can still act.
+For other local accounts in PostgreSQL without a Clerk or Better Auth individual account setup, use the local account adapter in `references/identity.md#local-accounts`. This generic path also covers other providers that handle sign-in only. Use `@rolebook/sharing-postgres` `>=1.3.1 <2.0.0` with `@rolebook/sharing` 2.x. Before removing an account, follow [ownership handover](https://rolebook.dev/docs/recipes/owner-handover) and the deletion steps in `references/identity.md` while the owner can still act.
 
 <!-- /rolebook:requires -->
 
@@ -160,7 +160,7 @@ Add the list route (`listProjects`) only when the app already has a configuratio
 
 On PostgreSQL use the checked executor from `createPgExecutor(pool)`. For local accounts, `local.adapterOptions` supplies both the eligibility and page identity evidence.
 
-Match `tenantSqlType` and `resourceSqlType` independently to the columns. Use `"text"` for `text` or `varchar` and `"uuid"` for native UUIDs. For the generic adapter, [listing with UUID keys](https://rolebook.dev/docs/sharing/listing#postgresql-uuid-keys) uses `@rolebook/sharing` 2.x with `@rolebook/sharing-postgres` 1.2.x. Pass canonical lowercase, hyphenated UUIDs.
+Match `tenantSqlType` and `resourceSqlType` independently to the columns. Use `"text"` for `text` or `varchar` and `"uuid"` for native UUIDs. For the generic adapter, [listing with UUID keys](https://rolebook.dev/docs/sharing/listing#postgresql-uuid-keys) uses `@rolebook/sharing` 2.x with `@rolebook/sharing-postgres` `>=1.3.1 <2.0.0`. Pass canonical lowercase, hyphenated UUIDs.
 
 <!-- /rolebook:requires -->
 

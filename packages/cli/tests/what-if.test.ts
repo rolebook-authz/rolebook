@@ -476,6 +476,7 @@ describe("what-if: inputs fail closed", () => {
 			[{ principals: [{ type: "team" }] }, "records[0].principals[0] needs id"],
 			[{ permission: 3 }, "records[0].permission must be a string"],
 			[{ field: "" }, "records[0].field must be a string"],
+			[{ field: "f".repeat(513) }, "records[0].field must be a string of 1 to 512 characters"],
 			[{ resource: { ref: { type: "p", id: "1" } } }, "records[0].resource needs ancestors"],
 			[
 				{ resource: { ref: { type: "p", id: "1" }, ancestors: [{}], attributes: {} } },
@@ -509,6 +510,14 @@ describe("what-if: inputs fail closed", () => {
 				},
 			],
 		};
+		files["longfield.json"] = {
+			tenantId: "tenant_a",
+			records: [129, 512].map((length) => ({
+				...base,
+				id: `field-${length}`,
+				field: `${"f".repeat(100)}.${"g".repeat(length - 101)}`,
+			})),
+		};
 		const dir = project(files);
 		const guard = (decisions: string) => [
 			...CORE,
@@ -536,6 +545,10 @@ describe("what-if: inputs fail closed", () => {
 		const fine = await whatIf(dir, ...guard("withfield.json"), "--json");
 		expect(fine.code).toBe(0);
 		expect(JSON.parse(fine.stdout).guardrail.outsideWindow).toBe(1);
+		// Core checks a field path of up to 512 characters, so a record can hold one.
+		const longest = await whatIf(dir, ...guard("longfield.json"), "--json");
+		expect({ code: longest.code, stderr: longest.stderr }).toEqual({ code: 0, stderr: "" });
+		expect(JSON.parse(longest.stdout).guardrail.outsideWindow).toBe(2);
 	});
 
 	test("an invalid guardrail policy is refused with its code", async () => {

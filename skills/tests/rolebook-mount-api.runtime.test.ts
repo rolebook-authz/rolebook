@@ -178,6 +178,23 @@ test("commands run as the session actor and replay by key", async () => {
 	const forged = { ...grant("carol", "m2"), actor: { type: "user", id: "alice" }, tenantId: "w1" };
 	const refused = await read(await call("sharing.execute", forged, { user: "bob" }));
 	expect(refused.body.ok).toBe(false);
+	for (const field of ["actor", "expires_at"]) {
+		const { command } = grant("carol", "m3");
+		const undeclared = await read(
+			await call("sharing.execute", { command: { ...command, [field]: "x" } }, { user: "alice" }),
+		);
+		expect(undeclared.status).toBe(400);
+		expect(undeclared.body.error).toMatchObject({
+			code: "INVALID_REQUEST",
+			issues: [{ path: `command.${field}` }],
+		});
+	}
+	const details = await read(
+		await call("sharing.describeAccessDetails", { resource: project }, { user: "alice" }),
+	);
+	expect(details.body.access.inherited).toEqual([]);
+	expect(JSON.stringify(details.body)).not.toContain("carol");
+	expect((await call("sharing.delegated.check", {}, { user: "alice" })).status).toBe(404);
 	const otherTenant = await read(
 		await call("sharing.describeAccess", { resource: project }, { user: "alice", tenant: "w2" }),
 	);

@@ -8,7 +8,9 @@ import { readmeProblems } from "./readme";
 import {
 	guideProblems,
 	installationProblems,
+	installPinProblems,
 	liveProblems,
+	mcpListingProblems,
 	pluginProblems,
 	pluginPaths,
 	skillsProblems,
@@ -29,6 +31,40 @@ test("reject stale, missing, repeated and unexpected rows without confusing peer
 	expect(installationProblems(`${row}\n${row}`, releases)).toHaveLength(1);
 	expect(installationProblems(row, [])).toHaveLength(1);
 	expect(installationProblems(row, [...releases, ...releases])).toHaveLength(1);
+});
+
+test("reject install commands that cannot install the published release", () => {
+	const releases = [
+		{ name: "@rolebook/core", latestPublished: "1.3.1" },
+		{ name: "@rolebook/teams", latestPublished: null },
+	];
+	const check = (spec: string) =>
+		installPinProblems(
+			`npm install @rolebook/core@${spec} pg@8\nAdd \`@rolebook/core@1\`.`,
+			releases,
+		);
+	for (const spec of ["1", "^1.3.1", "1.3", "1.3.1", ">=1.2.0"]) expect(check(spec)).toEqual([]);
+	for (const spec of ["1.2", "1.2.0", "~1.2.0", "2", "^1.4.0", "next"])
+		expect(check(spec)).toEqual([`@rolebook/core@${spec} does not install the published 1.3.1`]);
+	expect(installPinProblems("`@rolebook/core` and `@rolebook/core/sub`", releases)).toEqual([]);
+	for (const name of ["teams", "missing"])
+		expect(installPinProblems(`\`@rolebook/${name}@1\``, releases)).toEqual([
+			`@rolebook/${name}@1 is not a published package`,
+		]);
+});
+
+test("the MCP listing names the published CLI version in both places", () => {
+	const releases = [{ name: "@rolebook/cli", latestPublished: "1.3.1" }];
+	const listing = (version: string, entry: string, identifier = "@rolebook/cli") => ({
+		version,
+		packages: [{ identifier, version: entry }],
+	});
+	expect(mcpListingProblems(listing("1.3.1", "1.3.1"), releases)).toEqual([]);
+	expect(mcpListingProblems(listing("1.2.0", "1.3.1"), releases)).toHaveLength(1);
+	expect(mcpListingProblems(listing("1.3.1", "1.2.0"), releases)).toHaveLength(1);
+	expect(mcpListingProblems(listing("1.2.0", "1.2.0"), releases)).toHaveLength(2);
+	expect(mcpListingProblems(listing("1.3.1", "1.3.1", "other"), releases)).toHaveLength(1);
+	expect(mcpListingProblems(listing("1.3.1", "1.3.1"), [])).toHaveLength(1);
 });
 
 test("stale plugin versions, homepages and missing guides are reported", () => {

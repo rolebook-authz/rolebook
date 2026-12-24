@@ -604,7 +604,7 @@ function readDecisionRecord(value: unknown, where: string, tenantId: string): nu
 		refValue(principal, `${where}.principals[${index}]`),
 	);
 	text(entry.permission, `${where}.permission`, 257);
-	if (entry.field !== undefined) text(entry.field, `${where}.field`, 128);
+	if (entry.field !== undefined) text(entry.field, `${where}.field`, 512);
 	const resource = record(entry.resource, `${where}.resource`, ["ref", "ancestors", "attributes"]);
 	refValue(resource.ref, `${where}.resource.ref`);
 	list(resource.ancestors, `${where}.resource.ancestors`, 64).forEach((ancestor, index) =>

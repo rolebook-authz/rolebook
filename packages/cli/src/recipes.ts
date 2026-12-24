@@ -511,7 +511,13 @@ export async function getContext(request: Request): Promise<TenantContext | unde
 function readCookie(header: string | null, name: string): string | undefined {
 	for (const part of (header ?? "").split(";")) {
 		const [key, ...value] = part.trim().split("=");
-		if (key === name && value.length > 0) return decodeURIComponent(value.join("="));
+		if (key !== name || value.length === 0) continue;
+		try {
+			return decodeURIComponent(value.join("="));
+		} catch {
+			// A value that cannot be decoded is no session: the request answers 401.
+			return undefined;
+		}
 	}
 	return undefined;
 }
@@ -891,34 +897,47 @@ const PUBLIC_ORIGIN = requiredEnv("PUBLIC_ORIGIN");
 
 ${mount}
 export async function serveSharing(request: IncomingMessage, response: ServerResponse): Promise<void> {
-	const headers = new Headers();
-	for (const [name, value] of Object.entries(request.headers)) {
-		for (const item of Array.isArray(value) ? value : value === undefined ? [] : [value])
-			headers.append(name, item);
-	}
-	const method = request.method ?? "GET";
-	const body = method === "GET" || method === "HEAD" ? undefined : await readBody(request);
-	if (body === null) {
-		response.writeHead(413, { "content-type": "application/json" });
-		response.end(TOO_LARGE);
-		return;
-	}
-	const answer = await sharingHandler(
-		new Request(new URL(request.url ?? "/", PUBLIC_ORIGIN), {
+	// Never rejects: the mount does not await it, and Node ends the process on an unhandled rejection.
+	let received = false;
+	try {
+		const headers = new Headers();
+		for (const [name, value] of Object.entries(request.headers)) {
+			for (const item of Array.isArray(value) ? value : value === undefined ? [] : [value])
+				headers.append(name, item);
+		}
+		const method = request.method ?? "GET";
+		const body = method === "GET" || method === "HEAD" ? undefined : await readBody(request);
+		if (body === null) return refuse(response, 413, "PAYLOAD_TOO_LARGE", "Payload too large");
+		const input = new Request(new URL(request.url ?? "/", PUBLIC_ORIGIN), {
 			method,
 			headers,
 			...(body === undefined ? {} : { body }),
-		}),
-	);
-	response.writeHead(answer.status, Object.fromEntries(answer.headers));
-	response.end(Buffer.from(await answer.arrayBuffer()));
+		});
+		received = true;
+		const answer = await sharingHandler(input);
+		const content = Buffer.from(await answer.arrayBuffer());
+		response.writeHead(answer.status, Object.fromEntries(answer.headers));
+		response.end(content);
+	} catch (error) {
+		// Before the request is complete, the client is at fault: it disconnected, or sent a method
+		// or target that a web Request cannot hold.
+		if (!received) return refuse(response, 400, "INVALID_REQUEST", "Invalid request");
+		console.error(error);
+		refuse(response, 500, "INTERNAL", "Internal error");
+	}
+}
+
+function refuse(response: ServerResponse, status: number, code: string, message: string): void {
+	if (response.headersSent || response.destroyed) {
+		response.destroy();
+		return;
+	}
+	response.writeHead(status, { "content-type": "application/json" });
+	response.end(JSON.stringify({ error: { code, message } }));
 }
 
 // The handler's own default limit. A longer body is refused before it is held in memory.
 const MAX_BODY_BYTES = 65_536;
-const TOO_LARGE = JSON.stringify({
-	error: { code: "PAYLOAD_TOO_LARGE", message: "Payload too large" },
-});
 
 async function readBody(request: IncomingMessage) {
 	const chunks: Buffer[] = [];

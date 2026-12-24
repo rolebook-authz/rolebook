@@ -41,7 +41,7 @@ Before activation, set `tenancy.runtimeRole` explicitly and grant source, resour
 
 ## Drizzle and Prisma
 
-Use PostgreSQL, `@rolebook/better-auth` `>=1.2.0 <2.0.0`, `@rolebook/sharing-postgres` 1.2.x and `@rolebook/sharing` 2.x for either path. Check the installed plugin for the named subpath and matching factory first. A working Core binding alone does not establish support for these endpoints.
+Use PostgreSQL, `@rolebook/better-auth` `>=1.2.0 <2.0.0`, `@rolebook/sharing-postgres` `>=1.3.1 <2.0.0` and `@rolebook/sharing` 2.x for either path. Check the installed plugin for the named subpath and matching factory first. A working Core binding alone does not establish support for these endpoints.
 
 - With `@rolebook/better-auth/drizzle`, use the node-postgres driver with a pool. Pass `{ db, schema: authSchema }` to `createDrizzlePostgresAuthBinding`, then await `createDrizzleBetterAuthSharing`.
 - With `@rolebook/better-auth/prisma`, use a generated Prisma 7.10 client and matching `@prisma/adapter-pg` (both `~7.10.1`). Pass `{ prisma }` to `createPrismaPostgresAuthBinding`, then await `createPrismaBetterAuthSharing`.
@@ -50,7 +50,7 @@ Pass the returned binding to the factory as `storage: { pool, authBinding: bindi
 
 ## Delegated operations
 
-Only proceed if the plugin exposes `delegated`, the installed range permits `@rolebook/sharing` 2.x and that version is installed. Require `@rolebook/sharing-postgres` 1.2 or later. Use a versioned built-in Kysely PostgreSQL kit without teams. Use the executor returned by `createPgExecutor(pool)` with that exact pool, set `storage.policyStore.schema` and qualify the resource table as `[schema, table]`.
+Only proceed if the plugin exposes `delegated`, the installed range permits `@rolebook/sharing` 2.x and that version is installed. Require `@rolebook/sharing-postgres` `>=1.3.1 <2.0.0`. Use a versioned built-in Kysely PostgreSQL kit without teams. Use the executor returned by `createPgExecutor(pool)` with that exact pool, set `storage.policyStore.schema` and qualify the resource table as `[schema, table]`.
 
 Keep delegation off unless requested. Start with `operations: ["check"]` and a single resource type. Supply the grant model and fact registry. Resolve anchor incarnations from tenant-scoped rows in the operation's transaction. Set `receivingAudience` from trusted service configuration. The grant and dispatch audiences must both match it. Test a different audience, a revoked grant, a removed member and an operation outside the allowlist. See [delegated authority](https://rolebook.dev/docs/sharing/delegated-authority).
 
