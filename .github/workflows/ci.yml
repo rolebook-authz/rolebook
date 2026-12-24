@@ -1,12 +1,14 @@
 # Hand-maintained: no generator in this repository writes this file. Edit it directly and keep
 # step conditions in their simplest form.
-# Automatic affected checks run on pull requests; full CI is manual.
+# Automatic affected checks run on pull requests and merge groups; full CI is manual.
 # Leave ROLEBOOK_SQLITE_TEST_PARALLEL unset. Bun 1.4.3 can crash a parallel coverage
 # worker in the native SQLite suites. Keep the workspace shards parallel.
 # Jobs run on GitHub-hosted ubuntu-24.04 by default (or the optional CI_RUNNER repository variable).
 name: CI
 'on':
   pull_request: null
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch: null
   workflow_call:
     inputs:
@@ -42,11 +44,18 @@ jobs:
       code: ${{ steps.scope.outputs.code }}
       paths: ${{ steps.scope.outputs.paths }}
       selected: ${{ steps.scope.outputs.selected }}
+      base: ${{ steps.scope.outputs.base }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0
         persist-credentials: false
+    # Before the selection, so that a refused group selects and runs no affected checks.
+    - name: Check the merge queue hold
+      if: ${{ github.event_name == 'merge_group' }}
+      env:
+        HOLD: ${{ vars.MERGE_QUEUE_HOLD }}
+      run: node .github/ci/queue-hold.mjs
     - name: Test and select affected checks
       id: scope
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -58,6 +67,7 @@ jobs:
           execFileSync(process.execPath, ['--test', '.github/ci/affected.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['--test', '.github/ci/workspace-graph.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['--test', '.github/ci/gate.test.mjs'], {stdio: 'inherit'});
+          execFileSync(process.execPath, ['--test', '.github/ci/queue-hold.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['.github/ci/affected.mjs'], {stdio: 'inherit'});
   verify-core:
     name: Verify core and packages
@@ -880,7 +890,7 @@ jobs:
       contents: read
     needs:
     - affected
-    if: ${{ github.event_name == 'pull_request' }}
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
     steps:
     - name: Check out source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -893,15 +903,16 @@ jobs:
         bun-version: 1.4.3
     - name: Install locked dependencies
       run: bun ci
-    - name: Verify changesets against PR base
+    # On a merge group the base is the entry ahead in the queue, so its changeset does not count here.
+    - name: Verify changesets against the base commit
       env:
-        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      run: bun run changeset:check -- --base "$PR_BASE_SHA"
+        BASE_SHA: ${{ needs.affected.outputs.base }}
+      run: bun run changeset:check -- --base "$BASE_SHA"
   # Decision baselines (tests/rolebook-baseline and the suites the manifest in
   # .github/scripts/rolebook-baseline.ts names) run only on the manual full path that full-ci.yml
-  # calls, never on pull requests, and stay outside the CI Gate. Each suite job writes JSONL
-  # evidence and uploads it even when it fails; baseline-matrix merges whatever arrived, so a missing
-  # job stays unrun. The same `run` and `merge` commands work locally.
+  # calls, never on pull requests or merge groups, and stay outside the CI Gate. Each suite job writes
+  # JSONL evidence and uploads it even when it fails; baseline-matrix merges whatever arrived, so a
+  # missing job stays unrun. The same `run` and `merge` commands work locally.
   baseline-core:
     name: Baseline ${{ matrix.suite }}
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -1070,9 +1081,9 @@ jobs:
         path: ${{ runner.temp }}/baseline-report
         if-no-files-found: error
         retention-days: 30
-  # The solver proof of Core's decision algebra (verification/decision). It runs on every pull request
-  # and full run whatever changed, once the affected checks have been selected, and the CI Gate
-  # requires it to succeed, not to be skipped.
+  # The solver proof of Core's decision algebra (verification/decision). It runs on every pull request,
+  # merge group and full run whatever changed, once the affected checks have been selected, and the CI
+  # Gate requires it to succeed, not to be skipped.
   verify-decision:
     name: Verify decision algebra
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}

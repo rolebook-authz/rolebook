@@ -120,7 +120,8 @@ export function isTransientCommandError(tool: "gh" | "git", error: unknown): boo
 }
 
 // Merge-only classifier: lets propose() confirm an ambiguous server error via read-only polling
-// without retrying gh pr merge or general GraphQL reads.
+// without retrying gh pr merge, a merge queue mutation or general GraphQL reads. `gh pr merge`
+// prefixes a GraphQL error with "GraphQL:", and `gh api graphql` with "gh:".
 export function isAmbiguousMergeError(error: unknown): boolean {
 	if (isTransientCommandError("gh", error)) return true;
 	if (!error || typeof error !== "object") return false;
@@ -128,7 +129,21 @@ export function isAmbiguousMergeError(error: unknown): boolean {
 	if (typeof record.code === "string" || record.status !== 1) return false;
 	const text = stderrText(error);
 	if (!text.trim() || isPermanentCommandStderr(text)) return false;
-	return /(?:^|:\s+)GraphQL:.*Something went wrong while executing your query/m.test(text);
+	return /(?:^gh:|(?:^|:\s+)GraphQL:).*Something went wrong while executing your query/m.test(text);
+}
+
+// `gh api graphql` parses the response itself, so it reports an empty or cut off body as a JSON error.
+// The mutation may still have been applied.
+export function isAmbiguousQueueError(error: unknown): boolean {
+	if (isAmbiguousMergeError(error)) return true;
+	if (!error || typeof error !== "object") return false;
+	const record = error as { code?: unknown; status?: unknown };
+	if (typeof record.code === "string" || record.status !== 1) return false;
+	const text = stderrText(error);
+	return (
+		!isPermanentCommandStderr(text) &&
+		/^(?:unexpected end of JSON input|invalid character '.+)$/m.test(text)
+	);
 }
 
 function withCapturedStderr(tool: "gh" | "git", error: unknown): unknown {
