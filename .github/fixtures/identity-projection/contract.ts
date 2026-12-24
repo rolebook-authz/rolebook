@@ -120,9 +120,19 @@ export function projectionContract(
 					members: [],
 					nextCursor: null,
 				});
+				let clock = now;
+				let getUser: NonNullable<ProjectionOptions["getUser"]> = async ({ userId }) => ({
+					id: userId,
+					locked: false,
+					banned: false,
+				});
+				let getMembership: NonNullable<ProjectionOptions["getMembership"]> = async ({
+					tenantId,
+					userId,
+				}) => ({ tenantId, id: userId, eligible: true, sourceVersionMs: 200 });
 				const options: ProjectionOptions = {
 					webhookSecret: secret,
-					now: () => now,
+					now: () => clock,
 					tablePrefix: "sync",
 					mapMembership: () => ({
 						expiresAtMs: [expiry + 1000, expiry],
@@ -135,13 +145,8 @@ export function projectionContract(
 						groupTenantId: "c",
 						membershipTenantId: "c",
 					}),
-					getUser: async ({ userId }) => ({ id: userId, locked: false, banned: false }),
-					getMembership: async ({ tenantId, userId }) => ({
-						tenantId,
-						id: userId,
-						eligible: true,
-						sourceVersionMs: 200,
-					}),
+					getUser: (input) => getUser(input),
+					getMembership: (input) => getMembership(input),
 				};
 				let beforeCommit: (() => Promise<void>) | undefined;
 				async function holdCommit<T>(work: Promise<T>) {
@@ -192,6 +197,176 @@ export function projectionContract(
 					Number((await row("projection", "tenant_id='a' AND id='u'"))?.revision);
 				const status = async (id = "u") =>
 					(await row("sync_global_revocations", `id='${id}'`))?.state;
+				/** Removals learned from authoritative reads, against delayed webhooks and later sweeps. */
+				async function orderingContract() {
+					const activeUser = getUser,
+						activeMembership = getMembership;
+					const sweep = async (at: number, members: Readonly<Record<string, number>>) => {
+						clock = at;
+						page = async ({ tenantId }) => ({
+							members: Object.entries(members).map(([id, sourceVersionMs]) => ({
+								tenantId,
+								id,
+								eligible: true,
+								sourceVersionMs,
+							})),
+							nextCursor: null,
+						});
+						await kit.reconcileTenant("d");
+					};
+					const deliver = async (id: string, version: number, deleted = false) => {
+						await send(e.member("d", id, version, deleted));
+						return eligible("d", id);
+					};
+
+					// Offset paging: a removal between two page reads makes the listing skip a valid member.
+					const provider = new Map([
+						["leaves", 10],
+						["stays", 11],
+						["missed", 12],
+						["last", 13],
+					]);
+					let betweenPages: (() => Promise<unknown>) | undefined;
+					const offsetPage: typeof page = async ({ tenantId, cursor }) => {
+						const offset = Number(cursor ?? 0);
+						if (offset) {
+							const action = betweenPages;
+							betweenPages = undefined;
+							await action?.();
+						}
+						const rows = [...provider].slice(offset, offset + 2);
+						return {
+							members: rows.map(([id, sourceVersionMs]) => ({
+								tenantId,
+								id,
+								eligible: true,
+								sourceVersionMs,
+							})),
+							nextCursor: rows.length === 2 ? String(offset + 2) : null,
+						};
+					};
+					page = offsetPage;
+					await kit.reconcileTenant("d");
+					expect(await eligible("d", "missed")).toBe(true);
+					clock = now + 10;
+					betweenPages = async () => {
+						provider.delete("leaves");
+						await deliver("leaves", 20, true);
+					};
+					await kit.reconcileTenant("d");
+					expect(await eligible("d", "missed")).toBe(false);
+					// A sweep in the same millisecond cannot prove that it began after the absence.
+					await kit.reconcileTenant("d");
+					expect(await eligible("d", "missed")).toBe(false);
+					clock = now + 11;
+					await kit.reconcileTenant("d");
+					for (const id of ["stays", "missed", "last"]) expect(await eligible("d", id)).toBe(true);
+					expect(await eligible("d", "leaves")).toBe(false);
+
+					// A stale listing never restores a member removed by a delivered deletion, before or
+					// after another sweep confirms the absence.
+					await sweep(now + 12, { leaves: 10 });
+					expect(await eligible("d", "leaves")).toBe(false);
+					await sweep(now + 13, { leaves: 20 });
+					expect(await eligible("d", "leaves")).toBe(false);
+					await sweep(now + 14, {});
+					await sweep(now + 15, { leaves: 20 });
+					expect(await eligible("d", "leaves")).toBe(false);
+					// The confirmed absence also outranks a re-add that was itself undone before the sweep.
+					expect(await deliver("leaves", 25)).toBe(false);
+					await sweep(now + 16, { leaves: 26 });
+					expect(await eligible("d", "leaves")).toBe(true);
+
+					// A deletion delivered after the absence does not lower the removal time.
+					await deliver("late", 30);
+					await sweep(now + 20, {});
+					expect(await deliver("late", 40, true)).toBe(false);
+					expect(await deliver("late", 50)).toBe(false);
+					await sweep(now + 21, { late: 40 });
+					expect(await eligible("d", "late")).toBe(false);
+					expect(await deliver("late", now + 20)).toBe(true);
+
+					// A sweep read before a newer authoritative absence cannot undo it. The next one can.
+					await deliver("raced", 30);
+					getMembership = async () => undefined;
+					clock = now + 30;
+					page = async ({ tenantId }) => {
+						clock = now + 31;
+						await kit.refetchUser("raced", "d");
+						return {
+							members: [{ tenantId, id: "raced", eligible: true, sourceVersionMs: 35 }],
+							nextCursor: null,
+						};
+					};
+					await kit.reconcileTenant("d");
+					expect(await eligible("d", "raced")).toBe(false);
+					expect(await deliver("raced", 36)).toBe(false);
+					expect(await deliver("raced", now + 30)).toBe(false);
+					await sweep(now + 32, { raced: 35 });
+					expect(await eligible("d", "raced")).toBe(true);
+
+					// An absent member unknown to the projection is ordered in the same way.
+					await kit.refetchUser("unknown", "d");
+					expect(await deliver("unknown", 60)).toBe(false);
+					expect(await deliver("unknown", now + 32)).toBe(true);
+
+					// A provider clock ahead of the local one delays the restore but never makes it permanent.
+					await deliver("ahead", now + 1000);
+					await sweep(now + 40, {});
+					expect(await eligible("d", "ahead")).toBe(false);
+					await sweep(now + 1001, { ahead: now + 1000 });
+					expect(await eligible("d", "ahead")).toBe(false);
+					await sweep(now + 1002, { ahead: now + 1000 });
+					expect(await eligible("d", "ahead")).toBe(true);
+					// Restoring keeps the provider version, so a removal below local time still applies.
+					await deliver("healed", 70);
+					await sweep(now + 1003, {});
+					await sweep(now + 1004, { healed: 70 });
+					expect(await eligible("d", "healed")).toBe(true);
+					expect(await deliver("healed", 71, true)).toBe(false);
+
+					// Without `updatedAtMs`, an authoritative revocation is ordered at the lookup.
+					const lookups: Record<string, Awaited<ReturnType<typeof getUser>>> = {
+						banned: { id: "banned", banned: true, locked: false },
+						locked: { id: "locked", banned: false, locked: true },
+						deleted: { id: "deleted", banned: false, locked: false, deleted: true },
+					};
+					getMembership = activeMembership;
+					for (const [id, user] of Object.entries(lookups)) {
+						getUser = async () => user;
+						await deliver(id, 80);
+						await kit.refetchUser(id, "d");
+						expect(await status(id)).toBe(id);
+						await send(e.user(id, 90, "active"));
+						await send(e.user(id, clock, "active"));
+						expect(await status(id)).toBe(id);
+						expect(await deliver(id, 95)).toBe(false);
+						// An authoritative active answer restores access.
+						getUser = activeUser;
+						await kit.refetchUser(id, "d");
+						expect(await eligible("d", id)).toBe(true);
+					}
+					// A provider version is used as given, so a newer event can lift the ban.
+					await deliver("versioned", 80);
+					getUser = async ({ userId }) => ({
+						id: userId,
+						banned: true,
+						locked: false,
+						updatedAtMs: 100,
+					});
+					await kit.refetchUser("versioned");
+					await send(e.user("versioned", 100, "active"));
+					expect(await eligible("d", "versioned")).toBe(false);
+					await send(e.user("versioned", 101, "active"));
+					expect(await eligible("d", "versioned")).toBe(true);
+					// An active answer keeps the stored version, so a ban below local time still applies.
+					getUser = activeUser;
+					await kit.refetchUser("versioned");
+					await send(e.user("versioned", 102, "banned"));
+					expect(await eligible("d", "versioned")).toBe(false);
+
+					clock = now;
+				}
 				try {
 					if (postgres) await postgres.query(`CREATE SCHEMA ${schema}`);
 					await kit.migrations.apply();
@@ -305,15 +480,21 @@ export function projectionContract(
 					expect(await eligible("c", "absent")).toBe(false);
 					expect(Number((await row("projection", "id='absent'"))?.revision)).toBe(2);
 					expect(Number((await row("sync_state", "id='absent'"))?.tombstone_at_ms)).toBe(now);
-					// Absence tombstones keep provider watermarks so stale events stay dropped while re-adds below local `now` succeed.
-					await send(e.member("c", "absent", 8));
-					expect(await eligible("c", "absent")).toBe(false);
-					await send(e.member("c", "absent", 9));
+					// An absence outranks every older event, including one that was never delivered before it.
+					for (const version of [8, 9, now - 1]) {
+						await send(e.member("c", "absent", version));
+						expect(await eligible("c", "absent")).toBe(false);
+					}
+					await send(e.member("c", "absent", now));
 					expect(await eligible("c", "absent")).toBe(true);
 					await send(e.member("c", "stale", 30));
 					expect(await eligible("c", "stale")).toBe(false);
+					// The sweep confirmed this removal, so an event between the two is stale as well.
 					await send(e.member("c", "stale", 31));
+					expect(await eligible("c", "stale")).toBe(false);
+					await send(e.member("c", "stale", now));
 					expect(await eligible("c", "stale")).toBe(true);
+					await orderingContract();
 					// An older scan cannot publish its delayed final page after another scan completes.
 					const started = Promise.withResolvers<boolean>(),
 						release = Promise.withResolvers<boolean>();

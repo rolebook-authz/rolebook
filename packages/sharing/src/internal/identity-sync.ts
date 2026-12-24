@@ -49,6 +49,11 @@ export interface ProjectionOptions {
 				banned?: boolean;
 				locked?: boolean;
 				deleted?: boolean;
+				/**
+				 * Provider time of the reported state. Set it only if the provider advances it on every
+				 * ban, lock and deletion. When omitted, a non-active state is ordered at the local lookup
+				 * time, and an active state keeps the stored version.
+				 */
 				updatedAtMs?: number;
 		  }
 		| undefined
@@ -141,14 +146,37 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 	};
 	const key = "tenant_id=? AND subject_type=? AND id=?";
 	const globalKey = "provider=? AND subject_type='user' AND id=?";
+	const max = pg ? "GREATEST" : "MAX";
+	// `tombstone_at_ms` marks a removal and `source_version_or_ts` is the highest provider version
+	// applied. Their relation records how the member was removed:
+	//   tombstone <= version: explicitly, by a provider record carrying that version.
+	//   tombstone >  version: by absence from an authoritative read, at that read's local start time.
+	// A sweep may restore an unchanged version only in the second case. When both apply, keep the later
+	// tombstone and step the version one millisecond past the removed one, which stays unusable.
+	//
+	// Absence compares the local clock with provider event times, so both must be synchronized. A local
+	// clock that runs ahead can drop a genuine re-add until the next sweep. One that runs behind leaves
+	// a window as long as the skew in which an event older than the absence still applies. Events dated
+	// at or after the start of the read count as newer than it. An absence never raises the version to
+	// local time, because that could drop a later provider removal. Keeping the tombstone above the
+	// version preserves the absence case even when the provider's clock is ahead.
+	const recordAbsence = (at: string) =>
+		`source_version_or_ts=old.source_version_or_ts+CASE WHEN old.tombstone_at_ms<=old.source_version_or_ts THEN 1 ELSE 0 END,
+               tombstone_at_ms=${max}(COALESCE(old.tombstone_at_ms,0),${at},old.source_version_or_ts+1)`;
 	const epochFor = `COALESCE((SELECT active_sweep_epoch FROM ${sweeps} WHERE tenant_id=?),0)`;
 	async function writeMember(
 		tx: Sql,
 		tenant: string,
 		member: ProjectionMember,
-		epoch?: number,
-		authoritative = false,
-		tombstoneAtMs?: number,
+		{
+			sweep,
+			authoritative = false,
+			absentAtMs,
+		}: {
+			sweep?: { readonly epoch: number; readonly startMs: number };
+			authoritative?: boolean;
+			absentAtMs?: number;
+		} = {},
 	) {
 		const { eligible } = member;
 		const subjectType = identifier(member.subjectType ?? "user");
@@ -158,30 +186,52 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 			throw new TypeError("Invalid tenant membership");
 		const epochResult = await run(tx, `SELECT ${epochFor} AS epoch`, [tenant]);
 		const active = Number(epochResult.rows[0]?.epoch);
-		if (epoch !== undefined && epoch !== active) throw new Error("Superseded identity sweep");
+		if (sweep && sweep.epoch !== active) throw new Error("Superseded identity sweep");
 		// Only the authoritative lookup may replace facts at an existing watermark.
 		// Preserve the watermark in either case so a delayed delivery cannot replay,
 		// and let a revocation win a millisecond tie conservatively.
-		const max = pg ? "GREATEST" : "MAX";
+		const newer = "old.source_version_or_ts < excluded.source_version_or_ts";
+		// A removal can be newer than the stored version, so a grant must also reach the tombstone.
+		const grant = `(${newer} AND (old.tombstone_at_ms IS NULL OR old.tombstone_at_ms <= excluded.source_version_or_ts))`;
+		// A sweep that began strictly after an absence was recorded supersedes it, even at an unchanged
+		// version. On a tie the order is unknown, so the member waits for the next sweep.
+		const relisted =
+			"(old.tombstone_at_ms > old.source_version_or_ts AND old.tombstone_at_ms < ? AND old.source_version_or_ts <= excluded.source_version_or_ts)";
 		const ordering = authoritative
 			? ""
-			: eligible
-				? "WHERE old.source_version_or_ts < excluded.source_version_or_ts"
-				: "WHERE old.source_version_or_ts < excluded.source_version_or_ts OR (old.source_version_or_ts = excluded.source_version_or_ts AND old.tombstone_at_ms IS NULL)";
+			: !eligible
+				? `WHERE ${newer} OR (old.source_version_or_ts = excluded.source_version_or_ts AND old.tombstone_at_ms IS NULL)`
+				: sweep
+					? `WHERE ${grant} OR ${relisted}`
+					: `WHERE ${grant}`;
+		const version = `${max}(old.source_version_or_ts,excluded.source_version_or_ts)`;
+		const change = eligible
+			? `source_version_or_ts=${version},tombstone_at_ms=NULL`
+			: absentAtMs !== undefined
+				? recordAbsence("excluded.tombstone_at_ms")
+				: `source_version_or_ts=${version}+CASE WHEN ${version}=excluded.source_version_or_ts AND old.tombstone_at_ms>excluded.source_version_or_ts THEN 1 ELSE 0 END,
+               tombstone_at_ms=${max}(COALESCE(old.tombstone_at_ms,0),excluded.tombstone_at_ms)`;
 		const result = await run(
 			tx,
 			`INSERT INTO ${syncState} AS old (tenant_id,subject_type,id,source_version_or_ts,last_sweep_epoch,tombstone_at_ms)
              VALUES (?,?,?,?,?,?)
              ON CONFLICT(tenant_id,subject_type,id) DO UPDATE SET
-               source_version_or_ts=${max}(old.source_version_or_ts,excluded.source_version_or_ts),
-              last_sweep_epoch=excluded.last_sweep_epoch,tombstone_at_ms=excluded.tombstone_at_ms
+               last_sweep_epoch=excluded.last_sweep_epoch,${change}
             ${ordering} RETURNING id`,
-			[tenant, subjectType, id, ts, active, eligible ? null : (tombstoneAtMs ?? ts)],
+			[
+				tenant,
+				subjectType,
+				id,
+				ts,
+				active,
+				eligible ? null : (absentAtMs ?? ts),
+				...(eligible && sweep ? [sweep.startMs] : []),
+			],
 		);
 		if (!result.rows.length) {
-			if (epoch !== undefined)
+			if (sweep)
 				await run(tx, `UPDATE ${syncState} SET last_sweep_epoch=? WHERE ${key}`, [
-					epoch,
+					sweep.epoch,
 					tenant,
 					subjectType,
 					id,
@@ -250,7 +300,6 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 			[config.provider, id, state, updated, deletion],
 		);
 		if (state === "deleted") {
-			const max = pg ? "GREATEST" : "MAX";
 			await run(
 				tx,
 				`UPDATE ${syncState} SET tombstone_at_ms=${max}(COALESCE(tombstone_at_ms,0),?),source_version_or_ts=${max}(source_version_or_ts,?)
@@ -288,7 +337,8 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 			if (!Array.isArray(page.members) || page.members.length > 100)
 				throw new TypeError("Invalid identity page");
 			await transaction(async (tx) => {
-				for (const m of page.members) await writeMember(tx, tenant, m, epoch);
+				for (const m of page.members)
+					await writeMember(tx, tenant, m, { sweep: { epoch, startMs: start } });
 			});
 			cursor = page.nextCursor;
 			if (cursor !== null) {
@@ -310,11 +360,11 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 				`UPDATE ${projection} SET eligible=FALSE,revision=revision+1,assignments='[]',groups='[]' WHERE (tenant_id,subject_type,id) IN (SELECT tenant_id,subject_type,id FROM ${syncState} WHERE ${absent} AND tombstone_at_ms IS NULL)`,
 				[tenant, epoch],
 			);
-			await run(
-				tx,
-				`UPDATE ${syncState} SET tombstone_at_ms=COALESCE(tombstone_at_ms,?) WHERE ${absent}`,
-				[start, tenant, epoch],
-			);
+			await run(tx, `UPDATE ${syncState} AS old SET ${recordAbsence("?")} WHERE ${absent}`, [
+				start,
+				tenant,
+				epoch,
+			]);
 		});
 		return epoch;
 	}
@@ -384,7 +434,16 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 				const userVersion =
 					user?.updatedAtMs === undefined ? undefined : milliseconds(user.updatedAtMs);
 				const state = !user || user.deleted ? "deleted" : userState(config.provider, user);
-				await setGlobal(tx, userId, state, userVersion, true);
+				// Without a provider version, order a revocation at the lookup, so an older delayed
+				// `user.updated` cannot lift it. Never do this for an active user: a later ban whose
+				// provider time is below the local clock must still apply.
+				await setGlobal(
+					tx,
+					userId,
+					state,
+					userVersion ?? (state === "active" ? undefined : observed),
+					true,
+				);
 				if (tenantId !== undefined && membership && state === "active") {
 					const m = await membership({ tenantId, userId });
 					if (m && (m.id !== userId || (m.subjectType ?? "user") !== "user"))
@@ -400,9 +459,7 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 									sourceVersionMs: milliseconds(m.sourceVersionMs),
 								}
 							: { tenantId, id: userId, sourceVersionMs: 0, eligible: false },
-						undefined,
-						true,
-						m ? undefined : observed,
+						{ authoritative: true, ...(!m && { absentAtMs: observed }) },
 					);
 				}
 			});
