@@ -1,8 +1,13 @@
 import type { DecisionEvent, DecisionEventSink } from "@rolebook/core";
 import type { DelegatedDecision } from "./delegated-authority-types.js";
-import { evaluateDelegated, type DelegatedCheckInput } from "./delegated-check.js";
+import {
+	evaluateDelegated,
+	RestoreEpochClosed,
+	type DelegatedCheckInput,
+} from "./delegated-check.js";
 import type { DelegationGrantSession } from "./delegated-grant-service.js";
 import { AuditUnavailableError } from "./errors.js";
+import { isLeaseGate, type AdmittedRestoreEpochGate } from "./restore-epoch.js";
 import { safeReport } from "./safe-report.js";
 
 export type StrictCheckLoader<Tx> = (
@@ -13,8 +18,22 @@ export type StrictCheckLoader<Tx> = (
 export interface StrictCheckAdapter<Tx> {
 	checkDelegatedStrict(
 		load: StrictCheckLoader<Tx>,
-		options?: { readonly deadlineMs?: number; readonly onInternalError?: (error: unknown) => void },
+		options?: {
+			readonly deadlineMs?: number;
+			readonly onInternalError?: (error: unknown) => void;
+			/**
+			 * A gate from `toRestoreEpochGate()` for the checked tenant. The lease is checked before the
+			 * decision event is appended and again as the transaction's last statement before `COMMIT`.
+			 * A closed lease, or one for another tenant, rolls back and answers `UNAVAILABLE`.
+			 */
+			readonly restoreEpochGate?: AdmittedRestoreEpochGate;
+		},
 	): Promise<DelegatedDecision>;
+}
+const strictChecks = new WeakSet<object>();
+/** Whether this copy of the package created the function with `strictDelegatedCheck()`. */
+export function isStrictDelegatedCheck(value: unknown): boolean {
+	return typeof value === "function" && strictChecks.has(value);
 }
 export interface TelemetryCheckAdapter<Tx> {
 	checkDelegatedWithTelemetry(
@@ -47,9 +66,13 @@ export function strictDelegatedCheck<Tx>(
 	transaction: <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>,
 	grantSession: (tx: Tx) => Promise<DelegationGrantSession>,
 ): StrictCheckAdapter<Tx>["checkDelegatedStrict"] {
-	return async (load, { deadlineMs = 5000, onInternalError } = {}) => {
+	const check: StrictCheckAdapter<Tx>["checkDelegatedStrict"] = async (
+		load,
+		{ deadlineMs = 5000, onInternalError, restoreEpochGate } = {},
+	) => {
 		const unavailable = { allowed: false, code: "UNAVAILABLE" } as const;
 		if (!Number.isInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > 30000) return unavailable;
+		if (restoreEpochGate !== undefined && !isLeaseGate(restoreEpochGate)) return unavailable;
 		const end = performance.now() + deadlineMs;
 		let expired = false;
 		let runningCallback = false;
@@ -82,7 +105,14 @@ export function strictDelegatedCheck<Tx>(
 						},
 						undefined,
 						checkpoint,
+						restoreEpochGate,
 					);
+					if (
+						restoreEpochGate &&
+						(!(await restoreEpochGate.admitted()) ||
+							!restoreEpochGate.validAt(await grants.sealInstant()))
+					)
+						throw new RestoreEpochClosed();
 					checkpoint();
 					return decision;
 				} finally {
@@ -93,10 +123,12 @@ export function strictDelegatedCheck<Tx>(
 			// Acquisition and COMMIT acknowledgement can time out independently.
 			return await Promise.race([committed, deadline]);
 		} catch (error) {
-			safeReport(onInternalError, error);
+			if (!(error instanceof RestoreEpochClosed)) safeReport(onInternalError, error);
 			return unavailable;
 		} finally {
 			clearTimeout(timer);
 		}
 	};
+	strictChecks.add(check);
+	return check;
 }

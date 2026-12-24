@@ -105,7 +105,7 @@ The [query testkit](/docs/query-testkit) also works with Core 1.0.0.
 | `@rolebook/core` | 1.2.0 | `@rolebook/core`, `/authoring`, `/query-analysis`, `/middleware/hono`, `/middleware/express`, `/middleware/fastify` | All optional, each only for its own middleware: `hono` `>=4.12.34 <5`, `express` `>=5.1.0 <6`, `fastify` `>=5.0.0 <6` |
 | `@rolebook/query-postgres` | 1.0.0 | `@rolebook/query-postgres` | `@rolebook/core` `^1.1.0`, `pg` `^8.23.1` |
 | `@rolebook/query-testkit` | 1.0.0 | `@rolebook/query-testkit` | `@rolebook/core` `^1.0.0` |
-| `@rolebook/sharing` | 2.0.2 | `@rolebook/sharing`, `/checkpoints` | `@rolebook/core` `^1.0.0` |
+| `@rolebook/sharing` | 2.0.2 | `@rolebook/sharing`, `/agent-runs` (from 2.1.0), `/checkpoints` | `@rolebook/core` `^1.0.0` |
 | `@rolebook/sharing-postgres` | 1.3.1 | `@rolebook/sharing-postgres`, `/guardrails`, `/postgres-js` | `@rolebook/sharing` `^1.2.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/guardrails` `^1.0.0`, optional for `/guardrails`, and `postgres` `^3.4.9`, optional for `/postgres-js` |
 | `@rolebook/sharing-sqlite` | 2.0.2 | `@rolebook/sharing-sqlite`, `/bun`, `/bun-query` (Bun only), `/libsql`, `/guardrails` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@libsql/client` `>=0.17.0 <0.18.0`, optional (only for `/libsql`); `@rolebook/guardrails` `^1.0.0`, optional (only for `/guardrails`) |
 | `@rolebook/teams` | 1.2.0 | `@rolebook/teams`, `/sql`, `/better-auth`, `/sqlite` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0`; `@rolebook/sharing-postgres` `^1.0.0` and `@rolebook/sharing-sqlite` (see [SQLite compatibility](#sqlite-compatibility)), each optional |

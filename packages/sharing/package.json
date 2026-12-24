@@ -23,6 +23,10 @@
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
 		},
+		"./agent-runs": {
+			"types": "./dist/agent-runs.d.ts",
+			"import": "./dist/agent-runs.js"
+		},
 		"./checkpoints": {
 			"types": "./dist/checkpoints.d.ts",
 			"import": "./dist/checkpoints.js"
