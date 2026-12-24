@@ -680,7 +680,7 @@ While a [release is promoted](./RELEASING.md#promote-through-the-merge-queue), o
 | `record:<base>:<head>` | refused, except the merge of the single commit `<head>` directly onto `<base>`. Both are full lowercase commit SHAs. |
 | unset, empty or anything else | refused |
 
-- One named release owner per promotion sets the hold, authorizes the record and sets `open` at the end.
+- One person per promotion sets the hold, authorizes the record and sets `open` at the end.
   Nobody else changes the variable, and neither do automated sessions. A hold does not expire. Only the
   maintainer clears a stale one, after checking that no promotion is active.
 - The hold may not stop a group that was created before it changed. Set it to

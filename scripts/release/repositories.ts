@@ -187,7 +187,7 @@ export function findPull(repo: string, branch: string): Pull | undefined {
 }
 
 const holdVariable = "MERGE_QUEUE_HOLD";
-// The release owner's variable. This command reads it and never changes it.
+// Set by the person running the release. This command reads it and never changes it.
 export function hold(repo: string, deadline?: number): string | undefined {
 	try {
 		return apiGet<{ value: string }>(`repos/${repo}/actions/variables/${holdVariable}`, {
@@ -1046,7 +1046,7 @@ export async function propose(
 		said: new Set(),
 	};
 	if (target.mode === "direct") return mergeDirectly(proposal);
-	// The release owner can authorize the record while its checks still run.
+	// The person running the release can authorize the record while its checks still run.
 	if (target.hold && prior?.state !== "MERGED")
 		console.log(`Head ${commit}\n${holdCommand(repo, proposal.pair)}`);
 	return mergeThroughQueue(proposal);
