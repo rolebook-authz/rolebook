@@ -30,6 +30,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { ResourceRef } from "@rolebook/core";
+import { contended } from "./contention.js";
 import { kitClosedError, RolebookConfigurationError, refuse } from "./errors.js";
 import {
 	type BetterAuthSharingResources,
@@ -179,6 +180,24 @@ interface InvocationEntry {
 }
 
 const frames = new AsyncLocalStorage<KitFrame>();
+
+const SNAPSHOT_ATTEMPTS = 10;
+
+/**
+ * Run a read-only SERIALIZABLE snapshot again, after a short jittered pause, when a concurrent
+ * writer aborted it. The last attempt's error is thrown unchanged.
+ */
+async function retryingSnapshot<T>(read: () => Promise<T>): Promise<T> {
+	for (let attempt = 1; ; attempt += 1) {
+		try {
+			return await read();
+		} catch (error) {
+			if (attempt === SNAPSHOT_ATTEMPTS || !contended("postgres", error)) throw error;
+			const cap = Math.min(50, 5 * 2 ** (attempt - 1));
+			await new Promise((resolve) => setTimeout(resolve, Math.random() * cap));
+		}
+	}
+}
 
 const DIRECT_METHODS = [
 	"authorize",
@@ -556,9 +575,12 @@ async function composeBound(
 	// Better Auth can need that same connection, so check the session after release.
 	const snapshotRead = <T>(verify: (run: ScopedStatement) => Promise<T>): Promise<T> => {
 		if (!seal) return verify(kitRun);
-		return captured.dialect === "postgres"
-			? captured.storage.executor.transaction({ isolationLevel: "serializable" }, (tx) =>
-					verify((sql, values) => tx.query(sql, values)),
+		const { storage } = captured;
+		return storage.dialect === "postgres"
+			? retryingSnapshot(() =>
+					storage.executor.transaction({ isolationLevel: "serializable" }, (tx) =>
+						verify((sql, values) => tx.query(sql, values)),
+					),
 				)
 			: (
 					executor as unknown as import("@rolebook/sharing-sqlite/bun-query").SqliteQueryExecutor

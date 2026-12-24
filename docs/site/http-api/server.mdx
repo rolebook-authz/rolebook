@@ -169,7 +169,13 @@ interface TenantAdminHandlerOptions<TResources extends SharingResourceConfigurat
 admitted actor acts through when deciding approvals. `guardrails.approvals.list` checks its filter
 before the queue sees it: a `status` that is not an approval status, a `subject` that is not a
 `{ type, id }` reference, an empty `policyId`, or a `limit` outside 1 to 100 answers `400`
-`INVALID_REQUEST`.
+`INVALID_REQUEST`. `governance.listRequests` checks its `cursor`, `limit`, `status` and `resource`
+the same way.
+
+A failure past those checks is never the caller's fault: an error from your queue or from Sharing,
+including the `TypeError` of a failed `fetch` or of a result JSON cannot carry (a `BigInt`), answers
+`500` `INTERNAL` and is reported to `onInternalError`. A decision can already be stored when its
+answer fails, so read the queue again before repeating it.
 
 ### `TenantAdminApprovals`
 

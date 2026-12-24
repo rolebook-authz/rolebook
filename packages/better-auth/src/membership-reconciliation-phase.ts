@@ -39,7 +39,8 @@ export type PhaseTicket =
 	  }>;
 
 /**
- * Authorize and check the deadline around every statement. Before a metadata statement on
+ * Authorize and check the deadline around every statement: a spent budget refuses `busy` and the
+ * transaction rolls back. Before a metadata statement on
  * PostgreSQL, refresh both local bounds, including on a serialization retry. `run` is the
  * guarded driver behind `s`, for a second session in the same transaction.
  */
@@ -54,15 +55,15 @@ export function checked(
 		if (metadata && c.dialect === "postgres") {
 			for (const setting of ["lock_timeout", "statement_timeout"]) {
 				const ms = t.remainingMs();
-				requireFact(ms > 0);
+				requireFact(ms > 0, "busy");
 				await tx.query(`SET LOCAL ${setting} = '${ms}ms'`, []);
 				t.authorize();
 			}
 		}
-		requireFact(t.remainingMs() > 0);
+		requireFact(t.remainingMs() > 0, "busy");
 		const result = await tx.query(text, values);
 		t.authorize();
-		requireFact(t.remainingMs() > 0);
+		requireFact(t.remainingMs() > 0, "busy");
 		return result.rows;
 	};
 	return Object.freeze({ s: session(c, run), run });
@@ -81,7 +82,7 @@ export async function planPhase(
 	const { s } = checked(c, tx, t, true);
 	const complete = <T>(value: T): T => {
 		t.authorize();
-		requireFact(t.remainingMs() > 0);
+		requireFact(t.remainingMs() > 0, "busy");
 		return value;
 	};
 	if (t.phase === "lifecycle") return complete(await planLifecycle(s, seal, t));

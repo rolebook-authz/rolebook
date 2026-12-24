@@ -435,4 +435,84 @@ describe("tenant-admin edge cases", () => {
 		expect(response.status).toBe(500);
 		expect(reported).toEqual([failure]);
 	});
+
+	test("a TypeError from a backend, or from serializing a committed result, is a reported 500", async () => {
+		let committed = 0;
+		const failures: Record<string, () => Promise<unknown>> = {
+			// Port 9 (discard) refuses the connection: `fetch` rejects with a TypeError.
+			"a failed fetch": () => fetch("http://127.0.0.1:9/", { method: "POST" }),
+			"a thrown TypeError": () => Promise.reject(new TypeError("undefined is not a function")),
+			"a BigInt after commit": async () => {
+				committed += 1;
+				return { id: "a1", status: "approved", version: 1n };
+			},
+		};
+		for (const [label, approve] of Object.entries(failures)) {
+			const reported: unknown[] = [];
+			const { handle } = handler({
+				approvals: () => ({ list: approve, approve, reject: approve, cancel: approve }) as never,
+				onInternalError: (error) => reported.push(error),
+			});
+			for (const operation of ["approve", "reject", "cancel"]) {
+				const response = await handle(
+					request(`guardrails.approvals.${operation}`, { requestId: "a1" }),
+				);
+				expect([label, response.status]).toEqual([label, 500]);
+				expect(((await response.json()) as { error: { code: string } }).error.code).toBe(
+					"INTERNAL",
+				);
+			}
+			expect([label, reported.length]).toEqual([label, 3]);
+		}
+		expect(committed).toBe(3);
+	});
+
+	test("governance.listRequests refuses a malformed query with 400 before Sharing sees it", async () => {
+		const queries: unknown[] = [];
+		const reported: unknown[] = [];
+		const failure = new TypeError("fetch failed");
+		const handle = createTenantAdminHandler({
+			sharing: {
+				forTenant: () => ({
+					governance: {
+						listRequests: async (query: unknown) => {
+							queries.push(query);
+							throw failure;
+						},
+					},
+				}),
+			} as never,
+			basePath: "/admin",
+			allowedOrigins: [ORIGIN],
+			authorizeAdministration: () => ({ tenantId: TENANT, actor: owner }),
+			onInternalError: (error) => reported.push(error),
+		});
+		for (const body of [
+			{ cursor: 1 },
+			{ limit: 0 },
+			{ limit: 101 },
+			{ limit: 1.5 },
+			{ limit: "10" },
+			{ status: [] },
+			{ status: "PENDING" },
+			{ status: ["pending"] },
+			{ resource: null },
+			{ resource: { type: "project" } },
+			{ resource: { type: "project", id: "x".repeat(129) } },
+		]) {
+			const response = await handle(request("governance.listRequests", body));
+			expect([body, response.status]).toEqual([body, 400]);
+		}
+		expect(queries).toEqual([]);
+		expect(reported).toEqual([]);
+		const valid = {
+			cursor: "c",
+			limit: 100,
+			status: ["PENDING", "APPLIED"],
+			resource: { type: "project", id: "p1" },
+		};
+		expect((await handle(request("governance.listRequests", valid))).status).toBe(500);
+		expect(queries).toEqual([valid]);
+		expect(reported).toEqual([failure]);
+	});
 });

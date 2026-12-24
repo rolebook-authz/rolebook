@@ -33,7 +33,8 @@ export type ReconcileResult =
 				| "owned"
 				| "authorization_required"
 				| "unsupported"
-				| "exhausted";
+				| "exhausted"
+				| "busy";
 	  }>;
 export interface MembershipReconciler {
 	start(request: ReconcileRequest): Promise<ReconcileResult>;
@@ -77,7 +78,14 @@ export type AdmissionResult =
 	| Readonly<{ status: "admitted" | "already_admitted"; generation: bigint }>
 	| Readonly<{
 			status: "refused";
-			reason: "not_found" | "bound" | "conflict" | "unproven" | "unsupported" | "exhausted";
+			reason:
+				| "not_found"
+				| "bound"
+				| "conflict"
+				| "unproven"
+				| "unsupported"
+				| "exhausted"
+				| "busy";
 	  }>;
 export interface MembershipAdmitter {
 	admit(request: AdmissionRequest): Promise<AdmissionResult>;
@@ -102,7 +110,7 @@ function captureAdmission(value: unknown): AdmissionRequest {
 	return Object.freeze({ tenantId: read("tenantId"), subjectId: read("subjectId") });
 }
 
-const admissionReasons = new Set(["conflict", "unproven", "unsupported", "exhausted"]);
+const admissionReasons = new Set(["conflict", "unproven", "unsupported", "exhausted", "busy"]);
 
 /**
  * Private composition only, like the reconciler. Admission mirrors live source evidence for a
@@ -127,7 +135,7 @@ export function createMembershipAdmitter(
 				if (error instanceof Refusal && admissionReasons.has(error.reason))
 					return Object.freeze({
 						status: "refused",
-						reason: error.reason as "conflict" | "unproven" | "unsupported" | "exhausted",
+						reason: error.reason as "conflict" | "unproven" | "unsupported" | "exhausted" | "busy",
 					});
 				throw error;
 			}
