@@ -142,6 +142,10 @@ Clerk uses the Svix signing secret. An authoritative active user response must e
 These rules need `@rolebook/sharing` 2.1.0 or later. The kit runs the projection code of the installed
 `@rolebook/sharing`, so a newer kit alone does not change them.
 
+After you upgrade from an earlier version, call `refetchUser(userId)` once for each user who is banned
+or locked in Clerk. A delayed event could lift a ban or lock before the upgrade, and a sweep does not
+put it back, because it does not read the user's state.
+
 Clerk retries failed deliveries and does not guarantee their order. The kit orders each change as follows:
 
 - When a sweep does not list a member, or lists them with `eligible: false`, it records the removal at the local time the sweep began. When `refetchUser()` finds the membership missing, it records the local time the membership lookup finished. A membership event that occurred before the recorded time is accepted but does not restore the member. An event at or after it does, unless a removal with its own time is also recorded (see below).

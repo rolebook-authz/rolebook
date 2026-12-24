@@ -20,4 +20,9 @@ installed `@rolebook/sharing`. `@rolebook/sharing` 1.x has no fixed release.
 
 No migration is needed. If a member lost access this way before you upgraded and their listed `sourceVersionMs` is lower than the stored version, which is common if a webhook event added them, call `refetchUser(userId, tenantId)` once. After you upgrade, the next sweep removes members whom your listing reports with `eligible: false` and whom the projection still held eligible.
 
+**Check banned and locked users after you upgrade.** A sweep does not read a user's ban or lock, so
+it does not put back one that a delayed event lifted before the upgrade. Call `refetchUser(userId)` once
+for each user who is banned or locked in Clerk, or whom your own `getUser` reports as banned or locked
+on WorkOS.
+
 Skills unchanged: the skills do not describe how the projection kits order identity events.
