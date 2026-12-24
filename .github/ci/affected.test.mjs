@@ -420,6 +420,7 @@ test("docs-only changes select scripts/docs lint paths without the library lint 
 	for (const [folder, config] of Object.entries(policy.components))
 		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
 	for (const path of [
+		"README.md",
 		"docs/site/getting-started.mdx",
 		"scripts/docs/check-snippets.ts",
 		"docs/MAINTAINING.md",
@@ -447,10 +448,25 @@ test("a docs page selects the tests that read it", () => {
 	for (const [folder, config] of Object.entries(policy.components))
 		if (config.manifest)
 			manifests[folder] = JSON.parse(readFileSync(new URL(config.manifest, root), "utf8"));
-	const covers = (page, reader) => {
+	// The docs job also runs the tests in tests/ that read pages, each a whole file or by name.
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	const docsJob = workflow.slice(
+		workflow.indexOf("\n  docs:\n"),
+		workflow.indexOf("\n  runtimes:\n"),
+	);
+	const docsTests = new Map(
+		[...docsJob.matchAll(/^ *bun test (.+?)(?: -t "(.+)")?$/gm)].flatMap(([, files, name]) =>
+			files.split(" ").map((file) => [file, name]),
+		),
+	);
+	const covers = (page, reader, name) => {
 		const scope = select([page], policy, manifests);
 		// The root core job runs every file in tests/.
-		if (reader.startsWith("tests/")) return scope.core;
+		if (reader.startsWith("tests/"))
+			return (
+				scope.core ||
+				(scope.docs && docsTests.has(reader) && [undefined, name].includes(docsTests.get(reader)))
+			);
 		return scope.selected.some((folder) => reader.startsWith(`${folder}/`));
 	};
 	const tests = execFileSync(
@@ -488,33 +504,47 @@ test("a docs page selects the tests that read it", () => {
 		[],
 		"add the page to inputs in affected.json",
 	);
+	// The README tests: the examples it names, and the package versions it pins.
 	assert.ok(covers("README.md", "tests/v4-http-recipe.test.ts"));
+	assert.ok(covers("README.md", "tests/v4-release-plan.test.ts", "repository README"));
+	assert.equal(covers("README.md", "tests/v4-release-plan.test.ts"), false);
+	assert.equal(covers("README.md", "tests/v4-core.test.ts"), false);
 
-	// The root checks run every test in tests/, and the docs job still runs.
-	for (const page of ["README.md", "docs/site/installation.mdx"]) {
+	// These pages need only the docs job.
+	for (const page of [
+		"README.md",
+		"docs/HTTP_API_EXAMPLES.md",
+		"docs/site/fact-schemas.mdx",
+		"docs/site/getting-started.mdx",
+		"docs/site/installation.mdx",
+		"docs/site/recipes/http-authorization.mdx",
+	]) {
 		const scope = select([page], policy, manifests);
+		assert.deepEqual(scope.selected, ["scripts/docs"], page);
 		assert.equal(scope.docs, true, page);
-		assert.equal(scope.full, false, page);
-		assert.ok(scope.selected.includes("."), page);
+		assert.equal(scope.core, false, page);
 	}
-	// Other pages stay in the docs job.
-	assert.deepEqual(select(["docs/site/getting-started.mdx"], policy, manifests).selected, [
-		"scripts/docs",
-	]);
 });
 
-test("Teams changes select the testkit, whose acceptance test requires a Teams test file", () => {
+test("only the Teams test files that the testkit's acceptance test requires select the testkit", () => {
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
 	const manifests = {};
 	for (const [folder, config] of Object.entries(policy.components))
 		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
-	const scope = select(
-		["packages/teams/tests/lineage-hops.integration.test.ts"],
-		policy,
-		manifests,
-	);
-	assert.equal(scope.g8, true);
-	assert.ok(scope.selected.includes("packages/sharing-testkit"));
+	const teams = select(["packages/teams/src/index.ts"], policy, manifests);
+	assert.ok(teams.selected.includes("packages/teams"));
+	assert.equal(teams.selected.includes("packages/sharing-testkit"), false);
+	// A rename reports the old path too.
+	for (const path of [
+		"packages/teams/tests/lineage-hops.integration.test.ts",
+		"packages/teams/tests/lineage-hops.postgres.integration.test.ts",
+	]) {
+		assert.ok(existsSync(new URL(`../../${path}`, import.meta.url)), path);
+		const scope = select([path], policy, manifests);
+		assert.equal(scope.g8, true, path);
+		for (const folder of teams.selected) assert.ok(scope.selected.includes(folder), folder);
+		assert.ok(scope.selected.includes("packages/sharing-testkit"), path);
+	}
 });
 
 test("code owners cover the release scripts, root manifests and trust-boundary packages", () => {
@@ -922,7 +952,7 @@ test("the Hono Workers example runs in workerd for example, Core and full change
 	for (const path of [
 		"docs/site/recipes/hono-workers.mdx",
 		"docs/RUNTIME_SUPPORT.md",
-		"docs/site/getting-started.mdx",
+		"README.md",
 		"packages/react/src/index.ts",
 		"packages/query-postgres/src/index.ts",
 		"examples/sharing-hono-sqlite/src/app.ts",

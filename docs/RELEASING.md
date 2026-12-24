@@ -37,8 +37,9 @@ temporary source and website installs and the Chromium headless shell. It uses d
    changes to examples alongside the package changes.
 3. For npm, run `bun run release:orchestrate publish <full-main-sha>`. A breaking release also
    requires `--major`. This command performs local checks, prepares the release in isolation,
-   tests a strict install, performs a dry run and requests the protected publish workflow. Wait for **Verified and cached release artifact**
-   in the terminal before approving **Release**. GitHub may show its approval button sooner.
+   tests a strict install, performs a dry run, runs the changeset check on the release record it
+   would propose, and requests the protected publish workflow. Wait for
+   **Verified and cached release artifact** in the terminal before approving **Release**. GitHub may show its approval button sooner.
    Review the package list, patch and hashes at the link the command prints after scanning
    the GitHub build. Keep the command running. It never approves an environment or a review.
 4. For a documentation-only promotion, use `bun run release:orchestrate docs <full-main-sha>`.
@@ -49,10 +50,11 @@ The command verifies the workflow identity, approval history, artifact digest an
 For each tarball it checks the registry version, integrity and the provenance statement's
 source, run and subject digest. This compares attestations without independently verifying
 their signatures. Only then can it apply the release patch and update the inventory and
-installation table. It proposes signed-off commits through pull requests in dependency order.
+installation table. A CLI release also updates both versions in `packages/cli/server.json`. It
+proposes signed-off commits through pull requests in dependency order.
 
-- The source PR records the release. For Core version changes it updates only the version in the
-  decision-contract manifest and checks the full corpus. Review any source digest or expectation
+- The source PR records the release and deletes the changesets it consumed. For Core version changes
+  it updates only the version in the decision-contract manifest and checks the full corpus. Review any source digest or expectation
   changes separately before publishing. The npm tag names the workflow source, with the date and
   short commit ID to distinguish releases on the same day.
 - The skills check installs the published ranges and builds a receipt. A changed bundle gets a PR
@@ -369,6 +371,10 @@ changesets together, `release:prepare` stops before building any artifacts from 
 The publish workflow accepts only the current `main` commit. A deferral on `main` blocks the
 entire npm plan and documentation promotion, including unrelated changes.
 
+To lift a deferral, edit its file in place. Remove the `defer:` prefix, which leaves an empty note for
+the next release to consume, or name the packages to release. Do not delete the file: the changeset
+check refuses that outside a release.
+
 The initial query release includes the full query stack. Publish Core 1.1.0 with
 `@rolebook/core/query-analysis`, then query-testkit 1.0.0 and query-postgres 1.0.0.
 The PostgreSQL package includes checked and database lists, typed selects, aggregates and both
@@ -408,10 +414,18 @@ published cannot be overwritten. Ship a corrective release instead.
 
 The default branch is `main`. On pull requests and merge groups, the blocking `Check changesets` job
 in `.github/workflows/ci.yml` (`bun run changeset:check -- --base <base-sha>`) validates every
-changeset through the release planner and requires either a package changeset or an explicit empty
-changeset (`bun run changeset -- --empty --summary "..."`) whenever published `@rolebook/*`
-package files change. Docs-only, test-only, CI, SDK, and Dependabot pull requests that do not touch
-published package files pass without adding an empty changeset.
+changeset through the release planner. When published `@rolebook/*` package files change, the added
+and edited changesets have to name each changed package. Docs-only, test-only, CI, SDK, and
+Dependabot pull requests that do not touch published package files pass without a changeset.
+
+- **No release.** A new empty changeset (`bun run changeset -- --empty --summary "..."`) records that
+  the whole change releases nothing. `--type none` records it for one package. The release plan skips
+  a `none` entry unless its summary starts with `initial:`.
+- **Withdraw or replace.** Edit a pending changeset in place. Emptying it covers only the packages it
+  named before the change. Editing one that was already empty covers none.
+- **Delete.** Only a release record deletes changesets. Each package a deleted changeset bumps needs at
+  least that bump in the same change, and an `initial:` note needs its publication in the inventory.
+  An empty changeset, or one with only `none` entries, can be deleted with any release.
 
 ## Publication
 
@@ -438,12 +452,14 @@ after processing finishes. Context7 indexes the default branch, which can advanc
 
 ### Publish the MCP Registry listing
 
-After npm publication, set both versions in `packages/cli/server.json` to the current
-`@rolebook/cli` version. Check that the published package's `mcpName` matches the listing.
-Test the installed `rolebook mcp` command against a local Sharing server and merge the
-reviewed manifest through a pull request.
+The release record of the coordinated command sets both versions in `packages/cli/server.json` to the
+published `@rolebook/cli` version. After a [manual publication](#manual-npm-publication), set them in
+the pull request that updates the inventory. The docs check refuses a listing that differs from it.
 
-Run **Publish MCP Registry listing** on `main` with the full reviewed merge SHA.
+After the record merges, check that the published package's `mcpName` matches the listing, and test
+the installed `rolebook mcp` command against a local Sharing server.
+
+Then run **Publish MCP Registry listing** on `main` with the full reviewed merge SHA.
 The [workflow](../.github/workflows/mcp-publish.yml) runs on GitHub-hosted Ubuntu 24.04
 with a pinned Linux x64 publisher. It checks the listing against npm, validates it
 and uses [GitHub OIDC](https://modelcontextprotocol.io/registry/github-actions)

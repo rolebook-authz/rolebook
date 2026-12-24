@@ -17,4 +17,5 @@ writes a patch. It does not publish, tag, commit, or push. The procedure is
 The blocking `Check changesets` job requires a changeset that names each published package a pull
 request changes. An empty changeset (`bun run changeset -- --empty --summary "Refactor only"`)
 records that the whole change releases nothing. Only a release deletes changesets, together with the
-version bumps that consume them. To withdraw or replace a pending note, edit its file.
+version bumps that consume them. To withdraw or replace a pending note, edit its file. Emptying it
+covers only the packages it named, so other changed packages still need a changeset.

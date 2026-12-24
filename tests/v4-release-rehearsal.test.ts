@@ -740,6 +740,7 @@ beforeEach(() => {
 		publishRelease: async (options: { dryRun: boolean }) => {
 			expect(options.dryRun).toBe(true);
 		},
+		checkChangesets: async () => {},
 	});
 });
 afterEach(() => {
@@ -858,6 +859,38 @@ test("rehearse a full release from the protected workflow through the production
 	expect(host.releases[0]?.body).toContain("Add a thing.");
 	expect(host.releases[0]?.body).toContain(`/actions/runs/10)`);
 	expect(existsSync(join(host.state, "github-release.json"))).toBe(false);
+});
+
+test("the staged release record passes the changeset check before anything is dispatched", async () => {
+	const seen: unknown[] = [];
+	const orig = host.execute;
+	system.execFileSync = ((tool: string, args: string[], options: Parameters<typeof orig>[2]) => {
+		const filter = args.find((arg) => arg.startsWith("--diff-filter="));
+		if (tool === "git" && args[0] === "diff" && filter !== undefined) {
+			expect(args.slice(0, 5)).toEqual(["diff", "--cached", "--name-only", "--no-renames", "-z"]);
+			return filter === "--diff-filter=D" ? ".changeset/core-minor.md\0" : "package.json\0";
+		}
+		return orig(tool, args, options);
+	}) as typeof system.execFileSync;
+	planner.checkChangesets = async (options) => {
+		// The record is written and not yet restored.
+		expect(host.calls).toContain("bun .github/scripts/check-manifest-lock.ts");
+		expect(host.calls.some((c) => c.startsWith("git restore"))).toBe(false);
+		seen.push({ ...options, repoRoot: basename(options.repoRoot) });
+		throw new Error("changeset check failed");
+	};
+	await expect(main(["publish", sha])).rejects.toThrow("changeset check failed");
+	expect(seen).toEqual([
+		{
+			repoRoot: "rolebook",
+			baseSha: sha,
+			changedFiles: ["package.json", "CHANGELOG.md"],
+			addedOrModifiedChangesets: ["package.json"],
+			deletedChangesets: [".changeset/core-minor.md"],
+		},
+	]);
+	expect(host.calls.some((c) => c.startsWith("gh workflow"))).toBe(false);
+	expect(existsSync(host.state)).toBe(false);
 });
 
 test("a failed GitHub Release resumes from its checkpoint after every main branch moves", async () => {

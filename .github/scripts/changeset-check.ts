@@ -138,7 +138,8 @@ function publishedVersions(inventory: string | undefined): Map<string, string> {
 /**
  * The packages this change releases, after refusing any deleted changeset that no release consumed.
  * A release bumps each package a changeset names by at least the bump it asks for, or records its
- * first publication in the inventory. An empty changeset is only deleted together with a release.
+ * first publication in the inventory. A changeset without either is only deleted with a release:
+ * the plan skips a `none` entry unless the note is marked `initial:`.
  */
 async function consumedReleases(
 	repoRoot: string,
@@ -178,7 +179,9 @@ async function consumedReleases(
 	const changesets = await parseChangesets(
 		new Map(deleted.map((path) => [path, atBase(path) ?? ""])),
 	);
-	for (const { id, releases } of changesets) {
+	for (const { id, releases: noted, summary } of changesets) {
+		const initial = summary.trim().startsWith("initial:");
+		const releases = noted.filter(({ type }) => type !== "none" || initial);
 		if (releases.length === 0 && released.size === 0)
 			problems.push(`${id}.md: nothing is released`);
 		for (const { name, type } of releases) {
@@ -198,6 +201,32 @@ async function consumedReleases(
 			].join("\n"),
 		);
 	return released;
+}
+
+/**
+ * The packages the added and edited changesets cover, or `undefined` when an added empty one records
+ * that the whole change releases nothing. Emptying a pending changeset withdraws only that note, so
+ * it covers the packages the note named at the base.
+ */
+async function coveredPackages(
+	repoRoot: string,
+	baseSha: string,
+	paths: readonly string[],
+): Promise<Set<string> | undefined> {
+	const covered = new Set<string>();
+	const withdrawn = new Map<string, string>();
+	for (const path of paths) {
+		const text = readFileSync(join(repoRoot, path), "utf8");
+		const releases = (await parseChangesets(new Map([[path, text]]))).flatMap((c) => c.releases);
+		for (const { name } of releases) covered.add(name);
+		if (releases.length > 0) continue;
+		const before = baseReader(repoRoot, baseSha)(path);
+		if (before === undefined) return undefined;
+		withdrawn.set(path, before);
+	}
+	for (const { releases } of await parseChangesets(withdrawn))
+		for (const { name } of releases) covered.add(name);
+	return covered;
 }
 
 export async function checkChangesets(
@@ -243,19 +272,15 @@ export async function checkChangesets(
 		};
 	}
 
-	// An empty changeset records that the whole change releases nothing. Any other covers what it names.
-	const added = await parseChangesets(
-		new Map(
-			addedOrModifiedChangesets.map((path) => [
-				path,
-				readFileSync(join(options.repoRoot, path), "utf8"),
-			]),
-		),
+	const covered = await coveredPackages(
+		options.repoRoot,
+		options.baseSha,
+		addedOrModifiedChangesets,
 	);
-	const named = new Set(added.flatMap(({ releases }) => releases.map(({ name }) => name)));
-	const uncovered = added.some(({ releases }) => releases.length === 0)
-		? []
-		: affectedPackages.filter((name) => !named.has(name) && !released.has(name));
+	const uncovered =
+		covered === undefined
+			? []
+			: affectedPackages.filter((name) => !covered.has(name) && !released.has(name));
 
 	if (uncovered.length === 0) {
 		const present = addedOrModifiedChangesets.length > 0;
@@ -274,7 +299,7 @@ export async function checkChangesets(
 			`changeset check failed: published package changes require a changeset for: ${uncovered.join(", ")}`,
 			"Add one with:",
 			`  bun run changeset -- --package ${examplePkg} --type patch --summary "Describe the change"`,
-			"Or record an intentional no-release change with:",
+			"Or record that the whole change releases nothing with a new empty changeset:",
 			'  bun run changeset -- --empty --summary "Why no package release is needed"',
 		].join("\n"),
 	);

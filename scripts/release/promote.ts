@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { checkChangesets } from "../../.github/scripts/changeset-check";
 import { publishRelease, type ReleasePlan } from "../../.github/scripts/npm-publish";
 import { loadReleasePlan, prepareRelease } from "../../.github/scripts/release-plan";
 import { audit, baseline, checkOutput, docsDigest } from "./audit";
@@ -105,7 +106,7 @@ const recovery = "See Moved release bases in docs/RELEASING.md.";
 type Inventory = {
 	packages: { directory: string; name: string; latestPublished: string | null }[];
 };
-export const planner = { loadReleasePlan, prepareRelease, publishRelease };
+export const planner = { loadReleasePlan, prepareRelease, publishRelease, checkChangesets };
 async function status(dir: string) {
 	const loaded = await planner.loadReleasePlan(dir);
 	rmSync(loaded.staging, { recursive: true, force: true });
@@ -208,6 +209,21 @@ export function applyRecord(dir: string, artifacts: string, date: string) {
 		git(dir, "add", "--", mcpManifestPath);
 	git(dir, "diff", "--cached", "--check");
 	run(dir, ["bun", ".github/scripts/check-manifest-lock.ts"]);
+}
+
+/** Runs the check that the release-record pull request has to pass, on the staged record. */
+async function checkRecord(dir: string, sha: string) {
+	const staged = (...filter: string[]) =>
+		git(dir, "diff", "--cached", "--name-only", "--no-renames", "-z", ...filter)
+			.split("\0")
+			.filter(Boolean);
+	await planner.checkChangesets({
+		repoRoot: dir,
+		baseSha: sha,
+		changedFiles: staged(),
+		addedOrModifiedChangesets: staged("--diff-filter=AM"),
+		deletedChangesets: staged("--diff-filter=D"),
+	});
 }
 
 async function promoteSkills(tmp: string, source: string, snapshot: Snapshot, save: Save) {
@@ -570,6 +586,8 @@ async function start(
 		await planner.publishRelease({ releaseDir: out, expectedSha: sha, dryRun: true });
 		testInstall(tmp, out, sha);
 		applyRecord(dir, out, new Date().toISOString().slice(0, 10));
+		// After npm publication, a record that CI refuses could not be corrected.
+		await checkRecord(dir, sha);
 		git(dir, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".");
 	}
 	console.log("Candidate", snapshot, versions(plan));

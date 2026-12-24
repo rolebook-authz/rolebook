@@ -132,7 +132,7 @@
 		"packages/sharing": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
 		"packages/sharing-postgres": ["scripts/docs"],
 		"packages/sharing-sqlite": ["scripts/docs", "packages/sharing-postgres", "packages/migrate"],
-		"packages/teams": ["scripts/docs", "packages/sharing-testkit"],
+		"packages/teams": ["scripts/docs"],
 		"packages/sharing-better-auth": ["scripts/docs"],
 		"packages/better-auth": ["scripts/docs", "packages/cli"],
 		"packages/react": ["scripts/docs", "packages/cli"],
@@ -397,12 +397,16 @@
 			"examples/delegated-agent-sqlite"
 		],
 		"packages/sharing-testkit": ["packages/sharing-testkit", "experiments"],
-		"README.md": ["scripts/docs", "."],
+		"packages/teams/tests/lineage-hops.integration.test.ts": [
+			"packages/teams",
+			"packages/sharing-testkit"
+		],
+		"packages/teams/tests/lineage-hops.postgres.integration.test.ts": [
+			"packages/teams",
+			"packages/sharing-testkit"
+		],
+		"README.md": ["scripts/docs"],
 		"docs": ["scripts/docs"],
-		"docs/HTTP_API_EXAMPLES.md": ["."],
-		"docs/site/fact-schemas.mdx": ["."],
-		"docs/site/installation.mdx": ["."],
-		"docs/site/recipes/http-authorization.mdx": ["."],
 		"docs/site/recipes/independent-groups.mdx": ["packages/sharing-postgres"],
 		"docs/site/cli.mdx": ["packages/cli"],
 		"examples/.cargo": ["sdks/rust"],

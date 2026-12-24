@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { connect } from "node:net";
@@ -116,8 +116,8 @@ describe("the generated Node route keeps the server running", () => {
 		for (const framework of ["node", "express", "fastify"] as const)
 			test(`${framework} on ${name}`, async () => {
 				const { child, send, stderr } = await serve(framework, runtime);
-				const post = (body: string, extra = "") =>
-					`POST /api/sharing/v1/sharing.execute HTTP/1.1\r\n${HEAD}${extra}Content-Length: ${body.length}\r\n\r\n${body}`;
+				const post = (body: string, extra = "", target = "/api/sharing/v1/sharing.execute") =>
+					`POST ${target} HTTP/1.1\r\n${HEAD}${extra}Content-Length: ${body.length}\r\n\r\n${body}`;
 				const alive = async (after: string) => {
 					const answer = await send(post("{}"));
 					expect({ after, status: status(answer), exit: child.exitCode, stderr: stderr() }).toEqual(
@@ -150,6 +150,24 @@ describe("the generated Node route keeps the server running", () => {
 				// Only the node:http mount hands every path to the route.
 				if (name === "node") expect(status(slashes)).toBe(framework === "node" ? "400" : "404");
 				await alive("//");
+
+				// A target that names a host must not replace the public origin, or the Origin header of
+				// that host would pass the same-origin check.
+				for (const target of ["//evil.example", "/\\evil.example", "https://evil.example"]) {
+					const answer = await send(
+						post(
+							"{}",
+							"Origin: https://evil.example\r\n",
+							`${target}/api/sharing/v1/sharing.execute`,
+						),
+					);
+					if (name === "node" && framework === "node") {
+						expect({ target, status: status(answer) }).toEqual({ target, status: "400" });
+						expect(answer).toContain('"code":"INVALID_REQUEST"');
+					}
+					expect(["400", "403", "404"]).toContain(status(answer) as string);
+					await alive(target);
+				}
 
 				expect(status(await send(post("a".repeat(70_000))))).toBe("413");
 				await alive("a body over the limit");
@@ -236,4 +254,81 @@ test("the WorkOS context treats a cookie it cannot decode as no session", async 
 		expect({ cookie, status: response.status }).toEqual({ cookie, status: 401 });
 	}
 	expect(reported).toEqual([]);
+});
+
+/** The SDK method that seals a new session. Its declaration is private. */
+interface Sealer {
+	sealSessionDataFromAuthenticationResponse(options: object): Promise<string>;
+}
+
+test("the WorkOS context refuses a cookie the SDK cannot parse, and reports real failures", async () => {
+	const read = await scaffold("hono", "workos");
+	const password = "p".repeat(32);
+	const load = async (cookiePassword: string) => {
+		const dir = project({
+			"package.json": { type: "module" },
+			"context.js": typescript.transformSync(read("context")),
+			"env.js": `export const requiredEnv = (name) =>
+				name === "WORKOS_COOKIE_PASSWORD" ? ${JSON.stringify(cookiePassword)} : "client_test";`,
+		});
+		scratch.push(dir);
+		linkBuiltPackages(dir);
+		const { getContext } = (await import(join(dir, "context.js"))) as {
+			getContext(request: Request): Promise<unknown>;
+		};
+		return (cookie: string) =>
+			getContext(
+				new Request("https://app.example.com", { headers: { cookie: `wos-session=${cookie}` } }),
+			);
+	};
+	const context = await load(password);
+	const signature = "A".repeat(43);
+	for (const cookie of [
+		"garbage",
+		// Parsed and refused by the SDK.
+		`Fe26.2*1*salt*iv*data**salt*${signature}~2`,
+		// The SDK throws for each of these.
+		`Fe26.2*1*salt*iv*data*soon*salt*${signature}~2`,
+		"Fe26.2*1*salt*iv*data**salt*!~2",
+		`Fe26.2*1*salt*iv*data**salt*${"A".repeat(41)}~2`,
+		`Fe26.2*__proto__*salt*iv*data**salt*${signature}~2`,
+	])
+		expect({ cookie, context: await context(cookie) }).toEqual({ cookie, context: undefined });
+
+	// A password the SDK refuses fails for a cookie of the right shape, so it is not hidden as a 401.
+	const misconfigured = await load("too short");
+	await expect(misconfigured(`Fe26.2*1*salt*iv*data**salt*${signature}~2`)).rejects.toThrow(
+		/Password string too short/,
+	);
+
+	// So does an unreachable WorkOS, which the SDK reaches only for a cookie it sealed.
+	const { WorkOS } = (await import(
+		join(REPO, "packages/sharing-workos/node_modules/@workos-inc/node")
+	)) as { WorkOS: new (key: string, options: object) => { userManagement: Sealer } };
+	const segment = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+	const accessToken = [
+		{ alg: "RS256", kid: "key" },
+		{ sub: "user", org_id: "org" },
+	]
+		.map(segment)
+		.join(".")
+		.concat(".c2ln");
+	const sealed = await new WorkOS("sk_test", {
+		clientId: "client_test",
+	}).userManagement.sealSessionDataFromAuthenticationResponse({
+		authenticationResponse: { accessToken, refreshToken: "refresh", user: { id: "user" } },
+		cookiePassword: password,
+	});
+	const fetching = spyOn(globalThis, "fetch").mockRejectedValue(new Error("unreachable"));
+	try {
+		await expect(context(sealed)).rejects.toThrow("unreachable");
+		expect(fetching).toHaveBeenCalled();
+		// The same cookie with another signature never gets that far.
+		fetching.mockClear();
+		const [body = "", version] = sealed.split("~");
+		expect(await context(`${body.slice(0, -43)}${signature}~${version}`)).toBeUndefined();
+		expect(fetching).not.toHaveBeenCalled();
+	} finally {
+		fetching.mockRestore();
+	}
 });

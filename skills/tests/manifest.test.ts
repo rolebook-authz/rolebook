@@ -72,7 +72,7 @@ test("SQLite examples require 2.x and companion floors do not change PostgreSQL 
 	});
 	const sharing = metadata.skills["rolebook-add-sharing"];
 	expect(sharing["@rolebook/sharing-sqlite"]).toBe(adapter?.range);
-	expect(sharing["@rolebook/sharing-postgres"]).toBe(">=1.2.0 <2.0.0");
+	expect(sharing["@rolebook/sharing-postgres"]).toBe(">=1.3.1 <2.0.0");
 	for (const name of Object.keys(metadata.sqlitePeers)) {
 		const previous = name === "@rolebook/better-auth" ? "1.2.0" : "1.1.0";
 		expect(Bun.semver.satisfies(previous, sharing[name])).toBe(true);

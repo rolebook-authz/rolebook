@@ -494,14 +494,23 @@ const cookiePassword = requiredEnv("WORKOS_COOKIE_PASSWORD");
 // The cookie your AuthKit sign-in stores the sealed session in.
 const SESSION_COOKIE = "wos-session";
 
+// The shape of a sealed session: a numeric key ID and expiry, and a base64url SHA-256 signature.
+const SEALED_SESSION =
+	/^Fe26\\.2\\*\\d*(?:\\*[^*~]*){3}\\*(?:[1-9]\\d*)?\\*[^*~]*\\*[\\w-]{43}(?:~.*)?$/s;
+
 ${CONTEXT_DOC}
 export async function getContext(request: Request): Promise<TenantContext | undefined> {
 	const sessionData = readCookie(request.headers.get("cookie"), SESSION_COOKIE);
 	if (sessionData === undefined) return undefined;
 	const session = workos.userManagement.loadSealedSession({ sessionData, cookiePassword });
-	const result = await session.authenticate();
+	const result = await session.authenticate().catch((error: unknown) => {
+		// The SDK throws, rather than refusing, when it cannot parse a forged cookie: the request
+		// answers 401. For a sealed session the failure is a real one, such as an unreachable WorkOS.
+		if (SEALED_SESSION.test(sessionData)) throw error;
+		return undefined;
+	});
 	// No active organization means no tenant: nothing is shared outside one.
-	if (!result.authenticated || !result.organizationId) return undefined;
+	if (!result?.authenticated || !result.organizationId) return undefined;
 	return matchesExpectedScope(request, {
 		tenantId: result.organizationId,
 		actor: { type: "user", id: result.user.id },
@@ -893,13 +902,17 @@ export const sharingHandler = createSharingHandler({ basePath: "/api/sharing", s
 
 // Your public origin, for example https://app.example.com. Requests are built against it rather
 // than the Host header, so the same-origin CSRF check compares with the origin you serve.
-const PUBLIC_ORIGIN = requiredEnv("PUBLIC_ORIGIN");
+const PUBLIC_ORIGIN = new URL(requiredEnv("PUBLIC_ORIGIN")).origin;
 
 ${mount}
 export async function serveSharing(request: IncomingMessage, response: ServerResponse): Promise<void> {
 	// Never rejects: the mount does not await it, and Node ends the process on an unhandled rejection.
 	let received = false;
 	try {
+		const url = new URL(request.url ?? "/", PUBLIC_ORIGIN);
+		// A target such as //evil.example/path names its own host, which would replace the origin.
+		if (url.origin !== PUBLIC_ORIGIN)
+			return refuse(response, 400, "INVALID_REQUEST", "Invalid request");
 		const headers = new Headers();
 		for (const [name, value] of Object.entries(request.headers)) {
 			for (const item of Array.isArray(value) ? value : value === undefined ? [] : [value])
@@ -908,7 +921,7 @@ export async function serveSharing(request: IncomingMessage, response: ServerRes
 		const method = request.method ?? "GET";
 		const body = method === "GET" || method === "HEAD" ? undefined : await readBody(request);
 		if (body === null) return refuse(response, 413, "PAYLOAD_TOO_LARGE", "Payload too large");
-		const input = new Request(new URL(request.url ?? "/", PUBLIC_ORIGIN), {
+		const input = new Request(url, {
 			method,
 			headers,
 			...(body === undefined ? {} : { body }),

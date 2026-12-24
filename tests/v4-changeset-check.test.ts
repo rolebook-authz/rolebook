@@ -237,6 +237,13 @@ describe("PR-base changeset check", () => {
 			...inventory(null),
 			".changeset/pending.md": changeset({ "@rolebook/sharing": "none" }, "initial: Publish 1.0.0"),
 		};
+		const none = { ".changeset/pending.md": changeset({ "@rolebook/sharing": "none" }) };
+		const mixed = {
+			".changeset/pending.md": changeset({
+				"@rolebook/sharing": "patch",
+				"@rolebook/core": "none",
+			}),
+		};
 		type Files = Record<string, string | null>;
 
 		/** Checks `change` on top of a base commit holding `before`. A null file is deleted. */
@@ -295,6 +302,8 @@ describe("PR-base changeset check", () => {
 				/pending\.md: @rolebook\/core has no patch release/,
 			],
 			["when empty and nothing is released", empty, dropped, /pending\.md: nothing is released/],
+			["when it only says none", none, dropped, /pending\.md: nothing is released/],
+			["with none for one package and no release of the other", mixed, dropped, notReleased],
 			[
 				"for an initial publication that is not recorded",
 				initial,
@@ -315,6 +324,12 @@ describe("PR-base changeset check", () => {
 				{ ...empty, ".changeset/real.md": pending[".changeset/pending.md"] },
 				{ ...release, ...dropped, ".changeset/real.md": null },
 			],
+			[
+				"a none changeset in a release",
+				{ ...none, ".changeset/real.md": pending[".changeset/pending.md"] },
+				{ ...release, ...dropped, ".changeset/real.md": null },
+			],
+			["a release of the only package a mixed changeset bumps", mixed, { ...release, ...dropped }],
 			["a recorded initial publication", initial, { ...inventory("1.0.0"), ...dropped }],
 		] as Array<[string, Files, Files]>)("accepts %s", async (_name, before, change) => {
 			expect((await check(before, change)).ok).toBe(true);
@@ -375,6 +390,56 @@ describe("PR-base changeset check", () => {
 				reason: "changeset-present",
 				plannedReleases: [],
 			});
+		});
+
+		test("an emptied or edited empty changeset does not waive other packages", async () => {
+			const uncovered = (name: string) => new RegExp(`require a changeset for: ${name}\\n`);
+			// Emptying a pending changeset covers only what it named.
+			await expect(check(pending, { ...core, ...empty })).rejects.toThrow(
+				uncovered("@rolebook/core"),
+			);
+			await expect(check(pending, { ...core, ...sharing, ...empty })).rejects.toThrow(
+				uncovered("@rolebook/core"),
+			);
+			// One that was already empty named nothing.
+			const reworded = { ".changeset/pending.md": changeset({}, "Another reason.") };
+			await expect(check(empty, { ...sharing, ...reworded })).rejects.toThrow(
+				uncovered("@rolebook/sharing"),
+			);
+			// A new one still covers the whole change, also beside an emptied one.
+			const added = { ".changeset/new.md": changeset({}) };
+			for (const change of [added, { ...added, ...empty }])
+				expect(await check(pending, { ...core, ...sharing, ...change })).toMatchObject({
+					reason: "changeset-present",
+					affectedPackages: ["@rolebook/core", "@rolebook/sharing"],
+				});
+		});
+
+		test("checks a staged release record from file lists, before it is committed", async () => {
+			const { dir } = initFixtureRepo();
+			try {
+				const git = gitIn(dir);
+				writeFile(dir, ".changeset/pending.md", mixed[".changeset/pending.md"]);
+				git(["add", "-A"]);
+				git(["commit", "-m", "pending"]);
+				const baseSha = git(["rev-parse", "HEAD"]);
+				rmSync(join(dir, ".changeset/pending.md"));
+				const record = (version: string) => {
+					writeFile(dir, "packages/sharing/package.json", sharingVersion(version));
+					git(["add", "-A"]);
+					return checkChangesets({
+						repoRoot: dir,
+						baseSha,
+						changedFiles: [".changeset/pending.md", "packages/sharing/package.json"],
+						addedOrModifiedChangesets: [],
+						deletedChangesets: [".changeset/pending.md"],
+					});
+				};
+				expect(await record("1.0.1")).toMatchObject({ reason: "release-consumption" });
+				await expect(record("1.0.0")).rejects.toThrow(notReleased);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
 		});
 
 		test("compares with the commit the branch started from, not a release that landed later", async () => {

@@ -148,6 +148,14 @@ packages (using the pinned TypeScript 6 compiler alias `typescript-v6`), and fai
 package export has no API page. `bun run verify:docs` runs the root and package builds followed by
 both checks.
 
+The docs job in CI also runs the tests in `tests/` that read the README and the guides: the examples
+they name have to exist, and the README must not pin a package version that the next release replaces.
+
+```bash
+bun test tests/v4-http-recipe.test.ts
+bun test tests/v4-release-plan.test.ts -t "repository README"
+```
+
 Pull requests and merge groups run a subset that `.github/ci/affected.mjs` selects from the changed
 paths with `.github/ci/affected.json`:
 
@@ -158,7 +166,7 @@ paths with `.github/ci/affected.json`:
 | A workspace, such as `packages/offline/**` | that workspace, its dependents, packed exports and installed runtimes. `@rolebook/sharing-postgres` also runs the root core checks and the sharded workspace jobs |
 | `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside `examples/sharing-hono-sqlite`, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
 | `governance` in `affected.json`: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/secret_scanning.yml` | no code checks |
-| `docs/**` and `README.md` | the docs checks |
+| `docs/**` and `README.md` | the docs checks, which include the tests in `tests/` that read these pages. `docs/site/cli.mdx` also selects `packages/cli`, and `docs/site/recipes/independent-groups.mdx` also selects `packages/sharing-postgres`, because tests in those packages read them |
 | `.changeset/*.md` | no code checks. `Check changesets` runs on every pull request and merge group and validates planned releases against `package.json` peers, `skills/manifest.json`, `packages/cli` init recipes, and `query-postgres` Core peer requirements |
 
 The root core checks are the `core` output: in `Verify core and packages` they lint the changed
