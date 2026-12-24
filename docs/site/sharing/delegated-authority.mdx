@@ -26,6 +26,10 @@ A batch accepts up to 32 updates and 256 expanded authorization tuples. Flat mov
 This is unrelated to the Sharing [delegation ceiling](/docs/sharing/delegation), which bounds what
 a resource manager may hand out to other members.
 
+If Better Auth's Agent Auth plugin already approves your agents and a check before the write is
+enough, see the [Agent Auth recipe](/docs/recipes/better-auth-agent-auth). Its capability grants are
+separate from the grants on this page.
+
 ## Security boundaries
 
 Delegated authority is fail-closed by default and enforces strict boundaries on every request:

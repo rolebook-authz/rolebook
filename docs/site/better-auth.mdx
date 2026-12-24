@@ -281,6 +281,10 @@ the member: `customSession`, another plugin's `getSession` or `getActiveMember`,
 `auth.$context` before the first request, since a plugin's `init()` can add hooks or plugins. With
 such a configuration, pass your own authoritative `resolveSession` and `getMember` instead.
 
+Better Auth's Agent Auth plugin installs a request hook, so it triggers this refusal. The
+[Agent Auth recipe](/docs/recipes/better-auth-agent-auth) keeps the default reads on a separate
+instance and checks the represented user's live role before each agent action.
+
 If Better Auth runs on Prisma or Drizzle over SQLite or MySQL, on another Prisma driver adapter, or
 on any other adapter, use this Core path. The Sharing plugin described in the rest of this page
 needs Better Auth's built-in Kysely database,
@@ -1219,14 +1223,14 @@ In Better Auth 1.7.29, `internalAdapter.deleteUserSessions` with `secondaryStora
 configured (including with `storeSessionInDatabase: true`) updates
 `revoked-sessions-before-${userId}` with a separate read and write, and a cache miss reads
 the database without checking that marker when `storeSessionInDatabase: true` and
-`preserveSessionInDatabase` is disabled. Overlapping invalidation calls—including Better
+`preserveSessionInDatabase` is disabled. Overlapping invalidation calls (including Better
 Auth's own password, ban, or revoke-all routes and deferred post-transaction storage
-updates—can lower the stored cutoff and make an intervening session usable again unless
+updates) can lower the stored cutoff and make an intervening session usable again unless
 every caller is serialized per subject through completion or the store enforces an atomic
 monotonic cutoff on every lookup (including database fallbacks).
 
-Any single deletion—whether deleting all rows for the subject or only rows with
-`createdAt <= cutoff`—removes only rows committed before it runs, and a
+Any single deletion, whether deleting all rows for the subject or only rows with
+`createdAt <= cutoff`, removes only rows committed before it runs, and a
 `session.delete.before` hook returning `false` can also silently skip deletion without
 throwing. Two in-flight windows in Better Auth 1.7.29 can survive a deletion:
 
@@ -1410,7 +1414,7 @@ without duplicating retirement history. Holds and abandoned tenure and account c
 remain in place. Any unbound source membership row for the subject blocks freeze settlement
 with `conflict`, including an ineligible row that enrollment skipped (for which
 `admitFirst` returns `not_found`). Resolve it through the application's normal membership
-flow—either remove the row or make it eligible and call `admitFirst`—then retry the same
+flow (either remove the row or make it eligible and call `admitFirst`), then retry the same
 operation with unchanged live approval.
 
 **Last retirement during a shared account change.**
