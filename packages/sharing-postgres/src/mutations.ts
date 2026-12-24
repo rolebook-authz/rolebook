@@ -47,6 +47,7 @@ import {
 	writeOwnerIncarnation,
 	refuse,
 } from "./membership-bridge.js";
+import { assertMutationDates } from "./mutation-dates.js";
 import { type HookedTransaction, withHookedSerializableRetry } from "./mutation-transaction.js";
 import { asString, first, optionalDateFrom, subjectValues, values } from "./rows.js";
 import {
@@ -927,6 +928,7 @@ export async function applyMutation(
 		await classifyBeforeClosedKey(context, input.tenantId);
 		return { status: "not_found" };
 	}
+	assertMutationDates(input);
 	const write = async (transaction: ParameterizedSqlExecutor, hooked?: HookedTransaction) => {
 		await lockPostgresGraphMembership(context, transaction);
 		if (options.beforeMutationSnapshot) {

@@ -3,6 +3,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { trustedResource } from "@rolebook/core";
 import { Pool } from "pg";
 import postgres from "postgres";
+import { refusesInvalidMutationDates } from "../../sharing-testkit/runner/mutation-dates.js";
 import {
 	asSerializablePostgresTransaction,
 	createPgExecutor,
@@ -469,7 +470,36 @@ async function pagesPolicyAudit(built: Fixture): Promise<void> {
 	expect(await earlier("2026-01-02T00:00:00.000Z", "f")).toEqual(["d", "c", "b", "e", "a"]);
 }
 
+/** Text would keep its microseconds with one driver and lose them with another. */
+async function refusesTextDates({ adapter, exec }: Fixture): Promise<void> {
+	await refusesInvalidMutationDates({
+		adapter,
+		tenantId: "A",
+		resourceId: "p1",
+		resourceVersion: "v1",
+		owner,
+	});
+	await exec("INSERT INTO project VALUES ('A', 'p2', 'v1')");
+	for (const occurredAt of [
+		"2026-01-01T00:00:01.000500Z",
+		0,
+		null,
+		undefined,
+		new Date(Number.NaN),
+	])
+		await expect(
+			adapter.initializeResource({
+				tenantId: "A",
+				resourceId: "p2",
+				owner,
+				actor: owner,
+				occurredAt: occurredAt as Date,
+			}),
+		).rejects.toThrow(new RangeError("Expected a valid Date"));
+}
+
 const cases = [
+	["a mutation date must be a valid Date", refusesTextDates],
 	["pages policy versions across instants inside one millisecond", pagesPolicyVersions],
 	["pages the policy audit across instants inside one millisecond", pagesPolicyAudit],
 	["pages audit history across instants inside one millisecond", pagesAuditHistory],

@@ -41,6 +41,7 @@ import {
 	verifyBoundReplay,
 	verifyBoundTransaction,
 } from "./membership-bridge.js";
+import { assertMutationDates } from "./mutation-dates.js";
 import {
 	DATABASE_NOW_MS,
 	type HookedTransaction,
@@ -861,6 +862,7 @@ export async function applyMutation(
 	requireBoundInvocation(context);
 	if (isGovernedExecutionKey(input.idempotencyKey) || isGovernedExecutionKey(input.audit.id))
 		return { status: "not_found" };
+	assertMutationDates(input);
 	const { options, sql } = context;
 	const hooks = mutationHooksOf(input);
 	try {

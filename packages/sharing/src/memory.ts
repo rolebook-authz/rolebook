@@ -22,6 +22,7 @@ import {
 	type GovernanceDirectGate,
 } from "./governance.js";
 import { memoryPolicyStateReader, memoryPolicyWrites } from "./memory-policy-store.js";
+import { assertMutationDates, validDate } from "./mutation-dates.js";
 import { captureOwnerRead, compareOwnerIds } from "./owner-inventory.js";
 import type { ExpectedPolicy, PolicyFenceResult } from "./policy-store.js";
 import {
@@ -1407,6 +1408,7 @@ export function createMemorySharingAdapter(
 
 		async applyMutation(input: ApplyMutationRequest): Promise<ApplyMutationResult> {
 			assertAuditEventId(input.audit.id);
+			assertMutationDates(input);
 			const state = states.get(stateKey(input.tenantId, input.resourceId));
 			if (!state) return { status: "not_found" };
 			const prior = priorMutationResult(state, input);
@@ -1511,6 +1513,7 @@ export function createMemorySharingAdapter(
 		},
 
 		async resourceDeleted(input) {
+			const occurredAt = validDate(input.occurredAt);
 			const lifecycleKey = JSON.stringify([
 				"delete",
 				input.tenantId,
@@ -1530,7 +1533,7 @@ export function createMemorySharingAdapter(
 					resourceId: input.resourceId,
 					actor: input.actor,
 					action: "resource.deleted",
-					occurredAt: input.occurredAt,
+					occurredAt,
 					idempotencyKey: input.idempotencyKey,
 				},
 				state.incarnationId,
