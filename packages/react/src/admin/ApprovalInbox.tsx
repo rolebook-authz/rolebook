@@ -12,11 +12,11 @@ import { governancePage, governanceStatus, guardrailHold, list, record } from ".
 import {
 	AdminButton,
 	Failure,
-	focusLost,
 	invoke,
 	refLabel,
 	Time,
 	useAdminText,
+	useFocusWhenLost,
 	useGeneration,
 	useMounted,
 	useRegions,
@@ -180,6 +180,7 @@ function QuorumPanel(props: {
 	const { announce, regions } = useRegions();
 	const container = useRef<HTMLDivElement>(null);
 	const mounted = useMounted();
+	const keepFocus = useFocusWhenLost(container, state);
 
 	const load = useCallback(() => {
 		const live = next();
@@ -199,7 +200,12 @@ function QuorumPanel(props: {
 		);
 	}, [transport, pageSize, next]);
 
-	useEffect(load, [load]);
+	// An action that outlives its transport reloads through the current one.
+	const reload = useRef(load);
+	useEffect(() => {
+		reload.current = load;
+		load();
+	}, [load]);
 
 	const loadMore = (cursor: string, items: readonly GovernanceRequestSummary[]) => {
 		const live = next();
@@ -240,8 +246,8 @@ function QuorumPanel(props: {
 			if (!mounted.current) return;
 			setBusy(false);
 			announce(tone, text);
-			load();
-			if (focusLost()) container.current?.focus();
+			reload.current();
+			keepFocus();
 		};
 		invoke(() => run.call(transport, item.requestId)).then(
 			(answer) => {
@@ -388,6 +394,7 @@ function HoldsPanel(props: {
 	const { announce, regions } = useRegions();
 	const container = useRef<HTMLDivElement>(null);
 	const mounted = useMounted();
+	const keepFocus = useFocusWhenLost(container, state);
 
 	const load = useCallback(() => {
 		const live = next();
@@ -408,7 +415,12 @@ function HoldsPanel(props: {
 		);
 	}, [transport, next]);
 
-	useEffect(load, [load]);
+	// An action that outlives its transport reloads through the current one.
+	const reload = useRef(load);
+	useEffect(() => {
+		reload.current = load;
+		load();
+	}, [load]);
 
 	const act = (action: HoldAction, hold: GuardrailHold, comment: string) => {
 		const run = transport[action];
@@ -418,8 +430,8 @@ function HoldsPanel(props: {
 			if (!mounted.current) return;
 			setBusy(false);
 			announce(tone, text);
-			load();
-			if (focusLost()) container.current?.focus();
+			reload.current();
+			keepFocus();
 		};
 		const input =
 			action === "cancel" || comment.trim() === ""

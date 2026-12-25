@@ -556,6 +556,85 @@ describe("console preview and inspection commands", () => {
 		});
 	});
 
+	test("tenantRoles.preview shows what tenantRoles.set applies", async () => {
+		const s = await start();
+		const real = s.harness.sharing;
+		const rules = [{ effect: "allow", permission: "project:read" }] as const;
+		let revision = "0";
+		for (const name of ["custom:auditor", "custom:local"] as const) {
+			const defined = await real.customRoles.define({
+				tenantId: TENANT,
+				resourceType: "project",
+				name,
+				template: "editor",
+				rules,
+				expectedRevision: revision,
+				actor: OWNER,
+			});
+			if (!defined.ok) throw new Error(defined.code);
+			revision = defined.revision;
+		}
+		await s.restart({
+			sharing: {
+				...real,
+				inspectionEnabled: real.inspectionEnabled ?? false,
+				customRoles: {
+					...real.customRoles,
+					usage: async (input: {
+						readonly roles?: readonly { readonly resourceType: string; readonly label: string }[];
+					}) => ({
+						ok: true,
+						code: "COUNTED",
+						tenantId: TENANT,
+						usage: (input.roles ?? []).map((role) => ({
+							...role,
+							memberships: role.label === "custom:auditor" ? 5 : 3,
+							invitations: 0,
+						})),
+					}),
+				},
+			} as never,
+		});
+		const role = (label: string, available: boolean) => ({
+			label,
+			resourceType: "project",
+			name: label,
+			template: "editor",
+			rules: [...rules],
+			revision: 1,
+			expectedRevision: 0,
+			available,
+		});
+		// custom:auditor is removed. custom:local is not listed, so it stays.
+		const roles = [role("custom:auditor", false), role("custom:added", true)];
+		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles });
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: {
+				peopleLosing: 5,
+				changes: expect.arrayContaining([
+					expect.objectContaining({ direction: "lose", permission: "project:read", people: 5 }),
+				]),
+			},
+		});
+		const applied = await real.customRoles.set?.({
+			tenantId: TENANT,
+			roles: [
+				{ resourceType: "project", name: "custom:local", template: "editor", rules },
+				{ resourceType: "project", name: "custom:added", template: "editor", rules },
+			],
+			expectedRevision: revision,
+			actor: OWNER,
+		} as never);
+		expect(applied).toMatchObject({ ok: true });
+		// In place now, the removed role included: previewing the set again changes nothing.
+		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles });
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: { peopleGaining: 0, peopleLosing: 0, changes: [] },
+		});
+	});
+
 	test("forward pending invitations, governance pages, grants and role usage", async () => {
 		const s = await start({ overrides: { accessRead: true } });
 		const real = s.harness.sharing;

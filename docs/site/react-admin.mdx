@@ -39,6 +39,10 @@ Either transport may be omitted: its tab then says it is not connected, never th
 An action the transport does not provide is not offered. The tabs follow the WAI-ARIA tabs pattern
 (arrow keys, Home and End move between them).
 
+After an action the list reloads. If the action's button had focus, focus moves to the panel. If you
+pass a different transport while an action runs, for example after a tenant change, the list reloads
+through the new one.
+
 ```tsx
 import { ApprovalInbox } from "@rolebook/react/admin";
 

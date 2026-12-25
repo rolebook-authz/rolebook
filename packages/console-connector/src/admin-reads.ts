@@ -17,6 +17,7 @@ import type { ResourceRef, RolebookPolicy } from "@rolebook/core";
 import type { ListGrantsRequest } from "@rolebook/sharing";
 import { bounded } from "./bound.js";
 import type { ResolvedOptions } from "./options.js";
+import { completeRoleSet } from "./role-set.js";
 
 /** The refusal a read command answers with; `commands.ts` maps it to a `CommandFailure`. */
 export class ReadRefusal extends Error {
@@ -419,17 +420,14 @@ export async function tenantRolesPreviewCommand(
 	const customRoles = options.sharing.customRoles;
 	const previewSet = customRoles?.preview;
 	const countUsage = customRoles?.usage;
-	if (typeof previewSet !== "function" || typeof countUsage !== "function")
+	if (!customRoles || typeof previewSet !== "function" || typeof countUsage !== "function")
 		throw new ReadRefusal("UNSUPPORTED_COMMAND");
+	const listed = await call(options, () => customRoles.list({ tenantId: params.tenantId }));
+	if (!listed.ok) throw new ReadRefusal("NOT_FOUND");
 	const preview = await call(options, () =>
 		previewSet.call(customRoles, {
 			tenantId: params.tenantId,
-			roles: params.roles.map((role) => ({
-				resourceType: role.resourceType,
-				name: role.label as `custom:${string}`,
-				template: role.template,
-				rules: role.rules as never,
-			})),
+			roles: completeRoleSet(listed.roles, params.roles),
 		}),
 	);
 	if (!preview.ok) throw new ReadRefusal("INVALID_PARAMS", { code: preview.code });

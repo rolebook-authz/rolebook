@@ -16,6 +16,8 @@ import {
 	key,
 	labelled,
 	render,
+	rerender,
+	settle,
 	setValue,
 	status,
 	unmount,
@@ -88,6 +90,87 @@ function panel(view: HTMLElement, name: string): HTMLElement {
 	const id = tab(view, name).getAttribute("aria-controls") as string;
 	return view.querySelector(`[id="${id}"]`) as HTMLElement;
 }
+
+describe("ApprovalInbox after an action", () => {
+	// Reads take a moment, so the loading state is rendered and the list goes away.
+	const slowly = async <T,>(answer: T): Promise<T> => {
+		await new Promise((resolve) => setTimeout(resolve, 1));
+		return answer;
+	};
+	const answered = hold({
+		status: "approved",
+		resolution: {
+			by: { type: "user", id: "carol" },
+			at: "2030-01-01T01:00:00.000Z",
+			grantExpiresAt: "2030-01-01T02:00:00.000Z",
+		},
+	});
+	const holdsOf = (id: string, approve: () => Promise<GuardrailHold>): GuardrailHoldTransport => ({
+		list: () => slowly([hold({ resource: { type: "invoice", id } })]),
+		approve,
+	});
+	const requestsOf = (
+		id: string,
+		approve: () => Promise<{ status: "APPROVED" }>,
+	): GovernanceInboxTransport => ({
+		listRequests: () => slowly(ok([request({ resource: { type: "project", id } })]) as never),
+		approve,
+	});
+
+	test("focus moves from the removed button to the panel", async () => {
+		const quorum = await render(
+			<ApprovalInbox governance={requestsOf("p1", async () => ({ status: "APPROVED" }))} />,
+		);
+		const approved = async () => answered;
+		const held = await render(<ApprovalInbox holds={holdsOf("i1", approved)} />);
+		await click(tab(held, "Guardrail holds"));
+		for (const [view, name] of [
+			[quorum, "Quorum requests"],
+			[held, "Guardrail holds"],
+		] as const) {
+			const approve = button(view, "Approve");
+			approve.focus();
+			expect(document.activeElement === approve).toBe(true);
+			await click(approve);
+			expect(approve.isConnected).toBe(false);
+			expect(document.activeElement === panel(view, name).firstElementChild).toBe(true);
+		}
+	});
+
+	test("focus the user moved elsewhere stays there", async () => {
+		const answer = deferred<{ status: "APPROVED" }>();
+		const view = await render(
+			<ApprovalInbox governance={requestsOf("p1", () => answer.promise)} />,
+		);
+		await click(button(view, "Approve"));
+		const other = tab(view, "Guardrail holds");
+		other.focus();
+		answer.resolve({ status: "APPROVED" });
+		await settle();
+		expect(document.activeElement === other).toBe(true);
+	});
+
+	test("the list reloads through the transport that is current by then", async () => {
+		const answer = deferred<{ status: "APPROVED" }>();
+		const heldAnswer = deferred<GuardrailHold>();
+		const inbox = (tenant: string) => (
+			<ApprovalInbox
+				governance={requestsOf(tenant, () => answer.promise)}
+				holds={holdsOf(tenant, () => heldAnswer.promise)}
+			/>
+		);
+		const view = await render(inbox("tenant-a"));
+		await click(button(panel(view, "Quorum requests"), "Approve"));
+		await click(button(panel(view, "Guardrail holds"), "Approve"));
+		await rerender(inbox("tenant-b"));
+		answer.resolve({ status: "APPROVED" });
+		heldAnswer.resolve(answered);
+		await settle();
+		expect(view.textContent).toContain("project:tenant-b");
+		expect(view.textContent).toContain("invoice:tenant-b");
+		expect(view.textContent).not.toContain("tenant-a");
+	});
+});
 
 describe("ApprovalInbox tabs", () => {
 	test("two labelled tabs with tabpanels, roving focus and arrow, Home, End keys", async () => {
