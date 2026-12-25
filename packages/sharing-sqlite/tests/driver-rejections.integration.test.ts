@@ -30,8 +30,8 @@ const digest = `sha256:${"a".repeat(64)}`;
 const at = new Date("2026-01-01T00:00:00.000Z");
 const busyRetry = { attempts: 2, backoffMs: () => 0 };
 
-/** Where the driver fails: opening the transaction, or its first statement. */
-const PLACES = ["begin", "statement"] as const;
+/** Where the driver fails: opening the transaction, its first statement, or after its commit. */
+const PLACES = ["begin", "statement", "commit"] as const;
 
 interface Fault {
 	readonly place: (typeof PLACES)[number];
@@ -50,13 +50,15 @@ function faulty(executor: ParameterizedSqliteExecutor) {
 			attempts += 1;
 			const failing = fault !== undefined && attempts <= fault.times ? fault : undefined;
 			if (failing?.place === "begin") throw failing.rejection;
-			return executor.transaction(options, (tx) =>
+			const result = await executor.transaction(options, (tx) =>
 				operation(
-					failing
+					failing?.place === "statement"
 						? { query: () => Promise.reject(failing.rejection), transaction: tx.transaction }
 						: tx,
 				),
 			);
+			if (failing?.place === "commit") throw failing.rejection;
+			return result;
 		},
 	};
 	return {

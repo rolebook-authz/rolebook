@@ -30,7 +30,7 @@ export async function refusesInvalidMutationDates(world: {
 	};
 	let request = 0;
 	let { sharingRevision } = await read();
-	const apply = async (mutation: AdapterMutation, occurredAt = at) => {
+	const apply = async (mutation: AdapterMutation, auditFields: object = {}) => {
 		request += 1;
 		const idempotencyKey = `date-${request}`;
 		const result = await adapter.applyMutation({
@@ -47,8 +47,9 @@ export async function refusesInvalidMutationDates(world: {
 				resourceId,
 				actor: owner,
 				action: "member.granted",
-				occurredAt,
+				occurredAt: at,
 				idempotencyKey,
+				...auditFields,
 			},
 			idempotencyKey,
 			idempotencyFingerprint: idempotencyKey,
@@ -122,8 +123,7 @@ export async function refusesInvalidMutationDates(world: {
 				}),
 			{},
 		],
-		// `null`, since a missing argument would select the default.
-		["audit.occurredAt", (value) => apply(change, value ?? (null as never)), {}],
+		["audit.occurredAt", (value) => apply(change, { occurredAt: value }), {}],
 	];
 	const before = await read();
 	for (const [name, run, admits] of inputs)
