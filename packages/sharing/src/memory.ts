@@ -22,7 +22,7 @@ import {
 	type GovernanceDirectGate,
 } from "./governance.js";
 import { memoryPolicyStateReader, memoryPolicyWrites } from "./memory-policy-store.js";
-import { assertMutationDates, validDate } from "./mutation-dates.js";
+import { captureMutationDates, validDate } from "./mutation-dates.js";
 import { captureOwnerRead, compareOwnerIds } from "./owner-inventory.js";
 import type { ExpectedPolicy, PolicyFenceResult } from "./policy-store.js";
 import {
@@ -1406,9 +1406,9 @@ export function createMemorySharingAdapter(
 			});
 		},
 
-		async applyMutation(input: ApplyMutationRequest): Promise<ApplyMutationResult> {
+		async applyMutation(request: ApplyMutationRequest): Promise<ApplyMutationResult> {
+			const input = captureMutationDates(request);
 			assertAuditEventId(input.audit.id);
-			assertMutationDates(input);
 			const state = states.get(stateKey(input.tenantId, input.resourceId));
 			if (!state) return { status: "not_found" };
 			const prior = priorMutationResult(state, input);

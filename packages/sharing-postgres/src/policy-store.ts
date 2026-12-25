@@ -40,7 +40,7 @@ import {
 	policyCatalogMigrationSql,
 	policyRollbackSql,
 } from "./policy-catalog.js";
-import { asDate, asString, first } from "./rows.js";
+import { asDate, asString, exactInstantSql, first } from "./rows.js";
 import {
 	assertIdentifierPart,
 	createMissingIndexSql,
@@ -606,12 +606,16 @@ LIMIT $${values.length}`,
 					values,
 				);
 				return page(
-					result.rows.map((row) => {
-						const item = versionSummary(row, tables.version);
-						return { item, createdAt: issuedInstant(row.exact_instant, item.createdAt) };
-					}),
+					result.rows.map((row) => ({
+						item: versionSummary(row, tables.version),
+						exact: row.exact_instant,
+					})),
 					limit,
-					({ item, createdAt }) => encodeCursor("version", { createdAt, digest: item.digest }),
+					({ item, exact }) =>
+						encodeCursor("version", {
+							createdAt: issuedInstant(exact, tables.version, "created_at"),
+							digest: item.digest,
+						}),
 					(rows, nextCursor) => ({
 						versions: rows.map(({ item }) => item),
 						...(nextCursor ? { nextCursor } : {}),
@@ -1021,12 +1025,16 @@ LIMIT $${values.length}`,
 					values,
 				);
 				return page(
-					result.rows.map((row) => {
-						const item = storedAudit(row, tables.audit);
-						return { item, occurredAt: issuedInstant(row.exact_instant, item.occurredAt) };
-					}),
+					result.rows.map((row) => ({
+						item: storedAudit(row, tables.audit),
+						exact: row.exact_instant,
+					})),
 					limit,
-					({ item, occurredAt }) => encodeCursor("audit", { occurredAt, id: item.id }),
+					({ item, exact }) =>
+						encodeCursor("audit", {
+							occurredAt: issuedInstant(exact, tables.audit, "occurred_at"),
+							id: item.id,
+						}),
 					(rows, nextCursor) => ({
 						events: rows.map(({ item }) => item),
 						...(nextCursor ? { nextCursor } : {}),
@@ -1160,9 +1168,10 @@ function payloadOf(kind: string, cursor: unknown): Record<string, unknown> {
 	return payload;
 }
 
+/** PostgreSQL cannot store NUL in text, so no issued field holds one and no query may be sent one. */
 function textField(payload: Record<string, unknown>, key: string): string {
 	const value = payload[key];
-	if (typeof value !== "string" || value.length === 0) {
+	if (typeof value !== "string" || value.length === 0 || value.includes("\u0000")) {
 		throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
 	}
 	return value;
@@ -1193,21 +1202,13 @@ function admittedAuditId(payload: Record<string, unknown>, key: string): string 
 }
 
 /**
- * A column's exact instant as text, since a `Date` drops its microseconds. NULL outside the years
- * 0001 to 9999, which this pattern does not write as four digits of one era.
- */
-function exactInstantSql(column: string): string {
-	return `CASE WHEN ${column} >= '0001-01-01T00:00:00Z'::timestamptz AND ${column} < '10000-01-01T00:00:00Z'::timestamptz
-    THEN to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END`;
-}
-
-/**
  * The instant a cursor carries, from `exactInstantSql` text. Whole milliseconds, which is what
  * Rolebook writes, keep the three digits of `toISOString()` that earlier versions issue and accept.
+ * A row without that text cannot be continued after: no cursor the store accepts names its instant.
  */
-function issuedInstant(exact: unknown, stored: Date): string {
+function issuedInstant(exact: unknown, table: string, column: string): string {
 	const text = asString(exact);
-	if (text === undefined) return stored.toISOString();
+	if (text === undefined || text.length === 0) throw new PolicyStoreRowError(table, column);
 	return text.endsWith("000Z") ? `${text.slice(0, -4)}Z` : text;
 }
 
@@ -1217,8 +1218,8 @@ function issuedInstant(exact: unknown, stored: Date): string {
  * `timestamptz` parameter through a `Date`, which drops the microseconds.
  *
  * A cursor of an earlier version always has three digits, also for a row with microseconds. It
- * continues after that millisecond, as it did when it was issued: it repeats no row, but leaves out
- * rows not listed yet that share the millisecond and have a microsecond part.
+ * continues after that millisecond, as it did when it was issued: it leaves out rows not listed yet
+ * that share the millisecond and have a microsecond part.
  */
 function admittedInstant(payload: Record<string, unknown>, key: string): string {
 	const value = textField(payload, key);

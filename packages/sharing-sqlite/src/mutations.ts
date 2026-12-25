@@ -41,7 +41,7 @@ import {
 	verifyBoundReplay,
 	verifyBoundTransaction,
 } from "./membership-bridge.js";
-import { assertMutationDates } from "./mutation-dates.js";
+import { captureMutationDates } from "./mutation-dates.js";
 import {
 	DATABASE_NOW_MS,
 	type HookedTransaction,
@@ -857,14 +857,15 @@ function warnFreshEmailIssue(context: SqliteAdapterContext, recipientType: strin
 
 export async function applyMutation(
 	context: SqliteAdapterContext,
-	input: ApplyMutationRequest,
+	request: ApplyMutationRequest,
 ): Promise<ApplyMutationResult> {
 	requireBoundInvocation(context);
+	const input = captureMutationDates(request);
 	if (isGovernedExecutionKey(input.idempotencyKey) || isGovernedExecutionKey(input.audit.id))
 		return { status: "not_found" };
-	assertMutationDates(input);
 	const { options, sql } = context;
-	const hooks = mutationHooksOf(input);
+	// Hooks are bound to the caller's own request object, never to the copy.
+	const hooks = mutationHooksOf(request);
 	try {
 		const result = await (hooks
 			? withHookedImmediateRetry(context, hooks, (transaction, hooked) =>

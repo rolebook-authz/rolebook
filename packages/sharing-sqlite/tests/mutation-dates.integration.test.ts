@@ -28,14 +28,27 @@ async function world() {
 test("the SQLite store refuses a mutation date that is not a valid Date", async () => {
 	const adapter = await world();
 	await adapter.initializeResource({ ...key, owner, actor: owner, occurredAt: at });
-	await refusesInvalidMutationDates({ adapter, ...key, resourceVersion: "v1", owner });
+	await refusesInvalidMutationDates({
+		adapter,
+		...key,
+		resourceVersion: "v1",
+		owner,
+		hooked: true,
+	});
 });
 
 test("the SQLite store refuses a lifecycle date that is not a valid Date", async () => {
 	const adapter = await world();
 	for (const occurredAt of invalid)
 		await expect(
-			adapter.initializeResource({ ...key, owner, actor: owner, occurredAt }),
+			// Here and below, a key that names nothing: the date is refused before the store looks.
+			adapter.initializeResource({
+				...key,
+				resourceId: "absent",
+				owner,
+				actor: owner,
+				occurredAt,
+			}),
 		).rejects.toThrow(new RangeError("Expected a valid Date"));
 	expect(await adapter.initializeResource({ ...key, owner, actor: owner, occurredAt: at })).toBe(
 		"applied",
@@ -45,7 +58,6 @@ test("the SQLite store refuses a lifecycle date that is not a valid Date", async
 			adapter.withLifecycleTransaction((transaction) =>
 				adapter.resourceDeletedInTransaction(transaction, {
 					...key,
-					// A key that names nothing: the date is refused before the store looks.
 					resourceId: "absent",
 					expectedResourceVersion: "v1",
 					expectedSharingRevision: "0",

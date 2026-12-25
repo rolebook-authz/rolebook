@@ -1,15 +1,18 @@
+import { runInNewContext } from "node:vm";
 import type {
 	AdapterMutation,
 	ApplyMutationRequest,
 	SharingAdapter,
 	SharingInvitation,
 } from "@rolebook/sharing";
+import { bindMutationHooks } from "@rolebook/sharing/internal/transaction-runtime";
 import { equal, truthy } from "../src/support.js";
 
 /**
  * The rule that a store refuses a mutation with a date that is not a valid `Date`, and what each
  * admitted value does. Internal: the first-party stores run it on every driver. `adapter` holds the
- * resource with `owner` as its owner and no member.
+ * resource with `owner` as its owner and no member. With `hooked`, the store also runs the mutation
+ * hooks bound to a request.
  */
 export async function refusesInvalidMutationDates(world: {
 	readonly adapter: SharingAdapter;
@@ -17,6 +20,7 @@ export async function refusesInvalidMutationDates(world: {
 	readonly resourceId: string;
 	readonly resourceVersion: string;
 	readonly owner: { readonly type: string; readonly id: string };
+	readonly hooked?: true;
 }): Promise<void> {
 	const { adapter, tenantId, resourceId, owner } = world;
 	const at = new Date("2026-01-01T00:00:00.000Z");
@@ -30,11 +34,12 @@ export async function refusesInvalidMutationDates(world: {
 	};
 	let request = 0;
 	let { sharingRevision } = await read();
-	const apply = async (mutation: AdapterMutation, auditFields: object = {}) => {
+	const requestFor = (mutation: AdapterMutation, auditFields: object = {}, on = resourceId) => {
 		request += 1;
 		const idempotencyKey = `date-${request}`;
-		const result = await adapter.applyMutation({
-			...key,
+		return {
+			tenantId,
+			resourceId: on,
 			expectedResourceVersion: world.resourceVersion,
 			expectedSharingRevision: sharingRevision,
 			actor: owner,
@@ -44,7 +49,7 @@ export async function refusesInvalidMutationDates(world: {
 				id: idempotencyKey,
 				tenantId,
 				resourceType: "project",
-				resourceId,
+				resourceId: on,
 				actor: owner,
 				action: "member.granted",
 				occurredAt: at,
@@ -53,13 +58,17 @@ export async function refusesInvalidMutationDates(world: {
 			},
 			idempotencyKey,
 			idempotencyFingerprint: idempotencyKey,
-		} satisfies ApplyMutationRequest);
+		} satisfies ApplyMutationRequest;
+	};
+	const send = async (built: ApplyMutationRequest) => {
+		const result = await adapter.applyMutation(built);
 		if (result.status === "applied") ({ sharingRevision } = result);
 		return result;
 	};
-	const expiryOf = async () => {
+	const apply = async (...input: Parameters<typeof requestFor>) => send(requestFor(...input));
+	const expiryOf = async (id = member.id) => {
 		const { memberships } = await read();
-		const [membership] = memberships;
+		const membership = memberships.find(({ subject }) => subject.id === id);
 		truthy(membership, "the member is stored");
 		return membership.expiresAt?.toISOString();
 	};
@@ -92,38 +101,50 @@ export async function refusesInvalidMutationDates(world: {
 	// Each names one date input. `never` stands for what a caller without types can pass.
 	const inputs: readonly (readonly [
 		name: string,
-		run: (value: never) => Promise<unknown>,
+		run: (value: never, on: string) => Promise<unknown>,
 		admits: { readonly undefined?: true; readonly null?: true },
 	])[] = [
-		["grantRole.expiresAt", (value) => apply({ ...grant, expiresAt: value }), { undefined: true }],
+		[
+			"grantRole.expiresAt",
+			(value, on) => apply({ ...grant, expiresAt: value }, {}, on),
+			{ undefined: true },
+		],
 		[
 			"changeRole.expiresAt",
-			(value) => apply({ ...change, expiresAt: value }),
+			(value, on) => apply({ ...change, expiresAt: value }, {}, on),
 			{ undefined: true, null: true },
 		],
-		["issueInvitation.expiresAt", (value) => apply(issue({ expiresAt: value })), {}],
-		["issueInvitation.createdAt", (value) => apply(issue({ createdAt: value })), {}],
+		["issueInvitation.expiresAt", (value, on) => apply(issue({ expiresAt: value }), {}, on), {}],
+		["issueInvitation.createdAt", (value, on) => apply(issue({ createdAt: value }), {}, on), {}],
 		...(["membershipExpiresAt", "consumedAt", "revokedAt"] as const).map(
 			(field) =>
 				[
 					`issueInvitation.${field}`,
-					(value: never) => apply(issue({ [field]: value })),
+					(value: never, on: string) => apply(issue({ [field]: value }), {}, on),
 					{ undefined: true },
 				] as const,
 		),
-		["consumeInvitation.consumedAt", (value) => apply({ ...consume, consumedAt: value }), {}],
 		[
-			"revokeInvitation.revokedAt",
-			(value) =>
-				apply({
-					kind: "revokeInvitation",
-					invitationId: "invitation",
-					revokedAt: value,
-					revokedBy: owner,
-				}),
+			"consumeInvitation.consumedAt",
+			(value, on) => apply({ ...consume, consumedAt: value }, {}, on),
 			{},
 		],
-		["audit.occurredAt", (value) => apply(change, { occurredAt: value }), {}],
+		[
+			"revokeInvitation.revokedAt",
+			(value, on) =>
+				apply(
+					{
+						kind: "revokeInvitation",
+						invitationId: "invitation",
+						revokedAt: value,
+						revokedBy: owner,
+					},
+					{},
+					on,
+				),
+			{},
+		],
+		["audit.occurredAt", (value, on) => apply(change, { occurredAt: value }, on), {}],
 	];
 	const before = await read();
 	for (const [name, run, admits] of inputs)
@@ -135,15 +156,29 @@ export async function refusesInvalidMutationDates(world: {
 			["false", false],
 			["an invalid Date", new Date(Number.NaN)],
 			["an object", { getTime: () => expiry.getTime() }],
+			[
+				"an invalid Date with its own getTime",
+				Object.assign(new Date(Number.NaN), { getTime: () => expiry.getTime() }),
+			],
 			...(admits.null ? [] : [["null", null] as const]),
 			...(admits.undefined ? [] : [["undefined", undefined] as const]),
 		] as const) {
-			const outcome = await run(value as never).then(
-				(result) => JSON.stringify(result),
-				(error: unknown) => String(error),
-			);
-			equal(outcome, "RangeError: Expected a valid Date", `${name} given ${shown}`);
+			// On a resource that does not exist, only a check that comes before every read refuses it.
+			for (const on of [resourceId, "absent"]) {
+				const outcome = await run(value as never, on).then(
+					(result) => JSON.stringify(result),
+					(error: unknown) => String(error),
+				);
+				equal(outcome, "RangeError: Expected a valid Date", `${name} given ${shown} on ${on}`);
+			}
 		}
+	for (const missing of [null, undefined]) {
+		const refused = await apply(missing as never).then(
+			() => false,
+			(error: unknown) => error instanceof TypeError,
+		);
+		truthy(refused, `a mutation that is ${missing} is refused`);
+	}
 	equal(JSON.stringify(await read()), JSON.stringify(before), "a refused mutation changes nothing");
 
 	const later = new Date("2101-01-01T00:00:00.000Z");
@@ -159,4 +194,66 @@ export async function refusesInvalidMutationDates(world: {
 	}
 	const permanent = { ...grant, subject: { type: "user", id: "permanent" }, expiresAt: undefined };
 	equal((await apply(permanent as never)).status, "applied", "undefined grants without an expiry");
+
+	// Each property is read once, so what was checked is what is stored.
+	const changeTo = (expiresAt: unknown) =>
+		({ ...change, role: `role-${request}`, expiresAt }) as AdapterMutation;
+	const once = { type: "user", id: "once" };
+	const granted = answering({ ...grant, subject: once }, "expiresAt", expiry, undefined);
+	equal((await apply(granted)).status, "applied", "a date that is readable once is granted");
+	equal(await expiryOf(once.id), expiry.toISOString(), "the first answer is the grant's expiry");
+	const changed = answering(changeTo(undefined), "expiresAt", later, null);
+	equal((await apply(changed)).status, "applied", "a date that is readable once is set");
+	equal(await expiryOf(), later.toISOString(), "the first answer is the new expiry");
+	for (const property of ["audit", "mutation"] as const) {
+		const plain = requestFor(changeTo(expiry));
+		const built = answering(plain, property, plain[property], undefined);
+		equal((await send(built)).status, "applied", `${property} is read once`);
+	}
+	const { audit, ...rest } = requestFor(changeTo(expiry));
+	const named = { ...rest, audit: answering(audit, "id", audit.id, undefined) };
+	equal((await send(named)).status, "applied", "the audit ID is read once");
+
+	const held = new Date(later);
+	const pending = apply(changeTo(held));
+	held.setUTCFullYear(2999);
+	equal((await pending).status, "applied", "a Date the caller changes afterwards is stored");
+	equal(await expiryOf(), later.toISOString(), "the expiry is the one at the call");
+
+	const foreign: unknown = runInNewContext(`new Date(${expiry.getTime()})`);
+	truthy(!(foreign instanceof Date), "the Date is another realm's");
+	equal((await apply(changeTo(foreign))).status, "applied", "another realm's Date is stored");
+	equal(await expiryOf(), expiry.toISOString(), "the expiry another realm's Date holds");
+
+	const distant = new Date("2999-01-01T00:00:00.000Z");
+	const disguised = Object.assign(new Date(distant), { getTime: () => 0 });
+	equal((await apply(changeTo(disguised))).status, "applied", "a disguised Date is stored");
+	equal(await expiryOf(), distant.toISOString(), "the expiry the Date holds, not its own answer");
+
+	if (world.hooked) {
+		const ran: string[] = [];
+		const result = await send(
+			bindMutationHooks(requestFor(changeTo(expiry)), {
+				deadline: { remainingMs: () => 60_000 },
+				enter: async () => void ran.push("enter"),
+				beforeCommit: async (_tx, revision) => void ran.push(revision),
+			}),
+		);
+		equal(result.status, "applied", "a mutation with hooks is applied");
+		equal(ran.join(), `enter,${sharingRevision}`, "the hooks bound to the request ran");
+	}
+}
+
+/** A copy of `target` whose `property` gives `first` when it is read, and `next` after that. */
+function answering<T extends object>(
+	target: T,
+	property: string,
+	first: unknown,
+	next: unknown,
+): T {
+	let reads = 0;
+	return Object.defineProperty({ ...target }, property, {
+		enumerable: true,
+		get: () => (reads++ === 0 ? first : next),
+	});
 }

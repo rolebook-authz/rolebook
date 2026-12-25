@@ -48,6 +48,15 @@ export function asDate(value: unknown): Date | undefined {
 	return undefined;
 }
 
+/**
+ * A column's exact instant as text, since a `Date` drops its microseconds. NULL outside the years
+ * 0001 to 9999, which this pattern does not write as four digits of one era.
+ */
+export function exactInstantSql(column: string): string {
+	return `CASE WHEN ${column} >= '0001-01-01T00:00:00Z'::timestamptz AND ${column} < '10000-01-01T00:00:00Z'::timestamptz
+    THEN to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END`;
+}
+
 export function refFrom(
 	row: SqlRow,
 	typeColumn: string,

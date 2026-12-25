@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { trustedResource } from "@rolebook/core";
+import type { AdapterMutation } from "@rolebook/sharing";
 import { Pool } from "pg";
 import postgres from "postgres";
 import { refusesInvalidMutationDates } from "../../sharing-testkit/runner/mutation-dates.js";
@@ -14,6 +15,7 @@ import {
 	createPostgresSharingAdapter,
 	createResourceSharingMigrations,
 	InvalidPostgresAuditCursorError,
+	PolicyStoreRowError,
 	type ParameterizedSqlExecutor,
 	type PostgresSharingAdapter,
 	type PostgresTransactionOptions,
@@ -471,15 +473,15 @@ async function pagesPolicyAudit(built: Fixture): Promise<void> {
 }
 
 /** Text would keep its microseconds with one driver and lose them with another. */
-async function refusesTextDates({ adapter, exec }: Fixture): Promise<void> {
+async function refusesTextDates({ adapter }: Fixture): Promise<void> {
 	await refusesInvalidMutationDates({
 		adapter,
 		tenantId: "A",
 		resourceId: "p1",
 		resourceVersion: "v1",
 		owner,
+		hooked: true,
 	});
-	await exec("INSERT INTO project VALUES ('A', 'p2', 'v1')");
 	for (const occurredAt of [
 		"2026-01-01T00:00:01.000500Z",
 		0,
@@ -490,7 +492,8 @@ async function refusesTextDates({ adapter, exec }: Fixture): Promise<void> {
 		await expect(
 			adapter.initializeResource({
 				tenantId: "A",
-				resourceId: "p2",
+				// Here and below, a key that names nothing: the date is refused before the store looks.
+				resourceId: "absent",
 				owner,
 				actor: owner,
 				occurredAt: occurredAt as Date,
@@ -500,7 +503,6 @@ async function refusesTextDates({ adapter, exec }: Fixture): Promise<void> {
 		adapter.withLifecycleTransaction((transaction) =>
 			adapter.resourceDeletedInTransaction(transaction, {
 				tenantId: "A",
-				// A key that names nothing: the date is refused before the store looks.
 				resourceId: "absent",
 				expectedResourceVersion: "v1",
 				expectedSharingRevision: "0",
@@ -515,7 +517,110 @@ async function refusesTextDates({ adapter, exec }: Fixture): Promise<void> {
 	).rejects.toThrow(new RangeError("Expected a valid Date"));
 }
 
+/** postgres.js and PGlite read a year below 100 back as another one, 0040 as 2040. */
+async function keepsEarlyInvitationExpiry({ adapter, executor, exec }: Fixture): Promise<void> {
+	const key = { tenantId: "A", resourceId: "p1" };
+	let revision = "0";
+	const apply = async (id: string, mutation: AdapterMutation) => {
+		const result = await adapter.applyMutation({
+			...key,
+			expectedResourceVersion: "v1",
+			expectedSharingRevision: revision,
+			actor: owner,
+			requiredEligibleSubjects: [owner],
+			mutation,
+			audit: {
+				id,
+				...key,
+				resourceType: "project",
+				actor: owner,
+				action: mutation.kind === "issueInvitation" ? "invitation.issued" : "invitation.consumed",
+				occurredAt: initializedAt,
+				idempotencyKey: id,
+			},
+			idempotencyKey: id,
+			idempotencyFingerprint: id,
+		});
+		if (result.status === "applied") revision = result.sharingRevision;
+		return result;
+	};
+	const issue = async (id: string, membershipExpiresAt: Date) => {
+		const subject = { type: "user", id };
+		const recipient = { type: "subject", subject } as const;
+		const issued = await apply(`issue-${id}`, {
+			kind: "issueInvitation",
+			invitation: {
+				id,
+				recipient,
+				role: "viewer",
+				tokenDigest: id,
+				expiresAt: new Date("2100-01-01T00:00:00.000Z"),
+				createdAt: initializedAt,
+				createdBy: owner,
+				membershipExpiresAt,
+			},
+		});
+		expect(issued.status).toBe("applied");
+		return () =>
+			apply(`consume-${id}`, {
+				kind: "consumeInvitation",
+				invitationId: id,
+				tokenDigest: id,
+				recipient,
+				subject,
+				consumedAt: new Date("2026-01-02T00:00:00.000Z"),
+			});
+	};
+	const early = ["0005-06-30T00:00:00.000Z", "0040-01-01T00:00:00.000Z"];
+	for (const instant of early) {
+		const consume = await issue(instant.slice(0, 4), new Date(instant));
+		expect((await consume()).status).toBe("applied");
+	}
+	const stored = await executor.query(
+		`SELECT subject_id, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS expires_at
+FROM project_rolebook_member ORDER BY subject_id`,
+	);
+	expect(stored.rows).toEqual(
+		early.map((instant) => ({ subject_id: instant.slice(0, 4), expires_at: instant })),
+	);
+	const access = await adapter.readAccess({ ...key, requiredEligibleSubjects: [owner] });
+	expect(access?.memberships).toEqual([]);
+	// An expiry without a Date is refused, never read as a permanent membership.
+	const consume = await issue("endless", new Date("2099-01-01T00:00:00.000Z"));
+	for (const instant of ["infinity", "-infinity"]) {
+		await exec(
+			`UPDATE project_rolebook_invitation SET membership_expires_at = '${instant}' WHERE invitation_id = 'endless'`,
+		);
+		expect(await consume()).toEqual({ status: "invalid", reason: "invitation_unavailable" });
+	}
+}
+
+/** Years the text of a cursor cannot name: such a row is listed, but no page continues after it. */
+async function stopsAfterYear9999({ executor, exec }: Fixture): Promise<void> {
+	for (const migration of createPolicyStoreMigrations()) await exec(migration.sql);
+	const rows =
+		"(VALUES ('f', '10000-01-01T00:00:00Z'), ('a', '2026-01-01T00:00:00Z')) AS row(letter, at)";
+	await exec(`INSERT INTO rolebook_policy_version (digest, document, created_at, created_by_type, created_by_id)
+SELECT 'sha256:' || repeat(letter, 64), '{}', at::timestamptz, 'user', 'owner' FROM ${rows};
+INSERT INTO rolebook_policy_audit (event_id, action, actor_type, actor_id, occurred_at)
+SELECT letter, 'policy.version_saved', 'user', 'owner', at::timestamptz FROM ${rows};`);
+	const store = createPostgresPolicyStore({ executor });
+	await expect(store.listVersions({ limit: 1 })).rejects.toBeInstanceOf(PolicyStoreRowError);
+	await expect(store.listAudit({ limit: 1 })).rejects.toBeInstanceOf(PolicyStoreRowError);
+	const distant = new Date(Date.UTC(10_000, 0, 1));
+	const versions = await store.listVersions({ limit: 2 });
+	expect(versions.versions.map(({ digest }) => digest.charAt(7))).toEqual(["f", "a"]);
+	expect(versions.versions[0]?.createdAt).toEqual(distant);
+	expect(versions.nextCursor).toBeUndefined();
+	const audit = await store.listAudit({ limit: 2 });
+	expect(audit.events.map(({ id }) => id)).toEqual(["f", "a"]);
+	expect(audit.events[0]?.occurredAt).toEqual(distant);
+	expect(audit.nextCursor).toBeUndefined();
+}
+
 const cases = [
+	["a consumed invitation keeps its exact membership expiry", keepsEarlyInvitationExpiry],
+	["policy paging stops after a row past the year 9999", stopsAfterYear9999],
 	["a mutation date must be a valid Date", refusesTextDates],
 	["pages policy versions across instants inside one millisecond", pagesPolicyVersions],
 	["pages the policy audit across instants inside one millisecond", pagesPolicyAudit],

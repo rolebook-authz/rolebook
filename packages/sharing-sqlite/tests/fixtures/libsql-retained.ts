@@ -11,7 +11,8 @@ const sqlOf = (statement: Statement) => (typeof statement === "string" ? stateme
  * `calls` (client statements as `client: <sql>`, transaction statements as `tx: <sql>`, and
  * `tx.commit` / `tx.rollback` / `tx.close`). `control` replaces one behavior: `readClosed` the transaction's
  * `closed`, `commit` and `rollback` the transaction's (each given the real one to call or not), and
- * `execute` the client's own execute(). `readClosed` is given the real read. It keeps the executor's client, which breaks rule 1 on
+ * `execute` the client's own execute(). `begin` replaces client.transaction(), and `statement` a
+ * statement of the transaction, given `end` to roll the transaction back underneath it. `readClosed` is given the real read. It keeps the executor's client, which breaks rule 1 on
  * purpose; never copy it.
  */
 export function retainedLibsql(url: string) {
@@ -23,6 +24,10 @@ export function retainedLibsql(url: string) {
 		commit?: ((commit: () => Promise<void>) => Promise<void>) | undefined;
 		rollback?: ((rollback: () => Promise<void>) => Promise<void>) | undefined;
 		execute?: ((sql: string, execute: () => Promise<unknown>) => Promise<unknown>) | undefined;
+		begin?: (() => Promise<never>) | undefined;
+		statement?:
+			| ((sql: string, execute: () => Promise<unknown>, end: () => void) => Promise<unknown>)
+			| undefined;
 	} = {};
 	const wrapped = new Proxy(client, {
 		get(target, key) {
@@ -36,6 +41,7 @@ export function retainedLibsql(url: string) {
 			if (key === "transaction")
 				return async (mode: "write" | "deferred") => {
 					calls.push(`client.transaction(${mode})`);
+					if (control.begin) return control.begin();
 					const transaction = await target.transaction(mode);
 					transactions.push(transaction);
 					return new Proxy(transaction, {
@@ -49,8 +55,12 @@ export function retainedLibsql(url: string) {
 								};
 							if (property === "execute")
 								return (statement: Statement) => {
-									calls.push(`tx: ${sqlOf(statement)}`);
-									return inner.execute(statement as never);
+									const sql = sqlOf(statement);
+									calls.push(`tx: ${sql}`);
+									const execute = () => inner.execute(statement as never);
+									if (!control.statement) return execute();
+									// The local client runs a statement within the call.
+									return control.statement(sql, execute, () => void inner.execute("ROLLBACK"));
 								};
 							if (property === "commit")
 								return () => {

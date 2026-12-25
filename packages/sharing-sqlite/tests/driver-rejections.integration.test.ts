@@ -7,9 +7,17 @@ import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { hierarchyReadEntry } from "@rolebook/sharing/internal/transaction-runtime";
 import { hostileRejections } from "../../sharing-testkit/runner/audit-reader-rejections.js";
-import { createBunSqliteExecutor } from "../src/bun.js";
+import { createBunSqliteExecutor, SqliteCommitOutcomeUnknownError } from "../src/bun.js";
 import { registerCheckedLocalExecutor } from "../src/executor-capability.js";
-import { createSqliteHierarchyStore } from "../src/hierarchy-store.js";
+import {
+	alignEnrolledGraphProtocol,
+	lockSqliteGroupGraph,
+	readSqliteGraphSnapshot,
+	sqliteGroupGraphPresent,
+	sqliteGroupGraphProfile,
+} from "../src/group-graph-sql.js";
+import { hierarchyControlTables } from "../src/hierarchy-profile.js";
+import { createSqliteHierarchyStore, missingSqliteRelation } from "../src/hierarchy-store.js";
 import {
 	applyPolicyStoreMigrations,
 	applyResourceSharingMigrations,
@@ -20,6 +28,7 @@ import {
 } from "../src/index.js";
 import { isRetryableBusyError, withDeferredRetry, withImmediateRetry } from "../src/sql.js";
 import { walFile } from "./bun-query-support.js";
+import { retainedLibsql } from "./fixtures/libsql-retained.js";
 import { admissionOn, protectedWorld, scope } from "./protected-worker-support.js";
 import { APPLICATION_SCHEMA, memoryExecutor, resource } from "./support.js";
 
@@ -195,6 +204,18 @@ async function passesOn(
 		}
 }
 
+/** How a call settled, boxed as in `faulty`. */
+const settle = (run: () => Promise<unknown>) =>
+	run().then(
+		(value) => ({ value }),
+		(error: unknown) => ({ error }),
+	);
+
+async function rejectsWith(name: string, rejection: unknown, run: () => Promise<unknown>) {
+	const settled = await settle(run);
+	expect([name, "error" in settled && settled.error === rejection]).toEqual([name, true]);
+}
+
 let busy: unknown;
 beforeAll(async () => {
 	busy = await realBusyError();
@@ -260,6 +281,137 @@ describe("a rejection that is not a readable busy error", () => {
 			await world.dispose();
 		}
 	});
+});
+
+describe("the checks for a missing group graph", () => {
+	const tables = hierarchyControlTables();
+	const profile = sqliteGroupGraphProfile(tables, tenantId, "team", "registry_incarnation");
+	if (!profile) throw new Error("expected a graph profile");
+	const checks: readonly (readonly [
+		name: string,
+		run: (tx: ParameterizedSqliteExecutor) => Promise<unknown>,
+	])[] = [
+		[
+			"alignEnrolledGraphProtocol",
+			(tx) => alignEnrolledGraphProtocol(tx, tables, tenantId, digest),
+		],
+		["lockSqliteGroupGraph", (tx) => lockSqliteGroupGraph(tx, tables, profile)],
+		["readSqliteGraphSnapshot", (tx) => readSqliteGraphSnapshot(tx, tables, tenantId)],
+		["sqliteGroupGraphPresent", (tx) => sqliteGroupGraphPresent(tx, tables, tenantId)],
+	];
+	for (const [check, run] of checks)
+		test(`${check} passes a rejection on unchanged`, async () => {
+			for (const [name, rejection] of hostileRejections()) {
+				const query = () => Promise.reject(rejection);
+				await rejectsWith(name, rejection, () => run({ query, transaction: query }));
+			}
+		});
+
+	test("missingSqliteRelation answers no", () => {
+		for (const [name, rejection] of hostileRejections())
+			expect([name, missingSqliteRelation(rejection, tables.groupGraph)]).toEqual([name, false]);
+	});
+});
+
+/** FAULT INJECTION: these keep the executor's client; never copy that pattern. */
+describe("the libSQL executor", () => {
+	const statement = "SELECT 1 AS one";
+
+	/** Runs `run` once per rejection, on a new executor that has already checked its client. */
+	async function eachRejection(
+		run: (
+			world: ReturnType<typeof retainedLibsql>,
+			name: string,
+			rejection: unknown,
+		) => Promise<void>,
+	) {
+		const file = walFile(["CREATE TABLE t (x)"]);
+		try {
+			for (const [name, rejection] of hostileRejections()) {
+				const world = retainedLibsql(`file:${file.filename}`);
+				try {
+					await world.executor.query(statement);
+					await run(world, name, rejection);
+					// Not retired, and no transaction was left open.
+					world.control.begin = undefined;
+					world.control.execute = undefined;
+					world.control.statement = undefined;
+					expect((await world.executor.query(statement)).rows).toEqual([{ one: 1 }]);
+				} finally {
+					world.dispose();
+				}
+			}
+		} finally {
+			file.dispose();
+		}
+	}
+
+	test("passes on a refused transaction()", () =>
+		eachRejection(async ({ executor, control }, name, rejection) => {
+			control.begin = () => Promise.reject(rejection);
+			await rejectsWith(name, rejection, () =>
+				executor.transaction({ behavior: "immediate" }, async () => undefined),
+			);
+		}));
+
+	for (const [place, failing, query] of [
+		["BEGIN", "BEGIN DEFERRED", statement],
+		["statement", statement, statement],
+		["statement outside a transaction", "PRAGMA user_version", "PRAGMA user_version"],
+		["COMMIT that left the transaction open", "COMMIT", statement],
+	] as const)
+		test(`passes on a bare query's failed ${place}`, () =>
+			eachRejection(async ({ executor, control }, name, rejection) => {
+				control.execute = (sql, execute) =>
+					sql === failing ? Promise.reject(rejection) : execute();
+				await rejectsWith(name, rejection, () => executor.query(query));
+			}));
+
+	test("reports a failed COMMIT that ended the transaction as unknown", () =>
+		eachRejection(async ({ executor, control }, name, rejection) => {
+			control.execute = async (sql, execute) => {
+				const result = await execute();
+				if (sql === "COMMIT") throw rejection;
+				return result;
+			};
+			const settled = await settle(() => executor.query(statement));
+			const error = "error" in settled ? settled.error : undefined;
+			const unknown = error instanceof SqliteCommitOutcomeUnknownError;
+			expect([name, unknown, unknown && error.cause === rejection]).toEqual([name, true, true]);
+		}));
+
+	test("passes on a statement that failed inside transaction()", () =>
+		eachRejection(async ({ executor, control }, name, rejection) => {
+			control.statement = (sql, execute) =>
+				sql === statement ? Promise.reject(rejection) : execute();
+			await rejectsWith(name, rejection, () =>
+				executor.transaction({ behavior: "deferred" }, (tx) => tx.query(statement)),
+			);
+		}));
+
+	test("passes on a statement whose failure rolled transaction() back", () =>
+		eachRejection(async ({ executor, control }, name, rejection) => {
+			control.statement = (sql, execute, end) => {
+				if (sql === "SELECT 'fails'") return Promise.reject(rejection);
+				if (sql !== statement) return execute();
+				end();
+				return Promise.reject(rejection);
+			};
+			// Alone, and after a sibling of the same tick that failed with the transaction still open.
+			for (const before of [[], ["SELECT 'fails'"]]) {
+				// Checked afterwards: the executor replaces what the callback throws with the rejection.
+				let queries: Awaited<ReturnType<typeof settle>>[] = [];
+				await rejectsWith(name, rejection, () =>
+					executor.transaction({ behavior: "deferred" }, async (tx) => {
+						queries = await Promise.all(
+							[...before, statement, "SELECT 'late'"].map((sql) => settle(() => tx.query(sql))),
+						);
+					}),
+				);
+				const same = queries.map((query) => "error" in query && query.error === rejection);
+				expect([name, ...same]).toEqual([name, ...before.map(() => true), true, true]);
+			}
+		}));
 });
 
 describe("the driver's own busy error", () => {
