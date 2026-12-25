@@ -351,7 +351,8 @@ describe("a malformed resource key is classified like any other", () => {
 				tenantId: "tenant_c",
 				resourceId: "not-a-uuid",
 				idempotencyKey: "direct-key",
-				audit: { id: "audit-direct" },
+				mutation: { kind: "grantRole", subject: { type: "user", id: "member" }, role: "viewer" },
+				audit: { id: "audit-direct", occurredAt: new Date(0) },
 			}),
 		).rejects.toThrow("no database in this test");
 	});
