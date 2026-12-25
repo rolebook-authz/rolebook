@@ -98,7 +98,20 @@ test("the assignment limit counts one binding, not every resource a subject reac
 	expect(getPlan({ ...source, rows: Array(257).fill(row) }).chunks[0]?.body.members).toHaveLength(
 		1,
 	);
-	// 255 other assignments leave room for the imported one. One more does not.
+	// One organization-wide assignment arrives expanded: one row on each resource.
+	const admin = { type: "user", id: "admin" };
+	const everywhere = (subject: typeof admin) =>
+		resourceIds.map((resourceId) => ({ ...assignment, resourceId, subject }));
+	for (const subject of [admin, alice, bob]) {
+		const target = { ...source.target, unrelatedAssignments: everywhere(subject) };
+		expect(getPlan({ ...source, target, owners, rows }).chunks).toHaveLength(257);
+		const existing = { ...target, priorMemberships: everywhere(subject) };
+		expect(
+			getPlan({ ...source, target: existing, owners: [{ ...owner, resourceId: "new" }], rows: [] })
+				.chunks,
+		).toHaveLength(1);
+	}
+	// 255 other assignments on the same resource leave room for the imported one. One more does not.
 	const held = (length: number) =>
 		planSharingImport({
 			...source,

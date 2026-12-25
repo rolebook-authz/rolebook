@@ -326,9 +326,11 @@ carries a deny requires `acknowledgeGroupDenies: true`. Supply canonical UTC tim
 millisecond precision. A missing or null expiry requires `missingExpiry: "permanent"`.
 
 A subject can own or join any number of resources within the 100,000-row plan limit. Core accepts
-256 assignments in one binding, and Sharing adds one owner or member row to it. A subject that is an
-owner or member in the import or in `priorMemberships` can therefore hold at most 255 rows in
-`unrelatedAssignments`. Past that the planner answers `ASSIGNMENT_LIMIT`.
+256 assignments in one binding, so the planner counts them per subject and resource. Sharing adds one
+owner or member row on a resource. A subject that is an owner or member of a resource, in the import
+or in `priorMemberships`, can therefore hold at most 255 rows in `unrelatedAssignments` for that
+resource. Past that the planner answers `ASSIGNMENT_LIMIT`. An assignment that covers many resources
+counts once on each.
 
 A successful result carries one resource per chunk. Store its plan digest in trusted approval
 storage. Compare the planned assignments with the legacy system using `createShadowComparison`

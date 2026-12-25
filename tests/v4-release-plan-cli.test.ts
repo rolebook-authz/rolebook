@@ -41,9 +41,9 @@ function prepare(root: string, out: string) {
 test.each([
 	["the checkout", ".", "must not contain the checkout"],
 	["its parent", "..", "must not contain the checkout"],
-	["a source folder", "packages", "must not hold files of the checkout"],
-	["a folder inside one", "packages/one", "must not hold files of the checkout"],
-	["Git data", ".git", "must not hold files of the checkout"],
+	["a source folder", "packages", "is not empty and holds no release-plan.json"],
+	["a folder inside one", "packages/one", "is not empty and holds no release-plan.json"],
+	["Git data", ".git", "must not hold Git data"],
 ])("prepare refuses --out set to %s and deletes nothing", (name, out, message) => {
 	const root = checkout(name.replaceAll(" ", "-"));
 	const result = prepare(root, out);
@@ -53,9 +53,26 @@ test.each([
 	expect(result.stderr).toContain(message);
 });
 
+test("prepare keeps uncommitted work and another checkout", () => {
+	const root = checkout("uncommitted");
+	mkdirSync(join(root, "packages/new"));
+	writeFileSync(join(root, "packages/new/work.ts"), "export {};\n");
+	const other = checkout("main-checkout");
+	for (const [out, kept] of [
+		["packages/new", join(root, "packages/new/work.ts")],
+		[other, join(other, "packages/one/index.ts")],
+	] as const) {
+		const result = prepare(root, out);
+		expect(existsSync(kept)).toBe(true);
+		expect(result.status).not.toBe(0);
+		expect(result.stderr).toContain("is not empty and holds no release-plan.json");
+	}
+});
+
 test("prepare still replaces an earlier output folder", () => {
 	const root = checkout("earlier-output");
 	mkdirSync(join(root, "release-prep"));
+	writeFileSync(join(root, "release-prep/release-plan.json"), "{}");
 	writeFileSync(join(root, "release-prep/old.tgz"), "old");
 	const result = prepare(root, "release-prep");
 	expect(existsSync(join(root, "release-prep/old.tgz"))).toBe(false);

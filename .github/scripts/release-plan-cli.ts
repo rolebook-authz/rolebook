@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, realpathSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { approvalSummary } from "../../scripts/release/policy";
 import { authorChangeset, loadReleasePlan, prepareRelease } from "./release-plan.ts";
@@ -17,22 +17,23 @@ function within(folder: string, path: string): boolean {
 	return steps !== ".." && !steps.startsWith(`..${sep}`) && !isAbsolute(steps);
 }
 
-/** `prepare` empties --out first, so refuse a folder that holds the checkout or its files. */
+/** `prepare` empties --out first, so refuse every folder that is not an earlier output. */
 function refuseUnsafeOutput(out: string) {
 	if (!existsSync(out)) return;
-	// The native call also restores the stored letter case, which Git paths depend on.
+	// The native call also restores the stored letter case, so the comparisons below are exact.
 	const root = realpathSync.native(repoRoot);
 	const target = realpathSync.native(out);
 	if (within(target, root)) {
 		throw new Error("release plan refused: --out must not contain the checkout");
 	}
-	if (!within(root, target)) return;
-	const tracked = execFileSync("git", ["ls-files", "--", `:(literal)${relative(root, target)}`], {
-		cwd: root,
-		encoding: "utf8",
-	});
-	if (tracked !== "" || within(join(root, ".git"), target)) {
-		throw new Error("release plan refused: --out must not hold files of the checkout");
+	if (within(join(root, ".git"), target)) {
+		throw new Error("release plan refused: --out must not hold Git data");
+	}
+	const entries = readdirSync(target);
+	if (entries.length > 0 && !entries.includes("release-plan.json")) {
+		throw new Error(
+			`release plan refused: --out ${out} is not empty and holds no release-plan.json; choose another folder or empty it yourself`,
+		);
 	}
 }
 

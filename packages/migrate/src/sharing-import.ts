@@ -322,20 +322,23 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 				MAX_PLANNED_ASSIGNMENTS,
 			"ASSIGNMENT_LIMIT",
 		);
-		// Core's limit is per binding. Sharing adds one owner or member row, for the requested resource
-		// only, to the assignments the subject already holds.
+		// Core's limit is per binding. For one resource, Sharing adds one owner or member row to the
+		// subject's other assignments, which arrive here expanded to one row per resource.
 		const counts = new Map<string, number>();
+		const bindingKey = (resourceId: string, subject: ResourceRef) =>
+			canonicalValueJson([resourceId, ref(subject)]);
 		for (const row of t.unrelatedAssignments) {
-			const key = ref(row.subject),
+			const key = bindingKey(row.resourceId, row.subject),
 				n = (counts.get(key) ?? 0) + 1;
 			requireValue(n <= MAX_ASSIGNMENTS_PER_SUBJECT, "ASSIGNMENT_LIMIT");
 			counts.set(key, n);
 		}
-		function requireRoom(key: string) {
-			requireValue((counts.get(key) ?? 0) < MAX_ASSIGNMENTS_PER_SUBJECT, "ASSIGNMENT_LIMIT");
+		function requireRoom(resourceId: string, subject: ResourceRef) {
+			const held = counts.get(bindingKey(resourceId, subject)) ?? 0;
+			requireValue(held < MAX_ASSIGNMENTS_PER_SUBJECT, "ASSIGNMENT_LIMIT");
 		}
 		const prior = new Set(t.priorMemberships.map((row) => row.resourceId));
-		for (const row of t.priorMemberships) requireRoom(ref(row.subject));
+		for (const row of t.priorMemberships) requireRoom(row.resourceId, row.subject);
 		const resources = new Map<
 			string,
 			{ owner: ResourceRef; members: Map<string, SharingImportMember> }
@@ -347,7 +350,7 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 				),
 			);
 			id(row.resourceId);
-			requireRoom(ref(row.owner));
+			requireRoom(row.resourceId, row.owner);
 			requireValue(
 				row.tenantId === t.tenantId &&
 					row.eligible === true &&
@@ -369,7 +372,7 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 			);
 			const resource = resources.get(row.resourceId),
 				key = ref(row.subject);
-			requireRoom(key);
+			requireRoom(row.resourceId, row.subject);
 			requireValue(
 				row.tenantId === t.tenantId && resource && ref(resource.owner) !== key,
 				"OWNER_REJECTED",
