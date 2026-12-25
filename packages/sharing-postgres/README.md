@@ -249,7 +249,8 @@ count is taken from each ID's UTF-8 form rather than from the server's `length()
 in every server encoding, including `SQL_ASCII` (where `length()` counts bytes) and `EUC_JIS_2004`
 (where one stored character can be two code points), and it does not depend on
 `standard_conforming_strings`. IDs within 128 bytes are accepted and IDs over 512 bytes rejected
-without the exact count.
+without the exact count. This holds for candidate listing only: owner inventory and the internal audit
+reader refuse a database whose `server_encoding` is not `UTF8`.
 Returned database IDs are still validated defensively: an executor returning an unusable ID throws
 `TypeError`. `InvalidPostgresCursorError` identifies invalid client input.
 

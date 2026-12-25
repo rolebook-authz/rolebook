@@ -3,18 +3,52 @@ title: Connect to Rolebook Console
 description: The connector that lets Rolebook Console change sharing in your app, through your own Sharing instance and database.
 ---
 
-`@rolebook/connector` connects your application to Rolebook Console. The console sends
+`@rolebook/console-connector` connects your application to Rolebook Console. The console sends
 signed commands (grant a role, change a role, revoke a member, transfer ownership, issue or revoke an
 invitation, explain a decision); the connector checks each one and runs it through your application's
 own Sharing instance, in your database. Your database stays the only place where memberships live.
 
 <Callout title="Rolebook Console is coming soon">
   Rolebook Console is coming soon.
-  This page documents `@rolebook/connector`, the application side of the connection, so you can plan
+  This page documents `@rolebook/console-connector`, the application side of the connection, so you can plan
   for it. To implement the console side of the protocol, or to test a connector against it, see the
-  [`@rolebook/connector-protocol` README](https://github.com/rolebook-authz/rolebook/blob/main/packages/connector-protocol/README.md),
+  [`@rolebook/console-protocol` README](https://github.com/rolebook-authz/rolebook/blob/main/packages/console-protocol/README.md),
   which specifies the wire contract.
 </Callout>
+
+## Upgrade from `@rolebook/connector`
+
+`@rolebook/console-connector` is the new name of `@rolebook/connector`, and
+`@rolebook/console-protocol` is the new name of `@rolebook/connector-protocol`. The old packages end at
+1.1.0. To move an application:
+
+1. Remove `@rolebook/connector` (and `@rolebook/connector-protocol` if you declared it) and install
+   `@rolebook/console-connector`. Add `@rolebook/console-protocol` as a direct dependency too if your
+   application imports protocol types (`AppSchema`, `SigningPublicKey`, `OutboxEvent`, `CommandParams`,
+   `CommandResult`) or `@rolebook/console-protocol/testing`; otherwise `@rolebook/console-connector`
+   installs it as a transitive runtime dependency.
+2. Update all imports from `@rolebook/connector` to `@rolebook/console-connector` and from
+   `@rolebook/connector-protocol` to `@rolebook/console-protocol` together. The exported names are
+   the same. Do not mix old and new packages in one application: passing a state store created by
+   `@rolebook/connector`'s `createSqlConnectorStateStore()` into `@rolebook/console-connector`
+   typechecks without error, yet silently loses the fenced SQL path. Receipts then no longer commit
+   inside Sharing's transaction, and a late change can commit after one with a higher sequence, although
+   an out-of-order command is still refused when it is admitted. Mixing `createConsoleGuardrails()` throws
+   `TypeError("Invalid guardrails")` at startup, and leaving `@rolebook/connector-protocol` at 1.1.0
+   alongside `@rolebook/console-connector` 1.2.0 causes protocol and testing-harness drift.
+3. When you deploy, stop every process running `@rolebook/connector` before you start the new version.
+   Running two connector versions against the same state store or outbox is not supported.
+4. Run `connectorStateMigrations()` again, as after every upgrade, then start the new connector.
+
+You can turn on `auditRead` once your console knows the `audit.read` capability. See
+[Audit reads](#audit-reads).
+
+Keep your settings, keys and `tablePrefix`. The state tables keep their names, including the default
+`rolebook_connector` prefix, so the connector finds the commands it already recorded. Without a
+`connector` option, `hello.connector.name` now defaults to `"@rolebook/console-connector"` instead of
+`"@rolebook/connector"`. Check any console allowlists, dashboards, alerts, or test harnesses that
+match on `hello.connector.name`, or pass `connector: { name: "@rolebook/connector", version: "1.0.0" }`
+to keep the previous identifier.
 
 ## What the connector does
 
@@ -55,9 +89,9 @@ own Sharing instance, in your database. Your database stays the only place where
   state:
   - `committed`: Sharing committed it. The exact envelope that delivered it gets its original
     `APPLIED` result again only if that result was cached: from the same process, within the
-    10-minute dedup window. Any other delivery (another envelope, another instance, after a restart,
-    later, or after a first delivery that timed out and whose commit was recorded late), before or
-    after its expiry, gets `ALREADY_APPLIED`.
+    10-minute dedup window and without a `stop()` or `start()` in between. Any other delivery (another
+    envelope, another instance, after a restart, later, or after a first delivery that timed out and
+    whose commit was recorded late), before or after its expiry, gets `ALREADY_APPLIED`.
   - `refused`: Sharing refused the one call, or the call rolled back because a change with a higher
     sequence committed first (`STALE`); every later delivery gets the same refusal. A refusal
     code the wire cannot carry is answered `INTERNAL` with that code as its message and is final
@@ -117,12 +151,16 @@ own Sharing instance, in your database. Your database stays the only place where
   with the same reason, and the admission is started elsewhere or expires. With
   `exportInvitationTokens: true` the first result carries the token with `delivery: "not_configured"`
   so the console can hand it to the recipient. A token is sent only while the clock is valid and the
-  command's signed window is open; otherwise the result goes without it. If no open connection
-  accepted that result, the connector keeps it in memory until that deadline. A redelivery receives it
-  after `isTenantEnabled` is asked again and the deadline checked again: a refusal drops the token, a
-  failing check keeps it for a later try. `stop()` drops every kept token, and so does a restart. A
-  redelivery of a committed change after its tenant was disabled answers `TENANT_NOT_ENABLED`, by
-  design.
+  command's signed window is open; otherwise the result goes without it. A result is sent only on the
+  current connection, never on one that was stopped or replaced. If no open connection accepted that
+  result, the connector keeps it in memory until that deadline. A redelivery receives it after
+  `isTenantEnabled` is asked again and the deadline checked again: a refusal drops the token, a failing
+  check keeps it for a later try. A close by itself does not discard a kept token, but a tenant check
+  still pending at that moment drops it if it refuses access. Otherwise a kept token can be redelivered
+  after an ordinary reconnect, subject to its deadline. `stop()` and the next `start()` you call forget
+  every remembered result and token, so a redelivery after them gets the receipt without the token. A
+  change that finishes after `stop()`, or after the connector halted, keeps no token. A redelivery of a
+  committed change after its tenant was disabled answers `TENANT_NOT_ENABLED`, by design.
 - **It answers explain only when you enable inspection.** `access.explain` is advertised only when you
   pass `inspection: true` and your Sharing instance was created with an `inspection` configuration. It
   runs `TenantSharing.explain` as the console principal, so it needs the resource's configured inspect
@@ -131,6 +169,9 @@ own Sharing instance, in your database. Your database stays the only place where
 - **It copies audit events from your outbox.** With the `audit` option, the connector becomes the
   delivery worker of your protected-write outbox and sends committed events to the console. See
   [Audit copies](#audit-copies).
+- **It reads Sharing audit history on request.** With the `auditRead` option, the console can ask for
+  one page of the audit events Sharing keeps in your database. Off unless you set it. See
+  [Audit reads](#audit-reads).
 - **It reports codes and counts, not data.** The `events` surface carries command names, outcome codes
   and counts. It never carries a tenant, subject, resource or command identifier, a key, the service key
   or a signature.
@@ -152,9 +193,9 @@ import {
   createSqlConnectorStateStore,
   connectorStateMigrations,
   startConsoleConnector,
-} from "@rolebook/connector";
-import type { ConsoleSharing } from "@rolebook/connector";
-import type { AppSchema } from "@rolebook/connector-protocol";
+} from "@rolebook/console-connector";
+import type { ConsoleSharing } from "@rolebook/console-connector";
+import type { AppSchema } from "@rolebook/console-protocol";
 
 declare const sharing: ConsoleSharing; // your createVersionedSharing() instance
 declare const schema: AppSchema; // the resource types, roles and actions the console may show
@@ -187,7 +228,16 @@ the environment, call
 
 - **Your database is authoritative.** Memberships, ownership, invitations and their audit rows are
   written by Sharing in your database, in the same transaction as the change. The console does not
-  store memberships; it learns of them from command outcomes and from the audit events you map.
+  store memberships; it learns of them from command outcomes, from the audit events you map and,
+  with `auditRead`, from the audit history it reads on request.
+- **The console stores no Sharing audit content.** It keeps no copy, cache, hash, checkpoint or gap
+  record of an [audit read](#audit-reads), writes none of it to logs or traces, and retains no event
+  IDs to remove duplicates later. A page is in the console's memory only while it is relayed to the
+  browser of an authorized user. When the connector is offline, the view says so and shows nothing
+  older. How far back the history goes is what your database holds: no plan or tier sets a window. The
+  only limits are the [safety limits](#limits-of-an-audit-read). You set how far back a range may start
+  (`maxLookbackMs`) and can shorten how long one call is waited for (`commandTimeoutMs`). The page
+  size, the rate, one read at a time and the longest work time are fixed.
 - **The connector stores only bookkeeping.** `connectorStateMigrations()` creates five tables in your
   database: command admissions (command ID, tenant, sequence, resource, signed expiry, command hash,
   state and outcome, and on PostgreSQL whether the call was started bounded), a per-environment
@@ -309,7 +359,9 @@ the environment, call
   command and tenant it was issued for and is the host's
   continuation sealed with a key that never leaves the connector; a cursor from another instance,
   from before a restart, or altered, answers `INVALID_PARAMS`. `directory.getCustomer` returns only
-  the customer the request named.
+  the customer the request named. An `audit.list` page is released only after its tenant is asked
+  about again, then `auditRead.authorize`, then both for every other tenant that an event of the page
+  names. A tenant disabled during the read is refused before `authorize` is asked again.
 
 ## Failure behaviour
 
@@ -319,12 +371,22 @@ For the same situations as a table of what happens and what to do, see
 - **Console unreachable or disconnected.** Local sharing keeps working: your application's own reads
   and writes do not go through the connector. The connector reconnects after a random delay of up to
   1 second, a bound that doubles with each failed attempt to at most 60 seconds, and resets it after a
-  connection that stayed up for a minute. A connection on which the console sends nothing for 60
-  seconds is closed and reopened. While disconnected, no command reaches the connector, so nothing is
-  applied. A command that arrives after its expiry is refused `COMMAND_EXPIRED`, except that a
-  delivery of a change can still read that change's recorded outcome.
+  connection that stayed up for a minute. If the `random` option throws or returns a value outside 0
+  to 1, the connector still reconnects, after the longest delay of that attempt. `stop()` ends
+  reconnection, also when a `disconnected` listener or your `random` or `clock` option calls it, and
+  a later `start()` opens one new connection. When one of those options calls it as a connection
+  closes, no `disconnected` event is emitted for the cancelled retry. If your `WebSocket` constructor
+  stops or restarts the connector, the interrupted `start()` rejects with `Connection failed`. A
+  replacement started by that constructor continues independently. A connection on which the console
+  sends nothing for 60 seconds is closed and reopened.
+  While disconnected, no command reaches the connector, so nothing is applied. A command that was
+  received but not yet acknowledged when its connection closed, or began to close, is not started;
+  the console delivers it again. One already acknowledged finishes, and `stop()` waits for it. A
+  command that arrives after its expiry is refused `COMMAND_EXPIRED`, except that a delivery of a
+  change can still read that change's recorded outcome.
 - **Refused connection.** After an authentication, environment, replacement or protocol-version
-  refusal (close codes 4401, 4403, 4409, 4426) the connector stops reconnecting and emits `halted`.
+  refusal (close codes 4401, 4403, 4409, 4426) the connector stops reconnecting and sweeping, and emits
+  `disconnected` and then `halted`, also when a `disconnected` listener has called `start()` again.
   It also stops, emitting `halted` with code 4400, when no `hello` fits the 1 MiB frame limit even
   without custom-role revisions (an oversized application schema), since the console would refuse
   every attempt.
@@ -355,7 +417,9 @@ For the same situations as a table of what happens and what to do, see
   closed with code 4429 and the event `frame_rejected` with reason `overloaded`. Commands queued from a
   closed connection that have not started are dropped, and the console redelivers them. One already
   running finishes on its own connection; if that connection is gone, a later delivery of the
-  change is answered from its admission.
+  change is answered from its admission. Of the 16 reads, one at a time can be an
+  [audit read](#audit-reads): a second answers `BUSY` with `AUDIT_READ_ACTIVE`, and one over the
+  rate answers `BUSY` with `AUDIT_RATE_LIMITED` and the time to wait.
 - **Bounded calls.** Every call to Sharing, the state store, `isTenantEnabled`,
   `authorizeAdministration` and the directory is waited for at most `commandTimeoutMs`; outbox calls
   are waited for at most the audit lease. A fenced change's Sharing call also has its own 30-second
@@ -365,11 +429,23 @@ For the same situations as a table of what happens and what to do, see
   reports a serialization failure, a deadlock, or SQLite busy or locked (as a code or a numeric
   result code) answers `BUSY`, and so does a tenant check, administration check or policy refresh
   that times out or loses such a race. A tenant check that throws otherwise answers `INTERNAL`,
-  retryable.
+  retryable. An audit read's calls (`auditRead.authorize`, its tenant checks and its reader calls) are
+  each waited for at most `commandTimeoutMs` and at most what is left of the read's window; one given
+  up on by either answers `BUSY`, retryable, also after rows were collected. A timer cannot interrupt
+  synchronous work; the connector checks the work window again when the call settles. While collecting,
+  for a further reader call or a new tenant check for a later row, the wait also ends with the
+  collecting third of the window. If that comes first, the page ends before the pending work and keeps
+  the rows it has. Release checks use the remaining work window. A reader call gets up to three
+  attempts after database contention, counting the first attempt. A third loss returns a retryable
+  `BUSY`. If a retry or its pause cannot fit, the first reader call returns a retryable `BUSY`. On a
+  later reader call, the connector ends collection and checks the page for release with a cursor at the
+  last consumed row.
 - **Duplicate envelopes.** Envelope IDs are remembered for 10 minutes, reads and changes apart. Reads
-  are capped at 4096 entries, oldest first; changes are never forgotten inside that window, and a
-  change that would exceed 4096 entries answers `BUSY`. `hello` reports custom-role revisions only for
-  tenants `isTenantEnabled` allows.
+  are capped at 4096 entries, oldest first. Changes are kept for the whole window unless you call
+  `stop()` or `start()`, which forget every remembered result; a redelivery of a committed change
+  after that is answered from the durable record (`ALREADY_APPLIED`). A change that would exceed 4096
+  entries answers `BUSY`. `hello` reports custom-role revisions only for tenants `isTenantEnabled`
+  allows.
 - **What `hello` reports.** `hello` reports the console's policy as active only while Sharing still
   runs the policy it was published as: after a local publish it reports none, and a repeat of that
   `policy.activate` answers `STALE` (`POLICY_CHANGED`). A tenant's custom-role set is reported only while
@@ -448,6 +524,15 @@ What the connector cannot rule out, and what it does instead. None of these ever
   events, of any tenant, until its [backoff](#when-the-console-rejects-a-batch) ends. While one event
   is rejected in every claim, the delay grows to its ceiling, and all tenants then share one claim of
   at most `batchSize` events (32 at most) every 150,000 to 300,000 ms.
+- **An audit cursor belongs to one connector object.** With several instances, the next page of a walk
+  can reach another one and answer `INVALID_PARAMS` (`CURSOR`); the walk then starts again.
+- **An audit read given up on may still run.** The statement goes on in your database, and a check in
+  your application, until it settles by itself. Nothing it answers is used.
+- **The checks of one audit read are separate calls.** A change between two of them is caught by the
+  next page, not by this one.
+- **Three things can keep an audit page from being read in time**: a first row that cannot be read and
+  checked inside the window, checks that are much slower the second time, and a call whose own timeout
+  fires first. See [Limits of an audit read](#limits-of-an-audit-read).
 
 ## Audit copies
 
@@ -456,7 +541,7 @@ The connector reuses your existing protected-write outbox
 delivery worker. You map each committed outbox event to the console's audit shape:
 
 ```ts
-import type { ConsoleAuditOptions } from "@rolebook/connector";
+import type { ConsoleAuditOptions } from "@rolebook/console-connector";
 import type { OutboxDeliveryPort } from "@rolebook/sharing";
 
 declare const outbox: OutboxDeliveryPort;
@@ -508,9 +593,25 @@ const audit: ConsoleAuditOptions = {
   quarantined with the reason `Tenant not enabled for the console` and never sent. A gate that throws
   leaves the event for a later attempt.
 - The connector becomes that outbox's consumer: do not run a second delivery worker on it.
-- Sharing's own membership changes write their audit rows to the sharing audit table, not to the
-  outbox, so a console grant is not copied by this path unless your application also records it in
-  the outbox.
+- Sharing's own membership changes, a console grant included, write their audit rows to the Sharing
+  audit table, not to the outbox. With [`auditRead`](#audit-reads) the console reads them there. The
+  two paths are independent: `auditRead` never starts the outbox path, and the outbox path never reads
+  the audit table.
+
+### Stop mirroring Sharing's own events
+
+An application that copies Sharing's own events into its outbox should stop once `auditRead` is on.
+The copy carries the outbox event ID and the read carries the access-change delivery ID. Rolebook does
+not merge them by guesswork, so the same change would show twice. In this order:
+
+1. Stop **writing** the mirror records.
+2. Deal with the ones still pending. Either keep their mapping until they have been acknowledged, or
+   return `undefined` for them on purpose. `undefined` quarantines each one with
+   `Not a console audit event`, visible in `inspectDeadLetters`, and that is
+   [permanent](#limits). Nothing is lost: the audit rows stay in the Sharing audit table.
+
+Do not park them with a mapping that throws: a `toEvent` that throws leaves its event pending, and it
+is retried without end. The connector remains that outbox's only consumer.
 
 ### When the console rejects a batch
 
@@ -538,7 +639,7 @@ Each nack emits an `audit` event with `acknowledged: false`, the number of event
 the console does not accept something your mapping sends:
 
 ```ts
-import type { ConsoleConnector } from "@rolebook/connector";
+import type { ConsoleConnector } from "@rolebook/console-connector";
 
 declare const connector: ConsoleConnector;
 
@@ -547,6 +648,261 @@ connector.events.on("audit", ({ sent, acknowledged, reason }) => {
 });
 ```
 
+## Audit reads
+
+With `auditRead`, the console can read the audit events Sharing keeps in your database, one page per
+signed command (`audit.list`). It is off unless you set the option, and independent of `audit`
+([Audit copies](#audit-copies)) and of `authorizeAdministration`:
+
+```ts
+import { createConsoleConnector } from "@rolebook/console-connector";
+import type { ConsoleConnectorOptions } from "@rolebook/console-connector";
+
+declare const options: ConsoleConnectorOptions; // as above
+/** Whether the console may read all of this tenant's stored history of this resource type. */
+declare function mayReadHistory(tenantId: string, resourceType: string): Promise<boolean>;
+
+const connector = createConsoleConnector({
+  ...options,
+  auditRead: {
+    // Only a literal true allows.
+    authorize: ({ tenantId, resourceType }) => mayReadHistory(tenantId, resourceType),
+    // Optional: refuse a range that starts more than 400 days back.
+    maxLookbackMs: 400 * 24 * 60 * 60 * 1000,
+  },
+});
+```
+
+The connector then advertises the `audit.read` capability.
+
+### What it needs
+
+- **The original Sharing instance**: the object `createSharing` or `createVersionedSharing` returned,
+  or a Better Auth kit's `sharing`. A wrapper around it is refused when the connector is created.
+- **A first-party PostgreSQL or SQLite adapter for every resource type.** If one resource type has
+  another adapter, creating the connector throws and names that type.
+- **A UTF-8 database**, on both adapters: PostgreSQL with `server_encoding` `UTF8`, SQLite with
+  `PRAGMA encoding` `UTF-8` (not UTF-16). In some other encodings two different stored IDs convert to
+  the same text, so two tenants could read as one. On another encoding the console gets
+  `UNSUPPORTED_COMMAND` with `DATABASE_ENCODING`, and the local `audit_read` event has the reason
+  `unsupported_database`.
+
+  Some setups cannot report it that way. A SQLite executor that refuses a UTF-16 file by itself
+  (`createBunSqliteQueryExecutor` does), or one that wraps the errors of its transactions, never lets
+  the reader say so. The console then gets a retryable `INTERNAL` and the local reason is
+  `read_failed`, although retrying does not help. An adapter or `@rolebook/sharing` release that has
+  the audit reader but predates its mark for an unsupported database gives the same answer, on
+  PostgreSQL too.
+- **Recommended, not required: the audit time index.** `<audit>_time_idx` is optional: audit reads are
+  correct without it and slower on a large table, where a page that does not finish in time answers
+  `BUSY`. Rerun the resource migrations ([PostgreSQL](/docs/sharing-postgres/migrations),
+  [SQLite](/docs/sharing-sqlite/migrations)) to create it.
+
+### What `authorize` grants
+
+`auditRead.authorize` is not `auditHistory()`. `auditHistory()` answers for one live resource, for an
+actor allowed `management.inspect` on it, and only with that resource's current incarnation: a
+re-created resource, or one moved into an ID an earlier resource used, never shows the earlier one's
+history.
+
+`audit.list` reads the audit table itself: every stored row of the tenant and resource type in the
+range, including rows of deleted resources and of earlier resources that had the same ID.
+**Returning `true` says that the console principal may read the whole stored audit history of that
+resource type in that tenant for that range**, with the actors, grantees and invitation IDs of
+resources that no longer exist. Permission to inspect the resource that has an ID today is not
+enough. A `resourceId` in the request narrows what is returned; the answer still covers every resource
+that ever had that ID. If your application cannot grant that, return `false`.
+
+### How `authorize` is asked
+
+`authorize` is required, and only `true` allows. It is never replaced by `authorizeAdministration`.
+
+- **For the request's tenant**: when the command starts and again before the page is released, each
+  time after `isTenantEnabled`, and on every repeat of a command. A refusal refuses the command.
+- **For another tenant an event names**: the same request with that tenant's ID, at most once while the
+  page is collected. Before release, after the request's own tenant, only the tenants that the
+  collected events still need are asked about again. A refusal leaves the event out, and nothing more is
+  asked for that event: a tenant that `isTenantEnabled` does not allow never reaches `authorize`, and a
+  tenant refused while collecting is not asked about again for that page. If your policy for
+  cross-tenant events differs, return `false` whenever you cannot establish the permission.
+
+| Field | Meaning |
+| --- | --- |
+| `operation` | Always `"audit.list"`. |
+| `principal` | The connector's `consolePrincipal`, copied when the connector was created. |
+| `tenantId` | The tenant this call is about: the request's own, or another one an event names. |
+| `resourceType` | The resource type whose history is read. |
+| `range` | `{ from, to }`, exactly as the console sent them. |
+| `order` | `"desc"` or `"asc"`. |
+| `resourceId` | Present only when the console asks for one resource ID. |
+| `authorizationId` | Present only when the console sent one. A reference for you to look up. |
+
+`authorizationId` grants nothing. If you use it, check it against the `tenantId` **of this call**: the
+same reference arrives when the connector asks about another tenant, and one issued for one tenant
+must not pass for another.
+
+```ts
+import type { ConsoleAuditReadOptions } from "@rolebook/console-connector";
+
+declare function findApproval(
+  id: string,
+): Promise<{ tenantId: string; resourceType: string; expiresAt: number } | undefined>;
+
+const auditRead: ConsoleAuditReadOptions = {
+  async authorize({ tenantId, resourceType, authorizationId }) {
+    if (authorizationId === undefined) return false;
+    const approval = await findApproval(authorizationId);
+    return (
+      approval !== undefined &&
+      approval.tenantId === tenantId && // the tenant of this call, not of the approval's request
+      approval.resourceType === resourceType &&
+      approval.expiresAt > Date.now()
+    );
+  },
+};
+```
+
+### What a page holds
+
+- One tenant and one resource type, `from <= occurredAt < to`, newest first by default. All 11 Sharing
+  audit actions, rows written before the tenant was enabled for the console included.
+- `id`, `tenantId`, `resourceType`, `resourceId`, `actor`, `action`, `occurredAt`, and `subject`,
+  `invitationId`, `fromTenantId` and `toTenantId` where the row has them. These follow what was stored:
+  do not assume a field from the action.
+- `id` is the access-change delivery ID, the one a [webhook](/docs/sharing/webhooks) carries. Match
+  events by `id`, never by timestamp.
+- `occurredAt` always has six fractional digits; SQLite's end in `000`. Do not round it.
+- **Never**: invitation tokens, email addresses, idempotency keys, stored event IDs, incarnation or
+  lineage data, or plan digests.
+
+It is a live view, not a completeness certificate: rows committed during a walk may or may not appear.
+Follow `nextCursor` until `exhausted` is `true`, through empty pages too.
+
+**One omission is silent.** An event that names another tenant (a cross-tenant move, and any older row
+that names one) is left out, unless that tenant is enabled and `authorize` allows it too. The cursor
+moves past it. The page gives no count of such events, and nothing in it, the cursor's length
+included, identifies the event, the other tenant, the resource or the actor. An authorized reader of
+the tenant can still infer something was left out, or roughly how much:
+
+- An empty page with `exhausted: false` proves that at least one row was left out, not how many.
+- A page with fewer events than `limit` is a hint, not proof: size and time also end a page early.
+- The number of pages a range takes tells roughly how many rows lie between two events, and their
+  `occurredAt` bounds when.
+- A page with rows that name other tenants costs more checks and takes longer.
+- Every page asks again, so an event left out of one read can appear in a later one.
+- Another event that is released can itself name the same tenant.
+
+A retryable failure tells nothing of this kind: the request tenant's own checks, the database and the
+window give the same answers.
+
+### Limits of an audit read
+
+Each is a safety limit, and none is a tier. They hold per connector instance.
+
+| Limit | Value |
+| --- | --- |
+| Events per page | 100 (`limit`). |
+| Page size | 512 KiB serialized. The page ends early. |
+| Reader calls per page | 5, so a page moves past at most `5 × limit` rows: 500 at `limit: 100`. With a small `limit`, raise it on the next request to move faster; `limit` may change between pages. |
+| Work time per page | A window of 15 seconds from the moment the command is admitted, by the connector's clock and by elapsed time, and never past the command's signed expiry. The first read and the first row may use all of it. After the first third, no further read or check is started for later rows, and one still pending ends the page before it; rows already read are still taken when they need no new check, now or before release. The rest is for the checks before release. A page that cannot be released inside the window answers `BUSY`. |
+| Audit reads at a time | 1, within the 16 concurrent reads. |
+| Rate | A burst of 10 pages, then one per second (at most 70 in any 60 seconds). Counted for every admitted request, refused ones and repeats included. |
+| Range | None, unless you set `maxLookbackMs`. |
+
+PostgreSQL may visit more rows than it returns to order a large group that shares one timestamp. A
+read given up on may still be running in the database, and a check given up on may still be running in
+your application.
+
+**Three things can keep a page from being read in time.**
+
+*The first row.* The first row of every page is worked on for as long as the window allows. It needs
+your two checks for the request's tenant, one read, your two checks for each other tenant the row
+names (a row names at most two), and then every one of those checks once more before release: one read
+and at most twelve calls of your callbacks. If that does not fit in the window, the answer is `BUSY`,
+and it is `BUSY` again on every retry until your callbacks or the database answer faster. No request
+setting repairs it; a smaller `limit` only shortens the read.
+
+*Checks that are much slower the second time.* Before release, the checks for the request's tenant and
+for the other tenants of the collected events are made again. Collecting has the first third of the
+window, so release has room for the same checks at twice the time they took at first. If your callbacks
+answer more than twice as slowly the second time, a page of several rows can answer `BUSY`, on retries
+too, although one row would fit. A request with a smaller `limit`, down to 1, gets through.
+
+*A call whose own timeout fires first.* If the `commandTimeoutMs` timer wins the wait for a callback or
+reader, the command fails with a retryable `BUSY`, even after collecting rows. A timer cannot interrupt
+synchronous work. The connector checks the work window again when the call settles. A read that loses a
+database race three times, or a callback that loses one, fails the command in the same way.
+
+Otherwise a later row does not fail a page for time. One that needs a read or a check that would not
+finish in the first third, or that would add a check before release once that third is over, is left for
+the next page. The page has a `nextCursor` only if something is left to read.
+
+### Limit how far back
+
+With `maxLookbackMs`, a request whose `range.from` is more than that many milliseconds before the
+connector's clock is refused with `INVALID_PARAMS`, details `code: "LOOKBACK"` and `earliestFrom`. The
+range is never shortened for the caller. The limit is first checked after the initial `authorize` and
+the lookup of the resource type. From then on it is checked before and after each call of your checks
+and each attempt to read, and once more right before the page is sent.
+
+A long walk can be overtaken, because each page is requested with the same range. When that happens:
+
+- `earliestFrom` is a hint that was true when the answer was written, and already stale when it
+  arrives: a request with exactly that `from` is refused again.
+- Start again **without a cursor**, with a `from` later than `earliestFrom` by a margin that covers
+  signing, transit and the rest of the walk.
+- To resume a newest-first walk instead of repeating it, keep the original `to` as the upper limit and
+  set the new `to` to one microsecond after the oldest `occurredAt` already shown, never later than
+  the original. Events can share a microsecond, so that instant is read again: drop events already
+  shown by `id`, in the view only. If the new `from` is not before that `to`, nothing is left to read.
+- To resume an oldest-first walk, set `from` to the later of `earliestFrom` plus the margin and the
+  newest `occurredAt` already shown, and drop events already shown by `id`.
+
+This does not recover everything: rows older than the limit can no longer be read through the console,
+and the console keeps no checkpoint.
+
+### Cursors
+
+A cursor is sealed with a key that never leaves the connector, and always has the same length. It is
+bound to the tenant, the resource type, the range (both strings exactly as first sent), the order and
+`resourceId`. `limit` and `authorizationId` may change from page to page.
+
+It is valid on the connector object that issued it, across reconnects, until the process restarts or a
+new connector is created. With several instances, a continuation can reach another instance and answer
+`INVALID_PARAMS` (`CURSOR`); the walk starts again.
+
+### Errors of an audit read
+
+| The console gets | Retryable | When | Local `audit_read` reason |
+| --- | --- | --- | --- |
+| `TENANT_NOT_ENABLED` | no | `isTenantEnabled` did not answer `true` for the request's tenant. | none |
+| `UNSUPPORTED_COMMAND` | no | The option is not set. | none |
+| `UNSUPPORTED_COMMAND`, `reason: "NOT_AUTHORIZED"` | no | `authorize` did not answer `true` for the request's tenant. | none |
+| `UNSUPPORTED_COMMAND`, `code: "DATABASE_ENCODING"` | no | The resource type's database is not UTF-8. Other resource types may still work. | `unsupported_database` |
+| `INVALID_PARAMS` | no | Sharing refused the request: an ID over its bound, or an instant that does not exist. | none |
+| `INVALID_PARAMS`, `code: "RESOURCE_TYPE"` | no | The Sharing instance does not configure that resource type. | none |
+| `INVALID_PARAMS`, `code: "CURSOR"` | no | The cursor was altered, belongs to another request, or was issued by another connector object. | none |
+| `INVALID_PARAMS`, `code: "LOOKBACK"` | no | The range starts before the limit you set. | none |
+| `INTERNAL`, `code: "INVALID_AUDIT_ROW"` | no | A stored row does not decode. | `invalid_audit_row` |
+| `INTERNAL` | no | The adapter answered rows it must not. | `reader_contract` |
+| `INTERNAL` | yes | A database read failed, or an older release could not say that the encoding is unsupported. | `read_failed` |
+| `INTERNAL` | yes | One of your checks threw. | none |
+| `BUSY` | yes | A timeout, a database race lost three times, the work window, or 16 reads already running. | none |
+| `BUSY`, `code: "AUDIT_READ_ACTIVE"` | yes | Another audit read is running. | none |
+| `BUSY`, `code: "AUDIT_RATE_LIMITED"` | yes | Over the rate. `retryAfterMs` says how long to wait. | none |
+| `CLOCK_SKEW`, `COMMAND_EXPIRED` | no | The connector's clock is not valid, or the command's signed window is over. | none |
+
+A database error never reaches the console: neither its message nor anything of a row or a statement
+is in an answer or an event. A page with a stored row that does not decode fails as a whole. It is not
+retried and the row is not skipped, so the row must be repaired.
+
+### Turn it on
+
+Your console must know the `audit.read` capability first. A console that does not refuses the
+connector's `hello`, because it refuses capabilities it does not know. You then see `disconnected`
+events while the connector keeps trying, or `halted` when it stops, and nothing the console offers
+works. Remove `auditRead` or update the console to recover.
+
 ## Guardrails
 
 Rolebook Console can publish one set of [guardrails](/docs/guardrails) for the whole environment.
@@ -554,8 +910,8 @@ The connector records the set in its state store, and `createConsoleGuardrails()
 your processes the compiled set to run:
 
 ```ts
-import { createConsoleConnector, createConsoleGuardrails } from "@rolebook/connector";
-import type { ConsoleConnectorOptions } from "@rolebook/connector";
+import { createConsoleConnector, createConsoleGuardrails } from "@rolebook/console-connector";
+import type { ConsoleConnectorOptions } from "@rolebook/console-connector";
 import { createGuardedAuthorizer, createGuardrails } from "@rolebook/guardrails";
 import type { Authorizer } from "@rolebook/core";
 
@@ -624,11 +980,11 @@ object from the `state` function.
 
 ## API
 
-`@rolebook/connector`
+`@rolebook/console-connector`
 
 ### `createConsoleConnector`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleConnector;
 ```
 
@@ -637,7 +993,7 @@ function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleConnecto
 `maxConcurrentMutations` is a diagnostic: the highest number of state-changing commands that ran at
 once, which is always at most 1.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleConnector {
   start(): Promise<void>;
   stop(): Promise<void>;
@@ -654,13 +1010,13 @@ and `ROLEBOOK_SIGNING_KEYS`. With none set it returns `undefined` and builds not
 or any malformed, it throws naming the variables, never their values. An unreachable console does not
 fail startup.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function startConsoleConnector(options: StartConsoleConnectorOptions): ConsoleConnector | undefined;
 ```
 
 ### `StartConsoleConnectorOptions`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type StartConsoleConnectorOptions = Omit<ConsoleConnectorOptions, "url" | "environmentId" | "serviceKey" | "signingKeys" | "state"> & {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly state: (environmentId: string) => ConsoleConnectorOptions["state"];
@@ -669,7 +1025,11 @@ type StartConsoleConnectorOptions = Omit<ConsoleConnectorOptions, "url" | "envir
 
 ### `ConsoleConnectorOptions`
 
-```ts api="@rolebook/connector"
+Without `connector`, the connector identifies itself in `hello.connector` as
+`{ name: "@rolebook/console-connector", version: "1.0.0" }`. Pass `connector` to report a custom or
+previous identifier (for example `{ name: "@rolebook/connector", version: "1.0.0" }`).
+
+```ts api="@rolebook/console-connector"
 interface ConsoleConnectorOptions {
   readonly url: string;
   readonly environmentId: string;
@@ -683,6 +1043,7 @@ interface ConsoleConnectorOptions {
   readonly directory?: ConsoleDirectory;
   readonly inspection?: boolean;
   readonly audit?: ConsoleAuditOptions;
+  readonly auditRead?: ConsoleAuditReadOptions;
   readonly enableDecisionEvents?: boolean;
   readonly guardrails?: ConsoleGuardrails<unknown>;
   readonly authorizeAdministration?: (request: ConsoleAdministrationRequest) => boolean | Promise<boolean>;
@@ -707,7 +1068,7 @@ interface ConsoleConnectorOptions {
 
 ### `ConsoleAdministrationRequest`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConsoleAdministrationRequest = {
   readonly operation: "policy.activate";
   readonly principal: ResourceRef;
@@ -734,7 +1095,7 @@ type ConsoleAdministrationRequest = {
 
 ### `ConsolePreviewSample`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsolePreviewSample {
   readonly tenantId: string;
   readonly subjects: readonly ResourceRef[];
@@ -751,7 +1112,7 @@ permissions the candidate changes count their live memberships, per enabled tena
 
 ### `ConsoleDelegatedGrants`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConsoleDelegatedGrants = (input: {
   readonly tenantId: string;
   readonly actor: ResourceRef;
@@ -767,7 +1128,7 @@ command answers unsupported.
 The guardrail set a process runs, read from the connector's state store. See
 [Guardrails](#guardrails).
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function createConsoleGuardrails<TGuardrails>(options: ConsoleGuardrailsOptions<TGuardrails>): ConsoleGuardrails<TGuardrails>;
 ```
 
@@ -779,7 +1140,7 @@ object the connector is given. `refreshMs` is an integer from 100 to 300,000 and
 three times `refreshMs` when that is larger. `onError` is called once with each failed read. `now` is a monotonic clock in
 milliseconds and defaults to `performance.now`.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleGuardrailsOptions<TGuardrails> {
   readonly compile: (document: unknown) => TGuardrails;
   readonly state: Pick<ConnectorStateStore, "read">;
@@ -798,7 +1159,7 @@ the set went stale. `load()` rejects when the read fails, when the record cannot
 the record is older than the set this process runs. `start()` reads now and again `refreshMs`
 after each read ends.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleGuardrails<TGuardrails> {
   readonly current: () => TGuardrails;
   readonly active: {
@@ -816,7 +1177,7 @@ interface ConsoleGuardrails<TGuardrails> {
 Thrown by `current()` before the first successful read (`not_loaded`) and when the store last
 agreed with the running set more than `maxStaleMs` ago (`stale`).
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 class ConsoleGuardrailsUnavailable extends Error {
   readonly reason: "not_loaded" | "stale";
   constructor(reason: "not_loaded" | "stale");
@@ -825,7 +1186,7 @@ class ConsoleGuardrailsUnavailable extends Error {
 
 ### `ConsoleSharing`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConsoleSharing = ResourceSharing<SharingResourceConfigurations> & {
   readonly policies?: PolicyAdministration;
   readonly customRoles?: CustomRoleAdministration;
@@ -849,7 +1210,7 @@ The application's Sharing instance. A change's lost outcome is resolved through 
 Optional. With it, the connector advertises `directory` and answers the console's customer, people
 and item lookups from your handlers; every answer is validated against the protocol schema.
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleDirectory {
   listCustomers(params: CommandParams<"directory.listCustomers">): Promise<CommandResult<"directory.listCustomers">>;
   getCustomer(params: CommandParams<"directory.getCustomer">): Promise<CommandResult<"directory.getCustomer"> | undefined>;
@@ -861,7 +1222,7 @@ interface ConsoleDirectory {
 
 ### `ConsoleAuditOptions`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleAuditOptions {
   readonly outbox: OutboxDeliveryPort;
   readonly toEvent: (event: OutboxDeliveryEvent) => OutboxEvent | undefined;
@@ -871,51 +1232,133 @@ interface ConsoleAuditOptions {
 }
 ```
 
+### `ConsoleAuditReadOptions`
+
+Turns on [audit reads](#audit-reads). A plain object with these two properties only: a class instance,
+an accessor or another key throws `Invalid auditRead options` when the connector is created.
+`maxLookbackMs` is an integer of at least 1,000; without it there is no limit.
+
+```ts api="@rolebook/console-connector"
+interface ConsoleAuditReadOptions {
+  readonly authorize: (request: ConsoleAuditReadRequest) => boolean | Promise<boolean>;
+  readonly maxLookbackMs?: number;
+}
+```
+
+### `ConsoleAuditReadRequest`
+
+What `authorize` is asked. The object, its `principal` and its `range` are frozen, and every call gets
+a new object and a new `range`.
+
+```ts api="@rolebook/console-connector"
+interface ConsoleAuditReadRequest {
+  readonly operation: "audit.list";
+  readonly principal: ResourceRef;
+  readonly tenantId: string;
+  readonly resourceType: string;
+  readonly range: {
+    readonly from: string;
+    readonly to: string;
+  };
+  readonly order: "desc" | "asc";
+  readonly resourceId?: string;
+  readonly authorizationId?: string;
+}
+```
+
+### `MAX_AUDIT_READER_CALLS`
+
+Reader calls one audit page makes at most, retries of a lost database race aside.
+
+```ts api="@rolebook/console-connector"
+const MAX_AUDIT_READER_CALLS = 5;
+```
+
+### `MAX_AUDIT_PAGE_BYTES`
+
+The serialized size of one audit page, in bytes.
+
+```ts api="@rolebook/console-connector"
+const MAX_AUDIT_PAGE_BYTES = 524288;
+```
+
+### `MAX_CONCURRENT_AUDIT_READS`
+
+Audit reads one connector runs at a time.
+
+```ts api="@rolebook/console-connector"
+const MAX_CONCURRENT_AUDIT_READS = 1;
+```
+
+### `AUDIT_READ_BURST`
+
+Audit pages admitted at once after a pause.
+
+```ts api="@rolebook/console-connector"
+const AUDIT_READ_BURST = 10;
+```
+
+### `AUDIT_READ_INTERVAL_MS`
+
+After a burst, one more audit page is admitted per this many milliseconds.
+
+```ts api="@rolebook/console-connector"
+const AUDIT_READ_INTERVAL_MS = 1000;
+```
+
+### `AUDIT_WORK_BUDGET_MS`
+
+The longest one audit page is worked on, in milliseconds from its admission.
+
+```ts api="@rolebook/console-connector"
+const AUDIT_WORK_BUDGET_MS = 15000;
+```
+
 ### `UNMAPPED_AUDIT_REASON`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const UNMAPPED_AUDIT_REASON = "Not a console audit event";
 ```
 
 ### `DISABLED_TENANT_AUDIT_REASON`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const DISABLED_TENANT_AUDIT_REASON = "Tenant not enabled for the console";
 ```
 
 ### `INVALID_AUDIT_REASON`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const INVALID_AUDIT_REASON = "Invalid console audit event";
 ```
 
 ### `MAX_PENDING_COMMANDS`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const MAX_PENDING_COMMANDS = 64;
 ```
 
 ### `MAX_PENDING_BYTES`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const MAX_PENDING_BYTES: number;
 ```
 
 ### `MAX_QUEUED_COMMANDS`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const MAX_QUEUED_COMMANDS: number;
 ```
 
 ### `MAX_DEDUP_ENTRIES`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const MAX_DEDUP_ENTRIES = 4096;
 ```
 
 ### `ConsoleConnectorEvent`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConsoleConnectorEvent = {
   readonly type: "connected";
   readonly primary: boolean;
@@ -937,14 +1380,22 @@ type ConsoleConnectorEvent = {
   readonly acknowledged: boolean;
   readonly reason?: "not_primary" | "invalid";
 } | {
+  readonly type: "audit_read";
+  readonly reason: "invalid_audit_row" | "reader_contract" | "unsupported_database" | "read_failed";
+} | {
   readonly type: "frame_rejected";
   readonly reason: "malformed" | "oversized" | "overloaded";
 };
 ```
 
+For `audit.list`, the `command` event and `audit_read` state what the command decided. Each command
+that ran emits one `command` event, and at most one `audit_read`, whether or not its result frame
+could be sent, so neither is proof that the console received anything. See
+[Errors of an audit read](#errors-of-an-audit-read).
+
 ### `ConsoleConnectorEvents`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConsoleConnectorEvents {
   on<T extends ConsoleConnectorEventType>(type: T, listener: (event: Extract<ConsoleConnectorEvent, {
     type: T;
@@ -954,25 +1405,25 @@ interface ConsoleConnectorEvents {
 
 ### `ConsoleConnectorEventType`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConsoleConnectorEventType = ConsoleConnectorEvent["type"];
 ```
 
 ### `validConsoleUrl`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function validConsoleUrl(value: unknown): value is string;
 ```
 
 ### `validSigningKey`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function validSigningKey(key: unknown): key is SigningPublicKey;
 ```
 
 ### `CONNECTOR_ENVIRONMENT_VARIABLES`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const CONNECTOR_ENVIRONMENT_VARIABLES: readonly [
   "ROLEBOOK_CONSOLE_URL",
   "ROLEBOOK_ENVIRONMENT_ID",
@@ -983,7 +1434,7 @@ const CONNECTOR_ENVIRONMENT_VARIABLES: readonly [
 
 ### `ConnectorConfigurationResult`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConnectorConfigurationResult = {
   readonly enabled: false;
 } | {
@@ -997,19 +1448,19 @@ type ConnectorConfigurationResult = {
 
 ### `parseConnectorEnvironment`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function parseConnectorEnvironment(env: Readonly<Record<string, string | undefined>>): ConnectorConfigurationResult;
 ```
 
 ### `parseSigningKeys`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function parseSigningKeys(value: string): readonly SigningPublicKey[];
 ```
 
 ### `ConnectorAdmission`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConnectorAdmission {
   readonly tenantId: string;
   readonly commandId: string;
@@ -1023,19 +1474,19 @@ interface ConnectorAdmission {
 
 ### `ConnectorAdmissionResult`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConnectorAdmissionResult = "admitted" | "exists" | "stale" | "jump";
 ```
 
 ### `ConnectorReceiptState`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConnectorReceiptState = "pending" | "started" | "committed" | "refused" | "expired" | "unknown";
 ```
 
 ### `ConnectorReceipt`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConnectorReceipt {
   readonly tenantId: string;
   readonly seq: number;
@@ -1050,7 +1501,7 @@ interface ConnectorReceipt {
 
 ### `ConnectorTransition`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConnectorTransition {
   readonly commandId: string;
   readonly payloadHash: string;
@@ -1064,7 +1515,7 @@ interface ConnectorTransition {
 
 ### `ConnectorCompletion`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConnectorCompletion {
   readonly commandId: string;
   readonly payloadHash: string;
@@ -1074,19 +1525,19 @@ interface ConnectorCompletion {
 
 ### `MAX_SEQUENCE_STEP`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 const MAX_SEQUENCE_STEP: number;
 ```
 
 ### `ConnectorSqlDialect`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 type ConnectorSqlDialect = "sqlite" | "postgres";
 ```
 
 ### `ConnectorSqlExecutor`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConnectorSqlExecutor {
   query(sql: string, values?: readonly (string | number | null)[]): Promise<{
     readonly rows: readonly Readonly<Record<string, unknown>>[];
@@ -1096,7 +1547,7 @@ interface ConnectorSqlExecutor {
 
 ### `ConnectorStateStore`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 interface ConnectorStateStore {
   readonly environmentId: string;
   highestCommittedSeq(): Promise<number>;
@@ -1119,7 +1570,7 @@ interface ConnectorStateStore {
 
 ### `connectorStateMigrations`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function connectorStateMigrations(options: {
   readonly dialect: ConnectorSqlDialect;
   readonly tablePrefix?: string;
@@ -1128,7 +1579,7 @@ function connectorStateMigrations(options: {
 
 ### `createMemoryConnectorStateStore`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function createMemoryConnectorStateStore(options: {
   readonly environmentId: string;
 }): ConnectorStateStore;
@@ -1136,7 +1587,7 @@ function createMemoryConnectorStateStore(options: {
 
 ### `createSqlConnectorStateStore`
 
-```ts api="@rolebook/connector"
+```ts api="@rolebook/console-connector"
 function createSqlConnectorStateStore(options: {
   readonly executor: ConnectorSqlExecutor;
   readonly dialect: ConnectorSqlDialect;

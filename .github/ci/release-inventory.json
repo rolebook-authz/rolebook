@@ -73,16 +73,16 @@
 			"latestPublished": "1.2.0"
 		},
 		{
-			"name": "@rolebook/connector-protocol",
-			"directory": "packages/connector-protocol",
+			"name": "@rolebook/console-protocol",
+			"directory": "packages/console-protocol",
 			"intendedVersion": "1.1.0",
-			"latestPublished": "1.1.0"
+			"latestPublished": null
 		},
 		{
-			"name": "@rolebook/connector",
-			"directory": "packages/connector",
+			"name": "@rolebook/console-connector",
+			"directory": "packages/console-connector",
 			"intendedVersion": "1.1.0",
-			"latestPublished": "1.1.0"
+			"latestPublished": null
 		},
 		{
 			"name": "@rolebook/cli",

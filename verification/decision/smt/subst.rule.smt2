@@ -1,0 +1,36 @@
+; Replacing a rule's whole condition (xt, xf) by its fixed value (kt, kf) preserves the decision, from
+; every state, for either effect, and after any later rule (isDeny2, st, sf).
+(set-logic QF_UF)
+(declare-const xt Bool)
+(declare-const xf Bool)
+(declare-const kt Bool)
+(declare-const kf Bool)
+(declare-const st Bool)
+(declare-const sf Bool)
+(declare-const deny Bool)
+(declare-const allow Bool)
+(declare-const isDeny Bool)
+(declare-const isDeny2 Bool)
+; Execution: the decision a state stands for. ALLOWED is 10, EXPLICIT_DENY 01, NOT_GRANTED 00.
+(define-fun out_t ((d Bool) (a Bool)) Bool (and a (not d)))
+(define-fun out_f ((d Bool) (a Bool)) Bool d)
+; Execution: append the rule under test, then the later one.
+(define-fun deny_after ((d Bool) (e Bool) (vt Bool) (vf Bool)) Bool (or d (and e (not vf))))
+(define-fun allow_after ((a Bool) (e Bool) (vt Bool) (vf Bool)) Bool (or a (and (not e) vt)))
+(define-fun d1 ((vt Bool) (vf Bool)) Bool (deny_after deny isDeny vt vf))
+(define-fun a1 ((vt Bool) (vf Bool)) Bool (allow_after allow isDeny vt vf))
+(define-fun d2 ((vt Bool) (vf Bool)) Bool (deny_after (d1 vt vf) isDeny2 st sf))
+(define-fun a2 ((vt Bool) (vf Bool)) Bool (allow_after (a1 vt vf) isDeny2 st sf))
+(assert (not (and xt xf)))
+(assert (not (and kt kf)))
+(assert (not (and st sf)))
+; Fixedness premise: on this arbitrary residual input the subtree returns its fixed value.
+(assert (= xt kt))
+(assert (= xf kf))
+(check-sat)
+(assert (not (and
+  (= (out_t (d1 xt xf) (a1 xt xf)) (out_t (d1 kt kf) (a1 kt kf)))
+  (= (out_f (d1 xt xf) (a1 xt xf)) (out_f (d1 kt kf) (a1 kt kf)))
+  (= (out_t (d2 xt xf) (a2 xt xf)) (out_t (d2 kt kf) (a2 kt kf)))
+  (= (out_f (d2 xt xf) (a2 xt xf)) (out_f (d2 kt kf) (a2 kt kf))))))
+(check-sat)

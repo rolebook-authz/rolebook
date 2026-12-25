@@ -1189,6 +1189,10 @@ describe("init plans", () => {
 			[{ dependencies: { "@rolebook/teams": "^1.0.0" } }, "@rolebook/teams@^1.0.0"],
 			[{ optionalDependencies: { "@rolebook/http": "~1.1.0" } }, "@rolebook/http@~1.1.0"],
 			[{ peerDependencies: { "@rolebook/connector": "1.0.1" } }, "@rolebook/connector@1.0.1"],
+			[
+				{ peerDependencies: { "@rolebook/console-connector": "1.1.0" } },
+				"@rolebook/console-connector@1.1.0",
+			],
 		] as const) {
 			const pinned = await plan({ "package.json": manifest });
 			expect({ pin, sharing: sharing(pinned) }).toEqual({
@@ -1203,6 +1207,7 @@ describe("init plans", () => {
 			{ dependencies: { "@rolebook/better-auth": "^1.2.0" } },
 			{ dependencies: { "@rolebook/teams": "^1.1.0" } },
 			{ peerDependencies: { "@rolebook/connector": "^1.1.0" } },
+			{ peerDependencies: { "@rolebook/console-connector": "^1.2.0" } },
 		]) {
 			expect(sharing(await plan({ "package.json": manifest }))?.range).toBe("^2.0.0");
 		}

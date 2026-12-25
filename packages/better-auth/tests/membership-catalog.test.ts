@@ -310,6 +310,12 @@ function scanInbound(files: readonly string[], read: (file: string) => string) {
 	return { importers: importers.sort(), outsideMembership: outsideMembership.sort(), computed };
 }
 
+/**
+ * The audit reader's index. The plan leaves it out: it only makes reads faster, and adapters from
+ * before it do not create it, so a kit must not require it.
+ */
+const OPTIONAL_INDEX = "_rolebook_audit_time_idx";
+
 describe("public entry reachability", () => {
 	const src = join(import.meta.dir, "..", "src");
 	// The walker maps `.js` to `.ts`; a React module may be `.tsx` on disk.
@@ -991,7 +997,11 @@ describe("PostgreSQL parity with the installed generator", () => {
 			...plan.triggers.map((trigger) => trigger.name),
 		]);
 		const derived = new Set(sql.match(/\b(?:pfa|pfb|ctlx)_[A-Za-z0-9_]+/g) ?? []);
-		const other = [...derived].filter((name) => !planned.has(name)).sort();
+		const unplanned = ["pfa", "pfb"].map((prefix) => `${prefix}${OPTIONAL_INDEX}`);
+		expect(unplanned.every((name) => derived.has(name) && !planned.has(name))).toBe(true);
+		const other = [...derived]
+			.filter((name) => !planned.has(name) && !unplanned.includes(name))
+			.sort();
 		for (const name of other)
 			expect(sql).toMatch(new RegExp(`(?:CONSTRAINT "?${name}"?|FUNCTION "?ctlx"?\\."?${name}"?)`));
 		expect(other).toEqual([
@@ -1082,7 +1092,12 @@ describe("SQLite parity with real migrations applied in memory", () => {
 						.map((row) => `${row.name} ON ${row.tbl_name}`)
 						.sort();
 				expect(pairs("index")).toEqual(
-					plan.indexes.map((index) => `${index.name} ON ${index.table}`).sort(),
+					[
+						...plan.indexes.map((index) => `${index.name} ON ${index.table}`),
+						...plan.relations
+							.filter((relation) => relation.name.endsWith("_rolebook_audit"))
+							.map(({ name }) => `${name.replace("_rolebook_audit", OPTIONAL_INDEX)} ON ${name}`),
+					].sort(),
 				);
 				expect(pairs("trigger")).toEqual(
 					plan.triggers.map((trigger) => `${trigger.name} ON ${trigger.table}`).sort(),

@@ -1,0 +1,128 @@
+{
+	"schema": {
+		"format": "rolebook-fact-schema",
+		"version": 1,
+		"id": "authoring-module",
+		"facts": { "subject.staff": { "types": ["boolean"] } },
+		"resources": {
+			"doc": { "actions": { "read": { "resource.published": { "types": ["boolean"] } } } }
+		}
+	},
+	"conversion": {
+		"module": {
+			"format": "rolebook-module",
+			"version": 1,
+			"conditions": {
+				"staff": { "fact": "subject.staff", "operator": "equals", "value": true }
+			},
+			"permissionSets": { "edit": ["doc:read", "doc:write"] },
+			"policy": {
+				"resources": { "doc": { "actions": ["read", "write"] } },
+				"roles": {
+					"editor": {
+						"scope": "doc",
+						"rules": [
+							{ "effect": "allow", "permission": { "set": "edit" }, "where": { "ref": "staff" } }
+						]
+					}
+				}
+			}
+		},
+		"policy": {
+			"resources": { "doc": { "actions": ["read", "write"] } },
+			"roles": {
+				"editor": {
+					"scope": "doc",
+					"rules": [
+						{
+							"effect": "allow",
+							"permission": "doc:read",
+							"where": { "fact": "subject.staff", "operator": "equals", "value": true }
+						},
+						{
+							"effect": "allow",
+							"permission": "doc:write",
+							"where": { "fact": "subject.staff", "operator": "equals", "value": true }
+						}
+					]
+				}
+			}
+		},
+		"origins": [
+			{
+				"expandedPointer": "/roles/editor/rules/0",
+				"sourcePointer": "/policy/roles/editor/rules/0",
+				"usePointer": "/policy/roles/editor/rules/0"
+			},
+			{
+				"expandedPointer": "/roles/editor/rules/0/permission",
+				"sourcePointer": "/permissionSets/edit/0",
+				"usePointer": "/policy/roles/editor/rules/0/permission"
+			},
+			{
+				"expandedPointer": "/roles/editor/rules/0/where",
+				"sourcePointer": "/conditions/staff",
+				"usePointer": "/policy/roles/editor/rules/0/where"
+			},
+			{
+				"expandedPointer": "/roles/editor/rules/1",
+				"sourcePointer": "/policy/roles/editor/rules/0",
+				"usePointer": "/policy/roles/editor/rules/0"
+			},
+			{
+				"expandedPointer": "/roles/editor/rules/1/permission",
+				"sourcePointer": "/permissionSets/edit/1",
+				"usePointer": "/policy/roles/editor/rules/0/permission"
+			},
+			{
+				"expandedPointer": "/roles/editor/rules/1/where",
+				"sourcePointer": "/conditions/staff",
+				"usePointer": "/policy/roles/editor/rules/0/where"
+			}
+		]
+	},
+	"mapping": {
+		"module": {
+			"format": "rolebook-module",
+			"version": 1,
+			"conditions": {
+				"published": { "fact": "resource.published", "operator": "equals", "value": true },
+				"visible": {
+					"any": [
+						{ "fact": "subject.staff", "operator": "equals", "value": true },
+						{ "ref": "published" }
+					]
+				}
+			},
+			"permissionSets": { "edit": ["doc:read", "doc:write"] },
+			"policy": {
+				"resources": { "doc": { "actions": ["read", "write"] } },
+				"roles": {
+					"editor": {
+						"scope": "doc",
+						"rules": [
+							{ "effect": "allow", "permission": { "set": "edit" }, "where": { "ref": "visible" } }
+						]
+					}
+				}
+			}
+		},
+		"compilerDiagnostics": [
+			{
+				"severity": "error",
+				"code": "UNKNOWN_FACT",
+				"pointer": "/roles/editor/rules/1/where/any/1/fact",
+				"message": "The fact path is not declared in the fact schema."
+			}
+		],
+		"diagnostics": [
+			{
+				"severity": "error",
+				"code": "UNKNOWN_FACT",
+				"pointer": "/conditions/published/fact",
+				"message": "The fact path is not declared in the fact schema.",
+				"usePointer": "/conditions/visible/any/1"
+			}
+		]
+	}
+}

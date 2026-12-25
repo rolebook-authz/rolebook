@@ -13,6 +13,76 @@ import {
 import { definePolicy } from "../src/index";
 import { effectiveFacts } from "../src/internal/authoring-introspector";
 
+// Handwritten on purpose: never derive these from the introspector's output or its source list.
+const VALUE_OPERATORS = [
+	"equals",
+	"notEquals",
+	"oneOf",
+	"noneOf",
+	"contains",
+	"containsAll",
+	"sizeEquals",
+	"startsWith",
+	"endsWith",
+	"lessThan",
+	"lessThanOrEqual",
+	"greaterThan",
+	"greaterThanOrEqual",
+];
+const OPERATORS = ["exists", ...VALUE_OPERATORS];
+
+const ANY_KIND = ["string", "number", "boolean", "null", "object", "array"];
+
+/** `[operator, literal kinds, conditional kinds]`, in order; an operator not listed is not offered. */
+type ExpectedOption = readonly [string, readonly string[], readonly string[]];
+const EQUALITY: readonly ExpectedOption[] = [
+	["exists", [], []],
+	["equals", ANY_KIND, []],
+	["notEquals", ANY_KIND, []],
+	["oneOf", ["array"], []],
+	["noneOf", ["array"], []],
+];
+const EXPECTED_OPTIONS: Readonly<Record<string, readonly ExpectedOption[]>> = {
+	"subject.level": [
+		...EQUALITY,
+		["lessThan", ["number"], []],
+		["lessThanOrEqual", ["number"], []],
+		["greaterThan", ["number"], []],
+		["greaterThanOrEqual", ["number"], []],
+	],
+	"resource.title": [
+		...EQUALITY,
+		["contains", ["string"], []],
+		["sizeEquals", ["number"], []],
+		["startsWith", ["string"], []],
+		["endsWith", ["string"], []],
+		["lessThan", ["string"], []],
+		["lessThanOrEqual", ["string"], []],
+		["greaterThan", ["string"], []],
+		["greaterThanOrEqual", ["string"], []],
+	],
+	"subject.tags": [
+		...EQUALITY,
+		["contains", ANY_KIND, []],
+		["containsAll", ["array"], []],
+		["sizeEquals", ["number"], []],
+	],
+	"resource.meta": EQUALITY,
+	"resource.flag": EQUALITY,
+	"context.anything": [
+		...EQUALITY,
+		["contains", [], ANY_KIND],
+		["containsAll", [], ["array"]],
+		["sizeEquals", [], ["number"]],
+		["startsWith", [], ["string"]],
+		["endsWith", [], ["string"]],
+		["lessThan", [], ["string", "number"]],
+		["lessThanOrEqual", [], ["string", "number"]],
+		["greaterThan", [], ["string", "number"]],
+		["greaterThanOrEqual", [], ["string", "number"]],
+	],
+};
+
 const schema = defineFactSchema({
 	format: "rolebook-fact-schema",
 	version: 1,
@@ -207,7 +277,46 @@ describe("introspectAuthoring", () => {
 		expect(identity.endsWith?.literalKinds).toEqual(["string"]);
 	});
 
-	test("every offered operator and literal kind matches analyzePolicy's verdict", () => {
+	test("offers every operator in presentation order", () => {
+		const view = introspectAuthoring(policy, schema);
+		const operators = factOf(view, "context.anything").operators.map((option) => option.operator);
+		expect(operators as string[]).toEqual(OPERATORS);
+	});
+
+	test("offers no operator twice", () => {
+		const view = introspectAuthoring(policy, schema);
+		for (const fact of view.resources[0]?.facts ?? []) {
+			const operators = fact.operators.map((option) => option.operator);
+			const repeated = operators.filter((name, index) => operators.indexOf(name) !== index);
+			expect([fact.path, repeated]).toEqual([fact.path, []]);
+		}
+	});
+
+	test("offers each fact type exactly its operators and literal kinds", () => {
+		const view = introspectAuthoring(policy, schema);
+		for (const [path, expected] of Object.entries(EXPECTED_OPTIONS))
+			expect([path, factOf(view, path).operators as readonly unknown[]]).toEqual([
+				path,
+				expected.map(([operator, literalKinds, conditionalKinds]) => ({
+					operator,
+					operand: operator === "exists" ? "none" : "value",
+					literalKinds,
+					conditionalKinds,
+				})),
+			]);
+	});
+
+	test("offers both inclusive comparisons on numbers and strings", () => {
+		const view = introspectAuthoring(policy, schema);
+		for (const operator of ["lessThanOrEqual", "greaterThanOrEqual"]) {
+			expect(byOperator(factOf(view, "subject.level"))[operator]?.literalKinds).toEqual(["number"]);
+			expect(byOperator(factOf(view, "resource.title"))[operator]?.literalKinds).toEqual([
+				"string",
+			]);
+		}
+	});
+
+	test("every operator and literal kind matches analyzePolicy's verdict", () => {
 		const literals: Record<string, unknown> = {
 			string: "x",
 			number: 1,
@@ -219,8 +328,7 @@ describe("introspectAuthoring", () => {
 		const view = introspectAuthoring(policy, schema);
 		for (const fact of view.resources[0]?.facts ?? []) {
 			const offered = byOperator(fact);
-			for (const operator of Object.keys(byOperator(factOf(view, "context.anything")))) {
-				if (operator === "exists") continue;
+			for (const operator of VALUE_OPERATORS) {
 				for (const [kind, value] of Object.entries(literals)) {
 					const analysis = analyzePolicy(
 						{
