@@ -182,8 +182,15 @@ Maintain one unique row per tenant and change its non-null boolean atomically
 with coverage. A stale flag cannot establish freshness. Missing or false readiness
 fails even an empty or denied list. A wrong actor type or noncanonical actor ID
 also fails. See [relationship registration](/docs/api/query-postgres#relationshipfact)
-for endpoint checks, including validation costs for text IDs. A tenant and endpoint
-index can speed lookups. Each observed boolean doubles the domain class product.
+for endpoint checks, including validation costs for text IDs. Each observed boolean
+doubles the domain class product.
+
+Create two indexes on the relationship table: `(tenant, person, doc)` and
+`(tenant, doc, person)`. When every class that grants access needs the relationship, as
+here, a database mode list can start from the person's own rows through the first index
+instead of reading every document of the tenant. PostgreSQL chooses the plan from its
+statistics, so run `ANALYZE` after a bulk import of relationships. A rule that also grants
+access without the relationship still reads the tenant's documents.
 
 ## Read a current role
 
