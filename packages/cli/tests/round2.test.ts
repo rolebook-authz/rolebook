@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { link } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createExclusive } from "../src/commands/init.js";
 import { resolveServerConfig } from "../src/config.js";
@@ -419,10 +420,7 @@ describe("init writes", () => {
 		expect(readFileSync(join(dir, ".policy.ts.fixed.tmp"), "utf8")).toBe("not ours");
 	});
 
-	const caseInsensitive = (() => {
-		const dir = project({ Probe: "" });
-		return existsSync(join(dir, "probe"));
-	})();
+	const caseInsensitive = existsSync(tmpdir().toUpperCase());
 	// Runs only on a case-insensitive file system, such as the macOS default; Linux CI skips it.
 	test.skipIf(!caseInsensitive)(
 		"a Src directory on a case-insensitive file system (macOS) is used, not refused",
