@@ -11,7 +11,7 @@ description: "@rolebook/ai: check, approve and redact the tool calls of an AI ag
 - **commits edits only while access still holds**, through an
   [agent run](/docs/sharing/agent-runs) that checks again inside the database transaction.
 
-It works with tools of the Vercel AI SDK 6 and 7, with tools from an `@ai-sdk/mcp` client, and with
+It works with tools of the Vercel AI SDK 6 (6.0.202 or later) and 7 (7.0.82 or later), with tools from an `@ai-sdk/mcp` client, and with
 the handlers of your own MCP server. It keeps the AI SDK's own approval prompt. It adds no
 permissions: it only applies the policy, [guardrails](/docs/guardrails) and runs that you configure.
 
@@ -20,7 +20,7 @@ permissions: it only applies the policy, [guardrails](/docs/guardrails) and runs
 </InstallNote>
 
 Its peers are `@rolebook/core`, `@rolebook/guardrails`, `@rolebook/sharing` 2.1.0 or later and `ai`
-6 or 7. The declarations refer to all four. Only `@rolebook/core` is loaded when your program runs.
+`^6.0.202 || ^7.0.82`. The declarations refer to all four. Only `@rolebook/core` is loaded when your program runs.
 If you compile with `skipLibCheck: false`, also install `@types/json-schema`, which the declarations
 of the AI SDK need.
 
@@ -37,7 +37,13 @@ import {
   type BindInput,
   type Subject,
 } from "@rolebook/core";
-import { streamText, tool, type LanguageModel, type ModelMessage } from "ai";
+import {
+  convertToModelMessages,
+  streamText,
+  tool,
+  type LanguageModel,
+  type UIMessage,
+} from "ai";
 import { z } from "zod";
 
 interface Customer {
@@ -70,7 +76,7 @@ const readCustomer = tool({
   execute: ({ id }) => findCustomer(user.tenantId, id),
 });
 
-export function answer(messages: ModelMessage[]) {
+export async function answer(messages: UIMessage[]) {
   const tools = guardTools(
     { readCustomer },
     {
@@ -89,7 +95,13 @@ export function answer(messages: ModelMessage[]) {
       onInternalError: (error) => console.error(error),
     },
   );
-  return streamText({ model, messages, tools, toolApproval: guardedToolApproval(tools) });
+  return streamText({
+    model,
+    // With `tools`, results in earlier messages are redacted again.
+    messages: await convertToModelMessages(messages, { tools }),
+    tools,
+    toolApproval: guardedToolApproval(tools),
+  });
 }
 ```
 
@@ -144,6 +156,14 @@ new one. When the request has been approved, answer the AI SDK's prompt with `ap
 run the model again. That answer alone opens nothing: without the approver's grant, the call fails
 with `APPROVAL_REQUIRED`.
 
+The approval stays valid until it expires, after the guardrail's `grantTtlSeconds`. Until then, a tool with its
+own `execute` can run again for the same call. Use an [edit binding](#edits-that-commit-only-with-current-access)
+for writes: it commits at most once for each call. If the approval expires while a tool runs, the fields that
+needed it are removed from the result.
+
+A guardrail that only notifies does not hold a call. The tool runs, and `@rolebook/ai` does not call you
+to send the notification. If you need one, send it from your own code.
+
 Two calls for the same operation cannot wait at once. The second one is denied until the first
 request is answered, cancelled or expired.
 
@@ -185,15 +205,22 @@ a denied field is removed, and so is any field that you did not list.
 | Your tool returns | Set |
 | --- | --- |
 | One record | `output: { permission, fields }` |
-| A list of records | Also `each`, which loads the trusted resource of one record. Every record is checked on its own. |
+| A list of records | Also `each`, which loads the trusted resource of one record. Every record is checked on its own, and one with no allowed field is left out. |
 | A record inside a wrapper | Also `from`, which takes the record out. |
 | No record data | `output: "unrestricted"`. The result is passed on unchanged. |
 
 - **`toModelOutput` is replaced.** Your own version could still hold the raw record. The model gets
   the redacted record as JSON.
-- **Old results are redacted again.** When earlier messages are converted for the model, their tool
-  results are checked with the access the user has now.
+- **Old results are redacted again only if you convert them with the guarded tools.** Call
+  `convertToModelMessages(messages, { tools })`, and each earlier result is checked with the access the
+  user has now. Two paths skip this check: `convertToModelMessages(messages)` without `{ tools }`, and a stored
+  `ModelMessage[]` that you pass straight to `generateText` or `streamText`. The model then sees old
+  results as they are in the messages. Store UI messages and convert them for each request.
+- **A result that cannot be checked is withheld.** If access or the session is gone after the tool ran,
+  the model reads "The tool ran, but its result cannot be shown."
 - **`outputSchema` is dropped** from redacted tools, because the result may lack required fields.
+- **`each` reads redacted records too.** Include the field that identifies a record in `fields`, and let
+  everyone who may see the record read it. Otherwise the list cannot be shown to the model.
 - **Only the last part of a streamed tool result is returned.**
 - **Errors are replaced.** The AI SDK sends error messages to the model, and yours could quote a
   record. The model sees a fixed sentence. `onInternalError` receives the original error.
@@ -278,8 +305,9 @@ export const tools = guardTools(
 `createToolSession()` throws `INVALID_CONTEXT` when the run belongs to another user, tenant or
 audience. Take `owner` from the record that your server saved when it started the run.
 
-`edit` is called once for a tool call. The change it returns, with the version it was read at, is
-saved. That saved change is what the approver sees and what is committed. If the document changes
+`edit` must have no side effects. When no prompt is shown, the check before the call and the call itself may
+both run it. Once an approval prompt is shown or the commit begins, the change it returned is saved, with
+the version it was read at, and `edit` is not called again. That saved change is what the approver sees and what is committed. If the document changes
 in the meantime, the edit fails and does not overwrite the newer version.
 
 ### When access is revoked during an approval
@@ -451,6 +479,13 @@ export const handlers = guardMcpHandlers(
 );
 ```
 
+If you register the handlers with `@modelcontextprotocol/sdk`:
+
+- **Give a tool without parameters `inputSchema: {}`.** Without an input schema, the SDK calls the handler with
+  only the request data, which the guard would take for the arguments.
+- **Mark every field that can be removed as optional in `outputSchema`, or leave the schema out.** The SDK
+  checks the redacted result against it, and turns a result that lacks a required field into a `-32602` error.
+
 A refusal is returned as a result with `isError: true`. A list is returned as `{ items: [...] }`.
 MCP has no approval prompt, so `confirm` throws `TypeError`. A call that a guardrail holds fails with "needs an
 approval", and works when the client repeats it after the approval.
@@ -465,16 +500,16 @@ A guarded tool throws only [`ToolGuardError`](#toolguarderror). Its message is s
 
 | Code | Meaning |
 | --- | --- |
-| `INVALID_CONTEXT` | The session is missing or was not made by `createToolSession()`, or an edit has no run or no call ID. |
+| `INVALID_CONTEXT` | The session is missing or was not made by `createToolSession()`, or an edit has no run or no call ID. An empty ID counts as none. |
 | `INVALID_INPUT` | The input is not plain JSON, or the change is malformed. |
 | `REFUSED` | The user, the run or a guardrail does not allow this. |
-| `APPROVAL_REQUIRED` | An approval is needed and has not been given. |
+| `APPROVAL_REQUIRED` | An approval is needed, and has not been given or has expired. |
 | `APPROVAL_MISMATCH` | The approval or the saved change belongs to a different call. |
 | `APPROVAL_CONFLICT` | Another call for the same operation is already waiting. |
 | `CONFLICT` | The run settled this call with a different change, or refused it in `recordBinding`. |
 | `NOT_COMMITTED` | The change was not saved and this call can never save it. |
 | `OUTCOME_UNKNOWN` | The change may have been saved. |
-| `UNAVAILABLE` | Access could not be checked. The tool did not run. |
+| `UNAVAILABLE` | Access or the status of an edit could not be checked. A tool with its own `execute` did not run. An edit may have been saved by an earlier attempt, so repeat it with the same call ID. |
 | `TOOL_FAILED` | Your tool threw, or its result could not be redacted. |
 
 ## API reference
@@ -508,7 +543,7 @@ interface ToolGuardOptions {
 }
 ```
 
-Options shared by `guardTools()` and `guardMcpHandlers()`. Without `approvals`, a call that a guardrail holds is refused. `invocations` is required when a binding has `edit`.
+Options shared by `guardTools()` and `guardMcpHandlers()`. Without `approvals`, a call that a guardrail holds is refused. If you set `guardrails` and it is `null`, or its function returns nothing, every call fails with `UNAVAILABLE`. `invocations` is required when a binding has `edit`.
 
 ### `GuardedTools`
 
@@ -571,7 +606,7 @@ interface ToolOutputRule {
 }
 ```
 
-See [Hide fields from the model](#hide-fields-from-the-model). `each` also receives records that are already redacted, so read only fields that identify the record.
+See [Hide fields from the model](#hide-fields-from-the-model). `each` also receives records that are already redacted, so read only fields that identify the record. A record without a resource, or with no allowed field, is left out.
 
 ### `RedactedOutput`
 
@@ -598,7 +633,7 @@ interface ToolEditBinding<Input = any> extends ToolBindingBase<Input> {
 }
 ```
 
-For a tool that Rolebook [commits](#edits-that-commit-only-with-current-access).
+For a tool that Rolebook [commits](#edits-that-commit-only-with-current-access). `edit` must have no side effects, because it may run more than once before the change is saved.
 
 ### `ToolEditResult`
 
@@ -636,7 +671,7 @@ type ToolGuardApproval = {
 function createToolSession<Receipt = unknown>(input: ToolSessionInput<Receipt>): ToolSession<Receipt>;
 ```
 
-Marks authenticated server facts as the authority of a tool call. Throws `INVALID_CONTEXT` for a malformed session, or for a run of another user, tenant or audience.
+Marks authenticated server facts as the authority of a tool call. Throws `INVALID_CONTEXT` for a malformed session, or for a run that has no ID or belongs to another user, tenant or audience.
 
 ### `ToolSessionInput`
 

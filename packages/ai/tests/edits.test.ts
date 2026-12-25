@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createApprovals, createGuardrails, createMemoryApprovalStore } from "@rolebook/guardrails";
 import type { RunUpdateResult } from "@rolebook/sharing/agent-runs";
 import { tool } from "ai";
 import { z } from "zod";
@@ -6,10 +7,11 @@ import {
 	createMemoryInvocationStore,
 	guardedToolApproval,
 	guardTools,
+	type ToolGuardOptions,
 	type ToolInvocationStore,
 } from "../src/index.js";
 import { answer, ask, sdks } from "./sdk.js";
-import { authorizer, documentOf, documentRef, scriptedRun, sessionOf } from "./support.js";
+import { authorizer, documentOf, documentRef, manager, scriptedRun, sessionOf } from "./support.js";
 
 type Answer = RunUpdateResult<{ receiptId: string }>;
 const handle = "handle" as never;
@@ -32,6 +34,7 @@ function setup({
 	target = undefined as string | undefined,
 	confirm = false,
 	withRun = true,
+	options = {} as Partial<ToolGuardOptions>,
 } = {}) {
 	const scripted = scriptedRun(answers, recovery);
 	const access = { held: true };
@@ -48,6 +51,7 @@ function setup({
 				}),
 			invocations: store,
 			onInternalError: (error) => errors.push(error),
+			...options,
 			bindings: {
 				rename: {
 					permission: "document:edit",
@@ -96,6 +100,99 @@ describe("a guarded edit", () => {
 		await expect(setup().run("New", { toolCallId: undefined })).rejects.toEqual(
 			code("INVALID_CONTEXT"),
 		);
+	});
+
+	test("an empty call ID or missing call options never reach the run", async () => {
+		const { run, tools, updates } = setup({ answers: [committed] });
+		await expect(run("New", { toolCallId: "" })).rejects.toEqual(code("INVALID_CONTEXT"));
+		for (const missing of [undefined, null])
+			await expect(tools.rename.execute({ title: "New" }, missing)).rejects.toEqual(
+				code("INVALID_CONTEXT"),
+			);
+		const decide = guardedToolApproval(tools);
+		expect(
+			await decide({
+				toolCall: { toolName: "rename", toolCallId: "", input: { title: "New" } },
+				messages: [],
+			}),
+		).toMatchObject({ type: "denied" });
+		expect(updates).toEqual([]);
+	});
+
+	test("an unavailable store does not claim that nothing ran", async () => {
+		const memory = createMemoryInvocationStore();
+		let down = false;
+		const store: ToolInvocationStore = {
+			...memory,
+			async load(at) {
+				if (down) throw new Error("connection refused");
+				return memory.load(at);
+			},
+		};
+		const { run, updates } = setup({ answers: [committed], store });
+		await run();
+		down = true;
+		const error = await run().catch((value: Error) => value);
+		expect(error).toEqual(code("UNAVAILABLE"));
+		expect(error.message).toBe("Access or edit status could not be checked.");
+		expect(updates).toHaveLength(1);
+	});
+
+	test("a failed write whose approval is then gone was not committed", async () => {
+		const guardrails = createGuardrails({
+			format: "rolebook.guardrails/1",
+			policies: [
+				{
+					id: "edits",
+					name: "Edits",
+					status: "enforced",
+					when: [{ field: "permission", operator: "isAnyOf", values: ["document:edit"] }],
+					effect: {
+						type: "requireApproval",
+						approvers: [manager],
+						requestTtlSeconds: 60,
+						grantTtlSeconds: 60,
+					},
+				},
+			],
+		});
+		const store = createMemoryApprovalStore();
+		const queue = createApprovals({ store, guardrails, tenant: "acme" });
+		let withdrawn = false;
+		const approvals = () => ({
+			...queue,
+			grantsFor: async (subject: Parameters<typeof queue.grantsFor>[0]) =>
+				withdrawn ? [] : queue.grantsFor(subject),
+		});
+		const recovery = { status: "unavailable" };
+		const { run, tools, updates, recoveries } = setup({
+			answers: [failed("UNAVAILABLE", handle), failed("UNAVAILABLE", handle)],
+			recovery,
+			options: { guardrails, approvals },
+		});
+		const toolCall = { toolName: "rename", toolCallId: "c1", input: { title: "New" } };
+		await guardedToolApproval(tools)({ toolCall, messages: [] });
+		const [request] = await queue.list();
+		await queue.approve({ requestId: request?.id ?? "", actor: { subject: manager } });
+		await expect(run()).rejects.toEqual(code("OUTCOME_UNKNOWN"));
+		withdrawn = true;
+		recovery.status = "void";
+		// Another approval could not help: the attempt is void, so this call can never commit.
+		await expect(run()).rejects.toEqual(code("NOT_COMMITTED"));
+		expect(updates).toHaveLength(2);
+		expect(recoveries).toHaveLength(2);
+	});
+
+	test("a void attempt after access is lost stays a refusal", async () => {
+		const recovery = { status: "unavailable" };
+		const { run, access } = setup({
+			answers: [failed("UNAVAILABLE", handle), failed("UNAVAILABLE", handle)],
+			recovery,
+		});
+		await expect(run()).rejects.toEqual(code("OUTCOME_UNKNOWN"));
+		access.held = false;
+		recovery.status = "void";
+		await expect(run()).rejects.toEqual(code("REFUSED"));
 	});
 
 	test("does not start an edit for an aborted request", async () => {

@@ -11,12 +11,7 @@ import type { RedactedOutput, RedactedRecord, ToolOutputRule } from "./types.js"
 
 export type Check = (request: CheckRequest) => AuthorizationDecision;
 
-function redact(
-	check: Check,
-	rule: ToolOutputRule,
-	resource: TrustedResource,
-	record: unknown,
-): RedactedRecord {
+function redact(check: Check, rule: ToolOutputRule, resource: TrustedResource, record: unknown) {
 	const result = projectAllowedFields({ check } as BoundAuthorizer, {
 		permission: rule.permission,
 		resource,
@@ -24,7 +19,7 @@ function redact(
 		record: record as object,
 	});
 	if (!result.valid) throw new Error(`The tool output could not be redacted: ${result.reason}`);
-	return result.projected;
+	return result;
 }
 
 /**
@@ -39,12 +34,15 @@ export async function redactOutput(
 	target: () => Promise<TrustedResource>,
 ): Promise<RedactedOutput> {
 	if (output === null || output === undefined) return null;
-	if (!rule.each) return redact(check, rule, await target(), output);
+	if (!rule.each) return redact(check, rule, await target(), output).projected;
 	if (!Array.isArray(output)) throw new Error("A tool output with `each` must be an array");
 	const records: RedactedRecord[] = [];
 	for (const record of output) {
 		const resource = await rule.each(record, session);
-		if (resource) records.push(redact(check, rule, resource, record));
+		if (!resource) continue;
+		const { allowed, projected } = redact(check, rule, resource, record);
+		// Even an empty entry would show that the record exists.
+		if (allowed.length > 0) records.push(projected);
 	}
 	return Object.freeze(records);
 }

@@ -36,22 +36,27 @@ export function sameRef(left: ResourceRef, right: ResourceRef): boolean {
 	return left.type === right.type && left.id === right.id;
 }
 
-const text = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+export const text = (value: unknown): value is string =>
+	typeof value === "string" && value.length > 0;
 
 /**
  * Marks authenticated server facts as the authority of a tool call. Throws `INVALID_CONTEXT` when
- * the run belongs to another user, tenant or audience. Never build one from tool input, messages
- * or another value a client or model can set.
+ * the run has no ID or belongs to another user, tenant or audience. Never build one from tool
+ * input, messages or another value a client or model can set.
  */
 export function createToolSession<Receipt = unknown>(
 	input: ToolSessionInput<Receipt>,
 ): ToolSession<Receipt> {
-	const { tenantId, subject, principals, assignments, context, run } = input;
+	const { tenantId, subject, principals, assignments, context, run } =
+		input ?? ({} as Partial<ToolSessionInput<Receipt>>);
 	if (!text(tenantId) || !text(subject?.type) || !text(subject.id) || !Array.isArray(assignments))
 		throw new ToolGuardError("INVALID_CONTEXT");
-	if (run) {
-		const verified = run.bound.run;
+	if (run !== undefined) {
+		const verified = run?.bound?.run;
 		if (
+			!verified ||
+			!run.owner ||
+			!text(verified.runId) ||
 			!text(run.audience) ||
 			verified.tenantId !== tenantId ||
 			verified.audience !== run.audience ||

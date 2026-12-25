@@ -141,7 +141,7 @@
 		{
 			"name": "@rolebook/ai",
 			"directory": "packages/ai",
-			"intendedVersion": "0.0.0",
+			"intendedVersion": "1.0.0",
 			"latestPublished": null
 		},
 		{

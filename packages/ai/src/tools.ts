@@ -1,7 +1,7 @@
 /* oxlint-disable typescript/no-explicit-any -- inference matches a tool of any input and output */
 import type { Tool, ToolSet } from "ai";
 import { assertBindings, createEngine, type Call, type Engine, type Target } from "./engine.js";
-import { ToolGuardError } from "./errors.js";
+import { RESULT_WITHHELD, ToolGuardError } from "./errors.js";
 import type {
 	RedactedOutput,
 	ToolBinding,
@@ -56,12 +56,15 @@ interface SdkCall {
 	readonly messages?: unknown;
 	readonly abortSignal?: AbortSignal;
 }
-const callOf = (toolName: string, options: SdkCall): Call => ({
-	toolName,
-	...(options.toolCallId === undefined ? {} : { toolCallId: options.toolCallId }),
-	...(options.messages === undefined ? {} : { messages: options.messages }),
-	...(options.abortSignal === undefined ? {} : { abortSignal: options.abortSignal }),
-});
+const callOf = (toolName: string, options: SdkCall | undefined): Call => {
+	const { toolCallId, messages, abortSignal } = options ?? {};
+	return {
+		toolName,
+		...(toolCallId === undefined ? {} : { toolCallId }),
+		...(messages === undefined ? {} : { messages }),
+		...(abortSignal === undefined ? {} : { abortSignal }),
+	};
+};
 
 /**
  * Wraps the tools of one request, for AI SDK 6 and 7 and for `@ai-sdk/mcp` clients. Every tool
@@ -72,16 +75,24 @@ export function guardTools<const TOOLS extends ToolSet, const BINDINGS extends T
 	options: GuardToolsOptions<TOOLS, BINDINGS>,
 ): GuardedTools<TOOLS, BINDINGS> {
 	const names = Object.keys(tools);
-	const bindings: Record<string, ToolBinding> = { ...options.bindings };
+	// Without a prototype, a tool may have any name, such as "__proto__".
+	const bindings: Record<string, ToolBinding> = Object.assign(
+		Object.create(null),
+		options.bindings,
+	);
 	assertBindings(names, bindings, options);
 	const engine = createEngine(options, bindings);
 	const targets: Record<string, (extra: object) => Target> = Object.create(null);
-	const result: Record<string, ToolRecord> = {};
+	const result: Record<string, ToolRecord> = Object.create(null);
 	for (const name of names) {
 		const source = tools[name] as unknown as ToolRecord;
 		const binding = bindings[name] as ToolBinding;
 		const { execute, needsApproval, toModelOutput, outputSchema: _schema, ...rest } = source;
-		if (source.isProviderExecuted === true)
+		// AI SDK 7 marks these tools. In AI SDK 6 they are provider tools without an `execute`.
+		if (
+			source.isProviderExecuted === true ||
+			(source.type === "provider" && (execute === undefined || binding.edit !== undefined))
+		)
 			throw new TypeError(`Tool "${name}" runs at the model provider, where no check can stop it`);
 		if (binding.edit ? execute !== undefined : typeof execute !== "function")
 			throw new TypeError(
@@ -104,10 +115,11 @@ export function guardTools<const TOOLS extends ToolSet, const BINDINGS extends T
 			...rest,
 			// A redacted result no longer matches the tool's own output schema.
 			...(unrestricted && _schema !== undefined ? { outputSchema: _schema } : {}),
-			needsApproval: async (input: unknown, sdk: SdkCall) =>
-				(await engine.approval(callOf(name, sdk), input, target(sdk))).type === "user-approval",
-			execute: (input: unknown, sdk: SdkCall) =>
-				engine.execute(callOf(name, sdk), input, target(sdk)),
+			needsApproval: async (input: unknown, sdk?: SdkCall) =>
+				(await engine.approval(callOf(name, sdk), input, target(sdk ?? {}))).type ===
+				"user-approval",
+			execute: (input: unknown, sdk?: SdkCall) =>
+				engine.execute(callOf(name, sdk), input, target(sdk ?? {})),
 			...(unrestricted
 				? toModelOutput === undefined
 					? {}
@@ -123,8 +135,10 @@ export function guardTools<const TOOLS extends ToolSet, const BINDINGS extends T
 const EDIT_STATUS = new Set<unknown>(["committed", "replayed", "recovered"]);
 
 /**
- * Replaces the tool's own `toModelOutput`, which could close over the raw record. Old results in
- * the message history come from the client, so they are redacted again with current access.
+ * Replaces the tool's own `toModelOutput`, which could close over the raw record. The SDK calls
+ * it for each new result, and for old ones only in `convertToModelMessages(messages, { tools })`.
+ * Those come from the client, so they are redacted again with current access. A stored
+ * `ModelMessage[]`, or a conversion without `tools`, never gets here and keeps its old results.
  */
 function modelOutput(engine: Engine, toolName: string, binding: ToolBinding) {
 	return async (value: { toolCallId: string; input: unknown; output: unknown }) => {
@@ -138,8 +152,9 @@ function modelOutput(engine: Engine, toolName: string, binding: ToolBinding) {
 			const call = { toolName, toolCallId: value.toolCallId };
 			const redacted = await engine.redactForModel(call, value.input, value.output);
 			return { type: "json", value: JSON.parse(JSON.stringify(redacted)) };
-		} catch (error) {
-			return { type: "error-text", value: (error as ToolGuardError).message };
+		} catch {
+			// The tool already ran, so the text of a refused call would be wrong here.
+			return { type: "error-text", value: RESULT_WITHHELD };
 		}
 	};
 }
@@ -168,7 +183,8 @@ export function guardedToolApproval(
 		const { toolName, toolCallId, input } = toolCall;
 		const target = guarded.targets[toolName];
 		if (!target) return { type: "denied", reason: new ToolGuardError("REFUSED").message };
-		const context = (toolsContext as Record<string, unknown> | undefined)?.[toolName];
+		const contexts = (toolsContext ?? {}) as Record<string, unknown>;
+		const context = Object.hasOwn(contexts, toolName) ? contexts[toolName] : undefined;
 		const extra = { toolCallId, messages, context };
 		return guarded.engine.approval({ toolName, toolCallId, messages }, input, target(extra));
 	};

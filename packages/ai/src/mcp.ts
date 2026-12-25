@@ -46,11 +46,16 @@ export function guardMcpHandlers<Extra = any>(
 	handlers: Readonly<Record<string, McpToolHandler<Extra>>>,
 	options: GuardMcpHandlersOptions<Extra>,
 ): Record<string, (args: unknown, extra: Extra) => Promise<any>> {
-	const bindings = { ...options.bindings };
+	// Without a prototype, a tool may have any name, such as "__proto__".
+	const bindings: Record<string, ToolBinding> = Object.assign(
+		Object.create(null),
+		options.bindings,
+	);
 	const edits = Object.keys(bindings).filter((name) => bindings[name]?.edit !== undefined);
 	assertBindings([...new Set([...Object.keys(handlers), ...edits])], bindings, options);
 	const engine = createEngine(options, bindings);
-	const guarded: Record<string, (args: unknown, extra: Extra) => Promise<any>> = {};
+	const guarded: Record<string, (args: unknown, extra: Extra) => Promise<any>> =
+		Object.create(null);
 	for (const [toolName, source] of Object.entries(bindings)) {
 		const handler = Object.hasOwn(handlers, toolName) ? handlers[toolName] : undefined;
 		if (source.edit && handler)

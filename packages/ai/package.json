@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/ai",
-	"version": "0.0.0",
+	"version": "1.0.0",
 	"description": "Check, approve and redact AI tool calls with Rolebook. Guards Vercel AI SDK and MCP tools, and commits agent edits only while access still holds.",
 	"keywords": [
 		"rolebook",
@@ -35,7 +35,7 @@
 		"@rolebook/core": "^1.0.0",
 		"@rolebook/guardrails": "^1.0.0",
 		"@rolebook/sharing": "^2.1.0",
-		"ai": ">=6.0.0 <8"
+		"ai": "^6.0.202 || ^7.0.82"
 	},
 	"devDependencies": {
 		"@ai-sdk/mcp": "2.0.122",

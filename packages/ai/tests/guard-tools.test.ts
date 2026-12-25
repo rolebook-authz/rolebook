@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { trustedResource } from "@rolebook/core";
 import { createApprovals, createGuardrails, createMemoryApprovalStore } from "@rolebook/guardrails";
 import { convertToModelMessages, tool } from "ai";
 import { z } from "zod";
 import {
+	createMemoryInvocationStore,
 	createToolSession,
 	guardedToolApproval,
 	guardTools,
@@ -14,6 +16,7 @@ import {
 	alice,
 	authorizer,
 	documentOf,
+	documentRef,
 	manager,
 	records,
 	roleOn,
@@ -118,9 +121,30 @@ describe("a guarded read", () => {
 				},
 			},
 		});
-		// `d2` holds no allowed field, so nothing of it remains.
-		expect(await run(tools, "read", { id: "d1" })).toEqual([{ id: "d1", title: "Plan" }, {}]);
+		// `d2` holds no allowed field, so not even an empty entry shows that it exists.
+		expect(await run(tools, "read", { id: "d1" })).toEqual([{ id: "d1", title: "Plan" }]);
 	});
+
+	for (const [name, sdk] of sdks)
+		test(`${name}: the model sees a list without a trace of the other records`, async () => {
+			const { tools, errors } = setup({
+				source: { execute: async () => [records.d2, records.d1, records.d2] },
+				binding: {
+					output: {
+						...readRule,
+						each: ({ id }: any) => {
+							if (typeof id !== "string") throw new Error("A record without an ID");
+							return documentOf(id);
+						},
+					},
+				},
+			});
+			const call = { toolName: "read", toolCallId: "c1", input: { id: "d1" } };
+			const turn = await sdk({ tools, messages: ask(), call });
+			expect(turn.prompt).toContain('"value":[{"id":"d1","title":"Plan"}]');
+			expect(turn.prompt).not.toContain("d2");
+			expect(errors).toEqual([]);
+		});
 
 	test("hides the reason a tool failed and an output it cannot redact", async () => {
 		const failing = [
@@ -166,9 +190,33 @@ describe("a guarded read", () => {
 		expect(shown).not.toContain("900");
 		access.ids = [];
 		const withheld = JSON.stringify(await convertToModelMessages(history, { tools }));
-		expect(withheld).toContain("This tool call is not allowed.");
+		expect(withheld).toContain("The tool ran, but its result cannot be shown.");
 		expect(withheld).not.toContain("Plan");
+		// Without `tools` the SDK cannot call the guard, so the caller must pass them.
+		expect(JSON.stringify(await convertToModelMessages(history))).toContain("900");
 	});
+
+	for (const [name, sdk] of sdks)
+		test(`${name}: a result that can no longer be checked is not called a refused call`, async () => {
+			let ran = false;
+			const { tools } = setup({
+				session: () => {
+					if (ran) throw new Error("database down");
+					return sessionOf();
+				},
+				source: {
+					execute: async () => {
+						ran = true;
+						return records.d1;
+					},
+				},
+			});
+			const call = { toolName: "read", toolCallId: "c1", input: { id: "d1" } };
+			const { prompt } = await sdk({ tools, messages: ask(), call });
+			expect(prompt).toContain("The tool ran, but its result cannot be shown.");
+			for (const wrong of ["did not run", "is not allowed", "Plan"])
+				expect(prompt).not.toContain(wrong);
+		});
 
 	test("an unrestricted tool keeps its own output, schema and model output", async () => {
 		const binding = { permission: "document:ping", output: "unrestricted" };
@@ -207,9 +255,143 @@ describe("failing closed", () => {
 			{ run: { ...valid, audience: "web" } },
 			{ run: { ...valid, audience: "" } },
 			{ run: { owner: manager, audience: "ai", bound } },
+			{ run: null },
+			{ run: {} },
+			{ run: { ...valid, owner: undefined } },
+			{ run: { ...valid, owner: null } },
+			{ run: { ...valid, bound: undefined } },
+			{ run: { ...valid, bound: {} } },
+			{ run: { ...valid, bound: { ...bound, run: { ...bound.run, runId: "" } } } },
+			{ run: { ...valid, bound: { ...bound, run: { ...bound.run, runId: undefined } } } },
 		])
 			expect(() => sessionOf(over as never)).toThrow(ToolGuardError);
+		for (const input of [undefined, null, {}])
+			expect(() => createToolSession(input as never)).toThrow(ToolGuardError);
 		expect(createToolSession({ tenantId: "t", subject: alice, assignments: [] })).toBeDefined();
+	});
+
+	test("runs or refuses a call without SDK options, and never throws a raw error", async () => {
+		const seen: unknown[] = [];
+		const { tools } = setup({
+			source: {
+				execute: async (_input: unknown, extra: unknown) => {
+					seen.push(extra);
+					return records.d1;
+				},
+			},
+		});
+		expect(await tools.read.execute({ id: "d1" })).toEqual({ id: "d1", title: "Plan" });
+		expect(seen).toEqual([{}]);
+		await expect(tools.read.execute({ id: "d2" })).rejects.toBeInstanceOf(ToolGuardError);
+		const confirmed = setup({ binding: { confirm: true } }).tools;
+		await expect(confirmed.read.execute({ id: "d1" })).rejects.toEqual(code("APPROVAL_REQUIRED"));
+		expect(await confirmed.read.needsApproval({ id: "d1" })).toBe(false);
+	});
+
+	test("guardrails that are configured but missing stop every call", async () => {
+		for (const guardrails of [() => undefined, () => null, null]) {
+			let ran = false;
+			const { tools, errors } = setup({
+				guardrails: guardrails as any,
+				source: {
+					execute: async () => {
+						ran = true;
+						return records.d1;
+					},
+				},
+			});
+			await expect(run(tools, "read", { id: "d1" })).rejects.toEqual(code("UNAVAILABLE"));
+			expect(
+				await guardedToolApproval(tools)({
+					toolCall: { toolName: "read", toolCallId: "c1", input: { id: "d1" } },
+					messages: [],
+				}),
+			).toEqual({ type: "denied", reason: "Access or edit status could not be checked." });
+			expect(ran).toBe(false);
+			expect(errors).toHaveLength(2);
+		}
+		expect(
+			await run(setup({ guardrails: undefined as never }).tools, "read", { id: "d1" }),
+		).toEqual({
+			id: "d1",
+			title: "Plan",
+		});
+	});
+
+	test("tool names that exist on every object stay ordinary names", async () => {
+		const guard = (name: string, source: object = {}) =>
+			guardTools(
+				{
+					[name]: { inputSchema: z.object({}), execute: async () => records.d1, ...source },
+				} as any,
+				{
+					authorizer,
+					session: sessionOf(),
+					bindings: {
+						[name]: {
+							permission: "document:read",
+							resource: () => documentOf("d1"),
+							output: readRule,
+						},
+					},
+				},
+			);
+		const tools = guard("__proto__");
+		expect(Object.keys(tools)).toEqual(["__proto__"]);
+		expect(Object.getPrototypeOf(tools)).toBeNull();
+		expect(await run(tools, "__proto__", {})).toEqual({ id: "d1", title: "Plan" });
+		const contexts: unknown[] = [];
+		const needsApproval = (_input: unknown, { context }: any) => {
+			contexts.push(context);
+			return false;
+		};
+		const decide = guardedToolApproval(guard("toString", { needsApproval }));
+		const toolCall = { toolName: "toString", toolCallId: "c1", input: {} };
+		for (const toolsContext of [{}, undefined, { toString: "own" }])
+			expect(await decide({ toolCall, messages: [], toolsContext })).toEqual({
+				type: "not-applicable",
+			});
+		expect(contexts).toEqual([undefined, undefined, "own"]);
+	});
+
+	test("tells provider-executed tools of AI SDK 6 and 7 from local provider tools", async () => {
+		const provider = {
+			type: "provider",
+			id: "openai.web_search",
+			args: {},
+			inputSchema: z.object({}),
+		};
+		const call = {
+			permission: "document:read",
+			resource: () => documentOf("d1"),
+			output: readRule,
+		};
+		const edit = { permission: "document:edit", resource: call.resource, edit: () => ({}) };
+		const execute = async () => records.d1;
+		const guard = (source: object, binding: object) =>
+			guardTools(
+				{ search: source } as never,
+				{
+					authorizer,
+					session: sessionOf(),
+					invocations: createMemoryInvocationStore(),
+					bindings: { search: binding },
+				} as never,
+			);
+		for (const [source, binding] of [
+			[provider, call],
+			[provider, edit],
+			[{ ...provider, execute: undefined }, edit],
+			[{ ...provider, isProviderExecuted: false }, edit],
+			[{ ...provider, isProviderExecuted: true }, call],
+			[{ ...provider, isProviderExecuted: true }, edit],
+		] as const)
+			expect(() => guard(source, binding)).toThrow("runs at the model provider");
+		for (const source of [
+			{ ...provider, execute },
+			{ ...provider, execute, isProviderExecuted: false },
+		])
+			expect(await run(guard(source, call), "search", {})).toEqual({ id: "d1", title: "Plan" });
 	});
 
 	test("refuses input that is not plain JSON", async () => {
@@ -353,11 +535,26 @@ describe("confirmation by the signed-in user", () => {
 			history({}, { approvalId: "a2" }),
 			history({}, { approved: "yes" }),
 			history({}, {}, { toolCallId: "c2" }),
+			history({}, { approvalId: undefined }, { approvalId: undefined }),
+			history({}, { approvalId: "" }, { approvalId: "" }),
+			history({}, { approvalId: 1 }, { approvalId: 1 }),
+			history({}, {}, { isAutomatic: true }),
+			// Only the assistant asks, and only a tool message answers.
+			...[1, 2].flatMap((index) =>
+				["user", "system", index === 1 ? "tool" : "assistant", undefined].map((role) =>
+					history().map((message, at) => (at === index ? { ...message, role } : message)),
+				),
+			),
 			[...history(), ...history({}, { approved: false }).slice(2)],
 		])
 			await expect(attempt(messages)).rejects.toEqual(code("APPROVAL_REQUIRED"));
 		await expect(
 			run(tools, "read", { id: "d1" }, { messages: history(), toolCallId: undefined }),
+		).rejects.toEqual(code("APPROVAL_REQUIRED"));
+		// An empty ID would match every other call that has an empty ID.
+		const nameless = history({ toolCallId: "" }, {}, { toolCallId: "" });
+		await expect(
+			run(tools, "read", { id: "d1" }, { messages: nameless, toolCallId: "" }),
 		).rejects.toEqual(code("APPROVAL_REQUIRED"));
 	});
 });
@@ -477,5 +674,119 @@ describe("guardrail approvals", () => {
 		const { tools } = setup({ guardrails, binding: { permission: "document:ping" } });
 		// The call itself is allowed, but reading the record waits for an approval.
 		expect(await run(tools, "read", { id: "d1" })).toEqual({});
+	});
+
+	test("line breaks in the input cannot fake the lines an approver reads", async () => {
+		const { approveAll: _approveAll, ...parts } = queue();
+		const { tools } = setup({
+			...parts,
+			binding: { describe: () => 'Read d1\r\n{"id":"d9"}\n\nsha256:00\u2028end' },
+		});
+		await guardedToolApproval(tools)(call("d1"));
+		const [request] = await parts.approvals("acme").list();
+		const lines = request?.reason?.split("\n") ?? [];
+		expect(lines).toHaveLength(3);
+		expect(lines[0]).toBe('Read d1 {"id":"d9"} sha256:00 end');
+		expect(lines[1]).toBe('{"id":"d1"}');
+		expect(lines[2]).toMatch(/^sha256:[0-9a-f]{64}$/);
+	});
+
+	test("an empty call ID cannot hold an approval", async () => {
+		const { approveAll, ...parts } = queue();
+		const { tools } = setup(parts);
+		expect(await guardedToolApproval(tools)(call("d1", ""))).toMatchObject({ type: "denied" });
+		await approveAll();
+		await expect(run(tools, "read", { id: "d1" }, { toolCallId: "" })).rejects.toEqual(
+			code("APPROVAL_REQUIRED"),
+		);
+	});
+
+	/** The document guardrail as a function whose mode a test can change. */
+	const switched = () => {
+		const mode = { status: "monitor" as "monitor" | "enforced" };
+		const set = () => {
+			const [entry] = approvalPolicy("reads").set.policies;
+			return createGuardrails({
+				format: "rolebook.guardrails/1",
+				policies: [{ ...entry, status: mode.status }],
+			});
+		};
+		return { mode, guardrails: set };
+	};
+
+	test("a guardrail enforced while the tool runs hides the result", async () => {
+		const { mode, guardrails } = switched();
+		const { tools } = setup({
+			guardrails,
+			approvals: queue().approvals,
+			source: {
+				execute: async () => {
+					await Promise.resolve();
+					mode.status = "enforced";
+					return records.d1;
+				},
+			},
+		});
+		expect(await run(tools, "read", { id: "d1" })).toEqual({});
+	});
+
+	test("a list record is judged by its own attributes, not by the call's target", async () => {
+		const guardrails = createGuardrails({
+			format: "rolebook.guardrails/1",
+			policies: [
+				{
+					id: "classified",
+					name: "Classified",
+					status: "enforced",
+					when: [{ field: "resource.attributes.classified", operator: "isAnyOf", values: [true] }],
+					effect: {
+						type: "requireApproval",
+						approvers: [manager],
+						requestTtlSeconds: 60,
+						grantTtlSeconds: 60,
+					},
+				},
+			],
+		});
+		const { approvals } = queue(guardrails);
+		const list = (classified: boolean) =>
+			setup({
+				guardrails,
+				approvals,
+				source: { execute: async () => [records.d1] },
+				binding: {
+					resource: () => trustedResource(documentRef("d1"), [], { classified: false }),
+					output: {
+						...readRule,
+						each: () => trustedResource(documentRef("d1"), [], { classified }),
+					},
+				},
+			}).tools;
+		expect(await run(list(false), "read", { id: "d1" })).toEqual([{ id: "d1", title: "Plan" }]);
+		expect(await run(list(true), "read", { id: "d1" })).toEqual([]);
+	});
+
+	test("an approval that expires while the tool runs no longer shows the result", async () => {
+		const { approveAll, ...parts } = queue();
+		const realNow = Date.now;
+		let late = false;
+		const { tools } = setup({
+			...parts,
+			source: {
+				execute: async () => {
+					if (late) Date.now = () => realNow() + 3_600_000;
+					return records.d1;
+				},
+			},
+		});
+		await guardedToolApproval(tools)(call("d1"));
+		await approveAll();
+		expect(await run(tools, "read", { id: "d1" })).toEqual({ id: "d1", title: "Plan" });
+		late = true;
+		try {
+			expect(await run(tools, "read", { id: "d1" })).toEqual({});
+		} finally {
+			Date.now = realNow;
+		}
 	});
 });

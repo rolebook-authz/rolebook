@@ -228,7 +228,64 @@ describe("handlers of a standalone MCP server", () => {
 			},
 		);
 		expect(await handlers.read?.({ id: "d1" }, {})).toEqual({
-			content: [{ type: "text", text: "Access could not be checked. The tool did not run." }],
+			content: [{ type: "text", text: "Access or edit status could not be checked." }],
+			isError: true,
+		});
+	});
+
+	test("a handler may be named __proto__", async () => {
+		const name = "__proto__";
+		const handlers = guardMcpHandlers(
+			{ [name]: ({ id }) => raw(id) },
+			{ ...base, bindings: { [name]: read } },
+		);
+		expect(Object.keys(handlers)).toEqual([name]);
+		expect(Object.getPrototypeOf(handlers)).toBeNull();
+		expect(await handlers[name]?.({ id: "d1" }, {})).toMatchObject({
+			structuredContent: { id: "d1", title: "Plan" },
+		});
+	});
+
+	test("a list leaves out the records that the user may not read", async () => {
+		const each = ({ id }: any) => documentOf(id);
+		const handlers = guardMcpHandlers(
+			{ list: () => ({ content: [], structuredContent: { rows: [records.d2, records.d1] } }) },
+			{
+				...base,
+				bindings: {
+					list: {
+						...read,
+						output: { ...output, from: (value: any) => value.structuredContent.rows, each },
+					},
+				},
+			},
+		);
+		expect(await handlers.list?.({ id: "d1" }, {})).toMatchObject({
+			structuredContent: { items: [{ id: "d1", title: "Plan" }] },
+		});
+	});
+
+	test("an empty call ID is no call ID", async () => {
+		const scripted = scriptedRun();
+		const handlers = guardMcpHandlers(
+			{},
+			{
+				...base,
+				session: () => sessionOf({ run: scripted.run }),
+				invocations: createMemoryInvocationStore(),
+				callId: () => "",
+				bindings: {
+					rename: { permission: "document:edit", resource, edit: () => ({}) as never },
+				},
+			},
+		);
+		expect(await handlers.rename?.({ id: "d1" }, {})).toEqual({
+			content: [
+				{
+					type: "text",
+					text: "The server did not supply a trusted session for this tool call.",
+				},
+			],
 			isError: true,
 		});
 	});

@@ -25,9 +25,13 @@ const MESSAGES: Readonly<Record<ToolGuardErrorCode, string>> = Object.freeze({
 		"The change was not saved and never will be. Read the record again before a new call.",
 	OUTCOME_UNKNOWN:
 		"It is not known whether the change was saved. Do not repeat it with a new call.",
-	UNAVAILABLE: "Access could not be checked. The tool did not run.",
+	// An edit may already have been attempted, so this does not say whether the tool ran.
+	UNAVAILABLE: "Access or edit status could not be checked.",
 	TOOL_FAILED: "The tool failed.",
 });
+
+/** What the model reads in place of a result that current access no longer shows. */
+export const RESULT_WITHHELD = "The tool ran, but its result cannot be shown.";
 
 /**
  * The only error a guarded tool throws. It carries no cause, input or record value: the AI SDK

@@ -17,7 +17,8 @@ export interface ToolOutputRule {
 	readonly from?: (output: unknown) => unknown;
 	/**
 	 * For a tool that returns a list: loads the trusted resource of one record. A record without a
-	 * resource is left out. It also receives redacted records, so read only fields that identify.
+	 * resource, or with no allowed field, is left out. It also receives redacted records, so read
+	 * only fields that identify, and let every reader see them.
 	 */
 	readonly each?: (
 		record: Readonly<Record<string, unknown>>,
@@ -53,7 +54,11 @@ export interface ToolCallBinding<Input = any> extends ToolBindingBase<Input> {
 
 /** A tool that Rolebook commits through the session's agent run. The tool has no `execute`. */
 export interface ToolEditBinding<Input = any> extends ToolBindingBase<Input> {
-	/** Builds the exact change, with the version it was read at. Called once for a tool call. */
+	/**
+	 * Builds the exact change, with the version it was read at. It must have no side effects: the
+	 * check before a call and the call itself may each run it. Its result is saved, and not built
+	 * again, once an approval prompt is shown or the commit begins.
+	 */
 	readonly edit: (
 		input: Input,
 		resource: TrustedResource,

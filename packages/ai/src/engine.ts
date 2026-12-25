@@ -5,12 +5,12 @@ import {
 	type ResourceRef,
 	type TrustedResource,
 } from "@rolebook/core";
-import type { ApprovalRequest, GuardedDecision } from "@rolebook/guardrails";
+import type { ApprovalGrant, ApprovalRequest, GuardedDecision } from "@rolebook/guardrails";
 import type { RunUpdate } from "@rolebook/sharing/agent-runs";
 import { ToolGuardError, type ToolGuardErrorCode } from "./errors.js";
 import type { ToolInvocation, ToolInvocationKey } from "./invocations.js";
 import { redactOutput, type Check } from "./project.js";
-import { isToolSession, sameRef, type ToolSession } from "./session.js";
+import { isToolSession, sameRef, text, type ToolSession } from "./session.js";
 import type {
 	RedactedOutput,
 	ToolBinding,
@@ -41,6 +41,8 @@ interface Judgement {
 	readonly outcome: Outcome;
 	readonly resource?: TrustedResource;
 	readonly bound: BoundAuthorizer;
+	/** The approvals that were given for exactly this call. */
+	readonly grants: readonly ApprovalGrant[];
 	/** Present when a guardrail holds the call for an approval. */
 	readonly held?: GuardedDecision;
 	/** The text that ties an approval request to this exact call. */
@@ -54,6 +56,11 @@ const fail = (code: ToolGuardErrorCode): never => {
 
 const own = <T>(record: Readonly<Record<string, T>>, key: string): T | undefined =>
 	Object.hasOwn(record, key) ? record[key] : undefined;
+
+/** An empty call ID identifies nothing, so it counts as a missing one. */
+function identified({ toolCallId, ...call }: Call): Call {
+	return text(toolCallId) ? { ...call, toolCallId } : call;
+}
 
 async function sha256(value: string): Promise<string> {
 	const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
@@ -79,25 +86,38 @@ interface Part {
 	readonly input?: unknown;
 	readonly approvalId?: unknown;
 	readonly approved?: unknown;
+	readonly isAutomatic?: unknown;
+}
+interface Message {
+	readonly role?: unknown;
+	readonly content?: unknown;
 }
 
 /** Whether the message history answers an approval prompt of this exact call, and only with yes. */
 function confirmedInHistory(call: Call, input: Captured): boolean {
 	if (!Array.isArray(call.messages) || call.toolCallId === undefined) return false;
-	const parts = call.messages.flatMap((message: { content?: unknown } | null) =>
-		Array.isArray(message?.content) ? (message.content as (Part | null)[]) : [],
+	const parts = call.messages.flatMap((message: Message | null) =>
+		Array.isArray(message?.content)
+			? (message.content as (Part | null)[]).map((part) => ({ role: message.role, part }))
+			: [],
 	);
 	const asked = new Set<unknown>();
 	const answers: Part[] = [];
 	let named = false;
-	for (const part of parts) {
-		if (part?.type === "tool-call" && part.toolCallId === call.toolCallId) {
+	for (const { role, part } of parts) {
+		if (role === "tool" && part?.type === "tool-approval-response") answers.push(part);
+		if (role !== "assistant" || part?.toolCallId !== call.toolCallId) continue;
+		if (part.type === "tool-call") {
 			if (part.toolName !== call.toolName || captureInput(part.input).json !== input.json)
 				return false;
 			named = true;
-		} else if (part?.type === "tool-approval-request" && part.toolCallId === call.toolCallId)
+		} else if (
+			// The SDK marks a request that it answered itself, without asking the user.
+			part.type === "tool-approval-request" &&
+			part.isAutomatic !== true &&
+			text(part.approvalId)
+		)
 			asked.add(part.approvalId);
-		else if (part?.type === "tool-approval-response") answers.push(part);
 	}
 	const relevant = answers.filter((part) => asked.has(part.approvalId));
 	return named && relevant.length > 0 && relevant.every((part) => part.approved === true);
@@ -111,7 +131,6 @@ export function createEngine(
 ) {
 	const { authorizer, approvals, invocations, guardrails, onInternalError } = options;
 	const load = options.session;
-	const activeGuardrails = typeof guardrails === "function" ? guardrails : () => guardrails;
 
 	const report = (error: unknown) => {
 		try {
@@ -152,9 +171,12 @@ export function createEngine(
 		session: ToolSession,
 		resource: TrustedResource,
 		decision: AuthorizationDecision,
-		grants: Awaited<ReturnType<ReturnType<NonNullable<typeof approvals>>["grantsFor"]>> = [],
-	): GuardedDecision | undefined =>
-		activeGuardrails()?.decide({
+		grants: readonly ApprovalGrant[],
+	): GuardedDecision | undefined => {
+		if (guardrails === undefined) return undefined;
+		// Configured guardrails that are missing here throw, so the call fails closed.
+		const active = typeof guardrails === "function" ? guardrails() : guardrails;
+		return active.decide({
 			decision,
 			subject: session.subject,
 			resource,
@@ -162,6 +184,7 @@ export function createEngine(
 			...(session.principals === undefined ? {} : { principals: session.principals }),
 			...(session.context === undefined ? {} : { context: session.context }),
 		});
+	};
 
 	/** The subject's approvals that were given for exactly this call, and no other. */
 	const matchingGrants = async (
@@ -172,7 +195,7 @@ export function createEngine(
 	) => {
 		if (!approvals) return [];
 		const queue = approvals(session.tenantId);
-		const matching = [];
+		const matching: ApprovalGrant[] = [];
 		for (const grant of await queue.grantsFor({
 			type: session.subject.type,
 			id: session.subject.id,
@@ -208,7 +231,7 @@ export function createEngine(
 		const { permission } = binding;
 		const bound = bindSession(session);
 		const resource = await binding.resource(input.copy(), session);
-		if (!resource) return { outcome: "REFUSED", bound };
+		if (!resource) return { outcome: "REFUSED", bound, grants: [] };
 		let update = saved;
 		let decision: AuthorizationDecision | undefined;
 		const holds = (field?: string) => {
@@ -236,40 +259,43 @@ export function createEngine(
 					rule.permission === permission &&
 					rule.fields.some((field) => holds(field)));
 		}
-		if (!held) return { outcome: "REFUSED", bound, resource };
-		const judged = { bound, resource, ...(update === undefined ? {} : { update }) };
-		let guarded = guard(session, resource, decision as AuthorizationDecision);
+		if (!held) return { outcome: "REFUSED", bound, resource, grants: [] };
+		let grants: readonly ApprovalGrant[] = [];
+		let guarded = guard(session, resource, decision as AuthorizationDecision, grants);
+		const judged = { bound, resource, grants, ...(update === undefined ? {} : { update }) };
 		if (guarded?.code !== "APPROVAL_REQUIRED")
 			return { ...judged, outcome: !guarded || guarded.allowed ? "allowed" : "REFUSED" };
-		const line = binding.describe?.(input.copy()) ?? call.toolName;
+		// One line only: a line break in the input could fake the lines that follow it.
+		const line = (binding.describe?.(input.copy()) ?? call.toolName).replace(
+			/[\r\n\u0085\u2028\u2029]+/g,
+			" ",
+		);
 		const shown = canonicalValueJson(update ?? input.copy());
 		const reason = `${line}\n${shown}\n${await digestOf(session, call, input, update)}`;
 		// An approval belongs to one call, so a call without a stable ID can never have one.
 		if (call.toolCallId !== undefined) {
-			const grants = await matchingGrants(session, permission, resource.ref, reason);
+			grants = await matchingGrants(session, permission, resource.ref, reason);
 			guarded = guard(session, resource, decision as AuthorizationDecision, grants);
 		}
-		if (guarded?.allowed) return { ...judged, outcome: "allowed" };
+		if (guarded?.allowed) return { ...judged, grants, outcome: "allowed" };
 		if (guarded?.code !== "APPROVAL_REQUIRED") return { ...judged, outcome: "REFUSED" };
 		return { ...judged, outcome: "APPROVAL_REQUIRED", held: guarded, reason };
 	};
 
-	/** Checks one field of a result. A guardrail that holds or blocks the read hides the field. */
+	/**
+	 * Checks one field of a result. A guardrail that holds or blocks the read hides the field,
+	 * unless the approval of this call is still live and covers the record.
+	 */
 	const fieldCheck =
-		(binding: ToolCallBinding, session: ToolSession, judged: Judgement): Check =>
+		(session: ToolSession, judged: Judgement): Check =>
 		(request) => {
 			const decision = judged.bound.check(request);
 			if (!isAllowed(decision)) return decision;
 			const resource = request.resource as TrustedResource;
-			const guarded = guard(session, resource, decision);
-			if (!guarded || guarded.allowed) return decision;
-			// `judge()` already established the approval for the call's own target.
-			const settled =
-				guarded.code === "APPROVAL_REQUIRED" &&
-				request.permission === binding.permission &&
-				judged.resource !== undefined &&
-				sameRef(resource.ref, judged.resource.ref);
-			return settled ? decision : { ...decision, allowed: false, code: "EXPLICIT_DENY" };
+			const guarded = guard(session, resource, decision, judged.grants);
+			return !guarded || guarded.allowed
+				? decision
+				: { ...decision, allowed: false, code: "EXPLICIT_DENY" };
 		};
 	const redact = (
 		binding: ToolCallBinding,
@@ -280,7 +306,7 @@ export function createEngine(
 		binding.output === "unrestricted"
 			? Promise.resolve(output)
 			: redactOutput(
-					fieldCheck(binding, session, judged),
+					fieldCheck(session, judged),
 					binding.output,
 					session,
 					output,
@@ -289,6 +315,7 @@ export function createEngine(
 
 	const keyOf = (session: ToolSession, call: Call): ToolInvocationKey => ({
 		tenantId: session.tenantId,
+		// `createToolSession()` verified that the run has an ID.
 		runId: session.run?.bound.run.runId ?? fail("INVALID_CONTEXT"),
 		toolCallId: call.toolCallId ?? fail("INVALID_CONTEXT"),
 	});
@@ -338,10 +365,11 @@ export function createEngine(
 
 	/** What to tell the framework before it runs the call. Never throws. */
 	const approval = async (
-		call: Call,
+		given: Call,
 		value: unknown,
 		target: Target,
 	): Promise<ToolGuardApproval> => {
+		const call = identified(given);
 		try {
 			return await shield("UNAVAILABLE", async (): Promise<ToolGuardApproval> => {
 				const binding = bindingOf(call.toolName);
@@ -382,7 +410,9 @@ export function createEngine(
 		const run = (session.run as NonNullable<ToolSession["run"]>).bound;
 		const outcome = await run.recover(invocationId, update, attemptHandle);
 		if (outcome.status === "receipt") return { status: "recovered", receipt: outcome.receipt };
-		if (outcome.status === "void") return fail(refusal);
+		// A voided edit can never commit, so an approval would not help it.
+		if (outcome.status === "void")
+			return fail(refusal === "APPROVAL_REQUIRED" ? "NOT_COMMITTED" : refusal);
 		return fail(outcome.status === "conflict" ? "CONFLICT" : "OUTCOME_UNKNOWN");
 	};
 
@@ -444,8 +474,9 @@ export function createEngine(
 	};
 
 	/** Checks a call again and runs it. Throws only `ToolGuardError`. */
-	const execute = async (call: Call, value: unknown, target: Target): Promise<unknown> =>
+	const execute = async (given: Call, value: unknown, target: Target): Promise<unknown> =>
 		shield("UNAVAILABLE", async () => {
+			const call = identified(given);
 			const binding = bindingOf(call.toolName);
 			const input = captureInput(value);
 			const session = await loadSession(call);
@@ -471,11 +502,12 @@ export function createEngine(
 
 	/** Redacts a result again, with current access, before it enters the model's context. */
 	const redactForModel = async (
-		call: Call,
+		given: Call,
 		value: unknown,
 		output: unknown,
 	): Promise<RedactedOutput> =>
 		shield("UNAVAILABLE", async () => {
+			const call = identified(given);
 			const binding = bindingOf(call.toolName);
 			if (binding.edit || binding.output === "unrestricted") return fail("REFUSED");
 			const session = await loadSession(call);

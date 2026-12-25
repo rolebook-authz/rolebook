@@ -1,7 +1,7 @@
 # @rolebook/ai
 
 Guards the tool calls of an AI agent with [Rolebook](../../README.md). It works with the Vercel AI
-SDK 6 and 7, with tools from an `@ai-sdk/mcp` client, and with the handlers of your own MCP server.
+SDK 6 (6.0.202 or later) and 7 (7.0.82 or later), with tools from an `@ai-sdk/mcp` client, and with the handlers of your own MCP server.
 
 For every tool call it:
 
@@ -43,6 +43,10 @@ streamText({ model, messages, tools, toolApproval: guardedToolApproval(tools) })
 
 On AI SDK 6, leave `toolApproval` out. The guarded tools carry the same check in `needsApproval`.
 
+To redact the tool results of earlier messages again with current access, convert the messages with
+`convertToModelMessages(messages, { tools })`. Stored model messages that you pass on directly keep
+the results they were saved with.
+
 An unknown tool, a missing session, an approval for another call, or a failed access check stops the
 call. The model sees a fixed sentence, and `onInternalError` receives the original error.
 
@@ -60,8 +64,8 @@ access and the run are checked inside it.
 
 ## Peers
 
-`@rolebook/core`, `@rolebook/guardrails`, `@rolebook/sharing` 2.1.0 or later, and `ai` 6 or 7. The
-declarations refer to all of them. Only `@rolebook/core` is loaded at run time.
+`@rolebook/core`, `@rolebook/guardrails`, `@rolebook/sharing` 2.1.0 or later, and `ai` `^6.0.202 || ^7.0.82`.
+The declarations refer to all of them. Only `@rolebook/core` is loaded at run time.
 
 The [guide](https://rolebook.dev/docs/ai-tools) covers setup, approvals, lists, MCP, the invocation
 table for PostgreSQL, error codes and the full API.
