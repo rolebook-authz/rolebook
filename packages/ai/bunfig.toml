@@ -1,0 +1,7 @@
+env = false
+
+[test]
+coverageThreshold = { lines = 1.0, functions = 1.0 }
+coverageSkipTestFiles = true
+# Sibling packages have their own coverage gates. The integration suite loads their builds.
+coveragePathIgnorePatterns = ["../../dist/**", "dist/**", "../guardrails/**", "../sharing/**", "../sharing-postgres/**", "tests/**"]

@@ -68,7 +68,8 @@ npm install @rolebook/core@1 @rolebook/sharing@2 @rolebook/sharing-postgres@1
   before upgrading. PostgreSQL adapter 1.2.0 requires Sharing 2.0.0 with the versions published here.
 
 To layer organization-wide block, approval, or notify rules on top of core decisions, add
-[`@rolebook/guardrails`](/docs/guardrails). To answer checks for other services, or on a device without
+[`@rolebook/guardrails`](/docs/guardrails). To guard the tools of an AI agent, see
+[Guard AI tools](/docs/ai-tools). To answer checks for other services, or on a device without
 a connection, add the [decision service](/docs/decision-service) or [offline snapshots](/docs/offline).
 Each evaluates with `@rolebook/core`, which it declares as a peer; the decision service and offline packages
 also bring in `@rolebook/scalars-p1` as their own dependency, so you add it yourself only to call the
@@ -120,6 +121,7 @@ The [query testkit](/docs/query-testkit) also works with Core 1.0.0.
 | `@rolebook/react` | 1.2.1 | `@rolebook/react`, `/core`, `/admin` | `@rolebook/client` `^1.0.0`, `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `react` `>=18.3.0 <20` |
 | `@rolebook/cli` | 1.3.2 | `@rolebook/cli` (`rolebook` binary) | `@rolebook/core` `^1.0.0`, `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`; optional, each only for the commands that use it: `@rolebook/sharing-postgres` `^1.2.0`, `@rolebook/sharing-sqlite` (see [SQLite compatibility](#sqlite-compatibility)), `@rolebook/guardrails` `^1.0.0`, `@rolebook/migrate` `^1.0.0` |
 | `@rolebook/guardrails` | 1.0.1 | `@rolebook/guardrails` | `@rolebook/core` `^1.0.0` |
+| `@rolebook/ai` | unpublished | `@rolebook/ai` | `@rolebook/core` `^1.0.0`, `@rolebook/guardrails` `^1.0.0`, `@rolebook/sharing` `^2.1.0`, `ai` `>=6.0.0 <8` |
 | `@rolebook/console-connector` | 1.2.1 | `@rolebook/console-connector` | `@rolebook/sharing` `^1.0.0 \|\| ^2.0.0`, `@rolebook/core` `^1.0.0` |
 | `@rolebook/console-protocol` | 1.2.0 | `@rolebook/console-protocol`, `/testing` | `@rolebook/http` `^1.0.0`, `@rolebook/core` `^1.0.0` |
 | `@rolebook/decision-service` | 1.0.2 | `@rolebook/decision-service`, `/server`, `/jwks`, `/mtls`, `/sharing-postgres`, `/sharing-sqlite` | `@rolebook/core` `^1.0.0` |

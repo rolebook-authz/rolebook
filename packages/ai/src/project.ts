@@ -1,0 +1,61 @@
+import {
+	projectAllowedFields,
+	type AuthorizationDecision,
+	type BoundAuthorizer,
+	type CheckRequest,
+	type TrustedResource,
+} from "@rolebook/core";
+import { ToolGuardError } from "./errors.js";
+import type { ToolSession } from "./session.js";
+import type { RedactedOutput, RedactedRecord, ToolOutputRule } from "./types.js";
+
+export type Check = (request: CheckRequest) => AuthorizationDecision;
+
+function redact(
+	check: Check,
+	rule: ToolOutputRule,
+	resource: TrustedResource,
+	record: unknown,
+): RedactedRecord {
+	const result = projectAllowedFields({ check } as BoundAuthorizer, {
+		permission: rule.permission,
+		resource,
+		fields: rule.fields,
+		record: record as object,
+	});
+	if (!result.valid) throw new Error(`The tool output could not be redacted: ${result.reason}`);
+	return result.projected;
+}
+
+/**
+ * Keeps only allowed declared fields. `target` is loaded only for a single record. An already
+ * redacted value passes through again, so replayed history is judged by today's access.
+ */
+export async function redactOutput(
+	check: Check,
+	rule: ToolOutputRule,
+	session: ToolSession,
+	output: unknown,
+	target: () => Promise<TrustedResource>,
+): Promise<RedactedOutput> {
+	if (output === null || output === undefined) return null;
+	if (!rule.each) return redact(check, rule, await target(), output);
+	if (!Array.isArray(output)) throw new Error("A tool output with `each` must be an array");
+	const records: RedactedRecord[] = [];
+	for (const record of output) {
+		const resource = await rule.each(record, session);
+		if (resource) records.push(redact(check, rule, resource, record));
+	}
+	return Object.freeze(records);
+}
+
+/**
+ * For `output.from`: the `structuredContent` of an MCP tool result. The text content is dropped,
+ * because it repeats the record without field checks. A failed MCP result throws.
+ */
+export function mcpStructuredContent(output: unknown): unknown {
+	const result = output as { structuredContent?: unknown; isError?: unknown } | null | undefined;
+	if (!result || result.isError || result.structuredContent === undefined)
+		throw new ToolGuardError("TOOL_FAILED");
+	return result.structuredContent;
+}

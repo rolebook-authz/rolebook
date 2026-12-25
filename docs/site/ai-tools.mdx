@@ -1,0 +1,803 @@
+---
+title: Guard AI tools
+description: "@rolebook/ai: check, approve and redact the tool calls of an AI agent, with the Vercel AI SDK or MCP."
+---
+
+`@rolebook/ai` puts Rolebook between a model and your tools. For every tool call it:
+
+- **checks access** for the signed-in user, once before the call is offered for approval and again
+  right before it runs;
+- **removes denied fields** from the result before the model sees it;
+- **commits edits only while access still holds**, through an
+  [agent run](/docs/sharing/agent-runs) that checks again inside the database transaction.
+
+It works with tools of the Vercel AI SDK 6 and 7, with tools from an `@ai-sdk/mcp` client, and with
+the handlers of your own MCP server. It keeps the AI SDK's own approval prompt. It adds no
+permissions: it only applies the policy, [guardrails](/docs/guardrails) and runs that you configure.
+
+<InstallNote>
+  `@rolebook/ai` belongs to the `@rolebook` scope. See [Installation](/docs/installation#packages-and-entry-points) for its current version. The npm package named `rolebook` is an unrelated project, so do not install it.
+</InstallNote>
+
+Its peers are `@rolebook/core`, `@rolebook/guardrails`, `@rolebook/sharing` 2.1.0 or later and `ai`
+6 or 7. The declarations refer to all four. Only `@rolebook/core` is loaded when your program runs.
+If you compile with `skipLibCheck: false`, also install `@types/json-schema`, which the declarations
+of the AI SDK need.
+
+## Guard your first tool
+
+Give `guardTools()` your tools and one binding for each of them:
+
+```ts title="tools.ts"
+import { createToolSession, guardedToolApproval, guardTools } from "@rolebook/ai";
+import {
+  createAuthorizer,
+  definePolicy,
+  trustedResource,
+  type BindInput,
+  type Subject,
+} from "@rolebook/core";
+import { streamText, tool, type LanguageModel, type ModelMessage } from "ai";
+import { z } from "zod";
+
+interface Customer {
+  id: string;
+  name: string;
+  plan: string;
+  iban: string;
+}
+declare const model: LanguageModel;
+declare const user: { tenantId: string; subject: Subject }; // from your authenticated session
+declare function loadAssignments(user: object): Promise<BindInput["assignments"]>;
+declare function findCustomer(tenantId: string, id: string): Promise<Customer | undefined>;
+
+const policy = definePolicy({
+  resources: { customer: { actions: ["read"] } },
+  roles: {
+    support: {
+      scope: "customer",
+      rules: [
+        { effect: "allow", permission: "customer:read" },
+        { effect: "deny", permission: "customer:read", fields: ["iban"] },
+      ],
+    },
+  },
+});
+
+const readCustomer = tool({
+  description: "Read one customer",
+  inputSchema: z.object({ id: z.string() }),
+  execute: ({ id }) => findCustomer(user.tenantId, id),
+});
+
+export function answer(messages: ModelMessage[]) {
+  const tools = guardTools(
+    { readCustomer },
+    {
+      authorizer: createAuthorizer(policy),
+      session: async () =>
+        createToolSession({ ...user, assignments: await loadAssignments(user) }),
+      bindings: {
+        readCustomer: {
+          permission: "customer:read",
+          resource: async ({ id }, session) =>
+            (await findCustomer(session.tenantId, id)) &&
+            trustedResource({ type: "customer", id }, []),
+          output: { permission: "customer:read", fields: ["id", "name", "plan", "iban"] },
+        },
+      },
+      onInternalError: (error) => console.error(error),
+    },
+  );
+  return streamText({ model, messages, tools, toolApproval: guardedToolApproval(tools) });
+}
+```
+
+A support agent's model receives `id`, `name` and `plan`. It never receives `iban`, although the
+tool loaded it. Someone with no role on that customer gets "This tool call is not allowed."
+
+The guarded tools keep their names, descriptions and input types. A tool without a binding, or a
+binding without a tool, throws `TypeError` when you call `guardTools()`. So does a tool that the
+model provider runs, because your server cannot stop it.
+
+### The session is your server's word
+
+`createToolSession()` marks facts that your server has authenticated: the tenant, the user, their
+roles and, for edits, the agent run. A value that it did not make is refused with
+`INVALID_CONTEXT`. Never build a session from tool input, chat messages, or the AI SDK's tool
+context.
+
+Pass a function as `session`. It runs for each check, so a role that you revoke in the middle of a
+long conversation stops the next call. A fixed session keeps the roles it was created with.
+
+To let guardrails read the user's teams or the request context, set `principals` and `context`.
+When you omit one, a guardrail that needs it treats it as unknown and applies.
+
+## Approvals
+
+There are two kinds, and you can use both.
+
+**The signed-in user confirms.** Set `confirm: true` on a binding, or keep `needsApproval` on the
+tool. The AI SDK shows its approval prompt, and the call runs only after a yes for the same tool, call ID
+and input.
+
+**Someone else approves.** Add [guardrails](/docs/guardrails) and an approval queue. A call that a
+guardrail holds opens a request for the approvers you named:
+
+```ts
+import type { ToolGuardOptions } from "@rolebook/ai";
+import { createApprovals, type Guardrails } from "@rolebook/guardrails";
+import { createPostgresApprovalStore } from "@rolebook/sharing-postgres/guardrails";
+
+declare const guardrails: Guardrails;
+declare const store: ReturnType<typeof createPostgresApprovalStore>;
+
+export const approvalOptions: Pick<ToolGuardOptions, "guardrails" | "approvals"> = {
+  guardrails,
+  approvals: (tenant) => createApprovals({ store, guardrails, tenant }),
+};
+```
+
+The request's `reason` shows the approver the exact input or change. Use `describe` to put a plain
+sentence above it. The approval counts for that one call only. A changed title, another call or another user needs a
+new one. When the request has been approved, answer the AI SDK's prompt with `approved: true` and
+run the model again. That answer alone opens nothing: without the approver's grant, the call fails
+with `APPROVAL_REQUIRED`.
+
+Two calls for the same operation cannot wait at once. The second one is denied until the first
+request is answered, cancelled or expired.
+
+### AI SDK 7
+
+Pass `toolApproval: guardedToolApproval(tools)`, with the same object that `guardTools()` returned.
+It answers for every tool in the call and denies one it does not know, so guard all the tools that
+you pass to the model together.
+
+| Answer | Meaning |
+| --- | --- |
+| `not-applicable` | The call may run. It is checked again when it does. |
+| `user-approval` | The call waits for the signed-in user, or for an approver. |
+| `denied` | The call is not allowed, or access could not be checked. |
+
+### AI SDK 6
+
+Version 6 has no `toolApproval`. The guarded tools carry the same check in `needsApproval`, so pass
+them to `generateText` or `streamText` and leave the option out. `needsApproval` can only answer yes or
+no. A call that is not allowed therefore starts, and is then refused before your code runs.
+
+Version 7 still reads `needsApproval` but deprecates it. Use `guardedToolApproval()` there.
+
+### Approval answers in the message history
+
+The AI SDK takes approval answers from the messages that the browser sends back. A user can write
+those messages, so `confirm` protects the user from the model and not the application from the
+user. If you need proof that your server asked, use the AI SDK's
+[approval signing](https://ai-sdk.dev/docs/agents/tool-approvals), or a guardrail approval, which
+is stored on your server. An edit is always saved on the server before the prompt, and an answer to
+a prompt that was never saved is refused.
+
+## Hide fields from the model
+
+Every binding needs an `output`. List each field that the tool may return, as concrete leaves such
+as `address.city`. Each one is checked with [`projectAllowedFields`](/docs/conditions-and-fields#projecting-allowed-fields):
+a denied field is removed, and so is any field that you did not list.
+
+| Your tool returns | Set |
+| --- | --- |
+| One record | `output: { permission, fields }` |
+| A list of records | Also `each`, which loads the trusted resource of one record. Every record is checked on its own. |
+| A record inside a wrapper | Also `from`, which takes the record out. |
+| No record data | `output: "unrestricted"`. The result is passed on unchanged. |
+
+- **`toModelOutput` is replaced.** Your own version could still hold the raw record. The model gets
+  the redacted record as JSON.
+- **Old results are redacted again.** When earlier messages are converted for the model, their tool
+  results are checked with the access the user has now.
+- **`outputSchema` is dropped** from redacted tools, because the result may lack required fields.
+- **Only the last part of a streamed tool result is returned.**
+- **Errors are replaced.** The AI SDK sends error messages to the model, and yours could quote a
+  record. The model sees a fixed sentence. `onInternalError` receives the original error.
+
+When `permission` is also the output permission, a user who may read only some of the listed fields
+can still call the tool. Any other call, and an `"unrestricted"` one, needs the permission for the
+whole resource. Use a separate permission for a tool that changes something.
+
+A tool with a normal binding runs your `execute` after the check. If it writes, access could be
+revoked between the check and the write. Use an edit binding for changes that matter.
+
+## Edits that commit only with current access
+
+An edit tool has no `execute`. Its binding describes the change, and Rolebook commits it through an
+[agent run](/docs/sharing/agent-runs) on PostgreSQL. The user and the run are checked again inside
+the same transaction as the write.
+
+```ts
+import { createToolSession, guardTools, type ToolInvocationStore } from "@rolebook/ai";
+import { trustedResource, type Authorizer, type BindInput, type Subject } from "@rolebook/core";
+import type { AgentRuns } from "@rolebook/sharing/agent-runs";
+import type { MutationReceipt } from "@rolebook/sharing-postgres";
+import { tool } from "ai";
+import { z } from "zod";
+
+declare const authorizer: Authorizer;
+declare const agentRuns: AgentRuns<string, MutationReceipt>;
+declare const invocations: ToolInvocationStore; // shown below
+declare const user: { tenantId: string; subject: Subject };
+declare const job: { owner: Subject; credential: string }; // saved when the run started
+declare function loadAssignments(user: object): Promise<BindInput["assignments"]>;
+declare function findDocument(
+  tenantId: string,
+  id: string,
+): Promise<{ version: number; incarnationId: string } | undefined>;
+
+const bound = await agentRuns.bind(job.credential);
+if (!bound.ok) throw new Error(bound.code);
+const { run } = bound;
+
+export const tools = guardTools(
+  {
+    renameDocument: tool({
+      description: "Rename a document",
+      inputSchema: z.object({ id: z.string(), title: z.string() }),
+    }),
+  },
+  {
+    authorizer,
+    invocations,
+    session: async () =>
+      createToolSession({
+        ...user,
+        assignments: await loadAssignments(user),
+        run: { owner: job.owner, audience: "ai-tools", bound: run },
+      }),
+    bindings: {
+      renameDocument: {
+        permission: "document:edit",
+        describe: ({ id, title }) => `Rename document ${id} to "${title}"`,
+        resource: async ({ id }, session) =>
+          (await findDocument(session.tenantId, id)) &&
+          trustedResource({ type: "document", id }, []),
+        edit: async ({ id, title }, resource, session) => {
+          const document = await findDocument(session.tenantId, id);
+          if (!document) throw new Error("The document is gone");
+          return {
+            resource: resource.ref,
+            action: "edit",
+            incarnationId: document.incarnationId,
+            expectedVersion: String(document.version),
+            postVersion: String(document.version + 1),
+            patch: { title },
+          };
+        },
+      },
+    },
+  },
+);
+```
+
+`createToolSession()` throws `INVALID_CONTEXT` when the run belongs to another user, tenant or
+audience. Take `owner` from the record that your server saved when it started the run.
+
+`edit` is called once for a tool call. The change it returns, with the version it was read at, is
+saved. That saved change is what the approver sees and what is committed. If the document changes
+in the meantime, the edit fails and does not overwrite the newer version.
+
+### When access is revoked during an approval
+
+Before the commit, the tool call is checked with the current session. Inside the transaction, the
+run and its owner are checked again. If either one lost access, the row stays as it was, even if the
+approval was given.
+
+[Guardrails](/docs/guardrails) are the exception to "inside". They and the approval are checked right
+before the transaction starts, not in it. To stop an edit that is already approved, revoke the user's
+access or stop the run.
+
+### When the answer is lost
+
+If the connection fails around a commit, repeating the tool call with the same `toolCallId` settles
+it. The edit is never applied twice.
+
+| `status` | Meaning |
+| --- | --- |
+| `committed` | This call saved the change. |
+| `replayed` | An earlier attempt had saved it. The receipt is the first one. |
+| `recovered` | An earlier attempt had saved it, and the user has lost access since. |
+
+The model sees only the status. Your code also gets the `receipt`.
+
+If an attempt did not save the change and access is now gone, the call is refused and can never apply. If the outcome cannot
+be established, the call fails with `OUTCOME_UNKNOWN`. This also happens when your server stops after the
+commit but before the attempt handle was saved, and access is revoked before the retry.
+
+### Store the invocations
+
+`createMemoryInvocationStore()` forgets everything when the process ends, so use it for tests only.
+On PostgreSQL, one table is enough:
+
+```sql
+CREATE TABLE ai_tool_invocation (
+  tenant_id text NOT NULL,
+  run_id text NOT NULL,
+  tool_call_id text NOT NULL,
+  invocation_id text NOT NULL,
+  digest text NOT NULL,
+  change jsonb NOT NULL,
+  attempted boolean NOT NULL DEFAULT false,
+  attempt_handle text,
+  PRIMARY KEY (tenant_id, run_id, tool_call_id)
+);
+```
+
+```ts
+import type { ToolInvocationStore } from "@rolebook/ai";
+import type { Pool } from "pg";
+
+export function createInvocationStore(pool: Pool): ToolInvocationStore {
+  const store: ToolInvocationStore = {
+    async load({ tenantId, runId, toolCallId }) {
+      const { rows } = await pool.query(
+        `SELECT * FROM ai_tool_invocation
+         WHERE tenant_id = $1 AND run_id = $2 AND tool_call_id = $3`,
+        [tenantId, runId, toolCallId],
+      );
+      const row = rows[0];
+      if (!row) return undefined;
+      return {
+        invocationId: row.invocation_id,
+        digest: row.digest,
+        update: row.change,
+        attempted: row.attempted,
+        ...(row.attempt_handle === null ? {} : { attemptHandle: row.attempt_handle }),
+      };
+    },
+    async reserve(key, { invocationId, digest, update }) {
+      await pool.query(
+        `INSERT INTO ai_tool_invocation
+         (tenant_id, run_id, tool_call_id, invocation_id, digest, change)
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
+        [key.tenantId, key.runId, key.toolCallId, invocationId, digest, JSON.stringify(update)],
+      );
+      const stored = await store.load(key);
+      if (!stored) throw new Error("The invocation was not saved");
+      return stored;
+    },
+    async markAttempted({ tenantId, runId, toolCallId }, attemptHandle) {
+      const { rowCount } = await pool.query(
+        `UPDATE ai_tool_invocation
+         SET attempted = true, attempt_handle = COALESCE($4, attempt_handle)
+         WHERE tenant_id = $1 AND run_id = $2 AND tool_call_id = $3`,
+        [tenantId, runId, toolCallId, attemptHandle ?? null],
+      );
+      if (rowCount !== 1) throw new Error("Unknown tool invocation");
+    },
+  };
+  return store;
+}
+```
+
+Use a pool here, not the transaction of the edit. Each write must be saved on its own to survive a
+crash. The handle can settle an attempt, so protect this table like other server-side credentials.
+Keep each row for as long as the tool call can be retried.
+
+## MCP
+
+### Tools from an MCP client
+
+Tools from `@ai-sdk/mcp` are AI SDK tools, so pass them to `guardTools()`. Their raw result holds
+the record twice, as structured content and as text. Set `from: mcpStructuredContent` to keep the
+structured one:
+
+```ts
+import { createMCPClient } from "@ai-sdk/mcp";
+import { guardTools, mcpStructuredContent, type ToolGuardOptions } from "@rolebook/ai";
+import { trustedResource } from "@rolebook/core";
+import { z } from "zod";
+
+declare const options: ToolGuardOptions;
+declare const client: Awaited<ReturnType<typeof createMCPClient>>;
+
+const remote = await client.tools({
+  schemas: { read_customer: { inputSchema: z.object({ id: z.string() }) } },
+});
+export const tools = guardTools(remote, {
+  ...options,
+  bindings: {
+    read_customer: {
+      permission: "customer:read",
+      resource: ({ id }) => trustedResource({ type: "customer", id }, []),
+      output: {
+        permission: "customer:read",
+        fields: ["id", "name", "plan"],
+        from: mcpStructuredContent,
+      },
+    },
+  },
+});
+```
+
+Leave `from` out if you give the client an `outputSchema`. It then returns the structured content
+itself. Name the tools you want with `schemas`: a tool that the remote server adds later has no
+binding, and `guardTools()` throws.
+
+### Your own MCP server
+
+`guardMcpHandlers()` wraps the handlers of a server that you write. Register the returned functions
+in place of the originals:
+
+```ts
+import { guardMcpHandlers, type ToolGuardOptions } from "@rolebook/ai";
+import { trustedResource } from "@rolebook/core";
+
+declare const options: ToolGuardOptions; // a session for the authenticated MCP request
+declare function findCustomer(id: string): Promise<Record<string, unknown>>;
+
+export const handlers = guardMcpHandlers(
+  {
+    read_customer: async ({ id }: { id: string }) => ({
+      content: [],
+      structuredContent: await findCustomer(id),
+    }),
+  },
+  {
+    ...options,
+    bindings: {
+      read_customer: {
+        permission: "customer:read",
+        resource: ({ id }) => trustedResource({ type: "customer", id }, []),
+        output: { permission: "customer:read", fields: ["id", "name", "plan"] },
+      },
+    },
+  },
+);
+```
+
+A refusal is returned as a result with `isError: true`. A list is returned as `{ items: [...] }`.
+MCP has no approval prompt, so `confirm` throws `TypeError`. A call that a guardrail holds fails with "needs an
+approval", and works when the client repeats it after the approval.
+
+MCP gives a call no ID that stays the same when it is repeated. Edits and approvals need one, so return it from
+`callId`, for example from an idempotency key among the arguments. Do not use the JSON-RPC request
+ID. It is unique only within one connection.
+
+## Errors
+
+A guarded tool throws only [`ToolGuardError`](#toolguarderror). Its message is safe to show to a model.
+
+| Code | Meaning |
+| --- | --- |
+| `INVALID_CONTEXT` | The session is missing or was not made by `createToolSession()`, or an edit has no run or no call ID. |
+| `INVALID_INPUT` | The input is not plain JSON, or the change is malformed. |
+| `REFUSED` | The user, the run or a guardrail does not allow this. |
+| `APPROVAL_REQUIRED` | An approval is needed and has not been given. |
+| `APPROVAL_MISMATCH` | The approval or the saved change belongs to a different call. |
+| `APPROVAL_CONFLICT` | Another call for the same operation is already waiting. |
+| `CONFLICT` | The run settled this call with a different change, or refused it in `recordBinding`. |
+| `NOT_COMMITTED` | The change was not saved and this call can never save it. |
+| `OUTCOME_UNKNOWN` | The change may have been saved. |
+| `UNAVAILABLE` | Access could not be checked. The tool did not run. |
+| `TOOL_FAILED` | Your tool threw, or its result could not be redacted. |
+
+## API reference
+
+### `guardTools`
+
+```ts api="@rolebook/ai"
+function guardTools<const TOOLS extends ToolSet, const BINDINGS extends ToolBindings<TOOLS>>(tools: TOOLS, options: GuardToolsOptions<TOOLS, BINDINGS>): GuardedTools<TOOLS, BINDINGS>;
+```
+
+Wraps AI SDK tools. Throws `TypeError` for a missing or impossible binding.
+
+### `GuardToolsOptions`
+
+```ts api="@rolebook/ai"
+interface GuardToolsOptions<TOOLS extends ToolSet, BINDINGS extends ToolBindings<TOOLS> = ToolBindings<TOOLS>> extends ToolGuardOptions {
+  readonly bindings: BINDINGS;
+}
+```
+
+### `ToolGuardOptions`
+
+```ts api="@rolebook/ai"
+interface ToolGuardOptions {
+  readonly authorizer: Pick<Authorizer<any, any>, "bind">;
+  readonly session: ToolSession<any> | ((call: ToolCallRef) => MaybePromise<ToolSession<any> | undefined>);
+  readonly guardrails?: Guardrails | (() => Guardrails);
+  readonly approvals?: (tenantId: string) => Approvals;
+  readonly invocations?: ToolInvocationStore;
+  readonly onInternalError?: (error: unknown) => void;
+}
+```
+
+Options shared by `guardTools()` and `guardMcpHandlers()`. Without `approvals`, a call that a guardrail holds is refused. `invocations` is required when a binding has `edit`.
+
+### `GuardedTools`
+
+```ts api="@rolebook/ai"
+type GuardedTools<TOOLS extends ToolSet, BINDINGS> = {
+  [NAME in keyof TOOLS]: Tool<InputOf<TOOLS[NAME]>, GuardedOutput<TOOLS[NAME], NAME extends keyof BINDINGS ? BINDINGS[NAME] : never>>;
+};
+```
+
+The same tools and input types. A redacted tool returns `RedactedOutput`, and an edit returns `ToolEditResult`.
+
+### `ToolBindings`
+
+```ts api="@rolebook/ai"
+type ToolBindings<TOOLS extends ToolSet> = {
+  readonly [NAME in keyof TOOLS]: ToolBinding<InputOf<TOOLS[NAME]>>;
+};
+```
+
+One binding for each tool, typed by the input of that tool.
+
+### `ToolBinding`
+
+```ts api="@rolebook/ai"
+type ToolBinding<Input = any> = ToolCallBinding<Input> | ToolEditBinding<Input>;
+```
+
+### `ToolBindingBase`
+
+```ts api="@rolebook/ai"
+interface ToolBindingBase<Input = any> {
+  readonly permission: string;
+  readonly resource: (input: Input, session: ToolSession) => MaybePromise<TrustedResource | undefined>;
+  readonly confirm?: boolean;
+  readonly describe?: (input: Input) => string;
+}
+```
+
+What every binding has. `resource` loads the target for `session.tenantId`, and `undefined` refuses the call. An edit needs `permission` for each changed field.
+
+### `ToolCallBinding`
+
+```ts api="@rolebook/ai"
+interface ToolCallBinding<Input = any> extends ToolBindingBase<Input> {
+  readonly output: ToolOutputRule | "unrestricted";
+  readonly edit?: never;
+}
+```
+
+For a tool with its own `execute`.
+
+### `ToolOutputRule`
+
+```ts api="@rolebook/ai"
+interface ToolOutputRule {
+  readonly permission: string;
+  readonly fields: readonly string[];
+  readonly from?: (output: unknown) => unknown;
+  readonly each?: (record: Readonly<Record<string, unknown>>, session: ToolSession) => MaybePromise<TrustedResource | undefined>;
+}
+```
+
+See [Hide fields from the model](#hide-fields-from-the-model). `each` also receives records that are already redacted, so read only fields that identify the record.
+
+### `RedactedOutput`
+
+```ts api="@rolebook/ai"
+type RedactedOutput = RedactedRecord | readonly RedactedRecord[] | null;
+```
+
+`null` when the tool returned nothing.
+
+### `RedactedRecord`
+
+```ts api="@rolebook/ai"
+type RedactedRecord = Readonly<Record<string, unknown>>;
+```
+
+A frozen record that holds only allowed fields.
+
+### `ToolEditBinding`
+
+```ts api="@rolebook/ai"
+interface ToolEditBinding<Input = any> extends ToolBindingBase<Input> {
+  readonly edit: (input: Input, resource: TrustedResource, session: ToolSession) => MaybePromise<RunUpdate>;
+  readonly output?: never;
+}
+```
+
+For a tool that Rolebook [commits](#edits-that-commit-only-with-current-access).
+
+### `ToolEditResult`
+
+```ts api="@rolebook/ai"
+interface ToolEditResult<Receipt = unknown> {
+  readonly status: "committed" | "replayed" | "recovered";
+  readonly receipt: Receipt;
+}
+```
+
+See [When the answer is lost](#when-the-answer-is-lost).
+
+### `guardedToolApproval`
+
+```ts api="@rolebook/ai"
+function guardedToolApproval(tools: object): (options: ApprovalCall) => Promise<ToolGuardApproval>;
+```
+
+The `toolApproval` function for [AI SDK 7](#ai-sdk-7).
+
+### `ToolGuardApproval`
+
+```ts api="@rolebook/ai"
+type ToolGuardApproval = {
+  readonly type: "not-applicable";
+} | {
+  readonly type: "denied" | "user-approval";
+  readonly reason?: string;
+};
+```
+
+### `createToolSession`
+
+```ts api="@rolebook/ai"
+function createToolSession<Receipt = unknown>(input: ToolSessionInput<Receipt>): ToolSession<Receipt>;
+```
+
+Marks authenticated server facts as the authority of a tool call. Throws `INVALID_CONTEXT` for a malformed session, or for a run of another user, tenant or audience.
+
+### `ToolSessionInput`
+
+```ts api="@rolebook/ai"
+interface ToolSessionInput<Receipt = unknown> {
+  readonly tenantId: string;
+  readonly subject: Subject;
+  readonly principals?: readonly ResourceRef[];
+  readonly assignments: BindInput["assignments"];
+  readonly context?: Readonly<Record<string, unknown>>;
+  readonly run?: ToolSessionRun<Receipt>;
+}
+```
+
+`run` is required by edit tools.
+
+### `ToolSession`
+
+```ts api="@rolebook/ai"
+interface ToolSession<Receipt = unknown> extends ToolSessionInput<Receipt> {
+  readonly [session]: true;
+}
+```
+
+Made only by `createToolSession()`.
+
+### `ToolSessionRun`
+
+```ts api="@rolebook/ai"
+interface ToolSessionRun<Receipt = unknown> {
+  readonly owner: ResourceRef;
+  readonly audience: string;
+  readonly bound: BoundRun<Receipt>;
+}
+```
+
+`owner` and `audience` come from your server's record of the run, and `bound` from [`agentRuns.bind()`](/docs/sharing/agent-runs).
+
+### `ToolCallRef`
+
+```ts api="@rolebook/ai"
+interface ToolCallRef {
+  readonly toolName: string;
+  readonly toolCallId?: string;
+}
+```
+
+The call that a session is loaded for. Neither value proves anything.
+
+### `ToolInvocationStore`
+
+```ts api="@rolebook/ai"
+interface ToolInvocationStore {
+  load(key: ToolInvocationKey): Promise<ToolInvocation | undefined>;
+  reserve(key: ToolInvocationKey, invocation: ToolInvocation): Promise<ToolInvocation>;
+  markAttempted(key: ToolInvocationKey, attemptHandle?: RunAttemptHandle): Promise<void>;
+}
+```
+
+Durable storage for edit calls. `reserve` inserts the invocation if the key is free, and returns the stored one either way. `markAttempted` rejects when the key does not exist. See [Store the invocations](#store-the-invocations).
+
+### `ToolInvocationKey`
+
+```ts api="@rolebook/ai"
+interface ToolInvocationKey {
+  readonly tenantId: string;
+  readonly runId: string;
+  readonly toolCallId: string;
+}
+```
+
+Identifies one tool call of one agent run.
+
+### `ToolInvocation`
+
+```ts api="@rolebook/ai"
+interface ToolInvocation {
+  readonly invocationId: string;
+  readonly digest: string;
+  readonly update: RunUpdate;
+  readonly attempted: boolean;
+  readonly attemptHandle?: RunAttemptHandle;
+}
+```
+
+The saved change of one edit call. `digest` binds the tool, its input, the user, the run and the change together. `attempted` is true from just before the first commit attempt.
+
+### `createMemoryInvocationStore`
+
+```ts api="@rolebook/ai"
+function createMemoryInvocationStore(): ToolInvocationStore;
+```
+
+An in-process store for tests and demos.
+
+### `guardMcpHandlers`
+
+```ts api="@rolebook/ai"
+function guardMcpHandlers<Extra = any>(handlers: Readonly<Record<string, McpToolHandler<Extra>>>, options: GuardMcpHandlersOptions<Extra>): Record<string, (args: unknown, extra: Extra) => Promise<any>>;
+```
+
+Wraps the handlers of [your own MCP server](#your-own-mcp-server).
+
+### `GuardMcpHandlersOptions`
+
+```ts api="@rolebook/ai"
+interface GuardMcpHandlersOptions<Extra = any> extends ToolGuardOptions {
+  readonly bindings: Readonly<Record<string, ToolBinding>>;
+  readonly callId?: (toolName: string, args: unknown, extra: Extra) => string | undefined;
+}
+```
+
+`callId` is required when a binding has `edit`, and for guardrail approvals.
+
+### `McpToolHandler`
+
+```ts api="@rolebook/ai"
+type McpToolHandler<Extra = any> = (args: any, extra: Extra) => unknown;
+```
+
+A handler that takes the parsed arguments, then the data of the request.
+
+### `McpToolResult`
+
+```ts api="@rolebook/ai"
+interface McpToolResult {
+  [key: string]: unknown;
+  content: {
+    type: "text";
+    text: string;
+  }[];
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+}
+```
+
+The result of a guarded handler, unless its output is `"unrestricted"`.
+
+### `mcpStructuredContent`
+
+```ts api="@rolebook/ai"
+function mcpStructuredContent(output: unknown): unknown;
+```
+
+For `output.from`. Returns the `structuredContent` of an MCP result, and throws for a failed or unstructured one.
+
+### `ToolGuardError`
+
+```ts api="@rolebook/ai"
+class ToolGuardError extends Error {
+  readonly code: ToolGuardErrorCode;
+  constructor(code: ToolGuardErrorCode);
+}
+```
+
+The only error that a guarded tool throws. It has no `cause`.
+
+### `ToolGuardErrorCode`
+
+```ts api="@rolebook/ai"
+type ToolGuardErrorCode = "INVALID_CONTEXT" | "INVALID_INPUT" | "REFUSED" | "APPROVAL_REQUIRED" | "APPROVAL_MISMATCH" | "APPROVAL_CONFLICT" | "CONFLICT" | "NOT_COMMITTED" | "OUTCOME_UNKNOWN" | "UNAVAILABLE" | "TOOL_FAILED";
+```
+
+See [Errors](#errors).

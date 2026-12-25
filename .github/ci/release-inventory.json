@@ -139,6 +139,12 @@
 			"latestPublished": "1.0.1"
 		},
 		{
+			"name": "@rolebook/ai",
+			"directory": "packages/ai",
+			"intendedVersion": "0.0.0",
+			"latestPublished": null
+		},
+		{
 			"name": "@rolebook/query-postgres",
 			"directory": "packages/query-postgres",
 			"intendedVersion": "1.0.0",
