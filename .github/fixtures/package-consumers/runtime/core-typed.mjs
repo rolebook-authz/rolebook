@@ -14,7 +14,9 @@ const { handle } = compiled;
 // `outputs` has no prototype, which JSON cannot say. Everything else is compared as it is, so a member
 // that is present with the value `undefined` fails.
 const comparable = (answer) =>
-	"outputs" in answer ? { ...answer, outputs: { ...answer.outputs } } : answer;
+	answer.outputs && Object.getPrototypeOf(answer.outputs) === null
+		? { ...answer, outputs: { ...answer.outputs } }
+		: answer;
 
 let answers = 0;
 for (const { id, binding, resource, calls } of cases) {

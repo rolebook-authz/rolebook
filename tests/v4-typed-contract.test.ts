@@ -738,6 +738,25 @@ describe("project", () => {
 		expect(reads).toEqual(["r", "r.a", "r.b", "r.b", "r.b.c", "r.b.d"]);
 	});
 
+	test("a key without a property behind it is absent", () => {
+		const record = new Proxy({ a: 1 } as Fields, { ownKeys: () => ["ghost", "a"] });
+		const answer = both(open(document([allow()])), record);
+		expect(answer.projected).toStrictEqual({ a: 1 });
+		expect(Object.keys(answer.outputs)).toEqual(["a"]);
+	});
+
+	test("an array holds up to 128 elements, and all copied values together count up to 1,024", () => {
+		const handle = open(document([allow()]));
+		const list = (length: number) => Array.from({ length }, () => 1);
+		// Each array counts as one value, and so does each of its elements.
+		const lists = (last: number) =>
+			Object.fromEntries([...Array(7).fill(128), last].map((size, i) => [`l${i}`, list(size)]));
+		for (const record of [{ a: list(128) }, lists(120)])
+			expect(both(handle, record).projected).toStrictEqual(record);
+		for (const record of [{ a: list(129) }, lists(121)])
+			expect(both(handle, record)).toStrictEqual(INVALID);
+	});
+
 	test("an accessor without a getter or a setter is refused as projectAllowedFields refuses it", () => {
 		const record = Object.defineProperty({ b: 1 }, "a", {
 			enumerable: true,
@@ -2885,7 +2904,9 @@ describe("the reduced acceptance fixture", () => {
 	const { policy, cases } = parse("reduced.json") as { policy: Fields; cases: ReducedCase[] };
 	/** `outputs` has no prototype, which JSON cannot say. Everything else is compared as it is. */
 	const comparable = (answer: Fields) =>
-		"outputs" in answer ? { ...answer, outputs: { ...(answer.outputs as Fields) } } : answer;
+		answer.outputs && Object.getPrototypeOf(answer.outputs) === null
+			? { ...answer, outputs: { ...answer.outputs } }
+			: answer;
 
 	test.each([
 		["as written", (value: Json) => value],
