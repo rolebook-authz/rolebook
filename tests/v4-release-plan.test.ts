@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { requiredPublicationFiles } from "../.github/scripts/publication-files";
 import { queryCoreVersion, stageCorePeer } from "../.github/scripts/query-consumer";
+import { readmePinProblems } from "../.github/scripts/readme-packages";
 import {
 	assertMappedManifest,
 	assertPublishedRanges,
@@ -227,11 +228,12 @@ describe("Changesets release plan", () => {
 		}
 	});
 
-	for (const [example, expected] of [
-		// The SQLite companion table lists compatibility floors, even after a CLI patch.
-		[null, null],
-		["Use `@rolebook/cli` 1.2.0; run init.", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
-		["Use `@rolebook/cli` 1.2.1; run init.", null],
+	// Versions the checker compares pins with: Core stays on 4.0.0, the CLI is released as 1.2.1.
+	const releasedVersions = new Map([
+		["@rolebook/core", "4.0.0"],
+		["@rolebook/cli", "1.2.1"],
+	]);
+	test.each([
 		["“`@rolebook/cli` 1.2.1-rc.1”", "@rolebook/cli pins 1.2.1-rc.1, expected 1.2.1"],
 		["`@rolebook/cli`\n1.2.0", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["`@rolebook/cli` 1.2.1-rc.1", "@rolebook/cli pins 1.2.1-rc.1, expected 1.2.1"],
@@ -250,6 +252,15 @@ describe("Changesets release plan", () => {
 		["**@rolebook/cli@1.2.0**", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["[@rolebook/cli@1.2.0](#development)", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["@rolebook/core@0.0.1", "@rolebook/core pins 0.0.1, expected 4.0.0"],
+	])("README package pin: %s", (text, problem) => {
+		expect(readmePinProblems(text, releasedVersions)).toEqual(problem === null ? [] : [problem]);
+	});
+
+	for (const [example, expected] of [
+		// The SQLite companion table lists compatibility floors, even after a CLI patch.
+		[null, null],
+		["Use `@rolebook/cli` 1.2.0; run init.", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["Use `@rolebook/cli` 1.2.1; run init.", null],
 	] as const) {
 		test(`check README package argument before packaging: ${example ?? "repository README"}`, async () => {
 			const core = manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] });

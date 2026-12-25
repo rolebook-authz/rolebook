@@ -1112,17 +1112,22 @@ export function projectionContract(
 					};
 					const listing = list();
 					await updated.promise;
-					const denied = failure(
-						writer.withManagedUpdate({
-							...intent,
-							expectedVersion: "2",
-							postVersion: "3",
-							idempotencyKey: crypto.randomUUID(),
-						}),
-					);
+					const write = () =>
+						failure(
+							writer.withManagedUpdate({
+								...intent,
+								expectedVersion: "2",
+								postVersion: "3",
+								idempotencyKey: crypto.randomUUID(),
+							}),
+						);
+					// PostgreSQL waits for the open identity change. SQLite refuses a second writer at
+					// once and does not retry it, so its next write is the one that must lose authority.
+					const contended = write();
+					if (!pg) expect(await contended).toContain("database is locked");
 					commit.resolve(true);
 					expect((await listing).resources).toEqual([]);
-					expect(await denied).toMatch(/denied|conflict/i);
+					expect(await (pg ? contended : write())).toMatch(/denied|conflict/i);
 					expect((await sql.query("SELECT version FROM document")).rows[0]?.version).toBe("2");
 					for (const stmt of kit.migrations.rollback()) await sql.query(stmt);
 				} finally {
