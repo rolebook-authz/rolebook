@@ -1,10 +1,12 @@
-import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { authenticate, type Mandate } from "../src/membership-reconciliation-intent.js";
 import { completion, discover, type Work } from "../src/membership-reconciliation-inventory.js";
 import { createActionJournal } from "../src/membership-reconciliation-journal.js";
 import { digest, session, type Session } from "../src/membership-reconciliation-layout.js";
 import { fixture as base, type Fixture } from "./membership-reconciliation-fixtures.js";
-import { SETUP_CAPS } from "./pg-setup.js";
+import { dropScratchTemplates, SETUP_CAPS } from "./pg-setup.js";
+
+afterAll(dropScratchTemplates);
 
 setDefaultTimeout(60_000);
 

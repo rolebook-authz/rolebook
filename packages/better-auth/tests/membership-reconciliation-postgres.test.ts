@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { mutationTransactionPort } from "@rolebook/sharing/internal/transaction-runtime";
 import pg from "pg";
 import type { InspectionQuery } from "../src/membership-inspection-sqlite-metadata.js";
@@ -12,7 +12,9 @@ import { one, Refusal, session } from "../src/membership-reconciliation-layout.j
 import { postgresLayout, withPinnedSearchPath } from "../src/membership-reconciliation-postgres.js";
 import { turnsOf } from "../src/membership-turns.js";
 import { fixture } from "./membership-reconciliation-fixtures.js";
-import { requireSetupCapabilities, SETUP_CAPS } from "./pg-setup.js";
+import { dropScratchTemplates, requireSetupCapabilities, SETUP_CAPS } from "./pg-setup.js";
+
+afterAll(dropScratchTemplates);
 requireSetupCapabilities("membership reconciliation");
 test.skipIf(!SETUP_CAPS.createdb)("PostgreSQL retirement", async () => {
 	const w = await fixture("postgres");

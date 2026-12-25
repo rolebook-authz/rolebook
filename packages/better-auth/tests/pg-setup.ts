@@ -120,13 +120,16 @@ async function onSetup<T>(database: string | undefined, run: (client: pg.Client)
 /**
  * A scratch database on the test server, created by the setup role. The test role may connect to
  * it, create schemas in it and create tables in its `public` schema. `url` is the test URL with the
- * scratch database; `drop()` removes it (end every pool to it first).
+ * scratch database; `drop()` removes it (end every pool to it first). With `template`, it starts as a
+ * copy of that database, which no session may be connected to.
  */
 export async function createScratchDatabase(
 	name: string,
+	template?: string,
 ): Promise<{ readonly url: string; drop(): Promise<void> }> {
 	const role = testRole();
-	await onSetup(undefined, (client) => client.query(`CREATE DATABASE ${quote(name)}`));
+	const source = template === undefined ? "" : ` TEMPLATE ${quote(template)}`;
+	await onSetup(undefined, (client) => client.query(`CREATE DATABASE ${quote(name)}${source}`));
 	// A backend still exiting from a terminated session may briefly refuse FORCE with 42501; the drop
 	// is retried a bounded number of times before the error surfaces.
 	const drop = () =>
@@ -154,6 +157,41 @@ export async function createScratchDatabase(
 	const url = new URL(POSTGRES_URL as string);
 	url.pathname = `/${name}`;
 	return { url: url.toString(), drop };
+}
+
+const templates = new Map<string, ReturnType<typeof buildTemplate>>();
+
+async function buildTemplate(build: (url: string) => Promise<void>) {
+	const name = `rbtemplate_${crypto.randomUUID().replaceAll("-", "")}`;
+	const { url, drop } = await createScratchDatabase(name);
+	try {
+		await build(url);
+	} catch (error) {
+		await drop().catch(() => {});
+		throw error;
+	}
+	return { name, drop };
+}
+
+/**
+ * A scratch database holding what `build` creates. `build` runs once per `key` and must end every
+ * session it opens; later calls copy its database, relation OIDs included. A file that calls this
+ * registers `afterAll(dropScratchTemplates)`.
+ */
+export async function createScratchCopy(
+	name: string,
+	key: string,
+	build: (url: string) => Promise<void>,
+): ReturnType<typeof createScratchDatabase> {
+	const template = templates.get(key) ?? buildTemplate(build);
+	templates.set(key, template);
+	return createScratchDatabase(name, (await template).name);
+}
+
+export async function dropScratchTemplates(): Promise<void> {
+	const built = await Promise.allSettled(templates.values());
+	templates.clear();
+	for (const template of built) if (template.status === "fulfilled") await template.value.drop();
 }
 
 /**

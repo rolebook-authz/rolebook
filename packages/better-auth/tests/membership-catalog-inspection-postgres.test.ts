@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 /**
  * Combined catalog inspection (internal, increment 1B.2d.3) on real PostgreSQL 18.7. Each world
  * is a fresh scratch database (the inventory accounts for every table-like object in the
@@ -44,7 +44,8 @@ import { PgReadGuard } from "../src/membership-inspection-postgres-reads.js";
 import { createMembershipLedgerMigrator } from "../src/membership-ledger-migration.js";
 import { resolveTables } from "../src/tables.js";
 import {
-	createScratchDatabase,
+	createScratchCopy,
+	dropScratchTemplates,
 	requireSetupCapabilities,
 	SETUP_CAPS,
 	SETUP_URL,
@@ -152,6 +153,7 @@ afterEach(async () => {
 	}
 	if (errors.length > 0) throw errors[0];
 });
+afterAll(dropScratchTemplates);
 
 function poolOn(url: string, path = "pg_catalog"): pg.Pool {
 	const pool = new pg.Pool({
@@ -177,9 +179,17 @@ interface Build {
 /** A fresh database: sources, ledgers, resources and real migrations of `count` families. */
 async function world(build: Build = {}): Promise<World> {
 	const name = `rbcat_${id()}`;
-	const database = await createScratchDatabase(name);
+	const count = build.count ?? 1;
+	const tables = Array.from({ length: count }, (_, index) => build.resource?.(index));
+	const database = await createScratchCopy(name, JSON.stringify({ ...build, tables }), (url) =>
+		populate(url, build),
+	);
 	scratch.push(database);
-	const pool = poolOn(database.url);
+	return { pool: poolOn(database.url, "rolebook"), url: database.url, name };
+}
+
+async function populate(url: string, build: Build): Promise<void> {
+	const pool = poolOn(url);
 	const tenant = build.tenantSqlType ?? "uuid";
 	await pool.query(
 		"CREATE SCHEMA app; CREATE SCHEMA res; CREATE SCHEMA rolebook; CREATE SCHEMA ctl",
@@ -202,7 +212,7 @@ async function world(build: Build = {}): Promise<World> {
 			build.resource?.(index) ??
 				`CREATE TABLE res.${type(index)}s (tenant_id ${tenant} NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (tenant_id, id))`,
 		);
-	const migration = poolOn(database.url, "rolebook,pg_catalog");
+	const migration = poolOn(url, "rolebook,pg_catalog");
 	const executor = createPgExecutor(migration);
 	for (let index = 0; index < count; index++)
 		await applyPostgresMigrations(
@@ -210,9 +220,10 @@ async function world(build: Build = {}): Promise<World> {
 			createResourceSharingMigrations(descriptor(index, tenant, build.namesake) as never),
 			{ attempts: 1 },
 		);
-	await migration.end();
-	pools.splice(pools.indexOf(migration), 1);
-	return { pool: poolOn(database.url, "rolebook"), url: database.url, name };
+	for (const used of [pool, migration]) {
+		await used.end();
+		pools.splice(pools.indexOf(used), 1);
+	}
 }
 
 const PHASES = ["schema", "structure", "registration", "seed", "inventory", "state"];
