@@ -23,8 +23,8 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/query-postgres` | Checked and database-mode tenant lists and point decisions on application tables, with operation-owned authority and sealed keyset pagination | `@rolebook/core` ^1.1.0 and `pg` peers, `@types/pg` for declarations, query-testkit in tests | Node 24 or Bun, PostgreSQL 13–18 |
 | `@rolebook/query-testkit` | Differential comparison of an application's authorized list with independent point decisions (`compareAuthorizedList`), and nine broken example lists shipped as TypeScript under `fixtures/broken` (no export) | `@rolebook/core` | tests; Node or Bun |
 | `@rolebook/guardrails` | Guardrails that block, hold for approval, or notify on an allowed check, with monitor mode, simulation and the `ApprovalStore` contract | `@rolebook/core` | Node or Bun |
-| `@rolebook/connector` | Outbound Rolebook Console connector that applies signed commands through the application's own Sharing instance, with opt-in inspection and preview commands | `@rolebook/connector-protocol` and `zod`. `@rolebook/core` and `@rolebook/sharing` are peers | server |
-| `@rolebook/connector-protocol` | Connector wire protocol: frames, commands, canonical signing (`.`) and a conformance suite (`./testing`) | `zod`. `@rolebook/core` and `@rolebook/http` are peers | server and tests |
+| `@rolebook/console-connector` | Outbound Rolebook Console connector that applies signed commands through the application's own Sharing instance, with opt-in inspection and preview commands | `@rolebook/console-protocol` and `zod`. `@rolebook/core` and `@rolebook/sharing` are peers | server |
+| `@rolebook/console-protocol` | Connector wire protocol: frames, commands, canonical signing (`.`) and a conformance suite (`./testing`) | `zod`. `@rolebook/core` and `@rolebook/http` are peers | server and tests |
 | `@rolebook/teams` | Team principals. Flat `withTeams` stays the default. `./sqlite` is the optional nested-lineage directory and does not load from the package root | sharing, `@rolebook/core`, `@rolebook/sharing-postgres` for `./sql` and `./better-auth`, and optional `@rolebook/sharing-sqlite` for `./sqlite` | server |
 | `@rolebook/migrate` | Role-table import planning, plan diffs, shadow comparison. Pure, no I/O | `@rolebook/core` | Node or Bun. The built package imports `node:crypto` |
 | `@rolebook/scalars-p1` | `rolebook/scalars-p1/v1` byte parser and shared exact-byte fixtures (ROLEBOOK-88) | nothing | modern JavaScript with `Object.hasOwn`, `BigInt`, and 64-bit `DataView` operations; tested on the pinned Node/Bun matrix |
@@ -119,8 +119,9 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   `rolebook_contract` (NOCREATEDB NOCREATEROLE) may not create. Their fixture setup alone connects
   with `ROLEBOOK_POSTGRES_SETUP_URL`, as the `rolebook_fixture_setup` role (CREATEDB CREATEROLE,
   not a superuser) that `.github/scripts/provision-postgres.sh` provisions and `ci.yml` and
-  `better-auth-compat.yml` pass; every assertion still runs as `rolebook_contract`, and no other
-  suite reads the variable. Without it, setup uses the test URL, which works only when that role is a superuser. With
+  `better-auth-compat.yml` pass; every assertion still runs as `rolebook_contract`. The only other
+  readers of the variable are the unpublished ROLEBOOK-206 and ROLEBOOK-230 experiments, whose
+  changed-session-role tests connect with it to create the alternative role. Without it, setup uses the test URL, which works only when that role is a superuser. With
   `ROLEBOOK_REQUIRE_POSTGRES=1` each suite fails at load when setup lacks CREATEDB or CREATEROLE or
   the server lacks citext.
 - `verify:packages` refuses an npm other than the pinned 10.9.9 in
@@ -143,8 +144,35 @@ package export has no API page. `bun run verify:docs` runs the root and package 
 both checks.
 
 Pull requests run a subset that `.github/ci/affected.mjs` selects from the changed paths with
-`.github/ci/affected.json`. A change under `.github/` runs everything. The selection and the task
-graph have their own tests: `node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs`.
+`.github/ci/affected.json`. A change under `.github/` runs everything. The selection, the task graph
+and the CI Gate have their own tests, which CI runs before it selects anything:
+
+```bash
+node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs
+```
+
+The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits for has exactly the result
+`.github/ci/gate.mjs` expects:
+
+| Job | Must succeed when |
+| --- | --- |
+| `affected`, `verify`, `docs`, `verify-decision` | always |
+| `changeset-check` | the event is a pull request |
+| `verify-core`, `verify-consumers` | `g15` |
+| `verify-workspaces-postgres`, `verify-workspaces` | `g6` and `g15` |
+| `authoring-operators` | `g6` |
+| `decision-service-container`, `experiment-184`, `experiment-206`, `experiment-230`, `sdk-python`, `sdk-go`, `sdk-rust` | its own flag |
+| `runtimes` | `code`, unless `experiments` is the only selected component |
+
+Otherwise the job must be skipped, so a selected job that did not run fails the gate, and so does an
+unselected job that did. The `docs` job always runs, so it also reports its lint and verification
+steps, which must have succeeded when docs were selected (the lint step only on a partial run). The gate
+fails when an output of the `affected` job is missing or malformed, or when the flags, `selected` and
+`paths` do not describe the same selection.
+
+When you add a job to `ci.yml`, add it to the `needs` of `ci-ok` and to `JOBS` in `gate.mjs`, with the
+job's `if:` expression. When you change a job's `if:`, change its entry too. `gate.test.mjs` fails until
+they match.
 
 ### Workspace runner
 
@@ -177,11 +205,76 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
   `--selection-file`, installs the packed tarballs and runs the runtime fixtures. See
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).
 - `bun run lint:workflows` runs the pinned, hash-checked actionlint over `.github/workflows`.
+- `bun verification/authoring/operator-omissions.ts` checks the operator list behind
+  `introspectAuthoring` by editing it in disposable copies. The source type check rejects an unknown
+  entry and names every operator it does not count. An operator counts only when it has a fixed,
+  exactly typed entry in every tuple type the compiler infers for the list:
+  - An entry widened to a union such as `ValueOperator`, an entry typed `any` and a spread of unknown
+    length count for no operator.
+  - Two separated spreads of unknown length merge everything between them into one rest element, so
+    the compiler reports the entries between them as missing even though they are present. It fails
+    closed.
+  - A conditional spread makes the list a union of tuples. It compiles when every branch contains the
+    operator, and an operator absent from any branch is missing.
+  - A spread asserted as `never` makes the whole list `never`, so every operator is missing. The
+    compiler cannot see a `never` in one branch of a conditional spread, as in
+    `...(condition ? (["equals"] as const) : ([] as never))`, because it reduces `T | never` to `T`
+    first. Only the script's own rule below covers that form.
+
+  The assignment that uses the list, `OFFERED_OPERATORS satisfies … as …`, needs both parts. The
+  assertion makes a list typed `never` fail, because `never` is assignable to every type,
+  including the error type. An assertion may also narrow a type, so on its own it would accept an
+  entry that is not a `ValueOperator`. `satisfies` rejects such an entry even if the list's own
+  `satisfies` is removed.
+
+  The type check accepts a swapped or repeated entry; the introspector tests catch those.
+  Independently of the compiler, the script refuses every spread and anything else that is not a
+  double-quoted operator, such as an assertion or a comment.
+  `tests/v4-authoring-operator-omissions.test.ts` checks that refusal. After adding a
+  `ValueOperator`, update the handwritten lists in the script and in
+  `tests/v4-authoring-introspector.test.ts`.
+
+### Decision algebra proof
+
+[`verification/decision`](../verification/decision/README.md) proves the logic Core uses to combine
+condition results and rules, with a pinned Z3 that no package depends on. Its README states the claim
+and what it leaves out. After changing how `src/internal/conditions.ts` or `src/internal/runtime.ts`
+combines results, run:
+
+```bash
+export ROLEBOOK_Z3="$(sh verification/decision/provision.sh "${TMPDIR:-/tmp}/rolebook-z3")"
+bun test verification/decision/run.test.ts
+bun verification/decision/run.ts
+bun test tests/v4-decision-proof.test.ts
+```
+
+The **Verify decision algebra** job runs `run.test.ts` and `run.ts` on every pull request and full CI run,
+after the **Affected checks** job has succeeded. If that job fails, the proof is skipped. The proof needs
+a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails unless it succeeds.
 
 ### Unpublished experiments
 
 Experimental code without a production caller does not ship in a package. It lives under
 `experiments/` as a patch with a reproducer that applies it to a temporary copy of the checkout.
+
+- `bun experiments/rolebook-184/reproduce.ts` checks the ROLEBOOK-184 derived fact experiment, and that
+  no published pack contains it. CI runs it in its own job when Core, the shared testkit or the
+  experiment changes. Its patch only adds files, but a pull request that changes the internal modules
+  they import may have to
+  [update the patch](../experiments/rolebook-184/README.md#when-main-changes-something-the-patch-uses).
+- `bun experiments/rolebook-206/reproduce.ts` checks the ROLEBOOK-206 prepared catalog statement on a
+  disposable PostgreSQL 18, with the three URLs above. CI runs it in its own job when query-postgres, a package
+  it builds on, or the experiment changes. A pull request that changes the lines its patch changes in
+  query-postgres's `src/catalog.ts` or `src/lease.ts` must
+  [regenerate the patch](../experiments/rolebook-206/README.md#when-main-changes-a-patched-file).
+- `bun experiments/rolebook-230/reproduce.ts` checks the ROLEBOOK-230 catalog SQL on a disposable PostgreSQL 18.
+  It needs the three URLs above and `ROLEBOOK_POSTGRES_MAINTENANCE_URL`, a superuser that vacuums and analyzes
+  the system catalogs. CI runs it in its own job for the same changes as ROLEBOOK-206. The
+  [same rule](../experiments/rolebook-230/README.md#when-main-changes-a-patched-file) applies to its patch, which
+  changes those two files, the package's `bunfig.toml`, and two test files that the ROLEBOOK-206 patch
+  adds: `catalog-prepared-checkpoint.ts` and `catalog-prepared-harness.ts`. It first checks the committed profile and
+  comparison against their fixed rules and digests. `bun experiments/rolebook-230/evidence.ts` runs only
+  that check, without a database.
 
 ### Better Auth compatibility matrix
 

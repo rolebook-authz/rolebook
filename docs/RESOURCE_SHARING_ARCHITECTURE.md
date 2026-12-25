@@ -91,7 +91,10 @@ every configured resource adapter reports `policyFence: "enforced"`.
    identifier live when it is written, and `listAuditEvents` lists only rows stamped with the live
    owner row's identifier, in the page's own read, refusing a cursor whose anchor is not such a
    row. A re-created resource, or one moved into a key an earlier resource used, never shows an
-   earlier incarnation's actors, grantees, or invitation IDs, whatever the timestamps say.
+   earlier incarnation's actors, grantees, or invitation IDs, whatever the timestamps say. This binds
+   `auditHistory()`; the internal audit-reader port is outside it on purpose: it reads across
+   incarnations and deleted resources, and its only caller, the connector, releases a page only under
+   the host's `auditRead.authorize`.
    Snapshots report `incarnationId`, and the module passes the authorizing snapshot's identifier
    to `listAuditEvents` and `listPendingInvitations`; an adapter answers `undefined` when it is no
    longer live, and the module denies, so authorization and listing stay on one incarnation.
@@ -596,6 +599,17 @@ serve the page and the anchor check from an audit index on
 at most `MAX_AUDIT_EVENT_ID_LENGTH` (256) UTF-16 units, refused at write time otherwise. A stored invitation
 or audit row that does not decode, or a page whose continuation cursor cannot be represented within
 `MAX_AUDIT_CURSOR_LENGTH`, throws instead of answering a short or empty result.
+
+The first-party SQL adapters also register an internal audit reader, which is not part of
+`SharingAdapter` and not exported from a package root. It pages one tenant's audit rows of one
+resource type over a time range, optionally for one resource ID, in the keyset order
+`(occurred_at, resource_id, event_id)`, the two IDs compared by the bytes of their UTF-8 encoding. It
+refuses a database that is not UTF-8. A read without a resource ID can use `<audit>_time_idx`, which
+starts with `(tenant_id, occurred_at)`; one with a resource ID can use the older
+`(tenant_id, resource_id, occurred_at DESC)` index. `<audit>_time_idx` is optional: audit reads are
+correct without it and slower on a large table. Neither a drain nor a read updates audit rows. The
+connector's `audit.list` is the only caller (see
+[Audit reads](./site/connect-to-rolebook-console.mdx#audit-reads)).
 
 Mutation idempotency records and settled invitations (consumed, revoked, or expired) are kept until
 an operator prunes them with an adapter's `pruneSettledRecords()`, which is maintenance outside

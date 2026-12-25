@@ -1,0 +1,40 @@
+{
+	"frozenBefore": "any timed sample",
+	"variants": ["rolebook-ordinary", "rolebook-constructor", "cedar-validated", "cedar-unvalidated"],
+	"pairs": [
+		["rolebook-ordinary", "cedar-validated"],
+		["rolebook-ordinary", "cedar-unvalidated"],
+		["rolebook-constructor", "cedar-validated"],
+		["rolebook-constructor", "cedar-unvalidated"]
+	],
+	"mixes": ["base", "rules-4", "rules-16"],
+	"modes": ["fresh", "repeated"],
+	"caseWeights": "equal within every mix",
+	"freshRequestsPerRun": 96,
+	"repeatedGroupsPerRun": 4,
+	"repeatedInvoicesPerGroup": 25,
+	"warmupsPerVariant": 5,
+	"sessionPairs": 21,
+	"confirmationPairs": 101,
+	"sessions": ["s1", "s2"],
+	"confirmation": "confirm",
+	"coldVariants": ["rolebook-ordinary", "cedar-validated"],
+	"coldPolicy": "rules-16",
+	"noiseCeiling": 0.1,
+	"leadMargin": 0.1,
+	"caseRegressionLimit": 0.1,
+	"idleHost": {
+		"minimumIdleCpu": 0.8,
+		"maximumLoadPerCpu": 0.5,
+		"checked": "before and after every session"
+	},
+	"runtimes": ["node 24.22.2", "bun 1.4.3"],
+	"rules": [
+		"Runs use sorted observations 11 and 20 of 21, or 51 and 96 of 101. Individual latencies use nearest rank over all requests of an arm.",
+		"Noise is the absolute difference between the two unchanged arms divided by their mean. The larger of the two engines' noise applies.",
+		"A lead needs, in every mix and both modes, a run median at least 10% lower, a lower individual p95, noise below 10% and below the improvement for every statistic, and no case more than 10% slower at p50 or p95.",
+		"A lead also needs an idle host and both independent sessions. If a session is not accepted, one 101-pair confirmation decides and a lead still needs one accepted session that agrees.",
+		"A lead for an engine needs all four variant pairs. A second host is needed before generalizing beyond the measured one.",
+		"Everything else is inconclusive or no lead. No third run, noise subtraction or discarded sample."
+	]
+}
