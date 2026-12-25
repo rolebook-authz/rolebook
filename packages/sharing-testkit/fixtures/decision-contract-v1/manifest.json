@@ -9,7 +9,7 @@
 	},
 	"core": {
 		"package": "@rolebook/core",
-		"version": "1.1.0",
+		"version": "1.2.0",
 		"implementationBase": "52917a2a6a56ea85287ec103eceb054a25f29f54",
 		"sourceDigest": "d58ac147793abada84de88ff162cc6f172aff4babf04a7bd91bb10dfd84b4849",
 		"sourceFiles": [

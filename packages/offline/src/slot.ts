@@ -23,6 +23,23 @@ export function decideSlot(
 		refuse("issuer_equivocation");
 }
 
+/** Whether two reads returned the same durable state of one slot. */
+export function sameSlot(
+	left: AntiRollbackStateV1 | undefined,
+	right: AntiRollbackStateV1 | undefined,
+): boolean {
+	if (left === undefined || right === undefined) return left === right;
+	return (
+		left.highestEpoch === right.highestEpoch &&
+		left.highestSequence === right.highestSequence &&
+		left.bundleId === right.bundleId &&
+		left.payloadSha256 === right.payloadSha256 &&
+		left.leaseId === right.leaseId &&
+		left.leaseRevision === right.leaseRevision &&
+		left.updatedAtMs === right.updatedAtMs
+	);
+}
+
 /** The state a successful finalization records; `updatedAtMs` never moves backwards. */
 export function nextSlotState(
 	slot: AntiRollbackStateV1 | undefined,

@@ -337,16 +337,20 @@ starting `rolebook.custom.`. Bind each scope to the tenant id exactly as the key
 (PostgreSQL reads every key back as `::text`, so a `uuid` tenant is its canonical lowercase form).
 
 v1 scope: static policy only (the scope's pinned generation must be the live one; no rollover),
-flat resources (`ancestors: []`) of tenants never enrolled in a Sharing hierarchy, no custom roles.
+flat resources (`ancestors: []`) of tenants never enrolled in a Sharing hierarchy, no nested teams,
+no custom roles.
 Each load is one read-only snapshot (PostgreSQL: serializable, `SET TRANSACTION READ ONLY`; SQLite:
 deferred). Its first statement reads the database clock once, the active policy pointer and the
 pinned policy document. Then, in order: the hierarchy enrollment probe; the resource row; the
 subject's local identity projection; the owner row; the members held by the subject or its
 projected groups.
 
-The probe reads the control profile's `<prefix>_hierarchy_admission` and
-`<prefix>_tenant_writer_barrier` tables. A tenant with an admission row or a set
-`enrollment_lifecycle` barrier mark is enrolled. The tenant key is compared case-insensitively and
+The probe reads the control profile's `<prefix>_hierarchy_admission`,
+`<prefix>_tenant_writer_barrier` and `<prefix>_group_graph` tables. A tenant with an admission row
+or a set `enrollment_lifecycle` barrier mark is enrolled. A tenant with a team graph row uses nested
+teams, even without either of those marks. The provider reads memberships of the subject and its
+projected groups only, so a deny held by a parent team would be missing; it answers `unavailable`
+instead, as Sharing refuses direct-only reads of the same tenant. The tenant key is compared case-insensitively and
 by its canonical UUID spelling, so an alias of an enrolled tenant is refused too. The pinned policy
 document must declare the requested type without `parent` or `recursive`.
 
@@ -372,6 +376,7 @@ of the policy generation, projection revision, owner and member rows.
 | scope not in `scopeBindings` | `unavailable` |
 | live generation or `sha256:` digest differs from the scope's, or generation 0 | `unavailable` |
 | tenant (or a case or UUID alias of it) has a hierarchy admission row or barrier enrollment mark | `unavailable` |
+| tenant (or a case or UUID alias of it) has a team graph (nested teams), whatever its state | `unavailable` |
 | hierarchy control tables missing, probe error or non-boolean verdict | `unavailable` |
 | pinned policy document missing or not P1, requested type absent, or declares `parent`/`recursive` | `unavailable` |
 | resource type or subject type not configured | `not_found` |
@@ -396,15 +401,16 @@ whose oracle is computed from its declarative seed, run by `tests/s16-sharing-au
 control tables included, created by the real Sharing migrations. Two tenants reuse user, team and
 resource ids with conflicting owners, memberships, deny roles and attributes. A third tenant carries
 the hierarchy barrier enrollment mark: its folder parent holds an ancestor deny while the child
-resource shows only a direct allow. Clauses: existing pairs complete and P1; assignments exact
+resource shows only a direct allow. A fourth uses nested teams without any enrollment: a parent team
+holds a deny that the subject's own rows do not show. Clauses: existing pairs complete and P1; assignments exact
 including denies; principals exact; subject and resource attributes exact; flat ancestry; scope
 echo; `observedAtMs` within database-clock readings around the load; stable `sourceRevision`;
 isolation under id reuse; confirmed absence; `unavailable` for generation, digest and unknown-scope
 mismatches, custom roles, unprojected subjects, expired projections (an expired ineligible one
-included), the enrolled tenant under its own id and an alias, missing control tables and an
+included), the enrolled tenant and the nested-team tenant under their own ids and an alias, missing control tables and an
 unreachable database; expired memberships omitted. Each clause has a faulty-adapter negative witness
 the contract catches (omitted denies, cross-tenant fallback, ignored live policy, ignored
-enrollment, a projection gap or an ineligible row read as absence before its expiry, unavailable
+enrollment or team graph, a projection gap or an ineligible row read as absence before its expiry, unavailable
 reported as `not_found`, stale clock, and more). An end-to-end test through `createDecisionService`
 shows `ALLOWED`, `EXPLICIT_DENY`, 403 `subject_or_resource_unavailable` for another tenant's
 resource and 503 `authority_unavailable` after a policy activation. Further tests, run through each
@@ -506,7 +512,8 @@ requirement; there is no causal-consistency guarantee and no batch snapshot.
 A timeout answers with a no-decision while an uncooperative callback may still run. The permits it
 actually occupies (instance request, scope request, scope provider and its batch slot) stay held
 until it settles; late results are discarded. Once abandoned callbacks hold every slot, that scope
-or the service instance fails closed. Instance request permits also cover authentication callbacks.
+or the service instance fails closed. An abandoned `verify()` keeps its slot in the separate
+verification budget, never an instance request permit.
 
 ## Server / sidecar
 
@@ -532,8 +539,13 @@ process.once("SIGTERM", () => void server.close());
   `transport.peerCertificate`; it is never built from headers.
 - Budgets (chosen, not measured): body 257 KiB counted on the wire (`maxBodyBytes`, 413), headers
   16 KiB, `headersTimeoutMs` 10 s, `requestDeadlineMs` 10 s (aborts the request's signal, as does a
-  client disconnect: 504), keep-alive 5 s, `maxInFlight` 64 (then 503 `service_busy`). At most 128
-  header fields: Node's own field-count cut, which silently drops fields past it, is disabled, and
+  client disconnect: 504), keep-alive 5 s, `maxInFlight` 64 (then 503 `service_busy`). A request
+  keeps its slot until its answer has left the socket or its connection closes. A client that has
+  not read an answer within `requestDeadlineMs` has its connection destroyed; the time starts when
+  the answer is written and every earlier answer on the connection has been sent. One connection
+  may have at most a quarter of `maxInFlight` requests unanswered, between 2 and 8 (8 by default); a
+  pipelined request past that is 503 `service_busy` with `Connection: close`. At most 128 header
+  fields: Node's own field-count cut, which silently drops fields past it, is disabled, and
   the count is checked before the duplicate and proxy-field checks, so more is 431 with
   `Connection: close` rather than a truncated header list.
 - `GET /healthz` is 200 while the process serves; `GET /readyz` is 200 only while listening, not
@@ -566,12 +578,15 @@ ESM module (configuration is code: verifiers and providers are code) at
 `/app/config/decision-service.mjs` exporting `default { service, server? }`. Environment: `PORT`,
 `HOST`, `ROLEBOOK_DECISION_SERVICE_CONFIG`, `ROLEBOOK_TLS_KEY_FILE`, `ROLEBOOK_TLS_CERT_FILE`,
 `ROLEBOOK_TLS_CA_FILE` and `ROLEBOOK_TLS_CLIENT_CERT=require`. TLS files named in the environment
-take precedence over the module's `server.tls`. It logs only startup and shutdown lines and drains
+take precedence over the same fields of the module's `server.tls`. Its other fields stay: `ca`,
+`requestCert` and `minVersion` apply unless the environment sets them, and the environment can
+require client certificates but never drop the module's requirement. Requiring them without a CA
+from either is a configuration error. It logs only startup and shutdown lines and drains
 on SIGTERM/SIGINT. `runDecisionServer({ env })` is the same entry point for embedding.
 
 The image's `HEALTHCHECK` probe applies the same precedence to find the listener the server
-opened: it reads the environment and, when no TLS files are named there, imports the configuration
-module to read `server.tls`. It then sends `GET /healthz` over plain HTTP or TLS; when client
+opened: it reads the environment and, unless TLS files and required client certificates are both
+named there, imports the configuration module to read `server.tls`. It then sends `GET /healthz` over plain HTTP or TLS; when client
 certificates are required it holds none, so a completed TCP connect is the signal. Because the
 probe imports the module on every run, keep the module's import free of side effects beyond
 building its configuration (open connections lazily, or accept that the short-lived probe process
@@ -639,8 +654,13 @@ Every token problem returns `null` (401). Key-source problems throw (503
 than `maxKeys` (default 16) usable keys, an aborted request or an unusable `now()`.
 
 Fetched keys are cached for `cacheTtlMs` (default 10 minutes). An unknown `kid` refetches at most
-once per `minRefreshIntervalMs` (default 30 s); concurrent loads are shared, and a shared fetch is
-aborted only when every waiting request has aborted. Fetches use `redirect: "error"`. Tokens are
+once per `minRefreshIntervalMs` (default 30 s). Both intervals also run on a monotonic clock, and a
+wall clock stepped back ends them, so a clock correction never keeps a withdrawn key longer than
+`cacheTtlMs`. Concurrent loads are shared. A load has its own limit of 5 seconds and does not stop
+when the requests waiting for it do: a key server slower than the 500 ms authentication deadline
+costs the first requests a 504, and later ones use the keys it returned. While a refetch for an
+unknown `kid` runs, later requests with that `kid` see the cached keys and can get 401. Fetches use
+`redirect: "error"`. Tokens are
 limited to `maxTokenBytes` (default 8192) and never appear in errors.
 
 ## Decision clients and wire conformance

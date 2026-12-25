@@ -108,6 +108,29 @@
 		"typecheck",
 		"verification"
 	],
+	"governance": [
+		".github/CODEOWNERS",
+		".github/PULL_REQUEST_TEMPLATE.md",
+		".github/secret_scanning.yml"
+	],
+	"coreOnly": [
+		".changeset/config.json",
+		".github/ISSUE_TEMPLATE/bug_report.yml",
+		".github/ISSUE_TEMPLATE/config.yml",
+		".github/ISSUE_TEMPLATE/feature_request.yml",
+		"examples",
+		"examples/http/FRAMEWORK_RECIPES.md",
+		"scripts/release",
+		"tests",
+		"tsconfig.examples.json",
+		"tsconfig.tests.json",
+		"typecheck"
+	],
+	"coreOnlyExclude": [
+		"examples/http",
+		"tests/hono4-cell/preload.ts",
+		"tests/rolebook-baseline/precedence.json"
+	],
 	"excluded": [],
 	"consumers": {
 		"packages/sharing": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
@@ -115,10 +138,11 @@
 		"packages/sharing-sqlite": ["scripts/docs", "packages/sharing-postgres", "packages/migrate"],
 		"packages/teams": ["scripts/docs"],
 		"packages/sharing-better-auth": ["scripts/docs"],
-		"packages/better-auth": ["scripts/docs"],
-		"packages/sharing-clerk": ["scripts/docs"],
-		"packages/sharing-workos": ["scripts/docs"],
-		"packages/sharing-testkit": ["scripts/docs"],
+		"packages/better-auth": ["scripts/docs", "packages/cli"],
+		"packages/react": ["scripts/docs", "packages/cli"],
+		"packages/sharing-clerk": ["scripts/docs", "packages/cli"],
+		"packages/sharing-workos": ["scripts/docs", "packages/cli"],
+		"packages/sharing-testkit": ["scripts/docs", "packages/cli"],
 		"packages/http": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
 		"packages/server": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
 		"packages/client": ["scripts/docs"],
@@ -377,8 +401,48 @@
 			"examples/delegated-agent-sqlite"
 		],
 		"packages/sharing-testkit": ["packages/sharing-testkit", "experiments"],
+		"packages/teams/tests/lineage-hops.integration.test.ts": [
+			"packages/teams",
+			"packages/sharing-testkit"
+		],
+		"packages/teams/tests/lineage-hops.postgres.integration.test.ts": [
+			"packages/teams",
+			"packages/sharing-testkit"
+		],
 		"README.md": ["scripts/docs"],
 		"docs": ["scripts/docs"],
+		"docs/site/recipes/independent-groups.mdx": ["packages/sharing-postgres"],
+		"docs/site/cli.mdx": ["packages/cli"],
+		"examples/.cargo": ["sdks/rust"],
+		"examples/Cargo.toml": ["sdks/rust"],
+		"examples/rust-toolchain": ["sdks/rust"],
+		"examples/rust-toolchain.toml": ["sdks/rust"],
+		"examples/rustfmt.toml": ["sdks/rust"],
+		"examples/.rustfmt.toml": ["sdks/rust"],
+		"examples/clippy.toml": ["sdks/rust"],
+		"examples/.clippy.toml": ["sdks/rust"],
+		"examples/http/.cargo": ["sdks/rust"],
+		"examples/http/Cargo.toml": ["sdks/rust"],
+		"examples/http/rust-toolchain": ["sdks/rust"],
+		"examples/http/rust-toolchain.toml": ["sdks/rust"],
+		"examples/http/rustfmt.toml": ["sdks/rust"],
+		"examples/http/.rustfmt.toml": ["sdks/rust"],
+		"examples/http/clippy.toml": ["sdks/rust"],
+		"examples/http/.clippy.toml": ["sdks/rust"],
+		"examples/go.work": ["sdks/go"],
+		"examples/go.work.sum": ["sdks/go"],
+		"examples/go.mod": ["sdks/go"],
+		"examples/http/go.work": ["sdks/go"],
+		"examples/http/go.work.sum": ["sdks/go"],
+		"examples/http/go.mod": ["sdks/go"],
+		"examples/pyproject.toml": ["sdks/python"],
+		"examples/pytest.ini": ["sdks/python"],
+		"examples/conftest.py": ["sdks/python"],
+		"examples/setup.cfg": ["sdks/python"],
+		"examples/http/pyproject.toml": ["sdks/python"],
+		"examples/http/pytest.ini": ["sdks/python"],
+		"examples/http/conftest.py": ["sdks/python"],
+		"examples/http/setup.cfg": ["sdks/python"],
 		"examples/http/python": ["sdks/python"],
 		"examples/http/go": ["sdks/go"],
 		"examples/http/rust": ["sdks/rust"],
@@ -433,6 +497,10 @@
 		},
 		"desktop": {
 			"components": []
+		},
+		"core": {
+			"components": [".", "packages/sharing-postgres"],
+			"core": true
 		},
 		"g6": {
 			"components": [".", "packages/sharing-postgres"]
@@ -535,7 +603,8 @@
 			"components": ["packages/decision-service"]
 		},
 		"experiment_184": {
-			"components": [".", "experiments"]
+			"components": [".", "experiments"],
+			"core": true
 		},
 		"experiment_206": {
 			"components": ["packages/query-postgres", "experiments"]

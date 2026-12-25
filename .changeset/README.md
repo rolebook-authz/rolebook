@@ -14,6 +14,8 @@ plan. A dependency-only patch must not rewrite one.
 writes a patch. It does not publish, tag, commit, or push. The procedure is
 [docs/RELEASING.md](../docs/RELEASING.md).
 
-Pull requests do not require a changeset until the first public npm release. An empty changeset
-(`bun run changeset -- --empty --summary "Docs only"`) is how an intentional non-release is
-recorded once that check exists.
+The blocking `Check changesets` job requires a changeset that names each published package a pull
+request changes. An empty changeset (`bun run changeset -- --empty --summary "Refactor only"`)
+records that the whole change releases nothing. Only a release deletes changesets, together with the
+version bumps that consume them. To withdraw or replace a pending note, edit its file. Emptying it
+covers only the packages it named, so other changed packages still need a changeset.

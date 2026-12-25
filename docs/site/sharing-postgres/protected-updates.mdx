@@ -144,8 +144,14 @@ await applyPostgresMigrations(
 
 ## Timeouts, retry and uncertain commits
 
-No transaction or callback is automatically retried. Preserve serialization (`40001`), deadlock
-(`40P01`) and timeout errors for application policy. A caught query failure still aborts the operation.
+A protected update gets one attempt: neither its write transaction nor your callback is retried
+automatically. Preserve serialization (`40001`), deadlock (`40P01`) and timeout errors for application
+policy. On an enrolled tenant, a direct write surfaces the first two as `HierarchyUnavailableError` with
+reason `serialization_conflict` and the database error as its `cause`; a delegated write throws
+`DelegatedWriteError` (`UNAVAILABLE`). Among protected writes, only
+[managed deletes](/docs/sharing-postgres/managed-deletion) and
+[managed moves](/docs/sharing-postgres/managed-moves) on an enrolled tenant are retried. A caught
+query failure still aborts the operation.
 The transaction deadline rejects late guarded SQL and bounds SQL statement/lock waits; cancellation
 of JavaScript work is cooperative through `guard.signal`. Pool acquisition and initial driver setup
 precede that deadline, and COMMIT follows it. Also configure the pool's `connectionTimeoutMillis` and a request deadline.

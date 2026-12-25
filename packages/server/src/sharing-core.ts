@@ -234,6 +234,29 @@ function describesInheritedAccess(result: unknown): boolean {
 	);
 }
 
+/**
+ * Whether a storage adapter's bounded retries ended on a PostgreSQL serialization failure or
+ * deadlock, on the error or its causes (an ORM executor wraps the driver's). The transaction rolled
+ * back, so nothing was written. A COMMIT whose outcome is unknown is never one.
+ */
+function serializationConflict(error: unknown): boolean {
+	const seen = new Set<object>();
+	let current = error;
+	try {
+		while (typeof current === "object" && current !== null && !seen.has(current)) {
+			if (seen.size > 8) return false;
+			seen.add(current);
+			const { code, cause } = current as { readonly code?: unknown; readonly cause?: unknown };
+			if (code === "COMMIT_OUTCOME_UNKNOWN") return false;
+			if (code === "40001" || code === "40P01") return true;
+			current = cause;
+		}
+	} catch {
+		// An unreadable error proves nothing.
+	}
+	return false;
+}
+
 function domainError(
 	error: unknown,
 	operation: string,
@@ -318,6 +341,16 @@ function domainError(
 	}
 	if (error instanceof AuditHistoryError)
 		return { code: error.code, message: error.message, report: false };
+	// Contention that outlasted the adapter's retries: the retryable 503 a tenant with a hierarchy
+	// already gets for the same cause.
+	if (serializationConflict(error))
+		return {
+			code: "HIERARCHY_UNAVAILABLE",
+			message: "Hierarchy unavailable",
+			report: false,
+			status: 503,
+			reason: "serialization_conflict",
+		};
 	return undefined;
 }
 

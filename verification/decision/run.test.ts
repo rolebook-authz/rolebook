@@ -1201,6 +1201,7 @@ describe("CI workflow", () => {
 			const outputs = get(needs.affected).outputs;
 			for (const name of Object.keys(get(get(jobs.affected).outputs))) outputs[name] = "false";
 			outputs.selected = "[]";
+			outputs.base = "a".repeat(40);
 			// The runner drops an empty output.
 			delete outputs.paths;
 			get(needs.docs).outputs = { lint: "skipped", verify: "skipped" };

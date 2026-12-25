@@ -281,6 +281,10 @@ the member: `customSession`, another plugin's `getSession` or `getActiveMember`,
 `auth.$context` before the first request, since a plugin's `init()` can add hooks or plugins. With
 such a configuration, pass your own authoritative `resolveSession` and `getMember` instead.
 
+Better Auth's Agent Auth plugin installs a request hook, so it triggers this refusal. The
+[Agent Auth recipe](/docs/recipes/better-auth-agent-auth) keeps the default reads on a separate
+instance and checks the represented user's live role before each agent action.
+
 If Better Auth runs on Prisma or Drizzle over SQLite or MySQL, on another Prisma driver adapter, or
 on any other adapter, use this Core path. The Sharing plugin described in the rest of this page
 needs Better Auth's built-in Kysely database,
@@ -1190,8 +1194,57 @@ to change application data. Never grant that role to end users.
 
 Use `getRolebookMembership(auth)` only in trusted server jobs. When a user first becomes eligible
 after activation, call `await getRolebookMembership(auth).admitFirst({ tenantId, subjectId })`
-with authoritative IDs. Expect `admitted` or `already_admitted`. Investigate a refusal. This
-operation cannot restore a previous membership.
+with authoritative IDs. Expect `admitted` or `already_admitted`. Investigate a refusal, except
+`busy`: call again. This operation cannot restore a previous membership.
+
+### Concurrent writers
+
+You can admit users, run lifecycle commands and change sharing in one tenant at the same time.
+PostgreSQL runs each in a `SERIALIZABLE` transaction and aborts one of two that conflict, so Rolebook
+retries the aborted one after short random pauses:
+
+- **First admissions and lifecycle commands** take turns, one at a time for each tenant and
+  PostgreSQL pool, and wait for their turn without holding a connection. Other tenants do not wait
+  for that turn. Writers in another process or on another pool are retried, up to 100 attempts within
+  a time budget of 15 seconds. When the attempts or the budget run out, the answer is
+  `{ status: "refused", reason: "busy" }`. On SQLite, the same 100 attempts with random pauses up to
+  100 ms run out after about 5 seconds on average, and under 10 seconds at most, when another
+  connection keeps the write lock, and the command answers `busy`.
+- **Sharing requests** get ten attempts. After the last one the route answers
+  `503 HIERARCHY_UNAVAILABLE` with the reason `serialization_conflict`, and nothing was written. This
+  can take several seconds. It is most likely while a tenant has few shared resources, because
+  PostgreSQL then sees parallel writes to different resources as conflicts. Your application must send
+  the request again: `@rolebook/client` does not. For a command, keep the same `idempotencyKey`, so that
+  it applies once.
+- **Scope discovery**, `GET /rolebook/scope`, answers the same 503 when its reads lose every attempt.
+  `sharing.explain` keeps its [own fixed answers](/docs/http-api/http#inspection):
+  `503 INSPECTION_UNAVAILABLE`, or `404 NOT_FOUND_OR_DENIED` when inspection is disabled.
+
+After `busy`, send the same call again. A refused `admitFirst`, `suspend`, `clearHold` or `resume`
+wrote nothing. `retire` and `readmit` run in several phases, each with its own budget: only the phase
+that was refused wrote nothing. Earlier phases can already have reserved the operation, invalidated
+sessions, blocked the member or removed some access. Repeat a lifecycle command with the same
+`operationId` to continue.
+
+If `busy` persists without concurrent writers, look for work that exceeds the 15-second budget: a slow
+`verify` hook, slow queries or an exhausted connection pool. On SQLite, look for a connection that
+keeps the write lock. A short `transaction_timeout`, `statement_timeout` or `lock_timeout` on the
+PostgreSQL role or database does not cause `busy`: when it ends the work before the budget does, the
+call throws the PostgreSQL error (`25P04`, `57014` or `55P03`).
+
+On PostgreSQL, a command that is still running 2 seconds after its budget ended gives up its turn, so
+one that never finishes does not block its tenant. Its own call still settles only with its real outcome.
+
+On one SQLite connection, do not overlap `admitFirst` or lifecycle commands when your `verify` hook is
+asynchronous. A command that starts while another waits for the hook throws
+`ConsistencyUnavailableError` with the reason `unsupported_isolation`. Await each call before the next.
+
+A check or a sharing command can still fail while a first admission or a lifecycle command changes
+its tenant's membership. Each request pins the tenant's membership revision when it starts. If that
+revision moves before the request ends, the request fails closed with `500 INTERNAL`, even when the
+change concerns another user, and Rolebook does not retry it. Send it again. The answer does not name
+the cause, so keep a command's `idempotencyKey`. Prefer to admit many users of a busy tenant when it
+has little traffic. An `already_admitted` answer does not move the revision.
 
 For an active binding, scope discovery returns `ready`. Without a binding in the selected tenant,
 discovery returns `no_active_organization` and `forRequest()` rejects with
@@ -1219,14 +1272,14 @@ In Better Auth 1.7.29, `internalAdapter.deleteUserSessions` with `secondaryStora
 configured (including with `storeSessionInDatabase: true`) updates
 `revoked-sessions-before-${userId}` with a separate read and write, and a cache miss reads
 the database without checking that marker when `storeSessionInDatabase: true` and
-`preserveSessionInDatabase` is disabled. Overlapping invalidation calls—including Better
+`preserveSessionInDatabase` is disabled. Overlapping invalidation calls (including Better
 Auth's own password, ban, or revoke-all routes and deferred post-transaction storage
-updates—can lower the stored cutoff and make an intervening session usable again unless
+updates) can lower the stored cutoff and make an intervening session usable again unless
 every caller is serialized per subject through completion or the store enforces an atomic
 monotonic cutoff on every lookup (including database fallbacks).
 
-Any single deletion—whether deleting all rows for the subject or only rows with
-`createdAt <= cutoff`—removes only rows committed before it runs, and a
+Any single deletion, whether deleting all rows for the subject or only rows with
+`createdAt <= cutoff`, removes only rows committed before it runs, and a
 `session.delete.before` hook returning `false` can also silently skip deletion without
 throwing. Two in-flight windows in Better Auth 1.7.29 can survive a deletion:
 
@@ -1410,7 +1463,7 @@ without duplicating retirement history. Holds and abandoned tenure and account c
 remain in place. Any unbound source membership row for the subject blocks freeze settlement
 with `conflict`, including an ineligible row that enrollment skipped (for which
 `admitFirst` returns `not_found`). Resolve it through the application's normal membership
-flow—either remove the row or make it eligible and call `admitFirst`—then retry the same
+flow (either remove the row or make it eligible and call `admitFirst`), then retry the same
 operation with unchanged live approval.
 
 **Last retirement during a shared account change.**
@@ -1932,7 +1985,9 @@ call), readiness (`503 SHARING_SCHEMA_UNAVAILABLE` until `apply()` has run, and 
 tables. For a versioned kit, scope with an active organization checks readiness first. It answers
 `503 SHARING_SCHEMA_UNAVAILABLE` before `apply()`, after `kit.close()`, or when the readiness probe
 fails or rejects. A request whose readiness probe is in flight when the kit closes answers the same
-503, for operations and for versioned scope.
+503, for operations and for versioned scope. On a `single` or `membership-table` kit on PostgreSQL,
+scope can also answer `503 HIERARCHY_UNAVAILABLE` with the reason `serialization_conflict`; see
+[Concurrent writers](#concurrent-writers).
 
 ## Client and React
 
@@ -1949,6 +2004,14 @@ const scope = createScopeController({ rolebook: authClient.rolebook });
 scope.subscribe(() => console.log(scope.getSnapshot().status));
 scope.start(); // focus, page visible, same-origin channel, this client's session changes, any 401
 ```
+
+This client's session changes are its successful calls to sign in, sign up, sign out, update or revoke
+a session, delete the user, and create, delete, leave, join or select an organization. With Better
+Auth's plugins they also include any two-factor call (`/two-factor/*`), starting and stopping
+impersonation, `multiSession.setActive` and `multiSession.revoke`, signing in with a passkey or adding
+one, verifying a phone number or an email, verifying a Sign-In with Ethereum message, a magic link or a
+one-time token, signing in with Google One Tap, and deleting an anonymous user. After any other call
+that changes the session, call `refreshScope()`.
 
 `authClient.rolebook.fetchScope()` reads the scope through Better Auth's configured fetch and base
 URL; `sharingClientFor()` builds the existing `@rolebook/client` POST client for it, with cookies and
@@ -2978,7 +3041,7 @@ type RolebookLifecycleResult = Reconciliation | Readonly<{
 }>;
 ```
 
-A suspension, clearance or resume returns `suspended`, `cleared` or `resumed`. On `invalidation_pending`, retry session invalidation through the same operation. On `progress`, repeat the current operation until `retired` for departure or `rebound` for readmission. An exact replay can return `already_applied`. Never treat `blocked`, `retired` or `refused` as admission.
+A suspension, clearance or resume returns `suspended`, `cleared` or `resumed`. On `invalidation_pending`, retry session invalidation through the same operation. On `progress`, repeat the current operation until `retired` for departure or `rebound` for readmission. On `refused` with the reason `busy`, the time budget or the retries ended first, usually because of other writers: repeat the same operation. The refused phase wrote nothing, but earlier phases of `retire` or `readmit` can already be committed (see [Concurrent writers](#concurrent-writers)). An exact replay can return `already_applied`. Never treat `blocked`, `retired` or `refused` as admission.
 
 ### `RolebookFirstAdmissionInput`
 
@@ -3004,7 +3067,7 @@ type RolebookFirstAdmissionResult = Readonly<{
 }>;
 ```
 
-`admitted` binds the user in the tenant; `already_admitted` changes nothing. A refusal names its reason: `not_found` (the user is not eligible in the tenant), `bound`, `conflict`, `unproven`, `unsupported` or `exhausted`.
+`admitted` binds the user in the tenant; `already_admitted` changes nothing. A refusal names its reason: `not_found` (the user is not eligible in the tenant), `bound`, `conflict`, `unproven`, `unsupported`, `exhausted` or `busy` (the time budget or the retries ended first, usually because of other writers; nothing was written, so call again).
 
 ## Exports of `@rolebook/better-auth/core`
 
@@ -3575,3 +3638,7 @@ function useRolebookScope(): ScopeState;
 ```ts api="@rolebook/better-auth/react"
 function useCan(resource: SharingResource, action: string, options?: UseCanOptions): UseCanResult;
 ```
+
+`options.freshForMs` is how long an answer is shown before it is read again, 30,000 ms by default. It
+is kept between 1,000 ms and 2,147,483,647 ms (about 24.8 days), so `0` reads at most once a second
+and `Infinity` at the longest delay a browser timer keeps. `NaN` means the default.

@@ -111,6 +111,7 @@ export const ENTRY_POINTS: readonly {
 			"sharing/api-errors.mdx",
 		],
 	},
+	{ module: "@rolebook/sharing/agent-runs", page: "sharing/agent-runs.mdx" },
 	{ module: "@rolebook/sharing/checkpoints", page: "sharing/checkpoints.mdx" },
 	{ module: "@rolebook/sharing-postgres", page: "sharing-postgres/api.mdx" },
 	{ module: "@rolebook/sharing-postgres/postgres-js", page: "sharing-postgres/api.mdx" },

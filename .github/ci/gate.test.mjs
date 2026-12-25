@@ -17,6 +17,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { select } from "./affected.mjs";
 import { expected, gate, GROUPS, JOBS, readSelection } from "./gate.mjs";
+import { groupEvent, queueRepository } from "./queue-fixture.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url), "utf8"));
@@ -39,6 +40,7 @@ const outputsFor = (paths) =>
 const ALWAYS = ["affected", "verify", "docs", "verify-decision"];
 const EXPERIMENTS = ["experiment-184", "experiment-206", "experiment-230"];
 const PACKAGES = ["verify-core", "verify-consumers", "runtimes"];
+const BASE = "0123456789abcdef0123456789abcdef01234567";
 // Written out by hand, so a wrong rule in gate.mjs cannot agree with itself.
 const FIXTURES = {
 	"full pull request": {
@@ -64,8 +66,14 @@ const FIXTURES = {
 	"docs only": {
 		event: "pull_request",
 		paths: ["docs/MAINTAINING.md"],
-		succeed: [...ALWAYS, "changeset-check", "runtimes"],
+		succeed: [...ALWAYS, "changeset-check"],
 		docs: { lint: "success", verify: "success" },
+	},
+	"core only": {
+		event: "pull_request",
+		paths: ["tests/v4-a.test.ts"],
+		succeed: [...ALWAYS, "changeset-check", "verify-core", "experiment-184", "authoring-operators"],
+		docs: { lint: "skipped", verify: "skipped" },
 	},
 	"experiments only": {
 		event: "pull_request",
@@ -76,7 +84,7 @@ const FIXTURES = {
 	"Go SDK only": {
 		event: "pull_request",
 		paths: ["sdks/go/client.go"],
-		succeed: [...ALWAYS, "changeset-check", "runtimes", "sdk-go"],
+		succeed: [...ALWAYS, "changeset-check", "sdk-go"],
 		docs: { lint: "skipped", verify: "skipped" },
 	},
 	"React source": {
@@ -88,6 +96,10 @@ const FIXTURES = {
 		docs: { lint: "success", verify: "success" },
 	},
 };
+// A merge group runs the same jobs as a pull request with the same change.
+for (const [name, fixture] of Object.entries(FIXTURES))
+	if (fixture.event === "pull_request")
+		FIXTURES[`${name} (merge group)`] = { ...fixture, event: "merge_group" };
 
 function run({ event, paths, succeed, docs }) {
 	const needs = Object.fromEntries(
@@ -97,6 +109,7 @@ function run({ event, paths, succeed, docs }) {
 		]),
 	);
 	needs.affected.outputs = outputsFor(paths);
+	if (event !== "workflow_dispatch") needs.affected.outputs.base = BASE;
 	needs.docs.outputs = { ...docs };
 	return { event, needs, policy };
 }
@@ -134,7 +147,7 @@ for (const [name, fixture] of Object.entries(FIXTURES)) {
 	});
 
 	test(`${name}: a missing, malformed or contradictory flag is refused`, () => {
-		for (const flag of ["full", "code", ...GROUPS]) {
+		for (const flag of ["full", ...GROUPS]) {
 			const valid = run(fixture).needs.affected.outputs[flag];
 			const flipped = valid === "true" ? "false" : "true";
 			const values = [undefined, "", "TRUE", "1", " true"];
@@ -148,6 +161,31 @@ for (const [name, fixture] of Object.entries(FIXTURES)) {
 	});
 }
 
+test("a missing, malformed or unexpected base is refused", () => {
+	const refused = {
+		pull_request: [
+			undefined,
+			"",
+			"main",
+			BASE.slice(1),
+			`${BASE}0`,
+			BASE.toUpperCase(),
+			` ${BASE}`,
+		],
+		workflow_dispatch: [BASE, "main"],
+	};
+	refused.merge_group = refused.pull_request;
+	for (const [name, fixture] of Object.entries(FIXTURES))
+		for (const value of refused[fixture.event]) {
+			const changed = run(fixture);
+			changed.needs.affected.outputs.base = value;
+			assert.throws(() => gate(changed), /^Error: Output base must be /, `${name}: ${value}`);
+		}
+	const manual = run(FIXTURES["manual full run"]);
+	manual.needs.affected.outputs.base = "";
+	assert.deepEqual(gate(manual), []);
+});
+
 test("the fixtures select what they are named after", () => {
 	const scopes = Object.fromEntries(
 		Object.entries(FIXTURES).map(([name, { paths }]) => [name, select(paths, policy, manifests)]),
@@ -157,15 +195,18 @@ test("the fixtures select what they are named after", () => {
 	assert.deepEqual(scopes["manual full run"].selected, components);
 	assert.deepEqual(scopes["empty diff"].selected, []);
 	assert.deepEqual(scopes["docs only"].selected, ["scripts/docs"]);
+	assert.deepEqual(scopes["core only"].selected, []);
+	assert.equal(scopes["core only"].core, true);
+	assert.equal(scopes["core only"].experiment_184, true);
 	assert.deepEqual(scopes["experiments only"].selected, ["experiments"]);
 	assert.deepEqual(scopes["Go SDK only"].selected, ["sdks/go"]);
-	assert.equal(scopes["React source"].selected.length, 5);
-	assert.equal(scopes["docs only"].code, true);
+	assert.equal(scopes["React source"].selected.length, 6);
+	assert.equal(scopes["docs only"].g15, false);
 	assert.equal(scopes["React source"].postgres, true);
 });
 
 test("full with an implied flag false is refused", () => {
-	for (const flag of ["code", ...GROUPS]) {
+	for (const flag of GROUPS) {
 		const changed = run(FIXTURES["full pull request"]);
 		changed.needs.affected.outputs[flag] = "false";
 		assert.throws(() => gate(changed), {
@@ -198,19 +239,22 @@ test("a malformed or inconsistent selection is refused", () => {
 	// The workflow compares this exact text, so another spelling would start the runtime job.
 	refuse("experiments only", { selected: '["experiments" ]' }, /not a sorted list/);
 
-	refuse("docs only", { selected: "[]" }, /^Error: Output code is true/);
-	refuse("React source", { selected: "[]" }, /^Error: Output code is true/);
-	refuse("empty diff", { selected: '["scripts/docs"]' }, /^Error: Output code is false/);
+	refuse("docs only", { selected: "[]" }, /^Error: Output \w+ is /);
+	refuse("React source", { selected: "[]" }, /^Error: Output \w+ is /);
+	refuse("empty diff", { selected: '["scripts/docs"]' }, /^Error: Output \w+ is /);
 	refuse("full pull request", { selected: "[]" }, /does not list every component/);
 	refuse("full pull request", { selected: '["skills"]' }, /does not list every/);
 	refuse("docs only", { full: "true" }, /does not list every component/);
 	refuse("docs only", { selected: all }, /^Error: Output \w+ is false/);
 	refuse("React source", { selected: '["packages/react"]' }, /^Error: Output /);
 
-	for (const name of ["docs only", "Go SDK only", "React source", "full pull request"])
-		for (const value of [undefined, "", "tests"])
+	for (const name of ["docs only", "core only", "Go SDK only", "React source", "full pull request"])
+		for (const value of [undefined, "", "not-a-core-path"])
 			refuse(name, { paths: value }, /^Error: Output paths is /);
 	refuse("empty diff", { paths: "scripts/docs" }, /^Error: Output paths is /);
+	refuse("docs only", { paths: "scripts/docs tests" }, /^Error: Output paths is /);
+	refuse("core only", { paths: "tests tests" }, /^Error: Output paths is /);
+	refuse("core only", { paths: "tests unknown" }, /^Error: Output paths is /);
 });
 
 test("the gate accepts every selection the selector makes", () => {
@@ -236,18 +280,38 @@ test("the gate accepts every selection the selector makes", () => {
 	const dependency = outputsFor(["internal/package.json"]);
 	assert.equal(dependency.selected, "[]");
 	assert.equal(dependency.g1, "true");
-	const results = expected({ event: "pull_request", outputs: dependency, policy });
+	const outputs = { ...dependency, base: BASE };
+	const results = expected({ event: "pull_request", outputs, policy });
 	assert.equal(results["verify-core"], "success");
-	assert.equal(results.runtimes, "skipped");
+	// g15 follows g1, so runtimes checks the changed dependency graph too.
+	assert.equal(results.runtimes, "success");
 });
 
-test("the gate accepts what the selector writes to GITHUB_OUTPUT", () => {
+test("the gate accepts what the selector writes to GITHUB_OUTPUT", (t) => {
 	const scratch = mkdtempSync(join(tmpdir(), "rolebook-gate-"));
 	try {
 		const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root }).toString().trim();
-		for (const [name, payload] of [
-			["manual full run", {}],
-			["empty diff", { pull_request: { base: { sha: head } } }],
+
+		// Two queued pull requests: the first changes CI, the second only docs.
+		const files = Object.values(policy.components).flatMap(({ manifest }) => manifest ?? []);
+		const queue = queueRepository(
+			t,
+			Object.fromEntries(
+				[".github/ci/affected.json", ...files].map((file) => [
+					file,
+					readFileSync(join(root, file)),
+				]),
+			),
+		);
+		const first = queue.branch(queue.main, { ".github/dependabot.yml": "changed" });
+		const second = queue.branch(queue.main, { "docs/MAINTAINING.md": "changed" });
+		const ahead = queue.merge(queue.main, first);
+		const group = groupEvent(queue.merge(ahead, second), ahead);
+
+		for (const [name, payload, base, cwd = root] of [
+			["manual full run", {}, ""],
+			["empty diff", { pull_request: { base: { sha: head } } }, head],
+			["docs only (merge group)", group, ahead, queue.cwd],
 		]) {
 			const event = join(scratch, "event.json");
 			const output = join(scratch, "output");
@@ -259,7 +323,11 @@ test("the gate accepts what the selector writes to GITHUB_OUTPUT", () => {
 				GITHUB_EVENT_PATH: event,
 				GITHUB_OUTPUT: output,
 			};
-			execFileSync(process.execPath, [".github/ci/affected.mjs"], { cwd: root, env });
+			const selector = join(root, ".github/ci/affected.mjs");
+			const log = execFileSync(process.execPath, [selector], { cwd, env }).toString();
+			if (payload.merge_group)
+				for (const value of [ahead, group.merge_group.head_sha, group.merge_group.head_ref])
+					assert.ok(log.split("\n")[0].includes(value), value);
 			const written = Object.fromEntries(
 				readFileSync(output, "utf8")
 					.trimEnd()
@@ -269,6 +337,7 @@ test("the gate accepts what the selector writes to GITHUB_OUTPUT", () => {
 			const actual = run(FIXTURES[name]);
 			actual.needs.affected.outputs = written;
 			assert.deepEqual(gate(actual), [], name);
+			assert.equal(written.base, base, name);
 		}
 	} finally {
 		rmSync(scratch, { recursive: true, force: true });
@@ -294,7 +363,7 @@ test("a job without an expected result, an empty needs and an unknown event are 
 		gate({ event: "pull_request", needs: {}, policy }).length,
 		Object.keys(JOBS).length + 1,
 	);
-	for (const event of [undefined, "", "pull-request", "merge_group", "workflow_call"])
+	for (const event of [undefined, "", "pull-request", "schedule", "workflow_call"])
 		assert.throws(() => gate({ ...run(FIXTURES["docs only"]), event }), /Unknown event name/);
 	const manual = { ...run(FIXTURES["docs only"]), event: "workflow_dispatch" };
 	assert.throws(() => gate(manual), /^Error: Output full is false, but a workflow_dispatch run/);
@@ -382,11 +451,46 @@ test("each job's condition is the one its expected result was written for", () =
 	}
 });
 
+test("only ci.yml runs on merge groups, and no merge group run cancels another", () => {
+	const directory = join(root, ".github/workflows");
+	for (const name of readdirSync(directory))
+		if (name !== "ci.yml")
+			assert.doesNotMatch(readFileSync(join(directory, name), "utf8"), /merge_group/, name);
+	const triggers = workflow.slice(
+		workflow.indexOf("\n'on':\n"),
+		workflow.indexOf("\npermissions:"),
+	);
+	assert.ok(
+		triggers.startsWith(
+			"\n'on':\n  pull_request: null\n  merge_group:\n    types: [checks_requested]\n  workflow_dispatch: null\n",
+		),
+		triggers,
+	);
+	const number = "github.event.pull_request.number || github.run_id";
+	assert.ok(
+		workflow.includes(
+			`\nconcurrency:\n  group: ci-affected-${expression("github.event_name")}-${expression(number)}\n  cancel-in-progress: ${expression("github.event_name == 'pull_request'")}\njobs:\n`,
+		),
+	);
+});
+
+test("the changeset check compares with the base the selection used", () => {
+	const checkout = steps(bodies["changeset-check"])[0];
+	assert.match(
+		checkout,
+		/^ {6}uses: actions\/checkout@\S+ # \S+\n {6}with:\n {8}fetch-depth: 0\n/m,
+	);
+	const command = steps(bodies["changeset-check"]).at(-1);
+	assert.equal(condition(command, 6), null);
+	assert.ok(command.includes(`\n        BASE_SHA: ${expression("needs.affected.outputs.base")}\n`));
+	assert.match(command, /^ {6}run: bun run changeset:check -- --base "\$BASE_SHA"$/m);
+});
+
 test("the selection job publishes every output the gate reads and runs these tests", () => {
 	const outputs = bodies.affected.match(/^ {4}outputs:\n((?: {6}.+\n)+)/m)[1];
 	assert.deepEqual(
 		outputs.trimEnd().split("\n").sort(),
-		["full", "code", ...GROUPS, "paths", "selected"]
+		["full", ...GROUPS, "paths", "selected", "base"]
 			.map((name) => `      ${name}: ${expression(`steps.scope.outputs.${name}`)}`)
 			.sort(),
 	);
@@ -442,7 +546,7 @@ test("the core job lints the selected paths and verifies the selected workspaces
 	assert.equal(
 		conditionOf("workspaces -- verify --selection-file"),
 		expression(
-			"needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && needs.affected.outputs.selected != '[]'",
+			"needs.affected.outputs.g15 == 'true' && needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && needs.affected.outputs.selected != '[]'",
 		),
 	);
 });

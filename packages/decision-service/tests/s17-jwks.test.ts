@@ -1,11 +1,21 @@
-import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, jest, test } from "bun:test";
 import type { CredentialVerifier, CredentialVerifierInput } from "../src/index.js";
 import {
 	createJwksCredentialVerifier,
 	type JwksAlgorithm,
 	type JwksCredentialVerifierOptions,
 } from "../src/jwks.js";
-import { checkPath, cleanup, deferred, envelope, json, post, send, setup } from "./helpers.js";
+import {
+	checkPath,
+	cleanup,
+	deferred,
+	envelope,
+	json,
+	post,
+	send,
+	setup,
+	sleep,
+} from "./helpers.js";
 
 afterEach(cleanup);
 
@@ -698,16 +708,119 @@ describe("remote key set", () => {
 		await expect(staying).rejects.toThrow("status 500");
 	});
 
-	test("the load is aborted once every waiter has gone", async () => {
+	test("a load every waiter left still finishes and caches its keys", async () => {
 		const gate = deferred<Response>();
 		const { verifier, calls } = remote(() => gate.promise);
+		const jwt = await token(ED);
 		const controller = new AbortController();
-		const pending = verifier.verify(input(await token(ED), controller.signal));
+		const pending = verifier.verify(input(jwt, controller.signal));
 		await Promise.resolve();
 		controller.abort();
 		await expect(pending).rejects.toThrow("request aborted");
-		expect(calls[0]?.init.signal?.aborted).toBe(true);
-		gate.reject(new Error("aborted"));
+		expect(calls[0]?.init.signal?.aborted).toBe(false);
+		gate.resolve(jwksResponse([ED.jwk]));
+		expect(await verifier.verify(input(jwt))).toEqual(ALICE);
+		expect(await verifier.verify(input(jwt))).toEqual(ALICE);
+		expect(calls).toHaveLength(1);
+	});
+
+	test("a load every waiter left may fail; the next request starts another", async () => {
+		const gate = deferred<Response>();
+		let up = false;
+		const { verifier, calls } = remote(() => (up ? jwksResponse([ED.jwk]) : gate.promise));
+		const jwt = await token(ED);
+		const controller = new AbortController();
+		const pending = verifier.verify(input(jwt, controller.signal));
+		await Promise.resolve();
+		controller.abort();
+		await expect(pending).rejects.toThrow("request aborted");
+		gate.reject(new Error("reset"));
+		up = true;
+		await sleep(1);
+		expect(await verifier.verify(input(jwt))).toEqual(ALICE);
+		expect(calls).toHaveLength(2);
+	});
+
+	test("a load has its own time limit, even when fetch ignores its signal", async () => {
+		const stuck = deferred<Response>();
+		let up = false;
+		const { verifier, calls } = remote(() => (up ? jwksResponse([ED.jwk]) : stuck.promise));
+		const jwt = await token(ED);
+		jest.useFakeTimers();
+		try {
+			const pending = verifier.verify(input(jwt));
+			await Promise.resolve();
+			jest.advanceTimersByTime(4_999);
+			expect(calls[0]?.init.signal?.aborted).toBe(false);
+			jest.advanceTimersByTime(1);
+			await expect(pending).rejects.toThrow("timed out");
+			expect(calls[0]?.init.signal?.aborted).toBe(true);
+		} finally {
+			jest.useRealTimers();
+		}
+		up = true;
+		expect(await verifier.verify(input(jwt))).toEqual(ALICE);
+		// The late answer of the abandoned load replaces nothing.
+		stuck.resolve(jwksResponse([RSA.jwk]));
+		await sleep(1);
+		expect(await verifier.verify(input(jwt))).toEqual(ALICE);
+		expect(calls).toHaveLength(2);
+	});
+});
+
+describe("remote key set when the wall clock is stepped back", () => {
+	const HOUR = 3_600_000;
+	const long = claims({ exp: NOW / 1000 + 86_400, iat: undefined });
+
+	test("a revoked key is dropped and its replacement accepted at once", async () => {
+		let published: unknown[] = [RSA.jwk];
+		const { verifier, calls } = remote(() => jwksResponse(published));
+		expect(await verifier.verify(input(await token(RSA, long)))).toEqual(ALICE);
+		published = [RSA2.jwk];
+		clock.now -= 6 * HOUR;
+		expect(await verifier.verify(input(await token(RSA, long)))).toBeNull();
+		expect(await verifier.verify(input(await token(RSA2, long)))).toEqual(ALICE);
+		expect(calls).toHaveLength(2);
+		// The stepped clock is the new reference: the next expiry is one TTL away as usual.
+		clock.now += 599_999;
+		expect(await verifier.verify(input(await token(RSA2, long)))).toEqual(ALICE);
+		expect(calls).toHaveLength(2);
+		clock.now += 1;
+		expect(await verifier.verify(input(await token(RSA2, long)))).toEqual(ALICE);
+		expect(calls).toHaveLength(3);
+	});
+
+	test("the refresh cooldown does not wait for the clock to catch up", async () => {
+		let published: unknown[] = [RSA.jwk];
+		const { verifier, calls } = remote(() => jwksResponse(published), { cacheTtlMs: 86_400_000 });
+		expect(await verifier.verify(input(await token(RSA, long)))).toEqual(ALICE);
+		clock.now += 60_000;
+		expect(await verifier.verify(input(await token(RSA2, long)))).toBeNull();
+		expect(calls).toHaveLength(2);
+		// Behind the last refresh: the unknown key is looked up again.
+		published = [RSA.jwk, RSA2.jwk];
+		clock.now -= 1_000;
+		expect(await verifier.verify(input(await token(RSA2, long)))).toEqual(ALICE);
+		expect(calls).toHaveLength(3);
+	});
+
+	test("a step smaller than the cache's age cannot extend it: real time still counts", async () => {
+		let published: unknown[] = [RSA.jwk];
+		const { verifier, calls } = remote(() => jwksResponse(published), { cacheTtlMs: 40 });
+		expect(await verifier.verify(input(await token(RSA, long)))).toEqual(ALICE);
+		published = [RSA2.jwk];
+		await sleep(60);
+		// The wall clock never moved, as after a correction that undid the elapsed time.
+		expect(await verifier.verify(input(await token(RSA, long)))).toBeNull();
+		expect(calls).toHaveLength(2);
+	});
+
+	test("static keys are unaffected", async () => {
+		const verifier = staticVerifier([RSA.jwk]);
+		expect(await verifier.verify(input(await token(RSA, long)))).toEqual(ALICE);
+		clock.now -= HOUR;
+		expect(await verifier.verify(input(await token(RSA, long)))).toEqual(ALICE);
+		expect(await verifier.verify(input(await token(RSA2, long)))).toBeNull();
 	});
 });
 

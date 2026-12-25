@@ -37,8 +37,9 @@ temporary source and website installs and the Chromium headless shell. It uses d
    changes to examples alongside the package changes.
 3. For npm, run `bun run release:orchestrate publish <full-main-sha>`. A breaking release also
    requires `--major`. This command performs local checks, prepares the release in isolation,
-   tests a strict install, performs a dry run and requests the protected publish workflow. Wait for **Verified and cached release artifact**
-   in the terminal before approving **Release**. GitHub may show its approval button sooner.
+   tests a strict install, performs a dry run, runs the changeset and release-content checks on the
+   release record it would propose, and requests the protected publish workflow. Wait for
+   **Verified and cached release artifact** in the terminal before approving **Release**. GitHub may show its approval button sooner.
    Review the package list, patch and hashes at the link the command prints after scanning
    the GitHub build. Keep the command running. It never approves an environment or a review.
 4. For a documentation-only promotion, use `bun run release:orchestrate docs <full-main-sha>`.
@@ -49,10 +50,11 @@ The command verifies the workflow identity, approval history, artifact digest an
 For each tarball it checks the registry version, integrity and the provenance statement's
 source, run and subject digest. This compares attestations without independently verifying
 their signatures. Only then can it apply the release patch and update the inventory and
-installation table. It proposes signed-off commits through pull requests in dependency order.
+installation table. A CLI release also updates both versions in `packages/cli/server.json`. It
+proposes signed-off commits through pull requests in dependency order.
 
-- The source PR records the release. For Core version changes it updates only the version in the
-  decision-contract manifest and checks the full corpus. Review any source digest or expectation
+- The source PR records the release and deletes the changesets it consumed. For Core version changes
+  it updates only the version in the decision-contract manifest and checks the full corpus. Review any source digest or expectation
   changes separately before publishing. The npm tag names the workflow source, with the date and
   short commit ID to distinguish releases on the same day.
 - The skills check installs the published ranges and builds a receipt. A changed bundle gets a PR
@@ -73,8 +75,11 @@ installation table. It proposes signed-off commits through pull requests in depe
   [GitHub Release](#github-releases) for the wave. A documentation-only promotion never does.
 
 Generated PRs use the repository's review requirements. The command checks the proposed tree,
-base and head, required checks and unresolved review discussions. It merges with an exact head
-match. Stop concurrent merges during promotion. A completed PR can be replayed after unrelated merges if
+base and head, unresolved review discussions and, for the source PR, that every result of each
+required check passes. It waits up to 135 minutes for review and checks, and refuses a PR with
+auto-merge enabled. It merges with an exact head match, or through the
+[merge queue](#promote-through-the-merge-queue) when source `main` requires one. Stop concurrent
+merges during promotion. A completed PR can be replayed after unrelated merges if
 the release data remains unchanged. If a pending PR's base moves, a new tag would need to be
 created on a moved branch, or someone edits a generated PR, reconcile by hand. The coordinator
 does not rebase an approved release onto unreviewed content.
@@ -86,6 +91,97 @@ that base with its record before proposing, and an open or merged pin PR, or a p
 keeps it. The command also saves each merged pin PR and each merged skills PR. A later skills
 version for the same candidate is proposed from the saved skills merge after tagging that merge
 with its own version, so skills `main` must still be there.
+
+### Promote through the merge queue
+
+The command detects at the start whether source `main` has a merge queue and saves the answer as
+`mergeMode` in `candidate.json`. Without a queue it merges the release record directly, and this
+section does not apply. A candidate file without the field also merges directly. The skills and
+website PRs always merge directly, and the command refuses to start if either repository has a queue
+or cannot be read.
+
+With a queue, the release record still has to land directly on the candidate commit, and nothing else
+may land until the promotion ends. The repository variable `MERGE_QUEUE_HOLD` protects that:
+
+| Value | Meaning |
+| --- | --- |
+| `open` | Any pull request may go through the queue. |
+| `all` | Nothing may. |
+| `record:<base>:<head>` | Only the commit `<head>`, directly on `<base>`, may. |
+
+Only the person running the release sets and clears the variable. The command reads it and never changes it. The
+hold prevents accidents. Anyone with write access can change it, so it is not a security boundary.
+
+1. Agree who runs the release. Record the candidate, the start time and a contact. Stop
+   other merges and rule changes in the source, skills and website repositories.
+2. Run `gh variable set MERGE_QUEUE_HOLD --body all -R rolebook-authz/rolebook` and disable auto-merge
+   on every pull request that has it.
+3. Wait for the queue to empty, then take the tip of `main` as the candidate.
+4. Run `plan`, then `publish <sha>` or `docs <sha>`. The command refuses to start unless the hold is
+   `all`, the queue is empty and the queue's rules are usable: merge method `MERGE`, grouping
+   `ALLGREEN`, both required checks, a check timeout of at most 120 minutes and, for `publish`, a
+   build concurrency of at least 1.
+5. Before approving **Release**, check again that the hold is `all`, the queue is empty and `main` is
+   still the candidate.
+6. For `publish`, the command prints the record's head and the exact `gh variable set` command that
+   authorizes it. Review the record, then run that command. It can run while the PR's checks are still
+   pending. The command queues the record once its checks pass. Leave the value in place until the end.
+7. The command ends with a reminder that depends on the hold. Set it to `open` when told to, and
+   announce that merging is open again. After `publish`, it says so only for the exact value from
+   step 6. After `docs`, it says so only for `all`. Leave any other `record:` value alone.
+
+If the command stops at any point, keep the hold, fix the cause and resume.
+
+The command submits the record to the queue once and follows it for up to 135 minutes. It checks
+that the entry is first, builds on the candidate and has the reviewed content, again for every new
+commit GitHub creates for it. It removes an entry that would land anything else. It adopts a record that is
+already queued, for example after an interruption, only under the conditions for queueing it. Another
+queued pull request or a changed hold is reported while it waits, and blocks the npm tag until it is
+resolved.
+
+| Message | What to do |
+| --- | --- |
+| `Cannot tell how … merges` | The branch rules and the queue disagree or could not be read completely. Check the ruleset and the token's access. |
+| `… no longer merges in … mode` | The queue was turned on or off after the promotion started. Restore the original setting, then resume. A record that already merged does not need this. |
+| `Auto-merge is enabled` | Run `gh pr merge --disable-auto <url>` and resume. |
+| `Cannot queue` or `Cannot adopt` | Fix the named condition and resume. An entry that was not adopted may still merge. |
+| `Queue state unknown`, `Queue outcome unknown` or `Still queued` | The record may still merge. Keep the hold and resume. The command continues from what GitHub reports. |
+| `queued but not building` | Check that the build concurrency is at least 1 and that runners are available. Then resume. |
+| `The merge queue removed` | The reason comes from GitHub. For `failed_checks`, open the failed merge group run. Fix the cause and resume, which queues the record again. |
+| `Removed … from the merge queue` | The entry would have landed something else. Remove whatever was queued with it, confirm that `main` is still the candidate and resume. |
+| `Remove … from the merge queue now` | The command could not confirm its own removal. Remove the pull request by hand at once and keep the hold. |
+| `The queued promotion PR changed` | Someone edited the PR. Remove it from the queue by hand, keep the hold and review the change. |
+| `The release tag is not created yet` | Do what the message lists, then resume. |
+| `This hold belongs to another promotion` | Leave the variable alone. |
+
+These fine-grained token permissions are **expected** to be enough. They have not been confirmed. A
+broader token that works does not show which ones are needed.
+
+- Source repository: Contents, Pull requests, Merge queues and Actions, read and write. Variables,
+  read. The person running the release also needs Variables, write.
+- Skills and website repositories: Contents and Pull requests, read and write. Commit statuses, read,
+  on the website.
+
+#### Moved base after publication
+
+If source `main` moves after npm published but before the release record landed on it, the record can
+no longer land on the published commit. The command stops with `main moved`. Keep the hold and first
+check whether the record itself landed: its PR is merged, and its merge commit has the candidate and
+the record's head as parents. If it did, run `resume`, which verifies the merge and continues. If it did
+not land, `resume` cannot continue. Reconcile by hand:
+
+1. Remove the record from the merge queue if it is still queued.
+2. Review what landed. Confirm that npm serves the packages of the candidate commit.
+3. Create the npm tag on the candidate commit, as in step 5 of
+   [Manual npm publication](#manual-npm-publication).
+4. Bring the record's version, changelog, inventory and installation table changes to the current
+   `main` in a new reviewed pull request, then finish the skills and website updates by hand.
+
+If the record landed but `main` moved past it before the npm tag existed, review what landed, create
+the tag as in step 3 and resume.
+
+Never publish the packages again and never rebase the generated PR. If the `active` directory was left
+behind by a killed process, see [Recovery](#recovery).
 
 ### GitHub Releases
 
@@ -158,15 +254,22 @@ Read-only GitHub, Git, npm registry, and live audit requests automatically retry
 of times on recognized transient transport errors, timeouts, and HTTP 500/502/503/504 responses
 (and on HTTP 429 only when `Retry-After` is a valid delay-seconds or IMF-fixdate value at most 30
 seconds away; missing, invalid, excessive, or exhausted 429 responses fail closed immediately).
-Mutating commands (`gh workflow run`, `gh pr create`, `gh pr merge`, `gh release create`, `git commit`, `git tag`,
-`git push`, and npm publication) never auto-retry. Immediately after a new dispatch, the command
+Mutating commands (`gh workflow run`, `gh pr create`, `gh pr merge`, merge queue changes, `gh release create`,
+`git commit`, `git tag`, `git push`, and npm publication) never auto-retry. Immediately after a new dispatch, the command
 waits up to 60 seconds for the returned workflow run ID to become visible; if `resume` reports no
 matching dispatch right after dispatch, wait briefly and retry `resume` before archiving.
 GitHub CLI rate-limit responses fail immediately without short retries so the maintainer can wait
-for the reset window and run `resume`. After `gh pr merge` succeeds (or fails with a transient
-transport error or ambiguous server error), the command confirms the merged state by polling
-read-only without submitting a second merge. The final `verified.json` baseline is replaced
-atomically only after live checks and repository guards succeed.
+for the reset window and run `resume`. After `gh pr merge` succeeds, the command confirms the merged
+state by polling read-only for up to three minutes. After a transient transport error or an ambiguous
+server error, it polls for up to 60 seconds. It never submits a second merge, and stops if the pull
+request was queued or set to auto-merge instead. A definite `enqueuePullRequest` refusal stops
+immediately without polling. After `enqueuePullRequest` succeeds or returns an ambiguous error or
+cut-off response, or after `dequeuePullRequest` returns any answer or error, it reads the outcome
+for up to 60 seconds and never submits again. A record
+that is queued by then is followed as described above. A rate limit ends these reads at once. If the
+outcome is still unclear, the record may still merge: keep the hold, wait for the limit to reset if
+there was one, and run `resume`. The final `verified.json` baseline is replaced atomically only after
+live checks and repository guards succeed.
 
 #### Moved release bases
 
@@ -268,6 +371,10 @@ changesets together, `release:prepare` stops before building any artifacts from 
 The publish workflow accepts only the current `main` commit. A deferral on `main` blocks the
 entire npm plan and documentation promotion, including unrelated changes.
 
+To lift a deferral, edit its file in place. Remove the `defer:` prefix, which leaves an empty note for
+the next release to consume, or name the packages to release. Do not delete the file: the changeset
+check refuses that outside a release.
+
 The initial query release includes the full query stack. Publish Core 1.1.0 with
 `@rolebook/core/query-analysis`, then query-testkit 1.0.0 and query-postgres 1.0.0.
 The PostgreSQL package includes checked and database lists, typed selects, aggregates and both
@@ -305,12 +412,21 @@ first. It does not commit, tag, push, or
 publish. Discard that directory to roll back before publication. A version that has been
 published cannot be overwritten. Ship a corrective release instead.
 
-The default branch is `main`. On pull requests, the blocking `Check changesets` job in
-`.github/workflows/ci.yml` (`bun run changeset:check -- --base <base-sha>`) validates every
-changeset through the release planner and requires either a package changeset or an explicit empty
-changeset (`bun run changeset -- --empty --summary "..."`) whenever published `@rolebook/*`
-package files change. Docs-only, test-only, CI, SDK, and Dependabot pull requests that do not touch
-published package files pass without adding an empty changeset.
+The default branch is `main`. On pull requests and merge groups, the blocking `Check changesets` job
+in `.github/workflows/ci.yml` (`bun run changeset:check -- --base <base-sha>`) validates every
+changeset through the release planner. When published `@rolebook/*` package files change, the added
+and edited changesets have to name each changed package. Docs-only, test-only, CI, SDK, and
+Dependabot pull requests that do not touch published package files pass without a changeset.
+
+- **No release.** A new empty changeset (`bun run changeset -- --empty --summary "..."`) records that
+  the whole change releases nothing. `--type none` records it for one package. The release plan skips
+  a `none` entry unless its summary starts with `initial:`.
+- **Withdraw or replace.** Edit a pending changeset in place. Emptying it covers only the packages it
+  named before the change. Editing one that was already empty covers none.
+- **Delete.** Only a release record deletes changesets. Each package a deleted changeset bumps needs at
+  least that bump in the same change, and an `initial:` note needs its first publication. Both count
+  only with the new version recorded as published in the release inventory.
+  An empty changeset, or one with only `none` entries, can be deleted with any release.
 
 ## Publication
 
@@ -337,12 +453,14 @@ after processing finishes. Context7 indexes the default branch, which can advanc
 
 ### Publish the MCP Registry listing
 
-After npm publication, set both versions in `packages/cli/server.json` to the current
-`@rolebook/cli` version. Check that the published package's `mcpName` matches the listing.
-Test the installed `rolebook mcp` command against a local Sharing server and merge the
-reviewed manifest through a pull request.
+The release record of the coordinated command sets both versions in `packages/cli/server.json` to the
+published `@rolebook/cli` version. After a [manual publication](#manual-npm-publication), set them in
+the pull request that updates the inventory. The docs check refuses a listing that differs from it.
 
-Run **Publish MCP Registry listing** on `main` with the full reviewed merge SHA.
+After the record merges, check that the published package's `mcpName` matches the listing, and test
+the installed `rolebook mcp` command against a local Sharing server.
+
+Then run **Publish MCP Registry listing** on `main` with the full reviewed merge SHA.
 The [workflow](../.github/workflows/mcp-publish.yml) runs on GitHub-hosted Ubuntu 24.04
 with a pinned Linux x64 publisher. It checks the listing against npm, validates it
 and uses [GitHub OIDC](https://modelcontextprotocol.io/registry/github-actions)
@@ -413,7 +531,7 @@ patch, the plan, and the digests without publishing.
 
 ### One-time deprecation notice exception for `@rolebook/sharing-sqlite` 2.0.0
 
-On 19 December 2026, the release owner approved removing two call forms in 2.0.0
+The removal of two call forms in 2.0.0 was approved on 19 December 2026
 without the usual minor release of advance deprecation notice. The exception covers only
 the forms that accept an existing connection or client.
 

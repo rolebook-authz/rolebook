@@ -1,4 +1,5 @@
 import { canonicalValueJson, type ResourceRef } from "@rolebook/core";
+import { validOpaqueId } from "./commands.js";
 import { createAttemptCursorSealer } from "./cursors.js";
 import { captureUntrusted } from "./delegated-capture.js";
 import { delegatedIntentDigest } from "./delegated-grants.js";
@@ -27,7 +28,7 @@ export function createDelegatedAttemptSealer(options: {
 }) {
 	return createAttemptAuthorityBinder(options.key)(options);
 }
-type ScopedAuthority = Omit<Parameters<typeof createDelegatedAttemptSealer>[0], "key">;
+export type ScopedAuthority = Omit<Parameters<typeof createDelegatedAttemptSealer>[0], "key">;
 export function createAttemptAuthorityBinder(key: unknown) {
 	let cursor: ReturnType<typeof createAttemptCursorSealer>;
 	try {
@@ -37,9 +38,14 @@ export function createAttemptAuthorityBinder(key: unknown) {
 	}
 	return (options: ScopedAuthority) => bindAttemptAuthority(cursor, options);
 }
-function bindAttemptAuthority(
+/**
+ * `admits` decides which idempotency keys are well-formed. Generic sealers take opaque IDs; the
+ * agent-run sealer takes only derived run keys, which are never opaque IDs.
+ */
+export function bindAttemptAuthority(
 	cursor: ReturnType<typeof createAttemptCursorSealer>,
 	options: ScopedAuthority,
+	admits: (value: unknown) => boolean = validOpaqueId,
 ) {
 	const authority = captureUntrusted(options.authority) as RestoreEpochLease["authority"];
 	const { source, now } = options;
@@ -59,7 +65,7 @@ function bindAttemptAuthority(
 				intentDigest,
 				...identity
 			} = payload;
-			const captured = captureOutcomeIdentity(identity);
+			const captured = captureOutcomeIdentity(identity, admits);
 			const gate = await admit();
 			if (
 				!gate ||
@@ -83,7 +89,7 @@ function bindAttemptAuthority(
 		}
 	};
 	const issueForExecution = async (identity: DelegatedOutcomeIdentity, intent: unknown) => {
-		const prepared = prepareDelegatedOutcome({ identity, intent });
+		const prepared = prepareDelegatedOutcome({ identity, intent }, admits);
 		const { lookupKey: _key, ...scope } = prepared.identity;
 		const gate = await admit();
 		if (!gate || scope.tenantId !== gate.lease.authority.tenant || scope.profile === "check")
@@ -115,7 +121,7 @@ function bindAttemptAuthority(
 			identity: DelegatedOutcomeIdentity,
 			intent: unknown,
 		) {
-			const captured = captureOutcomeIdentity(identity);
+			const captured = captureOutcomeIdentity(identity, admits);
 			const digest = delegatedIntentDigest({ profile: captured.profile, intent });
 			const opened = await open(token, captured);
 			return opened &&

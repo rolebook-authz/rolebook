@@ -162,8 +162,14 @@ function validRef(value: unknown): value is ResourceRef {
 	);
 }
 
-/** Captures the identity and derives the key; throws `TypeError` for malformed input. */
-export function captureOutcomeIdentity(raw: DelegatedOutcomeIdentity): DelegatedOutcomeIdentity & {
+/**
+ * Captures the identity and derives the key; throws `TypeError` for malformed input. `admits`
+ * decides which idempotency keys are well-formed; only the agent-run runtime replaces it.
+ */
+export function captureOutcomeIdentity(
+	raw: DelegatedOutcomeIdentity,
+	admits: (value: unknown) => boolean = validOpaqueId,
+): DelegatedOutcomeIdentity & {
 	readonly lookupKey: string;
 } {
 	const value = captureUntrusted(raw) as DelegatedOutcomeIdentity | undefined;
@@ -173,7 +179,7 @@ export function captureOutcomeIdentity(raw: DelegatedOutcomeIdentity): Delegated
 		typeof value !== "object" ||
 		!exactKeys(value, ["tenantId", "idempotencyKey", "actor", "representedSubject", "profile"]) ||
 		!validOpaqueId(value.tenantId) ||
-		!validOpaqueId(value.idempotencyKey) ||
+		!admits(value.idempotencyKey) ||
 		!validRef(value.actor) ||
 		!validRef(value.representedSubject) ||
 		!(DELEGATED_PROFILES as readonly string[]).includes(value.profile)
@@ -189,7 +195,7 @@ export function captureOutcomeIdentity(raw: DelegatedOutcomeIdentity): Delegated
 		}),
 		profile: value.profile,
 	};
-	return Object.freeze({ ...identity, lookupKey: delegatedLookupKey(identity) });
+	return Object.freeze({ ...identity, lookupKey: delegatedLookupKey(identity, admits) });
 }
 
 /**
@@ -380,11 +386,14 @@ const proofs = new WeakMap<
 >();
 
 /** Captures identity and intent once; throws `TypeError` for malformed input. */
-export function prepareDelegatedOutcome(input: {
-	readonly identity: DelegatedOutcomeIdentity;
-	readonly intent: unknown;
-}): DelegatedOutcomeHandle {
-	const identity = captureOutcomeIdentity(input.identity);
+export function prepareDelegatedOutcome(
+	input: {
+		readonly identity: DelegatedOutcomeIdentity;
+		readonly intent: unknown;
+	},
+	admits: (value: unknown) => boolean = validOpaqueId,
+): DelegatedOutcomeHandle {
+	const identity = captureOutcomeIdentity(input.identity, admits);
 	const intentDigest = delegatedIntentDigest({ profile: identity.profile, intent: input.intent });
 	const handle: DelegatedOutcomeHandle = Object.freeze({ identity, intentDigest });
 	handles.set(handle, { proof: undefined, generation: 0 });

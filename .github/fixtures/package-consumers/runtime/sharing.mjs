@@ -6,6 +6,7 @@ import {
 	createVersionedSharing,
 	defineSharing,
 } from "@rolebook/sharing";
+import { AgentRunBindingConflictError, createAgentRuns } from "@rolebook/sharing/agent-runs";
 import {
 	compareCheckpointFloors,
 	createCheckpointCodec,
@@ -257,6 +258,17 @@ codec.replaceTrustedState({
 const stale = await waiter.run({ checkpoint: issued.value.token, context, waitMs: 0 });
 if (stale.status !== "unavailable" || stale.reason !== "invalid_checkpoint" || probes !== 1)
 	throw new Error(`revoked checkpoint reached probe ${JSON.stringify(stale)}`);
+// The agent-run facade loads on its own and refuses a misconfigured authority.
+let refusedRuns;
+try {
+	createAgentRuns({ authority: { dispatch: {} }, maxRunTtlMs: 0, verifyRun: async () => null });
+} catch (error) {
+	refusedRuns = error;
+}
+if (!(refusedRuns instanceof TypeError) || !/maxRunTtlMs/.test(refusedRuns.message))
+	throw new Error(`createAgentRuns accepted a zero lifetime: ${refusedRuns}`);
+if (new AgentRunBindingConflictError().cause !== undefined)
+	throw new Error("AgentRunBindingConflictError carries a cause");
 console.log(
 	JSON.stringify({
 		ok: true,

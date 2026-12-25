@@ -126,7 +126,7 @@ test("a governed revoke does not become unavailable because unrelated subjects f
 	const request = {
 		requester: owner,
 		decisions: [{ approver: dan }],
-		payload: { command: "revokeMember", target: bob },
+		payload: { command: "revokeMember", target: bob, prior: { role: "viewer" } },
 	} as unknown as GovernanceFoundationRequest;
 	const recorded = governanceRecordInheritanceProof(request, {
 		policy,
@@ -242,7 +242,7 @@ test("one approver over the bound does not veto another approver who is inside i
 	const request = {
 		requester: owner,
 		decisions: [{ approver: carol }, { approver: dan }],
-		payload: { command: "revokeMember", target: bob },
+		payload: { command: "revokeMember", target: bob, prior: { role: "viewer" } },
 	} as unknown as GovernanceFoundationRequest;
 	expect(
 		governanceRecordInheritanceProof(request, {

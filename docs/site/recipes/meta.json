@@ -6,7 +6,9 @@
 		"independent-groups",
 		"owner-handover",
 		"http-authorization",
+		"hono-workers",
 		"orm-coexistence",
-		"better-t-stack"
+		"better-t-stack",
+		"better-auth-agent-auth"
 	]
 }

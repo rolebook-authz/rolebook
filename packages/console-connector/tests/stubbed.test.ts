@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { generateSigningKeyPair, type SigningKeyPair } from "@rolebook/console-protocol";
+import {
+	generateSigningKeyPair,
+	MAX_FRAME_BYTES,
+	type SigningKeyPair,
+} from "@rolebook/console-protocol";
 import { FakeCloud } from "@rolebook/console-protocol/testing";
 import {
 	type ConsoleConnector,
@@ -276,6 +280,32 @@ describe("directory", () => {
 			ok: false,
 			error: { code: "INTERNAL", message: "Command failed" },
 		});
+	});
+
+	test("an answer of exactly the frame's byte limit is sent; one byte more is refused", async () => {
+		let name = "";
+		const s = await start({
+			directory: { ...directory, getCustomer: async () => ({ customer: { ...customer, name } }) },
+		});
+		const ask = async () => {
+			await s.cloud.signAndSend("directory.getCustomer", { tenantId: TENANT });
+			return s.result();
+		};
+		const empty = await ask();
+		expect(empty).toMatchObject({ ok: true });
+		const room = MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify(empty));
+		// Two UTF-8 bytes a character: the limit is on the bytes, not on the text's length.
+		name = "é".repeat(Math.floor(room / 2)) + "x".repeat(room % 2);
+		const full = await ask();
+		expect(full).toMatchObject({ ok: true });
+		expect(Buffer.byteLength(JSON.stringify(full))).toBe(MAX_FRAME_BYTES);
+		name += "x";
+		expect(await ask()).toMatchObject({
+			ok: false,
+			error: { code: "INTERNAL", retryable: false, details: { code: "RESULT_TOO_LARGE" } },
+		});
+		name = "Northwind";
+		expect(await ask()).toMatchObject({ ok: true });
 	});
 
 	test("more than sixteen concurrent reads answer BUSY", async () => {

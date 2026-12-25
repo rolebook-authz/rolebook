@@ -5,7 +5,7 @@
 	"typesNode": "26.6.11",
 	"externalPeers": {
 		"pg": "8.23.1",
-		"hono": "4.13.23",
+		"hono": "5.0.5",
 		"express": "5.3.0",
 		"@types/express": "5.0.6",
 		"fastify": "5.12.8",
@@ -19,6 +19,9 @@
 		"@types/react": "19.3.3",
 		"nanostores": "1.5.5",
 		"postgres": "3.4.9"
+	},
+	"externalPeerVariants": {
+		"hono": ["4.12.34", "5.0.3"]
 	},
 	"exports": {
 		"@rolebook/core": {
@@ -118,6 +121,11 @@
 		},
 		"@rolebook/sharing": {
 			".": { "profile": "server", "value": "defineSharing", "type": "MemorySharingAdapter" },
+			"./agent-runs": {
+				"profile": "server",
+				"value": "createAgentRuns",
+				"type": "TaskMandate"
+			},
 			"./checkpoints": {
 				"profile": "server",
 				"value": "createCheckpointCodec",

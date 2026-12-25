@@ -41,7 +41,8 @@ decision.decision?.matched?.via; // { type: "team", id: "design" }: "editor thro
   organization, active team, or session.
 - **Exact IDs.** A team matches only by the ID `teamsOf()` reports (for the SQL directories, the
   database's canonical text of the row's ID). Another spelling a `uuid`, `integer`, or case-insensitive
-  column would coerce to the same team is refused as a target.
+  column would coerce to the same team is refused as a target. User and tenant IDs that differ only by
+  case are different too: see [exact ID matching](#exact-id-matching).
 - **Never actors, never owners.** A team resolves only as a grant or invitation target. `TeamRef` is
   branded so ownership paths reject it at compile time, the sharing module rejects it at runtime
   (`GROUP_CANNOT_OWN`), and the adapters reject it again (`group_owner`).
@@ -166,6 +167,79 @@ const fences = createPostgresTeamFences({ tables, eligibility: lockEligibleSubje
 is unique across every tenant, and say so with `teamIdsGloballyUnique: true`; otherwise both builders
 throw a `TypeError`. Individuals default to subject type `"user"`; a directory asked about any other type
 throws `UNSUPPORTED_SUBJECT_TYPE` rather than answering no teams.
+
+## Exact ID matching
+
+The SQL directories and fences compare tenant, team, and user IDs as exact text, also on a `citext`
+column, a case-insensitive collation, or SQLite `COLLATE NOCASE`. A membership row for `ENG` does not
+belong to team `eng`, and a row for `BOB` is not a membership of `bob`.
+
+On PostgreSQL, `uuid` and `integer` user and tenant columns still accept another spelling of the same
+value: an upper-case UUID, or `01` for `1`. Team IDs do not, and neither does any ID on SQLite.
+
+**Check before you upgrade** from a version that followed the column's collation. A membership row whose
+tenant, team, or user ID differs only by case stops matching, with no error: the member loses what the
+team was granted, and is no longer held back by a deny given to that team. These queries list such rows
+for the tables above, with the organization members in `org_member(organization_id, user_id)`. On
+PostgreSQL, for `citext` columns and case-insensitive collations, with the schema that holds `citext` on
+the `search_path`:
+
+```sql
+SELECT m.tenant_id::text, m.team_id::text, m.user_id::text
+FROM team_member AS m
+WHERE EXISTS (
+    SELECT 1 FROM team AS t
+    WHERE t.id = m.team_id AND t.tenant_id = m.tenant_id)
+  AND NOT EXISTS (
+    SELECT 1 FROM team AS t
+    LEFT JOIN org_member AS u
+      ON u.organization_id = t.tenant_id AND u.user_id = m.user_id
+    WHERE t.id = m.team_id AND t.tenant_id = m.tenant_id
+      AND (t.id::text) COLLATE "C" = (m.team_id::text) COLLATE "C"
+      AND (t.tenant_id::text) COLLATE "C" = (m.tenant_id::text) COLLATE "C"
+      AND (u.user_id IS NULL
+        OR ((u.user_id::text) COLLATE "C" = (m.user_id::text) COLLATE "C"
+          AND (u.organization_id::text) COLLATE "C" = (t.tenant_id::text) COLLATE "C")));
+```
+
+On SQLite, for `COLLATE NOCASE` columns:
+
+```sql
+SELECT m.tenant_id, m.team_id, m.user_id
+FROM team_member AS m
+WHERE EXISTS (
+    SELECT 1 FROM team AS t
+    WHERE t.id = m.team_id COLLATE NOCASE AND t.tenant_id = m.tenant_id COLLATE NOCASE)
+  AND NOT EXISTS (
+    SELECT 1 FROM team AS t
+    LEFT JOIN org_member AS u
+      ON u.organization_id = t.tenant_id COLLATE NOCASE AND u.user_id = m.user_id COLLATE NOCASE
+    WHERE t.id = m.team_id COLLATE NOCASE AND t.tenant_id = m.tenant_id COLLATE NOCASE
+      AND CAST(t.id AS TEXT) COLLATE BINARY = CAST(m.team_id AS TEXT)
+      AND CAST(t.tenant_id AS TEXT) COLLATE BINARY = CAST(m.tenant_id AS TEXT)
+      AND (u.user_id IS NULL
+        OR (CAST(u.user_id AS TEXT) COLLATE BINARY = CAST(m.user_id AS TEXT)
+          AND CAST(u.organization_id AS TEXT) COLLATE BINARY = CAST(t.tenant_id AS TEXT))));
+```
+
+The query lists a row when its team exists but not in the row's exact spelling of tenant and team ID, or
+when the team matches exactly and the user is an organization member only in another spelling. It does
+not list a row whose team exists in no spelling, or a row with an exact team whose user is no
+organization member at all: neither gave access before the upgrade. If two IDs that differ only by case
+both exist, such as teams `ENG` and `eng`, a row for `eng` is not listed and needs no change. Before the
+upgrade it could also match `ENG`; now it counts for `eng` only.
+
+If your team IDs are unique across tenants and the membership table has no tenant column, remove
+`m.tenant_id` from the select list and the three conditions that name it. `org_member` is already joined
+on `t.tenant_id`.
+
+Rewrite each listed row to the exact spelling of the team and the member before you upgrade. Do the
+same for two other places that hold these IDs:
+
+- Sharing member rows (`<prefix>_rolebook_member`) with `subject_type = 'team'` whose `subject_id`
+  differs by case from the team's ID.
+- The direct table of a governance attachment (`groupGraph.directTable`), in `tenant_id`, `subject_id`,
+  and `group_id`.
 
 ## Fences are required
 
@@ -529,9 +603,10 @@ the team for it.
 It enumerates direct directory membership, not effective eligibility or access, so its count is not an exact
 count of the people a grant to the team affects. IDs are compared and listed in their canonical text form
 (PostgreSQL `::text` under `COLLATE "C"`, SQLite `TEXT` and `INTEGER` cast to `TEXT` under `COLLATE BINARY`,
-where `NULL`, `REAL`, and `BLOB` member IDs fail closed as `TEAM_RECORD_INVALID` and non-canonical team or
-tenant IDs never join): an alias of an existing team (`007`
-for `7`, an upper-case UUID, or another case on a `citext` / `COLLATE NOCASE` column) gets an empty page.
+where `NULL`, `REAL`, and `BLOB` member IDs fail closed as `TEAM_RECORD_INVALID`): an alias of an existing
+team (`007` for `7`, an upper-case UUID, or another case on a `citext` / `COLLATE NOCASE` column) gets an
+empty page. So does a tenant ID in another case. Only a PostgreSQL `uuid` or `integer` tenant column accepts
+another spelling of the same value; see [exact ID matching](#exact-id-matching).
 `listAccess()` is available on the memory, PostgreSQL, and SQLite adapters under
 [its own requirements](/docs/sharing/listing#what-a-consistent-page-requires).
 

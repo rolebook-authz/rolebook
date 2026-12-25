@@ -5,7 +5,8 @@ description: Guard Hono routes with a binding and a trusted resource per request
 
 The optional adapter at `@rolebook/core/middleware/hono` resolves a bound authorization for each request and
 a concrete check for each route, and maps denials to HTTP responses. It contains no policy logic: every
-decision is an ordinary Rolebook check. It needs `hono` `>=4.12.34 <5`.
+decision is an ordinary Rolebook check. It needs `hono` `>=4.12.34 <5 || >=5.0.3 <6`, and Hono 5 needs `@rolebook/core`
+1.3.0 or later; see [Hono versions](#hono-versions).
 
 Using another framework? The [Express](/docs/express) and [Fastify](/docs/fastify) guides cover
 matching middleware with the same binding contract, and [Next.js](/docs/nextjs) calls `check()` directly
@@ -152,8 +153,19 @@ the [HTTP authorization recipe](/docs/recipes/http-authorization) (`examples/htt
   handler.
 - **`app.onError(middleware.onError)`** maps errors thrown downstream. It answers 403 for an
   `AuthorizationError` (from `enforce()` in a handler), preserves the response of a Hono
-  `HTTPException`, and reports any other error before answering a plain-text 500. Without it, Hono
-  answers an `AuthorizationError` with its default 500.
+  `HTTPException`, and reports any other error before answering a plain-text 500. This holds for
+  errors thrown by handlers and by middleware after `await next()`. Without it, Hono answers an
+  `AuthorizationError` with its default 500.
+
+Throw only `Error` instances. A thrown string, plain object or `Response` (such as
+`throw c.json(...)`) is never used as the response, and the two Hono majors treat it differently:
+
+| Version | A thrown value that is not an `Error` |
+| --- | --- |
+| Hono 5 | Hono wraps it in an `Error` whose `cause` is the original value and calls `onError`. Rolebook reports the wrapper through `onInternalError` and answers the plain-text 500. |
+| Hono 4 | Hono does not call `onError`. The value leaves the app: behind a middleware such as `requirePermission`, the promise from `app.request()` or `app.fetch()` rejects with it, and `onInternalError` is not called. |
+
+To answer with a specific response, return it or throw an `HTTPException`.
 
 Inside a handler, use the stored authorization for further checks on the same binding:
 
@@ -179,6 +191,63 @@ app.delete(
   },
 );
 ```
+
+## Attach the guard to the route
+
+Pass the guard to the route it protects:
+
+```ts prelude=hono
+import { Hono } from "hono";
+import { createRolebookMiddleware, type RolebookEnv } from "@rolebook/core/middleware/hono";
+
+const app = new Hono<RolebookEnv<typeof policy>>();
+const middleware = createRolebookMiddleware({ policy, getBinding: loadAuthorizationContext });
+
+app.get(
+  "/projects/:id",
+  middleware.requirePermission(async (context) => ({
+    permission: "project:read",
+    resource: await loadTrustedProject(context.req.param("id")),
+  })),
+  (context) => context.json({ id: context.req.param("id") }),
+);
+```
+
+Do not rely on a guard registered separately with `app.use(pattern, …)` to cover a route registered
+with a different pattern. Whether it runs then depends on how Hono's router compares the two
+patterns, and a mismatch lets the request reach the handler unchecked. This rule applies to every
+Hono version.
+
+A guard protects only the route it is attached to. Give every route that can serve protected data or
+perform a protected action its own guard or in-handler check, catch-all and wildcard routes included,
+and do not count on a more specific guarded route being matched first to keep a request away from a
+wider one. Hono's router decides which route receives a request; Rolebook enforces only the checks
+that run.
+
+<Callout type="warn" title="Keep Hono patched">
+  Use the latest patch of your major: 4.13.28 or later on Hono 4, or 5.0.5 or later on Hono 5. Older
+  Hono 4 releases that Rolebook still accepts have router bugs in which a request can reach a handler
+  without running a guard registered for another pattern. They were fixed under several security
+  advisories, including
+  [GHSA-h7mg-cq63-vhpq](https://github.com/honojs/hono/security/advisories/GHSA-h7mg-cq63-vhpq)
+  (fixed in 4.13.16) and
+  [GHSA-4g8q-x826-x59j](https://github.com/honojs/hono/security/advisories/GHSA-4g8q-x826-x59j)
+  (fixed in 4.13.27 and 5.0.3). See
+  [all Hono advisories](https://github.com/honojs/hono/security/advisories). Updating Hono does not
+  replace the rules above.
+</Callout>
+
+## Hono versions
+
+Hono 5 needs `@rolebook/core` 1.3.0 or later and, if you use it, `@rolebook/server` 1.3.0 or later.
+Versions up to 1.2.0 accept only Hono 4, so in a project on Hono 5, `npm install` stops with
+`ERESOLVE` even if the project never imports the Hono adapter. The adapter's API is the same on both
+majors.
+
+When you move an app from Hono 4 to 5, read Hono's
+[migration guide](https://github.com/honojs/hono/blob/main/docs/MIGRATION.md) and recheck every guard
+registered with a pattern: Hono 5 changed how wildcards and trailing slashes match. Also recheck code
+that throws values other than `Error` instances, as described [above](#what-each-piece-does).
 
 ## Options
 
@@ -237,6 +306,9 @@ bun run demo   # the whole flow over loopback HTTP, on a throwaway database
 
 Its README walks through `migrate`, `seed`, and `start`, and the routes to try with `curl`. It is a
 reference to read and run, not a production deployment.
+
+For the Workers runtime, the [Hono on Workers recipe](/docs/recipes/hono-workers) runs this middleware
+in local `workerd` through Wrangler, with workspace-scoped lookups and no Cloudflare account.
 
 ## Reference
 

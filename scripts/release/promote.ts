@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { checkChangesets } from "../../.github/scripts/changeset-check";
 import { publishRelease, type ReleasePlan } from "../../.github/scripts/npm-publish";
 import { loadReleasePlan, prepareRelease } from "../../.github/scripts/release-plan";
 import { audit, baseline, checkOutput, docsDigest } from "./audit";
@@ -36,12 +37,11 @@ import {
 } from "./io";
 import {
 	core,
-	checkRun,
-	type Run,
 	website,
 	skills,
 	inventoryPath,
 	installPath,
+	mcpManifestPath,
 	persist,
 	recordRelease,
 	requireSha,
@@ -49,16 +49,49 @@ import {
 	write,
 	validatePaths,
 } from "./policy";
-import { approvedRun, digest, fetchJson, inspectTarballs, lookupRun, versions } from "./registry";
-import { assertReviewed, clone, findPull, onMain, propose, tag, unchanged } from "./repositories";
+import {
+	approvedRun,
+	digest,
+	fetchJson,
+	identifyRun,
+	inspectTarballs,
+	lookupRun,
+	versions,
+} from "./registry";
+import {
+	assertHeld,
+	assertReviewed,
+	clone,
+	findPull,
+	hold,
+	live,
+	type MergeMode,
+	onMain,
+	propose,
+	queued,
+	tag,
+	type Target,
+	unchanged,
+	unusable,
+} from "./repositories";
 
 const root = join(import.meta.dir, "../..");
+const requiredChecks = ["Affected checks", "CI Gate"] as const;
+const sourceTarget = (mode: MergeMode): Target => ({
+	repo: core,
+	mode,
+	checks: requiredChecks,
+	hold: mode === "queue",
+});
+const directTarget = (repo: string): Target => ({ repo, mode: "direct", checks: [], hold: false });
 type Snapshot = {
 	sha: string;
 	site: string;
 	bundle: string;
 	digest: string;
 	kind: "docs" | "publish";
+	// How source `main` merged when the promotion started. Older candidates merged directly.
+	mergeMode?: MergeMode;
 	run?: string;
 	// The website commit the pin PR for `siteRecord` is proposed from.
 	siteBase?: string;
@@ -73,7 +106,7 @@ const recovery = "See Moved release bases in docs/RELEASING.md.";
 type Inventory = {
 	packages: { directory: string; name: string; latestPublished: string | null }[];
 };
-export const planner = { loadReleasePlan, prepareRelease, publishRelease };
+export const planner = { loadReleasePlan, prepareRelease, publishRelease, checkChangesets };
 async function status(dir: string) {
 	const loaded = await planner.loadReleasePlan(dir);
 	rmSync(loaded.staging, { recursive: true, force: true });
@@ -172,8 +205,26 @@ export function applyRecord(dir: string, artifacts: string, date: string) {
 	recordRelease(dir, plan, date);
 	recordCoreVersion(dir, plan);
 	git(dir, "add", "--", inventoryPath, installPath);
+	if (plan.releases.some(({ name }) => name === "@rolebook/cli"))
+		git(dir, "add", "--", mcpManifestPath);
 	git(dir, "diff", "--cached", "--check");
 	run(dir, ["bun", ".github/scripts/check-manifest-lock.ts"]);
+}
+
+/** Runs the checks that the release-record pull request has to pass, on the staged record. */
+async function checkRecord(dir: string, sha: string) {
+	const staged = (...filter: string[]) =>
+		git(dir, "diff", "--cached", "--name-only", "--no-renames", "-z", ...filter)
+			.split("\0")
+			.filter(Boolean);
+	await planner.checkChangesets({
+		repoRoot: dir,
+		baseSha: sha,
+		changedFiles: staged(),
+		addedOrModifiedChangesets: staged("--diff-filter=AM"),
+		deletedChangesets: staged("--diff-filter=D"),
+	});
+	run(dir, ["bun", "scripts/docs/release-content.ts"]);
 }
 
 async function promoteSkills(tmp: string, source: string, snapshot: Snapshot, save: Save) {
@@ -219,7 +270,14 @@ async function promoteSkills(tmp: string, source: string, snapshot: Snapshot, sa
 				// Keep body anchored to headSha so propose() rejects an unrelated Source SHA.
 			}
 		}
-		commit = await propose(dir, skills, base, branch, `Release Rolebook skills ${name}`, body);
+		commit = await propose(
+			dir,
+			directTarget(skills),
+			base,
+			branch,
+			`Release Rolebook skills ${name}`,
+			body,
+		);
 		snapshot.skillsBase = commit;
 		save();
 	} else onMain(dir, skills, commit);
@@ -308,7 +366,7 @@ async function promoteSite(
 	if (config.ref !== record) {
 		deploy = await propose(
 			dir,
-			website,
+			directTarget(website),
 			base,
 			branch,
 			`Promote Rolebook documentation ${record.slice(0, 12)}`,
@@ -355,6 +413,68 @@ async function promoteSite(
 	persist(baseline(), { record, deploy, bundle, fingerprint: verifiedFingerprint });
 }
 
+function savedMode({ mergeMode = "direct" }: Snapshot, file: string): MergeMode {
+	if (mergeMode !== "direct" && mergeMode !== "queue")
+		throw new Error(`Invalid saved merge mode in ${file}`);
+	return mergeMode;
+}
+
+// Everything the promotion will merge through, checked while stopping still costs nothing. The
+// skills and website pull requests come after npm publication, too late to find missing access.
+async function mergeable(kind: Snapshot["kind"], frozen?: MergeMode) {
+	const {
+		mode,
+		read: state,
+		rules = [],
+	} = await live({
+		repo: core,
+		checks: requiredChecks,
+	});
+	if (frozen && mode !== frozen)
+		throw new Error(`${core} changed from ${frozen} to ${mode} merges. Start again.`);
+	if (mode === "queue") {
+		const problem = unusable(rules, requiredChecks, kind === "publish");
+		if (problem) throw new Error(`The merge queue rules of ${core} are not usable: ${problem}`);
+		const others = queued(state);
+		if (others) throw new Error(`Wait for the merge queue to empty: ${others}`);
+		if (hold(core) !== "all")
+			throw new Error("Set MERGE_QUEUE_HOLD to all and wait for the merge queue to empty first.");
+	}
+	for (const repo of [skills, website])
+		if ((await live(directTarget(repo))).mode !== "direct")
+			throw new Error(`${repo} has a merge queue. Promotions merge there directly.`);
+	return mode;
+}
+
+// The hold that let `record` land: the candidate and the head that was reviewed and merged.
+const recordHold = (dir: string, sha: string, record: string) =>
+	`record:${sha}:${requireSha(git(dir, "rev-parse", `${record}^2`))}`;
+
+// Every hold has one owner, so this never changes the variable. The promotion is already complete:
+// a failed read must not turn it into an error. `record` is the verified release record of a publish
+// run.
+function remindHold(dir: string, { sha, kind, mergeMode }: Snapshot, record?: string) {
+	if (mergeMode !== "queue") return;
+	let value: string | undefined;
+	let own: string | undefined;
+	try {
+		value = hold(core);
+		if (record && value?.startsWith("record:")) own = recordHold(dir, sha, record);
+	} catch (error) {
+		console.warn(`Could not read MERGE_QUEUE_HOLD. Check who owns the hold. ${String(error)}`);
+		return;
+	}
+	// A documentation run never authorizes a record, so it ends on the `all` it started with. A
+	// publish run that finds `all` finds someone else's.
+	if ((own !== undefined && value === own) || (value === "all" && kind === "docs"))
+		console.log("Set MERGE_QUEUE_HOLD to open.");
+	else if (value === "all")
+		console.log("The queue is held. Reopen it only if no other promotion is active.");
+	else if (value?.startsWith("record:"))
+		console.log("This hold belongs to another promotion. Leave it.");
+	else console.log(`MERGE_QUEUE_HOLD is ${value ?? "unset"}.`);
+}
+
 async function start(
 	dir: string,
 	tmp: string,
@@ -364,6 +484,7 @@ async function start(
 	state: string,
 ) {
 	unchanged(core, sha);
+	const mergeMode = await mergeable(kind);
 	const plan = await status(dir);
 	if (plan.refused) throw new Error(`Release deferred: ${plan.refused}`);
 	if (kind === "publish") {
@@ -405,9 +526,11 @@ async function start(
 		site: head(website),
 		bundle: head(skills),
 		digest: digest(plan),
+		mergeMode,
 	};
 	await registryBaseline(dir);
 	unchanged(core, sha);
+	await mergeable(kind, mergeMode);
 	const pin = JSON.parse(
 		apiGetRaw(
 			`repos/${website}/contents/rolebook-source.json?ref=${snapshot.site}`,
@@ -464,9 +587,12 @@ async function start(
 		await planner.publishRelease({ releaseDir: out, expectedSha: sha, dryRun: true });
 		testInstall(tmp, out, sha);
 		applyRecord(dir, out, new Date().toISOString().slice(0, 10));
+		// After npm publication, a record that CI refuses could not be corrected.
+		await checkRecord(dir, sha);
 		git(dir, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".");
 	}
 	console.log("Candidate", snapshot, versions(plan));
+	await mergeable(kind, mergeMode);
 	unchanged(core, sha);
 	unchanged(website, snapshot.site);
 	unchanged(skills, snapshot.bundle);
@@ -543,9 +669,11 @@ export async function main(args: string[]) {
 		const checkpoint = join(state, checkpointFile);
 		if (cmd === "resume" && existsSync(checkpoint)) {
 			// Packages, skills and site are already verified. Newer commits no longer matter.
-			const { run: saved } = read<Snapshot>(file);
-			if (option && option !== saved) throw new Error("Expected the original run ID");
+			const saved = read<Snapshot>(file);
+			if (option && option !== saved.run) throw new Error("Expected the original run ID");
+			const { releaseRecord } = read<WaveRelease>(checkpoint);
 			completeWave(dir, checkpoint, sha);
+			remindHold(dir, saved, releaseRecord);
 			return;
 		}
 		run(dir, ["bun", "ci"]);
@@ -563,6 +691,7 @@ export async function main(args: string[]) {
 					);
 		if (snapshot.sha !== sha || !["docs", "publish"].includes(snapshot.kind))
 			throw new Error("Wrong candidate");
+		const mode = savedMode(snapshot, file);
 		for (const saved of [
 			snapshot.siteBase,
 			snapshot.siteRecord,
@@ -578,7 +707,7 @@ export async function main(args: string[]) {
 		if (snapshot.kind === "publish") {
 			if (!snapshot.run && cmd === "resume") {
 				const id = option ?? lookupRun(sha);
-				checkRun(apiGet<Run>(`repos/${core}/actions/runs/${id}`), sha, id, true);
+				await identifyRun(id, sha);
 				snapshot.run = id;
 				save();
 			}
@@ -596,7 +725,7 @@ export async function main(args: string[]) {
 			run(dir, ["bun", "run", "verify:docs"]);
 			record = await propose(
 				dir,
-				core,
+				sourceTarget(mode),
 				sha,
 				`release/npm-${sha}`,
 				`Record npm release ${sha.slice(0, 12)}`,
@@ -606,7 +735,9 @@ export async function main(args: string[]) {
 			);
 			// Resume can move `record` to a newer main commit. The release keeps this one.
 			const releaseRecord = record;
-			tag(dir, core, waveTag(date, sha), sha, releaseRecord);
+			tag(dir, core, waveTag(date, sha), sha, releaseRecord, false, () => {
+				if (mode === "queue") assertHeld(core, releaseRecord, recordHold(dir, sha, releaseRecord));
+			});
 			wave = await waveRelease(dir, {
 				plan: read<ReleasePlan>(join(artifacts, "release-plan.json")),
 				date,
@@ -644,6 +775,7 @@ export async function main(args: string[]) {
 		if (wave) persist(checkpoint, wave);
 		console.log("Promotion verified", record, bundle);
 		if (wave) completeWave(dir, checkpoint, sha);
+		remindHold(dir, snapshot, wave?.releaseRecord);
 	} finally {
 		rmSync(lock, { recursive: true, force: true });
 		if (tmp) rmSync(tmp, { recursive: true, force: true });

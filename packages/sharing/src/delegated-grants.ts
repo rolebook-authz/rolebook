@@ -870,18 +870,21 @@ function sha256(text: string): string {
  * the dispatch mode, the authenticated actor, the represented subject and the protected profile,
  * so a retry finds its committed outcome after any grant, revision or policy change.
  */
-export function delegatedLookupKey(raw: {
-	readonly tenantId: string;
-	readonly idempotencyKey: string;
-	readonly actor: ResourceRef;
-	readonly representedSubject: ResourceRef;
-	readonly profile: DelegatedProfile;
-}): string {
+export function delegatedLookupKey(
+	raw: {
+		readonly tenantId: string;
+		readonly idempotencyKey: string;
+		readonly actor: ResourceRef;
+		readonly representedSubject: ResourceRef;
+		readonly profile: DelegatedProfile;
+	},
+	admits: (value: unknown) => boolean = validOpaqueId,
+): string {
 	const input = captureUntrusted(raw) as typeof raw | undefined;
 	if (
 		input === undefined ||
 		!validOpaqueId(input.tenantId) ||
-		!validOpaqueId(input.idempotencyKey) ||
+		!admits(input.idempotencyKey) ||
 		!validRef(input.actor) ||
 		!validRef(input.representedSubject) ||
 		!validProfile(input.profile)

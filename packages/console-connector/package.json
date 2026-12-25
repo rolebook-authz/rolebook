@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/console-connector",
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"description": "Connect Rolebook Sharing to Rolebook Console over an outbound connection and verify signed commands before applying them in your app.",
 	"keywords": [
 		"rolebook",
@@ -26,8 +26,9 @@
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"typecheck:tests": "tsc -p tsconfig.tests.json",
 		"test": "bun test tests --timeout 30000",
+		"test:node": "\"$(bun ../../.github/scripts/runtime-check-cli.ts install floor)\" --test tests/silent-console.node.mjs",
 		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage --timeout 30000",
-		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage"
+		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage && bun run test:node"
 	},
 	"dependencies": {
 		"@rolebook/console-protocol": "workspace:*",

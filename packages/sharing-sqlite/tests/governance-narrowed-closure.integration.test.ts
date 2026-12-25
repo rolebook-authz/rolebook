@@ -375,6 +375,12 @@ test("a group membership added after discovery restarts the seal and its deny is
 		expect(attempts).toBe(2);
 		expect(joined).toBe(2);
 		expect(await roleOf("t1")).toBeUndefined();
+		const refused = await gate.attachment
+			.run({ tenantId: "w", actor: viewer }, async () => ({ commit: true, result: "committed" }), {
+				readOnly: true,
+			})
+			.catch((error: unknown) => error);
+		expect(refused).toEqual(new TypeError("A read-only governance run cannot commit"));
 	} finally {
 		await worker.close();
 		rmSync(directory, { recursive: true, force: true });

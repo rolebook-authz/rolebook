@@ -200,12 +200,7 @@ for (const engine of ["postgres", "sqlite"] as const)
 			const values = (kind: string) =>
 				recorded.statements.find((statement) => kindOf(statement.sql) === kind)?.values;
 			expect(values("policy")).toEqual([]);
-			expect(values("enrollment")).toEqual([
-				"tenant-acme",
-				"tenant-acme",
-				"tenant-acme",
-				"tenant-acme",
-			]);
+			expect(values("enrollment")).toEqual(Array(6).fill("tenant-acme"));
 			expect(values("resource")).toEqual(["tenant-acme", "p1"]);
 			expect(values("projection")).toEqual([NOW_INSTANT, "tenant-acme", "user", "alice"]);
 			expect(values("owner")).toEqual(["tenant-acme", "p1"]);
@@ -865,7 +860,10 @@ describe("hierarchy enrollment probe and database-judged expiry", () => {
 		const plain = await enrollmentValues("postgres", "Tenant-Acme");
 		expect(plain.sql).toContain("lower((tenant_id)::text) IN (lower(($1)::text), $2)");
 		expect(plain.sql).toContain("enrollment_lifecycle IS NOT NULL");
-		expect(plain.values).toEqual(["Tenant-Acme", "Tenant-Acme", "Tenant-Acme", "Tenant-Acme"]);
+		expect(plain.sql).toContain(
+			'FROM "main"."rolebook_control_group_graph" WHERE lower((tenant_id)::text) IN (lower(($5)::text), $6)',
+		);
+		expect(plain.values).toEqual(Array(6).fill("Tenant-Acme"));
 		// The key check then refuses the case-variant binding against the stored row.
 		expect(plain.result).toEqual({ kind: "unavailable" });
 		const canonical = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d";
@@ -879,15 +877,12 @@ describe("hierarchy enrollment probe and database-judged expiry", () => {
 				canonical,
 				alias,
 				canonical,
+				alias,
+				canonical,
 			]);
 		// Dash-heavy text that only looks UUID-shaped is probed as itself.
 		const dashes = "-".repeat(32);
-		expect((await enrollmentValues("postgres", dashes)).values).toEqual([
-			dashes,
-			dashes,
-			dashes,
-			dashes,
-		]);
+		expect((await enrollmentValues("postgres", dashes)).values).toEqual(Array(6).fill(dashes));
 	});
 
 	test("PostgreSQL captures one clock instant at microsecond precision and judges expiry in SQL", async () => {
@@ -1132,6 +1127,7 @@ describe("options are validated, copied and frozen", () => {
 		});
 		expect(explicit).toContain('"control"."acme_control_tenant_writer_barrier"');
 		expect(explicit).toContain('"control"."acme_control_hierarchy_admission"');
+		expect(explicit).toContain('"control"."acme_control_group_graph"');
 		expect(await sqlOf("sqlite", { table: "project" })).toContain(
 			'"main"."rolebook_control_hierarchy_admission"',
 		);
@@ -1140,7 +1136,7 @@ describe("options are validated, copied and frozen", () => {
 				table: "project",
 				hierarchyControl: { schema: "main", prefix: "ctl" },
 			}),
-		).toContain('"main"."ctl_tenant_writer_barrier"');
+		).toMatch(/"main"\."ctl_tenant_writer_barrier".*"main"\."ctl_group_graph"/);
 		const build = (engine: Engine, patch: Record<string, unknown>) => () => {
 			const candidate = valid();
 			resource(patch)(candidate);

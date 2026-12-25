@@ -95,6 +95,7 @@ test("closed module and dependency surface, with one Sharing transaction leaf", 
 		"membership-lifecycle-authority.ts",
 		"membership-lifecycle-plan.ts",
 		"membership-runtime.ts",
+		"membership-turns.ts",
 		"tenancy-lifecycle.ts",
 		"tenancy-runtime.ts",
 	]);

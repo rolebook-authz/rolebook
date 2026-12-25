@@ -12,7 +12,10 @@ import { useRolebookScope } from "./provider.js";
 import { ViewClosedError } from "./scoped-sharing.js";
 
 export interface UseCanOptions {
-	/** How long an answer is shown before it is read again. Default 30 000 ms. */
+	/**
+	 * How long an answer is shown before it is read again. Default 30 000 ms. Kept between 1 000 ms
+	 * and 2 147 483 647 ms (about 24.8 days, the longest timer); `NaN` is the default.
+	 */
 	readonly freshForMs?: number;
 }
 
@@ -33,6 +36,15 @@ interface Answer {
 
 const useIsomorphicLayoutEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
 const DEFAULT_FRESH_FOR_MS = 30_000;
+/** As the access store of `@rolebook/react`: no automatic re-read sooner than this. */
+const MIN_AUTO_REFRESH_MS = 1_000;
+/** The longest delay `setTimeout` keeps; a longer or infinite one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+function refreshDelay(freshForMs: number | undefined): number {
+	if (freshForMs === undefined || Number.isNaN(freshForMs)) return DEFAULT_FRESH_FOR_MS;
+	return Math.min(Math.max(freshForMs, MIN_AUTO_REFRESH_MS), MAX_TIMER_MS);
+}
 
 /**
  * Whether the session's actor may perform `action` on `resource`, as a hint for showing a
@@ -51,7 +63,7 @@ export function useCan(
 	options: UseCanOptions = {},
 ): UseCanResult {
 	const { client, scope, access } = useSharingContext();
-	const freshForMs = options.freshForMs ?? DEFAULT_FRESH_FOR_MS;
+	const freshForMs = refreshDelay(options.freshForMs);
 	const target = useMemo(
 		() => ({ type: resource.type, id: resource.id }),
 		[resource.type, resource.id],

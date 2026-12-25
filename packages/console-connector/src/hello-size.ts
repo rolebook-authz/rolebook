@@ -1,6 +1,12 @@
-import { type Hello, MAX_FRAME_BYTES, withinJsonBounds } from "@rolebook/console-protocol";
+import {
+	type Frame,
+	type Hello,
+	MAX_FRAME_BYTES,
+	withinJsonBounds,
+} from "@rolebook/console-protocol";
 
-function fits(frame: Hello, limit: number): boolean {
+/** Whether the console's parser admits `frame`: its UTF-8 size, JSON values and nesting. */
+export function fitsFrame(frame: Frame, limit: number = MAX_FRAME_BYTES): boolean {
 	const text = JSON.stringify(frame);
 	return Buffer.byteLength(text) <= limit && withinJsonBounds(text);
 }
@@ -19,9 +25,9 @@ function fits(frame: Hello, limit: number): boolean {
  * only be refused again with 4400.
  */
 export function fitHello(frame: Hello, limit: number = MAX_FRAME_BYTES): Hello | undefined {
-	if (fits(frame, limit)) return frame;
+	if (fitsFrame(frame, limit)) return frame;
 	const empty: Hello = { ...frame, tenantRoles: {}, tenantRolesTruncated: true };
-	if (!fits(empty, limit)) return undefined;
+	if (!fitsFrame(empty, limit)) return undefined;
 	const entries = Object.entries(frame.tenantRoles).sort(([left], [right]) =>
 		left < right ? -1 : left > right ? 1 : 0,
 	);
@@ -34,7 +40,7 @@ export function fitHello(frame: Hello, limit: number = MAX_FRAME_BYTES): Hello |
 	let hi = entries.length;
 	while (lo < hi) {
 		const mid = (lo + hi + 1) >> 1;
-		if (fits(withCount(mid), limit)) lo = mid;
+		if (fitsFrame(withCount(mid), limit)) lo = mid;
 		else hi = mid - 1;
 	}
 	return withCount(lo);

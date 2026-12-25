@@ -601,6 +601,22 @@ async function sqliteOwnerRows(
 	return refs;
 }
 
+/**
+ * The column's canonical text under the binary collation. Only `text` and `integer` storage classes
+ * carry an identity; anything else becomes `NULL`, which matches nothing and fails closed on read.
+ */
+function canonicalText(column: string): string {
+	return `(CASE WHEN typeof(${column}) IN ('text', 'integer') THEN CAST(${column} AS TEXT) ELSE NULL END) COLLATE BINARY`;
+}
+
+/**
+ * The rows whose `column` is `param` exactly. The `IN` list keeps the column's index usable, but
+ * over `COLLATE NOCASE` it also matches another subject or tenant, so the canonical text decides.
+ */
+function canonicalParamEquals(column: string, param: string): string {
+	return `(${column} IN (${param}, CAST(${param} AS INTEGER)) AND ${canonicalText(column)} = ${param})`;
+}
+
 export async function sqliteGovernancePrincipalClosure(
 	tx: ParameterizedSqliteExecutor,
 	input: {
@@ -635,7 +651,7 @@ export async function sqliteGovernancePrincipalClosure(
 		const store = sqliteGroupGraphStore(tx, input.group.tables, profile);
 		const admission = await store.readAdmission();
 		const directRows = await tx.query<SqlRow>(
-			`SELECT group_type, group_id FROM ${directTable} WHERE tenant_id = ? AND subject_type = ? AND subject_id = ?`,
+			`SELECT ${canonicalText("group_type")} AS group_type, ${canonicalText("group_id")} AS group_id FROM ${directTable} WHERE ${canonicalParamEquals("tenant_id", "?1")} AND ${canonicalParamEquals("subject_type", "?2")} AND ${canonicalParamEquals("subject_id", "?3")}`,
 			[input.tenantId, input.subject.type, input.subject.id],
 		);
 		const direct: { type: string; id: string }[] = [];

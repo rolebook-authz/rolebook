@@ -8,8 +8,11 @@ import { quote } from "./tables.js";
 
 export type Reason = Extract<ReconcileResult, { status: "refused" }>["reason"];
 export class Refusal extends Error {
-	constructor(readonly reason: Reason) {
-		super(reason);
+	constructor(
+		readonly reason: Reason,
+		cause?: unknown,
+	) {
+		super(reason, cause === undefined ? undefined : { cause });
 	}
 }
 export function requireFact(value: unknown, reason: Reason = "unproven"): asserts value {

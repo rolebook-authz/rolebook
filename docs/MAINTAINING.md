@@ -83,8 +83,10 @@ bun run build
 bun run typecheck:examples
 bun run typecheck:tests
 bun .github/scripts/runtime-check-cli.ts install floor
+"$(bun .github/scripts/runtime-check-cli.ts install floor)" --test examples/hono-workers/tests/workerd.node.mjs
 bun test tests/v4-*.test.ts
 bun run test:coverage
+bun run test:hono4
 bun run verify:workspaces
 bun run pack:check
 bun run verify:packages -- --all
@@ -103,6 +105,22 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   into `~/.cache/rolebook-node/24.0.0` once and prints its path. Without that cache, two tests in
   `tests/v4-runtimes.test.ts` skip (unless `ROLEBOOK_FETCH_NODE=1`), and `bun run test:coverage`
   then fails its 100% per-file gate on `.github/scripts/runtime-check.ts`.
+- `examples/hono-workers/tests/workerd.node.mjs` runs the Hono Workers example in local `workerd`
+  through the pinned Wrangler. It needs `dist/`, the repository root as the working directory, and Node:
+  Wrangler's test harness cannot send requests under Bun. The example belongs to the root package and
+  has no manifest of its own. It uses no Cloudflare account, and nothing deploys it.
+- The repository develops and tests against Hono 5. `bun run test:hono4` repeats the Hono suites on the
+  oldest supported Hono 4, installed under the alias `hono-v4`. Its preload,
+  `tests/hono4-cell/preload.ts`, points every `hono` entry point at the alias and
+  makes an entry point that only Hono 5 exports fail to import. `hono4-cell/loaded.test.ts` checks that
+  this run loads Hono 4, and `tests/v4-hono-loaded.test.ts` (`tests/hono-loaded.test.ts` in the two
+  packages below) checks that the normal run loads Hono 5. `packages/server` and
+  `packages/better-auth` have their own `test:hono4`, which their `verify` runs, because they test
+  built workspace packages. `verify:packages` covers the same version and the first supported Hono 5
+  (`externalPeerVariants` in `.github/ci/package-consumers.json`). `hoistPattern` in the root
+  `bunfig.toml` keeps `hono-v4` out of Bun's fallback directory, `node_modules/.bun/node_modules`.
+  Without it Bun links either major there as `hono`, the installed copy of Core can pick up Hono 4's
+  types, and the `packages/better-auth` type check fails intermittently.
 - `bun run test:coverage` refuses any Bun other than 1.4.3, because another Bun counts lines
   differently.
 - PostgreSQL contract tests skip unless `ROLEBOOK_POSTGRES_TEST_URL` is set. CI sets it, and sets
@@ -143,12 +161,55 @@ packages (using the pinned TypeScript 6 compiler alias `typescript-v6`), and fai
 package export has no API page. `bun run verify:docs` runs the root and package builds followed by
 both checks.
 
-Pull requests run a subset that `.github/ci/affected.mjs` selects from the changed paths with
-`.github/ci/affected.json`. A change under `.github/` runs everything. The selection, the task graph
-and the CI Gate have their own tests, which CI runs before it selects anything:
+The docs job in CI also runs the tests in `tests/` that read the README and the guides: the examples
+they name have to exist, and the README must not pin a package version that the next release replaces.
 
 ```bash
-node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs
+bun test tests/v4-http-recipe.test.ts
+bun test tests/v4-release-plan.test.ts -t "repository README"
+```
+
+Pull requests and merge groups run a subset that `.github/ci/affected.mjs` selects from the changed
+paths with `.github/ci/affected.json`:
+
+| Changed path | Checks |
+| --- | --- |
+| Anything under `.github/` not listed below, known or not | everything |
+| `src/**`, root manifests, lockfiles, `tsconfig.json`, `tsconfig.build.json`, lint and format configuration, and any path no rule names | the root core checks, every JavaScript workspace, docs and the native SDKs |
+| A workspace, such as `packages/offline/**` | that workspace, its dependents, packed exports and installed runtimes. `@rolebook/sharing-postgres` also runs the root core checks and the sharded workspace jobs |
+| `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside `examples/sharing-hono-sqlite`, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
+| `governance` in `affected.json`: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/secret_scanning.yml` | no code checks |
+| `docs/**` and `README.md` | the docs checks, which include the tests in `tests/` that read these pages. `docs/site/cli.mdx` also selects `packages/cli`, and `docs/site/recipes/independent-groups.mdx` also selects `packages/sharing-postgres`, because tests in those packages read them |
+| `.changeset/*.md` | no code checks. `Check changesets` runs on every pull request and merge group and validates planned releases against `package.json` peers, `skills/manifest.json`, `packages/cli` init recipes, and `query-postgres` Core peer requirements |
+
+The root core checks are the `core` output: in `Verify core and packages` they lint the changed
+paths, type-check and build Core, type-check the examples and tests, and run
+`bun run test:coverage` and `bun run test:hono4`. The `g6` output runs the sharded workspace jobs. A pull request that changes
+both a core-only path and a workspace gets both sets of checks. Add a path to `coreOnly` only when
+the core checks catch every break in it (no workspace, SDK or docs check may be the only one that
+reads it), and to `governance` only when no test reads it.
+
+`tests/rolebook-baseline/` is core-only too. Pull requests lint it and type-check its TypeScript,
+but `test:coverage` runs only `tests/v4-*.test.ts`; the baseline suites and `matrix.test.ts` run in
+the manual full CI run, as before. Run `bun test tests/rolebook-baseline/matrix.test.ts` yourself
+after changing the matrix merge test. The exception is `precedence.json`, which the
+`packages/query-testkit` tests read: changing it runs everything an unnamed path does. So does
+`tests/hono4-cell/preload.ts`, which the server and better-auth packages load.
+
+The Rust and Go SDK jobs cache dependencies and build output with `actions/cache`. GitHub saves a
+pull request's cache to that pull request's merge ref (isolated from other pull requests), while
+restores can read from the current pull request, the base branch, or the default branch, including
+prefix `restore-keys` across lockfile changes. Caches evict after seven days of inactivity. Before
+building, the Rust job cleans cached first-party crate artifacts with `cargo clean --locked -p` so
+source and fixture edits always recompile without relying on timestamps, and trims
+`$CARGO_TARGET_DIR/{doc,package}` before saving the cache.
+
+The selection, the task graph, the CI Gate and the [release hold](#release-hold) have their own
+tests, which CI runs before it selects anything:
+
+```bash
+node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs \
+  .github/ci/queue-hold.test.mjs
 ```
 
 The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits for has exactly the result
@@ -157,18 +218,26 @@ The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits fo
 | Job | Must succeed when |
 | --- | --- |
 | `affected`, `verify`, `docs`, `verify-decision` | always |
-| `changeset-check` | the event is a pull request |
-| `verify-core`, `verify-consumers` | `g15` |
+| `changeset-check` | the event is a pull request or a merge group |
+| `verify-core` | `core` or `g15` |
+| `verify-consumers` | `g15` |
 | `verify-workspaces-postgres`, `verify-workspaces` | `g6` and `g15` |
-| `authoring-operators` | `g6` |
+| `authoring-operators` | `core` |
 | `decision-service-container`, `experiment-184`, `experiment-206`, `experiment-230`, `sdk-python`, `sdk-go`, `sdk-rust` | its own flag |
-| `runtimes` | `code`, unless `experiments` is the only selected component |
+| `runtimes` | `g15`, unless `experiments` is the only selected component |
 
 Otherwise the job must be skipped, so a selected job that did not run fails the gate, and so does an
 unselected job that did. The `docs` job always runs, so it also reports its lint and verification
 steps, which must have succeeded when docs were selected (the lint step only on a partial run). The gate
 fails when an output of the `affected` job is missing or malformed, or when the flags, `selected` and
-`paths` do not describe the same selection.
+`paths` do not describe the same selection. It also fails when `base`, the commit that the changes and
+changesets are compared with, is missing on a pull request or merge group.
+
+On a merge group, `base` is the first parent of the group's merge commit: the tip of `main`, or the
+merge commit of the entry ahead in the queue. So each pull request is checked for its own change, and a
+changeset that an earlier entry added does not count for it. **Affected checks** fails unless `HEAD` is
+the group's commit, it has exactly two parents, the first one is the event's `base_sha`, and the group
+targets `main`. A full run makes the same check. The error lists all of these values.
 
 When you add a job to `ci.yml`, add it to the `needs` of `ci-ok` and to `JOBS` in `gate.mjs`, with the
 job's `if:` expression. When you change a job's `if:`, change its entry too. `gate.test.mjs` fails until
@@ -248,9 +317,9 @@ bun verification/decision/run.ts
 bun test tests/v4-decision-proof.test.ts
 ```
 
-The **Verify decision algebra** job runs `run.test.ts` and `run.ts` on every pull request and full CI run,
-after the **Affected checks** job has succeeded. If that job fails, the proof is skipped. The proof needs
-a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails unless it succeeds.
+The **Verify decision algebra** job runs `run.test.ts` and `run.ts` on every pull request, merge group and
+full CI run, after the **Affected checks** job has succeeded. If that job fails, the proof is skipped. The
+proof needs a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails unless it succeeds.
 
 ### Unpublished experiments
 
@@ -576,6 +645,97 @@ from a policy document.
 Build from a clean `dist` before debugging a stale declaration. Do not point Node at `src/` with
 a custom resolver. Coverage thresholds use the pinned Bun; another Bun version counts lines
 differently.
+
+## Merge queue
+
+This section applies once the queue on `main` is enabled. Until then pull requests merge directly, and
+`MERGE_QUEUE_HOLD` has no effect.
+
+For each pull request the queue creates a merge commit on top of `main`, or on top of the entry ahead,
+and starts `ci.yml` on it. [Clone to green](#clone-to-green) describes what a merge group checks.
+
+### Queue settings
+
+The `Protect main` ruleset holds these settings:
+
+| Setting | Value | Reason |
+| --- | --- | --- |
+| Merge method | `MERGE` | CI compares the merge commit with its first parent and refuses a commit without two parents. Squash and rebase would fail every group. |
+| Grouping strategy | `ALLGREEN` | Each entry is checked only for its own change, so each one has to pass. With `HEADGREEN` the checks of the last entry would count for the ones before it. |
+| Build concurrency | 2 | When an entry fails, the ones behind it are rebuilt and their old runs keep going. Two entries can leave three wide runs alive, and three can leave five. |
+| Merge limits | 1 to 5 entries, waiting at most 5 minutes | One entry is enough to merge. |
+| Check timeout | 120 minutes | The longest chain of job limits is 110 minutes. The rest is for waiting on runners. |
+| Required checks | **Affected checks** and **CI Gate**, only from GitHub Actions (app `15368`) | Without a source, any app or writer could report a check with that name. |
+| Up-to-date branches | not required | The queue tests the merge itself. |
+
+### Release hold
+
+While a [release is promoted](./RELEASING.md#promote-through-the-merge-queue), only its release record may land on
+`main`. The repository variable `MERGE_QUEUE_HOLD` enforces that on every merge group:
+
+| Value | Merge groups |
+| --- | --- |
+| `open` | allowed |
+| `all` | refused |
+| `record:<base>:<head>` | refused, except the merge of the single commit `<head>` directly onto `<base>`. Both are full lowercase commit SHAs. |
+| unset, empty or anything else | refused |
+
+- One person per promotion sets the hold, authorizes the record and sets `open` at the end.
+  Nobody else changes the variable, and neither do automated sessions. A hold does not expire. Only the
+  maintainer clears a stale one, after checking that no promotion is active.
+- The hold may not stop a group that was created before it changed. Set it to
+  `all` and wait for the queue to empty before a promotion starts.
+- A build concurrency of 0 does not replace the hold. Waiting entries are then never built, so they are
+  never refused and the queue does not empty.
+- Once the record has merged, no other commit can match its value, so the value can stay until the
+  promotion ends.
+- The hold prevents accidents. It is not a security boundary: anyone with write access can change the
+  variable, and a pull request can change the workflow that reads it.
+
+A refused group fails **Affected checks** at the step **Check the merge queue hold**. The selected jobs
+are skipped, the **CI Gate** fails and the pull request leaves the queue. Nothing is wrong with the pull
+request. Queue it again once `gh variable get MERGE_QUEUE_HOLD -R rolebook-authz/rolebook` prints `open`.
+The step prints the hold, the commit with its parents and the event's values. If the variable is unset or
+has another value, the error lists the valid ones.
+
+### Turn the queue on
+
+1. Confirm that no promotion is active, that the release command on `main` supports the queue, and that the settings above were rehearsed in a disposable
+   repository. Stop all merging and disable auto-merge on every pull request that has it.
+2. Run `gh variable set MERGE_QUEUE_HOLD --body open -R rolebook-authz/rolebook` and read it back.
+3. Save the current ruleset. Prepare one update body with the queue and one without it, each with only
+   `name`, `target`, `enforcement`, `conditions`, `rules` and `bypass_actors`. Keep them, and a copy of
+   these instructions, outside the checkout.
+4. Apply the body with the queue. Read the ruleset back and compare every setting, including the empty
+   bypass list and the unchanged review, deletion and force-push rules.
+5. Queue one harmless pull request. In its merge group run, **Affected checks** must log the hold
+   `open` and the merge group, **Check changesets** must run and the **CI Gate** must pass. The merge
+   commit's parents must be the previous tip of `main` and the pull request's head.
+6. Queue two pull requests that touch different components. The base of the second group must be the
+   commit of the first.
+7. Before the first release, use the release command's own token to read the ruleset, the queue (on
+   `rolebook`, `rolebook-skills` and `rolebook-website`) and the variable, to queue a harmless pull
+   request, to remove it and confirm that it is gone, and to queue it again.
+
+### Turn the queue off
+
+1. If a release record is queued, resolve it first. Let it land and finish the promotion, or remove it
+   and confirm that it is gone. Do not change its `record:` value while it is queued.
+2. Set the hold to `all` and disable auto-merge on every pull request that has it. Without a queue, such
+   a pull request merges directly.
+3. Wait for the queue to empty. If build concurrency is 0, restore 2 or remove each entry by hand.
+4. Compare the live ruleset with the saved one and keep unrelated edits. Apply the body without the
+   queue, which must require up-to-date branches again, and read it back.
+5. Confirm that a pull request behind `main` is blocked.
+6. Set the hold to `open` and announce that merging is direct again. The workflow can stay as it is.
+
+### What to watch
+
+- **Waiting for runners.** It counts toward the check timeout, and an entry that times out is removed
+  without being at fault.
+- **Required checks that never report.** The entry waits until the timeout.
+- **A hold that stays set** after a promotion.
+- **Repeated rebuilds** behind an entry that fails.
 
 ## Grouped GitHub Action SHA updates
 

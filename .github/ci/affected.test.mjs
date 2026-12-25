@@ -16,6 +16,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { changedPaths, select, workspaceDependencies } from "./affected.mjs";
+import { groupEvent, queueRepository } from "./queue-fixture.mjs";
 
 const p = {
 	components: {
@@ -99,7 +100,7 @@ test("unknown root tooling selects JS but not unrelated native builds", () => {
 });
 test("an unavailable diff fails rather than triggering full CI", () => {
 	assert.throws(() => changedPaths("pull_request", {}));
-	assert.equal(changedPaths("workflow_dispatch", {}), null);
+	assert.deepEqual(changedPaths("workflow_dispatch", {}), { paths: null, base: "" });
 });
 test("the full PR includes earlier commits and both sides of a rename", () => {
 	const cwd = mkdtempSync(join(tmpdir(), "affected-ci-"));
@@ -120,13 +121,102 @@ test("the full PR includes earlier commits and both sides of a rename", () => {
 		renameSync(join(cwd, "apps/web/a.ts"), join(cwd, "apps/api/a.ts"));
 		git("add", "-A");
 		git("commit", "-qm", "rename");
-		assert.deepEqual(
-			changedPaths("pull_request", { pull_request: { base: { sha: base } } }, cwd).sort(),
-			["apps/api/a.ts", "apps/web/a.ts", "apps/web/b.ts"],
-		);
+		for (const full of [false, true]) {
+			const event = { pull_request: { base: { sha: base } } };
+			const changed = changedPaths("pull_request", event, cwd, full);
+			assert.equal(changed.base, base);
+			assert.deepEqual(changed.paths.sort(), ["apps/api/a.ts", "apps/web/a.ts", "apps/web/b.ts"]);
+		}
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}
+});
+
+test("a merge group is refused unless the checkout is the two-parent merge in the event", (t) => {
+	const { cwd, git, main, branch, merge } = queueRepository(t, { "a.ts": "a", "b.ts": "b" });
+	const a = branch(main, { "a.ts": "changed" });
+	const b = branch(main, { "b.ts": "changed" });
+	const first = merge(main, a);
+	const second = merge(first, b);
+	const tree = `${second}^{tree}`;
+	const octopus = git("commit-tree", tree, "-p", first, "-p", b, "-p", a, "-m", "three parents");
+	const single = git("commit-tree", tree, "-p", first, "-m", "one parent");
+
+	const run = (checkout, event, full) => {
+		git("checkout", "-q", "--detach", checkout);
+		return changedPaths("merge_group", event, cwd, full);
+	};
+	assert.deepEqual(run(second, groupEvent(second, first), false), {
+		paths: ["b.ts"],
+		base: first,
+	});
+	assert.deepEqual(run(second, groupEvent(second, first), true), { paths: null, base: first });
+
+	const refused = {
+		"HEAD is not the group's head": [first, groupEvent(second, first)],
+		"HEAD is the pull request": [b, groupEvent(second, first)],
+		"one parent": [single, groupEvent(single, first)],
+		"three parents": [octopus, groupEvent(octopus, first)],
+		"no parent": [main, groupEvent(main, undefined)],
+		"main as the base behind another entry": [second, groupEvent(second, main)],
+		"the second parent as the base": [second, groupEvent(second, b)],
+		"no base": [second, groupEvent(second, undefined)],
+		"a short base": [second, groupEvent(second, first.slice(0, 12))],
+		"no head": [second, groupEvent(undefined, first)],
+		"another target branch": [second, groupEvent(second, first, "refs/heads/release")],
+		"a short target name": [second, groupEvent(second, first, "main")],
+		"no target branch": [second, groupEvent(second, first, null)],
+		"no merge group": [second, {}],
+	};
+	for (const [name, [checkout, event]] of Object.entries(refused))
+		for (const full of [false, true])
+			assert.throws(
+				() => run(checkout, event, full),
+				/^Error: The checkout is not the merge group in the event/,
+				`${name}, full: ${full}`,
+			);
+	assert.throws(
+		() => run(second, groupEvent(a, main, "refs/heads/release")),
+		(error) =>
+			[
+				`"HEAD":"${second}"`,
+				`"parents":["${first}","${b}"]`,
+				`"head_sha":"${a}"`,
+				`"base_sha":"${main}"`,
+				'"base_ref":"refs/heads/release"',
+			].every((part) => error.message.includes(part)),
+	);
+});
+
+test("a merge group selects only what its own entry changes, with both sides of a rename", (t) => {
+	const { cwd, main, branch, merge } = queueRepository(t, {
+		"apps/web/a.ts": "a long enough file to be detected as a rename",
+		"packages/shared/a.ts": "a",
+	});
+	const a = branch(main, { "packages/shared/a.ts": "changed" });
+	const b = branch(main, {
+		"apps/web/a.ts": null,
+		"apps/api/a.ts": "a long enough file to be detected as a rename",
+	});
+	const first = merge(main, a);
+	assert.deepEqual(changedPaths("merge_group", groupEvent(first, main), cwd).paths, [
+		"packages/shared/a.ts",
+	]);
+	const second = merge(first, b);
+	assert.deepEqual(changedPaths("merge_group", groupEvent(second, first), cwd).paths, [
+		"apps/api/a.ts",
+		"apps/web/a.ts",
+	]);
+});
+
+test("a merge group selects a file that its entry changes back to what main has", (t) => {
+	const { cwd, git, main, branch, merge } = queueRepository(t, { "a.ts": "main", "b.ts": "main" });
+	const a = branch(main, { "a.ts": "changed", "b.ts": "changed" });
+	const b = branch(a, { "a.ts": "main" });
+	const first = merge(main, a);
+	const second = merge(first, b);
+	assert.equal(git("diff", "--name-only", main, second), "b.ts");
+	assert.deepEqual(changedPaths("merge_group", groupEvent(second, first), cwd).paths, ["a.ts"]);
 });
 test("project policy references real declared components", () => {
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
@@ -349,6 +439,133 @@ test("docs-only changes select scripts/docs lint paths without the library lint 
 		/oxlint --deny-warnings --report-unused-disable-directives[^\n]* scripts\/docs\n/,
 	);
 	assert.match(docsJob, /oxfmt --check[^\n]* scripts\/docs\n/);
+});
+
+test("a docs page selects the tests that read it", () => {
+	const root = new URL("../../", import.meta.url);
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest)
+			manifests[folder] = JSON.parse(readFileSync(new URL(config.manifest, root), "utf8"));
+	// The docs job also runs the tests in tests/ that read pages, each a whole file or by name.
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	const docsJob = workflow.slice(
+		workflow.indexOf("\n  docs:\n"),
+		workflow.indexOf("\n  runtimes:\n"),
+	);
+	const docsTests = new Map(
+		[...docsJob.matchAll(/^ *bun test (.+?)(?: -t "(.+)")?$/gm)].flatMap(([, files, name]) =>
+			files.split(" ").map((file) => [file, name]),
+		),
+	);
+	const covers = (page, reader, name) => {
+		const scope = select([page], policy, manifests);
+		// The root core job runs every file in tests/.
+		if (reader.startsWith("tests/"))
+			return (
+				scope.core ||
+				(scope.docs && docsTests.has(reader) && [undefined, name].includes(docsTests.get(reader)))
+			);
+		return scope.selected.some((folder) => reader.startsWith(`${folder}/`));
+	};
+	const tests = execFileSync(
+		"git",
+		["ls-files", "tests", "packages", "scripts", "skills", "examples", "experiments"],
+		{ cwd: fileURLToPath(root), encoding: "utf8" },
+	)
+		.split("\n")
+		.filter((path) => /\.test\.tsx?$/.test(path) && existsSync(new URL(path, root)));
+	const reads = tests.flatMap((reader) =>
+		[
+			...readFileSync(new URL(reader, root), "utf8")
+				.replace(/^\s*(\/\/|\*|\/\*).*$/gm, "")
+				.matchAll(/["'`](?:\.\.\/)*(docs\/[\w./-]+\.mdx?)["'`]/g),
+		]
+			.map((match) => match[1])
+			.filter((page) => existsSync(new URL(page, root)))
+			// This test only classifies the path. It does not read the page.
+			.filter(
+				(page) => page !== "docs/RELEASING.md" || reader !== "tests/v4-changeset-check.test.ts",
+			)
+			.map((page) => ({ page, reader })),
+	);
+	for (const expected of [
+		["docs/site/recipes/independent-groups.mdx", "packages/sharing-postgres/"],
+		["docs/site/cli.mdx", "packages/cli/"],
+		["docs/site/recipes/http-authorization.mdx", "tests/"],
+	])
+		assert.ok(
+			reads.some(({ page, reader }) => page === expected[0] && reader.startsWith(expected[1])),
+			`expected a test under ${expected[1]} to read ${expected[0]}`,
+		);
+	assert.deepEqual(
+		reads.filter(({ page, reader }) => !covers(page, reader)),
+		[],
+		"add the page to inputs in affected.json",
+	);
+	// The README tests: the examples it names, and the package versions it pins.
+	assert.ok(covers("README.md", "tests/v4-http-recipe.test.ts"));
+	assert.ok(covers("README.md", "tests/v4-release-plan.test.ts", "repository README"));
+	assert.equal(covers("README.md", "tests/v4-release-plan.test.ts"), false);
+	assert.equal(covers("README.md", "tests/v4-core.test.ts"), false);
+
+	// These pages need only the docs job.
+	for (const page of [
+		"README.md",
+		"docs/HTTP_API_EXAMPLES.md",
+		"docs/site/fact-schemas.mdx",
+		"docs/site/getting-started.mdx",
+		"docs/site/installation.mdx",
+		"docs/site/recipes/http-authorization.mdx",
+	]) {
+		const scope = select([page], policy, manifests);
+		assert.deepEqual(scope.selected, ["scripts/docs"], page);
+		assert.equal(scope.docs, true, page);
+		assert.equal(scope.core, false, page);
+	}
+});
+
+test("only the Teams test files that the testkit's acceptance test requires select the testkit", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const teams = select(["packages/teams/src/index.ts"], policy, manifests);
+	assert.ok(teams.selected.includes("packages/teams"));
+	assert.equal(teams.selected.includes("packages/sharing-testkit"), false);
+	// A rename reports the old path too.
+	for (const path of [
+		"packages/teams/tests/lineage-hops.integration.test.ts",
+		"packages/teams/tests/lineage-hops.postgres.integration.test.ts",
+	]) {
+		assert.ok(existsSync(new URL(`../../${path}`, import.meta.url)), path);
+		const scope = select([path], policy, manifests);
+		assert.equal(scope.g8, true, path);
+		for (const folder of teams.selected) assert.ok(scope.selected.includes(folder), folder);
+		assert.ok(scope.selected.includes("packages/sharing-testkit"), path);
+	}
+});
+
+test("code owners cover the release scripts, root manifests and trust-boundary packages", () => {
+	const owned = readFileSync(new URL("../CODEOWNERS", import.meta.url), "utf8")
+		.split("\n")
+		.filter((line) => line.startsWith("/"))
+		.map((line) => line.split(" ")[0]);
+	for (const path of [
+		"/scripts/release/",
+		"/package.json",
+		"/bun.lock",
+		"/packages/better-auth/",
+		"/packages/cli/",
+		"/packages/client/",
+		"/packages/migrate/",
+		"/packages/query-postgres/",
+		"/packages/scalars-p1/",
+		"/packages/teams/",
+		"/skills/",
+	])
+		assert.ok(owned.includes(path), path);
 });
 
 test("every oxlint run in CI and the root scripts fails on warnings", () => {
@@ -621,9 +838,9 @@ test("typed policy acceptance fixtures select the core tests and the format chec
 	]) {
 		const scope = select([path], policy, manifests);
 		assert.equal(scope.full, false, path);
-		// g6 runs tests/v4-*.test.ts; paths are what oxlint and oxfmt read.
-		assert.equal(scope.g6, true, path);
-		assert.ok(scope.paths.split(" ").includes("verification"), path);
+		// core runs tests/v4-*.test.ts; paths are what oxlint and oxfmt read.
+		assert.equal(scope.core, true, path);
+		assert.ok(scope.paths.split(" ").includes(path.split("/")[0]), path);
 	}
 });
 
@@ -701,6 +918,81 @@ test("the ROLEBOOK-230 experiment runs on PostgreSQL for every file its patch to
 	assert.match(gate, /\n {4}- experiment-230\n/);
 });
 
+test("the Hono Workers example runs in workerd for example, Core and full changes only", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	// The step's condition in ci.yml, which runs inside a job that needs core or g15.
+	const runs = (paths) => {
+		const scope = select(paths, policy, manifests);
+		return (
+			(scope.core || scope.g15) &&
+			scope.core &&
+			(scope.selected.includes(".") || scope.paths.split(" ").includes("examples"))
+		);
+	};
+	for (const path of [
+		"examples/hono-workers/src/app.ts",
+		"examples/hono-workers/src/index.ts",
+		"examples/hono-workers/wrangler.jsonc",
+		"examples/hono-workers/tests/workerd.node.mjs",
+		"src/authorizer.ts",
+		"src/middleware/hono.ts",
+		"package.json",
+		"bun.lock",
+		".github/workflows/ci.yml",
+	])
+		assert.equal(runs([path]), true, path);
+	assert.equal(
+		runs(["packages/sharing-postgres/src/index.ts", "examples/hono-workers/src/app.ts"]),
+		true,
+		"PostgreSQL plus example change",
+	);
+	assert.equal(runs(null), true, "manual full run");
+	for (const path of [
+		"docs/site/recipes/hono-workers.mdx",
+		"docs/RUNTIME_SUPPORT.md",
+		"README.md",
+		"packages/react/src/index.ts",
+		"packages/query-postgres/src/index.ts",
+		"examples/sharing-hono-sqlite/src/app.ts",
+		"examples/http/python/main.py",
+		"sdks/go/client.go",
+		"tests/v4-a.test.ts",
+	])
+		assert.equal(runs([path]), false, path);
+	// core and g6 alone are not enough: a sharing-postgres change sets both without selecting the root or examples.
+	const postgres = select(["packages/sharing-postgres/src/index.ts"], policy, manifests);
+	assert.equal(postgres.core, true);
+	assert.equal(postgres.g6, true);
+	assert.equal(runs(["packages/sharing-postgres/src/index.ts"]), false);
+
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	const job = workflow.slice(
+		workflow.indexOf("\n  verify-core:\n"),
+		workflow.indexOf("\n  verify-consumers:\n"),
+	);
+	const at = (text) => {
+		const index = job.indexOf(text);
+		assert.notEqual(index, -1, text);
+		return index;
+	};
+	const step = at("- name: Test the Hono Workers example in local workerd\n");
+	assert.ok(at("- name: Build from a clean output directory\n") < step, "Core is built first");
+	assert.ok(at("\n      id: node_floor\n") < step, "the Node floor is installed first");
+	const text = job.slice(step, job.indexOf("\n    - name: ", step));
+	assert.match(text, /\n {8}FLOOR_NODE: \$\{\{ steps\.node_floor\.outputs\.path \}\}\n/);
+	assert.match(
+		text,
+		/\n {8}"\$FLOOR_NODE" --test examples\/hono-workers\/tests\/workerd\.node\.mjs\n/,
+	);
+	assert.match(
+		text,
+		/\n {6}if: \$\{\{ needs\.affected\.outputs\.core == 'true' && contains\(fromJSON\(needs\.affected\.outputs\.selected\), '\.'\) \|\| needs\.affected\.outputs\.core == 'true' && contains\(format\(' \{0\} ', needs\.affected\.outputs\.paths\), ' examples '\) \}\}(\n|$)/,
+	);
+});
+
 test("decision-service image, probe and conformance corpus changes select the container check", () => {
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
 	const manifests = {};
@@ -744,4 +1036,409 @@ test("decision-service image, probe and conformance corpus changes select the co
 	assert.match(job, /\n {6}if: \$\{\{ always\(\) \}\}\n/);
 	const verify = workflow.slice(workflow.indexOf("\n  verify:\n"));
 	assert.match(verify, /\n {4}- decision-service-container\n/);
+});
+
+const ciWorkflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+
+function projectScope(paths) {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	return select(paths, policy, manifests);
+}
+
+function workflowJob(id) {
+	const start = ciWorkflow.indexOf(`\n  ${id}:\n`);
+	assert.notEqual(start, -1, `ci.yml defines ${id}`);
+	const rest = ciWorkflow.slice(start + 1);
+	const end = rest.slice(1).search(/^ {2}[a-z0-9-]+:$/m);
+	return end === -1 ? rest : rest.slice(0, end + 1);
+}
+
+/** Evaluates the subset of GitHub expressions ci.yml's conditions use, and refuses any other. */
+function holds(expression, scope) {
+	const output = (name) => {
+		assert.ok(
+			ciWorkflow.includes(`\n      ${name}: \${{ steps.scope.outputs.${name} }}\n`),
+			`the affected job publishes ${name}`,
+		);
+		assert.notEqual(scope[name], undefined, `affected.mjs computes ${name}`);
+		return typeof scope[name] === "object" ? JSON.stringify(scope[name]) : String(scope[name]);
+	};
+	const term = (text) => {
+		const compare = /^needs\.affected\.outputs\.(\w+) (==|!=) '([^']*)'$/.exec(text);
+		if (compare) return (output(compare[1]) === compare[3]) === (compare[2] === "==");
+		const contains = /^contains\(fromJSON\(needs\.affected\.outputs\.selected\), '([^']+)'\)$/.exec(
+			text,
+		);
+		if (contains) return JSON.parse(output("selected")).includes(contains[1]);
+		const containsPath =
+			/^contains\(format\(' \{0\} ', needs\.affected\.outputs\.paths\), ' ([^']+) '\)$/.exec(text);
+		if (containsPath) return ` ${output("paths")} `.includes(` ${containsPath[1]} `);
+		const literal = /^'([^']*)'$/.exec(text);
+		if (literal) return literal[1] !== "";
+		throw new Error(`Unsupported condition: ${text}`);
+	};
+	return expression.split(" || ").some((any) => any.split(" && ").every(term));
+}
+
+/** The gated jobs and the verify-core steps that ci.yml runs for a selection. */
+function planned(paths) {
+	const scope = projectScope(paths);
+	const jobs = {};
+	for (const id of [
+		"verify-core",
+		"verify-consumers",
+		"verify-workspaces-postgres",
+		"verify-workspaces",
+		"decision-service-container",
+		"runtimes",
+		"sdk-python",
+		"sdk-go",
+		"sdk-rust",
+	]) {
+		const condition = /^ {4}if: \$\{\{ (.+) \}\}$/m.exec(workflowJob(id))?.[1];
+		assert.ok(condition, `${id} has a condition`);
+		jobs[id] = holds(condition, scope);
+	}
+	const core = workflowJob("verify-core");
+	const steps = new Set();
+	for (const step of core
+		.slice(core.indexOf("\n    steps:\n"))
+		.split(/^ {4}- /m)
+		.slice(1)) {
+		const name = /^name: "?([^"\n]+)/.exec(step)?.[1];
+		assert.ok(name, "every verify-core step is named");
+		const condition = /^ {6}if: \$\{\{ (.+) \}\}$/m.exec(step)?.[1];
+		if (condition === undefined || holds(condition, scope)) steps.add(name);
+	}
+	const image = /^ {6}postgres:\n[\s\S]*?^ {8}image: \$\{\{ (.+) \}\}$/m.exec(core)?.[1];
+	assert.ok(image, "verify-core declares a conditional PostgreSQL service");
+	return { scope, jobs, steps, postgresService: holds(image, scope) };
+}
+
+const rootCoreSteps = [
+	"Install the pinned npm",
+	"Verify manifest and lockfile metadata",
+	"Type-check source",
+	"Build from a clean output directory",
+	"Type-check examples and tests against the build",
+	"Install the hash-checked Node floor",
+	"Run core tests and enforce coverage thresholds",
+	"Run the Hono tests on the oldest supported Hono 4",
+];
+const affectedLint = "Check formatting and lint \\xB7 affected 1";
+
+function assertCoreOnly(paths, lintPaths) {
+	const label = paths.join(" ");
+	const { scope, jobs, steps } = planned(paths);
+	for (const key of ["full", "root", "dependencies", "g1", "g6", "g15", "postgres"])
+		assert.equal(scope[key], false, `${label}: ${key}`);
+	assert.equal(scope.core, true, label);
+	for (const [id, runs] of Object.entries(jobs))
+		assert.equal(runs, id === "verify-core", `${label}: ${id}`);
+	for (const step of rootCoreSteps) assert.ok(steps.has(step), `${label}: ${step}`);
+	assert.ok(steps.has(affectedLint), label);
+	assert.ok(!steps.has("Verify selected workspaces"), label);
+	assert.deepEqual(scope.paths.split(" ").sort(), [...lintPaths].sort(), label);
+	// These two read core-only paths outside verify-core.
+	assert.equal(scope.experiment_184, true, label);
+	assert.match(
+		workflowJob("authoring-operators"),
+		/\n {4}if: \$\{\{ needs\.affected\.outputs\.core == 'true' \}\}\n/,
+	);
+	return scope;
+}
+
+test("release tooling, its tests, docs and changesets run only the core and docs checks", () => {
+	// The shape of pull requests #99 and #102, which ran every workspace shard for nothing.
+	const scope = assertCoreOnly(
+		[
+			".changeset/quiet-pans-retry.md",
+			"docs/RELEASING.md",
+			"scripts/release/io.ts",
+			"scripts/release/policy.ts",
+			"scripts/release/registry.ts",
+			"tests/v4-release-orchestration.test.ts",
+			"tests/v4-release-rehearsal.test.ts",
+		],
+		["scripts/docs", "scripts/release", "tests"],
+	);
+	assert.deepEqual(scope.selected, ["scripts/docs"]);
+	assert.equal(scope.docs, true);
+});
+
+test("each core-only path runs the core checks and lints itself", () => {
+	for (const [path, lintPath] of [
+		["scripts/release/install-audit.sh", "scripts/release"],
+		["tests/v4-principals.test.ts", "tests"],
+		["tests/rolebook-baseline/precedence.mjs", "tests"],
+		["tests/fixtures/package.json", "tests"],
+		["tests/hono4-cell/loaded.test.ts", "tests"],
+		["examples/http-hono.ts", "examples"],
+		["examples/acl.ts", "examples"],
+		["examples/authoring.ts", "examples"],
+		["examples/workspace-3-role.config.ts", "examples"],
+		["examples/http/FRAMEWORK_RECIPES.md", "examples/http/FRAMEWORK_RECIPES.md"],
+		["examples/hono-workers/src/index.ts", "examples"],
+		["examples/hono-workers/package.json", "examples"],
+		["typecheck/v4-public-interface.ts", "typecheck"],
+		["tsconfig.examples.json", "tsconfig.examples.json"],
+		["tsconfig.tests.json", "tsconfig.tests.json"],
+		[".changeset/config.json", ".changeset/config.json"],
+		[".github/ISSUE_TEMPLATE/bug_report.yml", ".github/ISSUE_TEMPLATE/bug_report.yml"],
+		[".github/ISSUE_TEMPLATE/config.yml", ".github/ISSUE_TEMPLATE/config.yml"],
+		[".github/ISSUE_TEMPLATE/feature_request.yml", ".github/ISSUE_TEMPLATE/feature_request.yml"],
+	])
+		assert.deepEqual(assertCoreOnly([path], [lintPath]).selected, [], path);
+});
+
+test("ancestor native configs under examples select their SDKs and unknown files under examples/http fail closed", () => {
+	for (const [path, sdk] of [
+		["examples/http/.cargo/config.toml", "sdk-rust"],
+		["examples/.cargo/config.toml", "sdk-rust"],
+		["examples/Cargo.toml", "sdk-rust"],
+		["examples/http/rust-toolchain.toml", "sdk-rust"],
+		["examples/rustfmt.toml", "sdk-rust"],
+		["examples/.rustfmt.toml", "sdk-rust"],
+		["examples/clippy.toml", "sdk-rust"],
+		["examples/.clippy.toml", "sdk-rust"],
+		["examples/http/rustfmt.toml", "sdk-rust"],
+		["examples/http/.rustfmt.toml", "sdk-rust"],
+		["examples/http/clippy.toml", "sdk-rust"],
+		["examples/http/.clippy.toml", "sdk-rust"],
+		["examples/http/go.work", "sdk-go"],
+		["examples/go.work", "sdk-go"],
+		["examples/http/go.mod", "sdk-go"],
+		["examples/http/pyproject.toml", "sdk-python"],
+		["examples/conftest.py", "sdk-python"],
+	]) {
+		const { scope, jobs } = planned([path]);
+		assert.equal(scope.core, false, path);
+		assert.equal(scope.root, false, path);
+		assert.equal(jobs[sdk], true, path);
+		assert.equal(jobs["verify-core"], false, path);
+	}
+	const unknown = planned(["examples/http/unknown.toml"]);
+	assert.equal(unknown.scope.root, true);
+	assert.equal(unknown.scope.core, true);
+	assert.equal(unknown.jobs["verify-workspaces"], true);
+	assert.equal(unknown.jobs["verify-workspaces-postgres"], true);
+});
+
+test("every exampleBuilds dependency in workspace-tasks.json selects its consumer", () => {
+	const tasks = JSON.parse(readFileSync(new URL("./workspace-tasks.json", import.meta.url)));
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const byName = new Map(Object.entries(manifests).map(([folder, pkg]) => [pkg.name, folder]));
+	for (const [consumerName, depNames] of Object.entries(tasks.exampleBuilds ?? {})) {
+		const consumer = byName.get(consumerName);
+		assert.ok(consumer, consumerName);
+		for (const depName of depNames) {
+			const dep = byName.get(depName);
+			assert.ok(dep, depName);
+			const scope = select([`${dep}/src/index.ts`, ".changeset/note.md"], policy, manifests);
+			assert.ok(
+				scope.selected.includes(consumer),
+				`${dep} (${depName}) selects ${consumer} (${consumerName})`,
+			);
+		}
+	}
+});
+
+test("examples with their own component or SDK input are not core-only", () => {
+	const app = planned(["examples/sharing-hono-sqlite/src/app.ts"]);
+	assert.deepEqual(app.scope.selected, ["examples/sharing-hono-sqlite"]);
+	assert.equal(app.scope.core, false);
+	assert.equal(app.jobs["verify-consumers"], true);
+	for (const language of ["python", "go", "rust"]) {
+		const { scope, jobs } = planned([`examples/http/${language}/main.source`]);
+		assert.equal(scope.core, false, language);
+		assert.equal(jobs[`sdk-${language}`], true, language);
+		assert.equal(jobs["verify-core"], false, language);
+	}
+});
+
+test("changeset notes and governance files add no code checks", () => {
+	const paths = [
+		".changeset/quiet-pans-retry.md",
+		".changeset/README.md",
+		".github/CODEOWNERS",
+		".github/PULL_REQUEST_TEMPLATE.md",
+		".github/secret_scanning.yml",
+	];
+	for (const change of [...paths.map((path) => [path]), paths]) {
+		const { scope, jobs } = planned(change);
+		const label = change.join(" ");
+		assert.equal(scope.full, false, label);
+		assert.equal(scope.changes, true, label);
+		assert.equal(scope.code, false, label);
+		assert.equal(scope.core, false, label);
+		assert.equal(scope.docs, false, label);
+		assert.deepEqual(scope.selected, [], label);
+		assert.equal(scope.paths, "", label);
+		for (const [id, runs] of Object.entries(jobs)) assert.equal(runs, false, `${label}: ${id}`);
+	}
+	// A changeset next to a package change adds nothing to what the package selects.
+	const source = "packages/offline/src/index.ts";
+	assert.deepEqual(
+		projectScope([source, ".changeset/quiet-pans-retry.md"]),
+		projectScope([source]),
+	);
+	assert.match(
+		workflowJob("changeset-check"),
+		/\n {4}if: \$\{\{ github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group' \}\}\n/,
+	);
+});
+
+test("every other .github path fails closed to a full run", () => {
+	for (const path of [
+		".github/workflows/ci.yml",
+		".github/ci/affected.json",
+		".github/ci/affected.mjs",
+		".github/scripts/selection.ts",
+		".github/fixtures/package-consumers/core.ts",
+		".github/dependabot.yml",
+		".github/unknown.yml",
+		".github/CODEOWNERS.bak",
+		".github/ISSUE_TEMPLATE.md",
+		".github/ISSUE_TEMPLATE/nested/action.yml",
+		".github/ISSUE_TEMPLATE/check.sh",
+		".github/ISSUE_TEMPLATE/helper.mjs",
+		".github/ISSUE_TEMPLATE/new.yml",
+		".github/ISSUE_TEMPLATE/bug_report.yml/extra",
+		".github/actions/setup/action.yml",
+	])
+		for (const paths of [[path], [".github/CODEOWNERS", "scripts/release/io.ts", path]]) {
+			const { scope, jobs } = planned(paths);
+			assert.equal(scope.full, true, paths.join(" "));
+			for (const [id, runs] of Object.entries(jobs)) assert.equal(runs, true, `${path}: ${id}`);
+		}
+});
+
+test("Core sources, shared configuration and unknown root files select every JavaScript check", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	for (const path of [
+		"src/authorizer.ts",
+		"package.json",
+		"bun.lock",
+		"bun.lockb",
+		"package-lock.json",
+		"tsconfig.json",
+		"tsconfig.build.json",
+		"bunfig.toml",
+		".oxlintrc.json",
+		".oxfmtrc.json",
+		"turbo.json",
+		"unknown.config.ts",
+		"scripts/unknown.ts",
+		"patches/hono.patch",
+		".changeset/unknown.json",
+		".changeset/nested/note.md",
+		"README.config.ts",
+		"LICENSE.js",
+		"testsuite/a.ts",
+		// The query-testkit tests read this file.
+		"tests/rolebook-baseline/precedence.json",
+		// The server and better-auth packages run their Hono 4 tests under this file.
+		"tests/hono4-cell/preload.ts",
+	]) {
+		const { scope, jobs } = planned([path]);
+		assert.equal(scope.full, false, path);
+		for (const folder of policy.workspaces)
+			assert.ok(scope.selected.includes(folder), `${path} selects ${folder}`);
+		for (const key of ["core", "g6", "g15"]) assert.equal(scope[key], true, `${path}: ${key}`);
+		for (const [id, runs] of Object.entries(jobs)) assert.equal(runs, true, `${path}: ${id}`);
+	}
+});
+
+test("a core-only change with a non-sharded workspace runs both sets of checks", () => {
+	for (const [path, folder, postgres] of [
+		["packages/offline/src/index.ts", "packages/offline", false],
+		["packages/query-postgres/src/index.ts", "packages/query-postgres", true],
+	]) {
+		const { scope, jobs, steps, postgresService } = planned(["scripts/release/io.ts", path]);
+		assert.equal(scope.core, true, path);
+		assert.equal(scope.g6, false, path);
+		assert.equal(scope.g15, true, path);
+		assert.ok(scope.selected.includes(folder), path);
+		assert.ok(!scope.selected.includes("."), path);
+		for (const lintPath of ["scripts/release", folder])
+			assert.ok(scope.paths.split(" ").includes(lintPath), `${path}: lints ${lintPath}`);
+		for (const step of [...rootCoreSteps, affectedLint, "Verify selected workspaces"])
+			assert.ok(steps.has(step), `${path}: ${step}`);
+		assert.equal(postgresService, postgres, path);
+		for (const step of [
+			"Set isolated PostgreSQL URLs",
+			"Provision restricted PostgreSQL contract roles",
+		])
+			assert.equal(steps.has(step), postgres, `${path}: ${step}`);
+		assert.equal(jobs["verify-consumers"], true, path);
+		assert.equal(jobs.runtimes, true, path);
+		assert.equal(jobs["verify-workspaces"], false, path);
+		assert.equal(jobs["verify-workspaces-postgres"], false, path);
+
+		const alone = planned([path]);
+		assert.equal(alone.scope.core, false, path);
+		assert.ok(alone.steps.has("Verify selected workspaces"), path);
+		for (const step of rootCoreSteps) assert.ok(!alone.steps.has(step), `${path}: ${step}`);
+	}
+});
+
+test("sharded selections keep the root core checks and leave workspaces to the shards", () => {
+	for (const path of ["packages/sharing-postgres/src/index.ts", "src/authorizer.ts"]) {
+		const { jobs, steps, postgresService } = planned([path]);
+		for (const step of rootCoreSteps) assert.ok(steps.has(step), `${path}: ${step}`);
+		assert.ok(!steps.has("Verify selected workspaces"), path);
+		assert.equal(postgresService, false, path);
+		assert.equal(jobs["verify-workspaces"], true, path);
+		assert.equal(jobs["verify-workspaces-postgres"], true, path);
+	}
+});
+
+test("every workspace selects packed exports and installed runtimes", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	for (const folder of policy.workspaces) {
+		const path = folder === "." ? "src/index.ts" : `${folder}/src/__scope_probe__.ts`;
+		const { jobs } = planned([path]);
+		assert.equal(jobs["verify-core"], true, folder);
+		assert.equal(jobs["verify-consumers"], true, folder);
+		assert.equal(jobs.runtimes, true, folder);
+	}
+});
+
+test("SDK caches are pinned, keyed on toolchain and lockfiles, and cannot replay test results", () => {
+	const go = workflowJob("sdk-go");
+	const rust = workflowJob("sdk-rust");
+	for (const job of [go, rust]) {
+		assert.match(job, /uses: actions\/cache@[0-9a-f]{40} # v\d+\.\d+\.\d+\n/);
+		assert.match(job, /\n {8}key: sdk-\w+-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-/);
+	}
+	assert.match(go, /steps\.go\.outputs\.go-version \}\}-\$\{\{ hashFiles\('sdks\/go\/go\.\*'/);
+	assert.match(
+		rust,
+		/steps\.rust\.outputs\.cachekey \}\}-\$\{\{ hashFiles\('sdks\/rust\/Cargo\.lock'/,
+	);
+	// Go would replay a cached pass, because these tests read fixtures outside their module.
+	const tests = go.split("\n").filter((line) => /^\s+go .*\btest\b/.test(line));
+	assert.ok(tests.length > 0);
+	for (const line of tests) assert.match(line, / -count=1 /);
+	// Cargo would skip recompiling a cached first-party crate if mtimes look older.
+	const clean = rust.indexOf(
+		"cargo clean --locked --manifest-path sdks/rust/Cargo.toml -p rolebook",
+	);
+	assert.ok(clean > rust.indexOf("actions/cache@"));
+	assert.ok(clean < rust.indexOf("cargo clippy"));
+	assert.match(
+		rust,
+		/cargo clean --locked --manifest-path examples\/http\/rust\/Cargo\.toml -p rolebook -p rolebook-axum-example/,
+	);
+	assert.ok(!rust.includes("xargs -0 touch"));
+	assert.ok(
+		rust.indexOf('rm -rf "$CARGO_TARGET_DIR/doc" "$CARGO_TARGET_DIR/package"') >
+			rust.indexOf("cargo package"),
+	);
 });

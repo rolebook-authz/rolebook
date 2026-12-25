@@ -172,6 +172,45 @@ function approvalsListQuery(
 	};
 }
 
+const GOVERNANCE_STATUSES: readonly string[] = [
+	"PENDING",
+	"APPROVED",
+	"REJECTED",
+	"APPLIED",
+	"VOID",
+	"REFUSED",
+	"UNAVAILABLE",
+	"UNKNOWN_REQUEST",
+];
+
+/**
+ * Whether the `governance.listRequests` body is one Sharing's own query check accepts. Checked here
+ * because Sharing refuses a malformed query with a plain `TypeError`, which a failed `fetch` or an
+ * unserializable result also is: past this point a `TypeError` is a fault, not the caller's input.
+ */
+function governanceListQuery(body: Readonly<Record<string, unknown>>): boolean {
+	const { cursor, limit, status, resource } = body;
+	if (cursor !== undefined && typeof cursor !== "string") return false;
+	if (
+		limit !== undefined &&
+		limit !== null &&
+		!(typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && limit <= 100)
+	)
+		return false;
+	if (
+		status !== undefined &&
+		!(
+			Array.isArray(status) &&
+			status.length > 0 &&
+			status.every((value) => GOVERNANCE_STATUSES.includes(value))
+		)
+	)
+		return false;
+	if (resource === undefined) return true;
+	const ref = ownRecord(resource);
+	return ref !== undefined && boundedString(ref.type, 128) && boundedString(ref.id, 128);
+}
+
 function invalid(headers: Headers, message = "Invalid request body"): Response {
 	return errorResponse(400, "INVALID_REQUEST", message, headers);
 }
@@ -266,8 +305,10 @@ export function createTenantAdminHandler<TResources extends SharingResourceConfi
 		if (operation.startsWith("governance.")) {
 			const governance = sharing.forTenant(context).governance;
 			if (!governance) return unknown(headers);
-			if (operation === "governance.listRequests")
+			if (operation === "governance.listRequests") {
+				if (!governanceListQuery(body)) return invalid(headers);
 				return ok(await governance.listRequests(body as never));
+			}
 			const requestId = requestIdOf(body);
 			if (requestId === undefined) return invalid(headers, "requestId is required");
 			switch (operation) {
@@ -355,7 +396,6 @@ export function createTenantAdminHandler<TResources extends SharingResourceConfi
 					return errorResponse(400, "INVALID_CURSOR", "Invalid cursor", headers);
 				if (error instanceof AccessibleListingError)
 					return errorResponse(400, error.code, error.message, headers);
-				if (error instanceof TypeError) return invalid(headers);
 				const code = guardrailsCode(error);
 				if (code) return errorResponse(409, code, "Approval refused", headers);
 				throw error;

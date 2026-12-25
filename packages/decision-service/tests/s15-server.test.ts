@@ -250,6 +250,12 @@ describe("S15 server: raw request hardening", () => {
 		expect(
 			readRawHeaders(["Transfer-Encoding", "chunked", "Content-Length", "1"], undefined),
 		).toEqual({ kind: "refuse", error: "malformed_input" });
+		for (const name of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+			const repeated = readRawHeaders([name, "1", name, "2"], undefined);
+			expect(repeated.kind === "ok" && [...repeated.headers]).toEqual([
+				[name.toLowerCase(), "1, 2"],
+			]);
+		}
 		expect(normalizeAddress("::FFFF:127.0.0.1")).toBe("127.0.0.1");
 		expect(normalizeAddress("::1")).toBe("::1");
 		expect(normalizeAddress(undefined)).toBe("");
