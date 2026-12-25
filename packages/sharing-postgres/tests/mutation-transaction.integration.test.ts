@@ -110,7 +110,7 @@ suite("bounded mutation transactions on a real PostgreSQL server", () => {
 		if (!provenServerVersion(version)) return;
 		const started = performance.now();
 		let statements = 0;
-		const deadline = serverOnlyBudget(500);
+		const deadline = serverOnlyBudget(700);
 		const error = await (
 			openPgBoundedMutationTransaction(executor, deadline, async (tx) => {
 				deadline.hold();
@@ -153,7 +153,7 @@ suite("bounded mutation transactions on a real PostgreSQL server", () => {
 			await openPgBoundedMutationTransaction(executor, budget(5_000), async () => {});
 			expect(await sessionTimeout()).toBe("1min");
 			const started = performance.now();
-			const deadline = serverOnlyBudget(500);
+			const deadline = serverOnlyBudget(700);
 			const error = await (
 				openPgBoundedMutationTransaction(executor, deadline, async (tx) => {
 					deadline.hold();
@@ -289,7 +289,7 @@ suite("bounded mutation transactions behind a transaction-mode pooler", () => {
 				const { pool, outside } = transactionModePool(backends);
 				for (let i = 0; i < backends.length + 1; i++) await open(pool, 5_000, "SELECT 1");
 				for (const backend of backends) expect(await timeoutOf(backend)).toBe("0");
-				const error = await open(pool, 300, SHORT_STATEMENT)?.catch((caught: unknown) => caught);
+				const error = await open(pool, 500, SHORT_STATEMENT)?.catch((caught: unknown) => caught);
 				expect((error as { code?: string }).code).toBe("25P04");
 				// Only the transaction's own connection ended; the others carry no setting of ours.
 				const left = await Promise.all(

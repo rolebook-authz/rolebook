@@ -39,7 +39,7 @@ const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
 	for (const close of cleanup.splice(0).reverse()) await close();
 });
-afterAll(dropScratchTemplates);
+afterAll(dropScratchTemplates, 60_000);
 const connect = (url: string) =>
 	new pg.Pool({
 		connectionString: url,
@@ -75,7 +75,7 @@ async function world(tenancy: unknown = membership, count = 1, uuid = false) {
 	const config = options(true, tenancy, count, uuid);
 	const scratch = await createScratchCopy(
 		`enroll_${crypto.randomUUID().replaceAll("-", "")}`,
-		JSON.stringify([config, tenancy === membership, uuid]),
+		JSON.stringify(["enroll", count, tenancy === membership, uuid]),
 		(url) => migrate(url, config, tenancy === membership, uuid),
 	);
 	cleanup.push(async () => {

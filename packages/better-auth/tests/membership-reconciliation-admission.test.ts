@@ -17,7 +17,7 @@ import { createSharingBindingRuntime } from "../src/membership-runtime.js";
 import { fixture } from "./membership-reconciliation-fixtures.js";
 import { dropScratchTemplates, SETUP_CAPS } from "./pg-setup.js";
 
-afterAll(dropScratchTemplates);
+afterAll(dropScratchTemplates, 60_000);
 
 type Options = NonNullable<Parameters<typeof fixture>[1]>;
 

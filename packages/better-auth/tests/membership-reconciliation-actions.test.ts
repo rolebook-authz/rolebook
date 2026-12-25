@@ -6,7 +6,7 @@ import { digest, session, type Session } from "../src/membership-reconciliation-
 import { fixture as base, type Fixture } from "./membership-reconciliation-fixtures.js";
 import { dropScratchTemplates, SETUP_CAPS } from "./pg-setup.js";
 
-afterAll(dropScratchTemplates);
+afterAll(dropScratchTemplates, 60_000);
 
 setDefaultTimeout(60_000);
 

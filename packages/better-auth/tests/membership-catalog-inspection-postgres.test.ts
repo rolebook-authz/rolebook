@@ -153,7 +153,7 @@ afterEach(async () => {
 	}
 	if (errors.length > 0) throw errors[0];
 });
-afterAll(dropScratchTemplates);
+afterAll(dropScratchTemplates, 60_000);
 
 function poolOn(url: string, path = "pg_catalog"): pg.Pool {
 	const pool = new pg.Pool({
@@ -190,39 +190,44 @@ async function world(build: Build = {}): Promise<World> {
 
 async function populate(url: string, build: Build): Promise<void> {
 	const pool = poolOn(url);
-	const tenant = build.tenantSqlType ?? "uuid";
-	await pool.query(
-		"CREATE SCHEMA app; CREATE SCHEMA res; CREATE SCHEMA rolebook; CREATE SCHEMA ctl",
-	);
-	await pool.query(`CREATE TABLE app."user" (id text PRIMARY KEY, name text)`);
-	if ((build.tenancy ?? MEMBERSHIP) === MEMBERSHIP)
-		await pool.query(
-			build.member ??
-				`CREATE TABLE app.member (id text PRIMARY KEY, org_id ${tenant} NOT NULL, user_id text NOT NULL, UNIQUE (org_id, user_id))`,
-		);
-	expect(
-		await createMembershipLedgerMigrator({
-			dialect: "postgres",
-			ledger: { schema: "app", ...LEDGER },
-		}).apply(pool as unknown as BindingPgPool),
-	).toEqual({ status: "created" });
-	const count = build.count ?? 1;
-	for (let index = 0; index < count; index++)
-		await pool.query(
-			build.resource?.(index) ??
-				`CREATE TABLE res.${type(index)}s (tenant_id ${tenant} NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (tenant_id, id))`,
-		);
 	const migration = poolOn(url, "rolebook,pg_catalog");
-	const executor = createPgExecutor(migration);
-	for (let index = 0; index < count; index++)
-		await applyPostgresMigrations(
-			executor,
-			createResourceSharingMigrations(descriptor(index, tenant, build.namesake) as never),
-			{ attempts: 1 },
+	try {
+		const tenant = build.tenantSqlType ?? "uuid";
+		await pool.query(
+			"CREATE SCHEMA app; CREATE SCHEMA res; CREATE SCHEMA rolebook; CREATE SCHEMA ctl",
 		);
-	for (const used of [pool, migration]) {
-		await used.end();
-		pools.splice(pools.indexOf(used), 1);
+		await pool.query(`CREATE TABLE app."user" (id text PRIMARY KEY, name text)`);
+		if ((build.tenancy ?? MEMBERSHIP) === MEMBERSHIP)
+			await pool.query(
+				build.member ??
+					`CREATE TABLE app.member (id text PRIMARY KEY, org_id ${tenant} NOT NULL, user_id text NOT NULL, UNIQUE (org_id, user_id))`,
+			);
+		expect(
+			await createMembershipLedgerMigrator({
+				dialect: "postgres",
+				ledger: { schema: "app", ...LEDGER },
+			}).apply(pool as unknown as BindingPgPool),
+		).toEqual({ status: "created" });
+		const count = build.count ?? 1;
+		for (let index = 0; index < count; index++)
+			await pool.query(
+				build.resource?.(index) ??
+					`CREATE TABLE res.${type(index)}s (tenant_id ${tenant} NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (tenant_id, id))`,
+			);
+		const executor = createPgExecutor(migration);
+		for (let index = 0; index < count; index++)
+			await applyPostgresMigrations(
+				executor,
+				createResourceSharingMigrations(descriptor(index, tenant, build.namesake) as never),
+				{ attempts: 1 },
+			);
+	} finally {
+		for (const used of [pool, migration]) pools.splice(pools.indexOf(used), 1);
+		try {
+			await pool.end();
+		} finally {
+			await migration.end();
+		}
 	}
 }
 

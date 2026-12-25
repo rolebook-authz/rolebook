@@ -420,7 +420,8 @@ describe("init writes", () => {
 		expect(readFileSync(join(dir, ".policy.ts.fixed.tmp"), "utf8")).toBe("not ours");
 	});
 
-	const caseInsensitive = existsSync(tmpdir().toUpperCase());
+	const tmp = tmpdir();
+	const caseInsensitive = tmp.toUpperCase() !== tmp && existsSync(tmp.toUpperCase());
 	// Runs only on a case-insensitive file system, such as the macOS default; Linux CI skips it.
 	test.skipIf(!caseInsensitive)(
 		"a Src directory on a case-insensitive file system (macOS) is used, not refused",

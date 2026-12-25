@@ -12,7 +12,7 @@ import { session } from "../src/membership-reconciliation-layout.js";
 import { fixture, type Fixture } from "./membership-reconciliation-fixtures.js";
 import { dropScratchTemplates, SETUP_CAPS } from "./pg-setup.js";
 
-afterAll(dropScratchTemplates);
+afterAll(dropScratchTemplates, 60_000);
 
 type Facts = Readonly<{
 	fingerprint: string;

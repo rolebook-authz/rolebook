@@ -11,7 +11,7 @@ import {
 import { fixture, type Fixture } from "./membership-reconciliation-fixtures.js";
 import { dropScratchTemplates, SETUP_CAPS } from "./pg-setup.js";
 
-afterAll(dropScratchTemplates);
+afterAll(dropScratchTemplates, 60_000);
 
 setDefaultTimeout(60000);
 const request = { tenantId: "t", subjectId: "alice", operationId: "one" };

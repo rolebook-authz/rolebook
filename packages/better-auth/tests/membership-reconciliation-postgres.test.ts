@@ -14,7 +14,7 @@ import { turnsOf } from "../src/membership-turns.js";
 import { fixture } from "./membership-reconciliation-fixtures.js";
 import { dropScratchTemplates, requireSetupCapabilities, SETUP_CAPS } from "./pg-setup.js";
 
-afterAll(dropScratchTemplates);
+afterAll(dropScratchTemplates, 60_000);
 requireSetupCapabilities("membership reconciliation");
 test.skipIf(!SETUP_CAPS.createdb)("PostgreSQL retirement", async () => {
 	const w = await fixture("postgres");

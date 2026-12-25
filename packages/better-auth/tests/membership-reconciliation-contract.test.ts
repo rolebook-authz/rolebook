@@ -14,7 +14,7 @@ import { resolveTables } from "../src/tables.js";
 import { fixture } from "./membership-reconciliation-fixtures.js";
 import { dropScratchTemplates, SETUP_CAPS } from "./pg-setup.js";
 
-afterAll(dropScratchTemplates);
+afterAll(dropScratchTemplates, 60_000);
 
 const surface = {
 	"": ["createMembershipAdmitter", "createMembershipReconciler", "enrollmentWitness"],

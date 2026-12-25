@@ -130,18 +130,19 @@ export async function createScratchDatabase(
 	const role = testRole();
 	const source = template === undefined ? "" : ` TEMPLATE ${quote(template)}`;
 	await onSetup(undefined, (client) => client.query(`CREATE DATABASE ${quote(name)}${source}`));
-	// A backend still exiting from a terminated session may briefly refuse FORCE with 42501; the drop
-	// is retried a bounded number of times before the error surfaces.
+	// A backend still exiting may briefly refuse FORCE with 42501 or keep the database in use with
+	// 55006; the drop is retried for up to five seconds before the error surfaces.
 	const drop = () =>
 		onSetup(undefined, async (client) => {
-			for (let attempt = 1; ; attempt += 1) {
+			const deadline = Date.now() + 5_000;
+			for (;;) {
 				try {
 					await client.query(`DROP DATABASE IF EXISTS ${quote(name)} WITH (FORCE)`);
 					return;
 				} catch (error) {
 					const code = (error as { readonly code?: unknown } | null)?.code;
-					if (code !== "42501" || attempt >= 5) throw error;
-					await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+					if ((code !== "42501" && code !== "55006") || Date.now() >= deadline) throw error;
+					await new Promise((resolve) => setTimeout(resolve, 50));
 				}
 			}
 		});
@@ -175,8 +176,9 @@ async function buildTemplate(build: (url: string) => Promise<void>) {
 
 /**
  * A scratch database holding what `build` creates. `build` runs once per `key` and must end every
- * session it opens; later calls copy its database, relation OIDs included. A file that calls this
- * registers `afterAll(dropScratchTemplates)`.
+ * session it opens; later calls copy its database, relation OIDs included. A failed build is not
+ * kept, so the next call builds again. A file that calls this registers
+ * `afterAll(dropScratchTemplates, 60_000)`.
  */
 export async function createScratchCopy(
 	name: string,
@@ -185,13 +187,31 @@ export async function createScratchCopy(
 ): ReturnType<typeof createScratchDatabase> {
 	const template = templates.get(key) ?? buildTemplate(build);
 	templates.set(key, template);
-	return createScratchDatabase(name, (await template).name);
+	let source: string;
+	try {
+		source = (await template).name;
+	} catch (error) {
+		// A late waiter must not evict a newer build.
+		if (templates.get(key) === template) templates.delete(key);
+		throw error;
+	}
+	return createScratchDatabase(name, source);
 }
 
+/** Drops every template, then throws the first error if a drop failed. */
 export async function dropScratchTemplates(): Promise<void> {
 	const built = await Promise.allSettled(templates.values());
 	templates.clear();
-	for (const template of built) if (template.status === "fulfilled") await template.value.drop();
+	const errors: unknown[] = [];
+	for (const template of built) {
+		if (template.status === "rejected") continue;
+		try {
+			await template.value.drop();
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	if (errors.length > 0) throw errors[0];
 }
 
 /**
