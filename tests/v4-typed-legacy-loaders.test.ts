@@ -17,12 +17,19 @@ function envelopes(): [string, Record<string, unknown>][] {
 	const { format: _format, ...unnamed } = typed();
 	const { schema: _schema, definitions: _definitions, ...bare } = typed();
 	const invoice = parse("invoice.json");
+	// The rules are valid 1.x rules, so nothing but the envelope can be refused.
+	const { version: _version, ...plain } = {
+		...typed(),
+		roles: { a: { scope: "doc", rules: [{ effect: "allow", permission: "doc:read" }] } },
+	};
 	return [
 		["the typed envelope", typed()],
 		["the invoice", invoice],
 		["an envelope with a 1.x version label", { ...typed(), version: "2" }],
 		["an envelope without its format", unnamed],
 		["an envelope without schema and definitions", bare],
+		["an envelope with 1.x rules and a 1.x version label", { ...plain, version: "2" }],
+		["an envelope with 1.x rules and no version", plain],
 	];
 }
 

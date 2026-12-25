@@ -11,8 +11,10 @@ const { policy, cases } = JSON.parse(
 const compiled = compilePolicyV2(policy);
 assert.ok(compiled.ok, JSON.stringify(compiled));
 const { handle } = compiled;
-// JSON holds everything a result has, except that `outputs` has no prototype.
-const plain = (value) => JSON.parse(JSON.stringify(value));
+// `outputs` has no prototype, which JSON cannot say. Everything else is compared as it is, so a member
+// that is present with the value `undefined` fails.
+const comparable = (answer) =>
+	"outputs" in answer ? { ...answer, outputs: { ...answer.outputs } } : answer;
 
 let answers = 0;
 for (const { id, binding, resource, calls } of cases) {
@@ -20,8 +22,9 @@ for (const { id, binding, resource, calls } of cases) {
 	for (const { operation, record, result, ...rest } of calls) {
 		const request = operation === "allowedScopes" ? rest : { ...rest, resource };
 		const input = record === undefined ? [] : [record];
-		assert.deepEqual(plain(handle[operation]({ ...binding, ...request }, ...input)), result, id);
-		assert.deepEqual(plain(bound[operation](request, ...input)), result, id);
+		const once = handle[operation]({ ...binding, ...request }, ...input);
+		assert.deepEqual(comparable(once), result, id);
+		assert.deepEqual(comparable(bound[operation](request, ...input)), result, id);
 		answers += 2;
 	}
 }
@@ -29,8 +32,12 @@ assert.ok(answers > 0);
 
 // The two formats stay apart in the packed build too.
 assert.throws(() => createAuthorizer(policy), { name: "PolicyError" });
-const { resources, roles } = policy;
-const refused = compilePolicyV2({ resources, roles });
+const legacy = {
+	resources: { doc: { actions: ["read"] } },
+	roles: { reader: { scope: "doc", rules: [{ effect: "allow", permission: "doc:read" }] } },
+};
+createAuthorizer(legacy);
+const refused = compilePolicyV2(legacy);
 assert.deepEqual(
 	refused.diagnostics.map(({ code }) => code),
 	["INVALID_VERSION"],
