@@ -57,9 +57,15 @@ export async function openExample(options: {
 		async close() {
 			if (closed) return;
 			closed = true;
-			await (await agents)?.close();
-			await kit.close();
-			database.close(false);
+			try {
+				await (await agents)?.close();
+			} finally {
+				try {
+					await kit.close();
+				} finally {
+					database.close(false);
+				}
+			}
 		},
 	};
 }

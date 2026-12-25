@@ -145,8 +145,10 @@ tables, on two kinds of connection:
 
 `bun run migrate` runs Better Auth's migration, then creates `document` (its foreign keys reference
 Better Auth's `organization` and `user`), then applies Rolebook's plan through
-`getRolebookMigrations(auth).apply()` with the explicit descriptor in `src/document.ts`. Every step
-is idempotent. No DDL runs at startup or during a request.
+`getRolebookMigrations(auth).apply()` with the explicit descriptor in `src/document.ts`. Last, it
+creates the `page` and agent run tables of `src/agent-runs/pages.ts` and applies Rolebook's sharing,
+policy store and protected write migrations for pages. Every step is
+idempotent. No DDL runs at startup or during a request.
 
 `data/` is git-ignored. The scripts only ever touch `data/` or a directory below it
 (`ROLEBOOK_EXAMPLE_DATA_DIR`, resolved against this folder); a path outside it, by `..`, an absolute

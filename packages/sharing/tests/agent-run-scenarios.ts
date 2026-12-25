@@ -167,7 +167,10 @@ export interface ProtectedWrites<Tx, Receipt> {
 }
 
 export interface AgentRunStorage<Tx, Receipt> {
-	/** Runs one statement with `?` placeholders on a connection of the test's own. */
+	/**
+	 * Runs one statement with `?` placeholders outside any run's transaction: on the adapter's own
+	 * executor on PostgreSQL, on a connection of the test's own on SQLite.
+	 */
 	query(sql: string, values?: readonly (string | number | boolean)[]): Promise<readonly Row[]>;
 	/** The same on a run's transaction. */
 	queryIn(tx: Tx, sql: string, values: readonly string[]): Promise<readonly Row[]>;

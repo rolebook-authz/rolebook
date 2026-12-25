@@ -196,7 +196,10 @@ test("disabling the agent refuses new edits in every run", async () => {
 	await setAgentEnabled(stack, acme, seeded.agents.writer, false);
 	try {
 		for (const credential of credentials)
-			expect(await rename(credential, "call-1", "final")).toMatchObject({ ok: false });
+			expect(await rename(credential, "call-1", "final")).toEqual({
+				ok: false,
+				code: "REFUSED",
+			});
 		expect(pageNow()).toEqual({ title: "draft", version: "1" });
 	} finally {
 		await setAgentEnabled(stack, acme, seeded.agents.writer, true);
@@ -231,7 +234,10 @@ test("the run ends with its owner's access: a revoked role, then a removed membe
 	});
 	expect(removed.status).toBe(200);
 	try {
-		expect(await rename(credential, "call-4", "four", bobs)).toMatchObject({ ok: false });
+		expect(await rename(credential, "call-4", "four", bobs)).toEqual({
+			ok: false,
+			code: "REFUSED",
+		});
 		expect(pageNow(bobs)).toEqual({ title: "three", version: "2" });
 	} finally {
 		await example.auth.api.addMember({
@@ -307,7 +313,10 @@ test("another run's selector or handle is refused by the facade and the generic 
 	for (const runId of [first.runId, second.runId]) {
 		for (const audience of [RUN_AUDIENCE, API_AUDIENCE])
 			expect(await check(runId, audience)).toEqual({ status: 200, body: { code: "REFUSED" } });
-		expect((await generic<Tool>("revoke", { grantId: runId })).body).toMatchObject({ ok: false });
+		expect((await generic<Tool>("revoke", { grantId: runId })).body).toEqual({
+			ok: false,
+			code: "REFUSED",
+		});
 	}
 	// A run credential is not accepted on the generic routes at all.
 	expect((await check(first.runId, RUN_AUDIENCE, first.credential)).status).toBe(401);

@@ -202,6 +202,9 @@ returns it. Both need the run's restore epoch. They differ when the agent is not
 tenant: `update()` still replays a committed receipt, because it looks for one before it checks
 eligibility, but `recover()` answers `unknown`.
 
+An owner who was removed and is added back can use an unexpired run again, so stop their runs when you
+remove them.
+
 ### Replaced resources
 
 If the anchored resource is deleted and created again under the same ID, the run has no authority
@@ -700,7 +703,7 @@ interface RunUpdate {
 }
 ```
 
-One [managed update](/docs/sharing-postgres/api#managedupdateintent) without an idempotency key. The invocation ID takes its place.
+One managed update ([PostgreSQL](/docs/sharing-postgres/api#managedupdateintent), [SQLite](/docs/sharing-sqlite/api#managedupdateintent)) without an idempotency key. The invocation ID takes its place.
 
 ### `RunUpdateResult`
 

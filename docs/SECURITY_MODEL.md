@@ -473,7 +473,8 @@ grant ([agent runs guide](https://rolebook.dev/docs/sharing/agent-runs)):
   accept a run credential on generic routes.
 - **Ending a run.** Stopping it, disabling the agent, an explicit deny on the agent, or removing the
   owner's access refuses the next new update. An invocation that already committed still replays its
-  receipt.
+  receipt. If a removed owner is added back before the run expires, the run works again, so stop
+  their runs when you remove them.
 
 What holds for each delegated operation over HTTP (`createDelegatedDispatch()` on
 `createSharingHandler()` or `@rolebook/server/core`; the SQL adapters' `delegatedDispatchOptions()`):

@@ -11,7 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bu
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createClient } from "@libsql/client";
+import { createClient, type TransactionMode } from "@libsql/client";
 import { createSharingClient } from "@rolebook/client";
 import { trustedResource, type ResourceRef } from "@rolebook/core";
 import { createDelegatedDispatch, createSharingHandler } from "@rolebook/server";
@@ -24,6 +24,7 @@ import {
 	AgentRunBindingConflictError,
 	createAgentRuns,
 	type AgentRunBinding,
+	type RunAttemptHandle,
 	type VerifiedRun,
 } from "@rolebook/sharing/agent-runs";
 import * as delegationRuntime from "@rolebook/sharing/internal/delegation";
@@ -47,6 +48,7 @@ import {
 	STOPPED,
 } from "../../sharing/tests/agent-run-scenarios.js";
 import { createBunSqliteQueryExecutorWithHost } from "../src/bun-query-executor.js";
+import type { QueryWorkerHost } from "../src/bun-query-host.js";
 import { createBunSqliteExecutor, type BunSqliteStatementLike } from "../src/bun.js";
 import {
 	applyPolicyStoreMigrations,
@@ -426,16 +428,36 @@ afterAll(() => {
 
 describe.each(["libsql", "worker"] as const)("SQLite agent runs on %s", (driver) => {
 	const path = join(directory, `${driver}.sqlite`);
+	/** Every `BEGIN IMMEDIATE` the driver was asked for, refused ones included. */
+	let begins = 0;
+	const openClient = () => {
+		const client = createClient({ url: `file:${path}` });
+		const transaction = client.transaction.bind(client);
+		client.transaction = (mode?: TransactionMode) => {
+			if (mode === "write") begins += 1;
+			return transaction(mode);
+		};
+		return client;
+	};
+	const countingHost: QueryWorkerHost = (filename, events) => {
+		const handle = portWorkerHost()(filename, events);
+		return {
+			...handle,
+			post(message) {
+				const { op, mode } = JSON.parse(message) as { op?: string; mode?: string };
+				if (op === "begin" && mode === "immediate") begins += 1;
+				handle.post(message);
+			},
+		};
+	};
 	const executor =
 		driver === "libsql"
-			? createLibsqlExecutor(() => createClient({ url: `file:${path}` }))
-			: createBunSqliteQueryExecutorWithHost(
-					{ filename: path, maxConnections: 1 },
-					portWorkerHost(),
-				);
+			? createLibsqlExecutor(openClient)
+			: createBunSqliteQueryExecutorWithHost({ filename: path, maxConnections: 1 }, countingHost);
 	const app = application(executor);
 	const database = new Database(path);
 	const fixture = fixtureOf(app, database);
+	const { errors, document, bind } = fixture;
 	beforeAll(async () => {
 		await migrate(path);
 		if (driver === "libsql") {
@@ -451,6 +473,37 @@ describe.each(["libsql", "worker"] as const)("SQLite agent runs on %s", (driver)
 		database.close();
 	});
 	agentRunLifecycleScenarios(fixture);
+
+	test("an update that meets another writer makes one attempt, and a retry commits", async () => {
+		const doc = await document();
+		const { run } = await bind(doc);
+		database.exec("BEGIN IMMEDIATE");
+		let lost: Awaited<ReturnType<typeof run.update>>;
+		begins = 0;
+		try {
+			lost = await run.update("turn-1", doc.update());
+		} finally {
+			database.exec("ROLLBACK");
+		}
+		expect(begins).toBe(1);
+		// Compared by value: `toMatchObject` with an asymmetric matcher overwrites the handle.
+		expect(typeof lost.attemptHandle).toBe("string");
+		expect(lost).toEqual({
+			ok: false,
+			code: "UNAVAILABLE",
+			attemptHandle: lost.attemptHandle as RunAttemptHandle,
+		});
+		expect(errors.splice(0).map((error) => (error as { code?: unknown }).code)).toEqual([
+			"SQLITE_BUSY",
+		]);
+		expect(await doc.counts()).toEqual(state());
+		expect(await run.update("turn-1", doc.update())).toMatchObject({
+			ok: true,
+			status: "committed",
+		});
+		expect(await doc.counts()).toEqual(state(EDITED));
+		expect(errors).toEqual([]);
+	}, 60_000);
 });
 
 describe("SQLite agent runs", () => {
