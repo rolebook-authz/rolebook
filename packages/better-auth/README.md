@@ -892,7 +892,8 @@ failed delivery; revoke and reissue it). `execute` itself is never blocked.
 
 `useCan(resource, action)` returns `{ hint, status, code, reload }`: `no_hint` until the server
 answers, keyed by the full view identity, re-read after a mutation and when its freshness window
-ends. It is a hint for showing a control, never a grant.
+ends. Hooks on the same resource share a request that is still in flight. It is a hint for showing a
+control, never a grant.
 
 On the server the provider renders `fallback` and reads nothing.
 

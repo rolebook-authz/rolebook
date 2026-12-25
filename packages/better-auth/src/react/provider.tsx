@@ -263,6 +263,7 @@ export function RolebookSharingProvider(props: RolebookSharingProviderProps): Re
 						serverClient={ready.client}
 						kitProps={kitProps}
 						isLiveReady={isLiveReady}
+						liveScope={controller.getSnapshot}
 					/>
 				</div>
 			);
