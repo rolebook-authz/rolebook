@@ -70,8 +70,11 @@ export async function relationshipAuthority({ client, context, source, admission
 			const text = `(SELECT count(*) = 1 AND bool_and(${ready}) FROM ${admission.scans[qualified(coverage)]} WHERE ${tenant(coverage.tenant)})`;
 			markers.add(text);
 		}
+		// This operation's own catalog read found these CHECKs. ACCESS SHARE is held from
+		// before that read until commit, and dropping a CHECK needs ACCESS EXCLUSIVE.
+		const proven = admission.provenIds[edge.fact];
 		const checks = endpoints(edge)
-			.filter(([c]) => c.codec === "text")
+			.filter(([c]) => c.codec === "text" && !proven?.includes(c.name))
 			.map(([c]) => validLength(c.name, true));
 		if (checks.length) {
 			const text = `NOT EXISTS (SELECT 1 FROM ${admission.scans[qualified(edge)]} WHERE ${tenant(edge.tenant)} AND NOT (${checks.join(" AND ")}))`;

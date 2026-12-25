@@ -309,9 +309,23 @@ reading markers. Use canonical lowercase UUIDs and in-range decimal integer stri
 A key or non-null root column must share the endpoint codec and identify the intended
 namespace. Text IDs require 1–128 UTF-16 units. Malformed stored IDs raise
 `RESOURCE_INVALID`. Domain requires static proof for root IDs. Occurring and checked
-can validate all filtered roots. Text edge IDs require a tenant-wide validity read.
-The executor batches readiness and text edge checks into one statement per operation.
-Missing readiness takes precedence over malformed edge data.
+can validate all filtered roots.
+
+Unless a constraint bounds a text edge ID, every operation reads all of the tenant's edges
+to validate it. A validated, enforced CHECK on that column alone removes this read:
+
+```sql
+ALTER TABLE app.watchers
+  ADD CONSTRAINT watchers_person_length CHECK (octet_length(person) BETWEEN 1 AND 128);
+```
+
+For `varchar(64)` or shorter, `CHECK (octet_length(person) >= 1)` is enough. Each text endpoint
+needs its own CHECK, and a partitioned table needs it on the parent. Any other expression, and a
+`NOT VALID` or `NOT ENFORCED` constraint, keeps the read. Every operation looks for the CHECK again,
+so adding or dropping one takes effect without registering again and never changes an answer.
+
+The executor batches readiness and the remaining text edge checks into one statement per
+operation. Missing readiness takes precedence over malformed edge data.
 
 ### `EdgeTerm`
 
