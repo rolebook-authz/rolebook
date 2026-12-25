@@ -188,7 +188,10 @@ function captureFields(value: unknown, disjoint: boolean): readonly string[] {
 /** Read an own data property, or `undefined` when it is absent. Never invokes a getter. */
 function readOwn(value: object, key: string): unknown {
 	const descriptor = Object.getOwnPropertyDescriptor(value, key);
-	if (!descriptor) return undefined;
+	return descriptor && dataValue(descriptor);
+}
+
+function dataValue(descriptor: PropertyDescriptor): unknown {
 	if (!Object.hasOwn(descriptor, "value") || descriptor.enumerable !== true)
 		refuse("record values must be own enumerable data properties");
 	return descriptor.value;
@@ -250,29 +253,33 @@ function install(output: Plain, segments: readonly string[], value: unknown, mad
 }
 
 /**
- * The path of every leaf of `record`, for a caller that names no fields. Anything but a plain object
- * is a leaf, an array included, as `projectRecord` copies it. No getter runs: an accessor is a leaf
- * that `projectRecord` refuses when it is allowed. A name that is not one segment of a field path is
- * refused, because no rule could be asked about it.
+ * Every leaf of `record` by its path, for a caller that names no fields. The record is walked once,
+ * and `projectLeaves` copies from the descriptors kept here. Anything but a plain object is a leaf,
+ * an array included. No getter runs: an accessor is a leaf that `projectLeaves` refuses when it is
+ * allowed. Symbol keys and properties that are not enumerable are ignored. A name that is not one
+ * segment of a field path is refused, because no rule could be asked about it.
  * @internal
  */
-export function recordLeaves(record: unknown): readonly string[] {
+export function recordLeaves(record: unknown): ReadonlyMap<string, PropertyDescriptor> {
 	if (!plain(record)) refuse("the record must be a plain object");
-	const leaves: string[] = [];
+	const leaves = new Map<string, PropertyDescriptor>();
 	let nodes = 0;
 	const visit = (parent: object, prefix: string): void => {
-		for (const key of Object.keys(parent)) {
+		for (const key of Reflect.ownKeys(parent)) {
+			if (typeof key !== "string") continue;
+			const descriptor = Object.getOwnPropertyDescriptor(parent, key);
+			if (!descriptor?.enumerable) continue;
 			if (++nodes > MAX.nodes) refuse("the record exceeds the maximum size");
 			const path = `${prefix}${key}`;
 			// A name with a dot is safe to Core, but would share its path with a nested leaf.
 			if (key.includes(".") || !safeKey(key) || !fieldPath(path))
 				refuse("record names must form field paths");
-			const descriptor = Object.getOwnPropertyDescriptor(parent, key);
-			const value: unknown = descriptor?.value;
+			const value: unknown = descriptor.value;
 			if (plain(value)) visit(value, `${path}.`);
 			// An `undefined` value is an absent one. An accessor has no value to look at.
-			else if (value !== undefined || descriptor?.get || descriptor?.set) leaves.push(path);
-			if (leaves.length > MAX.fields) refuse("the record has too many leaves");
+			else if (value !== undefined || !Object.hasOwn(descriptor, "value"))
+				leaves.set(path, descriptor);
+			if (leaves.size > MAX.fields) refuse("the record has too many leaves");
 		}
 	};
 	visit(record, "");
@@ -280,10 +287,28 @@ export function recordLeaves(record: unknown): readonly string[] {
 }
 
 /**
- * Copy the allowed leaves present in `record`. Any value that cannot be copied fails the whole copy.
+ * Copy the allowed ones of the leaves `recordLeaves` kept, without reading the record again. Any
+ * value that cannot be copied fails the whole copy.
  * @internal
  */
-export function projectRecord(
+export function projectLeaves(
+	leaves: ReadonlyMap<string, PropertyDescriptor>,
+	allowed: ReadonlySet<string>,
+): Readonly<Record<string, unknown>> {
+	const output: Plain = {};
+	const made: object[] = [output];
+	const state: CopyState = { nodes: 0, seen: new Set() };
+	for (const [path, descriptor] of leaves) {
+		if (!allowed.has(path)) continue;
+		const segments = path.split(".");
+		install(output, segments, copyLeaf(dataValue(descriptor), segments.length, state), made);
+	}
+	for (const container of made) Object.freeze(container);
+	return output;
+}
+
+/** Copy the allowed leaves present in `record`. Any value that cannot be copied fails the whole copy. */
+function projectRecord(
 	record: object,
 	allowed: readonly string[],
 ): Readonly<Record<string, unknown>> {

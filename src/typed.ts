@@ -112,7 +112,7 @@ export type TypedProjection =
 	| {
 			/** Core denied the request before any rule ran, or the record cannot be projected. */
 			readonly kind: "invalid";
-			readonly code: ScopeFilterInvalidCode | "RESOURCE_MISMATCH";
+			readonly code: ScopeFilterInvalidCode | "RESOURCE_MISMATCH" | "INVALID_RECORD";
 			readonly reason: string;
 	  }
 	| TypedRefusal;

@@ -103,7 +103,7 @@ assertType<
 		  }
 		| {
 				readonly kind: "invalid";
-				readonly code: ScopeFilterInvalidCode | "RESOURCE_MISMATCH";
+				readonly code: ScopeFilterInvalidCode | "RESOURCE_MISMATCH" | "INVALID_RECORD";
 				readonly reason: string;
 		  }
 		| TypedRefusal

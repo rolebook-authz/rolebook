@@ -192,7 +192,11 @@ For a policy that compiles successfully, Rolebook enforces these evaluation inva
     resource snapshot shared by every field. Any structural decision code on any field fails the
     whole call closed with no fields. Projection reads only allowed, declared leaves, never a denied
     path or a getter, and refuses a leaf that holds an object, so no undeclared child is copied.
-    The record must come from the same authoritative row and version as the resource.
+    The record must come from the same authoritative row and version as the resource. `project()` of
+    `@rolebook/core/typed` differs: it takes the leaves from the record, not from a list the caller
+    declares. It inspects denied leaves but never copies them. An allow rule without `fields` also
+    releases a column that is added later, so list `fields` on allow rules, or pass a record that
+    holds only the intended columns.
 
 ## Policy errors and runtime outcomes
 

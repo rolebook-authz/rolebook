@@ -187,34 +187,40 @@ type TypedProjection =
     }
   | {
       readonly kind: "invalid";
-      readonly code: ScopeFilterInvalidCode | "RESOURCE_MISMATCH";
+      readonly code: ScopeFilterInvalidCode | "RESOURCE_MISMATCH" | "INVALID_RECORD";
       readonly reason: string;
     }
   | TypedRefusal;
 ```
 
 `projected` is a fresh copy with the leaves of the record that a `check` of their own path allows. A
-denied leaf is left out, and an empty object means that nothing is allowed. `outputs` has one entry per
-copied leaf, by its path such as `"owner.name"`. It is reserved for annotations: every value is `null`,
-as `output` is elsewhere.
+denied leaf is left out. `projected` is empty when no leaf is allowed or when the record has none.
+`outputs` has one entry per copied leaf, by its path such as `"owner.name"`. It is reserved for
+annotations: every value is `null`, as `output` is elsewhere.
 
 A leaf is any value that is not a plain object. An array is one leaf. The request must not have a
 `field`, because the leaves are the fields.
+
+The leaves come from the record, not from a list you declare as in
+[`projectAllowedFields`](/docs/api#projectallowedfields). An allow rule without `fields` therefore also
+releases a column that is added later. List `fields` on allow rules, or pass a record that holds only
+the intended columns. `project` inspects denied leaves, but never copies them.
 
 No other result holds data, and one leaf is enough to end the projection:
 
 - `invalid` with Core's code and reason when Core denies the request before it evaluates a rule.
 - A [`TypedRefusal`](#typedrefusal) when the facts are refused or evaluation fails. A record without a
   leaf does not skip these checks.
-- `invalid` with `INVALID_REQUEST` and the reason `The record cannot be projected.` when the record is at
+- `invalid` with `INVALID_RECORD` and the reason `The record cannot be projected.` when the record is at
   fault. The request is judged first.
 
 A record is a plain object with at most 64 leaves, 16 levels and 1,024 names. A name is one segment of a
 [field path](/docs/conditions-and-fields#fields), so it holds no dot. Allowed leaves may be `null`,
 booleans, finite numbers, strings, valid plain `Date` values, or dense arrays of these, as in
-[`projectAllowedFields`](/docs/api#projectallowedfields). A denied leaf is never copied, so any value is
-accepted there. No getter runs. A leaf that is `undefined` counts as absent, and an object without
-leaves is left out.
+[`projectAllowedFields`](/docs/api#projectallowedfields). An array holds at most 128 elements, and one
+projection copies at most 1,024 values, counting each array and each of its elements. A denied leaf is
+never copied, so any value is accepted there. No getter runs. A leaf that is `undefined` counts as
+absent, and an object without leaves is left out.
 
 ### `TypedAllowedScopesResult`
 

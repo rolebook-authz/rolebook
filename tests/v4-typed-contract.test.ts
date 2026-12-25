@@ -606,6 +606,44 @@ describe("project", () => {
 			});
 	});
 
+	test.each([
+		["NaN", { attributes: { y: Number.NaN } }, "attributes.y"],
+		["undefined", { attributes: { y: undefined } }, "attributes.y"],
+		["a Date", { attributes: { y: new Date(0) } }, "attributes.y"],
+		["NaN in an array", { attributes: { y: [true, Number.NaN] } }, "attributes.y[1]"],
+		["NaN in an ancestor", { ancestors: [{ ...ORG, id: Number.NaN }] }, "ancestors[0].id"],
+	] as [string, Fields, string][])(
+		"an unsafe value in the resource has the reason check gives: %s",
+		(_title, rest, path) => {
+			const handle = open(document([allow()]));
+			const unsafe = { ...(resource as Fields), ...rest };
+			const { decision } = handle.check(request({ resource: unsafe }));
+			expect(decision.reason).toContain(`(unsafe value at ${path})`);
+			for (const record of [BANK, {}, null])
+				expect(both(handle, record, { resource: unsafe })).toStrictEqual({
+					kind: "invalid",
+					code: "RESOURCE_MISMATCH",
+					reason: decision.reason,
+				});
+			// What Core judges before the resource keeps its own code and reason.
+			for (const [code, variant] of [
+				["INVALID_SUBJECT", { subject: 1 }],
+				["INVALID_REQUEST", { context: 1 }],
+				["INVALID_REQUEST", { permission: "doc:nope" }],
+				["INVALID_REQUEST", { extra: 1 }],
+			] as [string, Fields][]) {
+				const point = request({ ...variant, resource: unsafe });
+				const first = handle.check(point).decision;
+				expect(first.code).toBe(code);
+				expect(handle.project(point, BANK)).toStrictEqual({
+					kind: "invalid",
+					code,
+					reason: first.reason,
+				});
+			}
+		},
+	);
+
 	test("every leaf is judged on one reading of the request", () => {
 		const handle = open(document([allow(Y)]));
 		let reads = 0;
@@ -625,7 +663,7 @@ describe("project", () => {
 
 	const INVALID = {
 		kind: "invalid",
-		code: "INVALID_REQUEST",
+		code: "INVALID_RECORD",
 		reason: "The record cannot be projected.",
 	};
 	const getter = (key: string, rest: Fields = {}) =>
@@ -673,6 +711,73 @@ describe("project", () => {
 		["a proxy that throws inside", { a: 1, b: throwing }],
 	])("a record that cannot be projected gives no data: %s", (_title, record) => {
 		expect(both(open(document([allow()])), record)).toStrictEqual(INVALID);
+	});
+
+	test("the record is read once, so a key that vanishes later cannot split the answer", () => {
+		const reads: string[] = [];
+		const once = (target: Fields, name: string) =>
+			new Proxy(target, {
+				ownKeys: (own) => {
+					reads.push(name);
+					return Reflect.ownKeys(own);
+				},
+				getOwnPropertyDescriptor: (own, key) => {
+					const path = `${name}.${String(key)}`;
+					const again = reads.includes(path);
+					reads.push(path);
+					return again ? undefined : Reflect.getOwnPropertyDescriptor(own, key);
+				},
+				get: () => {
+					throw new Error("called");
+				},
+			});
+		const record = once({ a: 1, b: once({ c: 2, d: 3 }, "r.b") }, "r");
+		const answer = open(document([deny(["b.d"]), allow()])).project(request(), record);
+		expect(answer.projected).toStrictEqual({ a: 1, b: { c: 2 } });
+		expect(Object.keys(answer.outputs)).toEqual(["a", "b.c"]);
+		expect(reads).toEqual(["r", "r.a", "r.b", "r.b", "r.b.c", "r.b.d"]);
+	});
+
+	test("an accessor without a getter or a setter is refused as projectAllowedFields refuses it", () => {
+		const record = Object.defineProperty({ b: 1 }, "a", {
+			enumerable: true,
+			get: undefined,
+			set: undefined,
+		} as never);
+		const { resources } = document();
+		for (const [rules, refused] of [
+			[[allow()], true],
+			[[deny(["a"]), allow()], false],
+		] as const) {
+			const core = createAuthorizer({
+				resources,
+				roles: { a: { scope: "org", rules } },
+			} as never);
+			const expected = projectAllowedFields(core, {
+				...request(),
+				fields: ["a", "b"],
+				record,
+			} as never);
+			const answer = both(open(document(rules)), record);
+			expect(expected.valid).toBe(!refused);
+			if (refused) expect(answer).toStrictEqual(INVALID);
+			else expect(answer.projected).toStrictEqual(expected.projected);
+		}
+	});
+
+	test("hidden and symbol-keyed properties are ignored, in a record without a prototype too", () => {
+		const record = Object.assign(Object.create(null), { a: 1, [Symbol("s")]: 2 });
+		// Neither their names nor their number counts.
+		for (let index = 0; index < 1025; index++)
+			Object.defineProperty(record, `hidden ${index}`, { value: index });
+		Object.defineProperty(record, "secret", {
+			get: () => {
+				throw new Error("called");
+			},
+		});
+		const answer = both(open(document([allow()])), record);
+		expect(answer.projected).toStrictEqual({ a: 1 });
+		expect(Object.keys(answer.outputs)).toEqual(["a"]);
 	});
 
 	test("a denied leaf is never copied, so its value does not matter", () => {
@@ -2778,6 +2883,9 @@ interface ReducedCase {
 /** The reduced policy needs nothing beyond what is implemented. The packed consumer runs it too. */
 describe("the reduced acceptance fixture", () => {
 	const { policy, cases } = parse("reduced.json") as { policy: Fields; cases: ReducedCase[] };
+	/** `outputs` has no prototype, which JSON cannot say. Everything else is compared as it is. */
+	const comparable = (answer: Fields) =>
+		"outputs" in answer ? { ...answer, outputs: { ...(answer.outputs as Fields) } } : answer;
 
 	test.each([
 		["as written", (value: Json) => value],
@@ -2790,8 +2898,8 @@ describe("the reduced acceptance fixture", () => {
 				const point = operation === "allowedScopes" ? rest : { ...rest, resource };
 				const once = operation === "project" ? handle.project : handle[operation];
 				const again = operation === "project" ? bound.project : bound[operation];
-				expect(once({ ...binding, ...point }, record), id).toEqual(result);
-				expect(again(point, record), id).toEqual(result);
+				expect(comparable(once({ ...binding, ...point }, record)), id).toStrictEqual(result);
+				expect(comparable(again(point, record)), id).toStrictEqual(result);
 			}
 		}
 	});

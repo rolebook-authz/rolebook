@@ -1,4 +1,4 @@
-import { projectRecord, recordLeaves, STRUCTURAL } from "../../projection.js";
+import { projectLeaves, recordLeaves, STRUCTURAL } from "../../projection.js";
 import type {
 	TypedAllowedScopesResult,
 	TypedAuthorizer,
@@ -8,7 +8,7 @@ import type {
 	TypedRefusal,
 } from "../../typed.js";
 import type { DecisionExplanation } from "../../types.js";
-import { shallowDataRecord, snapshot } from "../input.js";
+import { formatPath, shallowDataRecord, snapshot, snapshotErrorPath } from "../input.js";
 import type { CompiledPolicy } from "../policy.js";
 import { bindTyped } from "../runtime.js";
 import { CONSTRUCTS } from "./capture.js";
@@ -22,7 +22,7 @@ const INTERNAL_ERROR: TypedRefusal = Object.freeze({ kind: "refused", code: "INT
 
 const INVALID_RECORD: TypedProjection = Object.freeze({
 	kind: "invalid",
-	code: "INVALID_REQUEST",
+	code: "INVALID_RECORD",
 	reason: "The record cannot be projected.",
 });
 
@@ -57,22 +57,33 @@ function projection(
 	record: unknown,
 ): TypedProjection | undefined {
 	// One frozen copy serves every leaf. Core rejects a missing resource as it does a malformed one.
-	const resource = attempt(() => snapshot(request?.resource));
+	let resource: unknown;
+	let unsafe: readonly (string | number)[] | undefined;
+	try {
+		resource = snapshot(request?.resource);
+	} catch (error) {
+		unsafe = snapshotErrorPath(error);
+	}
 	const leaves = attempt(() => recordLeaves(record));
-	const permitted: string[] = [];
+	const permitted = new Set<string>();
 	// Without a leaf to ask about, the request is still judged: only a valid one projects nothing.
-	for (const leaf of leaves?.length ? leaves : [undefined]) {
+	for (const leaf of leaves?.size ? leaves.keys() : [undefined]) {
 		// The leaves are the fields. A `field` in the request is malformed, and `null` never is one.
 		const field = request?.field === undefined ? leaf : null;
 		const decision = binding.point({ ...request, resource, field })?.decision;
 		if (decision === undefined) return undefined;
 		if (STRUCTURAL.has(decision.code)) {
 			const code = decision.code as Extract<TypedProjection, { kind: "invalid" }>["code"];
-			return Object.freeze({ kind: "invalid", code, reason: decision.reason });
+			// Core saw no resource, so it could not name the unsafe value as `check` does.
+			const reason =
+				code === "RESOURCE_MISMATCH" && unsafe?.length
+					? `${decision.reason.slice(0, -1)} (unsafe value at ${formatPath(unsafe)}).`
+					: decision.reason;
+			return Object.freeze({ kind: "invalid", code, reason });
 		}
-		if (decision.allowed && leaf !== undefined) permitted.push(leaf);
+		if (decision.allowed && leaf !== undefined) permitted.add(leaf);
 	}
-	const projected = leaves && attempt(() => projectRecord(record as object, permitted));
+	const projected = leaves && attempt(() => projectLeaves(leaves, permitted));
 	if (projected === undefined) return INVALID_RECORD;
 	const outputs: Record<string, null> = Object.create(null);
 	for (const leaf of permitted) outputs[leaf] = null;
