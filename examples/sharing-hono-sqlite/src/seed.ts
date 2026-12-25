@@ -28,6 +28,8 @@ export interface SeedResult {
 	readonly folders: { readonly launch: string };
 	readonly pages: { readonly plan: string; readonly notes: string };
 	readonly agents: { readonly writer: string };
+	/** Each agent's API key. Only its digest is stored, so this is the one time it is available. */
+	readonly agentKeys: { readonly writer: string };
 }
 
 export class AlreadySeededError extends Error {
@@ -82,11 +84,12 @@ export async function seed(example: Example): Promise<SeedResult> {
 		createPage(stack, { organizationId: acme.id, folderId: launch, ownerId: alice.id, title });
 	const plan = await page("Launch plan (draft)");
 	const notes = await page("Launch notes (draft)");
-	await createAgent(stack, acme.id, { id: "writer", apiKey: example.keys.seedAgentKey });
+	const writerKey = await createAgent(stack, acme.id, "writer");
 	return {
 		folders: { launch },
 		pages: { plan, notes },
 		agents: { writer: "writer" },
+		agentKeys: { writer: writerKey },
 		users: { alice, bob, oscar },
 		organizations: { acme: acme.id, globex: globex.id },
 		documents: { acmeRoadmap: acmeRoadmap.id, globexPlans: globexPlans.id },

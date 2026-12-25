@@ -1,5 +1,5 @@
 /** Seed data for agent runs: a folder, its pages, and an agent of one organization. */
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { withImmediateRetry } from "@rolebook/sharing-sqlite";
 import { secretDigest } from "./jobs.js";
 import type { AgentStack } from "./stack.js";
@@ -50,17 +50,20 @@ export async function createPage(
 	return id;
 }
 
+/** Returns the agent's random API key once. The database keeps only its digest. */
 export async function createAgent(
 	stack: AgentStack,
 	organizationId: string,
-	agent: { readonly id: string; readonly apiKey: string },
-): Promise<void> {
+	id: string,
+): Promise<string> {
+	const apiKey = randomBytes(32).toString("base64url");
 	await withImmediateRetry(stack.executor, (tx) =>
 		tx.query(
 			"INSERT INTO agent (organization_id, id, enabled, revision, key_digest) VALUES (?, ?, 1, 1, ?)",
-			[organizationId, agent.id, secretDigest(agent.apiKey)],
+			[organizationId, id, secretDigest(apiKey)],
 		),
 	);
+	return apiKey;
 }
 
 /** Enabling or disabling an agent decides its next check or edit, in every run it has. */

@@ -20,7 +20,7 @@ bun run build && bun run build:packages   # the example imports the built packag
 Then, in `examples/sharing-hono-sqlite`:
 
 ```sh
-export ROLEBOOK_EXAMPLE_SECRET="$(openssl rand -base64 48)"   # at least 32 characters
+export ROLEBOOK_EXAMPLE_SECRET="$(openssl rand -base64 48)"
 
 bun run demo      # the whole flow over loopback HTTP, on a throwaway database
 
@@ -33,9 +33,10 @@ bun run test      # the smoke test and the agent run test
 ```
 
 Every key comes from `ROLEBOOK_EXAMPLE_SECRET`: Better Auth's secret, the invitation token key, the
-listing cursor key, the attempt key, the seeded users' password and the seeded agent's API key are
-each derived from it with HKDF under their own
-label. Without it, or with fewer than 32 characters, every script stops before opening anything.
+listing cursor key, the attempt key and the seeded users' password are each derived from it with
+HKDF under their own label. It must be a generated 48-byte secret, the output of
+`openssl rand -base64 48`. Without it, or with anything not in that form, every script stops before
+opening anything. The form alone cannot prove that a secret is random, so do not write one by hand.
 Keep the same secret for one database: a different secret invalidates its sessions and cursors.
 `.env` files are never loaded (`bunfig.toml` sets `env = false`).
 
@@ -49,6 +50,10 @@ Keep the same secret for one database: a different secret invalidates its sessio
 Bob being an Acme member makes him eligible to be granted a role on Acme documents. It does not let
 him read any. Oscar is an outsider to Acme. Acme also has the agent `writer`, and the folder "Launch"
 with two pages that Alice owns. `bun run seed` prints the IDs and the local password.
+
+`writer` gets a random API key. `bun run seed` prints it once, as `agentKeys.writer`, and the database
+keeps only its digest. Seeding again is refused until you run `bun run reset -- --yes`, so save the
+key, or reset, migrate and seed again for a new one.
 
 ## Routes
 
@@ -205,7 +210,7 @@ file:
 - access ends with the very next request after membership removal;
 - a grant survives closing and reopening every SQLite connection;
 - rerunning the migration succeeds and leaves the schema unchanged;
-- a missing or short secret, and a data directory or reset outside `data/`, are refused.
+- a missing, padded or hand-written secret that is not in the generated form, and a data directory or reset outside `data/`, are refused.
 
 For agent runs it also proves that:
 

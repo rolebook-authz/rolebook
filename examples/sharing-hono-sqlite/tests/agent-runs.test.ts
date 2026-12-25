@@ -3,7 +3,7 @@
  * `rename_page` tool handler, and the generic Sharing API that must refuse another run's evidence.
  */
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +18,7 @@ import { migrate, schemaSnapshot } from "../src/migrate.js";
 import { type SeedResult, SEED_USERS, seed } from "../src/seed.js";
 
 const ORIGIN = loopbackOrigin(8787);
-const keys = deriveKeys("agent-runs-secret-0123456789-abcdefghijklmnop");
+const keys = deriveKeys(randomBytes(48).toString("base64url"));
 const directory = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-hono-agent-runs-")));
 
 let example: Example;
@@ -170,7 +170,7 @@ test("the application authenticates the run: no other credential works", async (
 	expect((await client().request("/api/agent/tools/rename_page", { body })).status).toBe(401);
 	// The owner's session is not a run credential, and neither is the run's name or the agent's key.
 	expect((await alice.request("/api/agent/tools/rename_page", { body })).status).toBe(401);
-	for (const token of [runId, keys.seedAgentKey, `${credential}x`])
+	for (const token of [runId, seeded.agentKeys.writer, `${credential}x`])
 		expect(await rename(token, "call-1", "final")).toEqual({ ok: false, code: "REFUSED" });
 	expect(pageNow()).toEqual({ title: "draft", version: "1" });
 });
@@ -283,7 +283,7 @@ test("another run's selector or handle is refused by the facade and the generic 
 	expect(uncertain).toMatchObject({ ok: false, code: "UNAVAILABLE" });
 
 	/** The generic page Sharing API, as the agent itself, with its own API key. */
-	const generic = <T>(operation: string, body: unknown, token = keys.seedAgentKey) =>
+	const generic = <T>(operation: string, body: unknown, token = seeded.agentKeys.writer) =>
 		asAgent<T>(`/api/page-sharing/v1/sharing.delegated.${operation}`, token, body);
 	const attempts = [
 		["call-1", update(1), committed.attemptHandle],

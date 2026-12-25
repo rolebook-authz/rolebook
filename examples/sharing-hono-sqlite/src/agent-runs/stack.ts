@@ -69,6 +69,7 @@ const restoreEpochs: RestoreEpochAuthority = {
 
 /** The live incarnation of a page or folder, so a replaced one never inherits a run. */
 async function resolveAnchor(tx: ImmediateSqliteTransaction, tenantId: string, ref: ResourceRef) {
+	if (ref.type !== "folder" && ref.type !== "page") return undefined;
 	const { rows } = await tx.query(
 		ref.type === "folder"
 			? "SELECT incarnation AS incarnation_id FROM folder WHERE organization_id = ? AND id = ?"

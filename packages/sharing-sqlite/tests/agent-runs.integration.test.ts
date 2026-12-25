@@ -81,7 +81,7 @@ interface Hook {
 
 /** One bun:sqlite connection whose statements a test can count and make fail. */
 function observedConnection(path: string) {
-	const statements = { count: 0 };
+	const statements = { count: 0, begins: 0 };
 	let hooks: Hook[] = [];
 	let busy = gate();
 	const fire = (at: Hook["at"], sql: string) => {
@@ -98,6 +98,7 @@ function observedConnection(path: string) {
 				const statement = database.prepare(sql);
 				const observed = <T>(execute: () => T): T => {
 					statements.count += 1;
+					if (sql === "BEGIN IMMEDIATE") statements.begins += 1;
 					fire("before", sql);
 					let result: T;
 					try {
@@ -341,7 +342,7 @@ function application(executor: ParameterizedSqliteExecutor) {
 }
 
 const UNOBSERVED = {
-	statements: { count: 0 },
+	statements: { count: 0, begins: 0 },
 	failAt() {
 		throw new Error("This driver injects no faults");
 	},
@@ -752,11 +753,13 @@ describe("SQLite agent runs", () => {
 			const { run } = await bind(doc);
 			database.exec("BEGIN IMMEDIATE");
 			let lost: Awaited<ReturnType<typeof run.update>>;
+			connection.statements.begins = 0;
 			try {
 				lost = await run.update("turn-1", doc.update());
 			} finally {
 				database.exec("ROLLBACK");
 			}
+			expect(connection.statements.begins).toBe(1);
 			expect(lost).toEqual({
 				ok: false,
 				code: "UNAVAILABLE",
@@ -766,6 +769,7 @@ describe("SQLite agent runs", () => {
 			expect(await doc.counts()).toEqual(state());
 			expect(await run.update("turn-1", doc.update())).toMatchObject({ status: "committed" });
 			expect(await doc.counts()).toEqual(state(EDITED));
+			expect(errors).toEqual([]);
 		}, 60_000);
 
 		test("disabling the agent before the update's transaction: nothing is written", async () => {
