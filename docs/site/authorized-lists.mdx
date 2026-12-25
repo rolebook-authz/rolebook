@@ -185,12 +185,41 @@ also fails. See [relationship registration](/docs/api/query-postgres#relationshi
 for endpoint checks, including validation costs for text IDs. Each observed boolean
 doubles the domain class product.
 
-Create two indexes on the relationship table: `(tenant, person, doc)` and
-`(tenant, doc, person)`. When every class that grants access needs the relationship, as
-here, a database mode list can start from the person's own rows through the first index
-instead of reading every document of the tenant. PostgreSQL chooses the plan from its
-statistics, so run `ANALYZE` after a bulk import of relationships. A rule that also grants
-access without the relationship still reads the tenant's documents.
+Create two indexes on the relationship table, adding `COLLATE pg_catalog."C"` to every `text` or
+`varchar` column that is not declared with C collation, because Rolebook compares text keys and
+endpoints under C collation:
+
+```sql
+CREATE INDEX watchers_by_person
+  ON app.watchers (tenant, person COLLATE pg_catalog."C", doc);
+CREATE INDEX watchers_by_doc
+  ON app.watchers (tenant, doc, person COLLATE pg_catalog."C");
+```
+
+If the source table's tenant or key column is `text` or `varchar` without C collation, also
+create a B-tree index on its tenant and key columns (`(tenant, doc)` here) with
+`COLLATE pg_catalog."C"` on each such column. A primary key on default-collated columns does
+not serve these lookups.
+
+When every class that grants access needs the same boolean relationship, as here, a database mode
+list or total under `domain` (or `auto` when it chooses `domain`) can start from the person's own
+relationship rows through `watchers_by_person` instead of reading every document of the tenant.
+The `occurring` strategy still scans the tenant's filtered documents during class discovery, and
+a rule that also grants access without the relationship still reads the tenant's documents.
+
+PostgreSQL chooses whether to start from the relationship table or the source table from its
+row-count estimates, so run `ANALYZE` after bulk imports of relationships. On multi-tenant tables
+where some actors watch many rows, single-column statistics can still underestimate `(tenant,
+person)` and make both pages and totals slower. Add multivariate MCV statistics, raise the target
+above the default 100 when more than 100 heavy `(tenant, person)` pairs exist (a higher target
+makes `ANALYZE` slower), and run `ANALYZE`:
+
+```sql
+CREATE STATISTICS app.watchers_tenant_person (mcv)
+  ON tenant, person FROM app.watchers;
+ALTER STATISTICS app.watchers_tenant_person SET STATISTICS 1000;
+ANALYZE app.watchers;
+```
 
 ## Read a current role
 
