@@ -325,6 +325,11 @@ and member rows. Equivalent labels collapse to the lexicographically first label
 carries a deny requires `acknowledgeGroupDenies: true`. Supply canonical UTC timestamps with
 millisecond precision. A missing or null expiry requires `missingExpiry: "permanent"`.
 
+A subject can own or join any number of resources within the 100,000-row plan limit. Core accepts
+256 assignments in one binding, and Sharing adds one owner or member row to it. A subject that is an
+owner or member in the import or in `priorMemberships` can therefore hold at most 255 rows in
+`unrelatedAssignments`. Past that the planner answers `ASSIGNMENT_LIMIT`.
+
 A successful result carries one resource per chunk. Store its plan digest in trusted approval
 storage. Compare the planned assignments with the legacy system using `createShadowComparison`
 and an independently reviewed allow and deny matrix. Use `assessCutover` and sample-specific

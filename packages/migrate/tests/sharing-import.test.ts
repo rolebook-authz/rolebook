@@ -85,6 +85,53 @@ test("equivalent effective rules collapse deterministically with no expiry or de
 		}).planDigest,
 	).not.toBe(plan.planDigest);
 });
+test("the assignment limit counts one binding, not every resource a subject reaches", () => {
+	const resourceIds = Array.from({ length: 257 }, (_, i) => `d${i}`);
+	const owners = resourceIds.map((resourceId) => ({ ...owner, resourceId }));
+	expect(getPlan({ ...source, owners, rows: [] }).chunks).toHaveLength(257);
+	const rows = resourceIds.map((resourceId) => ({ ...row, resourceId }));
+	expect(getPlan({ ...source, owners, rows }).chunks).toHaveLength(257);
+	const priorMemberships = resourceIds.map((id) => ({ ...assignment, resourceId: `prior-${id}` }));
+	expect(
+		getPlan({ ...source, target: { ...source.target, priorMemberships } }).chunks,
+	).toHaveLength(1);
+	expect(getPlan({ ...source, rows: Array(257).fill(row) }).chunks[0]?.body.members).toHaveLength(
+		1,
+	);
+	// 255 other assignments leave room for the imported one. One more does not.
+	const held = (length: number) =>
+		planSharingImport({
+			...source,
+			target: { ...source.target, unrelatedAssignments: Array(length).fill(assignment) },
+		});
+	expect(held(255).ok).toBe(true);
+	expect(held(256)).toMatchObject({ ok: false, issues: [{ code: "ASSIGNMENT_LIMIT" }] });
+});
+test("every permission Core accepts is accepted in existing assignments", () => {
+	const withPermission = (permission: string) => {
+		const rules = [{ effect: "allow", permission } as const];
+		return planSharingImport({
+			...source,
+			target: {
+				...source.target,
+				unrelatedAssignments: [{ ...assignment, rules }],
+				priorMemberships: [{ ...assignment, resourceId: "other", rules }],
+			},
+		}).ok;
+	};
+	for (const permission of ["doc:readAll", "doc:read-all", "doc:read.all", "Doc:*"])
+		expect([permission, withPermission(permission)]).toEqual([permission, true]);
+	for (const permission of [
+		"doc",
+		"doc:",
+		":read",
+		"doc:1read",
+		"doc:read:all",
+		"*:read",
+		"doc:re ad",
+	])
+		expect([permission, withPermission(permission)]).toEqual([permission, false]);
+});
 test("invalid inputs and changes of authority refuse without source text", () => {
 	const secret = "secret-to-redact";
 	for (const changes of [
@@ -100,7 +147,8 @@ test("invalid inputs and changes of authority refuse without source text", () =>
 		{ rows: [row, { ...row, expiresAt: "2030-01-01T00:00:00.000Z" }] },
 		{ rows: [{ ...row, expiresAt: "2026-02-29T00:00:00.000Z" }] },
 		{ roleMap: { legacy: { label: "reader", rules: [allow] } } },
-		{ rows: Array(257).fill(row) },
+		{ target: { ...source.target, unrelatedAssignments: Array(256).fill(assignment) } },
+		{ target: { ...source.target, unrelatedAssignments: Array(257).fill(assignment) }, rows: [] },
 		{ rows: Array(100001).fill(row) },
 		{ target: { ...source.target, inheritingTypes: ["doc"] } },
 		{ target: { ...source.target, governedTypes: ["doc"] } },

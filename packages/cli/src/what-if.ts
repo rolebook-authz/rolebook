@@ -552,6 +552,9 @@ async function policySection(
 	};
 }
 
+/** The most principals or ancestors `@rolebook/guardrails` records for one check. */
+const RECORDED_REFS = 512;
+
 function readDecisionRecord(value: unknown, where: string, tenantId: string): number {
 	const entry = record(
 		value,
@@ -591,23 +594,32 @@ function readDecisionRecord(value: unknown, where: string, tenantId: string): nu
 	text(entry.id, `${where}.id`, 256);
 	const at = parseRfc3339(typeof entry.at === "string" ? entry.at : "");
 	if (at === undefined) throw invalid(`${where}.at must be an RFC 3339 time`);
+	if (typeof entry.coreAllowed !== "boolean")
+		throw invalid(`${where}.coreAllowed must be true or false`);
+	// Core denies a request that breaks its limits, and that denial is recorded with the values as
+	// they were sent. The simulation skips it, so only the shape matters.
+	const denied = !entry.coreAllowed;
+	const sent = (value: unknown, at: string, max: number) => {
+		if (!denied || typeof value !== "string") text(value, at, max);
+	};
+	const refs = denied ? RECORDED_REFS : 64;
 	const subject = record(
 		entry.subject,
 		`${where}.subject`,
 		["type", "id", "attributes"],
 		["type", "id"],
 	);
-	text(subject.type, `${where}.subject.type`, 128);
-	text(subject.id, `${where}.subject.id`, 128);
+	sent(subject.type, `${where}.subject.type`, 128);
+	sent(subject.id, `${where}.subject.id`, 128);
 	if (subject.attributes !== undefined) bag(subject.attributes, `${where}.subject.attributes`);
-	list(entry.principals, `${where}.principals`, 64).forEach((principal, index) =>
+	list(entry.principals, `${where}.principals`, refs).forEach((principal, index) =>
 		refValue(principal, `${where}.principals[${index}]`),
 	);
-	text(entry.permission, `${where}.permission`, 257);
-	if (entry.field !== undefined) text(entry.field, `${where}.field`, 512);
+	sent(entry.permission, `${where}.permission`, 257);
+	if (entry.field !== undefined) sent(entry.field, `${where}.field`, 512);
 	const resource = record(entry.resource, `${where}.resource`, ["ref", "ancestors", "attributes"]);
 	refValue(resource.ref, `${where}.resource.ref`);
-	list(resource.ancestors, `${where}.resource.ancestors`, 64).forEach((ancestor, index) =>
+	list(resource.ancestors, `${where}.resource.ancestors`, refs).forEach((ancestor, index) =>
 		refValue(ancestor, `${where}.resource.ancestors[${index}]`),
 	);
 	bag(resource.attributes, `${where}.resource.attributes`);
@@ -617,8 +629,6 @@ function readDecisionRecord(value: unknown, where: string, tenantId: string): nu
 			if (!DROPPED.has(name as string)) throw invalid(`${where}.dropped names an unknown fact bag`);
 		}
 	}
-	if (typeof entry.coreAllowed !== "boolean")
-		throw invalid(`${where}.coreAllowed must be true or false`);
 	if (!DECISION_CODES.has(entry.code as string))
 		throw invalid(`${where}.code is not a decision code`);
 	for (const key of ["enforced", "monitored"] as const) {

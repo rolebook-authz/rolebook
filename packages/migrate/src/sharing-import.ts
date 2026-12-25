@@ -218,6 +218,8 @@ function denies(rules: readonly PolicyRule[]) {
 		...new Set(rules.filter((rule) => rule.effect === "deny").map((rule) => rule.permission)),
 	].sort();
 }
+// Core's permission grammar: a type and an action, each a policy name, or `*` for every action.
+const PERMISSION = /^[A-Za-z][A-Za-z0-9._-]{0,127}:(?:[A-Za-z][A-Za-z0-9._-]{0,127}|\*)$/;
 function validateAssignments(rows: readonly SharingImportAssignment[]) {
 	requireValue(Array.isArray(rows));
 	for (const row of rows) {
@@ -231,7 +233,7 @@ function validateAssignments(rows: readonly SharingImportAssignment[]) {
 					(rule: PolicyRule) =>
 						(rule.effect === "allow" || rule.effect === "deny") &&
 						typeof rule.permission === "string" &&
-						/^[a-z][a-z0-9_]*:(?:[a-z][a-z0-9_]*|\*)$/.test(rule.permission),
+						PERMISSION.test(rule.permission),
 				),
 		);
 	}
@@ -320,14 +322,20 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 				MAX_PLANNED_ASSIGNMENTS,
 			"ASSIGNMENT_LIMIT",
 		);
+		// Core's limit is per binding. Sharing adds one owner or member row, for the requested resource
+		// only, to the assignments the subject already holds.
 		const counts = new Map<string, number>();
-		function count(key: string) {
-			const n = (counts.get(key) ?? 0) + 1;
+		for (const row of t.unrelatedAssignments) {
+			const key = ref(row.subject),
+				n = (counts.get(key) ?? 0) + 1;
 			requireValue(n <= MAX_ASSIGNMENTS_PER_SUBJECT, "ASSIGNMENT_LIMIT");
 			counts.set(key, n);
 		}
+		function requireRoom(key: string) {
+			requireValue((counts.get(key) ?? 0) < MAX_ASSIGNMENTS_PER_SUBJECT, "ASSIGNMENT_LIMIT");
+		}
 		const prior = new Set(t.priorMemberships.map((row) => row.resourceId));
-		for (const row of [...t.priorMemberships, ...t.unrelatedAssignments]) count(ref(row.subject));
+		for (const row of t.priorMemberships) requireRoom(ref(row.subject));
 		const resources = new Map<
 			string,
 			{ owner: ResourceRef; members: Map<string, SharingImportMember> }
@@ -339,7 +347,7 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 				),
 			);
 			id(row.resourceId);
-			count(ref(row.owner));
+			requireRoom(ref(row.owner));
 			requireValue(
 				row.tenantId === t.tenantId &&
 					row.eligible === true &&
@@ -361,7 +369,7 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 			);
 			const resource = resources.get(row.resourceId),
 				key = ref(row.subject);
-			count(key);
+			requireRoom(key);
 			requireValue(
 				row.tenantId === t.tenantId && resource && ref(resource.owner) !== key,
 				"OWNER_REJECTED",

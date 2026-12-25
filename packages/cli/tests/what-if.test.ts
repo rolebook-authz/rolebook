@@ -2,6 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createAuthorizer, definePolicy } from "@rolebook/core";
+import {
+	createGuardedAuthorizer,
+	createGuardrails,
+	type GuardedCheckEvent,
+	recordFrom,
+} from "@rolebook/guardrails";
 import { resolveServerConfig } from "../src/config.js";
 import { CliError } from "../src/io.js";
 import { createMcpHandler } from "../src/mcp/server.js";
@@ -549,6 +556,65 @@ describe("what-if: inputs fail closed", () => {
 		const longest = await whatIf(dir, ...guard("longfield.json"), "--json");
 		expect({ code: longest.code, stderr: longest.stderr }).toEqual({ code: 0, stderr: "" });
 		expect(JSON.parse(longest.stdout).guardrail.outsideWindow).toBe(2);
+	});
+
+	test("a denial recorded for a request over Core's limits does not stop the replay", async () => {
+		const refs = (type: string, length: number) =>
+			Array.from({ length }, (_, index) => ({ type, id: `${index}` }));
+		const target = { type: "project", id: "p1" };
+		const requests: [string, Record<string, unknown>, Record<string, unknown>][] = [
+			["INVALID_SUBJECT", { subject: { type: "user", id: "" } }, {}],
+			["INVALID_SUBJECT", { subject: { type: "user", id: "a".repeat(200) } }, {}],
+			["INVALID_SUBJECT", { subject: { type: "", id: "a" } }, {}],
+			["INVALID_SUBJECT", { principals: refs("team", 65) }, {}],
+			["INVALID_REQUEST", {}, { permission: "" }],
+			["INVALID_REQUEST", {}, { field: "f".repeat(513) }],
+			[
+				"RESOURCE_MISMATCH",
+				{},
+				{ resource: { ref: target, ancestors: refs("project", 65), attributes: {} } },
+			],
+		];
+		const events: GuardedCheckEvent[] = [];
+		const guarded = createGuardedAuthorizer(
+			createAuthorizer(definePolicy(BASELINE as never)),
+			createGuardrails({ format: "rolebook.guardrails/1", policies: [] }),
+			{ tenantId: "tenant_a", onDecision: (event) => void events.push(event) },
+		);
+		for (const [, binding, check] of requests)
+			guarded
+				.bind({ subject: { type: "user", id: "vic" }, assignments: [], ...binding } as never)
+				.check({
+					permission: "project:read",
+					resource: { ref: target, ancestors: [], attributes: {} },
+					...check,
+				} as never);
+		const denials = events.map((event, index) => ({
+			...recordFrom(event, { id: `denied-${index}` }),
+			at: "2026-11-01T12:00:00Z",
+		}));
+		expect(denials.map(({ code }) => code)).toEqual(requests.map(([code]) => code as never));
+		const dir = project({
+			...FILES,
+			"denials.json": { tenantId: "tenant_a", records: [...denials, ...DECISIONS.records] },
+			"malformed.json": {
+				tenantId: "tenant_a",
+				records: [{ ...denials[0], subject: { type: "user", id: 1 } }],
+			},
+		});
+		const guard = GUARD.map((value) => (value === "decisions.json" ? "denials.json" : value));
+		const before = await whatIf(dir, ...CORE, "same.json", ...GUARD, "--json");
+		const after = await whatIf(dir, ...CORE, "same.json", ...guard, "--json");
+		expect(after.stderr).toBe("");
+		const simulation = JSON.parse(before.stdout).guardrail.simulation;
+		expect(JSON.parse(after.stdout).guardrail.simulation).toEqual({
+			...simulation,
+			scanned: simulation.scanned + denials.length,
+		});
+		const malformed = GUARD.map((value) => (value === "decisions.json" ? "malformed.json" : value));
+		expect((await whatIf(dir, ...CORE, "same.json", ...malformed)).stderr).toContain(
+			"records[0].subject.id must be a string",
+		);
 	});
 
 	test("an invalid guardrail policy is refused with its code", async () => {

@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, rmSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { appendFileSync, existsSync, realpathSync, rmSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { approvalSummary } from "../../scripts/release/policy";
 import { authorChangeset, loadReleasePlan, prepareRelease } from "./release-plan.ts";
 
@@ -9,6 +9,31 @@ const repoRoot = join(import.meta.dir, "../..");
 function flag(argv: readonly string[], name: string): string | undefined {
 	const index = argv.indexOf(name);
 	return index === -1 ? undefined : argv[index + 1];
+}
+
+/** Whether `path` is `folder` or lies inside it. */
+function within(folder: string, path: string): boolean {
+	const steps = relative(folder, path);
+	return steps !== ".." && !steps.startsWith(`..${sep}`) && !isAbsolute(steps);
+}
+
+/** `prepare` empties --out first, so refuse a folder that holds the checkout or its files. */
+function refuseUnsafeOutput(out: string) {
+	if (!existsSync(out)) return;
+	// The native call also restores the stored letter case, which Git paths depend on.
+	const root = realpathSync.native(repoRoot);
+	const target = realpathSync.native(out);
+	if (within(target, root)) {
+		throw new Error("release plan refused: --out must not contain the checkout");
+	}
+	if (!within(root, target)) return;
+	const tracked = execFileSync("git", ["ls-files", "--", `:(literal)${relative(root, target)}`], {
+		cwd: root,
+		encoding: "utf8",
+	});
+	if (tracked !== "" || within(join(root, ".git"), target)) {
+		throw new Error("release plan refused: --out must not hold files of the checkout");
+	}
 }
 
 const [command, ...argv] = process.argv.slice(2);
@@ -39,9 +64,7 @@ if (command === "add") {
 	console.log(JSON.stringify(loaded.document, null, 2));
 } else if (command === "prepare") {
 	const out = resolve(flag(argv, "--out") ?? join(repoRoot, "release-prep"));
-	if (out === repoRoot) {
-		throw new Error("release plan refused: --out must not be the checkout root");
-	}
+	refuseUnsafeOutput(out);
 	// Both manual workflows enter here, including when the maintainer's local
 	// preflight was skipped. Keep stdout reserved for the JSON release plan.
 	execFileSync(process.execPath, ["run", "verify:docs"], {
