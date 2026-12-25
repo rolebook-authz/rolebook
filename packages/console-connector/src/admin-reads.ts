@@ -17,12 +17,18 @@ import type { ResourceRef, RolebookPolicy } from "@rolebook/core";
 import type { ListGrantsRequest } from "@rolebook/sharing";
 import { bounded } from "./bound.js";
 import type { ResolvedOptions } from "./options.js";
-import { completeRoleSet } from "./role-set.js";
+import { completeRoleSet, roleKey } from "./role-set.js";
 
 /** The refusal a read command answers with; `commands.ts` maps it to a `CommandFailure`. */
 export class ReadRefusal extends Error {
 	constructor(
-		readonly code: "NOT_FOUND" | "INVALID_PARAMS" | "UNSUPPORTED_COMMAND" | "INTERNAL",
+		readonly code:
+			| "NOT_FOUND"
+			| "INVALID_PARAMS"
+			| "POLICY_INVALID"
+			| "UNSUPPORTED_COMMAND"
+			| "BUSY"
+			| "INTERNAL",
 		readonly details?: { readonly code: string },
 	) {
 		super(code);
@@ -422,6 +428,8 @@ export async function tenantRolesPreviewCommand(
 	const countUsage = customRoles?.usage;
 	if (!customRoles || typeof previewSet !== "function" || typeof countUsage !== "function")
 		throw new ReadRefusal("UNSUPPORTED_COMMAND");
+	if (new Set(params.roles.map(roleKey)).size !== params.roles.length)
+		throw new ReadRefusal("POLICY_INVALID", { code: "DUPLICATE_ROLE" });
 	const listed = await call(options, () => customRoles.list({ tenantId: params.tenantId }));
 	if (!listed.ok) throw new ReadRefusal("NOT_FOUND");
 	const preview = await call(options, () =>
@@ -431,6 +439,10 @@ export async function tenantRolesPreviewCommand(
 		}),
 	);
 	if (!preview.ok) throw new ReadRefusal("INVALID_PARAMS", { code: preview.code });
+	// `list` may answer from a short-lived cache while `preview` reads the store. A role defined in
+	// between is missing from the set and would be reported as removed.
+	if (preview.revision !== listed.revision || preview.generation !== listed.generation)
+		throw new ReadRefusal("BUSY");
 	// Every role whose holders gain or lose a permission, including one that stays available with
 	// changed rules; a status change that grants and withdraws nothing is not an impact.
 	const changed: RoleChange[] = preview.changes

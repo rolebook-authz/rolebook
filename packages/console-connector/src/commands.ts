@@ -1698,7 +1698,11 @@ async function adminRead(options: ResolvedOptions, frame: Command): Promise<unkn
 		}
 	} catch (error) {
 		if (error instanceof ReadRefusal)
-			throw new CommandFailure(error.code, error.code === "INTERNAL", error.details);
+			throw new CommandFailure(
+				error.code,
+				error.code === "INTERNAL" || error.code === "BUSY",
+				error.details,
+			);
 		if (error instanceof Error && error.name === "InvalidCursorError")
 			throw new CommandFailure("INVALID_PARAMS", false, { code: "CURSOR" });
 		if (error instanceof Error && error.name === "AccessibleListingError")

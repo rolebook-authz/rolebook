@@ -635,6 +635,67 @@ describe("console preview and inspection commands", () => {
 		});
 	});
 
+	test("tenantRoles.preview is refused as busy when the roles changed after they were listed", async () => {
+		const s = await start();
+		const real = s.harness.sharing;
+		const stale = await real.customRoles.list({ tenantId: TENANT });
+		if (!stale.ok) throw new Error(stale.code);
+		expect(
+			await real.customRoles.define({
+				tenantId: TENANT,
+				resourceType: "project",
+				name: "custom:late",
+				template: "editor",
+				rules: [{ effect: "allow", permission: "project:read" }],
+				expectedRevision: stale.revision,
+				actor: OWNER,
+			}),
+		).toMatchObject({ ok: true });
+		const fresh = await real.customRoles.list({ tenantId: TENANT });
+		if (!fresh.ok) throw new Error(fresh.code);
+		let listed: typeof fresh = stale;
+		await s.restart({
+			sharing: {
+				...real,
+				inspectionEnabled: real.inspectionEnabled ?? false,
+				customRoles: { ...real.customRoles, list: async () => listed },
+			},
+		});
+		const busy = { ok: false, error: { code: "BUSY", retryable: true } };
+		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles: [] });
+		expect(await s.result()).toMatchObject(busy);
+		listed = { ...fresh, generation: "another" };
+		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles: [] });
+		expect(await s.result()).toMatchObject(busy);
+		listed = fresh;
+		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles: [] });
+		expect(await s.result()).toMatchObject({ ok: true, result: { peopleLosing: 0, changes: [] } });
+	});
+
+	test("tenantRoles.preview refuses a role listed twice", async () => {
+		const s = await start();
+		const role = {
+			label: "custom:auditor",
+			resourceType: "project",
+			name: "Auditor",
+			template: "editor",
+			rules: [{ effect: "allow" as const, permission: "project:read" }],
+			revision: 1,
+			expectedRevision: 0,
+		};
+		await s.cloud.signAndSend("tenantRoles.preview", {
+			tenantId: TENANT,
+			roles: [
+				{ ...role, available: true },
+				{ ...role, available: false },
+			],
+		});
+		expect(await s.result()).toMatchObject({
+			ok: false,
+			error: { code: "POLICY_INVALID", details: { code: "DUPLICATE_ROLE" } },
+		});
+	});
+
 	test("forward pending invitations, governance pages, grants and role usage", async () => {
 		const s = await start({ overrides: { accessRead: true } });
 		const real = s.harness.sharing;
@@ -675,6 +736,7 @@ describe("console preview and inspection commands", () => {
 				inspectionEnabled: real.inspectionEnabled ?? false,
 				customRoles: {
 					...real.customRoles,
+					list: async () => ({ ok: true, revision: "1", generation: "g", roles: [] }),
 					preview: async () => ({
 						ok: true,
 						code: "PREVIEWED",

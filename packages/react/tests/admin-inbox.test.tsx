@@ -170,6 +170,22 @@ describe("ApprovalInbox after an action", () => {
 		expect(view.textContent).toContain("invoice:tenant-b");
 		expect(view.textContent).not.toContain("tenant-a");
 	});
+
+	test("a key per tenant starts fresh while an action still runs", async () => {
+		const answer = deferred<{ status: "APPROVED" }>();
+		const inbox = (tenant: string) => (
+			<ApprovalInbox key={tenant} governance={requestsOf(tenant, () => answer.promise)} />
+		);
+		const view = await render(inbox("tenant-a"));
+		await click(button(view, "Approve"));
+		expect(button(view, "Approve").getAttribute("aria-disabled")).toBe("true");
+		await rerender(inbox("tenant-b"));
+		expect(button(view, "Approve").getAttribute("aria-disabled")).toBe(null);
+		answer.resolve({ status: "APPROVED" });
+		await settle();
+		expect(status(view)).toBe("");
+		expect(view.textContent).toContain("project:tenant-b");
+	});
 });
 
 describe("ApprovalInbox tabs", () => {

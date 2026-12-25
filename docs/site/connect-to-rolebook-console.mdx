@@ -298,8 +298,9 @@ the environment, call
   [`customRoles.set`](/docs/sharing/api-policy#customroleadministration) call, so Sharing writes all of it
   or none of it: the complete result is every live role the console does not list, unchanged, and
   every role it lists as available; a role it lists as unavailable is left out, and Sharing removes
-  it. `tenantRoles.preview` reports the effect of that same complete result. Sharing validates that
-  whole result: every role gets the checks a single `define` makes, and the
+  it. `tenantRoles.preview` reports the effect of that same complete result. It refuses a role listed
+  twice in the same way, and answers `BUSY` (retryable) when the roles or the policy changed after
+  they were listed. Sharing validates that whole result: every role gets the checks a single `define` makes, and the
   per-tenant limits are counted on the result, so a set that removes one role and adds another at
   the limit applies. A role the console does not list is validated too: one that the active policy
   no longer admits refuses the set until the console lists it (available with a valid definition, or
