@@ -6,11 +6,14 @@ import { createHash } from "node:crypto";
 import {
 	appendFileSync,
 	existsSync,
+	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
 	statSync,
+	writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import {
 	apartPattern,
@@ -51,10 +54,14 @@ type TestTable = Record<
 	{
 		readonly seconds: number;
 		readonly testArgs?: readonly string[];
+		/** The directories of the package's coverage run, for parts `withRest`. */
+		readonly suite?: readonly string[];
 		readonly apart?: readonly {
 			readonly files: readonly string[];
 			readonly seconds: number;
 			readonly splitAt?: string;
+			readonly owns?: readonly string[];
+			readonly withRest?: boolean;
 		}[];
 	}
 >;
@@ -62,6 +69,8 @@ type TestPart = {
 	readonly id: string;
 	readonly package: string;
 	readonly files: readonly string[];
+	readonly owns: readonly string[];
+	readonly withRest: boolean;
 	readonly pattern?: string;
 	readonly weight: number;
 };
@@ -205,13 +214,44 @@ function refreshRoot(root: string): { refreshed: boolean; durationMs: number } {
 	return { refreshed: true, durationMs };
 }
 
-/** Runs a test part without coverage, which its package's own verify task still enforces. */
-function runTestPart(directory: string, part: TestPart, testArgs: readonly string[]): void {
+/** The package's bunfig, with `sources` left out of the coverage report. */
+function coverageConfig(directory: string, sources: readonly string[]): string {
+	const config = readFileSync(join(directory, "bunfig.toml"), "utf8");
+	const key = "coveragePathIgnorePatterns = [";
+	if (config.split(key).length !== 2)
+		throw new Error(`${directory}/bunfig.toml needs one "${key}".`);
+	const path = join(mkdtempSync(join(tmpdir(), "rolebook-coverage-")), "bunfig.toml");
+	const patterns = sources.map((file) => `${JSON.stringify(file)}, `).join("");
+	writeFileSync(
+		path,
+		config.replace(key, () => key + patterns),
+	);
+	return path;
+}
+
+/** The test that loads every source file, because Bun leaves a file that no test loads out. */
+const SOURCES_LOADED = "tests/sources-loaded.test.ts";
+
+/** Runs a test part. The source files it owns have to meet the package's coverage threshold here. */
+function runTestPart(directory: string, part: TestPart, table: TestTable): void {
+	const { testArgs = [], suite = [] } = table[part.package] ?? {};
+	const files = [...part.files, ...(part.owns.length > 0 ? [SOURCES_LOADED] : [])];
 	// Bun ignores a named file that does not exist and passes on the others.
-	const missing = part.files.filter((file) => !existsSync(join(directory, file)));
+	const missing = [...files, ...part.owns].filter((file) => !existsSync(join(directory, file)));
 	if (missing.length > 0) throw new Error(`${part.id} names missing files: ${missing.join(", ")}`);
-	const args = ["test", ...testArgs, ...part.files.map((file) => `./${file}`)];
+	const args = ["test", ...testArgs];
+	if (part.withRest) {
+		if (suite.length === 0) throw new Error(`${part.id} needs the suite directories.`);
+		args.push(...suite);
+		const others = apartPattern(table, part.package, part.files);
+		if (others) args.push(`--path-ignore-patterns=${others}`);
+	} else args.push(...files.map((file) => `./${file}`));
 	if (part.pattern !== undefined) args.push("--test-name-pattern", part.pattern);
+	if (part.owns.length > 0) {
+		const sources = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync(directory)];
+		const others = sources.filter((file) => !part.owns.includes(file));
+		args.push("--coverage", `--config=${coverageConfig(directory, others)}`);
+	}
 	run(process.execPath, args, directory);
 }
 
@@ -241,13 +281,18 @@ function execute(
 		return "passed";
 	}
 	if (task.part) {
-		runTestPart(join(root, task.directory), task.part, table[task.package]?.testArgs ?? []);
+		runTestPart(join(root, task.directory), task.part, table);
 		return "passed";
 	}
-	// Only a sharded run has the other files in a shard of their own. Always set the variable, so a
-	// value inherited from the environment cannot leave tests out.
-	run(process.execPath, ["run", "verify"], join(root, task.directory), {
+	// Only a sharded run has the other files, and the sources they own, in a shard of their own. Always
+	// set the variables, so a value inherited from the environment cannot leave anything out.
+	const directory = join(root, task.directory);
+	const owned = sharded
+		? (table[task.package]?.apart ?? []).flatMap((part) => part.owns ?? [])
+		: [];
+	run(process.execPath, ["run", "verify"], directory, {
 		ROLEBOOK_TESTS_APART: sharded ? apartPattern(table, task.package) : "",
+		ROLEBOOK_COVERAGE_CONFIG: owned.length > 0 ? coverageConfig(directory, owned) : "",
 	});
 	return "passed";
 }

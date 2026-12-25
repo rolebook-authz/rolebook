@@ -294,6 +294,11 @@ test("testParts puts every separate file in exactly one part, or in both halves 
 		apartPattern({ one: { apart: [{ files: ["tests/a.test.ts"] }] } }, "one"),
 		"tests/a.test.ts",
 	);
+	assert.equal(
+		apartPattern(table, "big", ["tests/a.test.ts"]),
+		"{tests/b.test.ts,tests/c.test.tsx}",
+		"a part with the rest of the suite leaves out only the files of the other parts",
+	);
 
 	const refuse = (apart, message) => assert.throws(() => testParts({ big: { apart } }), message);
 	refuse([{ files: [], seconds: 1 }], /without files/);
@@ -308,6 +313,11 @@ test("testParts puts every separate file in exactly one part, or in both halves 
 		/in two test parts/,
 	);
 	refuse([{ files: ["tests/a.test.ts"], seconds: 1, splitAt: "a|b" }], /not plain text/);
+	const owner = { files: ["tests/a.test.ts"], seconds: 1, owns: ["src/a.ts"] };
+	refuse([{ ...owner, owns: ["src/*.ts"] }], /not a plain source path/);
+	refuse([owner, { ...owner, files: ["tests/b.test.ts"] }], /two test parts that own src\/a\.ts/);
+	refuse([{ ...owner, splitAt: "first" }], /splits a test part that owns/);
+	refuse([{ ...owner, owns: [], withRest: true }], /owns no source file/);
 });
 
 function workflowJob(workflowText, jobId) {
@@ -421,8 +431,24 @@ test("committed CI workflow shards partition every discovered non-root workspace
 			config.apart.every(({ files }) => !files.includes(loader)),
 			`${name} must run ${loader} with coverage`,
 		);
-		for (const { files, seconds, splitAt } of config.apart) {
+		if (config.apart.some(({ owns }) => owns)) {
+			assert.match(
+				pkg.scripts["test:coverage"],
+				/ \$\{ROLEBOOK_COVERAGE_CONFIG:\+--config=\$ROLEBOOK_COVERAGE_CONFIG\}/,
+				`${name} must leave the sources its test parts own out of its coverage report`,
+			);
+			// Bun 1.4.3 does not apply another config's ignore patterns with parallel workers.
+			assert.ok(!config.parallel, `${name} cannot own sources in parts and run parallel workers`);
+		}
+		for (const { files, seconds, splitAt, owns = [], withRest } of config.apart) {
 			assert.ok(seconds > 0, `${name} test parts need their measured seconds`);
+			for (const file of owns)
+				assert.ok(existsSync(join(repoRoot, pkg.dir, file)), `${name} has no ${file}`);
+			if (withRest)
+				assert.ok(
+					pkg.scripts["test:coverage"].includes(`bun test ${config.suite.join(" ")} --coverage`),
+					`${name} suite must be the directories of its coverage run`,
+				);
 			for (const file of files) {
 				const text = readFileSync(join(repoRoot, pkg.dir, file), "utf8");
 				if (!splitAt) continue;

@@ -21,9 +21,11 @@ export function workspaceTestWeight(root, directory, seconds) {
  * Test files that run apart from their package's coverage run, one entry per shard item.
  *
  * `table` is `.github/ci/test-parts.json`. A package lists the files that leave its coverage run in
- * `apart`, so its threshold has to hold on the files that stay. For every source file in the report
- * that is stricter than the whole suite. Bun reports only the files a run loads, so each such package
- * has a `tests/sources-loaded.test.ts` that loads all of them.
+ * `apart`. Every source file has exactly one run in which it must meet the package's threshold: the
+ * part that `owns` it, or else the coverage run. That is stricter than the whole suite, because Bun
+ * applies a threshold to each source file. Bun reports only the files a run loads, so each such
+ * package has a `tests/sources-loaded.test.ts` that loads all of them.
+ * A part `withRest` also runs the files that are in no part, for sources that need both.
  * `splitAt` cuts one group in two by test name. The second half is the negation of the first, so
  * every test is in exactly one of them.
  */
@@ -31,7 +33,8 @@ export function testParts(table) {
 	const parts = [];
 	for (const [name, { apart = [] }] of Object.entries(table)) {
 		const seen = new Set();
-		for (const { files, seconds, splitAt } of apart) {
+		const owned = new Set();
+		for (const { files, seconds, splitAt, owns = [], withRest = false } of apart) {
 			if (!Array.isArray(files) || files.length === 0)
 				throw new Error(`${name} has a test part without files.`);
 			for (const file of files) {
@@ -40,6 +43,16 @@ export function testParts(table) {
 				if (seen.has(file)) throw new Error(`${name} lists ${file} in two test parts.`);
 				seen.add(file);
 			}
+			for (const file of owns) {
+				if (!/^src\/[\w./-]+\.tsx?$/.test(file))
+					throw new Error(`${name} test part owns ${file}, which is not a plain source path.`);
+				if (owned.has(file)) throw new Error(`${name} has two test parts that own ${file}.`);
+				owned.add(file);
+			}
+			if (splitAt !== undefined && owns.length > 0)
+				throw new Error(`${name} splits a test part that owns source files.`);
+			if (withRest && owns.length === 0)
+				throw new Error(`${name} repeats the other tests in a part that owns no source file.`);
 			if (splitAt !== undefined && !/^[\w ]+$/.test(splitAt))
 				throw new Error(`${name} splits at ${JSON.stringify(splitAt)}, which is not plain text.`);
 			const patterns = splitAt === undefined ? [undefined] : [`^${splitAt}`, `^(?!${splitAt})`];
@@ -48,6 +61,8 @@ export function testParts(table) {
 					id: `${name}:tests-${parts.filter((part) => part.package === name).length + 1}`,
 					package: name,
 					files,
+					owns,
+					withRest,
 					pattern,
 					weight: seconds / patterns.length,
 				});
@@ -56,9 +71,14 @@ export function testParts(table) {
 	return parts;
 }
 
-/** The glob of a package's files that run in its test parts, for `--path-ignore-patterns`. */
-export function apartPattern(table, name) {
-	const files = (table[name]?.apart ?? []).flatMap((part) => part.files);
+/**
+ * The glob of a package's files that run in its test parts, except those in `own`, for
+ * `--path-ignore-patterns`.
+ */
+export function apartPattern(table, name, own = []) {
+	const files = (table[name]?.apart ?? [])
+		.flatMap((part) => part.files)
+		.filter((file) => !own.includes(file));
 	return files.length > 1 ? `{${files.join(",")}}` : (files[0] ?? "");
 }
 
