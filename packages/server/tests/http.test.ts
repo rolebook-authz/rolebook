@@ -30,6 +30,8 @@ test("unknown paths are 404 and the wrong method is 405", async () => {
 		"/api/sharing/sharing.authorize",
 		"/api/sharing/v1/sharing.authorize/",
 		"/other/v1/sharing.authorize",
+		"/api/sharing/v2/sharing.authorize",
+		"/api/sharing/v1/Sharing.authorize",
 	]) {
 		const response = await raw(handler, `http://app.test${path}`, {
 			method: "POST",
