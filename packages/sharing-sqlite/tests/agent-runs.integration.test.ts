@@ -458,6 +458,32 @@ describe.each(["libsql", "worker"] as const)("SQLite agent runs on %s", (driver)
 	const database = new Database(path);
 	const fixture = fixtureOf(app, database);
 	const { errors, document, bind } = fixture;
+	/**
+	 * Takes the write lock on another connection of the driver's own SQLite library. On Linux, two
+	 * libraries in one process do not see each other's locks, so `database` cannot block libSQL.
+	 */
+	const holdWriteLock = async (): Promise<() => Promise<void>> => {
+		if (driver === "worker") {
+			database.exec("BEGIN IMMEDIATE");
+			return async () => {
+				database.exec("ROLLBACK");
+			};
+		}
+		const client = createClient({ url: `file:${path}` });
+		try {
+			const transaction = await client.transaction("write");
+			return async () => {
+				try {
+					await transaction.rollback();
+				} finally {
+					client.close();
+				}
+			};
+		} catch (error) {
+			client.close();
+			throw error;
+		}
+	};
 	beforeAll(async () => {
 		await migrate(path);
 		if (driver === "libsql") {
@@ -477,13 +503,13 @@ describe.each(["libsql", "worker"] as const)("SQLite agent runs on %s", (driver)
 	test("an update that meets another writer makes one attempt, and a retry commits", async () => {
 		const doc = await document();
 		const { run } = await bind(doc);
-		database.exec("BEGIN IMMEDIATE");
+		const rollback = await holdWriteLock();
 		let lost: Awaited<ReturnType<typeof run.update>>;
 		begins = 0;
 		try {
 			lost = await run.update("turn-1", doc.update());
 		} finally {
-			database.exec("ROLLBACK");
+			await rollback();
 		}
 		expect(begins).toBe(1);
 		// Compared by value: `toMatchObject` with an asymmetric matcher overwrites the handle.
