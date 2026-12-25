@@ -496,6 +496,23 @@ async function refusesTextDates({ adapter, exec }: Fixture): Promise<void> {
 				occurredAt: occurredAt as Date,
 			}),
 		).rejects.toThrow(new RangeError("Expected a valid Date"));
+	await expect(
+		adapter.withLifecycleTransaction((transaction) =>
+			adapter.resourceDeletedInTransaction(transaction, {
+				tenantId: "A",
+				// A key that names nothing: the date is refused before the store looks.
+				resourceId: "absent",
+				expectedResourceVersion: "v1",
+				expectedSharingRevision: "0",
+				actor: owner,
+				requiredEligibleSubjects: [owner],
+				idempotencyKey: "delete",
+				idempotencyFingerprint: "delete",
+				occurredAt: "2026-01-01T00:00:01.000500Z" as never,
+				deleteResource: async () => "applied",
+			}),
+		),
+	).rejects.toThrow(new RangeError("Expected a valid Date"));
 }
 
 const cases = [

@@ -921,6 +921,7 @@ export async function applyMutation(
 	requireBoundInvocation(context);
 	if (isGovernedExecutionKey(input.idempotencyKey) || isGovernedExecutionKey(input.audit.id))
 		return { status: "not_found" };
+	assertMutationDates(input);
 	const { options } = context;
 	// No row can have a key its column type rejects; never send PostgreSQL a raw cast error. On
 	// storage claimed as inheriting the tenant is classified first, as for any other key.
@@ -928,7 +929,6 @@ export async function applyMutation(
 		await classifyBeforeClosedKey(context, input.tenantId);
 		return { status: "not_found" };
 	}
-	assertMutationDates(input);
 	const write = async (transaction: ParameterizedSqlExecutor, hooked?: HookedTransaction) => {
 		await lockPostgresGraphMembership(context, transaction);
 		if (options.beforeMutationSnapshot) {
