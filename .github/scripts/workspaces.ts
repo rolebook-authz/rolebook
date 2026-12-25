@@ -13,13 +13,14 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import {
 	apartPattern,
 	compareTrees,
 	parseShardSpec,
 	planTasks,
+	runBuilds,
 	shardPackages,
 	testParts,
 	workspaceTestWeight,
@@ -297,6 +298,27 @@ function execute(
 	return "passed";
 }
 
+/** Runs one package build and prints its output in one piece, so parallel builds do not mix lines. */
+async function build(root: string, task: Task): Promise<void> {
+	const child = Bun.spawn([process.execPath, "run", "build"], {
+		cwd: join(root, task.directory),
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [exitCode, stdout, stderr] = await Promise.all([
+		child.exited,
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+	]);
+	const output = `workspace build ${task.package}\n${stdout}${stderr}`.trimEnd();
+	// The caller prints the error last, so the output of the other builds does not bury it.
+	if (exitCode !== 0) {
+		throw new Error(`${output}\n${task.package} build failed with exit code ${exitCode}`);
+	}
+	note(output);
+}
+
 function postgresWorkspaceDirectories(policyPath = defaultAffectedPolicyPath): Set<string> {
 	const policy = JSON.parse(readFileSync(policyPath, "utf8")) as {
 		groups?: { postgres?: { components?: readonly string[] } };
@@ -457,6 +479,25 @@ if (import.meta.main) {
 				summary,
 				"### Workspace timings\n\n| Workspace task | Result | Duration |\n| --- | --- | ---: |\n",
 			);
+		}
+		if (command === "build") {
+			// More than four builds at once gain little, and several checkouts may build on one machine.
+			const built = await runBuilds(
+				tasks,
+				Math.min(4, availableParallelism()),
+				async (task: Task) => {
+					if (task.task === "fresh") execute(root, task, table, sharded);
+					else await build(root, task);
+				},
+			);
+			const error = built.failure?.message;
+			if (json)
+				console.log(JSON.stringify({ schemaVersion: 1, plan, results: built.results, error }));
+			if (built.failure) {
+				console.error(`workspace task failed: ${built.failure.id}\n${error}`);
+				process.exit(1);
+			}
+			process.exit(0);
 		}
 		for (const task of tasks) {
 			const started = performance.now();

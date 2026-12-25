@@ -20,6 +20,7 @@ import {
 	compareTrees,
 	parseShardSpec,
 	planTasks,
+	runBuilds,
 	shardPackages,
 	testParts,
 	workspaceTestWeight,
@@ -918,4 +919,60 @@ test("committed Verify package aggregator script fails closed on missing, incons
 			assert.equal(res.status === 0, passes, `full=${base.FULL} ${flag}='${selected}' ${result}`);
 		}
 	}
+});
+
+const buildTasks = [
+	{ id: "root:build", task: "build", dependsOn: [] },
+	{ id: "alone:build", task: "build", dependsOn: [] },
+	{ id: "root:fresh", task: "fresh", dependsOn: ["root:build"] },
+	{ id: "a:build", task: "build", dependsOn: ["root:fresh"] },
+	{ id: "b:build", task: "build", dependsOn: ["root:fresh"] },
+	{ id: "c:build", task: "build", dependsOn: ["root:fresh"] },
+	{ id: "d:build", task: "build", dependsOn: ["a:build", "b:build"] },
+];
+
+test("builds overlap up to the limit, after the builds they depend on", async () => {
+	const running = new Set();
+	const done = new Set();
+	let most = 0;
+	const { results, failure } = await runBuilds(buildTasks, 2, async (task) => {
+		for (const id of task.dependsOn) assert.ok(done.has(id), `${task.id} started before ${id}`);
+		if (task.task === "fresh") assert.equal(running.size, 0, "fresh runs alone");
+		assert.ok(!running.has("root:fresh"), `${task.id} ran beside fresh`);
+		running.add(task.id);
+		most = Math.max(most, running.size);
+		await new Promise((done) => setTimeout(done, 5));
+		running.delete(task.id);
+		done.add(task.id);
+	});
+	assert.equal(failure, undefined);
+	assert.equal(most, 2);
+	assert.deepEqual(results.map(({ id }) => id).sort(), buildTasks.map(({ id }) => id).sort());
+});
+
+test("a failed build waits for the running builds and starts no more", async () => {
+	const independent = ["a:build", "b:build", "c:build"].map((id) => ({
+		id,
+		task: "build",
+		dependsOn: [],
+	}));
+	const ended = [];
+	const { results, failure } = await runBuilds(independent, 2, async (task) => {
+		if (task.id === "a:build") throw new Error("a does not compile");
+		await new Promise((done) => setTimeout(done, 5));
+		ended.push(task.id);
+	});
+	assert.deepEqual(failure, { id: "a:build", message: "a does not compile" });
+	assert.deepEqual(ended, ["b:build"]);
+	assert.deepEqual(
+		results.map(({ id, status }) => [id, status]),
+		[
+			["a:build", "failed"],
+			["b:build", "ok"],
+		],
+	);
+	await assert.rejects(
+		runBuilds([{ id: "x:build", task: "build", dependsOn: ["y:build"] }], 2, async () => {}),
+		/wait for tasks that never run: x:build/,
+	);
 });
