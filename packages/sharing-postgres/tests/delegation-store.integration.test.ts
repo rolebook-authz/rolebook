@@ -705,6 +705,29 @@ suite("delegated authority store PostgreSQL", () => {
 	});
 
 	describe("I-1 and I-6: explicit schema migrations and adapter factory opt-in", () => {
+		test("a receipt index with NULLS NOT DISTINCT is refused where the server has it", async () => {
+			const version = await executor.query(
+				"SELECT current_setting('server_version_num')::int AS v",
+			);
+			if (Number(version.rows[0]?.v) < 150_000) return;
+			const steps = createPostgresDelegationMigrations({ tablePrefix: prefix, schema });
+			const recreate = async (option: string) => {
+				await executor.query(`DROP INDEX ${schema}.${t.outcomeReceiptIndex}`);
+				await executor.query(
+					`CREATE UNIQUE INDEX ${t.outcomeReceiptIndex} ON ${schema}.${t.outcome} (lookup_key) ${option} WHERE kind = 'receipt'`,
+				);
+			};
+			await recreate("NULLS NOT DISTINCT");
+			try {
+				await expect(applyPostgresMigrations(executor, steps, { attempts: 1 })).rejects.toThrow(
+					PostgresMigrationError,
+				);
+			} finally {
+				await recreate("");
+			}
+			await applyPostgresMigrations(executor, steps, { attempts: 1 });
+		});
+
 		test("migrations qualify every statement with the explicit schema and work regardless of search_path", async () => {
 			const steps = createPostgresDelegationMigrations({ tablePrefix: prefix, schema });
 			expect(steps).toHaveLength(1);
@@ -768,6 +791,8 @@ describe("delegated authority PostgreSQL configuration and migrations (unit)", (
 			createPostgresDelegationMigrations({ tablePrefix: "dg", schema: "a.b" }),
 		).toThrow();
 		const steps = createPostgresDelegationMigrations({ tablePrefix: "dg", schema: "app" });
+		// PostgreSQL 13 and 14 have no such column, so a direct read fails there.
+		expect(steps[0]?.sql).not.toContain("i.indnullsnotdistinct");
 		expect(steps).toHaveLength(1);
 		expect(steps[0]?.name).toBe("delegated-authority:app:dg:v1");
 		const sql = steps[0]?.sql ?? "";

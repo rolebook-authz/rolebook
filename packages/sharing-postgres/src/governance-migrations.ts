@@ -22,8 +22,8 @@ import type { ParameterizedSqlExecutor } from "./sql.js";
 
 /** PostgreSQL identifiers are at most 63 bytes. */
 const SCHEMA_IDENTIFIER = /^[a-z][a-z0-9_]{0,62}$/;
-/** The longest derived name adds 31 characters (`_governance_outcome_one_receipt`). */
-const PREFIX_IDENTIFIER = /^[a-z][a-z0-9_]{0,31}$/;
+/** The longest derived name adds 33 characters (`_governance_request_execution_key`). */
+const PREFIX_IDENTIFIER = /^[a-z][a-z0-9_]{0,29}$/;
 
 export const POSTGRES_GOVERNANCE_REQUEST_STATES = Object.freeze([
 	"open",
@@ -67,7 +67,9 @@ export interface PostgresGovernanceTableNames {
 
 export function postgresGovernanceTableNames(tablePrefix: string): PostgresGovernanceTableNames {
 	if (!PREFIX_IDENTIFIER.test(tablePrefix))
-		throw new TypeError("governance store: table prefix must be a lowercase identifier");
+		throw new TypeError(
+			"governance store: table prefix must be a lowercase identifier of at most 30 characters",
+		);
 	return Object.freeze({
 		request: `${tablePrefix}_governance_request`,
 		approval: `${tablePrefix}_governance_approval`,
