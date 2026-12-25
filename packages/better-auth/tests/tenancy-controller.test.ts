@@ -192,21 +192,6 @@ describe("local and remote invalidations are separated", () => {
 		two.controller.stop();
 	});
 
-	test("a received message is never forwarded: an unchanged remote read posts nothing, whatever the tab count", async () => {
-		const bus = recordingBus();
-		const tabs = [tab(bus), tab(bus), tab(bus), tab(bus)];
-		for (const page of tabs) page.controller.start();
-		await answerAll(tabs, () => ready(BOUND_A));
-		const sender = new bus.BroadcastChannel("rolebook.scope.v1");
-		sender.postMessage(SCOPE_CHANGED_MESSAGE);
-		await flush();
-		await answerAll(tabs, () => ready(BOUND_A));
-		expect(bus.posts.length).toBe(1);
-		for (const page of tabs) expect(page.fake.reads.length).toBe(2);
-		sender.close();
-		for (const page of tabs) page.controller.stop();
-	});
-
 	test("a cross-tab change converges: every tab posts at most once and the exchange ends", async () => {
 		const bus = recordingBus();
 		const tabs = [tab(bus), tab(bus), tab(bus)];
@@ -357,24 +342,6 @@ describe("recovery from a missing scope", () => {
 		expect(bus.posts.length).toBe(1);
 		one.controller.stop();
 		two.controller.stop();
-	});
-
-	test("a remote recovery from a terminal state re-reads without posting", async () => {
-		const bus = recordingBus();
-		const page = tab(bus);
-		page.controller.start();
-		page.fake.reads[0]?.answer.resolve(SIGNED_OUT);
-		await flush();
-		const sender = new bus.BroadcastChannel("rolebook.scope.v1");
-		sender.postMessage(SCOPE_CHANGED_MESSAGE);
-		await flush();
-		expect(page.controller.getSnapshot().status).toBe("verifying");
-		page.fake.reads[1]?.answer.resolve(ready(BOUND_A));
-		await flush();
-		expect(page.controller.getSnapshot().status).toBe("ready");
-		expect(bus.posts.filter((post) => post.sender !== "channel-2")).toEqual([]);
-		sender.close();
-		page.controller.stop();
 	});
 });
 

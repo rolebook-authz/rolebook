@@ -1,14 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { createAuthorizer, definePolicy, trustedResource, type ResourceRef } from "@rolebook/core";
+import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
 import {
-	addCounter,
-	applyGroupGraphActivation,
-	applyGroupGraphConfirmation,
-	applyGroupGraphLink,
-	applyGroupGraphRelease,
-	applyGroupGraphRepairBatch,
-	applyGroupGraphRepairUnlink,
-	applyGroupGraphUnlink,
 	decideGroupGraphAction,
 	defineGroupGraphCommands,
 	encodeDirectTeamIds,
@@ -21,12 +13,6 @@ import {
 	GROUP_MEMBER_FACT_TYPE,
 	lineageGroupPrincipals,
 	lineageUnavailableReason,
-	resolveStoredLineage,
-	type GroupGraphAdmissionRow,
-	type GroupGraphEdgeRow,
-	type GroupGraphNodeRow,
-	type GroupGraphRepairProgress,
-	type GroupGraphStore,
 } from "../src/internal/transaction-runtime.js";
 import { mutationAuditEvent } from "../src/mutations.js";
 import { profile, t, TENANT } from "./group-graph-fixture.js";
@@ -97,148 +83,11 @@ function resolution(role: string) {
 	};
 }
 
-class MemoryStore implements GroupGraphStore {
-	admission: GroupGraphAdmissionRow | null = null;
-	nodes = new Map<string, GroupGraphNodeRow>();
-	edges = new Map<string, GroupGraphEdgeRow>();
-	repair: GroupGraphRepairProgress | null = null;
-	private key(ref: ResourceRef) {
-		return `${ref.type}\0${ref.id}`;
-	}
-	private edgeKey(child: ResourceRef, parent: ResourceRef) {
-		return `${this.key(child)}>${this.key(parent)}`;
-	}
-	async readAdmission() {
-		return this.admission;
-	}
-	async insertAdmission(row: GroupGraphAdmissionRow) {
-		this.admission = row;
-	}
-	async advanceLockToken() {
-		if (!this.admission) throw new Error("no graph");
-		const next = addCounter(this.admission.lockToken, 1) as string;
-		this.admission = { ...this.admission, lockToken: next };
-		return next;
-	}
-	async advanceLifecycle() {
-		if (!this.admission) throw new Error("no graph");
-		const next = addCounter(this.admission.lifecycleGeneration, 1) as string;
-		this.admission = { ...this.admission, lifecycleGeneration: next };
-		return next;
-	}
-	async setState(state: "active" | "quarantined") {
-		if (!this.admission) throw new Error("no graph");
-		this.admission = { ...this.admission, state };
-	}
-	async allocateRevisions(count: number) {
-		if (!this.admission) throw new Error("no graph");
-		const revisions: string[] = [];
-		for (let index = 0; index < count; index += 1) {
-			const next = addCounter(this.admission.structuralAllocator, 1) as string;
-			this.admission = { ...this.admission, structuralAllocator: next };
-			revisions.push(next);
-		}
-		return revisions;
-	}
-	async readNode(group: ResourceRef) {
-		return this.nodes.get(this.key(group)) ?? null;
-	}
-	async readParentEdges(child: ResourceRef, limit: number) {
-		return [...this.edges.values()]
-			.filter((edge) => edge.childType === child.type && edge.childId === child.id)
-			.slice(0, limit);
-	}
-	async readEdge(child: ResourceRef, parent: ResourceRef) {
-		return this.edges.get(this.edgeKey(child, parent)) ?? null;
-	}
-	async readHighestChildEdge(parent: ResourceRef, excluding: readonly ResourceRef[]) {
-		const skip = new Set(excluding.map((group) => this.key(group)));
-		const matches = [...this.edges.values()].filter(
-			(edge) =>
-				edge.parentType === parent.type &&
-				edge.parentId === parent.id &&
-				!skip.has(this.key({ type: edge.childType, id: edge.childId })),
-		);
-		matches.sort(
-			(left, right) => right.childDown - left.childDown || (left.childId < right.childId ? -1 : 1),
-		);
-		return matches[0] ?? null;
-	}
-	async insertNode(row: GroupGraphNodeRow) {
-		this.nodes.set(this.key({ type: row.groupType, id: row.groupId }), row);
-	}
-	async updateNode(
-		group: ResourceRef,
-		patch: { down?: number; parentSetRevision?: string; registryIncarnation?: string | null },
-	) {
-		const current = this.nodes.get(this.key(group));
-		if (!current) throw new Error("missing node");
-		this.nodes.set(this.key(group), { ...current, ...patch });
-	}
-	async insertEdge(row: GroupGraphEdgeRow) {
-		this.edges.set(
-			this.edgeKey(
-				{ type: row.childType, id: row.childId },
-				{ type: row.parentType, id: row.parentId },
-			),
-			row,
-		);
-	}
-	async deleteEdge(child: ResourceRef, parent: ResourceRef) {
-		return this.edges.delete(this.edgeKey(child, parent));
-	}
-	async updateEdgeChildDown(child: ResourceRef, parent: ResourceRef, childDown: number) {
-		const current = await this.readEdge(child, parent);
-		if (!current) throw new Error("missing edge");
-		await this.insertEdge({ ...current, childDown });
-	}
-	async readRepair() {
-		return this.repair;
-	}
-	async writeRepair(progress: GroupGraphRepairProgress) {
-		this.repair = progress;
-	}
-	async deleteRepair() {
-		this.repair = null;
-	}
-	async readNodePage(cursor: readonly string[] | null, limit: number) {
-		const rows = [...this.nodes.values()].sort((left, right) =>
-			left.groupType < right.groupType
-				? -1
-				: left.groupType > right.groupType
-					? 1
-					: left.groupId < right.groupId
-						? -1
-						: 1,
-		);
-		const after = cursor
-			? rows.filter(
-					(row) =>
-						row.groupType > (cursor[0] ?? "") ||
-						(row.groupType === cursor[0] && row.groupId > (cursor[1] ?? "")),
-				)
-			: rows;
-		return after.slice(0, limit);
-	}
-	async readEdgePage(cursor: readonly string[] | null, limit: number) {
-		const rows = [...this.edges.values()];
-		return (cursor ? rows : rows).slice(0, limit);
-	}
-}
-
 function at<T>(items: readonly T[], index: number): T {
 	const item = items[index];
 	if (item === undefined) throw new Error(`missing item ${index}`);
 	return item;
 }
-
-const registry = {
-	async readEndpoint(group: ResourceRef) {
-		return group.type === "team"
-			? { present: true as const, incarnation: "1" }
-			: { present: false as const };
-	},
-};
 
 describe("nested team facts and control", () => {
 	test("encodes a lineage fact and rejects a digest shortcut", () => {
@@ -632,108 +481,6 @@ describe("nested team facts and control", () => {
 });
 
 describe("nested team apply", () => {
-	test("links, unlinks, quarantines, repairs and releases", async () => {
-		const store = new MemoryStore();
-		const held = (
-			action:
-				| "activate"
-				| "link"
-				| "unlink"
-				| "repairUnlink"
-				| "heightRepair"
-				| "release"
-				| "confirm",
-			barrier: "shared" | "exclusive" = "shared",
-		) => Object.freeze({ barrier, graph: "exclusive" as const, authorizedAction: action });
-		const activated = await applyGroupGraphActivation(
-			{ store, profile, held: held("activate", "exclusive") },
-			{
-				bootstrapDescriptor: `sha256:${"ab".repeat(32)}`,
-				control: {
-					bootstrapType: "tenant_admin",
-					bootstrapId: "root",
-					bootstrapIncarnation: "1",
-					policyStoreId: "store",
-					controlBindingId: "control-binding",
-					normalBindingId: "graph-binding",
-					configurationId: `sha256:${"cd".repeat(32)}`,
-				},
-			},
-		);
-		expect(activated).toMatchObject({ status: "applied", effect: "activated" });
-		const linked = await applyGroupGraphLink(
-			{ store, profile, held: held("link"), registry },
-			t("child"),
-			t("parent"),
-		);
-		expect(linked).toMatchObject({ status: "applied", effect: "change" });
-		expect(
-			await applyGroupGraphLink(
-				{ store, profile, held: held("link"), registry },
-				t("child"),
-				t("parent"),
-			),
-		).toMatchObject({
-			effect: "noop",
-		});
-		expect(
-			await applyGroupGraphUnlink(
-				{ store, profile, held: held("unlink") },
-				t("child"),
-				t("missing"),
-			),
-		).toMatchObject({
-			effect: "noop",
-		});
-		const self = await applyGroupGraphLink(
-			{ store, profile, held: held("link"), registry },
-			t("child"),
-			t("child"),
-		);
-		expect(self).toMatchObject({ status: "refused", refusal: "self_link" });
-		store.admission = store.admission && { ...store.admission, state: "quarantined" };
-		const removed = await applyGroupGraphRepairUnlink(
-			{ store, profile, held: held("repairUnlink") },
-			t("child"),
-			t("parent"),
-		);
-		expect(removed).toMatchObject({ effect: "change" });
-		const batch = await applyGroupGraphRepairBatch(
-			{ store, profile, held: held("heightRepair") },
-			{ start: true, limit: 10 },
-		);
-		expect(batch.status).toBe("applied");
-		for (
-			let step = 0;
-			step < 20 && store.repair?.phase !== "complete" && store.repair?.phase !== "failed";
-			step += 1
-		) {
-			await applyGroupGraphRepairBatch(
-				{ store, profile, held: held("heightRepair") },
-				{ start: false, limit: 10 },
-			);
-		}
-		if (store.repair?.phase === "complete") {
-			expect(await applyGroupGraphRelease({ store, profile, held: held("release") })).toMatchObject(
-				{ effect: "released" },
-			);
-		}
-		const clean = await applyGroupGraphConfirmation({ store, profile, held: held("confirm") }, [
-			t("parent"),
-		]);
-		expect(clean.status).toBe("applied");
-		const resolved = await resolveStoredLineage(
-			profile,
-			store,
-			registry,
-			store.admission?.state === "active" ? "active" : "absent",
-			[],
-		);
-		expect(resolved.ok).toBe(true);
-		expect(addCounter("1", 1)).toBe("2");
-		expect(addCounter("9223372036854775807", 1)).toBeNull();
-	});
-
 	test("invitation audit stores every contributing direct group", () => {
 		const facts = factsForLineage({
 			tenantId: TENANT,

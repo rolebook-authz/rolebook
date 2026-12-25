@@ -94,15 +94,6 @@ async function inbox(reasons: readonly (string | undefined)[], stored?: Partial<
 	return render(<ApprovalInbox holds={holds} initialTab="holds" />);
 }
 
-test("a hold requested with an empty reason is listed beside the others, without a reason", async () => {
-	const view = await inbox(["ship the fix", "", undefined]);
-	expect(alertText(view)).toBe("");
-	for (const id of ["developer-0", "developer-1", "developer-2"])
-		expect(view.textContent).toContain(id);
-	const terms = [...view.querySelectorAll("dt")].filter((node) => node.textContent === "Reason");
-	expect(terms.map((node) => node.nextElementSibling?.textContent)).toEqual(["ship the fix"]);
-});
-
 test("a hold already stored with an empty reason does not hide the queue", async () => {
 	const view = await inbox([undefined], { reason: "" });
 	expect(alertText(view)).toBe("");

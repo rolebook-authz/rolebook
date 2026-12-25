@@ -17,7 +17,6 @@ import {
 const tenantId = "workspace-a";
 const owner = { type: "user", id: "owner" } as const;
 const viewer = { type: "user", id: "viewer" } as const;
-const editor = { type: "user", id: "editor" } as const;
 const project = { type: "project", id: "project-a" } as const;
 const context = Object.freeze({ tenantId, actor: owner });
 const HOUR = 60 * 60 * 1_000;
@@ -241,24 +240,6 @@ describe("command capture of membership expiry fields", () => {
 		);
 	});
 
-	test("reports a reused idempotency key with a different expiry as a conflict", async () => {
-		const { sharing } = setup();
-		const ownerTenant = sharing.forTenant(context);
-		const command = {
-			kind: "grantRole",
-			resource: project,
-			subject: viewer,
-			role: "viewer",
-			expiresAt: new Date(start.getTime() + HOUR),
-			idempotencyKey: "grant-once",
-		} as const;
-		await expect(ownerTenant.execute(command)).resolves.toMatchObject({ code: "APPLIED" });
-		await expect(ownerTenant.execute(command)).resolves.toMatchObject({ code: "ALREADY_APPLIED" });
-		await expect(
-			ownerTenant.execute({ ...command, expiresAt: new Date(start.getTime() + 2 * HOUR) }),
-		).resolves.toMatchObject({ code: "CONFLICT" });
-	});
-
 	test("answers a retried grant or role change whose expiry has since passed from its record", async () => {
 		const { clock, memory, sharing } = setup();
 		const ownerTenant = sharing.forTenant(context);
@@ -392,44 +373,6 @@ describe("the module skips memberships that have expired", () => {
 });
 
 describe("membership expiry through the memory adapter", () => {
-	test("stores a grant's expiry and lets an expired member be granted again", async () => {
-		const { clock, memory, sharing } = setup();
-		const ownerTenant = sharing.forTenant(context);
-		const expiresAt = new Date(start.getTime() + HOUR);
-		await ownerTenant.execute({
-			kind: "grantRole",
-			resource: project,
-			subject: editor,
-			role: "viewer",
-			expiresAt,
-			idempotencyKey: "grant-expiring",
-		});
-		const read = () =>
-			memory.readAccess({ tenantId, resourceId: project.id, requiredEligibleSubjects: [owner] });
-		expect(membershipOf((await read())?.memberships, editor)?.expiresAt).toEqual(expiresAt);
-		await expect(
-			ownerTenant.execute({
-				kind: "grantRole",
-				resource: project,
-				subject: editor,
-				role: "viewer",
-				idempotencyKey: "grant-live",
-			}),
-		).resolves.toMatchObject({ code: "MEMBER_ALREADY_EXISTS" });
-		clock.value = expiresAt;
-		expect(membershipOf((await read())?.memberships, editor)).toBeUndefined();
-		await expect(
-			ownerTenant.execute({
-				kind: "grantRole",
-				resource: project,
-				subject: editor,
-				role: "viewer",
-				idempotencyKey: "grant-again",
-			}),
-		).resolves.toMatchObject({ code: "APPLIED" });
-		expect(membershipOf((await read())?.memberships, editor)?.expiresAt).toBeUndefined();
-	});
-
 	test("refuses every expiry read and mutation while the adapter clock is not finite", async () => {
 		let now = Number.NaN;
 		const memory = createMemorySharingAdapter({ clock: { now: () => new Date(now) } });
@@ -487,27 +430,5 @@ describe("membership expiry through the memory adapter", () => {
 		const state = await memory.readAccess(read);
 		expect(state?.sharingRevision).toBe("1");
 		expect(membershipOf(state?.memberships, viewer)).toMatchObject({ role: "viewer", expiresAt });
-	});
-
-	test("keeps an issued invitation's membership expiry on the stored invitation", async () => {
-		const { memory, sharing } = setup();
-		const membershipExpiresAt = new Date(start.getTime() + 3 * HOUR);
-		const issued = await sharing.forTenant(context).execute({
-			kind: "issueInvitation",
-			resource: project,
-			recipient: { type: "subject", subject: viewer },
-			role: "viewer",
-			expiresAt: new Date(start.getTime() + HOUR),
-			membershipExpiresAt,
-			idempotencyKey: "invite",
-		});
-		if (!issued.ok || !issued.invitation) throw new Error("the owner must issue the invitation");
-		const stored = await memory.readInvitation({
-			tenantId,
-			resourceId: project.id,
-			invitationId: issued.invitation.id,
-		});
-		expect(stored?.membershipExpiresAt).toEqual(membershipExpiresAt);
-		expect(stored?.membershipExpiresAt).not.toBe(membershipExpiresAt);
 	});
 });

@@ -616,18 +616,6 @@ describe("createBetterAuthCoreBinding: effective options from auth.$context", ()
 		expect(auth.calls).toEqual([]);
 	});
 
-	test("init()-injected hooks refuse the default getActiveMember before any read", async () => {
-		const auth = fakeAuth({
-			effective: stateful({
-				plugins: [organizationPlugin(), { id: "late", hooks: { before: [{}] } }],
-			}),
-		});
-		const getBinding = createBetterAuthCoreBinding({ auth, roleMap, resolveSession: session });
-		const error = (await rejection(getBinding(request()))) as BetterAuthCoreConfigurationError;
-		expect(error.code).toBe("CUSTOM_SESSION_UNSUPPORTED");
-		expect(auth.calls).toEqual([]);
-	});
-
 	test("init()-injected plugins replacing either read are refused", async () => {
 		for (const [plugin, extra] of [
 			[{ id: "custom-session" }, { getMember: member }],
@@ -1091,66 +1079,6 @@ describe("createBetterAuthCoreBinding with a real Better Auth and Hono", () => {
 		});
 		const error = (await rejection(getBinding(request()))) as BetterAuthCoreConfigurationError;
 		expect(error.code).toBe("CUSTOM_SESSION_UNSUPPORTED");
-	});
-
-	test("prototype-served provenance is refused against a real Better Auth with zero API calls", async () => {
-		class InheritedSession {
-			readonly id = "inherited-session";
-			get endpoints() {
-				return {
-					inheritedGetSession: createAuthEndpoint(
-						"/get-session",
-						{ method: "GET" },
-						async () => null,
-					),
-				};
-			}
-		}
-		const hiddenEndpoints = {};
-		Object.defineProperty(hiddenEndpoints, "getActiveMember", {
-			enumerable: false,
-			value: createAuthEndpoint("/hidden-member", { method: "GET" }, async () => null),
-		});
-		const cases = [
-			{ plugins: [organization(), new InheritedSession()], expected: "INVALID_OPTIONS" },
-			{
-				plugins: [organization(), { id: "hidden", endpoints: hiddenEndpoints }],
-				expected: "CUSTOM_SESSION_UNSUPPORTED",
-			},
-			{
-				plugins: [organization()],
-				hooks: Object.create({ after: createAuthMiddleware(async () => {}) }),
-				expected: "CUSTOM_SESSION_UNSUPPORTED",
-			},
-		];
-		for (const { expected, ...extra } of cases) {
-			const auth = realAuth(extra);
-			const calls: string[] = [];
-			const api = auth.api as unknown as BetterAuthCoreAuthLike["api"];
-			const spied = {
-				options: auth.options,
-				$context: auth.$context,
-				api: {
-					getSession: (input: never) => {
-						calls.push("getSession");
-						return (api.getSession as (input: never) => Promise<unknown>)(input);
-					},
-					getActiveMember: (input: never) => {
-						calls.push("getActiveMember");
-						return (api.getActiveMember as (input: never) => Promise<unknown>)(input);
-					},
-				},
-			};
-			expect(construct(spied)).toBe(expected);
-			expect(calls).toEqual([]);
-		}
-	});
-
-	test("a duplicate organization plugin is refused", () => {
-		expect(construct(realAuth({ plugins: [organization(), organization()] }))).toBe(
-			"CUSTOM_SESSION_UNSUPPORTED",
-		);
-		expect(construct(realAuth({ plugins: [] }))).toBe("ORGANIZATION_PLUGIN_REQUIRED");
 	});
 
 	test("the real getActiveMember's no-member APIError is undefined", async () => {

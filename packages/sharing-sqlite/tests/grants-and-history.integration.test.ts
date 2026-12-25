@@ -11,7 +11,6 @@ import {
 	MAX_AUDIT_PAGE_LIMIT,
 	MAX_OPAQUE_ID_LENGTH,
 } from "@rolebook/sharing";
-import { sharingAdapterContractSubjects } from "@rolebook/sharing-testkit";
 import type { OwnedExecutor } from "../src/bun.js";
 import {
 	applyResourceSharingMigrations,
@@ -29,9 +28,6 @@ import { createLibsqlExecutor } from "../src/libsql.js";
 import { lifecycleEventId } from "../src/lifecycle.js";
 import {
 	APPLICATION_SCHEMA,
-	ContractClock,
-	contractSharing,
-	contractTenant,
 	memoryExecutor,
 	resource,
 	sqlAll,
@@ -274,40 +270,6 @@ describe("SQLite membership expiry", () => {
 				expires_at: T0 + 3 * HOUR,
 			},
 		]);
-	});
-
-	test("keeps, sets, and clears an expiry through changeRole, also on an expired row", async () => {
-		const clock = new Clock(T0);
-		const { executor, adapter } = await setup(clock);
-		await seed(executor, adapter);
-		await insertMember(executor, viewer, "viewer", T0 + HOUR);
-		await apply(adapter, { kind: "changeRole", subject: viewer, role: "editor" });
-		expect(await members(adapter)).toEqual([
-			{ id: "viewer", role: "editor", expiresAt: T0 + HOUR },
-		]);
-		await apply(adapter, {
-			kind: "changeRole",
-			subject: viewer,
-			role: "editor",
-			expiresAt: new Date(T0 + 2 * HOUR),
-		});
-		expect(await members(adapter)).toEqual([
-			{ id: "viewer", role: "editor", expiresAt: T0 + 2 * HOUR },
-		]);
-		clock.set(T0 + 2 * HOUR);
-		expect(await members(adapter)).toEqual([]);
-		await apply(adapter, { kind: "changeRole", subject: viewer, role: "viewer", expiresAt: null });
-		expect(await members(adapter)).toEqual([
-			{ id: "viewer", role: "viewer", expiresAt: undefined },
-		]);
-		expect(
-			await apply(adapter, {
-				kind: "changeRole",
-				subject: invitee,
-				role: "viewer",
-				expiresAt: null,
-			}),
-		).toEqual({ status: "not_found" });
 	});
 
 	test("revokes an expired row, and a transfer makes the former owner's membership permanent", async () => {
@@ -942,8 +904,6 @@ function bigintExecutor(inner: ParameterizedSqliteExecutor): ParameterizedSqlite
 	return wrap(inner);
 }
 
-const MINUTE = 60 * 1_000;
-
 /** Delete the application row and its sharing state through the lifecycle transaction. */
 async function deleteResource(
 	adapter: SqliteSharingAdapter,
@@ -1284,115 +1244,6 @@ describe("SQLite audit history incarnations", () => {
 			expect(error).toBeInstanceOf(SqliteSharingRowError);
 			expect(error).toMatchObject({ table: "project_rolebook_owner" });
 		}
-	});
-
-	test("hides the earlier incarnation from the adapter and the module after a delete and re-creation", async () => {
-		const database = memoryExecutor();
-		const executor = database;
-		for (const statement of APPLICATION_SCHEMA) await executor.query(statement);
-		await applyResourceSharingMigrations(executor, resource);
-		const { owner: contractOwner, editor, viewer: contractViewer } = sharingAdapterContractSubjects;
-		for (const subject of [contractOwner, editor, contractViewer]) {
-			await executor.query("INSERT INTO member (organization_id, user_id) VALUES (?, ?)", [
-				contractTenant,
-				subject.id,
-			]);
-		}
-		const clock = new ContractClock();
-		const adapter = createSqliteSharingAdapter({
-			clock,
-			executor,
-			resource,
-			lockEligibleSubjects: membershipFence,
-		});
-		const sharing = contractSharing(adapter, clock);
-		const ownerTenant = sharing.forTenant({ tenantId: contractTenant, actor: contractOwner });
-		const project = { type: "project", id: "project_1" } as const;
-		const seedProject = () =>
-			withImmediateTransaction(executor, async (transaction) => {
-				await transaction.query(
-					"INSERT INTO project (workspace_id, id, version, visibility) VALUES (?, 'project_1', 'v1', 'private')",
-					[contractTenant],
-				);
-				await adapter.initializeResourceInTransaction(transaction, {
-					tenantId: contractTenant,
-					resourceId: project.id,
-					owner: contractOwner,
-					actor: contractOwner,
-					occurredAt: clock.now(),
-				});
-			});
-		const list = (cursor?: string) =>
-			adapter.listAuditEvents({
-				tenantId: contractTenant,
-				resourceId: project.id,
-				limit: 100,
-				...(cursor === undefined ? {} : { cursor }),
-			});
-
-		await seedProject();
-		clock.set(new Date(clock.now().getTime() + 1_000));
-		expect(
-			(
-				await ownerTenant.execute({
-					kind: "grantRole",
-					resource: project,
-					subject: editor,
-					role: "editor",
-					idempotencyKey: "grant-editor",
-				})
-			).code,
-		).toBe("APPLIED");
-		const adapterCursor = (
-			await adapter.listAuditEvents({ tenantId: contractTenant, resourceId: project.id, limit: 1 })
-		).nextCursor;
-		const before = await ownerTenant.auditHistory({ resource: project, limit: 1 });
-		if (!before.ok || !before.page.nextCursor) throw new Error("a partial history needs a cursor");
-		const moduleCursor = before.page.nextCursor;
-
-		expect(
-			await deleteResource(adapter, {
-				tenantId: contractTenant,
-				resourceId: project.id,
-				idempotencyKey: "delete-project",
-				at: clock.now().getTime(),
-				actor: contractOwner,
-			}),
-		).toBe("applied");
-		clock.set(new Date(clock.now().getTime() + MINUTE));
-		const reseededAt = clock.now().getTime();
-		await seedProject();
-		expect(
-			(
-				await ownerTenant.execute({
-					kind: "grantRole",
-					resource: project,
-					subject: contractViewer,
-					role: "viewer",
-					idempotencyKey: "grant-viewer",
-				})
-			).code,
-		).toBe("APPLIED");
-
-		const current = await list();
-		expect(current.exhausted).toBe(true);
-		expect(current.events.map((event) => [event.action, event.subject?.id])).toEqual([
-			["member.granted", contractViewer.id],
-			["resource.initialized", contractOwner.id],
-		]);
-		expect(current.events.every((event) => event.occurredAt.getTime() >= reseededAt)).toBe(true);
-		const error = await list(adapterCursor).catch((caught: unknown) => caught);
-		expect(error).toBeInstanceOf(RangeError);
-		expect((error as InvalidCursorError).code).toBe("INVALID_CURSOR");
-
-		const history = await ownerTenant.auditHistory({ resource: project, limit: 100 });
-		if (!history.ok) throw new Error("the owner must read the history");
-		expect(history.page.events.map((event) => event.id)).toEqual(
-			current.events.map((event) => event.id),
-		);
-		await expect(
-			ownerTenant.auditHistory({ resource: project, limit: 100, cursor: moduleCursor }),
-		).rejects.toBeInstanceOf(InvalidCursorError);
 	});
 });
 

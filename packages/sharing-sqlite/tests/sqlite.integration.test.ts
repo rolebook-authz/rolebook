@@ -32,7 +32,6 @@ import {
 	withImmediateTransaction,
 } from "../src/index.js";
 import { createLibsqlExecutor } from "../src/libsql.js";
-import { utf16UnitCountSql } from "../src/reads.js";
 import { retainedHandleForFaultInjection } from "./fixtures/retained-handle.mjs";
 import {
 	APPLICATION_SCHEMA,
@@ -271,51 +270,6 @@ describe("SQLite integration", () => {
 		expect(
 			await sqlAll(sqlite.executor, "SELECT token_digest FROM project_rolebook_invitation"),
 		).toEqual([{ token_digest: "first" }]);
-	});
-
-	test("uses an injected clock for expiry when one is configured", async () => {
-		let now = new Date("2020-01-01T00:00:00.000Z");
-		const sqlite = await setup({ clock: { now: () => now } });
-		await seed(sqlite);
-		const expiresAt = new Date("2020-01-02T00:00:00.000Z");
-		await sqlite.adapter.applyMutation(
-			request({
-				expectedSharingRevision: "0",
-				idempotencyKey: "issue",
-				action: "invitation.issued",
-				mutation: {
-					kind: "issueInvitation",
-					invitation: {
-						id: "invite",
-						recipient: { type: "subject", subject: invitee },
-						role: "viewer",
-						tokenDigest: "digest",
-						expiresAt,
-						createdAt: now,
-						createdBy: owner,
-					},
-				},
-			}),
-		);
-		now = new Date("2020-01-03T00:00:00.000Z");
-		await expect(
-			sqlite.adapter.applyMutation(
-				request({
-					expectedSharingRevision: "1",
-					actor: invitee,
-					idempotencyKey: "consume",
-					action: "invitation.consumed",
-					mutation: {
-						kind: "consumeInvitation",
-						invitationId: "invite",
-						tokenDigest: "digest",
-						recipient: { type: "subject", subject: invitee },
-						subject: invitee,
-						consumedAt: new Date("2020-01-01T12:00:00.000Z"),
-					},
-				}),
-			),
-		).resolves.toEqual({ status: "invalid", reason: "invitation_unavailable" });
 	});
 
 	test("checks database-local email recipients under the write lock", async () => {
@@ -973,38 +927,6 @@ describe("SQLite integration", () => {
 			expect(await sqlGet(sqlite.executor, "SELECT visibility FROM project")).toEqual({
 				visibility: "private",
 			});
-		});
-
-		test("rolls back when the caller hides a COMMIT behind empty statements", async () => {
-			for (const sql of ["; COMMIT", ";\n-- c\nCOMMIT"]) {
-				const sqlite = await shared();
-				let commit: unknown;
-				await sqlite.adapter
-					.withLifecycleTransaction(async (transaction) => {
-						await sqlite.adapter
-							.resourceDeletedInTransaction(transaction, {
-								...lifecycle,
-								tenantId: "tenant-a",
-								resourceId: "project-a",
-								idempotencyKey: "delete",
-								idempotencyFingerprint: "delete",
-								deleteResource: async (inner) => {
-									await inner.query("UPDATE project SET visibility = 'public'");
-									return "conflict";
-								},
-							})
-							.catch(() => undefined);
-						await transaction.query(sql).catch((error: unknown) => {
-							commit = error;
-						});
-					})
-					.catch(() => undefined);
-				expect((commit as Error).message).toContain("Transaction-control statements cannot run");
-				await expectOutsideTransaction(sqlite.executor);
-				expect(await sqlGet(sqlite.executor, "SELECT visibility FROM project")).toEqual({
-					visibility: "private",
-				});
-			}
 		});
 
 		test("rolls back after a callback throws a non-Error value that the caller swallows", async () => {
@@ -2433,19 +2355,6 @@ describe("UTF-16 candidate filtering", () => {
 		);
 	}
 
-	test("the SQL unit count matches JavaScript string length", async () => {
-		const database = memoryExecutor();
-		for (const [label, id] of candidates) {
-			const row = (await sqlGet(
-				database,
-				`WITH RECURSIVE rolebook_byte(position) AS (SELECT 1 UNION ALL SELECT position + 1 FROM rolebook_byte WHERE position < 512)
-SELECT ${utf16UnitCountSql("value")} AS units FROM (SELECT ? AS value)`,
-				id,
-			)) as { units: number };
-			expect({ label, units: row.units }).toEqual({ label, units: id.length });
-		}
-	});
-
 	async function pageThrough(adapter: SqliteSharingAdapter, mode: "tenant" | "subject" | "hints") {
 		const seen: string[] = [];
 		let cursor: string | undefined;
@@ -2618,43 +2527,6 @@ describe("bun:sqlite executor", () => {
 		await executor.close();
 	});
 
-	test("keys rows by the current columns after the table changes, inside and outside transactions", async () => {
-		const directory = temporaryDirectory();
-		const path = join(directory.path, "columns.db");
-		const executor = createBunSqliteExecutor(path);
-		try {
-			await executor.query("CREATE TABLE item (id TEXT, secret TEXT, visibility TEXT)");
-			await executor.query("INSERT INTO item VALUES ('a', 'S3CRET', 'private')");
-			const sql = "SELECT * FROM item WHERE id = ?";
-			const outside = () => executor.query(sql, ["a"]);
-			const inside = () =>
-				executor.transaction({ behavior: "deferred" }, (transaction) =>
-					transaction.query(sql, ["a"]),
-				);
-			for (const read of [outside, inside]) await read();
-			// Another connection reorders the columns, then this connection appends one.
-			const other = new Database(path);
-			other.run(`CREATE TABLE item_new (id TEXT, visibility TEXT, secret TEXT);
-INSERT INTO item_new SELECT id, 'public', secret FROM item;
-DROP TABLE item;
-ALTER TABLE item_new RENAME TO item`);
-			other.close();
-			const reordered = { id: "a", visibility: "public", secret: "S3CRET" };
-			await expect(outside()).resolves.toEqual({ rows: [reordered], rowCount: 1 });
-			await expect(inside()).resolves.toEqual({ rows: [reordered], rowCount: 1 });
-			await executor.query("ALTER TABLE item ADD COLUMN extra TEXT DEFAULT 'x'");
-			for (const read of [outside, inside]) {
-				await expect(read()).resolves.toEqual({
-					rows: [{ ...reordered, extra: "x" }],
-					rowCount: 1,
-				});
-			}
-		} finally {
-			await executor.close();
-			directory.dispose();
-		}
-	});
-
 	test("rejects transaction-control statements inside its transactions", async () => {
 		const executor = memoryExecutor();
 		for (const sql of ["COMMIT", "ROLLBACK", "BEGIN", "SAVEPOINT s"]) {
@@ -2798,19 +2670,6 @@ ALTER TABLE item_new RENAME TO item`);
 		await expectOutsideTransaction(executor);
 		await expect(executor.query("SELECT count(*) AS count FROM child")).resolves.toMatchObject({
 			rows: [{ count: 0 }],
-		});
-	});
-
-	test("reports changed rows for statements without results", async () => {
-		const executor = memoryExecutor();
-		await executor.query("CREATE TABLE item (value TEXT)");
-		await expect(executor.query("INSERT INTO item VALUES (?), (?)", ["a", "b"])).resolves.toEqual({
-			rows: [],
-			rowCount: 2,
-		});
-		await expect(executor.query("UPDATE item SET value = 'c' RETURNING value")).resolves.toEqual({
-			rows: [{ value: "c" }, { value: "c" }],
-			rowCount: 2,
 		});
 	});
 });

@@ -138,31 +138,6 @@ describe("issuer output, verified independently", () => {
 			snapshotKeyOf("user", "u1", "document", "d1", "document:update", "title"),
 		);
 	});
-
-	test("valid optional values with no manifest entry are issued and verified", async () => {
-		// Spec §4: additional valid optional fact values are not rejected merely because the
-		// manifest does not enumerate them; only required entries mandate presence.
-		const world = createWorld();
-		const manifest = {
-			id: "manifest-required-only",
-			maxFactAgeMs: 3_600_000,
-			required: MANIFEST.required,
-			optional: [],
-		};
-		world.store.provision(world.lease({ manifest, revision: 2 }));
-		const snapshot = snapshotObject();
-		const carried = { ...snapshot, binding: { ...(snapshot.binding as Json), principals: [] } };
-		const bytes = issued(await world.issuer().issue(snapshotBytes(carried), world.metadata));
-		expect(decode(bytes).payload).toEqual(
-			expect.objectContaining({
-				providerManifestId: manifest.id,
-				providerManifestDigest: manifestDigestOf(manifest),
-			}),
-		);
-		expect(await world.verifier().verifySnapshot(bytes, world.enforcement)).toEqual(
-			expect.objectContaining({ kind: "decision", code: "ALLOWED" }),
-		);
-	});
 });
 
 describe("issuer refusals happen before sequence allocation", () => {

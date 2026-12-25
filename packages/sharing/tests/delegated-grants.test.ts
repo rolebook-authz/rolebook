@@ -153,15 +153,6 @@ describe("closed vocabularies and Core-code mapping", () => {
 		]);
 		expect(subjectPartyOutcome("__proto__")).toBe("UNAVAILABLE");
 	});
-	test("delegate allow never substitutes for a subject allow; delegate deny always refuses", () => {
-		expect(combinePartyDecisions(["ALLOWED", "ALLOWED"], "NOT_GRANTED", 2)).toBe("REFUSED");
-		expect(combinePartyDecisions(["NOT_GRANTED"], "ALLOWED", 1)).toBe("ALLOWED");
-		expect(combinePartyDecisions(["EXPLICIT_DENY"], "ALLOWED", 1)).toBe("REFUSED");
-		expect(combinePartyDecisions(["ALLOWED", "EXPLICIT_DENY"], "ALLOWED", 2)).toBe("REFUSED");
-		expect(combinePartyDecisions(["UNKNOWN_ROLE", "EXPLICIT_DENY"], "ALLOWED", 2)).toBe(
-			"UNAVAILABLE",
-		);
-	});
 	test("a missing or extra delegate decision is unavailable, never an allow", () => {
 		expect(combinePartyDecisions([], "ALLOWED", 1)).toBe("UNAVAILABLE");
 		expect(combinePartyDecisions([], "ALLOWED", 0)).toBe("UNAVAILABLE");

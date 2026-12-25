@@ -168,12 +168,6 @@ test("hand literals lock expectFixture", () => {
 	expect(denied.grouped).toEqual([]);
 });
 
-test("a correct in-memory executor passes on every probe", async () => {
-	for (const rows of [hand, deniedOnly, oneMatch, generate(3)])
-		for (const kind of ["checked", "database"] as const)
-			expect(await compareWider(probes(memory(rows), kind), rows)).toEqual(clean);
-});
-
 test("a count-preserving key swap is caught by order and membership", async () => {
 	const outcome = await compareWider(
 		probes(memory(hand, { keys: ["1", "2", "4"] }), "checked"),

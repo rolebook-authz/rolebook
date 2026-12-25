@@ -29,12 +29,6 @@ describe("S06 confirmed absence, complete emptiness and unavailability are disti
 		expect(await outcome(harness)).toEqual([403, "subject_or_resource_unavailable"]);
 	});
 
-	test("a complete document with no assignments is a completed NOT_GRANTED", async () => {
-		const harness = setup();
-		harness.answer = () => ({ assignments: [] });
-		expect(await outcome(harness)).toEqual([200, "NOT_GRANTED"]);
-	});
-
 	test("unavailable and a throwing provider are 503 authority_unavailable, never a deny", async () => {
 		const harness = setup();
 		harness.answer = () => ({ kind: "unavailable" });

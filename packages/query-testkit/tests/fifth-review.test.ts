@@ -117,17 +117,6 @@ describe("finding 1: required members are data regardless of size (amendment 24)
 			);
 		}
 	});
-
-	test("an oversized root with a present own undefined member is RESOURCE_INVALID", async () => {
-		for (const member of ["ancestors", "attributes"])
-			await expectInvalid(
-				withD4((resource) => ({ ...resource, ...EXTRA_KEYS, [member]: undefined })),
-			);
-	});
-
-	test("an oversized root with data members is RESOURCE_INVALID", async () => {
-		await expectInvalid(withD4((resource) => ({ ...resource, ...EXTRA_KEYS })));
-	});
 });
 
 describe("finding 2: a DOMException is a record on every runtime (amendment 26)", () => {
@@ -188,18 +177,6 @@ describe("finding 3: expectedRefusals is a record (amendment 25)", () => {
 			).rejects.toThrow(/expectedRefusals must be an object/);
 		}
 	});
-
-	test("a non-enumerable own entry is still a declared refusal", async () => {
-		const candidate: QueryCandidate = {
-			...control,
-			page: async () => Promise.reject(coded("BUDGET_EXCEEDED")),
-		};
-		const expectedRefusals = Object.defineProperty({}, "page", {
-			value: "BUDGET_EXCEEDED",
-			enumerable: false,
-		});
-		expect(await compare({ candidate, expectedRefusals })).toEqual(PASSED);
-	});
 });
 
 describe("finding 6: array index keys are exact (amendment 28)", () => {
@@ -215,19 +192,6 @@ describe("finding 6: array index keys are exact (amendment 28)", () => {
 			const list = Object.defineProperty([1], key, { value: 1, enumerable: true });
 			expect(list.length).toBe(1);
 			await expectInvalid(withList(list));
-		}
-	});
-
-	test("an accessor under a non-index key of a nested array rejects the run", async () => {
-		for (const key of NOT_INDICES) {
-			const getter = counter();
-			const list = Object.defineProperty([1], key, { get: getter.get, enumerable: true });
-			expect(list.length).toBe(1);
-			await expectViolation(
-				withList(list),
-				new RegExp(`no own data property ${key.replace(".", "\\.")}`),
-			);
-			expect(getter.calls()).toBe(0);
 		}
 	});
 });

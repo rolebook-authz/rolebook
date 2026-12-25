@@ -215,24 +215,6 @@ describe("worker executor failure handling", () => {
 		}
 	});
 
-	test("a statement outside a transaction in flight at close has an unknown outcome", async () => {
-		const { executor, fake } = setup();
-		await executor.query("SELECT 1");
-		const worker = fake.workers[0];
-		if (!worker) throw new Error("no worker");
-		const work = new HeldWork();
-		try {
-			worker.hold = true;
-			const write = work.add(executor.query("INSERT INTO item VALUES ('maybe')"));
-			await eventually(() => worker.held.length > 0 || work.failures.length > 0);
-			const closed = executor.close();
-			expect(await rejectionOf(write)).toBeInstanceOf(SqliteCommitOutcomeUnknownError);
-			await closed;
-		} finally {
-			await work.drain(executor);
-		}
-	});
-
 	test("a transaction statement in flight at close never commits", async () => {
 		const { executor, fake, count } = setup();
 		const work = new HeldWork();

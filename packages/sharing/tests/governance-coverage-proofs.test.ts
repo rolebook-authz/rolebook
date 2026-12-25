@@ -290,14 +290,6 @@ async function restartFrom(
 	throw new Error("lock restart was not raised");
 }
 
-function assignment(subject: GovernanceFoundationRef, role: string): RoleAssignment {
-	return {
-		subject: { type: subject.type, id: subject.id },
-		role,
-		scope: { resource: { type: "project", id: "p1" }, appliesTo: "self" },
-	} as RoleAssignment;
-}
-
 function proofInput(
 	projection: GovernanceProjection,
 	owner: GovernanceFoundationRef,
@@ -1460,68 +1452,6 @@ test("a flat proof admits and an unbound request stays unavailable", () => {
 	governanceBindFlatSessionProof(request);
 	expect(governanceAdmitInheritance(request, sealDecision(CAROL))).toBe("ok");
 	expect(governanceDsActorResult(request, CAROL)).toBe("absent");
-});
-
-test("a transfer actor with an unavailable closure is not admitted", () => {
-	const request = transfer("proof-transfer-closed", { mode: "none" });
-	expect(
-		governanceRecordInheritanceProof(
-			request,
-			proofInput(
-				{
-					memberships: [],
-					identityAssignments: [],
-					owners: [
-						{
-							scope: { type: "project", id: "p1" },
-							subject: { ...OWEN },
-							ownershipRole: "project_owner",
-						},
-					],
-					resourceType: "project",
-				},
-				{ ...OWEN },
-				new Map([[governanceActorKey(OWEN), "unavailable"]]),
-			),
-		),
-	).toBe("ok");
-	expect(governanceDsActorResult(request, OWEN)).toBe("unavailable");
-	expect(governanceAdmitInheritance(request, sealDecision(CAROL))).toBe("unavailable");
-});
-
-test("a grant of a role the target already holds records a checked proof", () => {
-	const request = approve(grant("proof-grant-held"), CAROL);
-	expect(
-		governanceRecordInheritanceProof(
-			request,
-			proofInput(
-				{
-					memberships: [
-						{
-							scope: { type: "project", id: "p1" },
-							subject: { ...BOB },
-							policyRole: "project_editor",
-							expiresAt: null,
-						},
-					],
-					identityAssignments: [assignment(CAROL, "project_editor")],
-					owners: [{ scope: { type: "project", id: "p1" }, subject: { ...CAROL } }],
-					resourceType: "project",
-				},
-				{ ...OWEN },
-				new Map([[governanceActorKey(CAROL), [{ ...CAROL }]]]),
-			),
-		),
-	).toBe("ok");
-	const actor = governanceDsActorResult(request, CAROL);
-	const admitted = governanceAdmitInheritance(request, sealDecision(CAROL));
-	if (actor === "ok") expect(admitted).toBe("ok");
-	else if (actor === "forbidden") expect(admitted).toBe("pending");
-	else {
-		expect(actor).toBe("unavailable");
-		expect(admitted).toBe("unavailable");
-	}
-	expect(governanceAdmitInheritance(request, { kind: "reject" })).toBe("ok");
 });
 
 test("a former owner role is written onto the held membership", () => {

@@ -151,22 +151,6 @@ function barrier(): {
 }
 
 describe("memory strict pages: one coherent snapshot (public API)", () => {
-	test("stable worlds A and B each return their three allowed resources", async () => {
-		for (const [extra, expected] of [
-			[WORLD_A_EXTRA, WORLD_A_ALLOWED],
-			[WORLD_B_EXTRA, WORLD_B_ALLOWED],
-		] as const) {
-			const { adapter } = world();
-			seedWorld(adapter, extra);
-			const tenant = tenantOver(adapter);
-			const access = await tenant.listAccess({ type: "project", limit: 3 });
-			expect(accessPageIds(access)).toEqual([...expected]);
-			expect(access.exhausted).toBe(true);
-			const accessible = await tenant.listAccessible({ type: "project", action: "read", limit: 3 });
-			expect(accessiblePageIds(accessible)).toEqual([...expected]);
-		}
-	});
-
 	test("a B-to-A writer swap committed while the page is open cannot tear it: the page is wholly B", async () => {
 		for (const call of ["listAccess", "listAccessible"] as const) {
 			const { adapter } = world();

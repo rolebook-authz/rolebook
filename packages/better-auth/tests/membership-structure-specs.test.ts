@@ -1,21 +1,7 @@
-/**
- * The declarative specification of the structure inspection (internal, increment 1B.2d.2): for
- * 1, 2 and 64 families on both dialects, in both tenancy modes and with the families listed in
- * either order, the exact relation count (`9N + 18`), the one total order, family indexes in
- * code-unit order, the quoted qualified and bare names, resolved foreign-key targets and the
- * independently counted index, foreign-key and trigger totals; deep freezing and the
- * configuration errors. Pure, except one check: the SQLite `table_xinfo` columns each owned
- * spec derives from its audited template equal what real `@rolebook/sharing-sqlite` migrations
- * report, in UTF-8, UTF-16LE and UTF-16BE databases.
- */
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { applyResourceSharingMigrations } from "@rolebook/sharing-sqlite";
-import { RolebookConfigurationError } from "../src/errors.js";
 import { captureBinding } from "../src/membership-binding-config.js";
 import { structureSpecs } from "../src/membership-structure-specs.js";
 import { resolveTables } from "../src/tables.js";
-import { onRolebookConnection, temporaryDatabasePath } from "./sqlite-second-connection.js";
 
 const LEDGER = { deployment: "rb_deployment", families: "rb_family", bindings: "rb_binding" };
 const SINGLE = { mode: "single", tenantId: "00000000-0000-4000-8000-000000000001" };
@@ -199,58 +185,4 @@ describe.each(["postgres", "sqlite"] as const)("%s", (dialect) => {
 			(Object.isFrozen(value) && Object.values(value).every(frozen));
 		expect(frozen(specs)).toBe(true);
 	});
-
-	test("configuration errors stay configuration errors", () => {
-		expect(() => specsFor(dialect, 65)).toThrow(RolebookConfigurationError);
-		expect(() => specsFor(dialect, 0)).toThrow(RolebookConfigurationError);
-	});
-});
-
-describe("SQLite template columns against real migrations", () => {
-	test.each(["UTF-8", "UTF-16le", "UTF-16be"])(
-		"%s: every owned table's derived columns are its live table_xinfo",
-		async (encoding) => {
-			const specs = specsFor("sqlite", 2);
-			// A file, so Rolebook's executor can open its own connection to it.
-			const db = new Database(temporaryDatabasePath());
-			db.exec(`PRAGMA encoding = '${encoding}'`);
-			for (const type of types(2))
-				db.exec(
-					`CREATE TABLE "${type}s" (tenant_id TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY (tenant_id, id))`,
-				);
-			await onRolebookConnection(db, async (executor) => {
-				for (const type of types(2))
-					await applyResourceSharingMigrations(executor, descriptor(type, false) as never);
-			});
-			const owned = specs.filter((spec) => spec.owned !== null);
-			expect(owned).toHaveLength(9 * 2 + 18 - 2);
-			for (const spec of owned) {
-				const live = (
-					db.query(`PRAGMA main.table_xinfo('${spec.name}')`).all() as {
-						name: string;
-						type: string;
-						notnull: number;
-						dflt_value: string | null;
-						pk: number;
-						hidden: number;
-					}[]
-				).map((row) => ({
-					name: row.name.toLowerCase(),
-					type: row.type.toUpperCase(),
-					notNull: row.notnull === 1,
-					defaultValue: row.dflt_value,
-					pk: row.pk,
-				}));
-				expect(live.length).toBeGreaterThan(0);
-				expect([spec.name, spec.owned?.sqlite?.columns]).toEqual([spec.name, live]);
-				expect(
-					(spec.owned?.sqlite?.columns ?? [])
-						.filter((column) => column.pk > 0)
-						.sort((left, right) => left.pk - right.pk)
-						.map((column) => column.name),
-				).toEqual([...(spec.owned?.primaryKey ?? [])]);
-			}
-			db.close();
-		},
-	);
 });

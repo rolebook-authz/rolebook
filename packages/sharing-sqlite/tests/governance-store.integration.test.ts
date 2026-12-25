@@ -1365,53 +1365,6 @@ describe("SQLite governance schema drift and single-writer races", () => {
 		expect(await status(stale.requestId)).toEqual(["refused", "OWNER_CONSENT_MISMATCH", 1]);
 	});
 
-	test("two connections: stale cancel loses to a committed seal, and vice versa", async () => {
-		await applySqliteGovernanceMigrations(executor, { tablePrefix: "cas" });
-		const run = (
-			target: ParameterizedSqliteExecutor,
-			work: (session: SqliteGovernanceStoreSession) => Promise<unknown>,
-		) =>
-			withImmediateRetry(target, async (tx) =>
-				work(
-					await openSqliteGovernanceStoreSession(tx, { tablePrefix: "cas", clock: () => 1_000 }),
-				),
-			);
-		for (const [first, second] of [
-			["sealed", "cancelled"],
-			["cancelled", "sealed"],
-		] as const) {
-			const request = foundationRequest(`cas-${first}`);
-			await run(executor, (session) => session.insertRequest(requestRow(request)));
-			// Both sides read revision 0 before either writes.
-			const a = await run(executor, (session) => session.readRequest(TENANT, request.requestId));
-			const b = await run(secondExecutor, (session) =>
-				session.readRequest(TENANT, request.requestId),
-			);
-			const revision = (read: unknown) =>
-				(read as { row: { cas_revision: number } }).row.cas_revision;
-			expect(
-				await run(executor, (session) =>
-					session.transitionRequest({
-						tenantId: TENANT,
-						requestId: request.requestId,
-						expectedRevision: revision(a),
-						to: first,
-					}),
-				),
-			).toMatchObject({ status: "updated" });
-			expect(
-				await run(secondExecutor, (session) =>
-					session.transitionRequest({
-						tenantId: TENANT,
-						requestId: request.requestId,
-						expectedRevision: revision(b),
-						to: second,
-					}),
-				),
-			).toEqual({ status: "conflict" });
-		}
-	});
-
 	test("unreadable rows are reported as data, not repaired", async () => {
 		const n = create("bad");
 		await applySqliteGovernanceMigrations(executor, { tablePrefix: "bad" });

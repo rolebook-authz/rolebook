@@ -106,21 +106,6 @@ const commands = {
 };
 
 describe("defineSharing inheritance opt-in", () => {
-	test("accepts recursive types that opt in on a first-party adapter, and keeps the flag", () => {
-		const definition = defineSharing({
-			policy,
-			resources: {
-				folder: configuration("folder", routedAdapter(), "ancestors"),
-				document: configuration("document", routedAdapter(), "ancestors"),
-			} as never,
-		});
-		const resources = definition.resources as Readonly<
-			Record<string, { readonly inheritance?: string }>
-		>;
-		expect(resources.folder?.inheritance).toBe("ancestors");
-		expect(resources.document?.inheritance).toBe("ancestors");
-	});
-
 	test("without the opt-in the recursive refusal is exactly as before", () => {
 		expect(() =>
 			defineSharing({

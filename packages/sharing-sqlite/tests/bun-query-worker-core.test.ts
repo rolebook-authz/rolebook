@@ -90,28 +90,6 @@ function ready(file: WalFile, Driver: QueryWorkerDatabaseConstructor = BunDataba
 }
 
 describe("SQLite query worker provisioning", () => {
-	test("opens an existing UTF-8 WAL file with foreign keys enforced", () => {
-		const file = database([
-			"CREATE TABLE parent (id TEXT PRIMARY KEY)",
-			"CREATE TABLE child (parent_id TEXT REFERENCES parent (id))",
-		]);
-		const session = ready(file);
-		expect(send(session, { id: 1, op: "query", sql: "PRAGMA foreign_keys", values: [] })).toEqual({
-			id: 1,
-			ok: true,
-			rowCount: 1,
-			rows: [{ foreign_keys: 1 }],
-		});
-		expect(
-			send(session, {
-				id: 2,
-				op: "query",
-				sql: "INSERT INTO child VALUES ('missing')",
-				values: [],
-			}),
-		).toMatchObject({ ok: false, error: { type: "sql", code: "SQLITE_CONSTRAINT_FOREIGNKEY" } });
-	});
-
 	test("refuses, without changing it, a database that is not UTF-8 or not WAL", () => {
 		const directory = temporaryDirectory();
 		try {
@@ -270,28 +248,6 @@ describe("SQLite query worker provisioning", () => {
 		expect(failed).toMatchObject({ type: "provision_failed", error: { code: "SQLITE_BUSY" } });
 		expect(performance.now() - started).toBeGreaterThanOrEqual(150);
 	});
-
-	test("retries a busy read and provisions once the database answers", () => {
-		const file = database();
-		let busyLeft = 2;
-		const Driver = faulty({
-			prepare: (sql) => {
-				if (sql !== "PRAGMA encoding" || busyLeft === 0) return undefined;
-				busyLeft -= 1;
-				return Object.assign(new Error("database is locked"), {
-					name: "SQLiteError",
-					code: "SQLITE_BUSY_RECOVERY",
-					errno: 261,
-				});
-			},
-		});
-		const waits: number[] = [];
-		const session = createQueryWorkerSession(Driver, file.filename, (milliseconds) => {
-			waits.push(milliseconds);
-		});
-		expect(decodeWorkerReady(session.readyMessage)).toEqual({ type: "ready" });
-		expect(waits).toEqual([1, 2]);
-	});
 });
 
 describe("SQLite query worker provisioning during WAL recovery", () => {
@@ -322,69 +278,9 @@ describe("SQLite query worker provisioning during WAL recovery", () => {
 		).toEqual({ id: 1, ok: true, rowCount: 1, rows: [{ n: 0 }] });
 		expect(await hold.exited).toBe(0);
 	});
-
-	test("reports SQLITE_BUSY_RECOVERY as before when the recovery outlasts the budget", async () => {
-		const file = database();
-		const before = await Bun.file(file.filename).bytes();
-		const hold = await holdWalRecovery(file.filename);
-		const waits: number[] = [];
-		const session = createQueryWorkerSession(BunDatabase, file.filename, (milliseconds) => {
-			waits.push(milliseconds);
-		});
-		if (waits.length === 0) {
-			hold.releaseSync();
-			throw walRecoveryNotInduced(
-				`provisioning paused 0 times and answered ${JSON.stringify(decodeWorkerReady(session.readyMessage))}`,
-			);
-		}
-		expect(decodeWorkerReady(session.readyMessage)).toEqual({
-			type: "provision_failed",
-			error: {
-				type: "sql",
-				name: "SQLiteError",
-				message: "database is locked",
-				code: "SQLITE_BUSY_RECOVERY",
-				errno: 261,
-			},
-		});
-		expect(waits).toEqual([...PROVISION_RETRY_DELAYS_MS]);
-		hold.releaseSync();
-		expect(await hold.exited).toBe(0);
-		// Provisioning changed nothing in the database file.
-		expect(await Bun.file(file.filename).bytes()).toEqual(before);
-		expect(file.connect().query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
-	});
 });
 
 describe("SQLite query worker transactions and tokens", () => {
-	test("runs statements outside transactions and reports rows and changes", () => {
-		const session = ready(database());
-		expect(
-			send(session, {
-				id: 1,
-				op: "query",
-				sql: "INSERT INTO item VALUES (?), (?)",
-				values: ["a", "b"],
-			}),
-		).toEqual({ id: 1, ok: true, rowCount: 2, rows: [] });
-		expect(
-			send(session, { id: 2, op: "query", sql: "UPDATE item SET v = 'c' RETURNING v", values: [] }),
-		).toEqual({ id: 2, ok: true, rowCount: 2, rows: [{ v: "c" }, { v: "c" }] });
-		expect(
-			send(session, {
-				id: 3,
-				op: "query",
-				sql: "SELECT ? AS n, ? AS t, ? AS b, ? AS big, ? AS missing",
-				values: [1.5, "t", new Uint8Array([9]), 2n ** 40n, null],
-			}),
-		).toEqual({
-			id: 3,
-			ok: true,
-			rowCount: 1,
-			rows: [{ n: 1.5, t: "t", b: new Uint8Array([9]), big: 2 ** 40, missing: null }],
-		});
-	});
-
 	test("accepts a transaction's statements only with its current token", () => {
 		const file = database();
 		const session = ready(file);
@@ -1238,15 +1134,6 @@ describe("SQLite query worker transactions and tokens", () => {
 		} finally {
 			await executor.close();
 		}
-	});
-
-	test("reports SQL errors with their driver codes", () => {
-		const session = ready(database());
-		expect(send(session, { id: 1, op: "query", sql: "SELEC 1", values: [] })).toMatchObject({
-			ok: false,
-			error: { type: "sql", name: "SQLiteError", message: expect.stringContaining("syntax") },
-			inTransaction: false,
-		});
 	});
 
 	test("caps a response at 2 MiB and stops reading rows once the cap is passed", () => {

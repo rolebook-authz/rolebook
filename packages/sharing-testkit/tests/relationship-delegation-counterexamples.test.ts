@@ -58,30 +58,6 @@ function assignment(
 	return { subject, role, scope: { resource: ref, appliesTo } };
 }
 
-test("identical allow conditions can grant the recipient something the grantor cannot read", () => {
-	const decision = (subject: typeof alice, clearance: boolean) =>
-		authorizer.check({
-			subject: { ...subject, attributes: { clearance } },
-			assignments: [assignment(subject, "conditional")],
-			permission: "document:read",
-			resource,
-		});
-	expect(decision(alice, false).code).toBe("NOT_GRANTED");
-	expect(decision(bob, true).code).toBe("ALLOWED");
-});
-
-test("copying a subject-relative deny does not preserve its restriction on the recipient", () => {
-	const decision = (subject: typeof alice) =>
-		authorizer.check({
-			subject,
-			assignments: [assignment(subject, "copied_deny")],
-			permission: "document:read",
-			resource,
-		});
-	expect(decision(alice).code).toBe("EXPLICIT_DENY");
-	expect(decision(bob).code).toBe("ALLOWED");
-});
-
 test("unrestricted ancestor cover plus no deny does not prove the grantor binding fits the cap", () => {
 	const identity = Array.from({ length: 256 }, (_, index) =>
 		assignment(

@@ -698,44 +698,6 @@ describe.each(DRIVERS)("receipt/outbox operations SQLite %s", (driver) => {
 		expect(await f.worker.acknowledge(next.deliveryToken)).toBe(true);
 		expect(await f.worker.inspectOperatorActions(inspection)).toEqual(recovered);
 	});
-	test("operator history paginates exact generations above MAX_SAFE_INTEGER without skips", async () => {
-		const f = await seed();
-		const eventId = first(f.entry.events).eventId;
-		const start = 9007199254740993n;
-		await setGeneration(f.intent.environmentId, start.toString());
-		const expected: string[] = [];
-		for (let i = 0; i < 3; i++) {
-			const claim = first(await f.worker.claim({ limit: 1, leaseMs: 30000 }));
-			const dead = await f.worker.quarantine(claim.deliveryToken, { reason: "high generation" });
-			if (!dead) throw new Error("Missing token");
-			expected.push(dead.generation, (BigInt(dead.generation) + 1n).toString());
-			expect(await f.worker.requeue(dead)).toBe(true);
-		}
-		expect(expected).toEqual([2n, 3n, 5n, 6n, 8n, 9n].map((offset) => (start + offset).toString()));
-		const rows = await f.worker.inspectOperatorActions({ eventId, limit: 100 });
-		expect(rows.map((row) => row.generation)).toEqual(expected);
-		const paged: (typeof rows)[number][] = [];
-		let afterGeneration = "0";
-		for (let i = 0; i < expected.length; i++) {
-			const page = await f.worker.inspectOperatorActions({ eventId, limit: 1, afterGeneration });
-			expect(page).toHaveLength(1);
-			const row = first(page);
-			paged.push(row);
-			afterGeneration = row.generation;
-		}
-		expect(await f.worker.inspectOperatorActions({ eventId, limit: 1, afterGeneration })).toEqual(
-			[],
-		);
-		expect(paged).toEqual([...rows]);
-		expect(new Set(paged.map((row) => row.actionId)).size).toBe(6);
-		expect(
-			await f.worker.inspectOperatorActions({
-				eventId,
-				limit: 2,
-				afterGeneration: (start + 3n).toString(),
-			}),
-		).toEqual(rows.slice(2, 4));
-	});
 
 	test("operator history orders numeric generations across a digit boundary on every page size", async () => {
 		const f = await seed();

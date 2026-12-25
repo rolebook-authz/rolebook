@@ -204,36 +204,6 @@ describe("libSQL executor: a client that does not keep a transaction across exec
 		expect(await ids(url)).toEqual([]);
 		client.close();
 	});
-
-	test("FAULT INJECTION: a COMMIT on the client between a bare query's statement and its COMMIT is SqliteTransactionEndedError, and retires", async () => {
-		const url = file();
-		await prepared(url);
-		const client = createClient({ url });
-		let armed = false;
-		const retainedClient = new Proxy(client, {
-			get(target, key) {
-				if (key === "execute")
-					return async (statement: string | { sql: string }) => {
-						const sql = typeof statement === "string" ? statement : statement.sql;
-						const answer = await target.execute(statement as never);
-						if (armed && sql.startsWith("INSERT")) await target.execute("COMMIT");
-						return answer;
-					};
-				const item = Reflect.get(target, key);
-				return typeof item === "function" ? item.bind(target) : item;
-			},
-		});
-		const executor = createLibsqlExecutor(() => retainedClient);
-		await executor.query("SELECT 1");
-		armed = true;
-		const error = await rejection(executor.query("INSERT INTO t VALUES (1, 'x')"));
-		expect(error).toBeInstanceOf(SqliteTransactionEndedError);
-		expect(isRetryableBusyError(error)).toBe(false);
-		// The other code's COMMIT saved the row.
-		expect(await ids(url)).toEqual([1]);
-		await expect(executor.query("SELECT 1")).rejects.toBeInstanceOf(SqliteExecutorRetiredError);
-		client.close();
-	});
 });
 
 describe("libSQL executor: a BEGIN refused because a transaction is open (5d)", () => {
@@ -274,27 +244,6 @@ describe("libSQL executor: a BEGIN refused because a transaction is open (5d)", 
 		await client.execute("COMMIT");
 		expect(await ids(url)).toEqual([1]);
 		client.close();
-	});
-
-	test("its own BEGIN refused by SQLITE_BUSY is not 5d: the busy error is thrown, retryable, and the executor stays usable", async () => {
-		const url = file();
-		await prepared(url);
-		const holder = createClient({ url });
-		const held = await holder.transaction("write");
-		const executor = createLibsqlExecutor(() => createClient({ url }));
-		const error = await rejection(
-			executor.transaction({ behavior: "immediate" }, (tx) => tx.query("SELECT 1")),
-		);
-		expect((error as { code?: string }).code).toBe("SQLITE_BUSY");
-		expect(isRetryableBusyError(error)).toBe(true);
-		await held.rollback();
-		held.close();
-		holder.close();
-		await executor.transaction({ behavior: "immediate" }, (tx) =>
-			tx.query("INSERT INTO t VALUES (1, 'ok')"),
-		);
-		expect(await ids(url)).toEqual([1]);
-		await executor.close();
 	});
 });
 

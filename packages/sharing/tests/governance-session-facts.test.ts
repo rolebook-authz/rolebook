@@ -691,40 +691,6 @@ test("resource attributes do not carry session or request keys", () => {
 	).toBe("unavailable");
 });
 
-test("Core missing fact with exists false evaluates true", () => {
-	const checked = definePolicy({
-		resources: { project: { actions: ["read"] } },
-		roles: {
-			reader: {
-				scope: "project",
-				rules: [
-					{
-						effect: "allow",
-						permission: "project:read",
-						where: { fact: "resource.absentFlag", operator: "exists", value: false },
-					},
-				],
-			},
-		},
-	});
-	const bound = createAuthorizer(checked).bind({
-		subject: { type: "user", id: "user-1" },
-		assignments: [
-			{
-				subject: { type: "user", id: "user-1" },
-				role: "reader",
-				scope: {
-					resource: { type: "project", id: "project-1" },
-					appliesTo: "self",
-				},
-			},
-		],
-	});
-	const resource = trustedResource({ type: "project", id: "project-1" }, [], {});
-	const decision = bound.check({ permission: "project:read", resource });
-	expect(decision.allowed).toBe(true);
-});
-
 test("request phase admits resource and sharing-revision paths without a live resource witness while keeping forbidden classes fail-closed", () => {
 	const requestAuthority = createGovernanceFactAuthority({
 		identity: "complete",

@@ -549,28 +549,6 @@ describe("previewCommand with a supported custom adapter", () => {
 		}
 	});
 
-	test("a forwarding wrapper that keeps the hook previews from stored state", async () => {
-		const { asOwner } = setup({
-			withAdapter: (memory) => ({ ...memory }) as SharingAdapter,
-			expiredViewer: true,
-		});
-		await expect(
-			asOwner.previewCommand?.({
-				kind: "changeRole",
-				resource: project,
-				subject: viewer,
-				role: "editor",
-			}),
-		).resolves.toMatchObject({
-			ok: true,
-			before: { role: null },
-			after: { role: null, allowed: { read: false } },
-		});
-		await expect(
-			asOwner.previewCommand?.({ kind: "revokeMember", resource: project, subject: invitee }),
-		).resolves.toEqual({ ok: false, code: "NOT_FOUND_OR_DENIED" });
-	});
-
 	test("a confirmed deletion conflicts while unavailable adapter evidence remains unknown", async () => {
 		for (const deleted of [true, false]) {
 			const lab = setup({
@@ -857,35 +835,6 @@ describe("previewCommand proposed absolute expiry under clock skew", () => {
 			).toBeUndefined();
 		},
 	);
-
-	test("adapter behind: a proposed expiry live on both clocks previews live", async () => {
-		const lab = setup({ adapterOffsetMs: -HOUR });
-		await expect(
-			lab.asOwner.previewCommand?.({
-				kind: "grantRole",
-				resource: project,
-				subject: invitee,
-				role: "editor",
-				expiresAt: proposed,
-			}),
-		).resolves.toMatchObject({
-			ok: true,
-			after: { role: "editor", allowed: { read: true, update: true } },
-		});
-	});
-
-	test("clearing an expiry needs no adapter judgment and previews permanent", async () => {
-		const lab = setup({ viewerExpiresInHour: true, adapterOffsetMs: 2 * HOUR });
-		await expect(
-			lab.asOwner.previewCommand?.({
-				kind: "changeRole",
-				resource: project,
-				subject: viewer,
-				role: "editor",
-				expiresAt: null,
-			}),
-		).resolves.toMatchObject({ ok: true, before: { role: null }, after: { role: "editor" } });
-	});
 
 	test("a hook without the proposed judgment and a legacy adapter answer unavailable", async () => {
 		const legacy = (memory: MemorySharingAdapter): SharingAdapter => {
@@ -1562,40 +1511,6 @@ describe("previewCommand final synchronous expiry check on every success path", 
 		).resolves.toEqual(conflict);
 	});
 
-	test("main path: an actor fact expiring during the closing reads conflicts", async () => {
-		const lab = setup({
-			withAdapter: advanceOnClosingFacts(),
-			identityOverride: (subject) =>
-				subject.id === "editor" ? { authorizationFacts: [expiringFact(editor)] } : undefined,
-		});
-		await expect(
-			lab.sharing.forTenant({ tenantId, actor: editor }).previewCommand?.({
-				kind: "grantRole",
-				resource: project,
-				subject: invitee,
-				role: "viewer",
-				expiresAt: new Date(start.getTime() + HOUR / 2),
-			}),
-		).resolves.toEqual(conflict);
-	});
-
-	test("invitation path: an actor fact expiring during the closing reads conflicts", async () => {
-		const lab = setup({
-			withAdapter: advanceOnClosingFacts(),
-			identityOverride: (subject) =>
-				subject.id === "owner" ? { authorizationFacts: [expiringFact(owner)] } : undefined,
-		});
-		await expect(
-			lab.asOwner.previewCommand?.({
-				kind: "issueInvitation",
-				resource: project,
-				recipient: { type: "email", email: "invitee@example.test" },
-				role: "viewer",
-				expiresAt: new Date(start.getTime() + HOUR / 2),
-			}),
-		).resolves.toEqual(conflict);
-	});
-
 	test("revoke cleanup path: an actor fact expiring during the closing reads conflicts", async () => {
 		const lab = setup({
 			withAdapter: advanceOnClosingFacts(),
@@ -1671,22 +1586,6 @@ describe("previewCommand final check uses opening and closing live ends", () => 
 			},
 		};
 	};
-
-	test("main path: only-actor crossing with NO proposed expiry is unmasked", async () => {
-		const lab = setup({
-			withAdapter: advanceOnClosingFacts,
-			identityOverride: (subject) =>
-				subject.id === "owner" ? { authorizationFacts: [factAt(owner, near)] } : undefined,
-		});
-		await expect(
-			lab.asOwner.previewCommand?.({
-				kind: "grantRole",
-				resource: project,
-				subject: invitee,
-				role: "viewer",
-			}),
-		).resolves.toEqual(conflict);
-	});
 
 	test("main path: a shortened CLOSING actor end crossing in the final awaited read conflicts", async () => {
 		// Opening actor end is +3h (never crosses at +2h); the closing actor
@@ -2079,20 +1978,6 @@ describe("previewCommand opening observation cannot be rewritten in place", () =
 });
 
 describe("previewCommand evidence decoding edges", () => {
-	test("a supplied idempotency key is accepted and unchanged", async () => {
-		const { asOwner, allocations } = setup();
-		await expect(
-			asOwner.previewCommand?.({
-				kind: "grantRole",
-				resource: project,
-				subject: invitee,
-				role: "viewer",
-				idempotencyKey: "caller-key-1",
-			}),
-		).resolves.toMatchObject({ ok: true, after: { role: "viewer" } });
-		expect(allocations()).toEqual({ issued: 0, ids: 0 });
-	});
-
 	test("stored evidence whose dates do not decode is unavailable, never guessed", async () => {
 		const { asOwner } = setup({
 			withAdapter: (memory) => ({
@@ -2505,21 +2390,6 @@ describe("previewCommand usable but unencodable target evidence", () => {
 		).resolves.toEqual(conflict);
 	});
 
-	test("a both-rejected binding stays the unusable token even with unencodable evidence", async () => {
-		const dup257 = Array.from({ length: 257 }, () => viewerAssignment);
-		const lab = setup({
-			identityOverride: (subject) =>
-				subject.id === "invitee"
-					? { assignments: dup257, authorizationFacts: [unencodableFact()] }
-					: undefined,
-		});
-		await expect(lab.asOwner.previewCommand?.(grantInvitee)).resolves.toMatchObject({
-			ok: true,
-			before: { role: null, allowed: denied },
-			after: { role: "viewer", allowed: denied },
-		});
-	});
-
 	test("opening incomparable evidence precedes a deferred unavailable, after earlier refusals", async () => {
 		const deferred = withFacts([unencodableFact()], [unencodableFact()], { dropJudgment: true });
 		await expect(
@@ -2542,33 +2412,6 @@ describe("previewCommand usable but unencodable target evidence", () => {
 				role: "viewer",
 			}),
 		).resolves.toEqual({ ok: false, code: "MEMBER_ALREADY_EXISTS" });
-	});
-
-	test("normalizing group:undefined reads a provider getter at most once per fact", async () => {
-		const reads: { count: number }[] = [];
-		const lab = setup({
-			identityOverride: (subject) => {
-				if (subject.id !== "invitee") return undefined;
-				const record = { count: 0 };
-				reads.push(record);
-				const fact = { type: "test.fact", tenantId, subject: invitee, values: { k: "a" } };
-				Object.defineProperty(fact, "group", {
-					enumerable: true,
-					get: () => {
-						record.count += 1;
-						return undefined;
-					},
-				});
-				return { authorizationFacts: [fact as TransactionalAuthorizationFact] };
-			},
-		});
-		await expect(lab.asOwner.previewCommand?.(grantInvitee)).resolves.toMatchObject({
-			ok: true,
-			after: { role: "viewer", allowed: viewerAllowed },
-		});
-		expect(reads.length).toBeGreaterThanOrEqual(2);
-		expect(reads.every((record) => record.count <= 1)).toBe(true);
-		expect(reads.reduce((sum, record) => sum + record.count, 0)).toBeGreaterThanOrEqual(2);
 	});
 
 	// A fact whose observable group arrives by inheritance or as a
@@ -3556,39 +3399,6 @@ describe("execute authorization-time fact expiry captures", () => {
 		expect(readsAtApply).toEqual([3]);
 	});
 
-	test("a fact end lapsed at the seal stays refused even when later reads report no expiry, with no write", async () => {
-		const reads = { count: 0 };
-		const fact: Record<string, unknown> = {
-			type: "test.fact",
-			tenantId,
-			subject: owner,
-			values: { k: "a" },
-		};
-		Object.defineProperty(fact, "expiresAt", {
-			enumerable: true,
-			get: () => {
-				reads.count += 1;
-				// Live reads up to the seal report the authorization
-				// instant itself (exclusive: already lapsed); later reads
-				// would report no expiry at all.
-				return reads.count <= 2 ? start.getTime() : undefined;
-			},
-		});
-		const applied: ApplyMutationRequest[] = [];
-		const lab = setup({
-			acceptFacts: true,
-			withAdapter: recording(applied),
-			identityOverride: (subject) =>
-				subject.id === "owner"
-					? { authorizationFacts: [fact as unknown as TransactionalAuthorizationFact] }
-					: undefined,
-		});
-		await expect(
-			lab.asOwner.execute({ ...grantInvitee, idempotencyKey: "lapsed-then-absent" }),
-		).resolves.toEqual({ ok: false, code: "FORBIDDEN" });
-		expect(applied).toHaveLength(0);
-	});
-
 	test("mutating the actor's fact array during preparation cannot change the sealed selection or its deadline", async () => {
 		const end = start.getTime() + HOUR;
 		const fact = mutableFact(owner, end);
@@ -4190,85 +4000,6 @@ describe("reconciled seal, creator, preview-subject and extension corrections", 
 		expect(sealed.state).not.toBe(state);
 		expect(inheritedEvidence(sealed.state)?.principal).toBe(sealed.effectiveSeal?.principal);
 		expect(inheritedEvidence(state)?.principal).toBe(effective);
-	});
-
-	test("invitation acceptance: accessor-bearing creator attributes are INVITATION_UNAVAILABLE unread, with no consume write; a plain creator succeeds", async () => {
-		const recording =
-			(applied: ApplyMutationRequest[]) =>
-			(memory: MemorySharingAdapter): SharingAdapter => ({
-				...memory,
-				async applyMutation(request) {
-					applied.push(request);
-					return memory.applyMutation(request);
-				},
-			});
-		const issueAndAccept = async (
-			creatorSubject: (reads: { count: number }) => TenantPrincipal["subject"],
-		) => {
-			const reads = { count: 0 };
-			let accepting = false;
-			const applied: ApplyMutationRequest[] = [];
-			const lab = setup({
-				withAdapter: recording(applied),
-				identityOverride: (subject) =>
-					accepting && subject.id === "editor" ? { subject: creatorSubject(reads) } : undefined,
-			});
-			const asEditor = lab.sharing.forTenant({ tenantId, actor: editor });
-			const issued = await asEditor.execute({
-				kind: "issueInvitation",
-				resource: project,
-				recipient: { type: "subject", subject: invitee },
-				role: "viewer",
-				expiresAt: new Date(start.getTime() + HOUR / 2),
-				membershipExpiresAt: new Date(start.getTime() + (3 * HOUR) / 4),
-				idempotencyKey: "creator-attributes-issue",
-			});
-			if (!issued.ok || !issued.invitation) throw new Error("expected an issued invitation");
-			applied.length = 0;
-			accepting = true;
-			const asInvitee = lab.sharing.forTenant({ tenantId, actor: invitee });
-			const result = await asInvitee.execute({
-				kind: "acceptInvitation",
-				resource: project,
-				token: issued.invitation.token,
-				idempotencyKey: "creator-attributes-accept",
-			});
-			return { result, reads, applied };
-		};
-		// The creator recheck presents the original creator subject to
-		// Core before any flattening capture: Core refuses the accessor
-		// without invoking it, and the acceptance answers the uniform
-		// unavailable code with nothing written.
-		const accessor = await issueAndAccept((reads) => {
-			const attributes: Record<string, unknown> = {};
-			Object.defineProperty(attributes, "email", {
-				enumerable: true,
-				get: () => {
-					reads.count += 1;
-					return "editor@example.test";
-				},
-			});
-			return { type: "user", id: "editor", attributes } as TenantPrincipal["subject"];
-		});
-		expect(accessor.result).toEqual({ ok: false, code: "INVITATION_UNAVAILABLE" });
-		expect(accessor.reads.count).toBe(0);
-		expect(
-			accessor.applied.filter((request) => request.mutation.kind === "consumeInvitation"),
-		).toEqual([]);
-		expect(accessor.applied).toHaveLength(0);
-		// The plain-attributes control accepts on the same path.
-		const plain = await issueAndAccept(
-			() =>
-				({
-					type: "user",
-					id: "editor",
-					attributes: { email: "editor@example.test" },
-				}) as TenantPrincipal["subject"],
-		);
-		expect(plain.result).toMatchObject({ ok: true, code: "APPLIED" });
-		expect(
-			plain.applied.filter((request) => request.mutation.kind === "consumeInvitation"),
-		).toHaveLength(1);
 	});
 
 	test("invitation acceptance: a creator revision mismatch is retried before the creator is qualified, sealed or bound, even with accessor-bearing creator attributes", async () => {

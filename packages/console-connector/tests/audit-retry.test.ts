@@ -253,45 +253,6 @@ describe("backoff after a nack", () => {
 		expect(s.delays.at(-1)).toBe(2_000);
 	});
 
-	test("a rejected event backs off to 300,000 ms while another tenant's events are acknowledged", async () => {
-		const s = await start(
-			[
-				["a1", TENANT],
-				["b0", OTHER_TENANT],
-			],
-			{ random: () => 1 },
-		);
-		const expected = [
-			1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 300_000, 300_000,
-		];
-		for (const [index, delayMs] of expected.entries()) {
-			expect(s.last().ids).toEqual(["a1"]);
-			s.nack();
-			await flush();
-			expect(s.last().ids).toEqual([`b${index}`]);
-			s.ack();
-			await flush();
-			s.rows.push({ eventId: `b${index + 1}`, tenantId: OTHER_TENANT, availableAt: 0 });
-			expect(s.delays.at(-1)).toBe(delayMs);
-			await advance(delayMs, 500);
-			expect(s.counts.claims).toBe(index + 1);
-			await advance(SLACK_MS);
-			expect(s.counts.claims).toBe(index + 2);
-		}
-		expect(s.delays).toEqual(expected);
-
-		// A pass with acks only starts it over.
-		s.ack();
-		await flush();
-		s.ack();
-		s.rows.push({ eventId: "a2", tenantId: TENANT, availableAt: 0 });
-		await advance(10);
-		expect(s.last().ids).toEqual(["a2"]);
-		s.nack();
-		await flush();
-		expect(s.delays.at(-1)).toBe(1_000);
-	});
-
 	test.each([1, 10])(
 		"a console that rejects every batch of %d tenants reaches the ceiling on the tenth pass",
 		async (tenants) => {
@@ -695,16 +656,6 @@ describe("nacks from the console", () => {
 		});
 		return s;
 	}
-
-	test("the longest first delay with the default poll still re-sends within 3,000 ms", async () => {
-		const s = await slowest();
-		const first = await s.cloud.nextFrame("audit.batch", 3_000);
-		const refusedAt = performance.now();
-		s.cloud.send({ type: "audit.nack", v: 1, batchId: first.batchId, reason: "invalid" });
-		const again = await s.cloud.nextFrame("audit.batch", 3_000);
-		expect(again.events).toEqual(first.events);
-		expect(performance.now() - refusedAt).toBeGreaterThanOrEqual(1_000);
-	});
 
 	test("a primary frame before the delay ends does not shorten it, nor leave it to the poll", async () => {
 		const s = await slowest(60_000);

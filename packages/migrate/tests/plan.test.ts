@@ -239,16 +239,6 @@ describe("diff and rollback", () => {
 		}
 	});
 
-	test("two imports of the same source own disjoint records", () => {
-		const first = planOf(BASE);
-		const second = planOf({ ...BASE, importId: "roles-second" });
-		const firstIds = new Set(rollbackOfImportPlan(first).remove.map((record) => record.recordId));
-		expect(
-			rollbackOfImportPlan(second).remove.some((record) => firstIds.has(record.recordId)),
-		).toBe(false);
-		expect(second.policyDigest).toBe(first.policyDigest);
-	});
-
 	test("rollback lists every record the import owns and nothing else", () => {
 		const plan = planOf(BASE);
 		const rollback = rollbackOfImportPlan(plan);

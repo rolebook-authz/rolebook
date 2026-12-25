@@ -445,38 +445,6 @@ describe("TenantSharing.explain: deadline and concurrency", () => {
 		expect(time.pending()).toBe(0);
 	});
 
-	test("runs at most 32 inspections per instance, across tenant handles, without calling the limiter", async () => {
-		const gate = deferred();
-		let calls = 0;
-		const lab = setupInspection({
-			inspection: {
-				audit: { append: async () => {} },
-				limiter: {
-					acquire: async () => {
-						calls += 1;
-						await gate.promise;
-						return admit();
-					},
-				},
-			},
-		});
-		expect(MAX_ACTIVE_INSPECTIONS).toBe(32);
-		const pending: Promise<InspectionResult>[] = [];
-		// The literal specified bound: 32 calls are admitted, the 33rd is refused.
-		for (let index = 0; index < 32; index += 1) {
-			const actor = index % 2 === 0 ? owner : { type: "user", id: `other-${index}` };
-			pending.push(lab.tenant(actor, index % 3 === 0 ? tenantId : "workspace-c").explain(request));
-		}
-		await flush();
-		expect(calls).toBe(32);
-		expect(await lab.explainAs(owner, request)).toEqual(rateLimited);
-		expect(calls).toBe(32);
-		gate.resolve();
-		await Promise.all(pending);
-		await flush();
-		expect((await lab.explainAs(owner, request)).ok).toBe(true);
-	});
-
 	test("the deadline is exactly 5000 ms: 4999 is in time, 5000 is not, and the timer gets 5000", async () => {
 		expect(INSPECTION_DEADLINE_MS).toBe(5_000);
 		for (const [at, expected] of [

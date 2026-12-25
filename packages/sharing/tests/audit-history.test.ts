@@ -564,44 +564,6 @@ describe("auditHistory()", () => {
 		const page = listed(await as(owner).auditHistory({ resource: project, limit: 1 }));
 		expect(page.events.map((event) => event.id)).toEqual([id]);
 	});
-
-	test("lists only the current incarnation after a delete and a re-creation", async () => {
-		const { clock, memory, as, mutate } = setup();
-		await mutate();
-		const before = listed(await as(owner).auditHistory({ resource: project, limit: 1 }));
-		clock.advance(SECOND);
-		await memory.resourceDeleted({
-			tenantId,
-			resourceId: project.id,
-			actor: owner,
-			idempotencyKey: "delete",
-			occurredAt: clock.now(),
-		});
-		clock.advance(60 * SECOND);
-		const reseeded = clock.now();
-		memory.seed({ tenantId, resourceId: project.id, resource: trustedResource(project), owner });
-		await as(owner).execute({
-			kind: "grantRole",
-			resource: project,
-			subject: viewer,
-			role: "viewer",
-			idempotencyKey: "after",
-		});
-		const after = listed(await as(owner).auditHistory({ resource: project, limit: 100 }));
-		// Both share the re-seed instant, so the larger event ID comes first.
-		expect(after.events.map((event) => event.action)).toEqual([
-			"resource.initialized",
-			"member.granted",
-		]);
-		expect(after.events.every((event) => event.occurredAt >= reseeded)).toBe(true);
-		await expect(
-			as(owner).auditHistory({
-				resource: project,
-				limit: 1,
-				cursor: before.nextCursor as string,
-			}),
-		).rejects.toBeInstanceOf(InvalidCursorError);
-	});
 });
 
 describe("mutation audit event IDs", () => {

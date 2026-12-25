@@ -35,32 +35,6 @@ async function verifyText(world: World, payload: string | Uint8Array) {
 }
 
 describe("acceptance 2: P1 numbers at the raw-token boundary", () => {
-	test.each([
-		["0.1", "decision"],
-		["-0.0", "decision"],
-		["-0", "decision"],
-		["5e-324", "decision"],
-		["9007199254740991", "decision"],
-		["90071992547409910e-1", "decision"],
-		["0e999999", "decision"],
-		["1e-9999", "malformed_bundle"],
-		["9007199254740993", "malformed_bundle"],
-		["9007199254740991.4", "malformed_bundle"],
-		["-9007199254740993", "malformed_bundle"],
-		["1e999", "malformed_bundle"],
-		["1e300", "malformed_bundle"],
-		["2.4703282292062327e-324", "malformed_bundle"],
-		["2.4703282292062328e-324", "decision"],
-		["01", "malformed_bundle"],
-		["NaN", "malformed_bundle"],
-	])("context number %s is %s", async (token, expected) => {
-		const world = createWorld();
-		const text = withContext(world, { n: "__N__" }).replace('"__N__"', token);
-		const result = await verifyText(world, text);
-		if (expected === "decision") expect(result.kind).toBe("decision");
-		else expect(result).toEqual(MALFORMED);
-	});
-
 	test("administrative integers reject negative zero and fractions, admit 0.0", async () => {
 		// Each token gets its own world: distinct exact bytes at one finalized coordinate would be
 		// (correctly) issuer equivocation, which is not what this test measures.

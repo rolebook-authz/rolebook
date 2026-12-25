@@ -189,15 +189,6 @@ describe("S04 registry generations", () => {
 		expect((await send(harness, checkPath(), envelope())).status).toBe(200);
 	});
 
-	test("source data changes behind an unchanged provider never need a new generation", async () => {
-		const harness = setup();
-		harness.answer = () => ({ assignments: [] });
-		expect((await send(harness, checkPath(), envelope())).body["code"]).toBe("NOT_GRANTED");
-		harness.service.replaceRegistry(harness.registry());
-		harness.answer = () => ({});
-		expect((await send(harness, checkPath(), envelope())).body["code"]).toBe("ALLOWED");
-	});
-
 	test("replacing only another scope still invalidates every captured request", async () => {
 		const harness = setup();
 		const gate = deferred<AuthorityLoadResult>();

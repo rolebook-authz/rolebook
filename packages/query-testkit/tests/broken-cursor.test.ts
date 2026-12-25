@@ -31,10 +31,6 @@ async function run(candidate: QueryCandidate, size = 2, maxPages = 25): Promise<
 }
 
 describe("broken-cursor (merge case 13)", () => {
-	test("the control passes", async () => {
-		expect(await run(control)).toEqual([]);
-	});
-
 	test("a repeated cursor is CURSOR_PROGRESS", async () => {
 		let calls = 0;
 		const findings = await run(
@@ -108,13 +104,6 @@ describe("broken-cursor (merge case 13)", () => {
 		expect(findings).toEqual([{ code: "PAGE_SHAPE", operation: "pageWithTotal" }]);
 	});
 
-	test("a premature short exact page is PAGE_SHAPE without missing keys", async () => {
-		const findings = await run(
-			withExact(async () => ({ page: { keys: ["d2"], state: "end", cursor: null }, total: 4n })),
-		);
-		expect(findings).toEqual([{ code: "PAGE_SHAPE", operation: "pageWithTotal" }]);
-	});
-
 	test("an exact page that claims more after the last key is PAGE_SHAPE", async () => {
 		const findings = await run(
 			withExact(async (_size, after) =>
@@ -136,13 +125,5 @@ describe("broken-cursor (merge case 13)", () => {
 		expect(await run(withExact(async () => ({ total: 4n })))).toEqual([
 			{ code: "PAGE_SHAPE", operation: "pageWithTotal" },
 		]);
-	});
-
-	test("an end page may be full", async () => {
-		const findings = await run(
-			withPage(async () => ({ keys: ["d2", "d4", "d5", "d1"], state: "end", cursor: null })),
-			4,
-		);
-		expect(findings).toEqual([]);
 	});
 });

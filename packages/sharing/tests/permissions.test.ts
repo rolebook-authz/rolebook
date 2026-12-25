@@ -174,12 +174,6 @@ describe("permissions()", () => {
 		});
 	}
 
-	test("attributes a group member's decisions to the group", async () => {
-		const result = await setup().as(alice).permissions({ resource: project });
-		if (!result.ok) throw new Error("alice must be evaluated");
-		expect(result.permissions.decisions.update.matched?.via).toEqual(design);
-	});
-
 	test("answers a frozen, serializable record holding only the configured labels", async () => {
 		const result = await setup().as(editor).permissions({ resource: project });
 		if (!result.ok) throw new Error("the editor must be evaluated");

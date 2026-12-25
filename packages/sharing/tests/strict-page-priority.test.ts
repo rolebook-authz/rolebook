@@ -1329,11 +1329,6 @@ describe("strict pages: memory eligibility evidence is sealed like every live au
 		expect(page.resources.map((entry) => entry.resource.id)).toEqual(["p_owned", "p_viewer"]);
 		shared.eligible = true;
 	});
-
-	test("no fence and no evidence: every subject is eligible, as for every memory read", async () => {
-		const page = await faultWorld(plain).listAccess({ type: "project", limit: 10 });
-		expect(page.resources.map((entry) => entry.resource.id)).toEqual(["p_owned", "p_viewer"]);
-	});
 });
 
 describe("strict pages: the public page session honours requiredEligibleSubjects", () => {

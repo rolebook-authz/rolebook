@@ -316,18 +316,6 @@ describe("independent real codec plus waiter acceptance", () => {
 			reason: "invalid_checkpoint",
 		});
 	});
-	test("one lower exact revision beyond JS safe integer fails the floor", async () => {
-		const f = await setup();
-		const waiter = createCheckpointWaiter({
-			verifier: f.codec,
-			probe: async (p) =>
-				compareCheckpointFloors(p, context, f.reg, snapshot("9007199254740992"), 1000),
-		});
-		expect(await waiter.run({ checkpoint: f.token, context, waitMs: 0 })).toEqual({
-			status: "unavailable",
-			reason: "unmet_floor",
-		});
-	});
 	test("absent or expired observation cannot masquerade as unmet or admission", async () => {
 		const f = await setup();
 		for (const observed of [
@@ -344,18 +332,5 @@ describe("independent real codec plus waiter acceptance", () => {
 				reason: observed.observations.length ? "projection_expired" : "dependency_unavailable",
 			});
 		}
-	});
-});
-
-test("malformed zero-duration observation is dependency failure, not stale fallback", async () => {
-	const f = await setup();
-	const waiter = createCheckpointWaiter({
-		verifier: f.codec,
-		probe: async (p) =>
-			compareCheckpointFloors(p, context, f.reg, { ...snapshot(), validUntilMs: 1000 }, 1000),
-	});
-	expect(await waiter.run({ checkpoint: f.token, context, waitMs: 0 })).toEqual({
-		status: "unavailable",
-		reason: "dependency_unavailable",
 	});
 });

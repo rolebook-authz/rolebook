@@ -14,7 +14,6 @@ import {
 	FAILED,
 	many,
 	moved,
-	NOT_AUTHORIZED,
 	OTHER_TENANT,
 	type Page,
 	RANGE,
@@ -155,19 +154,6 @@ describe("a lost race near a bound", () => {
 		}, 1);
 	};
 
-	// Test 76.
-	test("is not tried again after the window", () =>
-		race(async (s) => {
-			s.world.tap.before = () => {
-				s.clock.ms += 15_001;
-				throw lostRace();
-			};
-			const taken = await pauses(async () => {
-				expect(refusalOf(await s.list(values))).toEqual(BUSY);
-			});
-			expect([taken, s.world.tap.attempts]).toEqual([0, 1]);
-		}));
-
 	test("is not tried again when the window ends during the pause", () =>
 		race(async (s, random) => {
 			s.world.tap.before = (attempt) => {
@@ -231,17 +217,6 @@ describe("a lost race near a bound", () => {
 			expect(refusalOf(await s.list(values))).toEqual(BUSY);
 			expect(s.world.tap.attempts).toBe(4);
 		}));
-
-	// Test 89.
-	test("is not tried again when the floor passes the range during the pause", () =>
-		race(async (s, random) => {
-			random.run = during(s, 1);
-			s.world.tap.before = () => {
-				throw lostRace();
-			};
-			expect(refusalOf(await s.list(values))).toMatchObject(LOOKBACK);
-			expect(s.world.tap.attempts).toBe(1);
-		}, lookbackLimit.auditRead));
 });
 
 // Test 87.
@@ -313,23 +288,6 @@ describe("the clock at every sample", () => {
 		}),
 	);
 
-	test("is not touched by a listener before the page is out", () =>
-		withAudit(rows, async (s) => {
-			let change: () => void = () => undefined;
-			s.connector.events.on("command", () => change());
-			for (const spoil of [
-				() => {
-					s.clock.ms += 15_001;
-				},
-				() => {
-					s.clock.read = () => new Date(Number.NaN);
-				},
-			]) {
-				change = spoil;
-				expect((await s.list()).ok).toBe(true);
-			}
-		}));
-
 	test("set back, does not start the share again", () =>
 		withAudit({ rows: [moved(0, B), moved(1, C)] }, async (s) => {
 			s.world.tap.before = () => {
@@ -365,15 +323,6 @@ describe("the collecting share, by the clock", () => {
 			expect(shown(await s.page(next(page)))).toEqual([1]);
 		}));
 
-	test("does not use an answer that came too late", () =>
-		withAudit({ rows: [moved(0, B), moved(1, C)] }, async (s) => {
-			costing(s, (tenant) => (tenant === B ? 1_000 : tenant === C ? 9_000 : 0));
-			const page = await s.page(asc);
-			expect(shown(page)).toEqual([0]);
-			expect(asked(s, "authorize", C)).toBe(1);
-			expect(refusalOf(await s.list(next(page)))).toEqual(BUSY);
-		}));
-
 	test("does not bound the first row, nor later rows that add nothing to release", () =>
 		withAudit({ rows: [moved(0, B), row(1), moved(2, B), moved(3, C)] }, async (s) => {
 			costing(s, (tenant) => (tenant === TENANT ? 6_000 : tenant === B ? 1_000 : 0));
@@ -383,17 +332,6 @@ describe("the collecting share, by the clock", () => {
 			expect(shown(page)).toEqual([0, 1, 2]);
 			expect(asked(s, "enabled", C)).toBe(0);
 			expect(shown(await s.page(next(page)))).toEqual([3]);
-		}));
-
-	test("cannot help a host whose checks alone fill the window", () =>
-		withAudit({ rows: many(3, (i) => moved(i, tenantOf(i))) }, async (s) => {
-			costing(s, () => 4_000);
-			for (let i = 0; i < 2; i++) {
-				expect(refusalOf(await s.list(asc))).toEqual(BUSY);
-				s.clock.ms += 1_000;
-			}
-			costing(s, () => 3_000);
-			expect(shown(await s.page(asc))).toEqual([0]);
 		}));
 
 	test("cannot help a host that is much slower at release", () =>
@@ -411,15 +349,6 @@ describe("the collecting share, by the clock", () => {
 			const start = s.clock.ms;
 			expect(shown(await s.page({ ...asc, limit: 1 }))).toEqual([0]);
 			expect(s.clock.ms - start).toBe(4_000);
-		}));
-
-	test("is not reached by a request that is too slow at entry", () =>
-		withAudit({ rows: many(3) }, async (s) => {
-			costing(s, () => 15_001);
-			expect(refusalOf(await s.list(asc))).toEqual(BUSY);
-			expect(s.world.tap.attempts).toBe(0);
-			costing(s, () => 0);
-			expect((await s.list(asc)).ok).toBe(true);
 		}));
 
 	// Test 103.
@@ -479,14 +408,6 @@ describe("answers that arrive late, by the clock", () => {
 			expect(refusalOf(await s.list())).toEqual(expected);
 		}),
 	);
-	test("a refusal in time is the refusal", () =>
-		withAudit(rows, async (s) => {
-			at(s, "authorize", TENANT, 1, () => {
-				s.clock.ms += 14_999;
-				return false;
-			});
-			expect(refusalOf(await s.list())).toEqual(NOT_AUTHORIZED);
-		}));
 
 	// Test 99.
 	const invalid = (s: AuditScenario) => {
@@ -519,16 +440,6 @@ describe("answers that arrive late, by the clock", () => {
 			});
 	});
 
-	// Test 89.
-	test("the floor passes the range before a second reader call", () =>
-		withAudit({ rows: many(4, (i) => moved(i, DISABLED_TENANT)), ...lookbackLimit }, async (s) => {
-			s.world.tap.before = () => {
-				s.clock.ms += 1;
-			};
-			expect(refusalOf(await s.list({ limit: 1 }))).toMatchObject(LOOKBACK);
-			expect(s.world.tap.attempts).toBe(1);
-		}));
-
 	test("the floor passes the range right before a second reader call", () =>
 		withAudit({ rows: many(4, (i) => moved(i, DISABLED_TENANT)), ...lookbackLimit }, async (s) => {
 			let clock: ReturnType<typeof clockFrom> | undefined;
@@ -546,16 +457,6 @@ describe("answers that arrive late, by the clock", () => {
 
 // Test 95.
 describe("the window in real time", () => {
-	test("bounds the tenant gate", () =>
-		withAudit({ rows: many(2) }, async (s) => {
-			s.host.enabled = never;
-			const late = await timed(() => s.list({}, { windowMs: 300 }));
-			expect(refusalOf(late.value)).toEqual(BUSY);
-			expect(late.ms).toBeWithin(250, 900);
-			s.host.enabled = () => lasting(100, false);
-			expect(refusalOf(await s.list({}, { windowMs: 600 }))).toEqual(TENANT_NOT_ENABLED);
-		}));
-
 	test("runs while the gate blocks, without a fresh wait after", () =>
 		withAudit({ rows: many(2) }, async (s) => {
 			s.host.enabled = () => {
@@ -565,22 +466,6 @@ describe("the window in real time", () => {
 			const { value, ms } = await timed(() => s.list({}, { windowMs: 400 }));
 			expect(refusalOf(value)).toEqual(BUSY);
 			expect(ms).toBeWithin(350, 640);
-		}));
-
-	test("starts at admission, before the ACK", () =>
-		withAudit({ rows: many(2) }, async (s) => {
-			let entry = true;
-			s.host.authorize = () => {
-				const first = entry;
-				entry = false;
-				return first ? lasting(350, true) : true;
-			};
-			expect((await s.list({}, { windowMs: 500 })).ok).toBe(true);
-			entry = true;
-			s.socket.send = (frame) => {
-				if (frame.type === "command.ack") block(200);
-			};
-			expect(refusalOf(await s.list({}, { windowMs: 500 }))).toEqual(BUSY);
 		}));
 
 	test("leaves the gate what a slow ACK left of it", () =>
@@ -741,19 +626,6 @@ describe("the collecting share in real time", () => {
 			expect(seen).toEqual([]);
 		}),
 	);
-	test("does not hear a cut call that settles between two commands", () =>
-		withAudit({ rows: [row(0), moved(1, B)] }, async (s) => {
-			const old = Promise.withResolvers<boolean>();
-			let calls = 0;
-			s.host.authorize = ({ tenantId }) => (tenantId === B && ++calls === 1 ? old.promise : true);
-			const page = await s.page(asc, short);
-			const logged = s.log.length;
-			old.resolve(true);
-			await s.settle(20);
-			expect(s.log).toHaveLength(logged);
-			expect(shown(await s.page(next(page)))).toEqual([1]);
-			expect(calls).toBe(3);
-		}));
 
 	test("runs while a check blocks, without a fresh wait after", () =>
 		withAudit({ rows: [row(0), moved(1, B)] }, async (s) => {

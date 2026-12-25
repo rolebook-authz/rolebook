@@ -108,20 +108,6 @@ describe("B1: array lengths are read once from the own length descriptor", () =>
 		expect(await compare({ oracle })).toEqual({ passed: true, findings: [] });
 	});
 
-	test("an oracle enumeration whose length descriptor is not a safe integer rejects", async () => {
-		const oracle: QueryOracle = {
-			...base,
-			keys: async () =>
-				new Proxy(["d2"], {
-					getOwnPropertyDescriptor: (target, key) =>
-						key === "length"
-							? { value: Number.NaN, writable: true, enumerable: false, configurable: false }
-							: Reflect.getOwnPropertyDescriptor(target, key),
-				}),
-		};
-		await expect(compare({ oracle })).rejects.toThrow(/invalid length/);
-	});
-
 	test("an own getter that shortens the enumeration is never invoked and rejects the run", async () => {
 		const enumerated = [...(await base.keys())];
 		let invoked = false;

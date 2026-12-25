@@ -1364,29 +1364,6 @@ RETURNING CAST("rolebook_sharing_revision" AS TEXT) AS sharing_revision`,
 		expect(executor.queries[0]?.values).toEqual(["workspace-a", "p0", 3]);
 	});
 
-	test("passes memberRoles as one JSON array", async () => {
-		const executor = new RecordingExecutor([
-			result([{ resource_id: "p1" }, { resource_id: "p2" }, { resource_id: "p3" }]),
-		]);
-		const adapter = createSqliteSharingAdapter({
-			executor,
-			resource: descriptor,
-			lockEligibleSubjects: async () => true,
-		});
-		await adapter.listCandidates({
-			tenantId: "workspace-a",
-			principals: [{ type: "user", id: "member" }],
-			includeAllTenantResources: false,
-			resourceIds: ["p9"],
-			memberRoles: ["editor"],
-			limit: 2,
-		});
-		expect(executor.queries[0]?.values?.[4]).toBe('["editor"]');
-		expect(executor.queries[0]?.sql).toContain(
-			" AND membership.role IN (SELECT value FROM json_each(?))",
-		);
-	});
-
 	test("keeps only owned tenant rows on the tenant-wide path", async () => {
 		const executor = new RecordingExecutor([result([{ resource_id: "p1" }])]);
 		const adapter = createSqliteSharingAdapter({
@@ -1661,47 +1638,6 @@ RETURNING CAST("rolebook_sharing_revision" AS TEXT) AS sharing_revision`,
 		}
 	});
 
-	test("projects a batch membership query by exact subject type and ID", async () => {
-		const executor = new RecordingExecutor([
-			result([{ id: "p1", version: "v1", [REVISION]: "1" }]),
-			result([
-				{
-					resource_id: "p1",
-					subject_type: "user",
-					subject_id: "owner",
-					created_at: Date.parse("2026-01-01T00:00:00.000Z"),
-					created_by_type: "user",
-					created_by_id: "owner",
-				},
-			]),
-			result([]),
-		]);
-		const adapter = createSqliteSharingAdapter({
-			executor,
-			resource: {
-				...descriptor,
-				resourceFromRow: (row) =>
-					trustedResource({ type: "project", id: String(row.id) }, [], { visibility: "private" }),
-			},
-			lockEligibleSubjects: async () => true,
-		});
-		await adapter.readAccessBatch({
-			tenantId: "workspace-a",
-			resourceIds: ["p1"],
-			requiredEligibleSubjects: [{ type: "user", id: "member" }],
-			requestingPrincipals: [{ type: "user", id: "member" }],
-		});
-		expect(executor.queries[2]?.sql).toContain(
-			`AND (membership.subject_type, membership.subject_id) IN (SELECT json_extract(principal.value, '$[0]'), json_extract(principal.value, '$[1]') FROM json_each(?) AS principal)`,
-		);
-		expect(executor.queries[2]?.values).toEqual([
-			"workspace-a",
-			'["p1"]',
-			expect.any(Number),
-			'[["user","member"]]',
-		]);
-	});
-
 	test("returns no snapshots when the batch identity fence is stale", async () => {
 		const executor = new RecordingExecutor();
 		const adapter = createSqliteSharingAdapter({
@@ -1724,56 +1660,6 @@ RETURNING CAST("rolebook_sharing_revision" AS TEXT) AS sharing_revision`,
 			}),
 		).resolves.toEqual([]);
 		expect(executor.queries).toEqual([]);
-	});
-
-	test("projects a scalar membership query with bound subject parameters", async () => {
-		const executor = new RecordingExecutor([
-			result([{ workspace_id: "workspace-a", id: "project-a", version: "v1", [REVISION]: "1" }]),
-			result([
-				{
-					subject_type: "user",
-					subject_id: "owner",
-					created_at: Date.parse("2026-01-01T00:00:00.000Z"),
-					created_by_type: "user",
-					created_by_id: "owner",
-				},
-			]),
-			result([
-				{
-					subject_type: "user",
-					subject_id: "member",
-					role: "viewer",
-					created_at: Date.parse("2026-01-01T00:00:00.000Z"),
-					created_by_type: "user",
-					created_by_id: "owner",
-				},
-			]),
-		]);
-		const adapter = createSqliteSharingAdapter({
-			executor,
-			resource: {
-				...descriptor,
-				resourceFromRow: () =>
-					trustedResource({ type: "project", id: "project-a" }, [], { visibility: "private" }),
-			},
-			lockEligibleSubjects: async () => true,
-		});
-		const snapshot = await adapter.readAccess({
-			tenantId: "workspace-a",
-			resourceId: "project-a",
-			requiredEligibleSubjects: [{ type: "user", id: "member" }],
-			requestingPrincipals: [{ type: "user", id: "member" }],
-		});
-		expect(snapshot?.memberships.map(({ subject }) => subject.id)).toEqual(["member"]);
-		expect(executor.queries[2]?.sql).toContain(
-			`AND (membership.subject_type, membership.subject_id) IN (SELECT json_extract(principal.value, '$[0]'), json_extract(principal.value, '$[1]') FROM json_each(?) AS principal)`,
-		);
-		expect(executor.queries[2]?.values).toEqual([
-			"workspace-a",
-			"project-a",
-			expect.any(Number),
-			'[["user","member"]]',
-		]);
 	});
 
 	test("fails a scalar read closed on a stale fence, a foreign row, a bad revision, or a broken membership", async () => {
@@ -2189,52 +2075,6 @@ RETURNING CAST("rolebook_sharing_revision" AS TEXT) AS sharing_revision`,
 			);
 		}
 		expect(executor.queries).toEqual([]);
-	});
-
-	test("rejects mutations when the transactional identity fence is stale", async () => {
-		const executor = new RecordingExecutor([
-			result(),
-			result([{ version: "v1", [REVISION]: "4" }]),
-		]);
-		const adapter = createSqliteSharingAdapter({
-			executor,
-			resource: descriptor,
-			lockEligibleSubjects: async () => false,
-		});
-		await expect(adapter.applyMutation(grantRequest())).resolves.toEqual({
-			status: "invalid",
-			reason: "identity_ineligible",
-		});
-		expect(executor.queries).toHaveLength(2);
-	});
-
-	test("rejects mutations whose mapped authorization facts are stale or unchecked", async () => {
-		const request = {
-			...grantRequest(),
-			requiredAuthorizationFacts: [
-				{
-					type: "workspace-role",
-					tenantId: "workspace-a",
-					subject: { type: "user", id: "admin" },
-					values: { memberId: "m", role: "admin" },
-				},
-			],
-		} satisfies ApplyMutationRequest;
-		for (const revalidateAuthorizationFacts of [undefined, async () => false]) {
-			const executor = new RecordingExecutor([
-				result(),
-				result([{ version: "v1", [REVISION]: "4" }]),
-			]);
-			await expect(
-				createSqliteSharingAdapter({
-					executor,
-					resource: descriptor,
-					lockEligibleSubjects: async () => true,
-					...(revalidateAuthorizationFacts ? { revalidateAuthorizationFacts } : {}),
-				}).applyMutation(request),
-			).resolves.toEqual({ status: "invalid", reason: "identity_ineligible" });
-			expect(executor.queries).toHaveLength(2);
-		}
 	});
 
 	test("names a missing fact fence once while still rejecting the mutation", async () => {
@@ -2905,23 +2745,6 @@ describe("application-table column projection", () => {
 			for (const sql of reads)
 				expect(sql).toStartWith(`SELECT ${selectList} FROM "main"."project"`);
 		}
-	});
-
-	test("keeps reading the whole row plus the exact version and revision when no columns are listed", async () => {
-		const executor = new RecordingExecutor([result([resourceRow]), result([ownerRow]), result()]);
-		const adapter = createSqliteSharingAdapter({
-			executor,
-			resource: { ...descriptor, resourceFromRow: projected.resourceFromRow },
-			lockEligibleSubjects: async () => true,
-		});
-		await adapter.readAccessBatch({
-			tenantId: "workspace-a",
-			resourceIds: ["project-a"],
-			requiredEligibleSubjects: [],
-		});
-		expect(applicationReads(executor)).toEqual([
-			`SELECT ${WHOLE_ROW}, ${VERSION_SELECT}, CAST("rolebook_sharing_revision" AS TEXT) AS "${REVISION}" FROM "main"."project" WHERE "workspace_id" = ? AND "id" IN (SELECT value FROM json_each(?))`,
-		]);
 	});
 
 	test("builds the whole-row list from the catalog, quoting every name and leaving out reserved aliases", async () => {

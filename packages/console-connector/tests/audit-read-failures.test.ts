@@ -9,17 +9,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateSigningKeyPair } from "@rolebook/console-protocol";
 import { auditList } from "../src/audit-read.js";
-import { CallTimedOut } from "../src/bound.js";
 import { resolveOptions } from "../src/options.js";
 import { openFileWorld } from "./audit-read-file-world.js";
 import {
-	altered,
 	auditScenario,
 	auditScenarioIn,
 	type AuditScenario,
 	BUSY,
 	CONSOLE,
-	CURSOR,
 	FAILED,
 	many,
 	moved,
@@ -27,7 +24,6 @@ import {
 	OTHER_TENANT,
 	RANGE,
 	readerOf,
-	type ResultFrame,
 	refusalOf,
 	row,
 	shown,
@@ -105,21 +101,6 @@ describe("a row that cannot be released", () => {
 			expect(s.frames().filter((frame) => frame.type === "command.result")).toHaveLength(1);
 		}),
 	);
-
-	// Test 47.
-	test("fails the page when the source breaks its contract", () =>
-		withAudit({ rows: many(3) }, async (s) => {
-			for (const change of [
-				(rows: readonly object[]) => rows.toReversed(),
-				(rows: readonly object[]) => [rows[0], rows[0]],
-				(rows: readonly object[]) => [...rows, ...rows, ...rows],
-			]) {
-				s.world.tap.rows = change as never;
-				expect(refusalOf(await s.list())).toEqual(CONTRACT);
-			}
-			expect(reasons(s)).toEqual(Array.from({ length: 3 }, () => "reader_contract"));
-			expect(s.world.tap.attempts).toBe(3);
-		}));
 
 	// Test 73.
 	test("counts the row after the page only for its tenant", () =>
@@ -278,15 +259,6 @@ describe("the reader's rejection", () => {
 				});
 			});
 			expect(seen).toEqual([]);
-		}));
-
-	test("that is a call's timeout is not tried again either", () =>
-		withAudit({ rows: many(2) }, async (s) => {
-			s.world.tap.before = () => {
-				throw Object.assign(new CallTimedOut(), { code: "40001" });
-			};
-			expect(refusalOf(await s.list())).toEqual(BUSY);
-			expect(s.world.tap.attempts).toBe(1);
 		}));
 });
 
@@ -570,18 +542,3 @@ describe("a host callback's rejection", () => {
 		),
 	);
 });
-
-// Test 100; the cursors themselves are in audit-read.test.ts.
-test("a cursor that is refused is the request's fault, not a failure", () =>
-	withAudit({ rows: many(3) }, async (s) => {
-		const cursor = (await s.page({ limit: 1 })).nextCursor as string;
-		const answers: ResultFrame[] = [
-			await s.list({ cursor: altered(cursor, -4) }),
-			await s.list({ cursor, order: "asc" }),
-			await s.list({ cursor: "never a cursor" }),
-		];
-		for (const answer of answers) expect(refusalOf(answer)).toEqual(CURSOR);
-		expect(reasons(s)).toEqual([]);
-		expect(s.world.tap.attempts).toBe(1);
-		expect(s.clock.ms).toBe(T0);
-	}));

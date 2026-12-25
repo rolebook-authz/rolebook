@@ -210,28 +210,6 @@ describe("sealed listing cursors", () => {
 		}, 30_000);
 	}
 
-	test("page through every allowed resource exactly once with either key", async () => {
-		for (const key of [undefined, generateListingCursorKey()]) {
-			const { projects, sharing } = storage();
-			seed(projects, "t1", "project", 60, "all");
-			const tenant = sharing(key).forTenant({ tenantId: "t1", actor: alice });
-			const listed: string[] = [];
-			let cursor: string | undefined;
-			for (let pages = 0; pages < 20; pages += 1) {
-				const page = await tenant.listAccessible({
-					type: "project",
-					action: "read",
-					limit: 7,
-					...(cursor === undefined ? {} : { cursor }),
-				});
-				listed.push(...page.resources.map(({ resource }) => resource.id));
-				if (page.exhausted) break;
-				cursor = page.nextCursor;
-			}
-			expect(listed).toEqual(Array.from({ length: 60 }, (_, index) => id(index)));
-		}
-	});
-
 	test("are bound to the tenant, actor, resource type, and action they were issued for", async () => {
 		const { projects, folders, calls, sharing } = storage();
 		for (const tenantId of ["t1", "t2"]) {

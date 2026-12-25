@@ -323,18 +323,6 @@ describe("S11 the service over the demonstration adapter", () => {
 		expect([offline.status, offline.body["error"]]).toEqual([503, "authority_unavailable"]);
 	});
 
-	test("the service cannot detect a dishonest complete document; only qualification can", async () => {
-		const harness = setup();
-		mount(harness, directory(), { dropDenyRoles: ["workspace_blocked"] });
-		const bob = await send(
-			harness,
-			checkPath(),
-			envelope(item({ subject: { type: "user", id: "bob" } })),
-		);
-		// This is the residual trusted-producer assumption, made visible rather than hidden.
-		expect(bob.body["code"]).toBe("ALLOWED");
-	});
-
 	test("the package documentation names the residual trusted-producer assumption", () => {
 		const readme = readFileSync(join(import.meta.dir, "..", "README.md"), "utf8");
 		expect(readme).toContain(

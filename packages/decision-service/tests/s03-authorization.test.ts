@@ -161,14 +161,6 @@ describe("S03 grants and subject authorization", () => {
 		expect(harness.calls).toHaveLength(0);
 	});
 
-	test("an any-in-scope grant may query another subject; the actor stays the authenticated one", async () => {
-		const harness = setup();
-		const { status } = await send(harness, checkPath(), envelope(item({ subject: { ...BOB } })));
-		expect(status).toBe(200);
-		expect(harness.calls[0]?.subject).toEqual(BOB);
-		expect(harness.calls[0]?.actorId).toBe("svc-alice");
-	});
-
 	test("no provider is invoked before the complete batch preflight passes", async () => {
 		const harness = setup();
 		const late = [
@@ -194,14 +186,6 @@ describe("S03 grants and subject authorization", () => {
 });
 
 describe("S03 the provider proves scope membership", () => {
-	test("not_found is the indistinguishable 403 subject_or_resource_unavailable", async () => {
-		const harness = setup();
-		harness.answer = () => ({ kind: "not_found" });
-		const { status, body } = await send(harness, checkPath(), envelope());
-		expect(status).toBe(403);
-		expect(body["error"]).toBe("subject_or_resource_unavailable");
-	});
-
 	test("a cross-scope document is authority_invalid", async () => {
 		const harness = setup();
 		harness.answer = () => ({

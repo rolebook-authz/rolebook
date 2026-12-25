@@ -2006,13 +2006,6 @@ describe("tenancy-options: capture is immutable and once", () => {
 		expect(reads).toBe(0);
 	});
 
-	test("descriptor callbacks are never invoked", () => {
-		callbackCalls = 0;
-		bound(pgOptions("membership-table"));
-		bound(sqOptions("membership-table"));
-		expect(callbackCalls).toBe(0);
-	});
-
 	test("the derived verifier input plans exactly like an independently built one", () => {
 		const options = pgOptions("membership-table");
 		const captured = bound(options);

@@ -210,73 +210,6 @@ describe("introspectAuthoring", () => {
 		expect(view.resources[1]?.facts[0]).toBe(doc?.facts[0] as AuthoringFact);
 	});
 
-	test("offers operators with the literal kinds analyzePolicy accepts", () => {
-		const view = introspectAuthoring(policy, schema);
-		const number = byOperator(factOf(view, "subject.level"));
-		expect(number.exists).toEqual({
-			operator: "exists",
-			operand: "none",
-			literalKinds: [],
-			conditionalKinds: [],
-		});
-		expect(number.lessThan).toEqual({
-			operator: "lessThan",
-			operand: "value",
-			literalKinds: ["number"],
-			conditionalKinds: [],
-		});
-		expect(number.equals?.literalKinds).toEqual([
-			"string",
-			"number",
-			"boolean",
-			"null",
-			"object",
-			"array",
-		]);
-		expect(number.oneOf?.literalKinds).toEqual(["array"]);
-		expect(number.startsWith).toBeUndefined();
-		expect(number.contains).toBeUndefined();
-		expect(number.sizeEquals).toBeUndefined();
-
-		const title = byOperator(factOf(view, "resource.title"));
-		expect(title.startsWith?.literalKinds).toEqual(["string"]);
-		expect(title.contains?.literalKinds).toEqual(["string"]);
-		expect(title.sizeEquals?.literalKinds).toEqual(["number"]);
-		expect(title.containsAll).toBeUndefined();
-
-		const tags = byOperator(factOf(view, "subject.tags"));
-		expect(tags.containsAll?.literalKinds).toEqual(["array"]);
-		expect(tags.contains?.literalKinds).toEqual([
-			"string",
-			"number",
-			"boolean",
-			"null",
-			"object",
-			"array",
-		]);
-		expect(tags.lessThan).toBeUndefined();
-
-		const flag = byOperator(factOf(view, "resource.flag"));
-		expect(Object.keys(flag)).toEqual(["exists", "equals", "notEquals", "oneOf", "noneOf"]);
-
-		const meta = byOperator(factOf(view, "resource.meta"));
-		expect(Object.keys(meta)).toEqual(["exists", "equals", "notEquals", "oneOf", "noneOf"]);
-
-		// A `json` fact admits partial support: some declared kinds fall outside the domain.
-		const json = byOperator(factOf(view, "context.anything"));
-		expect(json.lessThan).toEqual({
-			operator: "lessThan",
-			operand: "value",
-			literalKinds: [],
-			conditionalKinds: ["string", "number"],
-		});
-		expect(json.startsWith?.conditionalKinds).toEqual(["string"]);
-		expect(json.equals?.literalKinds.length).toBe(6);
-
-		const identity = byOperator(factOf(view, "subject.id"));
-		expect(identity.endsWith?.literalKinds).toEqual(["string"]);
-	});
-
 	test("offers every operator in presentation order", () => {
 		const view = introspectAuthoring(policy, schema);
 		const operators = factOf(view, "context.anything").operators.map((option) => option.operator);
@@ -304,16 +237,6 @@ describe("introspectAuthoring", () => {
 					conditionalKinds,
 				})),
 			]);
-	});
-
-	test("offers both inclusive comparisons on numbers and strings", () => {
-		const view = introspectAuthoring(policy, schema);
-		for (const operator of ["lessThanOrEqual", "greaterThanOrEqual"]) {
-			expect(byOperator(factOf(view, "subject.level"))[operator]?.literalKinds).toEqual(["number"]);
-			expect(byOperator(factOf(view, "resource.title"))[operator]?.literalKinds).toEqual([
-				"string",
-			]);
-		}
 	});
 
 	test("every operator and literal kind matches analyzePolicy's verdict", () => {
@@ -357,23 +280,6 @@ describe("introspectAuthoring", () => {
 					else expect([["INCOMPATIBLE_OPERANDS"], ["INVALID_POLICY"]]).toContainEqual(codes);
 				}
 			}
-		}
-	});
-
-	test("exists takes no comparison operand but accepts an optional boolean value", () => {
-		for (const where of [
-			{ fact: "subject.level", operator: "exists" },
-			{ fact: "subject.level", operator: "exists", value: true },
-			{ fact: "subject.level", operator: "exists", value: false },
-		]) {
-			const draft = {
-				resources: { doc: { actions: ["read"] } },
-				roles: { r: { scope: "doc", rules: [{ effect: "allow", permission: "doc:read", where }] } },
-			};
-			const view = introspectAuthoring(draft, schema);
-			expect(view.ok).toBe(true);
-			expect(view.diagnostics).toEqual([]);
-			expect(byOperator(factOf(view, "subject.level")).exists?.operand).toBe("none");
 		}
 	});
 

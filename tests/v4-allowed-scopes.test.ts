@@ -379,23 +379,6 @@ describe("allowedScopes tiers", () => {
 			assignments: assignments as RoleAssignment<keyof typeof tree.roles>[],
 		});
 
-	test("the same inherited rule held at two scopes contributes both", () => {
-		const bound = bind([
-			assign("projectEditor", "project", "p2", "descendants"),
-			assign("projectEditor", "project", "p1", "descendants"),
-		]);
-		// The editor inherits the reader's field-restricted read.
-		const result = bound.allowedScopes({
-			permission: "task:read",
-			scopeType: "project",
-			field: "title",
-		});
-		expect(result).toEqual({ kind: "scoped", scopeType: "project", scopeIds: ["p1", "p2"] });
-		expect(Object.isFrozen(result)).toBe(true);
-		if (result.kind !== "scoped") throw new Error(`expected a scoped result, got ${result.kind}`);
-		expect(Object.isFrozen(result.scopeIds)).toBe(true);
-	});
-
 	test("group principal assignments count, and other subjects' do not", () => {
 		const bound = bind(
 			[

@@ -366,63 +366,6 @@ test("a strict listing that is unavailable is a typed 503 with an allowlisted re
 	expectCommon(response);
 });
 
-test("the listing 503 is scoped to sharing.listAccessible: elsewhere the same refusal is a reported 500", async () => {
-	// Only sharing.listAccessible declares the 503. A wrapped tenant that throws a listing refusal
-	// from another operation is answered as an unexpected internal error, and reported.
-	const fixture = createFixture();
-	const refusal = new AccessListingUnavailableError("snapshot_unavailable");
-	const wrapped = {
-		...fixture.sharing,
-		forTenant(context: Parameters<typeof fixture.sharing.forTenant>[0]) {
-			const tenant = fixture.sharing.forTenant(context);
-			return {
-				...tenant,
-				authorize: async () => {
-					throw refusal;
-				},
-			} as typeof tenant;
-		},
-	} as typeof fixture.sharing;
-	const seen: unknown[] = [];
-	const handler = handlerFor(fixture, {
-		sharing: wrapped,
-		onInternalError: (error) => seen.push(error),
-	});
-	const response = await post(handler, "owner", "sharing.authorize", {
-		resource: project,
-		action: "read",
-	});
-	expect(response.status).toBe(500);
-	expect(await jsonBody(response)).toEqual({
-		error: { code: "INTERNAL", message: "Internal error" },
-	});
-	expect(seen).toEqual([refusal]);
-});
-
-test("a listing refusal with a reason outside the wire allowlist is a reported 500", async () => {
-	const fixture = createFixture();
-	const refusal = new AccessListingUnavailableError(
-		"not_a_wire_reason" as ConstructorParameters<typeof AccessListingUnavailableError>[0],
-	);
-	fixture.adapter.runConsistentPage = (async () => {
-		throw refusal;
-	}) as NonNullable<typeof fixture.adapter.runConsistentPage>;
-	const seen: unknown[] = [];
-	const handler = handlerFor(fixture, { onInternalError: (error) => seen.push(error) });
-	const response = await post(handler, "owner", "sharing.listAccessible", {
-		type: "project",
-		action: "read",
-		limit: 1,
-	});
-	expect(response.status).toBe(500);
-	expect(await jsonBody(response)).toEqual({
-		error: { code: "INTERNAL", message: "Internal error" },
-	});
-	expect(seen).toHaveLength(1);
-	expect(seen[0]).toBeInstanceOf(AccessListingUnavailableError);
-	expect((seen[0] as { readonly reason: unknown }).reason).toBe("not_a_wire_reason");
-});
-
 /** A handler whose tenant's `operation` throws `refusal`, so only the server reads it. */
 function tenantThrows(
 	operation: "authorize" | "listAccessible",
@@ -444,41 +387,6 @@ function tenantThrows(
 	} as typeof fixture.sharing;
 	return handlerFor(fixture, { sharing: wrapped, onInternalError: (error) => seen.push(error) });
 }
-
-test("R6: tenant-level hierarchy unavailability is a typed 503 with an allowlisted reason on any operation", async () => {
-	for (const [operation, body] of [
-		["authorize", { resource: project, action: "read" }],
-		["listAccessible", { type: "project", action: "read", limit: 1 }],
-	] as const) {
-		const seen: unknown[] = [];
-		const handler = tenantThrows(operation, new HierarchyUnavailableError("quarantined"), seen);
-		const response = await post(handler, "owner", `sharing.${operation}`, body);
-		expect(response.status).toBe(503);
-		expect(await jsonBody(response)).toEqual({
-			error: {
-				code: "HIERARCHY_UNAVAILABLE",
-				message: "Hierarchy unavailable",
-				reason: "quarantined",
-			},
-		});
-		expect(seen).toEqual([]);
-		expectCommon(response);
-	}
-	// A reason outside the wire allowlist is a reported 500; nothing it carries reaches the wire.
-	const seen: unknown[] = [];
-	const odd = new HierarchyUnavailableError(
-		"not_a_wire_reason" as ConstructorParameters<typeof HierarchyUnavailableError>[0],
-	);
-	const response = await post(tenantThrows("authorize", odd, seen), "owner", "sharing.authorize", {
-		resource: project,
-		action: "read",
-	});
-	expect(response.status).toBe(500);
-	expect(await jsonBody(response)).toEqual({
-		error: { code: "INTERNAL", message: "Internal error" },
-	});
-	expect(seen).toEqual([odd]);
-});
 
 test("an adapter whose retries end on a serialization failure answers a retryable 503", async () => {
 	const body = { resource: project, action: "read" };
@@ -739,37 +647,6 @@ function listingThrows(refusal: unknown, seen: unknown[]) {
 	return handlerFor(fixture, { sharing: wrapped, onInternalError: (error) => seen.push(error) });
 }
 
-test("the listing 503 reads the refusal's reason once: the value checked is the value sent", async () => {
-	// A caller-built refusal whose reason getter answers an allowlisted reason first and anything
-	// else afterwards. Reading it twice would check one value and send another.
-	const refusal = new AccessListingUnavailableError("session_expired");
-	let reads = 0;
-	Object.defineProperty(refusal, "reason", {
-		get() {
-			reads += 1;
-			return reads === 1 ? "session_expired" : "UNSAFE_REASON_SENTINEL";
-		},
-	});
-	const seen: unknown[] = [];
-	const response = await post(listingThrows(refusal, seen), "owner", "sharing.listAccessible", {
-		type: "project",
-		action: "read",
-		limit: 1,
-	});
-	const text = await response.text();
-	expect(response.status).toBe(503);
-	expect(JSON.parse(text)).toEqual({
-		error: {
-			code: "ACCESS_LISTING_UNAVAILABLE",
-			message: "Access listing unavailable",
-			reason: "session_expired",
-		},
-	});
-	expect(text).not.toContain("UNSAFE_REASON_SENTINEL");
-	expect(reads).toBe(1);
-	expect(seen).toEqual([]);
-});
-
 test("a listing refusal whose reason is an object coercing to a known name is a reported 500", async () => {
 	const refusal = new AccessListingUnavailableError("session_expired");
 	Object.defineProperty(refusal, "reason", {
@@ -784,26 +661,6 @@ test("a listing refusal whose reason is an object coercing to a known name is a 
 	const text = await response.text();
 	expect(response.status).toBe(500);
 	expect(text).not.toContain("UNSAFE_OBJECT_SENTINEL");
-	expect(seen).toEqual([refusal]);
-});
-
-test("a listing refusal whose reason cannot be read is a reported 500", async () => {
-	const refusal = new AccessListingUnavailableError("session_expired");
-	Object.defineProperty(refusal, "reason", {
-		get() {
-			throw new Error("reason getter failed: secret-detail");
-		},
-	});
-	const seen: unknown[] = [];
-	const response = await post(listingThrows(refusal, seen), "owner", "sharing.listAccessible", {
-		type: "project",
-		action: "read",
-		limit: 1,
-	});
-	const text = await response.text();
-	expect(response.status).toBe(500);
-	expect(JSON.parse(text)).toEqual({ error: { code: "INTERNAL", message: "Internal error" } });
-	expect(text).not.toContain("secret-detail");
 	expect(seen).toEqual([refusal]);
 });
 

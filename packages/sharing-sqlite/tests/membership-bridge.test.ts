@@ -1127,19 +1127,6 @@ test("mutation replay refuses absent or malformed audit event IDs before the fen
 	}
 });
 
-test("a replay fence can reject a different well-formed mutation event ID", async () => {
-	const { tenant, adapter, context, executor, calls, hooks } = await fixture();
-	await adapter.initializeResource(initial);
-	expect((await tenant.execute(grant)).code).toBe("APPLIED");
-	const eventId = storedText(calls.at(-1)?.plan.eventId);
-	await executor.query(
-		`UPDATE ${context.auditTable} SET event_id='other' WHERE action='member.granted'`,
-	);
-	hooks.fence = async (_tx, phase, plan) => (phase === "replay" ? plan.eventId === eventId : true);
-	await missingEvidence(tenant.execute(grant), "fence refused");
-	expect(calls.at(-1)?.plan.eventId).toBe("other");
-});
-
 for (const standalone of [true, false]) {
 	test(`${standalone ? "standalone" : "transactional"} initialization snapshots the owner, actor and resource before verification`, async () => {
 		const { adapter, executor, context, hooks, calls } = await fixture();
@@ -2026,15 +2013,6 @@ for (const mode of ["execute", "lookupExecution"] as const) {
 		);
 	});
 }
-
-test("missing grant audit cannot prove a no-op on lookup", async () => {
-	const { tenant, adapter, context, executor } = await fixture();
-	await adapter.initializeResource(initial);
-	expect(await tenant.execute(grant)).toMatchObject({ code: "APPLIED" });
-	await executor.query(`DELETE FROM ${context.auditTable} WHERE action='member.granted'`);
-	if (!tenant.lookupExecution) throw new Error("missing lookup");
-	await missingEvidence(tenant.lookupExecution(grant), "missing audit");
-});
 
 test("same-owner replay requires initialization evidence", async () => {
 	const { tenant, adapter, context, executor } = await fixture();

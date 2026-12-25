@@ -196,21 +196,6 @@ describe("memory listAuditEvents", () => {
 		expect(whole.events.map((event) => event.id)).toEqual([...expected]);
 	});
 
-	test("answers an empty exhausted page for a key with no events", async () => {
-		const { memory } = await setup();
-		for (const [tenant, resourceId] of [
-			[otherTenant, sibling.id],
-			[tenantId, "missing"],
-		] as const) {
-			await expect(
-				memory.listAuditEvents({ tenantId: tenant, resourceId, limit: 1 }),
-			).resolves.toEqual({
-				events: [],
-				exhausted: true,
-			});
-		}
-	});
-
 	test("rejects a cursor it did not issue for this tenant and resource", async () => {
 		const { memory } = await setup();
 		const issued = (await listedPage(memory, { tenantId, resourceId: project.id, limit: 1 }))

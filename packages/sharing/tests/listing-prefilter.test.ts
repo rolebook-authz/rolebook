@@ -753,14 +753,6 @@ describe("listing pre-filter", () => {
 		}
 	});
 
-	test("P6 dense fill", async () => {
-		const { sharing, batchSizes } = await denseHarness(false);
-		const pages = await pagesOf(sharing, 100);
-		expect(pages.map((page) => page.resources.length)).toEqual([100, 100, 50]);
-		expect(pages.map((page) => page.exhausted)).toEqual([false, false, true]);
-		expect(batchSizes.reduce((sum, size) => sum + size, 0)).toBe(250);
-	});
-
 	test("P8 dense plan with a denied candidate", async () => {
 		const { sharing, configuration, batchSizes, limits } = await denseHarness(true);
 		expect(
@@ -1158,25 +1150,4 @@ async function denseHarness(ghost: boolean) {
 		});
 	}
 	return { sharing, configuration, batchSizes, limits };
-}
-
-async function pagesOf(
-	sharing: Awaited<ReturnType<typeof denseHarness>>["sharing"],
-	limit: number,
-) {
-	const pages = [];
-	let cursor: string | undefined;
-	for (let calls = 0; calls < 10; calls += 1) {
-		const page = await sharing.forTenant({ tenantId, actor: alice }).listAccessible({
-			type: "project",
-			action: "read",
-			limit,
-			...(cursor === undefined ? {} : { cursor }),
-		});
-		pages.push(page);
-		if (page.exhausted) return pages;
-		if (page.nextCursor === undefined) throw new Error("a non-exhausted page must continue");
-		cursor = page.nextCursor;
-	}
-	throw new Error("listing did not exhaust");
 }

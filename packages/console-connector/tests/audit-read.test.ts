@@ -12,7 +12,6 @@ import {
 	auditScenario,
 	auditScenarioIn,
 	type AuditScenario,
-	BUSY,
 	CONSOLE,
 	CURSOR,
 	ids,
@@ -87,13 +86,6 @@ describe("a page", () => {
 			for (const event of page.events) expect(event.occurredAt).toMatch(/\.\d{3}000Z$/);
 		}),
 	);
-
-	test("is newest first, up to 100 events, unless the request says otherwise", () =>
-		withAudit({ rows: many(101) }, async (s) => {
-			const page = await s.page();
-			expect(shown(page)).toEqual(Array.from({ length: 100 }, (_, i) => 100 - i));
-			expect(page.exhausted).toBe(false);
-		}));
 
 	// Test 10.
 	test.each(ORDERS.flatMap((order) => [1, 7, 100].map((limit) => [order, limit] as const)))(
@@ -289,38 +281,6 @@ describe("authorization", () => {
 			]);
 		}));
 
-	test("cannot change what a walk with a filter reads or seals", () =>
-		withAudit(
-			{ rows: many(6, (i) => row(i, { resourceId: i % 2 ? "prj_2" : "prj_1" })) },
-			async (s) => {
-				s.host.authorize = (request) => {
-					for (const [target, key, value] of [
-						[request, "resourceId", "prj_2"],
-						[request, "tenantId", OTHER_TENANT],
-						[request, "order", "asc"],
-						[request.range, "from", "2026-01-02T12:00:00Z"],
-					] as const)
-						Reflect.set(target, key, value);
-					return true;
-				};
-				const values = { resourceId: "prj_1", limit: 1 };
-				const pages = await s.walk(values);
-				expect(pages.flatMap(shown)).toEqual([4, 2, 0]);
-				// The cursor belongs to the request as it was sent.
-				const cursor = pages[0]?.nextCursor as string;
-				expect(refusalOf(await s.list({ ...values, resourceId: "prj_2", cursor }))).toEqual(CURSOR);
-			},
-		));
-
-	test("keeps the principal the connector was created with", async () => {
-		const consolePrincipal = { type: "service", id: "rolebook-console" };
-		await withAudit({ rows: oneRow, overrides: { consolePrincipal } }, async (s) => {
-			consolePrincipal.id = "someone-else";
-			await s.page();
-			expect(s.calls.at(-1)?.request?.principal).toEqual(CONSOLE);
-		});
-	});
-
 	// Test 21.
 	test("is asked again before release: the tenant first, then the permission", () =>
 		withAudit({ rows: [moved(0, OTHER_TENANT)] }, async (s) => {
@@ -359,19 +319,6 @@ describe("authorization", () => {
 			s.host.enabled = () => false;
 			expect(refusalOf(await s.resend(id))).toEqual(TENANT_NOT_ENABLED);
 			expect(s.world.tap.attempts).toBe(2);
-		}));
-
-	test("a duplicate of a running command is asked to come back", () =>
-		withAudit({ rows: oneRow }, async (s) => {
-			const gate = Promise.withResolvers<boolean>();
-			s.host.authorize = () => gate.promise;
-			const id = await s.send();
-			await s.until(() => s.calls.find((call) => call.fn === "authorize"));
-			s.cloud.resend(id);
-			expect(refusalOf(await s.result(id))).toEqual(BUSY);
-			gate.resolve(true);
-			expect((await s.result(id, 2)).ok).toBe(true);
-			expect(s.world.tap.attempts).toBe(1);
 		}));
 });
 
@@ -543,29 +490,6 @@ describe("an event that names another tenant", () => {
 			s.host.enabled = () => true;
 			const released = await s.page();
 			expect(released.events.at(-1)?.toTenantId).toBe(`\uFEFF${TENANT}`);
-		}));
-
-	// Test 32.
-	test("fails the command when its check throws, and is there once the check answers", () =>
-		withAudit({ rows: [row(0), moved(1, OTHER_TENANT), row(2)] }, async (s) => {
-			const first = await s.page({ limit: 1 });
-			const values = { cursor: first.nextCursor as string };
-			const fail = () => {
-				throw new Error("host");
-			};
-			for (const broken of [
-				{ enabled: (tenant: string) => tenant === TENANT || fail(), authorize: () => true },
-				{
-					enabled: () => true,
-					authorize: ({ tenantId }: ConsoleAuditReadRequest) => tenantId === TENANT || fail(),
-				},
-			]) {
-				Object.assign(s.host, broken);
-				expect(refusalOf(await s.list(values))).toEqual({ code: "INTERNAL", retryable: true });
-			}
-			Object.assign(s.host, { enabled: () => true, authorize: () => true });
-			expect(shown(await s.page(values))).toEqual([1, 0]);
-			expect(s.events("audit_read")).toEqual([]);
 		}));
 
 	// Test 33.

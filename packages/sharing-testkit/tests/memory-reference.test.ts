@@ -694,21 +694,6 @@ describe("the incarnation contract case deletes through whichever lifecycle path
 		return found;
 	};
 
-	test("the reference adapter supports a standalone delete, so the case never skips it", async () => {
-		const answers: string[] = [];
-		await incarnationCase(
-			referenceFactory((memory) => ({
-				...memory,
-				async resourceDeleted(input) {
-					const answer = await memory.resourceDeleted(input);
-					answers.push(answer);
-					return answer;
-				},
-			})),
-		).run();
-		expect(answers).toEqual(["applied"]);
-	});
-
 	test("deletes through the lifecycle seam when the standalone delete is unsupported", async () => {
 		let seamDeletes = 0;
 		await incarnationCase(

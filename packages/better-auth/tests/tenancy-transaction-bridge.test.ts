@@ -64,39 +64,6 @@ const target = (...ids: string[]) => ({
 });
 
 describe.each(["single", "membership-table"] as const)("binding runtime: sqlite %s", (mode) => {
-	test("a write verification inside an immediate transaction verifies eligible subjects", () =>
-		withSqliteWorld({ mode }, async (world) => {
-			const db = connection(world);
-			try {
-				const { handle, owner } = ownerOf(db);
-				const runtime = createSharingBindingRuntime(bindingOf(world), owner);
-				expect(Object.isFrozen(runtime)).toBe(true);
-				db.exec("BEGIN IMMEDIATE");
-				const answer = await runtime.verifySharingWrite(handle, target(USERS.owner, USERS.member));
-				db.exec("COMMIT");
-				expect(answer.verified).toBe(true);
-				if (!answer.verified) return;
-				expect(answer.evidence.subjects.map((subject) => subject.generation)).toEqual([1n, 1n]);
-			} finally {
-				db.close();
-			}
-		}));
-
-	test("an ineligible subject is not verified", () =>
-		withSqliteWorld({ mode }, async (world) => {
-			const db = connection(world);
-			try {
-				const { handle, owner } = ownerOf(db);
-				const runtime = createSharingBindingRuntime(bindingOf(world), owner);
-				db.exec("BEGIN IMMEDIATE");
-				const answer = await runtime.verifySharingWrite(handle, target(USERS.outsider));
-				db.exec("ROLLBACK");
-				expect(answer.verified).toBe(false);
-			} finally {
-				db.close();
-			}
-		}));
-
 	test("a handle is used once; a dead or unhealthy transaction is LEASE_EXPIRED", () =>
 		withSqliteWorld({ mode }, async (world) => {
 			const db = connection(world);

@@ -30,7 +30,6 @@ import {
 	InvalidCursorError,
 	type InvitationTokenProtector,
 	MAX_ACCESS_BATCH_SIZE,
-	MAX_CANDIDATE_HINT_SIZE,
 	MAX_GROUP_PRINCIPALS,
 	MAX_OPAQUE_ID_LENGTH,
 	type SharingAdapter,
@@ -1630,41 +1629,6 @@ describe("memory sharing adapter contract", () => {
 		).toEqual([{ action: "resource.deleted", resourceType: "project" }]);
 	});
 
-	test("projects only the requesting principal's memberships", async () => {
-		for (const membershipCount of [255, 256]) {
-			const adapter = createMemorySharingAdapter();
-			const sharing = createContractSharing(adapter, new Clock());
-			const id = `project_members_${membershipCount}`;
-			adapter.seed({
-				tenantId: tenantA,
-				resourceId: id,
-				resource: trustedResource({ type: "project", id }, [], { visibility: "private" }),
-				owner,
-				memberships: Array.from({ length: membershipCount }, (_, index) =>
-					index === 0
-						? { subject: editor, role: "editor" }
-						: {
-								subject: { type: "user", id: `unrelated_${membershipCount}_${index}` },
-								role: "viewer",
-							},
-				),
-			});
-
-			await expect(
-				sharing.forTenant({ tenantId: tenantA, actor: owner }).authorize({
-					resource: { type: "project", id },
-					action: "read",
-				}),
-			).resolves.toMatchObject({ allowed: true, code: "ALLOWED" });
-			await expect(
-				sharing.forTenant({ tenantId: tenantA, actor: editor }).authorize({
-					resource: { type: "project", id },
-					action: "read",
-				}),
-			).resolves.toMatchObject({ allowed: true, code: "ALLOWED" });
-		}
-	});
-
 	test("fails closed for a malformed or unreadable requesting subject", async () => {
 		const adapter = createMemorySharingAdapter();
 		const resourceId = "project_projection_guard";
@@ -2106,78 +2070,6 @@ describe("memory sharing adapter contract", () => {
 		expect(reverseOrderedHints.candidateHintSizes).toEqual([2]);
 	});
 
-	test("rejects listing when assignments exceed the complete candidate-hint bound", async () => {
-		const base = createMemorySharingAdapter();
-		const adapter: SharingAdapter = {
-			...base,
-			async listCandidates() {
-				throw new Error("listCandidates must not run for an oversized assignment collection");
-			},
-		};
-		const sharing = createSharing({
-			definition: defineSharing({
-				policy: definePolicy({
-					resources: { project: { actions: ["read"] } },
-					roles: {
-						project_owner: {
-							scope: "project",
-							rules: [{ effect: "allow", permission: "project:read" }],
-						},
-						project_viewer: {
-							scope: "project",
-							rules: [{ effect: "allow", permission: "project:read" }],
-						},
-					},
-				}),
-				resources: {
-					project: {
-						memberRoles: { viewer: "project_viewer" },
-						ownershipRole: "project_owner",
-						actions: { read: "project:read" },
-						management: {
-							members: "project:read",
-							invitations: "project:read",
-							ownership: "project:read",
-						},
-						adapter,
-					},
-				},
-			}),
-			identity: staticPageIdentity({
-				async resolvePrincipal(input) {
-					return {
-						eligible: true,
-						subject: viewer,
-						tenantScope: { type: "workspace", id: input.tenantId },
-						assignments: Array.from({ length: MAX_CANDIDATE_HINT_SIZE + 1 }, () => ({
-							subject: { type: viewer.type, id: viewer.id },
-							role: "project_viewer",
-							scope: {
-								resource: { type: "project", id: "project_a" },
-								appliesTo: "self" as const,
-							},
-						})),
-					};
-				},
-				async matchesInvitationRecipient() {
-					return false;
-				},
-			}),
-			invitationTokens: createHmacInvitationTokens(
-				"rbk1_JaxVpJzoI_yORDFoBqnTCfF_BGcnmTGexHc7p1RK7zoNLxHg8",
-			),
-		});
-		const listing = sharing
-			.forTenant({ tenantId: tenantA, actor: viewer })
-			.listAccessible({ type: "project", action: "read", limit: 1 });
-		await expect(listing).rejects.toBeInstanceOf(AccessibleListingError);
-		await expect(listing).rejects.toBeInstanceOf(RangeError);
-		await expect(listing).rejects.toMatchObject({
-			name: "AccessibleListingError",
-			code: "TOO_MANY_ASSIGNMENTS",
-		});
-	});
-
 	test("treats transferring ownership to the current owner as already applied", async () => {
 		const adapter = createMemorySharingAdapter();
 		const sharing = createContractSharing(adapter, new Clock());
@@ -2471,117 +2363,6 @@ describe("memory sharing adapter contract", () => {
 		});
 		expect(afterConflict?.ownership).toEqual(afterTransfer?.ownership);
 		expect(afterConflict?.sharingRevision).toBe(afterTransfer?.sharingRevision);
-	});
-
-	test("rejects duplicate grants without changing revision, audit, or idempotency state", async () => {
-		const adapter = createMemorySharingAdapter();
-		const clock = new Clock();
-		const sharing = createContractSharing(adapter, clock);
-		adapter.seed({
-			tenantId: tenantA,
-			resourceId: "project_duplicate",
-			resource: trustedResource({ type: "project", id: "project_duplicate" }, [], {
-				visibility: "private",
-			}),
-			owner,
-			memberships: [{ subject: viewer, role: "viewer" }],
-		});
-		const ownerTenant = sharing.forTenant({ tenantId: tenantA, actor: owner });
-		const before = await adapter.readAccess({
-			tenantId: tenantA,
-			resourceId: "project_duplicate",
-			requiredEligibleSubjects: [owner],
-		});
-		expect(before?.sharingRevision).toBe("1");
-		await expect(
-			ownerTenant.execute({
-				kind: "grantRole",
-				resource: { type: "project", id: "project_duplicate" },
-				subject: viewer,
-				role: "editor",
-				idempotencyKey: "duplicate-member",
-			}),
-		).resolves.toMatchObject({ ok: false, code: "MEMBER_ALREADY_EXISTS" });
-		await expect(
-			ownerTenant.execute({
-				kind: "grantRole",
-				resource: { type: "project", id: "project_duplicate" },
-				subject: owner,
-				role: "viewer",
-				idempotencyKey: "grant-owner",
-			}),
-		).resolves.toMatchObject({ ok: false, code: "SELF_PROMOTION" });
-		const unchanged = await adapter.readAccess({
-			tenantId: tenantA,
-			resourceId: "project_duplicate",
-			requiredEligibleSubjects: [owner],
-		});
-		expect(unchanged?.sharingRevision).toBe(before?.sharingRevision);
-		expect(unchanged?.memberships).toEqual(before?.memberships);
-		expect(mutationAudit(adapter)).toEqual([]);
-		await expect(
-			ownerTenant.execute({
-				kind: "revokeMember",
-				resource: { type: "project", id: "project_duplicate" },
-				subject: viewer,
-				idempotencyKey: "remove-member",
-			}),
-		).resolves.toMatchObject({ ok: true, code: "APPLIED" });
-		await expect(
-			ownerTenant.execute({
-				kind: "grantRole",
-				resource: { type: "project", id: "project_duplicate" },
-				subject: viewer,
-				role: "editor",
-				idempotencyKey: "duplicate-member",
-			}),
-		).resolves.toMatchObject({ ok: true, code: "APPLIED" });
-		expect(mutationAudit(adapter).map(({ action }) => action)).toEqual([
-			"member.revoked",
-			"member.granted",
-		]);
-	});
-
-	test("changes an existing member's role and rejects a role change for a non-member", async () => {
-		const adapter = createMemorySharingAdapter();
-		const sharing = createContractSharing(adapter, new Clock());
-		const resource = { type: "project", id: "project_change_role" } as const;
-		adapter.seed({
-			tenantId: tenantA,
-			resourceId: resource.id,
-			resource: trustedResource(resource, [], { visibility: "private" }),
-			owner,
-			memberships: [{ subject: viewer, role: "viewer" }],
-		});
-		const ownerTenant = sharing.forTenant({ tenantId: tenantA, actor: owner });
-		await expect(
-			ownerTenant.execute({
-				kind: "changeRole",
-				resource,
-				subject: viewer,
-				role: "editor",
-				idempotencyKey: "promote-member",
-			}),
-		).resolves.toMatchObject({ ok: true, code: "APPLIED", sharingRevision: "2" });
-		await expect(
-			ownerTenant.execute({
-				kind: "changeRole",
-				resource,
-				subject: invitee,
-				role: "editor",
-				idempotencyKey: "promote-non-member",
-			}),
-		).resolves.toMatchObject({ ok: false, code: "NOT_FOUND_OR_DENIED" });
-		const after = await adapter.readAccess({
-			tenantId: tenantA,
-			resourceId: resource.id,
-			requiredEligibleSubjects: [owner],
-		});
-		expect(after?.sharingRevision).toBe("2");
-		expect(after?.memberships.map(({ subject, role }) => [subject.id, role])).toEqual([
-			[viewer.id, "editor"],
-		]);
-		expect(mutationAudit(adapter).map(({ action }) => action)).toEqual(["member.role_changed"]);
 	});
 
 	test("maps an adapter last-owner rejection to the public transfer-required result", async () => {

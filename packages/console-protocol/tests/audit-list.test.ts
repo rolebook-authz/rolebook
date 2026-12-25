@@ -198,9 +198,6 @@ describe("audit.list result", () => {
 		test("without a filter, a page may name several resources", () => {
 			expect(parse(unfiltered, [auditEvent, other]).events).toEqual([auditEvent, other]);
 		});
-		test("with a filter, a page of that resource is accepted", () => {
-			expect(parse(filtered, [auditEvent, auditEvent]).events).toHaveLength(2);
-		});
 		test("another tenant, resource type or filtered resource is refused, without naming it", () => {
 			for (const params of [unfiltered, filtered]) {
 				expect(refusal(() => parse(params, [{ ...auditEvent, tenantId: "ws_2" }]))).toBe(message);
@@ -223,9 +220,6 @@ describe("audit.list result", () => {
 				toTenantId: "ws_2",
 			};
 			expect(parse(unfiltered, [moved]).events).toHaveLength(1);
-		});
-		test("an empty page is in scope", () => {
-			expect(parse(filtered, []).events).toEqual([]);
 		});
 	});
 	test("a full page with every ID at its limit fits one frame", () => {

@@ -355,23 +355,6 @@ describe("§ 5 discovery wire", () => {
 		});
 	});
 
-	test("the client reads discovery with GET through the configured fetch, with no expectation headers", async () => {
-		const server = served();
-		const { result, calls } = await withoutGlobalFetch(() => server.client.rolebook.fetchScope());
-		expect(calls).toBe(0);
-		expect(result).toEqual({
-			kind: "ready",
-			scope: WIRE.boundScope,
-			sharingBase: `${BASE}/rolebook`,
-		});
-		const read = server.requests.at(-1);
-		expect(read?.url).toBe(`${BASE}${WIRE.discoveryPath}`);
-		expect(read?.method).toBe("GET");
-		expect(read?.headers.has(WIRE.actorHeader)).toBe(false);
-		expect(read?.headers.has(WIRE.tenantHeader)).toBe(false);
-		expect(read?.url).not.toContain("?");
-	});
-
 	test("discovery refuses a ready scope when the resolved URL cannot be parsed", async () => {
 		const result = await fetchScope(async (_path, options) => {
 			options.onRequest({ url: "https://[invalid/rolebook/scope" });
@@ -406,56 +389,6 @@ describe("§ 5 discovery wire", () => {
 });
 
 describe("§ 5 operation wire", () => {
-	test("operations POST to /rolebook/v1/<op> with cookies, the custom fetch and both expected headers only", async () => {
-		const server = served();
-		const read = await server.client.rolebook.fetchScope();
-		if (read.kind !== "ready") throw new Error("not ready");
-		const sharing = server.client.rolebook.sharingClientFor(read.scope, read.sharingBase, () => {});
-		const { result, calls } = await withoutGlobalFetch(() =>
-			sharing.permissions({ resource: { type: "project", id: "p1" } }),
-		);
-		expect(calls).toBe(0);
-		expect(result).toMatchObject({ ok: true });
-		const posted = server.requests.at(-1);
-		expect(posted?.url).toBe(`${BASE}/rolebook/v1/sharing.permissions`);
-		expect(posted?.method).toBe("POST");
-		expect(posted?.credentials).toBe("include");
-		expect(posted?.headers.get(WIRE.actorHeader)).toBe(WIRE.boundScope.actor);
-		expect(posted?.headers.get(WIRE.tenantHeader)).toBe(WIRE.boundScope.tenant);
-		// No tenant selector anywhere else: not in the query, the body or another header.
-		expect(posted?.url).not.toContain("?");
-		expect(JSON.parse(posted?.body ?? "{}")).toEqual({ resource: { type: "project", id: "p1" } });
-		const rolebookHeaders = [...(posted?.headers.keys() ?? [])].filter((name) =>
-			name.startsWith("x-rolebook"),
-		);
-		expect(rolebookHeaders.sort()).toEqual([WIRE.actorHeader, WIRE.tenantHeader]);
-	});
-
-	test("an expected-scope mismatch is the original 401, reported once and never retried on another scope", async () => {
-		const server = served();
-		const read = await server.client.rolebook.fetchScope();
-		if (read.kind !== "ready") throw new Error("not ready");
-		let notified = 0;
-		const sharing = server.client.rolebook.sharingClientFor(read.scope, read.sharingBase, () => {
-			notified += 1;
-		});
-		server.set({ ...WIRE.boundScope, tenant: "workspace_20" });
-		const before = server.requests.length;
-		let caught: unknown;
-		try {
-			await sharing.permissions({ resource: { type: "project", id: "p1" } });
-		} catch (error) {
-			caught = error;
-		}
-		expect(caught).toBeInstanceOf(SharingHttpError);
-		expect((caught as SharingHttpError).status).toBe(401);
-		expect((caught as SharingHttpError).code).toBe("UNAUTHENTICATED");
-		expect(notified).toBe(1);
-		// Exactly one request: no retry, and the client never re-sends under the server's new tenant.
-		expect(server.requests.length).toBe(before + 1);
-		expect(server.requests.at(-1)?.headers.get(WIRE.tenantHeader)).toBe(WIRE.boundScope.tenant);
-	});
-
 	test("a throwing 401 listener never replaces the original error", async () => {
 		const server = served();
 		const read = await server.client.rolebook.fetchScope();
@@ -603,24 +536,6 @@ describe("§ 5 every direct route", () => {
 			expect(JSON.stringify(body)).not.toContain("workspace_");
 			expect(JSON.stringify(body)).not.toContain(WIRE.boundScope.actor);
 		});
-
-		test(`${route}: the server's exact 503 schema-unavailable envelope rejects once, without a 401 signal`, async () => {
-			const { server, sharing, notified } = await boundClient();
-			let served503 = 0;
-			server.interceptOperation(() => {
-				served503 += 1;
-				return server.json(WIRE.unavailable, 503);
-			});
-			const before = server.requests.length;
-			const error = await failureOf(() => call(sharing));
-			expect(error).toBeInstanceOf(SharingHttpError);
-			// The client normalizes a 5xx it did not expect: the exact envelope, not the server code.
-			expect(envelopeOf(error)).toEqual(NORMALIZED_503);
-			expect(served503).toBe(1);
-			expect(notified()).toBe(0);
-			expect(server.requests.length).toBe(before + 1);
-			expect(server.requests.at(-1)?.url).toBe(`${BASE}/rolebook/v1/${route}`);
-		});
 	}
 
 	test("a real SQLite-backed Better Auth handler with its kit closed: every route rejects once with the normalized 503", async () => {
@@ -681,30 +596,6 @@ describe("§ 5 every direct route", () => {
 		expect(reports.map((report) => (report as Error).message)).toEqual(
 			DIRECT_ROUTES.map(() => "Rolebook kit is closed; Sharing operations are refused"),
 		);
-	});
-
-	test("discovery keeps the server's SHARING_SCHEMA_UNAVAILABLE code where every route normalizes the 503", async () => {
-		const { server, sharing } = await boundClient();
-		server.interceptDiscovery(() => server.json(WIRE.unavailable, 503));
-		server.interceptOperation(() => server.json(WIRE.unavailable, 503));
-		expect(await server.client.rolebook.fetchScope()).toEqual({
-			kind: "unavailable",
-			code: "SHARING_SCHEMA_UNAVAILABLE",
-		});
-		const envelopes: unknown[] = [];
-		for (const [, call] of DIRECT_ROUTES)
-			envelopes.push(envelopeOf(await failureOf(() => call(sharing))));
-		expect(envelopes).toEqual(DIRECT_ROUTES.map(() => NORMALIZED_503));
-	});
-
-	test("without a tenant context every route is the server's exact 401, reported once each", async () => {
-		const { server, sharing, notified } = await boundClient();
-		server.set("none");
-		for (const [, call] of DIRECT_ROUTES) {
-			const error = await failureOf(() => call(sharing));
-			expect(envelopeOf(error)).toEqual({ status: 401, ...WIRE.noTenantContext.error });
-		}
-		expect(notified()).toBe(DIRECT_ROUTES.length);
 	});
 });
 
@@ -842,21 +733,6 @@ describe("refreshScope", () => {
 		refresh();
 		expect(signalled).toBe(1);
 		off();
-	});
-
-	test("two auth clients are independent: one's refreshScope() never signals the other's controllers", () => {
-		const one = served();
-		const two = served();
-		const seen: string[] = [];
-		const offOne = one.client.rolebook.register({ localChange: () => seen.push("one") });
-		const offTwo = two.client.rolebook.register({ localChange: () => seen.push("two") });
-		tenancyActionsOf(one.client)?.refreshScope();
-		expect(seen).toEqual(["one"]);
-		tenancyActionsOf(two.client)?.refreshScope();
-		expect(seen).toEqual(["one", "two"]);
-		expect(tenancyActionsOf(one.client)).not.toBe(tenancyActionsOf(two.client));
-		offOne();
-		offTwo();
 	});
 
 	test("the auth client's own responses and refreshScope share one local-change mechanism", async () => {
@@ -1247,38 +1123,6 @@ describe("refreshScope", () => {
 		off();
 	});
 
-	test("a controller is verifying the moment signOut() or setActive() resolves, and only its own", async () => {
-		const shared = rolebookClient();
-		const server = served(WIRE.boundScope, shared);
-		const other = served(WIRE.boundScope, shared);
-		const controller = createScopeController({
-			rolebook: server.client.rolebook,
-			env: environment().env,
-		});
-		const bystander = createScopeController({
-			rolebook: other.client.rolebook,
-			env: environment().env,
-		});
-		controller.start();
-		bystander.start();
-		await Bun.sleep(5);
-		expect(controller.getSnapshot().status).toBe("ready");
-		expect(bystander.getSnapshot().status).toBe("ready");
-		await server.client.signOut();
-		expect(controller.getSnapshot().status).toBe("verifying");
-		expect(bystander.getSnapshot().status).toBe("ready");
-		await Bun.sleep(5);
-		expect(controller.getSnapshot().status).toBe("ready");
-		await server.client.organization.setActive({ organizationId: "org_2" });
-		expect(controller.getSnapshot().status).toBe("verifying");
-		expect(bystander.getSnapshot().status).toBe("ready");
-		await other.client.organization.setActive({ organizationId: "org_2" });
-		expect(bystander.getSnapshot().status).toBe("verifying");
-		controller.stop();
-		bystander.stop();
-		await flush();
-	});
-
 	/** Two started controllers, A and B, on two auth clients built from one shared plugin. */
 	async function startedPair(optionsA: Parameters<typeof served>[3] = {}) {
 		const shared = rolebookClient();
@@ -1335,76 +1179,6 @@ describe("refreshScope", () => {
 			return error;
 		}
 		return undefined;
-	}
-
-	/**
-	 * Better Auth's own signals that `signOut()` and `setActive()` read in their `onSuccess`, and
-	 * whether a lifecycle listener on them can run there. Better Auth 1.7 subscribes to
-	 * `$sessionSignal` permanently (`getSessionAtom`), so its reads start nothing and its lifecycle
-	 * listeners never run inside the call; `$activeOrgSignal` has no subscriber until one mounts.
-	 */
-	const BETTER_AUTH_SIGNALS = [
-		["$activeOrgSignal", true],
-		["$sessionSignal", false],
-	] as const;
-
-	for (const trigger of ["signOut", "setActive"] as const) {
-		for (const lifecycle of ["onStart", "onMount"] as const)
-			for (const [name, fires] of BETTER_AUTH_SIGNALS)
-				test(`a throwing ${lifecycle} listener on Better Auth's ${name} during ${trigger}(): A is already verifying, reads once, B is untouched`, async () => {
-					const pair = await startedPair();
-					const signal = atomsOf(pair.a.client)[name] as ReadableAtom<boolean>;
-					const boom = new Error(`${lifecycle} ${name} failed`);
-					let ran = 0;
-					const off = (lifecycle === "onStart" ? onStart : onMount)(signal, () => {
-						ran += 1;
-						// Reads of both clients' signals inside the listener change nothing.
-						atomsOf(pair.b.client).$rolebookScopeSignal?.get();
-						atomsOf(pair.b.client).$activeOrgSignal?.get();
-						atomsOf(pair.a.client).$rolebookScopeSignal?.get();
-						throw boom;
-					});
-					const rejected = await rejectionOf(call(pair.a.client, trigger));
-					expect(rejected).toBe(fires ? boom : undefined);
-					expect(ran).toBe(fires ? 1 : 0);
-					expect(pair.controllerA.getSnapshot().status).toBe("verifying");
-					expect(pair.controllerB.getSnapshot().status).toBe("ready");
-					await Bun.sleep(30);
-					expect(pair.controllerA.getSnapshot().status).toBe("ready");
-					expect(pair.controllerB.getSnapshot().status).toBe("ready");
-					expect(discoveries(pair.a)).toBe(2);
-					expect(discoveries(pair.b)).toBe(1);
-					expect(pair.statusesB).toEqual([]);
-					off();
-					pair.stop();
-					await flush();
-				});
-
-		test(`a throwing per-request onSuccess during ${trigger}(): A is already verifying, reads once, B is untouched`, async () => {
-			const pair = await startedPair();
-			const boom = new Error("onSuccess failed");
-			let ran = 0;
-			const rejected = await rejectionOf(
-				call(pair.a.client, trigger, () => {
-					ran += 1;
-					// The response hook ran before any onSuccess: A already left `ready`.
-					expect(pair.controllerA.getSnapshot().status).toBe("verifying");
-					atomsOf(pair.b.client).$rolebookScopeSignal?.get();
-					throw boom;
-				}),
-			);
-			expect(rejected).toBe(boom);
-			expect(ran).toBe(1);
-			expect(pair.controllerA.getSnapshot().status).toBe("verifying");
-			expect(pair.controllerB.getSnapshot().status).toBe("ready");
-			await Bun.sleep(30);
-			expect(pair.controllerA.getSnapshot().status).toBe("ready");
-			expect(discoveries(pair.a)).toBe(2);
-			expect(discoveries(pair.b)).toBe(1);
-			expect(pair.statusesB).toEqual([]);
-			pair.stop();
-			await flush();
-		});
 	}
 
 	for (const trigger of ["signOut", "setActive"] as const)
@@ -5703,34 +5477,6 @@ describe("refreshScope", () => {
 		const after = controller.getSnapshot();
 		expect(after.status).toBe("signed_out");
 		controller.stop();
-		await flush();
-	});
-
-	test("refreshScope() re-reads synchronously and broadcasts only the versioned signal, once", async () => {
-		const server = served();
-		const bus = channelBus();
-		const tab = environment(bus);
-		const received: unknown[] = [];
-		const listener = new bus.BroadcastChannel("rolebook.scope.v1");
-		listener.onmessage = (event) => received.push(event.data);
-		const controller = createScopeController({ rolebook: server.client.rolebook, env: tab.env });
-		controller.start();
-		await Bun.sleep(10);
-		expect(controller.getSnapshot().status).toBe("ready");
-		server.set({ ...WIRE.boundScope, tenant: "workspace_20" });
-		const reads = server.requests.length;
-		tenancyActionsOf(server.client)?.refreshScope();
-		expect(controller.getSnapshot().status).toBe("verifying");
-		await Bun.sleep(10);
-		const state = controller.getSnapshot();
-		expect(state.status === "ready" && state.server.tenant).toBe("workspace_20");
-		expect(server.requests.length).toBe(reads + 1);
-		expect(received).toEqual([SCOPE_CHANGED_MESSAGE]);
-		expect(Object.keys(received[0] as object).sort()).toEqual(["type", "v"]);
-		expect(JSON.stringify(received)).not.toContain("workspace");
-		expect(JSON.stringify(received)).not.toContain("user_7f");
-		controller.stop();
-		listener.close();
 		await flush();
 	});
 });

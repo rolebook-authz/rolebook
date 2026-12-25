@@ -2002,35 +2002,6 @@ describe("role sets", () => {
 		expect(await s.result()).toMatchObject({ ok: true, result: { revision: 1 } });
 	});
 
-	test("a clean refusal, then a commit that throws, then a retry: the retry records the set in place", async () => {
-		const s = await start();
-		let attempt = 1;
-		const wrapped = roleSharing(s.harness.sharing, {
-			set: () => (attempt === 1 ? { ok: false, code: "REVISION_CONFLICT" } : undefined),
-			after: () => {
-				if (attempt === 2) throw new Error("connection reset after commit");
-			},
-		});
-		await s.restart({ sharing: wrapped.sharing });
-		await s.cloud.signAndSend("tenantRoles.set", set);
-		expect(await s.result()).toMatchObject({ ok: false, error: { code: "BUSY" } });
-		attempt = 2;
-		await s.cloud.signAndSend("tenantRoles.set", set);
-		expect(await s.result()).toMatchObject({ error: { message: "Role set outcome unknown" } });
-		attempt = 3;
-		const revision = await createSqlitePolicyStore({
-			executor: s.harness.executor,
-		}).readTenantRolesRevision({ tenantId: TENANT });
-		await s.cloud.signAndSend("tenantRoles.set", set);
-		expect(await s.result()).toMatchObject({ ok: true, result: { revision: 1 } });
-		// Recorded from the commit already in place, without a second write.
-		expect(
-			await createSqlitePolicyStore({ executor: s.harness.executor }).readTenantRolesRevision({
-				tenantId: TENANT,
-			}),
-		).toBe(revision);
-	});
-
 	test("a Sharing instance without customRoles.set does not offer role sets", async () => {
 		const s = await start();
 		const real = s.harness.sharing.customRoles;

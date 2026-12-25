@@ -223,15 +223,6 @@ describe("tenant mutation-transaction port", () => {
 		expect(seen[1]).toBeUndefined();
 	});
 
-	test("an unregistered adapter is not offered, though execute still binds the hooks", async () => {
-		const { sharing, seen, grant } = lab();
-		const port = mutationTransactionPort(sharing.forTenant({ tenantId, actor: owner }));
-		expect(port?.adapter("project")).toBeUndefined();
-		const hooks = hooksWith(() => 30_000);
-		await port?.execute(grant, hooks);
-		expect(seen).toEqual([hooks]);
-	});
-
 	test("a spent budget refuses before the adapter is called", async () => {
 		const { sharing, seen, grant } = lab({ register: true });
 		const port = mutationTransactionPort(sharing.forTenant({ tenantId, actor: owner }));

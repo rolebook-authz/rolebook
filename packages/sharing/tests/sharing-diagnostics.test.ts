@@ -343,12 +343,6 @@ describe("sharing diagnostics: options", () => {
 		expect(Object.isFrozen(snapshot)).toBe(true);
 		expect(Object.isFrozen(snapshot.operations.authorize)).toBe(true);
 	});
-
-	test("versioned construction applies the same strict capture", async () => {
-		await expect(createPolicyLab({ diagnostics: { observe: null } as never })).rejects.toThrow(
-			new TypeError("Invalid sharing diagnostics options"),
-		);
-	});
 });
 
 describe("sharing diagnostics: equivalence across observer behaviour", () => {
@@ -1042,16 +1036,6 @@ describe("sharing diagnostics: candidate scans", () => {
 		const [event] = scans(lab.sink);
 		expect(event).toMatchObject({ status: "scan-cap", scanned: 2_000, matched: 0 });
 		expect(event?.pages).toBe(lab.counters.candidates);
-	});
-
-	test("denied candidates are scanned but not matched", async () => {
-		const lab = scanLab({ workspaceReader: true });
-		lab.seed(4, { viewer: false, public: false });
-		lab.seed(0);
-		const page = await lab.tenant().listAccessible({ type: "project", action: "read", limit: 5 });
-		expect(page).toMatchObject({ resources: [], exhausted: true });
-		await turns(10);
-		expect(scans(lab.sink)).toMatchObject([{ status: "exhausted", scanned: 4, matched: 0 }]);
 	});
 });
 

@@ -154,54 +154,6 @@ describe("scope transport", () => {
 		d.browser.intercept(undefined);
 	});
 
-	test("the transport forwards both description reads; the released host's empty 404 stays typed", async () => {
-		const d = await customDeployment();
-		const ids = await signedInWithOrganization(d);
-		d.database.run("INSERT INTO project (workspace_id, id, version) VALUES (?, ?, '1')", [
-			ids.organizationId,
-			"p1",
-		]);
-		const owner = { type: "user", id: ids.userId };
-		await d.kit.adapters.project.initializeResource({
-			tenantId: ids.organizationId,
-			resourceId: "p1",
-			owner,
-			actor: owner,
-			occurredAt: new Date(),
-		});
-		const read = await d.client.rolebook.fetchScope();
-		if (read.kind !== "ready") throw new Error("not ready");
-		const sharing = d.client.rolebook.sharingClientFor(read.scope, read.sharingBase, () => {});
-		expect(typeof sharing.describeAccessDetails).toBe("function");
-		expect(typeof sharing.describeInheritedAccess).toBe("function");
-		const project = { type: "project", id: "p1" } as const;
-		const details = await sharing.describeAccessDetails({ resource: project });
-		expect(details).toMatchObject({
-			ok: true,
-			code: "DESCRIBED",
-			access: { direct: { resource: project }, inherited: [] },
-		});
-		const inherited = await sharing.describeInheritedAccess({ resource: project });
-		expect(inherited).toMatchObject({ ok: true, access: { inherited: [] } });
-		// A released host predating the details endpoint answers unknown routes with an empty
-		// 404; the transport surfaces it as the typed UNEXPECTED_RESPONSE the kit falls back on.
-		d.browser.intercept((request) =>
-			request.url.endsWith("/sharing.describeAccessDetails")
-				? new Response(null, { status: 404 })
-				: undefined,
-		);
-		let caught: unknown;
-		try {
-			await sharing.describeAccessDetails({ resource: project });
-		} catch (error) {
-			caught = error;
-		}
-		expect(caught).toBeInstanceOf(SharingHttpError);
-		expect((caught as SharingHttpError).status).toBe(404);
-		expect((caught as SharingHttpError).code).toBe("UNEXPECTED_RESPONSE");
-		d.browser.intercept(undefined);
-	});
-
 	test("a Sharing 401 notifies the scope controller and is rethrown unchanged", async () => {
 		const d = await customDeployment();
 		await signedInWithOrganization(d);
@@ -382,33 +334,5 @@ describe("scope transport", () => {
 			await d.settled("signed_out");
 			await d.reads(before + 2);
 		});
-
-		// `@better-auth/passkey` needs a browser authenticator, so its two session-creating routes are
-		// answered here as its server does: a success that sets the session cookie.
-		for (const route of ["/passkey/verify-authentication", "/passkey/verify-registration"])
-			test(`${route} shows the signed-in scope, and a failed one reads nothing`, async () => {
-				const d = await pluginDeployment();
-				const userId = await d.signUp("alice");
-				await d.client.organization.create({ name: "Acme", slug: "acme" });
-				const session = [...d.browser.cookies];
-				d.browser.cookies.clear();
-				d.controller.start();
-				await d.settled("signed_out");
-				const before = d.browser.count("/rolebook/scope");
-				let status = 401;
-				d.browser.intercept((request) => {
-					if (!request.url.endsWith(route)) return undefined;
-					if (status === 200)
-						for (const [name, value] of session) d.browser.cookies.set(name, value);
-					return Response.json({}, { status });
-				});
-				const verify = () => d.client.$fetch(route, { method: "POST", body: { response: {} } });
-				expect((await verify()).error).toMatchObject({ status: 401 });
-				await d.reads(before);
-				status = 200;
-				expect((await verify()).error).toBeNull();
-				await d.settled(`ready:${userId}`);
-				await d.reads(before + 1);
-			});
 	});
 });

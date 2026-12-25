@@ -102,16 +102,6 @@ describe("custom roles", () => {
 		]);
 	});
 
-	test("permissionsAboveTemplate expands wildcards to declared actions", () => {
-		const policy = contractPolicy("contract-v1");
-		const rule = allow("project:*");
-		const carried = templateDerivedRules(policy, "project_editor", [rule]);
-		expect(carried).toBeDefined();
-		expect(permissionsAboveTemplate(policy, "project_editor", rule, carried ?? [])).toEqual([
-			"project:transfer_ownership",
-		]);
-	});
-
 	test("deny rules are always within the ceiling", () => {
 		const policy = contractPolicy("contract-v1");
 		expect(

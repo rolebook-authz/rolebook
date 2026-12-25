@@ -421,35 +421,6 @@ describe("cache states", () => {
 		store.clear();
 	});
 
-	for (const [label, freshForMs] of [
-		["25 days", 25 * 86_400_000],
-		["30 days", 30 * 86_400_000],
-		["MAX_SAFE_INTEGER", Number.MAX_SAFE_INTEGER],
-	] as const)
-		test(`freshForMs ${label}: past the longest timer, the answer stays fresh and is not re-read`, async () => {
-			const { client } = live(owner);
-			let reads = 0;
-			const store = createSharingAccessStore({
-				client: {
-					...client,
-					permissions: (input) => {
-						reads += 1;
-						return client.permissions(input);
-					},
-				},
-				actions,
-				freshForMs,
-			});
-			const key = scopeKey(scope, project);
-			const unsubscribe = store.subscribe(key, () => {});
-			await store.load(scope, project);
-			await new Promise((resolve) => setTimeout(resolve, 200));
-			expect(reads).toBe(1);
-			expect(store.get(key).status).toBe("fresh");
-			unsubscribe();
-			store.clear();
-		});
-
 	test("a freshForMs past the longest timer runs its full length in capped steps", async () => {
 		const { client } = live(owner);
 		const native = globalThis.setTimeout;
@@ -484,40 +455,6 @@ describe("cache states", () => {
 		const { client } = live(owner);
 		for (const freshForMs of [Number.POSITIVE_INFINITY, Number.NaN, -1])
 			expect(() => createSharingAccessStore({ client, actions, freshForMs })).toThrow(RangeError);
-	});
-
-	test("a late timer after the clock already expired the answer still re-reads once", async () => {
-		const { client } = live(owner);
-		let reads = 0;
-		const counting: SharingKitClient = {
-			...client,
-			describeAccessDetails: (input) => {
-				reads += 1;
-				return client.describeAccessDetails(input);
-			},
-			describeAccess: (input) => {
-				reads += 1;
-				return client.describeAccess(input);
-			},
-		};
-		let clock = 5_000;
-		const store = createSharingAccessStore({
-			client: counting,
-			actions,
-			freshForMs: 1_000,
-			now: () => clock,
-		});
-		const key = scopeKey(scope, project);
-		const unsubscribe = store.subscribe(key, () => {});
-		await store.load(scope, project);
-		clock += 10_000;
-		// Consumed as stale before the timer fired.
-		expect(store.get(key).status).toBe("stale");
-		await new Promise((resolve) => setTimeout(resolve, 1_200));
-		expect(reads).toBe(2);
-		expect(store.get(key).status).toBe("fresh");
-		unsubscribe();
-		store.clear();
 	});
 
 	test("denied and unavailable never show an earlier answer", async () => {

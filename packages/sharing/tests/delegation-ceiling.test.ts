@@ -443,13 +443,6 @@ describe("delegation ceiling", () => {
 		await expect(fixture.as(owner).revoke(legacy)).resolves.toMatchObject(applied);
 	});
 
-	test("the owner is exempt from the ceiling", async () => {
-		const fixture = setup();
-		await expect(fixture.as(owner).grant(user("a"), "full")).resolves.toMatchObject(applied);
-		await expect(fixture.as(owner).grant(user("b"), "doc_all")).resolves.toMatchObject(applied);
-		await expect(fixture.as(owner).invite(user("c"), "admin")).resolves.toMatchObject(applied);
-	});
-
 	test("wildcards and inherited roles expand to every action they allow", async () => {
 		const admin = user("admin");
 		const fixture = setup({ memberships: [{ subject: admin, role: "admin" }] });

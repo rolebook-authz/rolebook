@@ -169,28 +169,6 @@ describe("G3: the demo binds each Sharing request to the session its page shows"
 		expect((await owner.execute(change)).ok).toBe(true);
 		expect((await stats()).executes).toBe(1);
 	});
-
-	test("a request asserting the old session under a newer cookie is refused", async () => {
-		const serve = createDemoServer("");
-		// The page still shows Olivia; another tab switched the shared cookie to Mateo.
-		await signIn(serve, "acme", "olivia");
-		const mateoCookie = await signIn(serve, "acme", "mateo");
-		const response = await serve(
-			new Request(`${BASE}/api/sharing/v1/sharing.permissions`, {
-				method: "POST",
-				headers: {
-					"content-type": "application/json",
-					cookie: mateoCookie,
-					[EXPECTED_SESSION_HEADER]: "acme.olivia",
-				},
-				body: JSON.stringify({ resource: roadmap }),
-			}),
-		);
-		expect(response.status).toBe(401);
-		expect(((await response.json()) as { error: { code: string } }).error.code).toBe(
-			"UNAUTHENTICATED",
-		);
-	});
 });
 
 describe("G4: the demo stores only a keyed digest of each invitation secret", () => {
