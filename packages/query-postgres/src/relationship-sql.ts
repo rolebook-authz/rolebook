@@ -72,6 +72,8 @@ export async function relationshipAuthority({ client, context, source, admission
 		}
 		// This operation's own catalog read found these CHECKs. ACCESS SHARE is held from
 		// before that read until commit, and dropping a CHECK needs ACCESS EXCLUSIVE.
+		// It does not block ATTACH PARTITION, which can add rows that no check here covers.
+		// Operations must be drained before any partition change.
 		const proven = admission.provenIds[edge.fact];
 		const checks = endpoints(edge)
 			.filter(([c]) => c.codec === "text" && !proven?.includes(c.name))

@@ -323,6 +323,14 @@ For `varchar(64)` or shorter, `CHECK (octet_length(person) >= 1)` is enough. Eac
 needs its own CHECK, and a partitioned table needs it on the parent. Any other expression, and a
 `NOT VALID` or `NOT ENFORCED` constraint, keeps the read. Every operation looks for the CHECK again,
 so adding or dropping one takes effect without registering again and never changes an answer.
+There is one exception. If the source also maps that column as its key, an ancestor ID, a
+`from: "column"` root endpoint, a fact or a `scalar` output, registration can rely on the same
+CHECK, and dropping it raises `SOURCE_CHANGED`.
+
+Attaching a partition is different. The lock an operation holds does not block
+`ATTACH PARTITION`, and a running operation can read the new partition as it was before the
+attach, including rows deleted before the attach. [Drain operations first and register
+again](/docs/authorized-lists#deployment), as for every partition change.
 
 The executor batches readiness and the remaining text edge checks into one statement per
 operation. Missing readiness takes precedence over malformed edge data.
