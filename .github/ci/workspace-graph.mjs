@@ -321,21 +321,23 @@ export function shardPackages(items, index, total) {
 /**
  * Runs build and fresh tasks as soon as the tasks they depend on have finished, at most `limit` at a
  * time. A fresh task may reinstall node_modules, so it runs alone. After a failure no task starts,
- * and the failure is returned once the running tasks have ended.
+ * and once the running tasks have ended every failure message is returned, in the order of `tasks`.
  *
  * @template {{id: string, task: string, dependsOn: string[]}} T
  * @param {readonly T[]} tasks
  * @param {number} limit
  * @param {(task: T) => Promise<void>} execute
- * @returns {Promise<{results: {id: string, status: string, durationMs: number}[], failure?: {id: string, message: string}}>}
+ * @returns {Promise<{results: {id: string, status: string, durationMs: number}[], failures: string[]}>}
  */
 export async function runBuilds(tasks, limit, execute) {
 	const results = [];
 	const waiting = new Set(tasks);
 	const finished = new Set();
 	const running = new Map();
-	let failure;
+	const failed = new Map();
 	const start = async (task) => {
+		// Let the caller record the task as running first, even if `execute` throws synchronously.
+		await Promise.resolve();
 		const started = performance.now();
 		let status = "ok";
 		try {
@@ -343,14 +345,14 @@ export async function runBuilds(tasks, limit, execute) {
 			finished.add(task.id);
 		} catch (error) {
 			status = "failed";
-			failure ??= { id: task.id, message: error instanceof Error ? error.message : String(error) };
+			failed.set(task.id, error instanceof Error ? error.message : String(error));
 		}
 		results.push({ id: task.id, status, durationMs: Math.round(performance.now() - started) });
 		running.delete(task.id);
 	};
 	while (true) {
 		for (const task of waiting) {
-			if (failure || running.size >= limit) break;
+			if (failed.size > 0 || running.size >= limit) break;
 			if (!task.dependsOn.every((id) => finished.has(id))) continue;
 			// Start nothing else before a fresh task that is ready, or it could wait until the end.
 			if (task.task === "fresh" && running.size > 0) break;
@@ -361,9 +363,10 @@ export async function runBuilds(tasks, limit, execute) {
 		if (running.size === 0) break;
 		await Promise.race(running.values());
 	}
-	if (!failure && waiting.size > 0)
+	if (failed.size === 0 && waiting.size > 0)
 		throw new Error(
 			`Builds wait for tasks that never run: ${[...waiting].map((task) => task.id)}.`,
 		);
-	return { results, failure };
+	const failures = tasks.filter(({ id }) => failed.has(id)).map(({ id }) => failed.get(id));
+	return { results, failures };
 }

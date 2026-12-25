@@ -490,11 +490,15 @@ if (import.meta.main) {
 					else await build(root, task);
 				},
 			);
-			const error = built.failure?.message;
+			const error = built.failures.length > 0 ? built.failures.join("\n\n") : undefined;
 			if (json)
 				console.log(JSON.stringify({ schemaVersion: 1, plan, results: built.results, error }));
-			if (built.failure) {
-				console.error(`workspace task failed: ${built.failure.id}\n${error}`);
+			if (error !== undefined) {
+				const failed = new Set(
+					built.results.filter(({ status }) => status === "failed").map(({ id }) => id),
+				);
+				const ids = tasks.filter(({ id }) => failed.has(id)).map(({ id }) => id);
+				console.error(`workspace task failed: ${ids.join(", ")}\n${error}`);
 				process.exit(1);
 			}
 			process.exit(0);

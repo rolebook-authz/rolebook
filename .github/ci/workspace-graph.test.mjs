@@ -925,6 +925,7 @@ const buildTasks = [
 	{ id: "root:build", task: "build", dependsOn: [] },
 	{ id: "alone:build", task: "build", dependsOn: [] },
 	{ id: "root:fresh", task: "fresh", dependsOn: ["root:build"] },
+	{ id: "free:build", task: "build", dependsOn: [] },
 	{ id: "a:build", task: "build", dependsOn: ["root:fresh"] },
 	{ id: "b:build", task: "build", dependsOn: ["root:fresh"] },
 	{ id: "c:build", task: "build", dependsOn: ["root:fresh"] },
@@ -935,17 +936,19 @@ test("builds overlap up to the limit, after the builds they depend on", async ()
 	const running = new Set();
 	const done = new Set();
 	let most = 0;
-	const { results, failure } = await runBuilds(buildTasks, 2, async (task) => {
+	// alone still runs when root ends, so fresh has to wait. b still runs when a and c end, so d has to.
+	const slow = new Set(["alone:build", "b:build"]);
+	const { results, failures } = await runBuilds(buildTasks, 2, async (task) => {
 		for (const id of task.dependsOn) assert.ok(done.has(id), `${task.id} started before ${id}`);
 		if (task.task === "fresh") assert.equal(running.size, 0, "fresh runs alone");
 		assert.ok(!running.has("root:fresh"), `${task.id} ran beside fresh`);
 		running.add(task.id);
 		most = Math.max(most, running.size);
-		await new Promise((done) => setTimeout(done, 5));
+		await new Promise((done) => setTimeout(done, slow.has(task.id) ? 20 : 1));
 		running.delete(task.id);
 		done.add(task.id);
 	});
-	assert.equal(failure, undefined);
+	assert.deepEqual(failures, []);
 	assert.equal(most, 2);
 	assert.deepEqual(results.map(({ id }) => id).sort(), buildTasks.map(({ id }) => id).sort());
 });
@@ -957,12 +960,12 @@ test("a failed build waits for the running builds and starts no more", async () 
 		dependsOn: [],
 	}));
 	const ended = [];
-	const { results, failure } = await runBuilds(independent, 2, async (task) => {
+	const { results, failures } = await runBuilds(independent, 2, async (task) => {
 		if (task.id === "a:build") throw new Error("a does not compile");
 		await new Promise((done) => setTimeout(done, 5));
 		ended.push(task.id);
 	});
-	assert.deepEqual(failure, { id: "a:build", message: "a does not compile" });
+	assert.deepEqual(failures, ["a does not compile"]);
 	assert.deepEqual(ended, ["b:build"]);
 	assert.deepEqual(
 		results.map(({ id, status }) => [id, status]),
@@ -974,5 +977,33 @@ test("a failed build waits for the running builds and starts no more", async () 
 	await assert.rejects(
 		runBuilds([{ id: "x:build", task: "build", dependsOn: ["y:build"] }], 2, async () => {}),
 		/wait for tasks that never run: x:build/,
+	);
+});
+
+test("every concurrent failure is returned in plan order", async () => {
+	const tasks = ["slow:build", "fast:build"].map((id) => ({ id, task: "build", dependsOn: [] }));
+	const { results, failures } = await runBuilds(tasks, 2, async (task) => {
+		await new Promise((done) => setTimeout(done, task.id === "slow:build" ? 20 : 1));
+		throw new Error(`${task.id} does not compile`);
+	});
+	assert.deepEqual(failures, ["slow:build does not compile", "fast:build does not compile"]);
+	assert.deepEqual(
+		results.map(({ id, status }) => [id, status]),
+		[
+			["fast:build", "failed"],
+			["slow:build", "failed"],
+		],
+	);
+});
+
+test("a task that throws synchronously fails and does not hang the runner", async () => {
+	const tasks = [{ id: "a:build", task: "build", dependsOn: [] }];
+	const { results, failures } = await runBuilds(tasks, 2, () => {
+		throw new Error("a cannot start");
+	});
+	assert.deepEqual(failures, ["a cannot start"]);
+	assert.deepEqual(
+		results.map(({ id, status }) => [id, status]),
+		[["a:build", "failed"]],
 	);
 });
