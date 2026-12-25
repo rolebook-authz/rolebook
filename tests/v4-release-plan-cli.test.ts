@@ -3,8 +3,11 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
 	cpSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
+	readFileSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -50,6 +53,44 @@ test.each([
 	expect(existsSync(join(root, "packages/one/index.ts"))).toBe(true);
 	expect(existsSync(join(root, ".git/HEAD"))).toBe(true);
 	expect(result.status).not.toBe(0);
+	expect(result.stderr).toContain(message);
+});
+
+test.each([
+	["a new folder in Git data", ".git/new-dir", "must not hold Git data"],
+	["a new folder behind a link to Git data", "gitlink/new-dir", "must not hold Git data"],
+	["a new Git folder in any letter case", "nonexistent/.GIT/foo", "must not hold Git data"],
+	["a dangling link", "dangling", "must not be a symbolic link"],
+	["a folder behind a dangling link", "dangling/out", "is not a folder"],
+	["a folder behind a link through a file", "through-file/out", "is not a folder"],
+	["a link to an earlier output", "output-link", "must not be a symbolic link"],
+	["a link to the checkout", "checkout-link", "must not be a symbolic link"],
+	["a file", "package.json", "is not a folder"],
+	["a folder inside a file", "package.json/out", "is not a folder"],
+])("prepare refuses --out set to %s and changes nothing", (name, out, message) => {
+	const root = checkout(name.replaceAll(" ", "-"));
+	mkdirSync(join(root, "earlier"));
+	writeFileSync(join(root, "earlier/release-plan.json"), "{}");
+	const links = {
+		gitlink: ".git",
+		dangling: "missing",
+		"through-file": "package.json/sub",
+		"output-link": "earlier",
+		"checkout-link": ".",
+	};
+	for (const [link, target] of Object.entries(links)) symlinkSync(target, join(root, link));
+	const listing = () => [root, join(root, ".git")].map((folder) => readdirSync(folder).sort());
+	const before = listing();
+	const manifest = readFileSync(join(root, "package.json"), "utf8");
+	const result = prepare(root, out);
+	expect(listing()).toEqual(before);
+	for (const link of Object.keys(links))
+		expect(lstatSync(join(root, link)).isSymbolicLink()).toBe(true);
+	expect(readFileSync(join(root, "earlier/release-plan.json"), "utf8")).toBe("{}");
+	expect(readFileSync(join(root, "package.json"), "utf8")).toBe(manifest);
+	expect(existsSync(join(root, "packages/one/index.ts"))).toBe(true);
+	expect(result.status).not.toBe(0);
+	expect(result.stderr).toContain("release plan refused:");
 	expect(result.stderr).toContain(message);
 });
 

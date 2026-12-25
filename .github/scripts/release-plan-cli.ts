@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, readdirSync, realpathSync, rmSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { appendFileSync, lstatSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { approvalSummary } from "../../scripts/release/policy";
 import { authorChangeset, loadReleasePlan, prepareRelease } from "./release-plan.ts";
 
@@ -17,18 +17,42 @@ function within(folder: string, path: string): boolean {
 	return steps !== ".." && !steps.startsWith(`..${sep}`) && !isAbsolute(steps);
 }
 
+/** What is at `path`, or undefined when nothing is. `follow` looks through a symbolic link. */
+function entryAt(path: string, follow = false) {
+	try {
+		return follow ? statSync(path) : lstatSync(path);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+		throw error;
+	}
+}
+
 /** `prepare` empties --out first, so refuse every folder that is not an earlier output. */
 function refuseUnsafeOutput(out: string) {
-	if (!existsSync(out)) return;
-	// The native call also restores the stored letter case, so the comparisons below are exact.
+	if (entryAt(out)?.isSymbolicLink()) {
+		throw new Error("release plan refused: --out must not be a symbolic link");
+	}
+	// The closest path that exists decides where a new folder would really be created.
+	let existing = out;
+	while (!entryAt(existing)) {
+		const parent = dirname(existing);
+		if (parent === existing) break;
+		existing = parent;
+	}
+	if (!entryAt(existing, true)?.isDirectory()) {
+		throw new Error(`release plan refused: ${existing} is not a folder`);
+	}
+	// The native call also restores the stored letter case of the part that exists.
 	const root = realpathSync.native(repoRoot);
-	const target = realpathSync.native(out);
+	const target = join(realpathSync.native(existing), relative(existing, out));
 	if (within(target, root)) {
 		throw new Error("release plan refused: --out must not contain the checkout");
 	}
-	if (within(join(root, ".git"), target)) {
+	if (target.split(sep).some((part) => part.toLowerCase() === ".git")) {
 		throw new Error("release plan refused: --out must not hold Git data");
 	}
+	if (existing !== out) return;
 	const entries = readdirSync(target);
 	if (entries.length > 0 && !entries.includes("release-plan.json")) {
 		throw new Error(

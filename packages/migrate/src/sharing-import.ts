@@ -155,12 +155,12 @@ function id(value: unknown): asserts value is string {
 		typeof value === "string" && value.length > 0 && value.length <= 128 && !value.includes("\0"),
 	);
 }
+const UNSAFE = ["__proto__", "prototype", "constructor"];
 function ref(subject: ResourceRef) {
 	id(subject.type);
 	id(subject.id);
 	requireValue(
-		/^[A-Za-z][A-Za-z0-9._-]{0,127}$/.test(subject.type) &&
-			!["__proto__", "prototype", "constructor"].includes(subject.type),
+		/^[A-Za-z][A-Za-z0-9._-]{0,127}$/.test(subject.type) && !UNSAFE.includes(subject.type),
 	);
 	requireValue(Object.keys(subject).length === 2);
 	return canonicalValueJson(subject);
@@ -219,6 +219,7 @@ function denies(rules: readonly PolicyRule[]) {
 	].sort();
 }
 // Core's permission grammar: a type and an action, each a policy name, or `*` for every action.
+// The names in `UNSAFE` are refused as well.
 const PERMISSION = /^[A-Za-z][A-Za-z0-9._-]{0,127}:(?:[A-Za-z][A-Za-z0-9._-]{0,127}|\*)$/;
 function validateAssignments(rows: readonly SharingImportAssignment[]) {
 	requireValue(Array.isArray(rows));
@@ -233,7 +234,8 @@ function validateAssignments(rows: readonly SharingImportAssignment[]) {
 					(rule: PolicyRule) =>
 						(rule.effect === "allow" || rule.effect === "deny") &&
 						typeof rule.permission === "string" &&
-						PERMISSION.test(rule.permission),
+						PERMISSION.test(rule.permission) &&
+						!rule.permission.split(":").some((part) => UNSAFE.includes(part)),
 				),
 		);
 	}
@@ -327,7 +329,7 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 		const counts = new Map<string, number>();
 		const bindingKey = (resourceId: string, subject: ResourceRef) =>
 			canonicalValueJson([resourceId, ref(subject)]);
-		for (const row of t.unrelatedAssignments) {
+		for (const row of [...t.unrelatedAssignments, ...t.priorMemberships]) {
 			const key = bindingKey(row.resourceId, row.subject),
 				n = (counts.get(key) ?? 0) + 1;
 			requireValue(n <= MAX_ASSIGNMENTS_PER_SUBJECT, "ASSIGNMENT_LIMIT");
@@ -338,7 +340,6 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 			requireValue(held < MAX_ASSIGNMENTS_PER_SUBJECT, "ASSIGNMENT_LIMIT");
 		}
 		const prior = new Set(t.priorMemberships.map((row) => row.resourceId));
-		for (const row of t.priorMemberships) requireRoom(row.resourceId, row.subject);
 		const resources = new Map<
 			string,
 			{ owner: ResourceRef; members: Map<string, SharingImportMember> }

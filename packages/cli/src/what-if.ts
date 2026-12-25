@@ -66,6 +66,8 @@ const STRUCTURAL: ReadonlySet<string> = new Set([
 	"UNKNOWN_ROLE",
 	"RESOURCE_MISMATCH",
 ]);
+/** Every code Core denies with. */
+const CORE_DENIALS: ReadonlySet<string> = new Set([...STRUCTURAL, "EXPLICIT_DENY", "NOT_GRANTED"]);
 export const MAX_IMPACT_CHANGES = 100_000;
 export const MAX_IMPACT_UNEVALUABLE = 10_000;
 const SERVER_DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -631,11 +633,16 @@ function readDecisionRecord(value: unknown, where: string, tenantId: string): nu
 	}
 	if (!DECISION_CODES.has(entry.code as string))
 		throw invalid(`${where}.code is not a decision code`);
+	// Guardrails can fail on either Core decision, so GUARDRAIL_ERROR goes with both.
+	if (entry.code !== "GUARDRAIL_ERROR" && CORE_DENIALS.has(entry.code as string) !== denied)
+		throw invalid(`${where}.code does not match coreAllowed`);
 	for (const key of ["enforced", "monitored"] as const) {
 		list(entry[key], `${where}.${key}`, 256).forEach((id, index) =>
 			text(id, `${where}.${key}[${index}]`, 64),
 		);
 	}
+	if (denied && [entry.enforced, entry.monitored].some((ids) => (ids as unknown[]).length > 0))
+		throw invalid(`${where} lists guardrails for a check Core denied`);
 	return at.getTime();
 }
 

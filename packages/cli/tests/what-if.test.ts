@@ -497,6 +497,17 @@ describe("what-if: inputs fail closed", () => {
 			[{ dropped: ["everything"] }, "records[0].dropped names an unknown fact bag"],
 			[{ coreAllowed: "yes" }, "records[0].coreAllowed must be true or false"],
 			[{ code: "MAYBE" }, "records[0].code is not a decision code"],
+			[{ code: "EXPLICIT_DENY" }, "records[0].code does not match coreAllowed"],
+			[{ coreAllowed: false }, "records[0].code does not match coreAllowed"],
+			[{ coreAllowed: false, code: "BLOCKED" }, "records[0].code does not match coreAllowed"],
+			[
+				{ coreAllowed: false, code: "NOT_GRANTED", enforced: ["block-updates"] },
+				"records[0] lists guardrails for a check Core denied",
+			],
+			[
+				{ coreAllowed: false, code: "NOT_GRANTED", monitored: ["block-updates"] },
+				"records[0] lists guardrails for a check Core denied",
+			],
 			[{ enforced: [1] }, "records[0].enforced[0] must be a string"],
 			[{ monitored: "x" }, "records[0].monitored must be an array"],
 		];
@@ -615,6 +626,33 @@ describe("what-if: inputs fail closed", () => {
 		expect((await whatIf(dir, ...CORE, "same.json", ...malformed)).stderr).toContain(
 			"records[0].subject.id must be a string",
 		);
+	});
+
+	test("a guardrail failure is accepted whether Core allowed or denied the check", async () => {
+		const guardrails = createGuardrails({ format: "rolebook.guardrails/1", policies: [] });
+		const authorizer = createAuthorizer(definePolicy(BASELINE as never));
+		const records = ["read", "update"].map((action) => {
+			const check = request("vic", "viewer", action);
+			const { subject, resource, permission } = check;
+			const decision = guardrails.decide({
+				decision: authorizer.check(check as never),
+				subject,
+				resource,
+				now: new Date("2026-11-01T12:00:00Z"),
+				unknown: true,
+			} as never);
+			const at = "2026-11-01T12:00:00Z";
+			const event = { tenantId: "tenant_a", at, subject, permission, resource, decision };
+			return recordFrom(event as never, { id: action });
+		});
+		expect(records.map(({ code, coreAllowed }) => [code, coreAllowed])).toEqual([
+			["GUARDRAIL_ERROR", true],
+			["GUARDRAIL_ERROR", false],
+		]);
+		const dir = project({ ...FILES, "decisions.json": { tenantId: "tenant_a", records } });
+		const result = await whatIf(dir, ...CORE, "same.json", ...GUARD, "--json");
+		expect(result.stderr).toBe("");
+		expect(JSON.parse(result.stdout).guardrail.simulation.scanned).toBe(2);
 	});
 
 	test("an invalid guardrail policy is refused with its code", async () => {
