@@ -524,9 +524,12 @@ What the connector cannot rule out, and what it does instead. None of these ever
 - **A role list can be a cached view.** Sharing serves `customRoles.list` from a per-process snapshot
   refreshed on its `refreshIntervalMs`. A repeat of a completed set is confirmed from that view, so a
   local change made through another process may take up to that interval to be seen. Writes are not
-  affected: the set is a compare-and-set on Sharing's revision. A set decided from a stale view
-  conflicts and answers `BUSY`; the conflict drops that process's cached view, so the retry reads
-  the stored roles.
+  affected: the set is a compare-and-set on Sharing's revision. A set or a preview decided from a
+  stale view conflicts and answers `BUSY`; the conflict drops that process's cached view, so the
+  retry reads the stored roles. With an `@rolebook/sharing` release whose `customRoles.preview` has no
+  `expectedRevision` and `expectedGeneration`, a conflicting preview does not drop the view: its
+  retries can answer `BUSY` until `refreshIntervalMs` has passed, and a preview whose stale role set
+  is itself invalid answers `INVALID_PARAMS`.
 - **A connection the console does not answer can stay open.** Node's `WebSocket` sends the close and
   then waits for the console's side of it, with no time limit. An open connection given up on after
   `idleTimeoutMs`, or closed by `stop()` while the console is silent, keeps its TCP socket until the

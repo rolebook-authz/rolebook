@@ -5,10 +5,18 @@ import {
 	AccessListingUnavailableError,
 	generateListingCursorKey,
 	InvalidCursorError,
+	MAX_CUSTOM_ROLES_PER_TENANT,
 	type TenantCustomRoles,
 } from "../src/index.js";
 import { listSubjectAccess, MAX_SUBJECT_ACCESS_SCAN } from "../src/subject-access.js";
-import { createPolicyLab, editor, owner, projectRef, viewer } from "./policy-harness.js";
+import {
+	contractPolicy,
+	createPolicyLab,
+	editor,
+	owner,
+	projectRef,
+	viewer,
+} from "./policy-harness.js";
 
 const tenantId = "tenant_a";
 const reader = {
@@ -504,6 +512,168 @@ describe("customRoles.preview and customRoles.usage", () => {
 					permissions: { gained: [], lost: ["project:comment", "project:read"] },
 				},
 			],
+		});
+	});
+
+	describe("with the revision and generation of a cached list", () => {
+		/** Two instances on one store. `lab.sharing` has listed `roles` and does not refresh in time. */
+		async function replicas(roles: readonly (typeof reader)[] = []) {
+			const lab = await createPolicyLab({ originalPolicyStore: true, refreshIntervalMs: 60_000 });
+			const peer = await lab.open({ refreshIntervalMs: 60_000 });
+			const { set, preview } = lab.sharing.customRoles;
+			if (!set || !preview) throw new Error("set and preview are present");
+			if (roles.length > 0)
+				expect(await set({ tenantId, roles, expectedRevision: "0", actor: owner })).toMatchObject({
+					ok: true,
+				});
+			const list = async () => {
+				const listed = await lab.sharing.customRoles.list({ tenantId });
+				if (!listed.ok) throw new Error(listed.code);
+				return {
+					names: listed.roles.filter((role) => !role.deletedAt).map((role) => role.name),
+					expected: { expectedRevision: listed.revision, expectedGeneration: listed.generation },
+				};
+			};
+			return { lab, peer, preview, list, cached: await list() };
+		}
+		const named = (name: string) => ({ ...reader, name: name as typeof reader.name });
+		const revisionConflict = { ok: false, code: "REVISION_CONFLICT" } as const;
+		const generationConflict = { ok: false, code: "GENERATION_CONFLICT" } as const;
+
+		test("a role removed elsewhere conflicts, and the next list reads the store", async () => {
+			const { peer, preview, list, cached } = await replicas([reader]);
+			expect(
+				await peer.customRoles.remove({
+					tenantId,
+					resourceType: reader.resourceType,
+					name: reader.name,
+					expectedRevision: cached.expected.expectedRevision,
+					actor: owner,
+				}),
+			).toMatchObject({ ok: true });
+			expect(await list()).toEqual(cached);
+			// Without the expected values the outdated set is judged against the stored roles.
+			expect(await preview({ tenantId, roles: [reader] })).toMatchObject({
+				ok: false,
+				code: "CUSTOM_ROLE_NAME_RETIRED",
+			});
+			expect(await list()).toEqual(cached);
+			expect(await preview({ tenantId, roles: [reader], ...cached.expected })).toEqual(
+				revisionConflict,
+			);
+			const fresh = await list();
+			expect(fresh.names).toEqual([]);
+			expect(await preview({ tenantId, roles: [], ...fresh.expected })).toMatchObject({
+				ok: true,
+				revision: fresh.expected.expectedRevision,
+				changes: [],
+			});
+		});
+
+		test("a role added elsewhere conflicts instead of being previewed as removed", async () => {
+			const { peer, preview, list, cached } = await replicas();
+			expect(
+				await peer.customRoles.define({
+					tenantId,
+					...reader,
+					expectedRevision: cached.expected.expectedRevision,
+					actor: owner,
+				}),
+			).toMatchObject({ ok: true });
+			expect(await list()).toEqual(cached);
+			expect(await preview({ tenantId, roles: [], ...cached.expected })).toEqual(revisionConflict);
+			const fresh = await list();
+			expect(fresh.names).toEqual([reader.name]);
+			expect(await preview({ tenantId, roles: [reader], ...fresh.expected })).toMatchObject({
+				ok: true,
+				changes: [],
+			});
+		});
+
+		test("a set over the live limit only because of the cached list conflicts", async () => {
+			const full = Array.from({ length: MAX_CUSTOM_ROLES_PER_TENANT }, (_, index) =>
+				named(`custom:role_${index}`),
+			);
+			const { peer, preview, list, cached } = await replicas(full);
+			expect(
+				await peer.customRoles.remove({
+					tenantId,
+					resourceType: reader.resourceType,
+					name: "custom:role_0",
+					expectedRevision: cached.expected.expectedRevision,
+					actor: owner,
+				}),
+			).toMatchObject({ ok: true });
+			const added = named("custom:added");
+			expect(await preview({ tenantId, roles: [...full, added], ...cached.expected })).toEqual(
+				revisionConflict,
+			);
+			const fresh = await list();
+			expect(fresh.names).toHaveLength(MAX_CUSTOM_ROLES_PER_TENANT - 1);
+			expect(
+				await preview({ tenantId, roles: [...full.slice(1), added], ...fresh.expected }),
+			).toMatchObject({ ok: true, changes: [{ name: "custom:added", after: "available" }] });
+			// Over the limit at the stored revision, it is the set that is refused.
+			expect(await preview({ tenantId, roles: [...full, added], ...fresh.expected })).toEqual({
+				ok: false,
+				code: "TOO_MANY_CUSTOM_ROLES",
+			});
+		});
+
+		test("a policy published elsewhere conflicts before any role is checked", async () => {
+			const { peer, preview, list, cached } = await replicas();
+			const saved = await peer.policies.saveDraft({
+				policy: contractPolicy("contract-v2"),
+				actor: owner,
+			});
+			if (!saved.ok) throw new Error(saved.code);
+			expect(
+				await peer.policies.publish({
+					digest: saved.digest,
+					expectedGeneration: cached.expected.expectedGeneration,
+					actor: owner,
+				}),
+			).toMatchObject({ ok: true });
+			expect(await list()).toEqual(cached);
+			// The new policy's viewer may not comment, so this role is over its ceiling there.
+			const commenter = {
+				...reader,
+				rules: [{ effect: "allow" as const, permission: "project:comment" }],
+			};
+			expect(await preview({ tenantId, roles: [commenter], ...cached.expected })).toEqual(
+				generationConflict,
+			);
+			const fresh = await list();
+			expect(fresh.expected.expectedGeneration).not.toBe(cached.expected.expectedGeneration);
+			expect(await preview({ tenantId, roles: [commenter], ...fresh.expected })).toMatchObject({
+				ok: false,
+				code: "CEILING_EXCEEDED",
+			});
+		});
+
+		test("a present value that is not a string conflicts, after the input checks", async () => {
+			const { preview, cached } = await replicas();
+			for (const value of [0, null, undefined]) {
+				expect(await preview({ tenantId, roles: [], expectedRevision: value as never })).toEqual(
+					revisionConflict,
+				);
+				expect(await preview({ tenantId, roles: [], expectedGeneration: value as never })).toEqual(
+					generationConflict,
+				);
+			}
+			const wrong = { expectedRevision: "9", expectedGeneration: "9" };
+			expect(await preview({ tenantId: "", roles: [], ...wrong })).toEqual({
+				ok: false,
+				code: "INVALID_TENANT",
+			});
+			expect(await preview({ tenantId, roles: "x" as never, ...wrong })).toEqual({
+				ok: false,
+				code: "INVALID_ROLES",
+			});
+			expect(await preview({ tenantId, roles: [], ...wrong })).toEqual(generationConflict);
+			expect(await preview({ tenantId, roles: [], ...cached.expected })).toMatchObject({
+				ok: true,
+			});
 		});
 	});
 

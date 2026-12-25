@@ -7,6 +7,7 @@ import {
 	DANA,
 	DISABLED_TENANT,
 	document,
+	openHarness,
 	OTHER_TENANT,
 	OWNER,
 	PRIYA,
@@ -635,7 +636,72 @@ describe("console preview and inspection commands", () => {
 		});
 	});
 
-	test("tenantRoles.preview is refused as busy when the roles changed after they were listed", async () => {
+	describe("tenantRoles.preview when another instance changed the roles", () => {
+		const definition = (name: `custom:${string}`, expectedRevision: string) => ({
+			tenantId: TENANT,
+			resourceType: "project",
+			name,
+			template: "editor",
+			rules: [{ effect: "allow" as const, permission: "project:read" }],
+			expectedRevision,
+			actor: OWNER,
+		});
+		const busy = { ok: false, error: { code: "BUSY", retryable: true } };
+		const unchanged = { ok: true, result: { peopleLosing: 0, changes: [] } };
+
+		/** The connector's Sharing and a second one on the same database, neither refreshing in time. */
+		async function replicas() {
+			const s = await start({ refreshIntervalMs: 60_000 });
+			const peer = await openHarness({
+				path: s.harness.db.filename,
+				refreshIntervalMs: 60_000,
+			});
+			const preview = async () => {
+				await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles: [] });
+				return s.result();
+			};
+			return { s, peer, preview };
+		}
+
+		test("a role it still lists was removed: busy, and the retry succeeds at once", async () => {
+			const { s, peer, preview } = await replicas();
+			try {
+				const defined = await s.harness.sharing.customRoles.define(definition("custom:gone", "0"));
+				if (!defined.ok) throw new Error(defined.code);
+				// This preview caches the role list in the connector's instance.
+				expect(await preview()).toMatchObject(unchanged);
+				expect(
+					await peer.sharing.customRoles.remove({
+						tenantId: TENANT,
+						resourceType: "project",
+						name: "custom:gone",
+						expectedRevision: defined.revision,
+						actor: OWNER,
+					}),
+				).toMatchObject({ ok: true });
+				expect(await preview()).toMatchObject(busy);
+				expect(await preview()).toMatchObject(unchanged);
+			} finally {
+				await peer.dispose();
+			}
+		});
+
+		test("a role it does not list yet was added: busy, and the retry succeeds at once", async () => {
+			const { peer, preview } = await replicas();
+			try {
+				expect(await preview()).toMatchObject(unchanged);
+				expect(await peer.sharing.customRoles.define(definition("custom:late", "0"))).toMatchObject(
+					{ ok: true },
+				);
+				expect(await preview()).toMatchObject(busy);
+				expect(await preview()).toMatchObject(unchanged);
+			} finally {
+				await peer.dispose();
+			}
+		});
+	});
+
+	test("tenantRoles.preview is refused as busy with a Sharing that ignores the expected values", async () => {
 		const s = await start();
 		const real = s.harness.sharing;
 		const stale = await real.customRoles.list({ tenantId: TENANT });
@@ -654,11 +720,22 @@ describe("console preview and inspection commands", () => {
 		const fresh = await real.customRoles.list({ tenantId: TENANT });
 		if (!fresh.ok) throw new Error(fresh.code);
 		let listed: typeof fresh = stale;
+		const previewSet = real.customRoles.preview;
+		if (!previewSet) throw new Error("preview is present");
+		let previews = 0;
 		await s.restart({
 			sharing: {
 				...real,
 				inspectionEnabled: real.inspectionEnabled ?? false,
-				customRoles: { ...real.customRoles, list: async () => listed },
+				customRoles: {
+					...real.customRoles,
+					list: async () => listed,
+					// As a release without `expectedRevision` and `expectedGeneration` answers.
+					preview: ({ tenantId, roles }) => {
+						previews += 1;
+						return previewSet({ tenantId, roles });
+					},
+				},
 			},
 		});
 		const busy = { ok: false, error: { code: "BUSY", retryable: true } };
@@ -670,6 +747,7 @@ describe("console preview and inspection commands", () => {
 		listed = fresh;
 		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles: [] });
 		expect(await s.result()).toMatchObject({ ok: true, result: { peopleLosing: 0, changes: [] } });
+		expect(previews).toBe(3);
 	});
 
 	test("tenantRoles.preview refuses a role listed twice", async () => {

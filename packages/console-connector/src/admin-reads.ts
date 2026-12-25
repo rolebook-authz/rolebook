@@ -436,11 +436,20 @@ export async function tenantRolesPreviewCommand(
 		previewSet.call(customRoles, {
 			tenantId: params.tenantId,
 			roles: completeRoleSet(listed.roles, params.roles),
+			expectedRevision: listed.revision,
+			expectedGeneration: listed.generation,
 		}),
 	);
-	if (!preview.ok) throw new ReadRefusal("INVALID_PARAMS", { code: preview.code });
-	// `list` may answer from a short-lived cache while `preview` reads the store. A role defined in
-	// between is missing from the set and would be reported as removed.
+	// `list` may answer from a short-lived cache while `preview` reads the store, so the set may be
+	// built from roles that have changed. The conflict drops that cache, and a retry lists the stored
+	// roles.
+	if (!preview.ok) {
+		if (preview.code === "GENERATION_CONFLICT" || preview.code === "REVISION_CONFLICT")
+			throw new ReadRefusal("BUSY");
+		throw new ReadRefusal("INVALID_PARAMS", { code: preview.code });
+	}
+	// An older `@rolebook/sharing` ignores the two expected values and previews the stale set: a role
+	// defined in between is missing from it and would be reported as removed.
 	if (preview.revision !== listed.revision || preview.generation !== listed.generation)
 		throw new ReadRefusal("BUSY");
 	// Every role whose holders gain or lose a permission, including one that stays available with
