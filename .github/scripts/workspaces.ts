@@ -54,6 +54,8 @@ type TestTable = Record<
 	{
 		readonly seconds: number;
 		readonly testArgs?: readonly string[];
+		/** The suite gives each parallel worker its own PostgreSQL server. */
+		readonly parallel?: boolean;
 		/** The directories of the package's coverage run, for parts `withRest`. */
 		readonly suite?: readonly string[];
 		readonly apart?: readonly {
@@ -232,6 +234,11 @@ function coverageConfig(directory: string, sources: readonly string[]): string {
 /** The test that loads every source file, because Bun leaves a file that no test loads out. */
 const SOURCES_LOADED = "tests/sources-loaded.test.ts";
 
+/** How many workers this package's suite may use. Other suites share one server and stay serial. */
+function parallelWorkers(table: TestTable, name: string): string {
+	return table[name]?.parallel ? (process.env.ROLEBOOK_POSTGRES_TEST_PARALLEL ?? "") : "";
+}
+
 /** Runs a test part. The source files it owns have to meet the package's coverage threshold here. */
 function runTestPart(directory: string, part: TestPart, table: TestTable): void {
 	const { testArgs = [], suite = [] } = table[part.package] ?? {};
@@ -239,7 +246,8 @@ function runTestPart(directory: string, part: TestPart, table: TestTable): void 
 	// Bun ignores a named file that does not exist and passes on the others.
 	const missing = [...files, ...part.owns].filter((file) => !existsSync(join(directory, file)));
 	if (missing.length > 0) throw new Error(`${part.id} names missing files: ${missing.join(", ")}`);
-	const args = ["test", ...testArgs];
+	const workers = parallelWorkers(table, part.package);
+	const args = ["test", ...testArgs, ...(workers ? [`--parallel=${workers}`] : [])];
 	if (part.withRest) {
 		if (suite.length === 0) throw new Error(`${part.id} needs the suite directories.`);
 		args.push(...suite);
@@ -293,6 +301,7 @@ function execute(
 	run(process.execPath, ["run", "verify"], directory, {
 		ROLEBOOK_TESTS_APART: sharded ? apartPattern(table, task.package) : "",
 		ROLEBOOK_COVERAGE_CONFIG: owned.length > 0 ? coverageConfig(directory, owned) : "",
+		ROLEBOOK_POSTGRES_TEST_PARALLEL: parallelWorkers(table, task.package),
 	});
 	return "passed";
 }
