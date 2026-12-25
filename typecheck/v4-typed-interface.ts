@@ -99,7 +99,7 @@ assertType<
 		| {
 				readonly kind: "projection";
 				readonly projected: Readonly<Record<string, unknown>>;
-				readonly outputs: Readonly<Record<string, null>>;
+				readonly outputs: Readonly<Record<string, null | undefined>>;
 		  }
 		| {
 				readonly kind: "invalid";

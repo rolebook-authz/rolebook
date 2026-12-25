@@ -183,7 +183,7 @@ type TypedProjection =
   | {
       readonly kind: "projection";
       readonly projected: Readonly<Record<string, unknown>>;
-      readonly outputs: Readonly<Record<string, null>>;
+      readonly outputs: Readonly<Record<string, null | undefined>>;
     }
   | {
       readonly kind: "invalid";
@@ -196,7 +196,8 @@ type TypedProjection =
 `projected` is a fresh copy with the leaves of the record that a `check` of their own path allows. A
 denied leaf is left out. `projected` is empty when no leaf is allowed or when the record has none.
 `outputs` has one entry per copied leaf, by its path such as `"owner.name"`. It is reserved for
-annotations: every value is `null`, as `output` is elsewhere.
+annotations: every value is `null`, as `output` is elsewhere. `outputs` has a null prototype, and a path
+that was not copied is absent. Test for one with `Object.hasOwn`.
 
 A leaf is any value that is not a plain object. An array is one leaf. The request must not have a
 `field`, because the leaves are the fields.
@@ -215,12 +216,17 @@ No other result holds data, and one leaf is enough to end the projection:
   fault. The request is judged first.
 
 A record is a plain object with at most 64 leaves, 16 levels and 1,024 names. A name is one segment of a
-[field path](/docs/conditions-and-fields#fields), so it holds no dot. Allowed leaves may be `null`,
-booleans, finite numbers, strings, valid plain `Date` values, or dense arrays of these, as in
-[`projectAllowedFields`](/docs/api#projectallowedfields). An array holds at most 128 elements, and one
-projection copies at most 1,024 values, counting each array and each of its elements. A denied leaf is
-never copied, so any value is accepted there. No getter runs. A leaf that is `undefined` counts as
-absent, and an object without leaves is left out.
+[field path](/docs/conditions-and-fields#fields), so it holds no dot and a whole path has at most 512
+characters. These limits cover the whole record, before any rule is asked. Denied parts count, so a
+hidden part that breaks a limit returns `INVALID_RECORD` even to a caller who may not read it. Select
+the columns first, and leave out objects whose keys other people choose.
+
+Allowed leaves may be `null`, booleans, finite numbers, strings, valid plain `Date` values, or dense
+arrays of these, as in [`projectAllowedFields`](/docs/api#projectallowedfields). An array holds at most
+128 elements, and one projection copies at most 1,024 values, counting each array and each of its
+elements. A denied leaf is never copied, so any value is accepted there. No getter runs. A leaf that is
+`undefined` is left out and is not one of the 64 leaves, but its name must still be valid and counts
+toward the other limits. An object without leaves is left out.
 
 ### `TypedAllowedScopesResult`
 

@@ -252,6 +252,15 @@ function install(output: Plain, segments: readonly string[], value: unknown, mad
 	});
 }
 
+/** Whether to descend into `value`. One that cannot be inspected is a leaf. */
+function subtree(value: unknown): value is Plain {
+	try {
+		return plain(value);
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Every leaf of `record` by its path, for a caller that names no fields. The record is walked once,
  * and `projectLeaves` copies from the descriptors kept here. Anything but a plain object is a leaf,
@@ -275,7 +284,7 @@ export function recordLeaves(record: unknown): ReadonlyMap<string, PropertyDescr
 			if (key.includes(".") || !safeKey(key) || !fieldPath(path))
 				refuse("record names must form field paths");
 			const value: unknown = descriptor.value;
-			if (plain(value)) visit(value, `${path}.`);
+			if (subtree(value)) visit(value, `${path}.`);
 			// An `undefined` value is an absent one. An accessor has no value to look at.
 			else if (value !== undefined || !Object.hasOwn(descriptor, "value"))
 				leaves.set(path, descriptor);

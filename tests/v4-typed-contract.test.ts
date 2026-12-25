@@ -688,6 +688,16 @@ describe("project", () => {
 			},
 		},
 	);
+	const { proxy: revoked, revoke } = Proxy.revocable({}, {});
+	revoke();
+	const opaque = new Proxy(
+		{},
+		{
+			getPrototypeOf: () => {
+				throw new Error("secret");
+			},
+		},
+	);
 
 	test.each([
 		["no object", 1],
@@ -709,6 +719,9 @@ describe("project", () => {
 		["1,025 names", many(1025)],
 		["a proxy that throws", throwing],
 		["a proxy that throws inside", { a: 1, b: throwing }],
+		["a revoked proxy", revoked],
+		["a revoked proxy inside", { a: 1, b: revoked }],
+		["a proxy without a readable prototype inside", { a: 1, b: opaque }],
 	])("a record that cannot be projected gives no data: %s", (_title, record) => {
 		expect(both(open(document([allow()])), record)).toStrictEqual(INVALID);
 	});
@@ -801,7 +814,7 @@ describe("project", () => {
 
 	test("a denied leaf is never copied, so its value does not matter", () => {
 		const handle = open(document([deny(["b"]), allow()]));
-		for (const b of [() => 1, Number.NaN, new Map(), [{ c: 1 }]])
+		for (const b of [() => 1, Number.NaN, new Map(), [{ c: 1 }], revoked, opaque])
 			expect(both(handle, { a: 1, b }).projected).toStrictEqual({ a: 1 });
 		expect(both(handle, getter("b", { a: 1 })).projected).toStrictEqual({ a: 1 });
 	});

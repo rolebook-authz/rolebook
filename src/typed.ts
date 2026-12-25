@@ -107,7 +107,7 @@ export type TypedProjection =
 			/** A fresh copy that holds only the leaves a check allowed. It may be empty. */
 			readonly projected: Readonly<Record<string, unknown>>;
 			/** One entry per leaf of `projected`, by its path. Reserved for the winning rule's annotation. */
-			readonly outputs: Readonly<Record<string, null>>;
+			readonly outputs: Readonly<Record<string, null | undefined>>;
 	  }
 	| {
 			/** Core denied the request before any rule ran, or the record cannot be projected. */
@@ -120,7 +120,10 @@ export type TypedProjection =
 export interface TypedBoundAuthorizer {
 	readonly check: (request: CheckRequest) => TypedPointResult;
 	readonly explain: (request: CheckRequest, options?: ExplainOptions) => TypedExplanation;
-	/** Copy the leaves of `record` that a check of their own path allows. `field` is not accepted. */
+	/**
+	 * Copy the leaves of `record` that a check of their own path allows. `field` is not accepted.
+	 * An allow rule without `fields` also releases columns added later.
+	 */
 	readonly project: (
 		request: CheckRequest & { readonly field?: never },
 		record: object,
@@ -131,7 +134,10 @@ export interface TypedBoundAuthorizer {
 export interface TypedAuthorizer {
 	readonly check: (request: AuthorizationRequest) => TypedPointResult;
 	readonly explain: (request: AuthorizationRequest, options?: ExplainOptions) => TypedExplanation;
-	/** Copy the leaves of `record` that a check of their own path allows. `field` is not accepted. */
+	/**
+	 * Copy the leaves of `record` that a check of their own path allows. `field` is not accepted.
+	 * An allow rule without `fields` also releases columns added later.
+	 */
 	readonly project: (
 		request: AuthorizationRequest & { readonly field?: never },
 		record: object,
