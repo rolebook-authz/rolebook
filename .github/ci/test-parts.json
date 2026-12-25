@@ -130,5 +130,19 @@
 	},
 	"@rolebook/decision-service": {
 		"seconds": 32
+	},
+	"@rolebook/sharing-sqlite": {
+		"seconds": 440,
+		"apart": [
+			{
+				"seconds": 250,
+				"files": [
+					"tests/access-page-consistency.integration.test.ts",
+					"tests/bun-query-compat.integration.test.ts",
+					"tests/executor-interleaving-sweep.test.ts",
+					"tests/libsql-interleaving-sweep.test.ts"
+				]
+			}
+		]
 	}
 }
