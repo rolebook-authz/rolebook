@@ -1,0 +1,43 @@
+{
+	"@rolebook/better-auth": {
+		"seconds": 600,
+		"apart": [
+			{
+				"seconds": 480,
+				"files": ["tests/membership-reconciliation-actions.test.ts"],
+				"splitAt": "hosted owner"
+			},
+			{
+				"seconds": 330,
+				"files": ["tests/membership-lifecycle.test.ts", "tests/publish1-e2e.test.ts"]
+			},
+			{
+				"seconds": 360,
+				"files": [
+					"tests/membership-catalog-inspection-postgres.test.ts",
+					"tests/membership-enrollment-postgres.test.ts",
+					"tests/membership-reconciliation-postgres.test.ts",
+					"tests/tenancy-kit-postgres.test.ts"
+				]
+			}
+		]
+	},
+	"@rolebook/sharing-postgres": {
+		"seconds": 1030
+	},
+	"@rolebook/teams": {
+		"seconds": 165
+	},
+	"@rolebook/console-connector": {
+		"seconds": 150
+	},
+	"@rolebook/query-postgres": {
+		"seconds": 75
+	},
+	"@rolebook/cli": {
+		"seconds": 35
+	},
+	"@rolebook/decision-service": {
+		"seconds": 32
+	}
+}

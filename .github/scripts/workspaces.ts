@@ -13,10 +13,12 @@ import {
 } from "node:fs";
 import { join, relative } from "node:path";
 import {
+	apartPattern,
 	compareTrees,
 	parseShardSpec,
 	planTasks,
 	shardPackages,
+	testParts,
 	workspaceTestWeight,
 } from "../ci/workspace-graph.mjs";
 import { defaultAffectedPolicyPath, nonWorkspaceDirectories } from "./selection";
@@ -42,6 +44,28 @@ type PackageRecord = {
 	optionalDependencies?: Record<string, string>;
 	peerDependencies?: Record<string, string>;
 };
+
+/** `.github/ci/test-parts.json`: measured seconds, and test files that run in their own shard item. */
+type TestTable = Record<
+	string,
+	{
+		readonly seconds: number;
+		readonly testArgs?: readonly string[];
+		readonly apart?: readonly {
+			readonly files: readonly string[];
+			readonly seconds: number;
+			readonly splitAt?: string;
+		}[];
+	}
+>;
+type TestPart = {
+	readonly id: string;
+	readonly package: string;
+	readonly files: readonly string[];
+	readonly pattern?: string;
+	readonly weight: number;
+};
+type Task = { id: string; task: string; directory: string; package: string; part?: TestPart };
 
 function discover(root: string): PackageRecord[] {
 	const rootManifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as Manifest;
@@ -98,9 +122,15 @@ function note(message: string): void {
 	else console.log(message);
 }
 
-function run(command: string, args: readonly string[], cwd: string): void {
+function run(
+	command: string,
+	args: readonly string[],
+	cwd: string,
+	env: Record<string, string> = {},
+): void {
 	const result = Bun.spawnSync([command, ...args], {
 		cwd,
+		env: { ...process.env, ...env },
 		stdout: machineJson ? "pipe" : "inherit",
 		stderr: "inherit",
 	});
@@ -175,9 +205,21 @@ function refreshRoot(root: string): { refreshed: boolean; durationMs: number } {
 	return { refreshed: true, durationMs };
 }
 
+/** Runs a test part without coverage, which its package's own verify task still enforces. */
+function runTestPart(directory: string, part: TestPart, testArgs: readonly string[]): void {
+	// Bun ignores a named file that does not exist and passes on the others.
+	const missing = part.files.filter((file) => !existsSync(join(directory, file)));
+	if (missing.length > 0) throw new Error(`${part.id} names missing files: ${missing.join(", ")}`);
+	const args = ["test", ...testArgs, ...part.files.map((file) => `./${file}`)];
+	if (part.pattern !== undefined) args.push("--test-name-pattern", part.pattern);
+	run(process.execPath, args, directory);
+}
+
 function execute(
 	root: string,
-	task: { task: string; directory: string; package: string },
+	task: Task,
+	table: TestTable,
+	sharded: boolean,
 ): "passed" | "skipped" {
 	note(`workspace ${task.task} ${task.package}`);
 	if (task.task === "fresh") {
@@ -198,9 +240,18 @@ function execute(
 		run(process.execPath, ["run", "verify:core"], root);
 		return "passed";
 	}
-	run(process.execPath, ["run", "verify"], join(root, task.directory));
+	if (task.part) {
+		runTestPart(join(root, task.directory), task.part, table[task.package]?.testArgs ?? []);
+		return "passed";
+	}
+	// Only a sharded run has the other files in a shard of their own. Always set the variable, so a
+	// value inherited from the environment cannot leave tests out.
+	run(process.execPath, ["run", "verify"], join(root, task.directory), {
+		ROLEBOOK_TESTS_APART: sharded ? apartPattern(table, task.package) : "",
+	});
 	return "passed";
 }
+
 function postgresWorkspaceDirectories(policyPath = defaultAffectedPolicyPath): Set<string> {
 	const policy = JSON.parse(readFileSync(policyPath, "utf8")) as {
 		groups?: { postgres?: { components?: readonly string[] } };
@@ -208,7 +259,12 @@ function postgresWorkspaceDirectories(policyPath = defaultAffectedPolicyPath): S
 	return new Set(policy.groups?.postgres?.components ?? []);
 }
 
-function selectedNames(root: string, packages: PackageRecord[], argv: readonly string[]): string[] {
+function select(
+	root: string,
+	packages: PackageRecord[],
+	table: TestTable,
+	argv: readonly string[],
+): { names: string[]; parts: TestPart[]; sharded: boolean } {
 	const names: string[] = [];
 	let all = false;
 	let preset: string | undefined;
@@ -276,14 +332,28 @@ function selectedNames(root: string, packages: PackageRecord[], argv: readonly s
 			return name === undefined ? [] : [name];
 		});
 	}
-	if (!shardSpec) return chosen;
+	if (!shardSpec) return { names: chosen, parts: [], sharded: false };
 	const { index, total } = parseShardSpec(shardSpec);
 	const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
-	const items = [...new Set(chosen)].map((name) => {
+	const packageNames = new Set(chosen);
+	const parts = (testParts(table) as TestPart[]).filter((part) => packageNames.has(part.package));
+	const items = [...packageNames].map((name) => {
 		const pkg = byName.get(name);
-		return { name, weight: pkg ? workspaceTestWeight(root, pkg.directory) : 1 };
+		const seconds = table[name]?.seconds;
+		return { name, weight: pkg ? workspaceTestWeight(root, pkg.directory, seconds) : 1 };
 	});
-	return shardPackages(items, index, total);
+	const shard = new Set(
+		shardPackages(
+			[...items, ...parts.map((part) => ({ name: part.id, weight: part.weight }))],
+			index,
+			total,
+		),
+	);
+	return {
+		names: [...packageNames].filter((name) => shard.has(name)).sort(),
+		parts: parts.filter((part) => shard.has(part.id)),
+		sharded: true,
+	};
 }
 
 const command = process.argv[2];
@@ -299,18 +369,41 @@ if (import.meta.main) {
 	const policy = (existsSync(policyPath) ? JSON.parse(readFileSync(policyPath, "utf8")) : {}) as {
 		devBuild?: string[];
 	};
-	const selected = selectedNames(root, packages, process.argv.slice(3));
+	// Only a sharded run and a verify run need the table. Release preparation plans builds in a copy
+	// of the repository, and must not depend on CI timings.
+	const table = (
+		command === "verify" || process.argv.includes("--shard")
+			? JSON.parse(readFileSync(join(root, ".github/ci/test-parts.json"), "utf8"))
+			: {}
+	) as TestTable;
+	const { names, parts, sharded } = select(root, packages, table, process.argv.slice(3));
+	// A test part needs the same builds as its package's verify task, which may be in another shard.
 	// --build-only plans the selected builds and what they build against, with no verify tasks.
-	const plan = planTasks(packages, selected, policy, {
+	const graph = planTasks(packages, [...names, ...parts.map((part) => part.package)], policy, {
 		buildOnly: process.argv.includes("--build-only"),
 	});
+	const directories = new Map(packages.map((pkg) => [pkg.name, pkg.directory]));
+	const plan = {
+		...graph,
+		selected: [...new Set(names)].sort(),
+		tasks: [
+			...graph.tasks.filter((task: Task) => task.task !== "verify" || names.includes(task.package)),
+			...parts.map((part) => ({
+				id: part.id,
+				package: part.package,
+				directory: directories.get(part.package) ?? "",
+				task: "test",
+				part,
+			})),
+		] as Task[],
+	};
 	const json = process.argv.includes("--json");
 	machineJson = json;
 	if (command === "plan") {
 		console.log(JSON.stringify(plan, null, 2));
 	} else {
-		const tasks = plan.tasks.filter((task: { task: string }) =>
-			command === "build" ? task.task !== "verify" : true,
+		const tasks = plan.tasks.filter((task) =>
+			command === "build" ? task.task === "build" || task.task === "fresh" : true,
 		);
 		const results: { id: string; status: string; durationMs: number }[] = [];
 		const summary = command === "verify" ? process.env.GITHUB_STEP_SUMMARY : undefined;
@@ -325,7 +418,7 @@ if (import.meta.main) {
 			let outcome: "passed" | "failed" | "skipped" = "passed";
 			let message: string | undefined;
 			try {
-				outcome = execute(root, task);
+				outcome = execute(root, task, table, sharded);
 			} catch (error) {
 				outcome = "failed";
 				message = error instanceof Error ? error.message : String(error);

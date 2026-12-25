@@ -2,8 +2,12 @@
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
-/** Counts `*.test.ts` files under `<root>/<directory>/tests` (minimum weight 1) for LPT sharding. */
-export function workspaceTestWeight(root, directory) {
+/**
+ * The shard weight of a workspace: its measured seconds, or else its number of `*.test.ts` files
+ * under `<root>/<directory>/tests` (minimum 1), which take about a second each at most.
+ */
+export function workspaceTestWeight(root, directory, seconds) {
+	if (seconds !== undefined) return seconds;
 	const testsDir = join(root, directory, "tests");
 	if (!existsSync(testsDir)) return 1;
 	let count = 0;
@@ -11,6 +15,51 @@ export function workspaceTestWeight(root, directory) {
 		if (String(entry).endsWith(".test.ts")) count += 1;
 	}
 	return Math.max(1, count);
+}
+
+/**
+ * Test files that run apart from their package's coverage run, one entry per shard item.
+ *
+ * `table` is `.github/ci/test-parts.json`. A package lists the files that leave its coverage run in
+ * `apart`, so its threshold has to hold on the files that stay. For every source file in the report
+ * that is stricter than the whole suite. Bun reports only the files a run loads, so each such package
+ * has a `tests/sources-loaded.test.ts` that loads all of them.
+ * `splitAt` cuts one group in two by test name. The second half is the negation of the first, so
+ * every test is in exactly one of them.
+ */
+export function testParts(table) {
+	const parts = [];
+	for (const [name, { apart = [] }] of Object.entries(table)) {
+		const seen = new Set();
+		for (const { files, seconds, splitAt } of apart) {
+			if (!Array.isArray(files) || files.length === 0)
+				throw new Error(`${name} has a test part without files.`);
+			for (const file of files) {
+				if (!/^[\w./-]+\.test\.tsx?$/.test(file))
+					throw new Error(`${name} test part names ${file}, which is not a plain test file path.`);
+				if (seen.has(file)) throw new Error(`${name} lists ${file} in two test parts.`);
+				seen.add(file);
+			}
+			if (splitAt !== undefined && !/^[\w ]+$/.test(splitAt))
+				throw new Error(`${name} splits at ${JSON.stringify(splitAt)}, which is not plain text.`);
+			const patterns = splitAt === undefined ? [undefined] : [`^${splitAt}`, `^(?!${splitAt})`];
+			for (const pattern of patterns)
+				parts.push({
+					id: `${name}:tests-${parts.filter((part) => part.package === name).length + 1}`,
+					package: name,
+					files,
+					pattern,
+					weight: seconds / patterns.length,
+				});
+		}
+	}
+	return parts;
+}
+
+/** The glob of a package's files that run in its test parts, for `--path-ignore-patterns`. */
+export function apartPattern(table, name) {
+	const files = (table[name]?.apart ?? []).flatMap((part) => part.files);
+	return files.length > 1 ? `{${files.join(",")}}` : (files[0] ?? "");
 }
 
 /** Every dependency a manifest declares, of any kind, by package name. */
