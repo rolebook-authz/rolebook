@@ -269,7 +269,8 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
 
 - `bun run verify:packages -- --all`, `--package <name>`, or `--selection-file <path>`, with
   optional `--keep` and `--result <file>`, packs the packages and type-checks consumers of every
-  export in `.github/ci/package-consumers.json`.
+  export in `.github/ci/package-consumers.json`. It builds and packs one package at a time,
+  then checks the tarballs and up to four consumers at once, each in its own temporary directory.
 - `bun run verify:runtimes -- --node-bin <absolute-node> --channel floor|current`, optionally with
   `--selection-file`, installs the packed tarballs and runs the runtime fixtures. See
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).
