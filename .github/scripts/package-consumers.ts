@@ -13,7 +13,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { satisfies } from "semver";
@@ -88,17 +88,54 @@ function readJson<T>(path: string): T {
 	return JSON.parse(readFileSync(path, "utf8")) as T;
 }
 
-function spawn(
+async function spawn(
 	command: string,
 	args: readonly string[],
 	cwd: string,
-): { exitCode: number; stdout: string; stderr: string } {
-	const result = Bun.spawnSync([command, ...args], { cwd, stdout: "pipe", stderr: "pipe" });
-	return {
-		exitCode: result.exitCode ?? 1,
-		stdout: result.stdout.toString(),
-		stderr: result.stderr.toString(),
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+	const child = Bun.spawn([command, ...args], {
+		cwd,
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [exitCode, stdout, stderr] = await Promise.all([
+		child.exited,
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+	]);
+	return { exitCode, stdout, stderr };
+}
+
+/** A check that reports into its own list, so the report order does not depend on timing. */
+type Job = (failures: string[]) => Promise<void>;
+
+/** How many consumers install and type-check at once. Each one works in its own directory. */
+const JOBS = Math.min(4, availableParallelism());
+
+/**
+ * Runs the jobs, at most `limit` at a time, and returns their failures in the order of `jobs`. When
+ * a job throws, no further job starts, and its message is reported once every running job has
+ * ended: the caller then removes the directories they work in.
+ */
+export async function runJobs(jobs: readonly Job[], limit = JOBS): Promise<string[]> {
+	const reports = jobs.map((): string[] => []);
+	let next = 0;
+	let stopped = false;
+	const worker = async () => {
+		while (!stopped && next < jobs.length) {
+			const index = next++;
+			const report = reports[index] ?? [];
+			try {
+				await jobs[index]?.(report);
+			} catch (error) {
+				stopped = true;
+				report.push(error instanceof Error ? error.message : String(error));
+			}
+		}
 	};
+	await Promise.all(Array.from({ length: Math.max(1, limit) }, worker));
+	return reports.flat();
 }
 
 export function unresolvedSpecifiers(manifest: Manifest): string[] {
@@ -241,9 +278,9 @@ function sha256File(path: string): string {
 	return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
-function pack(root: string, pkg: PackageInfo, destination: string): string {
+async function pack(root: string, pkg: PackageInfo, destination: string): Promise<string> {
 	mkdirSync(destination, { recursive: true });
-	const result = spawn(
+	const result = await spawn(
 		process.execPath,
 		["pm", "pack", "--destination", destination, "--ignore-scripts"],
 		join(root, pkg.directory),
@@ -257,8 +294,8 @@ function pack(root: string, pkg: PackageInfo, destination: string): string {
 	return tarball;
 }
 
-function toolVersion(command: string, args: readonly string[]): string {
-	const result = spawn(command, args, process.cwd());
+async function toolVersion(command: string, args: readonly string[]): Promise<string> {
+	const result = await spawn(command, args, process.cwd());
 	return (result.stdout || result.stderr).trim().split("\n")[0] ?? "unknown";
 }
 
@@ -423,7 +460,7 @@ async function npmInstall(
 	npm: string,
 	peerResolution: PeerResolution = "legacy",
 ): Promise<string> {
-	const result = spawn(
+	const result = await spawn(
 		npm,
 		[
 			"install",
@@ -675,12 +712,12 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	},
 ];
 
-function typecheck(
+async function typecheck(
 	tsc: string,
 	consumer: string,
 	config: string,
-): { exitCode: number; output: string } {
-	const result = spawn(tsc, ["-p", config, "--pretty", "false"], consumer);
+): Promise<{ exitCode: number; output: string }> {
+	const result = await spawn(tsc, ["-p", config, "--pretty", "false"], consumer);
 	return { exitCode: result.exitCode, output: `${result.stdout}\n${result.stderr}` };
 }
 
@@ -706,7 +743,7 @@ export async function verifyPackageConsumers(options: {
 	const directory = mkdtempSync(join(tmpdir(), "rolebook-package-consumers-"));
 	let skipped = false;
 	try {
-		const npmVersion = toolVersion("npm", ["--version"]);
+		const npmVersion = await toolVersion("npm", ["--version"]);
 		if (matrix.npmVersion && npmVersion !== matrix.npmVersion) {
 			throw new Error(`npm ${npmVersion} is not the pinned version ${matrix.npmVersion}.`);
 		}
@@ -763,7 +800,7 @@ export async function verifyPackageConsumers(options: {
 				schemaVersion: 1,
 				ok: true,
 				skipped: true,
-				commit: toolVersion("git", ["rev-parse", "HEAD"]),
+				commit: await toolVersion("git", ["rev-parse", "HEAD"]),
 				tools: { npm: npmVersion },
 				packages: [],
 				matrix: [],
@@ -787,27 +824,28 @@ export async function verifyPackageConsumers(options: {
 		}
 		if (failures.length > 0) throw new Error(failures.join("\n"));
 		const ordered = buildOrder(packages, names);
+		const lints: Job[] = [];
 		for (const pkg of ordered) {
-			const built = spawn(process.execPath, ["run", "build"], join(root, pkg.directory));
+			const built = await spawn(process.execPath, ["run", "build"], join(root, pkg.directory));
 			exitCodes[`build:${pkg.name}`] = built.exitCode;
 			if (built.exitCode !== 0) {
 				throw new Error(`${pkg.name}: build failed\n${built.stderr || built.stdout}`);
 			}
-			const archive = pack(root, pkg, join(directory, "tarballs"));
+			const archive = await pack(root, pkg, join(directory, "tarballs"));
 			const tarball = candidate && pkg === core ? stageCorePeer(archive, candidate) : archive;
 			const packedManifest = JSON.parse(
-				spawn("tar", ["-xOf", tarball, "package/package.json"], root).stdout,
+				(await spawn("tar", ["-xOf", tarball, "package/package.json"], root)).stdout,
 			) as Manifest;
 			failures.push(...unresolvedSpecifiers(packedManifest));
 			failures.push(...unscopedCoreManifestFailures(packedManifest));
 			const unpacked = join(directory, "unpacked", pkg.directory);
 			mkdirSync(unpacked, { recursive: true });
-			spawn("tar", ["-xzf", tarball, "-C", unpacked], root);
+			await spawn("tar", ["-xzf", tarball, "-C", unpacked], root);
 			failures.push(
 				...unscopedCoreSourceFailures(pkg.name, packedFiles(join(unpacked, "package"))),
 			);
-			const archiveFiles = spawn("tar", ["-tzf", tarball], root)
-				.stdout.split("\n")
+			const archiveFiles = (await spawn("tar", ["-tzf", tarball], root)).stdout
+				.split("\n")
 				.map((line) => line.replace(/^package\//, ""))
 				.filter(Boolean);
 			const targets: string[] = [];
@@ -828,21 +866,24 @@ export async function verifyPackageConsumers(options: {
 				sha256: digest,
 				tarball,
 			});
-			const publint = spawn(
-				join(toolsRoot, "node_modules/.bin/publint"),
-				["run", tarball, "--strict", "--pack", "false"],
-				root,
-			);
-			exitCodes[`publint:${pkg.name}`] = publint.exitCode;
-			if (publint.exitCode !== 0) {
-				failures.push(`${pkg.name}: publint\n${publint.stdout}\n${publint.stderr}`);
-			}
-			const attwArgs = [tarball, "--profile", "esm-only", "--format", "json"];
-			if (pkg.name === "@rolebook/http") attwArgs.push("--exclude-entrypoints", "openapi.json");
-			const attw = spawn(join(toolsRoot, "node_modules/.bin/attw"), attwArgs, root);
-			exitCodes[`attw:${pkg.name}`] = attw.exitCode;
-			if (attw.exitCode !== 0) failures.push(`${pkg.name}: attw\n${attw.stdout}\n${attw.stderr}`);
+			lints.push(async (report) => {
+				const publint = await spawn(
+					join(toolsRoot, "node_modules/.bin/publint"),
+					["run", tarball, "--strict", "--pack", "false"],
+					root,
+				);
+				exitCodes[`publint:${pkg.name}`] = publint.exitCode;
+				if (publint.exitCode !== 0) {
+					report.push(`${pkg.name}: publint\n${publint.stdout}\n${publint.stderr}`);
+				}
+				const attwArgs = [tarball, "--profile", "esm-only", "--format", "json"];
+				if (pkg.name === "@rolebook/http") attwArgs.push("--exclude-entrypoints", "openapi.json");
+				const attw = await spawn(join(toolsRoot, "node_modules/.bin/attw"), attwArgs, root);
+				exitCodes[`attw:${pkg.name}`] = attw.exitCode;
+				if (attw.exitCode !== 0) report.push(`${pkg.name}: attw\n${attw.stdout}\n${attw.stderr}`);
+			});
 		}
+		failures.push(...(await runJobs(lints)));
 		if (failures.length > 0) throw new Error(failures.join("\n"));
 
 		const tarballOf = new Map(packed.map((pkg) => [pkg.name, pkg.tarball]));
@@ -887,7 +928,8 @@ export async function verifyPackageConsumers(options: {
 			return { consumer, output };
 		};
 
-		const check = (
+		const check = async (
+			report: string[],
 			label: string,
 			consumer: string,
 			files: readonly CheckFile[],
@@ -922,13 +964,17 @@ export async function verifyPackageConsumers(options: {
 						join(consumer, config),
 						compilerOptions,
 					);
-					const checked = typecheck(join(toolsRoot, "node_modules/.bin/tsc"), consumer, config);
+					const checked = await typecheck(
+						join(toolsRoot, "node_modules/.bin/tsc"),
+						consumer,
+						config,
+					);
 					exitCodes[`${label}:${resolution}:${profile}`] = checked.exitCode;
 					const failed = checked.exitCode !== 0;
 					const wrongFailure =
 						expectFailure && expectedText && !checked.output.includes(expectedText);
 					if (failed !== expectFailure || wrongFailure) {
-						failures.push(
+						report.push(
 							`${label} ${resolution} ${profile} ${expectFailure ? "was expected to fail" : "failed"}${expectedText ? ` with ${expectedText}` : ""}\n${checked.output}`,
 						);
 					}
@@ -937,6 +983,7 @@ export async function verifyPackageConsumers(options: {
 		};
 
 		const installAndCheck = async (
+			report: string[],
 			label: string,
 			names: readonly string[],
 			extra: Readonly<Record<string, string>>,
@@ -946,18 +993,22 @@ export async function verifyPackageConsumers(options: {
 			expectedText?: string,
 		) => {
 			const { consumer } = await install(label, names, extra);
-			check(label, consumer, files, expectFailure, compilerOptions, expectedText);
+			await check(report, label, consumer, files, expectFailure, compilerOptions, expectedText);
 		};
 
+		const jobs: Job[] = [];
 		const files = consumerFixtures(selected, matrix, fixtureRoot);
 		const peers: Record<string, string> = { "@types/node": matrix.typesNode };
-		await installAndCheck(
-			"family",
-			closureNames,
-			peers,
-			files.filter((file) => file.peers.length === 0 && file.optionalPeers.length === 0),
-			false,
-		);
+		jobs.push(async (report) => {
+			await installAndCheck(
+				report,
+				"family",
+				closureNames,
+				peers,
+				files.filter((file) => file.peers.length === 0 && file.optionalPeers.length === 0),
+				false,
+			);
+		});
 		const peerGroups = new Map<string, typeof files>();
 		for (const file of files) {
 			const names = [...file.peers, ...file.optionalPeers];
@@ -1003,27 +1054,33 @@ export async function verifyPackageConsumers(options: {
 				});
 			}
 			for (const { suffix, versions } of peerVersionSets(key.split("+"), matrix)) {
-				await installAndCheck(
-					`peers-${key.replaceAll("@", "").replaceAll("/", "-")}${suffix}`,
-					closureNames,
-					{ ...peers, ...versions, ...extra },
-					withTypes,
-					false,
-					Object.keys(compilerOptions).length > 0 ? compilerOptions : undefined,
-				);
+				jobs.push(async (report) => {
+					await installAndCheck(
+						report,
+						`peers-${key.replaceAll("@", "").replaceAll("/", "-")}${suffix}`,
+						closureNames,
+						{ ...peers, ...versions, ...extra },
+						withTypes,
+						false,
+						Object.keys(compilerOptions).length > 0 ? compilerOptions : undefined,
+					);
+				});
 			}
 		}
 		if (selected.some((pkg) => pkg.name === "@rolebook/client")) {
 			const clientOnly = files.filter((file) => file.name.includes("rolebook-client"));
-			await installAndCheck(
-				"client-without-sharing",
-				closureNames.filter((name) => name !== "@rolebook/sharing"),
-				peers,
-				clientOnly,
-				true,
-				undefined,
-				"Cannot find module '@rolebook/sharing'",
-			);
+			jobs.push(async (report) => {
+				await installAndCheck(
+					report,
+					"client-without-sharing",
+					closureNames.filter((name) => name !== "@rolebook/sharing"),
+					peers,
+					clientOnly,
+					true,
+					undefined,
+					"Cannot find module '@rolebook/sharing'",
+				);
+			});
 		}
 		if (selected.some((pkg) => pkg.name === "@rolebook/better-auth")) {
 			// The SQL backends (and teams) are optional peers of @rolebook/better-auth: an application
@@ -1035,28 +1092,31 @@ export async function verifyPackageConsumers(options: {
 				];
 				const label = `better-auth-${dialect}-only`;
 				const names = [`${label}.ts`, `better-auth-${dialect}-entry.ts`];
-				await installAndCheck(
-					label,
-					closureNames.filter((pkg) => !absent.includes(pkg)),
-					{
-						...peers,
-						"better-auth": matrix.externalPeers["better-auth"] ?? "",
-						// Better Auth 1.7.14's own declarations import `bun:sqlite` types, so every Better
-						// Auth consumer needs bun-types, as in the peer groups above.
-						"bun-types": matrix.externalPeers["bun-types"] ?? "",
-					},
-					names.map((name) => ({
-						name,
-						contents: readFileSync(join(fixtureRoot, name), "utf8"),
-						profile: "server" as const,
-						json: false,
-					})),
-					false,
-					{ types: ["node", "bun-types"] },
-				);
-				for (const pkg of absent)
-					if (existsSync(join(directory, label, "node_modules", ...pkg.split("/"))))
-						failures.push(`${label}: ${pkg} was installed; the consumer must not have it`);
+				jobs.push(async (report) => {
+					await installAndCheck(
+						report,
+						label,
+						closureNames.filter((pkg) => !absent.includes(pkg)),
+						{
+							...peers,
+							"better-auth": matrix.externalPeers["better-auth"] ?? "",
+							// Better Auth 1.7.14's own declarations import `bun:sqlite` types, so every Better
+							// Auth consumer needs bun-types, as in the peer groups above.
+							"bun-types": matrix.externalPeers["bun-types"] ?? "",
+						},
+						names.map((name) => ({
+							name,
+							contents: readFileSync(join(fixtureRoot, name), "utf8"),
+							profile: "server" as const,
+							json: false,
+						})),
+						false,
+						{ types: ["node", "bun-types"] },
+					);
+					for (const pkg of absent)
+						if (existsSync(join(directory, label, "node_modules", ...pkg.split("/"))))
+							report.push(`${label}: ${pkg} was installed; the consumer must not have it`);
+				});
 			}
 		}
 		const entryFixtures = (entries: readonly EntryRef[]): CheckFile[] =>
@@ -1084,83 +1144,90 @@ export async function verifyPackageConsumers(options: {
 					.map((pkg) => [pkg.name, `file:${pkg.tarball}`]),
 			);
 			for (const { suffix, versions } of peerVersionSets(recipe.externals, matrix)) {
-				const label = `${recipe.label}${suffix}`;
-				const { consumer, output } = await install(
-					label,
-					recipe.packages,
-					{ "@types/node": matrix.typesNode, ...versions },
-					"normal",
-					overrides,
-				);
-				failures.push(...peerWarningFailures(label, output));
-				const listed = spawn("npm", ["ls", "--all"], consumer);
-				exitCodes[`${label}:npm-ls`] = listed.exitCode;
-				if (listed.exitCode !== 0)
-					failures.push(`${label}: npm ls --all failed\n${listed.stdout}\n${listed.stderr}`);
-				const hidden = join(consumer, "node_modules/.package-lock.json");
-				if (!existsSync(hidden)) failures.push(`${label}: npm wrote no hidden lockfile`);
-				else {
-					const tree =
-						readJson<{ packages?: Record<string, InstalledNode> }>(hidden).packages ?? {};
-					failures.push(
-						...recipeTreeFailures(label, tree, {
-							required: recipe.packages,
-							absent: recipe.absent,
-							versions,
-						}),
+				jobs.push(async (report) => {
+					const label = `${recipe.label}${suffix}`;
+					const { consumer, output } = await install(
+						label,
+						recipe.packages,
+						{ "@types/node": matrix.typesNode, ...versions },
+						"normal",
+						overrides,
 					);
-				}
-				check(
-					label,
-					consumer,
-					[
-						...entryFixtures(recipe.entries),
-						...recipe.fixtures.map((name) => ({
-							name,
-							contents: readFileSync(join(fixtureRoot, name), "utf8"),
-							profile: "server" as const,
-							json: false,
-						})),
-					],
-					false,
-					recipe.compilerOptions,
-				);
-				if (recipe.control)
-					check(
-						`${label}-control`,
+					report.push(...peerWarningFailures(label, output));
+					const listed = await spawn("npm", ["ls", "--all"], consumer);
+					exitCodes[`${label}:npm-ls`] = listed.exitCode;
+					if (listed.exitCode !== 0)
+						report.push(`${label}: npm ls --all failed\n${listed.stdout}\n${listed.stderr}`);
+					const hidden = join(consumer, "node_modules/.package-lock.json");
+					if (!existsSync(hidden)) report.push(`${label}: npm wrote no hidden lockfile`);
+					else {
+						const tree =
+							readJson<{ packages?: Record<string, InstalledNode> }>(hidden).packages ?? {};
+						report.push(
+							...recipeTreeFailures(label, tree, {
+								required: recipe.packages,
+								absent: recipe.absent,
+								versions,
+							}),
+						);
+					}
+					await check(
+						report,
+						label,
 						consumer,
-						entryFixtures(recipe.control.entries),
-						true,
+						[
+							...entryFixtures(recipe.entries),
+							...recipe.fixtures.map((name) => ({
+								name,
+								contents: readFileSync(join(fixtureRoot, name), "utf8"),
+								profile: "server" as const,
+								json: false,
+							})),
+						],
+						false,
 						recipe.compilerOptions,
-						recipe.control.text,
 					);
+					if (recipe.control)
+						await check(
+							report,
+							`${label}-control`,
+							consumer,
+							entryFixtures(recipe.control.entries),
+							true,
+							recipe.compilerOptions,
+							recipe.control.text,
+						);
+				});
 			}
 			if (recipe.refused) {
 				const { peer, version } = recipe.refused;
 				const label = `${recipe.label}-${version}-refused`;
-				let refusal: string | undefined;
-				try {
-					const dependencies = { "@types/node": matrix.typesNode, [peer]: version };
-					await install(label, recipe.packages, dependencies, "normal", overrides);
-				} catch (error) {
-					refusal = String(error);
-				}
-				exitCodes[`${label}:npm-install`] = refusal === undefined ? 0 : 1;
-				failures.push(...refusedInstallFailures(label, peer, refusal));
+				jobs.push(async (report) => {
+					let refusal: string | undefined;
+					try {
+						const dependencies = { "@types/node": matrix.typesNode, [peer]: version };
+						await install(label, recipe.packages, dependencies, "normal", overrides);
+					} catch (error) {
+						refusal = String(error);
+					}
+					exitCodes[`${label}:npm-install`] = refusal === undefined ? 0 : 1;
+					report.push(...refusedInstallFailures(label, peer, refusal));
+				});
 			}
 		}
+		failures.push(...(await runJobs(jobs)));
 		if (failures.length > 0) throw new Error(failures.join("\n"));
 		const result: PackageConsumerResult = {
 			schemaVersion: 1,
 			ok: true,
 			skipped: false,
-			commit: toolVersion("git", ["-C", root, "rev-parse", "HEAD"]),
+			commit: await toolVersion("git", ["-C", root, "rev-parse", "HEAD"]),
 			tools: {
-				npm: toolVersion("npm", ["--version"]),
-				bun: toolVersion(process.execPath, ["--version"]),
-				tsc: toolVersion(join(toolsRoot, "node_modules/.bin/tsc"), ["--version"]),
-				publint: toolVersion(join(toolsRoot, "node_modules/.bin/publint"), ["--version"]),
-				attw: toolVersion(join(toolsRoot, "node_modules/.bin/attw"), ["--version"]),
+				npm: await toolVersion("npm", ["--version"]),
+				bun: await toolVersion(process.execPath, ["--version"]),
+				tsc: await toolVersion(join(toolsRoot, "node_modules/.bin/tsc"), ["--version"]),
+				publint: await toolVersion(join(toolsRoot, "node_modules/.bin/publint"), ["--version"]),
+				attw: await toolVersion(join(toolsRoot, "node_modules/.bin/attw"), ["--version"]),
 			},
 			packages: packed.map(({ name, version, sha256 }) => ({ name, version, sha256 })),
 			matrix: files.map((file) => file.name),
