@@ -6,6 +6,14 @@ type PermissionsResult = ReturnType<SharingKitClient["permissions"]>;
 /** Reads the permissions of `resource` for `useCan`. See {@link sharePermissionReads}. */
 type SharedRead = (resource: SharingResource, key: string, after?: object) => PermissionsResult;
 
+/** The `execute` calls of one provider. It outlives the views: a write can outlive the view it left. */
+export interface ProviderWrites {
+	/** Calls that have not settled yet. */
+	running: number;
+	/** Calls ever started. */
+	started: number;
+}
+
 interface InFlight {
 	/** The full scope and resource key of the hook that started the read. */
 	readonly key: string;
@@ -13,6 +21,8 @@ interface InFlight {
 	readonly scope: ScopeState;
 	/** The change this read was started for, if any. */
 	readonly after: object | undefined;
+	/** `ProviderWrites.started` when the read started. */
+	readonly writes: number;
 	readonly result: PermissionsResult;
 }
 
@@ -27,7 +37,8 @@ function resourceKey(resource: SharingResource): string {
  * still in flight. Settled answers are never kept. A read stops being joinable as soon as
  * something may have changed since it started:
  *
- * - `execute` is called. Nothing is shared until every `execute` has settled.
+ * - `execute` is called in any view of the provider. No read that starts while one is running is
+ *   ever shared.
  * - Anything else reads the resource through this client. The access store does so on every
  *   invalidation, also on those it does not announce because it had no answer yet.
  * - The scope is read again (`liveScope` returns another state), or the view closes (`forget`).
@@ -36,9 +47,9 @@ export function sharePermissionReads(
 	client: SharingKitClient,
 	isOpen: () => boolean,
 	liveScope: () => ScopeState,
+	writes: ProviderWrites,
 ): { readonly client: SharingKitClient; forget(): void } {
 	const inFlight = new Map<string, InFlight>();
-	let writing = 0;
 	const shared: SharingKitClient = {
 		...client,
 		permissions(input) {
@@ -46,18 +57,18 @@ export function sharePermissionReads(
 			return client.permissions(input);
 		},
 		async execute(command) {
-			inFlight.clear();
-			writing += 1;
+			writes.running += 1;
+			writes.started += 1;
 			try {
 				return await client.execute(command);
 			} finally {
-				writing -= 1;
+				writes.running -= 1;
 			}
 		},
 	};
 	sharedReads.set(shared, (resource, key, after) => {
 		// A closed view's refusal is not a read: each hook gets its own.
-		if (writing > 0 || !isOpen()) return shared.permissions({ resource });
+		if (writes.running > 0 || !isOpen()) return shared.permissions({ resource });
 		const id = resourceKey(resource);
 		const scope = liveScope();
 		const current = inFlight.get(id);
@@ -65,11 +76,12 @@ export function sharePermissionReads(
 			current !== undefined &&
 			current.key === key &&
 			current.scope === scope &&
+			current.writes === writes.started &&
 			(after === undefined || current.after === after)
 		)
 			return current.result;
 		const result = shared.permissions({ resource });
-		const mine: InFlight = { key, scope, after, result };
+		const mine: InFlight = { key, scope, after, writes: writes.started, result };
 		inFlight.set(id, mine);
 		// Registered before any hook's own handler, so an error handler that reads again starts anew.
 		const settled = () => {

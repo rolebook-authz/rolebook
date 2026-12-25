@@ -29,6 +29,7 @@ import { actionsIdentity } from "../client/tenancy-client.js";
 import type { RolebookActions, RolebookSharingClient, ServerScope } from "../client/transport.js";
 import { ScopeEnvironmentContext, transportKey } from "./environment.js";
 import { ScopedSharing } from "./scoped-sharing.js";
+import type { ProviderWrites } from "./shared-permissions.js";
 
 export type RolebookSharingProviderProps = Omit<SharingProviderProps, "client" | "scope"> & {
 	/** The Better Auth client created with `rolebookClient()`. */
@@ -187,6 +188,7 @@ export function RolebookSharingProvider(props: RolebookSharingProviderProps): Re
 		...kitProps
 	} = props;
 	const environment = useContext(ScopeEnvironmentContext);
+	const [writes] = useState<ProviderWrites>(() => ({ running: 0, started: 0 }));
 	const { controller } = useBinding(authClient.rolebook, environment);
 	const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, serverINERT);
 	useEffect(() => {
@@ -264,6 +266,7 @@ export function RolebookSharingProvider(props: RolebookSharingProviderProps): Re
 						kitProps={kitProps}
 						isLiveReady={isLiveReady}
 						liveScope={controller.getSnapshot}
+						writes={writes}
 					/>
 				</div>
 			);

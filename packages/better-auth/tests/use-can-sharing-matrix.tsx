@@ -299,6 +299,76 @@ export function defineUseCanSharingMatrix(cell: string, expectedMajor: number): 
 			await view.unmount();
 		});
 
+		test("a write that outlives its view: a read the next view started while it ran is not joined after it", async () => {
+			const server = world();
+			const view = await mount(server, { hooks: hooks("a"), scopeContext: "mfa:1" });
+			const done = view.ctx().client.execute({} as never);
+			await view.render({ hooks: hooks("a"), scopeContext: "mfa:2" });
+			expect(server.calls.length).toBe(2);
+			await act(async () => {
+				server.executions[0]?.resolve({ ok: true, code: "APPLIED", sharingRevision: "2" });
+				await done;
+			});
+			await view.render({ hooks: hooks("a", "late"), scopeContext: "mfa:2" });
+			expect(server.calls.length).toBe(3);
+			await server.calls[1]?.allow({ update: true });
+			expect(view.hint("late")).toBe("no_hint");
+			await server.calls[2]?.allow({ update: false });
+			expect(view.hint("late")).toBe("not_allowed");
+			await view.unmount();
+		});
+
+		test("a write that starts and ends with no read during it ends sharing of every older read", async () => {
+			const server = world();
+			const old: Hook[] = [
+				{ name: "one", resource: P1 },
+				{ name: "two", resource: P2 },
+			];
+			const view = await mount(server, { hooks: old });
+			expect(server.calls.length).toBe(2);
+			await act(async () => {
+				const done = view.ctx().client.execute({} as never);
+				server.executions[0]?.resolve({ ok: true, code: "APPLIED", sharingRevision: "2" });
+				await done;
+			});
+			expect(server.calls.length).toBe(2);
+			await view.render({
+				hooks: [...old, { name: "late1", resource: P1 }, { name: "late2", resource: P2 }],
+			});
+			expect(server.calls.map((call) => call.resource.id)).toEqual(["p1", "p2", "p1", "p2"]);
+			await server.calls[0]?.allow({ update: true });
+			await server.calls[1]?.allow({ update: true });
+			await server.calls[2]?.allow({ update: false });
+			await server.calls[3]?.allow({ update: false });
+			for (const name of ["late1", "late2"]) {
+				expect(view.hint(name)).toBe("not_allowed");
+				expect(view.shown).not.toContain(`${name}:allowed`);
+			}
+			await view.unmount();
+		});
+
+		test("two overlapping writes: nothing is shared until the second one has settled too", async () => {
+			const server = world();
+			const view = await mount(server, { hooks: [] });
+			const first = view.ctx().client.execute({} as never);
+			const second = view.ctx().client.execute({} as never);
+			await act(async () => {
+				server.executions[0]?.resolve({ ok: true, code: "APPLIED", sharingRevision: "2" });
+				await first;
+			});
+			await view.render({ hooks: hooks("a", "b") });
+			expect(server.calls.length).toBe(2);
+			await act(async () => {
+				server.executions[1]?.resolve({ ok: true, code: "APPLIED", sharingRevision: "3" });
+				await second;
+			});
+			await view.render({ hooks: hooks("a", "b", "c", "d") });
+			expect(server.calls.length).toBe(3);
+			await server.calls[2]?.allow({ update: false });
+			expect([view.hint("c"), view.hint("d")]).toEqual(["not_allowed", "not_allowed"]);
+			await view.unmount();
+		});
+
 		test("an announced invalidation: the hooks share one new read and never join the older", async () => {
 			const server = world();
 			const view = await mount(server, { access: true, hooks: hooks("a", "b", "c") });

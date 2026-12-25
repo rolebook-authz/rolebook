@@ -10,7 +10,7 @@ import {
 import { type ReactNode, useLayoutEffect, useMemo, useState } from "react";
 import type { ScopeState } from "../client/controller.js";
 import type { RolebookSharingClient } from "../client/transport.js";
-import { sharePermissionReads } from "./shared-permissions.js";
+import { type ProviderWrites, sharePermissionReads } from "./shared-permissions.js";
 
 /**
  * The rejection of a read from a closed view, and what its invitation delivery throws. It is the
@@ -40,6 +40,8 @@ export interface ScopedSharingProps {
 	readonly isLiveReady: () => boolean;
 	/** The scope controller's live state: a new object after every scope read. */
 	readonly liveScope: () => ScopeState;
+	/** The provider's own count of `execute` calls, kept across its views. */
+	readonly writes: ProviderWrites;
 }
 
 /**
@@ -59,6 +61,7 @@ export function ScopedSharing({
 	kitProps,
 	isLiveReady,
 	liveScope,
+	writes,
 }: ScopedSharingProps): ReactNode {
 	const [gate] = useState(() => ({ closed: false }));
 
@@ -84,8 +87,8 @@ export function ScopedSharing({
 			auditHistory: (input) => (open() ? serverClient.auditHistory(input) : closedRead()),
 			execute: (command) => serverClient.execute(command as never),
 		};
-		return sharePermissionReads(gated, open, liveScope);
-	}, [gate, serverClient, isLiveReady, liveScope]);
+		return sharePermissionReads(gated, open, liveScope, writes);
+	}, [gate, serverClient, isLiveReady, liveScope, writes]);
 
 	useLayoutEffect(() => {
 		gate.closed = false;
