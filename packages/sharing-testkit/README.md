@@ -248,7 +248,7 @@ every attempt and must answer `ACCESS_LISTING_UNAVAILABLE`.
   `define` and racing a `remove` with exactly one committing, a peer's publish before the set,
   tombstones counted toward the record limit, an unchanged role the active policy no longer
   admits, and an invalid tenant or actor.
-- `policyStoreContract(factory)` - 21 cases. The fixture's store implements `PolicyStore`, including
+- `policyStoreContract(factory)` - 25 cases. The fixture's store implements `PolicyStore`, including
   `writeTenantRoleSet`: cases S9 to S15 fail for a store without it. They require one revision bump
   for several changes, the generation and then the revision compared before anything else, the
   limits counted on the result, nothing written when an audit insert fails or the counter is
@@ -256,6 +256,7 @@ every attempt and must answer `ACCESS_LISTING_UNAVAILABLE`.
   leaving the store unchanged. With the fixture's optional `storeSnapshot()` they compare every
   row of every table around each refusal. Case S16 requires `writeTenantRole` and `deleteTenantRole`
   to refuse an audit event any field of which fails `assertPolicyAuditEventFields`, writing nothing.
+  Each list method must refuse a malformed cursor on an empty and on a full store.
   `setCounters` sets the generation and tenant revisions exactly, including the bigint maximum.
   `failNextAudit` makes the next policy-audit insert throw and roll the version or activation
   write back.
