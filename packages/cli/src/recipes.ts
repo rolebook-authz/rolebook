@@ -70,6 +70,7 @@ export const SQLITE_PACKAGE_RANGES: Readonly<Record<string, string>> = {
  * adds each at this floor or, as `@rolebook/sharing-sqlite` (`^2.0.0`), at a later release.
  */
 export const SHARING_2_FLOORS: Readonly<Record<string, string>> = Object.freeze({
+	"@rolebook/ai": "^1.0.0",
 	"@rolebook/better-auth": "^1.2.0",
 	"@rolebook/cli": "^1.1.0",
 	"@rolebook/client": "^1.2.0",
