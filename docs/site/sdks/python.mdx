@@ -50,15 +50,16 @@ final HTTPS URL: redirects are refused.
 | `max_attempts` | `1` | Set 2 to 5 to retry transport errors and HTTP 500, 502, 503, and 504 with backoff. |
 | `max_response_bytes` | 4 MiB | At most 16 MiB. A larger response is a `ProtocolError`. |
 
-A missed deadline raises `TransportError` whose `cause` is a `TimeoutError`. Two details matter when you
-set `total_timeout`:
+A missed deadline raises `TransportError` whose `cause` is a `TimeoutError`. Two details matter:
 
 - The SDK cannot interrupt a `headers` callable while it runs. If the callable overruns
   `total_timeout`, the call lasts until it returns, then raises without sending anything. Give a
   callable that does I/O its own timeout.
-- A deadline is met when the whole response body has been read before it. That response is returned
-  even if checking it finishes slightly later. A body completed at or after the deadline is discarded,
-  and a mutation may still have committed.
+- Both `timeout` and `total_timeout` are met when the whole response body has been read in time and
+  handed back before the caller times out. That response is returned even if checking it finishes
+  slightly later. A body completed at or after the deadline is discarded. If the SDK's worker thread
+  is paused and delivers the body too late, the call also fails closed with a timeout. In either case,
+  a mutation may still have committed.
 
 ## Make your first check
 

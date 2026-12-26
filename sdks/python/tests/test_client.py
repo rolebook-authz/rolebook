@@ -828,17 +828,18 @@ class DeadlineTests(unittest.TestCase):
             return workers[0]
 
         def abort(attempt):
-            # Shutting the socket down ends the read early, with a timestamp before the deadline.
+            # Deliberate fault injection: a real clock never goes back. Finishing here with a
+            # timestamp before the deadline would make the partial body look timely, so the call
+            # fails only because the caller snapshots outcome["result"] before calling abort().
             clock.advance(-0.1)
             workers[0].target()
 
-        with (
-            patch("rolebook.client.time", clock),
-            patch("rolebook.client.threading.Thread", create),
-            patch("rolebook.client._Attempt.abort", abort),
-        ):
-            with self.assertRaises(TimeoutError):
-                client._exchange(_Request("http://127.0.0.1:9/v1/x", data=b"{}"), clock.now + 0.2)
+        request = _Request("http://127.0.0.1:9/v1/x", data=b"{}")
+        with patch("rolebook.client.time", clock):
+            with patch("rolebook.client.threading.Thread", create):
+                with patch("rolebook.client._Attempt.abort", abort):
+                    with self.assertRaises(TimeoutError):
+                        client._exchange(request, clock.now + 0.2)
 
     def test_body_shorter_than_content_length_is_a_transport_error(self):
         head = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % (len(ALLOW_BODY) + 20)
@@ -1002,13 +1003,17 @@ class TotalTimeoutTests(unittest.TestCase):
             return _real(*args, **kwargs)
 
         with patch("rolebook.client.json.dumps", slow_dumps):
-            for call in (
-                lambda: client.authorize({"type": "project"}, "read"),
-                lambda: client.execute(deep),
-                lambda: client.execute({"value": float("nan")}),
+            for call, message in (
+                (lambda: client.authorize({"type": "project"}, "read"), "HTTP contract"),
+                (lambda: client.execute({"idempotencyKey": "k", "value": deep}), "nesting exceeds"),
+                (
+                    lambda: client.execute({"idempotencyKey": "k", "value": float("nan")}),
+                    "JSON compliant",
+                ),
             ):
-                with self.assertRaises(ValueError):
-                    call()
+                with self.subTest(message=message):
+                    with self.assertRaisesRegex(ValueError, message):
+                        call()
         self.assertEqual(calls, [])
         headers, _ = self.slow_headers(0.25, {"X-Bad": "a\r\nb"})
         client = self.client(headers=headers, total_timeout=0.1)
@@ -1048,6 +1053,24 @@ class TotalTimeoutTests(unittest.TestCase):
         self.assertEqual([timeout for _, timeout in self.opens], [0.75])
         self.assertEqual(joins, [0.75])
 
+    def test_join_timeout_is_never_negative_when_thread_startup_consumes_the_budget(self):
+        clock = self.clock
+        joins = []
+
+        def start(thread):
+            clock.advance(0.75)
+            REAL_THREAD.start(thread)
+
+        def join(thread, timeout=None):
+            joins.append(timeout)
+            REAL_THREAD.join(thread)
+
+        self.patch_thread(start=start, join=join)
+        client = self.client(self.answer(ALLOWED), total_timeout=0.5)
+        self.assert_timeout(lambda: client.authorize(REF, "read"))
+        self.assertEqual(joins, [0.0])
+        self.assertEqual(self.opens, [])
+
     def test_connection_checks_the_deadline_before_connecting_and_before_sending(self):
         from rolebook.client import _Attempt, _HTTPConnection
 
@@ -1067,6 +1090,96 @@ class TotalTimeoutTests(unittest.TestCase):
                 self.assertEqual(connection._create_connection.called, connected)
                 self.assertEqual(sock.close.called, connected)
                 sock.sendall.assert_not_called()
+
+    def test_headers_write_reaching_the_deadline_prevents_the_body_write(self):
+        writes = []
+
+        def sendall(data):
+            writes.append(bytes(data))
+            self.clock.advance(0.5)
+
+        sock = MagicMock()
+        sock.sendall.side_effect = sendall
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(ALLOW_BODY)
+        sock.makefile.return_value = io.BytesIO(head + ALLOW_BODY)
+        # The real opener and connection run; only the socket is fake.
+        client = SharingClient("http://example.test", total_timeout=0.5)
+        with patch.dict("os.environ", {"no_proxy": "*"}):
+            with patch("socket.create_connection", return_value=sock) as connect:
+                self.assert_timeout(
+                    lambda: client.grant_role(REF, USER, "viewer", idempotency_key="k")
+                )
+        connect.assert_called_once()
+        self.assertEqual(len(writes), 1, "the mutation body was written after the deadline")
+        self.assertTrue(writes[0].startswith(b"POST /v1/"))
+        self.assertTrue(writes[0].endswith(b"\r\n\r\n"))
+
+    def test_each_write_is_limited_to_the_remaining_budget(self):
+        from rolebook.client import _Attempt, _HTTPConnection, _HTTPSConnection
+
+        # An attempt without a deadline, as DecisionClient uses, keeps the connection's timeout.
+        for budget, expected in ((1.0, [0.75, 0.5]), (None, [])):
+            for secure in (False, True):
+                with self.subTest(budget=budget, secure=secure):
+                    sock = MagicMock()
+                    limits = []  # the last timeout set before each write
+
+                    def create_connection(*args, _sock=sock, **kwargs):
+                        self.clock.advance(0.25)
+                        return _sock
+
+                    def sendall(data, _sock=sock, _limits=limits):
+                        if _sock.settimeout.called:
+                            _limits.append(_sock.settimeout.call_args.args[0])
+                        self.clock.advance(0.25)
+
+                    sock.sendall.side_effect = sendall
+                    if secure:
+                        context = MagicMock()
+                        context.wrap_socket.return_value = sock
+                        connection = _HTTPSConnection("example.test", context=context)
+                    else:
+                        connection = _HTTPConnection("example.test")
+                    connection._create_connection = create_connection
+                    connection.rolebook_attempt = (
+                        _Attempt() if budget is None else _Attempt(self.clock.now + budget)
+                    )
+                    connection.request("POST", "/", body=b"{}")
+                    self.assertEqual(sock.sendall.call_count, 2)
+                    self.assertEqual(limits, expected)
+
+    def test_timely_body_not_handed_back_before_the_deadline_is_a_timeout(self):
+        clock = self.clock
+        deadline = clock.now + 0.5
+        read_at = []
+        suspended = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        workers = []
+
+        class Suspended(Response):
+            @property
+            def length(self):
+                # Read by the worker after it records the completion time and before it publishes.
+                read_at.append(clock.now)
+                suspended.set()
+                release.wait(5)
+                return 0
+
+        def join(thread, timeout=None):
+            workers.append(thread)
+            self.assertTrue(suspended.wait(5))
+            clock.advance(timeout)
+
+        self.patch_thread(join=join)
+        client = self.client(lambda: Suspended(APPLIED), total_timeout=0.5)
+        self.assert_timeout(lambda: client.grant_role(REF, USER, "viewer", idempotency_key="k"))
+        self.assertEqual(len(self.opens), 1)
+        self.assertLess(read_at[0], deadline)
+        self.assertGreaterEqual(clock.now, deadline)
+        release.set()
+        REAL_THREAD.join(workers[0], 5)
+        self.assertFalse(workers[0].is_alive())
 
     def test_timely_body_is_accepted_when_join_returns_after_the_deadline(self):
         clock = self.clock

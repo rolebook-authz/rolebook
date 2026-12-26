@@ -56,9 +56,12 @@ callback that overruns `total_timeout` still holds the caller until it returns, 
 raises without opening a connection or sending anything. Give a callback that does I/O its own
 timeout. Invalid input raises `ValueError` even when the deadline has also passed.
 
-A deadline is met when the whole response body has been read before it. Such a response is returned
-even if decoding and checking it finish slightly after the deadline; a body completed at or after
-the deadline is discarded. A missed deadline raises `TransportError` whose `cause` is a
+Both deadlines are met when the whole response body has been read in time and handed back before the
+caller times out. Such a response is returned even if decoding and checking it finish slightly after
+the deadline. A body completed at or after the deadline is discarded. If the worker thread is paused
+after reading the body and has not delivered it when the caller times out, the call also fails closed
+with a timeout. The deadline is checked before each write, so if writing the HTTP headers uses
+up the budget, the body is never sent. A missed deadline raises `TransportError` whose `cause` is a
 `TimeoutError`; it never returns a result, and a mutation that was sent may still have committed.
 To enforce the deadline with only the standard library, each attempt's
 blocking I/O runs in a short-lived daemon thread: when the deadline passes, the caller returns,

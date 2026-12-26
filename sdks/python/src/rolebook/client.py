@@ -114,30 +114,50 @@ class _Request(Request):
     rolebook_attempt: Optional[_Attempt] = None
 
 
+def _check_deadline(connection: Any) -> None:
+    """Raise if the attempt has expired; otherwise limit the next socket operation to its budget."""
+    attempt = connection.rolebook_attempt
+    if attempt is None:
+        return
+    remaining = attempt.remaining()
+    # An attempt without a deadline keeps the timeout the connection was opened with.
+    if connection.sock is not None and math.isfinite(remaining):
+        connection.sock.settimeout(remaining)
+
+
 def _track(connection: Any) -> None:
     attempt = connection.rolebook_attempt
     if attempt is not None:
         attempt.register(connection.sock)
+        # The first send() opens the connection, so its own check ran before connecting.
+        _check_deadline(connection)
 
 
 class _HTTPConnection(HTTPConnection):
     rolebook_attempt: Optional[_Attempt] = None
 
     def connect(self) -> None:
-        if self.rolebook_attempt is not None:
-            self.rolebook_attempt.remaining()
+        _check_deadline(self)
         super().connect()
         _track(self)
+
+    def send(self, data: Any) -> None:
+        # http.client sends the headers and the body separately; check before each.
+        _check_deadline(self)
+        super().send(data)
 
 
 class _HTTPSConnection(HTTPSConnection):
     rolebook_attempt: Optional[_Attempt] = None
 
     def connect(self) -> None:
-        if self.rolebook_attempt is not None:
-            self.rolebook_attempt.remaining()
+        _check_deadline(self)
         super().connect()
         _track(self)
+
+    def send(self, data: Any) -> None:
+        _check_deadline(self)
+        super().send(data)
 
 
 def _connection_factory(cls: Any, req: Request) -> Any:
@@ -195,8 +215,8 @@ class SharingClient:
     send and reading the headers and body; a slow-dripping upstream cannot extend it.
     ``total_timeout``, when set, also bounds the whole call: preparing the request, the header
     callback, retries and backoff. A running header callback cannot be interrupted; if it
-    overruns, nothing is sent. A response whose body was fully read in time is returned even if
-    checking it ends after the deadline.
+    overruns, nothing is sent. A response whose body was fully read in time, and handed back before
+    the caller times out, is returned even if checking it ends after the deadline.
     """
 
     def __init__(
