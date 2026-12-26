@@ -598,17 +598,22 @@ export function assessCutover(input: {
 					continue;
 				}
 				entries++;
-				const record = exactRecord(own(acknowledgments, key), [
-					"runId",
-					"policyDigest",
-					"sampleId",
-				]);
-				if (record === undefined || !counter(record.get("sampleId"))) malformed = true;
-				else if (
-					record.get("runId") === report.runId &&
-					record.get("policyDigest") === report.policyDigest
-				)
-					acknowledged.add(record.get("sampleId") as number);
+				// An entry that throws is malformed; the entries after it still count.
+				try {
+					const record = exactRecord(own(acknowledgments, key), [
+						"runId",
+						"policyDigest",
+						"sampleId",
+					]);
+					if (record === undefined || !counter(record.get("sampleId"))) malformed = true;
+					else if (
+						record.get("runId") === report.runId &&
+						record.get("policyDigest") === report.policyDigest
+					)
+						acknowledged.add(record.get("sampleId") as number);
+				} catch {
+					malformed = true;
+				}
 			}
 			// Keys are distinct, so fewer entries than the length means a hole.
 			if (entries !== length) malformed = true;

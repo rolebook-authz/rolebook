@@ -787,6 +787,37 @@ describe("A10 / S75-5, S75-8: cutover assessment", () => {
 		expect(blockersOf([{ sampleId: 2 }, ack(report, 2)])).toEqual(["malformed_acknowledgment"]);
 	});
 
+	test("a throwing entry or a symbol key does not hide a valid acknowledgment", () => {
+		const report = realReport();
+		const blockersOf = (acknowledgments: unknown) =>
+			assessCutover({
+				report,
+				explainedFalseAllows: acknowledgments as never,
+				falseDenyBudget: 0,
+				dispositions: allDisposed,
+			}).blockers;
+		const valid = ack(report, 2);
+		const throwing = new Proxy(ack(report, 2), {
+			getOwnPropertyDescriptor() {
+				throw new Error("trap");
+			},
+		});
+		// The list itself throws when index 0 is read; the entry is present, not a hole.
+		const throwingIndex = new Proxy([valid, valid], {
+			getOwnPropertyDescriptor(array, key) {
+				if (key === "0") throw new Error("trap");
+				return Reflect.getOwnPropertyDescriptor(array, key);
+			},
+		});
+		for (const acknowledgments of [
+			[throwing, valid],
+			[valid, throwing],
+			throwingIndex,
+			Object.assign([valid], { [Symbol("extra")]: valid }),
+		])
+			expect(blockersOf(acknowledgments)).toEqual(["malformed_acknowledgment"]);
+	});
+
 	test("a malformed budget or dispositions object throws TypeError", () => {
 		const report = realReport();
 		const base = { report, explainedFalseAllows: [], falseDenyBudget: 0, dispositions: {} };

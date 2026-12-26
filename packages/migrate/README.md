@@ -120,7 +120,7 @@ which must itself be a safe integer); malformed evidence blocks readiness. Its `
 | Blocker | Condition |
 | --- | --- |
 | `malformed_report` | the report is malformed (reported alone) |
-| `malformed_acknowledgment` | an acknowledgment is malformed, or the list has holes or extra keys |
+| `malformed_acknowledgment` | an acknowledgment is malformed, or the list has holes, extra keys or an impossible length |
 | `counter_saturated` | the comparison reached its counting limit and ignored later calls |
 | `nothing_compared` | `compared` is 0 |
 | `false_allow_unexplained` | a `false_allow` sample has no matching acknowledgment |
