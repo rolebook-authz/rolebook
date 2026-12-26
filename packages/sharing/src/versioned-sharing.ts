@@ -153,7 +153,7 @@ const POLICY_NAME = /^[A-Za-z][A-Za-z0-9._-]{0,127}$/;
 const SEED_ACTOR: ResourceRef = Object.freeze({ type: "rolebook", id: "seed" });
 /**
  * Tenant loads one operation may run before it fails closed with `STALE` because every load was
- * overtaken by a local invalidation. Each load makes at most two passes over the store.
+ * overtaken by a local invalidation or a new generation. Each load makes at most two passes over the store.
  */
 const TENANT_LOAD_ATTEMPTS = 3;
 /**
@@ -161,6 +161,16 @@ const TENANT_LOAD_ATTEMPTS = 3;
  * before it fails closed with `STALE`. Each refresh makes at most two pointer reads.
  */
 const POINTER_LOAD_ATTEMPTS = 3;
+
+/**
+ * What one read of a tenant's roles produced: the entry it installed or confirmed, with the
+ * generation it belongs to, or nothing because newer state overtook the read.
+ */
+type TenantRead = ({ readonly kind: "loaded" } & PinnedTenant) | { readonly kind: "discarded" };
+/** A read as one caller sees it: `tolerated` is a store outage within the staleness window. */
+type TenantLoad = TenantRead | { readonly kind: "tolerated" };
+const DISCARDED = Object.freeze({ kind: "discarded" as const });
+const TOLERATED = Object.freeze({ kind: "tolerated" as const });
 
 export interface CreateVersionedSharingOptions<
 	TResources extends SharingResourceConfigurations = SharingResourceConfigurations,
@@ -403,7 +413,7 @@ class VersionedSession {
 	/** Incremented on each such report, so a pointer read can tell it started earlier. */
 	private supersessions = 0;
 	private flight: Promise<void> | undefined;
-	private readonly tenantFlights = new Map<string, Promise<void>>();
+	private readonly tenantFlights = new Map<string, Promise<TenantRead>>();
 	private readonly tenantEpochs = new Map<string, number>();
 	private readonly tenantFailures = new Map<string, PolicyUnavailableReason>();
 	/** The highest policy generation (with its digest) a successful strict page was decided under. */
@@ -747,45 +757,75 @@ class VersionedSession {
 	}
 
 	private async runtimeFor(tenantId: string): Promise<SharingRuntimeView> {
+		return (await this.pinTenant(tenantId)).entry.runtime;
+	}
+
+	/**
+	 * A fresh tenant entry with the generation it was built for, taken in one turn. The pair comes
+	 * from the load itself, so another tenant that evicts the entry afterwards changes nothing here.
+	 */
+	private async pinTenant(tenantId: string): Promise<PinnedTenant> {
 		for (let attempt = 0; attempt < POINTER_LOAD_ATTEMPTS; attempt += 1) {
 			await this.ensureFresh();
-			const runtime = await this.ensureTenant(tenantId);
+			const pinned = await this.ensureTenant(tenantId);
 			// A report that arrived while the tenant was loading supersedes the generation it was
 			// built for: refresh again rather than decide under it.
-			const generation = runtime.access.expectedPolicy?.generation;
-			if (generation === undefined || !this.isSuperseded(generation)) return runtime;
+			if (pinned && !this.isSuperseded(pinned.entry.generation)) return pinned;
 		}
 		throw new PolicyUnavailableError("STALE");
 	}
 
-	private async ensureTenant(tenantId: string): Promise<SharingRuntimeView> {
+	/** `undefined` when the active generation is known to be superseded: refresh it first. */
+	private async ensureTenant(tenantId: string): Promise<PinnedTenant | undefined> {
 		const failed = this.tenantFailures.get(tenantId);
 		if (failed) throw new PolicyUnavailableError(failed);
 		const now = this.readElapsed();
-		const entry = this.active.tenants.get(tenantId);
+		const cached = this.active.tenants.get(tenantId);
 		if (
-			entry &&
-			!entry.stale &&
-			entry.generation === this.active.generation &&
-			now - entry.confirmedAtElapsed < this.refreshIntervalMs
+			cached &&
+			!cached.stale &&
+			cached.generation === this.active.generation &&
+			now - cached.confirmedAtElapsed < this.refreshIntervalMs
 		) {
-			return entry.runtime;
+			return Object.freeze({ active: this.active, entry: cached });
 		}
 		// A load that a local invalidation overtook installs nothing, and the cached entry it leaves
 		// is still marked stale. That entry predates an invalidation this instance has already
 		// returned to its caller, so it is never served: load again, a bounded number of times.
 		for (let attempt = 0; attempt < TENANT_LOAD_ATTEMPTS; attempt += 1) {
-			await this.loadTenant(tenantId);
+			const load = await this.loadTenant(tenantId);
 			const after = this.tenantFailures.get(tenantId);
 			if (after) throw new PolicyUnavailableError(after);
-			const loaded = this.active.tenants.get(tenantId);
-			if (!loaded) throw new PolicyUnavailableError("STORE_UNREACHABLE");
-			if (!loaded.stale) return loaded.runtime;
+			if (this.isSuperseded(this.active.generation)) return undefined;
+			if (load.kind === "tolerated") {
+				// The store is unreachable. Only an entry still cached may stand in for it.
+				const entry = this.active.tenants.get(tenantId);
+				if (!entry || entry.stale) throw new PolicyUnavailableError("STORE_UNREACHABLE");
+				return Object.freeze({ active: this.active, entry });
+			}
+			if (load.kind === "loaded" && this.isCurrentLoad(tenantId, load)) {
+				return Object.freeze({ active: load.active, entry: load.entry });
+			}
 		}
 		throw new PolicyUnavailableError("STALE");
 	}
 
-	private loadTenant(tenantId: string): Promise<void> {
+	/**
+	 * Whether a finished load still describes the tenant. The entry may already be evicted, and an
+	 * invalidation marks only a cached entry stale, so the epoch is compared as well.
+	 */
+	private isCurrentLoad(tenantId: string, { active, entry }: PinnedTenant): boolean {
+		return (
+			!this.tenantFailures.has(tenantId) &&
+			active === this.active &&
+			entry.generation === this.active.generation &&
+			!entry.stale &&
+			!this.isSuperseded(entry.generation) &&
+			entry.epoch === (this.tenantEpochs.get(tenantId) ?? 0)
+		);
+	}
+
+	private loadTenant(tenantId: string): Promise<TenantLoad> {
 		let flight = this.tenantFlights.get(tenantId);
 		if (!flight) {
 			flight = this.readTenant(tenantId)
@@ -799,7 +839,7 @@ class VersionedSession {
 		}
 		const confirmedAt =
 			this.active.tenants.get(tenantId)?.confirmedAtElapsed ?? this.active.confirmedAtElapsed;
-		return flight.then(undefined, (error: unknown) => {
+		return flight.then<TenantLoad, TenantLoad>(undefined, (error: unknown) => {
 			const entry = this.active.tenants.get(tenantId);
 			// An entry a local invalidation marked stale is not served from the staleness window.
 			if (
@@ -810,10 +850,11 @@ class VersionedSession {
 				throw error.unavailable();
 			}
 			this.tolerate(error, entry?.confirmedAtElapsed ?? confirmedAt);
+			return TOLERATED;
 		});
 	}
 
-	private async readTenant(tenantId: string): Promise<void> {
+	private async readTenant(tenantId: string): Promise<TenantRead> {
 		const failed = this.tenantFailures.get(tenantId);
 		if (failed) throw new PolicyUnavailableError(failed);
 		let startedAt = this.readElapsed();
@@ -843,7 +884,7 @@ class VersionedSession {
 				if ((this.tenantEpochs.get(tenantId) ?? 0) === epoch) {
 					this.failTenant(tenantId, "REVISION_REGRESSED");
 				}
-				return;
+				return DISCARDED;
 			}
 			if (
 				entry &&
@@ -856,7 +897,7 @@ class VersionedSession {
 				entry.confirmedAt = wall;
 				entry.stale = false;
 				this.active.tenants.set(tenantId, entry);
-				return;
+				return { kind: "loaded", active: this.active, entry };
 			}
 			let roles: TenantCustomRoles;
 			try {
@@ -869,7 +910,7 @@ class VersionedSession {
 			}
 			if (!tenantEnvelope(roles, tenantId)) this.failTenant(tenantId, "TENANT_ROLES_INVALID");
 			if ((this.tenantEpochs.get(tenantId) ?? 0) !== epoch) {
-				if (reread) return;
+				if (reread) return DISCARDED;
 				reread = true;
 				startedAt = this.readElapsed();
 				epoch = this.tenantEpochs.get(tenantId) ?? epoch;
@@ -881,10 +922,9 @@ class VersionedSession {
 				parseCounter(roles.revision) !== undefined &&
 				BigInt(roles.revision) < BigInt(latest.revision)
 			) {
-				return;
+				return DISCARDED;
 			}
-			this.installTenant(tenantId, roles, startedAt, epoch);
-			return;
+			return this.installTenant(tenantId, roles, startedAt, epoch);
 		}
 	}
 
@@ -903,7 +943,7 @@ class VersionedSession {
 		roles: TenantCustomRoles,
 		startedAt: number,
 		epoch: number,
-	): void {
+	): TenantRead {
 		const version = `${this.active.generation}:${this.active.digest};tenant-roles:${roles.revision}`;
 		const classified = classifyCustomRoles(
 			this.active.policy,
@@ -913,7 +953,7 @@ class VersionedSession {
 		);
 		const runtime = this.runtimeFromClassification(classified, roles.revision, version);
 		const views = classified.views;
-		if ((this.tenantEpochs.get(tenantId) ?? 0) !== epoch) return;
+		if ((this.tenantEpochs.get(tenantId) ?? 0) !== epoch) return DISCARDED;
 		const entry: TenantEntry = {
 			revision: roles.revision,
 			epoch,
@@ -926,6 +966,7 @@ class VersionedSession {
 			views,
 		};
 		this.active.tenants.set(tenantId, entry);
+		return { kind: "loaded", active: this.active, entry };
 	}
 
 	private runtimeFromClassification(
@@ -944,15 +985,6 @@ class VersionedSession {
 		entry.epoch = next;
 		entry.stale = true;
 		this.active.tenants.set(tenantId, entry);
-	}
-
-	/** A fresh tenant entry with the generation whose cache holds it, read in one turn. */
-	private async pinTenant(tenantId: string): Promise<PinnedTenant> {
-		await this.runtimeFor(tenantId);
-		const active = this.active;
-		const entry = active.tenants.get(tenantId);
-		if (!entry) throw new PolicyUnavailableError("STORE_UNREACHABLE");
-		return Object.freeze({ active, entry });
 	}
 
 	/**

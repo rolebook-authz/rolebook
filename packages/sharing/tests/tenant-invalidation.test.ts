@@ -187,3 +187,126 @@ describe("local tenant invalidation", () => {
 		expect(listed).toMatchObject({ ok: true, revision: "2" });
 	});
 });
+
+describe("concurrent tenant loads in a cache of one", () => {
+	const projectC = { type: "project", id: "project_c" };
+
+	/** Tenants A and C on an instance that caches one entry per tier. */
+	async function crowdedLab(withRoles: boolean): Promise<PolicyLab> {
+		const lab = await createPolicyLab({ tenantCacheSize: 1 });
+		lab.seed("project_1", [], "tenant_a");
+		lab.seed("project_c", [], "tenant_c");
+		if (withRoles) {
+			const peer = await lab.open();
+			for (const [tenantId, name] of [
+				["tenant_a", "custom:a"],
+				["tenant_c", "custom:c"],
+			] as const)
+				expect(
+					await peer.customRoles.define({
+						tenantId,
+						resourceType: "project",
+						name,
+						template: "viewer",
+						rules: [readRule],
+						expectedRevision: "0",
+						actor: owner,
+					}),
+				).toMatchObject({ ok: true });
+		}
+		lab.counts.readTenantRoles = 0;
+		return lab;
+	}
+
+	/** Holds the role reads of both tenants until both have started, then releases them together. */
+	function lockstep(lab: PolicyLab): void {
+		const gate = latch();
+		let arrived = 0;
+		lab.hooks.readTenantRoles = async (input) => {
+			const roles = await lab.inner.readTenantRoles(input);
+			arrived += 1;
+			if (arrived === 2) gate.release();
+			await gate.promise;
+			return roles;
+		};
+	}
+
+	for (const withRoles of [false, true]) {
+		const tier = withRoles ? "with custom roles" : "without custom roles";
+		test(`two tenants ${tier} that load in lockstep both decide on their own data`, async () => {
+			const lab = await crowdedLab(withRoles);
+			lockstep(lab);
+			const [a, c] = await Promise.all([
+				lab.tenant(owner, "tenant_a").authorize({ resource: projectRef, action: "read" }),
+				lab.tenant(owner, "tenant_c").authorize({ resource: projectC, action: "read" }),
+			]);
+			expect([a.allowed, c.allowed]).toEqual([true, true]);
+			// Each load is used directly, so the eviction costs no extra read.
+			expect(lab.counts.readTenantRoles).toBe(2);
+		});
+	}
+
+	test("two lists that load in lockstep each return their own tenant's roles", async () => {
+		const lab = await crowdedLab(true);
+		lockstep(lab);
+		const [a, c] = await Promise.all([
+			lab.sharing.customRoles.list({ tenantId: "tenant_a" }),
+			lab.sharing.customRoles.list({ tenantId: "tenant_c" }),
+		]);
+		expect(a.ok && a.roles.map((role) => role.name)).toEqual(["custom:a"]);
+		expect(c.ok && c.roles.map((role) => role.name)).toEqual(["custom:c"]);
+	});
+
+	test("a cold load that two invalidations overtake loads again and sees both changes", async () => {
+		const lab = await createPolicyLab();
+		lab.seed(undefined, [{ subject: editor, role: "custom:reader" }]);
+		const reads = holdRevisionReads(lab);
+		const first = reads.hold();
+		const cold = lab.tenant(editor).authorize({ resource: projectRef, action: "read" });
+		await until(() => reads.held() === 1);
+		expect(await define(lab.sharing, "custom:reader", "0")).toMatchObject({ ok: true });
+		const second = reads.hold();
+		first.release();
+		await until(() => reads.held() === 2);
+		expect(await define(lab.sharing, "custom:other", "1")).toMatchObject({ ok: true });
+		second.release();
+		const decided = await cold;
+		expect(decided.allowed).toBe(true);
+		expect(decided.decision?.policyVersion?.endsWith(";tenant-roles:2")).toBe(true);
+	});
+
+	test("an outage never serves an entry another tenant evicted", async () => {
+		const lab = await crowdedLab(true);
+		const readA = () =>
+			lab.tenant(owner, "tenant_a").authorize({ resource: projectRef, action: "read" });
+		expect((await readA()).allowed).toBe(true);
+		lab.advance(1_000);
+		let outage = latch();
+		let entered = false;
+		let down = true;
+		lab.hooks.readTenantRolesRevision = async (input) => {
+			if (input.tenantId !== "tenant_a" || !down) return lab.inner.readTenantRolesRevision(input);
+			entered = true;
+			await outage.promise;
+			throw new Error("store down");
+		};
+		// Still cached: the outage is tolerated within the staleness window.
+		const tolerated = readA();
+		await until(() => entered);
+		outage.release();
+		expect((await tolerated).allowed).toBe(true);
+		// Evicted while the failing read runs: nothing may stand in for the store.
+		outage = latch();
+		entered = false;
+		const refused = readA();
+		await until(() => entered);
+		expect(
+			(await lab.tenant(owner, "tenant_c").authorize({ resource: projectC, action: "read" }))
+				.allowed,
+		).toBe(true);
+		outage.release();
+		await expect(refused).rejects.toMatchObject({ reason: "STORE_UNREACHABLE" });
+		down = false;
+		expect((await readA()).allowed).toBe(true);
+	});
+});
