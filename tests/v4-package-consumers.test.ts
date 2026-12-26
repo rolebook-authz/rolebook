@@ -1,10 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
+	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -405,6 +406,144 @@ describe("packed package consumers", () => {
 		expect(result.failures).toEqual([]);
 		expect(result.ok).toBe(true);
 		expect(result.packages[0]?.name).toBe("synthetic-ok");
+	});
+
+	describe("archive reads", () => {
+		const operations = [
+			{ flag: "-xOf", operation: "manifest read" },
+			{ flag: "-xzf", operation: "extraction" },
+			{ flag: "-tzf", operation: "file listing" },
+		] as const;
+
+		/** The run's own temporary directory. The tests delete it, so any other path is an error. */
+		function workDirectory(archive: string): string {
+			const work = dirname(dirname(archive));
+			if (!work.startsWith(join(tmpdir(), "rolebook-package-consumers-"))) {
+				throw new Error(`unexpected archive path ${archive}`);
+			}
+			return work;
+		}
+
+		/** Runs the real commands, then reports `exitCode` and `stderr` for the one `tar` operation. */
+		async function verifyWithTar(
+			failing: { flag: string; exitCode: number; stderr: string } | undefined,
+			keep: boolean,
+		) {
+			const root = packageRoot("synthetic-ok", validManifest, {
+				"dist/index.js": "export const value = 1;\n",
+				"dist/index.d.ts": "export declare const value: number;\nexport type Value = number;\n",
+			});
+			const commands: string[][] = [];
+			const outputs = new Map<string, string>();
+			let work: string | undefined;
+			const realSpawn = Bun.spawn;
+			const double = (command: string[], options: { cwd: string }) => {
+				commands.push(command);
+				const [tool, flag = "", archive = ""] = command;
+				if (tool === "tar") work ??= workDirectory(archive);
+				if (tool !== "tar" || flag !== failing?.flag) return realSpawn(command, options);
+				const real = Bun.spawnSync(command, { cwd: options.cwd });
+				expect(real.exitCode).toBe(0);
+				outputs.set(flag, real.stdout.toString());
+				if (flag === "-xzf") {
+					// Leave a directory that can be walked but lacks a file of the archive.
+					const unpacked = join(command.at(-1) ?? "", "package");
+					rmSync(join(unpacked, "dist/index.js"));
+					outputs.set(flag, String(existsSync(join(unpacked, "package.json"))));
+				}
+				expect(existsSync(archive)).toBe(true);
+				return {
+					exited: Promise.resolve(failing.exitCode),
+					stdout: new Blob([real.stdout]).stream(),
+					stderr: new Blob([failing.stderr]).stream(),
+				};
+			};
+			const spy = spyOn(Bun, "spawn").mockImplementation(double as unknown as typeof Bun.spawn);
+			try {
+				const resultPath = join(root, "result.json");
+				const result = await verifyPackageConsumers({
+					root,
+					mode: { kind: "packages", names: ["synthetic-ok"] },
+					matrixPath: join(root, "matrix.json"),
+					fixtureRoot,
+					keep,
+					resultPath,
+				});
+				const tar = commands.filter(([tool]) => tool === "tar");
+				if (!work) throw new Error("no tar operation ran");
+				return {
+					result,
+					recorded: JSON.parse(readFileSync(resultPath, "utf8")),
+					flags: tar.map((command) => command[1] ?? ""),
+					tools: commands.map(([tool = ""]) => tool.split("/").at(-1) ?? ""),
+					installs: commands.filter(([tool, verb]) => tool === "npm" && verb === "install"),
+					output: outputs.get(failing?.flag ?? ""),
+					work,
+				};
+			} finally {
+				spy.mockRestore();
+				rmSync(root, { recursive: true, force: true });
+			}
+		}
+
+		for (const [index, { flag, operation }] of operations.entries()) {
+			for (const keep of [false, true]) {
+				test(`a failed ${operation} rejects plausible output and ${keep ? "keeps" : "removes"} the work directory`, async () => {
+					const run = await verifyWithTar(
+						{ flag, exitCode: 2, stderr: "tar: Unexpected EOF in archive\n" },
+						keep,
+					);
+					try {
+						if (flag === "-xOf") expect(JSON.parse(run.output ?? "")).toMatchObject(validManifest);
+						if (flag === "-xzf") expect(run.output).toBe("true");
+						if (flag === "-tzf") expect(run.output).toContain("package/dist/index.d.ts");
+						expect(run.result.ok).toBe(false);
+						expect(run.result.failures).toEqual([
+							`synthetic-ok: tar ${operation} failed with exit code 2\ntar: Unexpected EOF in archive`,
+						]);
+						expect(run.result.packages).toEqual([]);
+						expect(run.recorded).toEqual(run.result);
+						expect(run.flags).toEqual(operations.slice(0, index + 1).map((entry) => entry.flag));
+						expect(run.tools).not.toContain("publint");
+						expect(run.tools).not.toContain("attw");
+						expect(run.tools).not.toContain("tsc");
+						expect(run.installs).toEqual([]);
+						expect(existsSync(run.work)).toBe(keep);
+					} finally {
+						rmSync(run.work, { recursive: true, force: true });
+					}
+				}, 60_000);
+			}
+		}
+
+		test("a long or missing diagnostic is bounded and still names the operation", async () => {
+			const long = await verifyWithTar(
+				{ flag: "-tzf", exitCode: 1, stderr: `first error\n${"x".repeat(100_000)}` },
+				false,
+			);
+			expect(long.result.failures).toHaveLength(1);
+			expect(long.result.failures[0]).toStartWith(
+				"synthetic-ok: tar file listing failed with exit code 1\nfirst error\n",
+			);
+			expect(long.result.failures[0]).toEndWith("[truncated]");
+			expect(long.result.failures[0]?.length).toBeLessThan(2_200);
+			const silent = await verifyWithTar({ flag: "-xOf", exitCode: 137, stderr: "" }, false);
+			expect(silent.result.failures).toEqual([
+				"synthetic-ok: tar manifest read failed with exit code 137\nno diagnostic on stderr",
+			]);
+		}, 60_000);
+
+		test("a complete archive passes all three operations and is checked", async () => {
+			const run = await verifyWithTar(undefined, true);
+			expect(run.result.failures).toEqual([]);
+			expect(run.result.ok).toBe(true);
+			expect(run.result.packages.map((pkg) => pkg.name)).toEqual(["synthetic-ok"]);
+			expect(run.flags).toEqual(operations.map((entry) => entry.flag));
+			expect(run.tools).toContain("publint");
+			expect(run.tools).toContain("attw");
+			expect(run.installs.length).toBeGreaterThan(0);
+			expect(existsSync(run.work)).toBe(false);
+		}, 60_000);
 	});
 
 	test("selection, build order, and checkout guards fail closed", () => {
