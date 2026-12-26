@@ -72,11 +72,13 @@ export function createSqliteProtectedWriteReceipts(options: { readonly receiptRo
 				 * (on the worker executor, one running on another worker) may yet commit.
 				 */
 				lookup(input: { readonly idempotencyKey: string }): Promise<MutationReceipt | undefined> {
+					// Capture once so validation and routing inspect the same key. An agent run's key is
+					// longer than an opaque ID can be, so it is refused here before any SQL starts.
+					const key = input?.idempotencyKey;
 					// Reject the promise. A synchronous throw breaks callers that use `rejects`.
-					// The check still finishes before `routedOutcomeLookup`, so no SQL starts.
-					if (!validOpaqueId(input?.idempotencyKey) || input.idempotencyKey.includes("\0"))
+					if (!validOpaqueId(key) || key.includes("\0"))
 						return Promise.reject(new TypeError("Invalid receipt idempotency key"));
-					return binding.routedOutcomeLookup(captured, input.idempotencyKey);
+					return binding.routedOutcomeLookup(captured, key);
 				},
 			});
 		},

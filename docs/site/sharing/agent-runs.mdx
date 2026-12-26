@@ -1,6 +1,6 @@
 ---
 title: "@rolebook/sharing/agent-runs"
-description: The exports of the agent runs entry point of @rolebook/sharing, which lets an owner delegate one task to one agent on PostgreSQL.
+description: The exports of the agent runs entry point of @rolebook/sharing, which lets an owner delegate one task to one agent on PostgreSQL or SQLite.
 ---
 
 `import { ... } from "@rolebook/sharing/agent-runs"`. An agent run lets an authenticated owner
@@ -12,14 +12,30 @@ delegation. It adds no authority of its own. Every check and every update evalua
 agent and the owner again in a database transaction. The agent acts with the owner's access and
 needs no role of its own, but a policy rule that denies the agent still applies.
 
-Agent runs need `@rolebook/sharing` 2.1.0 or later and `@rolebook/sharing-postgres` 1.4.0 or later.
-They are available on PostgreSQL only.
+Agent runs need `@rolebook/sharing` 2.1.0 or later, with `@rolebook/sharing-postgres` 1.4.0 or later
+or `@rolebook/sharing-sqlite` 2.1.0 or later. Both databases give the same results, except where this
+page names one of them.
+
+For a complete application on SQLite, with a tool handler, run credentials and tests, see
+[`examples/sharing-hono-sqlite`](https://github.com/rolebook-authz/rolebook/tree/main/examples/sharing-hono-sqlite).
+
+## Who does what
+
+- **Your application authenticates the run.** It issues the run's credential, checks it on every call,
+  and returns the run it was issued for from [`verifyRun`](#verify-the-run-credential). Rolebook never
+  sees a login and does not issue credentials.
+- **Rolebook's transaction owns the edit.** `update()` opens one database transaction, checks the run,
+  the agent and the owner's access there, writes the fields and the new version, and saves the receipt.
+  All of it commits together, or none of it does. Your application does not write those fields itself,
+  and it cannot join that transaction. An agent framework's own transaction or checkpoint is separate.
+- **Your application saves the invocation** before the update, in
+  [a transaction of its own](#save-the-invocation-first).
 
 ## Setup
 
 Build the facade once at startup from a
-[protected write adapter](/docs/sharing-postgres/api#createpostgresprotectedwriteadapter) that
-configures `managed`, `delegatedAttempts` and `delegatedWriteAuthority` over a resource adapter
+protected write adapter, for [PostgreSQL](/docs/sharing-postgres/api#createpostgresprotectedwriteadapter)
+or [SQLite](/docs/sharing-sqlite/api#createsqliteprotectedwriteadapter), that configures `managed`, `delegatedAttempts` and `delegatedWriteAuthority` over a resource adapter
 with a [delegation store](/docs/sharing/delegated-authority#storage-setup). The grant model must
 allow the operations that your mandates name.
 
@@ -39,10 +55,13 @@ export const agentRuns = createAgentRuns({
 });
 ```
 
+On SQLite, only the adapter changes. Build it with `createSqliteProtectedWriteAdapter` from
+`@rolebook/sharing-sqlite`.
+
 A wrong configuration throws `TypeError` at startup. After that, expected failures are returned as
 codes and never thrown. `onInternalError` receives unexpected failures that the result reports only
 as `UNAVAILABLE`. `update()` makes one attempt, so contention and a lease that ends during
-`update()` or `recover()` can also be reported. Check the error's SQLSTATE before you alert on it.
+`update()` or `recover()` can also be reported. Check the error's SQLSTATE before you alert on it. On SQLite, look for the code `SQLITE_BUSY`.
 
 ### Use a dedicated audience
 
@@ -183,6 +202,9 @@ returns it. Both need the run's restore epoch. They differ when the agent is not
 tenant: `update()` still replays a committed receipt, because it looks for one before it checks
 eligibility, but `recover()` answers `unknown`.
 
+An owner who was removed and is added back can use an unexpired run again, so stop their runs when you
+remove them.
+
 ### Replaced resources
 
 If the anchored resource is deleted and created again under the same ID, the run has no authority
@@ -196,7 +218,7 @@ still replays its receipt.
 `check()` returns only a code. While the evidence for a decision can be read, a missing resource and
 a forbidden one both answer `REFUSED`.
 
-There is one exception. On PostgreSQL, the resource's ancestors are loaded before the check decides
+There is one exception. The resource's ancestors are loaded before the check decides
 whether the run covers the resource. If the incarnation of an ancestor is missing, a check of an
 existing resource answers `UNAVAILABLE`, while a check of a missing one still answers `REFUSED`.
 During such an outage an agent can tell the two apart, even for resources outside its run. The
@@ -276,15 +298,29 @@ grants nothing.
 An update makes one database attempt and is not retried automatically. When it races another
 transaction, it can answer `UNAVAILABLE` even though nothing is wrong. Contention on the rows that
 prove the agent's or owner's eligibility can have the same effect. An update that races `stop()` or
-the disabling of the agent, and loses, answers `REFUSED` if it already sees the change and
-`UNAVAILABLE` if it started before the change committed.
+the disabling of the agent, and loses, answers `REFUSED` if it already sees the change. On PostgreSQL
+it answers `UNAVAILABLE` if it started before the change committed.
 
 | Race | If the first commits first | If the second commits first |
 | --- | --- | --- |
 | `start()` and the same `start()` | One run. One caller sees `APPLIED`, the other `ALREADY_APPLIED`. | The same. |
 | `stop()` and `update()` | Nothing is written. The racing update answers `REFUSED` or `UNAVAILABLE`, a retry answers `REFUSED`, and `recover()` returns `void`. | `stop()` waits. The update commits, and later new updates are refused. |
 | Disabling the agent and `update()` | Nothing is written. The racing update answers `REFUSED` or `UNAVAILABLE`. `recover()` returns `unknown` until the agent is eligible again. | The change waits until the update commits. Later new updates are refused, and the committed one still replays. |
-| `recover()` and `update()` | The void stands. The racing update answers `UNAVAILABLE`, and a retry answers `OUTCOME_VOID`. | `recover()` waits and returns the receipt. |
+| `recover()` and `update()` | The void stands. The racing update answers `UNAVAILABLE` or `OUTCOME_VOID`, and a retry answers `OUTCOME_VOID`. | `recover()` waits and returns the receipt. |
+
+#### On SQLite
+
+SQLite allows one writer at a time in the whole database file, and every call here, `check()`
+included, runs in a `BEGIN IMMEDIATE` transaction. So calls never overlap: each one sees everything
+that committed before it. Any other writer can be in the way, also one that works on unrelated rows.
+
+- An `update()` that finds the file locked by another connection answers `UNAVAILABLE` with
+  `SQLITE_BUSY` in the report. It wrote nothing. Repeat it with the same invocation ID after a short
+  delay. A tool handler should do this a few times before it gives up.
+- `start()`, `bind()`, `check()`, `stop()` and `recover()` wait by retrying with a short random delay,
+  up to 10 attempts in all. Then they answer `UNAVAILABLE`, or `unavailable` from `recover()`. If
+  `stop()` does so, the run is still active: call it again until it answers `APPLIED`.
+- Keep your own write transactions short, and do not hold one open while you call a run.
 
 ## Recording the run with your job
 
@@ -373,9 +409,63 @@ export async function recordBinding(
 }
 ```
 
-Convert only the `23505` error of that one constraint. Rethrow every other error unchanged, because
+On PostgreSQL, convert only the `23505` error of that one constraint. Rethrow every other error unchanged, because
 the adapter retries serialization failures and deadlocks. `AgentRunBindingConflictError` rolls the
 start back and answers `CONFLICT` without a report.
+
+### The same recipe on SQLite
+
+Use the same tables with `TEXT` columns, and keep both unique keys. The `start()` transaction already
+holds SQLite's only write lock, so the callback needs no `FOR UPDATE` and no other writer can insert a
+binding between its read and its insert. It can look for a conflict first, and has no database error to
+convert:
+
+```ts
+import { AgentRunBindingConflictError, type AgentRunBinding } from "@rolebook/sharing/agent-runs";
+import type { ImmediateSqliteTransaction } from "@rolebook/sharing-sqlite";
+
+export async function recordBinding(
+  tx: ImmediateSqliteTransaction,
+  { owner, idempotencyKey: jobId, run }: AgentRunBinding,
+) {
+  const { tenantId, actor } = owner;
+  const job = await tx.query(
+    `SELECT cancelled_at FROM agent_job
+       WHERE tenant_id = ? AND job_id = ? AND owner_type = ? AND owner_id = ?`,
+    [tenantId, jobId, actor.type, actor.id],
+  );
+  const [found] = job.rows;
+  if (!found) throw new AgentRunBindingConflictError();
+  // A row for this job, or for this run under another job.
+  const bindings = await tx.query(
+    `SELECT job_id, run_id, restore_epoch, audience FROM agent_job_binding
+       WHERE tenant_id = ? AND (job_id = ? OR run_id = ?)`,
+    [tenantId, jobId, run.runId],
+  );
+  const [bound] = bindings.rows;
+  if (bound) {
+    if (
+      bindings.rows.length === 1 &&
+      bound.job_id === jobId &&
+      bound.run_id === run.runId &&
+      bound.restore_epoch === run.restoreEpoch &&
+      bound.audience === run.audience
+    )
+      return;
+    throw new AgentRunBindingConflictError();
+  }
+  if (found.cancelled_at !== null) throw new AgentRunBindingConflictError();
+  await tx.query(
+    `INSERT INTO agent_job_binding (tenant_id, job_id, restore_epoch, audience, run_id)
+       VALUES (?, ?, ?, ?, ?)`,
+    [tenantId, jobId, run.restoreEpoch, run.audience, run.runId],
+  );
+}
+```
+
+Rethrow database errors unchanged here too, so the adapter can retry a busy database.
+
+### Publish, cancel and resume
 
 **Before you publish a credential** for the run, read the job again and check that `cancelled_at` is
 still `NULL`. A successful `start()` does not prove that the job is active, because a replay of the
@@ -387,7 +477,7 @@ bound run succeeds after a cancellation too.
 2. Read the job's `agent_job_binding` row, if there is one.
 3. Call `stop()` with the `AgentRunRef` from that row, also when its restore epoch is an earlier one.
 
-The row lock gives the two operations an order. If the cancellation commits first, a job without a
+The row lock, or SQLite's write lock, gives the two operations an order. If the cancellation commits first, a job without a
 binding never obtains one and its start answers `CONFLICT`. If a start locked the job first, the
 cancellation waits, so the new run is in the row you read next. If you stopped the run before
 committing the cancellation, a start could commit a new run in between.
@@ -613,7 +703,7 @@ interface RunUpdate {
 }
 ```
 
-One [managed update](/docs/sharing-postgres/api#managedupdateintent) without an idempotency key. The invocation ID takes its place.
+One managed update ([PostgreSQL](/docs/sharing-postgres/api#managedupdateintent), [SQLite](/docs/sharing-sqlite/api#managedupdateintent)) without an idempotency key. The invocation ID takes its place.
 
 ### `RunUpdateResult`
 

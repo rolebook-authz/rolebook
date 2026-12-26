@@ -31,7 +31,7 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/decision-service` | Authenticated authority-loader single/batch checks (`.`), the HTTP/TLS sidecar and container entry point (`./server`), JWKS and mTLS credential verifiers (`./jwks`, `./mtls`), and Sharing authority providers (`./sharing-postgres`, `./sharing-sqlite`) | scalars-p1 and core | Node or Bun with Fetch; deployment adapters require qualification |
 | `@rolebook/offline` | Signed exact-check snapshot issuer/verifier | scalars-p1 and core | Node or Bun; enforcement requires a separately qualified host |
 | `skills` | Agent skills bundle | the packages above, as devDependencies | private workspace package |
-| `examples/sharing-hono-sqlite` | Runnable Hono, Better Auth and SQLite reference app, with a smoke test and a demo | core, sharing, sharing-sqlite, server and better-auth, through their built exports | private workspace package; Bun only |
+| `examples/sharing-hono-sqlite` | Runnable Hono, Better Auth and SQLite reference app with agent runs, tests and a demo | core, sharing, sharing-sqlite, server and better-auth, through their built exports | private workspace package; Bun only |
 | `docs/site/` | Public documentation MDX served at `rolebook.dev/docs` | checked by `scripts/docs/` against built package declarations | not an npm workspace |
 
 The `skills` workspace package and `examples/sharing-hono-sqlite` are `private: true` and are not

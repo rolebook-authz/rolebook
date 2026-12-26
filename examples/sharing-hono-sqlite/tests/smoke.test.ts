@@ -4,7 +4,7 @@
  * `app.fetch`, exactly as Bun.serve would pass them.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,7 +17,7 @@ import { resetData } from "../src/reset.js";
 import { type SeedResult, SEED_USERS, seed } from "../src/seed.js";
 
 const ORIGIN = loopbackOrigin(8787);
-const keys = deriveKeys("smoke-test-secret-0123456789-abcdefghijklmnop");
+const keys = deriveKeys(randomBytes(48).toString("base64"));
 const directory = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-hono-sqlite-")));
 const databaseFile = join(directory, "app.db");
 
@@ -68,10 +68,29 @@ afterAll(async () => {
 });
 
 describe("configuration fails closed", () => {
-	test("a missing, short or padded secret is refused", () => {
-		expect(() => deriveKeys(undefined)).toThrow(ConfigurationError);
-		expect(() => deriveKeys("too-short")).toThrow(ConfigurationError);
-		expect(() => deriveKeys(` ${"x".repeat(40)}`)).toThrow(ConfigurationError);
+	/** Fixed bytes whose encoding uses both characters that differ between the two alphabets. */
+	const bytes = Buffer.from(Array.from({ length: 48 }, (_, index) => 255 - index));
+	const base64 = bytes.toString("base64");
+	const base64url = bytes.toString("base64url");
+
+	test("a generated secret is accepted in either base64 alphabet", () => {
+		expect(base64).toMatch(/^(?=.*\+)(?=.*\/).{64}$/);
+		expect(base64url).toMatch(/^(?=.*-)(?=.*_).{64}$/);
+		for (const secret of [base64, base64url]) expect(() => deriveKeys(secret)).not.toThrow();
+	});
+
+	test.each([
+		["missing", undefined],
+		["empty", ""],
+		["short", "too-short"],
+		["a 45-character passphrase", "smoke-test-secret-0123456789-abcdefghijklmnop"],
+		["one repeated character", "x".repeat(64)],
+		["padded with a leading space", ` ${base64}`],
+		["padded with a trailing newline", `${base64}\n`],
+		["base64 with = padding", randomBytes(47).toString("base64")],
+		["a mix of both alphabets", base64.slice(0, 32) + base64url.slice(32)],
+	])("a secret that is not in the generated form is refused: %s", (_, secret) => {
+		expect(() => deriveKeys(secret)).toThrow(ConfigurationError);
 	});
 
 	test("the data directory and reset stay inside the example's data/ directory", () => {

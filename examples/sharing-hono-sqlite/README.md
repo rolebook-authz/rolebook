@@ -1,6 +1,7 @@
 # Hono, SQLite and Better Auth reference app
 
-A small, runnable server that shares documents between users with Rolebook Sharing. It uses
+A small, runnable server that shares documents between users with Rolebook Sharing, and lets a user
+start an agent that edits page titles in one folder. It uses
 [Hono](https://hono.dev), [Better Auth](https://www.better-auth.com) 1.7.29 (email and password,
 organization plugin) and one local SQLite file through `bun:sqlite`.
 
@@ -19,21 +20,23 @@ bun run build && bun run build:packages   # the example imports the built packag
 Then, in `examples/sharing-hono-sqlite`:
 
 ```sh
-export ROLEBOOK_EXAMPLE_SECRET="$(openssl rand -base64 48)"   # at least 32 characters
+export ROLEBOOK_EXAMPLE_SECRET="$(openssl rand -base64 48)"
 
 bun run demo      # the whole flow over loopback HTTP, on a throwaway database
 
 bun run migrate   # create the tables in data/app.db (safe to rerun)
-bun run seed      # two organizations, three users, two documents
+bun run seed      # two organizations, three users, two documents, two pages and an agent
 bun run start     # serve http://127.0.0.1:8787 (PORT to change it)
 bun run reset -- --yes   # delete data/app.db and its -wal/-shm files
 
-bun run test      # the smoke test
+bun run test      # the smoke test and the agent run test
 ```
 
 Every key comes from `ROLEBOOK_EXAMPLE_SECRET`: Better Auth's secret, the invitation token key, the
-listing cursor key and the seeded users' password are each derived from it with HKDF under their own
-label. Without it, or with fewer than 32 characters, every script stops before opening anything.
+listing cursor key, the attempt key and the seeded users' password are each derived from it with
+HKDF under their own label. It must be a generated 48-byte secret, the output of
+`openssl rand -base64 48`. Without it, or with anything not in that form, every script stops before
+opening anything. The form alone cannot prove that a secret is random, so do not write one by hand.
 Keep the same secret for one database: a different secret invalidates its sessions and cursors.
 `.env` files are never loaded (`bunfig.toml` sets `env = false`).
 
@@ -45,7 +48,12 @@ Keep the same secret for one database: a different secret invalidates its sessio
 | Globex | Oscar (owner) | "Globex plans", owned by Oscar |
 
 Bob being an Acme member makes him eligible to be granted a role on Acme documents. It does not let
-him read any. Oscar is an outsider to Acme. `bun run seed` prints the IDs and the local password.
+him read any. Oscar is an outsider to Acme. Acme also has the agent `writer`, and the folder "Launch"
+with two pages that Alice owns. `bun run seed` prints the IDs and the local password.
+
+`writer` gets a random API key. `bun run seed` prints it once, as `agentKeys.writer`, and the database
+keeps only its digest. Seeding again is refused until you run `bun run reset -- --yes`, so save the
+key, or reset, migrate and seed again for a new one.
 
 ## Routes
 
@@ -55,8 +63,15 @@ him read any. Oscar is an outsider to Acme. `bun run seed` prints the IDs and th
 | `POST /api/documents` | `{ title, body? }`: create a document in the selected organization, owned by the caller |
 | `GET /api/documents/:id` | Read a document the caller may `read` (`404 NOT_FOUND_OR_DENIED` otherwise) |
 | `POST /api/sharing/v1/<operation>` | The Rolebook Sharing HTTP API (`@rolebook/server/hono`) for the selected organization |
+| `GET /api/pages/:id` | Read a page the caller may `read` |
+| `POST /api/agent-runs` | `{ jobId, agentId, folderId }`: start an agent run on a folder and return its credential once |
+| `POST /api/agent-runs/:jobId/stop` | Stop the caller's run |
+| `POST /api/agent/tools/rename_page` | `{ toolCallId, pageId, title }`, with the run credential as a bearer token |
+| `POST /api/agent/tools/settle` | `{ toolCallId }`: close a tool call whose result is unknown |
+| `POST /api/page-sharing/v1/<operation>` | The Sharing HTTP API for pages, delegated operations included. An agent calls it with its own API key |
 
-The app routes need the Better Auth session cookie and an `x-organization-id` header. Try it with
+The routes need the Better Auth session cookie and an `x-organization-id` header, except where the
+table names another credential. Try it with
 `curl` after `migrate`, `seed` and `start`:
 
 ```sh
@@ -88,7 +103,54 @@ curl -b alice.txt -H "Origin: $O" -H "x-organization-id: <acme id>" -H 'content-
    `organizationId`) or in headers (`x-rolebook-actor`, `x-rolebook-tenant`) are ignored. The
    Sharing API refuses `issueInvitation`, which would hand the invitation token to the caller.
 6. **Removal is immediate.** After Better Auth removes a member, their next request is refused, and
-   the `rolebook(kit)` plugin revokes their document memberships in that organization.
+   the `rolebook(kit)` plugin revokes their document memberships in that organization. Page grants live
+   in the separate SQLite agent-runs stack outside `rolebook(kit)`, so they survive the removal and
+   apply again if the member is re-added.
+
+## Agent runs
+
+Alice gives the agent `writer` one task: rename pages in one folder, for 20 minutes. The code is in
+`src/agent-runs/`, and the guide is
+[`@rolebook/sharing/agent-runs`](https://rolebook.dev/docs/sharing/agent-runs).
+
+1. **The application authenticates the run.** `POST /api/agent-runs` starts it as the signed-in owner
+   and returns a random credential. Only its digest is stored, beside the run it was issued for. On
+   each tool call the application looks the run up by that digest. No run, agent or owner is read from
+   the tool's arguments.
+2. **Rolebook decides and writes in one transaction.** `rename_page` calls `run.update()`. In one
+   `BEGIN IMMEDIATE` transaction, Rolebook checks the run, the agent and Alice's own access to the page,
+   changes the title and version, and records a receipt. The application never writes the title itself.
+   The agent has no role of its own: it can rename only pages that Alice can edit.
+3. **A tool call applies at most once.** The first call saves the exact update under the run and
+   `toolCallId`. While the job has not been cancelled, repeating a committed call answers `replayed`, and
+   after `UNAVAILABLE` you repeat the same call. If it stays unavailable, for example because the page
+   changed after the call was saved, call `settle` and read the `status` it returns. `"receipt"` means
+   the original call already committed. Make a new call only after `"void"`: the original call can then
+   never commit. After `"unknown"`, `"unavailable"` or `"conflict"`, the call is not settled, so keep the
+   original call and do not replace it.
+4. **Access ends at the next edit** when Alice stops the run, loses access to the page or leaves the
+   organization, or when the agent is disabled. If a removed member is added again before the run
+   expires, the run works again, so stop a member's runs when you remove them for good. If `stop`
+   answers `UNAVAILABLE`, the run may not be stopped in Rolebook yet, so repeat `stop` until it
+   completes.
+
+   Stopping cancels the job first. From then on, even while the stop in Rolebook is still incomplete,
+   `rename_page` answers `REFUSED` to every call, including a repeat of one that already committed.
+   Rolebook's own `run.update()` differs: it still replays a committed receipt after `stop()`. If the
+   answer to an earlier call was lost, call `settle` with its original `toolCallId` to learn whether it
+   committed before the stop. `"receipt"` means it committed. `"void"` means it never committed and
+   never can. After `"unknown"`, `"unavailable"` or `"conflict"`, keep the original call and do not
+   replace it. `settle` needs the call's saved attempt handle and an eligible agent. If a crash came
+   before the handle was saved, it answers `"unavailable"`, and if the agent is disabled, `"unknown"`.
+   In those cases, read the page to see its current title.
+5. **Runs have their own audience.** The generic delegated routes under `/api/page-sharing` use another
+   grant service with another audience. They refuse a run's ID and its attempt handles, and do not
+   accept a run credential.
+
+The Better Auth kit has no delegated operations on SQLite. Pages therefore have their own policy,
+Rolebook tables and worker connections in the same file. A view over Better Auth's `member` table and
+the `agent` table tells Rolebook who is eligible. The restore epoch is a constant here. In production,
+keep it outside the database and change it after every restore.
 
 ## SQLite
 
@@ -105,8 +167,10 @@ tables, on two kinds of connection:
 
 `bun run migrate` runs Better Auth's migration, then creates `document` (its foreign keys reference
 Better Auth's `organization` and `user`), then applies Rolebook's plan through
-`getRolebookMigrations(auth).apply()` with the explicit descriptor in `src/document.ts`. Every step
-is idempotent. No DDL runs at startup or during a request.
+`getRolebookMigrations(auth).apply()` with the explicit descriptor in `src/document.ts`. Last, it
+creates the `page` and agent run tables of `src/agent-runs/pages.ts` and applies Rolebook's sharing,
+policy store and protected write migrations for pages. Every step is
+idempotent. No DDL runs at startup or during a request.
 
 `data/` is git-ignored. The scripts only ever touch `data/` or a directory below it
 (`ROLEBOOK_EXAMPLE_DATA_DIR`, resolved against this folder); a path outside it, by `..`, an absolute
@@ -128,9 +192,15 @@ path or a symlink, is refused. `reset` deletes only `app.db`, `app.db-wal`, `app
 | `src/app.ts` | The Hono app and its routes |
 | `src/example.ts`, `src/server.ts` | Wiring, and serving on loopback |
 | `src/migrate.ts`, `src/seed.ts`, `src/reset.ts` | Migration, seed data, reset |
-| `src/agent.ts` | A cookie-keeping client for the demo and the test |
+| `src/agent-runs/pages.ts` | The page policy, descriptor and the tables of agent runs |
+| `src/agent-runs/stack.ts` | Sharing, protected writes and agent runs for pages |
+| `src/agent-runs/jobs.ts` | Starting and stopping a run, its credential and the job it is bound to |
+| `src/agent-runs/tools.ts` | The tool handler |
+| `src/agent-runs/routes.ts`, `src/agent-runs/caller.ts` | The routes, and who may call the page Sharing API |
+| `src/agent-runs/seed.ts` | Creating folders, pages and agents |
+| `src/agent.ts` | A cookie-keeping HTTP client for the demo and the tests (not an AI agent) |
 | `scripts/*.ts` | The `bun run` entry points |
-| `tests/smoke.test.ts` | The smoke test |
+| `tests/smoke.test.ts`, `tests/agent-runs.test.ts` | The smoke test, and the agent run test |
 
 Browser code that calls the Sharing API types its client from the server's resources with a
 type-only import, so no server code reaches the bundle:
@@ -145,7 +215,7 @@ const sharing = createSharingClient<KitResources>({
 });
 ```
 
-## What the smoke test proves
+## What the tests prove
 
 `bun run test` drives the real Hono app, real Better Auth, the real kit and SQLite on a temporary
 file:
@@ -157,7 +227,18 @@ file:
 - access ends with the very next request after membership removal;
 - a grant survives closing and reopening every SQLite connection;
 - rerunning the migration succeeds and leaves the schema unchanged;
-- a missing or short secret, and a data directory or reset outside `data/`, are refused.
+- a missing, padded or hand-written secret that is not in the generated form, and a data directory or reset outside `data/`, are refused.
 
-CI runs `bun run verify` (type-check, smoke test, and the demo with a one-off random secret under a
+For agent runs it also proves that:
+
+- the agent renames pages in its folder that the owner can edit, and no others;
+- a repeated tool call applies once, and a repeated start returns the same run;
+- only the run credential works with the tools;
+- stopping one run leaves another run of the same agent and owner usable, and disabling the agent
+  refuses both;
+- the run is refused after its owner loses the role on the page, or their membership;
+- with the same page, invocation ID and update in two runs, neither the facade nor the generic HTTP
+  routes accept the other run's ID or attempt handle.
+
+CI runs `bun run verify` (type-check, tests, and the demo with a one-off random secret under a
 time limit) whenever this example or a package it imports changes.
