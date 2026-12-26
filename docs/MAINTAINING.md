@@ -261,15 +261,39 @@ and include the first failed task. Root verification delegated to another step i
 - `bun run verify:workspaces` is `workspaces verify --preset workspaces`: every workspace except
   the root.
 - `bun run build:packages` is `workspaces build --preset publishable`.
+- `workspaces build` starts a package as soon as the packages it depends on are built, up to four at a
+  time. Each package's output is printed in one piece when its build ends. After a failure no further
+  build starts, and the failed build's output is printed last. A package that needs another one at
+  build time must therefore declare it. `devBuild` in `.github/ci/workspace-tasks.json` lists the
+  packages whose development dependencies count too.
 - `bun run verify:skills` is `workspaces verify --package @rolebook/skills-bundle`.
 
 The root task inside the runner is `verify:core`, never `verify`, so the runner cannot call itself.
+
+With `--shard <index>/<total>` the runner takes one share of the selection, as the
+`verify-workspaces-postgres` and `verify-workspaces` jobs do. `.github/ci/test-parts.json` balances
+the shards: `seconds` is the measured CI time of a package's verify task. A package that is not listed
+counts one second for each test file. Each `apart` entry groups test files into one shard item
+with its own measured time. With `--build-only`, the runner balances only the selected packages
+and skips all tests.
+
+A package's coverage run leaves its `apart` files out. Every source file still has to meet the
+package's threshold in one run by itself: in the test part that lists it in `owns`, or else in the
+coverage run. `withRest` adds the files that are in no part to a part, for sources that need both. If
+a sharded run reports a line or function that a full `bun run verify` covers, move the test file that
+covers it into the run that owns the source file, or change the owner. Bun reports only the source
+files a run loads, so each package with an `apart` list has a `tests/sources-loaded.test.ts` that loads
+all of them. Without `--shard`, every file runs in one coverage run, as in `bun run verify`.
+`workspace-graph.test.mjs` fails when a listed file is missing or when a workspace or test part is in
+no shard or in two. Correct the seconds when one shard becomes much slower than the others:
+**Workspace timings** shows the current ones.
 
 ### Package and runtime checks
 
 - `bun run verify:packages -- --all`, `--package <name>`, or `--selection-file <path>`, with
   optional `--keep` and `--result <file>`, packs the packages and type-checks consumers of every
-  export in `.github/ci/package-consumers.json`.
+  export in `.github/ci/package-consumers.json`. It builds and packs one package at a time,
+  then checks the tarballs and up to four consumers at once, each in its own temporary directory.
 - `bun run verify:runtimes -- --node-bin <absolute-node> --channel floor|current`, optionally with
   `--selection-file`, installs the packed tarballs and runs the runtime fixtures. See
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).

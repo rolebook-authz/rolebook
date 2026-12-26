@@ -205,6 +205,7 @@ const RECEIPT_PREDICATE = "kind = 'receipt'";
  * `(lookup_key)` alone (default opclass/collation, ascending, no expression, NULLS DISTINCT,
  * immediate, valid) whose predicate renders like a server-parsed `kind = 'receipt'`. It sits
  * alongside, never instead of, the `(lookup_key, attempt)` primary key both outcome kinds race on.
+ * `indnullsnotdistinct` is read through JSON because PostgreSQL 13 and 14 have no such column.
  */
 function receiptIndexValidationSql(schema: string, table: string, index: string): string {
 	const qualified = quoteIdentifier([schema, table]);
@@ -225,7 +226,8 @@ BEGIN
   JOIN pg_catalog.pg_opclass opc ON opc.oid = (i.indclass::oid[])[0]
   WHERE i.indrelid = relation AND c.relname = ${literal(index)}
     AND c.relnamespace = (SELECT relnamespace FROM pg_catalog.pg_class WHERE oid = relation)
-    AND i.indisunique AND NOT i.indisprimary AND NOT i.indisexclusion AND NOT i.indnullsnotdistinct
+    AND i.indisunique AND NOT i.indisprimary AND NOT i.indisexclusion
+    AND NOT COALESCE((pg_catalog.to_jsonb(i)->>'indnullsnotdistinct')::boolean, false)
     AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate AND am.amname = 'btree'
     AND i.indexprs IS NULL AND i.indpred IS NOT NULL AND i.indnkeyatts = 1 AND i.indnatts = 1
     AND (i.indkey::smallint[])[0] = a.attnum AND (i.indoption::smallint[])[0] = 0

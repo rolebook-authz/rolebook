@@ -42,7 +42,8 @@ Register up to 16 private `relationships` on the source, within the 64-fact limi
 Use a required root column, key or typed actor on each endpoint of a directed pair or
 single lookup. Canonical IDs, tenant equality, fixed term membership, inclusive starts
 and exclusive expiry apply at the lease instant. A NULL boundary needs explicit
-`nullIsOpen: true`. Text edge identities require a tenant scan. Index tenant and endpoints
+`nullIsOpen: true`. Text edge identities require a tenant scan unless a
+validated `CHECK (octet_length(column) BETWEEN 1 AND 128)` bounds them. Index tenant and endpoints
 for the correlated lookups.
 
 Register only authoritative tables or synchronously maintained projections with a
