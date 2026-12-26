@@ -823,6 +823,7 @@ describe("init plans", () => {
 			["^2 || >=1.3.0-rc.1 <1.3.0", "1.2.1", "^1", "^0.17", false],
 			["^1", "1.1.0", "^1", "^0.17", false],
 			["^1.2.0", "2.0.0", "^1", "^0.17", false],
+			["01.2.1", "1.2.1", "^1", "^0.17", false],
 		] as const) {
 			const cwd = project({
 				"package.json": {
@@ -848,6 +849,10 @@ describe("init plans", () => {
 				code: ok ? 0 : 2,
 			});
 			expect(existsSync(join(cwd, "lib/authz"))).toBe(ok);
+			if (spec === "01.2.1") {
+				expect(result.stderr).toContain("Invalid version range");
+				expect(result.stderr).toContain(`Install ${adapter} ^2.0.0`);
+			}
 			if (spec.startsWith("^2")) {
 				expect(result.stderr).toContain(`Update ${adapter} to ^2.0.0`);
 				expect(result.stderr).not.toContain(`Update ${adapter} to ^1.2.0`);
@@ -945,6 +950,11 @@ describe("init plans", () => {
 			"npm:@example/sqlite@>=banana",
 			"2.0.0=2.0.1",
 			"npm:npm:sqlite@2",
+			"02.0.0",
+			"~2.00.0",
+			"2.0.01",
+			"v02.0.0",
+			"npm:@rolebook/sharing-sqlite@02.0.0",
 		])
 			for (const installed of [false, true]) {
 				const cwd = join(
@@ -1390,6 +1400,15 @@ describe("init plans", () => {
 					"^2.1.0 nope(",
 					"^02.1.0",
 					"^2.01.0",
+					"02.0.1",
+					"02.00.01",
+					"2.0.01",
+					"~2.00.1",
+					"~02.0.1",
+					"v02.0.1",
+					"02.1.0",
+					`npm:${sharing}@02.0.1`,
+					`npm:${sharing}@~2.00.1`,
 				]) {
 					const manifest = { dependencies: { [ai]: "^1.0.0", [sharing]: range } };
 					const refused = await plan(db, manifest, undefined, copy(sharing, "2.1.0"));
@@ -1398,7 +1417,18 @@ describe("init plans", () => {
 						`Update ${sharing}@${range} to a version matching ^2.1.0`,
 					);
 				}
-				for (const range of ["^2.0.0", "workspace:*", "file:../sharing", "latest"]) {
+				for (const range of [
+					"^2.0.0",
+					"workspace:*",
+					"file:../sharing",
+					"latest",
+					"next",
+					"beta",
+					"rc-1",
+					"v2-beta",
+					"1.2.3.4",
+					`npm:${sharing}@next`,
+				]) {
 					const manifest = { dependencies: { [ai]: "^1.0.0", [sharing]: range } };
 					const accepted = await plan(db, manifest, undefined, copy(sharing, "2.1.0"));
 					expect({ db, range, code: accepted.code }).toEqual({ db, range, code: 0 });

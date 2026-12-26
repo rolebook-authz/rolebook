@@ -618,6 +618,8 @@ function packageSelector(semver: Semver, spec: string): string | undefined | nul
 	}
 	const range = semver.validRange(target);
 	if (range !== null) return range;
+	// npm parses versions and ranges loosely, so leading-zero forms like 02.0.1 are malformed ranges, not tags.
+	if (semver.validRange(target, true) !== null) return null;
 	// npm registry tags must survive encodeURIComponent unchanged.
 	return /^[a-z0-9_.!~*'()-]+$/i.test(target) ? undefined : null;
 }
