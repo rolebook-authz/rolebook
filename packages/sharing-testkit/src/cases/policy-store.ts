@@ -5,10 +5,13 @@ import {
 	MAX_OPAQUE_ID_LENGTH,
 	MAX_POLICY_COUNTER,
 	MAX_POLICY_CURSOR_LENGTH,
+	POLICY_DIGEST,
+	parseCounter,
 	validAuditEventId,
+	validOpaqueId,
 } from "@rolebook/sharing";
 import type { PolicyStoreContractFactory } from "../policy-fixtures.js";
-import { equal } from "../support.js";
+import { equal, rejectsWithInvalidCursor } from "../support.js";
 
 const actor = Object.freeze({ type: "user", id: "owner" });
 const now = new Date("2025-01-01T00:00:00.000Z");
@@ -30,19 +33,33 @@ interface ListMethod {
 	readonly name: "listVersions" | "listActivations" | "listAudit" | "listTenantsWithCustomRoles";
 	/** What the first-party stores call its cursors: the SQL stores first, then the memory store. */
 	readonly cursorKinds: readonly string[];
-	/** The fields of a first-party cursor's payload. */
-	readonly cursorFields: readonly string[];
+	/** The fields of a first-party cursor's payload, each with a check that it is in a form they issue. */
+	readonly cursorFields: Readonly<Record<string, (value: unknown) => boolean>>;
 	page(
 		store: PolicyStore,
 		cursor?: string,
 	): Promise<{ readonly items: readonly unknown[]; readonly nextCursor?: string }>;
 }
 
+/**
+ * Whether the value is `now` as the first-party stores write an instant in text: `toISOString()`, or
+ * PostgreSQL's six fractional digits, which it issues only when they do not end in `000`.
+ */
+function isInstantText(value: unknown): boolean {
+	return (
+		typeof value === "string" &&
+		value.replace(/(\.\d{3})(?!000)\d{3}Z$/, "$1Z") === now.toISOString()
+	);
+}
+
 const listMethods: readonly ListMethod[] = [
 	{
 		name: "listVersions",
 		cursorKinds: ["version", "versions"],
-		cursorFields: ["createdAt", "digest"],
+		cursorFields: {
+			createdAt: isInstantText,
+			digest: (value) => typeof value === "string" && POLICY_DIGEST.test(value),
+		},
 		async page(store, cursor) {
 			const { versions: items, ...rest } = await store.listVersions(firstOf(cursor));
 			return { items, ...rest };
@@ -51,7 +68,7 @@ const listMethods: readonly ListMethod[] = [
 	{
 		name: "listActivations",
 		cursorKinds: ["activation", "activations"],
-		cursorFields: ["generation"],
+		cursorFields: { generation: (value) => parseCounter(value) !== undefined },
 		async page(store, cursor) {
 			const { activations: items, ...rest } = await store.listActivations(firstOf(cursor));
 			return { items, ...rest };
@@ -60,7 +77,11 @@ const listMethods: readonly ListMethod[] = [
 	{
 		name: "listAudit",
 		cursorKinds: ["audit"],
-		cursorFields: ["occurredAt", "id"],
+		cursorFields: {
+			// Text on PostgreSQL and SQLite, epoch milliseconds in the memory store.
+			occurredAt: (value) => value === now.getTime() || isInstantText(value),
+			id: validAuditEventId,
+		},
 		async page(store, cursor) {
 			const { events: items, ...rest } = await store.listAudit(firstOf(cursor));
 			return { items, ...rest };
@@ -69,7 +90,7 @@ const listMethods: readonly ListMethod[] = [
 	{
 		name: "listTenantsWithCustomRoles",
 		cursorKinds: ["tenant", "tenants"],
-		cursorFields: ["tenantId"],
+		cursorFields: { tenantId: validOpaqueId },
 		async page(store, cursor) {
 			const { tenantIds: items, ...rest } = await store.listTenantsWithCustomRoles(firstOf(cursor));
 			return { items, ...rest };
@@ -135,16 +156,17 @@ const unissuedFields: Readonly<Record<string, (issued: unknown) => readonly unkn
 	tenantId: () => ["t".repeat(MAX_OPAQUE_ID_LENGTH + 1), 7],
 };
 
+/** Instants in forms no store issues, for a field that holds text or epoch milliseconds. */
 function unissuedInstants(issued: unknown): readonly unknown[] {
-	const instant = new Date(issued as string | number);
+	const text = now.toISOString();
 	return typeof issued === "number"
-		? [issued + 0.5, 8_640_000_000_000_001, instant.toISOString()]
+		? [now.getTime() + 0.5, 8_640_000_000_000_001, text]
 		: [
 				"yesterday",
 				"2025",
-				instant.toISOString().replace(".000Z", "Z"),
-				instant.toISOString().replace("Z", "+00:00"),
-				instant.getTime(),
+				text.replace(/\.\d{3}Z$/, "Z"),
+				text.replace("Z", "+00:00"),
+				now.getTime(),
 			];
 }
 
@@ -168,6 +190,19 @@ function hasExactly(value: object, keys: readonly string[]): boolean {
 	);
 }
 
+/** Whether the payload has exactly the fields of this method's cursors, each in a form they issue. */
+function hasIssuedFields(method: ListMethod, payload: unknown): boolean {
+	const fields = Object.entries(method.cursorFields);
+	return (
+		plainObject(payload) &&
+		hasExactly(
+			payload,
+			fields.map(([field]) => field),
+		) &&
+		fields.every(([field, isIssued]) => isIssued(payload[field]))
+	);
+}
+
 /** The parts of `issued` when it is exactly what a first-party store issues for this method. */
 function firstPartyEnvelope(method: ListMethod, issued: string): Envelope | undefined {
 	let parsed: unknown;
@@ -180,8 +215,7 @@ function firstPartyEnvelope(method: ListMethod, issued: string): Envelope | unde
 		hasExactly(parsed, ["v", "kind", "payload"]) &&
 		parsed.v === 1 &&
 		method.cursorKinds.some((kind) => kind === parsed.kind) &&
-		plainObject(parsed.payload) &&
-		hasExactly(parsed.payload, method.cursorFields) &&
+		hasIssuedFields(method, parsed.payload) &&
 		seal(parsed) === issued
 		? (parsed as unknown as Envelope)
 		: undefined;
@@ -909,19 +943,14 @@ export const policyStoreCases: readonly PolicyStoreCase[] = [
 				["a populated store", populated],
 			] as const)
 				for (const cursor of refusedCursors(method, first.nextCursor)) {
-					let outcome = "a page";
-					try {
-						await page(store, cursor as string);
-					} catch (error) {
-						outcome = administrationCode(error, "INVALID_CURSOR")
-							? "INVALID_CURSOR"
-							: String(error);
-					}
 					const shown =
 						typeof cursor === "string"
 							? Buffer.from(cursor.slice(0, 200), "base64url").toString("utf8")
 							: String(cursor);
-					equal(outcome, "INVALID_CURSOR", `${name} on ${holding} with the cursor ${shown}`);
+					await rejectsWithInvalidCursor(
+						() => page(store, cursor as string),
+						`${name} on ${holding} with the cursor ${shown}`,
+					);
 				}
 		},
 	})),
