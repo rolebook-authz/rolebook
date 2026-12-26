@@ -26,15 +26,15 @@ export function workspaceTestWeight(root, directory, seconds) {
  * applies a threshold to each source file. Bun reports only the files a run loads, so each such
  * package has a `tests/sources-loaded.test.ts` that loads all of them.
  * A part `withRest` also runs the files that are in no part, for sources that need both.
- * `splitAt` cuts one group in two by test name. The second half is the negation of the first, so
- * every test is in exactly one of them.
  */
 export function testParts(table) {
 	const parts = [];
 	for (const [name, { apart = [] }] of Object.entries(table)) {
 		const seen = new Set();
 		const owned = new Set();
-		for (const { files, seconds, splitAt, owns = [], withRest = false } of apart) {
+		for (const [index, { files, seconds, owns = [], withRest = false }] of apart.entries()) {
+			if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0)
+				throw new Error(`${name} test part seconds must be a positive finite number.`);
 			if (!Array.isArray(files) || files.length === 0)
 				throw new Error(`${name} has a test part without files.`);
 			for (const file of files) {
@@ -49,23 +49,16 @@ export function testParts(table) {
 				if (owned.has(file)) throw new Error(`${name} has two test parts that own ${file}.`);
 				owned.add(file);
 			}
-			if (splitAt !== undefined && owns.length > 0)
-				throw new Error(`${name} splits a test part that owns source files.`);
 			if (withRest && owns.length === 0)
 				throw new Error(`${name} repeats the other tests in a part that owns no source file.`);
-			if (splitAt !== undefined && !/^[\w ]+$/.test(splitAt))
-				throw new Error(`${name} splits at ${JSON.stringify(splitAt)}, which is not plain text.`);
-			const patterns = splitAt === undefined ? [undefined] : [`^${splitAt}`, `^(?!${splitAt})`];
-			for (const pattern of patterns)
-				parts.push({
-					id: `${name}:tests-${parts.filter((part) => part.package === name).length + 1}`,
-					package: name,
-					files,
-					owns,
-					withRest,
-					pattern,
-					weight: seconds / patterns.length,
-				});
+			parts.push({
+				id: `${name}:tests-${index + 1}`,
+				package: name,
+				files,
+				owns,
+				withRest,
+				weight: seconds,
+			});
 		}
 	}
 	return parts;

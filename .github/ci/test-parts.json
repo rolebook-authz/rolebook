@@ -79,9 +79,12 @@
 				]
 			},
 			{
-				"seconds": 442,
-				"files": ["tests/membership-reconciliation-actions.test.ts"],
-				"splitAt": "hosted owner"
+				"seconds": 221,
+				"files": ["tests/membership-reconciliation-actions-hosted.test.ts"]
+			},
+			{
+				"seconds": 221,
+				"files": ["tests/membership-reconciliation-actions-adapter.test.ts"]
 			},
 			{
 				"seconds": 127,
