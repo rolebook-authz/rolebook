@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createAuthorizer, definePolicy, trustedResource } from "../../../../dist/index.js";
 import { assignmentsOf, resourceOf, settle, subjectOf } from "./records.mjs";
 
@@ -60,6 +61,10 @@ export function rolebookArms(policy, assignments) {
 				explain: (request) => settle(() => authorizer.explain(whole(request)), read),
 			},
 			ordered(requests) {
+				const [{ user, subject }] = requests;
+				for (const each of requests)
+					if (each.user !== user || !isDeepStrictEqual(each.subject, subject))
+						throw new Error("an ordered list must have one user and one subject");
 				const bound = authorizer.bind(bindingOf(requests[0]));
 				return requests.map((request) => settle(() => bound.check(target(request)), read));
 			},

@@ -24,7 +24,7 @@ const readBoolean = (value) =>
 const readExplained = (value) =>
 	Array.isArray(value) ? readBoolean(value[0]) : `NON_ARRAY:${typeof value}`;
 
-/** Every public way to ask for one decision. `args` are the values of the request definition. */
+/** The four standard ways to ask for one decision with the model's matcher. `args` are the values of the request definition. */
 export const SINGLE = {
 	enforceSync: (enforcer, args) => settle(() => enforcer.enforceSync(...args), readBoolean),
 	enforce: (enforcer, args) => settleAsync(() => enforcer.enforce(...args), readBoolean),

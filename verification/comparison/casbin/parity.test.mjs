@@ -4,11 +4,11 @@ import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } fr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { fixtureText, uniqueById } from "./lib/fixtures.mjs";
+import { fixtureJson, fixtureText, uniqueById } from "./lib/fixtures.mjs";
 import { createTally } from "./lib/parity.mjs";
 import { readJson, readText, REPO, ROOT } from "./lib/pins.mjs";
 import { settle, settleAsync } from "./lib/records.mjs";
-import { readDecision } from "./lib/rolebook.mjs";
+import { readDecision, rolebookArms } from "./lib/rolebook.mjs";
 
 const scratch = mkdtempSync(join(tmpdir(), "casbin-parity-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -47,6 +47,8 @@ function harness({ ownPackages = false } = {}) {
 			change(value);
 			writeFileSync(join(root, name), JSON.stringify(value));
 		},
+		copyDirectory: (from, to) => cpSync(join(root, from), join(root, to), { recursive: true }),
+		remove: (name) => rmSync(join(root, name), { recursive: true }),
 		add: (name, text) => writeFileSync(join(root, name), text),
 		/** Accepts the change in the copy, so that only the parity checks can catch it. */
 		repin: async () => assert.equal((await run("pin.mjs")).status, 0),
@@ -122,7 +124,11 @@ describe("parity harness", { concurrency: 4 }, () => {
 			[({ packages }) => Object.assign(packages.casbin, { version: "5.51.0" }), /casbin version/],
 			[
 				({ packages }) => Object.assign(packages.casbin, { entry: "lib/cjs/index.js" }),
-				/casbin loads/,
+				/casbin entry: not a pinned file/,
+			],
+			[
+				({ packages }) => Object.assign(packages.casbin, { entry: "package.json" }),
+				/casbin loads the pinned entry: .*lib\/esm\/index\.mjs/,
 			],
 			[(pins) => delete pins.files["fixtures/acl.csv"], /fixtures\/acl\.csv/],
 		]) {
@@ -136,11 +142,81 @@ describe("parity harness", { concurrency: 4 }, () => {
 		for (const [name, file] of [
 			["casbin", "lib/esm/index.mjs"],
 			["@casbin/expression-eval", "dist/expression-eval.js"],
+			["jsep", "build/jsep.js"],
 		]) {
 			const copy = harness({ ownPackages: true });
 			copy.edit(`node_modules/${name}/${file}`, (text) => `${text}\n`);
 			await refusesPins(copy, new RegExp(`${name}/${file}`));
 		}
+	});
+
+	for (const [parent, name, file] of [
+		["casbin", "@casbin/expression-eval", "dist/expression-eval.js"],
+		["@casbin/expression-eval", "jsep", "build/jsep.js"],
+	])
+		test(`a nested copy of ${name} stops the run`, async () => {
+			const copy = harness({ ownPackages: true });
+			const nested = `node_modules/${parent}/node_modules/${name}`;
+			copy.copyDirectory(`node_modules/${name}`, nested);
+			copy.edit(`${nested}/${file}`, (text) => `${text}\n`);
+			await refusesPins(copy, new RegExp(`${name} loads the pinned entry: .*${nested}/${file}`));
+		});
+
+	test("a package that is not installed stops the run", async () => {
+		const copy = harness({ ownPackages: true });
+		copy.remove("node_modules/jsep");
+		await refusesPins(copy, /jsep loads the pinned entry: .*failed with/);
+	});
+
+	for (const [title, change, pattern] of [
+		["bun.lock", ({ install }) => delete install["bun.lock"], /install: missing bun\.lock/],
+		["package jsep", ({ packages }) => delete packages.jsep, /packages: missing jsep/],
+		[
+			"file build/jsep.js",
+			({ packages }) => delete packages.jsep.files["build/jsep.js"],
+			/jsep files: missing build\/jsep\.js/,
+		],
+	])
+		test(`a removed pin of ${title} stops the run`, async () => {
+			const copy = harness();
+			copy.editJson("pins.json", (pins) => void change(pins));
+			await refusesPins(copy, pattern);
+		});
+
+	test("an unexpected or empty pin stops the run", async () => {
+		for (const [change, pattern] of [
+			[({ install }) => Object.assign(install, { other: "0" }), /install: unexpected other/],
+			[({ install }) => Object.assign(install, { "bun.lock": null }), /install bun\.lock: must be/],
+			[({ packages }) => Object.assign(packages, { other: {} }), /packages: unexpected other/],
+			[
+				({ packages }) => Object.assign(packages.jsep, { integrity: "" }),
+				/jsep integrity: must be/,
+			],
+		]) {
+			const copy = harness();
+			copy.editJson("pins.json", (pins) => void change(pins));
+			await refusesPins(copy, pattern);
+		}
+	});
+
+	test("an ordered list with a second user or subject fails", () => {
+		const request = { type: "report", object: "a", action: "read" };
+		for (const { ordered } of rolebookArms(fixtureJson("acl.rolebook.json"), []))
+			for (const [first, second] of [
+				[{ user: "ana" }, { user: "ben" }],
+				[
+					{ user: "ana", subject: { limit: 1 } },
+					{ user: "ana", subject: { limit: 2 } },
+				],
+			])
+				assert.throws(
+					() =>
+						ordered([
+							{ ...request, ...first },
+							{ ...request, ...second },
+						]),
+					/one user and one subject/,
+				);
 	});
 
 	test("missing, extra and duplicate case IDs fail", async () => {

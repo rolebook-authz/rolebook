@@ -79,10 +79,15 @@ recommendation.
 `parity.mjs` checks `pins.json` before it loads either engine, and stops on any difference:
 
 - `casbin` 5.51.1, `@casbin/expression-eval` 5.3.0 and `jsep` 0.3.5: version, npm integrity in `bun.lock`, and
-  digests of the installed entry files. Node.js and Bun must resolve `casbin` and `@casbin/expression-eval` to those files.
+  digests of the installed entry files. The runtime must resolve each of the three, from the package that imports
+  it, to exactly that file. Paths are compared after links are followed, so a second copy in a nested
+  `node_modules` stops the run.
 - `package.json` and `bun.lock`.
 - Every file in `fixtures/` and `lib/`, `parity.mjs` and `pin.mjs`. An added or missing file also stops the run.
 - The digest of every generated scaling world.
+
+`lib/pins.mjs` states which install files, packages and package files must be pinned. A pin that is missing from
+`pins.json`, or that is not on that list, stops the run too.
 
 The version comes from npm. The `package.json` in Casbin's Git tag `v5.51.1` states an older version.
 
@@ -106,7 +111,7 @@ bun parity.mjs
 A complete run makes 3,744 checks: 2,373 on the hand-written families, 1,242 on the scaling worlds and 129 on
 the ledger. The fixtures state the number for each group, so a loop that runs empty fails. Any mismatch gives
 a non-zero exit code. `parity.test.mjs` changes copies of the harness and proves that a wrong expectation, a changed
-byte, a missing or repeated case, an empty loop, an exception and leftover state each fail. It also compares the
+byte, a nested package copy, a removed pin, a missing or repeated case, an empty loop, an exception and leftover state each fail. It also compares the
 domain fixture with the migration guide.
 
 ## Limits
