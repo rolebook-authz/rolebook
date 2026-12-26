@@ -139,6 +139,7 @@ export const ENTRY_POINTS: readonly {
 	{ module: "@rolebook/server", page: "http-api/server.mdx" },
 	{ module: "@rolebook/server/hono", page: "http-api/server.mdx" },
 	{ module: "@rolebook/server/next", page: "http-api/server.mdx" },
+	{ module: "@rolebook/server/tanstack-start", page: "http-api/server.mdx" },
 	{ module: "@rolebook/server/core", page: "http-api/server.mdx" },
 	{ module: "@rolebook/server/webhooks", page: "sharing/webhooks.mdx" },
 	{ module: "@rolebook/client", page: "http-api/client.mdx" },

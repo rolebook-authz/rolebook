@@ -96,6 +96,7 @@
 				"optionalPeers": ["hono"]
 			},
 			"./next": { "profile": "server", "value": "createSharingRouteHandlers" },
+			"./tanstack-start": { "profile": "server", "value": "createSharingRouteHandlers" },
 			"./core": { "profile": "server", "value": "createSharingCore", "type": "SharingCoreOptions" },
 			"./webhooks": {
 				"profile": "server",

@@ -31,7 +31,7 @@ Evidence below is what that command actually runs for the default selection.
 | `@rolebook/http` `.` | Executed through the in-process client and server. `./openapi.json` is a document, not a runtime. |
 | `@rolebook/http` `./webhooks` | Browser bundle of the packed entry, which must not contain `@rolebook/sharing` at runtime. It needs only Web Crypto. |
 | `@rolebook/server` `.` | Executed in-process with `Request` and `Response`. No listening socket. |
-| `@rolebook/server` `./hono`, `./next` | Not executed. |
+| `@rolebook/server` `./hono`, `./next`, `./tanstack-start` | Not executed. |
 | `@rolebook/server` `./core` | Not executed separately. `createSharingHandler` (`.`) is built on it, so the `.` fixture runs its response core. |
 | `@rolebook/server` `./webhooks` | Not executed by this command. The repository's SQLite end-to-end suite runs it against a loopback receiver. |
 | `@rolebook/console-protocol` `.` | Executed on Node from the packed tarball (`console-protocol.mjs`): canonical JSON, text-frame parsing that refuses a non-string or unknown version, reconnect backoff bounds, and an Ed25519 command signed through Web Crypto that verifies, then fails as tampered, for the wrong environment and for an unknown key. |
