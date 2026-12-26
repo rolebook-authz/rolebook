@@ -53,9 +53,10 @@ export interface ConsoleDirectory {
 }
 
 /**
- * Audit copies, read from the application's existing transactional outbox. Each property is read once,
- * when the connector is created; changing this object later has no effect. `outbox` itself is not
- * copied: its methods are called on the object given here.
+ * Audit copies, read from the application's existing transactional outbox. Each property is read once
+ * and captured when the connector is created, so replacing one later does not change what the connector
+ * uses. `toEvent` still runs with this original object as `this`, and sees later changes to it. `outbox`
+ * is a live reference: its methods are called on the object given here.
  */
 export interface ConsoleAuditOptions {
 	/**
@@ -524,7 +525,7 @@ export function resolveOptions(input: ConsoleConnectorOptions): ResolvedOptions 
 		throw new TypeError("Invalid console principal");
 	const principal: ResourceRef = Object.freeze({ type, id });
 	if (typeof isTenantEnabled !== "function") throw new TypeError("Invalid tenant gate");
-	// Zod answers with its own copy: what was checked is what every `hello` sends.
+	// Only Zod's own deep copy is kept; `codeRoles` unions may read a condition repeatedly to validate it.
 	const schema = AppSchema.safeParse(options.schema);
 	if (!schema.success) throw new TypeError("Invalid app schema");
 	const state = options.state;

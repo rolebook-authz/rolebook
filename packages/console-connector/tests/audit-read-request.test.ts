@@ -108,15 +108,16 @@ test("the type check fails when Sharing renames a field of the request", () => {
 		const check = (rename?: string) => {
 			const start = original.indexOf("export interface AuditReadRequest {");
 			const end = original.indexOf("\n}", start);
+			if (start === -1 || end === -1) throw new Error("No declaration of AuditReadRequest");
 			const request = original.slice(start, end);
 			const changed =
 				rename === undefined ? request : request.replace(`${rename}?:`, `${rename}Renamed?:`);
 			if (rename !== undefined && changed === request) throw new Error(`No field ${rename}`);
 			writeFileSync(file, original.slice(0, start) + changed + original.slice(end));
-			const { exitCode, stdout } = Bun.spawnSync([process.execPath, TSC, "-p", "."], {
+			const { exitCode, stdout, stderr } = Bun.spawnSync([process.execPath, TSC, "-p", "."], {
 				cwd: directory,
 			});
-			return { ok: exitCode === 0, output: stdout.toString() };
+			return { ok: exitCode === 0, output: `${stdout.toString()}${stderr.toString()}` };
 		};
 		expect(check()).toEqual({ ok: true, output: "" });
 		for (const field of ["after", "resourceId"]) {

@@ -24,7 +24,9 @@ import {
 	malformedResults,
 	readableOnce,
 	unawaitableAnswers,
+	unhandledRejections,
 	unreadableHex,
+	unrulyThenables,
 } from "../../sharing-testkit/runner/audit-reader-rejections.js";
 import {
 	type AuditContractRow,
@@ -704,6 +706,28 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 		// oxlint-disable-next-line unicorn/no-thenable -- a query object of a driver is one.
 		for (const answer of [page, promise, { then: promise.then.bind(promise) }])
 			expect(await auditOutcome(answer)).toBe(1);
+	});
+
+	test("a thenable that settles twice or throws gives its first settlement", async () => {
+		const page = { rows: [auditRow()], rowCount: 1 };
+		const encodings = unrulyThenables({ rows: [{ encoding: "UTF-8" }], rowCount: 1 });
+		const pages = unrulyThenables(page);
+		// A transaction answers with the rows as the reader decoded them.
+		const transactions = unrulyThenables([{ ...contractRow, occurredAt }]);
+		const unhandled = await unhandledRejections(async () => {
+			for (const [unruly, outcome] of [
+				[encodings, (encoding: unknown) => auditOutcome(page, { encoding })],
+				[pages, (answer: unknown) => auditOutcome(answer)],
+				[transactions, (transaction: unknown) => auditOutcome(page, { transaction })],
+			] as const)
+				for (const { name, answer, error } of unruly) {
+					const read = await outcome(answer);
+					expect([name, error ? read === error : read]).toEqual([name, error ? true : 1]);
+				}
+		});
+		expect(unhandled).toEqual([]);
+		for (const { name, ignored } of [...encodings, ...pages, ...transactions])
+			expect([name, ignored()]).toEqual([name, 0]);
 	});
 
 	test("a value that is not whole hex of UTF-8 text fails the page", async () => {

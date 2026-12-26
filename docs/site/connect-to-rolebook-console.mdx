@@ -1011,10 +1011,18 @@ function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleConnecto
 ```
 
 Each option is read once, by name, when the connector is created, so an option may also be inherited or
-not enumerable. The connector keeps its own copy of `schema` and `connector` and of the properties of
-`audit`: changing those objects later has no effect. Create a new connector to change them. The
-services you pass, such as `sharing`, `state`, `directory` and `audit.outbox`, are not copied: the
-connector calls the methods of the objects you gave it.
+not enumerable. Each property of `audit` and `connector` is read once at that time too:
+
+- `schema` is validated and copied, and the properties of `connector` are copied. Changing those objects
+  later has no effect.
+- The `audit` settings, `toEvent` and the reference to `outbox` are captured. Replacing one of those
+  properties later does not change what the connector uses.
+- `toEvent` still runs with your original `audit` object as `this`, so it sees later changes to that
+  object.
+
+Create a new connector to change a captured value. The services you pass, such as `sharing`, `state`,
+`directory` and `audit.outbox`, are not copied: they remain live references, and the connector calls the
+methods of the objects you gave it.
 
 ### `ConsoleConnector`
 

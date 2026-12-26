@@ -354,11 +354,17 @@ describe("the auditRead option", () => {
 		}
 	});
 
-	test("later changes to audit, schema and connector have no effect", () => {
+	test("replacing a property later changes no captured value, and toEvent sees the live audit object", () => {
 		const call = () => undefined;
 		const outbox = { claim: call, acknowledge: call, retry: call, quarantine: call };
-		const mapped: string[] = [];
-		const audit = { outbox, toEvent: () => void mapped.push("first"), batchSize: 7 };
+		const mapped: unknown[] = [];
+		const audit = {
+			outbox,
+			toEvent(this: { readonly batchSize: number }) {
+				mapped.push(["first", this.batchSize]);
+			},
+			batchSize: 7,
+		};
 		const connector = { name: "app", version: "2" };
 		const changed = structuredClone(schema) as { app: { name: string }; policyResources: object };
 		const resolved = resolveOptions({
@@ -369,11 +375,15 @@ describe("the auditRead option", () => {
 		} as unknown as ConsoleConnectorOptions);
 		audit.outbox = { ...outbox };
 		audit.toEvent = () => void mapped.push("second");
+		audit.batchSize = 9;
 		connector.name = "other";
 		changed.app.name = "other";
 		changed.policyResources = "not a schema" as never;
 		resolved.audit?.toEvent({} as never);
-		expect(mapped).toEqual(["first"]);
+		// The captured callback, on the caller's own object as it is now.
+		expect(mapped).toEqual([["first", 9]]);
+		expect(resolved.audit?.batchSize).toBe(7);
+		expect(resolved.auditSettings?.batchSize).toBe(7);
 		expect(resolved.audit?.outbox).toBe(outbox as never);
 		expect(resolved.connector).toEqual({ name: "app", version: "2" });
 		expect(resolved.schema).toEqual(schema);

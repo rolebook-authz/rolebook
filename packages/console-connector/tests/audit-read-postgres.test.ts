@@ -151,70 +151,75 @@ async function openWorld(
 	versioned = false,
 ): Promise<PostgresWorld> {
 	const { executor, schema, close } = await open(options);
-	const resource = {
-		resourceType: "project",
-		table: "project",
-		hierarchyControl: { schema },
-		tenantColumn: "tenant_id",
-		idColumn: "id",
-		resourceVersionColumn: "version",
-		sharingTablePrefix: "project",
-		resourceFromRow: (stored: Readonly<Record<string, unknown>>) =>
-			trustedResource({ type: "project", id: String(stored.id) }, [], {}),
-	};
-	await executor.query(
-		"CREATE TABLE project (tenant_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (tenant_id, id))",
-	);
-	await applyPostgresMigrations(executor, createResourceSharingMigrations(resource));
-	const policyStore = createMemoryPolicyStore();
-	const adapter = createPostgresSharingAdapter({
-		executor: {
-			query: (sql, values) =>
-				sql.includes("ORDER BY")
-					? world.read(() => executor.query(sql, values), { sql, values })
-					: executor.query(sql, values),
-			transaction: (settings, operation) => executor.transaction(settings, operation),
-		},
-		resource,
-		lockEligibleSubjects: async () => true,
-		...(versioned ? { fencePolicy: ((input: never) => policyStore.fence(input)) as never } : {}),
-	});
-	const resources = { project: resourceConfiguration(adapter) };
-	const sharing = versioned
-		? ((await createVersionedSharing({
-				definition: defineSharing({ policy: policy(), resources } as never),
-				policyStore,
-				identity: unusedIdentity,
-				invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
-			})) as unknown as ConsoleConnectorOptions["sharing"])
-		: staticSharing(resources);
-	const world: PostgresWorld = {
-		executor,
-		schema,
-		read: (run) => run(),
-		sharing,
-		state: createMemoryConnectorStateStore({ environmentId: ENVIRONMENT }),
-		async insert(rows) {
-			// One statement for many rows; the text cast keeps microseconds.
-			for (let start = 0; start < rows.length; start += 100) {
-				const batch = rows.slice(start, start + 100);
-				const width = COLUMNS.length + 1;
-				const tuples = batch.map(
-					(_, index) =>
-						`(${COLUMNS.map((__, column) => `$${index * width + column + 1}`).join(", ")}, $${(index + 1) * width}::text::timestamptz)`,
-				);
-				await executor.query(
-					`INSERT INTO project_rolebook_audit (${COLUMNS.map(([column]) => column).join(", ")}, occurred_at) VALUES ${tuples.join(", ")}`,
-					batch.flatMap((stored) => [
-						...COLUMNS.map(([, column]) => stored[column]),
-						stored.occurredAt,
-					]),
-				);
-			}
-		},
-		close,
-	};
-	return world;
+	try {
+		const resource = {
+			resourceType: "project",
+			table: "project",
+			hierarchyControl: { schema },
+			tenantColumn: "tenant_id",
+			idColumn: "id",
+			resourceVersionColumn: "version",
+			sharingTablePrefix: "project",
+			resourceFromRow: (stored: Readonly<Record<string, unknown>>) =>
+				trustedResource({ type: "project", id: String(stored.id) }, [], {}),
+		};
+		await executor.query(
+			"CREATE TABLE project (tenant_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (tenant_id, id))",
+		);
+		await applyPostgresMigrations(executor, createResourceSharingMigrations(resource));
+		const policyStore = createMemoryPolicyStore();
+		const adapter = createPostgresSharingAdapter({
+			executor: {
+				query: (sql, values) =>
+					sql.includes("ORDER BY")
+						? world.read(() => executor.query(sql, values), { sql, values })
+						: executor.query(sql, values),
+				transaction: (settings, operation) => executor.transaction(settings, operation),
+			},
+			resource,
+			lockEligibleSubjects: async () => true,
+			...(versioned ? { fencePolicy: ((input: never) => policyStore.fence(input)) as never } : {}),
+		});
+		const resources = { project: resourceConfiguration(adapter) };
+		const sharing = versioned
+			? ((await createVersionedSharing({
+					definition: defineSharing({ policy: policy(), resources } as never),
+					policyStore,
+					identity: unusedIdentity,
+					invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
+				})) as unknown as ConsoleConnectorOptions["sharing"])
+			: staticSharing(resources);
+		const world: PostgresWorld = {
+			executor,
+			schema,
+			read: (run) => run(),
+			sharing,
+			state: createMemoryConnectorStateStore({ environmentId: ENVIRONMENT }),
+			async insert(rows) {
+				// One statement for many rows; the text cast keeps microseconds.
+				for (let start = 0; start < rows.length; start += 100) {
+					const batch = rows.slice(start, start + 100);
+					const width = COLUMNS.length + 1;
+					const tuples = batch.map(
+						(_, index) =>
+							`(${COLUMNS.map((__, column) => `$${index * width + column + 1}`).join(", ")}, $${(index + 1) * width}::text::timestamptz)`,
+					);
+					await executor.query(
+						`INSERT INTO project_rolebook_audit (${COLUMNS.map(([column]) => column).join(", ")}, occurred_at) VALUES ${tuples.join(", ")}`,
+						batch.flatMap((stored) => [
+							...COLUMNS.map(([, column]) => stored[column]),
+							stored.occurredAt,
+						]),
+					);
+				}
+			},
+			close,
+		};
+		return world;
+	} catch (error) {
+		await close().catch(() => undefined);
+		throw error;
+	}
 }
 
 const TARGETS = [
@@ -232,11 +237,14 @@ for (const [name, open, available] of TARGETS)
 			body: (s: AuditScenario<PostgresWorld>) => Promise<void>,
 		) => {
 			const { database, versioned, ...rest } = options;
-			const s = await auditScenarioIn(await openWorld(open, database, versioned), rest);
+			const world = await openWorld(open, database, versioned);
+			let s: AuditScenario<PostgresWorld> | undefined;
 			try {
+				s = await auditScenarioIn(world, rest);
 				await body(s);
 			} finally {
-				await s.dispose();
+				// The scenario closes its world; without one, keep the error that prevented it.
+				await (s ? s.dispose() : world.close().catch(() => undefined));
 			}
 		};
 

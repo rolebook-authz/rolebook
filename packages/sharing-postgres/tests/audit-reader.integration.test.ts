@@ -28,7 +28,9 @@ import {
 	malformedResults,
 	readableOnce,
 	unawaitableAnswers,
+	unhandledRejections,
 	unreadableHex,
+	unrulyThenables,
 } from "../../sharing-testkit/runner/audit-reader-rejections.js";
 import {
 	type AuditContractRow,
@@ -1285,6 +1287,23 @@ describe("the audit reader on PostgreSQL", () => {
 		// oxlint-disable-next-line unicorn/no-thenable -- a query object of a driver is one.
 		for (const given of [result, promise, { then: promise.then.bind(promise) }])
 			expect((await readerOver((() => given) as never).read(request())).rows).toHaveLength(1);
+	});
+
+	test("a thenable that settles twice or throws gives its first settlement", async () => {
+		const unruly = unrulyThenables({ rows: [answer({})], rowCount: 1 });
+		const unhandled = await unhandledRejections(async () => {
+			for (const { name, answer: given, error } of unruly) {
+				const read = await readerOver((() => given) as never)
+					.read(request())
+					.then(
+						({ rows }) => ({ rows: rows.length }),
+						(caught: unknown) => ({ unchanged: caught === error }),
+					);
+				expect([name, read]).toEqual([name, error ? { unchanged: true } : { rows: 1 }]);
+			}
+		});
+		expect(unhandled).toEqual([]);
+		for (const { name, ignored } of unruly) expect([name, ignored()]).toEqual([name, 0]);
 	});
 
 	/** What a read gives for exactly this result: a copy of its rows would hide what is wrong. */

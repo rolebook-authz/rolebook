@@ -134,8 +134,9 @@ function refusal(confirmed: boolean): Error {
 
 /**
  * Wait for what an executor answers, as `await` does. `await` also reads the `then` of the answer and
- * of what it is fulfilled with, which on a proxy may throw: such an answer is `undefined` here. What
- * the answer rejects with is the driver's own, and passes unchanged.
+ * of what it is fulfilled with. When reading `then` throws, as on a proxy, the answer is `undefined`
+ * here. What a callable `then` rejects with, or throws when it is called, is the driver's own and
+ * passes unchanged. Only the first settlement counts; a later one is not looked at.
  */
 async function settled<T>(answer: T | PromiseLike<T>): Promise<{ readonly value: T } | undefined> {
 	let then: unknown;
@@ -147,7 +148,22 @@ async function settled<T>(answer: T | PromiseLike<T>): Promise<{ readonly value:
 	if (typeof then !== "function") return { value: answer as T };
 	const method = then;
 	return new Promise((resolve, reject) => {
-		Reflect.apply(method, answer, [(value: T) => resolve(settled(value)), reject]);
+		let done = false;
+		const onFulfilled = (value: T) => {
+			if (done) return;
+			done = true;
+			resolve(settled(value));
+		};
+		const onRejected = (reason: unknown) => {
+			if (done) return;
+			done = true;
+			reject(reason);
+		};
+		try {
+			Reflect.apply(method, answer, [onFulfilled, onRejected]);
+		} catch (error) {
+			onRejected(error);
+		}
 	});
 }
 
