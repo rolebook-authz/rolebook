@@ -6,7 +6,11 @@ import {
 	type PgPoolConnection,
 	PostgresCommitOutcomeUnknownError,
 } from "../src/pg-executor.js";
-import { type SerializablePostgresTransaction, withSerializableRetry } from "../src/sql.js";
+import {
+	type SerializablePostgresTransaction,
+	type SqlValue,
+	withSerializableRetry,
+} from "../src/sql.js";
 
 function fixture(hook?: (sql: string) => Promise<void>, events?: EventEmitter) {
 	const statements: string[] = [];
@@ -177,6 +181,62 @@ describe("pg executor transaction boundary", () => {
 		expect(f.statements.at(-1)).toBe("ROLLBACK");
 		expect(f.statements).not.toContain("COMMIT");
 	});
+	const unreadable = (failure: unknown): [string, () => SqlValue][] => [
+		[
+			"an array parameter whose element read throws",
+			() =>
+				Object.defineProperty(["first", "second"], 1, {
+					enumerable: true,
+					get() {
+						throw failure;
+					},
+				}),
+		],
+		[
+			"a Date parameter whose getTime() throws",
+			() =>
+				Object.assign(new Date(0), {
+					getTime(): number {
+						throw failure;
+					},
+				}),
+		],
+	];
+	for (const failure of [new Error("parameter read failed"), "not an Error", undefined]) {
+		for (const [name, parameter] of unreadable(failure)) {
+			for (const awaited of [true, false]) {
+				test(`${name} rolls back earlier writes (${awaited ? "caught" : "unawaited"}, ${String(failure)})`, async () => {
+					const f = fixture();
+					const outcome = await f.executor
+						.transaction({ isolationLevel: "serializable" }, async (tx) => {
+							await tx.query("UPDATE business");
+							const bad = tx.query("BAD", [parameter()]);
+							if (!awaited) return;
+							const seen = await bad.then(
+								() => ({ status: "fulfilled" }),
+								(reason: unknown) => ({ status: "rejected", reason }),
+							);
+							expect(seen).toEqual({ status: "rejected", reason: failure });
+							// The first failure stays: a later statement is refused with the same value.
+							await tx.query("LATER").catch(() => undefined);
+						})
+						.then(
+							() => ({ rejected: false, reason: undefined as unknown }),
+							(reason: unknown) => ({ rejected: true, reason }),
+						);
+					expect(outcome.rejected).toBe(true);
+					expect(outcome.reason).toBe(failure);
+					expect(f.statements).toEqual([
+						"BEGIN ISOLATION LEVEL SERIALIZABLE",
+						"SHOW transaction_isolation",
+						"UPDATE business",
+						"ROLLBACK",
+					]);
+					expect(f.released).toEqual([false]);
+				});
+			}
+		}
+	}
 	test("nested transaction rejection is sticky even when caught", async () => {
 		const f = fixture();
 		await expect(

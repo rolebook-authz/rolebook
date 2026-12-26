@@ -674,16 +674,18 @@ export function createPgExecutor(
 				query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
 					const run = (async () => {
 						if (!active) throw new DetachedPostgresTransactionError();
-						check();
-						// Register before invoking the driver, including drivers that throw
-						// synchronously. Shutdown must drain every accepted query.
-						const parameters = captureValues(values);
-						const query = Promise.resolve().then(() => {
-							check();
-							return client.query(sql, parameters);
-						});
-						inFlight.add(query);
+						let query: ReturnType<PgPoolConnection["query"]> | undefined;
 						try {
+							check();
+							// Reading a parameter can throw. Like a rejected statement, that is sticky.
+							const parameters = captureValues(values);
+							// Register before invoking the driver, including drivers that throw
+							// synchronously. Shutdown must drain every accepted query.
+							query = Promise.resolve().then(() => {
+								check();
+								return client.query(sql, parameters);
+							});
+							inFlight.add(query);
 							const answer = await query;
 							check();
 							return result<TRow>(answer);
@@ -691,7 +693,7 @@ export function createPgExecutor(
 							failed ??= { error };
 							throw error;
 						} finally {
-							inFlight.delete(query);
+							if (query) inFlight.delete(query);
 						}
 					})();
 					// Observe the caller-visible promise too: callback failure may skip
