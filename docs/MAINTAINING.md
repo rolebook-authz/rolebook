@@ -261,6 +261,11 @@ and include the first failed task. Root verification delegated to another step i
 - `bun run verify:workspaces` is `workspaces verify --preset workspaces`: every workspace except
   the root.
 - `bun run build:packages` is `workspaces build --preset publishable`.
+- `workspaces build` starts a package as soon as the packages it depends on are built, up to four at a
+  time. Each package's output is printed in one piece when its build ends. After a failure no further
+  build starts, and the failed build's output is printed last. A package that needs another one at
+  build time must therefore declare it. `devBuild` in `.github/ci/workspace-tasks.json` lists the
+  packages whose development dependencies count too.
 - `bun run verify:skills` is `workspaces verify --package @rolebook/skills-bundle`.
 
 The root task inside the runner is `verify:core`, never `verify`, so the runner cannot call itself.
