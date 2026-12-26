@@ -268,8 +268,9 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
 With `--shard <index>/<total>` the runner takes one share of the selection, as the
 `verify-workspaces-postgres` and `verify-workspaces` jobs do. `.github/ci/test-parts.json` balances
 the shards: `seconds` is the measured CI time of a package's verify task. A package that is not listed
-counts one second for each test file. `apart` lists slow test files that run in a shard of their own
-without coverage, and `splitAt` cuts such a group in two by test name.
+counts one second for each test file. Each `apart` entry groups test files into one shard item
+with its own measured time. With `--build-only`, the runner balances only the selected packages
+and skips all tests.
 
 A package's coverage run leaves its `apart` files out. Every source file still has to meet the
 package's threshold in one run by itself: in the test part that lists it in `owns`, or else in the

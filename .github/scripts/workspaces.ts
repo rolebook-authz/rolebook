@@ -10,6 +10,7 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
@@ -61,7 +62,6 @@ type TestTable = Record<
 		readonly apart?: readonly {
 			readonly files: readonly string[];
 			readonly seconds: number;
-			readonly splitAt?: string;
 			readonly owns?: readonly string[];
 			readonly withRest?: boolean;
 		}[];
@@ -73,7 +73,6 @@ type TestPart = {
 	readonly files: readonly string[];
 	readonly owns: readonly string[];
 	readonly withRest: boolean;
-	readonly pattern?: string;
 	readonly weight: number;
 };
 type Task = { id: string; task: string; directory: string; package: string; part?: TestPart };
@@ -216,19 +215,29 @@ function refreshRoot(root: string): { refreshed: boolean; durationMs: number } {
 	return { refreshed: true, durationMs };
 }
 
-/** The package's bunfig, with `sources` left out of the coverage report. */
-function coverageConfig(directory: string, sources: readonly string[]): string {
+/** Keep the package's modified bunfig only for the duration of the coverage run. */
+function withCoverageConfig(
+	directory: string,
+	sources: readonly string[],
+	callback: (configPath: string) => void,
+): void {
+	if (sources.length === 0) return callback("");
 	const config = readFileSync(join(directory, "bunfig.toml"), "utf8");
 	const key = "coveragePathIgnorePatterns = [";
 	if (config.split(key).length !== 2)
 		throw new Error(`${directory}/bunfig.toml needs one "${key}".`);
-	const path = join(mkdtempSync(join(tmpdir(), "rolebook-coverage-")), "bunfig.toml");
 	const patterns = sources.map((file) => `${JSON.stringify(file)}, `).join("");
-	writeFileSync(
-		path,
-		config.replace(key, () => key + patterns),
-	);
-	return path;
+	const tempDir = mkdtempSync(join(tmpdir(), "rolebook-coverage-"));
+	try {
+		const path = join(tempDir, "bunfig.toml");
+		writeFileSync(
+			path,
+			config.replace(key, () => key + patterns),
+		);
+		callback(path);
+	} finally {
+		rmSync(tempDir, { recursive: true, force: true });
+	}
 }
 
 /** The test that loads every source file, because Bun leaves a file that no test loads out. */
@@ -254,11 +263,14 @@ function runTestPart(directory: string, part: TestPart, table: TestTable): void 
 		const others = apartPattern(table, part.package, part.files);
 		if (others) args.push(`--path-ignore-patterns=${others}`);
 	} else args.push(...files.map((file) => `./${file}`));
-	if (part.pattern !== undefined) args.push("--test-name-pattern", part.pattern);
 	if (part.owns.length > 0) {
 		const sources = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync(directory)];
 		const others = sources.filter((file) => !part.owns.includes(file));
-		args.push("--coverage", `--config=${coverageConfig(directory, others)}`);
+		args.push("--coverage");
+		return withCoverageConfig(directory, others, (path) => {
+			if (path) args.push(`--config=${path}`);
+			run(process.execPath, args, directory);
+		});
 	}
 	run(process.execPath, args, directory);
 }
@@ -298,10 +310,12 @@ function execute(
 	const owned = sharded
 		? (table[task.package]?.apart ?? []).flatMap((part) => part.owns ?? [])
 		: [];
-	run(process.execPath, ["run", "verify"], directory, {
-		ROLEBOOK_TESTS_APART: sharded ? apartPattern(table, task.package) : "",
-		ROLEBOOK_COVERAGE_CONFIG: owned.length > 0 ? coverageConfig(directory, owned) : "",
-		ROLEBOOK_POSTGRES_TEST_PARALLEL: parallelWorkers(table, task.package),
+	withCoverageConfig(directory, owned, (path) => {
+		run(process.execPath, ["run", "verify"], directory, {
+			ROLEBOOK_TESTS_APART: sharded ? apartPattern(table, task.package) : "",
+			ROLEBOOK_COVERAGE_CONFIG: path,
+			ROLEBOOK_POSTGRES_TEST_PARALLEL: parallelWorkers(table, task.package),
+		});
 	});
 	return "passed";
 }
@@ -318,6 +332,7 @@ function select(
 	packages: PackageRecord[],
 	table: TestTable,
 	argv: readonly string[],
+	buildOnly: boolean,
 ): { names: string[]; parts: TestPart[]; sharded: boolean } {
 	const names: string[] = [];
 	let all = false;
@@ -390,7 +405,9 @@ function select(
 	const { index, total } = parseShardSpec(shardSpec);
 	const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
 	const packageNames = new Set(chosen);
-	const parts = (testParts(table) as TestPart[]).filter((part) => packageNames.has(part.package));
+	const parts = buildOnly
+		? []
+		: (testParts(table) as TestPart[]).filter((part) => packageNames.has(part.package));
 	const items = [...packageNames].map((name) => {
 		const pkg = byName.get(name);
 		const seconds = table[name]?.seconds;
@@ -430,11 +447,12 @@ if (import.meta.main) {
 			? JSON.parse(readFileSync(join(root, ".github/ci/test-parts.json"), "utf8"))
 			: {}
 	) as TestTable;
-	const { names, parts, sharded } = select(root, packages, table, process.argv.slice(3));
+	const buildOnly = process.argv.includes("--build-only");
+	const { names, parts, sharded } = select(root, packages, table, process.argv.slice(3), buildOnly);
 	// A test part needs the same builds as its package's verify task, which may be in another shard.
 	// --build-only plans the selected builds and what they build against, with no verify tasks.
 	const graph = planTasks(packages, [...names, ...parts.map((part) => part.package)], policy, {
-		buildOnly: process.argv.includes("--build-only"),
+		buildOnly,
 	});
 	const directories = new Map(packages.map((pkg) => [pkg.name, pkg.directory]));
 	const plan = {
