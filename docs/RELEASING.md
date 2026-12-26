@@ -396,8 +396,11 @@ bun run release:prepare -- --out release-prep
 
 `release:status` prints the intended releases. `release:prepare` versions an isolated copy,
 checks `bun.lock` with `check-manifest-lock.ts`, builds, packs, and writes `release.patch`,
-`release-plan.json`, and tarball digests under `--out`. It empties `--out` first, so it refuses a
-folder that is not empty and has no `release-plan.json`. Remove one left by a failed run yourself.
+`release-plan.json`, and tarball digests under `--out`. It clears `--out` first, so it refuses
+any non-empty folder that contains anything other than the generated artifacts of a valid earlier
+release plan: `release-plan.json`, and the `release.patch` and `tarballs/*.tgz` files whose digests
+it records. It checks the folder again after `verify:docs` and removes only those files. Remove a
+folder left by a failed run yourself.
 `--out` also refuses a symbolic link, a file, and `.git` or anything inside it. It builds Core and every workspace the
 released packages depend on, released or not, in dependency order inside the copy, using the same
 task graph as `bun run workspaces`. For a SQLite major release, the artifact list moves the

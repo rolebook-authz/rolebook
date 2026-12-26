@@ -1,7 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, lstatSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import {
+	appendFileSync,
+	lstatSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmdirSync,
+	rmSync,
+	statSync,
+} from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { approvalSummary } from "../../scripts/release/policy";
+import { sha256Hex } from "./npm-publish.ts";
 import { authorChangeset, loadReleasePlan, prepareRelease } from "./release-plan.ts";
 
 const repoRoot = join(import.meta.dir, "../..");
@@ -28,8 +38,102 @@ function entryAt(path: string, follow = false) {
 	}
 }
 
-/** `prepare` empties --out first, so refuse every folder that is not an earlier output. */
-function refuseUnsafeOutput(out: string) {
+/** The files and folders `prepare` may remove, in removal order. */
+type EarlierOutput = { files: string[]; folders: string[] };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function matches(value: unknown, pattern: RegExp): value is string {
+	return typeof value === "string" && pattern.test(value);
+}
+
+/** Reads an earlier plan. `tarballs` maps each listed file name to its SHA-256 digest. */
+function readEarlierPlan(path: string) {
+	const refuse = (reason: string) =>
+		new Error(`release plan refused: ${path} is not a valid earlier release plan: ${reason}`);
+	if (!lstatSync(path).isFile()) throw refuse("it is not a regular file");
+	let plan: unknown;
+	try {
+		plan = JSON.parse(readFileSync(path, "utf8"));
+	} catch {
+		throw refuse("it is not readable JSON");
+	}
+	if (!isRecord(plan)) throw refuse("it is not an object");
+	if (plan.schemaVersion !== 1) throw refuse("schemaVersion must be 1");
+	if (typeof plan.staged !== "boolean") throw refuse("staged must be a boolean");
+	if (typeof plan.seesRoot !== "boolean") throw refuse("seesRoot must be a boolean");
+	if (!matches(plan.sourceCommit, /^[0-9a-f]{40}$/))
+		throw refuse("sourceCommit must be a full commit ID");
+	if (!Array.isArray(plan.releases)) throw refuse("releases must be a list");
+	const tarballs = new Map<string, string>();
+	if (plan.releases.length === 0) return { empty: true, patchSha256: undefined, tarballs };
+
+	const { patchSha256, artifacts } = plan;
+	if (patchSha256 !== undefined && !matches(patchSha256, /^[0-9a-f]{64}$/))
+		throw refuse("patchSha256 must be a SHA-256 digest");
+	const unmatched = new Set<string>();
+	for (const release of plan.releases as unknown[]) {
+		if (!isRecord(release) || typeof release.name !== "string" || unmatched.has(release.name))
+			throw refuse("releases must have unique names");
+		unmatched.add(release.name);
+	}
+	if (!Array.isArray(artifacts) || artifacts.length !== unmatched.size)
+		throw refuse("artifacts must list one tarball for each release");
+	for (const artifact of artifacts as unknown[]) {
+		if (
+			!isRecord(artifact) ||
+			typeof artifact.name !== "string" ||
+			!unmatched.delete(artifact.name)
+		)
+			throw refuse("each artifact must belong to one release");
+		if (!matches(artifact.sha256, /^[0-9a-f]{64}$/))
+			throw refuse(`${artifact.name} must have a SHA-256 digest`);
+		if (!matches(artifact.file, /^tarballs[\\/][^\\/]+\.tgz$/))
+			throw refuse(`${artifact.name} must be a .tgz file directly in tarballs`);
+		const file = artifact.file.slice("tarballs/".length);
+		if (tarballs.has(file)) throw refuse(`${artifact.file} is listed twice`);
+		tarballs.set(file, artifact.sha256);
+	}
+	return { empty: false, patchSha256, tarballs };
+}
+
+/** Refuses a folder that holds anything except what an earlier `prepare` wrote there. */
+function verifyEarlierOutput(folder: string): EarlierOutput {
+	const planPath = join(folder, "release-plan.json");
+	const plan = readEarlierPlan(planPath);
+	const unexpected = (path: string) =>
+		new Error(`release plan refused: ${path} does not belong to the earlier release plan`);
+	const requireDigest = (path: string, digest: string | undefined) => {
+		if (digest === undefined || !lstatSync(path).isFile()) throw unexpected(path);
+		if (sha256Hex(readFileSync(path)) !== digest)
+			throw new Error(`release plan refused: ${path} does not match the earlier release plan`);
+	};
+	const files: string[] = [];
+	const folders: string[] = [];
+	for (const name of readdirSync(folder)) {
+		const path = join(folder, name);
+		if (name === "release-plan.json") continue;
+		if (!plan.empty && name === "release.patch") {
+			requireDigest(path, plan.patchSha256);
+			files.push(path);
+		} else if (!plan.empty && name === "tarballs" && lstatSync(path).isDirectory()) {
+			for (const file of readdirSync(path)) {
+				requireDigest(join(path, file), plan.tarballs.get(file));
+				files.push(join(path, file));
+			}
+			folders.push(path);
+		} else {
+			throw unexpected(path);
+		}
+	}
+	// The plan goes last among the files, so an interrupted removal can be repeated.
+	return { files: [...files, planPath], folders: [...folders, folder] };
+}
+
+/** `prepare` clears --out first, so refuse every folder that is not an earlier output. */
+function refuseUnsafeOutput(out: string): EarlierOutput {
 	if (entryAt(out)?.isSymbolicLink()) {
 		throw new Error("release plan refused: --out must not be a symbolic link");
 	}
@@ -52,13 +156,22 @@ function refuseUnsafeOutput(out: string) {
 	if (target.split(sep).some((part) => part.toLowerCase() === ".git")) {
 		throw new Error("release plan refused: --out must not hold Git data");
 	}
-	if (existing !== out) return;
+	if (existing !== out) return { files: [], folders: [] };
 	const entries = readdirSync(target);
-	if (entries.length > 0 && !entries.includes("release-plan.json")) {
+	if (entries.length === 0) return { files: [], folders: [target] };
+	if (!entries.includes("release-plan.json")) {
 		throw new Error(
 			`release plan refused: --out ${out} is not empty and holds no release-plan.json; choose another folder or empty it yourself`,
 		);
 	}
+	return verifyEarlierOutput(target);
+}
+
+/** Checks --out again, then removes only what that check listed. Nothing here is recursive. */
+function clearVerifiedOutput(out: string) {
+	const { files, folders } = refuseUnsafeOutput(out);
+	for (const file of files) rmSync(file);
+	for (const folder of folders) rmdirSync(folder);
 }
 
 const [command, ...argv] = process.argv.slice(2);
@@ -96,7 +209,8 @@ if (command === "add") {
 		cwd: repoRoot,
 		stdio: ["ignore", 2, 2],
 	});
-	rmSync(out, { recursive: true, force: true });
+	// That script runs other code, so --out may have changed since the first check.
+	clearVerifiedOutput(out);
 	const plan = await prepareRelease(repoRoot, out);
 	if (process.env.GITHUB_STEP_SUMMARY && plan.releases.length)
 		appendFileSync(process.env.GITHUB_STEP_SUMMARY, approvalSummary(plan));
