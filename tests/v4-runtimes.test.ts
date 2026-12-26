@@ -498,11 +498,15 @@ describe("installed runtimes", () => {
 				queryPostgres: "smoke",
 			});
 			expect(report.scenarios.find((s) => s.name === "query-postgres")?.detail).toBe("smoke");
+			expect(report.scenarios.find((s) => s.name === "core-typed")?.detail).toMatch(
+				/^node (\d+); bun \1$/,
+			);
 			expect(report.skipped).toBeUndefined();
 			expect(report.node).toBe("v24.0.0");
 			expect(report.scenarios.map((scenario) => scenario.status)).not.toContain("failed");
 			expect(report.scenarios.map((scenario) => scenario.name)).toEqual([
 				"core",
+				"core-typed",
 				"sharing",
 				"http-client-server",
 				"sqlite-bun",

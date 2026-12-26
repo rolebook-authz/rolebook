@@ -25,18 +25,21 @@ interface Case {
 const CASES: Record<string, string> = {
 	inv100: "fd503ed461217d250c7861ca5bd84c1beba1111c1906e091aef189a99f86634a",
 	inv110: "6adbdc5e1dba8024d8f1e19fe8b1d91e3a7f0e131a0adea273cdaa1fa85a58db",
-	inv90: "ea36f1d0723f4eb5a7c4cac170d6c531834ce3ee8d5b119fb5561e0df464ae50",
+	inv90: "dd9d970d78c03e7c01bead6da4106d48c8fd0139c8a684b281cd56bec98f943a",
 	invCorrupted: "e4b12f7d19b1e044c7691044db22af31c6c36ef77efdd90e789e9f70a3e99220",
 	invDeniedParent: "496a5a68c5713cbda78849d29cf4a38c64e7b082f57ec41e663bbd6a1d329c17",
 	invInherited: "60371a718cf5c8cccbb995b8aa210fcdc9fec9a3bca76c0bb2d9ac4b2f6ea7ee",
 	invNull: "71c35e5291044876b0df25e76d166b3edb8e0ab0e74d3050aa8e5bb21d348c50",
 	invOverflow: "d37cb0c4b7f8e1e5e224298da539a0e1704fa2594b3fa4633582f87772a35e28",
 	invOverflowReordered: "145e45a820006c568821c1ff8eac02c126f8e4c8f6868648d6e888cfbcfe6174",
-	invOverlayLimit: "cae9d732951dc934cbdb155f51df872d39e42a1d28789f64f3e380ace622bbe0",
+	invOverlayLimit: "6cd27b416f51fb4ffcaaa4006bb00dc5ab9bf7dc791648af840f231677a428dc",
 	invRedacted: "0cdd6491215dc4586a88801119acc5294dbe3b4319744c6723cd4e4d83765cb2",
 	invSuspended: "da55a38de10e39c8f01a1d4f3da105e49d6649df62a90cf3292982c1be2418c0",
 	invWholeRead: "598ece4379f3b10bbfed3f8df7d3eb1b9afd6f1019ad250e00ecdea66a91fce6",
 };
+
+/** The reduced policy and its cases, digested the same way. */
+const REDUCED_DIGEST = "cbd66d974b929974cf7ebd2cb99914b3fd8e8b1a458977b1643daef668143118";
 
 const REASONS: Record<string, string> = {
 	ALLOWED: "An allow rule matched.",
@@ -75,6 +78,13 @@ const INVOICE_SCHEMA = {
 	digest: "5eea761a1ab68c63cb10714b1b0aa6fd80e129eeb868a4f2e5e33fa67e5b6226",
 };
 
+function leaves(value: Json, path = ""): string[] {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return [path];
+	return Object.entries(value).flatMap(([key, item]) =>
+		leaves(item, path === "" ? key : `${path}.${key}`),
+	);
+}
+
 describe("typed policy acceptance fixtures", () => {
 	test("the fixture set is exactly the committed one", () => {
 		const files = readdirSync(root, { recursive: true, withFileTypes: true })
@@ -84,6 +94,7 @@ describe("typed policy acceptance fixtures", () => {
 			[
 				"README.md",
 				"invoice.json",
+				"reduced.json",
 				...Object.keys(CASES).map((id) => `cases/${id}.json`),
 				...VECTORS.map(({ file }) => file),
 			].sort(),
@@ -103,6 +114,16 @@ describe("typed policy acceptance fixtures", () => {
 
 	test.each(Object.entries(CASES))("case %s is the reviewed document", (id, digest) => {
 		expect(sha256(encode(parse(`cases/${id}.json`) as Json))).toBe(digest);
+	});
+
+	test("the reduced fixture is the reviewed document and reuses no case ID of the invoice", () => {
+		const reduced = parse("reduced.json") as { cases: { id: string }[] };
+		expect(sha256(encode(reduced as unknown as Json))).toBe(REDUCED_DIGEST);
+		const ids = reduced.cases.map(({ id }) => id);
+		expect(new Set([...ids, ...Object.keys(CASES)]).size).toBe(
+			ids.length + Object.keys(CASES).length,
+		);
+		for (const id of ids) expect(id).toStartWith("red");
 	});
 
 	test("every case is well formed and its unique ID is its file name", () => {
@@ -131,7 +152,10 @@ describe("typed policy acceptance fixtures", () => {
 				});
 				if (operation === "project") {
 					expect(call).toEqual({ operation, request, record: object, result });
-					expect(result).toEqual({ projected: object });
+					// Only the leaves of the projected record have an output, and every output is `null`.
+					const { projected } = result as { projected: Json };
+					const outputs = Object.fromEntries(leaves(projected).map((path) => [path, null]));
+					expect(result).toEqual({ kind: "projection", projected: object, outputs });
 					continue;
 				}
 				expect(["check", "explain"]).toContain(operation);

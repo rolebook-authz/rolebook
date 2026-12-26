@@ -278,10 +278,14 @@
 				}
 			},
 			"result": {
+				"kind": "projection",
 				"projected": {
 					"bank": {
 						"name": "placeholder-bank"
 					}
+				},
+				"outputs": {
+					"bank.name": null
 				}
 			}
 		},

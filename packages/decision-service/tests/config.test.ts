@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { definePolicy } from "@rolebook/core";
+import { compilePolicyV2 } from "@rolebook/core/typed";
 import { createDecisionService } from "../src/index.js";
 import type { DecisionServiceConfig, Registry } from "../src/index.js";
 import {
@@ -54,7 +56,40 @@ function registry(grants: unknown[], scopes: unknown[] = [scope()]): Record<stri
 	return { grants, scopes };
 }
 
+/** The resources and roles of `POLICY_DOC` without its `where` rule: valid in both policy formats. */
+const SHARED_POLICY = {
+	resources: POLICY_DOC.resources,
+	roles: {
+		...POLICY_DOC.roles,
+		workspace_editor: {
+			...POLICY_DOC.roles.workspace_editor,
+			rules: POLICY_DOC.roles.workspace_editor.rules.filter((rule) => !("where" in rule)),
+		},
+	},
+};
+const TYPED_POLICY = {
+	...SHARED_POLICY,
+	format: "rolebook-policy",
+	version: 2,
+	schema: {
+		subject: {},
+		context: {},
+		resources: { organization: {}, workspace: {}, project: {} },
+	},
+	definitions: {},
+};
+
 describe("constructor configuration", () => {
+	test("only its envelope makes the typed policy one this service refuses", () => {
+		expect(compilePolicyV2(TYPED_POLICY)).toMatchObject({ ok: true });
+		expect(() => definePolicy(TYPED_POLICY as never)).toThrow(
+			"policy requires resources and roles",
+		);
+		const initialRegistry = registry([], [scope({ policyP1: p1(SHARED_POLICY) })]);
+		const service = create(base({ initialRegistry })) as { close: () => Promise<void> };
+		void service.close();
+	});
+
 	test("a valid configuration constructs a frozen service with no listener", () => {
 		const service = create(base()) as Record<string, unknown>;
 		expect(Object.isFrozen(service)).toBe(true);
@@ -233,6 +268,17 @@ describe("registry validation", () => {
 			registry(
 				[],
 				[scope({ policyP1: p1({ resources: {}, roles: { r: { scope: "x", rules: [] } } }) })],
+			),
+		],
+		[
+			"typed policy envelope",
+			registry(
+				[],
+				[
+					scope({
+						policyP1: p1(TYPED_POLICY),
+					}),
+				],
 			),
 		],
 		[

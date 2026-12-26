@@ -201,6 +201,19 @@ describe("policy worker", () => {
 		}
 	});
 
+	test("a typed policy envelope is refused as data and as a module export", async () => {
+		const { policy } = JSON.parse(
+			readFileSync(join(REPO, "verification/acceptance/reduced.json"), "utf8"),
+		);
+		const typed = JSON.stringify(policy);
+		const dir = project({ "typed.json": typed, "typed.mjs": `export const policy = ${typed};` });
+		for (const file of ["typed.json", "typed.mjs"])
+			await expect(loadPolicy(file, dir)).rejects.toMatchObject({
+				code: "POLICY_INVALID",
+				message: expect.stringContaining(`${file} is not a valid policy`),
+			});
+	});
+
 	test("a definePolicy() module loads through the worker, with its version", async () => {
 		const dir = project({
 			"policy.mjs": `import { definePolicy } from "@rolebook/core";\nexport const policy = definePolicy({ ...${DATA}, version: "2.1.0" });`,

@@ -16,6 +16,7 @@ import type {
 	CheckRequest,
 	DecisionTraceEntry,
 	ExplainOptions,
+	ScopeFilterInvalidCode,
 	ScopeFilterRequest,
 } from "./types.js";
 
@@ -99,15 +100,48 @@ export type TypedExplanation =
 /** Core's scope result, or a refusal. A refusal never means "no scopes". */
 export type TypedAllowedScopesResult = AllowedScopesResult | TypedRefusal;
 
+/** The permitted part of one record, or why there is none. Nothing is ever returned beside a failure. */
+export type TypedProjection =
+	| {
+			readonly kind: "projection";
+			/** A fresh copy that holds only the leaves a check allowed. It may be empty. */
+			readonly projected: Readonly<Record<string, unknown>>;
+			/** One entry per leaf of `projected`, by its path. Reserved for the winning rule's annotation. */
+			readonly outputs: Readonly<Record<string, null | undefined>>;
+	  }
+	| {
+			/** Core denied the request before any rule ran, or the record cannot be projected. */
+			readonly kind: "invalid";
+			readonly code: ScopeFilterInvalidCode | "RESOURCE_MISMATCH" | "INVALID_RECORD";
+			readonly reason: string;
+	  }
+	| TypedRefusal;
+
 export interface TypedBoundAuthorizer {
 	readonly check: (request: CheckRequest) => TypedPointResult;
 	readonly explain: (request: CheckRequest, options?: ExplainOptions) => TypedExplanation;
+	/**
+	 * Copy the leaves of `record` that a check of their own path allows. `field` is not accepted.
+	 * An allow rule without `fields` also releases columns added later.
+	 */
+	readonly project: (
+		request: CheckRequest & { readonly field?: never },
+		record: object,
+	) => TypedProjection;
 	readonly allowedScopes: (request: ScopeFilterRequest) => TypedAllowedScopesResult;
 }
 
 export interface TypedAuthorizer {
 	readonly check: (request: AuthorizationRequest) => TypedPointResult;
 	readonly explain: (request: AuthorizationRequest, options?: ExplainOptions) => TypedExplanation;
+	/**
+	 * Copy the leaves of `record` that a check of their own path allows. `field` is not accepted.
+	 * An allow rule without `fields` also releases columns added later.
+	 */
+	readonly project: (
+		request: AuthorizationRequest & { readonly field?: never },
+		record: object,
+	) => TypedProjection;
 	readonly allowedScopes: (request: AuthorizationScopeFilterRequest) => TypedAllowedScopesResult;
 	/** Capture one subject, its assignments and its context for several requests. */
 	readonly bind: (input: BindInput) => TypedBoundAuthorizer;

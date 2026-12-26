@@ -832,6 +832,7 @@ test("typed policy acceptance fixtures select the core tests and the format chec
 	for (const path of [
 		"verification/acceptance/invoice.json",
 		"verification/acceptance/cases/inv90.json",
+		"verification/acceptance/reduced.json",
 		"verification/acceptance/vectors/enabled/program.json",
 		"verification/acceptance/README.md",
 		"tests/v4-typed-fixtures.test.ts",
