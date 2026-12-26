@@ -29,6 +29,7 @@ import {
 	boundModeOf,
 	type ModeOf,
 	ROUTE_ONLY_MEMBERSHIP_TABLE,
+	readOrganizationSession,
 	type ServerBinding,
 	type TenancyForRequest,
 } from "./tenancy-server.js";
@@ -239,22 +240,9 @@ export function getRolebook<TAuth extends RolebookAuthLike>(auth: TAuth): Rolebo
 	async function organizationForRequest(
 		headers: Headers,
 	): Promise<RolebookRequestScope<ExtractBetterAuthResources<TAuth>>> {
-		// Not `auth.api.getSession`: a `customSession` plugin replaces that endpoint, and its
-		// projection must not choose the actor or the tenant.
-		const read = (auth.api as { readonly rolebookSession?: unknown }).rolebookSession;
-		if (typeof read !== "function") throw new TypeError("auth has no rolebook() plugin");
-		const result = (await (read as (input: { headers: Headers }) => Promise<unknown>)({
-			headers,
-		})) as { readonly actor?: unknown; readonly tenant?: unknown } | null | undefined;
-		const actor = result?.actor;
-		const tenant = result?.tenant;
-		if (
-			typeof actor !== "string" ||
-			actor.length === 0 ||
-			typeof tenant !== "string" ||
-			tenant.length === 0
-		)
-			throw new RolebookUnauthenticatedError();
+		const session = await readOrganizationSession(auth, kit, headers);
+		if (session?.tenant === undefined) throw new RolebookUnauthenticatedError();
+		const { actor, tenant } = session;
 		// A versioned kit serves Sharing only once `apply()` has initialized it, and never after
 		// close: refuse with the typed configuration error before any Rolebook call.
 		const lifecycle = kitLifecycle(kit);

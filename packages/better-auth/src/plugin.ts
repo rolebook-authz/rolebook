@@ -61,6 +61,7 @@ import {
 	type ResolvedAuthTables,
 	refuseBoundOnlyKeys,
 	report,
+	sealOrganizationSession,
 	type ServerBinding,
 	type TenancyPluginOptions,
 	trustedOrigins,
@@ -318,15 +319,17 @@ function scopeEndpoint(
  * Server-only (never routed over HTTP): the authoritative session's actor and active organization
  * for `getRolebook(auth).forRequest()`. It is this plugin's own endpoint, so no other plugin's
  * replacement of `getSession` (a `customSession` projection) can choose the actor or the tenant.
+ * Its answer is sealed to the `forRequest` call that asked, so a hook cannot replace or replay it.
  */
-function sessionEndpoint(binding?: ServerBinding) {
+function sessionEndpoint(kit: AnyBetterAuthSharingKit, binding?: ServerBinding) {
 	return createAuthEndpoint(
 		"/rolebook/session",
 		{ method: "GET", metadata: { SERVER_ONLY: true, isAction: false } },
 		async (ctx) => {
 			// A bound kit answers a sealed `{ actor }` that only its own helper can open once.
 			if (binding !== undefined) return boundSession(binding, ctx) as Promise<never>;
-			return (await sessionContext(ctx)) ?? null;
+			const session = await sessionContext(ctx);
+			return session === undefined ? null : sealOrganizationSession(kit, ctx, session);
 		},
 	);
 }
@@ -646,7 +649,7 @@ function rolebookPlugin<TKit extends AnyBetterAuthSharingKit>(
 				readiness,
 			);
 	endpoints.rolebookScope = scopeEndpoint(kit, readiness, binding);
-	endpoints.rolebookSession = sessionEndpoint(binding);
+	endpoints.rolebookSession = sessionEndpoint(kit, binding);
 	const ownModels = new Set(Object.values(kit.schema).map((model) => model.modelName));
 	// Each member-removal path's genuine operation ids, recorded by `init` for the hook.
 	const removalOperations = new Map<string, ReadonlySet<unknown>>();

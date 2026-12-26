@@ -191,8 +191,9 @@ secondary storage, `ORGANIZATION_PLUGIN_REQUIRED` without the organization plugi
 `getSession` or `getActiveMember`, a second organization plugin, or any request hook (including the
 `rolebook()` plugin's member-removal hook). The same check runs again, once it passes, on the
 effective options of `await auth.$context` before the first request, because a plugin's `init()` can
-add hooks and plugins. For such configurations pass your own authoritative `resolveSession` and
-`getMember`. `getActiveMember` answers for "no member" (`401`, `403`, `404`, and `400` with
+add hooks and plugins. The error names the plugins and hooks it refuses. For such configurations pass
+your own authoritative `resolveSession` and `getMember` (a request hook needs both), or bind a server
+`auth` instance without them. No plugin is exempt by its `id`: `tanstackStartCookies()` is refused too. `getActiveMember` answers for "no member" (`401`, `403`, `404`, and `400` with
 `NO_ACTIVE_ORGANIZATION` or `MEMBER_NOT_FOUND`) bind nothing; server errors propagate.
 `buildBetterAuthBindInput` builds the same `BindInput` from a session and member row the application
 has already loaded.

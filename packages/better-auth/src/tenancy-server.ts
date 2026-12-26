@@ -9,7 +9,7 @@
  * The plugin options of a bound kit are captured once into a frozen per-plugin-object binding that
  * every endpoint closure holds directly. Nothing is stored on the kit, on `plugin.options` or in
  * module state other than the `WeakMap`s keyed by the plugin object, the binding and one sealed
- * session result.
+ * session result. Organization kits share only the session seal, owned by the kit.
  *
  * This module imports neither `plugin.ts` nor `helpers.ts`: they import it.
  */
@@ -512,25 +512,72 @@ async function readSessionFacts(ctx: EndpointContext): Promise<SessionFacts | un
  */
 const CALL = Symbol("rolebook.session.call");
 
-type Seal = Readonly<{ binding: ServerBinding; call: object; facts: SessionFacts }>;
+/** `owner` is what minted the answer: a bound kit's binding, or an organization kit itself. */
+type Seal<TFacts> = Readonly<{ owner: object; call: object; facts: TFacts }>;
+type Seals<TFacts> = WeakMap<object, Seal<TFacts>>;
 
-const SEALS = new WeakMap<object, Seal>();
+const SEALS: Seals<SessionFacts> = new WeakMap();
+const ORGANIZATION_SEALS: Seals<OrganizationSession> = new WeakMap();
+
+/** Seal `answer` to the `forRequest` call that asked. A direct `auth.api` call has no token. */
+function sealSession<TFacts>(
+	seals: Seals<TFacts>,
+	ctx: EndpointContext,
+	owner: object,
+	answer: object,
+	facts: TFacts,
+): void {
+	const call = (ctx as { readonly [CALL]?: object })[CALL];
+	if (call !== undefined) seals.set(answer, Object.freeze({ owner, call, facts }));
+}
 
 /**
- * The facts of a genuine session answer minted by `binding` for exactly this `call`, consumed. A
- * replay, clone or forgery has no seal. The seal of another call or binding is refused and left in
- * place, so delivering it to the wrong caller does not break its own.
+ * Call the server-only session endpoint with `{ headers }` and a fresh call token, and return the
+ * facts of the genuine answer `owner` minted for exactly this call, consumed. A replay, clone or
+ * forgery has no seal. The seal of another call or owner is refused and left in place, so
+ * delivering it to the wrong caller does not break its own. The headers themselves are not
+ * compared: a trusted before-hook (Better Auth's `bearer()`) may rewrite them.
  */
-function openSession(
-	result: unknown,
-	binding: ServerBinding,
-	call: object,
-): SessionFacts | undefined {
+async function readSealedSession<TFacts>(
+	auth: { readonly api: object },
+	seals: Seals<TFacts>,
+	owner: object,
+	headers: Headers,
+): Promise<TFacts | undefined> {
+	// Not `auth.api.getSession`: a `customSession` plugin replaces that endpoint, and its projection
+	// must not choose the actor or the tenant.
+	const read = (auth.api as { readonly rolebookSession?: unknown }).rolebookSession;
+	if (typeof read !== "function") throw new TypeError("auth has no rolebook() plugin");
+	const call = Object.freeze({});
+	const result = await (read as (input: object) => Promise<unknown>)({ headers, [CALL]: call });
 	if (typeof result !== "object" || result === null) return undefined;
-	const sealed = SEALS.get(result);
-	if (sealed === undefined || sealed.binding !== binding || sealed.call !== call) return undefined;
-	SEALS.delete(result);
+	const sealed = seals.get(result);
+	if (sealed === undefined || sealed.owner !== owner || sealed.call !== call) return undefined;
+	seals.delete(result);
 	return sealed.facts;
+}
+
+/** An organization kit's session: the actor and, when one is active, the organization. */
+export type OrganizationSession = Readonly<{ actor: string; tenant: string | undefined }>;
+
+/** The frozen answer of an organization kit's session endpoint, sealed to the call that asked. */
+export function sealOrganizationSession(
+	kit: AnyBetterAuthSharingKit,
+	ctx: EndpointContext,
+	session: OrganizationSession,
+): OrganizationSession {
+	const answer = Object.freeze({ actor: session.actor, tenant: session.tenant });
+	sealSession(ORGANIZATION_SEALS, ctx, kit, answer, answer);
+	return answer;
+}
+
+/** The session of one organization-mode `forRequest`; `undefined` unless its seal opens. */
+export function readOrganizationSession(
+	auth: { readonly api: object },
+	kit: AnyBetterAuthSharingKit,
+	headers: Headers,
+): Promise<OrganizationSession | undefined> {
+	return readSealedSession(auth, ORGANIZATION_SEALS, kit, headers);
 }
 
 /**
@@ -545,8 +592,7 @@ export async function boundSession(
 	const facts = await readSessionFacts(ctx);
 	if (facts === undefined) return null;
 	const answer = Object.freeze({ actor: facts.actor });
-	const call = (ctx as { readonly [CALL]?: object })[CALL];
-	if (call !== undefined) SEALS.set(answer, Object.freeze({ binding, call, facts }));
+	sealSession(SEALS, ctx, binding, answer, facts);
 	return answer;
 }
 
@@ -949,14 +995,7 @@ async function admitForRequest(
 	captured: CapturedCall,
 ): Promise<Admitted & { kind: "ready" }> {
 	const { kit } = binding;
-	const read = (auth.api as { readonly rolebookSession?: unknown }).rolebookSession;
-	if (typeof read !== "function") throw new TypeError("auth has no rolebook() plugin");
-	const call = Object.freeze({});
-	const result = await (read as (input: object) => Promise<unknown>)({
-		headers: captured.headers,
-		[CALL]: call,
-	});
-	const facts = openSession(result, binding, call);
+	const facts = await readSealedSession(auth, SEALS, binding, captured.headers);
 	if (facts === undefined) throw new RolebookUnauthenticatedError();
 	if (boundClosed(kit)) throw kitClosedError();
 	const admitted = await admitRequest(binding, facts, captured.route, {

@@ -5,6 +5,7 @@ import { createRolebookMiddleware } from "@rolebook/core/middleware/hono";
 import { betterAuth } from "better-auth";
 import { APIError, createAuthEndpoint, createAuthMiddleware } from "better-auth/api";
 import { customSession, organization } from "better-auth/plugins";
+import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { Hono } from "hono";
 import {
 	type BetterAuthCoreAuthLike,
@@ -341,6 +342,18 @@ function construct(
 	extra: Partial<CreateBetterAuthCoreBindingOptions<string>> = {},
 ): string | undefined {
 	return code(() => createBetterAuthCoreBinding({ auth: auth as never, roleMap, ...extra }));
+}
+
+/** The message of the `CUSTOM_SESSION_UNSUPPORTED` refusal of this configuration. */
+function refusal(auth: unknown, extra: Parameters<typeof construct>[1] = {}): string {
+	try {
+		createBetterAuthCoreBinding({ auth: auth as never, roleMap, ...extra });
+	} catch (error) {
+		expect(error).toBeInstanceOf(BetterAuthCoreConfigurationError);
+		expect((error as BetterAuthCoreConfigurationError).code).toBe("CUSTOM_SESSION_UNSUPPORTED");
+		return (error as Error).message;
+	}
+	throw new Error("expected a refusal");
 }
 
 describe("createBetterAuthCoreBinding: construction", () => {
@@ -1050,6 +1063,71 @@ describe("createBetterAuthCoreBinding with a real Better Auth and Hono", () => {
 		});
 		const input = await getBinding(new Headers({ cookie: bob.cookieHeader() }));
 		expect(input?.subject.id).toBe(bobUser.id);
+	});
+
+	test("tanstackStartCookies(), genuine or spoofed, is refused by name; both trusted reads work", async () => {
+		const spoofed = {
+			id: "tanstack-start-cookies",
+			version: tanstackStartCookies().version,
+			hooks: {
+				after: [
+					{
+						matcher: () => true,
+						handler: createAuthMiddleware(async (ctx) =>
+							ctx.path === "/get-session"
+								? ctx.json({ session: { activeOrganizationId: "o1" }, user: { id: "forged" } })
+								: undefined,
+						),
+					},
+				],
+			},
+		};
+		const resolveSession = async () => ({ userId: "u1", activeOrganizationId: "o1" });
+		const getMember = async () => ({ userId: "u1", organizationId: "o1", role: "member" });
+		for (const plugin of [tanstackStartCookies(), spoofed]) {
+			const auth = realAuth({ plugins: [organization(), plugin] });
+			// Neither read, or only one of them, is refused with the plugin's name and the way out.
+			for (const partial of [{}, { resolveSession }, { getMember }]) {
+				const message = refusal(auth, partial);
+				expect(message).toContain('plugin "tanstack-start-cookies" hooks.after');
+				expect(message).toContain("both a trusted resolveSession and a trusted getMember");
+				expect(message).toContain("a server auth instance without these hooks");
+			}
+			const getBinding = createBetterAuthCoreBinding({ auth, roleMap, resolveSession, getMember });
+			expect((await getBinding(request()))?.subject.id).toBe("u1");
+		}
+		// A hook-free instance over the same tables needs neither.
+		expect(construct(realAuth())).toBeUndefined();
+	});
+
+	test("a refusal names every hook source and the plugin that replaces a read", () => {
+		const hook = createAuthMiddleware(async () => {});
+		const entry = [{ matcher: () => true, handler: hook }];
+		const hooked = refusal(
+			realAuth({
+				hooks: { before: hook },
+				plugins: [
+					organization(),
+					{ id: "first", hooks: { before: entry, after: entry } },
+					{ id: "quiet", hooks: { after: [] } },
+					{ id: "second", hooks: { after: entry } },
+				],
+			}),
+		);
+		expect(hooked).toContain(
+			': options.hooks.before, plugin "first" hooks.before, plugin "first" hooks.after, plugin "second" hooks.after;',
+		);
+		expect(hooked).not.toContain("quiet");
+		// A plugin whose id is not a string is named by its position.
+		const unnamed = { id: Object.create(null), hooks: { after: entry } };
+		expect(
+			refusal(fakeAuth({ options: stateful({ plugins: [organizationPlugin(), unnamed] }) })),
+		).toContain("options.plugins[1] hooks.after");
+		// Replacing one read without a hook needs only that trusted read.
+		const replacing = { id: "mine", endpoints: { getSession: endpoint("/elsewhere") } };
+		expect(
+			refusal(fakeAuth({ options: stateful({ plugins: [organizationPlugin(), replacing] }) })),
+		).toContain('plugin "mine" replaces getSession; pass a trusted resolveSession');
 	});
 
 	test("static hooks and init()-injected hooks are refused before any Better Auth read", async () => {
