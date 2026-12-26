@@ -1,6 +1,6 @@
 {
 	"@rolebook/better-auth": {
-		"seconds": 420,
+		"seconds": 240,
 		"suite": ["tests", "journey"],
 		"apart": [
 			{
@@ -15,8 +15,6 @@
 				"owns": [
 					"src/factory.ts",
 					"src/member-removal.ts",
-					"src/membership-activation-plan.ts",
-					"src/membership-lifecycle-authority.ts",
 					"src/plugin.ts",
 					"src/tenancy-activation.ts",
 					"src/tenancy-kit.ts",
@@ -26,35 +24,50 @@
 				]
 			},
 			{
-				"seconds": 510,
+				"seconds": 515,
 				"withRest": true,
 				"files": [
+					"tests/membership-catalog-inspection-postgres.test.ts",
 					"tests/membership-enrollment-postgres.test.ts",
-					"tests/membership-reconciliation-postgres.test.ts",
-					"tests/tenancy-kit-postgres.test.ts"
+					"tests/membership-reconciliation-admission.test.ts",
+					"tests/membership-structure-inspection-postgres.test.ts"
 				],
 				"owns": [
-					"src/identity.ts",
-					"src/membership-reconciliation-actions.ts",
-					"src/membership-runtime.ts"
+					"src/membership-catalog-inspection-checks.ts",
+					"src/membership-enrollment-rows.ts",
+					"src/membership-inspection-checks.ts",
+					"src/membership-reconciliation.ts",
+					"src/membership-runtime.ts",
+					"src/membership-structure-inspection-checks.ts",
+					"src/membership-structure-postgres.ts"
 				]
 			},
 			{
-				"seconds": 412,
+				"seconds": 395,
+				"withRest": true,
+				"files": [
+					"tests/membership-reconciliation-host.test.ts",
+					"tests/membership-reconciliation-postgres.test.ts",
+					"tests/tenancy-kit-postgres.test.ts"
+				],
+				"owns": ["src/identity.ts", "src/membership-reconciliation-actions.ts"]
+			},
+			{
+				"seconds": 365,
 				"files": [
 					"tests/membership-activation-postgres.test.ts",
 					"tests/membership-enrollment-sqlite.test.ts",
 					"tests/membership-lifecycle.test.ts",
-					"tests/membership-reconciliation-admission.test.ts",
 					"tests/prisma-postgres.test.ts",
 					"tests/tenancy-compat.test.ts",
 					"tests/tenancy-react.test.tsx"
 				],
 				"owns": [
 					"src/client/tenancy-client.ts",
-					"src/membership-enrollment-rows.ts",
+					"src/membership-activation-grants.ts",
+					"src/membership-activation-plan.ts",
+					"src/membership-lifecycle-authority.ts",
 					"src/membership-lifecycle-plan.ts",
-					"src/membership-reconciliation.ts",
 					"src/membership-reconciliation-history.ts",
 					"src/membership-reconciliation-sqlite.ts",
 					"src/membership-structure-sqlite-ddl.ts",
@@ -66,15 +79,17 @@
 				]
 			},
 			{
-				"seconds": 442,
-				"files": ["tests/membership-reconciliation-actions.test.ts"],
-				"splitAt": "hosted owner"
+				"seconds": 221,
+				"files": ["tests/membership-reconciliation-actions-hosted.test.ts"]
 			},
 			{
-				"seconds": 145,
+				"seconds": 221,
+				"files": ["tests/membership-reconciliation-actions-adapter.test.ts"]
+			},
+			{
+				"seconds": 127,
 				"files": [
 					"tests/membership-reconciliation-contract.test.ts",
-					"tests/membership-reconciliation-host.test.ts",
 					"tests/server-postgres.test.ts",
 					"tests/tenancy-server-postgres.test.ts"
 				]
