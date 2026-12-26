@@ -23,7 +23,8 @@ interface InFlight {
 	readonly after: object | undefined;
 	/** `ProviderWrites.started` when the read started. */
 	readonly writes: number;
-	readonly result: PermissionsResult;
+	/** The answer, once the request was sent. Until then the entry only reserves its place. */
+	result: PermissionsResult | undefined;
 }
 
 const sharedReads = new WeakMap<SharingKitClient, SharedRead>();
@@ -42,6 +43,8 @@ function resourceKey(resource: SharingResource): string {
  * - Anything else reads the resource through this client. The access store does so on every
  *   invalidation, also on those it does not announce because it had no answer yet.
  * - The scope is read again (`liveScope` returns another state), or the view closes (`forget`).
+ *
+ * Each of these also counts when the transport causes it synchronously, while the read is being sent.
  */
 export function sharePermissionReads(
 	client: SharingKitClient,
@@ -74,19 +77,41 @@ export function sharePermissionReads(
 		const current = inFlight.get(id);
 		if (
 			current !== undefined &&
+			current.result !== undefined &&
 			current.key === key &&
 			current.scope === scope &&
 			current.writes === writes.started &&
 			(after === undefined || current.after === after)
 		)
 			return current.result;
-		const result = shared.permissions({ resource });
-		const mine: InFlight = { key, scope, after, writes: writes.started, result };
+		// Reserved before the request is sent: whatever the transport calls back synchronously then
+		// removes or replaces this entry, or counts a write, as it would for a read in flight.
+		const started = writes.started;
+		const mine: InFlight = { key, scope, after, writes: started, result: undefined };
 		inFlight.set(id, mine);
-		// Registered before any hook's own handler, so an error handler that reads again starts anew.
 		const settled = () => {
 			if (inFlight.get(id) === mine) inFlight.delete(id);
 		};
+		let result: PermissionsResult;
+		try {
+			// Not `shared.permissions`, which would remove the reservation.
+			result = client.permissions({ resource });
+		} catch (error) {
+			settled();
+			throw error;
+		}
+		if (
+			inFlight.get(id) !== mine ||
+			writes.running > 0 ||
+			writes.started !== started ||
+			!isOpen() ||
+			liveScope() !== scope
+		) {
+			settled();
+			return result;
+		}
+		mine.result = result;
+		// Registered before any hook's own handler, so an error handler that reads again starts anew.
 		result.then(settled, settled);
 		return result;
 	});

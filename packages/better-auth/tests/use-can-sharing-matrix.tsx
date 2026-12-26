@@ -8,11 +8,13 @@ import { describe, expect, test } from "bun:test";
 import {
 	createMemoryIntentStore,
 	type SharingContextValue,
+	type SharingKitClient,
 	useSharingAccess,
 	useSharingContext,
 } from "@rolebook/react";
 import * as React from "react";
 import { createRoot } from "react-dom/client";
+import type { ScopeState } from "../src/client/controller.js";
 import type {
 	RolebookActions,
 	RolebookSharingClient,
@@ -20,6 +22,11 @@ import type {
 } from "../src/client/transport.js";
 import { ScopeEnvironmentContext } from "../src/react/environment.js";
 import { RolebookSharingProvider, useCan } from "../src/react/index.js";
+import {
+	type ProviderWrites,
+	readPermissions,
+	sharePermissionReads,
+} from "../src/react/shared-permissions.js";
 import { type Deferred, deferred, ready, SCOPE_A, SCOPE_B } from "./fakes.js";
 
 const { act } = React;
@@ -41,6 +48,7 @@ function world() {
 	const calls: Call[] = [];
 	const executions: Deferred<unknown>[] = [];
 	const controllers = new Set<{ localChange(): void }>();
+	let whileSending: (() => void) | undefined;
 	const rolebook: RolebookActions = {
 		fetchScope: () => Promise.resolve(ready(scope)),
 		sharingClientFor: (server) =>
@@ -71,6 +79,9 @@ function world() {
 						fail: (code) =>
 							act(async () => answer.reject(Object.assign(new Error(code), { status: 0, code }))),
 					});
+					const callback = whileSending;
+					whileSending = undefined;
+					callback?.();
 					return answer.promise;
 				},
 				describeAccess: async ({ resource }: { readonly resource: Resource }) => ({
@@ -93,6 +104,10 @@ function world() {
 		client: { rolebook },
 		calls,
 		executions,
+		/** Runs `callback` once, synchronously inside the next `client.permissions` call. */
+		duringNextRead(callback: () => void) {
+			whileSending = callback;
+		},
 		/** The session changed (or may have): the provider reads the scope again. */
 		async refresh(next: ServerScope = scope) {
 			scope = next;
@@ -432,6 +447,132 @@ export function defineUseCanSharingMatrix(cell: string, expectedMajor: number): 
 			await server.calls[1]?.allow({ update: false });
 			for (const name of ["a", "late", "later"]) expect(view.hint(name)).toBe("not_allowed");
 			await view.unmount();
+		});
+
+		test("a write the transport starts while a read is sent: the read is not joined after it", async () => {
+			const server = world();
+			const view = await mount(server, { hooks: [] });
+			let done: Promise<unknown> | undefined;
+			server.duringNextRead(() => {
+				done = view.ctx().client.execute({} as never);
+			});
+			await view.render({ hooks: hooks("a") });
+			expect(server.executions.length).toBe(1);
+			await act(async () => {
+				server.executions[0]?.resolve({ ok: true, code: "APPLIED", sharingRevision: "2" });
+				await done;
+			});
+			await view.render({ hooks: hooks("a", "late") });
+			expect(server.calls.length).toBe(2);
+			await server.calls[0]?.allow({ update: true });
+			expect(view.hint("late")).toBe("no_hint");
+			await server.calls[1]?.allow({ update: false });
+			expect(view.hint("late")).toBe("not_allowed");
+			expect(view.shown).not.toContain("late:allowed");
+			await view.unmount();
+		});
+
+		test("a reload() while a read is sent: a later hook joins the newer read, not the outer one", async () => {
+			const server = world();
+			const view = await mount(server, { hooks: hooks("a") });
+			await server.calls[0]?.allow({ update: true });
+			server.duringNextRead(() => view.result("a").reload());
+			await view.render({ hooks: hooks("a", "b") });
+			// The outer read of `b`, then the one `reload()` started inside it.
+			expect(server.calls.length).toBe(3);
+			await view.render({ hooks: hooks("a", "b", "late") });
+			expect(server.calls.length).toBe(3);
+			await server.calls[1]?.allow({ update: true });
+			expect(view.hint("b")).toBe("allowed");
+			expect(view.hint("late")).toBe("no_hint");
+			await server.calls[2]?.allow({ update: false });
+			expect(view.hint("a")).toBe("not_allowed");
+			expect(view.hint("late")).toBe("not_allowed");
+			expect(view.shown).not.toContain("late:allowed");
+			await view.unmount();
+		});
+
+		for (const [name, invalidate] of [
+			[
+				"client.permissions",
+				(ctx: SharingContextValue) => void ctx.client.permissions({ resource: P1 }),
+			],
+			[
+				"access.invalidate",
+				(ctx: SharingContextValue) => void ctx.access.invalidate(ctx.scope, P1),
+			],
+		] as const)
+			test(`${name} while a read is sent: a later hook reads again`, async () => {
+				const server = world();
+				const view = await mount(server, { hooks: [] });
+				server.duringNextRead(() => invalidate(view.ctx()));
+				await view.render({ hooks: hooks("a") });
+				expect(server.calls.length).toBe(2);
+				await view.render({ hooks: hooks("a", "late") });
+				expect(server.calls.length).toBe(3);
+				await server.calls[0]?.allow({ update: true });
+				expect(view.hint("a")).toBe("allowed");
+				expect(view.hint("late")).toBe("no_hint");
+				await server.calls[2]?.allow({ update: false });
+				expect(view.hint("late")).toBe("not_allowed");
+				expect(view.shown).not.toContain("late:allowed");
+				await view.unmount();
+			});
+
+		describe("a transport that calls back while the read is sent", () => {
+			/** The sharing wrapper alone; `during` runs synchronously inside the next read. */
+			function wrapper() {
+				const writes: ProviderWrites = { running: 0, started: 0 };
+				const scope = {} as ScopeState;
+				const transport: { during?: (() => void) | undefined } = {};
+				const kit = {
+					permissions() {
+						const { during } = transport;
+						transport.during = undefined;
+						during?.();
+						return new Promise(() => {});
+					},
+				} as unknown as SharingKitClient;
+				const { client, forget } = sharePermissionReads(
+					kit,
+					() => true,
+					() => scope,
+					writes,
+				);
+				return { transport, forget, read: () => readPermissions(client, P1, "key") };
+			}
+
+			test("forget(): the read is not joinable afterwards", () => {
+				const { transport, forget, read } = wrapper();
+				transport.during = forget;
+				const outer = read();
+				const late = read();
+				expect(late).not.toBe(outer);
+				expect(read()).toBe(late);
+			});
+
+			test("a nested read of the same key gets a promise of its own, and is the one joined", () => {
+				const { transport, read } = wrapper();
+				let nested: ReturnType<typeof read> | undefined;
+				transport.during = () => {
+					nested = read();
+				};
+				const outer = read();
+				expect(nested).toBeInstanceOf(Promise);
+				expect(nested).not.toBe(outer);
+				expect(read()).toBe(nested as ReturnType<typeof read>);
+			});
+
+			test("a synchronous throw reaches the caller and leaves a newer nested read joinable", () => {
+				const { transport, read } = wrapper();
+				let nested: ReturnType<typeof read> | undefined;
+				transport.during = () => {
+					nested = read();
+					throw new Error("not sent");
+				};
+				expect(read).toThrow("not sent");
+				expect(read()).toBe(nested as ReturnType<typeof read>);
+			});
 		});
 
 		test("a read from before a scope refresh is not joined after it, even for the same scope", async () => {
