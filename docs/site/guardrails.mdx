@@ -209,8 +209,8 @@ read after its lock for changes. `open(key, create, isLive)` gets or creates the
 and writes its result. `list()` keeps `query.tenant`, judges status at `query.at` and filters live
 grants before applying `limit`. `createMemoryApprovalStore({ clock })` is for tests, demos and
 single-process deployments. For a durable store, use `createPostgresApprovalStore` from
-[`@rolebook/sharing-postgres/guardrails`](/docs/sharing-postgres/api#rolebooksharing-postgresguardrails)
-or `createSqliteApprovalStore` from
+[`@rolebook/sharing-postgres/guardrails`](/docs/sharing-postgres/api#rolebooksharing-postgresguardrails),
+which needs PostgreSQL 16 or later, or `createSqliteApprovalStore` from
 [`@rolebook/sharing-sqlite/guardrails`](/docs/sharing-sqlite/api#rolebooksharing-sqliteguardrails).
 
 ## Impact previews

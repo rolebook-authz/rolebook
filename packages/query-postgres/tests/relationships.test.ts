@@ -438,7 +438,7 @@ postgres(
 		let duplicate = false;
 		const multiplying = instrument(pool, async (sql, client, send, values) => {
 			if (!duplicate || !sql.startsWith("SELECT count(*)")) return send();
-			const query = sql.match(/EXISTS \((SELECT 1 FROM .*? AS e0 WHERE .*?)\) AS b\d+/)?.[1];
+			const query = sql.match(/EXISTS \((SELECT 1 FROM .*? AS e0 WHERE .*?)\) AND \(\(/)?.[1];
 			if (!query) throw Error("missing relationship predicate");
 			const altered = sql
 				.replace(`EXISTS (${query})`, "TRUE")
