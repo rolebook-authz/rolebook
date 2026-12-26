@@ -28,7 +28,7 @@ bun run seed      # two organizations, three users, two documents
 bun run start     # serve http://127.0.0.1:8787 (PORT to change it)
 bun run reset -- --yes   # delete data/app.db and its -wal/-shm files
 
-bun run test      # the smoke test
+bun run test      # the smoke test, and start-up and shutdown failures
 ```
 
 Every key comes from `ROLEBOOK_EXAMPLE_SECRET`: Better Auth's secret, the invitation token key, the
