@@ -1,0 +1,80 @@
+{
+	"version": "casbin-parity-abac",
+	"resources": {
+		"tenant": {
+			"actions": ["read"]
+		},
+		"invoice": {
+			"parent": "tenant",
+			"actions": ["read", "approve"]
+		}
+	},
+	"roles": {
+		"member": {
+			"scope": "tenant",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "invoice:read",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.owner",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.owner",
+								"operator": "equals",
+								"value": {
+									"fact": "subject.id"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"all": [
+							{
+								"fact": "resource.amount",
+								"operator": "exists"
+							},
+							{
+								"fact": "subject.limit",
+								"operator": "exists"
+							},
+							{
+								"fact": "resource.amount",
+								"operator": "lessThanOrEqual",
+								"value": {
+									"fact": "subject.limit"
+								}
+							}
+						]
+					}
+				},
+				{
+					"effect": "deny",
+					"permission": "invoice:approve",
+					"where": {
+						"not": {
+							"all": [
+								{
+									"fact": "resource.hold",
+									"operator": "exists"
+								},
+								{
+									"fact": "resource.hold",
+									"operator": "equals",
+									"value": false
+								}
+							]
+						}
+					}
+				}
+			]
+		}
+	}
+}
