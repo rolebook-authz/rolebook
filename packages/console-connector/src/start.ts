@@ -1,6 +1,6 @@
 import { type ConsoleConnector, createConsoleConnector } from "./connector.js";
 import { parseConnectorEnvironment } from "./environment.js";
-import type { ConsoleConnectorOptions } from "./options.js";
+import { type ConsoleConnectorOptions, OPTION_NAMES, readOptions } from "./options.js";
 
 export type StartConsoleConnectorOptions = Omit<
 	ConsoleConnectorOptions,
@@ -15,6 +15,14 @@ export type StartConsoleConnectorOptions = Omit<
 	readonly state: (environmentId: string) => ConsoleConnectorOptions["state"];
 };
 
+/** The options that come from the environment, or from the `state` factory. */
+const CONFIGURED = ["url", "environmentId", "serviceKey", "signingKeys", "state"] as const;
+type Configured = (typeof CONFIGURED)[number];
+const PASSED_NAMES = OPTION_NAMES.filter(
+	(name): name is Exclude<keyof ConsoleConnectorOptions, Configured> =>
+		!(CONFIGURED as readonly string[]).includes(name),
+);
+
 /**
  * Start the Rolebook Console connector from `ROLEBOOK_CONSOLE_URL`, `ROLEBOOK_ENVIRONMENT_ID`,
  * `ROLEBOOK_SERVICE_KEY` and `ROLEBOOK_SIGNING_KEYS`.
@@ -27,12 +35,13 @@ export type StartConsoleConnectorOptions = Omit<
 export function startConsoleConnector(
 	options: StartConsoleConnectorOptions,
 ): ConsoleConnector | undefined {
-	const { env, state, ...rest } = options;
+	const { env, state } = options;
 	const config = parseConnectorEnvironment(env ?? process.env);
 	if (!config.enabled) return undefined;
 	if (typeof state !== "function") throw new TypeError("Invalid state");
 	const connector = createConsoleConnector({
-		...rest,
+		// By name, as `createConsoleConnector` reads them: a spread misses an inherited option.
+		...readOptions(options, PASSED_NAMES),
 		url: config.url,
 		environmentId: config.environmentId,
 		serviceKey: config.serviceKey,

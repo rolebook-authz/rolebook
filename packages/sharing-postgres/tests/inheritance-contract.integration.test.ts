@@ -2432,7 +2432,12 @@ describe.skipIf(!postgresTestUrl)(
 								tenantId: f.present,
 								resourceId: impossible,
 								idempotencyKey: "direct-key",
-								audit: { id: "audit-direct" },
+								mutation: {
+									kind: "grantRole",
+									subject: { type: "user", id: "member" },
+									role: "viewer",
+								},
+								audit: { id: "audit-direct", occurredAt: new Date(0) },
 							}),
 					],
 					[

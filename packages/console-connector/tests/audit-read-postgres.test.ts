@@ -8,6 +8,13 @@ import { describe, expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { trustedResource } from "@rolebook/core";
 import {
+	createHmacInvitationTokens,
+	createMemoryPolicyStore,
+	createVersionedSharing,
+	defineSharing,
+	generateInvitationTokenKey,
+} from "@rolebook/sharing";
+import {
 	applyPostgresMigrations,
 	asSerializablePostgresTransaction,
 	createPgExecutor,
@@ -17,8 +24,12 @@ import {
 	type SqlRow,
 	type SqlValue,
 } from "@rolebook/sharing-postgres";
+import {
+	getStaticTransactionRuntime,
+	getVersionedTransactionRuntime,
+} from "@rolebook/sharing/internal/transaction-runtime";
 import { Client, Pool } from "pg";
-import { createMemoryConnectorStateStore } from "../src/index.js";
+import { type ConsoleConnectorOptions, createMemoryConnectorStateStore } from "../src/index.js";
 import {
 	ACTIONS,
 	type AuditScenario,
@@ -33,6 +44,7 @@ import {
 	ORDERS,
 	OTHER_TENANT,
 	type Page,
+	policy,
 	reference,
 	refusalOf,
 	resourceConfiguration,
@@ -40,6 +52,7 @@ import {
 	shown,
 	staticSharing,
 	TENANT,
+	unusedIdentity,
 	written,
 } from "./audit-read-fixture.js";
 import { ENVIRONMENT } from "./fixture.js";
@@ -132,61 +145,81 @@ interface PostgresWorld extends AuditWorld {
 	readonly schema: string;
 }
 
-async function openWorld(open: Open, options?: Parameters<Open>[0]): Promise<PostgresWorld> {
+async function openWorld(
+	open: Open,
+	options?: Parameters<Open>[0],
+	versioned = false,
+): Promise<PostgresWorld> {
 	const { executor, schema, close } = await open(options);
-	const resource = {
-		resourceType: "project",
-		table: "project",
-		hierarchyControl: { schema },
-		tenantColumn: "tenant_id",
-		idColumn: "id",
-		resourceVersionColumn: "version",
-		sharingTablePrefix: "project",
-		resourceFromRow: (stored: Readonly<Record<string, unknown>>) =>
-			trustedResource({ type: "project", id: String(stored.id) }, [], {}),
-	};
-	await executor.query(
-		"CREATE TABLE project (tenant_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (tenant_id, id))",
-	);
-	await applyPostgresMigrations(executor, createResourceSharingMigrations(resource));
-	const adapter = createPostgresSharingAdapter({
-		executor: {
-			query: (sql, values) =>
-				sql.includes("ORDER BY")
-					? world.read(() => executor.query(sql, values), { sql, values })
-					: executor.query(sql, values),
-			transaction: (settings, operation) => executor.transaction(settings, operation),
-		},
-		resource,
-		lockEligibleSubjects: async () => true,
-	});
-	const world: PostgresWorld = {
-		executor,
-		schema,
-		read: (run) => run(),
-		sharing: staticSharing({ project: resourceConfiguration(adapter) }),
-		state: createMemoryConnectorStateStore({ environmentId: ENVIRONMENT }),
-		async insert(rows) {
-			// One statement for many rows; the text cast keeps microseconds.
-			for (let start = 0; start < rows.length; start += 100) {
-				const batch = rows.slice(start, start + 100);
-				const width = COLUMNS.length + 1;
-				const tuples = batch.map(
-					(_, index) =>
-						`(${COLUMNS.map((__, column) => `$${index * width + column + 1}`).join(", ")}, $${(index + 1) * width}::text::timestamptz)`,
-				);
-				await executor.query(
-					`INSERT INTO project_rolebook_audit (${COLUMNS.map(([column]) => column).join(", ")}, occurred_at) VALUES ${tuples.join(", ")}`,
-					batch.flatMap((stored) => [
-						...COLUMNS.map(([, column]) => stored[column]),
-						stored.occurredAt,
-					]),
-				);
-			}
-		},
-		close,
-	};
-	return world;
+	try {
+		const resource = {
+			resourceType: "project",
+			table: "project",
+			hierarchyControl: { schema },
+			tenantColumn: "tenant_id",
+			idColumn: "id",
+			resourceVersionColumn: "version",
+			sharingTablePrefix: "project",
+			resourceFromRow: (stored: Readonly<Record<string, unknown>>) =>
+				trustedResource({ type: "project", id: String(stored.id) }, [], {}),
+		};
+		await executor.query(
+			"CREATE TABLE project (tenant_id text NOT NULL, id text NOT NULL, version text NOT NULL, PRIMARY KEY (tenant_id, id))",
+		);
+		await applyPostgresMigrations(executor, createResourceSharingMigrations(resource));
+		const policyStore = createMemoryPolicyStore();
+		const adapter = createPostgresSharingAdapter({
+			executor: {
+				query: (sql, values) =>
+					sql.includes("ORDER BY")
+						? world.read(() => executor.query(sql, values), { sql, values })
+						: executor.query(sql, values),
+				transaction: (settings, operation) => executor.transaction(settings, operation),
+			},
+			resource,
+			lockEligibleSubjects: async () => true,
+			...(versioned ? { fencePolicy: ((input: never) => policyStore.fence(input)) as never } : {}),
+		});
+		const resources = { project: resourceConfiguration(adapter) };
+		const sharing = versioned
+			? ((await createVersionedSharing({
+					definition: defineSharing({ policy: policy(), resources } as never),
+					policyStore,
+					identity: unusedIdentity,
+					invitationTokens: createHmacInvitationTokens(generateInvitationTokenKey()),
+				})) as unknown as ConsoleConnectorOptions["sharing"])
+			: staticSharing(resources);
+		const world: PostgresWorld = {
+			executor,
+			schema,
+			read: (run) => run(),
+			sharing,
+			state: createMemoryConnectorStateStore({ environmentId: ENVIRONMENT }),
+			async insert(rows) {
+				// One statement for many rows; the text cast keeps microseconds.
+				for (let start = 0; start < rows.length; start += 100) {
+					const batch = rows.slice(start, start + 100);
+					const width = COLUMNS.length + 1;
+					const tuples = batch.map(
+						(_, index) =>
+							`(${COLUMNS.map((__, column) => `$${index * width + column + 1}`).join(", ")}, $${(index + 1) * width}::text::timestamptz)`,
+					);
+					await executor.query(
+						`INSERT INTO project_rolebook_audit (${COLUMNS.map(([column]) => column).join(", ")}, occurred_at) VALUES ${tuples.join(", ")}`,
+						batch.flatMap((stored) => [
+							...COLUMNS.map(([, column]) => stored[column]),
+							stored.occurredAt,
+						]),
+					);
+				}
+			},
+			close,
+		};
+		return world;
+	} catch (error) {
+		await close().catch(() => undefined);
+		throw error;
+	}
 }
 
 const TARGETS = [
@@ -199,15 +232,19 @@ for (const [name, open, available] of TARGETS)
 		const withAudit = async (
 			options: Omit<AuditScenarioOptions, "world"> & {
 				readonly database?: Parameters<Open>[0];
+				readonly versioned?: boolean;
 			},
 			body: (s: AuditScenario<PostgresWorld>) => Promise<void>,
 		) => {
-			const { database, ...rest } = options;
-			const s = await auditScenarioIn(await openWorld(open, database), rest);
+			const { database, versioned, ...rest } = options;
+			const world = await openWorld(open, database, versioned);
+			let s: AuditScenario<PostgresWorld> | undefined;
 			try {
+				s = await auditScenarioIn(world, rest);
 				await body(s);
 			} finally {
-				await s.dispose();
+				// The scenario closes its world; without one, keep the error that prevented it.
+				await (s ? s.dispose() : world.close().catch(() => undefined));
 			}
 		};
 
@@ -223,6 +260,19 @@ for (const [name, open, available] of TARGETS)
 					});
 					expect(new Set(page.events.map((event) => event.action)).size).toBe(11);
 				}
+			}));
+
+		test("is offered and answered by a connector over a versioned instance", () =>
+			withAudit({ rows: ACTIONS, versioned: true }, async (s) => {
+				// A versioned instance, or the lookup below would throw.
+				expect(getStaticTransactionRuntime(s.world.sharing)).toBeUndefined();
+				expect(
+					getVersionedTransactionRuntime(s.world.sharing).definitionResources.project,
+				).toBeDefined();
+				expect(s.capabilities).toContain("audit.read");
+				const { events } = await s.page();
+				expect(events).toHaveLength(ACTIONS.length);
+				expect(events).toEqual((await reference(s.world)) as Page["events"]);
 			}));
 
 		// Tests 10 and 12.

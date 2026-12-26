@@ -509,6 +509,8 @@ describe("installed runtimes", () => {
 				"cli",
 				"migrate",
 				"guardrails",
+				"ai",
+				"ai-tanstack",
 				"console-protocol",
 				"console-connector",
 				"scalars-p1",

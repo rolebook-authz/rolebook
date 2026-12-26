@@ -75,18 +75,29 @@ export function clipCodePoints(text: string, count: number): string {
 }
 
 /**
- * The name PostgreSQL gives the sequence of a `serial` column (`makeObjectName(table, column,
- * "seq")`): `<table>_<column>_seq`, where, while the two parts together exceed the 58 bytes left,
- * the longer part loses a byte (the column on a tie), then each part is clipped back to a whole
- * character.
+ * The name PostgreSQL picks for an object of a table (`makeObjectName(table, column, label)`):
+ * `<table>_<column>_<label>`, or `<table>_<label>` without a column. While the parts together exceed
+ * the bytes left beside the label and underscores, the longer part loses a byte (the column on a
+ * tie); then each part is clipped back to a whole character.
  */
-export function pgSerialSequenceName(table: string, column: string): string {
-	const available = MAX_IDENTIFIER_BYTES - "_".length - "_seq".length;
+export function pgObjectName(
+	table: string,
+	column: string | undefined,
+	label: "seq" | "key" | "pkey",
+): string {
+	const suffix = `_${label}`;
+	const available = MAX_IDENTIFIER_BYTES - suffix.length - (column === undefined ? 0 : "_".length);
 	let tableBytes = utf8Bytes(table);
-	let columnBytes = utf8Bytes(column);
+	let columnBytes = column === undefined ? 0 : utf8Bytes(column);
 	while (tableBytes + columnBytes > available) {
 		if (tableBytes > columnBytes) tableBytes--;
 		else columnBytes--;
 	}
-	return `${clipBytes(table, tableBytes)}_${clipBytes(column, columnBytes)}_seq`;
+	const middle = column === undefined ? "" : `_${clipBytes(column, columnBytes)}`;
+	return `${clipBytes(table, tableBytes)}${middle}${suffix}`;
+}
+
+/** The name PostgreSQL gives the sequence of a `serial` column (`pgObjectName`). */
+export function pgSerialSequenceName(table: string, column: string): string {
+	return pgObjectName(table, column, "seq");
 }

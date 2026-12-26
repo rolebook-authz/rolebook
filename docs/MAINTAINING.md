@@ -14,7 +14,7 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/sharing-better-auth` | Identity adapter | sharing and core, plus `better-auth` | the provider's server SDK |
 | `@rolebook/sharing-clerk`, `@rolebook/sharing-workos` | Identity adapters (`.`) and local identity projection kits (`./postgres`, `./sqlite`) | sharing and core, plus that provider's SDK. `@rolebook/sharing-postgres` and `@rolebook/sharing-sqlite` are optional peers, each for its kit | the provider's server SDK |
 | `@rolebook/http` | Wire types, the tenant-admin operation table, `./webhooks` signing and verification, and `./openapi.json` | sharing types | browser or server |
-| `@rolebook/server` | Request enforcement, the tenant-admin handler, `./webhooks` delivery, and `./hono` and `./next` adapters. `./core` is the handler's response core for hosts that own admission (session, routing, CORS, CSRF) themselves | http, sharing, and optional `hono` for `./hono` | server |
+| `@rolebook/server` | Request enforcement, the tenant-admin handler, `./webhooks` delivery, and `./hono`, `./next`, and `./tanstack-start` adapters. `./core` is the handler's response core for hosts that own admission (session, routing, CORS, CSRF) themselves | http, sharing, and optional `hono` for `./hono` | server |
 | `@rolebook/client` | Typed fetch client | http. `@rolebook/sharing` is a required peer because the declarations import it | browser |
 | `@rolebook/cli` | The `rolebook` bin: setup, checks (`doctor`, with `--db` storage inspection), access reads and previewed changes over the Sharing HTTP API, `test` and `test matrix`, `what-if`, `schema`, `migrate plan`, `sharing add`, and a stdio MCP server. `.` exports `runCli`, `EXIT` and `VERSION` | `@rolebook/client`, `@rolebook/http` and `pg`. `@rolebook/core` and `@rolebook/sharing` are peers; `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite`, `@rolebook/guardrails` and `@rolebook/migrate` are optional peers, each for the commands that use it | Node 24 or later, or Bun. Contacts only the configured server, and the database only for `doctor --db` |
 | `@rolebook/react` | Headless sharing state (`./core`), React components over `@rolebook/client` (`.`), and administration components over injected transports (`./admin`) | nothing at runtime. `react`, `@rolebook/client` and `@rolebook/sharing` are peers; the declarations import the last two | browser; `./core` also server and worker |
@@ -23,6 +23,7 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/query-postgres` | Checked and database-mode tenant lists and point decisions on application tables, with operation-owned authority and sealed keyset pagination | `@rolebook/core` ^1.1.0 and `pg` peers, `@types/pg` for declarations, query-testkit in tests | Node 24 or Bun, PostgreSQL 13–18 |
 | `@rolebook/query-testkit` | Differential comparison of an application's authorized list with independent point decisions (`compareAuthorizedList`), and nine broken example lists shipped as TypeScript under `fixtures/broken` (no export) | `@rolebook/core` | tests; Node or Bun |
 | `@rolebook/guardrails` | Guardrails that block, hold for approval, or notify on an allowed check, with monitor mode, simulation and the `ApprovalStore` contract | `@rolebook/core` | Node or Bun |
+| `@rolebook/ai` | Tool-call guards for the Vercel AI SDK and MCP (`.`) and for TanStack AI (`./tanstack`), which must not import `ai` | `@rolebook/core`, plus types from guardrails and sharing. `ai` and `@tanstack/ai` are optional peers | Node or Bun |
 | `@rolebook/console-connector` | Outbound Rolebook Console connector that applies signed commands through the application's own Sharing instance, with opt-in inspection and preview commands | `@rolebook/console-protocol` and `zod`. `@rolebook/core` and `@rolebook/sharing` are peers | server |
 | `@rolebook/console-protocol` | Connector wire protocol: frames, commands, canonical signing (`.`) and a conformance suite (`./testing`) | `zod`. `@rolebook/core` and `@rolebook/http` are peers | server and tests |
 | `@rolebook/teams` | Team principals. Flat `withTeams` stays the default. `./sqlite` is the optional nested-lineage directory and does not load from the package root | sharing, `@rolebook/core`, `@rolebook/sharing-postgres` for `./sql` and `./better-auth`, and optional `@rolebook/sharing-sqlite` for `./sqlite` | server |
@@ -121,6 +122,12 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   `bunfig.toml` keeps `hono-v4` out of Bun's fallback directory, `node_modules/.bun/node_modules`.
   Without it Bun links either major there as `hono`, the installed copy of Core can pick up Hono 4's
   types, and the `packages/better-auth` type check fails intermittently.
+- `packages/better-auth` develops and tests against `drizzle-orm` 0.45. Its `test:drizzle1`, which its
+  `verify` runs, repeats the Drizzle PostgreSQL suite and the Core adapter suite on Drizzle 1.0,
+  installed under the alias `drizzle-orm-v1`, and adds the refusals only 1.0 needs. The preload,
+  `packages/better-auth/drizzle1-cell/preload.ts`, works like the Hono one, and `hoistPattern` keeps
+  this alias out of Bun's fallback directory too. `tests/orm/drizzle-release.ts` holds what the two
+  releases spell differently. `verify:packages` checks that npm installs both releases and refuses `1.0.0-rc.5`.
 - `bun run test:coverage` refuses any Bun other than 1.4.3, because another Bun counts lines
   differently.
 - PostgreSQL contract tests skip unless `ROLEBOOK_POSTGRES_TEST_URL` is set. CI sets it, and sets

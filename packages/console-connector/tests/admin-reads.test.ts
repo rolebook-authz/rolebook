@@ -7,6 +7,7 @@ import {
 	DANA,
 	DISABLED_TENANT,
 	document,
+	openHarness,
 	OTHER_TENANT,
 	OWNER,
 	PRIYA,
@@ -556,6 +557,223 @@ describe("console preview and inspection commands", () => {
 		});
 	});
 
+	test("tenantRoles.preview shows what tenantRoles.set applies", async () => {
+		const s = await start();
+		const real = s.harness.sharing;
+		const rules = [{ effect: "allow", permission: "project:read" }] as const;
+		let revision = "0";
+		for (const name of ["custom:auditor", "custom:local"] as const) {
+			const defined = await real.customRoles.define({
+				tenantId: TENANT,
+				resourceType: "project",
+				name,
+				template: "editor",
+				rules,
+				expectedRevision: revision,
+				actor: OWNER,
+			});
+			if (!defined.ok) throw new Error(defined.code);
+			revision = defined.revision;
+		}
+		await s.restart({
+			sharing: {
+				...real,
+				inspectionEnabled: real.inspectionEnabled ?? false,
+				customRoles: {
+					...real.customRoles,
+					usage: async (input: {
+						readonly roles?: readonly { readonly resourceType: string; readonly label: string }[];
+					}) => ({
+						ok: true,
+						code: "COUNTED",
+						tenantId: TENANT,
+						usage: (input.roles ?? []).map((role) => ({
+							...role,
+							memberships: role.label === "custom:auditor" ? 5 : 3,
+							invitations: 0,
+						})),
+					}),
+				},
+			} as never,
+		});
+		const role = (label: string, available: boolean) => ({
+			label,
+			resourceType: "project",
+			name: label,
+			template: "editor",
+			rules: [...rules],
+			revision: 1,
+			expectedRevision: 0,
+			available,
+		});
+		// custom:auditor is removed. custom:local is not listed, so it stays.
+		const roles = [role("custom:auditor", false), role("custom:added", true)];
+		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles });
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: {
+				peopleLosing: 5,
+				changes: expect.arrayContaining([
+					expect.objectContaining({ direction: "lose", permission: "project:read", people: 5 }),
+				]),
+			},
+		});
+		const applied = await real.customRoles.set?.({
+			tenantId: TENANT,
+			roles: [
+				{ resourceType: "project", name: "custom:local", template: "editor", rules },
+				{ resourceType: "project", name: "custom:added", template: "editor", rules },
+			],
+			expectedRevision: revision,
+			actor: OWNER,
+		} as never);
+		expect(applied).toMatchObject({ ok: true });
+		// In place now, the removed role included: previewing the set again changes nothing.
+		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles });
+		expect(await s.result()).toMatchObject({
+			ok: true,
+			result: { peopleGaining: 0, peopleLosing: 0, changes: [] },
+		});
+	});
+
+	describe("tenantRoles.preview when another instance changed the roles", () => {
+		const definition = (name: `custom:${string}`, expectedRevision: string) => ({
+			tenantId: TENANT,
+			resourceType: "project",
+			name,
+			template: "editor",
+			rules: [{ effect: "allow" as const, permission: "project:read" }],
+			expectedRevision,
+			actor: OWNER,
+		});
+		const busy = { ok: false, error: { code: "BUSY", retryable: true } };
+		const unchanged = { ok: true, result: { peopleLosing: 0, changes: [] } };
+
+		/** The connector's Sharing and a second one on the same database, neither refreshing in time. */
+		async function replicas() {
+			const s = await start({ refreshIntervalMs: 60_000 });
+			const peer = await openHarness({
+				path: s.harness.db.filename,
+				refreshIntervalMs: 60_000,
+			});
+			const preview = async () => {
+				await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles: [] });
+				return s.result();
+			};
+			return { s, peer, preview };
+		}
+
+		test("a role it still lists was removed: busy, and the retry succeeds at once", async () => {
+			const { s, peer, preview } = await replicas();
+			try {
+				const defined = await s.harness.sharing.customRoles.define(definition("custom:gone", "0"));
+				if (!defined.ok) throw new Error(defined.code);
+				// This preview caches the role list in the connector's instance.
+				expect(await preview()).toMatchObject(unchanged);
+				expect(
+					await peer.sharing.customRoles.remove({
+						tenantId: TENANT,
+						resourceType: "project",
+						name: "custom:gone",
+						expectedRevision: defined.revision,
+						actor: OWNER,
+					}),
+				).toMatchObject({ ok: true });
+				expect(await preview()).toMatchObject(busy);
+				expect(await preview()).toMatchObject(unchanged);
+			} finally {
+				await peer.dispose();
+			}
+		});
+
+		test("a role it does not list yet was added: busy, and the retry succeeds at once", async () => {
+			const { peer, preview } = await replicas();
+			try {
+				expect(await preview()).toMatchObject(unchanged);
+				expect(await peer.sharing.customRoles.define(definition("custom:late", "0"))).toMatchObject(
+					{ ok: true },
+				);
+				expect(await preview()).toMatchObject(busy);
+				expect(await preview()).toMatchObject(unchanged);
+			} finally {
+				await peer.dispose();
+			}
+		});
+	});
+
+	test("tenantRoles.preview is refused as busy with a Sharing that ignores the expected values", async () => {
+		const s = await start();
+		const real = s.harness.sharing;
+		const stale = await real.customRoles.list({ tenantId: TENANT });
+		if (!stale.ok) throw new Error(stale.code);
+		expect(
+			await real.customRoles.define({
+				tenantId: TENANT,
+				resourceType: "project",
+				name: "custom:late",
+				template: "editor",
+				rules: [{ effect: "allow", permission: "project:read" }],
+				expectedRevision: stale.revision,
+				actor: OWNER,
+			}),
+		).toMatchObject({ ok: true });
+		const fresh = await real.customRoles.list({ tenantId: TENANT });
+		if (!fresh.ok) throw new Error(fresh.code);
+		let listed: typeof fresh = stale;
+		const previewSet = real.customRoles.preview;
+		if (!previewSet) throw new Error("preview is present");
+		let previews = 0;
+		await s.restart({
+			sharing: {
+				...real,
+				inspectionEnabled: real.inspectionEnabled ?? false,
+				customRoles: {
+					...real.customRoles,
+					list: async () => listed,
+					// As a release without `expectedRevision` and `expectedGeneration` answers.
+					preview: ({ tenantId, roles }) => {
+						previews += 1;
+						return previewSet({ tenantId, roles });
+					},
+				},
+			},
+		});
+		const busy = { ok: false, error: { code: "BUSY", retryable: true } };
+		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles: [] });
+		expect(await s.result()).toMatchObject(busy);
+		listed = { ...fresh, generation: "another" };
+		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles: [] });
+		expect(await s.result()).toMatchObject(busy);
+		listed = fresh;
+		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles: [] });
+		expect(await s.result()).toMatchObject({ ok: true, result: { peopleLosing: 0, changes: [] } });
+		expect(previews).toBe(3);
+	});
+
+	test("tenantRoles.preview refuses a role listed twice", async () => {
+		const s = await start();
+		const role = {
+			label: "custom:auditor",
+			resourceType: "project",
+			name: "Auditor",
+			template: "editor",
+			rules: [{ effect: "allow" as const, permission: "project:read" }],
+			revision: 1,
+			expectedRevision: 0,
+		};
+		await s.cloud.signAndSend("tenantRoles.preview", {
+			tenantId: TENANT,
+			roles: [
+				{ ...role, available: true },
+				{ ...role, available: false },
+			],
+		});
+		expect(await s.result()).toMatchObject({
+			ok: false,
+			error: { code: "POLICY_INVALID", details: { code: "DUPLICATE_ROLE" } },
+		});
+	});
+
 	test("forward pending invitations, governance pages, grants and role usage", async () => {
 		const s = await start({ overrides: { accessRead: true } });
 		const real = s.harness.sharing;
@@ -596,6 +814,7 @@ describe("console preview and inspection commands", () => {
 				inspectionEnabled: real.inspectionEnabled ?? false,
 				customRoles: {
 					...real.customRoles,
+					list: async () => ({ ok: true, revision: "1", generation: "g", roles: [] }),
 					preview: async () => ({
 						ok: true,
 						code: "PREVIEWED",

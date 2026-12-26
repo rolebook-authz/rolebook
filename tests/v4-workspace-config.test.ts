@@ -5,7 +5,6 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
-	realpathSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -46,16 +45,20 @@ describe("workspace Bun configuration", () => {
 		},
 	);
 
-	// Bun links every package into its fallback directory, so without the exclusion either Hono major
-	// can win there. A fresh install can still pick the right one, so check the setting and the link.
-	test("keeps the hono-v4 alias out of Bun's fallback directory", () => {
+	// Bun links every package into its fallback directory, so without the exclusion either major can
+	// win there. A fresh install can still pick the right one, so check the setting and the link.
+	test.each([
+		["hono-v4", "hono", "node_modules/hono"],
+		["drizzle-orm-v1", "drizzle-orm", "packages/better-auth/node_modules/drizzle-orm"],
+	])("keeps the %s alias out of Bun's fallback directory", (alias, name, installed) => {
 		const config = Bun.TOML.parse(readFileSync(join(root, "bunfig.toml"), "utf8")) as {
 			install?: { hoistPattern?: string[] };
 		};
-		expect(config.install?.hoistPattern).toContain("!hono-v4");
-		expect(realpathSync(join(root, "node_modules/.bun/node_modules/hono"))).toBe(
-			realpathSync(join(root, "node_modules/hono")),
-		);
+		expect(config.install?.hoistPattern).toContain(`!${alias}`);
+		// Compared by version: Bun keeps one copy per set of peers.
+		const version = (directory: string) =>
+			JSON.parse(readFileSync(join(root, directory, "package.json"), "utf8")).version;
+		expect(version(join("node_modules/.bun/node_modules", name))).toBe(version(installed));
 	});
 });
 

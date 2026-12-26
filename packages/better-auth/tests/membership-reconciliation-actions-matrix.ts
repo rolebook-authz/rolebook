@@ -1,10 +1,10 @@
-import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { authenticate, type Mandate } from "../src/membership-reconciliation-intent.js";
 import { completion, discover, type Work } from "../src/membership-reconciliation-inventory.js";
 import { createActionJournal } from "../src/membership-reconciliation-journal.js";
 import { digest, session, type Session } from "../src/membership-reconciliation-layout.js";
 import { fixture as base, type Fixture } from "./membership-reconciliation-fixtures.js";
-import { SETUP_CAPS } from "./pg-setup.js";
+import { dropScratchTemplates, SETUP_CAPS } from "./pg-setup.js";
 
 // The reconciler's completion: read-only checks, then the journal's single writer.
 async function complete(w: Fixture, s: Session, m: Mandate, work: Work, revision: string) {
@@ -17,6 +17,7 @@ async function complete(w: Fixture, s: Session, m: Mandate, work: Work, revision
 // Run the whole action matrix on the adapter's lifecycle owner and on Wave 2's own owner.
 export function defineMembershipReconciliationActions(hosted: boolean) {
 	setDefaultTimeout(60_000);
+	afterAll(dropScratchTemplates, 60_000);
 	describe(hosted ? "hosted owner" : "adapter owner", () => {
 		const fixture: typeof base = (dialect, options = {}) => base(dialect, { hosted, ...options });
 		for (const kind of ["grantRole", "issueInvitation"] as const)

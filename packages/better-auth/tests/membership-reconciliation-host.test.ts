@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, mock, setDefaultTimeout, test } from "bun:test";
+import { afterAll, expect, mock, setDefaultTimeout, test } from "bun:test";
 import { copyFileSync } from "node:fs";
 import * as runtime from "@rolebook/sharing/internal/transaction-runtime";
 import pg from "pg";
@@ -10,7 +10,9 @@ import {
 	type ReconcilerHost,
 } from "../src/membership-reconciliation.js";
 import { fixture, type Fixture } from "./membership-reconciliation-fixtures.js";
-import { SETUP_CAPS } from "./pg-setup.js";
+import { dropScratchTemplates, SETUP_CAPS } from "./pg-setup.js";
+
+afterAll(dropScratchTemplates, 60_000);
 
 setDefaultTimeout(60_000);
 

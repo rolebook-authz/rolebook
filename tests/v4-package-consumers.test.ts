@@ -625,6 +625,15 @@ describe("packed package consumers", () => {
 			}
 			expect(result.exitCodes[`recipe-better-auth-${dialect}:npm-ls`]).toBe(0);
 		}
+		// Drizzle 0.45 (the pin) and 1.0, installed by npm under the declared peer range.
+		for (const suffix of ["", "-1.0.0-rc.6"]) {
+			for (const resolution of ["nodenext", "bundler"])
+				expect(result.exitCodes[`recipe-better-auth-drizzle${suffix}:${resolution}:server`]).toBe(
+					0,
+				);
+			expect(result.exitCodes[`recipe-better-auth-drizzle${suffix}:npm-ls`]).toBe(0);
+		}
+		expect(result.exitCodes["recipe-better-auth-drizzle-1.0.0-rc.5-refused:npm-install"]).toBe(1);
 	}, 180_000);
 
 	test("the SQL adapter roots typecheck without @rolebook/guardrails, and /guardrails with it, under normal peer resolution", async () => {
@@ -833,8 +842,9 @@ describe("packed package consumers", () => {
 		]);
 	});
 
-	test("the normal-peer recipes cover Hono, and each SQL backend with and without guardrails and Better Auth", () => {
+	test("the normal-peer recipes cover Hono, Drizzle, and each SQL backend with and without guardrails and Better Auth", () => {
 		expect(NORMAL_PEER_RECIPES.map((recipe) => recipe.label).sort()).toEqual([
+			"recipe-better-auth-drizzle",
 			"recipe-better-auth-postgres",
 			"recipe-better-auth-sqlite",
 			"recipe-core-hono",
