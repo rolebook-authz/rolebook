@@ -51,7 +51,12 @@ import {
 	subjectShape,
 	trustedResourceShape,
 } from "./input.js";
-import { type CompiledPolicy, type CompiledRule, resourceIsWithinScope } from "./policy.js";
+import {
+	type CompiledPolicy,
+	type CompiledRule,
+	type FieldPattern,
+	resourceIsWithinScope,
+} from "./policy.js";
 
 interface BoundState {
 	readonly subject?: ResourceRef;
@@ -365,11 +370,31 @@ function normalizeResource(
  * an ancestor of it, or is a descendant of it, because reading the field may expose that path. A
  * walk that consumes either side without a mismatch proves this: the consumed field prefix is a
  * matched path, or the remaining pattern segments always extend the field to one. Both sides are
- * capped at `MAX.depth` segments and every state is visited once.
+ * capped at `MAX.depth` segments.
  */
-function matchesField(pattern: string, field: string, overlap: boolean): boolean {
-	const patternSegments = pattern.split(".");
-	const fieldSegments = field.split(".");
+function matchesField(
+	pattern: FieldPattern,
+	fieldSegments: readonly string[],
+	overlap: boolean,
+): boolean {
+	const { segments } = pattern;
+	if (pattern.hasGlobstar) return matchesGlobstar(segments, fieldSegments, overlap);
+	// Without `**` every segment pairs with exactly one field segment, so there is one walk.
+	if (!overlap && segments.length !== fieldSegments.length) return false;
+	const shared = Math.min(segments.length, fieldSegments.length);
+	for (let index = 0; index < shared; index++) {
+		const segment = segments[index];
+		if (segment !== "*" && segment !== fieldSegments[index]) return false;
+	}
+	return true;
+}
+
+/** `matchesField` for a pattern with `**`, which can match several ways: visit each state once. */
+function matchesGlobstar(
+	patternSegments: readonly string[],
+	fieldSegments: readonly string[],
+	overlap: boolean,
+): boolean {
 	const states = new Map<string, boolean>();
 	const visit = (patternIndex: number, fieldIndex: number): boolean => {
 		const patternDone = patternIndex === patternSegments.length;
@@ -569,6 +594,8 @@ interface RuleTarget {
 	readonly requiredType: string;
 	readonly requiredAction: string;
 	readonly field: unknown;
+	/** `field` split into segments, filled by the first field-restricted rule that needs it. */
+	fieldSegments: readonly string[] | undefined;
 }
 
 /**
@@ -585,14 +612,15 @@ function ruleMismatch(
 		(rule.action !== "*" && rule.action !== target.requiredAction)
 	)
 		return "PERMISSION_MISMATCH";
-	const fieldMatches =
-		rule.fields === undefined ||
-		(typeof target.field === "string"
-			? rule.fields.some((pattern) =>
-					matchesField(pattern, target.field as string, rule.effect === "deny"),
-				)
-			: rule.effect === "deny");
-	return fieldMatches ? undefined : "FIELD_MISMATCH";
+	const patterns = rule.fieldPatterns;
+	if (patterns === undefined) return undefined;
+	const overlap = rule.effect === "deny";
+	if (typeof target.field !== "string") return overlap ? undefined : "FIELD_MISMATCH";
+	target.fieldSegments ??= target.field.split(".");
+	const { fieldSegments } = target;
+	return patterns.some((pattern) => matchesField(pattern, fieldSegments, overlap))
+		? undefined
+		: "FIELD_MISMATCH";
 }
 
 /** A known true condition matches either effect; an unknown one matches only a deny. */
@@ -884,7 +912,12 @@ function decideByRules(
 	collector: TraceCollector | undefined,
 ): AuthorizationDecision {
 	const { requiredType, requiredAction, resource } = target;
-	const ruleTarget: RuleTarget = { requiredType, requiredAction, field: request.field };
+	const ruleTarget: RuleTarget = {
+		requiredType,
+		requiredAction,
+		field: request.field,
+		fieldSegments: undefined,
+	};
 	const applicable = collectApplicableRules(compiled, input, resource);
 	// One reader per check, so each subject and resource fact root is built at most once.
 	const facts = createFactReader(input, resource);
@@ -1085,7 +1118,13 @@ function resolveScopeTarget(
 		};
 	return {
 		ok: true,
-		target: { requiredType, requiredAction, field: request.field, scopeType },
+		target: {
+			requiredType,
+			requiredAction,
+			field: request.field,
+			fieldSegments: undefined,
+			scopeType,
+		},
 	};
 }
 
