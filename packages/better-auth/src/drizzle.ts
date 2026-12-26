@@ -12,7 +12,6 @@ import { types } from "node:util";
 import type { PostgresResourceDescriptor } from "@rolebook/sharing-postgres";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { entityKind, getTableColumns, is, type SQL, sql, Table } from "drizzle-orm";
-import { CasingCache } from "drizzle-orm/casing";
 import {
 	getMaterializedViewConfig,
 	getTableConfig,
@@ -23,7 +22,6 @@ import {
 	PgCustomColumn,
 	PgMaterializedView,
 	PgTable,
-	PgTransaction,
 	PgView,
 } from "drizzle-orm/pg-core";
 import {
@@ -42,7 +40,7 @@ import type {
 } from "./factory.js";
 import { DRIZZLE_LABELS } from "./orm-binding.js";
 import { createOrmBetterAuthSharing } from "./orm-factory.js";
-import { pgSchema } from "./pg-identifier.js";
+import { pgObjectName, pgSchema } from "./pg-identifier.js";
 import type { PostgresBetterAuthSharingKit } from "./postgres.js";
 import { resolveTables } from "./tables.js";
 
@@ -57,7 +55,7 @@ export interface DrizzleModelRename<TField extends string> {
 export interface CreateDrizzlePostgresAuthBindingOptions {
 	/**
 	 * The application's Drizzle PostgreSQL database over a `pg` pool: `drizzle-orm/node-postgres`
-	 * with a `pg.Pool` client. Refused: any other driver, a node-postgres database over a single
+	 * with a `pg.Pool` client, on drizzle-orm 0.45 or 1.0. Refused: any other driver, a node-postgres database over a single
 	 * `pg.Client`, a SQLite or MySQL database, a `withReplicas()` handle, a transaction handle and a
 	 * database with a Drizzle query cache.
 	 */
@@ -160,31 +158,89 @@ function isPool(client: unknown): boolean {
 	);
 }
 
+/** What decides the name and the value Drizzle sends for a column, by release. */
+interface ColumnDialect {
+	/** drizzle-orm 0.45: the dialect names key-named columns per query, after `casing`. */
+	readonly casing?: { getColumnCasing(column: unknown): string } | undefined;
+	/**
+	 * drizzle-orm 1.0: a column carries its final name, and the dialect converts values by the
+	 * column's type. `codecsOf` lists every conversion of a column, `undefined` where there is none.
+	 */
+	readonly codecs?: { codecsOf(column: unknown): Readonly<Record<string, unknown>> } | undefined;
+}
+
+/** The dialect's column naming, refused unless it is one of the two known kinds. */
+function columnDialect(dialect: unknown): ColumnDialect {
+	const { casing, codecs } = (dialect ?? {}) as ColumnDialect;
+	if (
+		codecs === undefined &&
+		kinds(casing).has("CasingCache") &&
+		typeof casing?.getColumnCasing === "function"
+	)
+		return { casing };
+	if (
+		casing === undefined &&
+		kinds(codecs).has("CodecsCollection") &&
+		typeof codecs?.codecsOf === "function"
+	)
+		return { codecs };
+	return refuse(
+		"ADAPTER_UNSUPPORTED",
+		"db's Drizzle dialect does not show how it names and converts columns; use drizzle-orm 0.45 or 1.0",
+	);
+}
+
 /**
- * Refuse a Drizzle handle Rolebook cannot rely on: not PostgreSQL (or a `withReplicas()` handle,
- * which is not a `PgDatabase`), a transaction handle, a driver other than node-postgres, a
+ * Whether `session` may answer a read from a query cache. drizzle-orm 0.45 always sets
+ * `session.cache`, by default to a `NoopCache` itself (not a subclass, which could cache).
+ * drizzle-orm 1.0.0-rc.6 has no query cache, so there any member named like one is refused.
+ */
+function mayCache(db: object, session: object, dialect: object): boolean {
+	if ("cache" in session) {
+		const cache = session.cache;
+		const cacheClass =
+			typeof cache === "object" && cache !== null
+				? (Object.getPrototypeOf(cache)?.constructor as object | undefined)
+				: undefined;
+		const noop =
+			cacheClass !== undefined &&
+			Object.hasOwn(cacheClass, entityKind) &&
+			(cacheClass as { readonly [entityKind]?: unknown })[entityKind] === "NoopCache";
+		const $cache = (db as { readonly $cache?: { readonly strategy?: unknown } }).$cache;
+		return !noop || typeof $cache?.strategy === "function";
+	}
+	const options = (session as { readonly options?: object }).options ?? {};
+	for (const holder of [db, session, options, dialect])
+		for (const member in holder) if (/cache/i.test(member)) return true;
+	return false;
+}
+
+/**
+ * Refuse a Drizzle handle Rolebook cannot rely on: not PostgreSQL, a `withReplicas()` handle (not a
+ * `PgDatabase` on drizzle-orm 0.45, an object inheriting from the primary on 1.0), a transaction handle, a driver other than node-postgres, a
  * node-postgres database over one `pg.Client` (Drizzle then runs `transaction()` on that same
  * connection, so another request's autocommit write lands inside an open transaction and is lost
  * when it rolls back), or a configured query cache (Better Auth's session reads could be answered
- * from it after a revocation). Returns the casing Drizzle applies to column names.
+ * from it after a revocation). Returns how Drizzle names and converts columns.
  */
-function checkDatabase(db: unknown): CasingCache {
-	if (!is(db, PgDatabase))
+function checkDatabase(db: unknown): ColumnDialect {
+	// A database sets its own `session`; a handle that inherits one routes some calls elsewhere.
+	if (!is(db, PgDatabase) || !Object.hasOwn(db, "session") || "$replicas" in db)
 		refuse(
 			"ADAPTER_UNSUPPORTED",
 			"db must be a Drizzle PostgreSQL database; SQLite, MySQL and withReplicas() handles are refused (Better Auth would read sessions from a replica)",
 		);
-	if (is(db, PgTransaction))
+	const dbKinds = kinds(db);
+	// `PgTransaction` on drizzle-orm 0.45, `PgAsyncTransaction` on 1.0; both count their savepoints.
+	if (dbKinds.has("PgTransaction") || dbKinds.has("PgAsyncTransaction") || "nestedIndex" in db)
 		refuse(
 			"ADAPTER_UNSUPPORTED",
 			"db is a Drizzle transaction; pass the database Better Auth uses for every request",
 		);
-	const internal = db as unknown as {
-		readonly session?: { readonly cache?: unknown; readonly client?: unknown };
-		readonly dialect?: { readonly casing?: unknown };
-		readonly $cache?: unknown;
+	const { session, dialect } = db as unknown as {
+		readonly session?: { readonly client?: unknown };
+		readonly dialect?: object;
 	};
-	const session = internal.session;
 	const sessionKinds = kinds(session);
 	if (!sessionKinds.has("PgSession"))
 		refuse("ADAPTER_UNSUPPORTED", "db has no Drizzle PostgreSQL session");
@@ -199,31 +255,66 @@ function checkDatabase(db: unknown): CasingCache {
 			"ADAPTER_UNSUPPORTED",
 			`db's driver (${[...sessionKinds][0] ?? "unknown"}) is not supported for Sharing; use drizzle-orm/node-postgres over a pg.Pool`,
 		);
-	if (!isPool(session?.client))
+	if (session === undefined || !isPool(session.client))
 		refuse(
 			"ADAPTER_UNSUPPORTED",
 			"db runs on a single pg.Client: Drizzle would run every transaction on that one connection, so a concurrent request's write could join an open transaction and be rolled back with it; build db over a pg.Pool",
 		);
-	// Drizzle's default is a `NoopCache` itself (not a subclass, which could cache).
-	const cache = session?.cache;
-	const cacheClass =
-		typeof cache === "object" && cache !== null
-			? (Object.getPrototypeOf(cache)?.constructor as object | undefined)
-			: undefined;
-	const noop =
-		cacheClass !== undefined &&
-		Object.hasOwn(cacheClass, entityKind) &&
-		(cacheClass as { readonly [entityKind]?: unknown })[entityKind] === "NoopCache";
-	const $cache = internal.$cache as { readonly strategy?: unknown } | undefined;
-	if ((cache !== undefined && !noop) || typeof $cache?.strategy === "function")
+	if (mayCache(db, session, dialect ?? {}))
 		refuse(
 			"ADAPTER_UNSUPPORTED",
 			"db has a Drizzle query cache; Better Auth's session and member reads must reach the database, so build the binding over a Drizzle database without `cache`",
 		);
-	const casing = internal.dialect?.casing;
-	if (!is(casing, CasingCache))
-		refuse("ADAPTER_UNSUPPORTED", "db's Drizzle dialect has no column casing");
-	return casing;
+	return columnDialect(dialect);
+}
+
+/**
+ * Whether a `customType` column maps values between Better Auth and PostgreSQL, or `undefined` when
+ * this drizzle-orm release does not show it. drizzle-orm 0.45 keeps `toDriver` and `fromDriver` as
+ * the column's `mapTo` and `mapFrom` (private in its types, public at run time). drizzle-orm 1.0
+ * sets them as the column's own `mapToDriverValue` and `mapFromDriverValue`, whose default is a
+ * function marked `isNoop`, and adds two mappers for values read through JSON.
+ */
+function mapsValues(column: object): boolean | undefined {
+	const mappers = column as {
+		readonly mapTo?: unknown;
+		readonly mapFrom?: unknown;
+		readonly mapToDriverValue?: { readonly isNoop?: unknown };
+		readonly mapFromDriverValue?: { readonly isNoop?: unknown };
+		readonly mapFromJsonValue?: unknown;
+		readonly jsonSelectIdentifier?: unknown;
+	};
+	if (Object.hasOwn(column, "mapTo") && Object.hasOwn(column, "mapFrom"))
+		return typeof mappers.mapTo === "function" || typeof mappers.mapFrom === "function";
+	if (!Object.hasOwn(column, "mapToDriverValue") || !Object.hasOwn(column, "mapFromDriverValue"))
+		return undefined;
+	return (
+		mappers.mapToDriverValue?.isNoop !== true ||
+		mappers.mapFromDriverValue?.isNoop !== true ||
+		mappers.mapFromJsonValue !== undefined ||
+		mappers.jsonSelectIdentifier !== undefined
+	);
+}
+
+/**
+ * The tables Drizzle's `db.query` reads under `key`: from the schema given to `drizzle()` on
+ * drizzle-orm 0.45, from its relations on 1.0 (which look a table up again by the relation's name).
+ */
+function queryTables(db: object, key: string): readonly unknown[] {
+	const { fullSchema, relations } = ((db as { readonly _?: unknown })._ ?? {}) as {
+		readonly fullSchema?: Readonly<Record<string, unknown>> | null;
+		readonly relations?: Readonly<Record<string, { name?: string; table?: unknown }>> | null;
+	};
+	const tables: unknown[] = [];
+	if (typeof fullSchema === "object" && fullSchema !== null) {
+		if (Object.hasOwn(fullSchema, key)) tables.push(fullSchema[key]);
+	} else if (typeof relations !== "object" || relations === null)
+		refuse("ADAPTER_UNSUPPORTED", "db does not show which tables its db.query reads");
+	if (typeof relations === "object" && relations !== null && Object.hasOwn(relations, key)) {
+		const relation = relations[key];
+		tables.push(relation?.table, relations[relation?.name ?? key]?.table);
+	}
+	return tables;
 }
 
 const USER_FIELDS = ["id", "email", "emailVerified", "name"] as const;
@@ -326,12 +417,12 @@ function nonBaseTablesOf(schema: Readonly<Record<string, unknown>>): ReadonlyMap
 
 /**
  * One model's Drizzle table, the column of each field, and the physical names: each column's name
- * as Drizzle sends it, after the database's `casing`. Column types are not judged here: the live
+ * as Drizzle sends it, after the `casing` of the database (drizzle-orm 0.45) or table (1.0). Column types are not judged here: the live
  * catalog check decides (so `citext` and other custom types are judged by what PostgreSQL holds).
  */
 function mapModel<F extends string>(
 	schema: Readonly<Record<string, unknown>>,
-	casing: CasingCache,
+	dialect: ColumnDialect,
 	model: "user" | "member",
 	fields: readonly F[],
 	rename: { readonly modelName: string; readonly fields: Readonly<Record<string, string>> },
@@ -354,10 +445,7 @@ function mapModel<F extends string>(
 	if (!is(table, PgTable)) mismatch(`schema.${key} is not a Drizzle PostgreSQL table`);
 	assertBaseTable(table, key);
 	const config = getTableConfig(table);
-	const declared = getTableColumns(table) as Record<
-		string,
-		Parameters<CasingCache["getColumnCasing"]>[0]
-	>;
+	const declared = getTableColumns(table);
 	const fieldKeys: Record<string, string> = {};
 	const columns = {} as Record<F, string>;
 	for (const field of fields) {
@@ -367,23 +455,31 @@ function mapModel<F extends string>(
 		if (column === undefined)
 			mismatch(`the Drizzle table "${key}" has no column under "${columnKey}" (${model}.${field})`);
 		// Rolebook reads the stored value; a custom type that maps values would show Better Auth another.
-		// drizzle-orm 0.45 keeps a customType's `toDriver` and `fromDriver` as the column's `mapTo` and
-		// `mapFrom` (private in its types, public at run time).
-		const mappers = column as unknown as { readonly mapTo?: unknown; readonly mapFrom?: unknown };
-		// A release that stores them elsewhere has neither property, so the mappers cannot be ruled out.
-		if (is(column, PgCustomColumn) && !("mapTo" in mappers && "mapFrom" in mappers))
+		const mapped = is(column, PgCustomColumn) ? mapsValues(column) : false;
+		if (mapped === undefined)
 			mismatch(
 				`the Drizzle column "${key}.${columnKey}" (${model}.${field}) is a customType whose value mappers this drizzle-orm release does not expose, so Rolebook cannot tell that it stores values unchanged`,
 			);
-		if (
-			is(column, PgCustomColumn) &&
-			(typeof mappers.mapTo === "function" || typeof mappers.mapFrom === "function")
-		)
+		if (mapped)
 			mismatch(
 				`the Drizzle column "${key}.${columnKey}" (${model}.${field}) is a customType with toDriver or fromDriver: Rolebook reads the stored value, so Better Auth and Rolebook would see different values; declare it without value mappers`,
 			);
+		// So would a codec. drizzle-orm's own table has none for the column types Rolebook accepts.
+		if (dialect.codecs !== undefined) {
+			const conversions: unknown = dialect.codecs.codecsOf(column);
+			if (typeof conversions !== "object" || conversions === null)
+				refuse(
+					"ADAPTER_UNSUPPORTED",
+					`db's Drizzle dialect does not show the codecs of the column "${key}.${columnKey}" (${model}.${field}); use drizzle-orm 0.45 or 1.0`,
+				);
+			for (const conversion of Object.values(conversions))
+				if (conversion !== undefined)
+					mismatch(
+						`the Drizzle column "${key}.${columnKey}" (${model}.${field}) has a codec that converts its values: Rolebook reads the stored value, so Better Auth and Rolebook would see different values; declare it as text, varchar, uuid or boolean, without a custom codec`,
+					);
+		}
 		fieldKeys[field] = columnKey;
-		columns[field] = casing.getColumnCasing(column);
+		columns[field] = dialect.casing?.getColumnCasing(column) ?? column.name;
 	}
 	return {
 		mapping: Object.freeze({ key, fieldKeys: Object.freeze(fieldKeys) }),
@@ -396,9 +492,13 @@ function mapModel<F extends string>(
  * Every relation name the schema declares: tables, their named indexes and keys, views, sequences,
  * and enum types, marked `kind: "type"` (PostgreSQL gives each table a row type of its name, so an
  * enum named like a table the migrations create makes that CREATE TABLE fail; an index of the
- * enum's name does not collide).
+ * enum's name does not collide). `drizzle1` says the database is drizzle-orm 1.0, whose Drizzle Kit
+ * names an unnamed primary key differently.
  */
-function relationsOf(schema: Readonly<Record<string, unknown>>): readonly DrizzleRelation[] {
+function relationsOf(
+	schema: Readonly<Record<string, unknown>>,
+	drizzle1: boolean,
+): readonly DrizzleRelation[] {
 	const relations: DrizzleRelation[] = [];
 	const add = (schemaName: string | undefined, name: string | undefined, kind?: "type") => {
 		if (typeof name === "string" && name.length > 0)
@@ -409,13 +509,14 @@ function relationsOf(schema: Readonly<Record<string, unknown>>): readonly Drizzl
 			);
 	};
 	for (const [key, value] of Object.entries(schema))
-		inspectEntry(key, value, () => addRelationsOf(value, add));
+		inspectEntry(key, value, () => addRelationsOf(value, drizzle1, add));
 	return Object.freeze(relations);
 }
 
 /** Add the relation names one schema entry declares (`relationsOf`). */
 function addRelationsOf(
 	value: unknown,
+	drizzle1: boolean,
 	add: (schemaName: string | undefined, name: string | undefined, kind?: "type") => void,
 ): void {
 	if (is(value, Table) && !is(value, PgTable))
@@ -424,9 +525,33 @@ function addRelationsOf(
 		const config = getTableConfig(value);
 		add(config.schema, config.name);
 		for (const index of config.indexes) add(config.schema, index.config.name);
-		for (const key of config.primaryKeys) add(config.schema, key.getName());
+		for (const key of config.primaryKeys) {
+			if (!drizzle1) {
+				add(config.schema, key.getName());
+				continue;
+			}
+			// Drizzle Kit 1.0 does not use `getName()`: it names an unnamed key `<table>_pkey`, and
+			// writes one of a single column inline, which leaves the name to PostgreSQL.
+			const unnamed =
+				key.columns.length === 1
+					? pgObjectName(config.name, undefined, "pkey")
+					: `${config.name}_pkey`;
+			add(config.schema, (key as { readonly name?: string }).name ?? unnamed);
+		}
 		for (const unique of config.uniqueConstraints) add(config.schema, unique.getName());
-		for (const column of config.columns) if (column.isUnique) add(config.schema, column.uniqueName);
+		for (const column of config.columns) {
+			if (!column.isUnique) continue;
+			if (column.uniqueName !== undefined) {
+				add(config.schema, column.uniqueName);
+				continue;
+			}
+			// drizzle-orm 1.0 leaves the key unnamed. PostgreSQL names it in a CREATE TABLE, Drizzle Kit
+			// in an ALTER TABLE; the two shorten a long name differently, so both count.
+			const generated = pgObjectName(config.name, column.name, "key");
+			const explicit = `${config.name}_${column.name}_key`;
+			add(config.schema, generated);
+			if (explicit !== generated) add(config.schema, explicit);
+		}
 	} else if (is(value, PgMaterializedView)) {
 		const config = getMaterializedViewConfig(value);
 		add(config.schema, config.name);
@@ -450,7 +575,7 @@ function addRelationsOf(
  * schema or malformed option (`INVALID_OPTIONS`); a schema without Better Auth's user or member
  * table or one of the columns Rolebook reads, a user or member entry that is an `alias()` or other
  * wrapper of a table rather than the base `pgTable()`, a `customType` with value mappers on such a
- * column, or a `drizzle()` schema holding another user or member table (`IDENTITY_SCHEMA_MISMATCH`).
+ * column, or a `drizzle()` schema or relations holding another user or member table (`IDENTITY_SCHEMA_MISMATCH`).
  */
 export function createDrizzlePostgresAuthBinding(
 	options: CreateDrizzlePostgresAuthBindingOptions,
@@ -460,7 +585,7 @@ export function createDrizzlePostgresAuthBinding(
 	// One read of every option.
 	const o = { ...options };
 	const db = o.db;
-	const casing = checkDatabase(db);
+	const dialect = checkDatabase(db);
 	const given = o.schema;
 	if (typeof given !== "object" || given === null)
 		refuse("INVALID_OPTIONS", "schema is required: the Drizzle schema object Better Auth uses");
@@ -478,24 +603,20 @@ export function createDrizzlePostgresAuthBinding(
 		refuse("INVALID_OPTIONS", "models must be an object");
 	const userRename = renameOf(models.user, "user");
 	const memberRename = renameOf(models.member, "member");
-	const user = mapModel(schema, casing, "user", USER_FIELDS, userRename, usePlural);
-	const member = mapModel(schema, casing, "member", MEMBER_FIELDS, memberRename, usePlural);
+	const user = mapModel(schema, dialect, "user", USER_FIELDS, userRename, usePlural);
+	const member = mapModel(schema, dialect, "member", MEMBER_FIELDS, memberRename, usePlural);
 	// With Better Auth's `advanced.database.joins` its adapter reads through `db.query`, which is keyed by
-	// the schema given to `drizzle()`: it tries the model name, then the plural key. Each of those
-	// keys present there must hold the very table this binding maps.
-	const fullSchema = (db as { readonly _?: { readonly fullSchema?: unknown } })._?.fullSchema;
-	if (typeof fullSchema === "object" && fullSchema !== null)
-		for (const [rename, mapped] of [
-			[userRename, user],
-			[memberRename, member],
-		] as const)
-			for (const candidate of new Set([rename.modelName, mapped.mapping.key]))
-				if (
-					Object.hasOwn(fullSchema, candidate) &&
-					(fullSchema as Record<string, unknown>)[candidate] !== schema[mapped.mapping.key]
-				)
+	// the schema or relations given to `drizzle()`: it tries the model name, then the plural key. Each of
+	// those keys present there must hold the very table this binding maps.
+	for (const [rename, mapped] of [
+		[userRename, user],
+		[memberRename, member],
+	] as const)
+		for (const candidate of new Set([rename.modelName, mapped.mapping.key]))
+			for (const table of queryTables(db, candidate))
+				if (table !== schema[mapped.mapping.key])
 					mismatch(
-						`the schema given to drizzle() holds another table under "${candidate}" than the binding's schema.${mapped.mapping.key}; Better Auth's joins (db.query) would read that table`,
+						`the schema or relations given to drizzle() hold another table under "${candidate}" than the binding's schema.${mapped.mapping.key}; Better Auth's joins (db.query) would read that table`,
 					);
 	// Compared as PostgreSQL stores the names (a lone surrogate is IDENTITY_SCHEMA_MISMATCH).
 	if (pgSchema(user.table.schema) !== pgSchema(member.table.schema))
@@ -522,7 +643,7 @@ export function createDrizzlePostgresAuthBinding(
 			`a Better Auth user or member table or column name is not a plain SQL identifier: ${(error as Error).message}`,
 		);
 	}
-	const relations = relationsOf(schema);
+	const relations = relationsOf(schema, dialect.codecs !== undefined);
 	const config = Object.freeze({
 		provider: "pg" as const,
 		schema: schema as Record<string, unknown>,

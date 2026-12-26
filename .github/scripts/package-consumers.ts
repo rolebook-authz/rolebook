@@ -688,6 +688,30 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 		absent: ["@rolebook/query-postgres", "@rolebook/guardrails", "@rolebook/teams", ...UI_PACKAGES],
 	},
 	{
+		label: "recipe-better-auth-drizzle",
+		trigger: "@rolebook/better-auth",
+		packages: [
+			"@rolebook/core",
+			"@rolebook/sharing",
+			"@rolebook/sharing-postgres",
+			"@rolebook/better-auth",
+		],
+		// `drizzle-orm/node-postgres` needs `pg`; Better Auth's own declarations need `bun:sqlite`.
+		externals: ["better-auth", "drizzle-orm", "pg", "bun-types"],
+		entries: [["@rolebook/better-auth", "./drizzle"]],
+		fixtures: [],
+		// Drizzle 1.0 is supported from rc.6, the first candidate that exports `PgDatabase`.
+		refused: { peer: "drizzle-orm", version: "1.0.0-rc.5" },
+		compilerOptions: { types: ["node", "bun-types"] },
+		absent: [
+			"@rolebook/sharing-sqlite",
+			"@rolebook/guardrails",
+			"@rolebook/teams",
+			"@libsql/client",
+			...UI_PACKAGES,
+		],
+	},
+	{
 		label: "recipe-query-postgres",
 		trigger: "@rolebook/query-postgres",
 		packages: ["@rolebook/core", "@rolebook/query-postgres"],

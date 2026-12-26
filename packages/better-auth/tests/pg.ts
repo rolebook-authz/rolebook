@@ -48,6 +48,7 @@ import {
 	resources,
 	SECRET,
 } from "./harness.js";
+import { querySchema } from "./orm/drizzle-release.js";
 import { pgSchema } from "./orm/drizzle-schema.js";
 import { type PrismaClientLike, PrismaPg, prismaClient } from "./prisma.js";
 import { spyExecutor, spyPool } from "./spy.js";
@@ -170,7 +171,7 @@ export async function pgSetup(options: PgSetupOptions = {}) {
 				options: `-c search_path=${schema}`,
 			});
 			const binding = createDrizzlePostgresAuthBinding({
-				db: drizzle({ client: dbPool, schema: pgSchema }),
+				db: drizzle({ client: dbPool, ...querySchema(pgSchema) }),
 				schema: pgSchema,
 			});
 			const recorded = spyPool(pool);

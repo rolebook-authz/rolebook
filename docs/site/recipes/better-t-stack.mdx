@@ -16,25 +16,21 @@ driver or Drizzle-version change for Core-only usage.
 
 <Callout title="Two generated-template details to know upfront">
   - **Drizzle 1.0, Hono 5 and optional peers:** `create-better-t-stack@3.49.7` installs `hono`
-    `^5.0.3` and `drizzle-orm` `1.0.0-rc.6`. `@rolebook/better-auth` declares optional peer
-    `drizzle-orm` `^0.45.2` (for `/drizzle` Sharing), which excludes that release candidate. This
-    recipe does not import that subpath and installs with `bun add`. If you use `npm install`, npm
-    stops with `ERESOLVE` on the unused `drizzle-orm` peer unless you pass `--legacy-peer-deps`. Hono
-    5 causes the same error only with `@rolebook/core` or `@rolebook/server` 1.2.0 or earlier; 1.3.0
-    and later accept it. The recipe passes `c.req.raw` directly to `getBinding()` and
+    `^5.0.3` and `drizzle-orm` `1.0.0-rc.6`. `@rolebook/better-auth` after 1.5.0 accepts that Drizzle
+    release for `/drizzle` Sharing. Version 1.5.0 and earlier declare the optional peer `drizzle-orm`
+    `^0.45.2`, so `npm install` stops with `ERESOLVE` there unless you pass `--legacy-peer-deps`, although
+    this recipe does not import that subpath; `bun add` installs either. Hono 5 causes the same error
+    only with `@rolebook/core` or `@rolebook/server` 1.2.0 or earlier; 1.3.0 and later accept it. The recipe passes `c.req.raw` directly to `getBinding()` and
     `authorizer.bind(input)`, so it does not need `/middleware/hono`.
   - **Core-only on Neon HTTP vs Sharing upgrade:** Better-T-Stack's Neon template uses
     `drizzle-orm/neon-http` (`@neondatabase/serverless`) and `drizzle-orm` `1.0.0-rc.6`, which works
     for Core-only usage without changing the driver (swap `sqliteTable` for `pgTable` in step 3).
     If you later adopt Rolebook Sharing on Neon with Drizzle
     ([Set up on PostgreSQL with Drizzle](/docs/better-auth#set-up-on-postgresql-with-drizzle) and
-    [Neon and managed PostgreSQL](/docs/sharing-postgres/managed-postgres)), you must both switch
-    `packages/db` from `neon-http` to `pg.Pool` (`drizzle-orm/node-postgres`) and move from Drizzle
-    `1.0.0-rc.6` to a supported `drizzle-orm` `^0.45.2` release (Rolebook does not claim Drizzle
-    `1.0` release candidates; downgrading also requires revisiting the generated `drizzle-kit`
-    `1.0.0-rc.6` dependency, the `@better-auth/drizzle-adapter/relations-v2` import, and the
-    `defineRelations` / `defineRelationsPart` helpers, which are Drizzle `1.0` APIs absent from
-    `0.45.x`). Alternatively, use Better Auth's built-in Kysely PostgreSQL setup
+    [Neon and managed PostgreSQL](/docs/sharing-postgres/managed-postgres)), switch
+    `packages/db` from `neon-http` to `pg.Pool` (`drizzle-orm/node-postgres`), because Sharing needs
+    interactive transactions. Keep Drizzle `1.0.0-rc.6` and the generated relations, and replace the
+    generated `drizzleAdapter(...)` with the binding's `database`. Alternatively, use Better Auth's built-in Kysely PostgreSQL setup
     at [Set up on PostgreSQL](/docs/better-auth#set-up-on-postgresql).
 </Callout>
 
@@ -52,8 +48,8 @@ cd apps/server
 bun add @rolebook/core @rolebook/better-auth
 ```
 
-(On npm with a flat manifest matching the generated versions, `npm install` fails with `ERESOLVE`
-on the unused optional `drizzle-orm` peer unless `--legacy-peer-deps` is passed. With
+(On npm, `@rolebook/better-auth` 1.5.0 or earlier fails with `ERESOLVE` on the unused optional
+`drizzle-orm` peer unless `--legacy-peer-deps` is passed. With
 `@rolebook/core` or `@rolebook/server` 1.2.0 or earlier, it fails on the `hono` peer too.)
 
 ## 2. Enable Better Auth's `organization()` plugin
@@ -508,8 +504,7 @@ enforcement:
 - With Drizzle on Neon or PostgreSQL, follow
   [Set up on PostgreSQL with Drizzle](/docs/better-auth#set-up-on-postgresql-with-drizzle) and
   [Neon and managed PostgreSQL](/docs/sharing-postgres/managed-postgres): switch `packages/db` from
-  `drizzle-orm/neon-http` to `pg.Pool` (`drizzle-orm/node-postgres`) **and** move from Drizzle
-  `1.0.0-rc.6` to `drizzle-orm` `^0.45.2` (updating the generated `drizzle-kit` `1.0.0-rc.6`,
-  `relations-v2` adapter import, and `defineRelations` / `defineRelationsPart` code as well).
+  `drizzle-orm/neon-http` to `pg.Pool` (`drizzle-orm/node-postgres`), and use the binding's `database`
+  in place of the generated `relations-v2` `drizzleAdapter(...)`. Drizzle stays on `1.0.0-rc.6`.
 - With Better Auth's built-in Kysely adapter on PostgreSQL, follow
   [Set up on PostgreSQL](/docs/better-auth#set-up-on-postgresql).
