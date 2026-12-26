@@ -557,15 +557,28 @@ function admitCandidates(
 }
 
 /**
- * Whether a `definePolicy` failure is one of the documented size limits, read from Core's stable
- * `PolicyError.code`. Anything else, including a non-`PolicyError`, is a rule failure.
+ * One canonical string per rule, sorted. Two rule lists give equal arrays when they hold the same
+ * rules the same number of times, in any order.
  */
+function unorderedRules(rules: readonly PolicyRule[]): readonly string[] {
+	return rules.map((rule) => canonicalValueJson(rule)).sort();
+}
+
+/** Whether two rule lists differ in more than the order of their rules. */
+export function ruleSetsDiffer(left: readonly PolicyRule[], right: readonly PolicyRule[]): boolean {
+	return JSON.stringify(unorderedRules(left)) !== JSON.stringify(unorderedRules(right));
+}
+
 /**
  * The permissions one custom role grants or withdraws between two views of it, for a preview. A
  * role that is not `available` on a side contributes nothing there. A permission named by an allow
- * on one side only is gained or lost; a permission newly named by a deny is lost (and one no longer
- * denied is gained); a permission whose rules changed in any other way (a condition, a field
- * limit) is reported lost, the direction in which access may narrow. Sorted, without duplicates.
+ * on one side only is gained or lost; a permission newly named by a deny is lost. A permission that
+ * had only denies and has no rule left is gained when the role is `available` on both sides: the
+ * restriction is gone, though another role must still allow it. When the role itself stops being
+ * available, that permission is lost, because a binding to an unavailable role fails closed. A
+ * permission whose rules changed in any other way (a condition, a field limit, an allow removed
+ * together with its deny) is reported lost, the direction in which access may narrow. Sorted,
+ * without duplicates.
  */
 export function customRolePermissionChanges(
 	before: CustomRoleView | undefined,
@@ -576,7 +589,7 @@ export function customRolePermissionChanges(
 		if (view?.status === "available")
 			for (const rule of view.effectiveRules) {
 				const rules = byPermission.get(rule.permission) ?? [];
-				rules.push(JSON.stringify(rule));
+				rules.push(canonicalValueJson(rule));
 				byPermission.set(rule.permission, rules);
 			}
 		const allows = new Set(
@@ -597,6 +610,7 @@ export function customRolePermissionChanges(
 	};
 	const was = side(before);
 	const will = side(after);
+	const availableThroughout = before?.status === "available" && after?.status === "available";
 	const gained = new Set<string>();
 	const lost = new Set<string>();
 	for (const permission of new Set([...was.byPermission.keys(), ...will.byPermission.keys()])) {
@@ -604,6 +618,14 @@ export function customRolePermissionChanges(
 		const allowedAfter = will.allows.has(permission) && !will.denies.has(permission);
 		if (!allowedBefore && allowedAfter) gained.add(permission);
 		else if (allowedBefore && !allowedAfter) lost.add(permission);
+		else if (
+			availableThroughout &&
+			!was.allows.has(permission) &&
+			was.denies.has(permission) &&
+			!will.allows.has(permission) &&
+			!will.denies.has(permission)
+		)
+			gained.add(permission);
 		else if (
 			JSON.stringify((was.byPermission.get(permission) ?? []).sort()) !==
 			JSON.stringify((will.byPermission.get(permission) ?? []).sort())
@@ -616,6 +638,10 @@ export function customRolePermissionChanges(
 	});
 }
 
+/**
+ * Whether a `definePolicy` failure is one of the documented size limits, read from Core's stable
+ * `PolicyError.code`. Anything else, including a non-`PolicyError`, is a rule failure.
+ */
 export function policyLimitFailure(error: unknown): boolean {
 	return error instanceof PolicyError && POLICY_LIMIT_CODES.has(error.code);
 }

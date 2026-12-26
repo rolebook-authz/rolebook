@@ -259,10 +259,21 @@ type CustomRoleSetPreviewResult = {
 
 What `customRoles.preview()` answers. It refuses an invalid set with the same codes as
 `customRoles.set()`, and otherwise lists each role whose status would change, and each role that
-stays available with changed rules. `permissions` is what the role's holders gain and lose: a role
-that becomes unavailable loses everything it granted, one that becomes available gains it, and a
-rule edit lists the permissions it adds and withdraws. It reads only that
-tenant's roles and writes nothing.
+stays available with changed rules. The rules can change because you edited them, or because you
+moved the role to a template that carries different deny rules. Moving a role to another template
+with the same effective rules, in any order, is not listed.
+
+`permissions` is what the role's holders gain and lose:
+
+- A role that becomes unavailable loses every permission its rules name, including one it only
+  denied. One that becomes available gains the permissions it allows.
+- A rule edit or a template change lists the permissions it adds and withdraws.
+- Removing the only deny rules for a permission the role never allowed lists that permission in
+  `gained`, as long as the role stays available. The restriction is gone, but that does not
+  guarantee access: another role must still allow the permission.
+- Removing an allow rule together with its deny rule lists the permission in `lost`.
+
+The preview reads only that tenant's roles and writes nothing.
 
 With `expectedGeneration`, a preview answers `GENERATION_CONFLICT` when the store's active generation
 is another one. With `expectedRevision`, it answers `REVISION_CONFLICT` when the tenant's stored

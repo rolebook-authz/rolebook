@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { definePolicy, type PolicyRule } from "@rolebook/core";
 import { createCursorSealers } from "../src/cursors.js";
 import {
 	AccessibleListingError,
@@ -512,6 +513,135 @@ describe("customRoles.preview and customRoles.usage", () => {
 					permissions: { gained: [], lost: ["project:comment", "project:read"] },
 				},
 			],
+		});
+	});
+
+	describe("with roles that carry denies", () => {
+		const read = { effect: "allow" as const, permission: "project:read" };
+		const denyExport = { effect: "deny" as const, permission: "project:export" };
+		const denyUpdate = { effect: "deny" as const, permission: "project:update" };
+
+		/** Four templates that all allow read and differ only in the denies they carry. */
+		async function templates() {
+			const base = contractPolicy("contract-v1");
+			const template = (...rules: PolicyRule[]) => ({ scope: "project", rules });
+			const lab = await createPolicyLab({
+				originalPolicyStore: true,
+				policy: definePolicy({
+					version: "templates",
+					resources: base.resources,
+					roles: {
+						...base.roles,
+						plain: template(read),
+						guarded: template(read, denyExport, denyUpdate),
+						reordered: template(denyUpdate, read, denyExport),
+						partly: template(read, denyUpdate),
+					},
+				} as never) as never,
+				memberRoles: {
+					plain: "plain",
+					guarded: "guarded",
+					reordered: "reordered",
+					partly: "partly",
+				},
+			});
+			const { set, preview } = lab.sharing.customRoles;
+			if (!set || !preview) throw new Error("set and preview are present");
+			return { lab, set, preview };
+		}
+
+		async function changesFrom(
+			from: { readonly template: string; readonly rules: readonly PolicyRule[] },
+			to: { readonly template: string; readonly rules: readonly PolicyRule[] } | undefined,
+		) {
+			const { lab, set, preview } = await templates();
+			expect(
+				await set({
+					tenantId,
+					roles: [{ ...reader, ...from }],
+					expectedRevision: "0",
+					actor: owner,
+				}),
+			).toMatchObject({ ok: true, revision: "1" });
+			const roles = to ? [{ ...reader, ...to }] : [];
+			const result = await preview({ tenantId, roles });
+			if (!result.ok) throw new Error(result.code);
+			// The preview wrote nothing.
+			expect(await lab.inner.readTenantRolesRevision({ tenantId })).toBe("1");
+			return { changes: result.changes, lab, set, roles };
+		}
+
+		test("a template that adds a deny under the same operator rules is a change", async () => {
+			const { changes, lab, set, roles } = await changesFrom(
+				{ template: "partly", rules: [read] },
+				{ template: "guarded", rules: [read] },
+			);
+			expect(changes).toEqual([
+				{
+					resourceType: "project",
+					name: "custom:reader",
+					before: "available",
+					after: "available",
+					permissions: { gained: [], lost: ["project:export"] },
+				},
+			]);
+			// Applying the same set installs the deny the preview reported.
+			expect(await set({ tenantId, roles, expectedRevision: "1", actor: owner })).toMatchObject({
+				ok: true,
+				code: "SET",
+			});
+			const listed = await lab.sharing.customRoles.list({ tenantId });
+			expect(listed.ok && listed.roles[0]?.effectiveRules).toContainEqual(denyExport);
+		});
+
+		test("a template that drops a deny under the same operator rules is a change", async () => {
+			const { changes } = await changesFrom(
+				{ template: "guarded", rules: [read] },
+				{ template: "partly", rules: [read] },
+			);
+			expect(changes).toMatchObject([
+				{ after: "available", permissions: { gained: ["project:export"], lost: [] } },
+			]);
+		});
+
+		test("a template with the same effective rules in another order is not a change", async () => {
+			const { changes } = await changesFrom(
+				{ template: "guarded", rules: [read] },
+				{ template: "reordered", rules: [read] },
+			);
+			expect(changes).toEqual([]);
+		});
+
+		test("removing a deny the role never allowed is gained, and adding it is lost", async () => {
+			const denied = { template: "plain", rules: [read, denyExport] };
+			const open = { template: "plain", rules: [read] };
+			expect((await changesFrom(denied, open)).changes).toMatchObject([
+				{ permissions: { gained: ["project:export"], lost: [] } },
+			]);
+			expect((await changesFrom(open, denied)).changes).toMatchObject([
+				{ permissions: { gained: [], lost: ["project:export"] } },
+			]);
+		});
+
+		test("removing an allow together with its deny is lost", async () => {
+			const { changes } = await changesFrom(
+				{ template: "plain", rules: [read, { ...read, effect: "deny" }, denyExport] },
+				{ template: "plain", rules: [denyExport] },
+			);
+			expect(changes).toMatchObject([{ permissions: { gained: [], lost: ["project:read"] } }]);
+		});
+
+		test("retiring a role never reports a permission it only denied as gained", async () => {
+			const { changes } = await changesFrom(
+				{ template: "plain", rules: [read, denyExport] },
+				undefined,
+			);
+			expect(changes).toMatchObject([
+				{
+					after: "retired",
+					permissions: { gained: [], lost: ["project:export", "project:read"] },
+				},
+			]);
 		});
 	});
 

@@ -3,6 +3,7 @@ import { definePolicy, PolicyError, type PolicyRule, trustedResource } from "@ro
 import {
 	classifyCustomRoles,
 	customRoleDerivedName,
+	customRolePermissionChanges,
 	policyLimitFailure,
 } from "../src/custom-roles.js";
 import { permissionsAboveTemplate, templateDerivedRules } from "../src/delegation.js";
@@ -254,6 +255,47 @@ describe("custom roles", () => {
 			classified.views.find((role) => role.name === "custom:exporter")?.permissionsAboveTemplate,
 		).toEqual(["project:export"]);
 		expect(classified.available.map((role) => role.name)).toEqual([]);
+	});
+
+	test("a permission a role only denied is gained by an edit, never by losing the role", () => {
+		const denied = [allow("project:read"), { effect: "deny", permission: "project:export" }];
+		const view = (rules: readonly unknown[], template = "viewer", deletedAt?: Date) =>
+			classifyCustomRoles(
+				contractPolicy("contract-v1"),
+				catalog,
+				{
+					revision: "1",
+					roles: [stored("custom:reader", template, JSON.stringify(rules), deletedAt)],
+				},
+				"1:test",
+			).views[0];
+		const before = view(denied);
+		expect(before?.status).toBe("available");
+		expect(customRolePermissionChanges(before, view([allow("project:read")]))).toEqual({
+			gained: ["project:export"],
+			lost: [],
+		});
+		const unavailable = [
+			["retired", view(denied, "viewer", new Date(0))],
+			["template_missing", view(denied, "ghost")],
+			["exceeds_template", view([allow("project:update")])],
+			[undefined, undefined],
+		] as const;
+		for (const [status, after] of unavailable) {
+			expect(after?.status).toBe(status as never);
+			expect(customRolePermissionChanges(before, after)).toEqual({
+				gained: [],
+				lost: ["project:export", "project:read"],
+			});
+		}
+		// One of two denies left, or a changed condition, still restricts: not a gain.
+		const conditional = { effect: "deny", permission: "project:export", where: draftWhere };
+		expect(
+			customRolePermissionChanges(
+				view([...denied, conditional]),
+				view([allow("project:read"), conditional]),
+			),
+		).toEqual({ gained: [], lost: ["project:export"] });
 	});
 
 	test("an addition that breaks policy limits is marked invalid without dropping the others", () => {
