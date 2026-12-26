@@ -27,7 +27,10 @@ import {
 	malformedLengths,
 	malformedResults,
 	readableOnce,
+	unawaitableAnswers,
+	unhandledRejections,
 	unreadableHex,
+	unrulyThenables,
 } from "../../sharing-testkit/runner/audit-reader-rejections.js";
 import {
 	type AuditContractRow,
@@ -1246,6 +1249,61 @@ describe("the audit reader on PostgreSQL", () => {
 		expectRefusal(await read(empty, "encoding", fail), false);
 		expectRefusal(await read(empty, "stored", fail), false);
 		expectRefusal(await read({ ...empty, encoding: "EUC_JP" }, "stored", fail), false);
+	});
+
+	test("a column that cannot be read after the encoding refuses the page without the mark", async () => {
+		for (const column of ["occurredAt", ...TEXT_COLUMNS]) {
+			const broken = Object.defineProperty(answer({}), column, {
+				get() {
+					throw new Error("sentinel");
+				},
+			});
+			for (const rows of [[broken], [answer({}), broken]])
+				expectRefusal(
+					await answering(...rows)
+						.read(request())
+						.catch((error: unknown) => error),
+					false,
+				);
+		}
+	});
+
+	test("an answer that cannot be awaited is refused without the mark", async () => {
+		const empty = { encoding: "UTF8", stored: null, occurredAt: null };
+		for (const row of [empty, { ...empty, encoding: "EUC_JP" }, answer({})])
+			for (const [name, unawaitable] of unawaitableAnswers({ rows: [row], rowCount: 1 })) {
+				const caught = await readerOver((() => unawaitable) as never)
+					.read(request())
+					.catch((error: unknown) => error);
+				expect([name, caught instanceof Error]).toEqual([name, true]);
+				expectRefusal(caught, false);
+			}
+	});
+
+	test("a plain result and a thenable are awaited as before", async () => {
+		const result = { rows: [answer({})], rowCount: 1 };
+		const { promise, resolve } = Promise.withResolvers<typeof result>();
+		resolve(result);
+		// oxlint-disable-next-line unicorn/no-thenable -- a query object of a driver is one.
+		for (const given of [result, promise, { then: promise.then.bind(promise) }])
+			expect((await readerOver((() => given) as never).read(request())).rows).toHaveLength(1);
+	});
+
+	test("a thenable that settles twice or throws gives its first settlement", async () => {
+		const unruly = unrulyThenables({ rows: [answer({})], rowCount: 1 });
+		const unhandled = await unhandledRejections(async () => {
+			for (const { name, answer: given, error } of unruly) {
+				const read = await readerOver((() => given) as never)
+					.read(request())
+					.then(
+						({ rows }) => ({ rows: rows.length }),
+						(caught: unknown) => ({ unchanged: caught === error }),
+					);
+				expect([name, read]).toEqual([name, error ? { unchanged: true } : { rows: 1 }]);
+			}
+		});
+		expect(unhandled).toEqual([]);
+		for (const { name, ignored } of unruly) expect([name, ignored()]).toEqual([name, 0]);
 	});
 
 	/** What a read gives for exactly this result: a copy of its rows would hide what is wrong. */

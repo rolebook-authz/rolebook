@@ -619,15 +619,17 @@ export async function auditList(
 
 		/** One reader call. Only a lost race is tried again: any other attempt may still be running. */
 		const readPage = async (need: Need, room: number): Promise<AuditPage> => {
-			const wanted = Object.freeze({
+			// Assigned by name: a spread hides a field that Sharing renamed from the type check.
+			const wanted: { -readonly [K in keyof AuditReadRequest]: AuditReadRequest[K] } = {
 				tenantId,
 				resourceType,
 				range: Object.freeze({ from, to }),
 				order,
-				...(resourceId === undefined ? {} : { resourceId }),
-				...(position === undefined ? {} : { after: position }),
 				limit: room,
-			} satisfies AuditReadRequest);
+			};
+			if (resourceId !== undefined) wanted.resourceId = resourceId;
+			if (position !== undefined) wanted.after = position;
+			Object.freeze(wanted);
 			for (let attempt = 1; ; attempt++) {
 				const outcome = await time.call("read", need, () => reader.read(wanted));
 				if ("value" in outcome) return outcome.value;
