@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { mutationTransactionPort } from "@rolebook/sharing/internal/transaction-runtime";
 import { authenticate } from "../src/membership-reconciliation-intent.js";
 import { discover } from "../src/membership-reconciliation-inventory.js";
@@ -10,7 +10,9 @@ import {
 } from "../src/membership-reconciliation-journal.js";
 import { session } from "../src/membership-reconciliation-layout.js";
 import { fixture, type Fixture } from "./membership-reconciliation-fixtures.js";
-import { SETUP_CAPS } from "./pg-setup.js";
+import { dropScratchTemplates, SETUP_CAPS } from "./pg-setup.js";
+
+afterAll(dropScratchTemplates, 60_000);
 
 type Facts = Readonly<{
 	fingerprint: string;

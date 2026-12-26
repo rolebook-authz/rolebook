@@ -19,6 +19,9 @@ const budget = (ms: number) => {
 	const end = performance.now() + ms;
 	return { remainingMs: () => end - performance.now() };
 };
+// The limit must fall inside a statement. Between two, the driver has no query to give the server's
+// 25P04 to, and the next statement fails without a code. So the limits below end 100 ms into one.
+const SHORT_STATEMENT = "SELECT pg_sleep(0.2)";
 /** A budget whose client-side clock stops at `hold()`: after it, only the server can end the work. */
 const serverOnlyBudget = (ms: number) => {
 	const running = budget(ms);
@@ -107,7 +110,7 @@ suite("bounded mutation transactions on a real PostgreSQL server", () => {
 		if (!provenServerVersion(version)) return;
 		const started = performance.now();
 		let statements = 0;
-		const deadline = serverOnlyBudget(400);
+		const deadline = serverOnlyBudget(700);
 		const error = await (
 			openPgBoundedMutationTransaction(executor, deadline, async (tx) => {
 				deadline.hold();
@@ -115,7 +118,7 @@ suite("bounded mutation transactions on a real PostgreSQL server", () => {
 				// Each sleep is well inside statement_timeout; only the transaction bound can end it.
 				for (;;) {
 					statements += 1;
-					await tx.query("SELECT pg_sleep(0.05)");
+					await tx.query(SHORT_STATEMENT);
 				}
 			}) as Promise<never>
 		).catch((caught: unknown) => caught);
@@ -150,11 +153,11 @@ suite("bounded mutation transactions on a real PostgreSQL server", () => {
 			await openPgBoundedMutationTransaction(executor, budget(5_000), async () => {});
 			expect(await sessionTimeout()).toBe("1min");
 			const started = performance.now();
-			const deadline = serverOnlyBudget(400);
+			const deadline = serverOnlyBudget(700);
 			const error = await (
 				openPgBoundedMutationTransaction(executor, deadline, async (tx) => {
 					deadline.hold();
-					while (performance.now() - started < 3_000) await tx.query("SELECT pg_sleep(0.05)");
+					while (performance.now() - started < 3_000) await tx.query(SHORT_STATEMENT);
 				}) as Promise<void>
 			).catch((caught: unknown) => caught);
 			expect((error as { code?: string }).code).toBe("25P04");
@@ -286,9 +289,7 @@ suite("bounded mutation transactions behind a transaction-mode pooler", () => {
 				const { pool, outside } = transactionModePool(backends);
 				for (let i = 0; i < backends.length + 1; i++) await open(pool, 5_000, "SELECT 1");
 				for (const backend of backends) expect(await timeoutOf(backend)).toBe("0");
-				const error = await open(pool, 300, "SELECT pg_sleep(0.05)")?.catch(
-					(caught: unknown) => caught,
-				);
+				const error = await open(pool, 500, SHORT_STATEMENT)?.catch((caught: unknown) => caught);
 				expect((error as { code?: string }).code).toBe("25P04");
 				// Only the transaction's own connection ended; the others carry no setting of ours.
 				const left = await Promise.all(

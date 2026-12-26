@@ -1,4 +1,4 @@
-import { expect, test, setDefaultTimeout } from "bun:test";
+import { afterAll, expect, test, setDefaultTimeout } from "bun:test";
 import { lifecycleSchema } from "../src/membership-lifecycle-schema.js";
 import { createMembershipAdmitter } from "../src/membership-reconciliation.js";
 import { createSharingBindingRuntime } from "../src/membership-runtime.js";
@@ -9,7 +9,9 @@ import {
 	type RolebookLifecycleApproval,
 } from "../src/tenancy-lifecycle.js";
 import { fixture, type Fixture } from "./membership-reconciliation-fixtures.js";
-import { SETUP_CAPS } from "./pg-setup.js";
+import { dropScratchTemplates, SETUP_CAPS } from "./pg-setup.js";
+
+afterAll(dropScratchTemplates, 60_000);
 
 setDefaultTimeout(60000);
 const request = { tenantId: "t", subjectId: "alice", operationId: "one" };

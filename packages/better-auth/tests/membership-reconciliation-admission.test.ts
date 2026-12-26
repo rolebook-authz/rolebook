@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { mutationTransactionPort } from "@rolebook/sharing/internal/transaction-runtime";
 import { FIRST_ADMISSION_GENERATION } from "../src/membership-reconciliation-admission.js";
 import {
@@ -15,7 +15,9 @@ import {
 } from "../src/membership-reconciliation.js";
 import { createSharingBindingRuntime } from "../src/membership-runtime.js";
 import { fixture } from "./membership-reconciliation-fixtures.js";
-import { SETUP_CAPS } from "./pg-setup.js";
+import { dropScratchTemplates, SETUP_CAPS } from "./pg-setup.js";
+
+afterAll(dropScratchTemplates, 60_000);
 
 type Options = NonNullable<Parameters<typeof fixture>[1]>;
 

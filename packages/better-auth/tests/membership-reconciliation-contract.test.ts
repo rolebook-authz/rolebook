@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -12,7 +12,9 @@ import { barrier } from "../src/membership-reconciliation-plan.js";
 import { createMembershipReconciler } from "../src/membership-reconciliation.js";
 import { resolveTables } from "../src/tables.js";
 import { fixture } from "./membership-reconciliation-fixtures.js";
-import { SETUP_CAPS } from "./pg-setup.js";
+import { dropScratchTemplates, SETUP_CAPS } from "./pg-setup.js";
+
+afterAll(dropScratchTemplates, 60_000);
 
 const surface = {
 	"": ["createMembershipAdmitter", "createMembershipReconciler", "enrollmentWitness"],

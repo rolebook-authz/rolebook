@@ -1,6 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { link } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createExclusive } from "../src/commands/init.js";
 import { resolveServerConfig } from "../src/config.js";
@@ -10,6 +19,15 @@ import { BASE_URL, confirmed, env, isCommandUrl, OWNER_TOKEN, run, testServer } 
 import { POLICY, project } from "./temp.js";
 
 const DATA = JSON.stringify(POLICY);
+const caseInsensitive = (() => {
+	const probe = mkdtempSync(join(tmpdir(), "rolebook-cli-case-"));
+	try {
+		writeFileSync(join(probe, "Probe"), "");
+		return existsSync(join(probe, "probe"));
+	} finally {
+		rmSync(probe, { recursive: true, force: true });
+	}
+})();
 
 describe("policy modules", () => {
 	test("a .env file beside the module is not loaded into it, and the token is not passed", async () => {
@@ -419,10 +437,6 @@ describe("init writes", () => {
 		expect(readFileSync(join(dir, ".policy.ts.fixed.tmp"), "utf8")).toBe("not ours");
 	});
 
-	const caseInsensitive = (() => {
-		const dir = project({ Probe: "" });
-		return existsSync(join(dir, "probe"));
-	})();
 	// Runs only on a case-insensitive file system, such as the macOS default; Linux CI skips it.
 	test.skipIf(!caseInsensitive)(
 		"a Src directory on a case-insensitive file system (macOS) is used, not refused",
