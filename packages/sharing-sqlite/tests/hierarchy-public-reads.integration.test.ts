@@ -1173,7 +1173,10 @@ VALUES (?, 'f0', 'team', 'g63', 'viewer', 0, 'user', 'owner')`,
 						expect(await as("grouped")).toMatchObject({ allowed: true });
 					}
 					// An ineligible actor has no principals, so nothing is looked up.
-					admin.run("UPDATE identity_projection SET eligible = 0, revision = 2 WHERE id = 'solo'");
+					admin.run(
+						"UPDATE identity_projection SET eligible = 0, revision = 2 WHERE tenant_id = ? AND id = 'solo'",
+						[TENANT],
+					);
 					selects = 0;
 					expect(
 						await adapter.readAccessBatch({

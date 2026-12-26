@@ -615,6 +615,14 @@ function counter(value: unknown): string | undefined {
 	return result !== undefined && COUNTER.test(result) ? result : undefined;
 }
 
+/** Whether a canonical unsigned decimal fits a signed 64-bit integer; equal lengths compare as text. */
+function withinCounterLimit(value: string): boolean {
+	return (
+		value.length < COUNTER_LIMIT.length ||
+		(value.length === COUNTER_LIMIT.length && value <= COUNTER_LIMIT)
+	);
+}
+
 function decodeAdmission(row: SqlRow): HierarchyAdmissionRow | "malformed" {
 	const state = text(row.state);
 	const resumes = row.resumes_state === null ? null : text(row.resumes_state);
@@ -1935,7 +1943,12 @@ WHERE tenant_id = ? AND (subject_type, subject_id) IN (SELECT json_extract(value
 				if (typeof type !== "string" || typeof id !== "string" || !type || !id)
 					throw new HierarchyUnavailableError("corrupt");
 				const key = JSON.stringify([type, id]);
-				if (generation === undefined || !wanted.has(key) || found.has(key))
+				if (
+					generation === undefined ||
+					!withinCounterLimit(generation) ||
+					!wanted.has(key) ||
+					found.has(key)
+				)
 					throw new HierarchyUnavailableError("corrupt");
 				found.set(key, generation);
 			}

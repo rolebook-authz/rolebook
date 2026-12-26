@@ -165,6 +165,12 @@ describe("principal generations on SQLite", () => {
 		["a generation with a leading zero", [{ ...good, generation: "05" }]],
 		["a fractional generation", [{ ...good, generation: 1.5 }]],
 		["an empty generation", [{ ...good, generation: "" }]],
+		// The stored maximum, 9223372036854775807, is read successfully above.
+		[
+			"a generation one above the signed 64-bit maximum",
+			[{ ...good, generation: "9223372036854775808" }],
+		],
+		["a 20-digit generation", [{ ...good, generation: "10000000000000000000" }]],
 	])("%s is corrupt", async (_name, rows) => {
 		const { session } = recording(() => rows);
 		const error = await session
@@ -187,9 +193,10 @@ describe("principal generations on SQLite", () => {
 		).rows.map((row) => String(row.detail));
 		const access = plan.filter((detail) => detail.includes(tables.principalGeneration));
 		expect(access).toHaveLength(1);
-		// SQLite versions differ in whether the schema name is printed.
-		expect(access[0]?.replace("main.", "")).toBe(
-			`SEARCH ${tables.principalGeneration} USING INDEX sqlite_autoindex_${tables.principalGeneration}_1 (tenant_id=? AND subject_type=? AND subject_id=?)`,
-		);
+		// The plan text can change between SQLite releases: check only the access and its columns.
+		expect(access[0]).toMatch(/^SEARCH\b.*\bUSING\b.*\bINDEX\b/);
+		expect(access[0]).not.toMatch(/\bSCAN\b/);
+		for (const column of ["tenant_id", "subject_type", "subject_id"])
+			expect(access[0]).toMatch(new RegExp(`\\b${column}\\s*=`));
 	});
 });
