@@ -1010,6 +1010,12 @@ object from the `state` function.
 function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleConnector;
 ```
 
+Each option is read once, by name, when the connector is created, so an option may also be inherited or
+not enumerable. The connector keeps its own copy of `schema` and `connector` and of the properties of
+`audit`: changing those objects later has no effect. Create a new connector to change them. The
+services you pass, such as `sharing`, `state`, `directory` and `audit.outbox`, are not copied: the
+connector calls the methods of the objects you gave it.
+
 ### `ConsoleConnector`
 
 `maxConcurrentMutations` is a diagnostic: the highest number of state-changing commands that ran at
@@ -1030,7 +1036,7 @@ interface ConsoleConnector {
 Starts the connector from `ROLEBOOK_CONSOLE_URL`, `ROLEBOOK_ENVIRONMENT_ID`, `ROLEBOOK_SERVICE_KEY`
 and `ROLEBOOK_SIGNING_KEYS`. With none set it returns `undefined` and builds nothing; with some set,
 or any malformed, it throws naming the variables, never their values. An unreachable console does not
-fail startup.
+fail startup. Every other option is read as [`createConsoleConnector`](#createconsoleconnector) reads it.
 
 ```ts api="@rolebook/console-connector"
 function startConsoleConnector(options: StartConsoleConnectorOptions): ConsoleConnector | undefined;

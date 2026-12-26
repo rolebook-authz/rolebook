@@ -131,6 +131,30 @@ export function malformedResults(row: object): readonly (readonly [name: string,
 }
 
 /**
+ * What a broken executor could answer a query with, so that waiting for it reads a `then` that throws:
+ * the result itself without a promise, or a thenable fulfilled with it. A native promise is not here:
+ * it rejects with what `then` threw, which nobody can tell from a rejection of the driver.
+ */
+export function unawaitableAnswers(
+	result: object,
+): readonly (readonly [name: string, answer: unknown])[] {
+	const hostile = new Proxy(result, {
+		get(own, key) {
+			if (key === "then") throw new Error("sentinel");
+			return Reflect.get(own, key);
+		},
+	});
+	return [
+		["a result whose then throws", hostile],
+		[
+			"a thenable fulfilled with it",
+			// oxlint-disable-next-line unicorn/no-thenable -- a query object of a driver is one.
+			{ then: (fulfill: (value: unknown) => void) => fulfill(hostile) },
+		],
+	];
+}
+
+/**
  * `rows` with each length that no array has. An array proxy may report any of them and still pass
  * `Array.isArray`, and `<` or `==` would turn most of them into 1 or 2. `reads` lists what was read
  * of the array, and `coerced()` counts how often a length was turned into a primitive.

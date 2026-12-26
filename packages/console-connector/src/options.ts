@@ -52,7 +52,11 @@ export interface ConsoleDirectory {
 	): Promise<CommandResult<"directory.listResources">>;
 }
 
-/** Audit copies, read from the application's existing transactional outbox. */
+/**
+ * Audit copies, read from the application's existing transactional outbox. Each property is read once,
+ * when the connector is created; changing this object later has no effect. `outbox` itself is not
+ * copied: its methods are called on the object given here.
+ */
 export interface ConsoleAuditOptions {
 	/**
 	 * The protected-write outbox port (`createSqliteProtectedWriteOutbox` or
@@ -181,7 +185,7 @@ export interface ConsoleConnectorOptions {
 	readonly consolePrincipal: ResourceRef;
 	/** Whether the console may act in a tenant. Anything other than `true` refuses the command. */
 	readonly isTenantEnabled: (tenantId: string) => boolean | Promise<boolean>;
-	/** The application schema advertised in `hello`. */
+	/** The application schema advertised in `hello`. Checked and copied when the connector is created. */
 	readonly schema: AppSchema;
 	readonly state: ConnectorStateStore;
 	readonly directory?: ConsoleDirectory;
@@ -243,6 +247,7 @@ export interface ConsoleConnectorOptions {
 		| Promise<readonly ConsolePreviewSample[]>;
 	/** Answer `delegation.listGrants`; without it that command is unsupported. */
 	readonly delegatedGrants?: ConsoleDelegatedGrants;
+	/** What `hello` reports as the connector. Copied when the connector is created. */
 	readonly connector?: { readonly name: string; readonly version: string };
 	readonly instanceId?: string;
 	readonly clock?: () => Date;
@@ -396,7 +401,7 @@ function resolveAuditRead(
 }
 
 /** Every option by name; the type refuses a list that misses one or has another. */
-const OPTION_NAMES = Object.keys({
+export const OPTION_NAMES = Object.keys({
 	url: true,
 	environmentId: true,
 	serviceKey: true,
@@ -429,24 +434,68 @@ const OPTION_NAMES = Object.keys({
 } satisfies Record<keyof ConsoleConnectorOptions, true>) as (keyof ConsoleConnectorOptions)[];
 
 /**
- * Read every option exactly once. A getter could answer each read differently, so the values that
+ * Read each named option exactly once. A getter could answer each read differently, so the values that
  * are checked must be the values that are used. By name, not by spreading, so that a getter on a
  * prototype or one that is not enumerable is read like any other.
  */
-function readOptions(input: ConsoleConnectorOptions): ConsoleConnectorOptions {
+export function readOptions<K extends keyof ConsoleConnectorOptions>(
+	input: Pick<ConsoleConnectorOptions, K>,
+	names: readonly K[],
+): Pick<ConsoleConnectorOptions, K> {
 	const values: Record<string, unknown> = {};
-	for (const name of OPTION_NAMES) {
+	for (const name of names) {
 		const value = input[name];
 		if (value !== undefined) values[name] = value;
 	}
-	return values as unknown as ConsoleConnectorOptions;
+	return values as unknown as Pick<ConsoleConnectorOptions, K>;
+}
+
+/**
+ * One read of each `audit` property, so that what is checked is what runs. `toEvent` keeps the
+ * caller's object as its receiver. The outbox stays the caller's own: it is a service, not a value.
+ */
+function readAudit(audit: ConsoleAuditOptions | undefined): ConsoleAuditOptions | undefined {
+	if (audit === undefined) return undefined;
+	const invalid = () => new TypeError("Invalid audit options");
+	if (!audit) throw invalid();
+	const { outbox, toEvent, batchSize, leaseMs, pollMs } = audit;
+	const port = outbox as unknown as Record<string, unknown> | undefined;
+	if (
+		typeof toEvent !== "function" ||
+		!port ||
+		!["claim", "acknowledge", "retry", "quarantine"].every(
+			(name) => typeof port[name] === "function",
+		)
+	)
+		throw invalid();
+	return Object.freeze({
+		outbox,
+		toEvent: (event: OutboxDeliveryEvent) => Reflect.apply(toEvent, audit, [event]),
+		...(batchSize === undefined ? {} : { batchSize }),
+		...(leaseMs === undefined ? {} : { leaseMs }),
+		...(pollMs === undefined ? {} : { pollMs }),
+	});
+}
+
+/** One read of the name and the version that `hello` reports. */
+function readConnector(
+	connector: ConsoleConnectorOptions["connector"],
+): ResolvedOptions["connector"] {
+	const { name, version } = connector ?? {
+		name: "@rolebook/console-connector",
+		version: "1.0.0",
+	};
+	return Object.freeze({ name, version });
 }
 
 /** Every option is checked once, before any connection; a malformed value throws. */
 export function resolveOptions(input: ConsoleConnectorOptions): ResolvedOptions {
 	if (!input || typeof input !== "object") throw new TypeError("Invalid connector options");
 	// `input` is not used below this line.
-	const { auditRead, consolePrincipal, isTenantEnabled, sharing, ...options } = readOptions(input);
+	const { auditRead, consolePrincipal, isTenantEnabled, sharing, ...options } = readOptions(
+		input,
+		OPTION_NAMES,
+	);
 	if (!validConsoleUrl(options.url)) throw new TypeError("Invalid console URL");
 	if (typeof options.environmentId !== "string" || !ID.test(options.environmentId))
 		throw new TypeError("Invalid environment ID");
@@ -475,7 +524,9 @@ export function resolveOptions(input: ConsoleConnectorOptions): ResolvedOptions 
 		throw new TypeError("Invalid console principal");
 	const principal: ResourceRef = Object.freeze({ type, id });
 	if (typeof isTenantEnabled !== "function") throw new TypeError("Invalid tenant gate");
-	if (!AppSchema.safeParse(options.schema).success) throw new TypeError("Invalid app schema");
+	// Zod answers with its own copy: what was checked is what every `hello` sends.
+	const schema = AppSchema.safeParse(options.schema);
+	if (!schema.success) throw new TypeError("Invalid app schema");
 	const state = options.state;
 	if (!state || typeof state.admitCommand !== "function") throw new TypeError("Invalid state");
 	// A store of another environment would answer from that environment's receipts and policy.
@@ -512,18 +563,7 @@ export function resolveOptions(input: ConsoleConnectorOptions): ResolvedOptions 
 		typeof options.enableDecisionEvents !== "boolean"
 	)
 		throw new TypeError("Invalid enableDecisionEvents");
-	const audit = options.audit;
-	const port = audit?.outbox as unknown as Record<string, unknown> | undefined;
-	if (
-		audit !== undefined &&
-		(!audit ||
-			typeof audit.toEvent !== "function" ||
-			!port ||
-			!["claim", "acknowledge", "retry", "quarantine"].every(
-				(name) => typeof port[name] === "function",
-			))
-	)
-		throw new TypeError("Invalid audit options");
+	const audit = readAudit(options.audit);
 	const auditReadSettings = resolveAuditRead(auditRead, { isTenantEnabled, sharing, principal });
 	const instanceId = options.instanceId ?? `rbc_${crypto.randomUUID().replaceAll("-", "")}`;
 	if (typeof instanceId !== "string" || !ID.test(instanceId))
@@ -559,6 +599,7 @@ export function resolveOptions(input: ConsoleConnectorOptions): ResolvedOptions 
 	return {
 		...options,
 		sharing,
+		schema: schema.data,
 		consolePrincipal: principal,
 		state: boundedState,
 		// Set from the store itself, never taken from the options object.
@@ -570,7 +611,7 @@ export function resolveOptions(input: ConsoleConnectorOptions): ResolvedOptions 
 		clock: options.clock ?? (() => new Date()),
 		random: options.random ?? Math.random,
 		instanceId,
-		connector: options.connector ?? { name: "@rolebook/console-connector", version: "1.0.0" },
+		connector: readConnector(options.connector),
 		WebSocket: Socket,
 		idleTimeoutMs: integer(
 			options.idleTimeoutMs,
@@ -589,6 +630,7 @@ export function resolveOptions(input: ConsoleConnectorOptions): ResolvedOptions 
 		),
 		...(audit
 			? {
+					audit,
 					auditSettings: {
 						batchSize: integer(audit.batchSize, 32, 1, 32, "audit batch size"),
 						leaseMs: integer(audit.leaseMs, 60_000, 1_000, 300_000, "audit lease"),

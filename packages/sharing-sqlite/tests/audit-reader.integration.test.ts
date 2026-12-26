@@ -23,6 +23,7 @@ import {
 	malformedLengths,
 	malformedResults,
 	readableOnce,
+	unawaitableAnswers,
 	unreadableHex,
 } from "../../sharing-testkit/runner/audit-reader-rejections.js";
 import {
@@ -210,6 +211,21 @@ function readerThrough(
 	});
 	return sharingAuditReader(adapter) as SharingAuditReader;
 }
+
+/** The columns that the reader selects as hex. */
+const TEXT_COLUMNS = [
+	"tenantId",
+	"resourceId",
+	"eventId",
+	"actorType",
+	"actorId",
+	"action",
+	"subjectType",
+	"subjectId",
+	"invitationId",
+	"fromTenantId",
+	"toTenantId",
+];
 
 /** The refusal, marked as an unsupported store only when the database said that it is UTF-16. */
 function expectRefusal(caught: unknown, marked = true): void {
@@ -606,18 +622,91 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 		});
 	});
 
-	test("a value that is not whole hex of UTF-8 text fails the page", async () => {
-		const { occurredAt, ...row } = auditContractRow({
-			invitationId: "invitation",
-			fromTenantId: "tenant_a",
-			toTenantId: "tenant_a",
-		});
-		const stored = Object.fromEntries(
-			Object.entries(row).map(([name, value]) => [
+	/** The columns the audit query answers with for one row; text is hex. */
+	const { occurredAt, ...contractRow } = auditContractRow({
+		invitationId: "invitation",
+		fromTenantId: "tenant_a",
+		toTenantId: "tenant_a",
+	});
+	const stored = Object.fromEntries(
+		Object.entries(contractRow).map(([name, value]) => [
+			name,
+			Buffer.from(String(value)).toString("hex").toUpperCase(),
+		]),
+	);
+	const auditRow = () => ({ ...stored, occurredAt: Date.parse(occurredAt) });
+	/** What a read gives when the audit query, or the whole transaction, answers with this. */
+	const auditOutcome = (
+		page: unknown,
+		answers: { readonly encoding?: unknown; readonly transaction?: unknown } = {},
+	) => {
+		const { encoding = Promise.resolve({ rows: [{ encoding: "UTF-8" }], rowCount: 1 }) } = answers;
+		const query = (sql: string) => (sql.includes(AUDIT) ? page : encoding);
+		const executor = {
+			query,
+			transaction: (_: unknown, run: (tx: unknown) => unknown) =>
+				"transaction" in answers ? answers.transaction : run({ query }),
+		};
+		return readerThrough(executor as never)
+			.read(request())
+			.then(
+				(read) => read.rows.length,
+				(error: unknown) => error,
+			);
+	};
+
+	test("an audit result that cannot be read is refused without the mark", async () => {
+		expect(await auditOutcome(Promise.resolve({ rows: [auditRow()] }))).toBe(1);
+		for (const [name, result] of malformedResults(auditRow())) {
+			const caught = await auditOutcome(Promise.resolve(result));
+			expect([name, caught instanceof Error]).toEqual([name, true]);
+			expectRefusal(caught, false);
+		}
+		for (const { name, rows, reads, coerced } of malformedLengths([auditRow()])) {
+			const caught = await auditOutcome(Promise.resolve({ rows }));
+			expect([name, caught instanceof Error, reads, coerced()]).toEqual([
 				name,
-				Buffer.from(String(value)).toString("hex").toUpperCase(),
-			]),
-		);
+				true,
+				["length"],
+				0,
+			]);
+			expectRefusal(caught, false);
+		}
+		for (const column of ["occurredAt", ...TEXT_COLUMNS]) {
+			const broken = Object.defineProperty(auditRow(), column, {
+				get() {
+					throw new Error("sentinel");
+				},
+			});
+			expectRefusal(await auditOutcome(Promise.resolve({ rows: [broken] })), false);
+		}
+	});
+
+	test("the audit result and its rows are read once, by length and index", async () => {
+		const once = arrayReadableOnce([auditRow(), { ...auditRow(), eventId: "7A7A" }]);
+		const result = readableOnce({}, "rows", () => once.rows);
+		expect(await auditOutcome(Promise.resolve(result.row))).toBe(2);
+		expect(result.reads()).toBe(1);
+		expect(once.reads).toEqual(["length", "0", "1"]);
+	});
+
+	test("an answer that cannot be awaited is refused without the mark", async () => {
+		const page = { rows: [auditRow()], rowCount: 1 };
+		for (const encoding of ["UTF-8", "UTF-16le"])
+			for (const [, answer] of unawaitableAnswers({ rows: [{ encoding }], rowCount: 1 }))
+				expectRefusal(await auditOutcome(page, { encoding: answer }), false);
+		for (const [, answer] of unawaitableAnswers(page))
+			expectRefusal(await auditOutcome(answer), false);
+		for (const [, transaction] of unawaitableAnswers([]))
+			expectRefusal(await auditOutcome(page, { transaction }), false);
+		// A plain result and a thenable are awaited as before.
+		const promise = Promise.resolve(page);
+		// oxlint-disable-next-line unicorn/no-thenable -- a query object of a driver is one.
+		for (const answer of [page, promise, { then: promise.then.bind(promise) }])
+			expect(await auditOutcome(answer)).toBe(1);
+	});
+
+	test("a value that is not whole hex of UTF-8 text fails the page", async () => {
 		const read = (values: Readonly<Record<string, unknown>>) => {
 			const audit = { ...stored, occurredAt: Date.parse(occurredAt), ...values };
 			const query = async (sql: string) => {
@@ -631,20 +720,7 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 			return readerThrough(executor as never).read(request());
 		};
 		expect((await read({})).rows[0]?.otherTenantIds).toEqual([]);
-		const columns = [
-			"tenantId",
-			"resourceId",
-			"eventId",
-			"actorType",
-			"actorId",
-			"action",
-			"subjectType",
-			"subjectId",
-			"invitationId",
-			"fromTenantId",
-			"toTenantId",
-		];
-		for (const column of columns)
+		for (const column of TEXT_COLUMNS)
 			for (const [name, value] of unreadableHex(String(stored[column]))) {
 				const caught = await read({ [column]: value }).catch((error: unknown) => error);
 				expect([column, name, isSharingAuditReadError(caught) && caught.code]).toEqual([

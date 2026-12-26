@@ -248,11 +248,14 @@ describe("the auditRead option", () => {
 			(name) =>
 				// Copied, wrapped or replaced by the settings; the other tests cover those.
 				![
+					"audit",
 					"auditRead",
 					"authorizeAdministration",
+					"connector",
 					"consolePrincipal",
 					"guardrails",
 					"isTenantEnabled",
+					"schema",
 					"signingKeys",
 					"state",
 				].includes(name),
@@ -280,9 +283,107 @@ describe("the auditRead option", () => {
 			expect(reads).toEqual(Object.fromEntries(Object.keys(values).map((name) => [name, 1])));
 			for (const name of kept as (keyof ConsoleConnectorOptions)[])
 				expect(resolved[name]).toBe(values[name] as never);
+			for (const name of ["schema", "connector"] as const)
+				expect(resolved[name]).toEqual(values[name] as never);
 			expect(resolved.auditReadSettings?.authorize).toBe(authorize);
 			expect(resolved.auditSettings).toBeDefined();
 		}
+	});
+
+	test("reads the properties of audit and connector once, and keeps what it checked", () => {
+		const call = () => undefined;
+		const outbox = { claim: call, acknowledge: call, retry: call, quarantine: call };
+		const receivers: unknown[] = [];
+		const given = {
+			audit: {
+				outbox,
+				toEvent(this: unknown) {
+					receivers.push(this);
+				},
+				batchSize: 7,
+				leaseMs: 5_000,
+				pollMs: 300,
+			},
+			connector: { name: "app", version: "2" },
+		};
+		const reads: Record<string, number> = {};
+		const once = (path: string, values: object, inherited: boolean) => {
+			const holder: object = Object.defineProperties(
+				{},
+				Object.fromEntries(
+					Object.entries(values).map(([name, value]) => [
+						name,
+						{
+							get: () => {
+								const key = `${path}.${name}`;
+								reads[key] = (reads[key] ?? 0) + 1;
+								if (reads[key] > 1) throw new Error(`${key} read twice`);
+								return value;
+							},
+						},
+					]),
+				),
+			);
+			return inherited ? (Object.create(holder) as object) : holder;
+		};
+		for (const inherited of [false, true]) {
+			for (const key of Object.keys(reads)) delete reads[key];
+			const audit = once("audit", given.audit, inherited);
+			const resolved = resolveOptions({
+				...base,
+				audit,
+				connector: once("connector", given.connector, inherited),
+			} as ConsoleConnectorOptions);
+			expect(resolved.connector).toEqual(given.connector);
+			expect(resolved.auditSettings).toEqual({ batchSize: 7, leaseMs: 5_000, pollMs: 300 });
+			for (const _use of [1, 2]) {
+				// A service of the caller, held as it is.
+				expect(resolved.audit?.outbox).toBe(outbox as never);
+				resolved.audit?.toEvent({} as never);
+				expect(receivers.pop()).toBe(audit);
+			}
+			expect(reads).toEqual({
+				"audit.outbox": 1,
+				"audit.toEvent": 1,
+				"audit.batchSize": 1,
+				"audit.leaseMs": 1,
+				"audit.pollMs": 1,
+				"connector.name": 1,
+				"connector.version": 1,
+			});
+		}
+	});
+
+	test("later changes to audit, schema and connector have no effect", () => {
+		const call = () => undefined;
+		const outbox = { claim: call, acknowledge: call, retry: call, quarantine: call };
+		const mapped: string[] = [];
+		const audit = { outbox, toEvent: () => void mapped.push("first"), batchSize: 7 };
+		const connector = { name: "app", version: "2" };
+		const changed = structuredClone(schema) as { app: { name: string }; policyResources: object };
+		const resolved = resolveOptions({
+			...base,
+			audit,
+			connector,
+			schema: changed,
+		} as unknown as ConsoleConnectorOptions);
+		audit.outbox = { ...outbox };
+		audit.toEvent = () => void mapped.push("second");
+		connector.name = "other";
+		changed.app.name = "other";
+		changed.policyResources = "not a schema" as never;
+		resolved.audit?.toEvent({} as never);
+		expect(mapped).toEqual(["first"]);
+		expect(resolved.audit?.outbox).toBe(outbox as never);
+		expect(resolved.connector).toEqual({ name: "app", version: "2" });
+		expect(resolved.schema).toEqual(schema);
+	});
+
+	test("the default connector name is reported without the option", () => {
+		expect(resolve(undefined).connector).toEqual({
+			name: "@rolebook/console-connector",
+			version: "1.0.0",
+		});
 	});
 
 	test("uses the store environment and the signing keys it checked", async () => {
