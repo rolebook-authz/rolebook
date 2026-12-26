@@ -1,8 +1,9 @@
 # Rolebook and Cedar decision comparison
 
 A private experiment that asks one question: on equivalent decisions, can Rolebook claim a speed
-advantage over Cedar? It is not a workspace, is not published, is not part of required CI and adds no
-dependency to any Rolebook package. Nothing here is a public performance claim.
+advantage over Cedar? It is not a workspace, is not published and adds no dependency to any Rolebook
+package. CI checks the [recorded evidence](#what-ci-checks) and never takes a measurement. Nothing here
+is a public performance claim.
 
 **Conclusion:** see [Conclusion](#conclusion). Every table is in [results/summary.md](./results/summary.md).
 
@@ -137,8 +138,20 @@ No check in this directory can catch the following:
   file that is moved onto `summary.md` or `replications.json` at the moment it is replaced is lost.
 
 Git history shows such changes only to what is already on `main`. A replication that is not yet published
-has no history to compare with. So whoever reviews a pull request that publishes a replication runs this,
-until a CI job does:
+has no history to compare with.
+
+### What CI checks
+
+The `Check Cedar evidence` job enforces the three rules below on every pull request and merge group that
+changes this directory, and the merge needs it to pass. It compares with the merge base and runs
+`.github/ci/cedar-evidence.mjs`. To run the same check on a committed branch:
+
+```sh
+cd "$(git rev-parse --show-toplevel)"
+BASE_SHA=$(git rev-parse origin/main) node .github/ci/cedar-evidence.mjs
+```
+
+A reviewer can look at the same facts by hand:
 
 ```sh
 cd "$(git rev-parse --show-toplevel)"
@@ -152,10 +165,15 @@ git status --porcelain -- verification/comparison/cedar
 1. Outside `results/`, only `README.md` changes. Inside it, every line is an `A`, except an `M` for
    `replications.json` and for `summary.md` files. Nothing is deleted, and no `.jsonl` file and not
    `originals.json` is modified. A new directory holds only `summary.md` and the `s1`, `s2` and `confirm`
-   files of the three runtimes.
-2. Every entry and receipt that `main` has is still there and unchanged.
-3. The report prints no evidence problem that the pull request does not name, and `git status` prints
-   nothing, so the committed summaries are the ones the code writes.
+   files of the three runtimes, and is registered. Every file has git mode `100644`. A change that leaves
+   `results/` alone may change the harness.
+2. Every entry and receipt that `main` has is still there and unchanged. A replication that is on `main`
+   takes no further session, so publish it when it is complete.
+3. The report succeeds and `git status` prints nothing, so the committed summaries are the ones the code
+   writes.
+
+One thing is left to the reviewer: the report, which the job log shows, prints no evidence problem that
+the pull request does not name.
 
 Two more limits follow from recording no serial number, host name or other identifying value:
 
@@ -166,8 +184,8 @@ Two more limits follow from recording no serial number, host name or other ident
 `measure.mjs --smoke` checks the harness without printing or writing a timing. `--smoke` and
 `--parity-only` take no other flag.
 
-No CI job runs this harness. Before trusting a regenerated report on a later revision, rerun `parity.mjs`
-and the statistics tests.
+No CI job runs the measurements, `parity.mjs` or the statistics tests. Before trusting a regenerated
+report on a later revision, rerun `parity.mjs` and the statistics tests.
 
 ## Method
 

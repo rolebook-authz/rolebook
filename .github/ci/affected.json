@@ -91,7 +91,10 @@
 		"packages/query-postgres": {
 			"manifest": "packages/query-postgres/package.json"
 		},
-		"experiments": {}
+		"experiments": {},
+		"verification/comparison/cedar": {
+			"ownChangesOnly": true
+		}
 	},
 	"rootPaths": [
 		".oxfmtrc.json",
@@ -611,6 +614,9 @@
 		},
 		"experiment_230": {
 			"components": ["packages/query-postgres", "experiments"]
+		},
+		"cedar_evidence": {
+			"components": ["verification/comparison/cedar"]
 		}
 	},
 	"workspaces": [
