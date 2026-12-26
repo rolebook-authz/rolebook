@@ -117,7 +117,7 @@ const digest = (text: string) => createHash("sha256").update(text).digest("hex")
 
 const emptyPlan = {
 	schemaVersion: 1,
-	staged: true,
+	staged: false,
 	seesRoot: true,
 	releases: [] as unknown[],
 	sourceCommit: "a".repeat(40),
@@ -185,9 +185,76 @@ test.each([
 	expect(result.stderr).toContain("uncommitted or untracked changes");
 });
 
+test.each([
+	["the plan and an empty tarballs folder", true],
+	["only the plan", false],
+])("prepare resumes a removal that left %s", (name, tarballs) => {
+	const root = checkout(`resume-${name.replaceAll(" ", "-")}`);
+	const out = join(root, "release-prep");
+	seedOutput(out);
+	rmSync(join(out, "release.patch"));
+	rmSync(join(out, "tarballs"), { recursive: true });
+	if (tarballs) mkdirSync(join(out, "tarballs"));
+	const result = prepare(root, "release-prep");
+	expect(existsSync(out)).toBe(false);
+	expect(result.stderr).toContain("uncommitted or untracked changes");
+});
+
+// Stops the command just before it removes STOP_AT inside release-prep.
+const stopRemoval = `import { mock } from "bun:test";
+import * as fs from "node:fs";
+const real = { ...fs };
+const stopBefore = (remove) => (path, ...options) => {
+	if (String(path).endsWith(process.env.STOP_AT)) process.exit(9);
+	return remove(path, ...options);
+};
+mock.module("node:fs", () => ({
+	...real,
+	rmSync: stopBefore(real.rmSync),
+	rmdirSync: stopBefore(real.rmdirSync),
+}));
+`;
+
+test.each([
+	["/tarballs/old.tgz", ["release-plan.json", "release.patch", "tarballs", "tarballs/old.tgz"]],
+	["/release.patch", ["release-plan.json", "release.patch", "tarballs"]],
+	["/tarballs", ["release-plan.json", "tarballs"]],
+	["/release-plan.json", ["release-plan.json"]],
+	["/release-prep", []],
+])("prepare can be repeated when it stops before removing %s", (stopAt, left) => {
+	const root = checkout(`stopped${stopAt.replaceAll("/", "-")}`);
+	const out = join(root, "release-prep");
+	seedOutput(out);
+	const preload = join(root, "stop-removal.ts");
+	writeFileSync(preload, stopRemoval);
+	const stopped = spawnSync(
+		process.execPath,
+		[
+			"--preload",
+			preload,
+			join(root, ".github/scripts/release-plan-cli.ts"),
+			"prepare",
+			"--out",
+			"release-prep",
+		],
+		{ cwd: root, encoding: "utf8", env: { ...process.env, STOP_AT: stopAt } },
+	);
+	expect(stopped.status).toBe(9);
+	expect((readdirSync(out, { recursive: true }) as string[]).sort()).toEqual(left);
+	const result = prepare(root, "release-prep");
+	expect(existsSync(out)).toBe(false);
+	expect(result.stderr).toContain("uncommitted or untracked changes");
+});
+
 const write = (path: string, text: string) => (out: string) => writeFileSync(join(out, path), text);
 const writePlan = (plan: unknown) => write("release-plan.json", JSON.stringify(plan));
 const [artifact] = fullPlan.artifacts;
+/** Leaves `plan` alone in --out, so only the plan itself can cause the refusal. */
+const onlyPlan = (plan: unknown) => (out: string) => {
+	rmSync(join(out, "release.patch"));
+	rmSync(join(out, "tarballs"), { recursive: true });
+	writePlan(plan)(out);
+};
 
 const unsafeOutputs: [string, (out: string) => void, string][] = [
 	[
@@ -237,10 +304,57 @@ const unsafeOutputs: [string, (out: string) => void, string][] = [
 		"a plan listing one tarball twice",
 		writePlan({
 			...fullPlan,
-			releases: [...fullPlan.releases, { name: "@rolebook/two" }],
+			releases: [...fullPlan.releases, { ...fullPlan.releases[0], name: "@rolebook/two" }],
 			artifacts: [artifact, { ...artifact, name: "@rolebook/two" }],
 		}),
 		"is listed twice",
+	],
+	[
+		"only an empty plan that has a patch digest",
+		onlyPlan({ ...emptyPlan, patchSha256: "x" }),
+		"patchSha256 must not be set",
+	],
+	[
+		"only an empty plan that has artifacts",
+		onlyPlan({ ...emptyPlan, artifacts: [artifact] }),
+		"artifacts must be empty",
+	],
+	[
+		"only a plan without a patch digest",
+		onlyPlan({ ...fullPlan, patchSha256: undefined }),
+		"patchSha256 must be a SHA-256 digest",
+	],
+	["a refused plan", writePlan({ ...fullPlan, refused: "defer: later" }), "refused must not be"],
+	[
+		"only a refused empty plan",
+		onlyPlan({ ...emptyPlan, refused: "defer: later" }),
+		"refused must not be",
+	],
+	[
+		"a release that has only a name",
+		writePlan({ ...fullPlan, releases: [{ name: "@rolebook/one" }] }),
+		"missing or invalid directory",
+	],
+	...(
+		[
+			["directory", ""],
+			["oldVersion", 1],
+			["newVersion", ""],
+			["type", "huge"],
+			["explicit", "yes"],
+			["initial", undefined],
+			["changesetIds", [1]],
+			["peerUpdates", { "@rolebook/core": 1 }],
+		] as const
+	).map(([field, value]): [string, (out: string) => void, string] => [
+		`a release with a bad ${field}`,
+		writePlan({ ...fullPlan, releases: [{ ...fullPlan.releases[0], [field]: value }] }),
+		`missing or invalid ${field}`,
+	]),
+	[
+		"an artifact without ranges",
+		writePlan({ ...fullPlan, artifacts: [{ ...artifact, ranges: undefined }] }),
+		"must have ranges",
 	],
 	["an unrelated file", write("work.ts", "work"), "work.ts does not belong"],
 	["an unrelated folder", (out) => mkdirSync(join(out, "src")), "src does not belong"],
