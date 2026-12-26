@@ -2,6 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createAuthorizer, definePolicy } from "@rolebook/core";
+import {
+	createGuardedAuthorizer,
+	createGuardrails,
+	type GuardedCheckEvent,
+	recordFrom,
+} from "@rolebook/guardrails";
 import { resolveServerConfig } from "../src/config.js";
 import { CliError } from "../src/io.js";
 import { createMcpHandler } from "../src/mcp/server.js";
@@ -490,6 +497,17 @@ describe("what-if: inputs fail closed", () => {
 			[{ dropped: ["everything"] }, "records[0].dropped names an unknown fact bag"],
 			[{ coreAllowed: "yes" }, "records[0].coreAllowed must be true or false"],
 			[{ code: "MAYBE" }, "records[0].code is not a decision code"],
+			[{ code: "EXPLICIT_DENY" }, "records[0].code does not match coreAllowed"],
+			[{ coreAllowed: false }, "records[0].code does not match coreAllowed"],
+			[{ coreAllowed: false, code: "BLOCKED" }, "records[0].code does not match coreAllowed"],
+			[
+				{ coreAllowed: false, code: "NOT_GRANTED", enforced: ["block-updates"] },
+				"records[0] lists guardrails for a check Core denied",
+			],
+			[
+				{ coreAllowed: false, code: "NOT_GRANTED", monitored: ["block-updates"] },
+				"records[0] lists guardrails for a check Core denied",
+			],
 			[{ enforced: [1] }, "records[0].enforced[0] must be a string"],
 			[{ monitored: "x" }, "records[0].monitored must be an array"],
 		];
@@ -549,6 +567,92 @@ describe("what-if: inputs fail closed", () => {
 		const longest = await whatIf(dir, ...guard("longfield.json"), "--json");
 		expect({ code: longest.code, stderr: longest.stderr }).toEqual({ code: 0, stderr: "" });
 		expect(JSON.parse(longest.stdout).guardrail.outsideWindow).toBe(2);
+	});
+
+	test("a denial recorded for a request over Core's limits does not stop the replay", async () => {
+		const refs = (type: string, length: number) =>
+			Array.from({ length }, (_, index) => ({ type, id: `${index}` }));
+		const target = { type: "project", id: "p1" };
+		const requests: [string, Record<string, unknown>, Record<string, unknown>][] = [
+			["INVALID_SUBJECT", { subject: { type: "user", id: "" } }, {}],
+			["INVALID_SUBJECT", { subject: { type: "user", id: "a".repeat(200) } }, {}],
+			["INVALID_SUBJECT", { subject: { type: "", id: "a" } }, {}],
+			["INVALID_SUBJECT", { principals: refs("team", 65) }, {}],
+			["INVALID_REQUEST", {}, { permission: "" }],
+			["INVALID_REQUEST", {}, { field: "f".repeat(513) }],
+			[
+				"RESOURCE_MISMATCH",
+				{},
+				{ resource: { ref: target, ancestors: refs("project", 65), attributes: {} } },
+			],
+		];
+		const events: GuardedCheckEvent[] = [];
+		const guarded = createGuardedAuthorizer(
+			createAuthorizer(definePolicy(BASELINE as never)),
+			createGuardrails({ format: "rolebook.guardrails/1", policies: [] }),
+			{ tenantId: "tenant_a", onDecision: (event) => void events.push(event) },
+		);
+		for (const [, binding, check] of requests)
+			guarded
+				.bind({ subject: { type: "user", id: "vic" }, assignments: [], ...binding } as never)
+				.check({
+					permission: "project:read",
+					resource: { ref: target, ancestors: [], attributes: {} },
+					...check,
+				} as never);
+		const denials = events.map((event, index) => ({
+			...recordFrom(event, { id: `denied-${index}` }),
+			at: "2026-11-01T12:00:00Z",
+		}));
+		expect(denials.map(({ code }) => code)).toEqual(requests.map(([code]) => code as never));
+		const dir = project({
+			...FILES,
+			"denials.json": { tenantId: "tenant_a", records: [...denials, ...DECISIONS.records] },
+			"malformed.json": {
+				tenantId: "tenant_a",
+				records: [{ ...denials[0], subject: { type: "user", id: 1 } }],
+			},
+		});
+		const guard = GUARD.map((value) => (value === "decisions.json" ? "denials.json" : value));
+		const before = await whatIf(dir, ...CORE, "same.json", ...GUARD, "--json");
+		const after = await whatIf(dir, ...CORE, "same.json", ...guard, "--json");
+		expect(after.stderr).toBe("");
+		const simulation = JSON.parse(before.stdout).guardrail.simulation;
+		expect(JSON.parse(after.stdout).guardrail.simulation).toEqual({
+			...simulation,
+			scanned: simulation.scanned + denials.length,
+		});
+		const malformed = GUARD.map((value) => (value === "decisions.json" ? "malformed.json" : value));
+		expect((await whatIf(dir, ...CORE, "same.json", ...malformed)).stderr).toContain(
+			"records[0].subject.id must be a string",
+		);
+	});
+
+	test("a guardrail failure is accepted whether Core allowed or denied the check", async () => {
+		const guardrails = createGuardrails({ format: "rolebook.guardrails/1", policies: [] });
+		const authorizer = createAuthorizer(definePolicy(BASELINE as never));
+		const records = ["read", "update"].map((action) => {
+			const check = request("vic", "viewer", action);
+			const { subject, resource, permission } = check;
+			const decision = guardrails.decide({
+				decision: authorizer.check(check as never),
+				subject,
+				resource,
+				now: new Date("2026-11-01T12:00:00Z"),
+				unknown: true,
+			} as never);
+			const at = "2026-11-01T12:00:00Z";
+			const event = { tenantId: "tenant_a", at, subject, permission, resource, decision };
+			return recordFrom(event as never, { id: action });
+		});
+		expect(records.map(({ code, coreAllowed }) => [code, coreAllowed])).toEqual([
+			["GUARDRAIL_ERROR", true],
+			["GUARDRAIL_ERROR", false],
+		]);
+		const dir = project({ ...FILES, "decisions.json": { tenantId: "tenant_a", records } });
+		const result = await whatIf(dir, ...CORE, "same.json", ...GUARD, "--json");
+		expect(result.stderr).toBe("");
+		expect(JSON.parse(result.stdout).guardrail.simulation.scanned).toBe(2);
 	});
 
 	test("an invalid guardrail policy is refused with its code", async () => {
