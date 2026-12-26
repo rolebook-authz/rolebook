@@ -19,6 +19,7 @@ import {
 	peerWarningFailures,
 	recipeTreeFailures,
 	refusedInstallFailures,
+	runJobs,
 	selectionMode,
 	unresolvedSpecifiers,
 	unscopedCoreManifestFailures,
@@ -684,6 +685,43 @@ describe("packed package consumers", () => {
 		]);
 		expect(peerVersionSets([], matrix)).toEqual([{ suffix: "", versions: {} }]);
 		expect(peerVersionSets(["pg"], { externalPeers: { pg: "8.0.0" } })).toHaveLength(1);
+	});
+
+	test("jobs run at most `limit` at a time and report in their own order", async () => {
+		let running = 0;
+		let most = 0;
+		const failures = await runJobs(
+			[30, 1, 20, 1, 10].map((delay, index) => async (report) => {
+				most = Math.max(most, ++running);
+				await Bun.sleep(delay);
+				running -= 1;
+				if (index !== 1) report.push(`job ${index}`);
+			}),
+			2,
+		);
+		expect(failures).toEqual(["job 0", "job 2", "job 3", "job 4"]);
+		expect(most).toBe(2);
+		expect(await runJobs([])).toEqual([]);
+	});
+
+	test("a job that throws fails the run, waits for running jobs and starts no more", async () => {
+		const ended: number[] = [];
+		const failures = await runJobs(
+			[
+				async (report) => {
+					await Bun.sleep(20);
+					report.push("slow failure");
+					ended.push(0);
+				},
+				() => Promise.reject(new Error("install failed")),
+				async () => {
+					ended.push(2);
+				},
+			],
+			2,
+		);
+		expect(failures).toEqual(["slow failure", "install failed"]);
+		expect(ended).toEqual([0]);
 	});
 
 	test("a refused install counts only when npm stops on the peer conflict", () => {
