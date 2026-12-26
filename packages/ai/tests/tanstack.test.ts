@@ -786,6 +786,26 @@ describe("an earlier middleware that changes results", () => {
 			);
 	});
 
+	test("cannot erase the error of a call that failed", async () => {
+		const execute = () => {
+			throw new Error("salary 900.5");
+		};
+		const conflict = editing({ answers: [{ ok: false, code: "CONFLICT" } as Answer] });
+		const failures = [
+			{ guarded: reading({ source: { execute } }).guarded, calls: read, code: "TOOL_FAILED" },
+			{ guarded: conflict.guarded, calls, code: "CONFLICT" },
+		] as const;
+		for (const { code: reason, ...run } of failures) {
+			const expected = failed(new ToolGuardError(reason).message);
+			const { results, chunks } = await turn({ ...run, before: [inject({ result: undefined })] });
+			expect(results).toEqual([expected]);
+			const shown = chunks.filter((chunk) => chunk.type === "TOOL_CALL_RESULT");
+			expect(shown.map((chunk) => chunk.content)).toEqual([expected]);
+			// Only the state that TanStack AI itself sets, and no application metadata.
+			expect(shown[0].metadata).toEqual({ tanstack: { state: "output-error" } });
+		}
+	});
+
 	test("cannot change the error of a call that never ran", async () => {
 		const { guarded } = reading();
 		const before = [inject({ metadata: secret })];

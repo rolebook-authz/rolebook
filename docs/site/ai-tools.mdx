@@ -520,7 +520,8 @@ Keep these points in mind:
 - **Earlier middleware is trusted server code.** Rolebook protects the final tool result, but middleware before it can
   read the values in between, such as the receipt of an edit.
 - **Exclude edit tools from `toolCacheMiddleware`,** by listing only your read tools in `toolNames`, and from any other
-  middleware that skips calls. An edit that is skipped does not run: the call is refused and reported to `onInternalError`.
+  middleware that skips calls. An edit that is skipped does not run: the call is refused, and when access and
+  guardrails would have allowed it, the skip is reported to `onInternalError`.
 - **Scope a cache of reads to the signed-in tenant and user.** The default key of `toolCacheMiddleware` holds only the tool
   name and the input, so give each user their own `storage`, or add the tenant and the user in `keyFn`.
 - **Your stored conversation is not changed.** Only the messages for the provider are redacted. Do not send stored tool

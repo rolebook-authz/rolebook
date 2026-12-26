@@ -424,11 +424,10 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 			// Rolebook decided this call. An earlier middleware may have changed the result since.
 			if (decision.kind === "refused")
 				return result !== decision.result || hasMetadata ? replace(decision.result) : undefined;
-			if (!ok) {
-				if (!(error instanceof ToolGuardError))
-					return replace(failure(refusal(toolName, error).message));
-				return result !== undefined || hasMetadata ? replace(failure(error.message)) : undefined;
-			}
+			if (!ok)
+				return replace(
+					failure((error instanceof ToolGuardError ? error : refusal(toolName, error)).message),
+				);
 			const { runs: count, output, editStatus } = decision.flight;
 			// The receipt is for your code, not for the model.
 			if (binding?.edit)
