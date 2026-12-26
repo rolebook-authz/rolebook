@@ -93,6 +93,7 @@ For guided setup, run `npx @rolebook/cli init` to preview the files and dependen
 | Carry folder access down to documents | [Bounded relationships and inheritance](https://rolebook.dev/docs/relationship-patterns) |
 | Invite a collaborator to one project and expire their access | [Resource sharing](https://rolebook.dev/docs/adding-sharing) |
 | Limit what an AI agent can do on a user's behalf | [Delegated authority](https://rolebook.dev/docs/sharing/delegated-authority) |
+| Check an AI agent's tool calls and hide fields from the model | [Guard AI tools](https://rolebook.dev/docs/ai-tools) |
 | Require approval for sensitive actions | [Guardrails](https://rolebook.dev/docs/guardrails) |
 | Review the impact of a policy change before release | [Policy tests and comparisons](https://rolebook.dev/docs/cli) |
 

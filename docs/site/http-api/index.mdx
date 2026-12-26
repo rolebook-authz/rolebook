@@ -8,7 +8,7 @@ Three packages expose a [sharing](/docs/sharing) instance over HTTP:
 | Package | Role |
 | --- | --- |
 | [`@rolebook/http`](/docs/http-api/http) | The wire contract: operation names, JSON shapes, request decoding, result serialization, client codecs, and an OpenAPI 3.1 document. |
-| [`@rolebook/server`](/docs/http-api/server) | A web-standard `(request: Request) => Promise<Response>` handler, with Hono and Next.js adapters. |
+| [`@rolebook/server`](/docs/http-api/server) | A web-standard `(request: Request) => Promise<Response>` handler, with Hono, Next.js and TanStack Start adapters. |
 | [`@rolebook/client`](/docs/http-api/client) | A typed `fetch` client for browsers and other services. |
 
 <Callout title="Sharing API or decision service?">

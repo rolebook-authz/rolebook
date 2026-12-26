@@ -60,7 +60,7 @@ the mandatory `@rolebook/sharing` peer and the SQL adapter the application uses
 which lists the eight policy-store tables, whose migrations declare the relations the Drizzle and
 Prisma kits check for collisions, and which can prove a delegated kit's executor belongs to its pool;
 or `@rolebook/sharing-sqlite`, minimum 2.0.1 for `single` and `membership-table`), the `/drizzle`
-entry `drizzle-orm` `^0.45.2`, the `/prisma` entry an application-generated Prisma ORM client
+entry `drizzle-orm` `^0.45.2 || ~1.0.0-rc.6`, the `/prisma` entry an application-generated Prisma ORM client
 (`@prisma/client` and `@prisma/adapter-pg` `~7.10.1`), and the browser entries `@rolebook/client`, `nanostores` and (React) `@rolebook/react` with `react` `>=18.3 <20`.
 
 Pull requests test the plugin against the `better-auth` version the repository's lockfile pins. A
@@ -91,7 +91,7 @@ binding needs Better Auth's authoritative server-side sessions and the organizat
 current-member read, `getActiveMember`. "Any adapter" means the binding is database-independent: it
 calls only `auth.api.getSession` and `auth.api.getActiveMember`, and never reads a table itself. It is
 tested against a real Better Auth on the built-in Kysely database, on Drizzle (`drizzleAdapter` over
-`drizzle-orm/bun-sqlite` and over node-postgres) and on Prisma (`prismaAdapter` over
+`drizzle-orm/bun-sqlite`, `drizzle-orm/libsql` and node-postgres, on Drizzle 0.45 and 1.0) and on Prisma (`prismaAdapter` over
 `@prisma/adapter-pg` on PostgreSQL). Other adapters, such as MongoDB or memory, are not tested.
 
 Two limits stay in force on every adapter. Stateless, cookie-only sessions are refused at construction
@@ -278,8 +278,22 @@ The default reads are trusted only when nothing else can answer them. Constructi
 missing or duplicated organization plugin, and any plugin or hook that could rewrite the session or
 the member: `customSession`, another plugin's `getSession` or `getActiveMember`, or a request hook
 (`CUSTOM_SESSION_UNSUPPORTED`). The same check runs once more on the effective options of
-`auth.$context` before the first request, since a plugin's `init()` can add hooks or plugins. With
-such a configuration, pass your own authoritative `resolveSession` and `getMember` instead.
+`auth.$context` before the first request, since a plugin's `init()` can add hooks or plugins.
+
+The error message names each plugin or hook that caused the refusal. To resolve it, do one of these:
+
+- Pass your own authoritative `resolveSession` and `getMember`. A request hook can rewrite both
+  default reads, so with any hook in place both are required and passing only one is still refused.
+  A plugin that only replaces `getSession` needs `resolveSession`, and one that only replaces
+  `getActiveMember` needs `getMember`.
+- Bind a separate server `auth` instance that uses the same options (including database, `secret`, cookie, session, `secondaryStorage`, and `organization()` settings), without the refused plugins or request hooks.
+
+No plugin is exempt by its `id`, version or hook shape, because any plugin can claim them. Two common
+plugins are therefore refused with the default reads:
+
+- `tanstackStartCookies()` registers an `after` hook that matches every endpoint.
+- `rolebook(kit)` registers an `after` hook for its default `memberRemoval: "revoke"`. With
+  `memberRemoval: "retain"` it registers none.
 
 Better Auth's Agent Auth plugin installs a request hook, so it triggers this refusal. The
 [Agent Auth recipe](/docs/recipes/better-auth-agent-auth) keeps the default reads on a separate
@@ -459,7 +473,7 @@ declare const authSchema: Record<string, unknown>; // Better Auth's Drizzle tabl
 declare const sharing: Omit<CreateDrizzleBetterAuthSharingOptions, "storage">; // definition, descriptors, keys
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
-const db = drizzle({ client: pool, schema: authSchema });
+const db = drizzle({ client: pool, schema: authSchema }); // Drizzle 1.0: see below
 
 const binding = createDrizzlePostgresAuthBinding({ db, schema: authSchema });
 
@@ -479,6 +493,26 @@ export const auth = betterAuth({
 // apply() awaits).
 await getRolebookMigrations(auth).apply();
 ```
+
+### Drizzle 0.45 and 1.0
+
+The binding runs on `drizzle-orm` 0.45 (from 0.45.2) and on 1.0 from `1.0.0-rc.6`, the version
+Better-T-Stack generates. It makes the same checks on both. Two calls of your own differ on 1.0:
+
+- `drizzle()` takes `relations` instead of `schema`. Pass the result of `defineRelations(authSchema)`,
+  or leave it out: the binding needs only its own `schema` option.
+- Column casing belongs to the table (`snakeCase.table()` from `drizzle-orm/pg-core`), not to `drizzle()`.
+
+```ts no-check title="Drizzle 1.0"
+import { defineRelations } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+
+const db = drizzle({ client: pool, relations: defineRelations(authSchema) });
+const binding = createDrizzlePostgresAuthBinding({ db, schema: authSchema });
+```
+
+The binding builds Better Auth's adapter itself on both, so remove a generated `drizzleAdapter()` call,
+including one from `@better-auth/drizzle-adapter/relations-v2`.
 
 ### Set-up order with Better Auth's CLI
 
@@ -502,20 +536,34 @@ their migration disabled; the others, such as `rolebook_access_delivery_origin` 
 Keep Rolebook's tables out of `drizzle-kit`: without a filter, `drizzle-kit push` plans `DROP TABLE`
 for each Rolebook table it manages, because they are not in your Drizzle schema. `drizzle-kit` 0.x
 manages only the `public` schema unless `schemaFilter` names more, so this applies to Rolebook
-tables in `public` and in any schema you add there. Every Rolebook table name contains `rolebook`,
-except the policy store's when you set `storage.policyStore.tablePrefix`: its tables are
-`<tablePrefix>_policy_version`, `<tablePrefix>_tenant_role` and so on. Set
-`tablesFilter: ["!*rolebook*"]` in `drizzle.config.ts`, and add `"!<tablePrefix>_*"` for a custom
-policy store prefix. The full list is in the kit's plan: the `CREATE TABLE` statements in
-`kit.migrations.steps` (or `kit.migrations.compile()`) name every table it creates.
+tables in `public` and in any schema you add there. Set `tablesFilter: ["!*rolebook*"]` in
+`drizzle.config.ts`. It covers every Rolebook table except those under a custom prefix that does not
+contain `rolebook`. Add `"!<prefix>_*"` for each such prefix, from any of these four settings:
+
+- `storage.policyStore.tablePrefix`
+- `governance.tablePrefix` of each resource descriptor
+- `delegation.tablePrefix` of each resource descriptor
+- `hierarchyControl.prefix` of each resource descriptor
+
+The full list of tables is in `kit.migrations.steps`, in two places: the `CREATE TABLE` statements in
+each `step.sql`, and the entries of `step.relations` whose `kind` is `"table"`. Read both. Governance
+steps create their tables in code, so their `step.sql`, and `kit.migrations.compile()`, hold only a
+comment for them.
+
+`drizzle-kit` 1.0 manages every schema. With only `tablesFilter`, `push` still plans
+`DROP SCHEMA "<schema>";` for a schema your Drizzle schema does not declare. The statement has no
+`CASCADE`, so PostgreSQL refuses it while the excluded tables remain in the schema, and drops the
+schema if it is empty. If Rolebook's tables are in such a schema, also set `schemaFilter` to the
+schemas your application manages, for example `["public"]`.
 
 ### What the binding reads
 
 `schema` is required, and its entries are read once: replacing a table in the object later changes
 neither Rolebook's mapping nor Better Auth's adapter, which both use that snapshot. The kit reads
 Better Auth's `user` and `member` rows, and it takes their physical table and column names from the
-Drizzle tables, as Drizzle sends them: a column declared without a name follows the database's
-`casing` (`snake_case` maps `emailVerified` to `email_verified`). When you rename Better Auth models
+Drizzle tables, as Drizzle sends them: a column declared without a name follows the
+`casing` of the database on Drizzle 0.45, or of the table on 1.0 (`snake_case` maps `emailVerified` to
+`email_verified`). When you rename Better Auth models
 or fields, or use Drizzle's `usePlural`, give the binding the same settings: `usePlural`, and
 `models.user` and `models.member` exactly as you pass
 `betterAuth({ user: { modelName, fields } })` and `organization({ schema: { member: { modelName, fields } } })`.
@@ -567,7 +615,11 @@ the following and writes nothing when a check fails:
   creates in code) differs from every table, named index, named key, view and sequence in the Drizzle
   schema, and every table also differs from every enum type there (PostgreSQL gives every table a row
   type of its name, so an enum named like a Rolebook table would fail its `CREATE TABLE`; an enum named
-  like a Rolebook index is legal). A name unqualified on either side collides with that name in any
+  like a Rolebook index is legal). An explicit key name is used as written. An unnamed table-level
+  primary key has the name your Drizzle release's Drizzle Kit gives it: `<table>_<columns>_pk` on
+  0.45, `<table>_pkey` on 1.0. On 1.0, an unnamed column `.unique()` counts under both the name
+  PostgreSQL generates and the name Drizzle Kit generates explicitly, which can differ when the name
+  is long. A name unqualified on either side collides with that name in any
   schema. Names, schema names included, are compared as PostgreSQL stores them, clipped to 63 bytes
   of UTF-8 at the last whole character that fits (a 64-byte schema name is the schema named by its
   first 63 bytes); a name holding a lone UTF-16 surrogate is refused with
@@ -611,17 +663,19 @@ Refused, with a `RolebookConfigurationError` code:
 
 | Configuration | Code |
 | --- | --- |
-| A SQLite or MySQL Drizzle database, SQLite or MySQL tables, or a `withReplicas()` handle (Better Auth would read sessions from a replica) | `ADAPTER_UNSUPPORTED` |
+| A SQLite or MySQL Drizzle database, SQLite or MySQL tables, or a `withReplicas()` handle (Better Auth could read sessions from a replica) | `ADAPTER_UNSUPPORTED` |
 | A Drizzle transaction handle as `db` | `ADAPTER_UNSUPPORTED` |
 | A driver other than `drizzle-orm/node-postgres` (`neon-http`, `xata-http` and `pg-proxy` have no interactive transactions; `neon-serverless`, `vercel-postgres`, `postgres-js`, `pglite` and others are not supported) | `ADAPTER_UNSUPPORTED` |
 | A node-postgres database over a single `pg.Client`: Drizzle runs every transaction on that one connection, so another request's write could join an open transaction and be rolled back with it | `ADAPTER_UNSUPPORTED` |
 | A `customType` with `toDriver` or `fromDriver` on a column Rolebook reads (`id`, `email`, `emailVerified`, `name`; `organizationId`, `userId`, `role`): Better Auth would see mapped values and Rolebook stored ones. A `customType` without them, such as `citext`, is accepted | `IDENTITY_SCHEMA_MISMATCH` |
+| On Drizzle 1.0, a codec that converts the values of a column Rolebook reads, from `drizzle({ codecs })` or a `customType`'s `codec`, or a `customType` with `fromJson` or `forJsonSelect` there. Drizzle's default codecs convert none of the accepted column types | `IDENTITY_SCHEMA_MISMATCH` |
 | A user or member entry that is an `alias()` of a table, or any other wrapper of one, instead of the base `pgTable()`: Drizzle names the alias in `getTableConfig()` while Better Auth's adapter reads and writes the underlying table, so Rolebook would check one table and Better Auth use another. Views and subqueries are refused too | `IDENTITY_SCHEMA_MISMATCH` |
 | Any other Better Auth model (`session`, `account`, `verification`, `organization`, `invitation`, plugins' models) whose entry in the binding's `schema`, under Better Auth's resolved model name (with `usePlural`, plus `s`), is an `alias()` (also under the table's own name), a view, a subquery or any other value than a base `pgTable()`, at `rolebook(kit)` init: Better Auth's adapter would select through one relation and delete through another, so a deleted session could stay readable. Keys Better Auth never addresses are not checked | `IDENTITY_SCHEMA_MISMATCH` |
 | A Proxy anywhere in the binding's `schema` whose traps throw, such as a revoked one, when the binding is built: Rolebook cannot inspect it for the user and member checks or the relation inventory | `IDENTITY_SCHEMA_MISMATCH` |
-| A schema given to `drizzle()` that holds another table than the binding's `schema` under the user or member key: with `advanced.database.joins`, Better Auth reads through `db.query` | `IDENTITY_SCHEMA_MISMATCH` |
+| A schema (0.45) or relations (1.0) given to `drizzle()` that hold another table than the binding's `schema` under the user or member key: with `advanced.database.joins`, Better Auth reads through `db.query` | `IDENTITY_SCHEMA_MISMATCH` |
 | Better Auth's native joins (`advanced.database.joins`), at `rolebook(kit)` init: Better Auth would read sessions through the schema given to `drizzle()` and write them through the binding's | `ADAPTER_UNSUPPORTED` |
-| A Drizzle database with a query cache (`drizzle({ cache })`): Better Auth's session and member reads must reach the database, or a revoked session could be served from the cache | `ADAPTER_UNSUPPORTED` |
+| A Drizzle database with a query cache (`drizzle({ cache })`): Better Auth's session and member reads must reach the database, or a revoked session could be served from the cache. Drizzle 1.0 has no query cache from `1.0.0-rc.6` | `ADAPTER_UNSUPPORTED` |
+| A `drizzle-orm` release whose database no longer shows its column naming, codecs or relations, so these checks cannot be made | `ADAPTER_UNSUPPORTED` |
 | An `authBinding` that `createDrizzlePostgresAuthBinding()` did not return, such as a copy or an object you built | `ADAPTER_UNSUPPORTED` |
 | A binding with `storage.dialect` other than `"postgres"` | `ADAPTER_UNSUPPORTED` |
 | A binding with `teams`, `storage.executor` or `betterAuthTables`, or a `pool` without `connect()` | `INVALID_OPTIONS` |
@@ -637,13 +691,14 @@ The proof takes only transaction-scoped locks and settings, so it leaves nothing
 connection, but it is tested on direct connections only; a transaction-mode pooler (PgBouncer,
 Supavisor, a Neon pooled URL) must keep each transaction on one server connection. See
 [Neon and managed PostgreSQL](/docs/sharing-postgres/managed-postgres). Keep the pool
-role's privileges. Keep Rolebook's tables out of `drizzle-kit` (`tablesFilter`, above, with your
-policy store prefix if you set one). drizzle-orm 0.45.4 does not return its connection to the pool
+role's privileges. Keep Rolebook's tables out of `drizzle-kit` (`tablesFilter`, above, with
+every custom prefix you set, and `schemaFilter` on 1.0). drizzle-orm 0.45.4 does not return its connection to the pool
 when a transaction's `BEGIN` fails, for Better Auth's transactions as for any other: size and
-monitor the Drizzle pool with that in mind.
+monitor the Drizzle pool with that in mind. Drizzle 1.0 returns it.
 
-`drizzle-orm` is an optional peer, `^0.45.2`: the release line Rolebook is tested with. Better Auth's
-own Drizzle adapter also accepts the `1.0` release candidates; Rolebook's binding does not claim them.
+`drizzle-orm` is an optional peer, `^0.45.2 || ~1.0.0-rc.6`. Rolebook runs the binding's PostgreSQL
+tests on 0.45.4 and `1.0.0-rc.6`. Release candidates before rc.6 are outside the range, although Better
+Auth's own adapter accepts them, and so are 1.1 and later.
 
 ## Set up on PostgreSQL with Prisma
 
@@ -2064,11 +2119,23 @@ export async function renameProject(request: Request, projectId: string): Promis
 ```
 
 `forRequest()` trusts the headers it is given, and Better Auth hooks run as trusted application code:
-a `before` hook can replace a request's headers. A hook that puts one request's headers, cookies or
-session result into another request makes Better Auth, and therefore Rolebook, treat that request as
-the other user. Rolebook refuses a session result that belongs to another call, but it cannot detect
-replaced headers. Do not cache or share request context, headers or session results between
+a `before` hook can replace a request's headers. A hook that puts one request's headers or cookies
+into another request makes Better Auth, and therefore Rolebook, treat that request as
+the other user. In every tenancy mode Rolebook accepts only the session result its own endpoint made
+for that call: if a hook replaces, copies or replays it, `forRequest()` rejects with
+`RolebookUnauthenticatedError`. Rolebook cannot detect replaced headers. Do not cache or share request context, headers or session results between
 requests in a hook; a hook that must cache keys the entry by the session itself, never by path alone.
+
+Hooks that leave the session result alone keep working. Better Auth's `bearer()` plugin turns an
+`Authorization: Bearer` header into the session cookie in a `before` hook, and `forRequest()` then
+reads that session.
+
+With TanStack Start, put `tanstackStartCookies()` last, as Better Auth requires:
+`plugins: [organization(), rolebook(kit), tanstackStartCookies()]`. `forRequest()` works, a session
+cookie that Better Auth refreshes during the call is passed to TanStack Start, and removing a member
+still revokes their resource memberships. This applies to `rolebook(kit)`. The
+[`/core` binding](#core-binding-without-sharing) refuses `tanstackStartCookies()` unless you pass
+both `resolveSession` and `getMember`.
 
 ## API
 
