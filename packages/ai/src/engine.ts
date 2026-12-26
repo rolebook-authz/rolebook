@@ -267,10 +267,14 @@ export function createEngine(
 			return { ...judged, outcome: !guarded || guarded.allowed ? "allowed" : "REFUSED" };
 		// One line only: a line break in the input could fake the lines that follow it.
 		const line = (binding.describe?.(input.copy()) ?? call.toolName).replace(
-			/[\r\n\u0085\u2028\u2029]+/g,
+			/[\r\n\v\f\u0085\u2028\u2029]+/g,
 			" ",
 		);
-		const shown = canonicalValueJson(update ?? input.copy());
+		// JSON may hold these three unescaped. Escaped, it is still the same value.
+		const shown = canonicalValueJson(update ?? input.copy()).replace(
+			/[\u0085\u2028\u2029]/g,
+			(char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+		);
 		const reason = `${line}\n${shown}\n${await digestOf(session, call, input, update)}`;
 		// An approval belongs to one call, so a call without a stable ID can never have one.
 		if (call.toolCallId !== undefined) {

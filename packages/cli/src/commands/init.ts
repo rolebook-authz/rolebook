@@ -25,6 +25,7 @@ import {
 	recipePackages,
 	SHARING_1_RANGE,
 	SHARING_2_FLOORS,
+	SHARING_2_ONLY_PEERS,
 	SQLITE_2_FLOORS,
 	SQLITE_PACKAGE_RANGES,
 } from "../recipes.js";
@@ -483,7 +484,7 @@ async function versionCandidates(root: string, name: string, ranges: readonly st
 
 /**
  * Every `@rolebook/*` package the project declares, in any dependency section and whatever the
- * recipe, that has a Sharing peer (`SHARING_2_FLOORS`) and may be a release before its first one
+ * recipe, that once had a Sharing 1.x peer (`SHARING_2_FLOORS`) and may be a release before its first one
  * whose Sharing peer accepts Sharing 2: the installed version when there is one, else the lowest
  * version the declared range allows. A package declared in more than one section is held to every
  * declaration (a package manager may resolve any of them: npm lets `optionalDependencies` override
@@ -509,6 +510,35 @@ async function sharing1Pins(root: string, manifest: Manifest): Promise<readonly 
 	return pins;
 }
 
+/**
+ * Refuses a plan in which a declared package that only works with Sharing 2.x (`companions`) would
+ * meet an older Sharing: one the project declares, or one that another package holds back.
+ */
+async function checkSharing2Companions(
+	root: string,
+	manifest: Manifest,
+	companions: readonly string[],
+	pins: readonly string[],
+	required: string,
+) {
+	const sharing = "@rolebook/sharing";
+	const needs = `${companions.join(", ")} in package.json requires ${sharing} ${required}.`;
+	const ranges = everyDeclaredRange(manifest)[sharing] ?? [];
+	const incompatible = (await versionCandidates(root, sharing, ranges)).find(
+		([, version]) => version === undefined || satisfiesCaret(version, required) !== true,
+	);
+	if (ranges.length > 0 && incompatible)
+		throw new CliError(
+			"INCOMPATIBLE_SHARING_PEERS",
+			`${needs} Update ${sharing}@${incompatible[0]} to a version matching ${required} before running init.`,
+		);
+	if (pins.length > 0)
+		throw new CliError(
+			"INCOMPATIBLE_SHARING_PEERS",
+			`${needs} Update ${pins.join(", ")} to support Sharing 2 before running init.`,
+		);
+}
+
 // The PostgreSQL adapter's Sharing 1.x floor is above the last 1.x release in the
 // release plan. Never invent a 1.2.x install to work around an older companion.
 async function checkPostgresPeers(
@@ -516,13 +546,12 @@ async function checkPostgresPeers(
 	manifest: Manifest,
 	pins: readonly string[],
 	adapterRange: string,
-	individual: boolean,
+	peer: string,
 ) {
 	const postgres = "@rolebook/sharing-postgres";
 	const sharing = "@rolebook/sharing";
 	const declared = everyDeclaredRange(manifest);
 
-	const peer = individual ? "^2.0.1" : "^1.2.0 || ^2.0.0";
 	let requiresSharing2 = !declared[sharing];
 	for (const [name, required] of [
 		[postgres, adapterRange],
@@ -959,7 +988,12 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	const from = join(root, ...authzParts);
 	const existingWorker =
 		sqlite && recipe.auth === "better-auth" && (await usesExistingWorker(from, manifest));
-	const ranges = recipe.accounts
+	const declaredNames = everyDeclaredDependency(manifest);
+	const companions =
+		recipe.mode === "sharing"
+			? Object.keys(SHARING_2_ONLY_PEERS).filter((name) => Object.hasOwn(declaredNames, name))
+			: [];
+	const recipeRanges: Readonly<Record<string, string>> = recipe.accounts
 		? {
 				...PACKAGE_RANGES,
 				"@rolebook/sharing": "^2.0.1",
@@ -971,6 +1005,14 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 			: sqlite
 				? SQLITE_PACKAGE_RANGES
 				: PACKAGE_RANGES;
+	// The highest Sharing floor among the recipe and the packages that need Sharing 2.x.
+	const sharingRange = companions
+		.map((name) => SHARING_2_ONLY_PEERS[name] as string)
+		.reduce(
+			(highest, range) => (satisfiesCaret(range.slice(1), highest) ? range : highest),
+			recipeRanges["@rolebook/sharing"] as string,
+		);
+	const ranges = { ...recipeRanges, "@rolebook/sharing": sharingRange };
 	let dependencies = await planPackages(root, manifest, packages.dependencies, ranges);
 	const devDependencies = await planPackages(root, manifest, packages.devDependencies, ranges);
 	const notes = [...choices.notes];
@@ -1022,14 +1064,19 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		}
 		if (upgrades.length > 0) throw new CliError("INCOMPATIBLE_SHARING_SQLITE", upgrades.join(" "));
 	}
-	const pins = postgres || sharing?.status === "add" ? await sharing1Pins(root, manifest) : [];
+	const pins =
+		postgres || sharing?.status === "add" || companions.length > 0
+			? await sharing1Pins(root, manifest)
+			: [];
+	if (companions.length > 0)
+		await checkSharing2Companions(root, manifest, companions, pins, sharingRange);
 	if (postgres) {
 		await checkPostgresPeers(
 			root,
 			manifest,
 			pins,
-			ranges["@rolebook/sharing-postgres"] as string,
-			!!recipe.accounts,
+			recipeRanges["@rolebook/sharing-postgres"] as string,
+			recipe.accounts || companions.length > 0 ? sharingRange : "^1.2.0 || ^2.0.0",
 		);
 	} else if (pins.length > 0) {
 		dependencies = dependencies.map((pkg) =>

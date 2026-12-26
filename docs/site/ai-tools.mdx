@@ -108,7 +108,8 @@ export async function answer(messages: UIMessage[]) {
 A support agent's model receives `id`, `name` and `plan`. It never receives `iban`, although the
 tool loaded it. Someone with no role on that customer gets "This tool call is not allowed."
 
-The guarded tools keep their names, descriptions and input types. A tool without a binding, or a
+The guarded tools keep their names, descriptions and input types. In AI SDK 7 they also keep
+`contextSchema`, so `toolsContext` stays typed for each tool. A tool without a binding, or a
 binding without a tool, throws `TypeError` when you call `guardTools()`. So does a tool that the
 model provider runs, because your server cannot stop it.
 
@@ -152,7 +153,9 @@ export const approvalOptions: Pick<ToolGuardOptions, "guardrails" | "approvals">
 
 The request's `reason` shows the approver the exact input or change. Use `describe` to put a plain
 sentence above it. The approval counts for that one call only. A changed title, another call or another user needs a
-new one. When the request has been approved, answer the AI SDK's prompt with `approved: true` and
+new one. `@rolebook/ai` enforces that limit itself. If your own code passes the same stored grants to
+`guardrails.decide()`, they allow the matching operation until `grantTtlSeconds` expires, as long as
+the user still has access and no other policy stops it. When the request has been approved, answer the AI SDK's prompt with `approved: true` and
 run the model again. That answer alone opens nothing: without the approver's grant, the call fails
 with `APPROVAL_REQUIRED`.
 
@@ -198,7 +201,9 @@ a prompt that was never saved is refused.
 
 ## Hide fields from the model
 
-Every binding needs an `output`. List each field that the tool may return, as concrete leaves such
+Every binding for a tool with its own `execute` needs an `output`. An
+[edit binding](#edits-that-commit-only-with-current-access) has none, because the model sees only its
+status. In `output`, list each field that the tool may return, as concrete leaves such
 as `address.city`. Each one is checked with [`projectAllowedFields`](/docs/conditions-and-fields#projecting-allowed-fields):
 a denied field is removed, and so is any field that you did not list.
 
@@ -221,6 +226,9 @@ a denied field is removed, and so is any field that you did not list.
 - **`outputSchema` is dropped** from redacted tools, because the result may lack required fields.
 - **`each` reads redacted records too.** Include the field that identifies a record in `fields`, and let
   everyone who may see the record read it. Otherwise the list cannot be shown to the model.
+- **A guardrail can hold the output permission too.** An approval of the call then reveals only the
+  record that `resource` returned, and only if the output permission is the binding's own `permission`.
+  Other held fields, and other held records of a list, are left out. They open no approval request.
 - **Only the last part of a streamed tool result is returned.**
 - **Errors are replaced.** The AI SDK sends error messages to the model, and yours could quote a
   record. The model sees a fixed sentence. `onInternalError` receives the original error.
@@ -304,6 +312,19 @@ export const tools = guardTools(
 
 `createToolSession()` throws `INVALID_CONTEXT` when the run belongs to another user, tenant or
 audience. Take `owner` from the record that your server saved when it started the run.
+
+Set `permission` to the exact permission that [`defineSharing()`](/docs/sharing/setup) maps the change's
+`action` to. The two names can differ. With this mapping, an edit with `action: "rename"` needs
+`permission: "document:edit"`, not `"document:rename"`:
+
+```ts
+const actions = { read: "document:read", rename: "document:edit" };
+```
+
+Guardrails and approvals judge the `permission` of the binding. The commit checks the mapped permission on
+its own and does not run the guardrails of `@rolebook/ai`. If the two differ, a guardrail on the
+mapped permission never sees the edit. Rolebook does not detect this. Set `action` in your server
+code, and never take it from the model's input.
 
 `edit` must have no side effects. When no prompt is shown, the check before the call and the call itself may
 both run it. Once an approval prompt is shown or the commit begins, the change it returned is saved, with
@@ -411,6 +432,13 @@ Keep each row for as long as the tool call can be retried.
 
 ### Tools from an MCP client
 
+Use the `@ai-sdk/mcp` version made for your AI SDK:
+
+| AI SDK | `@ai-sdk/mcp` |
+| --- | --- |
+| 7 | 2.x |
+| 6 | 1.x, published under the npm tag `ai-v6` |
+
 Tools from `@ai-sdk/mcp` are AI SDK tools, so pass them to `guardTools()`. Their raw result holds
 the record twice, as structured content and as text. Set `from: mcpStructuredContent` to keep the
 structured one:
@@ -484,7 +512,8 @@ If you register the handlers with `@modelcontextprotocol/sdk`:
 - **Give a tool without parameters `inputSchema: {}`.** Without an input schema, the SDK calls the handler with
   only the request data, which the guard would take for the arguments.
 - **Mark every field that can be removed as optional in `outputSchema`, or leave the schema out.** The SDK
-  checks the redacted result against it, and turns a result that lacks a required field into a `-32602` error.
+  checks the redacted result against it. If a required field is missing, the client gets an error result
+  (`isError: true`, with `-32602` in its text) in place of the record, not a JSON-RPC error.
 
 A refusal is returned as a result with `isError: true`. A list is returned as `{ items: [...] }`.
 MCP has no approval prompt, so `confirm` throws `TypeError`. A call that a guardrail holds fails with "needs an
@@ -549,11 +578,11 @@ Options shared by `guardTools()` and `guardMcpHandlers()`. Without `approvals`, 
 
 ```ts api="@rolebook/ai"
 type GuardedTools<TOOLS extends ToolSet, BINDINGS> = {
-  [NAME in keyof TOOLS]: Tool<InputOf<TOOLS[NAME]>, GuardedOutput<TOOLS[NAME], NAME extends keyof BINDINGS ? BINDINGS[NAME] : never>>;
+  [NAME in keyof TOOLS]: PreserveContext<Tool<InputOf<TOOLS[NAME]>, GuardedOutput<TOOLS[NAME], NAME extends keyof BINDINGS ? BINDINGS[NAME] : ToolBinding>>, TOOLS[NAME]>;
 };
 ```
 
-The same tools and input types. A redacted tool returns `RedactedOutput`, and an edit returns `ToolEditResult`.
+The same tools, input types and, in AI SDK 7, context types. A redacted tool returns `RedactedOutput`, and an edit returns `ToolEditResult`.
 
 ### `ToolBindings`
 

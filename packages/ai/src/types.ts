@@ -52,12 +52,20 @@ export interface ToolCallBinding<Input = any> extends ToolBindingBase<Input> {
 	readonly edit?: never;
 }
 
-/** A tool that Rolebook commits through the session's agent run. The tool has no `execute`. */
+/**
+ * A tool that Rolebook commits through the session's agent run. The tool has no `execute`.
+ *
+ * `permission` must be the exact permission that `defineSharing` maps the change's `action` to, such
+ * as `document:edit` for an action declared as `rename: "document:edit"`. Guardrails and approvals
+ * judge `permission`. The commit enforces the mapped permission on its own and runs no guardrails, so
+ * a guardrail on the mapped permission misses the edit if the two differ.
+ */
 export interface ToolEditBinding<Input = any> extends ToolBindingBase<Input> {
 	/**
 	 * Builds the exact change, with the version it was read at. It must have no side effects: the
 	 * check before a call and the call itself may each run it. Its result is saved, and not built
-	 * again, once an approval prompt is shown or the commit begins.
+	 * again, once an approval prompt is shown or the commit begins. Set `action` in this code, never
+	 * from the model's input.
 	 */
 	readonly edit: (
 		input: Input,

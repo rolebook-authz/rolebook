@@ -65,12 +65,11 @@ export const SQLITE_PACKAGE_RANGES: Readonly<Record<string, string>> = {
 };
 
 /**
- * Every `@rolebook/*` package with a `@rolebook/sharing` peer, at the first release whose Sharing peer
+ * Every `@rolebook/*` package that has had a release for Sharing 1.x, at the first release whose peer
  * accepts Sharing 2.x: an earlier release declared in a project accepts only Sharing 1.x. A recipe
  * adds each at this floor or, as `@rolebook/sharing-sqlite` (`^2.0.0`), at a later release.
  */
 export const SHARING_2_FLOORS: Readonly<Record<string, string>> = Object.freeze({
-	"@rolebook/ai": "^1.0.0",
 	"@rolebook/better-auth": "^1.2.0",
 	"@rolebook/cli": "^1.1.0",
 	"@rolebook/client": "^1.2.0",
@@ -87,6 +86,14 @@ export const SHARING_2_FLOORS: Readonly<Record<string, string>> = Object.freeze(
 	"@rolebook/sharing-testkit": "^1.2.0",
 	"@rolebook/sharing-workos": "^1.1.0",
 	"@rolebook/teams": "^1.1.0",
+});
+
+/**
+ * `@rolebook/*` packages whose every release needs Sharing 2.x, with the `@rolebook/sharing` range
+ * they need. Whatever version a project declares, it never accepts Sharing 1.x.
+ */
+export const SHARING_2_ONLY_PEERS: Readonly<Record<string, string>> = Object.freeze({
+	"@rolebook/ai": "^2.1.0",
 });
 
 /**

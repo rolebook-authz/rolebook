@@ -238,6 +238,12 @@ For SQLite without a PostgreSQL adapter, if a package may require Sharing 1.x,
 `@rolebook/sharing` to `^2.0.0` for audience-bound delegation grant writes.
 An existing Sharing declaration is always preserved.
 
+`@rolebook/ai` has no release for Sharing 1.x. If the project declares it at any version,
+`init` in Sharing mode adds `@rolebook/sharing` at `^2.1.0`, also with `--accounts individual`.
+With SQLite or PostgreSQL, it exits with status 2 and `INCOMPATIBLE_SHARING_PEERS` if the declared
+Sharing may be older than 2.1.0, or if another package may require Sharing 1.x. Update the packages
+named in the error. A declared `^2.0.0` is accepted when 2.1.0 or a later 2.x release is installed.
+
 When the recipe adds `@rolebook/sharing-postgres` or the project already declares it, the
 adapter must match `^1.2.0` (`^1.3.0` for individual accounts) and Sharing must match `^1.2.0 || ^2.0.0`. The SQLite fallback
 to Sharing 1.1 cannot satisfy this peer. If `init` cannot verify a compatible plan, it exits

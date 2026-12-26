@@ -60,7 +60,7 @@ describe("tools of an @ai-sdk/mcp client", () => {
 	for (const [name, sdk] of sdks)
 		test(`${name}: the text copy of the record is dropped with its denied fields`, async () => {
 			const client = await connect();
-			const tools = guardTools((await client.tools()) as any, {
+			const tools = guardTools(await client.tools(), {
 				authorizer,
 				session: () => sessionOf(),
 				bindings: { read: { ...read, output: { ...output, from: mcpStructuredContent } } },

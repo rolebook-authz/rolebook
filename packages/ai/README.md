@@ -2,6 +2,7 @@
 
 Guards the tool calls of an AI agent with [Rolebook](../../README.md). It works with the Vercel AI
 SDK 6 (6.0.202 or later) and 7 (7.0.82 or later), with tools from an `@ai-sdk/mcp` client, and with the handlers of your own MCP server.
+Pair `@ai-sdk/mcp` 2.x with AI SDK 7, and `@ai-sdk/mcp` 1.x (npm tag `ai-v6`) with AI SDK 6.
 
 For every tool call it:
 

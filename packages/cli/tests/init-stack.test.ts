@@ -10,7 +10,7 @@ import {
 	everyDeclaredRange,
 	type Manifest,
 } from "../src/project.js";
-import { PACKAGE_RANGES, SHARING_2_FLOORS } from "../src/recipes.js";
+import { PACKAGE_RANGES, SHARING_2_FLOORS, SHARING_2_ONLY_PEERS } from "../src/recipes.js";
 import {
 	detectAuth,
 	detectDatabase,
@@ -1258,7 +1258,12 @@ describe("init plans", () => {
 			sharing(await plan({ "package.json": { dependencies: { "@rolebook/guardrails": "1.0.0" } } }))
 				?.range,
 		).toBe("^2.0.0");
-		// Every workspace package with a Sharing peer has a floor.
+		// Every workspace package with a Sharing peer is in exactly one of the two maps.
+		for (const name of Object.keys(SHARING_2_ONLY_PEERS))
+			expect({ name, floor: Object.hasOwn(SHARING_2_FLOORS, name) }).toEqual({
+				name,
+				floor: false,
+			});
 		const packagesDir = join(import.meta.dir, "..", "..");
 		for (const directory of readdirSync(packagesDir)) {
 			const path = join(packagesDir, directory, "package.json");
@@ -1267,14 +1272,16 @@ describe("init plans", () => {
 				name: string;
 				peerDependencies?: Record<string, string>;
 			};
-			if (manifest.peerDependencies?.["@rolebook/sharing"] !== undefined)
-				expect({
-					name: manifest.name,
-					floor: Object.hasOwn(SHARING_2_FLOORS, manifest.name),
-				}).toEqual({
-					name: manifest.name,
-					floor: true,
-				});
+			const peer = manifest.peerDependencies?.["@rolebook/sharing"];
+			if (peer === undefined) continue;
+			expect({
+				name: manifest.name,
+				covered:
+					Object.hasOwn(SHARING_2_FLOORS, manifest.name) ||
+					Object.hasOwn(SHARING_2_ONLY_PEERS, manifest.name),
+			}).toEqual({ name: manifest.name, covered: true });
+			if (Object.hasOwn(SHARING_2_ONLY_PEERS, manifest.name))
+				expect(SHARING_2_ONLY_PEERS[manifest.name]).toBe(peer);
 		}
 		// The floors agree with the ranges a recipe adds; only sharing-sqlite is added at a later
 		// major (2.0.0, whose executor forms the scaffold generates), which also accepts Sharing 2.
@@ -1285,6 +1292,103 @@ describe("init plans", () => {
 					floor: name === "@rolebook/sharing-sqlite" ? "^1.2.0" : (PACKAGE_RANGES[name] as string),
 				});
 		expect(PACKAGE_RANGES["@rolebook/sharing-sqlite"]).toBe("^2.0.0");
+	});
+
+	describe("a declared package that only works with Sharing 2.x", () => {
+		const ai = "@rolebook/ai";
+		const sharing = "@rolebook/sharing";
+		const databases = ["sqlite", "postgres"] as const;
+		const plan = (
+			db: string,
+			manifest: object,
+			extra: readonly string[] = ["--auth", "custom"],
+			files: Record<string, object> = {},
+		) =>
+			init(["--json", "--dry-run", "--mode", "sharing", "--db", db, ...extra], {
+				cwd: project({ "package.json": manifest, ...files }),
+			});
+		const planned = (result: Awaited<ReturnType<typeof init>>) =>
+			result.json().dependencies.find((pkg: PlannedPackage) => pkg.name === sharing);
+
+		test("raises the added Sharing range, whatever its own range and section", async () => {
+			for (const db of databases)
+				for (const range of ["1", "latest", "^1.0.0"])
+					for (const section of [
+						"dependencies",
+						"devDependencies",
+						"optionalDependencies",
+						"peerDependencies",
+					]) {
+						const result = await plan(db, { [section]: { [ai]: range } });
+						expect({ db, range, section, code: result.code }).toEqual({
+							db,
+							range,
+							section,
+							code: 0,
+						});
+						expect(planned(result)).toEqual({ name: sharing, range: "^2.1.0", status: "add" });
+						expect(result.json().notes.join()).not.toContain("Sharing 1.x");
+					}
+		});
+
+		test("raises the range for individual accounts too", async () => {
+			const args = ["--accounts", "individual", "--auth", "clerk"];
+			const manifest = { dependencies: { [ai]: "^1.0.0" } };
+			const added = await plan("postgres", manifest, args);
+			expect(added.stderr).toBe("");
+			expect(planned(added)).toEqual({ name: sharing, range: "^2.1.0", status: "add" });
+			expect(planned(await plan("postgres", {}, args))?.range).toBe("^2.0.1");
+			const old = { dependencies: { [ai]: "^1.0.0", [sharing]: "^2.0.1" } };
+			const refused = await plan("postgres", old, args);
+			expect(refused.code).toBe(2);
+			expect(refused.stderr).toContain(`Update ${sharing}@^2.0.1 to a version matching ^2.1.0`);
+		});
+
+		test("refuses a declared Sharing below its peer unless a newer copy is installed", async () => {
+			const manifest = { dependencies: { [ai]: "^1.0.0", [sharing]: "^2.0.0" } };
+			const installed = (version: string) => ({
+				[`node_modules/${sharing}/package.json`]: { name: sharing, version },
+			});
+			for (const db of databases) {
+				for (const [files, found] of [
+					[{}, "^2.0.0"],
+					[installed("2.0.1"), "2.0.1"],
+				] as const) {
+					const refused = await plan(db, manifest, undefined, files);
+					expect({ db, found, code: refused.code }).toEqual({ db, found, code: 2 });
+					expect(refused.stderr).toContain(
+						`${ai} in package.json requires ${sharing} ^2.1.0. Update ${sharing}@${found} to a version matching ^2.1.0`,
+					);
+				}
+				const accepted = await plan(db, manifest, undefined, installed("2.1.0"));
+				expect({ db, code: accepted.code }).toEqual({ db, code: 0 });
+				expect(planned(accepted)).toEqual({ name: sharing, range: "^2.0.0", status: "declared" });
+			}
+		});
+
+		test("refuses a mix with a package that may need Sharing 1.x", async () => {
+			for (const db of databases)
+				for (const extra of [{}, { [sharing]: "^2.1.0" }]) {
+					const manifest = {
+						dependencies: { [ai]: "^1.0.0", "@rolebook/server": "1.1.0", ...extra },
+					};
+					const result = await plan(db, manifest);
+					expect({ db, code: result.code }).toEqual({ db, code: 2 });
+					expect(result.stderr).toContain("Update @rolebook/server@1.1.0 to support Sharing 2");
+				}
+		});
+
+		test("changes nothing in core mode", async () => {
+			const result = await init(["--json", "--dry-run", "--mode", "core"], {
+				cwd: project({
+					"package.json": {
+						dependencies: { [ai]: "^1.0.0", [sharing]: "^1.1.0", "@rolebook/server": "1.1.0" },
+					},
+				}),
+			});
+			expect(result.code).toBe(0);
+			expect(planned(result)).toBeUndefined();
+		});
 	});
 
 	test("Better Auth notes its requirements, and --adapter-tests adds the testkit", async () => {

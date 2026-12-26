@@ -1,8 +1,15 @@
 /** Compiled against AI SDK 7 and, through tsconfig.ai-v6.json, against AI SDK 6. Never run. */
+import type { createMCPClient } from "@ai-sdk/mcp";
 import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
-import { generateText, streamText, tool, type LanguageModel } from "ai";
+import { generateText, streamText, tool, type LanguageModel, type ToolSet } from "ai";
 import { z } from "zod";
-import { createToolSession, guardTools, type RedactedOutput } from "../src/index.js";
+import {
+	createToolSession,
+	guardTools,
+	mcpStructuredContent,
+	type RedactedOutput,
+	type ToolGuardOptions,
+} from "../src/index.js";
 
 declare const model: LanguageModel;
 const authorizer = createAuthorizer(
@@ -68,3 +75,45 @@ guardTools(
 		bindings: {},
 	},
 );
+
+declare const client: Awaited<ReturnType<typeof createMCPClient>>;
+declare const options: ToolGuardOptions;
+const output = {
+	permission: "document:read",
+	fields: ["id"],
+	from: mcpStructuredContent,
+} as const;
+export async function mcpClient() {
+	const named = guardTools(
+		await client.tools({
+			schemas: { read_document: { inputSchema: z.object({ id: z.string() }) } },
+		}),
+		{
+			...options,
+			bindings: {
+				read_document: {
+					permission: "document:read",
+					resource: ({ id }) => trustedResource({ type: "document", id: id.trim() }, []),
+					output,
+				},
+			},
+		},
+	);
+	void streamText({ model, tools: named, prompt: "" });
+	// Without `schemas` the names and inputs are unknown. The result is still a set of tools.
+	const discovered: ToolSet = guardTools(await client.tools(), {
+		...options,
+		bindings: {
+			read_document: {
+				permission: "document:read",
+				resource: (input) =>
+					trustedResource(
+						{ type: "document", id: z.object({ id: z.string() }).parse(input).id },
+						[],
+					),
+				output,
+			},
+		},
+	});
+	void generateText({ model, tools: discovered, prompt: "" });
+}

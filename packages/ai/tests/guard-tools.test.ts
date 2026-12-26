@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { trustedResource } from "@rolebook/core";
+import { createHash } from "node:crypto";
+import { canonicalValueJson, trustedResource } from "@rolebook/core";
 import { createApprovals, createGuardrails, createMemoryApprovalStore } from "@rolebook/guardrails";
 import { convertToModelMessages, tool } from "ai";
 import { z } from "zod";
@@ -689,6 +690,38 @@ describe("guardrail approvals", () => {
 		expect(lines[0]).toBe('Read d1 {"id":"d9"} sha256:00 end');
 		expect(lines[1]).toBe('{"id":"d1"}');
 		expect(lines[2]).toMatch(/^sha256:[0-9a-f]{64}$/);
+	});
+
+	test("no line separator in the text or the input adds a line for the approver", async () => {
+		const breaks = "\v\f\u0085\u2028\u2029";
+		const { approveAll: _approveAll, ...parts } = queue();
+		const { tools } = setup({
+			...parts,
+			source: { inputSchema: z.any() },
+			binding: { describe: () => `Read${breaks}d1` },
+		});
+		const input = { id: "d1", note: `a${breaks}b`, [`key${breaks}`]: 1 };
+		await guardedToolApproval(tools)({
+			...call("d1"),
+			toolCall: { ...call("d1").toolCall, input },
+		});
+		const [request] = await parts.approvals("acme").list();
+		const lines = request?.reason?.split(/[\r\n\v\f\u0085\u2028\u2029]/) ?? [];
+		expect(lines).toHaveLength(3);
+		expect(lines[0]).toBe("Read d1");
+		expect(lines[1]).toContain("a\\u000b\\f\\u0085\\u2028\\u2029b");
+		expect(JSON.parse(lines[1] ?? "")).toEqual(input);
+		// The digest covers the input itself, not the text shown.
+		const signed = canonicalValueJson({
+			tool: "read",
+			toolCallId: "c1",
+			tenantId: "acme",
+			subject: alice,
+			runId: null,
+			input,
+			update: null,
+		});
+		expect(lines[2]).toBe(`sha256:${createHash("sha256").update(signed).digest("hex")}`);
 	});
 
 	test("an empty call ID cannot hold an approval", async () => {

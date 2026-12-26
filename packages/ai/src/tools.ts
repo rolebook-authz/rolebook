@@ -28,11 +28,19 @@ type GuardedOutput<TOOL, BINDING> = BINDING extends ToolEditBinding
 			: never
 		: RedactedOutput;
 
-/** The same tools with the same inputs. A redacted tool returns `RedactedOutput`. */
+// AI SDK 7 infers `toolsContext` from this property. A tool of AI SDK 6 does not have it.
+type PreserveContext<TARGET, SOURCE> = TARGET extends unknown
+	? Omit<TARGET, "contextSchema"> & Pick<SOURCE, Extract<keyof SOURCE, "contextSchema">>
+	: never;
+
+/** The same tools with the same inputs and context. A redacted tool returns `RedactedOutput`. */
 export type GuardedTools<TOOLS extends ToolSet, BINDINGS> = {
-	[NAME in keyof TOOLS]: Tool<
-		InputOf<TOOLS[NAME]>,
-		GuardedOutput<TOOLS[NAME], NAME extends keyof BINDINGS ? BINDINGS[NAME] : never>
+	[NAME in keyof TOOLS]: PreserveContext<
+		Tool<
+			InputOf<TOOLS[NAME]>,
+			GuardedOutput<TOOLS[NAME], NAME extends keyof BINDINGS ? BINDINGS[NAME] : ToolBinding>
+		>,
+		TOOLS[NAME]
 	>;
 };
 
