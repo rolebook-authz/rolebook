@@ -3,12 +3,14 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
+	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import {
 	assertOutsideCheckout,
 	buildOrder,
@@ -153,6 +155,7 @@ describe("packed package consumers", () => {
 			"sdks/go",
 			"sdks/python",
 			"sdks/rust",
+			"verification/comparison/cedar",
 		]);
 		const root = mkdtempSync(join(tmpdir(), "pkg-consumer-policy-"));
 		const policy = join(root, "affected.json");
@@ -405,6 +408,132 @@ describe("packed package consumers", () => {
 		expect(result.failures).toEqual([]);
 		expect(result.ok).toBe(true);
 		expect(result.packages[0]?.name).toBe("synthetic-ok");
+	});
+
+	describe("archive reads", () => {
+		const operations = [
+			{ flag: "-xOf", operation: "manifest read" },
+			{ flag: "-xzf", operation: "extraction" },
+			{ flag: "-tzf", operation: "file listing" },
+		] as const;
+
+		/** Runs the real `tar`, then reports `exitCode` and `stderr` for the one failing operation. */
+		async function verifyWithTar(
+			failing: { flag: string; exitCode: number; stderr: string } | undefined,
+			keep: boolean,
+		) {
+			const workParent = mkdtempSync(join(tmpdir(), "pkg-consumer-work-"));
+			const root = packageRoot("synthetic-ok", validManifest, {
+				"dist/index.js": "export const value = 1;\n",
+				"dist/index.d.ts": "export declare const value: number;\nexport type Value = number;\n",
+			});
+			const flags: string[] = [];
+			let output: string | undefined;
+			const runTar = async (args: readonly string[], cwd: string) => {
+				const [flag = "", archive = ""] = args;
+				flags.push(flag);
+				const real = Bun.spawnSync(["tar", ...args], { cwd });
+				const stdout = real.stdout.toString();
+				if (flag !== failing?.flag) {
+					return { exitCode: real.exitCode, stdout, stderr: real.stderr.toString() };
+				}
+				expect(real.exitCode).toBe(0);
+				expect(existsSync(archive)).toBe(true);
+				output = stdout;
+				if (flag === "-xzf") {
+					// Leave a directory that can be walked but lacks a file of the archive.
+					const unpacked = args.at(-1) ?? "";
+					expect(args.at(-2)).toBe("-C");
+					expect(resolve(unpacked).startsWith(`${resolve(workParent)}${sep}`)).toBe(true);
+					rmSync(join(unpacked, "package/dist/index.js"));
+					output = String(existsSync(join(unpacked, "package/package.json")));
+				}
+				return { exitCode: failing.exitCode, stdout, stderr: failing.stderr };
+			};
+			try {
+				const resultPath = join(root, "result.json");
+				const result = await verifyPackageConsumers({
+					root,
+					mode: { kind: "packages", names: ["synthetic-ok"] },
+					matrixPath: join(root, "matrix.json"),
+					fixtureRoot,
+					keep,
+					resultPath,
+					tempParent: workParent,
+					runTar,
+				});
+				const retained = readdirSync(workParent);
+				return {
+					result,
+					recorded: JSON.parse(readFileSync(resultPath, "utf8")),
+					flags,
+					output,
+					retained,
+					contents: retained.flatMap((name) => readdirSync(join(workParent, name))).sort(),
+				};
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+				rmSync(workParent, { recursive: true, force: true });
+			}
+		}
+
+		for (const [index, { flag, operation }] of operations.entries()) {
+			for (const keep of [false, true]) {
+				test(`a failed ${operation} rejects plausible output and ${keep ? "keeps" : "removes"} the work directory`, async () => {
+					const run = await verifyWithTar(
+						{ flag, exitCode: 2, stderr: "tar: Unexpected EOF in archive\n" },
+						keep,
+					);
+					if (flag === "-xOf") expect(JSON.parse(run.output ?? "")).toMatchObject(validManifest);
+					if (flag === "-xzf") expect(run.output).toBe("true");
+					if (flag === "-tzf") expect(run.output).toContain("package/dist/index.d.ts");
+					expect(run.result.ok).toBe(false);
+					expect(run.result.failures).toEqual([
+						`synthetic-ok: tar ${operation} failed with exit code 2\ntar: Unexpected EOF in archive`,
+					]);
+					expect(run.result.packages).toEqual([]);
+					expect(run.recorded).toEqual(run.result);
+					expect(run.flags).toEqual(operations.slice(0, index + 1).map((entry) => entry.flag));
+					// No package check ran, and the kept directory holds no installed consumer.
+					expect(run.result.exitCodes).toEqual({ "build:synthetic-ok": 0 });
+					expect(run.retained).toHaveLength(keep ? 1 : 0);
+					const unpacked = flag === "-xOf" ? [] : ["unpacked"];
+					expect(run.contents).toEqual(keep ? ["tarballs", ...unpacked] : []);
+				}, 60_000);
+			}
+		}
+
+		test("a long or missing diagnostic is bounded and still names the operation", async () => {
+			const long = await verifyWithTar(
+				{ flag: "-tzf", exitCode: 1, stderr: `first error\n${"x".repeat(100_000)}` },
+				false,
+			);
+			expect(long.result.failures).toHaveLength(1);
+			expect(long.result.failures[0]).toStartWith(
+				"synthetic-ok: tar file listing failed with exit code 1\nfirst error\n",
+			);
+			expect(long.result.failures[0]).toEndWith("[truncated]");
+			expect(long.result.failures[0]?.length).toBeLessThan(2_200);
+			const silent = await verifyWithTar({ flag: "-xOf", exitCode: 137, stderr: "" }, false);
+			expect(silent.result.failures).toEqual([
+				"synthetic-ok: tar manifest read failed with exit code 137\nno diagnostic on stderr",
+			]);
+		}, 60_000);
+
+		test("a complete archive passes all three operations and is checked", async () => {
+			const run = await verifyWithTar(undefined, true);
+			expect(run.result.failures).toEqual([]);
+			expect(run.result.ok).toBe(true);
+			expect(run.result.packages.map((pkg) => pkg.name)).toEqual(["synthetic-ok"]);
+			expect(run.flags).toEqual(operations.map((entry) => entry.flag));
+			expect(run.result.exitCodes).toMatchObject({
+				"publint:synthetic-ok": 0,
+				"attw:synthetic-ok": 0,
+			});
+			expect(run.result.matrix.length).toBeGreaterThan(0);
+			// `keep` only applies to a failed check.
+			expect(run.retained).toHaveLength(0);
+		}, 60_000);
 	});
 
 	test("selection, build order, and checkout guards fail closed", () => {
