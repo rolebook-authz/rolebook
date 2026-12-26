@@ -20,6 +20,7 @@
 		"nanostores": "1.5.5",
 		"postgres": "3.4.9",
 		"ai": "7.1.20",
+		"@tanstack/ai": "1.16.0",
 		"@types/json-schema": "7.0.15",
 		"zod": "4.6.7"
 	},
@@ -373,6 +374,12 @@
 				"value": "guardTools",
 				"type": "ToolGuardOptions",
 				"peers": ["ai", "@types/json-schema", "zod"]
+			},
+			"./tanstack": {
+				"profile": "server",
+				"value": "guardTanStackTools",
+				"type": "TanStackToolGuardOptions",
+				"peers": ["@tanstack/ai", "zod"]
 			}
 		},
 		"@rolebook/query-postgres": {

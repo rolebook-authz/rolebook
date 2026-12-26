@@ -598,6 +598,8 @@ export async function verifyRuntimes(options: {
 		if (selected.has("@rolebook/ai")) {
 			runScenario(options.nodeBin, consumer, join(localFixtures, "ai.mjs"));
 			report.scenarios.push({ name: "ai", status: "passed" });
+			runScenario(options.nodeBin, consumer, join(localFixtures, "ai-tanstack.mjs"));
+			report.scenarios.push({ name: "ai-tanstack", status: "passed" });
 		}
 		// `@rolebook/console-protocol/testing` needs `bun:test` and `Bun.serve`; it is Bun-only test
 		// tooling and is not executed on Node.

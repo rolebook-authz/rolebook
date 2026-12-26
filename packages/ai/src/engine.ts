@@ -404,6 +404,25 @@ export function createEngine(
 		}
 	};
 
+	/**
+	 * Decides a call before it runs, for a framework without an approval prompt. It saves nothing
+	 * and opens no request. `execute` checks the call again.
+	 */
+	const check = (given: Call, value: unknown): Promise<void> =>
+		shield("UNAVAILABLE", async () => {
+			const call = identified(given);
+			const binding = bindingOf(call.toolName);
+			const input = captureInput(value);
+			const session = await loadSession(call);
+			const stored = binding.edit
+				? await loadInvocation(keyOf(session, call), session, call, input)
+				: undefined;
+			// The call must reach `execute`, which settles the earlier attempt without new access.
+			if (stored?.attempted) return;
+			const { outcome } = await judge(binding, session, call, input, stored?.update);
+			if (outcome !== "allowed") fail(outcome);
+		});
+
 	/** The end of a call that lost access after a commit attempt: its receipt, or a final no. */
 	const settle = async (
 		session: ToolSession,
@@ -520,7 +539,7 @@ export function createEngine(
 			return (await redact(binding, session, judged, output)) as RedactedOutput;
 		});
 
-	return Object.freeze({ approval, execute, redactForModel });
+	return Object.freeze({ approval, check, execute, redactForModel, report });
 }
 
 /** Rejects a configuration that could leave a tool without a check. */
