@@ -239,7 +239,7 @@ impl Client {
                     reasoned == v["error"].get("reason").is_some()
                         && (code != "HIERARCHY_UNAVAILABLE" || status == 503)
                 });
-                if let Some(value) = value {
+                if let Some(mut value) = value {
                     let error = &value["error"];
                     if status == 503 && error["code"] == "AUDIT_UNAVAILABLE" {
                         return Err(Error::AuditUnavailable {
@@ -264,11 +264,12 @@ impl Client {
                             message: error["message"].as_str().unwrap_or("").into(),
                         });
                     }
+                    let mut error = take_field(&mut value, "error")?;
                     return Err(Error::Http {
                         status,
-                        code: decode(error["code"].clone())?,
+                        code: decode(take_field(&mut error, "code")?)?,
                         message: error["message"].as_str().unwrap_or("").into(),
-                        issues: decode(error.get("issues").cloned().unwrap_or_else(|| json!([])))?,
+                        issues: decode_optional(&mut error, "issues")?.unwrap_or_default(),
                     });
                 }
                 return Err(Error::Http {
@@ -392,7 +393,7 @@ impl Client {
         )
     }
     pub async fn authorize(&self, resource: &ResourceRef, action: &str) -> Result<Decision, Error> {
-        let v = self
+        let mut v = self
             .call(
                 "sharing.authorize",
                 json!({"resource":resource,"action":action}),
@@ -403,11 +404,11 @@ impl Client {
         if v["allowed"] == true {
             Ok(Decision::Allowed)
         } else {
-            Ok(Decision::Denied(decode(v["code"].clone())?))
+            Ok(Decision::Denied(decode(take_field(&mut v, "code")?)?))
         }
     }
     pub async fn permissions(&self, resource: &ResourceRef) -> Result<PermissionsResult, Error> {
-        let v = self
+        let mut v = self
             .call(
                 "sharing.permissions",
                 json!({"resource":resource}),
@@ -416,15 +417,16 @@ impl Client {
             )
             .await?;
         if v["ok"] == true {
-            Ok(PermissionsResult::Evaluated(decode(
-                v["permissions"].clone(),
-            )?))
+            Ok(PermissionsResult::Evaluated(decode(take_field(
+                &mut v,
+                "permissions",
+            )?)?))
         } else {
             Ok(PermissionsResult::Denied)
         }
     }
     pub async fn describe_access(&self, resource: &ResourceRef) -> Result<AccessResult, Error> {
-        let v = self
+        let mut v = self
             .call(
                 "sharing.describeAccess",
                 json!({"resource":resource}),
@@ -433,7 +435,9 @@ impl Client {
             )
             .await?;
         if v["ok"] == true {
-            Ok(AccessResult::Described(decode(v["access"].clone())?))
+            Ok(AccessResult::Described(decode(take_field(
+                &mut v, "access",
+            )?)?))
         } else {
             Ok(AccessResult::Denied)
         }
@@ -445,7 +449,7 @@ impl Client {
         &self,
         resource: &ResourceRef,
     ) -> Result<AccessDetailsResult, Error> {
-        let v = self
+        let mut v = self
             .call(
                 "sharing.describeAccessDetails",
                 json!({"resource":resource}),
@@ -454,7 +458,9 @@ impl Client {
             )
             .await?;
         if v["ok"] == true {
-            Ok(AccessDetailsResult::Described(decode(v["access"].clone())?))
+            Ok(AccessDetailsResult::Described(decode(take_field(
+                &mut v, "access",
+            )?)?))
         } else {
             Ok(AccessDetailsResult::Denied)
         }
@@ -490,7 +496,7 @@ impl Client {
         if let Some(cursor) = cursor {
             body["cursor"] = cursor.into();
         }
-        let v = self
+        let mut v = self
             .call(
                 "sharing.auditHistory",
                 body,
@@ -499,7 +505,7 @@ impl Client {
             )
             .await?;
         if v["ok"] == true {
-            Ok(AuditResult::Listed(decode(v["page"].clone())?))
+            Ok(AuditResult::Listed(decode(take_field(&mut v, "page")?)?))
         } else {
             Ok(AuditResult::Denied)
         }
@@ -531,10 +537,10 @@ impl Client {
         } else {
             ("sharing.execute", "ExecuteRequest")
         };
-        let v = self.call(operation, body, schema, "ExecuteResult").await?;
+        let mut v = self.call(operation, body, schema, "ExecuteResult").await?;
         match v["code"].as_str() {
             Some("APPLIED") => {
-                let invitation = v.get("invitation").cloned().map(decode).transpose()?;
+                let invitation = decode_optional(&mut v, "invitation")?;
                 if issuing != invitation.is_some() {
                     return Err(Error::Protocol(
                         "invitation presence does not match command",
@@ -548,7 +554,9 @@ impl Client {
             Some("ALREADY_APPLIED") => Ok(MutationResult::AlreadyApplied {
                 sharing_revision: string(&v, "sharingRevision")?,
             }),
-            _ => Ok(MutationResult::Refused(decode(v["code"].clone())?)),
+            _ => Ok(MutationResult::Refused(decode(take_field(
+                &mut v, "code",
+            )?)?)),
         }
     }
     /// Privileged current-state inspection of why `subject` (default: the authenticated actor) is
@@ -573,15 +581,16 @@ impl Client {
         if let Some(field) = field {
             body["field"] = field.into();
         }
-        let v = self
+        let mut v = self
             .call("sharing.explain", body, "ExplainRequest", "ExplainResult")
             .await?;
         if v["ok"] == true {
-            Ok(ExplainResult::Explained(Box::new(decode(
-                v["explanation"].clone(),
-            )?)))
+            Ok(ExplainResult::Explained(Box::new(decode(take_field(
+                &mut v,
+                "explanation",
+            )?)?)))
         } else {
-            Ok(ExplainResult::Refused(decode(v["code"].clone())?))
+            Ok(ExplainResult::Refused(decode(take_field(&mut v, "code")?)?))
         }
     }
     pub async fn grant_role(
@@ -701,9 +710,105 @@ fn inspection_failure(status: u16) -> Option<(&'static str, &'static str)> {
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
     serde_json::from_value(value).map_err(|_| Error::Protocol("response type mismatch"))
 }
+/// Moves a required field out of a validated response. `get_mut`, unlike mutable indexing, never
+/// inserts `null` for an absent key.
+fn take_field(value: &mut Value, key: &str) -> Result<Value, Error> {
+    value
+        .get_mut(key)
+        .map(Value::take)
+        .ok_or(Error::Protocol("response type mismatch"))
+}
+/// Moves out and decodes an optional field: `None` only when the key is absent.
+fn decode_optional<T: DeserializeOwned>(value: &mut Value, key: &str) -> Result<Option<T>, Error> {
+    value.get_mut(key).map(Value::take).map(decode).transpose()
+}
 fn string(value: &Value, key: &str) -> Result<String, Error> {
     value[key]
         .as_str()
         .map(str::to_owned)
         .ok_or(Error::Protocol("missing required string"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MISMATCH: &str = "response type mismatch";
+
+    #[test]
+    fn take_field_moves_a_present_field_without_copying() {
+        let mut value = json!({"page": {"events": ["a", "b"]}, "ok": true});
+        let events = value["page"]["events"].as_array().unwrap().as_ptr();
+        let page = take_field(&mut value, "page").unwrap();
+        assert_eq!(page, json!({"events": ["a", "b"]}));
+        assert_eq!(page["events"].as_array().unwrap().as_ptr(), events);
+        assert_eq!(value, json!({"page": null, "ok": true}));
+    }
+
+    #[test]
+    fn take_field_reports_an_absent_field_and_leaves_the_value_unchanged() {
+        for original in [
+            json!({"ok": true}),
+            json!({}),
+            json!([1]),
+            json!("text"),
+            json!(null),
+        ] {
+            let mut value = original.clone();
+            assert!(matches!(
+                take_field(&mut value, "page"),
+                Err(Error::Protocol(MISMATCH))
+            ));
+            assert_eq!(value, original);
+        }
+    }
+
+    #[test]
+    fn optional_issues_are_empty_only_when_absent() {
+        let issues = |mut error: Value| {
+            decode_optional::<Vec<Issue>>(&mut error, "issues").map(Option::unwrap_or_default)
+        };
+        assert!(issues(json!({"code": "INTERNAL"})).unwrap().is_empty());
+        assert!(issues(json!({"issues": []})).unwrap().is_empty());
+        let present = issues(json!({"issues": [{"path": "p", "message": "m"}]})).unwrap();
+        assert_eq!(present.len(), 1);
+        assert_eq!(
+            (present[0].path.as_str(), present[0].message.as_str()),
+            ("p", "m")
+        );
+        for malformed in [json!(null), json!({}), json!([{"path": "p"}])] {
+            assert!(matches!(
+                issues(json!({ "issues": malformed })),
+                Err(Error::Protocol(MISMATCH))
+            ));
+        }
+    }
+
+    #[test]
+    fn optional_invitation_is_none_only_when_absent() {
+        let mut absent = json!({"code": "APPLIED"});
+        assert!(
+            decode_optional::<IssuedInvitation>(&mut absent, "invitation")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(absent, json!({"code": "APPLIED"}));
+        let mut present = json!({"invitation": {"id": "i", "token": "t"}});
+        let invitation = decode_optional::<IssuedInvitation>(&mut present, "invitation")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (invitation.id.as_str(), invitation.token.as_str()),
+            ("i", "t")
+        );
+        for malformed in [json!(null), json!("i"), json!({"id": "i"})] {
+            assert!(matches!(
+                decode_optional::<IssuedInvitation>(
+                    &mut json!({ "invitation": malformed }),
+                    "invitation"
+                ),
+                Err(Error::Protocol(MISMATCH))
+            ));
+        }
+    }
 }
