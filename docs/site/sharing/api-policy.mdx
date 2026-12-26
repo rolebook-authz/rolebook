@@ -266,7 +266,8 @@ tenant's roles and writes nothing.
 
 With `expectedGeneration`, a preview answers `GENERATION_CONFLICT` when the store's active generation
 is another one. With `expectedRevision`, it answers `REVISION_CONFLICT` when the tenant's stored
-revision is another one. A present value that is not a string conflicts too. Only `INVALID_TENANT`
+revision is another one. A present value that is not a string, including `undefined`, conflicts
+too; omit the property to skip the check. Only `INVALID_TENANT`
 and `INVALID_ROLES` are answered before these conflicts; `TOO_MANY_CUSTOM_ROLES` and every refusal
 about a role come after them. A conflict also drops the instance's outdated cached view, so call
 `list()` again, rebuild the set and retry at once.
@@ -335,7 +336,8 @@ interface CustomRoleSetInput {
 One `set` call: the tenant, the complete desired set of live roles, the revision it was decided
 from, and the actor recorded on every change. With `expectedGeneration` (for example `list()`'s
 `generation`), the set answers `GENERATION_CONFLICT` and writes nothing unless it validates under
-exactly that generation; a present value that is not a string conflicts too. Before any role is
+exactly that generation; a present value that is not a string, including `undefined`, conflicts
+too, so omit the property to skip the check. Before any role is
 checked, the named generation is compared with the store's active generation, not with the
 instance's cached view (which is reloaded when the store has moved on), so every refusal is
 computed under exactly the generation the caller named: after a publish through another instance
@@ -385,13 +387,12 @@ type CustomRoleSetResult =
       readonly ok: false;
       readonly code:
         | "INVALID_TENANT"
-        | "INVALID_ACTOR"
         | "INVALID_ROLES"
         | "TOO_MANY_CUSTOM_ROLES"
         | "REVISION_CONFLICT"
-        | "GENERATION_CONFLICT"
-        | "REVISION_EXHAUSTED";
-    };
+        | "GENERATION_CONFLICT";
+    }
+  | { readonly ok: false; readonly code: "INVALID_ACTOR" | "REVISION_EXHAUSTED" };
 ```
 
 `SET` with the new revision, `UNCHANGED` with the revision read, or the first refusal. The store's

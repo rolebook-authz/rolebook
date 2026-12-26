@@ -651,6 +651,40 @@ describe("customRoles.preview and customRoles.usage", () => {
 			});
 		});
 
+		test("a policy published while the stored roles are read conflicts", async () => {
+			const { lab, peer, preview, list, cached } = await replicas();
+			const { expectedGeneration, expectedRevision } = cached.expected;
+			const original = lab.inner.readTenantRoles.bind(lab.inner);
+			let interleaved = false;
+			lab.inner.readTenantRoles = async (input: { readonly tenantId: string }) => {
+				// Once: the peer's own reads below go straight to the store.
+				if (!interleaved) {
+					interleaved = true;
+					const saved = await peer.policies.saveDraft({
+						policy: contractPolicy("contract-v2"),
+						actor: owner,
+					});
+					if (!saved.ok) throw new Error(saved.code);
+					expect(
+						await peer.policies.publish({ digest: saved.digest, expectedGeneration, actor: owner }),
+					).toMatchObject({ ok: true });
+					expect(
+						await peer.customRoles.define({ tenantId, ...reader, expectedRevision, actor: owner }),
+					).toMatchObject({ ok: true });
+				}
+				return original(input) as Promise<TenantCustomRoles>;
+			};
+			// Without `expectedRevision`, only the generation can tell that the rows are newer.
+			expect(await preview({ tenantId, roles: [], expectedGeneration })).toEqual(
+				generationConflict,
+			);
+			expect(interleaved).toBe(true);
+			const fresh = await list();
+			expect(fresh.names).toEqual([reader.name]);
+			expect(expectedGeneration).toBe("1");
+			expect(fresh.expected.expectedGeneration).toBe("2");
+		});
+
 		test("a present value that is not a string conflicts, after the input checks", async () => {
 			const { preview, cached } = await replicas();
 			for (const value of [0, null, undefined]) {

@@ -265,14 +265,14 @@ export type CustomRoleSetResult =
 			readonly ok: false;
 			readonly code:
 				| "INVALID_TENANT"
-				| "INVALID_ACTOR"
 				/** `roles` is not an array of plain role records. */
 				| "INVALID_ROLES"
 				| "TOO_MANY_CUSTOM_ROLES"
 				| "REVISION_CONFLICT"
-				| "GENERATION_CONFLICT"
-				| "REVISION_EXHAUSTED";
-	  };
+				| "GENERATION_CONFLICT";
+	  }
+	/** Apart from the codes above, so that `CustomRoleSetPreviewResult` can exclude this member. */
+	| { readonly ok: false; readonly code: "INVALID_ACTOR" | "REVISION_EXHAUSTED" };
 
 /** What custom-role administration may read from and report to its `VersionedSession`. */
 export interface CustomRoleSessionAccess {
@@ -782,7 +782,7 @@ function checkRoleSet(
 	stored: TenantCustomRoles,
 	entries: readonly CapturedSetEntry[],
 ):
-	| Exclude<CustomRoleSetResult, { readonly ok: true }>
+	| Exclude<CustomRoleSetPreviewResult, { readonly ok: true }>
 	| {
 			readonly checked: readonly CheckedSetEntry[];
 			readonly storedByKey: ReadonlyMap<string, StoredCustomRole>;
@@ -886,9 +886,10 @@ function checkRoleSet(
 
 /**
  * `customRoles.preview`. The checks run in this order, the first failure answering: the input; then
- * `expectedGeneration`, as `set` compares it; then the stored rows, read in one consistent read, and
- * `expectedRevision`; then the live-role limit; then every check of `checkRoleSet`. The conflicts come
- * before any answer about a role, so a set built from a stale list never refuses as invalid.
+ * `expectedGeneration`, as `set` compares it; then the stored rows, read in one consistent read,
+ * `expectedGeneration` once more, and `expectedRevision`; then the live-role limit; then every check
+ * of `checkRoleSet`. The conflicts come before any answer about a role, so a set built from a stale
+ * list never refuses as invalid.
  */
 async function previewRoleSet(
 	session: CustomRoleSessionAccess,
@@ -907,6 +908,10 @@ async function previewRoleSet(
 	// The one read of role rows in this preview: the named tenant's, never another tenant's.
 	const stored = await session.store.readTenantRoles({ tenantId });
 	if (!tenantEnvelope(stored, tenantId)) throw new PolicyUnavailableError("TENANT_ROLES_INVALID");
+	// `set` has the write's generation fence; a preview compares again, since a publish during the
+	// read can leave rows decided under a newer generation than `active`.
+	if (decidedGeneration !== undefined && !(await decidedActive(session, decidedGeneration)))
+		return GENERATION_CONFLICT;
 	if (decidedRevision !== undefined && stored.revision !== decidedRevision) {
 		// The caller decided from another revision; a cached runtime it read may be the stale one.
 		session.invalidateTenant(tenantId);
