@@ -121,6 +121,12 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   `bunfig.toml` keeps `hono-v4` out of Bun's fallback directory, `node_modules/.bun/node_modules`.
   Without it Bun links either major there as `hono`, the installed copy of Core can pick up Hono 4's
   types, and the `packages/better-auth` type check fails intermittently.
+- `packages/better-auth` develops and tests against `drizzle-orm` 0.45. Its `test:drizzle1`, which its
+  `verify` runs, repeats the Drizzle PostgreSQL suite and the Core adapter suite on Drizzle 1.0,
+  installed under the alias `drizzle-orm-v1`, and adds the refusals only 1.0 needs. The preload,
+  `packages/better-auth/drizzle1-cell/preload.ts`, works like the Hono one, and `hoistPattern` keeps
+  this alias out of Bun's fallback directory too. `tests/orm/drizzle-release.ts` holds what the two
+  releases spell differently. `verify:packages` checks that npm installs both releases and refuses `1.0.0-rc.5`.
 - `bun run test:coverage` refuses any Bun other than 1.4.3, because another Bun counts lines
   differently.
 - PostgreSQL contract tests skip unless `ROLEBOOK_POSTGRES_TEST_URL` is set. CI sets it, and sets

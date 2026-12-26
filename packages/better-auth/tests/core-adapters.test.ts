@@ -1,10 +1,12 @@
 /**
  * `@rolebook/better-auth/core` against real Better Auth over each database adapter the binding is
  * documented for: the built-in Kysely database (the reference cell), `drizzleAdapter` over
- * `drizzle-orm/bun-sqlite`, and, with `ROLEBOOK_POSTGRES_TEST_URL`, `drizzleAdapter` over
+ * `drizzle-orm/bun-sqlite` and `drizzle-orm/libsql`, and, with `ROLEBOOK_POSTGRES_TEST_URL`, `drizzleAdapter` over
  * node-postgres and `prismaAdapter` over `@prisma/adapter-pg`. Every cell runs the same world and
  * the same assertions; the binding itself only calls `auth.api.getSession` and
  * `auth.api.getActiveMember`, so any difference here is a difference in Better Auth's adapter.
+ *
+ * `test:drizzle1` runs the Drizzle cells again on drizzle-orm 1.0.
  *
  * Tables are created by Better Auth's own migration through its built-in Kysely database, then the
  * application's ORM reads and writes them; `drizzle-kit` and `prisma migrate` are not exercised.
@@ -15,6 +17,10 @@
  */
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createClient } from "@libsql/client";
 import {
 	type AuthorizationDecision,
 	createAuthorizer,
@@ -26,6 +32,7 @@ import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { prismaAdapter } from "better-auth/adapters/prisma";
 import { organization } from "better-auth/plugins";
 import { drizzle as drizzleSqlite } from "drizzle-orm/bun-sqlite";
+import { drizzle as drizzleLibsql } from "drizzle-orm/libsql";
 import { drizzle as drizzlePg } from "drizzle-orm/node-postgres";
 import pg from "pg";
 import { BetterAuthCoreConfigurationError, createBetterAuthCoreBinding } from "../src/core.js";
@@ -39,6 +46,7 @@ import {
 	setActive,
 	signUp,
 } from "./harness.js";
+import { querySchema } from "./orm/drizzle-release.js";
 import { pgSchema, sqliteSchema } from "./orm/drizzle-schema.js";
 import { POSTGRES_URL } from "./pg.js";
 import { prismaClient, releasePrismaClient } from "./prisma.js";
@@ -147,11 +155,30 @@ async function kyselySqlite(): Promise<Cell> {
 async function drizzleBunSqlite(): Promise<Cell> {
 	const database = new Database(":memory:");
 	await migrate(database);
-	const db = drizzleSqlite({ client: database, schema: sqliteSchema });
+	const db = drizzleSqlite({ client: database, ...querySchema(sqliteSchema) });
 	return {
 		auth: authOver(drizzleAdapter(db, { provider: "sqlite", schema: sqliteSchema })),
 		...sqliteTables(database),
 		teardown: async () => database.close(),
+	};
+}
+
+/** libSQL opens the database file itself; Better Auth's migration runs over `bun:sqlite` on it. */
+async function drizzleLibsqlFile(): Promise<Cell> {
+	const directory = mkdtempSync(join(tmpdir(), "rolebook-core-libsql-"));
+	const file = join(directory, "auth.db");
+	const database = new Database(file);
+	await migrate(database);
+	const client = createClient({ url: `file:${file}` });
+	const db = drizzleLibsql({ client, ...querySchema(sqliteSchema) });
+	return {
+		auth: authOver(drizzleAdapter(db, { provider: "sqlite", schema: sqliteSchema })),
+		...sqliteTables(database),
+		teardown: async () => {
+			client.close();
+			database.close();
+			rmSync(directory, { recursive: true, force: true });
+		},
 	};
 }
 
@@ -212,7 +239,7 @@ async function postgresSchema() {
 async function drizzleNodePostgres(): Promise<Cell> {
 	const postgres = await postgresSchema();
 	try {
-		const db = drizzlePg({ client: postgres.pool, schema: pgSchema });
+		const db = drizzlePg({ client: postgres.pool, ...querySchema(pgSchema) });
 		return {
 			auth: authOver(drizzleAdapter(db, { provider: "pg", schema: pgSchema })),
 			...postgres.tables,
@@ -341,6 +368,12 @@ const cells: readonly {
 		adapterId: "drizzle",
 		postgres: false,
 		create: drizzleBunSqlite,
+	},
+	{
+		name: "drizzleAdapter on drizzle-orm/libsql",
+		adapterId: "drizzle",
+		postgres: false,
+		create: drizzleLibsqlFile,
 	},
 	{
 		name: "drizzleAdapter on drizzle-orm/node-postgres",
