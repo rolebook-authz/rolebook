@@ -16,17 +16,30 @@ export async function attemptAll(steps: readonly (() => unknown)[]): Promise<rea
 	return failures;
 }
 
+/** The failures behind each error `combineFailures` built, so another layer can extend the list. */
+const cleanupFailures = new WeakMap<AggregateError, readonly unknown[]>();
+
+/** The failures of an error built here; any other error, even an `AggregateError`, stays whole. */
+function expandFailure(failure: unknown): readonly unknown[] {
+	const tracked = failure instanceof AggregateError ? cleanupFailures.get(failure) : undefined;
+	return tracked ?? [failure];
+}
+
 /**
  * The error to throw for one or more failures, the primary one first. A lone failure is returned
  * unchanged. With more, an `AggregateError` keeps the primary message, has the primary failure as
- * its `cause`, and lists every failure in `errors`.
+ * its `cause`, and lists every failure in `errors`. The list stays flat when cleanup layers nest.
  */
 export function combineFailures(primary: unknown, ...later: readonly unknown[]): unknown {
 	if (later.length === 0) return primary;
-	const message = primary instanceof Error ? primary.message : String(primary);
-	return new AggregateError([primary, ...later], `${message} (cleanup also failed)`, {
-		cause: primary,
+	const failures = [...expandFailure(primary), ...later.flatMap(expandFailure)];
+	const first = failures[0];
+	const message = first instanceof Error ? first.message : String(first);
+	const combined = new AggregateError(failures, `${message} (cleanup also failed)`, {
+		cause: first,
 	});
+	cleanupFailures.set(combined, failures);
+	return combined;
 }
 
 /** Runs every step, then throws if any of them failed. */

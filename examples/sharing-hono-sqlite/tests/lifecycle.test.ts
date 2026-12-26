@@ -51,7 +51,7 @@ function expectCombined(error: unknown, failures: readonly Error[]): void {
 	expect(error).toBeInstanceOf(AggregateError);
 	const combined = error as AggregateError;
 	expect(combined.cause).toBe(failures[0]);
-	expect(combined.message).toContain(failures[0]?.message ?? "");
+	expect(combined.message).toBe(`${failures[0]?.message} (cleanup also failed)`);
 	expect(combined.errors).toHaveLength(failures.length);
 	for (const [index, failure] of failures.entries()) expect(combined.errors[index]).toBe(failure);
 }
@@ -60,8 +60,8 @@ function expectCombined(error: unknown, failures: readonly Error[]): void {
 function recordDatabaseClose(failure?: Error): void {
 	const close = Database.prototype.close;
 	replace(Database.prototype, "close", function (this: Database, throwOnError?: boolean) {
-		// `close()` and `close(false)` are the same call to bun:sqlite.
-		events.push(`database.close(${throwOnError ?? false})`);
+		// Records the argument as passed, so a bare `close()` does not count as `close(false)`.
+		events.push(`database.close(${String(throwOnError)})`);
 		close.call(this, throwOnError);
 		if (failure) throw failure;
 	});
@@ -189,6 +189,36 @@ describe("a failed start", () => {
 		expectCombined(await rejection(serve()), [failure, stopFailure]);
 		expect(events).toEqual(["kit.close", DATABASE_CLOSE, "server.stop(true)"]);
 	});
+
+	for (const databaseFails of [false, true])
+		test(`app, kit${databaseFails ? ", database" : ""} and server failures form one flat list`, async () => {
+			const appFailure = new Error("app failed");
+			const kitFailure = new Error("kit close failed");
+			const databaseFailure = new Error("database close failed");
+			const stopFailure = new Error("stop failed");
+			replace(appModule, "createApp", throws(appFailure));
+			closeKit = () => Promise.reject(kitFailure);
+			recordDatabaseClose(databaseFails ? databaseFailure : undefined);
+			stopServer = () => Promise.reject(stopFailure);
+			expectCombined(await rejection(serve()), [
+				appFailure,
+				kitFailure,
+				...(databaseFails ? [databaseFailure] : []),
+				stopFailure,
+			]);
+			expect(events).toEqual(["kit.close", DATABASE_CLOSE, "server.stop(true)"]);
+		});
+
+	test("an AggregateError from a dependency is kept whole", async () => {
+		const inner = [new Error("inner a"), new Error("inner b")];
+		const failure = new AggregateError(inner, "dependency failed");
+		const kitFailure = new Error("kit close failed");
+		replace(appModule, "createApp", throws(failure));
+		closeKit = () => Promise.reject(kitFailure);
+		recordDatabaseClose();
+		expectCombined(await rejection(open()), [failure, kitFailure]);
+		expect(failure.errors).toEqual(inner);
+	});
 });
 
 describe("example.close()", () => {
@@ -255,6 +285,18 @@ describe("serveExample().stop()", () => {
 		recordDatabaseClose();
 		const running = await serve();
 		expectCombined(await rejection(running.stop()), [stopFailure, kitFailure]);
+		expect(events).toEqual(["server.stop(true)", "kit.close", DATABASE_CLOSE]);
+	});
+
+	test("server, kit and database failures form one flat list", async () => {
+		const stopFailure = new Error("stop failed");
+		const kitFailure = new Error("kit close failed");
+		const databaseFailure = new Error("database close failed");
+		stopServer = () => Promise.reject(stopFailure);
+		closeKit = () => Promise.reject(kitFailure);
+		recordDatabaseClose(databaseFailure);
+		const running = await serve();
+		expectCombined(await rejection(running.stop()), [stopFailure, kitFailure, databaseFailure]);
 		expect(events).toEqual(["server.stop(true)", "kit.close", DATABASE_CLOSE]);
 	});
 
