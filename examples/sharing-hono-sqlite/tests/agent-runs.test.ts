@@ -182,6 +182,9 @@ test("stopping one run refuses its next edit and leaves the other run usable", a
 	expect((await stop(bob, first.jobId)).status).toBe(409);
 	expect((await stop(alice, first.jobId)).body).toEqual({ ok: true, code: "APPLIED" });
 	expect((await stop(alice, first.jobId)).body).toEqual({ ok: true, code: "APPLIED" });
+	// A stopped job refuses even a repeat of a committed call. `settle` still finds its receipt.
+	expect(await rename(first.credential, "call-1", "one")).toEqual({ ok: false, code: "REFUSED" });
+	expect(await settle(first.credential, "call-1")).toEqual({ status: "receipt" });
 	expect(await rename(first.credential, "call-2", "two")).toEqual({ ok: false, code: "REFUSED" });
 	expect(pageNow()).toEqual({ title: "one", version: "2" });
 	expect(await rename(second.credential, "call-2", "two")).toEqual({
@@ -200,6 +203,7 @@ test("a partly completed stop refuses new edits, settles earlier ones and can be
 		[new Date().toISOString(), acme, jobId],
 	);
 	expect(cancelled.changes).toBe(1);
+	expect(await rename(credential, "call-1", "one")).toEqual({ ok: false, code: "REFUSED" });
 	expect(await rename(credential, "call-2", "two")).toEqual({ ok: false, code: "REFUSED" });
 	expect(pageNow()).toEqual({ title: "one", version: "2" });
 	expect(await settle(credential, "call-1")).toEqual({ status: "receipt" });

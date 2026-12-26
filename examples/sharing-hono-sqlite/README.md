@@ -122,16 +122,27 @@ Alice gives the agent `writer` one task: rename pages in one folder, for 20 minu
    changes the title and version, and records a receipt. The application never writes the title itself.
    The agent has no role of its own: it can rename only pages that Alice can edit.
 3. **A tool call applies at most once.** The first call saves the exact update under the run and
-   `toolCallId`. Repeating the call answers `replayed`. After `UNAVAILABLE`, repeat the same call. If it stays
-   unavailable, for example because the page changed after the call was saved, call `settle` and read
-   the `status` it returns. `"receipt"` means the original call already committed. Make a new call only
-   after `"void"`: the original call can then never commit. After `"unknown"`, `"unavailable"` or
-   `"conflict"`, the call is not settled, so keep the original call and do not replace it.
+   `toolCallId`. While the job has not been cancelled, repeating a committed call answers `replayed`, and
+   after `UNAVAILABLE` you repeat the same call. If it stays unavailable, for example because the page
+   changed after the call was saved, call `settle` and read the `status` it returns. `"receipt"` means
+   the original call already committed. Make a new call only after `"void"`: the original call can then
+   never commit. After `"unknown"`, `"unavailable"` or `"conflict"`, the call is not settled, so keep the
+   original call and do not replace it.
 4. **Access ends at the next edit** when Alice stops the run, loses access to the page or leaves the
    organization, or when the agent is disabled. If a removed member is added again before the run
    expires, the run works again, so stop a member's runs when you remove them for good. If `stop`
    answers `UNAVAILABLE`, the run may not be stopped in Rolebook yet, so repeat `stop` until it
    completes.
+
+   Stopping cancels the job first. From then on, even while the stop in Rolebook is still incomplete,
+   `rename_page` answers `REFUSED` to every call, including a repeat of one that already committed.
+   Rolebook's own `run.update()` differs: it still replays a committed receipt after `stop()`. If the
+   answer to an earlier call was lost, call `settle` with its original `toolCallId` to learn whether it
+   committed before the stop. `"receipt"` means it committed. `"void"` means it never committed and
+   never can. After `"unknown"`, `"unavailable"` or `"conflict"`, keep the original call and do not
+   replace it. `settle` needs the call's saved attempt handle and an eligible agent. If a crash came
+   before the handle was saved, it answers `"unavailable"`, and if the agent is disabled, `"unknown"`.
+   In those cases, read the page to see its current title.
 5. **Runs have their own audience.** The generic delegated routes under `/api/page-sharing` use another
    grant service with another audience. They refuse a run's ID and its attempt handles, and do not
    accept a run credential.

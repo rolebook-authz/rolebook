@@ -35,10 +35,14 @@ export type ToolResult =
 	| {
 			readonly ok: false;
 			/**
-			 * `REFUSED`: no authority now, or no such page. `CONFLICT`: this tool call already stands for
-			 * another update. `UNAVAILABLE`: unknown, so repeat the same call. If it stays unavailable, for
-			 * example because the page changed after the call was saved, `settle` it and make a new call
-			 * once that answers `void`. `OUTCOME_VOID`: this call was settled and never applies.
+			 * `REFUSED`: the job was cancelled, there is no authority now, or no such page. A cancelled job
+			 * refuses even a repeat of a committed call, so `REFUSED` does not say whether an earlier call
+			 * with this ID committed: `settle` the original `toolCallId` to check.
+			 * `CONFLICT`: this tool call already stands for another update.
+			 * `UNAVAILABLE`: the outcome is uncertain. Repeat the same call while the job is active, or
+			 * `settle` it to give up on it. If it stays unavailable, for example because the page changed
+			 * after the call was saved, `settle` it and make a new call once that answers `void`.
+			 * `OUTCOME_VOID`: this call was settled and never applies.
 			 */
 			readonly code: "INVALID_REQUEST" | "REFUSED" | "CONFLICT" | "UNAVAILABLE" | "OUTCOME_VOID";
 	  };
