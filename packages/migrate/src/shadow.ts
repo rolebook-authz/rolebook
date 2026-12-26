@@ -2,6 +2,7 @@ import {
 	type AuthorizationDecision,
 	type AuthorizationRequest,
 	createAuthorizer,
+	definePolicy,
 	type ResourceRef,
 	type RolebookPolicy,
 } from "@rolebook/core";
@@ -282,7 +283,8 @@ export function createShadowComparisonWith(
 				saturated = true;
 				return;
 			}
-			sequence++;
+			// Taken before any input is read: reading or evaluating the request can call `compare` again.
+			const sampleId = ++sequence;
 			let request: unknown;
 			let reason: ShadowNoncomparableReason | undefined;
 			let legacy: unknown;
@@ -314,10 +316,15 @@ export function createShadowComparisonWith(
 						: outcome === "allow"
 							? "false_allow"
 							: "false_deny";
+			const sample =
+				RETAINED.has(bucket) && samples.length < maxSamples
+					? redactedSample(sampleId, bucket, request, decision)
+					: undefined;
+			// Redaction reads the request, which can fill the last slot, so capacity is checked again.
+			// Nothing from here on runs caller code, so the counters and samples change together.
 			counts[bucket]++;
 			if (!RETAINED.has(bucket)) return;
-			if (samples.length < maxSamples)
-				samples.push(redactedSample(sequence, bucket, request, decision));
+			if (sample !== undefined && samples.length < maxSamples) samples.push(sample);
 			else dropped[bucket]++;
 		},
 		report(): ShadowReport {
@@ -356,10 +363,12 @@ export function createShadowComparison(options: {
 	const { maxSamples } = options;
 	if (!Number.isSafeInteger(maxSamples) || maxSamples < 1 || maxSamples > MAX_SHADOW_SAMPLES)
 		throw new TypeError(`maxSamples must be an integer from 1 to ${MAX_SHADOW_SAMPLES}`);
-	const authorizer = createAuthorizer(options.policy);
+	// Read once, so the digest always names the policy that decided.
+	const policy = definePolicy(options.policy as never) as RolebookPolicy;
+	const authorizer = createAuthorizer(policy);
 	return createShadowComparisonWith((request) => authorizer.check(request), {
 		runId,
-		policyDigest: policyDigestOf(options.policy),
+		policyDigest: policyDigestOf(policy),
 		maxSamples,
 	});
 }
@@ -418,8 +427,22 @@ function validRef(value: unknown): boolean {
 	);
 }
 
-/** The report, validated whole, or `undefined` when any part of the evidence is malformed. */
-function readReport(value: unknown): ShadowReport | undefined {
+/** What the assessment uses of a report, copied while the report is validated. */
+interface ReportSnapshot {
+	readonly runId: string;
+	readonly policyDigest: string;
+	readonly counts: Readonly<Record<ShadowBucket, number>>;
+	readonly compared: number;
+	readonly dropped: Readonly<Record<ShadowBucket, number>>;
+	readonly falseAllows: readonly number[];
+	readonly saturated: boolean;
+}
+
+/**
+ * A private copy of the report, validated whole, or `undefined` when any part of the evidence is
+ * malformed. The caller's object is not read again after this returns.
+ */
+function readReport(value: unknown): ReportSnapshot | undefined {
 	const report = exactRecord(value, [
 		"runId",
 		"policyDigest",
@@ -438,6 +461,7 @@ function readReport(value: unknown): ShadowReport | undefined {
 	const dropped = counters(report.get("dropped"), BUCKETS);
 	const compared = report.get("compared");
 	const samples = report.get("samples");
+	const saturated = report.get("saturated");
 	const total = counts === undefined ? undefined : safeSum(BUCKETS.map((bucket) => counts[bucket]));
 	if (
 		typeof runId !== "string" ||
@@ -448,7 +472,7 @@ function readReport(value: unknown): ShadowReport | undefined {
 		reasons === undefined ||
 		dropped === undefined ||
 		!Array.isArray(samples) ||
-		typeof report.get("saturated") !== "boolean" ||
+		typeof saturated !== "boolean" ||
 		// The total of all calls bounds every other sum below, so it must be exact first.
 		total === undefined ||
 		!counter(compared) ||
@@ -459,9 +483,18 @@ function readReport(value: unknown): ShadowReport | undefined {
 	)
 		return undefined;
 	const ids = new Set<number>();
+	const falseAllows: number[] = [];
 	const perBucket = zeroed(BUCKETS);
-	for (const sample of samples as unknown[]) {
-		const record = exactRecord(sample, ["sampleId", "bucket", "subject", "permission", "resource"]);
+	const length = own(samples, "length") as number;
+	for (let index = 0; index < length; index++) {
+		// A hole or an accessor reads as `undefined`, which is not a record.
+		const record = exactRecord(own(samples, String(index)), [
+			"sampleId",
+			"bucket",
+			"subject",
+			"permission",
+			"resource",
+		]);
 		const sampleId = record?.get("sampleId");
 		const bucket = record?.get("bucket");
 		const permission = record?.get("permission");
@@ -479,6 +512,7 @@ function readReport(value: unknown): ShadowReport | undefined {
 			return undefined;
 		ids.add(sampleId as number);
 		perBucket[bucket as ShadowBucket]++;
+		if (bucket === "false_allow") falseAllows.push(sampleId as number);
 	}
 	for (const bucket of BUCKETS) {
 		const retained = RETAINED.has(bucket);
@@ -489,7 +523,7 @@ function readReport(value: unknown): ShadowReport | undefined {
 		)
 			return undefined;
 	}
-	return value as ShadowReport;
+	return { runId, policyDigest, counts, compared, dropped, falseAllows, saturated };
 }
 
 /**
@@ -525,7 +559,7 @@ export function assessCutover(input: {
 		throw new TypeError("falseDenyBudget must be a non-negative integer");
 	if (dispositions === null || typeof dispositions !== "object")
 		throw new TypeError("dispositions must be an object");
-	let report: ShadowReport | undefined;
+	let report: ReportSnapshot | undefined;
 	try {
 		report = readReport(own(input, "report"));
 	} catch {
@@ -536,23 +570,32 @@ export function assessCutover(input: {
 
 	const blockers: string[] = [];
 	const acknowledged = new Set<number>();
-	const acknowledgments = own(input, "explainedFalseAllows");
-	let malformed = !Array.isArray(acknowledgments);
-	for (const entry of malformed ? [] : (acknowledgments as unknown[])) {
-		const record = exactRecord(entry, ["runId", "policyDigest", "sampleId"]);
-		if (record === undefined || !counter(record.get("sampleId"))) malformed = true;
-		else if (
-			record.get("runId") === report.runId &&
-			record.get("policyDigest") === report.policyDigest
-		)
-			acknowledged.add(record.get("sampleId") as number);
+	let malformed = false;
+	try {
+		const acknowledgments = own(input, "explainedFalseAllows");
+		malformed = !Array.isArray(acknowledgments);
+		const length = malformed ? 0 : (own(acknowledgments, "length") as number);
+		for (let index = 0; index < length; index++) {
+			const record = exactRecord(own(acknowledgments, String(index)), [
+				"runId",
+				"policyDigest",
+				"sampleId",
+			]);
+			if (record === undefined || !counter(record.get("sampleId"))) malformed = true;
+			else if (
+				record.get("runId") === report.runId &&
+				record.get("policyDigest") === report.policyDigest
+			)
+				acknowledged.add(record.get("sampleId") as number);
+		}
+	} catch {
+		malformed = true;
 	}
 	if (malformed) blockers.push("malformed_acknowledgment");
 	const { counts } = report;
 	if (report.saturated) blockers.push("counter_saturated");
 	if (report.compared === 0) blockers.push("nothing_compared");
-	const falseAllows = report.samples.filter((sample) => sample.bucket === "false_allow");
-	if (falseAllows.some((sample) => !acknowledged.has(sample.sampleId)))
+	if (report.falseAllows.some((sampleId) => !acknowledged.has(sampleId)))
 		blockers.push("false_allow_unexplained");
 	if (report.dropped.false_allow > 0) blockers.push("false_allow_dropped");
 	// Validated above to be a safe sum.

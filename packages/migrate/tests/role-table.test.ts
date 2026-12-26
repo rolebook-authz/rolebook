@@ -163,6 +163,22 @@ describe("A7: role-table import", () => {
 		expect(decision.code).toBe("ALLOWED");
 	});
 
+	test("the policy is read once, so the plan's digest names the policy it carries", () => {
+		const relabelled = definePolicy({ ...policy, version: "app-roles-2" } as never);
+		let reads = 0;
+		const result = planRoleTableImport({
+			get policy() {
+				return (reads++ === 0 ? policy : relabelled) as RolebookPolicy;
+			},
+			importId: "roles-1",
+			rows: [{ subject: alice, role: "owner", resource: ws }],
+		});
+		if (!result.ok) throw new Error("expected a plan");
+		expect(reads).toBe(1);
+		expect(result.plan.policy).toBe(policy);
+		expect(diffImportPlans(undefined, result.plan).create).toHaveLength(1);
+	});
+
 	test("duplicate rows collapse, and row order does not change the plan", () => {
 		const rows = [
 			{ subject: alice, role: "owner", resource: ws },

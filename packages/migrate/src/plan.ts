@@ -231,10 +231,13 @@ export function planRoleTableImport(input: {
 		issues.add("TOO_LARGE");
 		return issues.result();
 	}
+	// Read once, so the plan carries the policy its digest and rows were checked against.
+	let policy: RolebookPolicy;
 	let compiled: RolebookPolicy;
 	let policyDigest: string;
 	try {
-		compiled = definePolicy(input.policy as never) as RolebookPolicy;
+		policy = input.policy;
+		compiled = definePolicy(policy as never) as RolebookPolicy;
 		policyDigest = policyDigestOf(compiled);
 	} catch {
 		issues.add("POLICY_REJECTED");
@@ -286,7 +289,7 @@ export function planRoleTableImport(input: {
 		policyDigest,
 		rows: assignments.map((assignment) => JSON.stringify(assignment)).sort(compareText),
 	});
-	return freezePlan(importId, sourceDigest, policyDigest, input.policy, records);
+	return freezePlan(importId, sourceDigest, policyDigest, policy, records);
 }
 
 /** Validate a plan's identity, policy digest and records; a forged or edited plan throws. */
