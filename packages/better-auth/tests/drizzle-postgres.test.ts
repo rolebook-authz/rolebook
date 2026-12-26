@@ -38,7 +38,9 @@ import {
 	PgDialect,
 	PgSession,
 	pgEnum,
+	pgMaterializedView,
 	pgSchema as pgSchemaOf,
+	pgSequence,
 	pgTable,
 	pgView,
 	primaryKey,
@@ -167,6 +169,18 @@ function offlineDb(config: Record<string, unknown> = {}) {
 		client: new pg.Pool({ connectionString: "postgres://nobody@127.0.0.1:9/none" }),
 		...config,
 	});
+}
+
+/** The internals of a Drizzle database that the binding reads, for tests that change them. */
+interface DatabaseInternals {
+	$cache?: unknown;
+	_: unknown;
+	readonly session: Record<string, unknown>;
+	readonly dialect: Record<string, unknown>;
+}
+
+function internalsOf(db: object): DatabaseInternals {
+	return db as unknown as DatabaseInternals;
 }
 
 function grant(subject: { type: string; id: string }, role: string, idempotencyKey: string) {
@@ -382,6 +396,15 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		);
 		expect(error.code).toBe("IDENTITY_SCHEMA_MISMATCH");
 		expect(error.message).toContain('"member"');
+		// An alias of the very same table is another table to db.query.
+		const aliased = await refusal(() =>
+			createDrizzlePostgresAuthBinding({
+				db: offlineDb(querySchema({ ...pgSchema, member: alias(pgSchema.member, "member") })),
+				schema: pgSchema,
+			}),
+		);
+		expect(aliased.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+		expect(aliased.message).toContain('another table under "member"');
 		// usePlural: Better Auth tries db.query.member before db.query.members.
 		const plural = { ...pgSchema, users: pgSchema.user, members: pgSchema.member };
 		const singular = await refusal(() =>
@@ -395,6 +418,37 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		// The same schema, or none, is accepted.
 		for (const db of [offlineDb(querySchema(pgSchema)), offlineDb()])
 			expect(() => createDrizzlePostgresAuthBinding({ db, schema: pgSchema })).not.toThrow();
+	});
+
+	test("a database that hides how it names columns, or which tables db.query reads, is ADAPTER_UNSUPPORTED", async () => {
+		const unnamed = internalsOf(offlineDb());
+		Object.assign(unnamed.dialect, { casing: undefined, codecs: undefined });
+		const naming = await refusal(() =>
+			createDrizzlePostgresAuthBinding({ db: unnamed, schema: pgSchema }),
+		);
+		expect(naming.code).toBe("ADAPTER_UNSUPPORTED");
+		expect(naming.message).toContain("names and converts columns");
+		const unread = Object.assign(offlineDb(), { _: {} });
+		const query = await refusal(() =>
+			createDrizzlePostgresAuthBinding({ db: unread, schema: pgSchema }),
+		);
+		expect(query.code).toBe("ADAPTER_UNSUPPORTED");
+		expect(query.message).toContain("which tables its db.query reads");
+	});
+
+	test("the binding's probe returns the rows of db.execute(), and fails when the result has no rows array", async () => {
+		const db = offlineDb();
+		const probe = drizzleBindingInternals(
+			createDrizzlePostgresAuthBinding({ db, schema: pgSchema }),
+		)?.probe;
+		if (probe === undefined) throw new Error("the binding is not registered");
+		let result: unknown = { rows: [{ one: 1 }] };
+		Object.assign(db, { execute: async () => result });
+		expect(await probe.query("SELECT 1 AS one")).toEqual([{ one: 1 }]);
+		for (result of [undefined, null, [{ one: 1 }], { rows: null }])
+			await expect(probe.query("SELECT 1 AS one")).rejects.toThrow(
+				"the Drizzle database returned no rows array",
+			);
 	});
 
 	test("rolebook() refuses a foreign kit and names every kit factory, the Drizzle one included", () => {
@@ -486,6 +540,10 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		expect(revokedOther.message).toContain(
 			"schema.memberShadow is a Proxy that cannot be inspected",
 		);
+		// An object that inherits from a table is no Proxy, but it is not the base table either.
+		const inherited = await invalid({ ...pgSchema, member: Object.create(pgSchema.member) });
+		expect(inherited.code).toBe("IDENTITY_SCHEMA_MISMATCH");
+		expect(inherited.message).toContain("schema.member is an aliased or wrapped Drizzle table");
 		// A view or a subquery is not a table.
 		const view = pgView("member_view").as((qb) => qb.select().from(pgSchema.member));
 		expect((await invalid({ ...pgSchema, member: view })).code).toBe("IDENTITY_SCHEMA_MISMATCH");
@@ -677,6 +735,10 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 			{ appEnum: pgEnum("proj_rolebook_member", ["a", "b"]) },
 			// The same in the schema the migrations qualify their tables with.
 			{ appEnum: pgSchemaOf("app").enum("proj_rolebook_member", ["a", "b"]) },
+			// Views and sequences share the tables' namespace.
+			{ appView: pgView("proj_rolebook_member", column).existing() },
+			{ appView: pgMaterializedView("proj_rolebook_member", column).existing() },
+			{ appSequence: pgSequence("proj_rolebook_member") },
 		];
 		// An enum named like an index the migrations create is legal: PostgreSQL types share their
 		// namespace with table row types, not with indexes.
@@ -833,6 +895,144 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		expect(fails(identity(), identity({ name: "other" }))).toContain('"other"');
 		expect(fails(identity(), identity({ oid: "1" }))).toContain("OIDs");
 		expect(fails(identity(), identity({ started: "1765000000.123457" }))).toContain("started");
+	});
+});
+
+/**
+ * An offline 0.45 database reshaped to show what a drizzle-orm 1.0 database shows: codecs instead of
+ * a casing cache, relations instead of a schema, and no query cache.
+ */
+function shapedAs1(
+	options: {
+		readonly codecsOf?: (column: { readonly name: string }) => unknown;
+		readonly relations?: Record<string, { readonly name: string; readonly table: unknown }>;
+	} = {},
+): DatabaseInternals {
+	class CodecsCollection {
+		static readonly [entityKind] = "CodecsCollection";
+		readonly codecsOf = options.codecsOf ?? (() => ({ normalize: undefined }));
+	}
+	const db = internalsOf(offlineDb());
+	delete db.$cache;
+	delete db.session.cache;
+	db.session.options = {};
+	delete db.dialect.casing;
+	db.dialect.codecs = new CodecsCollection();
+	db._ = { relations: options.relations ?? {} };
+	return db;
+}
+
+// `drizzle1-cell/refusals.test.ts` covers the same on drizzle-orm 1.0 itself.
+describe.skipIf(DRIZZLE_1)("Drizzle binding: a database in the shape of drizzle-orm 1.0", () => {
+	const bind = (db: object, schema: Record<string, unknown> = pgSchema) =>
+		drizzleBindingInternals(createDrizzlePostgresAuthBinding({ db, schema }));
+	const refused = async (db: object, schema?: Record<string, unknown>) => {
+		const { code, message } = await refusal(() => bind(db, schema));
+		return { code, message };
+	};
+
+	test("without a query cache it is accepted; a member named like one, wherever it is, is ADAPTER_UNSUPPORTED", async () => {
+		expect(bind(shapedAs1())?.tables.member).toBe("member");
+		const places: ((db: DatabaseInternals) => object)[] = [
+			(db) => db,
+			(db) => db.session,
+			(db) => db.session.options as object,
+			(db) => db.dialect,
+		];
+		for (const place of places) {
+			const db = shapedAs1();
+			Object.assign(place(db), { queryCache: {} });
+			expect(await refused(db)).toEqual({
+				code: "ADAPTER_UNSUPPORTED",
+				message: expect.stringContaining("query cache"),
+			});
+		}
+	});
+
+	test("a column whose codecs are not shown is ADAPTER_UNSUPPORTED; one with a conversion is IDENTITY_SCHEMA_MISMATCH", async () => {
+		for (const shown of [undefined, null, "text"])
+			expect(await refused(shapedAs1({ codecsOf: () => shown }))).toEqual({
+				code: "ADAPTER_UNSUPPORTED",
+				message: expect.stringContaining("does not show the codecs"),
+			});
+		const converting = shapedAs1({
+			codecsOf: ({ name }) => ({ normalize: name === "role" ? String : undefined }),
+		});
+		expect(await refused(converting)).toEqual({
+			code: "IDENTITY_SCHEMA_MISMATCH",
+			message: expect.stringContaining('"member.role" (member.role) has a codec'),
+		});
+	});
+
+	test("relations that hold another member table, by key or by relation name, are IDENTITY_SCHEMA_MISMATCH", async () => {
+		const decoy = pgTable("member_decoy", { id: text("id").primaryKey() });
+		const user = { name: "user", table: pgSchema.user };
+		const member = { name: "member", table: pgSchema.member };
+		expect(bind(shapedAs1({ relations: { user, member } }))).toBeDefined();
+		for (const relations of [
+			{ user, member: { ...member, table: decoy } },
+			// db.query looks the table up again by the relation's name.
+			{ user, member: { ...member, name: "decoy" }, decoy: { name: "decoy", table: decoy } },
+		])
+			expect(await refused(shapedAs1({ relations }))).toEqual({
+				code: "IDENTITY_SCHEMA_MISMATCH",
+				message: expect.stringContaining('another table under "member"'),
+			});
+	});
+
+	test("each customType value mapper is IDENTITY_SCHEMA_MISMATCH; mappers marked isNoop are accepted", async () => {
+		const memberWith = (mappers: Record<string, unknown>) => {
+			const role = customType<{ data: string }>({ dataType: () => "citext" })("role").notNull();
+			const member = pgTable("member", {
+				id: text("id").primaryKey(),
+				organizationId: text("organizationId").notNull(),
+				userId: text("userId").notNull(),
+				role,
+			});
+			const column = member.role as unknown as Record<string, unknown>;
+			delete column.mapTo;
+			delete column.mapFrom;
+			const noop = Object.assign((value: unknown) => value, { isNoop: true });
+			Object.assign(column, { mapToDriverValue: noop, mapFromDriverValue: noop, ...mappers });
+			return { ...pgSchema, member };
+		};
+		expect(bind(shapedAs1(), memberWith({}))).toBeDefined();
+		for (const mapper of [
+			"mapToDriverValue",
+			"mapFromDriverValue",
+			"mapFromJsonValue",
+			"jsonSelectIdentifier",
+		])
+			expect({
+				mapper,
+				...(await refused(shapedAs1(), memberWith({ [mapper]: String }))),
+			}).toEqual({
+				mapper,
+				code: "IDENTITY_SCHEMA_MISMATCH",
+				message: expect.stringContaining("toDriver or fromDriver"),
+			});
+	});
+
+	test("unnamed primary keys are inventoried under the names Drizzle Kit 1.0 gives them", () => {
+		const keyed = (name: string, columns: 1 | 2, key?: string) =>
+			pgTable(name, { a: text("a").notNull(), b: text("b").notNull() }, (t) => [
+				primaryKey({
+					columns: [t.a, ...(columns === 1 ? [] : [t.b])],
+					...(key === undefined ? {} : { name: key }),
+				}),
+			]);
+		const names = bind(shapedAs1(), {
+			...pgSchema,
+			single: keyed("s".repeat(60), 1),
+			composite: keyed("composite", 2),
+			named: keyed("named", 2, "named_once"),
+		})?.relations.map((relation) => relation.name);
+		// PostgreSQL itself names the inline key of one column, and shortens the table's part.
+		expect(names).toContain(`${"s".repeat(58)}_pkey`);
+		expect(names).toContain("composite_pkey");
+		expect(names).not.toContain("composite_a_b_pk");
+		expect(names).toContain("named_once");
+		expect(names).not.toContain("named_pkey");
 	});
 });
 
