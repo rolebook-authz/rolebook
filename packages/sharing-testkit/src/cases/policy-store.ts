@@ -1,14 +1,17 @@
-import type { PolicyAuditEvent, StoredPolicyVersion } from "@rolebook/sharing";
+import type { PolicyAuditEvent, PolicyStore, StoredPolicyVersion } from "@rolebook/sharing";
 import {
 	MAX_AUDIT_CURSOR_LENGTH,
 	MAX_AUDIT_EVENT_ID_LENGTH,
 	MAX_OPAQUE_ID_LENGTH,
 	MAX_POLICY_COUNTER,
 	MAX_POLICY_CURSOR_LENGTH,
+	POLICY_DIGEST,
+	parseCounter,
 	validAuditEventId,
+	validOpaqueId,
 } from "@rolebook/sharing";
 import type { PolicyStoreContractFactory } from "../policy-fixtures.js";
-import { equal } from "../support.js";
+import { equal, rejectsWithInvalidCursor } from "../support.js";
 
 const actor = Object.freeze({ type: "user", id: "owner" });
 const now = new Date("2025-01-01T00:00:00.000Z");
@@ -24,6 +27,219 @@ function version(digest: string, document = '{"resources":{},"roles":{}}'): Stor
 const digestA = `sha256:${"aa".repeat(32)}`;
 const digestB = `sha256:${"bb".repeat(32)}`;
 const digestC = `sha256:${"cc".repeat(32)}`;
+
+/** One list method of the policy store, reduced to what every page has. */
+interface ListMethod {
+	readonly name: "listVersions" | "listActivations" | "listAudit" | "listTenantsWithCustomRoles";
+	/** What the first-party stores call its cursors: the SQL stores first, then the memory store. */
+	readonly cursorKinds: readonly string[];
+	/** The fields of a first-party cursor's payload, each with a check that it is in a form they issue. */
+	readonly cursorFields: Readonly<Record<string, (value: unknown) => boolean>>;
+	page(
+		store: PolicyStore,
+		cursor?: string,
+	): Promise<{ readonly items: readonly unknown[]; readonly nextCursor?: string }>;
+}
+
+/**
+ * Whether the value is `now` as the first-party stores write an instant in text: `toISOString()`, or
+ * PostgreSQL's six fractional digits, which it issues only when they do not end in `000`.
+ */
+function isInstantText(value: unknown): boolean {
+	return (
+		typeof value === "string" &&
+		value.replace(/(\.\d{3})(?!000)\d{3}Z$/, "$1Z") === now.toISOString()
+	);
+}
+
+const listMethods: readonly ListMethod[] = [
+	{
+		name: "listVersions",
+		cursorKinds: ["version", "versions"],
+		cursorFields: {
+			createdAt: isInstantText,
+			digest: (value) => typeof value === "string" && POLICY_DIGEST.test(value),
+		},
+		async page(store, cursor) {
+			const { versions: items, ...rest } = await store.listVersions(firstOf(cursor));
+			return { items, ...rest };
+		},
+	},
+	{
+		name: "listActivations",
+		cursorKinds: ["activation", "activations"],
+		cursorFields: { generation: (value) => parseCounter(value) !== undefined },
+		async page(store, cursor) {
+			const { activations: items, ...rest } = await store.listActivations(firstOf(cursor));
+			return { items, ...rest };
+		},
+	},
+	{
+		name: "listAudit",
+		cursorKinds: ["audit"],
+		cursorFields: {
+			// Text on PostgreSQL and SQLite, epoch milliseconds in the memory store.
+			occurredAt: (value) => value === now.getTime() || isInstantText(value),
+			id: validAuditEventId,
+		},
+		async page(store, cursor) {
+			const { events: items, ...rest } = await store.listAudit(firstOf(cursor));
+			return { items, ...rest };
+		},
+	},
+	{
+		name: "listTenantsWithCustomRoles",
+		cursorKinds: ["tenant", "tenants"],
+		cursorFields: { tenantId: validOpaqueId },
+		async page(store, cursor) {
+			const { tenantIds: items, ...rest } = await store.listTenantsWithCustomRoles(firstOf(cursor));
+			return { items, ...rest };
+		},
+	},
+];
+
+function firstOf(cursor: string | undefined) {
+	return { limit: 1, ...(cursor === undefined ? {} : { cursor }) };
+}
+
+/** Two rows for every list method, so each one has a second page. */
+async function populate(store: PolicyStore): Promise<void> {
+	for (const [index, digest] of [digestA, digestB].entries()) {
+		await store.saveVersion({
+			version: version(digest),
+			audit: audit(`cursor-save-${index}`, "policy.version_saved"),
+		});
+		await store.activate({
+			digest,
+			expectedGeneration: String(index),
+			activatedAt: now,
+			activatedBy: actor,
+			audit: audit(`cursor-activate-${index}`, "policy.activated"),
+		});
+	}
+	for (const tenantId of ["cursor-a", "cursor-b"])
+		await store.writeTenantRole({
+			expectedRevision: "0",
+			expectedGeneration: "2",
+			role: {
+				tenantId,
+				resourceType: "project",
+				name: "custom:reader",
+				template: "project_viewer",
+				rules: "[]",
+				createdAt: now,
+				createdBy: actor,
+				updatedAt: now,
+				updatedBy: actor,
+			},
+			audit: { ...audit(`cursor-role-${tenantId}`, "custom_role.defined"), tenantId },
+		});
+}
+
+/** Values no store issues for a field of its cursors, by the name the first-party stores use. */
+const unissuedFields: Readonly<Record<string, (issued: unknown) => readonly unknown[]>> = {
+	// An instant is text on PostgreSQL and SQLite, and epoch milliseconds in the memory store's audit.
+	createdAt: unissuedInstants,
+	occurredAt: unissuedInstants,
+	digest: () => ["not-a-digest", digestA.toUpperCase(), digestA.slice(0, -1)],
+	generation: () => [
+		"soon",
+		"01",
+		"-1",
+		"1.5",
+		" 1",
+		"1e3",
+		2,
+		(MAX_POLICY_COUNTER + 1n).toString(),
+	],
+	id: () => ["\u0001".repeat(MAX_AUDIT_EVENT_ID_LENGTH), 7],
+	tenantId: () => ["t".repeat(MAX_OPAQUE_ID_LENGTH + 1), 7],
+};
+
+/** Instants in forms no store issues, for a field that holds text or epoch milliseconds. */
+function unissuedInstants(issued: unknown): readonly unknown[] {
+	const text = now.toISOString();
+	return typeof issued === "number"
+		? [now.getTime() + 0.5, 8_640_000_000_000_001, text]
+		: [
+				"yesterday",
+				"2025",
+				text.replace(/\.\d{3}Z$/, "Z"),
+				text.replace("Z", "+00:00"),
+				now.getTime(),
+			];
+}
+
+interface Envelope {
+	readonly v: 1;
+	readonly kind: string;
+	readonly payload: Readonly<Record<string, unknown>>;
+}
+
+function seal(value: unknown): string {
+	return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+}
+
+function plainObject(value: unknown): value is Readonly<Record<string, unknown>> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasExactly(value: object, keys: readonly string[]): boolean {
+	return (
+		Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key))
+	);
+}
+
+/** Whether the payload has exactly the fields of this method's cursors, each in a form they issue. */
+function hasIssuedFields(method: ListMethod, payload: unknown): boolean {
+	const fields = Object.entries(method.cursorFields);
+	return (
+		plainObject(payload) &&
+		hasExactly(
+			payload,
+			fields.map(([field]) => field),
+		) &&
+		fields.every(([field, isIssued]) => isIssued(payload[field]))
+	);
+}
+
+/** The parts of `issued` when it is exactly what a first-party store issues for this method. */
+function firstPartyEnvelope(method: ListMethod, issued: string): Envelope | undefined {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(Buffer.from(issued, "base64url").toString("utf8"));
+	} catch {
+		return undefined;
+	}
+	return plainObject(parsed) &&
+		hasExactly(parsed, ["v", "kind", "payload"]) &&
+		parsed.v === 1 &&
+		method.cursorKinds.some((kind) => kind === parsed.kind) &&
+		hasIssuedFields(method, parsed.payload) &&
+		seal(parsed) === issued
+		? (parsed as unknown as Envelope)
+		: undefined;
+}
+
+/**
+ * Cursors the store must refuse. A cursor is opaque, so a custom store is given only values that are
+ * no cursor in any format. When `issued` is a first-party cursor, its format is known, and the store
+ * is also given ones that do not decode, and ones it could have issued but for one part.
+ */
+function refusedCursors(method: ListMethod, issued: string): readonly unknown[] {
+	const universal = ["", "c".repeat(MAX_POLICY_CURSOR_LENGTH + 1), 42, null];
+	const envelope = firstPartyEnvelope(method, issued);
+	if (!envelope) return universal;
+	const { payload } = envelope;
+	const changed: unknown[] = [null, [], { ...envelope, v: 2 }, { ...envelope, kind: "other" }];
+	for (const other of [undefined, null, "text", [], {}])
+		changed.push({ ...envelope, payload: other });
+	for (const [field, value] of Object.entries(payload))
+		for (const replaced of [undefined, null, "", {}, ...(unissuedFields[field]?.(value) ?? [])])
+			changed.push({ ...envelope, payload: { ...payload, [field]: replaced } });
+	const malformed = ["%%%", issued.slice(0, -4), ...changed.map(seal)];
+	return [...universal, ...malformed.filter((candidate) => candidate !== issued)];
+}
 
 export interface PolicyStoreCase {
 	readonly name: string;
@@ -708,6 +924,36 @@ export const policyStoreCases: readonly PolicyStoreCase[] = [
 			);
 		},
 	},
+	...listMethods.map((method): PolicyStoreCase => ({
+		name: `${method.name} refuses a cursor it did not issue, whatever the store holds`,
+		async run(factory) {
+			const { name, page } = method;
+			const { store: empty } = await factory.create();
+			const { store: populated } = await factory.create();
+			await populate(populated);
+			const first = await page(populated);
+			if (first.nextCursor === undefined) throw new Error(`${name} omitted its cursor`);
+			equal(
+				(await page(populated, first.nextCursor)).items.length,
+				1,
+				"an issued cursor continues with the next row",
+			);
+			for (const [holding, store] of [
+				["an empty store", empty],
+				["a populated store", populated],
+			] as const)
+				for (const cursor of refusedCursors(method, first.nextCursor)) {
+					const shown =
+						typeof cursor === "string"
+							? Buffer.from(cursor.slice(0, 200), "base64url").toString("utf8")
+							: String(cursor);
+					await rejectsWithInvalidCursor(
+						() => page(store, cursor as string),
+						`${name} on ${holding} with the cursor ${shown}`,
+					);
+				}
+		},
+	})),
 ];
 
 function administrationCode(error: unknown, code: string): boolean {

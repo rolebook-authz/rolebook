@@ -47,8 +47,16 @@ import {
 	writeOwnerIncarnation,
 	refuse,
 } from "./membership-bridge.js";
+import { captureMutationDates } from "./mutation-dates.js";
 import { type HookedTransaction, withHookedSerializableRetry } from "./mutation-transaction.js";
-import { asString, first, optionalDateFrom, subjectValues, values } from "./rows.js";
+import {
+	asString,
+	exactInstantSql,
+	first,
+	optionalDateFrom,
+	subjectValues,
+	values,
+} from "./rows.js";
 import {
 	isRetryableSerializationError,
 	type ParameterizedSqlExecutor,
@@ -268,7 +276,8 @@ WHERE tenant_id = $1 AND resource_id = $2 AND invitation_id = $3 AND token_diges
   AND expires_at > ${expiryNowSql("$11")}
   AND (($10::text = 'email' AND recipient_email = $8)
     OR ($10::text = 'subject' AND recipient_subject_type = $8 AND recipient_subject_id = $9))
-RETURNING role, membership_expires_at`,
+RETURNING role, membership_expires_at,
+  ${exactInstantSql("membership_expires_at")} AS membership_expires_exact`,
 			values(
 				input.tenantId,
 				input.resourceId,
@@ -286,7 +295,11 @@ RETURNING role, membership_expires_at`,
 		),
 	);
 	const role = invitation && asString(invitation.role);
-	const membershipExpiry = invitation && optionalDateFrom(invitation.membership_expires_at);
+	// postgres.js reads a year below 100 as another year, so the text decides in years 0001 to 9999.
+	// Outside them it is NULL and the column decides: a valid `Date` is kept, `infinity` fails closed.
+	const membershipExpiry =
+		invitation &&
+		optionalDateFrom(invitation.membership_expires_exact ?? invitation.membership_expires_at);
 	if (!role || !membershipExpiry) return { status: "invalid", reason: "invitation_unavailable" };
 	const owner = await ownerRowFor(
 		context,
@@ -915,9 +928,10 @@ function warnFreshEmailIssue(context: PostgresAdapterContext, recipientType: str
 
 export async function applyMutation(
 	context: PostgresAdapterContext,
-	input: ApplyMutationRequest,
+	request: ApplyMutationRequest,
 ): Promise<ApplyMutationResult> {
 	requireBoundInvocation(context);
+	const input = captureMutationDates(request);
 	if (isGovernedExecutionKey(input.idempotencyKey) || isGovernedExecutionKey(input.audit.id))
 		return { status: "not_found" };
 	const { options } = context;
@@ -937,7 +951,8 @@ export async function applyMutation(
 		}
 		return applyMutationInTransaction(context, transaction, input, undefined, hooked);
 	};
-	const hooks = mutationHooksOf(input);
+	// Hooks are bound to the caller's own request object, never to the copy.
+	const hooks = mutationHooksOf(request);
 	try {
 		const result = await (hooks
 			? withHookedSerializableRetry(
