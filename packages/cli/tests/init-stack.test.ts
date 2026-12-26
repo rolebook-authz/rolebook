@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCli } from "../src/cli.js";
-import type { PlannedPackage } from "../src/commands/init.js";
+import { type PlannedPackage, runInit } from "../src/commands/init.js";
 import type { CliIo } from "../src/io.js";
 import {
 	declaredDependencies,
@@ -1307,6 +1307,17 @@ describe("init plans", () => {
 			init(["--json", "--dry-run", "--mode", "sharing", "--db", db, ...extra], {
 				cwd: project({ "package.json": manifest, ...files }),
 			});
+		/** The code of the error that `runCli` prints only as its message. */
+		const errorCode = (db: string, manifest: object) =>
+			runInit(["--json", "--dry-run", "--mode", "sharing", "--db", db, "--auth", "custom"], {
+				stdout: () => {},
+				stderr: () => {},
+				env: {},
+				cwd: project({ "package.json": manifest }),
+			}).then(
+				() => undefined,
+				(error: { code?: string }) => error.code,
+			);
 		const planned = (result: Awaited<ReturnType<typeof init>>) =>
 			result.json().dependencies.find((pkg: PlannedPackage) => pkg.name === sharing);
 
@@ -1363,6 +1374,55 @@ describe("init plans", () => {
 				const accepted = await plan(db, manifest, undefined, installed("2.1.0"));
 				expect({ db, code: accepted.code }).toEqual({ db, code: 0 });
 				expect(planned(accepted)).toEqual({ name: sharing, range: "^2.0.0", status: "declared" });
+			}
+		});
+
+		test("an installed copy counts only if the single declared range admits it", async () => {
+			const copy = (name: string, version: string) => ({
+				[`node_modules/${name}/package.json`]: { name, version },
+			});
+			for (const db of databases) {
+				for (const range of ["2.0.1", "^1.1.0", "~2.0.1", `npm:${sharing}@2.0.1`, "^2.1.0 nope("]) {
+					const manifest = { dependencies: { [ai]: "^1.0.0", [sharing]: range } };
+					const refused = await plan(db, manifest, undefined, copy(sharing, "2.1.0"));
+					expect({ db, range, code: refused.code }).toEqual({ db, range, code: 2 });
+					expect(refused.stderr).toContain(
+						`Update ${sharing}@${range} to a version matching ^2.1.0`,
+					);
+				}
+				for (const range of ["^2.0.0", "workspace:*", "file:../sharing", "latest"]) {
+					const manifest = { dependencies: { [ai]: "^1.0.0", [sharing]: range } };
+					const accepted = await plan(db, manifest, undefined, copy(sharing, "2.1.0"));
+					expect({ db, range, code: accepted.code }).toEqual({ db, range, code: 0 });
+				}
+				for (const [range, code] of [
+					["1.1.0", 2],
+					["^1.1.0", 0],
+				] as const) {
+					const manifest = { dependencies: { [ai]: "^1.0.0", "@rolebook/server": range } };
+					const result = await plan(db, manifest, undefined, copy("@rolebook/server", "1.2.0"));
+					expect({ db, range, code: result.code }).toEqual({ db, range, code });
+					if (code === 2)
+						expect(result.stderr).toContain("Update @rolebook/server@1.1.0 to support Sharing 2");
+				}
+			}
+		});
+
+		test("SQLite reports an outdated adapter or companion before the Sharing peer", async () => {
+			for (const [name, range, target] of [
+				["@rolebook/sharing-sqlite", "1.1.0", "^2.0.0"],
+				["@rolebook/teams", "1.0.0", "^1.2.0"],
+			] as const) {
+				const manifest = { dependencies: { [ai]: "^1.0.0", [sharing]: "2.0.1", [name]: range } };
+				const sqlite = await plan("sqlite", manifest);
+				expect({ name, code: sqlite.code }).toEqual({ name, code: 2 });
+				expect(await errorCode("sqlite", manifest)).toBe("INCOMPATIBLE_SHARING_SQLITE");
+				expect(sqlite.stderr).toContain(`Update ${name} to ${target} in package.json`);
+				expect(sqlite.stderr).not.toContain("2.0.1");
+				const postgres = await plan("postgres", manifest);
+				expect({ name, code: postgres.code }).toEqual({ name, code: 2 });
+				expect(await errorCode("postgres", manifest)).toBe("INCOMPATIBLE_SHARING_PEERS");
+				expect(postgres.stderr).toContain(`Update ${sharing}@2.0.1 to a version matching ^2.1.0`);
 			}
 		});
 

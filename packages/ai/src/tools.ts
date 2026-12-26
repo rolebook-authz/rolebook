@@ -20,13 +20,25 @@ export type ToolBindings<TOOLS extends ToolSet> = {
 	readonly [NAME in keyof TOOLS]: ToolBinding<InputOf<TOOLS[NAME]>>;
 };
 
+// Distributes over the rule, so a rule that is only known as a union gives every possible output.
+type CallOutput<TOOL, RULE> = RULE extends "unrestricted"
+	? TOOL extends Tool<any, infer OUTPUT>
+		? OUTPUT
+		: never
+	: RedactedOutput;
+
 type GuardedOutput<TOOL, BINDING> = BINDING extends ToolEditBinding
 	? ToolEditResult
-	: BINDING extends ToolCallBinding & { readonly output: "unrestricted" }
-		? TOOL extends Tool<any, infer OUTPUT>
-			? OUTPUT
-			: never
+	: BINDING extends ToolCallBinding
+		? CallOutput<TOOL, BINDING["output"]>
 		: RedactedOutput;
+
+// A tool known only by a string index can have any of the bindings.
+type BindingOf<NAME, BINDINGS> = NAME extends keyof BINDINGS
+	? BINDINGS[NAME]
+	: keyof BINDINGS extends never
+		? ToolBinding
+		: BINDINGS[keyof BINDINGS];
 
 // AI SDK 7 infers `toolsContext` from this property. A tool of AI SDK 6 does not have it.
 type PreserveContext<TARGET, SOURCE> = TARGET extends unknown
@@ -36,10 +48,7 @@ type PreserveContext<TARGET, SOURCE> = TARGET extends unknown
 /** The same tools with the same inputs and context. A redacted tool returns `RedactedOutput`. */
 export type GuardedTools<TOOLS extends ToolSet, BINDINGS> = {
 	[NAME in keyof TOOLS]: PreserveContext<
-		Tool<
-			InputOf<TOOLS[NAME]>,
-			GuardedOutput<TOOLS[NAME], NAME extends keyof BINDINGS ? BINDINGS[NAME] : ToolBinding>
-		>,
+		Tool<InputOf<TOOLS[NAME]>, GuardedOutput<TOOLS[NAME], BindingOf<NAME, BINDINGS>>>,
 		TOOLS[NAME]
 	>;
 };

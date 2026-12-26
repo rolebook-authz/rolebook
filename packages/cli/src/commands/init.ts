@@ -471,13 +471,20 @@ async function planPackages(
 async function versionCandidates(root: string, name: string, ranges: readonly string[]) {
 	const installed = (await installedManifest(root, name))?.manifest.version;
 	const lowest = (range: string) => /^[\^~=]?v?(\d+\.\d+\.\d+)$/.exec(range.trim())?.[1];
-	// Declared once: the installed version when there is one, else the range's lowest version.
-	// Declared in several sections: the installed version and every range's lowest version.
+	// A stale installation must not override a declared pin that excludes it: the next install
+	// replaces it. The installed version is always checked. The lowest version of each range is
+	// checked too, unless a single declaration admits the installed version or cannot be compared
+	// with it (a workspace, file or tag reference).
+	let installedDecides = false;
+	if (installed !== undefined && ranges.length === 1) {
+		const { default: semver } = await import("semver");
+		const range = packageSelector(semver, ranges[0] as string);
+		installedDecides =
+			range === undefined || (range !== null && semver.satisfies(installed, range));
+	}
 	const candidates: readonly (readonly [label: string, version: string | undefined])[] = [
 		...(installed === undefined ? [] : [[installed, installed] as const]),
-		...(installed === undefined || ranges.length > 1
-			? ranges.map((range) => [range, lowest(range)] as const)
-			: []),
+		...(installedDecides ? [] : ranges.map((range) => [range, lowest(range)] as const)),
 	];
 	return candidates;
 }
@@ -485,11 +492,11 @@ async function versionCandidates(root: string, name: string, ranges: readonly st
 /**
  * Every `@rolebook/*` package the project declares, in any dependency section and whatever the
  * recipe, that once had a Sharing 1.x peer (`SHARING_2_FLOORS`) and may be a release before its first one
- * whose Sharing peer accepts Sharing 2: the installed version when there is one, else the lowest
- * version the declared range allows. A package declared in more than one section is held to every
- * declaration (a package manager may resolve any of them: npm lets `optionalDependencies` override
- * `dependencies`): the installed version and the lowest version of each range must all accept
- * Sharing 2. A range this cannot read (`*`, a union, a tag)
+ * whose Sharing peer accepts Sharing 2. The installed version decides when the declared range admits
+ * it. Otherwise the lowest version that range allows is checked too. A package declared in more than
+ * one section is held to every declaration (a package manager may resolve any of them: npm lets
+ * `optionalDependencies` override `dependencies`): the installed version and the lowest version of
+ * each range must all accept Sharing 2. A range this cannot read (`*`, a union, a tag)
  * counts as such a release. Each is named as `name@version-or-range` (the first that may not
  * accept Sharing 2), in name order.
  */
@@ -524,10 +531,11 @@ async function checkSharing2Companions(
 	const sharing = "@rolebook/sharing";
 	const needs = `${companions.join(", ")} in package.json requires ${sharing} ${required}.`;
 	const ranges = everyDeclaredRange(manifest)[sharing] ?? [];
-	const incompatible = (await versionCandidates(root, sharing, ranges)).find(
+	const candidates = ranges.length > 0 ? await versionCandidates(root, sharing, ranges) : [];
+	const incompatible = candidates.find(
 		([, version]) => version === undefined || satisfiesCaret(version, required) !== true,
 	);
-	if (ranges.length > 0 && incompatible)
+	if (incompatible)
 		throw new CliError(
 			"INCOMPATIBLE_SHARING_PEERS",
 			`${needs} Update ${sharing}@${incompatible[0]} to a version matching ${required} before running init.`,
@@ -588,7 +596,7 @@ type Semver = typeof import("semver");
 
 // A normalized registry range, undefined for a source needing an installed
 // version, or null for a malformed selector. npm: aliases have registry targets.
-function sqliteSelector(semver: Semver, spec: string): string | undefined | null {
+function packageSelector(semver: Semver, spec: string): string | undefined | null {
 	let target = spec.trim();
 	if (/^npm:/i.test(target)) {
 		const alias = /^npm:(?:@[\w.-]+\/)?[\w.-]+(?:@(.*))?$/i.exec(target);
@@ -626,7 +634,7 @@ function allowsStable(semver: Semver, range: string, constraint: string) {
 async function usesExistingWorker(from: string, manifest: Manifest): Promise<boolean> {
 	const declared = everyDeclaredRange(manifest);
 	const { default: semver } = await import("semver");
-	const ranges = (declared[SQLITE_ADAPTER] ?? []).map((spec) => sqliteSelector(semver, spec));
+	const ranges = (declared[SQLITE_ADAPTER] ?? []).map((spec) => packageSelector(semver, spec));
 	// A stale installation must not override a declared upgrade to 2.x.
 	for (const range of ranges) {
 		if (range === null || (range !== undefined && !allowsStable(semver, range, "^1.2.0")))
@@ -691,7 +699,7 @@ async function checkSqlitePackage(
 		declared = true;
 		const spec = entries[name];
 		if (typeof spec !== "string") throw invalid(`${section} must specify ${name} as a string.`);
-		const range = sqliteSelector(semver, spec);
+		const range = packageSelector(semver, spec);
 		if (range === null) throw invalid(`Invalid version range for ${name} in ${section} (${spec}).`);
 		if (range === undefined) {
 			unread.push(spec);

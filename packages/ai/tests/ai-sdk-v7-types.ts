@@ -1,6 +1,14 @@
 /** The tool context of AI SDK 7, which version 6 does not have. Compiled only, never run. */
 import { trustedResource } from "@rolebook/core";
-import { generateText, streamText, tool, type LanguageModel, type Tool } from "ai";
+import {
+	generateText,
+	streamText,
+	tool,
+	ToolLoopAgent,
+	type InferUITools,
+	type LanguageModel,
+	type Tool,
+} from "ai";
 import { z } from "zod";
 import { guardTools, type ToolGuardOptions } from "../src/index.js";
 
@@ -83,3 +91,24 @@ void generateText({ ...base, tools: edits, toolsContext: { rename: { region: "eu
 void generateText({ ...base, tools: edits });
 // @ts-expect-error the region is a string
 void streamText({ ...base, tools: edits, toolsContext: { rename: { region: 1 } } });
+
+// The names are not known, but the context and the unrestricted output are.
+const regional = tool({
+	inputSchema,
+	contextSchema: z.object({ region: z.string() }),
+	execute: async ({ id }, { context: { region } }) => `${id}${region}`,
+});
+declare const regionals: Record<string, typeof regional>;
+const indexed = guardTools(regionals, {
+	...options,
+	bindings: { read: { permission: "document:read", resource, output: "unrestricted" } },
+});
+declare const indexedOutput: InferUITools<typeof indexed>[string]["output"];
+const text: string = indexedOutput;
+void text;
+void generateText({ ...base, tools: indexed, toolsContext: { read: context } });
+void new ToolLoopAgent({ model, tools: indexed, toolsContext: { read: context } });
+// @ts-expect-error the region is a string
+void generateText({ ...base, tools: indexed, toolsContext: { read: { region: 1 } } });
+// @ts-expect-error the region is a string
+void new ToolLoopAgent({ model, tools: indexed, toolsContext: { read: { region: 1 } } });

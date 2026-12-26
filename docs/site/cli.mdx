@@ -227,9 +227,12 @@ The Sharing peer check is separate. The first releases that accept Sharing 2 are
 PostgreSQL column above for the four companions, `^1.1.0` for `@rolebook/connector`
 (the former name of `@rolebook/console-connector`), `@rolebook/sharing-better-auth` and
 `@rolebook/teams`, and `^1.2.0` for the other packages with a Sharing peer, including
-`@rolebook/console-connector` and both database adapters. The check uses the installed
-version when available, otherwise the lowest version of a simple declared range. It
-also checks each range when a package appears in several sections. A range it cannot
+`@rolebook/console-connector` and both database adapters. An installed version
+establishes compatibility only if the declared range admits it: with
+`@rolebook/server@1.1.0` declared and 1.2.0 installed, the declared pin still counts.
+`init` accepts the installed version for a `workspace:`, `file:` or tag reference, which it
+cannot compare. Otherwise it also checks the lowest version of a simple declared range,
+and it checks each range when a package appears in several sections. A range it cannot
 verify counts as potentially requiring Sharing 1.x.
 
 For SQLite without a PostgreSQL adapter, if a package may require Sharing 1.x,
@@ -241,8 +244,11 @@ An existing Sharing declaration is always preserved.
 `@rolebook/ai` has no release for Sharing 1.x. If the project declares it at any version,
 `init` in Sharing mode adds `@rolebook/sharing` at `^2.1.0`, also with `--accounts individual`.
 With SQLite or PostgreSQL, it exits with status 2 and `INCOMPATIBLE_SHARING_PEERS` if the declared
-Sharing may be older than 2.1.0, or if another package may require Sharing 1.x. Update the packages
-named in the error. A declared `^2.0.0` is accepted when 2.1.0 or a later 2.x release is installed.
+Sharing may not match `^2.1.0` (2.1.0 or later within 2.x), or if another package may require
+Sharing 1.x. Update the packages named in the error. A declared `^2.0.0` is accepted when 2.1.0 or a
+later 2.x release is installed. A declared `2.0.1` is refused even then, because it excludes that
+release. With SQLite, an outdated SQLite adapter or a companion covered by the SQLite checks above
+is reported first, as `INCOMPATIBLE_SHARING_SQLITE` with the version to install.
 
 When the recipe adds `@rolebook/sharing-postgres` or the project already declares it, the
 adapter must match `^1.2.0` (`^1.3.0` for individual accounts) and Sharing must match `^1.2.0 || ^2.0.0`. The SQLite fallback
