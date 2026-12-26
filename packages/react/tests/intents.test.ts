@@ -317,6 +317,8 @@ describe("abandon applies only to the intent it was asked about", () => {
 		before?: () => void;
 		between?: () => void;
 		committed?: () => Promise<void>;
+		/** Report what is stored after `committed`, not what this update wrote. */
+		readBack?: boolean;
 	}
 
 	/** A runner with one unresolved intent, over an optimistic store whose next update can be raced. */
@@ -326,7 +328,7 @@ describe("abandon applies only to the intent it was asked about", () => {
 		const store: IntentStore = {
 			durability: "durable",
 			async update(id, change) {
-				const { before, between, committed } = race;
+				const { before, between, committed, readBack } = race;
 				race = {};
 				before?.();
 				if (between !== undefined) {
@@ -338,7 +340,7 @@ describe("abandon applies only to the intent it was asked about", () => {
 				else if (next !== undefined) values.set(id, next);
 				const stored = values.get(id) ?? null;
 				await committed?.();
-				return stored;
+				return readBack ? (values.get(id) ?? null) : stored;
 			},
 			async read(id) {
 				return values.get(id) ?? null;
@@ -435,9 +437,63 @@ describe("abandon applies only to the intent it was asked about", () => {
 			},
 		});
 		expect(outcome).toMatchObject({ status: "abandoned" });
-		await runner.retry(scope, project, original.intentId);
+		expect(await runner.retry(scope, project, original.intentId)).toMatchObject({
+			status: "applied",
+		});
 		expect(client.sent).toHaveLength(3);
 		expect(client.sent[2]).toMatchObject({ idempotencyKey: "key-2" });
+	});
+
+	test("a replacement admitted by a peer and submitted again here keeps its command", async () => {
+		const { abandonDuring, client, original, registry, runner } = await unresolvedIntent();
+		const outcome = await abandonDuring({
+			committed: async () => {
+				// A peer releases the abandoned intent and admits the same command under a new key.
+				const released = await registry.transition(
+					original.intentId,
+					original.idempotencyKey,
+					(current) => (current.status === "abandoned" ? null : undefined),
+				);
+				expect(released.changed).toBe(true);
+				const peer = await registry.begin({ scope, command: grant });
+				expect(peer).toMatchObject({ admitted: true, record: { idempotencyKey: "key-2" } });
+				// This page submits the command again before `abandon` returns.
+				expect(await runner.submit(scope, grant)).toMatchObject({
+					status: "blocked",
+					reason: "UNRESOLVED_INTENT",
+				});
+			},
+		});
+		expect(outcome).toMatchObject({ status: "abandoned" });
+		expect(await registry.get(original.intentId)).toMatchObject({ idempotencyKey: "key-2" });
+		expect(await runner.retry(scope, project, original.intentId)).toMatchObject({
+			status: "applied",
+		});
+		expect(client.sent).toHaveLength(2);
+		expect(client.sent[1]).toMatchObject({ idempotencyKey: "key-2" });
+	});
+
+	test("a committed change reported with another key's record is NOT_FOUND", async () => {
+		const { abandonDuring, client, original, runner, values } = await unresolvedIntent();
+		const replacement = { ...original, idempotencyKey: "replacement-key" };
+		const outcome = await abandonDuring({
+			committed: async () => {
+				// Also abandoned, so only the key tells it apart from the original.
+				values.set(
+					original.intentId,
+					serializeIntentRecord({ ...replacement, status: "abandoned" }),
+				);
+			},
+			readBack: true,
+		});
+		expect(outcome).toEqual({ status: "blocked", reason: "NOT_FOUND" });
+		// Once the replacement can be retried, the page still holds the command for it.
+		values.set(original.intentId, serializeIntentRecord({ ...replacement, status: "pending" }));
+		expect(await runner.retry(scope, project, original.intentId)).toMatchObject({
+			status: "applied",
+		});
+		expect(client.sent).toHaveLength(2);
+		expect(client.sent[1]).toMatchObject({ idempotencyKey: "replacement-key" });
 	});
 });
 

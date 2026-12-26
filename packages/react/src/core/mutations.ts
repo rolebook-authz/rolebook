@@ -361,8 +361,14 @@ export function createSharingMutationRunner(
 	};
 	/** Intents this runner is sending now. */
 	const inflight = new Set<string>();
-	/** Projected commands of unresolved intents admitted or resubmitted in this page. Never persisted. */
-	const commands = new Map<string, ProjectedCommand>();
+	/**
+	 * Projected commands of unresolved intents admitted or resubmitted in this page, by intent id,
+	 * each with the key of the intent it was last submitted for. Never persisted.
+	 */
+	const commands = new Map<
+		string,
+		{ readonly idempotencyKey: string; readonly command: ProjectedCommand }
+	>();
 	/** Invitation ids already handed to the application. */
 	const delivered = new Set<string>();
 
@@ -723,7 +729,7 @@ export function createSharingMutationRunner(
 			return identity.intentId === intentId ? projected : "COMMAND_MISMATCH";
 		}
 		const inPage = commands.get(intentId);
-		if (inPage !== undefined) return inPage;
+		if (inPage !== undefined) return inPage.command;
 		if (retryCommands === undefined) return undefined;
 		const loaded = await contained(() => retryCommands.load(intentId));
 		if (!loaded.ok || loaded.value === undefined || loaded.value === null) return undefined;
@@ -768,14 +774,21 @@ export function createSharingMutationRunner(
 				const { record } = begun;
 				if (!begun.admitted) {
 					// The identical command, submitted again, is a complete command for an explicit retry.
-					if (!commands.has(record.intentId)) commands.set(record.intentId, projected);
+					// It now belongs to the stored key, which a peer may have admitted.
+					commands.set(record.intentId, {
+						idempotencyKey: record.idempotencyKey,
+						command: projected,
+					});
 					if (inflight.has(record.intentId)) return blocked("IN_FLIGHT", record);
 					return blocked(
 						record.status === "abandoned" ? "ABANDONED_NEEDS_RESOLUTION" : "UNRESOLVED_INTENT",
 						record,
 					);
 				}
-				commands.set(record.intentId, projected);
+				commands.set(record.intentId, {
+					idempotencyKey: record.idempotencyKey,
+					command: projected,
+				});
 				// Claimed before the next await, so a reconcile in this runner cannot settle the intent
 				// while its first attempt is about to be sent. `send` releases the claim.
 				inflight.add(record.intentId);
@@ -936,7 +949,6 @@ export function createSharingMutationRunner(
 				const record = await owned(scope, normalizeResource(resourceInput), intentId);
 				if (record === undefined) return blocked("NOT_FOUND");
 				if (inflight.has(intentId)) return blocked("IN_FLIGHT", record);
-				const command = commands.get(intentId);
 				const result = await registry.transition(intentId, record.idempotencyKey, (current) =>
 					freeze({
 						...current,
@@ -954,9 +966,11 @@ export function createSharingMutationRunner(
 					return blocked("NOT_FOUND");
 				}
 				// The command is no longer needed in this page; an application store keeps its copy so a
-				// resolver or a later explicit retry decision is still possible. A command stored since the
-				// transition began may belong to a replacement, so it stays.
-				if (commands.get(intentId) === command) commands.delete(intentId);
+				// resolver or a later explicit retry decision is still possible. A command held for
+				// another key belongs to a replacement, so it stays.
+				if (commands.get(intentId)?.idempotencyKey === record.idempotencyKey) {
+					commands.delete(intentId);
+				}
 				return freeze({ status: "abandoned", kind: record.kind, intentId });
 			});
 		},
