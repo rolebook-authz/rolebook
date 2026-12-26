@@ -12,6 +12,7 @@ import {
 	type ImportPlanResult,
 	planRoleTableImport,
 } from "../src/index.js";
+import { countCalls } from "./operations.js";
 
 const policy = definePolicy({
 	version: "app-roles-1",
@@ -264,6 +265,80 @@ describe("A7: role-table import", () => {
 		expect(issuesOf(planRoleTableImport({ policy, importId: "roles-1", rows: rows(257) }))).toEqual(
 			[{ code: "ASSIGNMENT_LIMIT", line: 1 }],
 		);
+	});
+
+	test("the plan's digests and record order are fixed", () => {
+		const plan = planOf([
+			{ subject: alice, role: "owner", resource: ws },
+			{ subject: bob, role: "editor", resource: proj },
+			{ subject: alice, role: "owner", resource: ws },
+		]);
+		expect([
+			plan.policyDigest,
+			plan.sourceDigest,
+			...plan.assignments.map((record) => record.recordId),
+		]).toEqual([
+			"ade3d02bbc8f44066ded49d7b97e003568fd7af8a42f6d90fc2ec80de70c5ad1",
+			"bec2a4df143d36ab9b130f06c5337a1e68a84baf8e88993bf7a1e2d43a57c09c",
+			"2f0842685b8c6fab8d89c5c27dd792a271d410deeeae0a716d1d0d5048cbd127",
+			"40fa95bed0826c7e630f5492f898d3fac104964259695d38d183df166393fe6d",
+		]);
+	});
+
+	test("rows that share a role share one inheritance walk and one serialization each", () => {
+		const depth = 20;
+		const roles = Object.fromEntries(
+			Array.from({ length: depth }, (_, index) => [
+				`r${index}`,
+				{
+					scope: "workspace",
+					...(index + 1 < depth ? { inherits: [`r${index + 1}`] } : {}),
+					rules: [{ effect: "allow", permission: "workspace:read" }],
+				},
+			]),
+		);
+		const deep = (last: string) =>
+			definePolicy({
+				resources: policy.resources,
+				roles: {
+					...roles,
+					[`r${depth - 1}`]: {
+						scope: "workspace",
+						rules: [{ effect: "allow", permission: last }],
+					},
+				},
+			} as never) as RolebookPolicy;
+		const rows = (count: number) =>
+			Array.from({ length: count }, (_, index) => ({
+				subject: { type: "user", id: `u${index}` },
+				role: "r0",
+				resource: ws,
+			}));
+		const plan = (count: number, last = "workspace:read") =>
+			planRoleTableImport({ policy: deep(last), importId: "roles-1", rows: rows(count) });
+		const splits = (count: number, last?: string) =>
+			countCalls(
+				String.prototype,
+				"split",
+				(receiver) => /^(workspace|project):read$/.test(String(receiver)),
+				() => plan(count, last),
+			);
+		expect(splits(500)).toBe(splits(1));
+		expect(splits(500, "project:read")).toBe(splits(1, "project:read"));
+		const serialized = countCalls(
+			JSON,
+			"stringify",
+			(_, value) => value !== null && typeof value === "object" && Object.hasOwn(value, "scope"),
+			() => plan(500),
+		);
+		expect(serialized).toBe(500);
+
+		// The remembered answer belongs to one call: the same role under another policy is checked anew.
+		expect(plan(2).ok).toBe(true);
+		expect(issuesOf(plan(2, "project:read"))).toEqual([
+			{ code: "ROW_NOT_SELF_ONLY", line: 1 },
+			{ code: "ROW_NOT_SELF_ONLY", line: 2 },
+		]);
 	});
 
 	test("arguments of the wrong shape throw TypeError", () => {
