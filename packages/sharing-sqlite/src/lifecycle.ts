@@ -30,6 +30,7 @@ import {
 	writeOwnerIncarnation,
 } from "./membership-bridge.js";
 import { resourceKeyGuardState } from "./migrate.js";
+import { validDate } from "./mutation-dates.js";
 import {
 	asString,
 	epochMilliseconds,
@@ -123,10 +124,6 @@ function snapshotRef(ref: ResourceRef): ResourceRef {
 	return Object.freeze({ type: ref.type, id: ref.id });
 }
 
-function snapshotDate(date: Date): Date {
-	return date instanceof Date ? new Date(date.getTime()) : date;
-}
-
 function snapshotInitializeInput(
 	input: InitializeSqliteSharingResourceInput,
 ): InitializeSqliteSharingResourceInput {
@@ -135,7 +132,7 @@ function snapshotInitializeInput(
 		resourceId: input.resourceId,
 		owner: snapshotRef(input.owner),
 		actor: snapshotRef(input.actor),
-		occurredAt: snapshotDate(input.occurredAt),
+		occurredAt: validDate(input.occurredAt),
 	});
 }
 
@@ -148,7 +145,7 @@ function snapshotLifecycleFields(input: LifecycleInput) {
 		),
 		idempotencyKey: input.idempotencyKey,
 		idempotencyFingerprint: input.idempotencyFingerprint,
-		occurredAt: snapshotDate(input.occurredAt),
+		occurredAt: validDate(input.occurredAt),
 		expectedResourceVersion: input.expectedResourceVersion,
 		expectedSharingRevision: input.expectedSharingRevision,
 	};
