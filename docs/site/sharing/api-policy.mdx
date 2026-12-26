@@ -266,10 +266,10 @@ Reordering the role's own rules still counts as an edit.
 
 `permissions` is what the role's holders gain and lose:
 
-- A `type:*` rule overlaps every permission of its type, and a rule overlaps another that names the
-  same permission. A role grants a permission its allow rules name only when none of its deny rules
-  overlaps it. So `project:*` is not listed as granted while the role denies `project:export`, even
-  though the role still allows the rest of the type.
+- A role grants a permission its allow rules name unless a deny rule names the same permission or
+  its type's `type:*` wildcard. A deny on one permission does not withdraw a wildcard allow: a new
+  role that allows `project:*` and denies `project:export` lists `project:*` in `gained` and
+  `project:export` in `lost`.
 - A role that becomes unavailable loses every permission its rules name, including one it only
   denied. One that becomes available lists the permissions it grants in `gained`, and every other
   permission its rules name in `lost`.
@@ -277,13 +277,15 @@ Reordering the role's own rules still counts as an edit.
   on `project:export` to `project:*` lists both in `lost`, along with any `project` permission the
   role granted before.
 - Removing the deny rules for a permission lists it in `gained`, as long as the role stays available,
-  no remaining deny rule overlaps it, and the allow rules that overlap it stay the same. Lifting a
-  deny on `project:export` from a role that keeps its allow on `project:*` lists both in `gained`.
+  no remaining deny rule overlaps it, and the allow rules that overlap it stay the same. Two rules
+  overlap when they name the same permission or one is the `type:*` wildcard of the other's type.
+  Lifting a deny on `project:export` from a role that keeps its allow on `project:*` lists only
+  `project:export` in `gained`.
 - If no allow rule overlaps the permission, only the restriction is gone. That does not guarantee
   access: another role must still allow the permission.
 - Any other changed permission is listed in `lost`, because access to it may narrow. That includes
-  removing an allow rule together with its deny rule, and adding an allow rule that a deny rule
-  overlaps.
+  removing an allow rule together with its deny rule, and adding an allow rule for a permission that
+  a deny rule names directly or through its type's wildcard.
 
 The preview reads only that tenant's roles and writes nothing.
 

@@ -404,7 +404,8 @@ describe("customRolePermissionChanges with wildcard rules", () => {
 
 	const cases: readonly {
 		readonly name: string;
-		readonly before: readonly PolicyRule[];
+		/** Absent for a role that does not exist yet. */
+		readonly before?: readonly PolicyRule[];
 		readonly after: readonly PolicyRule[];
 		readonly gained: readonly string[];
 		readonly lost: readonly string[];
@@ -434,8 +435,28 @@ describe("customRolePermissionChanges with wildcard rules", () => {
 			name: "lifting an exception under a kept wildcard allow is gained",
 			before: [allow("project:*"), deny("project:export")],
 			after: [allow("project:*")],
-			gained: ["project:*", "project:export"],
+			gained: ["project:export"],
 			lost: [],
+		},
+		{
+			name: "a new role gains its wildcard allow and loses the exception",
+			after: [allow("project:*"), deny("project:export")],
+			gained: ["project:*"],
+			lost: ["project:export"],
+		},
+		{
+			name: "a wildcard allow added with an exception is gained and the exception is lost",
+			before: [allow("document:read")],
+			after: [allow("document:read"), allow("project:*"), deny("project:export")],
+			gained: ["project:*"],
+			lost: ["project:export"],
+		},
+		{
+			name: "an exception added under a kept wildcard allow loses only that permission",
+			before: [allow("project:*")],
+			after: [allow("project:*"), deny("project:export")],
+			gained: [],
+			lost: ["project:export"],
 		},
 		{
 			name: "lifting one of two exceptions gains only that permission",
@@ -504,7 +525,10 @@ describe("customRolePermissionChanges with wildcard rules", () => {
 
 	for (const { name, before, after, gained, lost } of cases) {
 		test(name, () => {
-			expect(customRolePermissionChanges(view(before), view(after))).toEqual({ gained, lost });
+			expect(customRolePermissionChanges(before && view(before), view(after))).toEqual({
+				gained,
+				lost,
+			});
 		});
 	}
 });

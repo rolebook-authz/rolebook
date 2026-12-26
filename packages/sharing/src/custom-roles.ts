@@ -615,23 +615,34 @@ function overlapsPermission(candidate: string, permissions: ReadonlySet<string>)
 }
 
 /**
+ * Whether `denies` withdraw all of `permission`: they name it, or name the `type:*` wildcard of its
+ * type. A deny on one permission does not cover a wildcard, which still grants the rest of its type.
+ */
+function coveredBy(permission: string, denies: ReadonlySet<string>): boolean {
+	if (denies.has(permission)) return true;
+	const type = permission.slice(0, permission.indexOf(":"));
+	return !permission.endsWith(":*") && denies.has(`${type}:*`);
+}
+
+/**
  * The permissions one custom role grants or withdraws between two views of it, for a preview. A
  * role that is not `available` on a side contributes nothing there. Permissions are reported as the
  * rules name them, so a `type:*` wildcard is one entry and is not expanded.
  *
- * A side grants a permission when it has an allow for it by that name and no deny that overlaps it.
- * Two rules overlap when they name the same permission or one is the `type:*` wildcard of the
- * other's type. A permission only one side grants is gained or lost. So a wildcard allow with any
- * deny of its type is not granted as a whole, and is gained once the last such deny is removed.
+ * A side grants a permission when it has an allow for it by that name and no deny by the same name
+ * or by its type's `type:*` wildcard. A permission only one side grants is gained or lost. A deny on
+ * one permission is an exception to a wildcard allow: the wildcard is still granted, and the
+ * exception is reported under its own name.
  *
  * A permission neither side grants is also gained when its deny is removed, the role is
  * `available` on both sides, no remaining deny overlaps it, and the allows that overlap it are the
- * same on both sides, in any order. With no such allow, only the restriction is gone and another
- * role must still allow the permission. Any other permission whose rules changed is reported lost,
- * the direction in which access may narrow: a new deny, a condition, a field limit, a deny removed
- * while another still overlaps or together with a change to an overlapping allow, an allow added
- * under an overlapping deny, or a permission not granted by a role that becomes available or stops
- * being available. Sorted, without duplicates.
+ * same on both sides, in any order. Two rules overlap when they name the same permission or one is
+ * the `type:*` wildcard of the other's type. With no such allow, only the restriction is gone and
+ * another role must still allow the permission. Any other permission whose rules changed is
+ * reported lost, the direction in which access may narrow: a new deny, a condition, a field limit,
+ * a deny removed while another still overlaps or together with a change to an overlapping allow, an
+ * allow added under a deny that covers it, or a permission not granted by a role that becomes
+ * available or stops being available. Sorted, without duplicates.
  */
 export function customRolePermissionChanges(
 	before: CustomRoleView | undefined,
@@ -674,9 +685,8 @@ export function customRolePermissionChanges(
 	const gained = new Set<string>();
 	const lost = new Set<string>();
 	for (const permission of new Set([...was.byPermission.keys(), ...will.byPermission.keys()])) {
-		const allowedBefore = was.allows.has(permission) && !overlapsPermission(permission, was.denies);
-		const allowedAfter =
-			will.allows.has(permission) && !overlapsPermission(permission, will.denies);
+		const allowedBefore = was.allows.has(permission) && !coveredBy(permission, was.denies);
+		const allowedAfter = will.allows.has(permission) && !coveredBy(permission, will.denies);
 		if (!allowedBefore && allowedAfter) gained.add(permission);
 		else if (allowedBefore && !allowedAfter) lost.add(permission);
 		else if (
