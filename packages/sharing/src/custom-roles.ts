@@ -86,6 +86,34 @@ export interface ClassifiedCustomRoles {
 	readonly retiredRoles: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
+/** The policy compiled while a classification was admitted, with the inputs it was built from. */
+interface AdmittedPolicy {
+	readonly base: RolebookPolicy;
+	readonly version: string;
+	readonly policy: RolebookPolicy;
+}
+
+/**
+ * Keyed by the exact classification object, so the policy never appears on a public view and is
+ * dropped with the classification.
+ */
+const admittedPolicies = new WeakMap<ClassifiedCustomRoles, AdmittedPolicy>();
+
+/**
+ * `base` plus the available roles of `classified`. Reuses the policy compiled during admission when
+ * it was built from this same `base` object and `version`, and compiles it again otherwise.
+ */
+export function classifiedPolicy(
+	base: RolebookPolicy,
+	version: string,
+	classified: ClassifiedCustomRoles,
+): RolebookPolicy {
+	const admitted = admittedPolicies.get(classified);
+	return admitted?.base === base && admitted.version === version
+		? admitted.policy
+		: policyWithCustomRoles(base, version, classified.available);
+}
+
 /** `rolebook.custom.<resourceType>.<name>`, or `undefined` when that name is not a policy name. */
 export function customRoleDerivedName(resourceType: string, name: string): string | undefined {
 	if (!CUSTOM_ROLE_LABEL.test(name)) return undefined;
@@ -492,12 +520,15 @@ export function classifyCustomRoles(
 	}
 	const admitted = admitCandidates(policy, version, candidates, unavailable, views);
 	const availableRoles = unavailableRolesOf(unavailable);
-	return Object.freeze({
+	const classified: ClassifiedCustomRoles = Object.freeze({
 		views: Object.freeze(views),
-		available: Object.freeze(admitted),
+		available: Object.freeze(admitted.roles),
 		unavailableRoles: availableRoles,
 		retiredRoles: unavailableRolesOf(retired),
 	});
+	if (admitted.policy)
+		admittedPolicies.set(classified, { base: policy, version, policy: admitted.policy });
+	return classified;
 }
 
 function unavailableRolesOf(
@@ -514,7 +545,7 @@ function admitCandidates(
 	candidates: Candidate[],
 	unavailable: Map<string, Set<string>>,
 	views: CustomRoleView[],
-): AvailableCustomRole[] {
+): { readonly roles: AvailableCustomRole[]; readonly policy?: RolebookPolicy } {
 	const asRole = (candidate: Candidate): DerivedRoleSource => ({
 		resourceType: candidate.role.resourceType,
 		templateRole: candidate.templateRole,
@@ -535,15 +566,17 @@ function admitCandidates(
 				view: candidate.view,
 			});
 		});
-	if (candidates.length === 0) return [];
+	if (candidates.length === 0) return { roles: [] };
 	try {
-		policyWithCustomRoles(policy, version, candidates.map(asRole));
-		return accept(candidates);
+		const compiled = policyWithCustomRoles(policy, version, candidates.map(asRole));
+		return { roles: accept(candidates), policy: compiled };
 	} catch {
 		const chosen: Candidate[] = [];
+		// Each success compiles every role chosen so far, so the last one is the admitted set.
+		let compiled: RolebookPolicy | undefined;
 		for (const candidate of candidates) {
 			try {
-				policyWithCustomRoles(policy, version, [...chosen, candidate].map(asRole));
+				compiled = policyWithCustomRoles(policy, version, [...chosen, candidate].map(asRole));
 				chosen.push(candidate);
 			} catch {
 				views.push(
@@ -552,7 +585,7 @@ function admitCandidates(
 				rememberUnavailable(unavailable, candidate.role.resourceType, candidate.role.name);
 			}
 		}
-		return accept(chosen);
+		return { roles: accept(chosen), ...(compiled === undefined ? {} : { policy: compiled }) };
 	}
 }
 
