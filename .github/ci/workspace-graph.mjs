@@ -310,3 +310,57 @@ export function shardPackages(items, index, total) {
 	}
 	return buckets[index - 1].sort();
 }
+
+/**
+ * Runs build and fresh tasks as soon as the tasks they depend on have finished, at most `limit` at a
+ * time. A fresh task may reinstall node_modules, so it runs alone. After a failure no task starts,
+ * and once the running tasks have ended every failure message is returned, in the order of `tasks`.
+ *
+ * @template {{id: string, task: string, dependsOn: string[]}} T
+ * @param {readonly T[]} tasks
+ * @param {number} limit
+ * @param {(task: T) => Promise<void>} execute
+ * @returns {Promise<{results: {id: string, status: string, durationMs: number}[], failures: string[]}>}
+ */
+export async function runBuilds(tasks, limit, execute) {
+	const max = Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 1;
+	const results = [];
+	const waiting = new Set(tasks);
+	const finished = new Set();
+	const running = new Map();
+	const failed = new Map();
+	const start = async (task) => {
+		// Let the caller record the task as running first, even if `execute` throws synchronously.
+		await Promise.resolve();
+		const started = performance.now();
+		let status = "ok";
+		try {
+			await execute(task);
+			finished.add(task.id);
+		} catch (error) {
+			status = "failed";
+			failed.set(task.id, error instanceof Error ? error.message : String(error));
+		}
+		results.push({ id: task.id, status, durationMs: Math.round(performance.now() - started) });
+		running.delete(task.id);
+	};
+	while (true) {
+		for (const task of waiting) {
+			if (failed.size > 0 || running.size >= max) break;
+			if (!task.dependsOn.every((id) => finished.has(id))) continue;
+			// Start nothing else before a fresh task that is ready, or it could wait until the end.
+			if (task.task === "fresh" && running.size > 0) break;
+			waiting.delete(task);
+			running.set(task.id, start(task));
+			if (task.task === "fresh") break;
+		}
+		if (running.size === 0) break;
+		await Promise.race(running.values());
+	}
+	if (failed.size === 0 && waiting.size > 0)
+		throw new Error(
+			`Builds wait for tasks that never run: ${[...waiting].map((task) => task.id)}.`,
+		);
+	const failures = tasks.filter(({ id }) => failed.has(id)).map(({ id }) => failed.get(id));
+	return { results, failures };
+}
