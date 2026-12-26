@@ -28,6 +28,8 @@ const UPPER_E = 0x45;
 const BOUND_DIGITS = "9007199254740991";
 /** The decimal exponent of the bound's leading digit. */
 const BOUND_ADJUSTED_EXPONENT = 15;
+/** Every integer of this many digits is below 2^53 - 1, so binary64 holds it exactly. */
+const EXACT_INTEGER_DIGITS = 15;
 /**
  * A nonzero value whose leading digit has decimal exponent below this is under 10^-324, which is
  * below 2^-1075 (about 2.47e-324), the midpoint between zero and the least subnormal; it rounds to
@@ -110,11 +112,27 @@ function ascii(bytes: Uint8Array, start: number, end: number): string {
 /**
  * Applies P1's numeric admission to a scanned token and converts an admitted value to binary64.
  * Checks, in order: token length, exponent digit count, zero mantissa, exact magnitude against
- * 2^53 - 1, guaranteed underflow, then exact conversion. See the package README for the proof.
+ * 2^53 - 1, guaranteed underflow, then exact conversion. A plain integer of at most 15 digits
+ * passes every check after the first two, so it is accumulated directly. See the package README
+ * for the proof.
  */
 export function convertNumber(bytes: Uint8Array, token: NumberToken): NumberOutcome {
 	if (token.end - token.start > P1_MAX_NUMBER_TOKEN_BYTES) return "number_limit";
 	if (token.expEnd - token.expStart > P1_MAX_EXPONENT_DIGITS) return "number_limit";
+
+	const integerDigits = token.intEnd - token.intStart;
+	if (
+		token.fracStart === token.fracEnd &&
+		token.expStart === token.expEnd &&
+		1 <= integerDigits &&
+		integerDigits <= EXACT_INTEGER_DIGITS
+	) {
+		// Every intermediate is an integer of at most 999_999_999_999_999, so no step rounds.
+		let value = 0;
+		for (let index = token.intStart; index < token.intEnd; index++)
+			value = value * 10 + ((bytes[index] as number) - ZERO);
+		return token.negative ? -value : value;
+	}
 
 	const mantissa =
 		ascii(bytes, token.intStart, token.intEnd) + ascii(bytes, token.fracStart, token.fracEnd);
