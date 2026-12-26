@@ -76,6 +76,7 @@ import {
 import type { ResourceSharingMigration, ResourceSharingRollbackMigration } from "./schema.js";
 import { quoteIdentifier } from "./schema.js";
 import {
+	errorChainMessage,
 	type ImmediateRetryOptions,
 	type ImmediateSqliteTransaction,
 	isImmediateTransactionRegistered,
@@ -178,18 +179,11 @@ export async function ensureSqliteProtectedBatchReceiptFloor(
  * relation or descriptor column). Only that exact relation/column, so runtime bugs are not masked.
  */
 export function missingSqliteRelation(error: unknown, name: string): boolean {
-	let current: unknown = error;
-	for (let depth = 0; depth < 8 && current && typeof current === "object"; depth += 1) {
-		const message = (current as { readonly message?: unknown }).message;
-		if (
-			typeof message === "string" &&
-			/no such (table|column)/i.test(message) &&
-			message.toLowerCase().includes(name.toLowerCase())
-		)
-			return true;
-		current = (current as { readonly cause?: unknown }).cause;
-	}
-	return false;
+	return errorChainMessage(
+		error,
+		(message) =>
+			/no such (table|column)/i.test(message) && message.toLowerCase().includes(name.toLowerCase()),
+	);
 }
 
 function receiptSql(table: string, admission: string) {
@@ -1687,18 +1681,10 @@ async function withSqliteHierarchyRefusal(
 /** "no such table" for one of the control tables, in a bounded cause chain (every driver). */
 function missingTable(error: unknown, tables: HierarchyControlTableNames): boolean {
 	const names = Object.values(tables);
-	let current: unknown = error;
-	for (let depth = 0; depth < 8 && current && typeof current === "object"; depth += 1) {
-		const message = (current as { readonly message?: unknown }).message;
-		if (
-			typeof message === "string" &&
-			message.includes("no such table") &&
-			names.some((name) => message.includes(name))
-		)
-			return true;
-		current = (current as { readonly cause?: unknown }).cause;
-	}
-	return false;
+	return errorChainMessage(
+		error,
+		(message) => message.includes("no such table") && names.some((name) => message.includes(name)),
+	);
 }
 
 /**
