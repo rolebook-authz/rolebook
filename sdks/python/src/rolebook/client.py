@@ -75,23 +75,27 @@ def _deadline_exceeded() -> TimeoutError:
 
 
 class _Attempt:
-    """Sockets of one attempt, so an expired deadline can stop its remaining I/O."""
+    """Deadline and sockets of one attempt, so an expired deadline can stop its remaining I/O."""
 
-    def __init__(self) -> None:
+    def __init__(self, deadline: float = math.inf) -> None:
+        self._deadline = deadline
         self._lock = threading.Lock()
         self._sockets: List[socket.socket] = []
         self._aborted = False
 
-    def check(self) -> None:
-        if self._aborted:
+    def remaining(self) -> float:
+        """Seconds left, always positive; raises TimeoutError once the attempt has expired."""
+        remaining = self._deadline - time.monotonic()
+        if self._aborted or remaining <= 0:
             raise _deadline_exceeded()
+        return remaining
 
     def register(self, sock: socket.socket) -> None:
         with self._lock:
-            if not self._aborted:
+            if not self._aborted and time.monotonic() < self._deadline:
                 self._sockets.append(sock)
                 return
-        # The caller has already been told the attempt failed: never send on this connection.
+        # The attempt has expired: never send on this connection.
         sock.close()
         raise _deadline_exceeded()
 
@@ -121,7 +125,7 @@ class _HTTPConnection(HTTPConnection):
 
     def connect(self) -> None:
         if self.rolebook_attempt is not None:
-            self.rolebook_attempt.check()
+            self.rolebook_attempt.remaining()
         super().connect()
         _track(self)
 
@@ -131,7 +135,7 @@ class _HTTPSConnection(HTTPSConnection):
 
     def connect(self) -> None:
         if self.rolebook_attempt is not None:
-            self.rolebook_attempt.check()
+            self.rolebook_attempt.remaining()
         super().connect()
         _track(self)
 
@@ -189,7 +193,10 @@ class SharingClient:
     Header callbacks run once per logical operation, not once per retry. Timestamps in results
     are RFC 3339 strings. ``timeout`` is a wall-clock deadline for each attempt, covering connect,
     send and reading the headers and body; a slow-dripping upstream cannot extend it.
-    ``total_timeout``, when set, also bounds the whole call including retries and backoff.
+    ``total_timeout``, when set, also bounds the whole call: preparing the request, the header
+    callback, retries and backoff. A running header callback cannot be interrupted; if it
+    overruns, nothing is sent. A response whose body was fully read in time is returned even if
+    checking it ends after the deadline.
     """
 
     def __init__(
@@ -255,26 +262,28 @@ class SharingClient:
             return False
         return deadline is None or time.monotonic() + delay < deadline
 
-    def _exchange(self, request: _Request, budget: float) -> Tuple[int, bytes]:
-        """Run one attempt, returning within `budget` seconds or raising TimeoutError.
+    def _exchange(self, request: _Request, attempt_deadline: float) -> Tuple[int, bytes]:
+        """Run one attempt, raising TimeoutError unless its body is read before `attempt_deadline`.
 
         Socket timeouts in the standard library apply to each blocking operation, so a server
         that sends one byte at a time could otherwise hold the caller indefinitely. The attempt's
         blocking I/O (including name resolution) runs in a short-lived daemon thread; the caller
-        waits at most `budget`, then shuts down the attempt's socket and abandons its result.
+        waits until `attempt_deadline`, a `time.monotonic()` value, then shuts down the attempt's
+        socket and abandons its result.
         """
-        tracker = _Attempt()
+        tracker = _Attempt(attempt_deadline)
         request.rolebook_attempt = tracker
         outcome: Dict[str, Any] = {}
 
         def run() -> None:
             try:
                 try:
-                    response = self._opener.open(request, timeout=budget)
+                    response = self._opener.open(request, timeout=tracker.remaining())
                 except HTTPError as http_error:
                     response = http_error
                 with response:
                     raw = response.read(self._max_response_bytes + 1)
+                    completed = time.monotonic()
                     # http.client returns a short body, rather than raising, when the
                     # connection closes before Content-Length bytes arrive.
                     missing = getattr(response, "length", None)
@@ -284,25 +293,35 @@ class SharingClient:
                         and len(raw) <= self._max_response_bytes
                     ):
                         raise IncompleteRead(raw, missing)
-                    outcome["result"] = (response.code, raw)
+                    outcome["result"] = (completed, response.code, raw)
             except BaseException as error:  # delivered to the calling thread below
+                late = time.monotonic() >= attempt_deadline
+                if late and isinstance(error, (OSError, HTTPException)):
+                    error = _deadline_exceeded()
                 outcome["error"] = error
 
         worker = threading.Thread(target=run, name="rolebook-http", daemon=True)
         worker.start()
         try:
-            worker.join(budget)
+            worker.join(max(0.0, attempt_deadline - time.monotonic()))
         except BaseException:
             tracker.abort()
             raise
-        if worker.is_alive():
-            # Decide once. Shutting the socket down can let the worker finish with a partial
-            # body, which must never be returned.
+        # Decide once, before any abort. Shutting the socket down can let the worker finish with a
+        # partial body, which must never be returned.
+        alive = worker.is_alive()
+        result = outcome.get("result")
+        error = outcome.get("error")
+        if alive:
             tracker.abort()
-            raise _deadline_exceeded()
-        if "error" in outcome:
-            raise outcome["error"]
-        return cast(Tuple[int, bytes], outcome["result"])
+        if result is not None:
+            # The time the body was read decides, not the time this thread woke up.
+            completed, status, raw = result
+            if completed < attempt_deadline:
+                return status, raw
+        elif error is not None:
+            raise error
+        raise _deadline_exceeded()
 
     def _call(
         self,
@@ -312,6 +331,9 @@ class SharingClient:
         response_schema: str,
         inspection: bool = False,
     ) -> Any:
+        deadline = None
+        if self._total_timeout is not None:
+            deadline = time.monotonic() + self._total_timeout
         # An inspection is never retried: its ID lets the audit sink deduplicate, not the caller
         # repeat, and a retried 503 could append a second audit event.
         attempts = (
@@ -341,23 +363,23 @@ class SharingClient:
                 raise ValueError("headers must contain string names and single-line string values")
         headers = {name: value for name, value in headers.items() if name.lower() not in reserved}
         headers.update({"Content-Type": "application/json", "Accept": "application/json"})
-        deadline = None
-        if self._total_timeout is not None:
-            deadline = time.monotonic() + self._total_timeout
         delay = 0.0
         for attempt in range(attempts):
             if attempt:
                 time.sleep(delay)
-            budget = self._timeout
+            # Preparing the request, the header callback or the backoff may have used up the budget.
+            now = time.monotonic()
+            expired = deadline is not None and now >= deadline
+            attempt_deadline = now + self._timeout
             if deadline is not None:
-                budget = min(budget, deadline - time.monotonic())
+                attempt_deadline = min(attempt_deadline, deadline)
             request = _Request(
                 self._base_url + "/v1/" + operation, data=data, headers=headers, method="POST"
             )
             try:
-                if budget <= 0:
+                if expired:
                     raise _deadline_exceeded()
-                status, raw = self._exchange(request, budget)
+                status, raw = self._exchange(request, attempt_deadline)
             except (URLError, OSError, HTTPException) as cause:
                 delay = self._backoff(attempt)
                 if self._may_retry(attempt, delay, deadline, attempts):

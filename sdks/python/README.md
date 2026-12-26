@@ -46,11 +46,21 @@ Use HTTPS remotely. Redirects are refused, including same-origin redirects: conf
 Construct one client and reuse it; it is safe to share between threads. `timeout` (default 10
 seconds) is a wall-clock deadline for each attempt, covering name resolution, connecting, sending
 and reading the response headers and body, so an upstream that drips bytes slowly cannot hold the
-caller past it. `total_timeout` (default `None`) additionally bounds the whole call, including
-retries and backoff; a retry whose backoff would end after it is not attempted. Without it, a call
-is bounded by `max_attempts` times `timeout` plus backoff. A missed deadline raises
-`TransportError` whose `cause` is a `TimeoutError`; it never returns a result, and a mutation may
-still have committed. To enforce the deadline with only the standard library, each attempt's
+caller past it. `total_timeout` (default `None`) additionally bounds the whole call: serializing and
+validating the request, the `headers` callback, retries and backoff. A retry whose backoff would end
+at or after it is not attempted. Without it, a call is bounded by `max_attempts` times `timeout` plus
+backoff and the time spent in the `headers` callback.
+
+The `headers` callback runs synchronously on the calling thread, and the SDK cannot interrupt it. A
+callback that overruns `total_timeout` still holds the caller until it returns, but the SDK then
+raises without opening a connection or sending anything. Give a callback that does I/O its own
+timeout. Invalid input raises `ValueError` even when the deadline has also passed.
+
+A deadline is met when the whole response body has been read before it. Such a response is returned
+even if decoding and checking it finish slightly after the deadline; a body completed at or after
+the deadline is discarded. A missed deadline raises `TransportError` whose `cause` is a
+`TimeoutError`; it never returns a result, and a mutation that was sent may still have committed.
+To enforce the deadline with only the standard library, each attempt's
 blocking I/O runs in a short-lived daemon thread: when the deadline passes, the caller returns,
 the attempt's socket is shut down, and its late result is discarded. An attempt stopped while
 still resolving the host name finishes that lookup in the background but never sends the request.
