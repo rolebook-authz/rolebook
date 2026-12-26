@@ -872,3 +872,172 @@ test("delegated methods preserve each wire outcome and refuse malformed response
 		}
 	}
 });
+
+test("a command changed while headers resolve is sent as it was submitted", async () => {
+	const sent: { url: string; body: unknown }[] = [];
+	const answer = (input: string, init: RequestInit) => {
+		sent.push({ url: input, body: init.body });
+		return Promise.resolve(new Response("{}", { status: 500 }));
+	};
+	const command = () => ({
+		kind: "revokeMember" as const,
+		resource: { type: "project" as const, id: "project_1" },
+		subject: { type: "user", id: "user_1" },
+		expectedSharingRevision: "revision-3",
+		idempotencyKey: "intent-1",
+	});
+	const { expectedSharingRevision, ...unconditional } = command();
+	const expected = {
+		url: "http://app.test/api/sharing/v1/sharing.executeIfUnchanged",
+		body: JSON.stringify({ command: unconditional, expectedSharingRevision }),
+	};
+	const change = (input: ReturnType<typeof command>) => {
+		input.resource.id = "project_2";
+		input.subject.id = "user_2";
+		input.expectedSharingRevision = "revision-4";
+		input.idempotencyKey = "intent-2";
+	};
+
+	const inside = command();
+	await rejection(
+		createSharingClient({
+			baseUrl: "http://app.test/api/sharing",
+			fetch: answer,
+			headers: async () => {
+				await Promise.resolve();
+				change(inside);
+				return {};
+			},
+		}).execute(inside),
+	);
+
+	// Even headers returned synchronously leave a gap before the request is sent.
+	const after = command();
+	const pending = rejection(
+		createSharingClient({
+			baseUrl: "http://app.test/api/sharing",
+			fetch: answer,
+			headers: () => ({}),
+		}).execute(after),
+	);
+	change(after);
+	await pending;
+
+	expect(sent).toEqual([expected, expected]);
+});
+
+test("an input that cannot be encoded rejects before headers or fetch run", async () => {
+	let headerCalls = 0;
+	let fetchCalls = 0;
+	const client = createSharingClient({
+		baseUrl: "http://app.test/api/sharing",
+		headers: async () => {
+			headerCalls += 1;
+			return {};
+		},
+		fetch: () => {
+			fetchCalls += 1;
+			return Promise.resolve(new Response("{}"));
+		},
+	});
+	const outcome = await rejection(
+		client.authorize({ resource: project, action: "read", extra: 1n } as never),
+	);
+	expect(outcome).toBeInstanceOf(TypeError);
+	expect({ headerCalls, fetchCalls }).toEqual({ headerCalls: 0, fetchCalls: 0 });
+});
+
+/** Lets the abandoned exchange run everything it still has queued. */
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 5));
+
+const cancels: [string, () => void | Promise<void>][] = [
+	["resolves", () => {}],
+	["rejects", () => Promise.reject(new Error("cancel failed"))],
+	["never settles", () => new Promise<void>(() => {})],
+];
+
+/** A body that sends part of an answer, then stalls. It records how it is read and cancelled. */
+function stalledBody(cancel: () => void | Promise<void>) {
+	const log = { pulls: 0, reasons: [] as unknown[] };
+	const stream = new ReadableStream<Uint8Array>(
+		{
+			pull(controller) {
+				log.pulls += 1;
+				if (log.pulls === 1) controller.enqueue(new TextEncoder().encode('{"allowed":true,'));
+				else return new Promise<void>(() => {});
+			},
+			cancel(reason) {
+				log.reasons.push(reason);
+				return cancel();
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	return { log, response: new Response(stream, { status: 200 }) };
+}
+
+for (const [name, cancel] of cancels) {
+	test(`a stalled body is cancelled at the deadline when fetch ignores the signal and cancel ${name}`, async () => {
+		const { log, response } = stalledBody(cancel);
+		const client = createSharingClient({
+			baseUrl: "http://app.test/api/sharing",
+			timeoutMs: 20,
+			fetch: () => Promise.resolve(response),
+		});
+		const outcome = await rejection(client.authorize({ resource: project, action: "read" }));
+		expect(outcome).toBeInstanceOf(SharingHttpError);
+		expect(outcome).toMatchObject({ status: 0, code: "TIMEOUT" });
+		await settle();
+		expect(log.reasons).toEqual([outcome]);
+		expect(log.pulls).toBe(2);
+		expect(response.body?.locked).toBe(false);
+	});
+
+	test(`a response that arrives after the deadline is discarded unread when cancel ${name}`, async () => {
+		const { log, response } = stalledBody(cancel);
+		let respond: (response: Response) => void = () => {};
+		const client = createSharingClient({
+			baseUrl: "http://app.test/api/sharing",
+			timeoutMs: 20,
+			fetch: () =>
+				new Promise<Response>((resolve) => {
+					respond = resolve;
+				}),
+		});
+		const outcome = await rejection(client.authorize({ resource: project, action: "read" }));
+		expect(outcome).toMatchObject({ status: 0, code: "TIMEOUT" });
+		respond(response);
+		await settle();
+		expect(log.reasons).toEqual([outcome]);
+		expect(log.pulls).toBe(0);
+		expect(response.body?.locked).toBe(false);
+	});
+}
+
+test("a completed read releases the body and stops listening for the deadline", async () => {
+	const { handler } = handlerFor();
+	let response: Response | undefined;
+	let added = 0;
+	let removed = 0;
+	const client = clientOver(handler, {
+		fetch: async (input, init) => {
+			const answer = await handler(new Request(input, { ...init, signal: null }));
+			const signal = init.signal as AbortSignal;
+			const add = signal.addEventListener.bind(signal);
+			const remove = signal.removeEventListener.bind(signal);
+			signal.addEventListener = ((...args: Parameters<typeof add>) => {
+				added += 1;
+				add(...args);
+			}) as typeof signal.addEventListener;
+			signal.removeEventListener = ((...args: Parameters<typeof remove>) => {
+				removed += 1;
+				remove(...args);
+			}) as typeof signal.removeEventListener;
+			response = answer;
+			return answer;
+		},
+	});
+	expect((await client.authorize({ resource: project, action: "read" })).code).toBe("ALLOWED");
+	expect({ added, removed }).toEqual({ added: 1, removed: 1 });
+	expect(response?.body?.locked).toBe(false);
+});

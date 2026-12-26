@@ -420,3 +420,63 @@ test("narrowing requires bounds, a hop limit, or both", () => {
 	expect(matchesSchema("DelegatedNarrowRequest", target)).toBe(false);
 	expect(matchesSchema("DelegatedNarrowRequest", { ...target, maxOnwardHops: 0 })).toBe(true);
 });
+
+function countParses<T>(run: () => T): { readonly result: T; readonly parses: number } {
+	const original = JSON.parse;
+	let parses = 0;
+	JSON.parse = ((...args: Parameters<typeof original>) => {
+		parses += 1;
+		return original(...args);
+	}) as typeof original;
+	try {
+		return { result: run(), parses };
+	} finally {
+		JSON.parse = original;
+	}
+}
+
+test("strict parsing decodes a key again only when it holds an escape", () => {
+	const rows = Array.from({ length: 1000 }, (_, id) => ({ id, type: "project", é: "\\", d: {} }));
+	const plain = countParses(() => parseStrictJson(JSON.stringify(rows)));
+	expect(plain).toEqual({ result: { ok: true, value: rows }, parses: 1 });
+
+	// An escape in a value is not an escape in a key.
+	expect(countParses(() => parseStrictJson('{"a":"\\u0061\\"","b":1}')).parses).toBe(1);
+	// One key with an escape costs one decode, and the plain key after it costs none.
+	const escaped = countParses(() => parseStrictJson('{"\\u0061":1,"b":2}'));
+	expect(escaped).toEqual({ result: { ok: true, value: { a: 1, b: 2 } }, parses: 2 });
+});
+
+test("strict parsing compares decoded keys, however each is spelled", () => {
+	for (const text of [
+		'{"a":1,"a":2}',
+		'{"a":1,"\\u0061":2}',
+		'{"\\u0061":1,"a":2}',
+		'{"\\u0061":1,"\\u0061":2}',
+		'{"":1,"":2}',
+		'{"a\\"b":1,"a\\u0022b":2}',
+		'{"a\\\\":1,"a\\u005c":2}',
+		'{"a/b":1,"a\\/b":2}',
+		'{"__proto__":1,"__proto__":2}',
+		'{"__proto__":1,"\\u005f_proto__":2}',
+		'{"😀":1,"\\ud83d\\ude00":2}',
+		'{"\\ud83d":1,"\\uD83D":2}',
+		'[{"x":{"a":1,"b":{"a":1},"\\u0061":2}}]',
+	]) {
+		expect(parseStrictJson(text)).toEqual({ ok: false });
+	}
+	for (const text of [
+		'{"a":1,"A":2,"\\u0062":3}',
+		'{"a\\\\":1,"a":2}',
+		'{"\\\\u0061":1,"a":2}',
+		'{"a\\"":1,"a":2}',
+		'{"__proto__":1,"constructor":2,"toString":3}',
+		'{"\\ud83d":1,"\\ude00":2,"😀":3}',
+		'{"a":{"\\u0061":1},"b":{"a":1}}',
+	]) {
+		expect(parseStrictJson(text)).toEqual({ ok: true, value: JSON.parse(text) });
+	}
+	const nested = (depth: number) => `${'{"a":'.repeat(depth)}0${"}".repeat(depth)}`;
+	expect(parseStrictJson(nested(64)).ok).toBe(true);
+	expect(parseStrictJson(nested(65)).ok).toBe(false);
+});

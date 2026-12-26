@@ -33,6 +33,8 @@ try {
 
 - `baseUrl` is a path or an absolute URL; one trailing slash is removed. `fetch` defaults to the platform
   `fetch`, and `credentials` to `"same-origin"`. `headers` may be a function, called per request.
+- Each call encodes its input before it calls `headers`. Changing the input object afterwards does not change
+  the request, and an input that cannot be encoded as JSON rejects without calling `headers` or `fetch`.
 - Results are the wire shapes: `authorize` has no `decision`, `permissions` decisions are `{ allowed }`, listed
   resources have no `snapshot`. The description reads (`describeAccess`, `describeInheritedAccess`,
   `describeAccessDetails`) and `auditHistory` revive their timestamps to `Date`, preserving
@@ -198,6 +200,10 @@ interface SharingClientOptions {
 to [`DEFAULT_TIMEOUT_MS`](#default_timeout_ms). `maxResponseBytes` caps how much of a response body
 is read; it defaults to [`DEFAULT_MAX_RESPONSE_BYTES`](#default_max_response_bytes). The client
 sends every request with `redirect: "error"` and never follows a redirect.
+
+When `timeoutMs` runs out, the client aborts the `signal` it passed to `fetch` and cancels the
+response body, including one that a custom `fetch` returns after the deadline. The call rejects with
+`TIMEOUT` without waiting for that cancellation to finish.
 
 ### `SharingCredentials`
 
