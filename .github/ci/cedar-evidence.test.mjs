@@ -48,6 +48,16 @@ function open(cwd) {
 			write(REGISTRY, `${JSON.stringify(registry, null, "\t")}\n`);
 		},
 		report: () => execFileSync(process.execPath, [`${CEDAR}/report.mjs`], { cwd, stdio: "pipe" }),
+		/** Edits report.mjs, a judging module, together with its pin. */
+		editReport: (change) => {
+			const report = read(`${CEDAR}/report.mjs`);
+			const edited = change(report);
+			assert.notEqual(edited, report);
+			const pins = read(`${CEDAR}/pins.json`);
+			assert.ok(pins.includes(digest(report)));
+			write(`${CEDAR}/report.mjs`, edited);
+			write(`${CEDAR}/pins.json`, pins.replace(digest(report), digest(edited)));
+		},
 		commit: () => {
 			git("add", "-A");
 			git("commit", "-qm", "change");
@@ -151,14 +161,90 @@ test("a new registered replication passes, also together with the README", () =>
 test("a harness-only edit passes", () => {
 	const changed = repository();
 	changed.write(`${CEDAR}/measure.mjs`, "// new\n");
-	// A judging module changes together with its pin.
-	const report = changed.read(`${CEDAR}/report.mjs`);
-	const pins = changed.read(`${CEDAR}/pins.json`);
-	const edited = `${report}// edited\n`;
-	changed.write(`${CEDAR}/report.mjs`, edited);
-	changed.write(`${CEDAR}/pins.json`, pins.replace(digest(report), digest(edited)));
+	changed.editReport((report) => `${report}// edited\n`);
 	changed.commit();
 	passes(changed);
+});
+
+const reword = (report) => report.replace("Times are microseconds", "All times are microseconds");
+
+test("a harness edit may regenerate the existing summaries, and must when it changes them", () => {
+	const summaries = [`${RESULTS}/summary.md`, `${RESULTS}/published/summary.md`];
+	const changed = repository();
+	changed.editReport(reword);
+	changed.report();
+	changed.commit();
+	assert.deepEqual(
+		changed.git("diff", "--name-status", BASE, "HEAD", "--", RESULTS).split("\n").sort(),
+		summaries.map((path) => `M\t${path}`).sort(),
+	);
+	for (const path of summaries) assert.match(changed.read(path), /^All times are microseconds/m);
+	passes(changed);
+
+	const stale = repository();
+	stale.editReport(reword);
+	stale.commit();
+	const errors = fails(stale, /after report\.mjs/);
+	for (const path of summaries) assert.ok(errors.includes(`after report.mjs:  M ${path}`), errors);
+});
+
+test("a harness edit cannot come with a hand-edited summary or any other results change", () => {
+	const edited = repository();
+	const summary = `${RESULTS}/summary.md`;
+	edited.write(`${CEDAR}/measure.mjs`, "// new\n");
+	edited.write(summary, `${edited.read(summary)}edited\n`);
+	edited.commit();
+	fails(edited, /after report\.mjs: {2}M \S+\/results\/summary\.md/);
+
+	for (const change of [
+		// The same content with its keys in another order.
+		({ register }) =>
+			register((registry) => {
+				const { note } = registry;
+				delete registry.note;
+				registry.note = note;
+			}),
+		({ write }) => write(`${RESULTS}/confirm-bun.jsonl`, "{}\n"),
+	]) {
+		const changed = repository();
+		changed.write(`${CEDAR}/measure.mjs`, "// new\n");
+		change(changed);
+		changed.report();
+		changed.commit();
+		const errors = fails(changed, /may change nothing else here but README\.md/);
+		assert.ok(errors.includes(`::error::${CEDAR}/measure.mjs: `), errors);
+	}
+});
+
+test("a published replication takes no new file, and the first experiment takes its confirmation", () => {
+	const published = repository();
+	published.write(`${RESULTS}/published/s2-node.jsonl`, "{}\n");
+	published.report();
+	published.commit();
+	fails(published, /published\/s2-node\.jsonl: a published replication takes no new file/);
+
+	// Registered on the base without any evidence.
+	const abandoned = repository();
+	abandoned.register(({ replications }) => {
+		replications.abandoned = { ...replications.published, sessions: {} };
+	});
+	abandoned.report();
+	const base = abandoned.commit();
+	passes(abandoned, base);
+	abandoned.write(`${RESULTS}/abandoned/${SESSION}`, "{}\n");
+	abandoned.report();
+	abandoned.commit();
+	fails(abandoned, /abandoned\/s1-node\.jsonl: a published replication takes no new file/, base);
+
+	const first = repository();
+	const samples = "{}\n";
+	first.write(`${RESULTS}/confirm-bun.jsonl`, samples);
+	first.register((registry) => {
+		registry.first["confirm-bun"] = { ...receipt, sha256: digest(samples) };
+	});
+	first.report();
+	first.commit();
+	passes(first);
 });
 
 test("reordered registry keys and a new receipt of the first experiment pass", () => {
@@ -317,6 +403,38 @@ test("a replication holds only its summary and the nine session files", () => {
 	complete.report();
 	complete.commit();
 	passes(complete);
+});
+
+test("results/ itself holds only the files of the first experiment", () => {
+	for (const name of ["notes.txt", ".gitignore", "s3-node.jsonl", "extra.JSONL"]) {
+		const changed = repository();
+		changed.write(`${RESULTS}/${name}`, "");
+		changed.report();
+		changed.commit();
+		const errors = fails(changed, /not a file of the first experiment/);
+		assert.equal(
+			errors.trimEnd(),
+			`::error::${RESULTS}/${name}: not a file of the first experiment`,
+		);
+	}
+	// A stray file that the base already has is frozen as well.
+	for (const name of ["notes.txt", "extra.JSONL"]) {
+		const changed = repository();
+		changed.write(`${RESULTS}/${name}`, "");
+		changed.report();
+		const base = changed.commit();
+		changed.write(`${RESULTS}/${name}`, "edited\n");
+		changed.report();
+		changed.commit();
+		const errors = fails(changed, /published evidence was changed or removed/, base);
+		assert.ok(errors.includes(`::error::${RESULTS}/${name}: published`), errors);
+		assert.ok(errors.includes("(git status M)"), errors);
+	}
+	const file = repository();
+	file.remove(RESULTS);
+	file.write(RESULTS, "");
+	file.commit();
+	fails(file, /cedar\/results: not a directory/);
 });
 
 test("a link, an executable or a submodule in results/ fails", () => {

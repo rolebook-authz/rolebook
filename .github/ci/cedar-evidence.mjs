@@ -9,6 +9,13 @@ const CEDAR = "verification/comparison/cedar";
 const RESULTS = `${CEDAR}/results`;
 const REGISTRY = `${RESULTS}/replications.json`;
 const SESSION_FILE = /^(s1|s2|confirm)-(bun|node|native)\.jsonl$/;
+/** What `results/` itself holds besides the session files of the first experiment. */
+const FIRST_FILES = new Set(["originals.json", "replications.json", "summary.md"]);
+
+/** The summary of the first experiment or of a replication, which report.mjs writes. */
+const isSummary = (path) =>
+	path.startsWith(`${RESULTS}/`) &&
+	/^(?:[^/]+\/)?summary\.md$/.test(path.slice(RESULTS.length + 1));
 
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const git = (...args) =>
@@ -41,19 +48,30 @@ function registryAt(revision, entries) {
 	return content;
 }
 
-function changeProblems(changes) {
+function changeProblems(changes, before) {
 	const problems = [];
 	const inResults = ({ path }) => path === RESULTS || path.startsWith(`${RESULTS}/`);
 	const results = changes.filter(inResults);
 	for (const { status, path } of results) {
-		const frozen = path.endsWith(".jsonl") || path === `${RESULTS}/originals.json`;
-		if (status !== "A" && (status !== "M" || frozen))
+		const mutable = path === REGISTRY || isSummary(path);
+		if (status !== "A" && !(status === "M" && mutable))
 			problems.push(`${path}: published evidence was changed or removed (git status ${status})`);
+		const [directory, ...rest] = path.slice(RESULTS.length + 1).split("/");
+		if (
+			status === "A" &&
+			path.startsWith(`${RESULTS}/`) &&
+			rest.length > 0 &&
+			Object.hasOwn(before?.replications ?? {}, directory)
+		)
+			problems.push(`${path}: a published replication takes no new file`);
 	}
-	if (results.length > 0)
+	// A harness change may alter what report.mjs writes, so it may regenerate the existing summaries.
+	if (results.some(({ status, path }) => !(status === "M" && isSummary(path))))
 		for (const { path } of changes.filter((change) => !inResults(change)))
 			if (path !== `${CEDAR}/README.md`)
-				problems.push(`${path}: a change to results/ may change nothing else here but README.md`);
+				problems.push(
+					`${path}: a change to results/ beyond existing summaries may change nothing else here but README.md`,
+				);
 	return problems;
 }
 
@@ -75,8 +93,16 @@ function layoutProblems(entries, registry) {
 	const unregistered = new Set();
 	for (const { mode, path } of entries) {
 		if (mode !== "100644") problems.push(`${path}: git mode ${mode}, expected 100644`);
+		if (!path.startsWith(`${RESULTS}/`)) {
+			problems.push(`${path}: not a directory`);
+			continue;
+		}
 		const [directory, ...rest] = path.slice(RESULTS.length + 1).split("/");
-		if (rest.length === 0) continue;
+		if (rest.length === 0) {
+			if (!FIRST_FILES.has(directory) && !SESSION_FILE.test(directory))
+				problems.push(`${path}: not a file of the first experiment`);
+			continue;
+		}
 		if (!Object.hasOwn(registry?.replications ?? {}, directory)) unregistered.add(directory);
 		const name = rest.join("/");
 		if (name !== "summary.md" && !SESSION_FILE.test(name))
@@ -109,11 +135,12 @@ function check(baseSha) {
 		throw new Error(`BASE_SHA must be a full commit SHA, not ${JSON.stringify(baseSha)}`);
 	process.chdir(git("rev-parse", "--show-toplevel").trimEnd());
 	const base = git("merge-base", baseSha, "HEAD").trim();
+	const before = registryAt(base, committed(base));
 	const entries = committed("HEAD");
 	const registry = registryAt("HEAD", entries);
 	return [
-		...changeProblems(changesSince(base)),
-		...registryProblems(registryAt(base, committed(base)), registry),
+		...changeProblems(changesSince(base), before),
+		...registryProblems(before, registry),
 		...layoutProblems(entries, registry),
 		...reportProblems(),
 	];

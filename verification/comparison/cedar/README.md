@@ -163,10 +163,12 @@ git status --porcelain -- verification/comparison/cedar
 ```
 
 1. Outside `results/`, only `README.md` changes. Inside it, every line is an `A`, except an `M` for
-   `replications.json` and for `summary.md` files. Nothing is deleted, and no `.jsonl` file and not
-   `originals.json` is modified. A new directory holds only `summary.md` and the `s1`, `s2` and `confirm`
-   files of the three runtimes, and is registered. Every file has git mode `100644`. A change that leaves
-   `results/` alone may change the harness.
+   `replications.json` and for `summary.md` files. Nothing is deleted, and no other file is modified.
+   `results/` itself holds only `originals.json`, `replications.json`, `summary.md`, the `s1`, `s2` and
+   `confirm` files of the three runtimes, and the replication directories. A replication directory holds
+   only `summary.md` and those session files, and is registered. One that `main` has registered takes no
+   new file. Every file has git mode `100644`. A change to the harness may regenerate existing
+   `summary.md` files, with no other change inside `results/`.
 2. Every entry and receipt that `main` has is still there and unchanged. A replication that is on `main`
    takes no further session, so publish it when it is complete.
 3. The report succeeds and `git status` prints nothing, so the committed summaries are the ones the code

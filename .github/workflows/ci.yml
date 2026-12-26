@@ -1005,7 +1005,7 @@ jobs:
       contents: read
     needs:
     - affected
-    if: ${{ github.event_name != 'workflow_dispatch' && needs.affected.outputs.cedar_evidence == 'true' }}
+    if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.affected.outputs.cedar_evidence == 'true' }}
     steps:
     - name: Check out source
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

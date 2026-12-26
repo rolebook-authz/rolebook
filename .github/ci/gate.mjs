@@ -39,9 +39,10 @@ export const JOBS = {
 	"experiment-230": flag("experiment_230"),
 	// A manual run has no base to compare the evidence with.
 	"cedar-evidence": {
-		selected: ({ event, flags }) => event !== "workflow_dispatch" && flags.cedar_evidence,
+		selected: ({ event, flags }) =>
+			(event === "pull_request" || event === "merge_group") && flags.cedar_evidence,
 		condition:
-			"github.event_name != 'workflow_dispatch' && needs.affected.outputs.cedar_evidence == 'true'",
+			"(github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.affected.outputs.cedar_evidence == 'true'",
 	},
 	"sdk-python": flag("sdk_python"),
 	"sdk-go": flag("sdk_go"),
