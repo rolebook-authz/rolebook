@@ -265,6 +265,24 @@ and include the first failed task. Root verification delegated to another step i
 
 The root task inside the runner is `verify:core`, never `verify`, so the runner cannot call itself.
 
+With `--shard <index>/<total>` the runner takes one share of the selection, as the
+`verify-workspaces-postgres` and `verify-workspaces` jobs do. `.github/ci/test-parts.json` balances
+the shards: `seconds` is the measured CI time of a package's verify task. A package that is not listed
+counts one second for each test file. Each `apart` entry groups test files into one shard item
+with its own measured time. With `--build-only`, the runner balances only the selected packages
+and skips all tests.
+
+A package's coverage run leaves its `apart` files out. Every source file still has to meet the
+package's threshold in one run by itself: in the test part that lists it in `owns`, or else in the
+coverage run. `withRest` adds the files that are in no part to a part, for sources that need both. If
+a sharded run reports a line or function that a full `bun run verify` covers, move the test file that
+covers it into the run that owns the source file, or change the owner. Bun reports only the source
+files a run loads, so each package with an `apart` list has a `tests/sources-loaded.test.ts` that loads
+all of them. Without `--shard`, every file runs in one coverage run, as in `bun run verify`.
+`workspace-graph.test.mjs` fails when a listed file is missing or when a workspace or test part is in
+no shard or in two. Correct the seconds when one shard becomes much slower than the others:
+**Workspace timings** shows the current ones.
+
 ### Package and runtime checks
 
 - `bun run verify:packages -- --all`, `--package <name>`, or `--selection-file <path>`, with

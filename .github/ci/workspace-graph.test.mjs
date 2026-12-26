@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+	existsSync,
 	linkSync,
 	mkdirSync,
 	mkdtempSync,
@@ -15,10 +16,12 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { select } from "./affected.mjs";
 import {
+	apartPattern,
 	compareTrees,
 	parseShardSpec,
 	planTasks,
 	shardPackages,
+	testParts,
 	workspaceTestWeight,
 } from "./workspace-graph.mjs";
 
@@ -256,6 +259,62 @@ test("shardPackages balances heavy suites across disjoint shards covering every 
 	assert.notEqual(alphaShard, betaShard);
 });
 
+test("testParts puts every separate file in exactly one part", () => {
+	const table = {
+		big: {
+			seconds: 10,
+			apart: [
+				{ files: ["tests/a.test.ts"], seconds: 8 },
+				{ files: ["tests/b.test.ts", "tests/c.test.tsx"], seconds: 5 },
+			],
+		},
+		small: { seconds: 3 },
+	};
+	const parts = testParts(table);
+	assert.deepEqual(
+		parts.map(({ id, files, weight }) => [id, files, weight]),
+		[
+			["big:tests-1", ["tests/a.test.ts"], 8],
+			["big:tests-2", ["tests/b.test.ts", "tests/c.test.tsx"], 5],
+		],
+	);
+	assert.equal(
+		apartPattern(table, "big"),
+		"{tests/a.test.ts,tests/b.test.ts,tests/c.test.tsx}",
+		"the coverage run leaves out exactly the files of the parts",
+	);
+	assert.equal(apartPattern(table, "small"), "");
+	assert.equal(apartPattern(table, "unknown"), "");
+	assert.equal(
+		apartPattern({ one: { apart: [{ files: ["tests/a.test.ts"] }] } }, "one"),
+		"tests/a.test.ts",
+	);
+	assert.equal(
+		apartPattern(table, "big", ["tests/a.test.ts"]),
+		"{tests/b.test.ts,tests/c.test.tsx}",
+		"a part with the rest of the suite leaves out only the files of the other parts",
+	);
+
+	const refuse = (apart, message) => assert.throws(() => testParts({ big: { apart } }), message);
+	refuse([{ files: [], seconds: 1 }], /without files/);
+	refuse([{ seconds: 1 }], /without files/);
+	for (const file of ["tests/*.test.ts", "tests/{a,b}.test.ts", "tests", "tests/helper.ts"])
+		refuse([{ files: [file], seconds: 1 }], /not a plain test file path/);
+	refuse(
+		[
+			{ files: ["tests/a.test.ts"], seconds: 1 },
+			{ files: ["tests/a.test.ts"], seconds: 1 },
+		],
+		/in two test parts/,
+	);
+	for (const seconds of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, "1"])
+		refuse([{ files: ["tests/a.test.ts"], seconds }], /seconds must be a positive finite number/);
+	const owner = { files: ["tests/a.test.ts"], seconds: 1, owns: ["src/a.ts"] };
+	refuse([{ ...owner, owns: ["src/*.ts"] }], /not a plain source path/);
+	refuse([owner, { ...owner, files: ["tests/b.test.ts"] }], /two test parts that own src\/a\.ts/);
+	refuse([{ ...owner, owns: [], withRest: true }], /owns no source file/);
+});
+
 function workflowJob(workflowText, jobId) {
 	const jobBlockPattern = new RegExp(
 		`^  ${jobId}:\\n([\\s\\S]*?)(?=^  [a-z0-9-]+:|(?![\\s\\S]))`,
@@ -343,10 +402,58 @@ test("committed CI workflow shards partition every discovered non-root workspace
 		"affected.json workspaces must match root package.json workspaces",
 	);
 
-	const records = discoveredDirs.map((dir) => {
-		const pkg = JSON.parse(readFileSync(join(repoRoot, dir, "package.json"), "utf8"));
-		return { name: pkg.name, dir, weight: workspaceTestWeight(repoRoot, dir) };
+	const table = JSON.parse(readFileSync(new URL("./test-parts.json", import.meta.url), "utf8"));
+	const parts = testParts(table);
+	const packages = discoveredDirs.map((dir) => {
+		const { name, scripts } = JSON.parse(readFileSync(join(repoRoot, dir, "package.json"), "utf8"));
+		return { name, dir, scripts };
 	});
+	for (const [name, config] of Object.entries(table)) {
+		const pkg = packages.find((item) => item.name === name);
+		assert.ok(pkg, `test-parts.json names ${name}, which is not a workspace`);
+		assert.ok(config.seconds > 0, `${name} needs its measured seconds`);
+		if (!config.apart) continue;
+		// The package's own coverage run is the only place that leaves these files out.
+		assert.match(
+			pkg.scripts["test:coverage"],
+			/bun test tests[^&]* --coverage[^&]* \$\{ROLEBOOK_TESTS_APART:\+--path-ignore-patterns=\$ROLEBOOK_TESTS_APART\}/,
+			`${name} must leave its separate test files out of the coverage run only`,
+		);
+		// Without this file, a source file that only the separate tests load would leave the report.
+		const loader = "tests/sources-loaded.test.ts";
+		assert.ok(existsSync(join(repoRoot, pkg.dir, loader)), `${name} needs ${loader}`);
+		assert.ok(
+			config.apart.every(({ files }) => !files.includes(loader)),
+			`${name} must run ${loader} with coverage`,
+		);
+		if (config.apart.some(({ owns = [] }) => owns.length > 0)) {
+			assert.match(
+				pkg.scripts["test:coverage"],
+				/ \$\{ROLEBOOK_COVERAGE_CONFIG:\+--config="\$ROLEBOOK_COVERAGE_CONFIG"\}/,
+				`${name} must leave the sources its test parts own out of its coverage report`,
+			);
+			// Bun 1.4.3 does not apply another config's ignore patterns with parallel workers.
+			assert.ok(!config.parallel, `${name} cannot own sources in parts and run parallel workers`);
+		}
+		for (const { files, seconds, owns = [], withRest } of config.apart) {
+			assert.ok(seconds > 0, `${name} test parts need their measured seconds`);
+			for (const file of owns)
+				assert.ok(existsSync(join(repoRoot, pkg.dir, file)), `${name} has no ${file}`);
+			if (withRest)
+				assert.ok(
+					pkg.scripts["test:coverage"].includes(`bun test ${config.suite.join(" ")} --coverage`),
+					`${name} suite must be the directories of its coverage run`,
+				);
+			for (const file of files)
+				assert.ok(existsSync(join(repoRoot, pkg.dir, file)), `${name} has no ${file}`);
+		}
+	}
+	const records = packages.flatMap(({ name, dir }) => [
+		{ name, dir, weight: workspaceTestWeight(repoRoot, dir, table[name]?.seconds) },
+		...parts
+			.filter((part) => part.package === name)
+			.map(({ id, weight }) => ({ name: id, dir, weight })),
+	]);
 	const pgItems = records.filter((item) => postgresDirs.has(item.dir));
 	const nonPgItems = records.filter((item) => !postgresDirs.has(item.dir));
 	const pgShards = pgMatrix.map((index) => shardPackages(pgItems, index, pgMatrix.length));
@@ -358,23 +465,12 @@ test("committed CI workflow shards partition every discovered non-root workspace
 	assert.deepEqual(
 		allAssigned.sort(),
 		records.map((item) => item.name).sort(),
-		"every non-root workspace belongs to a committed workflow shard",
+		"every non-root workspace and test part belongs to a committed workflow shard",
 	);
 	const sharingShard = nonPgShards.findIndex((shard) => shard.includes("@rolebook/sharing"));
 	const sqliteShard = nonPgShards.findIndex((shard) => shard.includes("@rolebook/sharing-sqlite"));
 	assert.notEqual(sharingShard, sqliteShard, "sharing and sharing-sqlite run in parallel shards");
 	assert.deepEqual(pgShards[0], ["@rolebook/sharing-postgres"]);
-	// File counts drive shard placement. Catch a move that would silently put the
-	// Better Auth suite back under the shorter timeout.
-	const betterAuthShard =
-		pgShards.findIndex((shard) => shard.includes("@rolebook/better-auth")) + 1;
-	assert.ok(betterAuthShard > 0);
-	assert.ok(
-		workflowJob(workflowText, "verify-workspaces-postgres").includes(
-			`timeout-minutes: \${{ matrix.shard == ${betterAuthShard} && 90 || 40 }}`,
-		),
-		"move the extended timeout with the Better Auth workspace",
-	);
 	assert.match(
 		workflowJob(workflowText, "verify-core"),
 		/timeout-minutes: .*'packages\/better-auth'\) && 90 \|\| 45/,

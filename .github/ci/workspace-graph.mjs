@@ -2,8 +2,12 @@
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
-/** Counts `*.test.ts` files under `<root>/<directory>/tests` (minimum weight 1) for LPT sharding. */
-export function workspaceTestWeight(root, directory) {
+/**
+ * The shard weight of a workspace: its measured seconds, or else its number of `*.test.ts` files
+ * under `<root>/<directory>/tests` (minimum 1), which take about a second each at most.
+ */
+export function workspaceTestWeight(root, directory, seconds) {
+	if (seconds !== undefined) return seconds;
 	const testsDir = join(root, directory, "tests");
 	if (!existsSync(testsDir)) return 1;
 	let count = 0;
@@ -11,6 +15,64 @@ export function workspaceTestWeight(root, directory) {
 		if (String(entry).endsWith(".test.ts")) count += 1;
 	}
 	return Math.max(1, count);
+}
+
+/**
+ * Test files that run apart from their package's coverage run, one entry per shard item.
+ *
+ * `table` is `.github/ci/test-parts.json`. A package lists the files that leave its coverage run in
+ * `apart`. Every source file has exactly one run in which it must meet the package's threshold: the
+ * part that `owns` it, or else the coverage run. That is stricter than the whole suite, because Bun
+ * applies a threshold to each source file. Bun reports only the files a run loads, so each such
+ * package has a `tests/sources-loaded.test.ts` that loads all of them.
+ * A part `withRest` also runs the files that are in no part, for sources that need both.
+ */
+export function testParts(table) {
+	const parts = [];
+	for (const [name, { apart = [] }] of Object.entries(table)) {
+		const seen = new Set();
+		const owned = new Set();
+		for (const [index, { files, seconds, owns = [], withRest = false }] of apart.entries()) {
+			if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0)
+				throw new Error(`${name} test part seconds must be a positive finite number.`);
+			if (!Array.isArray(files) || files.length === 0)
+				throw new Error(`${name} has a test part without files.`);
+			for (const file of files) {
+				if (!/^[\w./-]+\.test\.tsx?$/.test(file))
+					throw new Error(`${name} test part names ${file}, which is not a plain test file path.`);
+				if (seen.has(file)) throw new Error(`${name} lists ${file} in two test parts.`);
+				seen.add(file);
+			}
+			for (const file of owns) {
+				if (!/^src\/[\w./-]+\.tsx?$/.test(file))
+					throw new Error(`${name} test part owns ${file}, which is not a plain source path.`);
+				if (owned.has(file)) throw new Error(`${name} has two test parts that own ${file}.`);
+				owned.add(file);
+			}
+			if (withRest && owns.length === 0)
+				throw new Error(`${name} repeats the other tests in a part that owns no source file.`);
+			parts.push({
+				id: `${name}:tests-${index + 1}`,
+				package: name,
+				files,
+				owns,
+				withRest,
+				weight: seconds,
+			});
+		}
+	}
+	return parts;
+}
+
+/**
+ * The glob of a package's files that run in its test parts, except those in `own`, for
+ * `--path-ignore-patterns`.
+ */
+export function apartPattern(table, name, own = []) {
+	const files = (table[name]?.apart ?? [])
+		.flatMap((part) => part.files)
+		.filter((file) => !own.includes(file));
+	return files.length > 1 ? `{${files.join(",")}}` : (files[0] ?? "");
 }
 
 /** Every dependency a manifest declares, of any kind, by package name. */

@@ -265,17 +265,18 @@ jobs:
       run: bun run pack:check
       if: ${{ needs.affected.outputs.full == 'true' }}
   verify-workspaces-postgres:
-    name: Verify PostgreSQL workspaces (${{ matrix.shard }}/3)
+    # .github/ci/test-parts.json holds the measured times that balance these shards, and the slow test
+    # files that run in a shard of their own, apart from their package's coverage run.
+    name: Verify PostgreSQL workspaces (${{ matrix.shard }}/7)
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
-    # Two runs hit 40 minutes while still verifying Better Auth. Keep its coverage run intact.
-    timeout-minutes: ${{ matrix.shard == 2 && 90 || 40 }}
+    timeout-minutes: 40
     needs:
     - affected
     if: ${{ needs.affected.outputs.g6 == 'true' && needs.affected.outputs.g15 == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     services:
       postgres:
         # 18-alpine pinned by digest (2026-10-26), like the actions above.
