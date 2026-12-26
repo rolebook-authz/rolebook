@@ -647,6 +647,28 @@ describe("abandon applies only to the intent it was asked about", () => {
 		});
 	}
 
+	test("a key settled by a peer does not outlive the replacement submitted here", async () => {
+		const { entries, store } = retryStore();
+		const { client, original, registry, runner } = await unresolvedIntent([], store);
+		const { intentId } = original;
+		expect(entries.has(intentId)).toBe(true);
+		// A peer settles the original directly in storage; this runner never retires its key.
+		const settled = await registry.transition(intentId, original.idempotencyKey, () => null);
+		expect(settled.changed).toBe(true);
+		// The command is admitted here under a new key, applied and settled.
+		expect(await runner.submit(scope, grant)).toMatchObject({ status: "applied", code: "APPLIED" });
+		expect(client.sent[1]).toMatchObject({ idempotencyKey: "key-2" });
+		expect(entries.has(intentId)).toBe(false);
+		// Nothing is held for an intent only a peer admitted.
+		const peer = await registry.begin({ scope, command: grant });
+		expect(peer).toMatchObject({ admitted: true, record: { idempotencyKey: "key-3" } });
+		expect(await runner.retry(scope, project, intentId)).toMatchObject({
+			status: "blocked",
+			reason: "RETRY_COMMAND_UNAVAILABLE",
+		});
+		expect(client.sent).toHaveLength(2);
+	});
+
 	test("a committed change reported with another key's record is NOT_FOUND", async () => {
 		const { abandonDuring, client, original, runner, values } = await unresolvedIntent();
 		const replacement = { ...original, idempotencyKey: "replacement-key" };

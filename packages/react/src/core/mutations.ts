@@ -365,21 +365,28 @@ export function createSharingMutationRunner(
 	/** Intents this runner is sending now. */
 	const inflight = new Set<string>();
 	/**
+	 * Orders what this runner holds and retires. Incremented for every key added to `commands` and
+	 * every key retired. A value read just before a store call tells what happened here before that
+	 * call from what happened while it ran.
+	 */
+	let sequence = 0;
+	/**
 	 * Projected commands of unresolved intents admitted or resubmitted in this page, by intent id,
-	 * each with every key it was submitted for that this runner has not retired. A key is retired
-	 * when this runner abandons, releases or settles its intent. Acknowledgements can arrive out of
-	 * order, so retiring a key removes only that key, and the command goes with its last key. Never
-	 * persisted.
+	 * each with the keys it is held for and the `sequence` at which each key was added. A key is
+	 * removed when this runner abandons, releases or settles its intent, or when a later store
+	 * answer shows that another key replaced it. The command goes with its last key. Never persisted.
 	 */
 	const commands = new Map<
 		string,
-		{ readonly keys: Set<string>; readonly command: ProjectedCommand }
+		{ readonly keys: Map<string, number>; readonly command: ProjectedCommand }
 	>();
 	/**
-	 * The last `MAX_RETIRED_KEYS` keys retired here, oldest first. While a key is in this set, a
-	 * submission that saw it before it was retired cannot add it to `commands` again.
+	 * The last `MAX_RETIRED_KEYS` keys retired here, oldest first, each with the `sequence` at which
+	 * it was retired. While a key is remembered here, a submission that started before it was retired
+	 * cannot add it to `commands` again. A submission that started later can: the store may have
+	 * restored the key as unresolved. A key dropped by the limit is no longer suppressed.
 	 */
-	const retiredKeys = new Set<string>();
+	const retiredKeys = new Map<string, number>();
 	/** Invitation ids already handed to the application. */
 	const delivered = new Set<string>();
 
@@ -392,51 +399,72 @@ export function createSharingMutationRunner(
 	}
 
 	/**
-	 * Hold `command` for `idempotencyKey`, beside any other key it is already held for. Does
-	 * nothing for a key in `retiredKeys`.
+	 * Hold `command` for `idempotencyKey`, the key the store reported to a submission. `startedAt` is
+	 * the `sequence` read just before that submission asked the store. Does nothing when the key is
+	 * remembered as retired after that, because the answer is then out of date. Other keys held since
+	 * before `startedAt` are superseded and dropped; keys added while the store was answering stay.
 	 */
 	function rememberCommand(
 		intentId: string,
 		idempotencyKey: string,
 		command: ProjectedCommand,
+		startedAt: number,
 	): void {
-		if (retiredKeys.has(idempotencyKey)) return;
+		const retiredAt = retiredKeys.get(idempotencyKey);
+		if (retiredAt !== undefined && retiredAt > startedAt) return;
 		const existing = commands.get(intentId);
-		if (existing !== undefined) existing.keys.add(idempotencyKey);
-		else commands.set(intentId, { keys: new Set([idempotencyKey]), command });
+		if (existing === undefined) {
+			commands.set(intentId, { keys: new Map([[idempotencyKey, ++sequence]]), command });
+			return;
+		}
+		for (const [otherKey, addedAt] of existing.keys) {
+			if (otherKey !== idempotencyKey && addedAt <= startedAt) existing.keys.delete(otherKey);
+		}
+		existing.keys.set(idempotencyKey, ++sequence);
 	}
 
 	/**
-	 * Stop holding the intent's command for `idempotencyKey`, now and for late submissions that saw
-	 * that key. True when the command is held for no other key.
+	 * Stop holding the intent's command for `idempotencyKey`. Submissions that started before now
+	 * cannot add the key again while it is one of the last `MAX_RETIRED_KEYS` retired; later ones can.
+	 * `supersededBefore` is the `sequence` read just before a transition that confirmed this key was
+	 * the stored one: every key held since before then is dropped too. True when the command is held
+	 * for no other key.
 	 */
-	function retireKey(intentId: string, idempotencyKey: string): boolean {
+	function retireKey(intentId: string, idempotencyKey: string, supersededBefore?: number): boolean {
 		// Deleted first, so a key retired again becomes the newest.
 		retiredKeys.delete(idempotencyKey);
-		retiredKeys.add(idempotencyKey);
+		retiredKeys.set(idempotencyKey, ++sequence);
 		if (retiredKeys.size > MAX_RETIRED_KEYS) {
-			const oldest = retiredKeys.values().next().value;
+			const oldest = retiredKeys.keys().next().value;
 			if (oldest !== undefined) retiredKeys.delete(oldest);
 		}
 		const held = commands.get(intentId);
 		if (held !== undefined) {
 			held.keys.delete(idempotencyKey);
+			if (supersededBefore !== undefined) {
+				for (const [otherKey, addedAt] of held.keys) {
+					if (addedAt <= supersededBefore) held.keys.delete(otherKey);
+				}
+			}
 			if (held.keys.size === 0) commands.delete(intentId);
 		}
 		return !commands.has(intentId);
 	}
 
 	/**
-	 * Retire `idempotencyKey`. The application's stored copy is per intent, not per key, so it is
-	 * deleted only when this page holds the command for no other key and `deleteRetryStore` is true.
-	 * A settlement passes false when storage still holds a record for the intent.
+	 * Retire `idempotencyKey` (see `retireKey` for `supersededBefore`). The application's stored copy
+	 * is per intent, not per key. It is kept when this page holds the command for another key, or when
+	 * `deleteRetryStore` is false because the caller's own committed transition reported another
+	 * record in storage. A record a peer writes after that transition is not seen, and neither is one
+	 * in storage that could not be read.
 	 */
 	async function forgetCommand(
 		intentId: string,
 		idempotencyKey: string,
 		deleteRetryStore = true,
+		supersededBefore?: number,
 	): Promise<void> {
-		const empty = retireKey(intentId, idempotencyKey);
+		const empty = retireKey(intentId, idempotencyKey, supersededBefore);
 		if (deleteRetryStore && empty && retryCommands !== undefined) {
 			await contained(() => retryCommands.delete(intentId));
 		}
@@ -444,8 +472,14 @@ export function createSharingMutationRunner(
 
 	async function settle(record: IntentRecord): Promise<boolean> {
 		try {
+			const beforeTransition = sequence;
 			const result = await registry.transition(record.intentId, record.idempotencyKey, () => null);
-			await forgetCommand(record.intentId, record.idempotencyKey, result.record === undefined);
+			await forgetCommand(
+				record.intentId,
+				record.idempotencyKey,
+				result.record === undefined,
+				result.changed && result.record === undefined ? beforeTransition : undefined,
+			);
 			return result.record === undefined;
 		} catch {
 			return false;
@@ -486,6 +520,7 @@ export function createSharingMutationRunner(
 	 */
 	async function settleResolved(observed: IntentRecord, durable: boolean): Promise<Settlement> {
 		let result: Awaited<ReturnType<IntentRegistry["transition"]>>;
+		const beforeTransition = sequence;
 		try {
 			result = await registry.transition(observed.intentId, observed.idempotencyKey, (current) => {
 				const same = durable
@@ -508,7 +543,12 @@ export function createSharingMutationRunner(
 			(stored === undefined || stored.idempotencyKey !== observed.idempotencyKey);
 		if (!deleted && !faultedSettles) return freeze({ kind: "stale" as const });
 		faulted.delete(observed.intentId);
-		await forgetCommand(observed.intentId, observed.idempotencyKey, stored === undefined);
+		await forgetCommand(
+			observed.intentId,
+			observed.idempotencyKey,
+			stored === undefined,
+			deleted ? beforeTransition : undefined,
+		);
 		return freeze({ kind: "settled" as const, cleared: stored === undefined });
 	}
 
@@ -598,6 +638,7 @@ export function createSharingMutationRunner(
 		let deleted = false;
 		let ambiguous = false;
 		let result: Awaited<ReturnType<IntentRegistry["transition"]>> | undefined;
+		const beforeTransition = sequence;
 		try {
 			result = await registry.transition(record.intentId, record.idempotencyKey, (current) => {
 				if (current.attempts !== 1) return undefined;
@@ -609,7 +650,7 @@ export function createSharingMutationRunner(
 			ambiguous = true;
 		}
 		if (!ambiguous && deleted && result?.changed === true && result.record === undefined) {
-			await forgetCommand(record.intentId, record.idempotencyKey);
+			await forgetCommand(record.intentId, record.idempotencyKey, true, beforeTransition);
 			faulted.delete(record.intentId);
 			changed(scope, projected.resource);
 			return freeze({ status: "not_applied", kind: record.kind, intentId: record.intentId, code });
@@ -827,15 +868,16 @@ export function createSharingMutationRunner(
 			return guarded(async () => {
 				// Fail closed while a fence this runner owes could not be established.
 				if (!(await recoverFaults())) return blocked("STORAGE_FAULT");
+				const beforeBegin = sequence;
 				const begun = await registry.begin({ scope, projected });
 				const { record } = begun;
 				if (!begun.admitted) {
 					// The identical command, submitted again, is a complete command for an explicit retry.
-					// It is held for the stored key, which a peer may have admitted, unless this runner
-					// retired that key while the store was answering. An abandoned intent can never be
-					// retried.
+					// It is held for the stored key, which a peer may have admitted or restored, unless this
+					// runner retired that key while the store was answering. An abandoned intent can never
+					// be retried.
 					if (record.status !== "abandoned") {
-						rememberCommand(record.intentId, record.idempotencyKey, projected);
+						rememberCommand(record.intentId, record.idempotencyKey, projected, beforeBegin);
 					}
 					if (inflight.has(record.intentId)) return blocked("IN_FLIGHT", record);
 					return blocked(
@@ -843,7 +885,7 @@ export function createSharingMutationRunner(
 						record,
 					);
 				}
-				rememberCommand(record.intentId, record.idempotencyKey, projected);
+				rememberCommand(record.intentId, record.idempotencyKey, projected, beforeBegin);
 				// Claimed before the next await, so a reconcile in this runner cannot settle the intent
 				// while its first attempt is about to be sent. `send` releases the claim.
 				inflight.add(record.intentId);
@@ -1004,6 +1046,7 @@ export function createSharingMutationRunner(
 				const record = await owned(scope, normalizeResource(resourceInput), intentId);
 				if (record === undefined) return blocked("NOT_FOUND");
 				if (inflight.has(intentId)) return blocked("IN_FLIGHT", record);
+				const beforeTransition = sequence;
 				const result = await registry.transition(intentId, record.idempotencyKey, (current) =>
 					freeze({
 						...current,
@@ -1021,9 +1064,9 @@ export function createSharingMutationRunner(
 					return blocked("NOT_FOUND");
 				}
 				// The command is no longer needed in this page; an application store keeps its copy so a
-				// resolver or a later explicit retry decision is still possible. A command also
-				// held for another key belongs to a replacement, so it stays.
-				retireKey(intentId, record.idempotencyKey);
+				// resolver or a later explicit retry decision is still possible. A key added while the
+				// store was answering may belong to a replacement, so the command stays held for it.
+				retireKey(intentId, record.idempotencyKey, beforeTransition);
 				return freeze({ status: "abandoned", kind: record.kind, intentId });
 			});
 		},
@@ -1048,11 +1091,17 @@ export function createSharingMutationRunner(
 				if (!acknowledged.ok || acknowledged.value !== true) {
 					return blocked("ACKNOWLEDGEMENT_REQUIRED", record);
 				}
+				const beforeTransition = sequence;
 				const result = await registry.transition(intentId, record.idempotencyKey, (current) =>
 					current.status === "abandoned" ? null : undefined,
 				);
 				if (!result.changed) return blocked("ACKNOWLEDGEMENT_REQUIRED", result.record ?? record);
-				await forgetCommand(intentId, record.idempotencyKey);
+				await forgetCommand(
+					intentId,
+					record.idempotencyKey,
+					result.record === undefined,
+					result.changed && result.record === undefined ? beforeTransition : undefined,
+				);
 				return freeze({ status: "released", kind: record.kind, intentId });
 			});
 		},
