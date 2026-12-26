@@ -619,14 +619,19 @@ function overlapsPermission(candidate: string, permissions: ReadonlySet<string>)
  * role that is not `available` on a side contributes nothing there. Permissions are reported as the
  * rules name them, so a `type:*` wildcard is one entry and is not expanded.
  *
- * A permission that one side allows and does not deny by the same name, and the other side does
- * not, is gained or lost. A permission that was denied is also gained when that deny is removed,
- * the role is `available` on both sides, and no allow on either side and no remaining deny overlaps
- * it, wildcards included: the restriction is gone, though another role must still allow it. Any
- * other permission whose rules changed is reported lost, the direction in which access may narrow:
- * a new deny, a condition, a field limit, a deny removed while an overlapping rule applies, or a
- * permission only denied by a role that becomes available or stops being available. Sorted, without
- * duplicates.
+ * A side grants a permission when it has an allow for it by that name and no deny that overlaps it.
+ * Two rules overlap when they name the same permission or one is the `type:*` wildcard of the
+ * other's type. A permission only one side grants is gained or lost. So a wildcard allow with any
+ * deny of its type is not granted as a whole, and is gained once the last such deny is removed.
+ *
+ * A permission neither side grants is also gained when its deny is removed, the role is
+ * `available` on both sides, no remaining deny overlaps it, and the allows that overlap it are the
+ * same on both sides, in any order. With no such allow, only the restriction is gone and another
+ * role must still allow the permission. Any other permission whose rules changed is reported lost,
+ * the direction in which access may narrow: a new deny, a condition, a field limit, a deny removed
+ * while another still overlaps or together with a change to an overlapping allow, an allow added
+ * under an overlapping deny, or a permission not granted by a role that becomes available or stops
+ * being available. Sorted, without duplicates.
  */
 export function customRolePermissionChanges(
 	before: CustomRoleView | undefined,
@@ -654,7 +659,14 @@ export function customRolePermissionChanges(
 						.map((rule) => rule.permission)
 				: [],
 		);
-		return { byPermission, allows, denies };
+		const allowsOverlapping = (permission: string): readonly PolicyRule[] =>
+			view?.status === "available"
+				? view.effectiveRules.filter(
+						(rule) =>
+							rule.effect === "allow" && overlapsPermission(rule.permission, new Set([permission])),
+					)
+				: [];
+		return { byPermission, allows, denies, allowsOverlapping };
 	};
 	const was = side(before);
 	const will = side(after);
@@ -662,16 +674,16 @@ export function customRolePermissionChanges(
 	const gained = new Set<string>();
 	const lost = new Set<string>();
 	for (const permission of new Set([...was.byPermission.keys(), ...will.byPermission.keys()])) {
-		const allowedBefore = was.allows.has(permission) && !was.denies.has(permission);
-		const allowedAfter = will.allows.has(permission) && !will.denies.has(permission);
+		const allowedBefore = was.allows.has(permission) && !overlapsPermission(permission, was.denies);
+		const allowedAfter =
+			will.allows.has(permission) && !overlapsPermission(permission, will.denies);
 		if (!allowedBefore && allowedAfter) gained.add(permission);
 		else if (allowedBefore && !allowedAfter) lost.add(permission);
 		else if (
 			availableThroughout &&
 			was.denies.has(permission) &&
-			!overlapsPermission(permission, was.allows) &&
-			!overlapsPermission(permission, will.allows) &&
-			!overlapsPermission(permission, will.denies)
+			!overlapsPermission(permission, will.denies) &&
+			!ruleSetsDiffer(was.allowsOverlapping(permission), will.allowsOverlapping(permission))
 		)
 			gained.add(permission);
 		else if (

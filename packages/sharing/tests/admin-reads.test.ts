@@ -410,11 +410,60 @@ describe("customRolePermissionChanges with wildcard rules", () => {
 		readonly lost: readonly string[];
 	}[] = [
 		{
-			name: "a deny widened to the type's wildcard is lost",
+			name: "a deny widened to the type's wildcard also loses the allows it now covers",
 			before: [allow("project:read"), deny("project:export")],
 			after: [allow("project:read"), deny("project:*")],
 			gained: [],
-			lost: ["project:*", "project:export"],
+			lost: ["project:*", "project:export", "project:read"],
+		},
+		{
+			name: "a deny on an allowed permission widened to the wildcard is lost",
+			before: [allow("project:read"), deny("project:read")],
+			after: [allow("project:read"), deny("project:*")],
+			gained: [],
+			lost: ["project:*", "project:read"],
+		},
+		{
+			name: "a deny on an allowed permission removed under a remaining wildcard deny is lost",
+			before: [allow("project:read"), deny("project:read"), deny("project:*")],
+			after: [allow("project:read"), deny("project:*")],
+			gained: [],
+			lost: ["project:read"],
+		},
+		{
+			name: "lifting an exception under a kept wildcard allow is gained",
+			before: [allow("project:*"), deny("project:export")],
+			after: [allow("project:*")],
+			gained: ["project:*", "project:export"],
+			lost: [],
+		},
+		{
+			name: "lifting one of two exceptions gains only that permission",
+			before: [allow("project:*"), deny("project:export"), deny("project:update")],
+			after: [allow("project:*"), deny("project:update")],
+			gained: ["project:export"],
+			lost: [],
+		},
+		{
+			name: "lifting a wildcard deny over a kept allow is gained",
+			before: [allow("project:read"), deny("project:*")],
+			after: [allow("project:read")],
+			gained: ["project:*", "project:read"],
+			lost: [],
+		},
+		{
+			name: "an allow removed together with its deny is lost",
+			before: [allow("project:read"), allow("project:export"), deny("project:export")],
+			after: [allow("project:read")],
+			gained: [],
+			lost: ["project:export"],
+		},
+		{
+			name: "a deny replaced by a new wildcard allow stays in lost",
+			before: [deny("project:export")],
+			after: [allow("project:*")],
+			gained: ["project:*"],
+			lost: ["project:export"],
 		},
 		{
 			name: "a deny removed while a wildcard deny still covers it is lost",

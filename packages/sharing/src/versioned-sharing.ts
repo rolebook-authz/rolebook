@@ -152,8 +152,10 @@ export type {
 const POLICY_NAME = /^[A-Za-z][A-Za-z0-9._-]{0,127}$/;
 const SEED_ACTOR: ResourceRef = Object.freeze({ type: "rolebook", id: "seed" });
 /**
- * Tenant loads one operation may run before it fails closed with `STALE` because every load was
- * overtaken by a local invalidation or a new generation. Each load makes at most two passes over the store.
+ * Tenant loads one `ensureTenant` call may run before it fails closed with `STALE` because every
+ * load was overtaken by a local invalidation or a new generation. Each load makes at most two
+ * passes over the store. The bound is per call, not per operation: `pinTenant` calls `ensureTenant`
+ * again after a superseded generation, up to `POINTER_LOAD_ATTEMPTS` times in all.
  */
 const TENANT_LOAD_ATTEMPTS = 3;
 /**
