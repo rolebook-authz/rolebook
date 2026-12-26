@@ -103,7 +103,11 @@ function observeClientErrors(client: PgPoolConnection, listener: (error: Error) 
 	const remove = client.removeListener;
 	client.on("error", listener);
 	return () => {
-		remove.call(client, "error", listener);
+		try {
+			remove.call(client, "error", listener);
+		} catch {
+			// Runs after release: it must not replace the outcome that is already decided.
+		}
 	};
 }
 
@@ -1022,8 +1026,11 @@ function openReadPageLease(
 		} catch {
 			// A release that throws still ends this lease's ownership of the connection.
 		} finally {
-			stopObserving?.();
-			resolveSettled();
+			try {
+				stopObserving?.();
+			} finally {
+				resolveSettled();
+			}
 		}
 	};
 	/** Roll back (when a transaction began) and discard, once nothing is outstanding. */
@@ -1101,19 +1108,21 @@ function openReadPageLease(
 				throw error;
 			}
 			client = connection;
-			if (aborted || !(Math.floor(budget.remainingMs()) >= 1)) {
+			// Until the lease is open, only this guard owns the connection: every failure discards it.
+			try {
 				// A late connection (aborted or arrived after the monotonic deadline): never BEGIN on it,
 				// never release it as clean.
-				finish(true);
-				throw new ReadPageEndedError();
-			}
-			try {
+				if (aborted || !(Math.floor(budget.remainingMs()) >= 1)) throw new ReadPageEndedError();
 				stopObserving = observeClientErrors(connection, (error) => {
 					failed ??= { error };
 					broken = true;
 					// Discard at once unless a statement is outstanding; its completion cleans up.
 					cleanup();
 				});
+				// The budget or the driver may have aborted or failed the lease re-entrantly, while
+				// `cleanup` did not own the connection yet.
+				if (failed) throw failed.error;
+				if (aborted) throw new ReadPageEndedError();
 			} catch (error) {
 				finish(true);
 				throw error;

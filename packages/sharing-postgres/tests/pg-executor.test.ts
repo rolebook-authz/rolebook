@@ -70,6 +70,27 @@ describe("pg executor transaction boundary", () => {
 		expect(f.released).toEqual([true]);
 		expect(events.listenerCount("error")).toBe(0);
 	});
+	test("a removeListener that throws replaces neither a result nor a failure", async () => {
+		const events = new EventEmitter();
+		events.removeListener = () => {
+			throw new Error("removeListener failed");
+		};
+		const failure = new Error("statement failed");
+		const f = fixture(async (sql) => {
+			if (sql === "BAD") throw failure;
+		}, events);
+		const serializable = { isolationLevel: "serializable" } as const;
+		expect((await f.executor.query("SELECT 1")).rows).toEqual([{ value: 1 }]);
+		await expect(f.executor.query("BAD")).rejects.toBe(failure);
+		expect(await f.executor.transaction(serializable, async () => 42)).toBe(42);
+		await expect(
+			f.executor.transaction(serializable, async (tx) => {
+				await tx.query("BAD");
+			}),
+		).rejects.toBe(failure);
+		expect(f.connections()).toBe(4);
+		expect(f.released).toHaveLength(4);
+	});
 	test("driver event during COMMIT remains an unknown outcome even with an apparent reply", async () => {
 		const events = new EventEmitter(),
 			failure = new Error("connection failed during commit");
