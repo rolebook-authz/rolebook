@@ -7,7 +7,12 @@ import { identity, type Relation } from "./identity.js";
 import { endpoints, relationshipTables } from "./relationships.js";
 import { configs } from "./search-evidence.js";
 import { qualified, quote, scan } from "./sql.js";
-import { ListError, type QueryTable, requireSource as check } from "./types.js";
+import {
+	ListError,
+	type QueryTable,
+	type RelationshipFact,
+	requireSource as check,
+} from "./types.js";
 
 interface ScalarProof {
 	readonly index: number;
@@ -17,6 +22,9 @@ interface ScalarProof {
 }
 export interface Admission {
 	readonly scalars: Readonly<Record<string, ScalarProof>>;
+	// Text endpoint columns of each relationship whose stored IDs a CHECK bounds now.
+	// Read again by every operation and never pinned: without it, the IDs are scanned.
+	readonly provenIds: Readonly<Record<string, readonly string[]>>;
 	readonly database: DatabaseProof | undefined;
 	readonly fingerprint: string;
 	readonly identityIndex: number;
@@ -184,6 +192,22 @@ function proveStorage(
 	);
 }
 
+// The same evidence as a root ID, on the root and every partition. A column
+// that is also the scalar output is mapped as a fact, whose bound is weaker.
+function proveEndpoint(
+	catalog: Catalog,
+	node: Relation,
+	edge: RelationshipFact,
+	name: string,
+): boolean {
+	const column = one(node.columns.filter((c) => c.attr.name === name));
+	const id: ColumnEvidence = { ...column, mapping: { ...column.mapping, point: "id" } };
+	return (
+		provesPoint(catalog, id, edge, () => undefined, undefined) &&
+		node.children.every((child) => proveEndpoint(catalog, child, edge, name))
+	);
+}
+
 // A row comparison can skip the null branches only with evidence for
 // every partition. An unvalidated optional NOT NULL never qualifies.
 function nonNullColumn(
@@ -221,6 +245,7 @@ function prove(
 	const nonNull: string[] = [];
 	const visited = new Set<number>();
 	const scalars: Record<string, ScalarProof> = Object.create(null);
+	const provenIds: Record<string, readonly string[]> = Object.create(null);
 	const pinned = previous ? new Set(previous.checkIds) : undefined;
 	const coverageIndexes: number[] = [];
 	const dimensionIndexes: number[] = [];
@@ -276,6 +301,12 @@ function prove(
 			});
 			records.push(...checks);
 			checkIds.push(...checks.map((c) => c.id));
+		}
+		if ("left" in t) {
+			const proven = endpoints(t)
+				.filter(([c]) => c.codec === "text" && proveEndpoint(catalog, relation, t, c.name))
+				.map(([c]) => c.name);
+			provenIds[t.fact] = Object.freeze(proven);
 		}
 		if ("ready" in t)
 			coverageIndexes.push(
@@ -369,6 +400,7 @@ function prove(
 	return Object.freeze({
 		database: proof,
 		scalars: Object.freeze(scalars),
+		provenIds: Object.freeze(provenIds),
 		fingerprint,
 		identityIndex,
 		searchLiterals: Object.freeze(searchLiterals),
