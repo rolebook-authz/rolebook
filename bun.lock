@@ -73,7 +73,7 @@
     },
     "packages/better-auth": {
       "name": "@rolebook/better-auth",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "dependencies": {
         "@rolebook/http": "workspace:*",
         "@rolebook/server": "workspace:*",
@@ -135,7 +135,7 @@
     },
     "packages/cli": {
       "name": "@rolebook/cli",
-      "version": "1.3.1",
+      "version": "1.3.2",
       "bin": {
         "rolebook": "./dist/bin.js",
       },
@@ -171,7 +171,7 @@
     },
     "packages/client": {
       "name": "@rolebook/client",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "dependencies": {
         "@rolebook/http": "workspace:*",
       },
@@ -185,7 +185,7 @@
     },
     "packages/console-connector": {
       "name": "@rolebook/console-connector",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "dependencies": {
         "@rolebook/console-protocol": "workspace:*",
         "zod": "^4.6.7",
@@ -223,7 +223,7 @@
     },
     "packages/decision-service": {
       "name": "@rolebook/decision-service",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "dependencies": {
         "@rolebook/scalars-p1": "workspace:*",
       },
@@ -241,14 +241,14 @@
     },
     "packages/guardrails": {
       "name": "@rolebook/guardrails",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "peerDependencies": {
         "@rolebook/core": "^1.0.0",
       },
     },
     "packages/http": {
       "name": "@rolebook/http",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "devDependencies": {
         "@rolebook/sharing": "workspace:*",
       },
@@ -265,7 +265,7 @@
     },
     "packages/offline": {
       "name": "@rolebook/offline",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": {
         "@rolebook/scalars-p1": "workspace:*",
       },
@@ -301,7 +301,7 @@
     },
     "packages/react": {
       "name": "@rolebook/react",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "devDependencies": {
         "@axe-core/playwright": "4.14.0",
         "@happy-dom/global-registrator": "21.0.4",
@@ -328,7 +328,7 @@
     },
     "packages/server": {
       "name": "@rolebook/server",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "dependencies": {
         "@rolebook/http": "workspace:*",
       },
@@ -347,7 +347,7 @@
     },
     "packages/sharing": {
       "name": "@rolebook/sharing",
-      "version": "2.0.2",
+      "version": "2.1.0",
       "dependencies": {
         "canonicalize": "5.1.0",
         "jose": "6.3.0",
@@ -372,7 +372,7 @@
     },
     "packages/sharing-clerk": {
       "name": "@rolebook/sharing-clerk",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "devDependencies": {
         "@clerk/backend": "^3.36.0",
         "@rolebook/sharing": "workspace:*",
@@ -395,7 +395,7 @@
     },
     "packages/sharing-postgres": {
       "name": "@rolebook/sharing-postgres",
-      "version": "1.3.1",
+      "version": "1.4.0",
       "devDependencies": {
         "@electric-sql/pglite": "^0.5.8",
         "@prisma/client-runtime-utils": "7.10.1",
@@ -424,7 +424,7 @@
     },
     "packages/sharing-sqlite": {
       "name": "@rolebook/sharing-sqlite",
-      "version": "2.0.2",
+      "version": "2.0.3",
       "devDependencies": {
         "@libsql/client": "^0.17.0",
         "@prisma/client-runtime-utils": "7.10.1",
@@ -463,7 +463,7 @@
     },
     "packages/sharing-workos": {
       "name": "@rolebook/sharing-workos",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "devDependencies": {
         "@rolebook/sharing": "workspace:*",
         "@rolebook/sharing-postgres": "workspace:*",
@@ -486,7 +486,7 @@
     },
     "packages/teams": {
       "name": "@rolebook/teams",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "devDependencies": {
         "@electric-sql/pglite": "^0.5.8",
         "@rolebook/sharing": "workspace:*",

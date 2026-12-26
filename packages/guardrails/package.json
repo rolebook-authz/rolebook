@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/guardrails",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"description": "Add approval requirements and organization-wide restrictions to Rolebook access decisions. Preview the impact in monitor mode.",
 	"keywords": [
 		"rolebook",
