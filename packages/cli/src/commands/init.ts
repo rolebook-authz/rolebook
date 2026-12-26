@@ -25,6 +25,7 @@ import {
 	recipePackages,
 	SHARING_1_RANGE,
 	SHARING_2_FLOORS,
+	SHARING_2_ONLY_PEERS,
 	SQLITE_2_FLOORS,
 	SQLITE_PACKAGE_RANGES,
 } from "../recipes.js";
@@ -469,26 +470,38 @@ async function planPackages(
 
 async function versionCandidates(root: string, name: string, ranges: readonly string[]) {
 	const installed = (await installedManifest(root, name))?.manifest.version;
-	const lowest = (range: string) => /^[\^~=]?v?(\d+\.\d+\.\d+)$/.exec(range.trim())?.[1];
-	// Declared once: the installed version when there is one, else the range's lowest version.
-	// Declared in several sections: the installed version and every range's lowest version.
+	const { default: semver } = await import("semver");
+	const lowest = (range: string) => {
+		const match = /^[\^~=]?v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(
+			range.trim(),
+		)?.[1];
+		return match === undefined ? undefined : (semver.valid(match) ?? undefined);
+	};
+	// A stale installation must not override a declared pin that excludes it: the next install
+	// replaces it. The installed version is always checked. The lowest version of each range is
+	// checked too, unless a single declaration admits the installed version or cannot be compared
+	// with it (a workspace, file or tag reference).
+	let installedDecides = false;
+	if (installed !== undefined && ranges.length === 1) {
+		const range = packageSelector(semver, ranges[0] as string);
+		installedDecides =
+			range === undefined || (range !== null && semver.satisfies(installed, range));
+	}
 	const candidates: readonly (readonly [label: string, version: string | undefined])[] = [
 		...(installed === undefined ? [] : [[installed, installed] as const]),
-		...(installed === undefined || ranges.length > 1
-			? ranges.map((range) => [range, lowest(range)] as const)
-			: []),
+		...(installedDecides ? [] : ranges.map((range) => [range, lowest(range)] as const)),
 	];
 	return candidates;
 }
 
 /**
  * Every `@rolebook/*` package the project declares, in any dependency section and whatever the
- * recipe, that has a Sharing peer (`SHARING_2_FLOORS`) and may be a release before its first one
- * whose Sharing peer accepts Sharing 2: the installed version when there is one, else the lowest
- * version the declared range allows. A package declared in more than one section is held to every
- * declaration (a package manager may resolve any of them: npm lets `optionalDependencies` override
- * `dependencies`): the installed version and the lowest version of each range must all accept
- * Sharing 2. A range this cannot read (`*`, a union, a tag)
+ * recipe, that once had a Sharing 1.x peer (`SHARING_2_FLOORS`) and may be a release before its first one
+ * whose Sharing peer accepts Sharing 2. The installed version decides when the declared range admits
+ * it. Otherwise the lowest version that range allows is checked too. A package declared in more than
+ * one section is held to every declaration (a package manager may resolve any of them: npm lets
+ * `optionalDependencies` override `dependencies`): the installed version and the lowest version of
+ * each range must all accept Sharing 2. A range this cannot read (`*`, a union, a tag)
  * counts as such a release. Each is named as `name@version-or-range` (the first that may not
  * accept Sharing 2), in name order.
  */
@@ -509,6 +522,36 @@ async function sharing1Pins(root: string, manifest: Manifest): Promise<readonly 
 	return pins;
 }
 
+/**
+ * Refuses a plan in which a declared package that only works with Sharing 2.x (`companions`) would
+ * meet an older Sharing: one the project declares, or one that another package holds back.
+ */
+async function checkSharing2Companions(
+	root: string,
+	manifest: Manifest,
+	companions: readonly string[],
+	pins: readonly string[],
+	required: string,
+) {
+	const sharing = "@rolebook/sharing";
+	const needs = `${companions.join(", ")} in package.json requires ${sharing} ${required}.`;
+	const ranges = everyDeclaredRange(manifest)[sharing] ?? [];
+	const candidates = ranges.length > 0 ? await versionCandidates(root, sharing, ranges) : [];
+	const incompatible = candidates.find(
+		([, version]) => version === undefined || satisfiesCaret(version, required) !== true,
+	);
+	if (incompatible)
+		throw new CliError(
+			"INCOMPATIBLE_SHARING_PEERS",
+			`${needs} Update ${sharing}@${incompatible[0]} to a version matching ${required} before running init.`,
+		);
+	if (pins.length > 0)
+		throw new CliError(
+			"INCOMPATIBLE_SHARING_PEERS",
+			`${needs} Update ${pins.join(", ")} to support Sharing 2 before running init.`,
+		);
+}
+
 // The PostgreSQL adapter's Sharing 1.x floor is above the last 1.x release in the
 // release plan. Never invent a 1.2.x install to work around an older companion.
 async function checkPostgresPeers(
@@ -516,13 +559,12 @@ async function checkPostgresPeers(
 	manifest: Manifest,
 	pins: readonly string[],
 	adapterRange: string,
-	individual: boolean,
+	peer: string,
 ) {
 	const postgres = "@rolebook/sharing-postgres";
 	const sharing = "@rolebook/sharing";
 	const declared = everyDeclaredRange(manifest);
 
-	const peer = individual ? "^2.0.1" : "^1.2.0 || ^2.0.0";
 	let requiresSharing2 = !declared[sharing];
 	for (const [name, required] of [
 		[postgres, adapterRange],
@@ -559,7 +601,7 @@ type Semver = typeof import("semver");
 
 // A normalized registry range, undefined for a source needing an installed
 // version, or null for a malformed selector. npm: aliases have registry targets.
-function sqliteSelector(semver: Semver, spec: string): string | undefined | null {
+function packageSelector(semver: Semver, spec: string): string | undefined | null {
 	let target = spec.trim();
 	if (/^npm:/i.test(target)) {
 		const alias = /^npm:(?:@[\w.-]+\/)?[\w.-]+(?:@(.*))?$/i.exec(target);
@@ -576,6 +618,8 @@ function sqliteSelector(semver: Semver, spec: string): string | undefined | null
 	}
 	const range = semver.validRange(target);
 	if (range !== null) return range;
+	// npm parses versions and ranges loosely, so leading-zero forms like 02.0.1 are malformed ranges, not tags.
+	if (semver.validRange(target, true) !== null) return null;
 	// npm registry tags must survive encodeURIComponent unchanged.
 	return /^[a-z0-9_.!~*'()-]+$/i.test(target) ? undefined : null;
 }
@@ -597,7 +641,7 @@ function allowsStable(semver: Semver, range: string, constraint: string) {
 async function usesExistingWorker(from: string, manifest: Manifest): Promise<boolean> {
 	const declared = everyDeclaredRange(manifest);
 	const { default: semver } = await import("semver");
-	const ranges = (declared[SQLITE_ADAPTER] ?? []).map((spec) => sqliteSelector(semver, spec));
+	const ranges = (declared[SQLITE_ADAPTER] ?? []).map((spec) => packageSelector(semver, spec));
 	// A stale installation must not override a declared upgrade to 2.x.
 	for (const range of ranges) {
 		if (range === null || (range !== undefined && !allowsStable(semver, range, "^1.2.0")))
@@ -662,7 +706,7 @@ async function checkSqlitePackage(
 		declared = true;
 		const spec = entries[name];
 		if (typeof spec !== "string") throw invalid(`${section} must specify ${name} as a string.`);
-		const range = sqliteSelector(semver, spec);
+		const range = packageSelector(semver, spec);
 		if (range === null) throw invalid(`Invalid version range for ${name} in ${section} (${spec}).`);
 		if (range === undefined) {
 			unread.push(spec);
@@ -959,7 +1003,12 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	const from = join(root, ...authzParts);
 	const existingWorker =
 		sqlite && recipe.auth === "better-auth" && (await usesExistingWorker(from, manifest));
-	const ranges = recipe.accounts
+	const declaredNames = everyDeclaredDependency(manifest);
+	const companions =
+		recipe.mode === "sharing"
+			? Object.keys(SHARING_2_ONLY_PEERS).filter((name) => Object.hasOwn(declaredNames, name))
+			: [];
+	const recipeRanges: Readonly<Record<string, string>> = recipe.accounts
 		? {
 				...PACKAGE_RANGES,
 				"@rolebook/sharing": "^2.0.1",
@@ -971,6 +1020,14 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 			: sqlite
 				? SQLITE_PACKAGE_RANGES
 				: PACKAGE_RANGES;
+	// The highest Sharing floor among the recipe and the packages that need Sharing 2.x.
+	const sharingRange = companions
+		.map((name) => SHARING_2_ONLY_PEERS[name] as string)
+		.reduce(
+			(highest, range) => (satisfiesCaret(range.slice(1), highest) ? range : highest),
+			recipeRanges["@rolebook/sharing"] as string,
+		);
+	const ranges = { ...recipeRanges, "@rolebook/sharing": sharingRange };
 	let dependencies = await planPackages(root, manifest, packages.dependencies, ranges);
 	const devDependencies = await planPackages(root, manifest, packages.devDependencies, ranges);
 	const notes = [...choices.notes];
@@ -1022,14 +1079,19 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		}
 		if (upgrades.length > 0) throw new CliError("INCOMPATIBLE_SHARING_SQLITE", upgrades.join(" "));
 	}
-	const pins = postgres || sharing?.status === "add" ? await sharing1Pins(root, manifest) : [];
+	const pins =
+		postgres || sharing?.status === "add" || companions.length > 0
+			? await sharing1Pins(root, manifest)
+			: [];
+	if (companions.length > 0)
+		await checkSharing2Companions(root, manifest, companions, pins, sharingRange);
 	if (postgres) {
 		await checkPostgresPeers(
 			root,
 			manifest,
 			pins,
-			ranges["@rolebook/sharing-postgres"] as string,
-			!!recipe.accounts,
+			recipeRanges["@rolebook/sharing-postgres"] as string,
+			recipe.accounts || companions.length > 0 ? sharingRange : "^1.2.0 || ^2.0.0",
 		);
 	} else if (pins.length > 0) {
 		dependencies = dependencies.map((pkg) =>

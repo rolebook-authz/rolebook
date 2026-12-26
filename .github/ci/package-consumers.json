@@ -18,9 +18,13 @@
 		"react": "19.3.1",
 		"@types/react": "19.3.3",
 		"nanostores": "1.5.5",
-		"postgres": "3.4.9"
+		"postgres": "3.4.9",
+		"ai": "7.1.20",
+		"@types/json-schema": "7.0.15",
+		"zod": "4.6.7"
 	},
 	"externalPeerVariants": {
+		"ai": ["6.0.202", "6.0.353", "7.0.82"],
 		"hono": ["4.12.34", "5.0.3"]
 	},
 	"exports": {
@@ -361,6 +365,14 @@
 				"profile": "server",
 				"value": "createGuardrails",
 				"type": "GuardrailSet"
+			}
+		},
+		"@rolebook/ai": {
+			".": {
+				"profile": "server",
+				"value": "guardTools",
+				"type": "ToolGuardOptions",
+				"peers": ["ai", "@types/json-schema", "zod"]
 			}
 		},
 		"@rolebook/query-postgres": {
