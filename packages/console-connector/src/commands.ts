@@ -53,6 +53,7 @@ import {
 	storedGuardrails,
 } from "./guardrails.js";
 import type { ResolvedOptions } from "./options.js";
+import { completeRoleSet, type ConsoleRole, isLive, roleKey } from "./role-set.js";
 import type { ConnectorReceipt } from "./state-store.js";
 
 type MutationFailureCode = Extract<ExecuteOutcome["mutation"], { ok: false }>["code"];
@@ -1207,15 +1208,7 @@ async function activateGuardrails(
 	return answer;
 }
 
-type RoleView = Extract<
-	Awaited<ReturnType<NonNullable<ResolvedOptions["sharing"]["customRoles"]>["list"]>>,
-	{ ok: true }
->["roles"][number];
-type DesiredRole = CommandParams<"tenantRoles.set">["roles"][number];
 type RoleSet = NonNullable<NonNullable<ResolvedOptions["sharing"]["customRoles"]>["set"]>;
-
-const roleKey = (role: { readonly resourceType: string; readonly label: string }) =>
-	JSON.stringify([role.resourceType, role.label]);
 
 /**
  * Apply one console role set as one atomic `customRoles.set` call. Sharing's live roles decide what
@@ -1285,14 +1278,13 @@ async function setTenantRoles(
 		listed.roles.find(
 			(view) => view.resourceType === role.resourceType && view.name === role.label,
 		);
-	const live = (view: RoleView | undefined): view is RoleView => !!view && !view.deletedAt;
 	// A role is in place when it is live, usable (status `available`) and has these exact contents,
 	// or absent when the set removes it.
-	const inPlace = (role: DesiredRole) => {
+	const inPlace = (role: ConsoleRole) => {
 		const view = find(role);
-		if (!role.available) return !live(view);
+		if (!role.available) return !isLive(view);
 		return (
-			live(view) &&
+			isLive(view) &&
 			view.status === "available" &&
 			view.template === role.template &&
 			sha256(view.rules) === sha256(role.rules)
@@ -1378,25 +1370,7 @@ async function setTenantRoles(
 			throw new CommandFailure("STALE", false, { code: "ROLES_CHANGED" });
 	}
 	// The complete result: roles the console does not list stay exactly as they are.
-	const named = new Set(params.roles.map(roleKey));
-	const desired = [
-		...listed.roles
-			.filter((view) => live(view) && !named.has(roleKey({ ...view, label: view.name })))
-			.map((view) => ({
-				resourceType: view.resourceType,
-				name: view.name,
-				template: view.template,
-				rules: view.rules,
-			})),
-		...params.roles
-			.filter((role) => role.available)
-			.map((role) => ({
-				resourceType: role.resourceType,
-				name: role.label as `custom:${string}`,
-				template: role.template,
-				rules: role.rules as never,
-			})),
-	];
+	const desired = completeRoleSet(listed.roles, params.roles);
 	// Reserve this set revision. The compare-and-set is from the record read before the roles were
 	// listed, so a set revision reserved, or recorded, by another executor since then fails it: an
 	// executor whose commit this listing saw reserved before that commit.
@@ -1724,7 +1698,11 @@ async function adminRead(options: ResolvedOptions, frame: Command): Promise<unkn
 		}
 	} catch (error) {
 		if (error instanceof ReadRefusal)
-			throw new CommandFailure(error.code, error.code === "INTERNAL", error.details);
+			throw new CommandFailure(
+				error.code,
+				error.code === "INTERNAL" || error.code === "BUSY",
+				error.details,
+			);
 		if (error instanceof Error && error.name === "InvalidCursorError")
 			throw new CommandFailure("INVALID_PARAMS", false, { code: "CURSOR" });
 		if (error instanceof Error && error.name === "AccessibleListingError")

@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { onTestFinished } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,15 +12,10 @@ import { createBunSqliteExecutor, type OwnedExecutor } from "@rolebook/sharing-s
  * needs both uses a temporary file.
  */
 
-const directories: string[] = [];
-process.once("exit", () => {
-	for (const directory of directories) rmSync(directory, { recursive: true, force: true });
-});
-
-/** A path in a new temporary directory, removed when the test process exits. */
+/** A path in a new temporary directory, removed when the test that made it finishes. */
 export function temporaryDatabasePath(name = "main.db"): string {
 	const directory = mkdtempSync(join(tmpdir(), "rb-better-auth-sqlite-"));
-	directories.push(directory);
+	onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
 	return join(directory, name);
 }
 

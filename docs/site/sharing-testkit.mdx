@@ -100,11 +100,12 @@ runner the same way.
 
 Three suites cover [versioned sharing](/docs/sharing/versioned): `policyVersionsContract` (13 cases) and
 `customRolesContract` (23 cases) on a `PolicyVersionsContractFixture` built with `createVersionedSharing()` (use
-`policyContractPolicies.v1` as the seed and `.v2` as the published draft), and `policyStoreContract` (21 cases)
+`policyContractPolicies.v1` as the seed and `.v2` as the published draft), and `policyStoreContract` (25 cases)
 on any `PolicyStore`. Nine custom-role cases cover the atomic `customRoles.set` and seven store cases
 `writeTenantRoleSet`; both fail for a store that does not implement `writeTenantRoleSet`. One more
 store case requires `writeTenantRole` and `deleteTenantRole` to refuse an audit event any field of
-which fails `assertPolicyAuditEventFields`, writing nothing. The last
+which fails `assertPolicyAuditEventFields`, writing nothing. Each list method must refuse an
+[invalid cursor](#policystorecontract) on an empty and on a full store. The last
 policy-version case scopes `lookupExecution()` to its tenant for an actor eligible in two tenants.
 
 ## API
@@ -677,7 +678,15 @@ function policyStoreContract(
 ): readonly PolicyContractCase[];
 ```
 
-The 21 `PolicyStore` cases.
+The 25 `PolicyStore` cases. On an empty and on a full store, each list method must refuse these cursors
+with a `RangeError` whose `code` is `"INVALID_CURSOR"`:
+
+- For every store: an empty string, a string longer than `MAX_POLICY_CURSOR_LENGTH`, a number and `null`.
+- For a store that issues the version 1 cursors of the first-party stores: also text that does not
+  decode, a truncated cursor, and issued cursors with one part changed.
+
+A custom store can use any other cursor format. The contract does not test how it refuses a malformed
+cursor of its own format, so test that yourself.
 
 ### `PolicyContractCase`
 
