@@ -196,6 +196,8 @@ export async function openHarness(
 		readonly inspection?: boolean;
 		readonly path?: string;
 		readonly driver?: HarnessDriver;
+		/** How long this Sharing instance serves its cached policy and roles. */
+		readonly refreshIntervalMs?: number;
 		/** Put something between Rolebook and its executor, such as an injected failure. */
 		readonly wrap?: (executor: ParameterizedSqliteExecutor) => ParameterizedSqliteExecutor;
 	} = {},
@@ -325,6 +327,9 @@ export async function openHarness(
 		identity,
 		policyStore: createSqlitePolicyStore({ executor }),
 		clock: sharingClock,
+		...(options.refreshIntervalMs === undefined
+			? {}
+			: { refreshIntervalMs: options.refreshIntervalMs }),
 		invitationTokens: createHmacInvitationTokens(
 			"rbk1_oe1wXmjxvTfwXThy1jzXH4M-w6LAmTl_QE0iYPS8QfcezDSml",
 		),

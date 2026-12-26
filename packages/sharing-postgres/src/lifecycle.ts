@@ -33,6 +33,7 @@ import {
 	withBoundLifecycleTransaction,
 	refuse,
 } from "./membership-bridge.js";
+import { validDate } from "./mutation-dates.js";
 import {
 	SHARING_REVISION_PATTERN,
 	asString,
@@ -107,10 +108,6 @@ function snapshotRef(ref: ResourceRef): ResourceRef {
 	return Object.freeze({ type: ref.type, id: ref.id });
 }
 
-function snapshotDate(date: Date): Date {
-	return date instanceof Date ? new Date(date.getTime()) : date;
-}
-
 function snapshotInitializeInput(
 	input: InitializePostgresSharingResourceInput,
 ): InitializePostgresSharingResourceInput {
@@ -119,7 +116,7 @@ function snapshotInitializeInput(
 		resourceId: input.resourceId,
 		owner: snapshotRef(input.owner),
 		actor: snapshotRef(input.actor),
-		occurredAt: snapshotDate(input.occurredAt),
+		occurredAt: validDate(input.occurredAt),
 	});
 }
 
@@ -132,7 +129,7 @@ function snapshotLifecycleFields(input: LifecycleInput) {
 		),
 		idempotencyKey: input.idempotencyKey,
 		idempotencyFingerprint: input.idempotencyFingerprint,
-		occurredAt: snapshotDate(input.occurredAt),
+		occurredAt: validDate(input.occurredAt),
 		expectedResourceVersion: input.expectedResourceVersion,
 		expectedSharingRevision: input.expectedSharingRevision,
 	};
