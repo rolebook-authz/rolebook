@@ -803,4 +803,145 @@ describe("diagnostics", () => {
 		expect(report.endpoints[0]?.errors).toBeUndefined();
 		expect(report.endpoints[0]?.deadLettered).toEqual(["evt_00000000000000000000000000000009"]);
 	});
+
+	/** Two endpoints with a store each; the first one's claim-time diagnostic throws in pass one. */
+	function brokenDiagnostic(claimError?: Error) {
+		const sentinel = "diagnostic-sentinel-93be";
+		const memories = {
+			first: memoryStore([change(1)]),
+			second: memoryStore([change(2, { tenantId: "tenant-b" })]),
+		};
+		const memoryOf = (id: string) => memories[id as keyof typeof memories];
+		const pruned: string[] = [];
+		const sent: string[] = [];
+		let pass = 1;
+		const store: AccessChangeDeliveryStore = {
+			...memories.first.store,
+			drain: (input) => memoryOf(input.subscriptionId).store.drain(input),
+			pruneDelivered(input) {
+				pruned.push(`${input.subscriptionId}:${input.tenantId}`);
+				return memoryOf(input.subscriptionId).store.pruneDelivered(input);
+			},
+			outbox(input) {
+				const inner = memoryOf(input.subscriptionId).store.outbox(input);
+				if (input.subscriptionId !== "first") return inner;
+				return {
+					...inner,
+					claim: (claimInput) =>
+						claimError && pass === 1 ? Promise.reject(claimError) : inner.claim(claimInput),
+					takeDeadLettered() {
+						if (pass === 1) throw new Error(sentinel);
+						return ["evt_00000000000000000000000000000009"];
+					},
+				};
+			},
+		};
+		const delivery = createWebhookDelivery({
+			store,
+			endpoints: [
+				{ ...endpoint, id: "first" },
+				{ ...endpoint, id: "second", tenantId: "tenant-b" },
+			],
+			deliveredRetentionMs: 0,
+			fetch: (async (_url: string, init: RequestInit) => {
+				sent.push(JSON.parse(String(init.body)).event.tenantId);
+				return new Response(null, { status: 200 });
+			}) as unknown as Fetch,
+		});
+		return {
+			memories,
+			pruned,
+			sent,
+			sentinel,
+			runOnce() {
+				return delivery.runOnce();
+			},
+			nextPass() {
+				pass += 1;
+				return delivery.runOnce();
+			},
+		};
+	}
+
+	const acknowledged = expect.objectContaining({ status: "acknowledged" });
+
+	test("a diagnostic that throws after a delivery keeps its outcomes and the rest of the pass", async () => {
+		const run = brokenDiagnostic();
+		const report = await run.runOnce();
+		expect(report.endpoints).toEqual([
+			{
+				endpointId: "first",
+				enqueued: 1,
+				outcomes: [acknowledged],
+				pruned: 1,
+				failed: ["delivery"],
+				errors: [{ stage: "delivery", code: "unexpected" }],
+			},
+			{ endpointId: "second", enqueued: 1, outcomes: [acknowledged], pruned: 1 },
+		]);
+		expect(JSON.stringify(report)).not.toContain(run.sentinel);
+		expect(run.pruned).toEqual(["first:tenant-a", "second:tenant-b"]);
+
+		run.memories.second.add(change(3, { tenantId: "tenant-b" }));
+		const next = await run.nextPass();
+		expect(next.endpoints).toEqual([
+			{
+				endpointId: "first",
+				enqueued: 0,
+				outcomes: [],
+				pruned: 0,
+				deadLettered: ["evt_00000000000000000000000000000009"],
+			},
+			{ endpointId: "second", enqueued: 1, outcomes: [acknowledged], pruned: 1 },
+		]);
+		// Nothing was delivered twice.
+		expect(run.sent).toEqual(["tenant-a", "tenant-b", "tenant-b"]);
+	});
+
+	test("a diagnostic that throws after a claim error leaves the claim error as the only one", async () => {
+		const claimSentinel = "claim-sentinel-20fd";
+		const refusal = Object.assign(new Error("bound elsewhere"), {
+			name: "AccessChangeDeliveryError",
+			code: "tenant-bound",
+		});
+		for (const [claimError, expected] of [
+			[refusal, { stage: "delivery", code: "tenant-bound", message: "bound elsewhere" }],
+			[new Error(claimSentinel), { stage: "delivery", code: "unexpected" }],
+		] as const) {
+			const run = brokenDiagnostic(claimError);
+			run.memories.first.failures.drain = new Error("drain down");
+			run.memories.first.failures.prune = true;
+			const report = await run.runOnce();
+			expect(report.endpoints).toEqual([
+				{
+					endpointId: "first",
+					enqueued: 0,
+					outcomes: [],
+					pruned: 0,
+					failed: ["drain", "delivery", "prune"],
+					errors: [
+						{ stage: "drain", code: "unexpected" },
+						expected,
+						{ stage: "prune", code: "unexpected" },
+					],
+				},
+				{ endpointId: "second", enqueued: 1, outcomes: [acknowledged], pruned: 1 },
+			]);
+			expect(JSON.stringify(report)).not.toContain(run.sentinel);
+			expect(JSON.stringify(report)).not.toContain(claimSentinel);
+			expect(run.pruned).toEqual(["first:tenant-a", "second:tenant-b"]);
+
+			run.memories.first.failures.drain = false;
+			run.memories.first.failures.prune = false;
+			const next = await run.nextPass();
+			expect(next.endpoints[0]).toEqual({
+				endpointId: "first",
+				enqueued: 1,
+				outcomes: [acknowledged],
+				pruned: 1,
+				deadLettered: ["evt_00000000000000000000000000000009"],
+			});
+			expect(run.sent).toEqual(["tenant-b", "tenant-a"]);
+		}
+	});
 });

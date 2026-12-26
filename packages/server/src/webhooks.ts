@@ -537,13 +537,24 @@ export function createWebhookDelivery(options: WebhookDeliveryOptions): WebhookD
 					errors.push(stageError("drain", error));
 				}
 				let outcomes: readonly OutboxDeliveryOutcome[] = Object.freeze([]);
-				claimFailure.error = undefined;
 				try {
 					outcomes = (await worker.runOnce(input.signal ? { signal: input.signal } : {})).outcomes;
 				} catch (error) {
 					errors.push(stageError("delivery", claimFailure.error ?? error));
+				} finally {
+					// Classified, or not needed: the raw error is not kept between passes.
+					claimFailure.error = undefined;
 				}
-				const deadLettered = port.takeDeadLettered?.() ?? [];
+				// Read even after a failed worker: a claim can dead-letter entries and then throw. This
+				// is a diagnostic, so a store that fails here loses the IDs and nothing else.
+				let deadLettered: readonly string[] = [];
+				try {
+					deadLettered = Object.freeze([...(port.takeDeadLettered?.() ?? [])]);
+				} catch (error) {
+					// The worker's own failure is the one to report: one error per stage.
+					if (!errors.some((entry) => entry.stage === "delivery"))
+						errors.push(stageError("delivery", error));
+				}
 				let pruned = 0;
 				try {
 					pruned = await store.pruneDelivered({
@@ -561,7 +572,7 @@ export function createWebhookDelivery(options: WebhookDeliveryOptions): WebhookD
 						enqueued,
 						outcomes,
 						pruned,
-						...(deadLettered.length > 0 ? { deadLettered: Object.freeze([...deadLettered]) } : {}),
+						...(deadLettered.length > 0 ? { deadLettered } : {}),
 						...(errors.length > 0
 							? {
 									failed: Object.freeze(errors.map((entry) => entry.stage)),

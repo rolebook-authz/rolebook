@@ -285,6 +285,8 @@ A claimed entry whose stored copy no longer matches its own queue row (it does n
 names another tenant, resource or delivery ID) is dead-lettered on its own with the reason
 `dead-lettered: the stored entry does not decode`, under the same fence as any settlement, and
 the rest of the batch is delivered. The pass report lists those delivery IDs in `deadLettered`.
+If the store fails to hand over that list, the report omits it and lists `"delivery"` in `failed`;
+the outcomes of the deliveries already made stay in the report, and the pass continues.
 Its listing has no `kind` when that is what failed to decode. `inspectDeadLetters`, `requeue` and
 `discardDeadLetter` are scoped to the subscription's tenant, and touch only an entry that is not
 leased.
