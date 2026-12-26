@@ -12,6 +12,7 @@ const EXPLAIN = { ...READ, subject: viewer };
 const SURFACES = [
 	{
 		name: "sharing",
+		admin: false,
 		url: operationUrl("sharing.authorize"),
 		limit: 65_536,
 		input: READ,
@@ -19,6 +20,7 @@ const SURFACES = [
 	},
 	{
 		name: "admin",
+		admin: true,
 		url: `${ORIGIN}/admin/v1/access.forPerson`,
 		limit: 65_536,
 		input: { subject: viewer, type: "project", limit: 10 },
@@ -26,6 +28,7 @@ const SURFACES = [
 	},
 	{
 		name: "sharing inspection",
+		admin: false,
 		url: operationUrl("sharing.explain"),
 		limit: 8192,
 		input: EXPLAIN,
@@ -33,6 +36,7 @@ const SURFACES = [
 	},
 	{
 		name: "admin inspection",
+		admin: true,
 		url: `${ORIGIN}/admin/v1/access.explain`,
 		limit: 8192,
 		input: EXPLAIN,
@@ -66,7 +70,7 @@ function setup(surface: Surface, inspectionEnabled = true) {
 	const onInternalError = () => {
 		seen.reported += 1;
 	};
-	const handle = surface.url.startsWith(ORIGIN)
+	const handle = surface.admin
 		? createTenantAdminHandler({
 				sharing,
 				basePath: "/admin",
