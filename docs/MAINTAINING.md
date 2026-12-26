@@ -211,12 +211,12 @@ building, the Rust job cleans cached first-party crate artifacts with `cargo cle
 source and fixture edits always recompile without relying on timestamps, and trims
 `$CARGO_TARGET_DIR/{doc,package}` before saving the cache.
 
-The selection, the task graph, the CI Gate and the [release hold](#release-hold) have their own
-tests, which CI runs before it selects anything:
+The selection, the task graph, the CI Gate, the [release hold](#release-hold) and the Cedar evidence
+check have their own tests, which CI runs before it selects anything:
 
 ```bash
 node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs \
-  .github/ci/queue-hold.test.mjs
+  .github/ci/queue-hold.test.mjs .github/ci/cedar-evidence.test.mjs
 ```
 
 The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits for has exactly the result
@@ -231,6 +231,7 @@ The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits fo
 | `verify-workspaces-postgres`, `verify-workspaces` | `g6` and `g15` |
 | `authoring-operators` | `core` |
 | `decision-service-container`, `experiment-184`, `experiment-206`, `experiment-230`, `sdk-python`, `sdk-go`, `sdk-rust` | its own flag |
+| `cedar-evidence` | `cedar_evidence`, on a pull request or a merge group |
 | `runtimes` | `g15`, unless `experiments` is the only selected component |
 
 Otherwise the job must be skipped, so a selected job that did not run fails the gate, and so does an
