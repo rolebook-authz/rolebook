@@ -11,8 +11,11 @@ import {
 	retryBlock,
 	serializeIntentRecord,
 } from "../src/core/intents.js";
-import { createSharingMutationRunner } from "../src/core/mutations.js";
+import { createSharingMutationRunner, type RetryCommandStore } from "../src/core/mutations.js";
+import type { ProjectedCommand } from "../src/core/projection.js";
 import {
+	ALREADY,
+	deferred,
 	httpError,
 	mapStorage,
 	project,
@@ -322,7 +325,10 @@ describe("abandon applies only to the intent it was asked about", () => {
 	}
 
 	/** A runner with one unresolved intent, over an optimistic store whose next update can be raced. */
-	async function unresolvedIntent(laterAnswers: Error[] = []) {
+	async function unresolvedIntent(
+		laterAnswers: Parameters<typeof scriptedClient>[0] = [],
+		retryCommands?: RetryCommandStore,
+	) {
 		const values = new Map<string, string>();
 		let race: Interleaving = {};
 		const store: IntentStore = {
@@ -358,7 +364,13 @@ describe("abandon applies only to the intent it was asked about", () => {
 			now,
 			retryWindow: { serverRetentionMs: 86_400_000 },
 		});
-		const runner = createSharingMutationRunner({ client, registry, now });
+		const runner = createSharingMutationRunner({
+			client,
+			registry,
+			now,
+			acknowledgeDuplicateRisk: () => true,
+			...(retryCommands === undefined ? {} : { retryCommands }),
+		});
 		expect(await runner.submit(scope, grant)).toMatchObject({ status: "unknown" });
 		const [original] = await registry.list(scope, project);
 		if (original === undefined) throw new Error("expected an unresolved intent");
@@ -372,8 +384,8 @@ describe("abandon applies only to the intent it was asked about", () => {
 				race = next;
 				return runner.abandon(scope, project, original.intentId);
 			},
-			/** Submit the command again, holding the store's answer back once it is committed. */
-			async submitDelayed() {
+			/** Submit again, or run `call`, holding its first update's answer back once committed. */
+			async holdAnswer(call = () => runner.submit(scope, grant)) {
 				const observed = Promise.withResolvers<undefined>();
 				const held = Promise.withResolvers<undefined>();
 				race = {
@@ -382,7 +394,7 @@ describe("abandon applies only to the intent it was asked about", () => {
 						return held.promise;
 					},
 				};
-				const outcome = runner.submit(scope, grant);
+				const outcome = call();
 				await observed.promise;
 				return {
 					resume() {
@@ -509,10 +521,10 @@ describe("abandon applies only to the intent it was asked about", () => {
 		test(`a delayed submission that saw the original ${observed} leaves the replacement its command`, async () => {
 			const intent = await unresolvedIntent();
 			const { client, original, registry, runner, values } = intent;
-			let delayed: Awaited<ReturnType<typeof intent.submitDelayed>> | undefined;
+			let delayed: Awaited<ReturnType<typeof intent.holdAnswer>> | undefined;
 			if (observed === "pending") {
 				values.set(original.intentId, serializeIntentRecord({ ...original, status: "pending" }));
-				delayed = await intent.submitDelayed();
+				delayed = await intent.holdAnswer();
 			}
 			let replacementKey: string | undefined;
 			const outcome = await intent.abandonDuring({
@@ -521,7 +533,7 @@ describe("abandon applies only to the intent it was asked about", () => {
 						idempotencyKey: original.idempotencyKey,
 						status: "abandoned",
 					});
-					delayed ??= await intent.submitDelayed();
+					delayed ??= await intent.holdAnswer();
 					replacementKey = await intent.replaceFromPeer();
 					// This submission sees the replacement and is answered first.
 					expect(await runner.submit(scope, grant)).toMatchObject({
@@ -541,6 +553,97 @@ describe("abandon applies only to the intent it was asked about", () => {
 			});
 			expect(client.sent).toHaveLength(2);
 			expect(client.sent[1]).toMatchObject({ idempotencyKey: replacementKey });
+		});
+	}
+
+	/** An application retry store, with the entries it holds. */
+	function retryStore() {
+		const entries = new Map<string, ProjectedCommand>();
+		const store: RetryCommandStore = {
+			save: (id, command) => void entries.set(id, command),
+			load: (id) => structuredClone(entries.get(id)),
+			delete: (id) => void entries.delete(id),
+		};
+		return { entries, store };
+	}
+
+	for (const stored of [false, true]) {
+		const where = stored ? "in page and in the retry store" : "in page";
+
+		test(`a delayed release leaves the replacement its command ${where}`, async () => {
+			const { entries, store } = retryStore();
+			const intent = await unresolvedIntent([], stored ? store : undefined);
+			const { client, original, registry, runner } = intent;
+			const { intentId } = original;
+			expect(await runner.abandon(scope, project, intentId)).toMatchObject({
+				status: "abandoned",
+			});
+			const release = await intent.holdAnswer(() => runner.release(scope, project, intentId));
+			// The release is committed but not yet answered: a peer admits the command again.
+			const peer = await registry.begin({ scope, command: grant });
+			expect(peer.admitted).toBe(true);
+			expect(await runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+			expect(await release.resume()).toMatchObject({ status: "released" });
+			expect(entries.has(intentId)).toBe(stored);
+			expect(await runner.retry(scope, project, intentId)).toMatchObject({ status: "applied" });
+			expect(client.sent).toHaveLength(2);
+			expect(client.sent[1]).toMatchObject({ idempotencyKey: peer.record.idempotencyKey });
+		});
+	}
+
+	test("a delayed submission answered after abandon does not hold the abandoned key", async () => {
+		const intent = await unresolvedIntent();
+		const { client, original, registry, runner } = intent;
+		const { intentId } = original;
+		const replace = async (key: string) => {
+			const released = await registry.transition(intentId, key, () => null);
+			expect(released.changed).toBe(true);
+			const peer = await registry.begin({ scope, command: grant });
+			expect(peer.admitted).toBe(true);
+			return peer.record.idempotencyKey;
+		};
+		const delayed = await intent.holdAnswer();
+		expect(await runner.abandon(scope, project, intentId)).toMatchObject({ status: "abandoned" });
+		expect(await delayed.resume()).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+		// The replacement is submitted and abandoned here, so no key is left to hold the command for.
+		const second = await replace(original.idempotencyKey);
+		expect(await runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+		expect(await runner.abandon(scope, project, intentId)).toMatchObject({ status: "abandoned" });
+		await replace(second);
+		expect(await runner.retry(scope, project, intentId)).toMatchObject({
+			status: "blocked",
+			reason: "RETRY_COMMAND_UNAVAILABLE",
+		});
+		expect(client.sent).toHaveLength(1);
+	});
+
+	for (const resubmitted of [true, false]) {
+		const how = resubmitted ? "submitted again here" : "held only in the retry store";
+
+		test(`a late settlement leaves a replacement ${how} its command`, async () => {
+			const { entries, store } = retryStore();
+			const answer = deferred<typeof ALREADY>();
+			const intent = await unresolvedIntent([answer.promise], store);
+			const { client, original, registry, runner } = intent;
+			const { intentId } = original;
+			const late = runner.retry(scope, project, intentId);
+			while (client.sent.length < 2) await Bun.sleep(0);
+			// A peer settles the original and admits the command again before the answer arrives.
+			const settled = await registry.transition(intentId, original.idempotencyKey, () => null);
+			expect(settled.changed).toBe(true);
+			const peer = await registry.begin({ scope, command: grant });
+			expect(peer.admitted).toBe(true);
+			if (resubmitted) {
+				expect(await runner.submit(scope, grant)).toMatchObject({ reason: "IN_FLIGHT" });
+			}
+			answer.resolve(ALREADY);
+			expect(await late).toMatchObject({ status: "applied", code: "ALREADY_APPLIED" });
+			expect(entries.has(intentId)).toBe(true);
+			// Without the stored copy, only the command held in the page is left to send.
+			if (resubmitted) entries.clear();
+			expect(await runner.retry(scope, project, intentId)).toMatchObject({ status: "applied" });
+			expect(client.sent).toHaveLength(3);
+			expect(client.sent[2]).toMatchObject({ idempotencyKey: peer.record.idempotencyKey });
 		});
 	}
 
