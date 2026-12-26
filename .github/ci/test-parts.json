@@ -97,7 +97,27 @@
 		]
 	},
 	"@rolebook/sharing-postgres": {
-		"seconds": 1030
+		"seconds": 480,
+		"testArgs": ["--timeout", "30000"],
+		"parallel": true,
+		"apart": [
+			{
+				"seconds": 150,
+				"files": [
+					"tests/access-page-consistency.integration.test.ts",
+					"tests/baseline/expiry-control.test.ts",
+					"tests/baseline/flat.integration.test.ts",
+					"tests/baseline/ordered-principal.test.ts",
+					"tests/cross-driver-named-queries.integration.test.ts",
+					"tests/governance-review-findings.integration.test.ts",
+					"tests/group-graph-delegation-ceiling.integration.test.ts",
+					"tests/microsecond-parameters.integration.test.ts",
+					"tests/named-queries-acceptance.integration.test.ts",
+					"tests/policy.concurrency.contract.test.ts",
+					"tests/postgres.concurrency.contract.test.ts"
+				]
+			}
+		]
 	},
 	"@rolebook/teams": {
 		"seconds": 165

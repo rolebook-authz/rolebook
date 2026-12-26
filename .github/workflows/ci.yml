@@ -288,8 +288,27 @@ jobs:
         options: --tmpfs /var/lib/postgresql:rw,size=2g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
         ports:
         - 5432
+      # Sharing PostgreSQL runs four workers, each with a server of its own.
       postgres2:
-        image: ${{ matrix.shard == 1 && 'postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5' || '' }}
+        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        env:
+          POSTGRES_DB: rolebook
+          POSTGRES_USER: rolebook_bootstrap
+          POSTGRES_PASSWORD: rolebook-bootstrap
+        options: --tmpfs /var/lib/postgresql:rw,size=1g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
+        ports:
+        - 5432
+      postgres3:
+        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        env:
+          POSTGRES_DB: rolebook
+          POSTGRES_USER: rolebook_bootstrap
+          POSTGRES_PASSWORD: rolebook-bootstrap
+        options: --tmpfs /var/lib/postgresql:rw,size=1g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
+        ports:
+        - 5432
+      postgres4:
+        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
         env:
           POSTGRES_DB: rolebook
           POSTGRES_USER: rolebook_bootstrap
@@ -313,30 +332,28 @@ jobs:
       run: bun ci
     - name: Set isolated PostgreSQL URLs
       env:
-        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
-        POSTGRES_PORT_2: ${{ job.services.postgres2.ports['5432'] }}
+        POSTGRES_PORTS: ${{ job.services.postgres.ports['5432'] }} ${{ job.services.postgres2.ports['5432'] }} ${{ job.services.postgres3.ports['5432'] }} ${{ job.services.postgres4.ports['5432'] }}
       run: |
+        # One URL of a role for each server, separated by commas.
+        urls() { for port in $POSTGRES_PORTS; do printf ',postgresql://%s@127.0.0.1:%s/rolebook' "$1" "$port"; done | cut -c 2-; }
+        contract=$(urls rolebook_contract:rolebook-contract)
+        legacy=$(urls rolebook_legacy_writer:rolebook-legacy-contract)
+        reader=$(urls rolebook_query_reader:rolebook-query-reader)
+        setup=$(urls rolebook_fixture_setup:rolebook-fixture-setup)
         {
-          echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
-          echo "ROLEBOOK_QUERY_READER_URL=postgresql://rolebook_query_reader:rolebook-query-reader@127.0.0.1:${POSTGRES_PORT}/rolebook"
-          echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URL=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
-          echo "ROLEBOOK_POSTGRES_SETUP_URL=postgresql://rolebook_fixture_setup:rolebook-fixture-setup@127.0.0.1:${POSTGRES_PORT}/rolebook"
-          if [ -n "$POSTGRES_PORT_2" ]; then
-            echo "ROLEBOOK_POSTGRES_TEST_URLS=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
-            echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URLS=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
-            echo "ROLEBOOK_POSTGRES_TEST_PARALLEL=2"
-          fi
+          echo "ROLEBOOK_POSTGRES_TEST_URL=${contract%%,*}"
+          echo "ROLEBOOK_QUERY_READER_URL=${reader%%,*}"
+          echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URL=${legacy%%,*}"
+          echo "ROLEBOOK_POSTGRES_SETUP_URL=${setup%%,*}"
+          echo "ROLEBOOK_POSTGRES_TEST_URLS=${contract}"
+          echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URLS=${legacy}"
+          echo "ROLEBOOK_POSTGRES_TEST_PARALLEL=4"
         } >> "$GITHUB_ENV"
     - name: Provision restricted PostgreSQL contract roles
       env:
-        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
-        POSTGRES_PORT_2: ${{ job.services.postgres2.ports['5432'] }}
-      run: |
-        if [ -n "$POSTGRES_PORT_2" ]; then
-          sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT" "$POSTGRES_PORT_2"
-        else
-          sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT"
-        fi
+        POSTGRES_PORTS: ${{ job.services.postgres.ports['5432'] }} ${{ job.services.postgres2.ports['5432'] }} ${{ job.services.postgres3.ports['5432'] }} ${{ job.services.postgres4.ports['5432'] }}
+      # Each port is an argument of its own.
+      run: sh .github/scripts/provision-postgres.sh $POSTGRES_PORTS
     - name: Verify PostgreSQL workspaces
       env:
         JOB_INDEX: ${{ strategy.job-index }}

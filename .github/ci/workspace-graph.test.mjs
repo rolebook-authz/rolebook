@@ -471,7 +471,6 @@ test("committed CI workflow shards partition every discovered non-root workspace
 	const sharingShard = nonPgShards.findIndex((shard) => shard.includes("@rolebook/sharing"));
 	const sqliteShard = nonPgShards.findIndex((shard) => shard.includes("@rolebook/sharing-sqlite"));
 	assert.notEqual(sharingShard, sqliteShard, "sharing and sharing-sqlite run in parallel shards");
-	assert.deepEqual(pgShards[0], ["@rolebook/sharing-postgres"]);
 	assert.match(
 		workflowJob(workflowText, "verify-core"),
 		/timeout-minutes: .*'packages\/better-auth'\) && 90 \|\| 45/,
