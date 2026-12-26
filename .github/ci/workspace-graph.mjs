@@ -323,6 +323,7 @@ export function shardPackages(items, index, total) {
  * @returns {Promise<{results: {id: string, status: string, durationMs: number}[], failures: string[]}>}
  */
 export async function runBuilds(tasks, limit, execute) {
+	const max = Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 1;
 	const results = [];
 	const waiting = new Set(tasks);
 	const finished = new Set();
@@ -345,7 +346,7 @@ export async function runBuilds(tasks, limit, execute) {
 	};
 	while (true) {
 		for (const task of waiting) {
-			if (failed.size > 0 || running.size >= limit) break;
+			if (failed.size > 0 || running.size >= max) break;
 			if (!task.dependsOn.every((id) => finished.has(id))) continue;
 			// Start nothing else before a fresh task that is ready, or it could wait until the end.
 			if (task.task === "fresh" && running.size > 0) break;

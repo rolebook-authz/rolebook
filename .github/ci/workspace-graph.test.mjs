@@ -939,12 +939,41 @@ test("builds overlap up to the limit, after the builds they depend on", async ()
 	assert.deepEqual(results.map(({ id }) => id).sort(), buildTasks.map(({ id }) => id).sort());
 });
 
+const independent = ["a:build", "b:build", "c:build"].map((id) => ({
+	id,
+	task: "build",
+	dependsOn: [],
+}));
+
+for (const [limit, expected] of [
+	[0, 1],
+	[-1, 1],
+	[Number.NaN, 1],
+	[Number.POSITIVE_INFINITY, 1],
+	[0.5, 1],
+	[2.9, 2],
+]) {
+	test(`build limit ${limit} allows ${expected} concurrent builds`, async () => {
+		let running = 0;
+		let peak = 0;
+		const completed = [];
+		const { failures } = await runBuilds(independent, limit, async ({ id }) => {
+			running++;
+			peak = Math.max(peak, running);
+			await Promise.resolve();
+			running--;
+			completed.push(id);
+		});
+		assert.deepEqual(failures, []);
+		assert.deepEqual(
+			completed.sort(),
+			independent.map(({ id }) => id),
+		);
+		assert.equal(peak, expected);
+	});
+}
+
 test("a failed build waits for the running builds and starts no more", async () => {
-	const independent = ["a:build", "b:build", "c:build"].map((id) => ({
-		id,
-		task: "build",
-		dependsOn: [],
-	}));
 	const ended = [];
 	const { results, failures } = await runBuilds(independent, 2, async (task) => {
 		if (task.id === "a:build") throw new Error("a does not compile");
