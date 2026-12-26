@@ -29,8 +29,9 @@ merged before the first dispatch. The implementation and its tests live with the
    Both execute on GitHub-hosted `ubuntu-24.04` runners by default (or `vars.CI_RUNNER` if configured).
 
 If only the publish job fails, **Re-run failed jobs** publishes the assets that the package job
-already uploaded, so the artifact keeps the attempt number of the package job. **Re-run all jobs**
-builds and uploads them again under the new attempt number. The artifact is kept for 14 days.
+already uploaded, so the artifact keeps the attempt number of the package job. If the failed publish
+left a draft release, first delete that draft as described below. **Re-run all jobs** builds and
+uploads the assets again under the new attempt number. The artifact is kept for 14 days.
 
 The release is `sdk/v0.1.0`, with additional source tags `sdks/python/v0.1.0`, `sdks/go/v0.1.0` and
 `sdks/rust/v0.1.0`, all pointing to the same commit. Substitute the chosen version throughout.

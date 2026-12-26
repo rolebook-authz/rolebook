@@ -109,17 +109,23 @@ async function spawn(
 
 const TAR_DIAGNOSTIC_LIMIT = 2_000;
 
+type RunTar = (
+	args: readonly string[],
+	cwd: string,
+) => Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }>;
+
 /**
  * Runs `tar` on a packed archive and returns its stdout. A failed `tar` can still print a valid
  * manifest or a plausible listing, or leave part of a directory, so any nonzero exit throws.
  */
 async function readArchive(
+	runTar: RunTar,
 	name: string,
 	operation: "manifest read" | "extraction" | "file listing",
 	args: readonly string[],
 	cwd: string,
 ): Promise<string> {
-	const result = await spawn("tar", args, cwd);
+	const result = await runTar(args, cwd);
 	if (result.exitCode !== 0) {
 		const stderr = result.stderr.trim() || "no diagnostic on stderr";
 		const diagnostic =
@@ -782,6 +788,10 @@ export async function verifyPackageConsumers(options: {
 	readonly toolsRoot?: string;
 	readonly keep?: boolean;
 	readonly resultPath?: string;
+	/** Test hook: the parent of the work directory. Defaults to the system temporary directory. */
+	readonly tempParent?: string;
+	/** Test hook: runs `tar` for the archive reads. Defaults to the real command. */
+	readonly runTar?: RunTar;
 }): Promise<PackageConsumerResult> {
 	const root = resolve(options.root);
 	const toolsRoot = options.toolsRoot ?? resolve(scriptDirectory, "../..");
@@ -790,7 +800,10 @@ export async function verifyPackageConsumers(options: {
 	const failures: string[] = [];
 	const exitCodes: Record<string, number> = {};
 	const packed: { name: string; version: string; sha256: string; tarball: string }[] = [];
-	const directory = mkdtempSync(join(tmpdir(), "rolebook-package-consumers-"));
+	const runTar = options.runTar ?? ((args, cwd) => spawn("tar", args, cwd));
+	const directory = mkdtempSync(
+		join(options.tempParent ?? tmpdir(), "rolebook-package-consumers-"),
+	);
 	let skipped = false;
 	try {
 		const npmVersion = await toolVersion("npm", ["--version"]);
@@ -885,6 +898,7 @@ export async function verifyPackageConsumers(options: {
 			const tarball = candidate && pkg === core ? stageCorePeer(archive, candidate) : archive;
 			const packedManifest = JSON.parse(
 				await readArchive(
+					runTar,
 					pkg.name,
 					"manifest read",
 					["-xOf", tarball, "package/package.json"],
@@ -895,11 +909,13 @@ export async function verifyPackageConsumers(options: {
 			failures.push(...unscopedCoreManifestFailures(packedManifest));
 			const unpacked = join(directory, "unpacked", pkg.directory);
 			mkdirSync(unpacked, { recursive: true });
-			await readArchive(pkg.name, "extraction", ["-xzf", tarball, "-C", unpacked], root);
+			await readArchive(runTar, pkg.name, "extraction", ["-xzf", tarball, "-C", unpacked], root);
 			failures.push(
 				...unscopedCoreSourceFailures(pkg.name, packedFiles(join(unpacked, "package"))),
 			);
-			const archiveFiles = (await readArchive(pkg.name, "file listing", ["-tzf", tarball], root))
+			const archiveFiles = (
+				await readArchive(runTar, pkg.name, "file listing", ["-tzf", tarball], root)
+			)
 				.split("\n")
 				.map((line) => line.replace(/^package\//, ""))
 				.filter(Boolean);

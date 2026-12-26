@@ -92,9 +92,11 @@ function actionIndex(job: Job, action: string): number {
 
 /** The package job on one attempt: the name it uploads, and the outputs later attempts keep. */
 function runPackage(attempt: number): { uploaded: string; outputs: Outputs } {
-	const upload = packageJob.steps[actionIndex(packageJob, "actions/upload-artifact")];
+	const uploadIndex = actionIndex(packageJob, "actions/upload-artifact");
+	const upload = packageJob.steps[uploadIndex];
 	const steps: Record<string, { outputs: Outputs }> = {};
-	for (const step of packageJob.steps) {
+	// The upload can only read outputs of the steps before it.
+	for (const step of packageJob.steps.slice(0, uploadIndex)) {
 		// The identity step needs a checkout, and no artifact name may depend on it.
 		if (!step.id || step.id === "identity") continue;
 		const result = runScript(step, attempt, runnerContexts(attempt));
