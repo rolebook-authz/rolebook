@@ -68,6 +68,7 @@ const directories: Record<string, string> = {
 	"@rolebook/query-postgres": "packages/query-postgres",
 	"@rolebook/migrate": "packages/migrate",
 	"@rolebook/guardrails": "packages/guardrails",
+	"@rolebook/ai": "packages/ai",
 	"@rolebook/scalars-p1": "packages/scalars-p1",
 	"@rolebook/decision-service": "packages/decision-service",
 	"@rolebook/offline": "packages/offline",
@@ -98,6 +99,7 @@ const requiredPeers: Record<string, readonly string[]> = {
 	"@rolebook/sharing-testkit": ["@rolebook/core", "@rolebook/sharing"],
 	"@rolebook/migrate": ["@rolebook/core"],
 	"@rolebook/guardrails": ["@rolebook/core"],
+	"@rolebook/ai": ["@rolebook/core", "@rolebook/guardrails", "@rolebook/sharing"],
 	"@rolebook/query-testkit": ["@rolebook/core"],
 	"@rolebook/query-postgres": ["@rolebook/core"],
 	"@rolebook/decision-service": ["@rolebook/core", "@rolebook/scalars-p1"],
@@ -167,6 +169,7 @@ const buildOrder = [
 	"@rolebook/server",
 	"@rolebook/client",
 	"@rolebook/guardrails",
+	"@rolebook/ai",
 	"@rolebook/sharing-sqlite",
 	"@rolebook/sharing-postgres",
 	"@rolebook/cli",
@@ -591,6 +594,10 @@ export async function verifyRuntimes(options: {
 		if (selected.has("@rolebook/guardrails")) {
 			runScenario(options.nodeBin, consumer, join(localFixtures, "guardrails.mjs"));
 			report.scenarios.push({ name: "guardrails", status: "passed" });
+		}
+		if (selected.has("@rolebook/ai")) {
+			runScenario(options.nodeBin, consumer, join(localFixtures, "ai.mjs"));
+			report.scenarios.push({ name: "ai", status: "passed" });
 		}
 		// `@rolebook/console-protocol/testing` needs `bun:test` and `Bun.serve`; it is Bun-only test
 		// tooling and is not executed on Node.

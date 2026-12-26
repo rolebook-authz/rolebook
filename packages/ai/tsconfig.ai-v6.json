@@ -1,0 +1,15 @@
+{
+	"extends": "./tsconfig.json",
+	"compilerOptions": {
+		"noEmit": true,
+		"rootDir": "../..",
+		"types": ["bun-types", "node"],
+		"paths": {
+			"@rolebook/core": ["../../dist/index"],
+			"@ai-sdk/mcp": ["./node_modules/@ai-sdk/mcp-v1"],
+			"ai": ["./node_modules/ai-v6"]
+		}
+	},
+	"include": ["src/**/*.ts", "tests/ai-sdk-types.ts"],
+	"exclude": ["dist"]
+}
