@@ -420,7 +420,8 @@ interface ApplicableRule {
  * group principals and whose scope covers the resource. Assignments to the subject itself are
  * collected first, so a rule both the subject and a group contribute is attributed to the subject.
  * Deny precedence does not depend on this order: every applicable deny is evaluated before any
- * allow, whichever principal contributed it.
+ * allow, whichever principal contributed it. A role's closure is walked once per check, for the
+ * first assignment that applies: walking it again could only repeat rules already collected.
  */
 function collectApplicableRules(
 	compiled: CompiledPolicy,
@@ -430,13 +431,24 @@ function collectApplicableRules(
 	const applicable: ApplicableRule[] = [];
 	const seenRules = new Set<string>();
 	const principals = input.principals ?? [];
+	// Most checks apply one role, so the set exists only once a second distinct role applies.
+	let firstRole: string | undefined;
+	let expandedRoles: Set<string> | undefined;
 	const collect = (assignment: RoleAssignment, via: ResourceRef | undefined) => {
 		const applies =
 			sameRef(assignment.scope.resource, resource.ref) ||
 			(assignment.scope.appliesTo === "descendants" &&
 				resource.ancestors.some((ancestor) => sameRef(ancestor, assignment.scope.resource)));
 		if (!applies) return;
-		for (const rule of compiled.roles.get(assignment.role) ?? []) {
+		// Mark a role only here: an assignment that does not apply must not suppress a later one.
+		const { role } = assignment;
+		if (firstRole === undefined) firstRole = role;
+		else {
+			if (role === firstRole || expandedRoles?.has(role)) return;
+			expandedRoles ??= new Set<string>([firstRole]);
+			expandedRoles.add(role);
+		}
+		for (const rule of compiled.roles.get(role) ?? []) {
 			if (seenRules.has(rule.id)) continue;
 			seenRules.add(rule.id);
 			applicable.push({ rule, via });
