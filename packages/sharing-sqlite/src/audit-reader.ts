@@ -3,6 +3,7 @@
  * type's audit table across resources and incarnations, for a first-party caller that authorizes
  * the read itself. Sharing checks the request before the scan and every row after it.
  */
+import { types } from "node:util";
 import * as sharingRuntime from "@rolebook/sharing/internal/transaction-runtime";
 import type { AuditRowScan, StoredAuditRow } from "@rolebook/sharing/internal/transaction-runtime";
 import type { SqlRow, SqlValue } from "./sql.js";
@@ -207,7 +208,19 @@ LIMIT ?`;
 	});
 	const outcome = await settled(reading);
 	if (!outcome) throw refusal(undefined);
-	return outcome.value;
+	const rows = outcome.value;
+	// Returning from an async function reads `then` again, outside `settled`. An executor's own object,
+	// proxy or array with a `then` could throw or settle anew there, so only a plain array is returned.
+	// Sharing checks its rows. None of these checks runs the executor's code; a revoked proxy would make
+	// `Array.isArray` throw, so proxies are refused first.
+	if (
+		types.isProxy(rows) ||
+		!Array.isArray(rows) ||
+		Object.getPrototypeOf(rows) !== Array.prototype ||
+		Object.hasOwn(rows, "then")
+	)
+		throw refusal(undefined);
+	return rows;
 }
 
 /**

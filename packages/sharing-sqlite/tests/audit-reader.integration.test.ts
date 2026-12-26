@@ -708,6 +708,52 @@ SELECT 'event_' || i, 'tenant_' || (i % 2), 'project_' || (i / 2 % 4), 'user', '
 			expect(await auditOutcome(answer)).toBe(1);
 	});
 
+	test("a transaction answer whose `then` changes is refused, and `then` is read once", async () => {
+		const row = { ...contractRow, occurredAt };
+		/** A `then` that is absent when it is read first, and throws when it is read again. */
+		const changingThen = () => {
+			let reads = 0;
+			const get = () => {
+				reads += 1;
+				if (reads > 1) throw new Error("sentinel");
+				return undefined;
+			};
+			return { get, reads: () => reads };
+		};
+		const withThen = <T extends object>(target: T, get: () => unknown): T =>
+			// oxlint-disable-next-line unicorn/no-thenable -- reading it is what the test counts.
+			Object.defineProperty(target, "then", { get });
+		const answers: readonly (readonly [string, (get: () => unknown) => unknown])[] = [
+			["a plain object", (get) => withThen({}, get)],
+			["an array with its own `then`", (get) => withThen([row], get)],
+			[
+				"an array with another prototype",
+				(get) => Object.setPrototypeOf([row], withThen(Object.create(Array.prototype), get)),
+			],
+			[
+				"an array proxy",
+				(get) =>
+					new Proxy([row], {
+						get: (target, key, receiver) =>
+							key === "then" ? get() : Reflect.get(target, key, receiver),
+					}),
+			],
+		];
+		const page = { rows: [auditRow()], rowCount: 1 };
+		expect(await auditOutcome(page, { transaction: [row] })).toBe(1);
+		const outcomes: { name: string; caught: unknown; reads: number }[] = [];
+		for (const [name, answer] of answers) {
+			const then = changingThen();
+			const caught = await auditOutcome(page, { transaction: answer(then.get) });
+			outcomes.push({ name, caught, reads: then.reads() });
+		}
+		const message = "Error: The Sharing audit reader requires a UTF-8 SQLite database";
+		expect(outcomes.map(({ name, caught, reads }) => [name, String(caught), reads])).toEqual(
+			answers.map(([name]) => [name, message, 1]),
+		);
+		for (const { caught } of outcomes) expectRefusal(caught, false);
+	});
+
 	test("a thenable that settles twice or throws gives its first settlement", async () => {
 		const page = { rows: [auditRow()], rowCount: 1 };
 		const encodings = unrulyThenables({ rows: [{ encoding: "UTF-8" }], rowCount: 1 });
