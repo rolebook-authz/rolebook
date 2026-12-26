@@ -2,8 +2,12 @@
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
-/** Counts `*.test.ts` files under `<root>/<directory>/tests` (minimum weight 1) for LPT sharding. */
-export function workspaceTestWeight(root, directory) {
+/**
+ * The shard weight of a workspace: its measured seconds, or else its number of `*.test.ts` files
+ * under `<root>/<directory>/tests` (minimum 1), which take about a second each at most.
+ */
+export function workspaceTestWeight(root, directory, seconds) {
+	if (seconds !== undefined) return seconds;
 	const testsDir = join(root, directory, "tests");
 	if (!existsSync(testsDir)) return 1;
 	let count = 0;
@@ -11,6 +15,64 @@ export function workspaceTestWeight(root, directory) {
 		if (String(entry).endsWith(".test.ts")) count += 1;
 	}
 	return Math.max(1, count);
+}
+
+/**
+ * Test files that run apart from their package's coverage run, one entry per shard item.
+ *
+ * `table` is `.github/ci/test-parts.json`. A package lists the files that leave its coverage run in
+ * `apart`. Every source file has exactly one run in which it must meet the package's threshold: the
+ * part that `owns` it, or else the coverage run. That is stricter than the whole suite, because Bun
+ * applies a threshold to each source file. Bun reports only the files a run loads, so each such
+ * package has a `tests/sources-loaded.test.ts` that loads all of them.
+ * A part `withRest` also runs the files that are in no part, for sources that need both.
+ */
+export function testParts(table) {
+	const parts = [];
+	for (const [name, { apart = [] }] of Object.entries(table)) {
+		const seen = new Set();
+		const owned = new Set();
+		for (const [index, { files, seconds, owns = [], withRest = false }] of apart.entries()) {
+			if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0)
+				throw new Error(`${name} test part seconds must be a positive finite number.`);
+			if (!Array.isArray(files) || files.length === 0)
+				throw new Error(`${name} has a test part without files.`);
+			for (const file of files) {
+				if (!/^[\w./-]+\.test\.tsx?$/.test(file))
+					throw new Error(`${name} test part names ${file}, which is not a plain test file path.`);
+				if (seen.has(file)) throw new Error(`${name} lists ${file} in two test parts.`);
+				seen.add(file);
+			}
+			for (const file of owns) {
+				if (!/^src\/[\w./-]+\.tsx?$/.test(file))
+					throw new Error(`${name} test part owns ${file}, which is not a plain source path.`);
+				if (owned.has(file)) throw new Error(`${name} has two test parts that own ${file}.`);
+				owned.add(file);
+			}
+			if (withRest && owns.length === 0)
+				throw new Error(`${name} repeats the other tests in a part that owns no source file.`);
+			parts.push({
+				id: `${name}:tests-${index + 1}`,
+				package: name,
+				files,
+				owns,
+				withRest,
+				weight: seconds,
+			});
+		}
+	}
+	return parts;
+}
+
+/**
+ * The glob of a package's files that run in its test parts, except those in `own`, for
+ * `--path-ignore-patterns`.
+ */
+export function apartPattern(table, name, own = []) {
+	const files = (table[name]?.apart ?? [])
+		.flatMap((part) => part.files)
+		.filter((file) => !own.includes(file));
+	return files.length > 1 ? `{${files.join(",")}}` : (files[0] ?? "");
 }
 
 /** Every dependency a manifest declares, of any kind, by package name. */
@@ -247,4 +309,58 @@ export function shardPackages(items, index, total) {
 		loads[best] += Math.max(1, item.weight ?? 1);
 	}
 	return buckets[index - 1].sort();
+}
+
+/**
+ * Runs build and fresh tasks as soon as the tasks they depend on have finished, at most `limit` at a
+ * time. A fresh task may reinstall node_modules, so it runs alone. After a failure no task starts,
+ * and once the running tasks have ended every failure message is returned, in the order of `tasks`.
+ *
+ * @template {{id: string, task: string, dependsOn: string[]}} T
+ * @param {readonly T[]} tasks
+ * @param {number} limit
+ * @param {(task: T) => Promise<void>} execute
+ * @returns {Promise<{results: {id: string, status: string, durationMs: number}[], failures: string[]}>}
+ */
+export async function runBuilds(tasks, limit, execute) {
+	const max = Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 1;
+	const results = [];
+	const waiting = new Set(tasks);
+	const finished = new Set();
+	const running = new Map();
+	const failed = new Map();
+	const start = async (task) => {
+		// Let the caller record the task as running first, even if `execute` throws synchronously.
+		await Promise.resolve();
+		const started = performance.now();
+		let status = "ok";
+		try {
+			await execute(task);
+			finished.add(task.id);
+		} catch (error) {
+			status = "failed";
+			failed.set(task.id, error instanceof Error ? error.message : String(error));
+		}
+		results.push({ id: task.id, status, durationMs: Math.round(performance.now() - started) });
+		running.delete(task.id);
+	};
+	while (true) {
+		for (const task of waiting) {
+			if (failed.size > 0 || running.size >= max) break;
+			if (!task.dependsOn.every((id) => finished.has(id))) continue;
+			// Start nothing else before a fresh task that is ready, or it could wait until the end.
+			if (task.task === "fresh" && running.size > 0) break;
+			waiting.delete(task);
+			running.set(task.id, start(task));
+			if (task.task === "fresh") break;
+		}
+		if (running.size === 0) break;
+		await Promise.race(running.values());
+	}
+	if (failed.size === 0 && waiting.size > 0)
+		throw new Error(
+			`Builds wait for tasks that never run: ${[...waiting].map((task) => task.id)}.`,
+		);
+	const failures = tasks.filter(({ id }) => failed.has(id)).map(({ id }) => failed.get(id));
+	return { results, failures };
 }
