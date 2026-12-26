@@ -21,7 +21,8 @@
 		"postgres": "3.4.9"
 	},
 	"externalPeerVariants": {
-		"hono": ["4.12.34", "5.0.3"]
+		"hono": ["4.12.34", "5.0.3"],
+		"drizzle-orm": ["1.0.0-rc.6"]
 	},
 	"exports": {
 		"@rolebook/core": {

@@ -27,7 +27,6 @@ import { getAuthTables } from "better-auth/db";
 import { organization } from "better-auth/plugins";
 import { entityKind } from "drizzle-orm";
 import { drizzle as drizzleSqlite } from "drizzle-orm/bun-sqlite";
-import { Cache } from "drizzle-orm/cache/core";
 import { drizzle as drizzleMysqlProxy } from "drizzle-orm/mysql-proxy";
 import { drizzle as drizzleNodePg, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import {
@@ -36,7 +35,6 @@ import {
 	customType,
 	getTableConfig,
 	index,
-	PgDatabase,
 	PgDialect,
 	PgSession,
 	pgEnum,
@@ -96,6 +94,7 @@ import {
 	setActive,
 	signUp,
 } from "./harness.js";
+import { cased, DRIZZLE_1, databaseOver, querySchema, TO_DRIVER } from "./orm/drizzle-release.js";
 import {
 	pgSchema,
 	RENAMED_MODELS,
@@ -184,21 +183,24 @@ function identity(overrides: Partial<Identity> = {}): Identity {
 	};
 }
 
-/** A Drizzle query cache that caches every query (`strategy: "all"`) in memory. */
-class MemoryCache extends Cache {
-	readonly entries = new Map<string, unknown>();
-	override strategy(): "all" {
-		return "all";
-	}
-	override async get(key: string) {
-		return this.entries.get(key) as never;
-	}
-	override async put(key: string, response: unknown) {
-		this.entries.set(key, response);
-	}
-	override async onMutate() {
-		this.entries.clear();
-	}
+/** A Drizzle query cache that caches every query (`strategy: "all"`) in memory (0.45 only). */
+async function memoryCache() {
+	const { Cache } = await import("drizzle-orm/cache/core");
+	return new (class MemoryCache extends Cache {
+		readonly entries = new Map<string, unknown>();
+		override strategy(): "all" {
+			return "all";
+		}
+		override async get(key: string) {
+			return this.entries.get(key) as never;
+		}
+		override async put(key: string, response: unknown) {
+			this.entries.set(key, response);
+		}
+		override async onMutate() {
+			this.entries.clear();
+		}
+	})();
 }
 
 /** A Drizzle PostgreSQL session of a driver other than node-postgres (nothing here queries it). */
@@ -214,7 +216,10 @@ class OtherDriverSession extends PgSession {
 
 describe("Drizzle binding and kit: refusals before any I/O", () => {
 	test("a SQLite or MySQL Drizzle database, SQLite tables, a replica router or a non-database is ADAPTER_UNSUPPORTED", async () => {
-		const sqlite = drizzleSqlite({ client: new Database(":memory:"), schema: sqliteSchema });
+		const sqlite = drizzleSqlite({
+			client: new Database(":memory:"),
+			...querySchema(sqliteSchema),
+		});
 		const code = async (options: CreateDrizzlePostgresAuthBindingOptions) =>
 			(await refusal(() => createDrizzlePostgresAuthBinding(options))).code;
 		expect(await code({ db: sqlite, schema: sqliteSchema })).toBe("ADAPTER_UNSUPPORTED");
@@ -239,18 +244,22 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		expect(error.message).toContain("interactive transactions");
 	});
 
-	test("a Drizzle database with a query cache is ADAPTER_UNSUPPORTED: Better Auth's session reads must reach the database", async () => {
-		const cached = offlineDb({ cache: new MemoryCache() });
-		const error = await refusal(() =>
-			createDrizzlePostgresAuthBinding({ db: cached, schema: pgSchema }),
-		);
-		expect(error.code).toBe("ADAPTER_UNSUPPORTED");
-		expect(error.message).toContain("cache");
-		// The default (no `cache`) is accepted.
-		expect(() =>
-			createDrizzlePostgresAuthBinding({ db: offlineDb(), schema: pgSchema }),
-		).not.toThrow();
-	});
+	// drizzle-orm 1.0.0-rc.6 has no query cache; `drizzle1-cell/refusals.test.ts` covers its markers.
+	test.skipIf(DRIZZLE_1)(
+		"a Drizzle database with a query cache is ADAPTER_UNSUPPORTED: Better Auth's session reads must reach the database",
+		async () => {
+			const cached = offlineDb({ cache: await memoryCache() });
+			const error = await refusal(() =>
+				createDrizzlePostgresAuthBinding({ db: cached, schema: pgSchema }),
+			);
+			expect(error.code).toBe("ADAPTER_UNSUPPORTED");
+			expect(error.message).toContain("cache");
+			// The default (no `cache`) is accepted.
+			expect(() =>
+				createDrizzlePostgresAuthBinding({ db: offlineDb(), schema: pgSchema }),
+			).not.toThrow();
+		},
+	);
 
 	test("node-postgres over a single pg.Client, or another PostgreSQL driver, is ADAPTER_UNSUPPORTED", async () => {
 		// Drizzle runs transaction() on a lone client's own connection: another request's write would
@@ -262,7 +271,7 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		expect(single.code).toBe("ADAPTER_UNSUPPORTED");
 		expect(single.message).toContain("single pg.Client");
 		const dialect = new PgDialect();
-		const other = new PgDatabase(dialect, new OtherDriverSession(dialect) as never, undefined);
+		const other = databaseOver(dialect, new OtherDriverSession(dialect));
 		const driver = await refusal(() =>
 			createDrizzlePostgresAuthBinding({ db: other, schema: pgSchema }),
 		);
@@ -329,7 +338,7 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		).not.toThrow();
 		// A drizzle-orm release that keeps the mappers elsewhere must be refused, not waved through.
 		const opaque = member(text("organizationId"), plain("role") as never);
-		delete (opaque.role as unknown as { mapTo?: unknown }).mapTo;
+		delete (opaque.role as unknown as Record<string, unknown>)[TO_DRIVER];
 		const unknown = await refusal(() =>
 			createDrizzlePostgresAuthBinding({
 				db: offlineDb(),
@@ -349,7 +358,7 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		});
 		const error = await refusal(() =>
 			createDrizzlePostgresAuthBinding({
-				db: offlineDb({ schema: { ...pgSchema, member: decoy } }),
+				db: offlineDb(querySchema({ ...pgSchema, member: decoy })),
 				schema: pgSchema,
 			}),
 		);
@@ -359,14 +368,14 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		const plural = { ...pgSchema, users: pgSchema.user, members: pgSchema.member };
 		const singular = await refusal(() =>
 			createDrizzlePostgresAuthBinding({
-				db: offlineDb({ schema: { ...plural, member: decoy } }),
+				db: offlineDb(querySchema({ ...plural, member: decoy })),
 				schema: plural,
 				usePlural: true,
 			}),
 		);
 		expect(singular.code).toBe("IDENTITY_SCHEMA_MISMATCH");
 		// The same schema, or none, is accepted.
-		for (const db of [offlineDb({ schema: pgSchema }), offlineDb()])
+		for (const db of [offlineDb(querySchema(pgSchema)), offlineDb()])
 			expect(() => createDrizzlePostgresAuthBinding({ db, schema: pgSchema })).not.toThrow();
 	});
 
@@ -494,56 +503,66 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		expect(Object.isFrozen(adapterSchema)).toBe(true);
 	});
 
-	test("column names follow the database's Drizzle casing: snake_case maps a key-named emailVerified to email_verified", () => {
-		const keyNamed = {
+	test("column names follow the Drizzle casing of the database (0.45) or table (1.0): snake_case maps a key-named emailVerified to email_verified", () => {
+		const snakeCase = cased("snake_case");
+		const camelCase = cased("camelCase");
+		const keyNamed = (table: typeof pgTable) => ({
 			...pgSchema,
-			user: pgTable("user", {
+			user: table("user", {
 				id: text().primaryKey(),
 				name: text().notNull(),
 				email: text().notNull(),
 				emailVerified: boolean().notNull(),
 			}),
-		};
+		});
 		const snake = drizzleBindingInternals(
 			createDrizzlePostgresAuthBinding({
-				db: offlineDb({ casing: "snake_case" }),
-				schema: keyNamed,
+				db: offlineDb(snakeCase.config),
+				schema: keyNamed(snakeCase.table),
 			}),
 		);
 		expect(snake?.tables.userEmailVerified).toBe("email_verified");
 		// Without casing the key is the name; an explicit name is never recased.
 		const plain = drizzleBindingInternals(
-			createDrizzlePostgresAuthBinding({ db: offlineDb(), schema: keyNamed }),
+			createDrizzlePostgresAuthBinding({ db: offlineDb(), schema: keyNamed(pgTable) }),
 		);
 		expect(plain?.tables.userEmailVerified).toBe("emailVerified");
 		const explicit = drizzleBindingInternals(
 			createDrizzlePostgresAuthBinding({
-				db: offlineDb({ casing: "snake_case" }),
-				schema: pgSchema,
+				db: offlineDb(snakeCase.config),
+				schema: {
+					...pgSchema,
+					user: snakeCase.table("user", {
+						id: text("id").primaryKey(),
+						name: text("name").notNull(),
+						email: text("email").notNull(),
+						emailVerified: boolean("emailVerified").notNull(),
+					}),
+				},
 			}),
 		);
 		expect(explicit?.tables.userEmailVerified).toBe("emailVerified");
 		// camelCase: a snake_case key (renamed for Better Auth) is sent as emailVerified.
-		const snakeKeyed = {
+		const snakeKeyed = (table: typeof pgTable) => ({
 			...pgSchema,
-			user: pgTable("user", {
+			user: table("user", {
 				id: text().primaryKey(),
 				name: text().notNull(),
 				email: text().notNull(),
 				email_verified: boolean().notNull(),
 			}),
-		};
+		});
 		const models = { user: { fields: { emailVerified: "email_verified" } } } as const;
 		const camel = drizzleBindingInternals(
 			createDrizzlePostgresAuthBinding({
-				db: offlineDb({ casing: "camelCase" }),
-				schema: snakeKeyed,
+				db: offlineDb(camelCase.config),
+				schema: snakeKeyed(camelCase.table),
 				models,
 			}),
 		);
 		expect(camel?.tables.userEmailVerified).toBe("emailVerified");
 		const uncased = drizzleBindingInternals(
-			createDrizzlePostgresAuthBinding({ db: offlineDb(), schema: snakeKeyed, models }),
+			createDrizzlePostgresAuthBinding({ db: offlineDb(), schema: snakeKeyed(pgTable), models }),
 		);
 		expect(uncased?.tables.userEmailVerified).toBe("email_verified");
 	});
@@ -871,7 +890,7 @@ async function withSchema<T>(
 		const pool = connect(8);
 		const dbPool = connect(6);
 		const drizzleSchema = renamed ? renamedPgSchema : pgSchema;
-		const db = drizzleNodePg({ client: dbPool, schema: drizzleSchema });
+		const db = drizzleNodePg({ client: dbPool, ...querySchema(drizzleSchema) });
 		const ctx: Ctx = {
 			schema,
 			prefix,
@@ -1071,7 +1090,7 @@ describe.skipIf(!WITH_PG)("Drizzle on PostgreSQL: startup proofs", () => {
 				try {
 					// Better Auth's tables exist in the other database too, so only the proof can tell.
 					await migrateBetterAuth(other.pool);
-					const db = drizzleNodePg({ client: other.pool, schema: pgSchema });
+					const db = drizzleNodePg({ client: other.pool, ...querySchema(pgSchema) });
 					const binding = createDrizzlePostgresAuthBinding({ db, schema: pgSchema });
 					const error = await refusal(ctx.kit(binding));
 					expect(error.code).toBe("DATABASE_MISMATCH");
@@ -1097,7 +1116,7 @@ describe.skipIf(!WITH_PG)("Drizzle on PostgreSQL: startup proofs", () => {
 				try {
 					const real = drizzleBindingInternals(
 						createDrizzlePostgresAuthBinding({
-							db: drizzleNodePg({ client: other.pool, schema: pgSchema }),
+							db: drizzleNodePg({ client: other.pool, ...querySchema(pgSchema) }),
 							schema: pgSchema,
 						}),
 					);
@@ -1146,7 +1165,7 @@ describe.skipIf(!WITH_PG)("Drizzle on PostgreSQL: startup proofs", () => {
 				const utc = ctx.connect(4, "-c TimeZone=UTC");
 				const kiribati = ctx.connect(4, "-c TimeZone=Pacific/Kiritimati");
 				const binding = createDrizzlePostgresAuthBinding({
-					db: drizzleNodePg({ client: kiribati, schema: pgSchema }),
+					db: drizzleNodePg({ client: kiribati, ...querySchema(pgSchema) }),
 					schema: pgSchema,
 				});
 				const kit = await ctx.kit(binding, { pool: utc });
@@ -1163,7 +1182,7 @@ describe.skipIf(!WITH_PG)("Drizzle on PostgreSQL: startup proofs", () => {
 			await withSchema(async (ctx) => {
 				const shared = ctx.connect(1);
 				const binding = createDrizzlePostgresAuthBinding({
-					db: drizzleNodePg({ client: shared, schema: pgSchema }),
+					db: drizzleNodePg({ client: shared, ...querySchema(pgSchema) }),
 					schema: pgSchema,
 				});
 				useProofTimeout(1_000);
@@ -1368,7 +1387,7 @@ WHERE n.nspname = $1 AND c.relname IN ('user', 'member') AND a.attname IN ('id',
 							createdAt: timestamp("createdAt").notNull(),
 						}),
 					};
-					const db = drizzleNodePg({ client: ctx.dbPool, schema: uuidSchema });
+					const db = drizzleNodePg({ client: ctx.dbPool, ...querySchema(uuidSchema) });
 					const binding = createDrizzlePostgresAuthBinding({ db, schema: uuidSchema });
 					const kit = await ctx.kit(binding);
 					const auth = ctx.auth(kit, binding.database, { advanced });
@@ -1422,7 +1441,7 @@ WHERE n.nspname = $1 AND c.relname IN ('user', 'member') AND a.attname IN ('id',
 					};
 				});
 				const binding = createDrizzlePostgresAuthBinding({
-					db: drizzleNodePg({ client: failing, schema: pgSchema }),
+					db: drizzleNodePg({ client: failing, ...querySchema(pgSchema) }),
 					schema: pgSchema,
 				});
 				const error = await refusal(ctx.kit(binding));
@@ -1432,11 +1451,12 @@ WHERE n.nspname = $1 AND c.relname IN ('user', 'member') AND a.attname IN ('id',
 				expect(await ctx.advisoryLocks()).toBe(0);
 				expect(await ctx.rolebookRelations()).toEqual([]);
 				fail = false;
-				// drizzle-orm 0.45.4's NodePgSession.transaction() checks a client out of the pool and
+				// drizzle-orm 1.0 releases the client itself. 0.45.4's NodePgSession.transaction() checks a client out of the pool and
 				// runs BEGIN before the try/finally that releases it, so when BEGIN fails that client
 				// stays checked out of the Drizzle pool. This happens to every Drizzle transaction whose
 				// BEGIN fails, Better Auth's included. Rolebook never receives that client and cannot
 				// release it, so the test destroys it here to let the pool end.
+				if (DRIZZLE_1) expect(checkedOut.size).toBe(0);
 				for (const client of checkedOut) client.release(true);
 				await failing.end();
 			});
@@ -1479,7 +1499,7 @@ WHERE n.nspname = $1 AND c.relname IN ('user', 'member') AND a.attname IN ('id',
 				});
 				await migrateBetterAuth(elsewherePool);
 				const binding = createDrizzlePostgresAuthBinding({
-					db: drizzleNodePg({ client: elsewherePool, schema: pgSchema }),
+					db: drizzleNodePg({ client: elsewherePool, ...querySchema(pgSchema) }),
 					schema: pgSchema,
 				});
 				const error = await refusal(ctx.kit(binding));
@@ -1558,7 +1578,7 @@ WHERE n.nspname = $1 AND c.relname IN ('user', 'member') AND a.attname IN ('id',
 						createdAt: timestamp("createdAt").notNull(),
 					}),
 				};
-				const db = drizzleNodePg({ client: ctx.dbPool, schema });
+				const db = drizzleNodePg({ client: ctx.dbPool, ...querySchema(schema) });
 				const error = await refusal(ctx.kit(ctx.binding({ db, schema })));
 				expect(error.code).toBe("IDENTITY_SCHEMA_MISMATCH");
 				expect(error.message).toContain("an enum type");
@@ -1609,7 +1629,7 @@ WHERE n.nspname = $1 AND c.relname IN ('user', 'member') AND a.attname IN ('id',
 						createdAt: timestamp("createdAt").notNull(),
 					}),
 				};
-				const db = drizzleNodePg({ client: ctx.dbPool, schema });
+				const db = drizzleNodePg({ client: ctx.dbPool, ...querySchema(schema) });
 				const binding = createDrizzlePostgresAuthBinding({ db, schema });
 				const kit = await ctx.kit(binding);
 				const auth = ctx.auth(kit, binding.database);
@@ -1633,16 +1653,21 @@ WHERE n.nspname = $1 AND c.relname IN ('user', 'member') AND a.attname IN ('id',
 			await withSchema(async (ctx) => {
 				// Both spellings exist; Drizzle (snake_case, key-named columns) reads email_verified.
 				await ctx.pool.query('ALTER TABLE "user" ADD COLUMN "email_verified" text');
+				const { table, config } = cased("snake_case");
 				const keyNamed = {
 					...pgSchema,
-					user: pgTable("user", {
+					user: table("user", {
 						id: text().primaryKey(),
 						name: text().notNull(),
 						email: text().notNull(),
 						emailVerified: boolean().notNull(),
 					}),
 				};
-				const db = drizzleNodePg({ client: ctx.dbPool, schema: keyNamed, casing: "snake_case" });
+				const db = drizzleNodePg({
+					client: ctx.dbPool,
+					...querySchema(keyNamed),
+					...config,
+				});
 				const binding = createDrizzlePostgresAuthBinding({ db, schema: keyNamed });
 				const error = await refusal(ctx.kit(binding));
 				expect(error.code).toBe("IDENTITY_SCHEMA_MISMATCH");
@@ -2052,7 +2077,7 @@ describe.skipIf(!WITH_PG)("Drizzle on PostgreSQL: Better Auth init", () => {
 				const binding = createDrizzlePostgresAuthBinding({
 					db: drizzleNodePg({
 						client: ctx.dbPool,
-						schema: { ...pgSchema, session: sessionShadow },
+						...querySchema({ ...pgSchema, session: sessionShadow }),
 					}),
 					schema: pgSchema,
 				});
@@ -2080,7 +2105,7 @@ describe.skipIf(!WITH_PG)("Drizzle on PostgreSQL: Better Auth init", () => {
 				});
 				const schema = { ...pgSchema, member_alt: memberAlt };
 				const binding = createDrizzlePostgresAuthBinding({
-					db: drizzleNodePg({ client: ctx.dbPool, schema }),
+					db: drizzleNodePg({ client: ctx.dbPool, ...querySchema(schema) }),
 					schema,
 				});
 				const kit = await ctx.kit(binding);
