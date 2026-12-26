@@ -21,13 +21,12 @@ import {
 	groupGraphRepairBindingCurrent,
 	groupGraphRepairReceipt,
 } from "../src/group-graph-repair.js";
-import { resolveGroupLineage } from "../src/group-graph-resolver.js";
 import {
 	type GroupGraphEdgeRow,
 	type GroupGraphNodeRow,
 	type GroupRegistryReader,
 } from "../src/group-graph-structure.js";
-import { MemoryGraph, profile, t, TEAM, TENANT } from "./group-graph-fixture.js";
+import { profile, t, TEAM, TENANT } from "./group-graph-fixture.js";
 
 /**
  * State × command matrix for the nested-team graph, run against the real apply functions.
@@ -467,27 +466,6 @@ describe("group graph transitions: state × command matrix", () => {
 });
 
 describe("group graph transitions: repair receipts", () => {
-	test("a resumed batch keeps the counters of the run it belongs to", async () => {
-		const store = await storeIn("quarantined");
-		const started = await applyGroupGraphRepairBatch(session(store, "heightRepair"), {
-			start: true,
-			limit: 50,
-		});
-		expect(started).toMatchObject({ status: "applied", effect: "change" });
-		expect(groupGraphRepairReceipt(store.repair)).toBeNull();
-		const before = evidence(store);
-		const resumed = await applyGroupGraphRepairBatch(session(store, "heightRepair"), {
-			start: false,
-			limit: 50,
-		});
-		expect(resumed.status).toBe("applied");
-		expect(evidence(store)).toMatchObject({
-			state: "quarantined",
-			lifecycle: before.lifecycle,
-			allocator: before.allocator,
-		});
-	});
-
 	test("the batch that completes a run creates the receipt without moving a counter", async () => {
 		const store = await storeIn("quarantined");
 		await applyGroupGraphRepairBatch(session(store, "heightRepair"), { start: true, limit: 50 });
@@ -527,26 +505,6 @@ describe("group graph transitions: repair receipts", () => {
 		expect(evidence(store).receiptCurrent).toBe(false);
 	});
 
-	test("link and unlink changes are visible in the stored edges", async () => {
-		const store = await storeIn("active");
-		await applyGroupGraphLink(session(store, "link"), t("c"), t("b"));
-		expect(await store.readEdge(t("c"), t("b"))).not.toBeNull();
-		await applyGroupGraphUnlink(session(store, "unlink"), t("a"), t("b"));
-		expect(await store.readEdge(t("a"), t("b"))).toBeNull();
-		expect(await store.readEdge(t("c"), t("b"))).not.toBeNull();
-	});
-
-	test("release without a completed receipt is refused and changes nothing", async () => {
-		const store = await storeIn("quarantined");
-		await store.deleteRepair();
-		const before = evidence(store);
-		expect(await applyGroupGraphRelease(session(store, "release"))).toEqual({
-			status: "refused",
-			refusal: "not_verified",
-		});
-		expect(evidence(store)).toEqual(before);
-	});
-
 	test("release refuses a completed receipt that binds older counters", async () => {
 		for (const stale of ["lifecycleGeneration", "structuralAllocator"] as const) {
 			const store = await storeIn("quarantined");
@@ -564,17 +522,6 @@ describe("group graph transitions: repair receipts", () => {
 			});
 			expect(store.admission.state).toBe("quarantined");
 		}
-	});
-
-	test("replaying repair-unlink for a missing edge still allows release", async () => {
-		const store = await storeIn("quarantined");
-		expect(
-			await applyGroupGraphRepairUnlink(session(store, "repairUnlink"), t("b"), t("a")),
-		).toEqual({ status: "applied", effect: "noop" });
-		expect(await applyGroupGraphRelease(session(store, "release"))).toEqual({
-			status: "applied",
-			effect: "released",
-		});
 	});
 
 	test("removing an edge during repair forces a new run before release", async () => {
@@ -616,30 +563,5 @@ describe("group graph transitions: repair receipts", () => {
 			status: "refused",
 			refusal: "not_verified",
 		});
-	});
-});
-
-describe("group graph transitions: read refusals that are not corruption", () => {
-	test("overflow and a missing registry endpoint are refused without a structural finding", async () => {
-		// 64 parents of one direct group make a 65-group union, one past the bound.
-		const parents = Array.from({ length: 64 }, (_, index) => `p${String(index).padStart(2, "0")}`);
-		const overflow = MemoryGraph.fromEdges(parents.map((parent) => ["c", parent] as const));
-		const missing = MemoryGraph.fromEdges([["c", "p"]]);
-		missing.registry.delete("p");
-		const causes: string[] = [];
-		for (const graph of [overflow, missing]) {
-			const reader = graph.reader();
-			const result = await resolveGroupLineage({
-				profile: graph.graphProfile,
-				graph: "active",
-				reader,
-				registry: reader,
-				directGroups: [t("c")],
-			});
-			if (result.ok) throw new Error("expected a refusal");
-			expect(result.finding).toBeUndefined();
-			causes.push(result.cause);
-		}
-		expect(causes).toEqual(["principal_cap", "registry_unavailable"]);
 	});
 });

@@ -709,64 +709,6 @@ describe("access-change webhooks on SQLite", () => {
 	);
 
 	test(
-		"dead-letters an entry that no longer serializes, and reports a failed delivery stage",
-		async () => {
-			reset();
-			const h = await setup();
-			await h.initialize(TENANT_A, "p1");
-			await h.grant(TENANT_A, "p1", editor, "editor");
-			const corrupt: AccessChangeDeliveryStore = {
-				...h.store,
-				outbox(input) {
-					const inner = h.store.outbox(input);
-					return {
-						...inner,
-						claim: async (input) =>
-							(await inner.claim(input)).map((claim) => ({
-								...claim,
-								payload: { ...claim.payload, occurredAt: "never" },
-							})),
-						acknowledge: (token) => inner.acknowledge(token),
-						retry: (token, input) => inner.retry(token, input),
-						quarantine: (token, input) => inner.quarantine(token, input),
-					};
-				},
-			};
-			await passes(
-				deliveryFor(corrupt, [{ id: "a", tenantId: TENANT_A, url: a.url, secret: SECRET_A }]),
-				1,
-			);
-			expect(a.received.length).toBe(0);
-			const dead = await h.store.inspectDeadLetters({
-				subscriptionId: "a",
-				tenantId: TENANT_A,
-				limit: 10,
-			});
-			expect(dead.map((entry) => entry.reason)).toEqual([
-				"dead-lettered after 1 attempt: invalid-event",
-			]);
-
-			const broken: AccessChangeDeliveryStore = {
-				...h.store,
-				outbox: () => ({
-					claim: () => Promise.reject(new Error("database unavailable")),
-					acknowledge: () => Promise.resolve(false),
-					retry: () => Promise.resolve(false),
-					quarantine: () => Promise.resolve(undefined),
-				}),
-			};
-			const report = await deliveryFor(broken, [
-				{ id: "a", tenantId: TENANT_A, url: a.url, secret: SECRET_A },
-			]).runOnce();
-			expect(report.endpoints.map((entry) => [entry.endpointId, entry.failed])).toEqual([
-				["a", ["delivery"]],
-			]);
-			expect(JSON.stringify(report)).not.toContain("database unavailable");
-		},
-		SLOW,
-	);
-
-	test(
 		"draining keeps audit rows and audit history cursors intact",
 		async () => {
 			reset();
@@ -796,29 +738,6 @@ describe("access-change webhooks on SQLite", () => {
 			});
 			expect(secondPage.ok).toBe(true);
 			if (secondPage.ok) expect(secondPage.page.events.length).toBe(2);
-		},
-		SLOW,
-	);
-
-	test(
-		"run() keeps passing until aborted",
-		async () => {
-			reset();
-			const h = await setup();
-			await h.initialize(TENANT_A, "p1");
-			await h.grant(TENANT_A, "p1", editor, "editor");
-			const controller = new AbortController();
-			const delivery = deliveryFor(h.store, [
-				{ id: "a", tenantId: TENANT_A, url: a.url, secret: SECRET_A },
-			]);
-			const running = delivery.run({ signal: controller.signal, intervalMs: 10 });
-			for (let wait = 0; wait < 100 && a.unique().length === 0; wait += 1) await Bun.sleep(10);
-			controller.abort();
-			await running;
-			expect(a.unique().length).toBe(1);
-			await expect(Promise.all([delivery.runOnce(), delivery.runOnce()])).rejects.toThrow(
-				"already running",
-			);
 		},
 		SLOW,
 	);

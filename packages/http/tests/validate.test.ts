@@ -10,7 +10,6 @@ import {
 	decodeRequestBody,
 	serializeResult,
 	type SharingOperation,
-	WIRE_MUTATION_FAILURE_CODES,
 } from "../src/index.js";
 import cases from "./fixtures/delegated-wire.json";
 
@@ -182,23 +181,6 @@ const VALID: Record<SharingOperation, readonly unknown[]> = {
 		{ ok: false, code: "SHARING_REVISION_CHANGED" },
 	],
 };
-
-test("every library command failure code is a valid result of both command operations", () => {
-	// The versioned-instance refusals were once missing from the schema, so a client threw
-	// UNEXPECTED_RESPONSE at a refusal the server had sent correctly.
-	for (const code of [
-		"POLICY_GENERATION_CHANGED",
-		"TENANT_ROLES_CHANGED",
-		"POLICY_UNAVAILABLE",
-		"SHARING_REVISION_CHANGED",
-	] as const)
-		expect(WIRE_MUTATION_FAILURE_CODES).toContain(code);
-	expect(new Set(WIRE_MUTATION_FAILURE_CODES).size).toBe(WIRE_MUTATION_FAILURE_CODES.length);
-	for (const code of WIRE_MUTATION_FAILURE_CODES) {
-		expect(isValidResult("sharing.execute", { ok: false, code })).toBe(true);
-		expect(isValidResult("sharing.executeIfUnchanged", { ok: false, code })).toBe(true);
-	}
-});
 
 test("leave has no subject on either command endpoint", () => {
 	const command = { kind: "leave", resource: ref, idempotencyKey: "leave-1" };

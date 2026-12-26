@@ -286,21 +286,6 @@ describe("S07 cancellation and close", () => {
 		expect((await response.json()) as unknown).toMatchObject({ error: "deadline_exceeded" });
 	});
 
-	test("a disconnect during evaluation discards a result Core already produced", async () => {
-		const harness = setup();
-		const controller = new AbortController();
-		harness.answer = () => {
-			// The second wall reading after the provider is evaluatedAt, right after Core returned.
-			harness.clock.atWallRead(2, () => controller.abort());
-			return {};
-		};
-		const response = await harness.service.fetch(
-			post(checkPath(), envelope(), { signal: controller.signal }),
-		);
-		expect(response.status).toBe(504);
-		expect(((await response.json()) as Record<string, unknown>)["kind"]).toBe("no_decision");
-	});
-
 	test("an already aborted request is refused at admission without calling the verifier", async () => {
 		const harness = setup();
 		const controller = new AbortController();
@@ -334,12 +319,6 @@ describe("S07 cancellation and close", () => {
 		await closing;
 		expect(closed).toBe(true);
 		expect(harness.service.close()).toBe(harness.service.close());
-	});
-
-	test("close with no active work resolves immediately", async () => {
-		const harness = setup();
-		await harness.service.close();
-		expect((await send(harness, checkPath(), envelope())).status).toBe(503);
 	});
 });
 

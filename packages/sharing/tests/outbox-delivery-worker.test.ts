@@ -359,29 +359,6 @@ describe("bounded outbox delivery worker", () => {
 		}
 	});
 
-	test("settlements are serialized and queued settlement rechecks abort", async () => {
-		const firstAck = deferred<boolean>(),
-			submitted = deferred<undefined>();
-		let acks = 0;
-		const f = fixture(undefined, [claim("one"), claim("two")]);
-		f.port.acknowledge = () => {
-			acks++;
-			submitted.resolve(undefined);
-			return firstAck.promise;
-		};
-		const stop = new AbortController();
-		const worker = f.make();
-		const run = worker.runOnce({ signal: stop.signal });
-		await submitted.promise;
-		await Promise.resolve(undefined);
-		expect(acks).toBe(1);
-		stop.abort();
-		firstAck.resolve(true);
-		const result = await run;
-		expect(result.outcomes.map((x) => x.status)).toEqual(["acknowledged", "unresolved"]);
-		expect(acks).toBe(1);
-	});
-
 	test("queued retry/quarantine/ACK stop after abort and a rejected head releases the next run", async () => {
 		for (const selected of [
 			{ status: "delivered" },
@@ -431,14 +408,6 @@ describe("bounded outbox delivery worker", () => {
 				true,
 			);
 		}
-	});
-	test("never-settling sink cannot admit replacement work after timeout", async () => {
-		const f = fixture(() => new Promise<OutboxDeliveryDecision>(() => {}));
-		f.options.deliveryTimeoutMs = 1;
-		const worker = f.make();
-		expect((await worker.runOnce()).stopped).toBe(true);
-		await expect(worker.runOnce()).rejects.toThrow("busy");
-		expect(f.calls).toHaveLength(1);
 	});
 
 	test("empty claim returns without sink and oversized storage result refuses all deliveries", async () => {

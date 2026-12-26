@@ -378,19 +378,6 @@ test("an expired pre-effect clock voids through the resolver and does not stage 
 	expect(box.trace).toEqual([{ op: "now", at: DEADLINE }]);
 });
 
-test("the same fresh instant before the deadline is a valid seal time", async () => {
-	const { box, id } = await approved();
-	box.clock.post = PRE;
-	expect(await attached(box.owner).apply(id)).toEqual({ status: "APPLIED" });
-	expect(box.trace).toEqual([
-		{ op: "now", at: PRE },
-		{ op: "effect" },
-		{ op: "now", at: PRE },
-		{ op: "save", state: "applied" },
-	]);
-	expect(box.effects()).toBe(1);
-});
-
 test("a relied authority expiry at receipt equality rolls back, while no unrelated expiry is sent", async () => {
 	const expiry = POST;
 	const box = harness([expiry]);

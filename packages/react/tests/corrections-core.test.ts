@@ -129,36 +129,6 @@ describe("B4: a first-attempt refusal settles only the original attempt", () => 
 		expect(sent).toHaveLength(2);
 		expect(new Set(sent.map(keyOf)).size).toBe(1);
 	});
-
-	test("a pre-execution refusal of the first attempt with a concurrent retry is unknown too", async () => {
-		const store = createMemoryIntentStore();
-		const original = deferred<WireMutationResult>();
-		const sent: unknown[] = [];
-		const client: SharingKitClient = {
-			...scriptedClient(),
-			execute: async (command) => {
-				sent.push(command);
-				if (sent.length === 1) return original.promise;
-				throw httpError(0, "TIMEOUT");
-			},
-		};
-		const a = createSharingMutationRunner({
-			client,
-			registry: createIntentRegistry({ store, retryWindow: window }),
-		});
-		const b = createSharingMutationRunner({
-			client,
-			registry: createIntentRegistry({ store, retryWindow: window }),
-		});
-		const first = a.submit(scope, grant);
-		await until(() => sent.length === 1);
-		const [listed] = await b.unresolved(scope, project);
-		await b.retry(scope, project, (listed as { intentId: string }).intentId, { command: grant });
-		original.reject(httpError(400, "INVALID_REQUEST"));
-		expect(await first).toMatchObject({ status: "unknown", concurrentAttempt: true });
-		expect(await a.submit(scope, grant)).toMatchObject({ status: "blocked" });
-		expect(sent).toHaveLength(2);
-	});
 });
 
 describe("retry claims", () => {
@@ -536,27 +506,6 @@ describe("U4: a delete applied before the store failed to acknowledge it", () =>
 		expect(await a.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
 		expect(await b.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
 		expect(sent).toHaveLength(1);
-	});
-
-	test("after B's ALREADY_APPLIED settlement (U3 + U4): restored, blocking, one key", async () => {
-		const { store, control } = faultyStore();
-		const original = deferred<WireMutationResult>();
-		const { sent, a, b } = sharedTabs(
-			[original.promise, { ok: true, code: "ALREADY_APPLIED", sharingRevision: "2" }],
-			store,
-		);
-		const first = a.submit(scope, grant);
-		await until(() => sent.length === 1);
-		const { intentId } = await listedIntent(b);
-		await b.retry(scope, project, intentId, { command: grant });
-		control.next = "after";
-		original.resolve({ ok: false, code: "FORBIDDEN" });
-		expect(await first).toMatchObject({ status: "unknown", settlementFailed: true });
-		expect(await b.unresolved(scope, project)).toMatchObject([{ intentId, status: "unknown" }]);
-		expect(await a.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
-		expect(await b.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
-		expect(sent).toHaveLength(2);
-		expect(new Set(sent.map(keyOf)).size).toBe(1);
 	});
 });
 

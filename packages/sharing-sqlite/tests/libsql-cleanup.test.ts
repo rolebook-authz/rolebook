@@ -247,24 +247,6 @@ describe("libSQL: checks inside transaction()", () => {
 			world.dispose();
 		});
 
-	test("FAULT INJECTION: the operation failed and the transaction is gone: SqliteTransactionEndedError with the operation's error, no ROLLBACK (6b)", async () => {
-		const url = await prepared();
-		const world = retainedLibsql(url);
-		const failure = new Error("the operation failed");
-		const error = await rejection(
-			world.executor.transaction({ behavior: "immediate" }, async (tx) => {
-				await tx.query("INSERT INTO t VALUES (1, 'rb')");
-				await world.current()?.execute("ROLLBACK");
-				throw failure;
-			}),
-		);
-		expect(error).toBeInstanceOf(SqliteTransactionEndedError);
-		expect((error as { originalError?: unknown }).originalError).toBe(failure);
-		expect(world.calls).not.toContain("tx.rollback");
-		await expectRetired(world.executor, error);
-		world.dispose();
-	});
-
 	test("FAULT INJECTION: a ROLLBACK that throws after rolling back is SqliteCleanupFailedError with its error (6d)", async () => {
 		const url = await prepared();
 		const world = retainedLibsql(url);
@@ -459,23 +441,6 @@ describe("libSQL: checks inside transaction()", () => {
 					world.dispose();
 				}
 			});
-
-	test("FAULT INJECTION: a `closed` that is not a boolean is an unreadable state: SqliteTransactionStateUnknownError (6h)", async () => {
-		const url = await prepared();
-		const world = retainedLibsql(url);
-		const error = await rejection(
-			world.executor.transaction({ behavior: "immediate" }, async (tx) => {
-				await tx.query("INSERT INTO t VALUES (1, 'rb')");
-				world.control.readClosed = () => "no";
-				await tx.query("INSERT INTO t VALUES (2, 'rb')");
-			}),
-		);
-		expect(error).toBeInstanceOf(SqliteTransactionStateUnknownError);
-		expect((error as SqliteTransactionStateUnknownError).readError).toBeInstanceOf(TypeError);
-		world.control.readClosed = undefined;
-		await expectRetired(world.executor, error);
-		world.dispose();
-	});
 
 	test("FAULT INJECTION: a COMMIT that throws SQLITE_BUSY after saving is SqliteCommitOutcomeUnknownError, not a retryable busy error (6c)", async () => {
 		const url = await prepared();

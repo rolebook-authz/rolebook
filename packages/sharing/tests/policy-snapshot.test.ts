@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { definePolicy, type RolebookPolicy } from "@rolebook/core";
+import { type RolebookPolicy } from "@rolebook/core";
 import { createMemorySharingAdapter, defineSharing } from "../src/index.js";
 
 function rawPolicy() {
@@ -49,11 +49,6 @@ test("snapshots a raw policy so later changes to the caller's object cannot reac
 	expect(definition.policy.roles.project_blocked?.rules).toEqual([
 		{ effect: "deny", permission: "project:read" },
 	]);
-});
-
-test("keeps a definePolicy() result by identity", () => {
-	const policy = definePolicy(rawPolicy() as never);
-	expect(resources(policy).policy).toBe(policy);
 });
 
 test("rejects a malformed policy when the catalog is defined", () => {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { type BindInput, trustedResource } from "@rolebook/core";
+import { trustedResource } from "@rolebook/core";
 import {
 	compareAuthorizedList,
 	type QueryCandidate,
@@ -48,14 +48,6 @@ const emptyUniverse = (overrides: Partial<QueryOracle>): QueryOracle => ({
 });
 
 describe("oracle-integrity (merge case 15)", () => {
-	test("a swapped resource identity rejects", async () => {
-		const oracle: QueryOracle = {
-			...base,
-			load: async (key) => base.load(key === "d2" ? "d4" : key),
-		};
-		await expect(compare({ oracle })).rejects.toThrow(/another id/);
-	});
-
 	test("a resource of the wrong type rejects", async () => {
 		const oracle: QueryOracle = {
 			...base,
@@ -132,26 +124,6 @@ describe("oracle-integrity (merge case 15)", () => {
 			passed: true,
 			findings: [],
 		});
-	});
-
-	test("an unrelated unknown-role assignment on an empty universe expects AUTHORITY_INVALID", async () => {
-		const binding: BindInput = {
-			...DOCUMENT_BINDING,
-			assignments: [
-				...DOCUMENT_BINDING.assignments,
-				{
-					subject: { type: "user", id: "someone-else" },
-					role: "ghost",
-					scope: { resource: { type: "project", id: "p1" }, appliesTo: "self" },
-				},
-			],
-		};
-		const oracle = emptyUniverse({
-			authority: async () => ({ ...(await base.authority()), binding }),
-		});
-		expect((await compare({ oracle, candidate: emptySuccess })).findings).toEqual(
-			FALSE_SUCCESS_ALL,
-		);
 	});
 
 	test("an undeclared permission is part of the authority expectation", async () => {

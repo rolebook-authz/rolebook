@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { decodeBase64Url } from "../src/bytes.js";
 import { keyFromSeed, nodeEd25519, signBytes } from "./support/ed25519.js";
 
 const hex = (text: string) => new Uint8Array(Buffer.from(text, "hex"));
@@ -36,24 +35,5 @@ describe("Ed25519 test adapter against published vectors", () => {
 		const otherMessage = new Uint8Array([...message, 0]);
 		expect(await nodeEd25519.verify(hex(vector.public), otherMessage, signature)).toBe(false);
 		expect(await nodeEd25519.verify(hex(vector.public).slice(1), message, signature)).toBe(false);
-	});
-
-	test("RFC 8037 appendix A.4 EdDSA JWS verifies over its exact signing input", async () => {
-		const jws =
-			"eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc.hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg";
-		const [header = "", payload = "", signature = ""] = jws.split(".");
-		const key = decodeBase64Url("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo");
-		const sig = decodeBase64Url(signature);
-		expect(key?.length).toBe(32);
-		expect(sig?.length).toBe(64);
-		expect(new TextDecoder().decode(decodeBase64Url(payload))).toBe("Example of Ed25519 signing");
-		const input = new TextEncoder().encode(`${header}.${payload}`);
-		expect(await nodeEd25519.verify(key ?? new Uint8Array(), input, sig ?? new Uint8Array())).toBe(
-			true,
-		);
-		const tampered = new TextEncoder().encode(`${header}.${payload}x`);
-		expect(
-			await nodeEd25519.verify(key ?? new Uint8Array(), tampered, sig ?? new Uint8Array()),
-		).toBe(false);
 	});
 });

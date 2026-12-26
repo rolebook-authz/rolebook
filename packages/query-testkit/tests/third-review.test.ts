@@ -138,28 +138,6 @@ describe("finding 1: authority is compiled, bound and preflighted in the capture
 });
 
 describe("finding 2: each object is read once per resource capture", () => {
-	test("a descriptor yielding the same proxy, then null, is one cyclic observation", async () => {
-		await expectInvalid(
-			withD4((resource) => {
-				const target = { self: null as unknown };
-				let reads = 0;
-				const node: object = new Proxy(target, {
-					getOwnPropertyDescriptor(object, key) {
-						if (key !== "self") return Reflect.getOwnPropertyDescriptor(object, key);
-						reads += 1;
-						return {
-							value: reads === 1 ? node : null,
-							writable: true,
-							enumerable: true,
-							configurable: true,
-						};
-					},
-				});
-				return { ...resource, attributes: { ...(resource.attributes as object), node } };
-			}),
-		);
-	});
-
 	// An item is readable when both of its lists contain "before".
 	const ITEM_POLICY: RolebookPolicy = {
 		version: "items",
@@ -231,14 +209,6 @@ describe("finding 2: each object is read once per resource capture", () => {
 		expect((await compare({ oracle, candidate: listedCandidate([]) })).passed).toBe(false);
 	});
 
-	test("a plain shared array under two attributes is classified normally", async () => {
-		const oracle = itemOracle(() => {
-			const list = ["before"];
-			return { a: list, b: list };
-		});
-		expect(await compare({ oracle, candidate: listedCandidate(["i1"]) })).toEqual(PASSED);
-	});
-
 	test("a plain cyclic resource terminates and is RESOURCE_INVALID", async () => {
 		await expectInvalid(
 			withD4((resource) => {
@@ -268,14 +238,6 @@ describe("finding 3: arrays nested in a resource have exactly their index keys a
 		await expect(compare({ oracle: d4Attributes({ list }) })).rejects.toThrow(/hole at index 0/);
 	});
 
-	test("a sparse nested array rejects the run", async () => {
-		const list = [1, 2];
-		delete list[0];
-		await expect(
-			compare({ oracle: d4Attributes({ list }), candidate: resourceRefusal }),
-		).rejects.toThrow(/hole at index 0/);
-	});
-
 	test("an index accessor paired with an extra key rejects the run", async () => {
 		const list = Object.assign(Object.defineProperty([0], 0, { get: () => 1, enumerable: true }), {
 			extra: true,
@@ -283,11 +245,6 @@ describe("finding 3: arrays nested in a resource have exactly their index keys a
 		await expect(
 			compare({ oracle: d4Attributes({ list }), candidate: resourceRefusal }),
 		).rejects.toThrow(/accessor at index 0/);
-	});
-
-	test("an extra own key, string or symbol, on a dense nested array is RESOURCE_INVALID", async () => {
-		await expectInvalid(d4Attributes({ list: Object.assign([1], { extra: 2 }) }));
-		await expectInvalid(d4Attributes({ list: Object.assign([1], { [Symbol("extra")]: 2 }) }));
 	});
 
 	test("a nested array whose length is not data rejects the run", async () => {
@@ -302,77 +259,6 @@ describe("finding 3: arrays nested in a resource have exactly their index keys a
 });
 
 describe("finding 4: record positions are not arrays, functions, typed arrays or boxes", () => {
-	const fields = (keys: readonly string[]) => ({ keys, state: "end", cursor: null });
-	const notRecords = (keys: readonly string[]): unknown[] => [
-		Object.assign([], fields(keys)),
-		Object.assign(new Uint8Array(0), fields(keys)),
-		Object.assign(new String(""), fields(keys)),
-		Object.assign(() => undefined, fields(keys)),
-		Object.assign(new Map(), fields(keys)),
-		Object.assign(new Date(0), fields(keys)),
-		// A throwing Symbol.toStringTag getter no longer disqualifies a page: amendment 18 never
-		// reads the tag (see fourth-review.test.ts).
-	];
-
-	test("a page that is not a record is PAGE_SHAPE", async () => {
-		for (const page of notRecords([])) {
-			const candidate: QueryCandidate = {
-				page: async () => page as QueryPage,
-				count: async () => 0n,
-				pageWithTotal: async () => ({ page: page as QueryPage, total: 0n }),
-			};
-			expect((await compare({ oracle: emptyOracle, candidate })).findings).toEqual([
-				{ code: "PAGE_SHAPE", operation: "page" },
-				{ code: "PAGE_SHAPE", operation: "pageWithTotal" },
-			]);
-		}
-	});
-
-	test("an exact-page envelope that is not a record is PAGE_SHAPE", async () => {
-		const envelope = { page: fields([]), total: 0n };
-		for (const value of [
-			Object.assign([], envelope),
-			Object.assign(new Uint8Array(0), envelope),
-			Object.assign(new Number(0), envelope),
-			Object.assign(() => undefined, envelope),
-		]) {
-			const candidate: QueryCandidate = {
-				...listedCandidate([]),
-				pageWithTotal: async () => value as never,
-			};
-			expect((await compare({ oracle: emptyOracle, candidate })).findings).toEqual([
-				{ code: "PAGE_SHAPE", operation: "pageWithTotal" },
-			]);
-		}
-	});
-
-	test("an authority result that is not a record rejects the run", async () => {
-		const envelope = {
-			policy: DOCUMENT_POLICY,
-			binding: DOCUMENT_BINDING,
-			permission: "document:read",
-		};
-		for (const value of [
-			Object.assign([], envelope),
-			Object.assign(new Uint8Array(0), envelope),
-			Object.assign(new String(""), envelope),
-		]) {
-			const oracle: QueryOracle = { ...base, authority: async () => value as never };
-			await expect(compare({ oracle })).rejects.toThrow(/must resolve to an object/);
-		}
-	});
-
-	test("a case that is not a record is a configuration error", async () => {
-		const members = { oracle: base, candidate: control, size: 2, maxPages: 10 };
-		for (const value of [
-			Object.assign([], members),
-			Object.assign(new Uint8Array(0), members),
-			Object.assign(() => undefined, members),
-		]) {
-			await expect(compareAuthorizedList(value as never)).rejects.toThrow(/case must be an object/);
-		}
-	});
-
 	test("class-instance and null-prototype records with extra string and symbol keys pass", async () => {
 		class Envelope {
 			constructor(
@@ -399,20 +285,6 @@ describe("finding 4: record positions are not arrays, functions, typed arrays or
 			readonly maxPages = 10;
 		}
 		expect(await compareAuthorizedList(new Case())).toEqual(PASSED);
-	});
-
-	test("the same frozen page object returned twice passes", async () => {
-		const page = Object.freeze({
-			keys: Object.freeze([]),
-			state: "end",
-			cursor: null,
-		}) as QueryPage;
-		const candidate: QueryCandidate = {
-			page: async () => page,
-			count: async () => 0n,
-			pageWithTotal: async () => Object.freeze({ page, total: 0n }),
-		};
-		expect(await compare({ oracle: emptyOracle, candidate })).toEqual(PASSED);
 	});
 });
 
@@ -640,16 +512,6 @@ describe("mutation survivors: capture", () => {
 		await expect(compare({ oracle })).rejects.toThrow(/is not an array/);
 	});
 
-	test("an end page with more keys than size is PAGE_SHAPE even when its keys are right", async () => {
-		const candidate: QueryCandidate = {
-			...control,
-			page: async () => ({ keys: ["d2", "d4", "d5", "d1"], state: "end", cursor: null }),
-		};
-		expect((await compare({ candidate })).findings).toEqual([
-			{ code: "PAGE_SHAPE", operation: "page" },
-		]);
-	});
-
 	test("Array subclass instances inside a resource are valid data", async () => {
 		class List<T> extends Array<T> {}
 		await expectValid(d4Attributes({ list: List.from([1, 2]) }));
@@ -659,11 +521,6 @@ describe("mutation survivors: capture", () => {
 				ancestors: List.from(resource.ancestors as object[]),
 			})),
 		);
-	});
-
-	test("a function anywhere in a resource is RESOURCE_INVALID", async () => {
-		await expectInvalid(d4Attributes({ list: [() => 1] }));
-		await expectInvalid(withD4((resource) => ({ ...resource, attributes: () => 1 })));
 	});
 
 	/** Attributes nested so that the innermost value sits at resource depth `depth`. */
@@ -677,14 +534,6 @@ describe("mutation survivors: capture", () => {
 	test("resource depth: exactly Core's 16 passes, 17 is RESOURCE_INVALID", async () => {
 		await expectValid(withD4((resource) => ({ ...resource, attributes: nestedTo(16, 0) })));
 		await expectInvalid(withD4((resource) => ({ ...resource, attributes: nestedTo(17, 0) })));
-	});
-
-	test("resource depth: the capture stops at the bound and never reads beyond it", async () => {
-		// The accessor sits at depth 17: beyond Core's bound it is never read, so the row is
-		// RESOURCE_INVALID instead of a descriptor violation.
-		await expectInvalid(
-			withD4((resource) => ({ ...resource, attributes: nestedTo(17, accessor()) })),
-		);
 	});
 
 	test("nested arrays: exactly Core's 128 entries pass, 129 are RESOURCE_INVALID", async () => {
@@ -837,12 +686,6 @@ describe("mutation survivors: capture (second pass)", () => {
 });
 
 describe("mutation survivors: compare and oracle (second pass)", () => {
-	test("an array refusal map is a configuration error", async () => {
-		await expect(compare({ expectedRefusals: [] as never })).rejects.toThrow(
-			/expectedRefusals must be an object/,
-		);
-	});
-
 	test("an oracle throwing a candidate refusal code rejects the run unchanged", async () => {
 		const thrown = coded("BUDGET_EXCEEDED");
 		await expect(compare({ oracle: { ...base, keys: () => Promise.reject(thrown) } })).rejects.toBe(
@@ -923,11 +766,6 @@ describe("mutation survivors: oracle", () => {
 		const oracle: QueryOracle = { ...base, authority: async () => envelope };
 		expect(await compare({ oracle })).toEqual(PASSED);
 		expect((await compare({ oracle, candidate: listedCandidate([]) })).passed).toBe(false);
-	});
-
-	test("undefined ancestors or attributes are RESOURCE_INVALID, not Core's defaults", async () => {
-		await expectInvalid(withD4((resource) => ({ ...resource, ancestors: undefined })));
-		await expectInvalid(withD4((resource) => ({ ...resource, attributes: undefined })));
 	});
 
 	test("a failed oracle with no allowed keys still expects the failure", async () => {

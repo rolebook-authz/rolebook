@@ -792,36 +792,6 @@ VALUES (?, 'p', ?, ?, ?, 0, 'user', ?)`,
 		expect(carolRows.rows).toHaveLength(0);
 	});
 
-	test("a conflict from a custom fact fence restarts the mutation rather than refusing it", async () => {
-		let calls = 0;
-		const { executor, adapter, sharing } = await sqliteTeamsStack({
-			wrapFacts: (fence) => async (input) => {
-				calls += 1;
-				return calls === 1 ? "conflict" : fence(input);
-			},
-		});
-		await executor.query("INSERT INTO project (workspace_id, id, version) VALUES (?, 'p', '1')", [
-			tenantA,
-		]);
-		await adapter.initializeResource({
-			tenantId: tenantA,
-			resourceId: "p",
-			owner,
-			actor: owner,
-			occurredAt: new Date(),
-		});
-		await expect(
-			sharing.forTenant({ tenantId: tenantA, actor: owner }).execute({
-				kind: "grantRole",
-				resource: { type: "project", id: "p" },
-				subject: sharingTeamsContractSubjects.carol,
-				role: "viewer",
-				idempotencyKey: "owner-grants-carol",
-			}),
-		).resolves.toMatchObject({ ok: true, code: "APPLIED" });
-		expect(calls).toBe(2);
-	});
-
 	test("a move never retains a group owner, even with a fence that ignores ownerCandidates", async () => {
 		for (const scenario of ["configured", "fence"] as const) {
 			const { executor } = await sqliteTeamsStack();

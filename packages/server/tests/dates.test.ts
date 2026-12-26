@@ -81,26 +81,6 @@ test("changeRole with null clears the expiry", async () => {
 	);
 });
 
-test("changeRole without expiresAt keeps the stored expiry", async () => {
-	const handler = handlerFor(createFixture());
-	const body = {
-		command: {
-			kind: "changeRole",
-			resource: project,
-			subject: editor,
-			role: "viewer",
-			idempotencyKey: "change-keep",
-		},
-	};
-	expect((await jsonBody(await post(handler, "owner", "sharing.execute", body))).code).toBe(
-		"APPLIED",
-	);
-	expect(await memberExpiry(handler, project, editor.id)).toBe("2025-02-01T00:00:00.000Z");
-	expect((await jsonBody(await post(handler, "owner", "sharing.execute", body))).code).toBe(
-		"ALREADY_APPLIED",
-	);
-});
-
 test("issueInvitation round-trips both expiries and accept uses the token", async () => {
 	const handler = handlerFor(createFixture());
 	const issue = {

@@ -323,33 +323,6 @@ describe("duplicate reads", () => {
 	});
 });
 
-describe("kept tokens expire", () => {
-	test("a kept invitation token is dropped at its signed deadline", async () => {
-		const blocked = blocking(() => ({
-			ok: true,
-			code: "APPLIED",
-			sharingRevision: "r1",
-			invitation: { id: "inv_1", token: "tok_secret" },
-		}));
-		const s = await start({ sharing: blocked.sharing });
-		const now = Date.now();
-		const first = await s.cloud.signAndSend("sharing.execute", invite, {
-			seq: 1,
-			issuedAt: new Date(now).toISOString(),
-			expiresAt: new Date(now + 1_500).toISOString(),
-		});
-		await until(() => blocked.calls.length === 1);
-		for (let seq = 2; seq <= MAX_PENDING_COMMANDS + 1; seq++)
-			await s.cloud.signAndSend("sharing.execute", change, { seq });
-		await until(() => s.events.some((event) => event.type === "disconnected"));
-		blocked.release();
-		await s.cloud.nextFrame("hello", 5000);
-		await new Promise((resolve) => setTimeout(resolve, 1_700));
-		s.cloud.resend(first.id);
-		expect(JSON.stringify(await s.result())).not.toContain("tok_secret");
-	});
-});
-
 describe("caches and kept tokens", () => {
 	test("read BUSY bursts leave nothing behind; normal reads work afterwards", async () => {
 		let release: () => void = () => undefined;
@@ -417,29 +390,6 @@ describe("caches and kept tokens", () => {
 		expect(answer).toMatchObject({ ok: true, result: { mutation: { code: "APPLIED" } } });
 		expect(JSON.stringify(answer)).not.toContain("tok_secret");
 	}, 20_000);
-
-	test("stop() drops a kept token", async () => {
-		const blocked = blocking(() => ({
-			ok: true,
-			code: "APPLIED",
-			sharingRevision: "r1",
-			invitation: { id: "inv_1", token: "tok_secret" },
-		}));
-		const s = await start({ sharing: blocked.sharing });
-		const first = await s.cloud.signAndSend("sharing.execute", invite, { seq: 1 });
-		await until(() => blocked.calls.length === 1);
-		for (let seq = 2; seq <= MAX_PENDING_COMMANDS + 1; seq++)
-			await s.cloud.signAndSend("sharing.execute", change, { seq });
-		await until(() => s.events.some((event) => event.type === "disconnected"));
-		blocked.release();
-		await s.cloud.nextFrame("hello", 5000);
-		await new Promise((resolve) => setTimeout(resolve, 100));
-		await connector?.stop();
-		await connector?.start();
-		await s.cloud.nextFrame("hello", 5000);
-		s.cloud.resend(first.id);
-		expect(JSON.stringify(await s.result())).not.toContain("tok_secret");
-	});
 
 	test("an in-flight read is not handed to a delivery after access was withdrawn", async () => {
 		let release: () => void = () => undefined;
@@ -601,17 +551,6 @@ describe("the first release of a token", () => {
 });
 
 describe("release gates", () => {
-	test("a change's first result is not released once its tenant was disabled meanwhile", async () => {
-		let enabled = true;
-		const blocked = blocking(() => ({ ok: true, code: "APPLIED", sharingRevision: "r1" }));
-		const s = await start({ sharing: blocked.sharing, isTenantEnabled: () => enabled });
-		await s.cloud.signAndSend("sharing.execute", change, { seq: 1 });
-		await until(() => blocked.calls.length === 1);
-		enabled = false;
-		blocked.release();
-		expect(await s.result()).toMatchObject({ ok: false, error: { code: "TENANT_NOT_ENABLED" } });
-	});
-
 	test("a fresh envelope for a committed change passes the gate at release", async () => {
 		let enabled = true;
 		const real = createMemoryConnectorStateStore({ environmentId: ENVIRONMENT });

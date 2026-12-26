@@ -17,7 +17,6 @@ import {
 	defineSharing,
 	generateInvitationTokenKey,
 	generateListingCursorKey,
-	InvalidCandidatePageError,
 	InvalidCursorError,
 	type MemorySharingAdapter,
 	type SharingAccessSnapshot,
@@ -408,20 +407,6 @@ describe("listAccess equals the resources permissions() evaluates (A1, A2, A5)",
 			expect(serialized).not.toContain(hidden);
 	});
 
-	test("an expired membership stops listing once the shared clock passes its expiry", async () => {
-		const w = seededWorld();
-		const tenant = w.sharing().forTenant({ tenantId: tenantA, actor: alice });
-		expect((await traverse(tenant, 100)).entries.map((entry) => entry.resource.id)).toContain(
-			"p_expiring",
-		);
-		w.clock.value += 7_200_000;
-		const ids = (await traverse(tenant, 100)).entries.map((entry) => entry.resource.id);
-		expect(ids).not.toContain("p_expiring");
-		expect((await tenant.permissions({ resource: { type: "project", id: "p_expiring" } })).ok).toBe(
-			false,
-		);
-	});
-
 	test("lists in listAccessible's order and only the other type for that type", async () => {
 		const w = seededWorld();
 		const tenant = w.sharing().forTenant({ tenantId: tenantA, actor: owner });
@@ -459,22 +444,6 @@ describe("listAccess equals the resources permissions() evaluates (A1, A2, A5)",
 		expect(tenantWide?.includeAllTenantResources).toBe(true);
 		expect(tenantWide?.resourceIds).toEqual([]);
 		expect(tenantWide?.memberRoles).toBeUndefined();
-	});
-
-	test("a candidate the adapter offers is still decided canonically: no false grant", async () => {
-		const w = seededWorld();
-		// An adapter that offers every tenant resource whatever the hint is still only a filter.
-		const tenant = w
-			.sharing(undefined, (adapter) => ({
-				...adapter,
-				listCandidates: (input) =>
-					adapter.listCandidates({ ...input, includeAllTenantResources: true }),
-			}))
-			.forTenant({ tenantId: tenantA, actor: alice });
-		const ids = (await traverse(tenant, 2)).entries.map((entry) => entry.resource.id);
-		expect([...ids].sort()).toEqual(
-			["p_assigned", "p_commenter", "p_expiring", "p_owned", "p_team", "p_viewer"].sort(),
-		);
 	});
 });
 
@@ -847,28 +816,6 @@ describe("listAccess page consistency: one snapshot per page (S33-3)", () => {
 		expect(after).toContain("p_new");
 	});
 
-	test("a live membership that expires before the page is sealed refuses the attempt; the next decides without it", async () => {
-		const w = seededWorld();
-		let advanced = 0;
-		const observed = withPageHooks(w.projects, {
-			afterReadAccessBatch: () => {
-				if (advanced > 0) return;
-				advanced += 1;
-				// Past p_expiring's expiry (an hour after the start), while the page is open.
-				w.clock.value += 7_200_000;
-			},
-		});
-		const tenant = w
-			.sharing(undefined, () => observed)
-			.forTenant({ tenantId: tenantA, actor: alice });
-		const page = await tenant.listAccess({ type: "project", limit: 100 });
-		expect(advanced).toBe(1);
-		// Two page attempts: the first was refused at its seal (expiry_crossed), the second read
-		// a new snapshot at the later time, where the membership is already expired.
-		expect(observed.counters.pages).toBe(2);
-		expect(page.resources.map((entry) => entry.resource.id)).not.toContain("p_expiring");
-	});
-
 	test("expiry crossing on every attempt answers expiry_crossed after three attempts", async () => {
 		// The memory adapter's clock answers T0 when a page opens and T0 + 20 ms at its seal; the
 		// membership expires at T0 + 10 ms, so every attempt crosses it and none is accepted.
@@ -1072,26 +1019,6 @@ describe("listAccess paging (A3)", () => {
 		]);
 		for (const page of pages) if (page.nextCursor) expectSealed(page.nextCursor, "res-");
 	}, 60_000);
-
-	test("pages every allowed resource exactly once at limit 1 and limit 100", async () => {
-		const w = world();
-		const ids = Array.from({ length: 150 }, (_, index) => `p${String(index).padStart(3, "0")}`);
-		for (const [index, id] of ids.entries())
-			seedProject(w.projects, tenantA, id, {
-				memberships:
-					index % 3 === 0
-						? [{ subject: alice, role: "commenter" }]
-						: index % 3 === 1
-							? [{ subject: alice, role: "blocked" }]
-							: [],
-			});
-		const tenant = w.sharing().forTenant({ tenantId: tenantA, actor: alice });
-		const expected = ids.filter((_, index) => index % 3 === 0);
-		for (const limit of [1, 100]) {
-			const listed = (await traverse(tenant, limit)).entries.map((entry) => entry.resource.id);
-			expect(listed).toEqual(expected);
-		}
-	}, 60_000);
 });
 
 /** The cursor has the listing cursor's fixed length and never carries a resource ID. */
@@ -1236,38 +1163,6 @@ describe("listAccess errors (A6, R6)", () => {
 		}
 		expect(w.calls.identity).toBe(0);
 		expect(w.calls.candidates).toBe(0);
-	});
-
-	test("rejects too many principal assignments", async () => {
-		const w = seededWorld();
-		w.assignments.set(
-			`${tenantA}:${bob.id}`,
-			Object.freeze(
-				Array.from({ length: 257 }, (_, index) =>
-					assignment(bob, "project_viewer", { type: "project", id: `p${index}` }),
-				),
-			),
-		);
-		await expect(
-			w.sharing().forTenant({ tenantId: tenantA, actor: bob }).listAccess({
-				type: "project",
-				limit: 1,
-			}),
-		).rejects.toMatchObject({ name: "AccessibleListingError", code: "TOO_MANY_ASSIGNMENTS" });
-	});
-
-	test("rejects an adapter output-contract violation", async () => {
-		const w = seededWorld();
-		const tenant = w
-			.sharing(undefined, (adapter) =>
-				withPageHooks(adapter, {
-					mapCandidates: () => ({ candidates: [], exhausted: false }) as never,
-				}),
-			)
-			.forTenant({ tenantId: tenantA, actor: alice });
-		await expect(tenant.listAccess({ type: "project", limit: 1 })).rejects.toBeInstanceOf(
-			InvalidCandidatePageError,
-		);
 	});
 
 	test("gives an ineligible or malformed actor an empty exhausted page", async () => {

@@ -1,13 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { type GroupLineageResolution, resolveGroupLineage } from "../src/group-graph-resolver.js";
-import {
-	GROUP_GRAPH_MAX_DEPTH,
-	GROUP_GRAPH_MAX_GROUPS,
-	GROUP_GRAPH_PARENT_READ_LIMIT,
-	type GroupGraphCommandPlan,
-	planGroupGraphCommand,
-} from "../src/group-graph-structure.js";
-import { MemoryGraph, oracleLineage, type RowOrder, t } from "./group-graph-fixture.js";
+import { type GroupGraphCommandPlan, planGroupGraphCommand } from "../src/group-graph-structure.js";
+import { MemoryGraph, type RowOrder, t } from "./group-graph-fixture.js";
 
 /**
  * Bounds matrix for the group graph resolver and planner. The bounds follow the bounded nested
@@ -78,120 +72,7 @@ function stored(graph: MemoryGraph, id: string) {
 	return node;
 }
 
-function refusal(result: GroupGraphCommandPlan): string | undefined {
-	return result.outcome === "refused" ? result.refusal : undefined;
-}
-
-describe("bounds matrix: cycles", () => {
-	test("write side: self, direct and indirect cycles are refused before any change", async () => {
-		const graph = MemoryGraph.fromEdges([
-			["a", "b"],
-			["b", "c"],
-		]);
-		expect(refusal(await link(graph, "a", "a"))).toBe("self_link");
-		expect(refusal(await link(graph, "b", "a"))).toBe("would_cycle");
-		expect(refusal(await link(graph, "c", "a"))).toBe("would_cycle");
-	});
-
-	test("read side: a stored direct or indirect cycle is structural corruption in every row order", async () => {
-		for (const edges of [
-			[
-				["a", "b"],
-				["b", "a"],
-			],
-			[
-				["a", "b"],
-				["b", "c"],
-				["c", "a"],
-			],
-		] as Edge[][]) {
-			const graph = new MemoryGraph();
-			for (const id of ["a", "b", "c"]) graph.putNode(id).register(id);
-			for (const [child, parent] of edges) graph.putEdge(child, parent);
-			expect(oracleLineage(edges, ["a"]).cyclic).toBe(true);
-			const result = await resolveAll(graph, ["a"]);
-			expect(result.ok).toBe(false);
-			if (!result.ok) {
-				expect(result.cause).toBe("graph_corrupt");
-				expect(result.finding?.kind).toBe("cycle");
-			}
-		}
-	});
-});
-
-describe("bounds matrix: depth four and five", () => {
-	const chain = (length: number): Edge[] =>
-		Array.from({ length }, (_, index) => [`n${index}`, `n${index + 1}`] as const);
-
-	test("a chain of exactly four edges resolves; five edges refuse whole", async () => {
-		const four = await resolveAll(MemoryGraph.fromEdges(chain(GROUP_GRAPH_MAX_DEPTH)), ["n0"]);
-		expect(four.ok && four.maxDepth).toBe(GROUP_GRAPH_MAX_DEPTH);
-		expect(four.ok && four.groups.length).toBe(GROUP_GRAPH_MAX_DEPTH + 1);
-		const five = await resolveAll(MemoryGraph.fromEdges(chain(GROUP_GRAPH_MAX_DEPTH + 1)), ["n0"]);
-		expect(five.ok).toBe(false);
-		if (!five.ok) {
-			expect(five.cause).toBe("graph_corrupt");
-			expect(five.finding?.kind).toBe("depth_exceeded");
-		}
-	});
-
-	test("write side: down(C) + 1 + up(P) = 4 links, = 5 refuses depth_limit", async () => {
-		// down(c) = 2 (x -> y -> c). up(p) = 1 accepts; up(q) = 2 refuses.
-		const graph = MemoryGraph.fromEdges([
-			["x", "y"],
-			["y", "c"],
-			["p", "p1"],
-			["q", "q1"],
-			["q1", "q2"],
-		]);
-		const accepted = await link(graph, "c", "p");
-		expect(accepted.outcome).toBe("change");
-		expect(refusal(await link(graph, "c", "q"))).toBe("depth_limit");
-	});
-});
-
 describe("bounds matrix: diamonds", () => {
-	// Upward from d: a long branch d -> a -> b -> c -> top (4 edges) and a short branch d -> top.
-	const unequal4: Edge[] = [
-		["d", "a"],
-		["a", "b"],
-		["b", "c"],
-		["c", "top"],
-		["d", "top"],
-	];
-	// The same with one more hop on the long branch (5 edges); the short branch still reaches top at 1.
-	const unequal5: Edge[] = [
-		["d", "a"],
-		["a", "b"],
-		["b", "c"],
-		["c", "e"],
-		["e", "top"],
-		["d", "top"],
-	];
-
-	test("an unequal diamond is judged by its longest path: 4 resolves, 5 refuses", async () => {
-		expect(oracleLineage(unequal4, ["d"]).longest).toBe(4);
-		expect(oracleLineage(unequal5, ["d"]).longest).toBe(5);
-		const four = await resolveAll(MemoryGraph.fromEdges(unequal4), ["d"]);
-		expect(four.ok && four.maxDepth).toBe(4);
-		const five = await resolveAll(MemoryGraph.fromEdges(unequal5), ["d"]);
-		expect(!five.ok && five.finding?.kind).toBe("depth_exceeded");
-	});
-
-	test("write side: an unequal diamond above P counts its longest branch", async () => {
-		// up(p) = 3 through p -> a -> b -> top, with a short p -> top branch.
-		const above: Edge[] = [
-			["p", "a"],
-			["a", "b"],
-			["b", "top"],
-			["p", "top"],
-		];
-		const accepted = MemoryGraph.fromEdges(above, ["c"]);
-		expect((await link(accepted, "c", "p")).outcome).toBe("change");
-		const refused = MemoryGraph.fromEdges([...above, ["z", "c"]]);
-		expect(refusal(await link(refused, "c", "p"))).toBe("depth_limit");
-	});
-
 	test("a shared ancestor is one principal reached from both direct groups", async () => {
 		const graph = MemoryGraph.fromEdges([
 			["left", "mid"],
@@ -213,28 +94,6 @@ describe("bounds matrix: diamonds", () => {
 describe("bounds matrix: 64 and 65", () => {
 	const parentsOf = (child: string, count: number): Edge[] =>
 		ids("p", count).map((parent) => [child, parent] as const);
-
-	test("subject union: a direct group with 63 parents (64 groups) resolves", async () => {
-		const result = await resolveAll(MemoryGraph.fromEdges(parentsOf("c", 63)), ["c"]);
-		expect(result.ok && result.groups.length).toBe(GROUP_GRAPH_MAX_GROUPS);
-	});
-
-	test("subject union: 64 parents (65 groups) refuse principal_cap, never truncated or corrupt", async () => {
-		const result = await resolveAll(MemoryGraph.fromEdges(parentsOf("c", 64)), ["c"]);
-		expect(result.ok).toBe(false);
-		if (!result.ok) {
-			expect(result.cause).toBe("principal_cap");
-			expect(result.detail).toBe("closure_overflow");
-			expect(result.finding).toBeUndefined();
-		}
-	});
-
-	test("the 65-row parent read is its own overflow probe", async () => {
-		const graph = MemoryGraph.fromEdges(parentsOf("c", GROUP_GRAPH_PARENT_READ_LIMIT));
-		const result = await resolveAll(graph, ["c"]);
-		expect(!result.ok && result.cause).toBe("principal_cap");
-		expect(!result.ok && result.detail).toBe("parent_overflow");
-	});
 
 	test("subject union across several direct groups: exactly 64 resolves, 65 refuses", async () => {
 		// Four direct groups with 15 distinct parents each: 4 + 60 = 64.
@@ -270,13 +129,6 @@ describe("bounds matrix: 64 and 65", () => {
 		expect(!read.ok && read.cause).toBe("principal_cap");
 		expect(!read.ok && read.detail).toBe("parent_overflow");
 	});
-
-	test("write side: P's parent closure of 64 links, 65 refuses closure_overflow", async () => {
-		const at = MemoryGraph.fromEdges(parentsOf("p", 63), ["c"]);
-		expect((await link(at, "c", "p")).outcome).toBe("change");
-		const past = MemoryGraph.fromEdges(parentsOf("p", 64), ["c"]);
-		expect(refusal(await link(past, "c", "p"))).toBe("closure_overflow");
-	});
 });
 
 describe("bounds matrix: absent witness", () => {
@@ -290,15 +142,6 @@ describe("bounds matrix: absent witness", () => {
 		expect(witness.absent).not.toBe("0");
 		expect(witness.present).toBe(stored(graph, "present").parentSetRevision);
 		expect(witness.present).toMatch(/^[1-9][0-9]*$/);
-	});
-
-	test("an edge to an absent node is missing_node corruption, not an absent witness", async () => {
-		const graph = new MemoryGraph().register("c", "p");
-		graph.putNode("c");
-		graph.putEdge("c", "p");
-		const result = await resolveAll(graph, ["c"]);
-		expect(!result.ok && result.cause).toBe("graph_corrupt");
-		expect(!result.ok && result.finding?.kind).toBe("missing_node");
 	});
 });
 

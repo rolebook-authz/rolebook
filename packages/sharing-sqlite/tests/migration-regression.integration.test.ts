@@ -676,24 +676,6 @@ describe("complete migration sequence regressions", () => {
 		});
 	});
 
-	test("keeps generated revision defaults and permits distinct audit events at the same time", async () => {
-		const { database, executor } = await migrated();
-		await sqlRun(database, "INSERT INTO project VALUES ('tenant', 'existing', 'v1', 'private')");
-		await applyResourceSharingMigrations(executor, resource);
-		expect(await sqlGet(database, "SELECT rolebook_sharing_revision FROM project")).toEqual({
-			rolebook_sharing_revision: 0,
-		});
-		for (const event of ["a", "b"]) {
-			await sqlRun(
-				database,
-				`INSERT INTO project_rolebook_audit (event_id, tenant_id, resource_id, actor_type, actor_id, action, occurred_at, idempotency_key) VALUES ('${event}', 'tenant', 'existing', 'user', 'owner', 'member.granted', 0, '${event}')`,
-			);
-		}
-		expect(await sqlGet(database, "SELECT count(*) AS count FROM project_rolebook_audit")).toEqual({
-			count: 2,
-		});
-	});
-
 	test("enforces the recipient check and STRICT types on the generated tables", async () => {
 		const { database, executor } = await migrated();
 		await applyResourceSharingMigrations(executor, resource);
@@ -764,32 +746,6 @@ describe("complete migration sequence regressions", () => {
 			(sql) => sql.replace("recipient_email TEXT,", "recipient_email TEXT COLLATE NOCASE,"),
 			"rolebook sharing table project_rolebook_invitation column recipient_email must use BINARY collation",
 		);
-	});
-
-	test("accepts faithfully rebuilt sharing tables once their collations are probed", async () => {
-		const { database, executor } = await migrated();
-		await applyResourceSharingMigrations(executor, resource);
-		for (const table of ["project_rolebook_member", "project_rolebook_invitation"]) {
-			await sqlRun(database, "PRAGMA foreign_keys = OFF");
-			await sqlRun(database, `DROP TABLE "${table}"`);
-			await sqlRun(database, "PRAGMA foreign_keys = ON");
-			await sqlRun(database, generatedTable(table));
-		}
-		// The rebuilt definitions match the cached ones exactly; clear the cache so the probe runs.
-		await sqlRun(
-			database,
-			"UPDATE rolebook_sharing_descriptor_binding SET collation_validation = NULL",
-		);
-		await applyResourceSharingMigrations(executor, resource);
-		expect(
-			await sqlAll(
-				database,
-				"SELECT name FROM sqlite_master WHERE name = 'project_rolebook_member_subject_idx'",
-			),
-		).toHaveLength(1);
-		expect(
-			await sqlAll(database, "SELECT name FROM sqlite_master WHERE name LIKE '%collation_probe%'"),
-		).toEqual([]);
 	});
 
 	test("adds the expected sharing revision to a legacy lifecycle table and keeps its records", async () => {

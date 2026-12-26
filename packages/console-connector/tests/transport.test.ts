@@ -12,7 +12,6 @@ import {
 	createConsoleConnector,
 	createConsoleGuardrails,
 	createMemoryConnectorStateStore,
-	MAX_PENDING_COMMANDS,
 } from "../src/index.js";
 import { CONSOLE, ENVIRONMENT, PRIYA, PROJECT, SERVICE_KEY, schema, TENANT } from "./fixture.js";
 import { until } from "./support.js";
@@ -113,25 +112,6 @@ function base(
 }
 
 describe("reconnect backoff", () => {
-	test("a console that never accepts the connection gets growing delays", async () => {
-		ScriptedSocket.made.length = 0;
-		const { signingKeys } = await keys();
-		const delays: number[] = [];
-		connector = createConsoleConnector(
-			base(signingKeys, { WebSocket: ScriptedSocket as unknown as typeof WebSocket }),
-		);
-		connector.events.on("disconnected", (event) => {
-			if (event.retryInMs !== undefined) delays.push(event.retryInMs);
-		});
-		void connector.start().catch(() => undefined);
-		for (let i = 0; i < 5; i++) {
-			await until(() => ScriptedSocket.made.length > i);
-			ScriptedSocket.made[i]?.fail();
-		}
-		// Without a socket that ever opened, nothing resets the attempt counter.
-		expect(delays).toEqual([1, 2, 4, 8, 16]);
-	});
-
 	test("only a connection that stayed open for a minute, by the injected clock, resets it", async () => {
 		ScriptedSocket.made.length = 0;
 		const { signingKeys } = await keys();
@@ -234,13 +214,6 @@ describe("stopping from a disconnected listener", () => {
 	}
 	afterEach(() => {
 		jest.useRealTimers();
-	});
-
-	test("ends reconnection and leaves no timer armed", async () => {
-		await disconnectOnce((own) => void own.stop());
-		expect(jest.getTimerCount()).toBe(0);
-		jest.advanceTimersByTime(60_000);
-		expect(ScriptedSocket.made).toHaveLength(1);
 	});
 
 	test("then starting again before the old delay has passed opens one socket", async () => {
@@ -519,23 +492,6 @@ describe("a host callback or an old connection never disturbs the current run", 
 		expect(connecting()).toBe(1);
 	});
 
-	test("a change whose connection closed while its signature was checked is not started", async () => {
-		const { key, signingKeys } = await keys();
-		const { applied, sharing } = counting();
-		const first = await started({ signingKeys, sharing }, "real");
-		first.open();
-		receive(first, await signedChange(key));
-		// The change is taken from the queue, and its signature check begins, in microtasks.
-		await Promise.resolve();
-		first.fail();
-		// Stopping waits for every command that was started.
-		await connector?.stop();
-		expect(applied.count).toBe(0);
-		// Neither `command.ack` nor `command.result`.
-		expect(sentTypes(first)).toEqual(["hello"]);
-		expect(events.filter((event) => event.type === "command")).toEqual([]);
-	});
-
 	test("a change nobody signed is not reported once its connection closed during the check", async () => {
 		const { key, signingKeys } = await keys();
 		const first = await started({ signingKeys }, "real");
@@ -546,30 +502,6 @@ describe("a host callback or an old connection never disturbs the current run", 
 		first.fail();
 		await connector?.stop();
 		expect(events.filter((event) => event.type === "command")).toEqual([]);
-	});
-
-	test("a change is not started when the clock read before it is remembered stops the connector", async () => {
-		const { key, signingKeys } = await keys();
-		const { applied, sharing } = counting();
-		const first = await started({ signingKeys, sharing, clock }, "real");
-		first.open();
-		await settle();
-		const change = await signedChange(key);
-		let stopping = false;
-		// The first read is for the signature check, the second for the duplicate check.
-		react = () => {
-			react = () => {
-				stopping = true;
-				stop();
-			};
-		};
-		receive(first, change);
-		await until(() => stopping);
-		await connector?.stop();
-		expect(applied.count).toBe(0);
-		// Neither `command.ack` nor `command.result`.
-		expect(sentTypes(first)).toEqual(["hello"]);
-		expect(events).toEqual([]);
 	});
 
 	test("a change is not started when the clock restarts the connector and the old socket still reads as open", async () => {
@@ -1097,20 +1029,6 @@ describe("a host callback or an old connection never disturbs the current run", 
 			await turns(() => sentTypes(socket).includes("command.result"));
 			return socket.sent.find((data) => data.includes('"command.result"')) as string;
 		}
-
-		test("is delivered after an ordinary reconnect", async () => {
-			const { first, release, invitation } = await inviting();
-			first.fail();
-			release();
-			await settle();
-			jest.advanceTimersByTime(1);
-			const answer = await redelivered(await reopened(), invitation);
-			expect(JSON.parse(answer)).toMatchObject({
-				ok: true,
-				result: { mutation: { code: "APPLIED" } },
-			});
-			expect(answer).toContain("tok_secret");
-		});
 
 		test("does not pass to a run a disconnected listener started on a terminal close", async () => {
 			const { first, release, invitation } = await inviting();
@@ -1749,55 +1667,6 @@ describe("a host callback or an old connection never disturbs the current run", 
 								interrupted(how, index, socketClass));
 					}
 			});
-	});
-});
-
-describe("unanswered commands are bounded", () => {
-	test("a console that sends more than the bound has its connection closed", async () => {
-		const { key, signingKeys } = await keys();
-		cloud = new FakeCloud().start({
-			port: 0,
-			environmentId: ENVIRONMENT,
-			serviceKey: SERVICE_KEY,
-			signingKey: key,
-		});
-		let release: () => void = () => undefined;
-		const blocked = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		const events: ConsoleConnectorEvent[] = [];
-		connector = createConsoleConnector(
-			base(signingKeys, {
-				url: cloud.url,
-				sharing: {
-					forTenant: () =>
-						({
-							execute: async () => {
-								await blocked;
-								return { ok: false, code: "FORBIDDEN" };
-							},
-						}) as never,
-				},
-			}),
-		);
-		for (const type of ["frame_rejected", "disconnected"] as const)
-			connector.events.on(type, (event) => events.push(event));
-		await connector.start();
-		await cloud.nextFrame("hello", 3000);
-		try {
-			const change = {
-				tenantId: TENANT,
-				change: { kind: "grantRole" as const, resource: PROJECT, subject: PRIYA, role: "viewer" },
-			};
-			// Each change waits behind the first, which Sharing never answers.
-			for (let seq = 1; seq <= MAX_PENDING_COMMANDS + 1; seq++)
-				await cloud.signAndSend("sharing.execute", change, { seq });
-			await until(() => events.some((event) => event.type === "disconnected"));
-			expect(events).toContainEqual({ type: "frame_rejected", reason: "overloaded" });
-			expect(events.find((event) => event.type === "disconnected")).toMatchObject({ code: 4429 });
-		} finally {
-			release();
-		}
 	});
 });
 

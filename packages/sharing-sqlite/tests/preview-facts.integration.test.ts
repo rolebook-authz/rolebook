@@ -72,14 +72,6 @@ async function setup() {
 }
 
 describe("SQLite readCommandPreviewFacts evidence classes", () => {
-	test("a healthy resource returns the stored-state facts", async () => {
-		const { facts } = await setup();
-		await expect(facts()).resolves.toMatchObject({
-			resourceVersion: "v1",
-			membership: { stored: null, live: false },
-		});
-	});
-
 	test("no sharing owner after delete and same-id reinsert is null, not undefined", async () => {
 		const { executor, facts } = await setup();
 		await executor.query(

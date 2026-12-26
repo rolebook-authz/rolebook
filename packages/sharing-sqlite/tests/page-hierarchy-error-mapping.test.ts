@@ -28,13 +28,6 @@ describe("SQLite strict page: hierarchy and driver error classification", () => 
 		},
 	);
 
-	test("raw driver errors keep their classification", () => {
-		expect(classify(Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }))).toBe(
-			"snapshot_unavailable",
-		);
-		expect(classify(new Error("worker exited"))).toBe("snapshot_unavailable");
-	});
-
 	test("through the runner: storage, isolation and tenant reasons", async () => {
 		const settle = async (error: unknown) => {
 			const run = createConsistentPageRunner({

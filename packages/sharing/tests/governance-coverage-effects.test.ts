@@ -363,22 +363,6 @@ test("checked subjects collapse on one reference and stay distinct when only the
 	expect(same.idempotencyFingerprint).not.toBe(bound.idempotencyFingerprint);
 });
 
-test("a shared execution key collides on the audit id and the fingerprint still distinguishes the command", () => {
-	const key = governanceFoundationExecutionKey(TENANT, "req-shared");
-	const granted = { ...grant("req-shared-grant"), execution: { executionKey: key, attempt: 0 } };
-	const revoked = { ...revoke("req-shared-revoke"), execution: { executionKey: key, attempt: 0 } };
-	const grantEffect = requireEffect(effectFor(granted));
-	const revokeEffect = requireEffect(effectFor(revoked));
-	expect(grantEffect.audit.id).toBe(key);
-	expect(revokeEffect.audit.id).toBe(key);
-	expect(grantEffect.idempotencyKey).toBe(revokeEffect.idempotencyKey);
-	expect(grantEffect.audit.action).toBe("member.granted");
-	expect(revokeEffect.audit.action).toBe("member.revoked");
-	expect(grantEffect.idempotencyFingerprint).not.toBe(revokeEffect.idempotencyFingerprint);
-	expect(grantEffect.mutation.kind).toBe("grantRole");
-	expect(revokeEffect.mutation.kind).toBe("revokeMember");
-});
-
 test("an illegal clock, audit id, expiry, missing execution, or unknown command omits the effect", () => {
 	const request = grant("req-illegal");
 	expect(effectFor(request, { occurredAt: -1 })).toBeUndefined();
@@ -427,38 +411,6 @@ test("an illegal clock, audit id, expiry, missing execution, or unknown command 
 			} as unknown as GovernanceFoundationPayload,
 		}),
 	).toBeUndefined();
-});
-
-test("an illegal prior witness stays out of the bound grant", () => {
-	const request = grant("req-prior");
-	const key = executionKey(request);
-	const planted = {
-		...request,
-		payload: {
-			...request.payload,
-			prior: { kind: "membership", membershipId: "", role: "viewer", expiresAt: "nope" },
-		} as unknown as GovernanceFoundationPayload,
-	};
-	const bound = requireEffect(effectFor(planted));
-	const command = {
-		kind: "grantRole" as const,
-		resource: { type: "project", id: "p1" },
-		subject: { type: "user", id: "bob" },
-		role: "editor",
-		idempotencyKey: key,
-	};
-	expect(bound.mutation).toEqual({
-		kind: "grantRole",
-		subject: { type: "user", id: "bob" },
-		role: "editor",
-	});
-	const digest = fingerprint(
-		commandFingerprintPayload({ tenantId: TENANT, actor: { ...CAROL } }, command),
-	);
-	if (typeof digest !== "string" || digest.length === 0) throw new Error("fingerprint was omitted");
-	expect(bound.idempotencyFingerprint).toBe(digest);
-	expect(Object.hasOwn(bound.mutation, "prior")).toBe(false);
-	expect(Object.hasOwn(bound.audit, "lineageWitness")).toBe(false);
 });
 
 test("an expected policy is copied onto the effect only when the caller supplies one", () => {

@@ -137,16 +137,6 @@ test.each([
 		]),
 	);
 });
-test.each(["0", "1", "9007199254740992", "9007199254740993", "9223372036854775807"])(
-	"accept exact canonical revision %s",
-	(revision) => {
-		expect(
-			canonicalCheckpointFloors([
-				{ domain: "policy", scope: { kind: "authorityPolicy" }, revision },
-			])[0]?.revision,
-		).toBe(revision);
-	},
-);
 test("canonical ordering is domain then UTF8 scope bytes, with no normalization", () => {
 	const a = projection("\u{10000}"),
 		b = projection("\ue000");

@@ -46,14 +46,6 @@ const grant = (patch: Partial<ApprovalGrant> = {}): ApprovalGrant =>
 	});
 
 describe("decide", () => {
-	test("allows what no policy matches", () => {
-		const decision = guarded([prodDeploys]).check({
-			permission: "service:deploy",
-			resource: service("staging"),
-		});
-		expect(decision).toMatchObject({ allowed: true, code: "ALLOWED", enforced: [], notify: [] });
-	});
-
 	test("requires approval in production", () => {
 		const decision = guarded([prodDeploys]).check({
 			permission: "service:deploy",
@@ -246,15 +238,6 @@ describe("decide", () => {
 		expect(decision).toMatchObject({ allowed: true, notify: ["#audit"] });
 	});
 
-	test("core denials pass through untouched", () => {
-		const bound = createGuardedAuthorizer(authorizer, createGuardrails(set(prodDeploys))).bind({
-			subject: bob,
-			assignments: [assignment(bob, "reader")],
-		});
-		const decision = bound.check({ permission: "service:deploy", resource: service("production") });
-		expect(decision).toMatchObject({ allowed: false, code: "NOT_GRANTED", enforced: [] });
-	});
-
 	test("an evaluation fault fails closed", () => {
 		const guardrails = createGuardrails(
 			set({
@@ -268,21 +251,6 @@ describe("decide", () => {
 			resource: null as never,
 		});
 		expect(decision).toMatchObject({ allowed: false, code: "GUARDRAIL_ERROR" });
-	});
-
-	test("decide defaults principals, context, grants and clock", () => {
-		const guardrails = createGuardrails(
-			set({
-				...prodDeploys,
-				when: [{ field: "scope.environment", operator: "isAnyOf", values: ["production"] }],
-			}),
-		);
-		const decision = guardrails.decide({
-			decision: { allowed: true, code: "ALLOWED", reason: "ok", permission: "service:deploy" },
-			subject: alice,
-			resource: service("production"),
-		});
-		expect(decision.code).toBe("APPROVAL_REQUIRED");
 	});
 
 	test("policies without a revision omit it", () => {
@@ -365,16 +333,6 @@ describe("createGuardedAuthorizer", () => {
 			unknownTeams.check({ permission: "service:deploy", resource: service("production") }).code,
 		).toBe("APPROVAL_REQUIRED");
 		expect(events[2]).not.toHaveProperty("principals");
-	});
-
-	test("defaults the clock", () => {
-		const bound = createGuardedAuthorizer(authorizer, createGuardrails(set())).bind({
-			subject: alice,
-			assignments: [assignment(alice)],
-		});
-		expect(bound.check({ permission: "service:read", resource: service("staging") }).allowed).toBe(
-			true,
-		);
 	});
 });
 

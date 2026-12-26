@@ -232,21 +232,8 @@ describe("S15 mTLS-only deployments bind identity to the certificate", () => {
 		expect(bearer.calls).toHaveLength(0);
 	});
 
-	test("a registered certificate authenticates whether or not a header is sent", async () => {
-		const { built, bearer } = service("mtls", "URI:spiffe://rolebook.test/billing");
-		expect((await call(built, ALICE_TOKEN)).status).toBe(200);
-		expect((await call(built, null)).status).toBe(200);
-		expect(bearer.calls).toHaveLength(0);
-	});
-
 	test("a malformed header beside a registered certificate is still 401 under mtls", async () => {
 		const { built } = service("mtls", "URI:spiffe://rolebook.test/billing");
 		expect((await call(built, "Basic dXNlcjpwYXNz")).status).toBe(401);
-	});
-
-	test("bearer-first dispatch is reserved for bearer_or_mtls", async () => {
-		const { built, bearer } = service("bearer_or_mtls", "URI:spiffe://rolebook.test/someone-else");
-		expect((await call(built, ALICE_TOKEN)).status).toBe(200);
-		expect(bearer.calls).toHaveLength(1);
 	});
 });

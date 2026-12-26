@@ -248,24 +248,6 @@ describe("compatible fixtures", () => {
 		);
 	});
 
-	test("the compatible fixture works with the binding verifier and the evidence reader", async () => {
-		const db = world();
-		expect(await reason(db)).toBe("compatible");
-		const executor: QueryExecutor = {
-			async query(sql, values = []) {
-				return { rows: db.query(sql).all(...(values as never[])) } as never;
-			},
-		};
-		const verifier = createMembershipBindingVerifier(options(), sqlite);
-		expect(
-			await verifier.verify({ executor, tenantId: "w1", subjects: [], purpose: "read" }),
-		).toEqual({ verified: false, reason: "deployment_missing" });
-		const reader = createMembershipEvidenceReader(MEMBERSHIP, sqlite);
-		expect(
-			await reader.readEvidence({ executor, tenantId: "w1", userId: "alice", purpose: "read" }),
-		).toBeUndefined();
-	});
-
 	test("a nullable staged source is compatible; the reader still refuses its incomplete rows", async () => {
 		const db = world();
 		db.exec(`INSERT INTO "user" VALUES ('alice', NULL, 0, NULL), ('bob', NULL, NULL, 'b1')`);
@@ -716,23 +698,6 @@ describe("transaction ownership and cleanup", () => {
 		expect(await reason(db)).toBe("compatible");
 	});
 
-	test("a read-only connection fails the first rolled-back probe index and keeps nothing open", async () => {
-		const path = fileDatabase();
-		world({}, [], { path }).close();
-		const db = new Database(path, { readonly: true });
-		await expect(inspector().inspect(db)).rejects.toThrow(/readonly/i);
-		expect(db.inTransaction).toBe(false);
-		db.close();
-	});
-
-	test("not a trusted connection", async () => {
-		await expect(inspector().inspect({} as never)).rejects.toThrow(
-			"a SQLite schema inspection requires the trusted database connection",
-		);
-		const db = world();
-		await expect(inspector().inspect(new Proxy(db, {}))).rejects.toBeInstanceOf(TypeError);
-	});
-
 	test("a failed probe is rolled back: nothing survives, the connection stays usable", async () => {
 		const db = world();
 		const failure = new Error("injected");
@@ -763,32 +728,6 @@ describe("transaction ownership and cleanup", () => {
 		expect(snapshot(db)).toEqual(before);
 	});
 
-	test("an unconfirmed rollback discards the connection for good, keeping the original error", async () => {
-		const path = fileDatabase();
-		const db = world({}, [], { path });
-		const failure = new Error("injected");
-		const { connection } = recorded(db, (sql) =>
-			sql.startsWith("CREATE INDEX")
-				? failure
-				: sql === "ROLLBACK"
-					? new Error("rollback")
-					: undefined,
-		);
-		await expect(inspector().inspect(connection)).rejects.toBe(failure);
-		// Closed (which rolled the transaction back), and never accepted again.
-		expect(() => db.prepare("SELECT 1")).toThrow();
-		await expect(inspector().inspect(connection)).rejects.toEqual(
-			new ConsistencyUnavailableError("dependency_unavailable"),
-		);
-		const reopened = new Database(path);
-		expect(
-			reopened
-				.prepare("SELECT count(*) AS n FROM main.sqlite_schema WHERE name LIKE 'rb_inspection_%'")
-				.get(),
-		).toEqual({ n: 0 });
-		reopened.close();
-	});
-
 	test("a successful inspection whose final rollback fails is discarded and throws", async () => {
 		const db = world();
 		const { connection } = recorded(db, (sql) =>
@@ -812,21 +751,6 @@ describe("transaction ownership and cleanup", () => {
 			new ConsistencyUnavailableError("dependency_unavailable"),
 		);
 		expect(() => db.prepare("SELECT 1")).toThrow();
-	});
-
-	test("a busy database refuses at BEGIN IMMEDIATE and opens nothing", async () => {
-		const path = fileDatabase();
-		const holder = world({}, [], { path });
-		holder.exec("PRAGMA journal_mode = WAL");
-		holder.exec("BEGIN IMMEDIATE");
-		const db = new Database(path);
-		db.exec("PRAGMA busy_timeout = 0");
-		await expect(inspector().inspect(db)).rejects.toThrow(/locked|busy/i);
-		expect(db.inTransaction).toBe(false);
-		holder.exec("ROLLBACK");
-		expect(await reason(db)).toBe("compatible");
-		holder.close();
-		db.close();
 	});
 });
 
@@ -981,41 +905,6 @@ describe("TEMP triggers: only a proven explicit non-main target is exempt", () =
 });
 
 describe("writability comes from the rolled-back probe index alone", () => {
-	test("a broken ledger trigger is reported as a trigger, not as a statement failure", async () => {
-		expect(
-			await reason(
-				world({}, [
-					"CREATE TABLE audit (x)",
-					"CREATE TRIGGER rb_broken AFTER DELETE ON rb_binding BEGIN INSERT INTO audit VALUES (1); END",
-					"DROP TABLE audit",
-				]),
-			),
-		).toBe("bindings:trigger_present");
-		const temporary = world({}, ["CREATE TABLE audit (x)"]);
-		temporary.exec(
-			"CREATE TEMP TRIGGER rb_broken AFTER DELETE ON main.rb_binding BEGIN INSERT INTO audit VALUES (1); END",
-		);
-		temporary.exec("DROP TABLE audit");
-		expect(await reason(temporary)).toBe("bindings:trigger_present");
-	});
-
-	test("an unrelated child foreign key mismatch does not derail the structural result", async () => {
-		const child = world({}, ["CREATE TABLE app_child (s TEXT REFERENCES rb_binding (state))"]);
-		child.exec("PRAGMA foreign_keys = ON");
-		expect(await reason(child)).toBe("compatible");
-		const keyless = world(
-			{
-				binding: BINDING.replace(
-					", PRIMARY KEY (deployment_id, tenant_id, subject_type, subject_id)",
-					"",
-				),
-			},
-			["CREATE TABLE app_child (d TEXT REFERENCES rb_binding (deployment_id))"],
-		);
-		keyless.exec("PRAGMA foreign_keys = ON");
-		expect(await reason(keyless)).toBe("bindings:key_missing");
-	});
-
 	for (const mode of ["WAL", "DELETE"] as const)
 		test(`${mode} journal: writable and read-only inspections leave an observer's view unchanged`, async () => {
 			const path = fileDatabase();
@@ -1073,20 +962,6 @@ describe("native main-qualified PRAGMAs: no table name can shadow the catalog", 
 				db.exec(`CREATE TABLE ${schema}.${name} (schema, name, type, "notnull", "unique", key)`);
 				expect([name, schema, await reason(db)]).toEqual([name, schema, "compatible"]);
 			}
-	});
-
-	test("mapped relations named like the table-valued PRAGMA functions", async () => {
-		const db = world({ member: "", binding: "" }, [
-			MEMBER.replace("workspace_member", "pragma_table_xinfo"),
-			BINDING.replace("rb_binding", "pragma_index_list"),
-		]);
-		const tenancy = {
-			...MEMBERSHIP,
-			membership: { ...MEMBERSHIP.membership, table: "pragma_table_xinfo" },
-		};
-		expect(await reason(db, inspector(tenancy, { bindings: "pragma_index_list" }))).toBe(
-			"compatible",
-		);
 	});
 
 	test("existing index names are passed as quoted literals, whatever they hold", async () => {

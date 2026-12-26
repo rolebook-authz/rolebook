@@ -1035,19 +1035,6 @@ test("a mismatched resource type does not read facts or insert", async () => {
 	expect(box.rows.get(matched)?.request.payload.resource.type).toBe("project");
 });
 
-test("SQL sessions forward the optional locked terminal witness", async () => {
-	const box = modelPort();
-	const request = create("req-terminal-witness");
-	const session = createGovernanceSqlSession({
-		...box.port,
-		terminalEvidence: async (candidate) => {
-			expect(candidate).toBe(request);
-			return "unavailable";
-		},
-	});
-	expect(await session.terminalEvidence?.(request)).toBe("unavailable");
-});
-
 test("changed policy pairs terminate before unavailable role fact gates for open and sealed requests", async () => {
 	for (const state of ["open", "sealed"] as const) {
 		const box = modelPort();

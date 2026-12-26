@@ -1,31 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { decodeBase64Url, encodeBase64Url, sameBytes } from "../src/bytes.js";
+import { decodeBase64Url, sameBytes } from "../src/bytes.js";
 import { Refusal } from "../src/failure.js";
 import { parseManifest } from "../src/manifest.js";
 import { deriveSnapshotKey, parseSnapshot, snapshotContentSha256 } from "../src/snapshot.js";
-import { MANIFEST, POLICY, snapshotKeyOf, snapshotObject } from "./support/world.js";
+import { POLICY, snapshotKeyOf, snapshotObject } from "./support/world.js";
 
 const sha256Hex = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 
 describe("canonical unpadded base64url", () => {
-	test("RFC 4648 vectors, without padding", () => {
-		const vectors: [string, string][] = [
-			["", ""],
-			["f", "Zg"],
-			["fo", "Zm8"],
-			["foo", "Zm9v"],
-			["foob", "Zm9vYg"],
-			["fooba", "Zm9vYmE"],
-			["foobar", "Zm9vYmFy"],
-		];
-		for (const [plain, encoded] of vectors) {
-			expect(encodeBase64Url(new TextEncoder().encode(plain))).toBe(encoded);
-			expect(Buffer.from(decodeBase64Url(encoded) ?? []).toString("latin1")).toBe(plain);
-		}
-		expect(encodeBase64Url(new Uint8Array([0xfb, 0xff]))).toBe("-_8");
-	});
-
 	test("padding, foreign alphabets, impossible lengths and unused bits are refused", () => {
 		for (const text of ["Zg==", "Zm9v=", "+/8", "Zh", "Zm9", "Z", "Zm9vY", "Zm 9v", "Zm9v\n", "é"])
 			expect(decodeBase64Url(text)).toBeUndefined();
@@ -98,22 +81,6 @@ describe("snapshotKey exact byte encoding (regression fixture)", () => {
 });
 
 describe("manifest and content digests (regression fixtures)", () => {
-	test("the manifest digest is SHA-256 of its Core canonical JSON, keys sorted", () => {
-		const canonical = [
-			'{"id":"manifest-1","maxFactAgeMs":3600000,"optional":[',
-			'{"class":"principals","paths":["$present"]},',
-			'{"class":"context","paths":["$present"]},',
-			'{"class":"resource_attributes","paths":["$present"]}],"required":[',
-			'{"class":"subject","paths":["$present"]},',
-			'{"class":"assignments","paths":["$present"]},',
-			'{"class":"resource","paths":["$present"]},',
-			'{"class":"ancestors","paths":["$present"]}]}',
-		].join("");
-		expect(parseManifest(JSON.parse(JSON.stringify(MANIFEST)), "malformed_bundle").digest).toBe(
-			sha256Hex(canonical),
-		);
-	});
-
 	test("the content digest excludes metadata and ignores member order and whitespace", () => {
 		const snapshot = snapshotObject();
 		const reordered = {

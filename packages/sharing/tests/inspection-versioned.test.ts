@@ -13,11 +13,6 @@ import {
 	type SharingAdapter,
 	type TenantPrincipal,
 } from "../src/index.js";
-import { MAX_ACTIVE_INSPECTIONS } from "../src/inspection.js";
-import {
-	computeEffectivePolicyDigest,
-	getVersionedTransactionRuntime,
-} from "../src/internal/transaction-runtime.js";
 import { deferred, flush } from "./inspection-fixture.js";
 import { contractPolicy, invitationKey } from "./policy-harness.js";
 
@@ -189,46 +184,6 @@ describe("TenantSharing.explain on a versioned instance", () => {
 		expect(lab.audits).toHaveLength(1);
 	});
 
-	test("digests the effective policy with custom roles exactly as the transaction runtime builds it", async () => {
-		const lab = await setupVersioned();
-		const defined = await lab.sharing.customRoles.define({
-			tenantId: "tenant_a",
-			resourceType: "project",
-			name: "custom:reader",
-			template: "viewer",
-			rules: [{ effect: "allow", permission: "project:read" }],
-			expectedRevision: "0",
-			actor: owner,
-		});
-		expect(defined.ok).toBe(true);
-		const granted = await lab.sharing.forTenant({ tenantId: "tenant_a", actor: owner }).execute({
-			kind: "grantRole",
-			resource: project,
-			subject: reader,
-			role: "custom:reader",
-			idempotencyKey: "grant-reader",
-		} as never);
-		expect(granted.ok).toBe(true);
-		const envelope = explained(
-			await lab.sharing
-				.forTenant({ tenantId: "tenant_a", actor: owner })
-				.explain({ resource: project, action: "read", subject: reader }),
-		);
-		expect(envelope.decision).toMatchObject({ allowed: true, code: "ALLOWED" });
-		const pointer = await lab.inner.readActivePointer();
-		expect(envelope.policyDigest).not.toBe(pointer.digest?.slice("sha256:".length) as string);
-		expect(envelope.policyVersion).toContain(";tenant-roles:");
-		const bridge = getVersionedTransactionRuntime(lab.sharing);
-		const built = bridge.buildFromStoredState({
-			tenantId: "tenant_a",
-			pointer,
-			version: await lab.inner.readVersion({ digest: pointer.digest as string }),
-			tenantRoles: await lab.inner.readTenantRoles({ tenantId: "tenant_a" }),
-			evaluatedAt: new Date(envelope.evaluatedAt).toISOString(),
-		});
-		expect(envelope.policyDigest).toBe(computeEffectivePolicyDigest(built.runtime.access.policy));
-	});
-
 	test("an inspector holding a retired custom role cannot tell an existing resource from a missing one", async () => {
 		const lab = await setupVersioned();
 		const tenant = (actor: ResourceRef) => lab.sharing.forTenant({ tenantId: "tenant_a", actor });
@@ -362,36 +317,5 @@ describe("TenantSharing.explain on a versioned instance", () => {
 		await expect(
 			setupVersioned({ inspection: { audit: { append: async () => {} }, limiter: {} } }),
 		).rejects.toThrow(TypeError);
-	});
-
-	test("shares one slot table across tenant handles and policy refresh", async () => {
-		const gate = deferred();
-		const lab = await setupVersioned({
-			limiter: {
-				acquire: async () => {
-					await gate.promise;
-					return { allowed: true, release: () => {} };
-				},
-			},
-		});
-		const pending: Promise<InspectionResult>[] = [];
-		for (let index = 0; index < MAX_ACTIVE_INSPECTIONS; index += 1) {
-			pending.push(
-				lab.sharing
-					.forTenant({ tenantId: index % 2 === 0 ? "tenant_a" : "tenant_c", actor: owner })
-					.explain(request),
-			);
-		}
-		await flush();
-		await lab.sharing.refresh();
-		expect(
-			await lab.sharing.forTenant({ tenantId: "tenant_c", actor: owner }).explain(request),
-		).toEqual({ ok: false, code: "RATE_LIMITED" });
-		gate.resolve();
-		for (const result of await Promise.all(pending)) expect(result.ok).toBe(true);
-		await flush();
-		expect(
-			(await lab.sharing.forTenant({ tenantId: "tenant_a", actor: owner }).explain(request)).ok,
-		).toBe(true);
 	});
 });

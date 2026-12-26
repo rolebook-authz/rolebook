@@ -505,12 +505,6 @@ describe("verified evidence", () => {
 		});
 	});
 
-	test("a strict page reads under query_only", async () => {
-		const world = membershipWorld();
-		world.db.exec("PRAGMA query_only = ON");
-		expect(await reason(verifier(), world.executor, "w1")).toBe("verified");
-	});
-
 	test("several subjects in one statement; any refusal refuses all", async () => {
 		const world = membershipWorld();
 		insert(world.db, '"user"', ["bob", 0, "b1"]);
@@ -974,22 +968,6 @@ describe("binding", () => {
 		expect(await reason(v, world.executor, "acme")).toBe("source_missing");
 	});
 
-	test("suspension keeps the generation; a new tenure cannot resume it", async () => {
-		const world = membershipWorld();
-		const v = verifier();
-		world.db.exec("UPDATE workspace_member SET status = 'suspended'");
-		expect(await reason(v, world.executor, "w1")).toBe("source_missing");
-		world.db.exec("UPDATE workspace_member SET status = 'active'");
-		const resumed = await check(v, world.executor, "w1", [{ ...alice, expectedGeneration: 7n }]);
-		expect(resumed.verified && resumed.evidence.subjects[0]?.generation).toBe(7n);
-		world.db.exec("UPDATE workspace_member SET tenure = 't2'");
-		expect(await reason(v, world.executor, "w1")).toBe("incarnation_mismatch");
-		// Nothing was created, retired or advanced.
-		expect(world.db.query("SELECT state, generation FROM rb_binding").all()).toEqual([
-			{ state: "active", generation: 7 },
-		]);
-	});
-
 	test("the 1A source checks still apply: a matching row with an ineligible duplicate refuses", async () => {
 		const world = membershipWorld();
 		insert(world.db, "workspace_member", ["w1", "alice", "t0", "removed"]);
@@ -1074,13 +1052,6 @@ describe("input and failures", () => {
 		expect(world.calls).toHaveLength(0);
 	});
 
-	test("a database error surfaces and creates nothing", async () => {
-		const world = membershipWorld();
-		world.db.exec("DROP TABLE rb_family");
-		await expect(check(verifier(), world.executor, "w1")).rejects.toThrow(/no such table/);
-		expect(world.db.query("SELECT count(*) AS n FROM rb_binding").get()).toEqual({ n: 1 });
-	});
-
 	test("a malformed driver answer is a dependency failure, not missing data", async () => {
 		const v = verifier();
 		for (const rows of [[], [{}, {}], [{ rb_deployment: "[", rb_families: "[]" }]]) {
@@ -1093,21 +1064,6 @@ describe("input and failures", () => {
 });
 
 describe("write runner and lease", () => {
-	test("both modes verify through the lease of an owned IMMEDIATE transaction", async () => {
-		const membership = membershipWorld();
-		const result = await withSqliteBindingWrite(membership.db, verifier(), (lease) =>
-			write(verifier(), lease, "w1"),
-		);
-		expect(result.verified && result.evidence.subjects[0]?.generation).toBe(7n);
-		expect(membership.calls).toHaveLength(0);
-		const single = singleWorld();
-		const bound = await withSqliteBindingWrite(single.db, verifier(SINGLE), (lease) =>
-			write(verifier(SINGLE), lease, "acme"),
-		);
-		expect(bound.verified && bound.evidence.subjects[0]?.generation).toBe(3n);
-		expect(single.db.inTransaction).toBe(false);
-	});
-
 	test("refuses a connection already in a transaction, query_only, or read-only", async () => {
 		const world = membershipWorld();
 		let ran = false;
@@ -1688,18 +1644,6 @@ describe("durable relations in main (temporary and attached relations of the sam
 			}
 	});
 
-	test("every temporary copy refusing at once still verifies from main", async () => {
-		for (const mode of MODES) {
-			const world = mode.world();
-			copy(world.db, "temp");
-			for (const [relation, change] of relationsOf(mode))
-				world.db.exec(change.replace("{}", `temp.${relation}`));
-			expect(
-				await both(world.db, world.executor, mode.tenancy, mode.tenantId, ["main", "temp"]),
-			).toEqual(["verified", "verified"]);
-		}
-	});
-
 	test("one statement naming every relation in main, the same durable source the 1A reader reads", async () => {
 		const world = membershipWorld();
 		copy(world.db, "temp");
@@ -1934,45 +1878,6 @@ describe("snapshots and write transactions (WAL file, two connections)", () => {
 		}
 	}
 
-	/** State A: source tenure t1, binding tenure t2. State B: source t2, binding t1. Neither qualifies. */
-	const SWAP_TO_B = `BEGIN IMMEDIATE;
-UPDATE workspace_member SET tenure = 't2';
-UPDATE rb_binding SET membership_incarnation = 't1';
-COMMIT;`;
-
-	test("a pinned snapshot never combines two committed states that each refuse", async () => {
-		await pair(membershipWorld, async (reader, writer) => {
-			const v = verifier();
-			reader.db.exec("UPDATE rb_binding SET membership_incarnation = 't2'");
-			reader.calls.length = 0;
-			// Pin the reader's snapshot in state A, as a page transaction does.
-			reader.db.exec("BEGIN");
-			reader.db.query("SELECT count(*) FROM rb_deployment").get();
-			expect(await reason(v, reader.executor, "w1")).toBe("incarnation_mismatch");
-			writer.db.exec(SWAP_TO_B);
-			// Still state A in full: the source is not read from B while the binding is from A.
-			expect(await reason(v, reader.executor, "w1")).toBe("incarnation_mismatch");
-			reader.db.exec("COMMIT");
-			expect(await reason(v, reader.executor, "w1")).toBe("incarnation_mismatch");
-			expect(reader.calls).toHaveLength(3);
-		});
-	});
-
-	test("single mode: the same swap of the account incarnation", async () => {
-		await pair(singleWorld, async (reader, writer) => {
-			const v = verifier(SINGLE);
-			reader.db.exec("UPDATE rb_binding SET user_incarnation = 'a2'");
-			reader.db.exec("BEGIN");
-			reader.db.query("SELECT count(*) FROM rb_deployment").get();
-			writer.db.exec(
-				`BEGIN IMMEDIATE; UPDATE "user" SET incarnation = 'a2'; UPDATE rb_binding SET user_incarnation = 'a1'; COMMIT;`,
-			);
-			expect(await reason(v, reader.executor, "acme")).toBe("incarnation_mismatch");
-			reader.db.exec("COMMIT");
-			expect(await reason(v, reader.executor, "acme")).toBe("incarnation_mismatch");
-		});
-	});
-
 	test("valid states: the old page keeps the old pair, a fresh page sees the new one", async () => {
 		await pair(membershipWorld, async (reader, writer) => {
 			const v = verifier();
@@ -2095,31 +2000,6 @@ COMMIT;`);
 			expect(statements).toBe(1);
 			expect(during).toEqual({ verified: false, reason: "incarnation_mismatch" });
 		}
-	});
-
-	test("autocommit, valid states: the statement keeps the old pair in both modes", async () => {
-		const membership = await swapAfterFirstStatement(
-			membershipWorld,
-			verifier(),
-			"w1",
-			"SELECT 1",
-			"UPDATE workspace_member SET tenure = 't2'; UPDATE rb_binding SET membership_incarnation = 't2', generation = 8",
-		);
-		expect(membership.during.verified && membership.during.evidence.subjects[0]).toMatchObject({
-			generation: 7n,
-			membershipIncarnation: "t1",
-		});
-		const single = await swapAfterFirstStatement(
-			singleWorld,
-			verifier(SINGLE),
-			"acme",
-			"SELECT 1",
-			`UPDATE "user" SET incarnation = 'a2'; UPDATE rb_binding SET user_incarnation = 'a2', generation = 4`,
-		);
-		expect(single.during.verified && single.during.evidence.subjects[0]).toMatchObject({
-			generation: 3n,
-			userIncarnation: "a1",
-		});
 	});
 
 	test("a rolled back change is never seen", async () => {

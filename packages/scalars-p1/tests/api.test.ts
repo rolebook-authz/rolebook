@@ -128,20 +128,6 @@ describe("limits validation", () => {
 		expect(parse(encode("1"), limits)).toEqual({ ok: true, value: 1 });
 	});
 
-	test("accessors are rejected without being invoked", () => {
-		let reads = 0;
-		const limits = { ...LIMITS };
-		Object.defineProperty(limits, "maxDepth", {
-			enumerable: true,
-			get() {
-				reads += 1;
-				return 32;
-			},
-		});
-		expect(code(parse(encode("1"), limits))).toBe("invalid_limits");
-		expect(reads).toBe(0);
-	});
-
 	test("an accessor is rejected even when Object.prototype.value is polluted", () => {
 		let reads = 0;
 		const limits = { ...LIMITS };

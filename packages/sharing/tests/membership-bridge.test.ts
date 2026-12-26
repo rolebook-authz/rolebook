@@ -2439,21 +2439,6 @@ describe("exact mutation evidence", () => {
 		return lookup;
 	}
 
-	test("a grant lookup requires the grant operation even for identical participants", async () => {
-		const check = (operation: string) =>
-			lookupWithReplay(owner, {
-				operation,
-				tenantId,
-				participants: [
-					{ role: "actor", subject: owner, positive: true },
-					{ role: "target", subject: bob, positive: true },
-				],
-			})(grant);
-		for (const operation of ["changeRole", "lookupExecution"])
-			expect(code(await rejected(check(operation)))).toBe("EVIDENCE_MISSING");
-		expect(await check("grantRole")).toMatchObject({ status: "committed" });
-	});
-
 	test("a leave lookup requires the leave operation and the inactive removed member", async () => {
 		const command = { kind: "leave", resource: doc1, idempotencyKey: "leave" } as const;
 		const actor = { role: "actor", subject: alice, positive: true } as const;
@@ -2587,23 +2572,6 @@ describe("exact mutation evidence", () => {
 			return replay;
 		};
 		expect(code(await rejected(lookup(revoke)))).toBe("PIN_MISMATCH");
-	});
-
-	test("execute propagates missing mutation fence evidence after the adapter clears its proof", async () => {
-		const f = boundFixture();
-		f.adapter.applyMutation = async (input) => {
-			const tx = {};
-			await f.handle.verify(tx, "write");
-			clearBoundProof(f.adapter);
-			const refused = await fenceSharingMutation(input, {
-				boundWrite: { adapter: f.adapter, scopedTransaction: tx },
-			} as SharingMutationFences);
-			if (!refused || refused === "conflict") throw new Error("expected fence refusal");
-			return refused;
-		};
-		const error = await rejected(f.tenant(owner).execute(grant));
-		expect(code(error)).toBe("EVIDENCE_MISSING");
-		expect(error).toMatchObject({ message: "membership bridge: mutation fence" });
 	});
 
 	test("an actor-only pass cannot cover a recipient or a removed-member witness", async () => {

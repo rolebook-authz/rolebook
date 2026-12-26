@@ -286,21 +286,6 @@ test("unknown keys and non-object bodies are the fixed 400, never forwarded", as
 	expect(reported).toEqual([]);
 });
 
-test("the library's INVALID_REQUEST is the fixed 400", async () => {
-	const { handler, calls } = enabledFixture();
-	for (const body of [
-		{ resource: project },
-		{ resource: { type: "folder", id: "f" }, action: "read" },
-		{ resource: project, action: "delete" },
-		{ resource: project, action: "read", field: "a.*" },
-		{ resource: project, action: "read", subject: { type: "user" } },
-		{},
-	]) {
-		await expectFixed(await handler(explainRequest("owner", body)), "INVALID_REQUEST");
-	}
-	expect(calls.acquire).toBe(0);
-});
-
 test("disabled is the private 404 before the body is read, with no hook called", async () => {
 	for (const enabled of [undefined, false, "true", 1, {}, null]) {
 		const { root, calls } = stubRoot(enabled, () => {

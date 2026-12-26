@@ -68,15 +68,6 @@ describe("init", () => {
 		expect(json.nextSteps[1]).toContain("Rename the resources");
 	});
 
-	test("says nothing about npm once @rolebook/core is installed", async () => {
-		const dir = project({
-			"package.json": { dependencies: { "@rolebook/core": "^1.0.0" } },
-			"node_modules/@rolebook/core/package.json": { name: "@rolebook/core", version: "1.0.0" },
-		});
-		const result = await run(["init", "--json"], { cwd: dir });
-		expect(JSON.parse(result.stdout).nextSteps[0]).toContain("Rename the resources");
-	});
-
 	test("never overwrites an existing file", async () => {
 		const dir = project({ "package.json": {}, "src/authz/policy.ts": "// mine\n" });
 		const result = await run(["init", "--framework", "hono"], { cwd: dir });

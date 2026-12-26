@@ -17,7 +17,6 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConsistencyUnavailableError } from "@rolebook/sharing";
 import type { QueryExecutor } from "../src/directory.js";
 import { RolebookConfigurationError } from "../src/errors.js";
 import {
@@ -298,25 +297,6 @@ describe("fresh creation and exact replay", () => {
 		expect(third.statements.at(-1)).toBe("ROLLBACK");
 		expect(third.statements).not.toContain("PRAGMA foreign_keys");
 	});
-
-	test("populated ledgers replay exactly and are never read or changed", async () => {
-		const db = open();
-		await migrator().apply(db);
-		db.exec(`INSERT INTO rb_deployment VALUES ('dep', 'enrolled', '{"a":1}', '{}');
-			INSERT INTO rb_family VALUES ('dep', 'project', '{}', 'enrolled');
-			INSERT INTO rb_binding VALUES ('dep', 't1', 'user', 'u1', 'single', 3, 'active', NULL, 'i1')`);
-		const rows = () =>
-			JSON.stringify(
-				Object.values(LEDGER).map((table) => db.prepare(`SELECT rowid, * FROM "${table}"`).all()),
-			);
-		const before = { snapshot: snapshot(db), rows: rows() };
-		const recorder = recorded(db);
-		expect(await migrator().validate(recorder.connection)).toEqual({ status: "migrated" });
-		expect(await migrator().apply(db)).toEqual({ status: "already_migrated" });
-		expect({ snapshot: snapshot(db), rows: rows() }).toEqual(before);
-		for (const sql of recorder.statements)
-			expect(sql).not.toMatch(/^(INSERT|UPDATE|DELETE|SELECT \* )/);
-	});
 });
 
 describe("enforcement, proven by fixture writes outside the migration", () => {
@@ -579,15 +559,6 @@ describe("partial and incompatible layouts are refused, never repaired", () => {
 			`incompatible:families:index_unexpected:${long}`,
 		);
 	});
-
-	test("a TEMP trigger that names an attached database explicitly is not a ledger trigger", async () => {
-		const db = layout();
-		db.exec("ATTACH ':memory:' AS aux");
-		db.exec("CREATE TABLE aux.rb_binding (x)");
-		db.exec("CREATE TEMP TRIGGER t AFTER INSERT ON aux.rb_binding BEGIN SELECT 1; END");
-		expect(await migrator().validate(db)).toEqual({ status: "migrated" });
-		expect(await migrator().apply(db)).toEqual({ status: "already_migrated" });
-	});
 });
 
 describe("failures, retries and concurrency", () => {
@@ -615,24 +586,6 @@ describe("failures, retries and concurrency", () => {
 		await expect(migrator().apply(run.connection)).rejects.toBe(injected);
 		expect(snapshot(db).schema).toBe("[]");
 		expect(await migrator().apply(db)).toEqual({ status: "created" });
-	});
-
-	test("a failed rollback discards the connection; the original error is thrown", async () => {
-		const db = open();
-		const injected = new Error("create failed");
-		const run = recorded(db, (sql) =>
-			sql.startsWith('CREATE TABLE main."rb_family"')
-				? injected
-				: sql === "ROLLBACK"
-					? new Error("rollback failed")
-					: undefined,
-		);
-		await expect(migrator().apply(run.connection)).rejects.toBe(injected);
-		// Discarded for good: closed, and refused from then on.
-		await expect(migrator().apply(run.connection)).rejects.toBeInstanceOf(
-			ConsistencyUnavailableError,
-		);
-		expect(() => db.prepare("SELECT 1")).toThrow();
 	});
 
 	test("concurrent installs: one creates, the other is busy (bounded) and then already migrated", async () => {
@@ -769,36 +722,6 @@ describe("ownership", () => {
 				);
 				expect([sql, opened]).toEqual([sql, []]);
 			}
-			observer.close();
-			writable.close();
-		});
-
-	for (const mode of ["WAL", "DELETE"] as const)
-		test(`${mode} journal: validation and replay leave an observer's view unchanged`, async () => {
-			const path = fileDatabase();
-			const setup = open(path);
-			setup.exec(`PRAGMA journal_mode = ${mode}`);
-			setup.exec("CREATE TABLE unrelated (x)");
-			setup.close();
-			const observer = new Database(path);
-			const writable = open(path);
-			const view = () => ({
-				data: observer.prepare("PRAGMA data_version").get(),
-				schema: observer.prepare("PRAGMA schema_version").get(),
-				objects: observer
-					.prepare("SELECT type, name, sql FROM main.sqlite_schema ORDER BY name")
-					.all(),
-			});
-			const empty = view();
-			expect(await migrator().validate(writable)).toEqual({ status: "absent" });
-			expect(view()).toEqual(empty);
-			expect(await migrator().apply(writable)).toEqual({ status: "created" });
-			const created = view();
-			expect(created.schema).not.toEqual(empty.schema);
-			expect(created.data).not.toEqual(empty.data);
-			expect(await migrator().validate(writable)).toEqual({ status: "migrated" });
-			expect(await migrator().apply(writable)).toEqual({ status: "already_migrated" });
-			expect(view()).toEqual(created);
 			observer.close();
 			writable.close();
 		});

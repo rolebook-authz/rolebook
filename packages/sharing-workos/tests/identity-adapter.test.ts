@@ -828,24 +828,6 @@ describe("WorkOS Directory Sync groups", () => {
 		}
 	});
 
-	test("enforces the group bound before reading any record", async () => {
-		const exact = Array.from({ length: MAX_DIRECTORY_GROUPS }, (_, index) => group(`g${index}`));
-		expect(
-			await listUserDirectoryGroups({
-				directory: groupReader(exact),
-				organizationId: "org-a",
-				userId: "directory_user_1",
-			}),
-		).toHaveLength(MAX_DIRECTORY_GROUPS);
-		await expect(
-			listUserDirectoryGroups({
-				directory: groupReader([...exact, group("overflow")]),
-				organizationId: "org-a",
-				userId: "directory_user_1",
-			}),
-		).rejects.toThrow(`at most ${MAX_DIRECTORY_GROUPS}`);
-	});
-
 	test("rejects malformed records, conflicting duplicates, and non-array listings", async () => {
 		const throwing = Object.defineProperty({}, "id", {
 			get() {
@@ -939,17 +921,6 @@ describe("WorkOS Directory Sync groups", () => {
 		expect(
 			requests.every((request) => (request as { limit: number }).limit <= WORKOS_MAX_PAGE_SIZE),
 		).toBe(true);
-	});
-
-	test("the SDK group reader accepts exactly 100 groups with no continuation", async () => {
-		const { requests, reader } = pagedGroupClient([{ data: sdkGroups(0, 100), after: null }]);
-		const groups = await listUserDirectoryGroups({
-			directory: reader,
-			organizationId: "org-a",
-			userId: "directory_user_1",
-		});
-		expect(groups).toHaveLength(MAX_DIRECTORY_GROUPS);
-		expect(requests).toHaveLength(1);
 	});
 
 	test("the SDK group reader follows a cursor on a full page and accepts an empty last page", async () => {

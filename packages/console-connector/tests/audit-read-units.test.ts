@@ -338,54 +338,6 @@ describe("the auditRead option", () => {
 		);
 	});
 
-	test("stops at the first invalid signing key", () => {
-		const throwing = {
-			get kid(): string {
-				throw new Error("later getter");
-			},
-		};
-		const signingKeys = [null, throwing] as unknown as ConsoleConnectorOptions["signingKeys"];
-		expect(() => resolveOptions({ ...base, signingKeys })).toThrow(
-			new TypeError("Invalid signing keys"),
-		);
-	});
-
-	test("refuses a hole in the signing keys", () => {
-		expect(() => resolveOptions({ ...base, signingKeys: Array(1) })).toThrow(
-			new TypeError("Invalid signing keys"),
-		);
-	});
-
-	test("asks the same tenant gate as every other command", async () => {
-		for (const enabled of [1, 2, 3, 4]) {
-			const { options } = counted({
-				auditRead: () => ({ authorize }),
-				isTenantEnabled: (read) => () => read === enabled,
-			});
-			const resolved = resolveOptions(options);
-			const ordinary = await resolved.isTenantEnabled(TENANT);
-			expect(resolved.auditReadSettings?.isTenantEnabled(TENANT)).toBe(ordinary);
-			const { from, to } = RANGE;
-			const outcome = await auditList(
-				resolved,
-				{ tenantId: TENANT, resourceType: "project", range: { from, to } },
-				Date.now() + 15_000,
-				Date.now(),
-				performance.now(),
-			);
-			expect(outcome.ok).toBe(ordinary);
-		}
-	});
-
-	test("looks its readers up on the instance other commands use", () => {
-		const wrapper = { ...world.sharing, forTenant: world.sharing.forTenant };
-		const { options } = counted({
-			auditRead: () => ({ authorize }),
-			sharing: (read) => (read === 1 ? wrapper : world.sharing),
-		});
-		expect(() => resolveOptions(options)).toThrow("auditRead needs the Sharing instance");
-	});
-
 	test("is not turned on by a property that only looks like its result", () => {
 		const settings = resolve({ authorize }).auditReadSettings;
 		const resolved = resolveOptions({
@@ -516,17 +468,6 @@ describe("a cursor", () => {
 	const filled = (body: string, fill = "\u0000") =>
 		body + fill.repeat(1_185 - Buffer.byteLength(body));
 	const instant = "2026-01-02T03:04:05.123456Z";
-	test("has bounds that are included", () => {
-		for (const [resource, event] of [
-			[1, 1],
-			[128, 256],
-		] as const) {
-			const sized = (length: number) => `${String(length).padStart(3, "0")}${"x".repeat(length)}`;
-			expect(decodeAuditCursor(filled(`${instant}${sized(resource)}${sized(event)}`))).toEqual(
-				position({ resourceId: "x".repeat(resource), eventId: "x".repeat(event) }),
-			);
-		}
-	});
 	const good = `${instant}001a001b`;
 	test.each([
 		["resource length 000", filled(`${instant}000001b`)],

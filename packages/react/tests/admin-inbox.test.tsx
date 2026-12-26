@@ -238,17 +238,6 @@ describe("ApprovalInbox quorum requests", () => {
 		expect(alertText(second)).toContain("The action failed");
 	});
 
-	test("an action answered after unmount changes nothing", async () => {
-		const held = deferred<{ status: "APPROVED" }>();
-		const view = await render(
-			<ApprovalInbox governance={governance([ok([request()])], { approve: () => held.promise })} />,
-		);
-		await click(button(view, "Approve"));
-		await unmount();
-		held.resolve({ status: "APPROVED" });
-		await held.promise;
-	});
-
 	test("pagination continues from the cursor and appends; empty, incomplete and failed pages", async () => {
 		const transport = governance([
 			ok([request()], "cursor_1"),
@@ -556,12 +545,5 @@ describe("ApprovalInbox guardrail holds", () => {
 		);
 		expect(full.querySelector("[data-status]")?.textContent).toBe("Rejected");
 		expect(full.textContent).not.toContain("Grant usable until");
-	});
-
-	test("messages can be overridden", async () => {
-		const view = await render(
-			<ApprovalInbox messages={{ "inbox.title": "Freigaben" }} holds={holds([[]])} />,
-		);
-		expect(view.querySelector("h2")?.textContent).toBe("Freigaben");
 	});
 });

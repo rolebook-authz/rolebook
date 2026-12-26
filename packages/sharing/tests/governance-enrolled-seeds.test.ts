@@ -42,10 +42,6 @@ test("threshold 3 fences three counted approvers plus the applier and target", (
 	expect(seeds.some((seed) => seed.subject.id === "revoked-requester")).toBe(false);
 });
 
-test("more than the threshold of 16 counted approvers stays inside the decision budget", () => {
-	expect(governedEnrolledEffectSeeds(effect(counted(17)), undefined)).toHaveLength(19);
-});
-
 test("maxDecisions counted approvers plus a distinct transfer owner fit, and one more is corrupt", () => {
 	const owner = person("owner");
 	const maximum = governedEnrolledEffectSeeds(

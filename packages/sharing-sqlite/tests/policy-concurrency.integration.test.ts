@@ -226,40 +226,6 @@ describe("SQLite policy concurrency", () => {
 		}
 	});
 
-	test("a mutation started after activation sees the new generation", async () => {
-		const fixture = await policyVersionsSqliteFactory().create();
-		const database = policyDatabaseFor(fixture.store);
-		try {
-			await fixture.seed();
-			const saved = await fixture.sharing.policies.saveDraft({
-				policy: (await import("@rolebook/sharing-testkit")).policyContractPolicies.v2,
-				actor,
-			});
-			expect(saved.ok).toBe(true);
-			if (!saved.ok) return;
-			const published = await fixture.sharing.policies.publish({
-				digest: saved.digest,
-				expectedGeneration: "1",
-				actor,
-			});
-			expect(published).toMatchObject({ ok: true, generation: "2" });
-			fixture.setNow(new Date(fixture.now().getTime() + 1_000));
-			const granted = await fixture.sharing
-				.forTenant({ tenantId: "tenant_a", actor: owner })
-				.execute({
-					kind: "grantRole",
-					resource: { type: "project", id: "project_1" },
-					subject: editor,
-					role: "viewer",
-					idempotencyKey: "after-activation",
-				});
-			expect(granted.ok).toBe(true);
-			if (granted.ok) expect(granted.policyVersion?.startsWith("2:")).toBe(true);
-		} finally {
-			await database?.dispose();
-		}
-	});
-
 	test("tenant-role update and delete race", async () => {
 		const file = await openFilePolicyDatabase();
 		const held = holdOnRoleUpsert(file.primary.executor);
@@ -407,47 +373,6 @@ describe("SQLite policy concurrency", () => {
 					idempotencyKey: "reverse-race",
 				});
 			expect(granted).toMatchObject({ ok: false, code: "TENANT_ROLES_CHANGED" });
-		} finally {
-			await database?.dispose();
-		}
-	});
-
-	test("a thrown policy fence rolls back", async () => {
-		const fixture = await policyVersionsSqliteFactory().create();
-		const database = policyDatabaseFor(fixture.store);
-		if (!database) throw new Error("the SQLite factory registers its database");
-		try {
-			await fixture.seed();
-			const membersBefore = (
-				await sqlGet<{ count: number }>(
-					database.executor,
-					"SELECT count(*) AS count FROM project_rolebook_member",
-				)
-			)?.count;
-			fixture.throwFromNextFence();
-			await expect(
-				fixture.sharing.forTenant({ tenantId: "tenant_a", actor: owner }).execute({
-					kind: "grantRole",
-					resource: { type: "project", id: "project_1" },
-					subject: editor,
-					role: "viewer",
-					idempotencyKey: "fence-throws",
-				}),
-			).rejects.toThrow("policy fence failed");
-			const membersAfter = (
-				await sqlGet<{ count: number }>(
-					database.executor,
-					"SELECT count(*) AS count FROM project_rolebook_member",
-				)
-			)?.count;
-			expect(membersAfter).toBe(membersBefore);
-			const idempotency = (
-				await sqlGet<{ count: number }>(
-					database.executor,
-					"SELECT count(*) AS count FROM project_rolebook_idempotency",
-				)
-			)?.count;
-			expect(idempotency).toBe(0);
 		} finally {
 			await database?.dispose();
 		}

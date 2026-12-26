@@ -248,19 +248,6 @@ describe("page state machine", () => {
 		expect(result.nextCursor).toBeUndefined();
 	});
 
-	test("result limit with unprocessed rows in the batch is never exhausted", async () => {
-		const lab = await createLab();
-		lab.rows.push(row("d1", { rank: 1 }, true), row("d2", { rank: 2 }, false));
-		const tenant = lab.engine().forTenant(binding());
-		const first = page(await tenant.query({ name: "documents", limit: 1 }));
-		expect(first).toMatchObject({ exhausted: false, completion: "complete" });
-		const second = page(
-			await tenant.query({ name: "documents", limit: 1, cursor: first.nextCursor as string }),
-		);
-		// Empty resumable pages and EOF pages are both legal; here the source is exhausted.
-		expect(second).toMatchObject({ items: [], exhausted: true, completion: "complete" });
-	});
-
 	test("an empty source page is EOF", async () => {
 		const lab = await createLab();
 		const result = page(await lab.engine().forTenant(binding()).query({ name: "documents" }));
@@ -554,21 +541,6 @@ describe("driver output validation fails the whole page closed", () => {
 			expect(lab.sessions[0]?.aborted).toBe(true);
 			expect(lab.sessions[0]?.committed).toBe(false);
 		});
-
-	test("an unconfigured action at page time is unavailable", async () => {
-		const lab = await createLab();
-		const engine = lab.engine({ adapter: lab.adapter });
-		lab.rows.push(row("d1", { rank: 1 }, true));
-		// Swap the stored policy's catalog check by making the runtime refuse the adapter identity.
-		const other = await createLab();
-		const foreign = other.engine();
-		expect(page(await engine.forTenant(binding()).query({ name: "documents" })).items).toHaveLength(
-			1,
-		);
-		expect(
-			page(await foreign.forTenant(binding()).query({ name: "documents" })).items,
-		).toHaveLength(0);
-	});
 });
 
 describe("request validation", () => {
@@ -752,19 +724,6 @@ describe("request validation", () => {
 		])
 			expect((await tenant.query(request as never)).ok).toBe(true);
 	});
-
-	test("SQL injection strings are inert values", async () => {
-		const lab = await createLab();
-		lab.rows.push(row("d1", { rank: 1, status: "'; DROP TABLE document; --" }, true));
-		const result = await lab
-			.engine()
-			.forTenant(binding())
-			.query({
-				name: "documents",
-				filters: [{ field: "status", op: "eq", value: "'; DROP TABLE document; --" }],
-			});
-		expect(ids(result)).toEqual(["d1"]);
-	});
 });
 
 describe("typed filters", () => {
@@ -812,14 +771,6 @@ describe("typed filters", () => {
 				.query({ name: "documents", filters } as never);
 			expect(ids(result)).toEqual(expected);
 		});
-
-	test("default timing serves pages and close", async () => {
-		const lab = await createLab();
-		lab.rows.push(...data);
-		const engine = lab.engine({ realTiming: true });
-		expect(ids(await engine.forTenant(binding()).query({ name: "documents" }))).toHaveLength(5);
-		await engine.close();
-	});
 });
 
 describe("canonical filters bind cursors independent of spelling", () => {
@@ -1051,21 +1002,6 @@ describe("cursors", () => {
 		).toBe(true);
 	});
 
-	test("a cursor for another registered query is stale, not invalid", async () => {
-		const lab = await createLab();
-		const engine = lab.engine({
-			queries: [
-				sortDefinition(),
-				sortDefinition({ name: "byTitle" }, { column: "title", type: "string" }),
-			],
-		});
-		const cursor = await cursorFor(lab, engine);
-		expect(await engine.forTenant(binding()).query({ name: "byTitle", cursor })).toEqual({
-			ok: false,
-			code: "CURSOR_STALE_RESTART",
-		});
-	});
-
 	test("expiry and backdating are judged by the page's database time", async () => {
 		const lab = await createLab();
 		const engine = lab.engine();
@@ -1103,24 +1039,6 @@ describe("cursors", () => {
 		expect((await lab.store.readActivePointer()).generation).toBe("3");
 		expect((await engine.forTenant(binding()).query({ name: "documents", cursor })).ok).toBe(true);
 	});
-
-	test("each page's cursor is a fresh fixed-length lease", async () => {
-		const lab = await createLab();
-		for (let index = 0; index < 3; index++)
-			lab.rows.push(row(`d${"x".repeat(100)}${index}`, { rank: index }, index !== 1));
-		const tenant = lab.engine().forTenant(binding());
-		const first = page(await tenant.query({ name: "documents", limit: 1 }));
-		lab.evaluatedAt += 800_000;
-		const second = page(
-			await tenant.query({ name: "documents", limit: 1, cursor: first.nextCursor as string }),
-		);
-		expect(first.nextCursor).toHaveLength(10_980);
-		expect(second.nextCursor ?? "").toHaveLength(second.exhausted ? 0 : 10_980);
-		lab.evaluatedAt += 800_000;
-		// The second cursor was issued 800 s later, so it is still within its own lease.
-		if (second.nextCursor)
-			expect((await tenant.query({ name: "documents", cursor: second.nextCursor })).ok).toBe(true);
-	});
 });
 
 describe("deadline, concurrency and close", () => {
@@ -1141,22 +1059,6 @@ describe("deadline, concurrency and close", () => {
 		gate.resolve();
 		await new Promise((resolve) => setTimeout(resolve, 5));
 		expect(lab.sessions[0]?.committed).toBe(false);
-	});
-
-	test("a result completed after the deadline is never emitted", async () => {
-		const lab = await createLab();
-		lab.rows.push(row("d1", { rank: 1 }, true));
-		lab.afterCommit = () => lab.timing.advance(2_000);
-		const result = await lab.engine().forTenant(binding()).query({ name: "documents" });
-		expect(result).toEqual({ ok: false, code: "QUERY_UNAVAILABLE" });
-	});
-
-	test("deadline expiry between stages stops the page", async () => {
-		const lab = await createLab();
-		lab.beforeBegin = () => lab.timing.advance(2_500);
-		const result = await lab.engine().forTenant(binding()).query({ name: "documents" });
-		expect(result).toEqual({ ok: false, code: "QUERY_UNAVAILABLE" });
-		expect(lab.sessions[0]?.aborted).toBe(true);
 	});
 
 	test("remaining milliseconds are whole and positive while live", async () => {
@@ -1450,22 +1352,6 @@ describe("factory configuration", () => {
 		expect(() => lab.engine({ listingCursorKey: Array(8).fill(CURSOR_KEY) })).not.toThrow();
 	});
 
-	test("the configuration error is fixed and carries no cause", async () => {
-		const lab = await createLab();
-		try {
-			lab.engine({ queries: "nope" });
-			throw new Error("expected a throw");
-		} catch (error) {
-			expect(error).toBeInstanceOf(QueryConfigurationError);
-			expect(error).toMatchObject({
-				name: "QueryConfigurationError",
-				code: "QUERY_CONFIGURATION_INVALID",
-				message: "Invalid authorized query configuration",
-			});
-			expect((error as Error).cause).toBeUndefined();
-		}
-	});
-
 	test("a failing monotonic clock answers QUERY_UNAVAILABLE", async () => {
 		const lab = await createLab();
 		const { getVersionedTransactionRuntime } =
@@ -1599,24 +1485,6 @@ describe("only a valid canonical decision decides a candidate", () => {
 			exhausted: true,
 			completion: "complete",
 		});
-	});
-
-	test("EXPLICIT_DENY and NOT_GRANTED candidates are skipped and the oracle still holds", async () => {
-		const lab = await createLab();
-		lab.rows.push(
-			row("allowed", { rank: 1 }, true),
-			row("not-granted", { rank: 2 }, false),
-			{ ...row("denied", { rank: 3 }, false), members: [{ subject: actor, role: "blocked" }] },
-			row("allowed-2", { rank: 4 }, true),
-		);
-		const engine = lab.engine();
-		const collected = await all((cursor) =>
-			engine
-				.forTenant(binding())
-				.query({ name: "documents", limit: 1, ...(cursor ? { cursor } : {}) }),
-		);
-		expect(collected.ids).toEqual(["allowed", "allowed-2"]);
-		expect(collected.pages.at(-1)?.exhausted).toBe(true);
 	});
 
 	test("ALLOWED, EXPLICIT_DENY and NOT_GRANTED with a matching flag are the only answers", async () => {

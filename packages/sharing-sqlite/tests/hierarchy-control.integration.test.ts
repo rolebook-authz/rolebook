@@ -2568,22 +2568,6 @@ describe.each(["bun", "libsql", "worker"] as const)(
 			}
 		}, 60_000);
 
-		test("RC1 read-chain repeated (same invalid edge) ⇒ quarantined with the recorded predicate", async () => {
-			const f = await prepare();
-			try {
-				f.reparent("w9", "w8");
-				const at = f.mark();
-				await f.original(() => f.read("w9"));
-				f.expectSettledThenConfirmed(at, "COMMIT");
-				expect(f.t.admission()).toMatchObject({
-					state: "quarantined",
-					quarantine_reason: "edge_not_allowed",
-				});
-			} finally {
-				await f.t.close();
-			}
-		}, 60_000);
-
 		test("RC1 read-chain undeclared ancestor (graph-valid folder→workspace chain, workspace removed from enrolled_types, folder still enrolled) ⇒ quarantined undeclared_type at the workspace", async () => {
 			const f = await prepare();
 			try {

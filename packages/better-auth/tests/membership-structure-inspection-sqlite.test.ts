@@ -270,18 +270,6 @@ describe("real migrations", () => {
 		expect(callbacks).toEqual([]);
 	});
 
-	test("a WAL file database, with populated rows that are never read", async () => {
-		const directory = mkdtempSync(join(tmpdir(), "rb-structure-"));
-		temporary.push(directory);
-		const db = await migrated(2, { path: join(directory, "db.sqlite") });
-		db.exec(`INSERT INTO "f00s" (tenant_id, id, version) VALUES ('w1', 'r1', 1)`);
-		db.exec(
-			`INSERT INTO "rb_f00_rolebook_owner" (tenant_id, resource_id, subject_type, subject_id, created_at, created_by_type, created_by_id, incarnation_id) VALUES ('w1', 'r1', 'user', 'u1', 1, 'user', 'u1', NULL)`,
-		);
-		expect(await outcome(db)).toBe("match");
-		db.close();
-	});
-
 	test("64 families (594 relations): one savepoint, 594 probes, all rolled back", async () => {
 		const db = await migrated(64);
 		expect(

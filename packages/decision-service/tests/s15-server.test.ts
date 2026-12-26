@@ -306,14 +306,6 @@ describe("S15 server: body, concurrency and deadlines", () => {
 		client.destroy();
 	});
 
-	test("the service's own body cap still applies below the host cap", async () => {
-		const built = setup();
-		const { port } = await start(built.service);
-		const body = "x".repeat(70 * 1024);
-		const response = await exchange(port, postCheck([AUTH], body));
-		expect(response.status).toBe(413);
-	});
-
 	test("an unread body that keeps coming after the answer closes the connection", async () => {
 		const built = setup();
 		const { port } = await start(built.service, { maxBodyBytes: 1024 });

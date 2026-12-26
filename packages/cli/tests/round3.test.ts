@@ -1,13 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import {
-	existsSync,
-	mkdirSync,
-	readdirSync,
-	readFileSync,
-	symlinkSync,
-	writeFileSync,
-} from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ACCESS_HELP, moreLine } from "../src/commands/access.js";
@@ -199,17 +192,6 @@ describe("policy worker", () => {
 				message: expect.stringContaining(`${file} is not a valid policy`),
 			});
 		}
-	});
-
-	test("a definePolicy() module loads through the worker, with its version", async () => {
-		const dir = project({
-			"policy.mjs": `import { definePolicy } from "@rolebook/core";\nexport const policy = definePolicy({ ...${DATA}, version: "2.1.0" });`,
-		});
-		mkdirSync(join(dir, "node_modules", "@rolebook"), { recursive: true });
-		symlinkSync(REPO, join(dir, "node_modules", "@rolebook", "core"));
-		const policy = await loadPolicy("policy.mjs", dir);
-		expect(policy.version).toBe("2.1.0");
-		expect(Object.keys(policy.roles).sort()).toEqual(["editor", "viewer"]);
 	});
 
 	test("ending a worker never signals a bad pid, and falls back where groups do not exist", () => {

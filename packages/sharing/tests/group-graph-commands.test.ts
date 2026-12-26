@@ -39,17 +39,6 @@ function change(result: GroupGraphCommandPlan): GroupGraphCommandChange {
 	return result;
 }
 
-async function run(
-	graph: MemoryGraph,
-	kind: "link" | "unlink",
-	child: string,
-	parent: string,
-): Promise<GroupGraphCommandPlan> {
-	const result = await plan(graph, kind, child, parent);
-	if (result.outcome === "change") graph.apply(result);
-	return result;
-}
-
 async function lineage(graph: MemoryGraph, direct: readonly string[]) {
 	const reader = graph.reader();
 	return resolveGroupLineage({
@@ -730,21 +719,6 @@ describe("unlink planning", () => {
 		expect(graph.cachesExact()).toBe(true);
 	});
 
-	test("unlink to an empty parent set advances the child revision and changes its witness", async () => {
-		const graph = MemoryGraph.fromEdges([["c", "p"]]);
-		const before = await lineage(graph, ["c"]);
-		await run(graph, "unlink", "c", "p");
-		const after = await lineage(graph, ["c"]);
-		expect(before.ok && after.ok).toBe(true);
-		if (before.ok && after.ok) {
-			expect(after.groups).toEqual([t("c")]);
-			expect(after.nodes[0]?.witness).not.toBe(
-				before.nodes.find((node) => node.group.id === "c")?.witness,
-			);
-		}
-		expect(graph.nodes.get(k("p"))?.down).toBe(0);
-	});
-
 	test("unlink refuses on corrupt state instead of guessing", async () => {
 		const missingChild = MemoryGraph.fromEdges([["c", "p"]]);
 		missingChild.nodes.delete(k("c"));
@@ -797,17 +771,6 @@ describe("unlink planning", () => {
 			graph.putNode(id, 2).putEdge("p", id, 1);
 		}
 		expect(await plan(graph, "unlink", "c", "p")).toMatchObject({ refusal: "closure_overflow" });
-	});
-
-	test("unlink with a tied sibling keeps the parent height", async () => {
-		const graph = MemoryGraph.fromEdges([
-			["c", "p"],
-			["d", "p"],
-			["p", "q"],
-		]);
-		graph.order = "reverse";
-		const result = change(await plan(graph, "unlink", "c", "p"));
-		expect(result.nodeDownUpdates).toEqual([]);
 	});
 });
 

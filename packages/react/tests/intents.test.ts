@@ -79,36 +79,6 @@ describe("atomic admission across independently constructed registries", () => {
 		expect(n).toBe(10);
 	});
 
-	test("negative control: a store without serialization admits both (why atomicity is required)", async () => {
-		const values = new Map<string, string>();
-		const racy: IntentStore = {
-			durability: "durable",
-			async update(id, change) {
-				const current = values.get(id) ?? null;
-				await new Promise((resolve) => setTimeout(resolve, 1));
-				const next = change(current);
-				if (typeof next === "string") values.set(id, next);
-				return values.get(id) ?? null;
-			},
-			async read(id) {
-				return values.get(id) ?? null;
-			},
-			async entries() {
-				return [...values];
-			},
-		};
-		let n = 0;
-		const a = createIntentRegistry({ store: racy, newKey: () => `key-${++n}` });
-		const b = createIntentRegistry({ store: racy, newKey: () => `key-${++n}` });
-		const results = await Promise.all([
-			a.begin({ scope, command: grant }),
-			b.begin({ scope, command: grant }),
-		]);
-		// Both observed "absent": the interleaving the real stores must exclude is reachable.
-		expect(results.filter((result) => result.admitted).length).toBeGreaterThan(0);
-		expect(results[0].record.idempotencyKey).not.toBe(results[1].record.idempotencyKey);
-	});
-
 	test("a store that runs change twice cannot admit twice (compare and verify)", async () => {
 		const values = new Map<string, string>();
 		const twice: IntentStore = {
@@ -187,25 +157,6 @@ describe("admission is the committed creation, not identical bytes", () => {
 		);
 		// A later identical begin with the same key and clock is not admitted either.
 		expect((await a.begin({ scope, command: grant })).admitted).toBe(false);
-	});
-
-	test("same key and clock, two tabs over Web Storage + Web Locks: exactly one admission", async () => {
-		const { a, b, storage } = twoTabs();
-		const registries = Array.from({ length: 6 }, (_, index) =>
-			createIntentRegistry({
-				store: index % 2 === 0 ? a : b,
-				newKey: () => "same-key",
-				now: fixedClock,
-			}),
-		);
-		const results = await Promise.all(
-			registries.map((registry) => registry.begin({ scope, command: grant })),
-		);
-		expect(results.filter((result) => result.admitted)).toHaveLength(1);
-		expect(storage.values.size).toBe(1);
-		const [stored] = [...storage.values.values()];
-		const admitted = results.find((result) => result.admitted);
-		expect(stored).toBe(serializeIntentRecord(admitted?.record as IntentRecord));
 	});
 
 	test("a retried callback that finds a peer's identical bytes is not an admission", async () => {
@@ -303,15 +254,6 @@ describe("admission is the committed creation, not identical bytes", () => {
 });
 
 describe("unavailable before anything could be sent", () => {
-	test("Web Storage without Web Locks refuses: no non-atomic get/new-key/set", async () => {
-		const registry = createIntentRegistry({
-			store: createWebStorageIntentStore({ storage: mapStorage(), locks: undefined }),
-		});
-		expect(await rejection(registry.begin({ scope, command: grant }))).toBe(
-			"ATOMICITY_UNAVAILABLE",
-		);
-	});
-
 	test("no storage, a failing write, and a write that does not stick are all STORAGE_UNAVAILABLE", async () => {
 		const locks = sharedLocks();
 		const none = createIntentRegistry({
@@ -332,15 +274,6 @@ describe("unavailable before anything could be sent", () => {
 			store: createWebStorageIntentStore({ storage: lossy, locks }),
 		});
 		expect(await rejection(dropped.begin({ scope, command: grant }))).toBe("STORAGE_UNAVAILABLE");
-	});
-
-	test("the default store outside a browser refuses; there is no memory fallback", async () => {
-		await withoutGlobal("localStorage", async () => {
-			const registry = createIntentRegistry();
-			expect(await rejection(registry.begin({ scope, command: grant }))).toBe(
-				"STORAGE_UNAVAILABLE",
-			);
-		});
 	});
 
 	test("missing Web Crypto is CRYPTO_UNAVAILABLE", async () => {

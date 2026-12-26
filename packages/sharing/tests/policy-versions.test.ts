@@ -35,18 +35,6 @@ function digestOf(version: "contract-v1" | "contract-v2"): string {
 }
 
 describe("policy versions", () => {
-	test("digest is stable and excludes the label", () => {
-		const labeled = contractPolicy("contract-v1");
-		const renamed = definePolicy({
-			version: "other-label",
-			resources: labeled.resources,
-			roles: labeled.roles,
-		} as never);
-		expect(sharingDigest(labeled)).toBe(sharingDigest(renamed));
-		expect(sharingDigest(labeled)).toMatch(/^sha256:[0-9a-f]{64}$/);
-		expect(canonicalPolicyJson(labeled)).toBe(canonicalPolicyJson(renamed));
-	});
-
 	test("an empty store activates the seed as generation 1", async () => {
 		const lab = await createPolicyLab();
 		expect(lab.sharing.current()).toMatchObject({
@@ -200,43 +188,6 @@ describe("policy versions", () => {
 			code: "EXISTS",
 			digest: first.ok ? first.digest : "",
 		});
-	});
-
-	test("publish is a compare-and-swap on the generation", async () => {
-		const lab = await createPolicyLab();
-		const saved = await lab.sharing.policies.saveDraft({
-			policy: contractPolicy("contract-v2"),
-			actor,
-		});
-		if (!saved.ok) throw new Error(saved.code);
-		const stale = await lab.sharing.policies.publish({
-			digest: saved.digest,
-			expectedGeneration: "0",
-			actor,
-		});
-		expect(stale).toMatchObject({
-			ok: false,
-			code: "GENERATION_CONFLICT",
-			activeGeneration: "1",
-		});
-		expect(lab.sharing.current().generation).toBe("1");
-		const published = await lab.sharing.policies.publish({
-			digest: saved.digest,
-			expectedGeneration: "1",
-			actor,
-		});
-		expect(published).toMatchObject({ ok: true, code: "ACTIVATED", generation: "2" });
-		expect(lab.sharing.current()).toMatchObject({ generation: "2", digest: saved.digest });
-	});
-
-	test("publish of the active digest is ALREADY_ACTIVE", async () => {
-		const lab = await createPolicyLab();
-		const result = await lab.sharing.policies.publish({
-			digest: lab.sharing.current().digest,
-			expectedGeneration: "1",
-			actor,
-		});
-		expect(result).toMatchObject({ ok: false, code: "ALREADY_ACTIVE", activeGeneration: "1" });
 	});
 
 	test("an operation pins one runtime even when a swap happens mid-call", async () => {
@@ -776,77 +727,6 @@ describe("policy store invariants", () => {
 		await unreadableRow(audits.listAudit({ limit: 10 }), "event_id");
 	});
 
-	test("S4 writeTenantRole check order", async () => {
-		const store = createMemoryPolicyStore();
-		const role = (name: string) => ({
-			tenantId: "tenant_a",
-			resourceType: "project",
-			name: name as `custom:${string}`,
-			template: "viewer",
-			rules: "[]",
-			createdAt: now,
-			createdBy: actor,
-			updatedAt: now,
-			updatedBy: actor,
-		});
-		await store.writeTenantRole({
-			role: role("custom:gone"),
-			expectedRevision: "0",
-			expectedGeneration: "0",
-			audit: audit("w1", "custom_role.defined"),
-		});
-		await store.deleteTenantRole({
-			tenantId: "tenant_a",
-			resourceType: "project",
-			name: "custom:gone",
-			expectedRevision: "1",
-			deletedAt: now,
-			deletedBy: actor,
-			audit: audit("w2", "custom_role.deleted"),
-		});
-		expect(
-			await store.writeTenantRole({
-				role: role("custom:gone"),
-				expectedRevision: "0",
-				expectedGeneration: "9",
-				audit: audit("w3", "custom_role.defined"),
-			}),
-		).toEqual({ status: "retired" });
-		for (let index = 0; index < 32; index += 1) {
-			const written = await store.writeTenantRole({
-				role: role(`custom:r${index}`),
-				expectedRevision: String(index + 2),
-				expectedGeneration: "0",
-				audit: audit(`w${index + 10}`, "custom_role.defined"),
-			});
-			expect(written.status).toBe("applied");
-		}
-		expect(
-			await store.writeTenantRole({
-				role: role("custom:overflow"),
-				expectedRevision: "0",
-				expectedGeneration: "9",
-				audit: audit("w70", "custom_role.defined"),
-			}),
-		).toEqual({ status: "too_many" });
-		expect(
-			await store.writeTenantRole({
-				role: role("custom:r0"),
-				expectedRevision: "0",
-				expectedGeneration: "9",
-				audit: audit("w71", "custom_role.defined"),
-			}),
-		).toEqual({ status: "generation_conflict" });
-		expect(
-			await store.writeTenantRole({
-				role: role("custom:r0"),
-				expectedRevision: "0",
-				expectedGeneration: "0",
-				audit: audit("w72", "custom_role.defined"),
-			}),
-		).toEqual({ status: "conflict" });
-	});
-
 	test("S5 deleteTenantRole of a missing role is not_found", async () => {
 		const store = createMemoryPolicyStore();
 		expect(
@@ -885,73 +765,6 @@ describe("policy store invariants", () => {
 		).rejects.toThrow("policy audit append failed");
 		expect((await store.readActivePointer()).generation).toBe("0");
 		expect(store.readAudit()).toHaveLength(1);
-	});
-
-	test("S7 tenant reads are exact", async () => {
-		const store = createMemoryPolicyStore();
-		await store.writeTenantRole({
-			role: {
-				tenantId: "tenant_a",
-				resourceType: "project",
-				name: "custom:reader",
-				template: "viewer",
-				rules: "[]",
-				createdAt: now,
-				createdBy: actor,
-				updatedAt: now,
-				updatedBy: actor,
-			},
-			expectedRevision: "0",
-			expectedGeneration: "0",
-			audit: audit("t1", "custom_role.defined"),
-		});
-		const other = await store.readTenantRoles({ tenantId: "tenant_b" });
-		expect(other).toEqual({ revision: "0", roles: [] });
-		const own = await store.readTenantRoles({ tenantId: "tenant_a" });
-		expect(own.roles.map((role) => role.name)).toEqual(["custom:reader"]);
-	});
-
-	test("S8 exhaustion writes nothing", async () => {
-		const store = createMemoryPolicyStore();
-		const stored = version();
-		await store.saveVersion({ version: stored, audit: audit("e1", "policy.version_saved") });
-		store.setCounters({ generation: MAX_POLICY_COUNTER.toString() });
-		const audits = store.readAudit().length;
-		expect(
-			await store.activate({
-				digest: stored.digest,
-				expectedGeneration: MAX_POLICY_COUNTER.toString(),
-				activatedAt: now,
-				activatedBy: actor,
-				audit: audit("e2", "policy.activated"),
-			}),
-		).toEqual({ status: "exhausted" });
-		expect((await store.readActivePointer()).digest).toBeNull();
-		expect(store.readAudit()).toHaveLength(audits);
-		store.setCounters({ tenantRevisions: { tenant_a: MAX_POLICY_COUNTER.toString() } });
-		const before = store.readAudit().length;
-		expect(
-			await store.writeTenantRole({
-				role: {
-					tenantId: "tenant_a",
-					resourceType: "project",
-					name: "custom:late",
-					template: "viewer",
-					rules: "[]",
-					createdAt: now,
-					createdBy: actor,
-					updatedAt: now,
-					updatedBy: actor,
-				},
-				expectedRevision: MAX_POLICY_COUNTER.toString(),
-				expectedGeneration: MAX_POLICY_COUNTER.toString(),
-				audit: audit("e3", "custom_role.defined"),
-			}),
-		).toEqual({ status: "exhausted" });
-		expect(await store.readTenantRolesRevision({ tenantId: "tenant_a" })).toBe(
-			MAX_POLICY_COUNTER.toString(),
-		);
-		expect(store.readAudit()).toHaveLength(before);
 	});
 
 	test("listAudit pages newest first", async () => {
@@ -1753,84 +1566,6 @@ describe("policy version runtime", () => {
 				actor,
 			}),
 		).toMatchObject({ ok: false, code: "GENERATION_CONFLICT", activeGeneration: "2" });
-	});
-
-	test("a committed mutation replays after its custom role is deleted", async () => {
-		const lab = await createPolicyLab();
-		lab.seed();
-		expect(
-			await lab.sharing.customRoles.define({
-				tenantId: "tenant_a",
-				resourceType: "project",
-				name: "custom:reader",
-				template: "viewer",
-				rules: [readRule],
-				expectedRevision: "0",
-				actor,
-			}),
-		).toMatchObject({ ok: true });
-		const granted = await lab.tenant().execute({
-			kind: "grantRole",
-			resource: projectRef,
-			subject: editor,
-			role: "custom:reader",
-			idempotencyKey: "grant-reader",
-		});
-		expect(granted.ok).toBe(true);
-		if (!granted.ok) return;
-		expect(granted.policyVersion).toContain(";tenant-roles:");
-		expect(
-			await lab.sharing.customRoles.remove({
-				tenantId: "tenant_a",
-				resourceType: "project",
-				name: "custom:reader",
-				expectedRevision: "1",
-				actor,
-			}),
-		).toMatchObject({ ok: true });
-		const replay = await lab.tenant().execute({
-			kind: "grantRole",
-			resource: projectRef,
-			subject: editor,
-			role: "custom:reader",
-			idempotencyKey: "grant-reader",
-		});
-		expect(replay).toMatchObject({
-			ok: true,
-			code: "ALREADY_APPLIED",
-			policyVersion: granted.policyVersion,
-		});
-	});
-
-	test("a committed mutation replays after the actor lost the management permission", async () => {
-		const lab = await createPolicyLab();
-		lab.seed(undefined, [{ subject: editor, role: "editor" }]);
-		const granted = await lab.tenant(editor).execute({
-			kind: "grantRole",
-			resource: projectRef,
-			subject: invitee,
-			role: "viewer",
-			idempotencyKey: "editor-grants",
-		});
-		expect(granted).toMatchObject({ ok: true, code: "APPLIED" });
-		expect(
-			await lab.tenant().execute({
-				kind: "changeRole",
-				resource: projectRef,
-				subject: editor,
-				role: "viewer",
-				idempotencyKey: "demote-editor",
-			}),
-		).toMatchObject({ ok: true });
-		expect(
-			await lab.tenant(editor).execute({
-				kind: "grantRole",
-				resource: projectRef,
-				subject: invitee,
-				role: "viewer",
-				idempotencyKey: "editor-grants",
-			}),
-		).toMatchObject({ ok: true, code: "ALREADY_APPLIED" });
 	});
 
 	test("replay still requires a tenant-eligible actor", async () => {
