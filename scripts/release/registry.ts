@@ -255,7 +255,8 @@ export async function approvedRun(
 		// The run can take most of a minute to become visible, which must not shorten this wait.
 		if (!seenRun) titleDeadline = system.now() + TITLE_WAIT_MS;
 		seenRun = true;
-		if (awaitingTitle(run, sha, id)) {
+		// A verified title never becomes pending again: checkRun refuses a later placeholder.
+		if (!titleVerified && awaitingTitle(run, sha, id)) {
 			await pauseForTitle(titleDeadline);
 			continue;
 		}

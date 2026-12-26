@@ -22,19 +22,25 @@
  *
  * A broken import, a missing compiler or any other failure does not count as a caught case.
  *
+ * `operator-omissions-runner.ts` holds the part that copies the sources and runs the commands, so
+ * that its unit tests need not load this entrypoint.
+ *
  * Run from anywhere after `bun ci`: `bun verification/authoring/operator-omissions.ts`
  */
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+	type Case,
+	type Host,
+	type Judge,
+	proveCases,
+	type Rewrite,
+	SOURCE,
+} from "./operator-omissions-runner";
 
 const ROOT = join(import.meta.dir, "../..");
-const SOURCE = "src/internal/authoring-introspector.ts";
-const SUITE = "tests/v4-authoring-introspector.test.ts";
-const COPIED = ["src", "typecheck", SUITE, "package.json", "tsconfig.json", "bunfig.toml"];
 const ORDER_TEST = "offers every operator in presentation order";
 const UNIQUENESS_TEST = "offers no operator twice";
-const CONCURRENCY = 4;
 const TIMEOUT_MS = 60_000;
 
 // Handwritten on purpose: the source list must match this, not define it.
@@ -53,20 +59,6 @@ const OPERATORS = [
 	"greaterThan",
 	"greaterThanOrEqual",
 ];
-
-type Run = { readonly exitCode: number; readonly output: string };
-/** Returns why the run does not prove its case, or `undefined` when it does. */
-type Judge = (run: Run) => string | undefined;
-export type Case = {
-	readonly name: string;
-	/** The edited list as TypeScript expressions; without it, the copied source stays untouched. */
-	readonly entries?: readonly string[];
-	/** Replaces the end of the list's declaration, from its closing bracket on. */
-	readonly ending?: string;
-	readonly typecheck: Judge;
-	/** The introspector tests run only for a case that judges them. */
-	readonly suite?: Judge;
-};
 
 /** The first line of each compiler error; its indented detail lines are joined on. */
 function compilerErrors(output: string): string[] {
@@ -268,7 +260,7 @@ function literalEntries(initializer: string): string[] {
 }
 
 /** Splits the source around the offered list, refusing a source this script no longer describes. */
-function offeredList(source: string): (entries: readonly string[], ending?: string) => string {
+function offeredList(source: string): Rewrite {
 	const matches = [...source.matchAll(LIST)];
 	if (matches.length !== 1)
 		throw new Error(`${SOURCE}: expected one offered-operator list, found ${matches.length}`);
@@ -281,24 +273,6 @@ function offeredList(source: string): (entries: readonly string[], ending?: stri
 		);
 }
 
-type Child = {
-	readonly stdout: ReadableStream<Uint8Array>;
-	readonly stderr: ReadableStream<Uint8Array>;
-	readonly exited: Promise<number>;
-	kill(): void;
-};
-/** The file system, process and output access of the check, replaced by its unit tests. */
-export type Host = {
-	readFile(path: string, encoding: "utf8"): Promise<string>;
-	writeFile(path: string, content: string): Promise<unknown>;
-	mkdtemp(prefix: string): Promise<string>;
-	mkdir(path: string): Promise<unknown>;
-	cp(from: string, to: string, options: { recursive: true }): Promise<unknown>;
-	symlink(target: string, path: string, type: "dir"): Promise<unknown>;
-	rm(path: string, options: { recursive: true; force: true }): Promise<unknown>;
-	spawn(cwd: string, args: readonly string[]): Child;
-	log(message: string): void;
-};
 const HOST: Host = {
 	readFile,
 	writeFile,
@@ -318,88 +292,8 @@ const HOST: Host = {
 	log: (message) => console.log(message),
 };
 
-/**
- * Runs every case, at most `CONCURRENCY` at once, and returns how many were proven. The first
- * failure of the check itself (not of a case) stops further cases. It is thrown once every started
- * case and command has ended and the workspace is removed, so nothing still runs in it.
- */
-export async function proveCases(cases: readonly Case[] = CASES, host = HOST): Promise<number> {
-	const withEntries = offeredList(await host.readFile(join(ROOT, SOURCE), "utf8"));
-	const workspace = await host.mkdtemp(join(tmpdir(), "rolebook-operator-omissions-"));
-	let failed = false;
-	let failure: unknown;
-	const fail = (error: unknown) => {
-		if (!failed) failure = error;
-		failed = true;
-	};
-
-	async function run(cwd: string, args: readonly string[]): Promise<Run> {
-		let child: Child | undefined;
-		try {
-			child = host.spawn(cwd, args);
-			const [stdout, stderr, exitCode] = await Promise.all([
-				new Response(child.stdout).text(),
-				new Response(child.stderr).text(),
-				child.exited,
-			]);
-			return { exitCode, output: `${stdout}\n${stderr}` };
-		} catch (error) {
-			// Recorded at once: the worker sees it only after the case's other command has ended.
-			fail(error);
-			child?.kill();
-			await child?.exited;
-			throw error;
-		}
-	}
-
-	async function prove(entry: Case, index: number): Promise<boolean> {
-		const copy = join(workspace, String(index));
-		await host.mkdir(copy);
-		for (const path of COPIED)
-			await host.cp(join(ROOT, path), join(copy, path), { recursive: true });
-		await host.symlink(join(ROOT, "node_modules"), join(copy, "node_modules"), "dir");
-		if (entry.entries !== undefined)
-			await host.writeFile(join(copy, SOURCE), withEntries(entry.entries, entry.ending));
-		const commands = [
-			run(copy, ["run", "typecheck"]),
-			entry.suite && run(copy, ["test", SUITE]),
-		] as const;
-		await Promise.allSettled(commands);
-		const [typecheck, suite] = await Promise.all(commands);
-		const problem = entry.typecheck(typecheck) ?? (suite && entry.suite?.(suite));
-		host.log(`${problem === undefined ? "ok  " : "FAIL"} ${entry.name}`);
-		if (problem !== undefined)
-			host.log(
-				`${problem}\n--- typecheck\n${typecheck.output}\n--- tests\n${suite?.output ?? "not run"}`,
-			);
-		return problem === undefined;
-	}
-
-	let proven = 0;
-	const queue = [...cases.entries()];
-	const work = async () => {
-		while (!failed) {
-			const next = queue.shift();
-			if (next === undefined) return;
-			try {
-				if (await prove(next[1], next[0])) proven++;
-			} catch (error) {
-				fail(error);
-			}
-		}
-	};
-	try {
-		await Promise.allSettled(Array.from({ length: CONCURRENCY }, work));
-	} finally {
-		// A failed removal must not hide the failure that came before it.
-		await host.rm(workspace, { recursive: true, force: true }).catch(fail);
-	}
-	if (failed) throw failure;
-	return proven;
-}
-
 if (import.meta.main) {
-	const proven = await proveCases();
+	const proven = await proveCases(CASES, HOST, ROOT, offeredList);
 	console.log(`${proven} of ${CASES.length} cases proven with Bun ${Bun.version}`);
 	if (proven !== CASES.length) process.exit(1);
 }

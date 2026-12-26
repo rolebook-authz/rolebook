@@ -432,16 +432,20 @@ describe("the 60 second wait for a run title", () => {
 	let reads: { at: number; timeout: number }[] = [];
 	/** Answers a read of the run; it may move the clock to make the read take time. */
 	let answer: (at: number) => object;
+	/** The length of every wait between two reads. */
+	let delays: number[] = [];
 	let log: ReturnType<typeof spyOn>;
 	beforeEach(() => {
 		now = 0;
 		reads = [];
+		delays = [];
 		log = spyOn(console, "log").mockImplementation(() => undefined);
 		system.now = () => now;
 		system.pause = (ms) => {
 			now += ms as number;
 		};
 		system.delay = (async (ms: number) => {
+			delays.push(ms);
 			now += ms;
 		}) as typeof system.delay;
 		system.execFileSync = ((_tool: string, args: string[], options: { timeout: number }) => {
@@ -509,6 +513,24 @@ describe("the 60 second wait for a run title", () => {
 			await expect(wait()).rejects.toThrow(/Bad credentials/);
 		});
 
+		test(`${name} reports a server error that ends the reads before the deadline`, async () => {
+			const cause = badGateway();
+			answer = shifted(1, (at) => {
+				if (at < 58) return untitled;
+				throw cause;
+			});
+			const rejection = await wait().then(
+				() => undefined,
+				(thrown: Error) => thrown,
+			);
+			expect(rejection?.message).toContain("Bad Gateway (HTTP 502)");
+			expect(rejection?.message).not.toContain("did not show its title");
+			expect(rejection?.cause).toBe(cause);
+			// The retry at 59 seconds failed too, and the next one would start at the deadline.
+			expect(reads.at(-1)).toEqual({ at: 59, timeout: second });
+			expect(now).toBe(59 * second);
+		});
+
 		test(`${name} refuses a title that arrives after the deadline`, async () => {
 			answer = shifted(1, (at) => {
 				if (at < 58) return untitled;
@@ -557,6 +579,25 @@ describe("the 60 second wait for a run title", () => {
 		expect(reads.find(({ at }) => at === 51)?.timeout).toBe(25 * second);
 		expect(reads.filter(({ at }) => at > 60).length).toBeGreaterThan(300);
 	});
+
+	for (const [when, lost] of [
+		["within", 21],
+		["after", 66],
+	] as const)
+		test(`a verified title that turns into a placeholder ${when} the title wait is refused at once`, async () => {
+			let placeholders = 0;
+			answer = (at) => {
+				if (at >= 6 && at < lost) return titled;
+				// Ends the test instead of spinning if the run is read again.
+				if (at >= lost && ++placeholders > 1) throw new Error("The run was read again");
+				return untitled;
+			};
+			await expect(approve()).rejects.toThrow(/Expected a successful live npm workflow/);
+			expect(placeholders).toBe(1);
+			expect(reads.at(-1)?.at).toBe(lost);
+			expect(now).toBe(lost * second);
+			expect(delays).not.toContain(0);
+		});
 });
 
 test("reject ambiguous release archives and never prompt for approval after a digest failure", () => {
