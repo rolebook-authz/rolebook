@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { resolve, sep } from "node:path";
+import { basename, resolve, sep } from "node:path";
+import * as exportsModule from "../scripts/lib/exports.js";
 import { BuildFailure, loadManifest, REPO_ROOT, SKILLS_ROOT } from "../scripts/lib/manifest.js";
 import { METHOD_RULES, renderApiCheck } from "../scripts/lib/mentions.js";
 import { publishedVersionSnapshot } from "../scripts/lib/requirements.js";
@@ -40,6 +41,22 @@ test("one release check looks each package up once across the build and all thre
 	const resolved = run.receipt.resolved as Record<string, unknown>;
 	expect(Object.keys(resolved)).toEqual(packages);
 	expect(resolved["@rolebook/teams"]).toEqual({ lowest: "1.1.0", highest: "1.3.1" });
+}, 30_000);
+
+test("each build and each install reads the declarations of its own packages once", async () => {
+	const read = spyOn(exportsModule, "readPublicNames");
+	try {
+		const run = await runReleaseCheck((name) => registry(name));
+		const roots = read.mock.calls.map(([root]) => root);
+		const readsIn = (dir: string) => roots.filter((root) => root.includes(basename(dir)));
+		const installed = run.installs.map((install) => readsIn(install.dir));
+		expect(installed.map((reads) => reads.length)).toEqual([13, 13, 12]);
+		for (const reads of installed) expect(new Set(reads).size).toBe(reads.length);
+		// The first build and the PostgreSQL-only build read the workspace packages.
+		expect(roots).toHaveLength(13 + 13 + 13 + 13 + 12);
+	} finally {
+		read.mockRestore();
+	}
 }, 30_000);
 
 test("each install applies its own range, SQLite peer range and end of the range", async () => {

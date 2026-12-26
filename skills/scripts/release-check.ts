@@ -15,7 +15,6 @@ import { dirname, resolve, sep } from "node:path";
 import { build } from "./build.js";
 import { extractSnippets } from "./extract-snippets.js";
 import { hashArtifact } from "./lib/artifact.js";
-import { readPublicNames } from "./lib/exports.js";
 import {
 	BuildFailure,
 	loadManifest,
@@ -31,7 +30,8 @@ import {
 	apiCheckCompilerOptions,
 	assertMentions,
 	collectMethodAssertions,
-	indexFromPackages,
+	collectPublicNames,
+	exportIndex,
 } from "./lib/mentions.js";
 import {
 	type PublishedVersionLookup,
@@ -344,19 +344,15 @@ async function checkInstalled(
 				packageRoot(Bun.resolveSync(requirement.package, dir), requirement.package),
 			);
 		}
-		const index = indexFromPackages(used, roots);
-		const publicNames = new Map<string, Set<string>>();
-		for (const requirement of used) {
-			const root = roots.get(requirement.package);
-			if (root) publicNames.set(requirement.id, readPublicNames(root));
-		}
+		const publicNames = collectPublicNames(used, (requirement) => roots.get(requirement.package));
+		const index = exportIndex(used, publicNames);
 		for (const file of files) {
 			if (!file.path.endsWith(".md") || !file.path.startsWith("skills/")) continue;
 			const skillName = /^skills\/([^/]+)\//.exec(file.path)?.[1];
 			const skill = manifest.skills.find((item) => item.name === skillName);
 			if (!skill) continue;
 			const resolved = resolvedFor(skill, files, manifest);
-			assertMentions(file.path, file.segments, skill.requires, resolved, used, index);
+			assertMentions(file.path, file.segments, skill.requires, resolved, index);
 		}
 		const assertions = collectMethodAssertions(files, manifest, used, publicNames);
 		extractSnippets(dist, resolve(dir, ".snippets"));
