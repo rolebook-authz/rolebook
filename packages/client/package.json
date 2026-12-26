@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/client",
-	"version": "1.2.0",
+	"version": "1.2.1",
 	"description": "Typed TypeScript client for the Rolebook Sharing HTTP API. Check access and manage memberships and invitations with fetch.",
 	"keywords": [
 		"rolebook",

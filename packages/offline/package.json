@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/offline",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"description": "Sign and verify snapshots of individual Rolebook authorization checks for offline use with Ed25519 and JWS.",
 	"keywords": [
 		"rolebook",

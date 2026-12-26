@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/react",
-	"version": "1.2.0",
+	"version": "1.2.1",
 	"description": "React hooks and accessible components for sharing resources, inviting members, transferring ownership and viewing Rolebook audit history.",
 	"keywords": [
 		"rolebook",
