@@ -1076,7 +1076,8 @@ function createPostgresApprovalStore(options: PostgresApprovalStoreOptions): App
 ```
 
 A guardrails `ApprovalStore` backed by PostgreSQL: approval requests and their decisions persist in
-the configured schema and survive restarts. Apply the approval-store migrations first.
+the configured schema and survive restarts. Apply the approval-store migrations first. Needs
+PostgreSQL 16 or later.
 
 ### `PostgresApprovalStoreOptions`
 
@@ -2745,7 +2746,7 @@ fixed and it carries no cause.
 
 ## Governance attachment
 
-Create a PostgreSQL governance attachment once for a sharing resource configuration. Give its `adapterOptions` to the PostgreSQL sharing adapter and its `attachment` to the sharing configuration. The governing-rule resolver receives both tenant and resource identifiers, preserving tenant isolation when resource IDs overlap.
+Create a PostgreSQL governance attachment once for a sharing resource configuration. Give its `adapterOptions` to the PostgreSQL sharing adapter and its `attachment` to the sharing configuration. The governing-rule resolver receives both tenant and resource identifiers, preserving tenant isolation when resource IDs overlap. Governance needs PostgreSQL 16 or later, and its `tablePrefix` is a lowercase identifier of at most 30 characters.
 
 ### `createPostgresGovernanceAttachment`
 
