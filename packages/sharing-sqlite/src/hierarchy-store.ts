@@ -1917,19 +1917,27 @@ ORDER BY resource_id, subject_type, subject_id LIMIT ?`,
 			return readPointLabel;
 		},
 		async readPrincipalGenerations(tenantId: string, principals: readonly ResourceRef[]) {
+			if (principals.length === 0) return Object.freeze([]);
+			// Exact (subject_type, subject_id) pairs, each bound once: never a cross product.
+			const wanted = new Map(
+				principals.map(({ type, id }) => [JSON.stringify([type, id]), [type, id]] as const),
+			);
+			const rows = await transaction.query<SqlRow>(
+				`SELECT subject_type, subject_id, CAST(generation AS TEXT) AS generation FROM ${main(tables.principalGeneration)}
+WHERE tenant_id = ? AND (subject_type, subject_id) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))`,
+				[tenantId, JSON.stringify([...wanted.values()])],
+			);
 			const found = new Map<string, string>();
-			for (const principal of principals) {
-				const rows = await transaction.query<SqlRow>(
-					`SELECT CAST(generation AS TEXT) AS generation FROM ${main(tables.principalGeneration)} WHERE tenant_id = ? AND subject_type = ? AND subject_id = ?`,
-					[tenantId, principal.type, principal.id],
-				);
-				if (rows.rows.length > 1) throw new HierarchyUnavailableError("corrupt");
-				const row = rows.rows[0];
-				if (row) {
-					const generation = counter(row.generation);
-					if (generation === undefined) throw new HierarchyUnavailableError("corrupt");
-					found.set(JSON.stringify([principal.type, principal.id]), generation);
-				}
+			for (const row of rows.rows) {
+				const { subject_type: type, subject_id: id } = row;
+				const generation = counter(row.generation);
+				// Not `text()`: it turns a number into its decimal text, which could match a requested pair.
+				if (typeof type !== "string" || typeof id !== "string" || !type || !id)
+					throw new HierarchyUnavailableError("corrupt");
+				const key = JSON.stringify([type, id]);
+				if (generation === undefined || !wanted.has(key) || found.has(key))
+					throw new HierarchyUnavailableError("corrupt");
+				found.set(key, generation);
 			}
 			return Object.freeze(
 				principals.map((principal) =>
