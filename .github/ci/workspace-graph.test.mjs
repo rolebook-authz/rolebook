@@ -259,12 +259,12 @@ test("shardPackages balances heavy suites across disjoint shards covering every 
 	assert.notEqual(alphaShard, betaShard);
 });
 
-test("testParts puts every separate file in exactly one part, or in both halves of a split", () => {
+test("testParts puts every separate file in exactly one part", () => {
 	const table = {
 		big: {
 			seconds: 10,
 			apart: [
-				{ files: ["tests/a.test.ts"], seconds: 8, splitAt: "first owner" },
+				{ files: ["tests/a.test.ts"], seconds: 8 },
 				{ files: ["tests/b.test.ts", "tests/c.test.tsx"], seconds: 5 },
 			],
 		},
@@ -272,17 +272,12 @@ test("testParts puts every separate file in exactly one part, or in both halves 
 	};
 	const parts = testParts(table);
 	assert.deepEqual(
-		parts.map(({ id, files, pattern, weight }) => [id, files, pattern, weight]),
+		parts.map(({ id, files, weight }) => [id, files, weight]),
 		[
-			["big:tests-1", ["tests/a.test.ts"], "^first owner", 4],
-			["big:tests-2", ["tests/a.test.ts"], "^(?!first owner)", 4],
-			["big:tests-3", ["tests/b.test.ts", "tests/c.test.tsx"], undefined, 5],
+			["big:tests-1", ["tests/a.test.ts"], 8],
+			["big:tests-2", ["tests/b.test.ts", "tests/c.test.tsx"], 5],
 		],
 	);
-	// The halves of a split are complements: no test name matches both or neither.
-	const [first, second] = parts.map(({ pattern }) => new RegExp(pattern));
-	for (const name of ["first owner > x", "second owner > x", "x first owner"])
-		assert.notEqual(first.test(name), second.test(name), name);
 	assert.equal(
 		apartPattern(table, "big"),
 		"{tests/a.test.ts,tests/b.test.ts,tests/c.test.tsx}",
@@ -312,11 +307,11 @@ test("testParts puts every separate file in exactly one part, or in both halves 
 		],
 		/in two test parts/,
 	);
-	refuse([{ files: ["tests/a.test.ts"], seconds: 1, splitAt: "a|b" }], /not plain text/);
+	for (const seconds of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, "1"])
+		refuse([{ files: ["tests/a.test.ts"], seconds }], /seconds must be a positive finite number/);
 	const owner = { files: ["tests/a.test.ts"], seconds: 1, owns: ["src/a.ts"] };
 	refuse([{ ...owner, owns: ["src/*.ts"] }], /not a plain source path/);
 	refuse([owner, { ...owner, files: ["tests/b.test.ts"] }], /two test parts that own src\/a\.ts/);
-	refuse([{ ...owner, splitAt: "first" }], /splits a test part that owns/);
 	refuse([{ ...owner, owns: [], withRest: true }], /owns no source file/);
 });
 
@@ -431,16 +426,16 @@ test("committed CI workflow shards partition every discovered non-root workspace
 			config.apart.every(({ files }) => !files.includes(loader)),
 			`${name} must run ${loader} with coverage`,
 		);
-		if (config.apart.some(({ owns }) => owns)) {
+		if (config.apart.some(({ owns = [] }) => owns.length > 0)) {
 			assert.match(
 				pkg.scripts["test:coverage"],
-				/ \$\{ROLEBOOK_COVERAGE_CONFIG:\+--config=\$ROLEBOOK_COVERAGE_CONFIG\}/,
+				/ \$\{ROLEBOOK_COVERAGE_CONFIG:\+--config="\$ROLEBOOK_COVERAGE_CONFIG"\}/,
 				`${name} must leave the sources its test parts own out of its coverage report`,
 			);
 			// Bun 1.4.3 does not apply another config's ignore patterns with parallel workers.
 			assert.ok(!config.parallel, `${name} cannot own sources in parts and run parallel workers`);
 		}
-		for (const { files, seconds, splitAt, owns = [], withRest } of config.apart) {
+		for (const { files, seconds, owns = [], withRest } of config.apart) {
 			assert.ok(seconds > 0, `${name} test parts need their measured seconds`);
 			for (const file of owns)
 				assert.ok(existsSync(join(repoRoot, pkg.dir, file)), `${name} has no ${file}`);
@@ -449,17 +444,8 @@ test("committed CI workflow shards partition every discovered non-root workspace
 					pkg.scripts["test:coverage"].includes(`bun test ${config.suite.join(" ")} --coverage`),
 					`${name} suite must be the directories of its coverage run`,
 				);
-			for (const file of files) {
-				const text = readFileSync(join(repoRoot, pkg.dir, file), "utf8");
-				if (!splitAt) continue;
-				assert.ok(text.includes(`"${splitAt}"`), `${file} has no "${splitAt}"`);
-				// Bun runs a test without a name in neither half.
-				assert.doesNotMatch(
-					text,
-					/\b(?:test|it)\(\s*(?:""|''|``)/,
-					`${file} has a test without a name`,
-				);
-			}
+			for (const file of files)
+				assert.ok(existsSync(join(repoRoot, pkg.dir, file)), `${name} has no ${file}`);
 		}
 	}
 	const records = packages.flatMap(({ name, dir }) => [

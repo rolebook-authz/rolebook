@@ -17,7 +17,7 @@ async function complete(w: Fixture, s: Session, m: Mandate, work: Work, revision
 }
 
 // Run the whole action matrix on the adapter's lifecycle owner and on Wave 2's own owner.
-for (const hosted of [false, true])
+export function defineMembershipReconciliationActions(hosted: boolean) {
 	describe(hosted ? "hosted owner" : "adapter owner", () => {
 		const fixture: typeof base = (dialect, options = {}) => base(dialect, { hosted, ...options });
 		for (const kind of ["grantRole", "issueInvitation"] as const)
@@ -2878,3 +2878,4 @@ for (const hosted of [false, true])
 			);
 		}
 	});
+}
