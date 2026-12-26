@@ -1,4 +1,12 @@
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+	type ReactNode,
+	type RefObject,
+	useCallback,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import { type AdminFormatter, type AdminMessages, adminFormatter } from "./messages.js";
 import type { AdminRef } from "./types.js";
 
@@ -94,6 +102,25 @@ export function Failure(props: {
 export function focusLost(): boolean {
 	const active = document.activeElement;
 	return active === null || active === document.body || !active.isConnected;
+}
+
+/**
+ * Returns a function that asks for focus to move to `target` once the next `state` is rendered, if
+ * focus was lost by then. React renders updates later, so a check right after them is too early.
+ */
+export function useFocusWhenLost(
+	target: RefObject<HTMLElement | null>,
+	state: unknown,
+): () => void {
+	const asked = useRef(false);
+	useEffect(() => {
+		if (!asked.current) return;
+		asked.current = false;
+		if (focusLost()) target.current?.focus();
+	}, [state, target]);
+	return useCallback(() => {
+		asked.current = true;
+	}, []);
 }
 
 /**

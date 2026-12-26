@@ -298,7 +298,9 @@ the environment, call
   [`customRoles.set`](/docs/sharing/api-policy#customroleadministration) call, so Sharing writes all of it
   or none of it: the complete result is every live role the console does not list, unchanged, and
   every role it lists as available; a role it lists as unavailable is left out, and Sharing removes
-  it. Sharing validates that whole result: every role gets the checks a single `define` makes, and the
+  it. `tenantRoles.preview` reports the effect of that same complete result. It refuses a role listed
+  twice in the same way, and answers `BUSY` (retryable) when the roles or the policy changed after
+  they were listed. Sharing validates that whole result: every role gets the checks a single `define` makes, and the
   per-tenant limits are counted on the result, so a set that removes one role and adds another at
   the limit applies. A role the console does not list is validated too: one that the active policy
   no longer admits refuses the set until the console lists it (available with a valid definition, or
@@ -522,9 +524,12 @@ What the connector cannot rule out, and what it does instead. None of these ever
 - **A role list can be a cached view.** Sharing serves `customRoles.list` from a per-process snapshot
   refreshed on its `refreshIntervalMs`. A repeat of a completed set is confirmed from that view, so a
   local change made through another process may take up to that interval to be seen. Writes are not
-  affected: the set is a compare-and-set on Sharing's revision. A set decided from a stale view
-  conflicts and answers `BUSY`; the conflict drops that process's cached view, so the retry reads
-  the stored roles.
+  affected: the set is a compare-and-set on Sharing's revision. A set or a preview decided from a
+  stale view conflicts and answers `BUSY`; the conflict drops that process's cached view, so the
+  retry reads the stored roles. With an `@rolebook/sharing` release whose `customRoles.preview` has no
+  `expectedRevision` and `expectedGeneration`, a conflicting preview does not drop the view: its
+  retries can answer `BUSY` until `refreshIntervalMs` has passed, and a preview whose stale role set
+  is itself invalid answers `INVALID_PARAMS`.
 - **A connection the console does not answer can stay open.** Node's `WebSocket` sends the close and
   then waits for the console's side of it, with no time limit. An open connection given up on after
   `idleTimeoutMs`, or closed by `stop()` while the console is silent, keeps its TCP socket until the

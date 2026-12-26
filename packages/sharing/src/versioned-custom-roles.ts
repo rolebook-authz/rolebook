@@ -114,7 +114,10 @@ export interface CustomRoleAdministration {
 	 * of `tenantId`'s live roles, then each role whose status would change, with its status before
 	 * and after (`absent` for a role that does not exist on that side). Reads only `tenantId`'s
 	 * custom-role rows and writes nothing. Never another tenant's rows: the cross-tenant candidate
-	 * comparison is `policies.previewCustomRoles`. Optional so an existing structural implementation
+	 * comparison is `policies.previewCustomRoles`. With `expectedGeneration` or `expectedRevision`, a
+	 * set decided from another generation or revision answers `GENERATION_CONFLICT` or
+	 * `REVISION_CONFLICT` before any role is checked, and the next `list` reads the store instead of
+	 * this instance's cached view. Optional so an existing structural implementation
 	 * stays valid; `createVersionedSharing()` always provides it.
 	 */
 	preview?(input: CustomRolePreviewSetInput): Promise<CustomRoleSetPreviewResult>;
@@ -131,6 +134,17 @@ export interface CustomRolePreviewSetInput {
 	readonly tenantId: string;
 	/** The complete desired set of live roles, as `set` takes it. */
 	readonly roles: readonly CustomRoleSetEntry[];
+	/**
+	 * The revision the caller decided from, such as `list()`'s `revision`. When present, any other
+	 * stored revision answers `REVISION_CONFLICT`. Omit it to preview against whatever is stored.
+	 */
+	readonly expectedRevision?: string;
+	/**
+	 * The policy generation the caller decided from, such as `list()`'s `generation`. When present,
+	 * any other active generation answers `GENERATION_CONFLICT`. Omit it to preview under whatever
+	 * generation is active.
+	 */
+	readonly expectedGeneration?: string;
 }
 
 /** A role status on one side of a preview; `absent` when the role does not exist there. */
@@ -161,14 +175,7 @@ export type CustomRoleSetPreviewResult =
 	  }
 	| Exclude<
 			CustomRoleSetResult,
-			| { readonly ok: true }
-			| {
-					readonly code:
-						| "INVALID_ACTOR"
-						| "REVISION_CONFLICT"
-						| "GENERATION_CONFLICT"
-						| "REVISION_EXHAUSTED";
-			  }
+			{ readonly ok: true } | { readonly code: "INVALID_ACTOR" | "REVISION_EXHAUSTED" }
 	  >;
 
 export interface CustomRoleUsageInput {
@@ -258,14 +265,14 @@ export type CustomRoleSetResult =
 			readonly ok: false;
 			readonly code:
 				| "INVALID_TENANT"
-				| "INVALID_ACTOR"
 				/** `roles` is not an array of plain role records. */
 				| "INVALID_ROLES"
 				| "TOO_MANY_CUSTOM_ROLES"
 				| "REVISION_CONFLICT"
-				| "GENERATION_CONFLICT"
-				| "REVISION_EXHAUSTED";
-	  };
+				| "GENERATION_CONFLICT";
+	  }
+	/** Apart from the codes above, so that `CustomRoleSetPreviewResult` can exclude this member. */
+	| { readonly ok: false; readonly code: "INVALID_ACTOR" | "REVISION_EXHAUSTED" };
 
 /** What custom-role administration may read from and report to its `VersionedSession`. */
 export interface CustomRoleSessionAccess {
@@ -275,9 +282,12 @@ export interface CustomRoleSessionAccess {
 	/** The generation installed now. Callers take it once and keep it across their awaits. */
 	active(): Generation;
 	pinTenant(tenantId: string): Promise<PinnedTenant>;
-	/** A role write was applied: the tenant's cached runtime must not be served again. */
+	/**
+	 * A role write was applied, or the store holds another revision than the caller decided from: the
+	 * tenant's cached runtime must not be served again.
+	 */
 	invalidateTenant(tenantId: string): void;
-	/** The store refused a write fenced on `generation` because it is no longer active. */
+	/** The store refused a write fenced on `generation`, or named another one as active. */
 	markNotActive(generation: string): void;
 	wallNow(): Date;
 	audit(
@@ -536,7 +546,7 @@ const INVALID_ROLES = Object.freeze({ ok: false as const, code: "INVALID_ROLES" 
 
 /**
  * Copy the requested set by own data descriptors before any await, as `define` copies one role.
- * The length is checked before any entry is read, so an oversized set costs nothing to refuse.
+ * The length is checked before any entry is read, so an oversized set costs nothing to copy.
  */
 function captureRoleSet(value: unknown): readonly CapturedSetEntry[] | "too_many" | undefined {
 	try {
@@ -593,6 +603,50 @@ const setInvalid = (
 		...(entry ? { role: setRoleRef(entry) } : {}),
 	});
 
+/** An optional precondition. A present value that is not a string can equal nothing: it conflicts. */
+function expectedValue(
+	source: Readonly<Record<string, unknown>> | undefined,
+	key: "expectedRevision" | "expectedGeneration",
+): string | undefined {
+	if (source === undefined || !Object.hasOwn(source, key)) return undefined;
+	const value = source[key];
+	return typeof value === "string" ? value : "";
+}
+
+/**
+ * The generation `set` and `preview` check roles under, or `undefined` for a generation conflict.
+ * A generation the caller named is compared with the store's active one, not with this instance's
+ * view, before any check runs, so every later refusal is computed under exactly that generation. The
+ * view is reloaded first when the store has moved on.
+ */
+async function decidedActive(
+	session: CustomRoleSessionAccess,
+	decidedGeneration: string | undefined,
+): Promise<Generation | undefined> {
+	await session.ensureFresh();
+	const active = session.active();
+	if (decidedGeneration === undefined) return active;
+	const pointer = await session.store.readActivePointer();
+	let current = active;
+	if (pointer.generation !== active.generation) {
+		session.markNotActive(active.generation);
+		await session.ensureFresh();
+		current = session.active();
+	}
+	return decidedGeneration === pointer.generation && decidedGeneration === current.generation
+		? current
+		: undefined;
+}
+
+const GENERATION_CONFLICT = Object.freeze({
+	ok: false as const,
+	code: "GENERATION_CONFLICT" as const,
+});
+const REVISION_CONFLICT = Object.freeze({
+	ok: false as const,
+	code: "REVISION_CONFLICT" as const,
+});
+
 /**
  * `customRoles.set`. The checks run in this order, the first failure answering: the input; then,
  * when `expectedGeneration` is given, that generation against the store's active generation (the
@@ -613,13 +667,7 @@ async function setRoles(
 	const actor = actorOf(source?.actor);
 	const expectedRevision =
 		typeof source?.expectedRevision === "string" ? source.expectedRevision : "";
-	// A present value that is not a string can equal no generation: it conflicts.
-	const decidedGeneration =
-		source !== undefined && Object.hasOwn(source, "expectedGeneration")
-			? typeof source.expectedGeneration === "string"
-				? source.expectedGeneration
-				: ""
-			: undefined;
+	const decidedGeneration = expectedValue(source, "expectedGeneration");
 	const entries = captureRoleSet(source?.roles);
 	if (!validOpaqueId(tenantId))
 		return Object.freeze({ ok: false as const, code: "INVALID_TENANT" as const });
@@ -628,28 +676,15 @@ async function setRoles(
 	if (!entries) return INVALID_ROLES;
 	const write = session.store.writeTenantRoleSet;
 	if (typeof write !== "function") throw new PolicyUnavailableError("STORE_UNREACHABLE");
-	await session.ensureFresh();
-	let active = session.active();
-	if (decidedGeneration !== undefined) {
-		// The caller named a generation: compare it with the store's active one, not with this
-		// instance's view, before any check runs, so every refusal below is computed under exactly
-		// that generation. A publish through another instance since this view was loaded is a
-		// generation conflict; one after this read is caught by the write's generation fence.
-		const pointer = await session.store.readActivePointer();
-		if (pointer.generation !== active.generation) {
-			session.markNotActive(active.generation);
-			await session.ensureFresh();
-			active = session.active();
-		}
-		if (decidedGeneration !== pointer.generation || decidedGeneration !== active.generation)
-			return Object.freeze({ ok: false as const, code: "GENERATION_CONFLICT" as const });
-	}
+	// A publish after this read is caught by the write's generation fence.
+	const active = await decidedActive(session, decidedGeneration);
+	if (!active) return GENERATION_CONFLICT;
 	const stored = await session.store.readTenantRoles({ tenantId });
 	if (!tenantEnvelope(stored, tenantId)) throw new PolicyUnavailableError("TENANT_ROLES_INVALID");
 	if (stored.revision !== expectedRevision) {
 		// The caller decided from another revision; a cached runtime it read may be the stale one.
 		session.invalidateTenant(tenantId);
-		return Object.freeze({ ok: false as const, code: "REVISION_CONFLICT" as const });
+		return REVISION_CONFLICT;
 	}
 	const verdict = checkRoleSet(active, stored, entries);
 	if (!("checked" in verdict)) return verdict;
@@ -747,7 +782,7 @@ function checkRoleSet(
 	stored: TenantCustomRoles,
 	entries: readonly CapturedSetEntry[],
 ):
-	| Exclude<CustomRoleSetResult, { readonly ok: true }>
+	| Exclude<CustomRoleSetPreviewResult, { readonly ok: true }>
 	| {
 			readonly checked: readonly CheckedSetEntry[];
 			readonly storedByKey: ReadonlyMap<string, StoredCustomRole>;
@@ -849,22 +884,41 @@ function checkRoleSet(
 	return { checked, storedByKey, keys };
 }
 
+/**
+ * `customRoles.preview`. The checks run in this order, the first failure answering: the input; then
+ * `expectedGeneration`, as `set` compares it; then the stored rows, read in one consistent read,
+ * `expectedGeneration` once more, and `expectedRevision`; then the live-role limit; then every check
+ * of `checkRoleSet`. The conflicts come before any answer about a role, so a set built from a stale
+ * list never refuses as invalid.
+ */
 async function previewRoleSet(
 	session: CustomRoleSessionAccess,
 	input: CustomRolePreviewSetInput,
 ): Promise<CustomRoleSetPreviewResult> {
 	const source = ownDataRecord(input);
 	const tenantId = typeof source?.tenantId === "string" ? source.tenantId : "";
+	const decidedRevision = expectedValue(source, "expectedRevision");
+	const decidedGeneration = expectedValue(source, "expectedGeneration");
 	const entries = captureRoleSet(source?.roles);
 	if (!validOpaqueId(tenantId))
 		return Object.freeze({ ok: false as const, code: "INVALID_TENANT" as const });
-	if (entries === "too_many") return TOO_MANY;
 	if (!entries) return INVALID_ROLES;
-	await session.ensureFresh();
-	const active = session.active();
-	// The one read of this preview: the named tenant's rows, never another tenant's.
+	const active = await decidedActive(session, decidedGeneration);
+	if (!active) return GENERATION_CONFLICT;
+	// The one read of role rows in this preview: the named tenant's, never another tenant's.
 	const stored = await session.store.readTenantRoles({ tenantId });
 	if (!tenantEnvelope(stored, tenantId)) throw new PolicyUnavailableError("TENANT_ROLES_INVALID");
+	// `set` has the write's generation fence; a preview compares again, since a publish during the
+	// read can leave rows decided under a newer generation than `active`.
+	if (decidedGeneration !== undefined && !(await decidedActive(session, decidedGeneration)))
+		return GENERATION_CONFLICT;
+	if (decidedRevision !== undefined && stored.revision !== decidedRevision) {
+		// The caller decided from another revision; a cached runtime it read may be the stale one.
+		session.invalidateTenant(tenantId);
+		return REVISION_CONFLICT;
+	}
+	// After the conflicts: a set built from a stale list can be over the limit only because of it.
+	if (entries === "too_many") return TOO_MANY;
 	const verdict = checkRoleSet(active, stored, entries);
 	if (!("checked" in verdict)) return verdict;
 	const now = session.wallNow();

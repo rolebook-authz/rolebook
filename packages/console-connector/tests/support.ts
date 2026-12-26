@@ -10,12 +10,18 @@ import { connectorFor, ENVIRONMENT, openHarness, SERVICE_KEY, TENANT } from "./f
 export async function scenario(
 	options: {
 		readonly inspection?: boolean;
+		readonly refreshIntervalMs?: number;
 		readonly overrides?: Partial<ConsoleConnectorOptions>;
 		readonly key?: SigningKeyPair;
 	} = {},
 ) {
 	const key = options.key ?? (await generateSigningKeyPair());
-	const harness = await openHarness(options.inspection ? { inspection: true } : {});
+	const harness = await openHarness({
+		...(options.inspection ? { inspection: true } : {}),
+		...(options.refreshIntervalMs === undefined
+			? {}
+			: { refreshIntervalMs: options.refreshIntervalMs }),
+	});
 	const startCloud = (port = 0) =>
 		new FakeCloud().start({
 			port,
