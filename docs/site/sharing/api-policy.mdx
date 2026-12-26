@@ -212,11 +212,16 @@ stores do.
 interface CustomRolePreviewSetInput {
   readonly tenantId: string;
   readonly roles: readonly CustomRoleSetEntry[];
+  readonly expectedRevision?: string;
+  readonly expectedGeneration?: string;
 }
 ```
 
 The input to `customRoles.preview()`: one tenant and the complete role set `customRoles.set()`
-would store.
+would store. When the set was built from `list()`, pass that answer's `revision` as
+`expectedRevision` and its `generation` as `expectedGeneration`: `list()` can answer from a cached
+view, and the preview then refuses a set decided from an outdated one. Both are optional. Without
+them, the preview uses the stored roles and the active policy, whatever the caller read before.
 
 ### `CustomRolePreviewStatus`
 
@@ -248,7 +253,7 @@ type CustomRoleSetPreviewResult = {
 } | Exclude<CustomRoleSetResult, {
   readonly ok: true;
 } | {
-  readonly code: "INVALID_ACTOR" | "REVISION_CONFLICT" | "GENERATION_CONFLICT" | "REVISION_EXHAUSTED";
+  readonly code: "INVALID_ACTOR" | "REVISION_EXHAUSTED";
 }>;
 ```
 
@@ -257,7 +262,17 @@ What `customRoles.preview()` answers. It refuses an invalid set with the same co
 stays available with changed rules. `permissions` is what the role's holders gain and lose: a role
 that becomes unavailable loses everything it granted, one that becomes available gains it, and a
 rule edit lists the permissions it adds and withdraws. It reads only that
-tenant's roles and writes nothing. `preview` and `usage` are optional on the interface, so an
+tenant's roles and writes nothing.
+
+With `expectedGeneration`, a preview answers `GENERATION_CONFLICT` when the store's active generation
+is another one. With `expectedRevision`, it answers `REVISION_CONFLICT` when the tenant's stored
+revision is another one. A present value that is not a string, including `undefined`, conflicts
+too; omit the property to skip the check. Only `INVALID_TENANT`
+and `INVALID_ROLES` are answered before these conflicts; `TOO_MANY_CUSTOM_ROLES` and every refusal
+about a role come after them. A conflict also drops the instance's outdated cached view, so call
+`list()` again, rebuild the set and retry at once.
+
+`preview` and `usage` are optional on the interface, so an
 existing structural implementation stays valid; `createVersionedSharing()` always provides both.
 
 ### `CustomRoleUsageInput`
@@ -321,7 +336,8 @@ interface CustomRoleSetInput {
 One `set` call: the tenant, the complete desired set of live roles, the revision it was decided
 from, and the actor recorded on every change. With `expectedGeneration` (for example `list()`'s
 `generation`), the set answers `GENERATION_CONFLICT` and writes nothing unless it validates under
-exactly that generation; a present value that is not a string conflicts too. Before any role is
+exactly that generation; a present value that is not a string, including `undefined`, conflicts
+too, so omit the property to skip the check. Before any role is
 checked, the named generation is compared with the store's active generation, not with the
 instance's cached view (which is reloaded when the store has moved on), so every refusal is
 computed under exactly the generation the caller named: after a publish through another instance
@@ -371,13 +387,12 @@ type CustomRoleSetResult =
       readonly ok: false;
       readonly code:
         | "INVALID_TENANT"
-        | "INVALID_ACTOR"
         | "INVALID_ROLES"
         | "TOO_MANY_CUSTOM_ROLES"
         | "REVISION_CONFLICT"
-        | "GENERATION_CONFLICT"
-        | "REVISION_EXHAUSTED";
-    };
+        | "GENERATION_CONFLICT";
+    }
+  | { readonly ok: false; readonly code: "INVALID_ACTOR" | "REVISION_EXHAUSTED" };
 ```
 
 `SET` with the new revision, `UNCHANGED` with the revision read, or the first refusal. The store's
