@@ -40,7 +40,7 @@ import type {
 } from "./factory.js";
 import { DRIZZLE_LABELS } from "./orm-binding.js";
 import { createOrmBetterAuthSharing } from "./orm-factory.js";
-import { pgSchema } from "./pg-identifier.js";
+import { pgObjectName, pgSchema } from "./pg-identifier.js";
 import type { PostgresBetterAuthSharingKit } from "./postgres.js";
 import { resolveTables } from "./tables.js";
 
@@ -172,7 +172,11 @@ interface ColumnDialect {
 /** The dialect's column naming, refused unless it is one of the two known kinds. */
 function columnDialect(dialect: unknown): ColumnDialect {
 	const { casing, codecs } = (dialect ?? {}) as ColumnDialect;
-	if (kinds(casing).has("CasingCache") && typeof casing?.getColumnCasing === "function")
+	if (
+		codecs === undefined &&
+		kinds(casing).has("CasingCache") &&
+		typeof casing?.getColumnCasing === "function"
+	)
 		return { casing };
 	if (
 		casing === undefined &&
@@ -280,7 +284,7 @@ function mapsValues(column: object): boolean | undefined {
 		readonly mapFromJsonValue?: unknown;
 		readonly jsonSelectIdentifier?: unknown;
 	};
-	if ("mapTo" in mappers && "mapFrom" in mappers)
+	if (Object.hasOwn(column, "mapTo") && Object.hasOwn(column, "mapFrom"))
 		return typeof mappers.mapTo === "function" || typeof mappers.mapFrom === "function";
 	if (!Object.hasOwn(column, "mapToDriverValue") || !Object.hasOwn(column, "mapFromDriverValue"))
 		return undefined;
@@ -461,11 +465,19 @@ function mapModel<F extends string>(
 				`the Drizzle column "${key}.${columnKey}" (${model}.${field}) is a customType with toDriver or fromDriver: Rolebook reads the stored value, so Better Auth and Rolebook would see different values; declare it without value mappers`,
 			);
 		// So would a codec. drizzle-orm's own table has none for the column types Rolebook accepts.
-		for (const conversion of Object.values(dialect.codecs?.codecsOf(column) ?? {}))
-			if (conversion !== undefined)
-				mismatch(
-					`the Drizzle column "${key}.${columnKey}" (${model}.${field}) has a codec that converts its values: Rolebook reads the stored value, so Better Auth and Rolebook would see different values; declare it as text, varchar, uuid or boolean, without a custom codec`,
+		if (dialect.codecs !== undefined) {
+			const conversions: unknown = dialect.codecs.codecsOf(column);
+			if (typeof conversions !== "object" || conversions === null)
+				refuse(
+					"ADAPTER_UNSUPPORTED",
+					`db's Drizzle dialect does not show the codecs of the column "${key}.${columnKey}" (${model}.${field}); use drizzle-orm 0.45 or 1.0`,
 				);
+			for (const conversion of Object.values(conversions))
+				if (conversion !== undefined)
+					mismatch(
+						`the Drizzle column "${key}.${columnKey}" (${model}.${field}) has a codec that converts its values: Rolebook reads the stored value, so Better Auth and Rolebook would see different values; declare it as text, varchar, uuid or boolean, without a custom codec`,
+					);
+		}
 		fieldKeys[field] = columnKey;
 		columns[field] = dialect.casing?.getColumnCasing(column) ?? column.name;
 	}
@@ -480,9 +492,13 @@ function mapModel<F extends string>(
  * Every relation name the schema declares: tables, their named indexes and keys, views, sequences,
  * and enum types, marked `kind: "type"` (PostgreSQL gives each table a row type of its name, so an
  * enum named like a table the migrations create makes that CREATE TABLE fail; an index of the
- * enum's name does not collide).
+ * enum's name does not collide). `drizzle1` says the database is drizzle-orm 1.0, whose Drizzle Kit
+ * names an unnamed primary key differently.
  */
-function relationsOf(schema: Readonly<Record<string, unknown>>): readonly DrizzleRelation[] {
+function relationsOf(
+	schema: Readonly<Record<string, unknown>>,
+	drizzle1: boolean,
+): readonly DrizzleRelation[] {
 	const relations: DrizzleRelation[] = [];
 	const add = (schemaName: string | undefined, name: string | undefined, kind?: "type") => {
 		if (typeof name === "string" && name.length > 0)
@@ -493,13 +509,14 @@ function relationsOf(schema: Readonly<Record<string, unknown>>): readonly Drizzl
 			);
 	};
 	for (const [key, value] of Object.entries(schema))
-		inspectEntry(key, value, () => addRelationsOf(value, add));
+		inspectEntry(key, value, () => addRelationsOf(value, drizzle1, add));
 	return Object.freeze(relations);
 }
 
 /** Add the relation names one schema entry declares (`relationsOf`). */
 function addRelationsOf(
 	value: unknown,
+	drizzle1: boolean,
 	add: (schemaName: string | undefined, name: string | undefined, kind?: "type") => void,
 ): void {
 	if (is(value, Table) && !is(value, PgTable))
@@ -508,12 +525,33 @@ function addRelationsOf(
 		const config = getTableConfig(value);
 		add(config.schema, config.name);
 		for (const index of config.indexes) add(config.schema, index.config.name);
-		for (const key of config.primaryKeys) add(config.schema, key.getName());
+		for (const key of config.primaryKeys) {
+			if (!drizzle1) {
+				add(config.schema, key.getName());
+				continue;
+			}
+			// Drizzle Kit 1.0 does not use `getName()`: it names an unnamed key `<table>_pkey`, and
+			// writes one of a single column inline, which leaves the name to PostgreSQL.
+			const unnamed =
+				key.columns.length === 1
+					? pgObjectName(config.name, undefined, "pkey")
+					: `${config.name}_pkey`;
+			add(config.schema, (key as { readonly name?: string }).name ?? unnamed);
+		}
 		for (const unique of config.uniqueConstraints) add(config.schema, unique.getName());
-		// drizzle-orm 1.0 leaves an unnamed column key's name to PostgreSQL, which appends `_key`.
-		for (const column of config.columns)
-			if (column.isUnique)
-				add(config.schema, column.uniqueName ?? `${config.name}_${column.name}_key`);
+		for (const column of config.columns) {
+			if (!column.isUnique) continue;
+			if (column.uniqueName !== undefined) {
+				add(config.schema, column.uniqueName);
+				continue;
+			}
+			// drizzle-orm 1.0 leaves the key unnamed. PostgreSQL names it in a CREATE TABLE, Drizzle Kit
+			// in an ALTER TABLE; the two shorten a long name differently, so both count.
+			const generated = pgObjectName(config.name, column.name, "key");
+			const explicit = `${config.name}_${column.name}_key`;
+			add(config.schema, generated);
+			if (explicit !== generated) add(config.schema, explicit);
+		}
 	} else if (is(value, PgMaterializedView)) {
 		const config = getMaterializedViewConfig(value);
 		add(config.schema, config.name);
@@ -605,7 +643,7 @@ export function createDrizzlePostgresAuthBinding(
 			`a Better Auth user or member table or column name is not a plain SQL identifier: ${(error as Error).message}`,
 		);
 	}
-	const relations = relationsOf(schema);
+	const relations = relationsOf(schema, dialect.codecs !== undefined);
 	const config = Object.freeze({
 		provider: "pg" as const,
 		schema: schema as Record<string, unknown>,

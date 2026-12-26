@@ -857,8 +857,16 @@ Better Auth model names that match the binding's. These checks are point-in-time
 must keep `db` and the pool pointed at the same primary for the life of the process, with fixed
 routing (no replica routing, no connection-string or pooler-target changes), keep the pool role's
 privileges, and keep Rolebook's tables out of its Drizzle migrations (`drizzle-kit push` would
-otherwise drop them, and `drizzle-kit` 1.0 also drops an undeclared schema that `schemaFilter` does not exclude; `tablesFilter: ["!*rolebook*"]` covers every Rolebook table except a policy
-store under a custom `tablePrefix`, which needs its own negated pattern). Drizzle over SQLite or MySQL, replica-routing handles, an application-built
+otherwise drop them). `tablesFilter: ["!*rolebook*"]` covers every Rolebook table except those under a
+custom prefix that does not contain `rolebook`, each of which needs its own `"!<prefix>_*"`:
+`storage.policyStore.tablePrefix`, and each resource descriptor's `governance.tablePrefix`,
+`delegation.tablePrefix` and `hierarchyControl.prefix`. The complete table inventory is the
+`CREATE TABLE` statements in `kit.migrations.steps` and the table entries in `step.relations`
+(governance steps create their tables in code, so their `step.sql` and `kit.migrations.compile()` hold
+only a comment). `drizzle-kit` 1.0 `push` also plans `DROP SCHEMA "<schema>";`, without `CASCADE`, for
+an undeclared schema: PostgreSQL refuses it while excluded tables remain and drops the schema if it is
+empty, so `schemaFilter` must name only the schemas the application manages, for example `["public"]`.
+Drizzle over SQLite or MySQL, replica-routing handles, an application-built
 `drizzleAdapter()` or `prismaAdapter()`, and other adapters are refused for Sharing
 (`ADAPTER_UNSUPPORTED`), as are Better Auth teams on the Drizzle and Prisma bindings
 (`INVALID_OPTIONS`).

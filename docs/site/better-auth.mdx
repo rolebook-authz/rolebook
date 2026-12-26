@@ -522,16 +522,25 @@ their migration disabled; the others, such as `rolebook_access_delivery_origin` 
 Keep Rolebook's tables out of `drizzle-kit`: without a filter, `drizzle-kit push` plans `DROP TABLE`
 for each Rolebook table it manages, because they are not in your Drizzle schema. `drizzle-kit` 0.x
 manages only the `public` schema unless `schemaFilter` names more, so this applies to Rolebook
-tables in `public` and in any schema you add there. Every Rolebook table name contains `rolebook`,
-except the policy store's when you set `storage.policyStore.tablePrefix`: its tables are
-`<tablePrefix>_policy_version`, `<tablePrefix>_tenant_role` and so on. Set
-`tablesFilter: ["!*rolebook*"]` in `drizzle.config.ts`, and add `"!<tablePrefix>_*"` for a custom
-policy store prefix. The full list is in the kit's plan: the `CREATE TABLE` statements in
-`kit.migrations.steps` (or `kit.migrations.compile()`) name every table it creates.
+tables in `public` and in any schema you add there. Set `tablesFilter: ["!*rolebook*"]` in
+`drizzle.config.ts`. It covers every Rolebook table except those under a custom prefix that does not
+contain `rolebook`. Add `"!<prefix>_*"` for each such prefix, from any of these four settings:
 
-`drizzle-kit` 1.0 manages every schema, and with only that filter `push` still plans to drop a schema
-your Drizzle schema does not declare, with the tables in it. If Rolebook's tables are in such a schema,
-also set `schemaFilter` to the schemas your application manages, for example `["public"]`.
+- `storage.policyStore.tablePrefix`
+- `governance.tablePrefix` of each resource descriptor
+- `delegation.tablePrefix` of each resource descriptor
+- `hierarchyControl.prefix` of each resource descriptor
+
+The full list of tables is in `kit.migrations.steps`, in two places: the `CREATE TABLE` statements in
+each `step.sql`, and the entries of `step.relations` whose `kind` is `"table"`. Read both. Governance
+steps create their tables in code, so their `step.sql`, and `kit.migrations.compile()`, hold only a
+comment for them.
+
+`drizzle-kit` 1.0 manages every schema. With only `tablesFilter`, `push` still plans
+`DROP SCHEMA "<schema>";` for a schema your Drizzle schema does not declare. The statement has no
+`CASCADE`, so PostgreSQL refuses it while the excluded tables remain in the schema, and drops the
+schema if it is empty. If Rolebook's tables are in such a schema, also set `schemaFilter` to the
+schemas your application manages, for example `["public"]`.
 
 ### What the binding reads
 
@@ -592,7 +601,11 @@ the following and writes nothing when a check fails:
   creates in code) differs from every table, named index, named key, view and sequence in the Drizzle
   schema, and every table also differs from every enum type there (PostgreSQL gives every table a row
   type of its name, so an enum named like a Rolebook table would fail its `CREATE TABLE`; an enum named
-  like a Rolebook index is legal). A name unqualified on either side collides with that name in any
+  like a Rolebook index is legal). An explicit key name is used as written. An unnamed table-level
+  primary key has the name your Drizzle release's Drizzle Kit gives it: `<table>_<columns>_pk` on
+  0.45, `<table>_pkey` on 1.0. On 1.0, an unnamed column `.unique()` counts under both the name
+  PostgreSQL generates and the name Drizzle Kit generates explicitly, which can differ when the name
+  is long. A name unqualified on either side collides with that name in any
   schema. Names, schema names included, are compared as PostgreSQL stores them, clipped to 63 bytes
   of UTF-8 at the last whole character that fits (a 64-byte schema name is the schema named by its
   first 63 bytes); a name holding a lone UTF-16 surrogate is refused with
@@ -664,8 +677,8 @@ The proof takes only transaction-scoped locks and settings, so it leaves nothing
 connection, but it is tested on direct connections only; a transaction-mode pooler (PgBouncer,
 Supavisor, a Neon pooled URL) must keep each transaction on one server connection. See
 [Neon and managed PostgreSQL](/docs/sharing-postgres/managed-postgres). Keep the pool
-role's privileges. Keep Rolebook's tables out of `drizzle-kit` (`tablesFilter`, above, with your
-policy store prefix if you set one). drizzle-orm 0.45.4 does not return its connection to the pool
+role's privileges. Keep Rolebook's tables out of `drizzle-kit` (`tablesFilter`, above, with
+every custom prefix you set, and `schemaFilter` on 1.0). drizzle-orm 0.45.4 does not return its connection to the pool
 when a transaction's `BEGIN` fails, for Better Auth's transactions as for any other: size and
 monitor the Drizzle pool with that in mind. Drizzle 1.0 returns it.
 

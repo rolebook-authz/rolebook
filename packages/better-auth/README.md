@@ -373,10 +373,16 @@ schema and Better Auth's tables; checked with `auth@1.7.29` and `drizzle-kit` 0.
 `getRolebookMigrations(auth).apply()`. Later `auth generate` runs need the database reachable and
 plan no Rolebook table. Set `tablesFilter: ["!*rolebook*"]` in `drizzle.config.ts`: without it,
 `drizzle-kit push` plans `DROP TABLE` for the Rolebook tables it manages (`drizzle-kit` 0.x manages
-only `public` unless `schemaFilter` names more). Every Rolebook table name contains `rolebook` except
-the policy store's under a custom `storage.policyStore.tablePrefix` (`<tablePrefix>_policy_version`,
-...): add `"!<tablePrefix>_*"` for it. The `CREATE TABLE` statements in `kit.migrations.steps` name
-every table the kit creates. `drizzle-kit` 1.0 manages every schema, and with only that filter `push` still plans to drop a schema your Drizzle schema does not declare, with the tables in it. If Rolebook's tables are in such a schema, also set `schemaFilter` to the schemas your application manages, for example `["public"]`.
+only `public` unless `schemaFilter` names more). Also add `"!<prefix>_*"` for each custom prefix that
+does not contain `rolebook`: `storage.policyStore.tablePrefix`, and each resource descriptor's
+`governance.tablePrefix`, `delegation.tablePrefix` and `hierarchyControl.prefix`. The tables the kit
+creates are the `CREATE TABLE` statements in `kit.migrations.steps` plus the table entries in
+`step.relations`: governance steps create their tables in code, so their `step.sql` and
+`kit.migrations.compile()` hold only a comment for them. `drizzle-kit` 1.0 manages every schema: with
+only `tablesFilter`, `push` still plans `DROP SCHEMA "<schema>";` for a schema your Drizzle schema does
+not declare. It has no `CASCADE`, so PostgreSQL refuses it while the excluded tables remain, and drops
+the schema if it is empty. If Rolebook's tables are in such a schema, also set `schemaFilter` to the
+schemas your application manages, for example `["public"]`.
 
 When the kit is built, and again on the same pool right before `apply()` runs DDL, it checks, writing
 nothing on failure:

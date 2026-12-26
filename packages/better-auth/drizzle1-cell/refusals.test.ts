@@ -4,12 +4,13 @@
  * too and covers everything the two releases share. Nothing here connects to a database.
  */
 import { describe, expect, test } from "bun:test";
-import { defineRelations } from "drizzle-orm-v1";
+import { defineRelations, entityKind } from "drizzle-orm-v1";
 import { drizzle } from "drizzle-orm-v1/node-postgres";
 import {
 	boolean,
 	customType,
 	pgTable,
+	primaryKey,
 	snakeCase,
 	text,
 	withReplicas,
@@ -19,6 +20,7 @@ import pg from "pg";
 import { drizzleBindingInternals } from "../src/drizzle-binding.js";
 import { createDrizzlePostgresAuthBinding } from "../src/drizzle.js";
 import { RolebookConfigurationError } from "../src/index.js";
+import { assertNoRelationCollision } from "../src/orm-proof.js";
 import { pgSchema } from "../tests/orm/drizzle-schema.js";
 
 type Schema = Record<string, unknown>;
@@ -47,6 +49,10 @@ function refusal(db: object, schema: Schema = pgSchema): { code: string; message
 
 const accept = (db: object, schema: Schema = pgSchema) =>
 	drizzleBindingInternals(createDrizzlePostgresAuthBinding({ db, schema }));
+
+/** The relation names the binding inventories for the application's `tables`. */
+const relationNames = (tables: Schema) =>
+	accept(database(), { ...pgSchema, ...tables })?.relations.map((relation) => relation.name);
 
 /** The member table with `role` declared by the test. */
 const memberWith = (role: unknown): Schema => ({
@@ -132,6 +138,31 @@ describe("Drizzle 1.0 databases", () => {
 			expect(refusal(db).code).toBe("ADAPTER_UNSUPPORTED");
 		}
 	});
+
+	test("a dialect that shows both a casing cache and codecs is refused", () => {
+		const db = database();
+		class CasingCache {
+			static readonly [entityKind] = "CasingCache";
+			getColumnCasing = (column: { name: string }) => column.name;
+		}
+		Object.assign(db.dialect, { casing: new CasingCache() });
+		expect(refusal(db)).toMatchObject({
+			code: "ADAPTER_UNSUPPORTED",
+			message: expect.stringContaining("names and converts columns"),
+		});
+	});
+
+	test("a dialect whose codecsOf() shows no codecs for a column is refused", () => {
+		for (const shown of [undefined, null, "text"]) {
+			const db = database();
+			Object.assign(db.dialect.codecs as object, { codecsOf: () => shown });
+			expect({ shown, ...refusal(db) }).toMatchObject({
+				shown,
+				code: "ADAPTER_UNSUPPORTED",
+				message: expect.stringContaining("does not show the codecs"),
+			});
+		}
+	});
 });
 
 describe("Drizzle 1.0 columns and tables", () => {
@@ -154,6 +185,28 @@ describe("Drizzle 1.0 columns and tables", () => {
 			delete (schema.member as { role: Record<string, unknown> }).role[property];
 			expect(refusal(database(), schema).message).toContain("does not expose");
 		}
+	});
+
+	test("inherited mapTo and mapFrom members do not hide a customType's mappers", () => {
+		const mapped = customType<{ data: string }>({
+			dataType: () => "text",
+			toDriver: (value) => `x_${value}`,
+		});
+		const schema = memberWith(mapped("role"));
+		const { role } = schema.member as { role: object };
+		// Only this column gets the extra prototype; drizzle-orm's own classes stay as they are.
+		Object.setPrototypeOf(
+			role,
+			Object.create(Object.getPrototypeOf(role), {
+				mapTo: { value: undefined },
+				mapFrom: { value: undefined },
+			}),
+		);
+		expect("mapTo" in role && "mapFrom" in role).toBe(true);
+		expect(refusal(database(), schema)).toMatchObject({
+			code: "IDENTITY_SCHEMA_MISMATCH",
+			message: expect.stringContaining("toDriver or fromDriver"),
+		});
 	});
 
 	test("a codec that converts a column's values is refused: from drizzle({ codecs }) or a customType", () => {
@@ -224,5 +277,66 @@ describe("Drizzle 1.0 columns and tables", () => {
 		})?.relations.map((relation) => relation.name);
 		expect(names).toContain("notes_slug_key");
 		expect(names).toContain("tag_once");
+	});
+
+	test("a long unnamed unique column's key counts under PostgreSQL's name and Drizzle Kit's", () => {
+		const table = "a".repeat(29);
+		const column = "_governance_request_executionx";
+		const schema = { ...pgSchema, app: pgTable(table, { value: text(column).unique() }) };
+		const generated = `${table}__governance_request_execution_key`;
+		const names = relationNames(schema);
+		expect(names).toContain(generated);
+		expect(names).toContain(`${table}_${column}_key`);
+		// PostgreSQL's name is the one a migration's index can meet.
+		const internals = accept(database(), schema);
+		if (internals === undefined) throw new Error("the binding is not registered");
+		expect(() =>
+			assertNoRelationCollision([{ schema: undefined, name: generated, kind: "index" }], internals),
+		).toThrow(expect.objectContaining({ code: "MODEL_NAME_COLLISION" }));
+
+		// A character that no longer fits whole is dropped: the table part has 29 bytes left.
+		const wide = `${"a".repeat(28)}é`;
+		const wideNames = relationNames({
+			app: pgTable(wide, { value: text("b".repeat(30)).unique() }),
+		});
+		expect(wideNames).toContain(`${"a".repeat(28)}_${"b".repeat(29)}_key`);
+		expect(wideNames).toContain(`${wide}_${"b".repeat(30)}_key`);
+
+		// A name that fits is listed once, and an explicit name replaces both.
+		const short = relationNames({ app: pgTable("app", { value: text("value").unique() }) });
+		expect(short?.filter((name) => name === "app_value_key")).toHaveLength(1);
+		const explicit = relationNames({
+			app: pgTable(table, { value: text(column).unique("value_once") }),
+		});
+		expect(explicit).toContain("value_once");
+		expect(explicit?.filter((name) => name.startsWith(table))).toEqual([table]);
+	});
+
+	test("an unnamed table-level primary key has Drizzle Kit's name, and an explicit name is kept", () => {
+		const app = (name: string, columns: 1 | 2, key?: string) =>
+			relationNames({
+				app: pgTable(
+					name,
+					{ governance: text("governance").notNull(), request: text("request").notNull() },
+					(t) => [
+						primaryKey({
+							columns: [t.governance, ...(columns === 1 ? [] : [t.request])],
+							...(key === undefined ? {} : { name: key }),
+						}),
+					],
+				),
+			});
+		const composite = app("app", 2);
+		expect(composite).toContain("app_pkey");
+		expect(composite).not.toContain("app_governance_request_pk");
+		expect(app("app", 1)).toContain("app_pkey");
+		const named = app("app", 2, "app_once");
+		expect(named).toContain("app_once");
+		expect(named).not.toContain("app_pkey");
+		// Drizzle Kit writes a single column's key inline, so PostgreSQL shortens the table part; it
+		// spells out a composite key's name.
+		const long = "a".repeat(60);
+		expect(app(long, 1)).toContain(`${"a".repeat(58)}_pkey`);
+		expect(app(long, 2)).toContain(`${long}_pkey`);
 	});
 });

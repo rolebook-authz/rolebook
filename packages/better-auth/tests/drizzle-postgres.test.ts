@@ -41,6 +41,7 @@ import {
 	pgSchema as pgSchemaOf,
 	pgTable,
 	pgView,
+	primaryKey,
 	text,
 	timestamp,
 	uuid,
@@ -348,6 +349,23 @@ describe("Drizzle binding and kit: refusals before any I/O", () => {
 		expect(unknown.code).toBe("IDENTITY_SCHEMA_MISMATCH");
 		expect(unknown.message).toContain("does not expose");
 	});
+
+	// `drizzle1-cell/refusals.test.ts` covers the name on 1.0.
+	test.skipIf(DRIZZLE_1)(
+		"an unnamed table-level primary key keeps the name drizzle-orm 0.45 computes",
+		() => {
+			const app = pgTable(
+				"app",
+				{ governance: text("governance").notNull(), request: text("request").notNull() },
+				(t) => [primaryKey({ columns: [t.governance, t.request] })],
+			);
+			const names = drizzleBindingInternals(
+				createDrizzlePostgresAuthBinding({ db: offlineDb(), schema: { ...pgSchema, app } }),
+			)?.relations.map((relation) => relation.name);
+			expect(names).toContain("app_governance_request_pk");
+			expect(names).not.toContain("app_pkey");
+		},
+	);
 
 	test("the schema given to drizzle() must hold the binding's user and member tables under Better Auth's keys (db.query reads them)", async () => {
 		const decoy = pgTable("member_decoy", {
