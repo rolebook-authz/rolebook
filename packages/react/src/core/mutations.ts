@@ -936,6 +936,7 @@ export function createSharingMutationRunner(
 				const record = await owned(scope, normalizeResource(resourceInput), intentId);
 				if (record === undefined) return blocked("NOT_FOUND");
 				if (inflight.has(intentId)) return blocked("IN_FLIGHT", record);
+				const command = commands.get(intentId);
 				const result = await registry.transition(intentId, record.idempotencyKey, (current) =>
 					freeze({
 						...current,
@@ -943,10 +944,19 @@ export function createSharingMutationRunner(
 						updatedAt: stamp(current),
 					}),
 				);
-				if (result.record === undefined) return blocked("NOT_FOUND");
+				// The identical command under a new key has the same intent id. A replacement written since
+				// the read above is another intent: it is left alone, and nothing about it is reported.
+				if (
+					!result.changed ||
+					result.record?.idempotencyKey !== record.idempotencyKey ||
+					result.record.status !== "abandoned"
+				) {
+					return blocked("NOT_FOUND");
+				}
 				// The command is no longer needed in this page; an application store keeps its copy so a
-				// resolver or a later explicit retry decision is still possible.
-				commands.delete(intentId);
+				// resolver or a later explicit retry decision is still possible. A command stored since the
+				// transition began may belong to a replacement, so it stays.
+				if (commands.get(intentId) === command) commands.delete(intentId);
 				return freeze({ status: "abandoned", kind: record.kind, intentId });
 			});
 		},

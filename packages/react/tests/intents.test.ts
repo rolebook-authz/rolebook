@@ -11,7 +11,16 @@ import {
 	retryBlock,
 	serializeIntentRecord,
 } from "../src/core/intents.js";
-import { mapStorage, project, scope, sharedLocks, withoutGlobal } from "./helpers.js";
+import { createSharingMutationRunner } from "../src/core/mutations.js";
+import {
+	httpError,
+	mapStorage,
+	project,
+	scope,
+	scriptedClient,
+	sharedLocks,
+	withoutGlobal,
+} from "./helpers.js";
 
 const invite = {
 	kind: "issueInvitation",
@@ -299,6 +308,136 @@ describe("admission is the committed creation, not identical bytes", () => {
 		expect(result.changed).toBe(false);
 		expect(result.record?.attempts).toBe(2);
 		expect(values.get(id)).toBe(bumped);
+	});
+});
+
+describe("abandon applies only to the intent it was asked about", () => {
+	/** One update's interleavings: before `change` first runs, between its two runs, after commit. */
+	interface Interleaving {
+		before?: () => void;
+		between?: () => void;
+		committed?: () => Promise<void>;
+	}
+
+	/** A runner with one unresolved intent, over an optimistic store whose next update can be raced. */
+	async function unresolvedIntent(laterAnswers: Error[] = []) {
+		const values = new Map<string, string>();
+		let race: Interleaving = {};
+		const store: IntentStore = {
+			durability: "durable",
+			async update(id, change) {
+				const { before, between, committed } = race;
+				race = {};
+				before?.();
+				if (between !== undefined) {
+					change(values.get(id) ?? null);
+					between();
+				}
+				const next = change(values.get(id) ?? null);
+				if (next === null) values.delete(id);
+				else if (next !== undefined) values.set(id, next);
+				const stored = values.get(id) ?? null;
+				await committed?.();
+				return stored;
+			},
+			async read(id) {
+				return values.get(id) ?? null;
+			},
+			async entries() {
+				return [...values];
+			},
+		};
+		const client = scriptedClient([httpError(0, "TIMEOUT"), ...laterAnswers]);
+		const now = () => 1_700_000_000_000;
+		let n = 0;
+		const registry = createIntentRegistry({
+			store,
+			newKey: () => `key-${++n}`,
+			now,
+			retryWindow: { serverRetentionMs: 86_400_000 },
+		});
+		const runner = createSharingMutationRunner({ client, registry, now });
+		expect(await runner.submit(scope, grant)).toMatchObject({ status: "unknown" });
+		const [original] = await registry.list(scope, project);
+		if (original === undefined) throw new Error("expected an unresolved intent");
+		return {
+			client,
+			original,
+			registry,
+			runner,
+			values,
+			abandonDuring(next: Interleaving) {
+				race = next;
+				return runner.abandon(scope, project, original.intentId);
+			},
+		};
+	}
+
+	for (const phase of ["before", "between"] as const) {
+		const when = phase === "before" ? "before the update" : "between two runs of the update";
+
+		test(`a replacement written ${when} is NOT_FOUND and stays retryable`, async () => {
+			const { abandonDuring, client, original, runner, values } = await unresolvedIntent();
+			const replacement = serializeIntentRecord({
+				...original,
+				idempotencyKey: "replacement-key",
+				status: "pending",
+			});
+			const outcome = await abandonDuring({
+				[phase]: () => values.set(original.intentId, replacement),
+			});
+			// Exact: nothing about the replacement is reported.
+			expect(outcome).toEqual({ status: "blocked", reason: "NOT_FOUND" });
+			expect(values.get(original.intentId)).toBe(replacement);
+			// No command is supplied, so this needs the one the page still holds.
+			expect(await runner.retry(scope, project, original.intentId)).toMatchObject({
+				status: "applied",
+			});
+			expect(client.sent).toHaveLength(2);
+			expect(client.sent[1]).toMatchObject({ idempotencyKey: "replacement-key" });
+		});
+
+		test(`an intent settled ${when} is NOT_FOUND`, async () => {
+			const { abandonDuring, original, values } = await unresolvedIntent();
+			const outcome = await abandonDuring({ [phase]: () => values.delete(original.intentId) });
+			expect(outcome).toEqual({ status: "blocked", reason: "NOT_FOUND" });
+			expect(values.size).toBe(0);
+		});
+
+		test(`the same key changed ${when} is still abandoned`, async () => {
+			const { abandonDuring, original, registry, values } = await unresolvedIntent();
+			const outcome = await abandonDuring({
+				[phase]: () =>
+					values.set(original.intentId, serializeIntentRecord({ ...original, attempts: 2 })),
+			});
+			expect(outcome).toEqual({
+				status: "abandoned",
+				kind: "grantRole",
+				intentId: original.intentId,
+			});
+			expect(await registry.get(original.intentId)).toMatchObject({
+				idempotencyKey: original.idempotencyKey,
+				status: "abandoned",
+				attempts: 2,
+			});
+		});
+	}
+
+	test("a replacement admitted here after the commit keeps its command", async () => {
+		const { abandonDuring, client, original, runner, values } = await unresolvedIntent([
+			httpError(0, "TIMEOUT"),
+		]);
+		const outcome = await abandonDuring({
+			committed: async () => {
+				// Another tab releases the abandoned intent; this page submits the command again.
+				values.delete(original.intentId);
+				expect(await runner.submit(scope, grant)).toMatchObject({ status: "unknown" });
+			},
+		});
+		expect(outcome).toMatchObject({ status: "abandoned" });
+		await runner.retry(scope, project, original.intentId);
+		expect(client.sent).toHaveLength(3);
+		expect(client.sent[2]).toMatchObject({ idempotencyKey: "key-2" });
 	});
 });
 
