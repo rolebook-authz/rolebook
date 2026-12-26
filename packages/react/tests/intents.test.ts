@@ -372,6 +372,38 @@ describe("abandon applies only to the intent it was asked about", () => {
 				race = next;
 				return runner.abandon(scope, project, original.intentId);
 			},
+			/** Submit the command again, holding the store's answer back once it is committed. */
+			async submitDelayed() {
+				const observed = Promise.withResolvers<undefined>();
+				const held = Promise.withResolvers<undefined>();
+				race = {
+					committed: () => {
+						observed.resolve(undefined);
+						return held.promise;
+					},
+				};
+				const outcome = runner.submit(scope, grant);
+				await observed.promise;
+				return {
+					resume() {
+						held.resolve(undefined);
+						return outcome;
+					},
+				};
+			},
+			/** A peer releases the abandoned intent and admits the same command; returns the new key. */
+			async replaceFromPeer() {
+				const released = await registry.transition(
+					original.intentId,
+					original.idempotencyKey,
+					(current) => (current.status === "abandoned" ? null : undefined),
+				);
+				expect(released.changed).toBe(true);
+				const peer = await registry.begin({ scope, command: grant });
+				expect(peer.admitted).toBe(true);
+				expect(peer.record.idempotencyKey).not.toBe(original.idempotencyKey);
+				return peer.record.idempotencyKey;
+			},
 		};
 	}
 
@@ -472,6 +504,45 @@ describe("abandon applies only to the intent it was asked about", () => {
 		expect(client.sent).toHaveLength(2);
 		expect(client.sent[1]).toMatchObject({ idempotencyKey: "key-2" });
 	});
+
+	for (const observed of ["abandoned", "pending"] as const) {
+		test(`a delayed submission that saw the original ${observed} leaves the replacement its command`, async () => {
+			const intent = await unresolvedIntent();
+			const { client, original, registry, runner, values } = intent;
+			let delayed: Awaited<ReturnType<typeof intent.submitDelayed>> | undefined;
+			if (observed === "pending") {
+				values.set(original.intentId, serializeIntentRecord({ ...original, status: "pending" }));
+				delayed = await intent.submitDelayed();
+			}
+			let replacementKey: string | undefined;
+			const outcome = await intent.abandonDuring({
+				committed: async () => {
+					expect(await registry.get(original.intentId)).toMatchObject({
+						idempotencyKey: original.idempotencyKey,
+						status: "abandoned",
+					});
+					delayed ??= await intent.submitDelayed();
+					replacementKey = await intent.replaceFromPeer();
+					// This submission sees the replacement and is answered first.
+					expect(await runner.submit(scope, grant)).toMatchObject({
+						status: "blocked",
+						reason: "UNRESOLVED_INTENT",
+					});
+					// The older submission is answered next, about the original; `abandon` returns last.
+					expect(await delayed.resume()).toMatchObject({
+						status: "blocked",
+						reason: observed === "abandoned" ? "ABANDONED_NEEDS_RESOLUTION" : "UNRESOLVED_INTENT",
+					});
+				},
+			});
+			expect(outcome).toMatchObject({ status: "abandoned" });
+			expect(await runner.retry(scope, project, original.intentId)).toMatchObject({
+				status: "applied",
+			});
+			expect(client.sent).toHaveLength(2);
+			expect(client.sent[1]).toMatchObject({ idempotencyKey: replacementKey });
+		});
+	}
 
 	test("a committed change reported with another key's record is NOT_FOUND", async () => {
 		const { abandonDuring, client, original, runner, values } = await unresolvedIntent();
