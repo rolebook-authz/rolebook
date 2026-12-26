@@ -133,6 +133,7 @@ const RETAINED: ReadonlySet<ShadowBucket> = new Set([
 const POLICY_DENIALS: ReadonlySet<string> = new Set(["NOT_GRANTED", "EXPLICIT_DENY"]);
 const IDENTITY = /^[\x21-\x7e]{1,256}$/;
 const POLICY_NAME = /^[A-Za-z][A-Za-z0-9._-]{0,127}$/;
+const ARRAY_INDEX = /^(?:0|[1-9][0-9]*)$/;
 const UNSAFE_NAMES: ReadonlySet<string> = new Set(["__proto__", "prototype", "constructor"]);
 
 function zeroed<K extends string>(keys: readonly K[]): Record<K, number> {
@@ -166,15 +167,15 @@ function samplePermission(value: unknown): string | null {
 }
 
 /**
- * Only the subject and resource references, the permission, the bucket and the sample id survive,
- * as fresh validated copies. Core's bounded decision permission is preferred when there is one.
+ * A sample without its id, which is assigned once the comparison is counted. Only the subject and
+ * resource references, the permission and the bucket survive, as fresh validated copies. Core's
+ * bounded decision permission is preferred when there is one.
  */
 function redactedSample(
-	sampleId: number,
 	bucket: ShadowBucket,
 	request: unknown,
 	decided: AuthorizationDecision | undefined,
-): ShadowSample {
+): Omit<ShadowSample, "sampleId"> {
 	let subject: ResourceRef | null = null;
 	let resource: ResourceRef | null = null;
 	let permission: string | null = null;
@@ -187,7 +188,7 @@ function redactedSample(
 	} catch {
 		// A hostile proxy keeps whatever was captured before it threw; compare never throws.
 	}
-	return Object.freeze({ sampleId, bucket, subject, permission, resource });
+	return { bucket, subject, permission, resource };
 }
 
 /** Why the input cannot be compared, or `undefined` when the caller attested comparable facts. */
@@ -269,9 +270,12 @@ export function createShadowComparisonWith(
 	const reasons = zeroed(REASONS);
 	const dropped = zeroed(BUCKETS);
 	const samples: ShadowSample[] = [];
-	// Every counter is at most `sequence`, and the counters sum to it, so stopping `sequence` at the
-	// limit keeps every counter and every sum of counters exact.
-	let sequence = 0;
+	// `admitted` counts calls on entry and stops at the limit, including calls made while another is
+	// being evaluated. `completed` counts them as they are recorded: it is never above `admitted` and
+	// always equals the sum of `counts`, so every counter and sum of counters stays exact and every
+	// report, even one taken during a comparison, has sample ids from 1 to its total.
+	let admitted = 0;
+	let completed = 0;
 	let saturated = false;
 	return Object.freeze({
 		compare(input: {
@@ -279,12 +283,12 @@ export function createShadowComparisonWith(
 			readonly legacy: "allow" | "deny" | "unknown";
 			readonly comparability: ShadowComparability;
 		}): void {
-			if (sequence >= limit) {
+			if (admitted >= limit) {
 				saturated = true;
 				return;
 			}
 			// Taken before any input is read: reading or evaluating the request can call `compare` again.
-			const sampleId = ++sequence;
+			admitted++;
 			let request: unknown;
 			let reason: ShadowNoncomparableReason | undefined;
 			let legacy: unknown;
@@ -299,6 +303,7 @@ export function createShadowComparisonWith(
 			if (reason === undefined && legacy !== "allow" && legacy !== "deny")
 				reason = "invalid_legacy_result";
 			if (reason !== undefined) {
+				completed++;
 				counts.noncomparable++;
 				reasons[reason]++;
 				return;
@@ -316,15 +321,17 @@ export function createShadowComparisonWith(
 						: outcome === "allow"
 							? "false_allow"
 							: "false_deny";
-			const sample =
+			const draft =
 				RETAINED.has(bucket) && samples.length < maxSamples
-					? redactedSample(sampleId, bucket, request, decision)
+					? redactedSample(bucket, request, decision)
 					: undefined;
 			// Redaction reads the request, which can fill the last slot, so capacity is checked again.
 			// Nothing from here on runs caller code, so the counters and samples change together.
+			const sampleId = ++completed;
 			counts[bucket]++;
 			if (!RETAINED.has(bucket)) return;
-			if (sample !== undefined && samples.length < maxSamples) samples.push(sample);
+			if (draft !== undefined && samples.length < maxSamples)
+				samples.push(Object.freeze({ sampleId, ...draft }));
 			else dropped[bucket]++;
 		},
 		report(): ShadowReport {
@@ -408,6 +415,11 @@ function counter(value: unknown): value is number {
 	return Number.isSafeInteger(value) && (value as number) >= 0 && !Object.is(value, -0);
 }
 
+/** A length an array can have; a proxy around an array can report any other value. */
+function arrayLength(value: unknown): value is number {
+	return counter(value) && value <= 0xffff_ffff;
+}
+
 function counters<K extends string>(
 	value: unknown,
 	keys: readonly K[],
@@ -485,7 +497,8 @@ function readReport(value: unknown): ReportSnapshot | undefined {
 	const ids = new Set<number>();
 	const falseAllows: number[] = [];
 	const perBucket = zeroed(BUCKETS);
-	const length = own(samples, "length") as number;
+	const length = own(samples, "length");
+	if (!arrayLength(length)) return undefined;
 	for (let index = 0; index < length; index++) {
 		// A hole or an accessor reads as `undefined`, which is not a record.
 		const record = exactRecord(own(samples, String(index)), [
@@ -573,20 +586,32 @@ export function assessCutover(input: {
 	let malformed = false;
 	try {
 		const acknowledgments = own(input, "explainedFalseAllows");
-		malformed = !Array.isArray(acknowledgments);
-		const length = malformed ? 0 : (own(acknowledgments, "length") as number);
-		for (let index = 0; index < length; index++) {
-			const record = exactRecord(own(acknowledgments, String(index)), [
-				"runId",
-				"policyDigest",
-				"sampleId",
-			]);
-			if (record === undefined || !counter(record.get("sampleId"))) malformed = true;
-			else if (
-				record.get("runId") === report.runId &&
-				record.get("policyDigest") === report.policyDigest
-			)
-				acknowledged.add(record.get("sampleId") as number);
+		const length = Array.isArray(acknowledgments) ? own(acknowledgments, "length") : undefined;
+		if (!arrayLength(length)) malformed = true;
+		else {
+			// The keys present are walked, not the length, which a sparse array can make enormous.
+			let entries = 0;
+			for (const key of Reflect.ownKeys(acknowledgments as object)) {
+				if (key === "length") continue;
+				if (typeof key !== "string" || !ARRAY_INDEX.test(key) || Number(key) >= length) {
+					malformed = true;
+					continue;
+				}
+				entries++;
+				const record = exactRecord(own(acknowledgments, key), [
+					"runId",
+					"policyDigest",
+					"sampleId",
+				]);
+				if (record === undefined || !counter(record.get("sampleId"))) malformed = true;
+				else if (
+					record.get("runId") === report.runId &&
+					record.get("policyDigest") === report.policyDigest
+				)
+					acknowledged.add(record.get("sampleId") as number);
+			}
+			// Keys are distinct, so fewer entries than the length means a hole.
+			if (entries !== length) malformed = true;
 		}
 	} catch {
 		malformed = true;

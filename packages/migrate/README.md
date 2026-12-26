@@ -100,7 +100,7 @@ denial) and any evaluator exception is a Rolebook error, counted as
 `rolebook_error_legacy_allow` or `rolebook_error_legacy_deny` by the legacy outcome.
 
 Mismatches and errors are retained as samples, at most `maxSamples` (1 to 10,000), with stable
-per-run `sampleId`s (the 1-based sequence number of the `compare` call). A sample holds only fresh
+per-run `sampleId`s (1-based, in the order the comparisons finish, counting every bucket). A sample holds only fresh
 frozen `{ type, id }` copies of the subject and resource references, the permission (Core's decision
 permission when there is one), the bucket and the id; a reference or permission that is not valid
 under Core's grammar is `null`. Counts keep counting when retention is full, and `dropped` records
@@ -120,7 +120,7 @@ which must itself be a safe integer); malformed evidence blocks readiness. Its `
 | Blocker | Condition |
 | --- | --- |
 | `malformed_report` | the report is malformed (reported alone) |
-| `malformed_acknowledgment` | an acknowledgment is malformed |
+| `malformed_acknowledgment` | an acknowledgment is malformed, or the list has holes or extra keys |
 | `counter_saturated` | the comparison reached its counting limit and ignored later calls |
 | `nothing_compared` | `compared` is 0 |
 | `false_allow_unexplained` | a `false_allow` sample has no matching acknowledgment |
