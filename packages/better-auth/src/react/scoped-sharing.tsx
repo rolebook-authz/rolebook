@@ -8,7 +8,9 @@ import {
 	type SharingScope,
 } from "@rolebook/react";
 import { type ReactNode, useLayoutEffect, useMemo, useState } from "react";
+import type { ScopeState } from "../client/controller.js";
 import type { RolebookSharingClient } from "../client/transport.js";
+import { type ProviderWrites, sharePermissionReads } from "./shared-permissions.js";
 
 /**
  * The rejection of a read from a closed view, and what its invitation delivery throws. It is the
@@ -36,6 +38,10 @@ export interface ScopedSharingProps {
 	 * read starts or the scope changes, before React commits (or cleans up) anything.
 	 */
 	readonly isLiveReady: () => boolean;
+	/** The scope controller's live state: a new object after every scope read. */
+	readonly liveScope: () => ScopeState;
+	/** The provider's own count of `execute` calls, kept across its views. */
+	readonly writes: ProviderWrites;
 }
 
 /**
@@ -46,26 +52,22 @@ export interface ScopedSharingProps {
  * fiber. The view is also closed whenever `isLiveReady()` is false: while its scope is being
  * verified, and once the controller shows another scope or client. Closed reads reject before any
  * request; `execute` is passed through unchanged (a durable write in flight still completes); a
- * closed view's invitation delivery throws, which the kit records as a failed delivery.
+ * closed view's invitation delivery throws, which the kit records as a failed delivery. Its
+ * `useCan` hooks share permissions reads in flight; closing the view ends that sharing.
  */
 export function ScopedSharing({
 	composed,
 	serverClient,
 	kitProps,
 	isLiveReady,
+	liveScope,
+	writes,
 }: ScopedSharingProps): ReactNode {
 	const [gate] = useState(() => ({ closed: false }));
 
-	useLayoutEffect(() => {
-		gate.closed = false;
-		return () => {
-			gate.closed = true;
-		};
-	}, [gate]);
-
-	const client = useMemo<SharingKitClient>(() => {
+	const { client, forget } = useMemo(() => {
 		const open = () => !gate.closed && isLiveReady();
-		return {
+		const gated: SharingKitClient = {
 			describeAccess: (input) => (open() ? serverClient.describeAccess(input) : closedRead()),
 			// The optional description reads are forwarded only when the server client offers
 			// them, under the same closed-view gate as every other read.
@@ -85,7 +87,16 @@ export function ScopedSharing({
 			auditHistory: (input) => (open() ? serverClient.auditHistory(input) : closedRead()),
 			execute: (command) => serverClient.execute(command as never),
 		};
-	}, [gate, serverClient, isLiveReady]);
+		return sharePermissionReads(gated, open, liveScope, writes);
+	}, [gate, serverClient, isLiveReady, liveScope, writes]);
+
+	useLayoutEffect(() => {
+		gate.closed = false;
+		return () => {
+			gate.closed = true;
+		};
+	}, [gate]);
+	useLayoutEffect(() => forget, [forget]);
 
 	const app = kitProps.onInvitationIssued;
 	const onInvitationIssued = useMemo<InvitationIssuedCallback | undefined>(

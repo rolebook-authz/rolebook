@@ -3642,3 +3642,9 @@ function useCan(resource: SharingResource, action: string, options?: UseCanOptio
 `options.freshForMs` is how long an answer is shown before it is read again, 30,000 ms by default. It
 is kept between 1,000 ms and 2,147,483,647 ms (about 24.8 days), so `0` reads at most once a second
 and `Infinity` at the longest delay a browser timer keeps. `NaN` means the default.
+
+Hooks on the same resource inside the same provider share a permissions request that is still in
+flight, whatever their action, so three controls on one row send one request. Answers are not
+cached: a hook that mounts after the answer arrived sends its own. A request that started before a
+change made through the same provider, an access invalidation, a `reload()` or a scope refresh is
+never reused after it, and an error reaches every hook that shared the request.

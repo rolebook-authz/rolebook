@@ -10,6 +10,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { ScopeState } from "../client/controller.js";
 import { useRolebookScope } from "./provider.js";
 import { ViewClosedError } from "./scoped-sharing.js";
+import { readPermissions } from "./shared-permissions.js";
 
 export interface UseCanOptions {
 	/**
@@ -53,6 +54,10 @@ function refreshDelay(freshForMs: number | undefined): number {
  * under any other identity is discarded, and every re-read starts from `no_hint`. It is never
  * optimistic.
  *
+ * Hooks on the same resource share a permissions read that is still in flight, whatever their
+ * action. A read that started before a change, a `reload()` or a scope read is never joined after
+ * it, and a settled answer is never reused.
+ *
  * A read the view refused because its scope was being verified (a freshness re-read, a
  * `reload()` or a resource change during `verifying`) is read again automatically once the
  * provider shows a ready scope again; a real failure (`NETWORK`, `INTERNAL`, ...) is not retried.
@@ -89,39 +94,46 @@ export function useCan(
 	}, [scopeState]);
 	const interrupted = useRef<ScopeState | undefined>(undefined);
 
-	const read = useCallback(() => {
-		if (activeKey.current !== key) return;
-		const mine = ++generation.current;
-		const startedUnder = shownScope.current;
-		interrupted.current = undefined;
-		setAnswer({ key, hint: "no_hint", status: "loading" });
-		let pending: ReturnType<typeof client.permissions>;
-		try {
-			pending = client.permissions({ resource: target });
-		} catch (error) {
-			pending = Promise.reject(error);
-		}
-		pending.then(
-			(result) => {
-				if (generation.current !== mine) return;
-				const revision = result.ok === true ? result.permissions.sharingRevision : "";
-				const hint = hintsFrom(result, { members: action }, target, revision).members;
-				setAnswer({ key, hint, status: "ready" });
-			},
-			(error: unknown) => {
-				if (generation.current !== mine) return;
-				if (error instanceof ViewClosedError) interrupted.current = startedUnder;
-				setAnswer({ key, hint: "no_hint", status: "unavailable", code: errorCode(error) });
-			},
-		);
-	}, [client, target, action, key]);
+	// `after` is the change this read must follow; without it any read still in flight will do.
+	const read = useCallback(
+		(after?: object) => {
+			if (activeKey.current !== key) return;
+			const mine = ++generation.current;
+			const startedUnder = shownScope.current;
+			interrupted.current = undefined;
+			setAnswer({ key, hint: "no_hint", status: "loading" });
+			let pending: ReturnType<typeof client.permissions>;
+			try {
+				pending = readPermissions(client, target, resourceKey, after);
+			} catch (error) {
+				pending = Promise.reject(error);
+			}
+			pending.then(
+				(result) => {
+					if (generation.current !== mine) return;
+					const revision = result.ok === true ? result.permissions.sharingRevision : "";
+					const hint = hintsFrom(result, { members: action }, target, revision).members;
+					setAnswer({ key, hint, status: "ready" });
+				},
+				(error: unknown) => {
+					if (generation.current !== mine) return;
+					if (error instanceof ViewClosedError) interrupted.current = startedUnder;
+					setAnswer({ key, hint: "no_hint", status: "unavailable", code: errorCode(error) });
+				},
+			);
+		},
+		[client, target, action, key, resourceKey],
+	);
+	const reload = useCallback(() => read({}), [read]);
 
 	useEffect(() => {
 		read();
 		// A mutation through the kit invalidates the access entry of this resource (it turns stale
 		// before it is read again): read the hint again too.
 		const unsubscribe = access.subscribe(resourceKey, () => {
-			if (access.get(resourceKey).status === "stale") read();
+			// Every invalidation has its own state object, which all hooks it notifies see.
+			const state = access.get(resourceKey);
+			if (state.status === "stale") read(state);
 		});
 		return () => {
 			generation.current += 1;
@@ -140,15 +152,15 @@ export function useCan(
 
 	useEffect(() => {
 		if (answer.key !== key || answer.status !== "ready") return;
-		const timer = setTimeout(read, freshForMs);
+		const timer = setTimeout(() => read(), freshForMs);
 		return () => clearTimeout(timer);
 	}, [answer, key, read, freshForMs]);
 
-	if (answer.key !== key) return { hint: "no_hint", status: "loading", reload: read };
+	if (answer.key !== key) return { hint: "no_hint", status: "loading", reload };
 	return {
 		hint: answer.hint,
 		status: answer.status,
 		...(answer.code === undefined ? {} : { code: answer.code }),
-		reload: read,
+		reload,
 	};
 }
