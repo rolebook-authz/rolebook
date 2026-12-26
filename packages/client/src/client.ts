@@ -311,10 +311,10 @@ export function createSharingClient<
 		throw new TypeError("maxResponseBytes must be an integer from 1 to 67108864");
 	}
 
-	/** Stop reading a response the client is about to reject. A failed cancel changes nothing. */
-	async function discard(response: Response, reason?: unknown): Promise<void> {
+	/** Stop reading a response the client is about to reject. Never awaited: the source decides when cancel settles. */
+	function discard(response: Response, reason?: unknown): void {
 		try {
-			await response.body?.cancel(reason);
+			void response.body?.cancel(reason).catch(() => {});
 		} catch {}
 	}
 
@@ -331,7 +331,7 @@ export function createSharingClient<
 			);
 		const declared = Number(response.headers.get("content-length") ?? "");
 		if (Number.isFinite(declared) && declared > maxResponseBytes) {
-			await discard(response);
+			discard(response);
 			throw tooLarge();
 		}
 		if (response.body === null) return "";
@@ -340,7 +340,11 @@ export function createSharingClient<
 		let received = 0;
 		let text = "";
 		// Never awaited: the source decides when its cancel settles, if it ever does.
-		const cancel = (): void => void reader.cancel(signal.reason).catch(() => {});
+		const cancel = (): void => {
+			try {
+				void reader.cancel(signal.reason).catch(() => {});
+			} catch {}
+		};
 		signal.addEventListener("abort", cancel, { once: true });
 		try {
 			for (;;) {
@@ -351,7 +355,7 @@ export function createSharingClient<
 				received += value.byteLength;
 				if (received > maxResponseBytes) {
 					try {
-						await reader.cancel();
+						void reader.cancel().catch(() => {});
 					} catch {}
 					throw tooLarge();
 				}
@@ -371,13 +375,13 @@ export function createSharingClient<
 		const response = await fetchImpl(url, { ...init, signal });
 		// A custom `fetch` that ignores the signal can answer after the deadline settled the call.
 		if (signal.aborted) {
-			void discard(response, signal.reason);
+			discard(response, signal.reason);
 			throw signal.reason;
 		}
 		// `redirect: "error"` makes the platform fetch refuse a redirect before it re-sends the
 		// headers and body. This check covers a custom `fetch` that follows or returns one anyway.
 		if (response.redirected || (response.status >= 300 && response.status < 400)) {
-			await discard(response);
+			discard(response);
 			throw new SharingHttpError(
 				response.status,
 				"UNEXPECTED_RESPONSE",
@@ -421,6 +425,8 @@ export function createSharingClient<
 	): Promise<{ readonly status: number; readonly text: string }> {
 		// Encoded before the first await, so a caller that reuses its input cannot change this request.
 		const body = encodeRequestBody(operation, input);
+		// `JSON.stringify` returns `undefined`, without throwing, when `toJSON` does.
+		if (typeof body !== "string") throw new TypeError("Request body must serialize to JSON.");
 		const supplied =
 			typeof options.headers === "function" ? await options.headers() : options.headers;
 		const headers = new Headers(supplied as ConstructorParameters<typeof Headers>[0]);

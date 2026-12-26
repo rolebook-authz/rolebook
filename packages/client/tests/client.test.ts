@@ -947,6 +947,27 @@ test("an input that cannot be encoded rejects before headers or fetch run", asyn
 	expect({ headerCalls, fetchCalls }).toEqual({ headerCalls: 0, fetchCalls: 0 });
 });
 
+test("an input that serializes to nothing rejects before headers or fetch run", async () => {
+	let headerCalls = 0;
+	let fetchCalls = 0;
+	const client = createSharingClient({
+		baseUrl: "http://app.test/api/sharing",
+		headers: () => {
+			headerCalls += 1;
+			return {};
+		},
+		fetch: () => {
+			fetchCalls += 1;
+			return Promise.resolve(new Response("{}"));
+		},
+	});
+	const outcome = await rejection(
+		client.authorize({ resource: project, action: "read", toJSON: () => undefined } as never),
+	);
+	expect(outcome).toBeInstanceOf(TypeError);
+	expect({ headerCalls, fetchCalls }).toEqual({ headerCalls: 0, fetchCalls: 0 });
+});
+
 /** Lets the abandoned exchange run everything it still has queued. */
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 5));
 
@@ -1012,6 +1033,34 @@ for (const [name, cancel] of cancels) {
 		expect(log.pulls).toBe(0);
 		expect(response.body?.locked).toBe(false);
 	});
+}
+
+const rejectedResponses: [string, ResponseInit, number][] = [
+	["a declared oversized body", { status: 200, headers: { "content-length": "9" } }, 0],
+	["a streamed oversized body", { status: 200 }, 1],
+	["a redirect", { status: 302, headers: { location: "/elsewhere" } }, 0],
+];
+
+for (const [name, cancel] of cancels) {
+	for (const [kind, init, pulls] of rejectedResponses) {
+		test(`${kind} is refused without waiting when cancel ${name}`, async () => {
+			const { log, response: source } = stalledBody(cancel);
+			const response = new Response(source.body, init);
+			const client = createSharingClient({
+				baseUrl: "http://app.test/api/sharing",
+				// Waiting for a cancel that never settles would end in TIMEOUT instead.
+				timeoutMs: 1_000,
+				maxResponseBytes: 8,
+				fetch: () => Promise.resolve(response),
+			});
+			const outcome = await rejection(client.authorize({ resource: project, action: "read" }));
+			expect(outcome).toBeInstanceOf(SharingHttpError);
+			expect(outcome).toMatchObject({ status: init.status, code: "UNEXPECTED_RESPONSE" });
+			expect(log.reasons).toHaveLength(1);
+			expect(log.pulls).toBe(pulls);
+			expect(response.body?.locked).toBe(false);
+		});
+	}
 }
 
 test("a completed read releases the body and stops listening for the deadline", async () => {

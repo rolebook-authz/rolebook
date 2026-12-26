@@ -203,7 +203,9 @@ sends every request with `redirect: "error"` and never follows a redirect.
 
 When `timeoutMs` runs out, the client aborts the `signal` it passed to `fetch` and cancels the
 response body, including one that a custom `fetch` returns after the deadline. The call rejects with
-`TIMEOUT` without waiting for that cancellation to finish.
+`TIMEOUT` without waiting for that cancellation to finish. A redirect, or a body larger than
+`maxResponseBytes`, is cancelled the same way: the call rejects at once with `UNEXPECTED_RESPONSE` and
+the response's HTTP status.
 
 ### `SharingCredentials`
 

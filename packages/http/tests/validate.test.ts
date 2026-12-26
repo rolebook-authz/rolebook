@@ -461,6 +461,8 @@ test("strict parsing compares decoded keys, however each is spelled", () => {
 		'{"__proto__":1,"\\u005f_proto__":2}',
 		'{"😀":1,"\\ud83d\\ude00":2}',
 		'{"\\ud83d":1,"\\uD83D":2}',
+		// A raw lone surrogate and the same one escaped.
+		'{"\ud83d":1,"\\ud83d":2}',
 		'[{"x":{"a":1,"b":{"a":1},"\\u0061":2}}]',
 	]) {
 		expect(parseStrictJson(text)).toEqual({ ok: false });
