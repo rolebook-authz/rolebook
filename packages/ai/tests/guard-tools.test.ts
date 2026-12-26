@@ -74,7 +74,7 @@ describe("a guarded read", () => {
 			const call = { toolName: "read", toolCallId: "c1", input: { id: "d1" } };
 			const turn = await sdk({ tools, messages: ask(), call });
 			expect(turn.prompt).toContain('"title":"Plan"');
-			for (const secret of ["900", "salary", "RAW-NOTE"]) {
+			for (const secret of ["900.5", "salary", "RAW-NOTE"]) {
 				expect(turn.prompt).not.toContain(secret);
 				expect(JSON.stringify(turn.parts)).not.toContain(secret);
 			}
@@ -150,16 +150,16 @@ describe("a guarded read", () => {
 	test("hides the reason a tool failed and an output it cannot redact", async () => {
 		const failing = [
 			async () => {
-				throw new Error("row d1 has salary 900");
+				throw new Error("row d1 has salary 900.5");
 			},
-			async () => new Map([["salary", 900]]),
-			async () => "salary 900",
+			async () => new Map([["salary", 900.5]]),
+			async () => "salary 900.5",
 		];
 		for (const execute of failing) {
 			const { tools, errors } = setup({ source: { execute } });
 			const error = await run(tools, "read", { id: "d1" }).catch((value) => value);
 			expect(error).toEqual(code("TOOL_FAILED"));
-			expect(`${error.message}${error.cause}`).not.toContain("900");
+			expect(`${error.message}${error.cause}`).not.toContain("900.5");
 			expect(errors).toHaveLength(1);
 		}
 		const list = setup({ binding: { output: { ...readRule, each: () => documentOf("d1") } } });
@@ -188,13 +188,13 @@ describe("a guarded read", () => {
 		] as never;
 		const shown = JSON.stringify(await convertToModelMessages(history, { tools }));
 		expect(shown).toContain("Plan");
-		expect(shown).not.toContain("900");
+		expect(shown).not.toContain("900.5");
 		access.ids = [];
 		const withheld = JSON.stringify(await convertToModelMessages(history, { tools }));
 		expect(withheld).toContain("The tool ran, but its result cannot be shown.");
 		expect(withheld).not.toContain("Plan");
 		// Without `tools` the SDK cannot call the guard, so the caller must pass them.
-		expect(JSON.stringify(await convertToModelMessages(history))).toContain("900");
+		expect(JSON.stringify(await convertToModelMessages(history))).toContain("900.5");
 	});
 
 	for (const [name, sdk] of sdks)

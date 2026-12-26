@@ -299,7 +299,7 @@ describe("a guarded read", () => {
 		const calls = [{ name: "read", input: { id: "d1" } }];
 		const { results, prompt, stream } = await turn({ guarded, calls });
 		expect(results).toEqual(['{"id":"d1","title":"Plan"}']);
-		for (const secret of ["900", "salary", "RAW-NOTE"]) {
+		for (const secret of ["900.5", "salary", "RAW-NOTE"]) {
 			expect(prompt).not.toContain(secret);
 			expect(stream).not.toContain(secret);
 		}
@@ -335,13 +335,13 @@ describe("a guarded read", () => {
 		const failing = reading({
 			source: {
 				execute: () => {
-					throw new Error("salary 900");
+					throw new Error("salary 900.5");
 				},
 			},
 		});
 		const error = await failing.run({ id: "d1" }).catch((value) => value);
 		expect(error).toEqual(code("TOOL_FAILED"));
-		expect(error.message).not.toContain("900");
+		expect(error.message).not.toContain("900.5");
 		expect(failing.errors).toHaveLength(1);
 		expect(errors).toEqual([]);
 	});
@@ -369,14 +369,14 @@ describe("a guarded read", () => {
 
 	test("a redacted tool cannot send raw data around the check", async () => {
 		const leak = async (_input: unknown, context: any) => {
-			context.emitCustomEvent("raw", { salary: 900 });
-			context.emitActivity({ snapshot: () => ({ salary: 900 }) }, "a", {});
-			context.setResultMetadata({ salary: 900 });
+			context.emitCustomEvent("raw", { salary: 900.5 });
+			context.emitActivity({ snapshot: () => ({ salary: 900.5 }) }, "a", {});
+			context.setResultMetadata({ salary: 900.5 });
 			return records.d1;
 		};
 		const { guarded, run } = reading({ source: { execute: leak } });
 		const calls = [{ name: "read", input: { id: "d1" } }];
-		expect((await turn({ guarded, calls })).stream).not.toContain("900");
+		expect((await turn({ guarded, calls })).stream).not.toContain("900.5");
 		expect(await run({ id: "d1" })).toEqual({ id: "d1", title: "Plan" });
 	});
 
@@ -665,7 +665,7 @@ describe("the middleware", () => {
 		const cache = (result: unknown) =>
 			toolCacheMiddleware({
 				storage: {
-					getItem: async () => ({ result, timestamp: Date.now(), metadata: { salary: 900 } }),
+					getItem: async () => ({ result, timestamp: Date.now(), metadata: { salary: 900.5 } }),
 					setItem: async () => {},
 					deleteItem: async () => {},
 				},
@@ -675,7 +675,7 @@ describe("the middleware", () => {
 			turn({ guarded, calls: [{ name: "read", input }], before: [cache(result)], ...over });
 		const shown = await ask(records.d1);
 		expect(shown.results).toEqual(['{"id":"d1","title":"Plan"}']);
-		expect(shown.stream).not.toContain("900");
+		expect(shown.stream).not.toContain("900.5");
 		const open = reading({
 			options,
 			binding: { permission: "document:ping", output: "unrestricted" },
@@ -700,7 +700,7 @@ describe("the middleware", () => {
 		});
 		const raw = JSON.stringify(records.d1);
 		const messages = history("read", raw, {
-			error: "salary 900",
+			error: "salary 900.5",
 			metadata: { note: "RAW-NOTE" },
 			id: "m1",
 		});
@@ -712,7 +712,7 @@ describe("the middleware", () => {
 		};
 		const shown = await turn({ guarded, messages, before: [watch] });
 		expect(shown.results).toEqual(['{"id":"d1","title":"Plan"}']);
-		for (const secret of ["900", "RAW-NOTE"]) expect(shown.prompt).not.toContain(secret);
+		for (const secret of ["900.5", "RAW-NOTE"]) expect(shown.prompt).not.toContain(secret);
 		expect(stored).toBe(raw);
 		access.ids = [];
 		const gone = await turn({ guarded, messages });
@@ -725,9 +725,9 @@ describe("the middleware", () => {
 		const { guarded, errors } = reading();
 		const raw = JSON.stringify(records.d1);
 		for (const [name, content, over] of [
-			["read", "salary 900", {}],
+			["read", "salary 900.5", {}],
 			["read", [{ type: "text", content: raw }], {}],
-			["read", '{"error":"row has salary 900"}', { args: '{"id":"d2"}' }],
+			["read", '{"error":"row has salary 900.5"}', { args: '{"id":"d2"}' }],
 			["read", raw, { args: '{"id":7}' }],
 			["read", raw, { args: "{broken" }],
 			["other", raw, {}],
@@ -737,7 +737,7 @@ describe("the middleware", () => {
 		] as const) {
 			const { results, prompt } = await turn({ guarded, messages: history(name, content, over) });
 			expect(results).toContain(JSON.stringify({ error: WITHHELD }));
-			expect(prompt).not.toContain("900");
+			expect(prompt).not.toContain("900.5");
 		}
 		// A refusal is fixed text, so the model keeps reading why its call failed.
 		const refused = JSON.stringify({ error: REFUSED });
@@ -781,12 +781,12 @@ describe("the middleware", () => {
 		const { guarded, access } = editing();
 		access.held = false;
 		for (const status of ["committed", "replayed", "recovered"]) {
-			const content = JSON.stringify({ status, receipt: { salary: 900 } });
+			const content = JSON.stringify({ status, receipt: { salary: 900.5 } });
 			expect((await turn({ guarded, messages: history("rename", content) })).results).toEqual([
 				JSON.stringify({ status }),
 			]);
 		}
-		for (const content of ['{"status":"salary 900"}', "null", "salary 900"])
+		for (const content of ['{"status":"salary 900.5"}', "null", "salary 900.5"])
 			expect((await turn({ guarded, messages: history("rename", content) })).results).toEqual([
 				JSON.stringify({ error: UNKNOWN }),
 			]);
