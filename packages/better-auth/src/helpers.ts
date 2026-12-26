@@ -28,6 +28,7 @@ import {
 	boundInitialized,
 	boundModeOf,
 	type ModeOf,
+	organizationOwnerOf,
 	ROUTE_ONLY_MEMBERSHIP_TABLE,
 	readOrganizationSession,
 	type ServerBinding,
@@ -86,11 +87,13 @@ export type ExtractBetterAuthResources<TAuth> = TAuth extends {
 /**
  * Internal (not a root export): the `rolebook()` plugin entry's kit and, for a single or
  * membership-table kit, the binding of
- * that very plugin object (a hand-built entry carrying a bound kit is foreign).
+ * that very plugin object (a hand-built entry carrying a bound kit is foreign). `organizationOwner`
+ * is the session-seal owner of an organization kit's plugin object, absent on a hand-built entry.
  */
 export function pluginOf(auth: RolebookAuthLike): {
 	readonly kit: AnyBetterAuthSharingKit;
 	readonly binding: ServerBinding | undefined;
+	readonly organizationOwner: object | undefined;
 } {
 	const plugin = (auth?.options?.plugins ?? []).find(
 		(candidate): candidate is { id: string; options: { kit: AnyBetterAuthSharingKit } } =>
@@ -106,7 +109,7 @@ export function pluginOf(auth: RolebookAuthLike): {
 			"FOREIGN_KIT",
 			"the rolebook() plugin does not carry a kit from createBetterAuthSharing()",
 		);
-	return { kit, binding };
+	return { kit, binding, organizationOwner: organizationOwnerOf(plugin) };
 }
 
 /**
@@ -224,7 +227,7 @@ export type RolebookFor<TAuth> = [ExtractRolebookMode<TAuth>] extends ["membersh
  * tenant or actor.
  */
 export function getRolebook<TAuth extends RolebookAuthLike>(auth: TAuth): RolebookFor<TAuth> {
-	const { kit, binding } = pluginOf(auth);
+	const { kit, binding, organizationOwner } = pluginOf(auth);
 	return Object.freeze({
 		forRequest(
 			headers: Headers,
@@ -240,7 +243,9 @@ export function getRolebook<TAuth extends RolebookAuthLike>(auth: TAuth): Rolebo
 	async function organizationForRequest(
 		headers: Headers,
 	): Promise<RolebookRequestScope<ExtractBetterAuthResources<TAuth>>> {
-		const session = await readOrganizationSession(auth, kit, headers);
+		// A hand-built plugin entry has no owner: a fresh one opens no seal, so it is unauthenticated.
+		const owner = organizationOwner ?? Object.freeze({});
+		const session = await readOrganizationSession(auth, owner, headers);
 		if (session?.tenant === undefined) throw new RolebookUnauthenticatedError();
 		const { actor, tenant } = session;
 		// A versioned kit serves Sharing only once `apply()` has initialized it, and never after

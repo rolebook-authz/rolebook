@@ -286,7 +286,7 @@ The error message names each plugin or hook that caused the refusal. To resolve 
   default reads, so with any hook in place both are required and passing only one is still refused.
   A plugin that only replaces `getSession` needs `resolveSession`, and one that only replaces
   `getActiveMember` needs `getMember`.
-- Bind a separate server `auth` instance that has the same options and no hooks.
+- Bind a separate server `auth` instance that uses the same options (including database, `secret`, cookie, session, `secondaryStorage`, and `organization()` settings), without the refused plugins or request hooks.
 
 No plugin is exempt by its `id`, version or hook shape, because any plugin can claim them. Two common
 plugins are therefore refused with the default reads:
@@ -2078,8 +2078,8 @@ export async function renameProject(request: Request, projectId: string): Promis
 ```
 
 `forRequest()` trusts the headers it is given, and Better Auth hooks run as trusted application code:
-a `before` hook can replace a request's headers. A hook that puts one request's headers, cookies or
-session result into another request makes Better Auth, and therefore Rolebook, treat that request as
+a `before` hook can replace a request's headers. A hook that puts one request's headers or cookies
+into another request makes Better Auth, and therefore Rolebook, treat that request as
 the other user. In every tenancy mode Rolebook accepts only the session result its own endpoint made
 for that call: if a hook replaces, copies or replays it, `forRequest()` rejects with
 `RolebookUnauthenticatedError`. Rolebook cannot detect replaced headers. Do not cache or share request context, headers or session results between

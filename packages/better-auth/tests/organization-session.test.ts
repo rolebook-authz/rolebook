@@ -1,9 +1,11 @@
 /**
  * The organization-mode session seal: `getRolebook(auth).forRequest()` accepts only the answer the
- * kit's own session endpoint minted for that very call, beside real Better Auth plugins that hook
+ * registered plugin's own session endpoint minted for that very call, beside real Better Auth plugins that hook
  * every endpoint (`tanstackStartCookies()`, `bearer()`).
  */
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
 import { createAuthMiddleware } from "better-auth/api";
 import { bearer, organization } from "better-auth/plugins";
 import { tanstackStartCookies } from "better-auth/tanstack-start";
@@ -140,6 +142,19 @@ describe("organization-mode session seal", () => {
 		);
 	});
 
+	test("the answer of a second rolebook() plugin on the same kit is unauthenticated", async () => {
+		const w = await world();
+		const sameKitOther = createAuth(w.kit, w.database, {
+			plugins: [organization(), rolebook(w.kit)],
+		});
+		// Both instances serve Bob on their own; only mixing one's options with the other's API fails.
+		for (const auth of [w.auth, sameKitOther])
+			expect((await getRolebook(auth).forRequest(cookie(w.bob))).actor).toBe(w.bobUser.id);
+		await refused(
+			getRolebook({ options: w.auth.options, api: sameKitOther.api }).forRequest(cookie(w.bob)),
+		);
+	});
+
 	test("an answer delivered to another call is refused and still opens for its own", async () => {
 		const w = await world();
 		const api = sessionApi(w.auth);
@@ -227,21 +242,18 @@ describe("organization mode beside real Better Auth plugins", () => {
 		expect(w.reports).toEqual([]);
 	});
 
-	test("tanstackStartCookies() forwards a session refreshed by forRequest()", async () => {
-		const set: string[] = [];
-		// The framework module the plugin loads when an answer sets a cookie (not installed here).
-		mock.module("@tanstack/react-start/server", () => ({
-			setCookie: (name: string) => void set.push(name),
-		}));
-		const w = await world(tanstackStartCookies());
-		const headers = cookie(w.bob);
-		expect((await getRolebook(w.auth).forRequest(headers)).actor).toBe(w.bobUser.id);
-		expect(set).toEqual([]);
-		// Older than Better Auth's default updateAge (a day), so the read refreshes it.
-		const soon = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString();
-		w.database.run("UPDATE session SET expiresAt = ? WHERE userId = ?", [soon, w.bobUser.id]);
-		expect((await getRolebook(w.auth).forRequest(headers)).actor).toBe(w.bobUser.id);
-		expect(set).toContain("better-auth.session_token");
+	// The refresh makes the plugin load a TanStack Start module that needs a process-wide mock, so it
+	// runs in its own `bun test` process.
+	test("tanstackStartCookies() forwards a session refreshed by forRequest() (separate process)", () => {
+		const result = spawnSync(
+			process.execPath,
+			["test", "./tests/isolated/tanstack-start-cookies.isolated.ts"],
+			{ cwd: join(import.meta.dir, ".."), encoding: "utf8" },
+		);
+		const output = `${result.stdout}${result.stderr}`;
+		expect(output).toContain("1 pass");
+		expect(output).toContain("0 fail");
+		expect(result.status).toBe(0);
 	});
 
 	test("the /core binding refuses rolebook(kit)'s own removal hook by name", async () => {

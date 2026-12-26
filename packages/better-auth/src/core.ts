@@ -549,16 +549,78 @@ function defines(plugin: PluginView, key: string, path: string): boolean {
 	return plugin.endpoints.some(([name, endpointPath]) => name === key || endpointPath === path);
 }
 
-function customSession(message: string): never {
-	throw new BetterAuthCoreConfigurationError("CUSTOM_SESSION_UNSUPPORTED", message);
+/** One reason a default read is not trusted, and what an application can do about it. */
+interface CustomSessionCause {
+	readonly text: string;
+	/** The default reads it can answer, each of which then needs its trusted option. */
+	readonly reads: readonly ("resolveSession" | "getMember")[];
+	/** The hooks or the one plugin a separate instance would leave out. */
+	readonly without?: "hooks" | PluginView;
 }
 
-/** Refuse request hooks, which can rewrite both default reads: one trusted read is not enough. */
-function refuseHooks(sources: readonly string[]): void {
-	if (sources.length > 0)
-		customSession(
-			`request hooks can rewrite getSession and getActiveMember: ${sources.join(", ")}; pass both a trusted resolveSession and a trusted getMember, or bind a server auth instance without these hooks`,
-		);
+/** Every reason the default reads in use are not trusted, in a stable order. */
+function customSessionCauses(
+	plugins: readonly PluginView[],
+	hookSources: readonly string[],
+	flags: TrustFlags,
+): readonly CustomSessionCause[] {
+	const causes: CustomSessionCause[] = [];
+	// A hook can rewrite both default reads, so one trusted read is not enough.
+	if (hookSources.length > 0)
+		causes.push({
+			text: `request hooks can rewrite getSession and getActiveMember: ${hookSources.join(", ")}`,
+			reads: ["resolveSession", "getMember"],
+			without: "hooks",
+		});
+	if (flags.useDefaultSession)
+		plugins.forEach((plugin, index) => {
+			if (plugin.id === "custom-session" || defines(plugin, "getSession", GET_SESSION_PATH))
+				causes.push({
+					text: `${pluginLabel(plugin, index)} replaces getSession`,
+					reads: ["resolveSession"],
+					without: plugin,
+				});
+		});
+	if (flags.useDefaultMember) {
+		if (plugins.filter((plugin) => plugin.id === "organization").length > 1)
+			causes.push({ text: 'more than one "organization" plugin', reads: ["getMember"] });
+		plugins.forEach((plugin, index) => {
+			// The organization plugin's own endpoint is the genuine one.
+			if (
+				plugin.id !== "organization" &&
+				defines(plugin, "getActiveMember", GET_ACTIVE_MEMBER_PATH)
+			)
+				causes.push({
+					text: `${pluginLabel(plugin, index)} replaces getActiveMember`,
+					reads: ["getMember"],
+					without: plugin,
+				});
+		});
+	}
+	return causes;
+}
+
+/** Refuse all causes in one error that asks for every trusted read they need together. */
+function refuseCustomSession(causes: readonly CustomSessionCause[]): void {
+	if (causes.length === 0) return;
+	const reads = new Set(causes.flatMap((cause) => cause.reads));
+	const trusted =
+		reads.size > 1
+			? "both a trusted resolveSession and a trusted getMember"
+			: `a trusted ${[...reads][0]}`;
+	const without = new Set(causes.flatMap((cause) => cause.without ?? []));
+	const omitted: string[] = [];
+	if (without.delete("hooks")) omitted.push("these hooks");
+	if (without.size > 0) omitted.push(without.size > 1 ? "these plugins" : "this plugin");
+	// A duplicate organization plugin alone has only the trusted read as its remedy.
+	if (omitted.length > 0 && causes.some((cause) => cause.without === undefined))
+		omitted.push("the duplicate organization plugin");
+	const separate =
+		omitted.length > 0 ? `, or bind a server auth instance without ${omitted.join(" and ")}` : "";
+	throw new BetterAuthCoreConfigurationError(
+		"CUSTOM_SESSION_UNSUPPORTED",
+		`${causes.map((cause) => cause.text).join("; ")}; pass ${trusted}${separate}`,
+	);
 }
 
 /**
@@ -576,43 +638,26 @@ function assertTrustedAuthOptions(authOptions: unknown, flags: TrustFlags): void
 		(plugin, index) => pluginView(plugin, `options.plugins[${index}]`),
 	);
 	const hookSources = authHookSources(own(authOptions, "hooks", "options"), plugins);
-	if (flags.useDefaultSession) {
-		if (!(
-			own(authOptions, "database", "options") || own(authOptions, "secondaryStorage", "options")
-		))
-			throw new BetterAuthCoreConfigurationError(
-				"STATELESS_SESSIONS_UNSUPPORTED",
-				"sessions must be stored server-side (a database or secondary storage) so revocation is authoritative",
-			);
-		// Hooks first: they need both trusted reads, a replaced `getSession` alone only one.
-		refuseHooks(hookSources);
-		plugins.forEach((plugin, index) => {
-			if (plugin.id === "custom-session" || defines(plugin, "getSession", GET_SESSION_PATH))
-				customSession(
-					`${pluginLabel(plugin, index)} replaces getSession; pass a trusted resolveSession, or bind a server auth instance without this plugin`,
-				);
-		});
-	}
-	if (flags.useDefaultMember) {
-		if (rawPlugins === undefined)
-			throw new BetterAuthCoreConfigurationError(
-				"ORGANIZATION_PLUGIN_REQUIRED",
-				"the Better Auth organization plugin supplies the member",
-			);
-		const organizations = plugins.flatMap((plugin, index) =>
-			plugin.id === "organization" ? [index] : [],
+	// What the default reads need to exist at all comes first; then everything that could replace them.
+	if (
+		flags.useDefaultSession &&
+		!(own(authOptions, "database", "options") || own(authOptions, "secondaryStorage", "options"))
+	)
+		throw new BetterAuthCoreConfigurationError(
+			"STATELESS_SESSIONS_UNSUPPORTED",
+			"sessions must be stored server-side (a database or secondary storage) so revocation is authoritative",
 		);
+	if (flags.useDefaultMember) {
+		const organizations = plugins.filter((plugin) => plugin.id === "organization");
 		if (organizations.length === 0)
 			throw new BetterAuthCoreConfigurationError(
 				"ORGANIZATION_PLUGIN_REQUIRED",
 				"the Better Auth organization plugin supplies the member",
 			);
-		if (organizations.length > 1)
-			customSession('more than one "organization" plugin; pass a trusted getMember');
-		const organizationIndex = organizations[0] as number;
-		const organization = plugins[organizationIndex] as PluginView;
+		// Several organization plugins are refused below, whatever each of them serves.
 		if (
-			!organization.endpoints.some(
+			organizations.length === 1 &&
+			!organizations[0]?.endpoints.some(
 				([name, path]) => name === "getActiveMember" && path === GET_ACTIVE_MEMBER_PATH,
 			)
 		)
@@ -620,14 +665,8 @@ function assertTrustedAuthOptions(authOptions: unknown, flags: TrustFlags): void
 				"ORGANIZATION_PLUGIN_REQUIRED",
 				"the organization plugin does not serve getActiveMember",
 			);
-		plugins.forEach((plugin, index) => {
-			if (index !== organizationIndex && defines(plugin, "getActiveMember", GET_ACTIVE_MEMBER_PATH))
-				customSession(
-					`${pluginLabel(plugin, index)} replaces getActiveMember; pass a trusted getMember, or bind a server auth instance without this plugin`,
-				);
-		});
-		refuseHooks(hookSources);
 	}
+	refuseCustomSession(customSessionCauses(plugins, hookSources, flags));
 }
 
 /** A Better Call `APIError` that means "no member for this session", not a fault. */

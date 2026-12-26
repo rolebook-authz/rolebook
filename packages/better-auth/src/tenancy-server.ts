@@ -9,7 +9,8 @@
  * The plugin options of a bound kit are captured once into a frozen per-plugin-object binding that
  * every endpoint closure holds directly. Nothing is stored on the kit, on `plugin.options` or in
  * module state other than the `WeakMap`s keyed by the plugin object, the binding and one sealed
- * session result. Organization kits share only the session seal, owned by the kit.
+ * session result. Organization kits share only the session seal, owned by the plugin object that
+ * one `rolebook(kit)` call returned.
  *
  * This module imports neither `plugin.ts` nor `helpers.ts`: they import it.
  */
@@ -334,6 +335,8 @@ export function refuseBoundOnlyKeys(options: unknown): void {
 /* ---------------------------------------------------------------- binding registry */
 
 const BINDINGS = new WeakMap<object, ServerBinding>();
+/** The session-seal owner of each organization-mode plugin object `rolebook()` returned. */
+const ORGANIZATION_OWNERS = new WeakMap<object, object>();
 const INITIALIZED = new WeakSet<ServerBinding>();
 
 /** Build the frozen binding of one `rolebook()` call on a bound kit. */
@@ -361,6 +364,18 @@ export function bindPlugin(plugin: object, binding: ServerBinding): void {
 /** The binding of a plugin object `rolebook()` returned for a bound kit. */
 export function bindingOf(plugin: unknown): ServerBinding | undefined {
 	return typeof plugin === "object" && plugin !== null ? BINDINGS.get(plugin) : undefined;
+}
+
+/** Register the session-seal owner under the plugin object `rolebook()` returns for an organization kit. */
+export function bindOrganizationPlugin(plugin: object, owner: object): void {
+	ORGANIZATION_OWNERS.set(plugin, owner);
+}
+
+/** The session-seal owner of a plugin object `rolebook()` returned for an organization kit. */
+export function organizationOwnerOf(plugin: unknown): object | undefined {
+	return typeof plugin === "object" && plugin !== null
+		? ORGANIZATION_OWNERS.get(plugin)
+		: undefined;
 }
 
 /** Whether the binding's `init` has completed successfully at least once. */
@@ -512,7 +527,11 @@ async function readSessionFacts(ctx: EndpointContext): Promise<SessionFacts | un
  */
 const CALL = Symbol("rolebook.session.call");
 
-/** `owner` is what minted the answer: a bound kit's binding, or an organization kit itself. */
+/**
+ * `owner` is what minted the answer: a bound kit's binding, or the owner token of one organization
+ * mode `rolebook(kit)` plugin object. Better Auth instances that register the same plugin object
+ * share its owner.
+ */
 type Seal<TFacts> = Readonly<{ owner: object; call: object; facts: TFacts }>;
 type Seals<TFacts> = WeakMap<object, Seal<TFacts>>;
 
@@ -560,24 +579,24 @@ async function readSealedSession<TFacts>(
 /** An organization kit's session: the actor and, when one is active, the organization. */
 export type OrganizationSession = Readonly<{ actor: string; tenant: string | undefined }>;
 
-/** The frozen answer of an organization kit's session endpoint, sealed to the call that asked. */
+/** The frozen answer of an organization plugin's session endpoint, sealed to the call that asked. */
 export function sealOrganizationSession(
-	kit: AnyBetterAuthSharingKit,
+	owner: object,
 	ctx: EndpointContext,
 	session: OrganizationSession,
 ): OrganizationSession {
 	const answer = Object.freeze({ actor: session.actor, tenant: session.tenant });
-	sealSession(ORGANIZATION_SEALS, ctx, kit, answer, answer);
+	sealSession(ORGANIZATION_SEALS, ctx, owner, answer, answer);
 	return answer;
 }
 
 /** The session of one organization-mode `forRequest`; `undefined` unless its seal opens. */
 export function readOrganizationSession(
 	auth: { readonly api: object },
-	kit: AnyBetterAuthSharingKit,
+	owner: object,
 	headers: Headers,
 ): Promise<OrganizationSession | undefined> {
-	return readSealedSession(auth, ORGANIZATION_SEALS, kit, headers);
+	return readSealedSession(auth, ORGANIZATION_SEALS, owner, headers);
 }
 
 /**
