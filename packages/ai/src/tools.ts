@@ -33,12 +33,14 @@ type GuardedOutput<TOOL, BINDING> = BINDING extends ToolEditBinding
 		? CallOutput<TOOL, BINDING["output"]>
 		: RedactedOutput;
 
-// A tool known only by a string index can have any of the bindings.
-type BindingOf<NAME, BINDINGS> = NAME extends keyof BINDINGS
-	? BINDINGS[NAME]
-	: keyof BINDINGS extends never
-		? ToolBinding
-		: BINDINGS[keyof BINDINGS];
+// A tool known only by a string index can have any of the bindings, of any of the binding maps.
+type BindingOf<NAME, BINDINGS> = BINDINGS extends unknown
+	? NAME extends keyof BINDINGS
+		? BINDINGS[NAME]
+		: keyof BINDINGS extends never
+			? ToolBinding
+			: BINDINGS[keyof BINDINGS]
+	: never;
 
 // AI SDK 7 infers `toolsContext` from this property. A tool of AI SDK 6 does not have it.
 type PreserveContext<TARGET, SOURCE> = TARGET extends unknown

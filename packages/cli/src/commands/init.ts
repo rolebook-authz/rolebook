@@ -470,14 +470,19 @@ async function planPackages(
 
 async function versionCandidates(root: string, name: string, ranges: readonly string[]) {
 	const installed = (await installedManifest(root, name))?.manifest.version;
-	const lowest = (range: string) => /^[\^~=]?v?(\d+\.\d+\.\d+)$/.exec(range.trim())?.[1];
+	const { default: semver } = await import("semver");
+	const lowest = (range: string) => {
+		const match = /^[\^~=]?v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(
+			range.trim(),
+		)?.[1];
+		return match === undefined ? undefined : (semver.valid(match) ?? undefined);
+	};
 	// A stale installation must not override a declared pin that excludes it: the next install
 	// replaces it. The installed version is always checked. The lowest version of each range is
 	// checked too, unless a single declaration admits the installed version or cannot be compared
 	// with it (a workspace, file or tag reference).
 	let installedDecides = false;
 	if (installed !== undefined && ranges.length === 1) {
-		const { default: semver } = await import("semver");
 		const range = packageSelector(semver, ranges[0] as string);
 		installedDecides =
 			range === undefined || (range !== null && semver.satisfies(installed, range));

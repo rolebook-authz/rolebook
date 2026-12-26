@@ -1382,7 +1382,15 @@ describe("init plans", () => {
 				[`node_modules/${name}/package.json`]: { name, version },
 			});
 			for (const db of databases) {
-				for (const range of ["2.0.1", "^1.1.0", "~2.0.1", `npm:${sharing}@2.0.1`, "^2.1.0 nope("]) {
+				for (const range of [
+					"2.0.1",
+					"^1.1.0",
+					"~2.0.1",
+					`npm:${sharing}@2.0.1`,
+					"^2.1.0 nope(",
+					"^02.1.0",
+					"^2.01.0",
+				]) {
 					const manifest = { dependencies: { [ai]: "^1.0.0", [sharing]: range } };
 					const refused = await plan(db, manifest, undefined, copy(sharing, "2.1.0"));
 					expect({ db, range, code: refused.code }).toEqual({ db, range, code: 2 });

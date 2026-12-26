@@ -138,6 +138,10 @@ const permission = "document:read";
 const resource = () => trustedResource({ type: "document", id: "1" }, []);
 const unrestricted = { permission, resource, output: "unrestricted" } as const;
 const redacted = { permission, resource, output: { permission, fields: ["id"] } } as const;
+// These maps share only the key `a`. The outputs of `b` and `c` must still be in the union.
+declare const either:
+	| { a: typeof unrestricted; b: typeof redacted }
+	| { a: typeof unrestricted; c: typeof redacted };
 
 export async function indexed() {
 	const raw = guardTools(pings, {
@@ -167,6 +171,15 @@ export async function indexed() {
 			void narrowed;
 		}
 		void [pong, record];
+	}
+
+	const partial = guardTools(pings, { ...options, bindings: either });
+	same<OutputOf<typeof partial>, string | RedactedOutput>(true);
+	for (const result of (await generateText({ model, tools: partial, prompt: "" })).toolResults) {
+		if (result.dynamic) continue;
+		// @ts-expect-error the output may be redacted
+		const pong: string = result.output;
+		void pong;
 	}
 
 	const only = guardTools(pings, { ...options, bindings: { a: redacted } });
