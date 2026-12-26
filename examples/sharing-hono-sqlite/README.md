@@ -103,7 +103,9 @@ curl -b alice.txt -H "Origin: $O" -H "x-organization-id: <acme id>" -H 'content-
    `organizationId`) or in headers (`x-rolebook-actor`, `x-rolebook-tenant`) are ignored. The
    Sharing API refuses `issueInvitation`, which would hand the invitation token to the caller.
 6. **Removal is immediate.** After Better Auth removes a member, their next request is refused, and
-   the `rolebook(kit)` plugin revokes their document memberships in that organization.
+   the `rolebook(kit)` plugin revokes their document memberships in that organization. Page grants live
+   in the separate SQLite agent-runs stack outside `rolebook(kit)`, so they survive the removal and
+   apply again if the member is re-added.
 
 ## Agent runs
 
@@ -121,11 +123,15 @@ Alice gives the agent `writer` one task: rename pages in one folder, for 20 minu
    The agent has no role of its own: it can rename only pages that Alice can edit.
 3. **A tool call applies at most once.** The first call saves the exact update under the run and
    `toolCallId`. Repeating the call answers `replayed`. After `UNAVAILABLE`, repeat the same call. If it stays
-   unavailable, for example because the page changed after the call was saved, close it with `settle`
-   and make a new call.
+   unavailable, for example because the page changed after the call was saved, call `settle` and read
+   the `status` it returns. `"receipt"` means the original call already committed. Make a new call only
+   after `"void"`: the original call can then never commit. After `"unknown"`, `"unavailable"` or
+   `"conflict"`, the call is not settled, so keep the original call and do not replace it.
 4. **Access ends at the next edit** when Alice stops the run, loses access to the page or leaves the
    organization, or when the agent is disabled. If a removed member is added again before the run
-   expires, the run works again, so stop a member's runs when you remove them for good.
+   expires, the run works again, so stop a member's runs when you remove them for good. If `stop`
+   answers `UNAVAILABLE`, the run may not be stopped in Rolebook yet, so repeat `stop` until it
+   completes.
 5. **Runs have their own audience.** The generic delegated routes under `/api/page-sharing` use another
    grant service with another audience. They refuse a run's ID and its attempt handles, and do not
    accept a run credential.

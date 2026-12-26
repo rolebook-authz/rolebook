@@ -107,6 +107,17 @@ export function createPageTools(
 			const bound = await runs.bind(credential);
 			if (!bound.ok) return bound;
 			const { run } = bound;
+			// `stopRun` cancels the job before it stops the run, so a cancelled job may still have a live run.
+			try {
+				const { rows } = await executor.query(
+					"SELECT cancelled_at FROM agent_job WHERE organization_id = ? AND run_id = ?",
+					[run.run.tenantId, run.run.runId],
+				);
+				const [job] = rows;
+				if (job === undefined || job.cancelled_at !== null) return { ok: false, code: "REFUSED" };
+			} catch {
+				return { ok: false, code: "UNAVAILABLE" };
+			}
 			let invocation = await loadInvocation(run, input.toolCallId);
 			if (invocation === undefined) {
 				const resource = { type: "page", id: input.pageId };

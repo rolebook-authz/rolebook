@@ -191,6 +191,21 @@ test("stopping one run refuses its next edit and leaves the other run usable", a
 	expect((await startJob(alice, first.jobId)).status).toBe(409);
 });
 
+test("a partly completed stop refuses new edits, settles earlier ones and can be repeated", async () => {
+	const { jobId, credential } = await start(alice);
+	expect(await rename(credential, "call-1", "one")).toEqual({ ok: true, status: "committed" });
+	// As if `stopRun` had cancelled the job, and then failed before Rolebook stopped the run.
+	const cancelled = example.database.run(
+		"UPDATE agent_job SET cancelled_at = ? WHERE organization_id = ? AND id = ?",
+		[new Date().toISOString(), acme, jobId],
+	);
+	expect(cancelled.changes).toBe(1);
+	expect(await rename(credential, "call-2", "two")).toEqual({ ok: false, code: "REFUSED" });
+	expect(pageNow()).toEqual({ title: "one", version: "2" });
+	expect(await settle(credential, "call-1")).toEqual({ status: "receipt" });
+	expect((await stop(alice, jobId)).body).toEqual({ ok: true, code: "APPLIED" });
+});
+
 test("disabling the agent refuses new edits in every run", async () => {
 	const credentials = [(await start(alice)).credential, (await start(alice)).credential];
 	await setAgentEnabled(stack, acme, seeded.agents.writer, false);

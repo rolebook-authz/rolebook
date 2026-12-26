@@ -26,6 +26,7 @@ import {
 const RUN_MS = 20 * 60_000;
 export const MAX_RUN_MS = 30 * 60_000;
 
+/** Hashes a random high-entropy credential (`randomBytes(32)`), never a human-chosen password. */
 export const secretDigest = (secret: string) => createHash("sha256").update(secret).digest("hex");
 
 const JOB = `SELECT owner_id, mandate, cancelled_at, run_id, audience, restore_epoch
