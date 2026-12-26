@@ -60,7 +60,7 @@
 		"test": "bun test tests journey && bun run test:react18 && bun run test:hono4",
 		"test:react18": "bun test --preload ./react18-cell/preload.ts react18-cell",
 		"test:hono4": "bun test --preload ../../tests/hono4-cell/preload.ts hono4-cell tests/core.test.ts",
-		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests journey --coverage && bun run test:react18 && bun run test:hono4",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests journey --coverage ${ROLEBOOK_TESTS_APART:+--path-ignore-patterns=$ROLEBOOK_TESTS_APART} ${ROLEBOOK_COVERAGE_CONFIG:+--config=\"$ROLEBOOK_COVERAGE_CONFIG\"} && bun run test:react18 && bun run test:hono4",
 		"verify": "bun run typecheck && bun run typecheck:tests && bun run build && bun run test:coverage"
 	},
 	"dependencies": {

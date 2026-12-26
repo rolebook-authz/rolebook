@@ -47,7 +47,7 @@
 		"test": "bun test tests",
 		"test:node": "bun ../../.github/scripts/verify-sharing-sqlite-node.ts",
 		"bench:listing": "bun bench/listing-prefilter.bench.ts",
-		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage ${ROLEBOOK_SQLITE_TEST_PARALLEL:+--parallel=$ROLEBOOK_SQLITE_TEST_PARALLEL}",
+		"test:coverage": "bun ../../.github/scripts/check-bun-version.ts && bun test tests --coverage ${ROLEBOOK_TESTS_APART:+--path-ignore-patterns=$ROLEBOOK_TESTS_APART} ${ROLEBOOK_SQLITE_TEST_PARALLEL:+--parallel=$ROLEBOOK_SQLITE_TEST_PARALLEL}",
 		"verify": "bun run typecheck && bun run build && bun run typecheck:tests && bun run test:coverage && bun run test:node",
 		"bench:strict-page": "bun bench/strict-page-scan.bench.ts"
 	},

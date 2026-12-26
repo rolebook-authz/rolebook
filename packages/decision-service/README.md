@@ -100,7 +100,9 @@ which runs a getter if one is defined, once at construction or registration.
   the trusted host (the verified TLS peer certificate); it is never read from headers. A host
   runtime's callback context in that position is ignored, never identity evidence.
 - `replaceRegistry(next)` validates and compiles the whole registry, then publishes it with one
-  pointer swap. A failure throws and keeps the old registry.
+  pointer swap. A failure throws and keeps the old registry. The call is synchronous. A policy whose
+  bytes are identical to one in the current registry, or to another scope's in the same call, is
+  not compiled again; compiled policies are kept only while the current registry uses them.
 - `close()` refuses new calls (503 `service_busy`), aborts active work and resolves once every
   started verifier and provider callback has settled. It cannot kill a JavaScript promise; a wedged
   process needs an operational restart. The closed state is published before any abort listener
