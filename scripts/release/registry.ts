@@ -151,21 +151,31 @@ export function lookupRun(sha: string) {
 	);
 }
 const TITLE_WAIT_MS = 60_000;
-async function waitForTitle(id: string, sha: string, deadline: number) {
-	const remaining = deadline - system.now();
-	if (remaining <= 0)
-		throw new Error(
-			`Workflow run ${id} did not show its title within 60s. Wait briefly and run resume ${sha} ${id}.`,
-		);
-	await system.delay(Math.min(3000, remaining));
+function titleTimeout(id: string, sha: string, options?: ErrorOptions) {
+	return new Error(
+		`Workflow run ${id} did not show its title within 60s. Wait briefly and run resume ${sha} ${id}.`,
+		options,
+	);
+}
+async function pauseForTitle(deadline: number) {
+	await system.delay(Math.max(0, Math.min(3000, deadline - system.now())));
 }
 /** Checks a run named by its ID, and waits up to 60 seconds for its title to be rendered. */
 export async function identifyRun(id: string, sha: string) {
-	const deadline = system.now() + TITLE_WAIT_MS;
+	const titleDeadline = system.now() + TITLE_WAIT_MS;
 	for (;;) {
-		const run = apiGet<Run>(`repos/${core}/actions/runs/${id}`);
+		if (system.now() >= titleDeadline) throw titleTimeout(id, sha);
+		let run: Run;
+		try {
+			run = apiGet<Run>(`repos/${core}/actions/runs/${id}`, { deadline: titleDeadline });
+		} catch (error) {
+			if (system.now() >= titleDeadline && isTransientCommandError("gh", error))
+				throw titleTimeout(id, sha, { cause: error });
+			throw error;
+		}
+		if (system.now() >= titleDeadline) throw titleTimeout(id, sha);
 		if (!awaitingTitle(run, sha, id)) return checkRun(run, sha, id, true);
-		await waitForTitle(id, sha, deadline);
+		await pauseForTitle(titleDeadline);
 	}
 }
 export function archiveMembers(entries: string[]) {
@@ -193,15 +203,21 @@ export async function approvedRun(
 	const deadline = system.now() + 90 * 60 * 1000;
 	const notFoundDelays = [2000, 3000, 5000];
 	const notFoundDeadline = options?.allowInitialNotFound ? system.now() + 60_000 : 0;
-	let titleDeadline = 0;
+	// Three phases: the run is not visible yet, its title is pending, its title is verified.
+	let titleDeadline = Number.POSITIVE_INFINITY;
 	let seenRun = false;
+	let titleVerified = false;
 	let notFoundAttempt = 0;
 	let lastNotFoundError: unknown;
 	console.log("Checking the GitHub release archive. Wait for verification before approving.");
 	while (system.now() < deadline) {
-		const runDeadline =
-			options?.allowInitialNotFound && !seenRun ? Math.min(notFoundDeadline, deadline) : deadline;
-		if (options?.allowInitialNotFound && !seenRun && runDeadline <= system.now())
+		const discovering = options?.allowInitialNotFound && !seenRun;
+		const titlePending = seenRun && !titleVerified;
+		if (titlePending && system.now() >= titleDeadline) throw titleTimeout(id, sha);
+		let runDeadline = deadline;
+		if (discovering) runDeadline = Math.min(notFoundDeadline, deadline);
+		else if (titlePending) runDeadline = Math.min(titleDeadline, deadline);
+		if (discovering && runDeadline <= system.now())
 			throw new Error(
 				`Dispatched workflow run ${id} was not visible within 60s. Wait briefly and run resume ${sha}.`,
 				{ cause: lastNotFoundError },
@@ -211,8 +227,7 @@ export async function approvedRun(
 			run = apiGet<Run>(runPath, { deadline: runDeadline });
 		} catch (error) {
 			if (
-				options?.allowInitialNotFound &&
-				!seenRun &&
+				discovering &&
 				(isGhNotFound(error) ||
 					(notFoundAttempt > 0 &&
 						system.now() >= notFoundDeadline &&
@@ -227,16 +242,25 @@ export async function approvedRun(
 				}
 				continue;
 			}
+			if (
+				titlePending &&
+				system.now() >= titleDeadline &&
+				titleDeadline <= deadline &&
+				isTransientCommandError("gh", error)
+			)
+				throw titleTimeout(id, sha, { cause: error });
 			throw error;
 		}
+		if (titlePending && system.now() >= titleDeadline) throw titleTimeout(id, sha);
 		// The run can take most of a minute to become visible, which must not shorten this wait.
 		if (!seenRun) titleDeadline = system.now() + TITLE_WAIT_MS;
 		seenRun = true;
 		if (awaitingTitle(run, sha, id)) {
-			await waitForTitle(id, sha, titleDeadline);
+			await pauseForTitle(titleDeadline);
 			continue;
 		}
 		checkRun(run, sha, id, true);
+		titleVerified = true;
 		if (!existsSync(dir) && cacheArtifact(state, runPath, deadline)) {
 			mkdirSync(dir);
 			const zip = join(state, "release.zip");
