@@ -190,6 +190,9 @@ then denied, because [it could expose the salary](/docs/conditions-and-fields#fi
   [`projectAllowedFields`](/docs/conditions-and-fields#projecting-allowed-fields). A rule without
   `fields` allows everything in the record that no rule denies, also a column added later. Give `allow`
   rules a list of `fields` when new data must stay hidden until a rule names it.
+- In an `allow` rule, a container path such as `fields: ["owner"]` matches only the exact path `owner`
+  and not nested leaves like `owner.name`, so on its own it projects `{}` from the row above, whereas
+  `"owner.*"` matches the direct child leaves and `"owner.**"` matches all nested leaves under `owner`.
 
 Load the record from the same row and version as the resource. The limits and the accepted values are
 in the [API reference](/docs/api/typed#typedprojection).

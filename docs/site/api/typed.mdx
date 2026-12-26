@@ -121,6 +121,9 @@ The requests are Core's [`AuthorizationRequest`](/docs/api#authorizationrequest)
 method throws for a malformed one. Each call validates the request as Core does, then the facts
 declared for the action, and then evaluates the rules.
 
+`project` narrows Core's `AuthorizationRequest`, and `CheckRequest` on a bound handle, by disallowing
+`field` (`field?: never`).
+
 A fact is checked whether or not a rule reads it. A fact that only another action declares is ignored:
 for the subject and the context any other permission counts, for the resource another action of the
 same type. Every other undeclared attribute refuses the request.
@@ -199,8 +202,9 @@ denied leaf is left out. `projected` is empty when no leaf is allowed or when th
 annotations: every value is `null`, as `output` is elsewhere. `outputs` has a null prototype, and a path
 that was not copied is absent. Test for one with `Object.hasOwn`.
 
-A leaf is any value that is not a plain object. An array is one leaf. The request must not have a
-`field`, because the leaves are the fields.
+A leaf is any value that is not a plain object. An array is one leaf. The request must not pass a
+`field`, because the leaves are the fields. At runtime `field: undefined` is the same as an omitted
+`field`, and any other value is rejected: the result is `invalid` with `INVALID_REQUEST`.
 
 The leaves come from the record, not from a list you declare as in
 [`projectAllowedFields`](/docs/api#projectallowedfields). An allow rule without `fields` therefore also
