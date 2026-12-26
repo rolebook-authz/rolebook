@@ -442,10 +442,11 @@ the report confirms it or installs a generation that is not superseded:
   a generation it installs that is still below `supersededBelow` only leads to another refresh.
 - A store failure in this state is never tolerated: the pointer load fails with
   `STORE_UNREACHABLE` for every caller sharing it.
-- `runtimeFor` checks the generation of the tenant runtime it obtained. If a report arrived while
-  the tenant was loading and that generation is now superseded, it refreshes and loads again, at
-  most three times, then fails closed with `STALE`. So a tenant runtime derived from a superseded
-  generation is never used, and a tenant load's outage tolerance cannot serve one either.
+- `pinTenant` checks the generation of the tenant entry it obtained. If a report arrived while the
+  tenant was loading and that generation is now superseded, it refreshes and loads again, at most
+  three times, then fails closed with `STALE`. `runtimeFor` takes its runtime
+  from `pinTenant`. So a tenant runtime derived from a superseded generation is never used, and a
+  tenant load's outage tolerance cannot serve one either.
 - A `publish` conflict that names the generation the instance already has, a `refresh()` call, and
   a remote publish the instance has not heard of report nothing: they keep the documented
   `refreshIntervalMs` and `maxStalenessMs` windows.
@@ -477,18 +478,30 @@ revision is compared with the entry cached under the current generation:
 
 Because the epoch lives in the session map rather than on the entry, it still counts when the
 entry was evicted, was never cached, or belongs to a replaced generation. `TenantEntry.epoch`
-records the epoch an entry was installed or invalidated at; no code reads it.
+records the epoch an entry was installed or invalidated at. `isCurrentLoad` compares it with the
+session map when a caller consumes a load's result. An invalidation marks only a cached entry
+stale, so this comparison is what rejects an entry that was evicted before the invalidation.
 
-After each load, `ensureTenant` serves the entry the current generation's cache holds only if it
-is not marked stale. One invalidation during a load leads to a second read, which installs or
-confirms current rows. A further invalidation during that second read discards the load and leaves
+A successful load returns its own `{ active, entry }` pair, and `ensureTenant` serves that pair
+directly instead of looking the entry up again. Another tenant may therefore evict the entry before
+the caller resumes without failing the operation. `isCurrentLoad` must hold first: `active` is
+still the installed generation and the one the entry was built for, that generation is not
+superseded, the entry is not marked stale, its epoch matches the tenant's, and the tenant has no
+sticky failure. When the active generation is superseded, `ensureTenant` returns to `pinTenant`,
+which refreshes first. Any other load that was discarded or is no longer current is run again.
+
+One invalidation during a load leads to a second read, which installs or confirms current rows. A further invalidation during that second read discards the load and leaves
 the cached entry marked stale: that entry predates an invalidation this instance has already
 returned to its caller, so every caller that shared the load, the one that started it and those
 that joined it, loads again. An operation runs at most three loads (`TENANT_LOAD_ATTEMPTS`), each
 with at most two passes over the store, and then fails closed with `PolicyUnavailableError`
-reason `STALE`, which is not sticky: the next operation loads again. With no cached entry after a load, it fails
-with `STORE_UNREACHABLE`. Writes are fenced as well: the policy fence compares the tenant revision
-inside the mutation transaction and returns `TENANT_ROLES_CHANGED`.
+reason `STALE`, which is not sticky: the next operation loads again.
+
+When a load fails with an outage that `tolerate` accepts, there is no result to serve. Only an entry
+that the current generation's cache still holds and that is not marked stale may stand in for it.
+If the entry is absent or stale, the operation fails with `STORE_UNREACHABLE`. Writes are
+fenced as well: the policy fence compares the tenant revision inside the mutation transaction and
+returns `TENANT_ROLES_CHANGED`.
 
 A local invalidation shortens the staleness window to nothing for that tenant: if the store is
 unreachable while the entry is marked stale, the operation fails with `STORE_UNREACHABLE` instead

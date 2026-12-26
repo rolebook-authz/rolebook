@@ -603,15 +603,30 @@ export function ruleSetsDiffer(left: readonly PolicyRule[], right: readonly Poli
 }
 
 /**
+ * Whether `candidate` and any of `permissions` can name the same action: they are equal, or one is
+ * the `type:*` wildcard of the other's type.
+ */
+function overlapsPermission(candidate: string, permissions: ReadonlySet<string>): boolean {
+	if (permissions.has(candidate)) return true;
+	const typePrefix = candidate.slice(0, candidate.indexOf(":") + 1);
+	if (candidate.endsWith(":*"))
+		return [...permissions].some((permission) => permission.startsWith(typePrefix));
+	return permissions.has(`${typePrefix}*`);
+}
+
+/**
  * The permissions one custom role grants or withdraws between two views of it, for a preview. A
- * role that is not `available` on a side contributes nothing there. A permission named by an allow
- * on one side only is gained or lost; a permission newly named by a deny is lost. A permission that
- * had only denies and has no rule left is gained when the role is `available` on both sides: the
- * restriction is gone, though another role must still allow it. When the role itself stops being
- * available, that permission is lost, because a binding to an unavailable role fails closed. A
- * permission whose rules changed in any other way (a condition, a field limit, an allow removed
- * together with its deny) is reported lost, the direction in which access may narrow. Sorted,
- * without duplicates.
+ * role that is not `available` on a side contributes nothing there. Permissions are reported as the
+ * rules name them, so a `type:*` wildcard is one entry and is not expanded.
+ *
+ * A permission that one side allows and does not deny by the same name, and the other side does
+ * not, is gained or lost. A permission that was denied is also gained when that deny is removed,
+ * the role is `available` on both sides, and no allow on either side and no remaining deny overlaps
+ * it, wildcards included: the restriction is gone, though another role must still allow it. Any
+ * other permission whose rules changed is reported lost, the direction in which access may narrow:
+ * a new deny, a condition, a field limit, a deny removed while an overlapping rule applies, or a
+ * permission only denied by a role that becomes available or stops being available. Sorted, without
+ * duplicates.
  */
 export function customRolePermissionChanges(
 	before: CustomRoleView | undefined,
@@ -653,10 +668,10 @@ export function customRolePermissionChanges(
 		else if (allowedBefore && !allowedAfter) lost.add(permission);
 		else if (
 			availableThroughout &&
-			!was.allows.has(permission) &&
 			was.denies.has(permission) &&
-			!will.allows.has(permission) &&
-			!will.denies.has(permission)
+			!overlapsPermission(permission, was.allows) &&
+			!overlapsPermission(permission, will.allows) &&
+			!overlapsPermission(permission, will.denies)
 		)
 			gained.add(permission);
 		else if (

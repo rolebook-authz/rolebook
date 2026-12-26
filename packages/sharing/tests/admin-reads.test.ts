@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { definePolicy, type PolicyRule } from "@rolebook/core";
 import { createCursorSealers } from "../src/cursors.js";
+import { type CustomRoleView, customRolePermissionChanges } from "../src/custom-roles.js";
 import {
 	AccessibleListingError,
 	AccessListingUnavailableError,
@@ -382,6 +383,81 @@ describe("listSubjectAccess over its reads", () => {
 		expect(bounded.exhausted).toBe(false);
 		expect(rounds).toBe(MAX_SUBJECT_ACCESS_SCAN + 1);
 	});
+});
+
+describe("customRolePermissionChanges with wildcard rules", () => {
+	const allow = (permission: string): PolicyRule => ({ effect: "allow", permission });
+	const deny = (permission: string): PolicyRule => ({ effect: "deny", permission });
+	const view = (rules: readonly PolicyRule[]): CustomRoleView => ({
+		resourceType: "project",
+		name: "custom:reader",
+		template: "viewer",
+		rules,
+		effectiveRules: rules,
+		status: "available",
+		definedAtRevision: "1",
+		createdAt: new Date(0),
+		createdBy: owner,
+		updatedAt: new Date(0),
+		updatedBy: owner,
+	});
+
+	const cases: readonly {
+		readonly name: string;
+		readonly before: readonly PolicyRule[];
+		readonly after: readonly PolicyRule[];
+		readonly gained: readonly string[];
+		readonly lost: readonly string[];
+	}[] = [
+		{
+			name: "a deny widened to the type's wildcard is lost",
+			before: [allow("project:read"), deny("project:export")],
+			after: [allow("project:read"), deny("project:*")],
+			gained: [],
+			lost: ["project:*", "project:export"],
+		},
+		{
+			name: "a deny removed while a wildcard deny still covers it is lost",
+			before: [deny("project:export"), deny("project:*")],
+			after: [deny("project:*")],
+			gained: [],
+			lost: ["project:export"],
+		},
+		{
+			name: "a deny removed together with the wildcard allow that covered it is lost",
+			before: [allow("document:read"), allow("document:*"), deny("document:edit")],
+			after: [allow("document:read")],
+			gained: [],
+			lost: ["document:*", "document:edit"],
+		},
+		{
+			name: "a wildcard deny narrowed to one permission is lost",
+			before: [deny("project:*")],
+			after: [deny("project:export")],
+			gained: [],
+			lost: ["project:*", "project:export"],
+		},
+		{
+			name: "removing a sole wildcard deny is gained",
+			before: [deny("project:*")],
+			after: [],
+			gained: ["project:*"],
+			lost: [],
+		},
+		{
+			name: "a wildcard deny on another type does not overlap",
+			before: [deny("project:export"), deny("document:*")],
+			after: [deny("document:*")],
+			gained: ["project:export"],
+			lost: [],
+		},
+	];
+
+	for (const { name, before, after, gained, lost } of cases) {
+		test(name, () => {
+			expect(customRolePermissionChanges(view(before), view(after))).toEqual({ gained, lost });
+		});
+	}
 });
 
 describe("customRoles.preview and customRoles.usage", () => {

@@ -1,7 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import type { PolicyRule } from "@rolebook/core";
 import { PolicyUnavailableError } from "../src/index.js";
-import { createPolicyLab, editor, owner, type PolicyLab, projectRef } from "./policy-harness.js";
+import {
+	contractPolicy,
+	createPolicyLab,
+	editor,
+	owner,
+	type PolicyLab,
+	projectRef,
+	viewer,
+} from "./policy-harness.js";
 
 const readRule: PolicyRule = { effect: "allow", permission: "project:read" };
 
@@ -308,5 +316,61 @@ describe("concurrent tenant loads in a cache of one", () => {
 		await expect(refused).rejects.toMatchObject({ reason: "STORE_UNREACHABLE" });
 		down = false;
 		expect((await readA()).allowed).toBe(true);
+	});
+});
+
+describe("a generation installed while a tenant load finishes", () => {
+	test("the caller loads again and decides under the newer generation", async () => {
+		const lab = await createPolicyLab();
+		lab.seed(undefined, [{ subject: viewer, role: "viewer" }]);
+		const saved = await lab.sharing.policies.saveDraft({
+			policy: contractPolicy("contract-v2"),
+			actor: owner,
+		});
+		if (!saved.ok) throw new Error(saved.code);
+
+		// A publish whose activation is stored, but not yet reported to this instance.
+		const activation = latch();
+		let activated = false;
+		const activate = lab.store.activate;
+		lab.store.activate = async (input) => {
+			const result = await activate(input);
+			activated = true;
+			await activation.promise;
+			return result;
+		};
+		const publishing = lab.sharing.policies.publish({
+			digest: saved.digest,
+			expectedGeneration: "1",
+			actor: owner,
+		});
+		await until(() => activated);
+
+		// A cold load under generation 1 that waits for its role rows.
+		const rows = await lab.inner.readTenantRoles({ tenantId: "tenant_a" });
+		const readTenantRoles = lab.store.readTenantRoles;
+		const held = latch();
+		const firstRead = held.promise.then(() => rows);
+		let reads = 0;
+		lab.store.readTenantRoles = (input) => {
+			reads += 1;
+			return reads === 1 ? firstRead : readTenantRoles(input);
+		};
+		const deciding = lab.tenant(viewer).authorize({ resource: projectRef, action: "comment" });
+		await until(() => reads === 1);
+		expect(lab.sharing.current().generation).toBe("1");
+
+		// The load registered on the rows first, so it installs its entry under generation 1. The
+		// publish then installs generation 2 before the finished load reaches its caller.
+		void firstRead.then(() => activation.release());
+		held.release();
+		const decided = await deciding;
+		expect(await publishing).toMatchObject({ ok: true, generation: "2" });
+
+		// Generation 1 lets a viewer comment; generation 2 does not.
+		expect(decided.allowed).toBe(false);
+		expect(decided.decision?.policyVersion?.startsWith("2:")).toBe(true);
+		// The second read is the retry: the first load finished under generation 1.
+		expect(reads).toBe(2);
 	});
 });

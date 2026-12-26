@@ -789,9 +789,9 @@ class VersionedSession {
 		) {
 			return Object.freeze({ active: this.active, entry: cached });
 		}
-		// A load that a local invalidation overtook installs nothing, and the cached entry it leaves
-		// is still marked stale. That entry predates an invalidation this instance has already
-		// returned to its caller, so it is never served: load again, a bounded number of times.
+		// Serve a load's own result, never a later cache lookup: another tenant may have evicted the
+		// entry already. A load that was discarded, or that an invalidation or a newer generation
+		// overtook before this caller resumed, is not served: load again, a bounded number of times.
 		for (let attempt = 0; attempt < TENANT_LOAD_ATTEMPTS; attempt += 1) {
 			const load = await this.loadTenant(tenantId);
 			const after = this.tenantFailures.get(tenantId);

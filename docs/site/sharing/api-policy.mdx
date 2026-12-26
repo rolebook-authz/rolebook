@@ -261,16 +261,21 @@ What `customRoles.preview()` answers. It refuses an invalid set with the same co
 `customRoles.set()`, and otherwise lists each role whose status would change, and each role that
 stays available with changed rules. The rules can change because you edited them, or because you
 moved the role to a template that carries different deny rules. Moving a role to another template
-with the same effective rules, in any order, is not listed.
+with the same effective rules, in any order, is not listed when the role's own rules are unchanged.
+Reordering the role's own rules still counts as an edit.
 
 `permissions` is what the role's holders gain and lose:
 
 - A role that becomes unavailable loses every permission its rules name, including one it only
-  denied. One that becomes available gains the permissions it allows.
+  denied. One that becomes available lists the permissions it allows in `gained`, and any it
+  denies, including those it only denies, in `lost`.
 - A rule edit or a template change lists the permissions it adds and withdraws.
-- Removing the only deny rules for a permission the role never allowed lists that permission in
-  `gained`, as long as the role stays available. The restriction is gone, but that does not
-  guarantee access: another role must still allow the permission.
+- Removing the deny rules for a permission the role never allowed lists that permission in `gained`,
+  as long as the role stays available and no allow rule (before or after the change) or remaining
+  deny rule overlaps it. The restriction is gone, but that does not guarantee access: another role
+  must still allow the permission.
+- A `type:*` rule overlaps every permission of its type. For example, replacing a deny on
+  `project:export` with a deny on `project:*` lists both in `lost`.
 - Removing an allow rule together with its deny rule lists the permission in `lost`.
 
 The preview reads only that tenant's roles and writes nothing.
