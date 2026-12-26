@@ -79,10 +79,11 @@ export function select(paths, policy, manifests) {
 			continue;
 		if ((policy.excluded ?? []).some((prefix) => isUnder(path, prefix))) continue;
 		if (component) selected.add(component);
-		else {
+		// No other root file selects an ownChangesOnly component. Its own files still count as root files.
+		if (!component || policy.components[component].ownChangesOnly) {
 			root = true;
 			for (const [folder, config] of Object.entries(policy.components))
-				if (!config.native) selected.add(folder);
+				if (!config.native && !config.ownChangesOnly) selected.add(folder);
 		}
 	}
 	// The manifests are read from this checkout, never a saved copy of its checks.
