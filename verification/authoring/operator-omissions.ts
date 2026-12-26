@@ -57,7 +57,7 @@ const OPERATORS = [
 type Run = { readonly exitCode: number; readonly output: string };
 /** Returns why the run does not prove its case, or `undefined` when it does. */
 type Judge = (run: Run) => string | undefined;
-type Case = {
+export type Case = {
 	readonly name: string;
 	/** The edited list as TypeScript expressions; without it, the copied source stays untouched. */
 	readonly entries?: readonly string[];
@@ -281,56 +281,125 @@ function offeredList(source: string): (entries: readonly string[], ending?: stri
 		);
 }
 
-async function run(cwd: string, args: readonly string[]): Promise<Run> {
-	const child = Bun.spawn([process.execPath, ...args], {
-		cwd,
-		env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
-		stdout: "pipe",
-		stderr: "pipe",
-		timeout: TIMEOUT_MS,
-	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
-	return { exitCode, output: `${stdout}\n${stderr}` };
-}
-
-const withEntries = offeredList(await readFile(join(ROOT, SOURCE), "utf8"));
-const workspace = await mkdtemp(join(tmpdir(), "rolebook-operator-omissions-"));
-
-async function prove(entry: Case, index: number): Promise<boolean> {
-	const copy = join(workspace, String(index));
-	await mkdir(copy);
-	for (const path of COPIED) await cp(join(ROOT, path), join(copy, path), { recursive: true });
-	await symlink(join(ROOT, "node_modules"), join(copy, "node_modules"), "dir");
-	if (entry.entries !== undefined)
-		await writeFile(join(copy, SOURCE), withEntries(entry.entries, entry.ending));
-	const [typecheck, suite] = await Promise.all([
-		run(copy, ["run", "typecheck"]),
-		entry.suite && run(copy, ["test", SUITE]),
-	]);
-	const problem = entry.typecheck(typecheck) ?? (suite && entry.suite?.(suite));
-	console.log(`${problem === undefined ? "ok  " : "FAIL"} ${entry.name}`);
-	if (problem !== undefined)
-		console.log(
-			`${problem}\n--- typecheck\n${typecheck.output}\n--- tests\n${suite?.output ?? "not run"}`,
-		);
-	return problem === undefined;
-}
-
-let proven = 0;
-try {
-	const queue = [...CASES.entries()];
-	await Promise.all(
-		Array.from({ length: CONCURRENCY }, async () => {
-			for (let next = queue.shift(); next !== undefined; next = queue.shift())
-				if (await prove(next[1], next[0])) proven++;
+type Child = {
+	readonly stdout: ReadableStream<Uint8Array>;
+	readonly stderr: ReadableStream<Uint8Array>;
+	readonly exited: Promise<number>;
+	kill(): void;
+};
+/** The file system, process and output access of the check, replaced by its unit tests. */
+export type Host = {
+	readFile(path: string, encoding: "utf8"): Promise<string>;
+	writeFile(path: string, content: string): Promise<unknown>;
+	mkdtemp(prefix: string): Promise<string>;
+	mkdir(path: string): Promise<unknown>;
+	cp(from: string, to: string, options: { recursive: true }): Promise<unknown>;
+	symlink(target: string, path: string, type: "dir"): Promise<unknown>;
+	rm(path: string, options: { recursive: true; force: true }): Promise<unknown>;
+	spawn(cwd: string, args: readonly string[]): Child;
+	log(message: string): void;
+};
+const HOST: Host = {
+	readFile,
+	writeFile,
+	mkdtemp,
+	mkdir,
+	cp,
+	symlink,
+	rm,
+	spawn: (cwd, args) =>
+		Bun.spawn([process.execPath, ...args], {
+			cwd,
+			env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: TIMEOUT_MS,
 		}),
-	);
-} finally {
-	await rm(workspace, { recursive: true, force: true });
+	log: (message) => console.log(message),
+};
+
+/**
+ * Runs every case, at most `CONCURRENCY` at once, and returns how many were proven. The first
+ * failure of the check itself (not of a case) stops further cases. It is thrown once every started
+ * case and command has ended and the workspace is removed, so nothing still runs in it.
+ */
+export async function proveCases(cases: readonly Case[] = CASES, host = HOST): Promise<number> {
+	const withEntries = offeredList(await host.readFile(join(ROOT, SOURCE), "utf8"));
+	const workspace = await host.mkdtemp(join(tmpdir(), "rolebook-operator-omissions-"));
+	let failed = false;
+	let failure: unknown;
+	const fail = (error: unknown) => {
+		if (!failed) failure = error;
+		failed = true;
+	};
+
+	async function run(cwd: string, args: readonly string[]): Promise<Run> {
+		let child: Child | undefined;
+		try {
+			child = host.spawn(cwd, args);
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+				child.exited,
+			]);
+			return { exitCode, output: `${stdout}\n${stderr}` };
+		} catch (error) {
+			// Recorded at once: the worker sees it only after the case's other command has ended.
+			fail(error);
+			child?.kill();
+			await child?.exited;
+			throw error;
+		}
+	}
+
+	async function prove(entry: Case, index: number): Promise<boolean> {
+		const copy = join(workspace, String(index));
+		await host.mkdir(copy);
+		for (const path of COPIED)
+			await host.cp(join(ROOT, path), join(copy, path), { recursive: true });
+		await host.symlink(join(ROOT, "node_modules"), join(copy, "node_modules"), "dir");
+		if (entry.entries !== undefined)
+			await host.writeFile(join(copy, SOURCE), withEntries(entry.entries, entry.ending));
+		const commands = [
+			run(copy, ["run", "typecheck"]),
+			entry.suite && run(copy, ["test", SUITE]),
+		] as const;
+		await Promise.allSettled(commands);
+		const [typecheck, suite] = await Promise.all(commands);
+		const problem = entry.typecheck(typecheck) ?? (suite && entry.suite?.(suite));
+		host.log(`${problem === undefined ? "ok  " : "FAIL"} ${entry.name}`);
+		if (problem !== undefined)
+			host.log(
+				`${problem}\n--- typecheck\n${typecheck.output}\n--- tests\n${suite?.output ?? "not run"}`,
+			);
+		return problem === undefined;
+	}
+
+	let proven = 0;
+	const queue = [...cases.entries()];
+	const work = async () => {
+		while (!failed) {
+			const next = queue.shift();
+			if (next === undefined) return;
+			try {
+				if (await prove(next[1], next[0])) proven++;
+			} catch (error) {
+				fail(error);
+			}
+		}
+	};
+	try {
+		await Promise.allSettled(Array.from({ length: CONCURRENCY }, work));
+	} finally {
+		// A failed removal must not hide the failure that came before it.
+		await host.rm(workspace, { recursive: true, force: true }).catch(fail);
+	}
+	if (failed) throw failure;
+	return proven;
 }
-console.log(`${proven} of ${CASES.length} cases proven with Bun ${Bun.version}`);
-if (proven !== CASES.length) process.exit(1);
+
+if (import.meta.main) {
+	const proven = await proveCases();
+	console.log(`${proven} of ${CASES.length} cases proven with Bun ${Bun.version}`);
+	if (proven !== CASES.length) process.exit(1);
+}
