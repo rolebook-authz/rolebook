@@ -28,6 +28,10 @@ const digestC = `sha256:${"cc".repeat(32)}`;
 /** One list method of the policy store, reduced to what every page has. */
 interface ListMethod {
 	readonly name: "listVersions" | "listActivations" | "listAudit" | "listTenantsWithCustomRoles";
+	/** What the first-party stores call its cursors: the SQL stores first, then the memory store. */
+	readonly cursorKinds: readonly string[];
+	/** The fields of a first-party cursor's payload. */
+	readonly cursorFields: readonly string[];
 	page(
 		store: PolicyStore,
 		cursor?: string,
@@ -37,6 +41,8 @@ interface ListMethod {
 const listMethods: readonly ListMethod[] = [
 	{
 		name: "listVersions",
+		cursorKinds: ["version", "versions"],
+		cursorFields: ["createdAt", "digest"],
 		async page(store, cursor) {
 			const { versions: items, ...rest } = await store.listVersions(firstOf(cursor));
 			return { items, ...rest };
@@ -44,6 +50,8 @@ const listMethods: readonly ListMethod[] = [
 	},
 	{
 		name: "listActivations",
+		cursorKinds: ["activation", "activations"],
+		cursorFields: ["generation"],
 		async page(store, cursor) {
 			const { activations: items, ...rest } = await store.listActivations(firstOf(cursor));
 			return { items, ...rest };
@@ -51,6 +59,8 @@ const listMethods: readonly ListMethod[] = [
 	},
 	{
 		name: "listAudit",
+		cursorKinds: ["audit"],
+		cursorFields: ["occurredAt", "id"],
 		async page(store, cursor) {
 			const { events: items, ...rest } = await store.listAudit(firstOf(cursor));
 			return { items, ...rest };
@@ -58,6 +68,8 @@ const listMethods: readonly ListMethod[] = [
 	},
 	{
 		name: "listTenantsWithCustomRoles",
+		cursorKinds: ["tenant", "tenants"],
+		cursorFields: ["tenantId"],
 		async page(store, cursor) {
 			const { tenantIds: items, ...rest } = await store.listTenantsWithCustomRoles(firstOf(cursor));
 			return { items, ...rest };
@@ -136,34 +148,63 @@ function unissuedInstants(issued: unknown): readonly unknown[] {
 			];
 }
 
-/**
- * Cursors that do not decode, and ones the store could have issued but for one part. A cursor is
- * opaque, so the parts are changed only when `issued` opens as the first-party stores' envelope.
- */
-function refusedCursors(issued: string): readonly unknown[] {
-	const refused: unknown[] = [
-		"",
-		"%%%",
-		"c".repeat(MAX_POLICY_CURSOR_LENGTH + 1),
-		issued.slice(0, -4),
-	];
-	const notText = [42, null];
-	let envelope: { readonly payload: Readonly<Record<string, unknown>> };
+interface Envelope {
+	readonly v: 1;
+	readonly kind: string;
+	readonly payload: Readonly<Record<string, unknown>>;
+}
+
+function seal(value: unknown): string {
+	return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+}
+
+function plainObject(value: unknown): value is Readonly<Record<string, unknown>> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasExactly(value: object, keys: readonly string[]): boolean {
+	return (
+		Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key))
+	);
+}
+
+/** The parts of `issued` when it is exactly what a first-party store issues for this method. */
+function firstPartyEnvelope(method: ListMethod, issued: string): Envelope | undefined {
+	let parsed: unknown;
 	try {
-		envelope = JSON.parse(Buffer.from(issued, "base64url").toString("utf8"));
-		if (!envelope.payload || typeof envelope.payload !== "object") return [...refused, ...notText];
+		parsed = JSON.parse(Buffer.from(issued, "base64url").toString("utf8"));
 	} catch {
-		return [...refused, ...notText];
+		return undefined;
 	}
-	const seal = (value: unknown) =>
-		refused.push(Buffer.from(JSON.stringify(value), "utf8").toString("base64url"));
-	for (const value of [null, [], { ...envelope, v: 2 }, { ...envelope, kind: "other" }])
-		seal(value);
-	for (const payload of [undefined, null, "text", [], {}]) seal({ ...envelope, payload });
-	for (const [field, value] of Object.entries(envelope.payload))
+	return plainObject(parsed) &&
+		hasExactly(parsed, ["v", "kind", "payload"]) &&
+		parsed.v === 1 &&
+		method.cursorKinds.some((kind) => kind === parsed.kind) &&
+		plainObject(parsed.payload) &&
+		hasExactly(parsed.payload, method.cursorFields) &&
+		seal(parsed) === issued
+		? (parsed as unknown as Envelope)
+		: undefined;
+}
+
+/**
+ * Cursors the store must refuse. A cursor is opaque, so a custom store is given only values that are
+ * no cursor in any format. When `issued` is a first-party cursor, its format is known, and the store
+ * is also given ones that do not decode, and ones it could have issued but for one part.
+ */
+function refusedCursors(method: ListMethod, issued: string): readonly unknown[] {
+	const universal = ["", "c".repeat(MAX_POLICY_CURSOR_LENGTH + 1), 42, null];
+	const envelope = firstPartyEnvelope(method, issued);
+	if (!envelope) return universal;
+	const { payload } = envelope;
+	const changed: unknown[] = [null, [], { ...envelope, v: 2 }, { ...envelope, kind: "other" }];
+	for (const other of [undefined, null, "text", [], {}])
+		changed.push({ ...envelope, payload: other });
+	for (const [field, value] of Object.entries(payload))
 		for (const replaced of [undefined, null, "", {}, ...(unissuedFields[field]?.(value) ?? [])])
-			seal({ ...envelope, payload: { ...envelope.payload, [field]: replaced } });
-	return [...refused, ...notText];
+			changed.push({ ...envelope, payload: { ...payload, [field]: replaced } });
+	const malformed = ["%%%", issued.slice(0, -4), ...changed.map(seal)];
+	return [...universal, ...malformed.filter((candidate) => candidate !== issued)];
 }
 
 export interface PolicyStoreCase {
@@ -849,9 +890,10 @@ export const policyStoreCases: readonly PolicyStoreCase[] = [
 			);
 		},
 	},
-	...listMethods.map(({ name, page }): PolicyStoreCase => ({
-		name: `${name} refuses a cursor it did not issue, whatever the store holds`,
+	...listMethods.map((method): PolicyStoreCase => ({
+		name: `${method.name} refuses a cursor it did not issue, whatever the store holds`,
 		async run(factory) {
+			const { name, page } = method;
 			const { store: empty } = await factory.create();
 			const { store: populated } = await factory.create();
 			await populate(populated);
@@ -866,7 +908,7 @@ export const policyStoreCases: readonly PolicyStoreCase[] = [
 				["an empty store", empty],
 				["a populated store", populated],
 			] as const)
-				for (const cursor of refusedCursors(first.nextCursor)) {
+				for (const cursor of refusedCursors(method, first.nextCursor)) {
 					let outcome = "a page";
 					try {
 						await page(store, cursor as string);

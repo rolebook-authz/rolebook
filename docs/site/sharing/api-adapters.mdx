@@ -431,7 +431,9 @@ the mutation, its audit event, idempotency key and fingerprint, and, when versio
 The first-party adapters refuse a request with a date that is not a valid `Date`, such as an ISO string
 or `new Date(NaN)`: `applyMutation` rejects with `RangeError: Expected a valid Date` and changes
 nothing. An optional date can be `undefined`. Only `changeRole.expiresAt` can be `null`, which clears
-the expiry. The same check applies to the `occurredAt` of their lifecycle methods.
+the expiry. The same check applies to the `occurredAt` of their lifecycle methods. A request, audit
+event, mutation or invitation that is not an object, or a mutation of an unknown `kind`, is refused
+with a `TypeError`.
 
 ### `ApplyMutationResult`
 

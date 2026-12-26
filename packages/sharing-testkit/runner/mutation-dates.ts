@@ -60,8 +60,10 @@ export async function refusesInvalidMutationDates(world: {
 			idempotencyFingerprint: idempotencyKey,
 		} satisfies ApplyMutationRequest;
 	};
+	// How a request reaches the store: as it is built, or with properties behind getters.
+	let pass = (built: ApplyMutationRequest) => built;
 	const send = async (built: ApplyMutationRequest) => {
-		const result = await adapter.applyMutation(built);
+		const result = await adapter.applyMutation(pass(built));
 		if (result.status === "applied") ({ sharingRevision } = result);
 		return result;
 	};
@@ -147,38 +149,55 @@ export async function refusesInvalidMutationDates(world: {
 		["audit.occurredAt", (value, on) => apply(change, { occurredAt: value }, on), {}],
 	];
 	const before = await read();
-	for (const [name, run, admits] of inputs)
-		for (const [shown, value] of [
-			["text", "2100-01-01T00:00:00.000500Z"],
-			["empty text", ""],
-			["a number", expiry.getTime()],
-			["zero", 0],
-			["false", false],
-			["an invalid Date", new Date(Number.NaN)],
-			["an object", { getTime: () => expiry.getTime() }],
-			[
-				"an invalid Date with its own getTime",
-				Object.assign(new Date(Number.NaN), { getTime: () => expiry.getTime() }),
-			],
-			...(admits.null ? [] : [["null", null] as const]),
-			...(admits.undefined ? [] : [["undefined", undefined] as const]),
-		] as const) {
-			// On a resource that does not exist, only a check that comes before every read refuses it.
-			for (const on of [resourceId, "absent"]) {
-				const outcome = await run(value as never, on).then(
-					(result) => JSON.stringify(result),
-					(error: unknown) => String(error),
-				);
-				equal(outcome, "RangeError: Expected a valid Date", `${name} given ${shown} on ${on}`);
+	for (const form of ["plain", ...concealments] as const)
+		for (const [name, run, admits] of inputs) {
+			// Only the date in question: without another one the request is refused for that.
+			const field = name.slice(name.indexOf(".") + 1);
+			pass = form === "plain" ? (built) => built : concealing(form, new Set([field]));
+			for (const [shown, value] of [
+				["text", "2100-01-01T00:00:00.000500Z"],
+				["empty text", ""],
+				["a number", expiry.getTime()],
+				["zero", 0],
+				["false", false],
+				["an invalid Date", new Date(Number.NaN)],
+				["an object", { getTime: () => expiry.getTime() }],
+				[
+					"an invalid Date with its own getTime",
+					Object.assign(new Date(Number.NaN), { getTime: () => expiry.getTime() }),
+				],
+				...(admits.null ? [] : [["null", null] as const]),
+				...(admits.undefined ? [] : [["undefined", undefined] as const]),
+			] as const) {
+				// On a resource that does not exist, only a check that comes before every read refuses it.
+				for (const on of [resourceId, "absent"]) {
+					const outcome = await run(value as never, on).then(
+						(result) => JSON.stringify(result),
+						(error: unknown) => String(error),
+					);
+					equal(
+						outcome,
+						"RangeError: Expected a valid Date",
+						`${form} ${name} given ${shown} on ${on}`,
+					);
+				}
 			}
 		}
-	for (const missing of [null, undefined]) {
-		const refused = await apply(missing as never).then(
-			() => false,
-			(error: unknown) => error instanceof TypeError,
-		);
-		truthy(refused, `a mutation that is ${missing} is refused`);
-	}
+	pass = (built) => built;
+	for (const missing of [null, undefined, "text"] as never[])
+		for (const [name, built] of [
+			["request", missing],
+			["mutation", requestFor(missing)],
+			["audit event", { ...requestFor(change), audit: missing }],
+			["invitation", requestFor({ kind: "issueInvitation", invitation: missing })],
+			["mutation kind", requestFor({ ...change, kind: missing })],
+		] as const) {
+			const refused = await send(built).then(
+				() => false,
+				(error: unknown) => error instanceof TypeError,
+			);
+			truthy(refused, `a request whose ${name} is ${missing} is refused`);
+		}
 	equal(JSON.stringify(await read()), JSON.stringify(before), "a refused mutation changes nothing");
 
 	const later = new Date("2101-01-01T00:00:00.000Z");
@@ -230,6 +249,78 @@ export async function refusesInvalidMutationDates(world: {
 	equal((await apply(changeTo(disguised))).status, "applied", "a disguised Date is stored");
 	equal(await expiryOf(), distant.toISOString(), "the expiry the Date holds, not its own answer");
 
+	// A getter that is inherited or not enumerable counts as much as a plain property.
+	const fact = { type: "workspace.role", tenantId, subject: owner, values: {} };
+	for (const how of concealments) {
+		const applied = async (mutation: AdapterMutation, does: string) =>
+			equal((await apply(mutation)).status, "applied", `${how} ${does}`);
+
+		const alone = { type: "user", id: `alone-${how}` };
+		pass = concealing(how, new Set(["expiresAt"]));
+		await applied({ ...grant, subject: alone, expiresAt: expiry }, "expiresAt is granted");
+		equal(await expiryOf(alone.id), expiry.toISOString(), `the grant's ${how} expiry`);
+		pass = concealing(how, new Set(["kind"]));
+		await applied({ kind: "revokeMember", subject: alone }, "kind is applied");
+		const left = (await read()).memberships.some(({ subject }) => subject.id === alone.id);
+		equal(left, false, `the mutation of an ${how} kind took effect`);
+
+		for (const [field, value, expected] of [
+			["requiredAuthorizationFacts", [fact], "invalid"],
+			["reliedAuthorityExpiries", [1], "conflict"],
+		] as const) {
+			pass = concealing(how, new Set([field]));
+			const fenced = await send({ ...requestFor(changeTo(expiry)), [field]: value });
+			equal(fenced.status, expected, `${how} ${field} fences the mutation`);
+		}
+
+		// Every property of the request, its audit event, its mutation and its invitation.
+		pass = concealing(how);
+		const guest = { type: "user", id: `guest-${how}` };
+		const recipient = { type: "subject", subject: guest } as const;
+		const issued = (id: string, dates: object = {}) => ({
+			kind: "issueInvitation" as const,
+			invitation: { ...invitation, id, tokenDigest: id, recipient, ...dates },
+		});
+		const accept = (id: string) =>
+			({
+				...consume,
+				invitationId: id,
+				tokenDigest: id,
+				recipient,
+				subject: guest,
+				consumedAt: at,
+			}) as const;
+		await applied({ ...grant, subject: alone, expiresAt: expiry }, "grantRole");
+		equal(await expiryOf(alone.id), expiry.toISOString(), `the ${how} grant's expiry`);
+		await applied({ ...change, subject: alone, expiresAt: later }, "changeRole");
+		equal(await expiryOf(alone.id), later.toISOString(), `the ${how} change's expiry`);
+		await applied({ ...change, subject: alone, role: "editor" }, "changeRole without an expiry");
+		equal(await expiryOf(alone.id), later.toISOString(), `the ${how} change keeps the expiry`);
+		await applied({ ...change, subject: alone, expiresAt: null }, "changeRole to no expiry");
+		equal(await expiryOf(alone.id), undefined, `the ${how} change clears the expiry`);
+		await applied({ kind: "revokeMember", subject: alone }, "revokeMember");
+		await applied(issued(`kept-${how}`, { membershipExpiresAt: later }), "issueInvitation");
+		await applied(accept(`kept-${how}`), "consumeInvitation");
+		equal(await expiryOf(guest.id), later.toISOString(), `the ${how} invitation's expiry`);
+		const withdrawn = `withdrawn-${how}`;
+		await applied(issued(withdrawn), "issueInvitation");
+		await applied(
+			{ kind: "revokeInvitation", invitationId: withdrawn, revokedAt: at, revokedBy: owner },
+			"revokeInvitation",
+		);
+		equal((await apply(accept(withdrawn))).status, "invalid", `the ${how} revocation is stored`);
+		await applied(
+			{ kind: "transferOwnership", to: guest, formerOwnerRole: "editor" },
+			"transferOwnership",
+		);
+		const { ownership, memberships } = await read();
+		equal(ownership.subject.id, guest.id, `the ${how} new owner`);
+		const former = memberships.find(({ subject }) => subject.id === owner.id);
+		equal(former?.role, "editor", `the ${how} former owner's role`);
+		await applied({ kind: "transferOwnership", to: owner }, "transferOwnership back");
+	}
+	pass = (built) => built;
+
 	if (world.hooked) {
 		const ran: string[] = [];
 		const result = await send(
@@ -256,4 +347,50 @@ function answering<T extends object>(
 		enumerable: true,
 		get: () => (reads++ === 0 ? first : next),
 	});
+}
+
+export const concealments = ["inherited", "non-enumerable"] as const;
+type Concealment = (typeof concealments)[number];
+
+/**
+ * Puts the named properties of a request, its audit event, its mutation and its invitation behind
+ * getters that a spread does not copy, and that throw when they are read again. All without `names`.
+ */
+export function concealing(how: Concealment, names?: ReadonlySet<string>) {
+	const conceal = <T extends object>(target: T): T => {
+		const getters: object = {};
+		const plain = {};
+		for (const [name, value] of Object.entries(target)) {
+			if (names && !names.has(name)) {
+				Object.assign(plain, { [name]: value });
+				continue;
+			}
+			let read = false;
+			Object.defineProperty(getters, name, {
+				enumerable: how === "inherited",
+				get() {
+					if (read) throw new Error(`${name} was read twice`);
+					read = true;
+					return value;
+				},
+			});
+		}
+		return (
+			how === "inherited"
+				? Object.assign(Object.create(getters), plain)
+				: Object.defineProperties(plain, Object.getOwnPropertyDescriptors(getters))
+		) as T;
+	};
+	return (built: ApplyMutationRequest): ApplyMutationRequest => {
+		const { mutation } = built;
+		return conceal({
+			...built,
+			audit: conceal(built.audit),
+			mutation: conceal(
+				mutation.kind === "issueInvitation"
+					? { ...mutation, invitation: conceal(mutation.invitation) }
+					: mutation,
+			),
+		});
+	};
 }

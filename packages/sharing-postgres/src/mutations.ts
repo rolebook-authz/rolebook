@@ -295,8 +295,8 @@ RETURNING role, membership_expires_at,
 		),
 	);
 	const role = invitation && asString(invitation.role);
-	// postgres.js reads a year below 100 as another year, so the text decides. It is NULL for
-	// `infinity` and other instants it does not write; the column then still fails the row closed.
+	// postgres.js reads a year below 100 as another year, so the text decides in years 0001 to 9999.
+	// Outside them it is NULL and the column decides: a valid `Date` is kept, `infinity` fails closed.
 	const membershipExpiry =
 		invitation &&
 		optionalDateFrom(invitation.membership_expires_exact ?? invitation.membership_expires_at);

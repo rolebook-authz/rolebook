@@ -752,8 +752,10 @@ filter. In the first-party stores every list method refuses a cursor that does n
 has a field not in the exact form the store issues, with
 [`PolicyAdministrationError`](/docs/sharing/api-errors#policyadministrationerror) and code
 `INVALID_CURSOR`. The store decides this before it reads any row, so an empty store refuses the same
-cursors as a full one. Cursors it issued earlier keep working. `policyStoreContract` in
-`@rolebook/sharing-testkit` checks this for every store.
+cursors as a full one. Cursors it issued earlier keep working.
+[`policyStoreContract`](/docs/sharing-testkit#policystorecontract) requires every store to refuse an
+empty cursor, one longer than `MAX_POLICY_CURSOR_LENGTH`, and one that is not a string. It tries
+malformed and changed cursors only on a store that issues the first-party version 1 format.
 
 `writeTenantRoleSet` applies several role changes as one write: every `define` (insert or replace
 a live role) and `remove` (tombstone a live role), one revision bump and every audit event commit in

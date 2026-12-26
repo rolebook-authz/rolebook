@@ -256,7 +256,9 @@ every attempt and must answer `ACCESS_LISTING_UNAVAILABLE`.
   leaving the store unchanged. With the fixture's optional `storeSnapshot()` they compare every
   row of every table around each refusal. Case S16 requires `writeTenantRole` and `deleteTenantRole`
   to refuse an audit event any field of which fails `assertPolicyAuditEventFields`, writing nothing.
-  Each list method must refuse a malformed cursor on an empty and on a full store.
+  On an empty and on a full store, each list method must refuse an empty cursor, one longer than
+  `MAX_POLICY_CURSOR_LENGTH`, a number and `null`. A store that issues the first-party version 1
+  cursors must also refuse malformed and changed ones; any other cursor format is left to your tests.
   `setCounters` sets the generation and tenant revisions exactly, including the bigint maximum.
   `failNextAudit` makes the next policy-audit insert throw and roll the version or activation
   write back.
