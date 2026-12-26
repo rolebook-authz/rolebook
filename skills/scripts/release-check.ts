@@ -33,7 +33,11 @@ import {
 	collectMethodAssertions,
 	indexFromPackages,
 } from "./lib/mentions.js";
-import { fetchPublishedVersions } from "./lib/requirements.js";
+import {
+	type PublishedVersionLookup,
+	publishedVersionSnapshot,
+	resolveRelease,
+} from "./lib/requirements.js";
 
 const HONO_RANGE = ">=4.12.34 <5 || >=5.0.3 <6";
 
@@ -94,12 +98,13 @@ function typescriptVersion(): string {
 }
 
 async function exactVersion(
+	lookup: PublishedVersionLookup,
 	packageName: string,
 	range: string,
 	which: "lowest" | "highest",
 	peerRange?: string,
 ): Promise<string> {
-	const versions = await fetchPublishedVersions(packageName);
+	const versions = await lookup(packageName);
 	if (versions === "unpublished") fail(packageName, `${packageName} is unpublished`);
 	return selectVersion(packageName, versions, range, which, peerRange);
 }
@@ -147,6 +152,7 @@ async function installExact(
 	label: string,
 	requirements: readonly Requirement[],
 	which: "lowest" | "highest",
+	lookup: PublishedVersionLookup,
 ): Promise<string> {
 	const dependencies: Record<string, string> = {
 		"bun-types": "1.4.3",
@@ -155,13 +161,14 @@ async function installExact(
 	const sqlite = requirements.some((item) => item.id === "sharing-sqlite");
 	for (const requirement of requirements) {
 		dependencies[requirement.package] = await exactVersion(
+			lookup,
 			requirement.package,
 			requirement.range,
 			which,
 			sqlite ? requirement.sqliteRange : undefined,
 		);
 	}
-	dependencies.hono = await exactVersion("hono", HONO_RANGE, which);
+	dependencies.hono = await exactVersion(lookup, "hono", HONO_RANGE, which);
 	const dir = mkdtempSync(resolve(tmpdir(), `rolebook-skills-${label}-`));
 	try {
 		writeFileSync(
@@ -242,7 +249,8 @@ function shippedSkillNames(files: readonly WrittenFile[]): string[] {
 	];
 }
 
-export async function releaseCheck(): Promise<void> {
+/** `releaseDir` holds the build and the receipt. It must be inside `skills/`. */
+export async function releaseCheck(releaseDir = resolve(SKILLS_ROOT, ".release")): Promise<void> {
 	const root = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf8")) as {
 		license?: unknown;
 	};
@@ -261,17 +269,19 @@ export async function releaseCheck(): Promise<void> {
 	const commit = git(["rev-parse", "HEAD"]);
 	console.log(`step 2: clean tree at ${commit}`);
 	console.log("step 3: build --mode release --out .release/dist");
+	const lookup = publishedVersionSnapshot();
+	const dist = resolve(releaseDir, "dist");
 	const result = await build({
 		mode: "release",
-		out: resolve(SKILLS_ROOT, ".release/dist"),
+		out: dist,
 		src: resolve(SKILLS_ROOT, "src"),
 		manifest: resolve(SKILLS_ROOT, "manifest.json"),
+		resolver: (requirement) => resolveRelease(requirement, lookup),
 	});
 	const manifest = loadManifest(resolve(SKILLS_ROOT, "manifest.json"));
 	const names = shippedSkillNames(result.files);
-	const dist = resolve(SKILLS_ROOT, ".release/dist");
 	for (const which of ["lowest", "highest"] as const) {
-		await checkInstalled(manifest, result.files, dist, which, which);
+		await checkInstalled(manifest, result.files, dist, which, which, lookup);
 	}
 	// The combined install needs SQLite-compatible companions. Also exercise the
 	// older companion versions the same bundle supports without SQLite.
@@ -279,7 +289,7 @@ export async function releaseCheck(): Promise<void> {
 		result.resolutions.get("sharing-sqlite")?.resolved &&
 		result.resolutions.get("sharing-postgres")?.resolved
 	) {
-		const out = resolve(SKILLS_ROOT, ".release/postgres-only");
+		const out = resolve(releaseDir, "postgres-only");
 		try {
 			const postgres = await build({
 				mode: "release",
@@ -289,7 +299,7 @@ export async function releaseCheck(): Promise<void> {
 				resolver: async ({ id }) =>
 					(id !== "sharing-sqlite" && result.resolutions.get(id)) || { resolved: false },
 			});
-			await checkInstalled(manifest, postgres.files, out, "postgres-only", "lowest");
+			await checkInstalled(manifest, postgres.files, out, "postgres-only", "lowest", lookup);
 		} finally {
 			rmSync(out, { recursive: true, force: true });
 		}
@@ -311,11 +321,8 @@ export async function releaseCheck(): Promise<void> {
 			}),
 		),
 	};
-	mkdirSync(resolve(SKILLS_ROOT, ".release"), { recursive: true });
-	writeFileSync(
-		resolve(SKILLS_ROOT, ".release/receipt.json"),
-		`${JSON.stringify(receipt, null, "\t")}\n`,
-	);
+	mkdirSync(releaseDir, { recursive: true });
+	writeFileSync(resolve(releaseDir, "receipt.json"), `${JSON.stringify(receipt, null, "\t")}\n`);
 }
 
 async function checkInstalled(
@@ -324,10 +331,11 @@ async function checkInstalled(
 	dist: string,
 	label: string,
 	which: "lowest" | "highest",
+	lookup: PublishedVersionLookup,
 ): Promise<void> {
 	const used = shippedRequirements(manifest, files);
 	const names = shippedSkillNames(files);
-	const dir = await installExact(label, used, which);
+	const dir = await installExact(label, used, which, lookup);
 	try {
 		const roots = new Map<string, string>();
 		for (const requirement of used) {

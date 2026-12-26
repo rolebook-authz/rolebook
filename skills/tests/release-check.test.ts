@@ -2,13 +2,122 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve, sep } from "node:path";
-import { BuildFailure, REPO_ROOT } from "../scripts/lib/manifest.js";
+import { BuildFailure, loadManifest, REPO_ROOT, SKILLS_ROOT } from "../scripts/lib/manifest.js";
 import { METHOD_RULES, renderApiCheck } from "../scripts/lib/mentions.js";
+import { publishedVersionSnapshot } from "../scripts/lib/requirements.js";
 import {
 	compileInstalledProject,
 	resolveInstalled,
 	selectVersion,
 } from "../scripts/release-check.js";
+import { type NpmReply, npmVersions, runReleaseCheck } from "./release-harness.js";
+
+const manifest = loadManifest(resolve(SKILLS_ROOT, "manifest.json"));
+const packages = manifest.requirements.map((requirement) => requirement.package);
+
+/** Published versions that satisfy every range in the manifest, with a gap below the SQLite peers. */
+function registry(packageName: string, extra: readonly string[] = []): NpmReply {
+	const versions =
+		packageName === "hono"
+			? ["4.12.34", "5.0.5"]
+			: ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.3.1", "2.0.0", "2.1.0"];
+	return npmVersions([...versions, ...extra]);
+}
+
+test("one release check looks each package up once across the build and all three installs", async () => {
+	const run = await runReleaseCheck((name) => registry(name));
+	expect(run.lookups).toEqual([...packages, "hono"]);
+	expect(run.lookups).toHaveLength(14);
+
+	const requirementCounts = run.installs.map(
+		(install) => packages.filter((name) => name in install.dependencies).length,
+	);
+	expect(requirementCounts).toEqual([13, 13, 12]);
+	expect(new Set(run.installs.map((install) => install.dir)).size).toBe(3);
+	expect(run.compiled).toEqual(run.installs.map((install) => install.dir));
+
+	expect(Object.keys(run.receipt)).toEqual(["commit", "bundleVersion", "files", "resolved"]);
+	const resolved = run.receipt.resolved as Record<string, unknown>;
+	expect(Object.keys(resolved)).toEqual(packages);
+	expect(resolved["@rolebook/teams"]).toEqual({ lowest: "1.1.0", highest: "1.3.1" });
+}, 30_000);
+
+test("each install applies its own range, SQLite peer range and end of the range", async () => {
+	const run = await runReleaseCheck((name) => registry(name));
+	const chosen = (name: string) => run.installs.map((install) => install.dependencies[name]);
+	expect(run.installs.map((install) => install.name)).toEqual([
+		"rolebook-skills-lowest",
+		"rolebook-skills-highest",
+		"rolebook-skills-postgres-only",
+	]);
+	expect(chosen("@rolebook/better-auth")).toEqual(["1.3.0", "1.3.1", "1.2.0"]);
+	expect(chosen("@rolebook/teams")).toEqual(["1.2.0", "1.3.1", "1.1.0"]);
+	expect(chosen("@rolebook/sharing-sqlite")).toEqual(["2.0.0", "2.1.0", undefined]);
+	expect(chosen("hono")).toEqual(["4.12.34", "5.0.5", "4.12.34"]);
+}, 30_000);
+
+test("a version published during a release check is used by the next one only", async () => {
+	const core = "@rolebook/core";
+	let published = false;
+	const reply = (name: string): NpmReply => {
+		const result = registry(name, published ? ["1.9.0"] : []);
+		// The new version appears as soon as the build has read this package.
+		if (name === core) published = true;
+		return result;
+	};
+	const first = await runReleaseCheck(reply);
+	const second = await runReleaseCheck(reply);
+	const highest = (run: typeof first) => ({
+		installed: run.installs[1]?.dependencies[core],
+		receipt: (run.receipt.resolved as Record<string, { highest: string }>)[core]?.highest,
+	});
+	expect(highest(first)).toEqual({ installed: "1.3.1", receipt: "1.3.1" });
+	expect(highest(second)).toEqual({ installed: "1.9.0", receipt: "1.9.0" });
+	expect(second.lookups).toEqual(first.lookups);
+}, 30_000);
+
+const notFound: NpmReply = { exitCode: 1, stdout: "", stderr: "npm error code E404" };
+
+test("an unpublished package is left out, and an unpublished hono stops the check", async () => {
+	const sqlite = "@rolebook/sharing-sqlite";
+	const run = await runReleaseCheck((name) => (name === sqlite ? notFound : registry(name)));
+	expect(run.lookups).toEqual([...packages, "hono"]);
+	expect(run.installs).toHaveLength(2);
+	expect(run.installs.some((install) => sqlite in install.dependencies)).toBe(false);
+	expect(run.receipt.resolved).not.toHaveProperty([sqlite]);
+	await expect(
+		runReleaseCheck((name) => (name === "hono" ? notFound : registry(name))),
+	).rejects.toThrow("hono: hono is unpublished");
+}, 30_000);
+
+test("a malformed or failed lookup stops the check", async () => {
+	const withReply = (reply: NpmReply) =>
+		runReleaseCheck((name) => (name === "@rolebook/teams" ? reply : registry(name)));
+	await expect(withReply({ exitCode: 0, stdout: "{}", stderr: "" })).rejects.toThrow(
+		"npm view versions JSON was not a string or an array of strings",
+	);
+	await expect(withReply({ exitCode: 0, stdout: "not json", stderr: "" })).rejects.toThrow(
+		BuildFailure,
+	);
+	await expect(withReply({ exitCode: 1, stdout: "", stderr: "ECONNRESET" })).rejects.toThrow(
+		"ECONNRESET: npm view failed with status 1",
+	);
+});
+
+test("a snapshot repeats lists and unpublished answers but not failures", async () => {
+	let calls = 0;
+	const lookup = publishedVersionSnapshot(async (name) => {
+		calls += 1;
+		if (name === "flaky" && calls === 1) throw new BuildFailure(name, "npm view failed");
+		return name === "missing" ? "unpublished" : ["1.0.0"];
+	});
+	await expect(lookup("flaky")).rejects.toThrow(BuildFailure);
+	expect(await lookup("flaky")).toEqual(["1.0.0"]);
+	expect(await lookup("flaky")).toEqual(["1.0.0"]);
+	expect(await lookup("missing")).toBe("unpublished");
+	expect(await lookup("missing")).toBe("unpublished");
+	expect(calls).toBe(3);
+});
 
 test("the release install intersects the companion range with the SQLite peer constraint only when needed", () => {
 	const versions = ["2.0.0", "1.3.1", "1.2.0", "1.3.0"];
