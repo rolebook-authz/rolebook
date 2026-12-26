@@ -510,10 +510,19 @@ The guarded tools check access and redact results on their own. The middleware c
   now. A result that cannot be checked, or that belongs to an unknown tool, becomes "The tool ran, but its
   result cannot be shown." An old edit keeps only its status. Results of an `"unrestricted"` tool stay as they are.
 - **Results from other middleware.** If a cache answers a call, its result is checked and redacted for this user.
+  If an earlier middleware replaces the result of a guarded read, the new result is checked and redacted too.
+- **Invalid input.** If the input of a guarded tool fails validation, the model reads only the `INVALID_INPUT` sentence, "The tool input is not valid."
+  `onInternalError` receives the original validation error, because its text can quote values.
 
 Keep these points in mind:
 
 - **Put `guarded.middleware` last.** A middleware after it can put unchecked messages or results back.
+- **Earlier middleware is trusted server code.** Rolebook protects the final tool result, but middleware before it can
+  read the values in between, such as the receipt of an edit.
+- **Exclude edit tools from `toolCacheMiddleware`,** by listing only your read tools in `toolNames`, and from any other
+  middleware that skips calls. An edit that is skipped does not run: the call is refused and reported to `onInternalError`.
+- **Scope a cache of reads to the signed-in tenant and user.** The default key of `toolCacheMiddleware` holds only the tool
+  name and the input, so give each user their own `storage`, or add the tenant and the user in `keyFn`.
 - **Your stored conversation is not changed.** Only the messages for the provider are redacted. Do not send stored tool
   results to someone who may no longer read them.
 - **Do not change the input of a guarded tool with `transformArgs`.** Later requests judge the old result by the

@@ -5,7 +5,8 @@ import { chat, toolDefinition } from "@tanstack/ai";
 import { fakeText } from "@tanstack/ai/testing";
 
 // The packed TanStack AI entry on Node with a real `chat()` run and a scripted model: denied fields
-// are removed, another record is refused, and approval settings are rejected.
+// are removed, another record is refused, and approval settings are rejected. `ai` is not installed.
+await assert.rejects(import("ai"), { code: "ERR_MODULE_NOT_FOUND" });
 const policy = definePolicy({
 	version: "runtime-1",
 	resources: { customer: { actions: ["read"] } },

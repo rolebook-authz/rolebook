@@ -650,6 +650,27 @@ describe("guardrail approvals", () => {
 		);
 	});
 
+	test("without a queue, a hold is final and the guardrails are asked once", async () => {
+		const { guardrails } = queue();
+		let asked = 0;
+		let described = 0;
+		const ran: unknown[] = [];
+		const { tools } = setup({
+			// Later answers would let the call run.
+			guardrails: () =>
+				asked++ === 0
+					? guardrails
+					: createGuardrails({ format: "rolebook.guardrails/1", policies: [] }),
+			binding: { describe: () => `${described++}` },
+			source: { execute: async () => ran.push("ran") },
+		});
+		await expect(run(tools, "read", { id: "d1" })).rejects.toEqual(code("APPROVAL_REQUIRED"));
+		expect([asked, described, ran]).toEqual([1, 0, []]);
+		asked = 0;
+		expect(await guardedToolApproval(tools)(call("d1"))).toMatchObject({ type: "denied" });
+		expect(asked).toBe(1);
+	});
+
 	test("a guardrail that blocks while the approval is loaded refuses the call", async () => {
 		const { approvals } = queue();
 		let reads = 0;

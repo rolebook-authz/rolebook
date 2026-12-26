@@ -81,7 +81,25 @@ type AnyRecord = Record<string, unknown>;
 type HistoryCall = NonNullable<ModelMessage["toolCalls"]>[number];
 type ChatRun = Parameters<NonNullable<ChatMiddleware["onConfig"]>>[0];
 
+/** One allowed call, from its guard to the hook that sees its result. */
+interface Flight {
+	readonly toolName: string;
+	readonly toolCallId: string;
+	readonly input: unknown;
+	/** Only exactly one run names the result. More than one says that the match is ambiguous. */
+	runs: number;
+	/** The redacted result. It is frozen, so the same reference is the same value. */
+	output?: unknown;
+	/** The status of an edit, copied before any other middleware can reach the result. */
+	editStatus?: unknown;
+}
+type GuardDecision =
+	| { readonly kind: "refused"; readonly result: { readonly error: string } }
+	| { readonly kind: "allowed"; readonly flight: Flight };
+
 const EDIT_STATUS = new Set<unknown>(["committed", "replayed", "recovered"]);
+/** The output limit of the model cut the call off. */
+const TRUNCATED_CALL = "The tool call was interrupted before it could run.";
 /** Refusals that a guarded tool can give here. They hold no data, so they stay in the history. */
 const FIXED_ERRORS = new Set<unknown>([
 	...(
@@ -98,8 +116,11 @@ const FIXED_ERRORS = new Set<unknown>([
 		] satisfies ToolGuardErrorCode[]
 	).map((code) => new ToolGuardError(code).message),
 	RESULT_WITHHELD,
+	TRUNCATED_CALL,
 ]);
 const failure = (error: string) => ({ error });
+const replace = (value: unknown) =>
+	({ type: "replaceResult", result: value, metadata: {} }) as const;
 const errorOf = (output: unknown) => (output as { error?: unknown } | null | undefined)?.error;
 const statusOf = (output: unknown) => {
 	const status = (output as Partial<ToolEditResult> | null | undefined)?.status;
@@ -210,6 +231,21 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 	};
 
 	const guarded: Record<string, ServerTool<any, any, string, any>> = Object.create(null);
+	/**
+	 * `execute` does not get the call object, so it finds its call by name, ID and the input object
+	 * that `chat()` passes on from the guard. If two calls match, neither result is trusted.
+	 */
+	const flights = new Set<Flight>();
+	const startFlight = (toolName: string, toolCallId: unknown, input: unknown) => {
+		const found = [...flights].filter(
+			(flight) =>
+				flight.toolName === toolName &&
+				flight.toolCallId === toolCallId &&
+				Object.is(flight.input, input),
+		);
+		for (const flight of found) flight.runs += found.length;
+		return found[0];
+	};
 	for (const source of sources) {
 		const { name } = source;
 		const binding = bindings[name] as TanStackToolBinding;
@@ -261,8 +297,12 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 					execute: (value: unknown) =>
 						execute.call(source, value, unrestricted ? context : quiet(context)),
 				};
+				const flight = startFlight(name, toolCallId, input);
 				try {
-					return await engine.execute(call, input, target ?? {});
+					const output = await engine.execute(call, input, target ?? {});
+					if (flight && binding.edit) flight.editStatus = statusOf(output)?.status;
+					else if (flight) flight.output = output;
+					return output;
 				} catch (error) {
 					throw refusal(name, error);
 				}
@@ -270,16 +310,36 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 		}) as unknown as ServerTool<any, any, string, any>;
 	}
 
-	/** The calls that `onGuardToolCall` decided, so their result comes from a guarded tool. */
-	const decided = new WeakSet<object>();
 	/** What one `chat()` run knows about its own calls. An older history has only the messages. */
-	const runs = new WeakMap<object, { inputs: Map<string, unknown>; invalid: Set<string> }>();
-	const runOf = (ctx: ChatRun) => {
-		const run = runs.get(ctx) ?? { inputs: new Map(), invalid: new Set() };
+	interface Run {
+		readonly inputs: Map<string, unknown>;
+		readonly decisions: Map<object, GuardDecision>;
+	}
+	const runs = new WeakMap<object, Run>();
+	const runOf = (ctx: ChatRun): Run => {
+		const run = runs.get(ctx) ?? { inputs: new Map(), decisions: new Map() };
 		runs.set(ctx, run);
 		return run;
 	};
+	/** Takes the decision of a call, so nothing later can use it again. */
+	const takeDecision = (ctx: ChatRun, toolCall: object): GuardDecision | undefined => {
+		const { decisions } = runOf(ctx);
+		const decision = decisions.get(toolCall);
+		decisions.delete(toolCall);
+		if (decision?.kind === "allowed") flights.delete(decision.flight);
+		return decision;
+	};
+	/** A run can end between the guard and the result, for example when it is aborted. */
+	const endRun = (ctx: ChatRun) => {
+		for (const toolCall of runOf(ctx).decisions.keys()) takeDecision(ctx, toolCall);
+	};
 	const callOf = (call: HistoryCall) => ({ toolName: call.function.name, toolCallId: call.id });
+
+	/** Messages can come from a browser, so a call may have no usable name. */
+	const bindingOf = (call: HistoryCall | undefined) => {
+		const name: unknown = call?.function?.name;
+		return typeof name === "string" ? bindings[name] : undefined;
+	};
 
 	/** What the model may read of a result with the access the user has now. Never throws. */
 	const review = async (
@@ -289,12 +349,10 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 	): Promise<unknown> => {
 		const error = errorOf(output);
 		if (FIXED_ERRORS.has(error)) return { error };
-		const binding = call && bindings[call.function.name];
-		if (!binding) return failure(RESULT_WITHHELD);
-		const { inputs, invalid } = runOf(ctx);
+		const binding = bindingOf(call);
+		if (!call || !binding) return failure(RESULT_WITHHELD);
+		const { inputs } = runOf(ctx);
 		const key = keyOf(call);
-		// The tool did not run, and the text describes only the model's own arguments.
-		if (invalid.has(key) && typeof error === "string") return { error };
 		if (binding.edit) {
 			return statusOf(output) ?? failure(new ToolGuardError("OUTCOME_UNKNOWN").message);
 		}
@@ -316,11 +374,21 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 		async onConfig(ctx, config) {
 			for (const tool of config.tools)
 				if (runsAtProvider(tool)) assertServerTool(tool.name, tool as unknown as AnyRecord);
-			const calls = new Map<unknown, HistoryCall>();
+			const calls = new Map<unknown, HistoryCall | undefined>();
+			let seenInAssistant = new Set<string>();
+			const index = (call: HistoryCall | null) => {
+				const id: unknown = call?.id;
+				if (!call || typeof id !== "string" || id.length === 0) return;
+				// Two calls of one turn share this ID, so its result could belong to either.
+				calls.set(id, seenInAssistant.has(id) ? undefined : call);
+				seenInAssistant.add(id);
+			};
 			const providerMessages = await Promise.all(
 				(config.providerMessages ?? config.messages).map((message) => {
-					for (const call of message.toolCalls ?? []) calls.set(call.id, call);
-					// The nearest earlier call with this ID, before a later message replaces it.
+					if (message.role === "assistant") message.toolCalls?.forEach(index);
+					else seenInAssistant = new Set();
+					// The nearest earlier call with this ID, before a later message replaces it. An empty
+					// or missing ID is never a key.
 					return message.role === "tool"
 						? reviewMessage(ctx, calls.get(message.toolCallId), message)
 						: withoutProviderResults(message);
@@ -331,50 +399,91 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 			return { providerMessages };
 		},
 		async onGuardToolCall(ctx, { toolCall, tool, toolName, toolCallId, args }) {
-			decided.add(toolCall);
+			const { inputs, decisions } = runOf(ctx);
 			try {
 				// Not only the name: `chat()` may have been given the original tool.
 				if (!tool?.execute || tool.execute !== guarded[toolName]?.execute)
 					throw new ToolGuardError("REFUSED");
 				await engine.check({ toolName, toolCallId }, args);
-				runOf(ctx).inputs.set(keyOf(toolCall), args);
+				inputs.set(keyOf(toolCall), args);
+				const flight: Flight = { toolName, toolCallId, input: args, runs: 0 };
+				flights.add(flight);
+				decisions.set(toolCall, { kind: "allowed", flight });
 				return undefined;
 			} catch (error) {
-				return { type: "skip", result: failure(refusal(toolName, error).message) };
+				const result = Object.freeze(failure(refusal(toolName, error).message));
+				decisions.set(toolCall, { kind: "refused", result });
+				return { type: "skip", result };
 			}
 		},
-		async onAfterToolCall(ctx, { toolCall, toolName, ok, result }) {
-			const known = decided.has(toolCall);
-			if (!ok) {
-				if (!known) runOf(ctx).invalid.add(keyOf(toolCall));
-				return undefined;
-			}
+		async onAfterToolCall(ctx, { toolCall, toolName, ok, result, error, metadata }) {
+			const decision = takeDecision(ctx, toolCall);
 			const binding = bindings[toolName];
-			const replace = (value: unknown) =>
-				({ type: "replaceResult", result: value, metadata: {} }) as const;
-			if (!known) {
-				// Another middleware answered the call, for example from a cache. No check has run.
-				if (binding?.output !== "unrestricted") return replace(await review(ctx, toolCall, result));
-				try {
-					const input = await inputOf(toolCall, guarded[toolName]?.inputSchema);
-					await engine.check(callOf(toolCall), input);
-					return undefined;
-				} catch (error) {
+			const hasMetadata = metadata !== undefined;
+			if (!decision) return ok ? answered(ctx, toolCall, result) : notRun(binding, error);
+			// Rolebook decided this call. An earlier middleware may have changed the result since.
+			if (decision.kind === "refused")
+				return result !== decision.result || hasMetadata ? replace(decision.result) : undefined;
+			if (!ok) {
+				if (!(error instanceof ToolGuardError))
 					return replace(failure(refusal(toolName, error).message));
-				}
+				return result !== undefined || hasMetadata ? replace(failure(error.message)) : undefined;
 			}
-			// The receipt is for your code, not for the model. The result of a call is already redacted.
-			const status = binding?.edit && statusOf(result);
-			return status && replace(status);
+			const { runs: count, output, editStatus } = decision.flight;
+			// The receipt is for your code, not for the model.
+			if (binding?.edit)
+				return replace(
+					(count === 1 && statusOf({ status: editStatus })) ||
+						failure(new ToolGuardError("OUTCOME_UNKNOWN").message),
+				);
+			if (binding?.output === "unrestricted") return undefined;
+			// `chat()` passes a missing result on as null.
+			if (count === 1 && result === (output ?? null))
+				return hasMetadata ? replace(result) : undefined;
+			return replace(await review(ctx, toolCall, result));
 		},
+		onFinish: endRun,
+		onAbort: endRun,
+		onError: endRun,
 	};
+
+	/** The call failed before the guard. The error can quote values, so the model gets fixed text. */
+	function notRun(binding: TanStackToolBinding | undefined, error: unknown) {
+		if (!binding) return replace(failure(new ToolGuardError("REFUSED").message));
+		if ((error as { code?: unknown } | null | undefined)?.code === "max_tokens")
+			return replace(failure(TRUNCATED_CALL));
+		engine.report(error);
+		return replace(failure(new ToolGuardError("INVALID_INPUT").message));
+	}
+
+	/** Another middleware answered the call, for example from a cache. No check has run. */
+	async function answered(ctx: ChatRun, toolCall: HistoryCall, result: unknown) {
+		const { name } = toolCall.function;
+		const binding = bindings[name];
+		if (!binding?.edit && binding?.output !== "unrestricted")
+			return replace(await review(ctx, toolCall, result));
+		try {
+			const input = await inputOf(toolCall, guarded[name]?.inputSchema);
+			await engine.check(callOf(toolCall), input);
+		} catch (error) {
+			return replace(failure(refusal(name, error).message));
+		}
+		if (!binding.edit) return undefined;
+		// Nothing was committed here, so no status in the result can be true.
+		engine.report(
+			new Error(
+				`Edit tool "${name}" was skipped before Rolebook could run it. Exclude edit tools from caching or skip middleware.`,
+			),
+		);
+		return replace(failure(new ToolGuardError("REFUSED").message));
+	}
 
 	async function reviewMessage(
 		ctx: ChatRun,
 		call: HistoryCall | undefined,
 		message: ModelMessage,
 	): Promise<ModelMessage> {
-		if (call && bindings[call.function.name]?.output === "unrestricted") return message;
+		if (bindingOf(call)?.output === "unrestricted") return message;
 		let output: unknown = message.content;
 		if (typeof output === "string") {
 			try {
@@ -401,14 +510,42 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 	});
 }
 
-/** A provider keeps the result of a tool it ran in the metadata of the call. No check covers it. */
+const isRecord = (value: unknown): value is AnyRecord =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+const byProvider = (metadata: unknown) =>
+	(metadata as AnyRecord | null | undefined)?.providerExecuted === true;
+
+/**
+ * A provider keeps the result of a tool it ran in the metadata of the call, and messages from a
+ * client repeat it in the metadata of the message. No check covers either.
+ */
 function withoutProviderResults(message: ModelMessage): ModelMessage {
-	if (!message.toolCalls) return message;
-	return {
-		...message,
-		toolCalls: message.toolCalls.map((call) => {
-			const { metadata, ...rest } = call;
-			return (metadata as AnyRecord | undefined)?.providerExecuted === true ? rest : call;
-		}),
-	};
+	const strippedIds = new Set<unknown>();
+	const toolCalls = message.toolCalls?.map((call) => {
+		if (!byProvider(call?.metadata)) return call;
+		strippedIds.add(call.id);
+		const { metadata: _metadata, ...rest } = call;
+		return rest;
+	});
+	const shown = toolCalls ? { ...message, toolCalls } : message;
+	const metadata: unknown = message.metadata;
+	const tanstack = isRecord(metadata) ? metadata.tanstack : undefined;
+	const wire = isRecord(tanstack) ? tanstack.toolCallMetadata : undefined;
+	if (!isRecord(metadata) || !isRecord(tanstack) || !isRecord(wire)) return shown;
+	const entries = Object.entries(wire);
+	const kept = entries.filter(([id, value]) => !strippedIds.has(id) && !byProvider(value));
+	if (kept.length === entries.length) return shown;
+	const { metadata: _metadata, ...rest } = shown;
+	const left = withEntry(
+		metadata,
+		"tanstack",
+		withEntry(tanstack, "toolCallMetadata", Object.fromEntries(kept)),
+	);
+	return Object.keys(left).length === 0 ? rest : { ...rest, metadata: left };
+}
+
+/** A copy with one value replaced, or left out when the new value is empty. */
+function withEntry(record: AnyRecord, key: string, value: AnyRecord): AnyRecord {
+	const { [key]: _old, ...rest } = record;
+	return Object.keys(value).length === 0 ? rest : { ...rest, [key]: value };
 }

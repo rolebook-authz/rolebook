@@ -30,6 +30,9 @@ import {
 const REFUSED = "This tool call is not allowed.";
 const WITHHELD = "The tool ran, but its result cannot be shown.";
 const UNKNOWN = new ToolGuardError("OUTCOME_UNKNOWN").message;
+const INVALID = new ToolGuardError("INVALID_INPUT").message;
+const TRUNCATED = "The tool call was interrupted before it could run.";
+const failed = (error: string) => JSON.stringify({ error });
 const code = (value: string) => expect.objectContaining({ code: value });
 const readRule = { permission: "document:read", fields: ["id", "title", "salary"] };
 const idSchema = z.object({ id: z.string() });
@@ -422,18 +425,54 @@ describe("a guarded read", () => {
 		).toEqual([JSON.stringify({ error: REFUSED })]);
 	});
 
-	test("the model reads what was wrong with its own input", async () => {
-		const { guarded, ran } = reading();
-		const { results } = await turn({ guarded, calls: [{ name: "read", input: { nope: 1 } }] });
-		expect(results[0]).toContain("Input validation failed for tool read");
-		expect(ran).toEqual([]);
+	test("invalid input gives fixed text to the model and the cause to the server", async () => {
+		const secret = "SENTINEL-900.5";
+		const standard = (validate: () => unknown) => ({
+			"~standard": {
+				version: 1,
+				vendor: "custom",
+				validate,
+				jsonSchema: { input: () => ({ type: "object" }), output: () => ({ type: "object" }) },
+			},
+		});
+		const issues = standard(() => ({ issues: [{ message: `row holds ${secret}` }] }));
+		const throws = standard(() => {
+			throw new Error(`lookup of ${secret} failed`);
+		});
+		for (const inputSchema of [idSchema, issues, throws]) {
+			const { guarded, ran, errors } = reading({ source: { inputSchema } });
+			const { results, prompt, stream } = await turn({
+				guarded,
+				calls: [{ name: "read", input: { nope: 1 } }],
+			});
+			expect(results).toEqual([failed(INVALID)]);
+			for (const text of [prompt, stream]) expect(text).not.toContain(secret);
+			expect(ran).toEqual([]);
+			expect(errors).toHaveLength(1);
+			if (inputSchema !== idSchema) expect(String(errors[0])).toContain(secret);
+		}
+	});
+
+	test("a call that the output limit cut off gives fixed text and reports nothing", async () => {
+		const { guarded, ran, errors } = reading();
 		const cut = await turn({
 			guarded,
 			calls: [{ name: "read", input: { id: "d1" } }],
 			finishReason: "length",
 		});
+		expect(cut.results).toEqual([failed(TRUNCATED)]);
 		expect(cut.prompt).not.toContain("Plan");
-		expect(ran).toEqual([]);
+		expect([ran, errors]).toEqual([[], []]);
+	});
+
+	test("invalid input for a tool without a guard reads as refused", async () => {
+		const { guarded, errors } = reading();
+		const other = toolDefinition({ name: "other", description: "", inputSchema: idSchema }).server(
+			async () => "RAW",
+		);
+		const { results } = await turn({ guarded, tools: [other], calls: [{ name: "other" }] });
+		expect(results).toEqual([failed(REFUSED)]);
+		expect(errors).toEqual([]);
 	});
 
 	test("takes the record out of an MCP result", async () => {
@@ -607,6 +646,16 @@ describe("guardrails", () => {
 				).toBeUndefined();
 		});
 
+	test("a held call asks a guardrail function once, so a later answer cannot release it", async () => {
+		let asked = 0;
+		const guardrails = () =>
+			asked++ === 0 ? guardrailOn("document:read", "hold") : guardrailOn("document:read", "notify");
+		const { guarded, ran, errors } = reading({ options: { guardrails } });
+		const { results } = await turn({ guarded, calls: [{ name: "read", input }] });
+		expect(results).toEqual([failed(REFUSED)]);
+		expect([asked, ran, errors.length]).toEqual([1, [], 1]);
+	});
+
 	test("a reporter that throws changes nothing", async () => {
 		const { guarded, run } = reading({
 			options: {
@@ -627,6 +676,242 @@ describe("guardrails", () => {
 		expect(results).toEqual([JSON.stringify({ error: new ToolGuardError("UNAVAILABLE").message })]);
 		expect(ran).toEqual([]);
 		expect(errors).toHaveLength(1);
+	});
+});
+
+describe("a skipped edit", () => {
+	const skip = (result: unknown): ChatMiddleware => ({
+		onBeforeToolCall: () => ({ type: "skip", result, metadata: { salary: 900.5 } }),
+	});
+	const forged = skip({ status: "committed", receipt: { salary: 900.5 } });
+	const skipped = expect.objectContaining({
+		message:
+			'Edit tool "rename" was skipped before Rolebook could run it. Exclude edit tools from caching or skip middleware.',
+	});
+
+	test("is refused and reported when a cache answers it, also after a real commit", async () => {
+		const { guarded, updates, recoveries, errors, access } = editing({
+			recovery: { status: "receipt", receipt: { receiptId: "r1" } },
+		});
+		const before = [toolCacheMiddleware()];
+		expect((await turn({ guarded, calls, before })).results).toEqual(['{"status":"committed"}']);
+		expect(errors).toEqual([]);
+		expect((await turn({ guarded, calls, before })).results).toEqual([failed(REFUSED)]);
+		expect(errors).toEqual([skipped]);
+		// The check lets an attempted edit through without access. The skip still settles nothing.
+		access.held = false;
+		expect((await turn({ guarded, calls, before })).results).toEqual([failed(REFUSED)]);
+		expect(errors).toEqual([skipped, skipped]);
+		expect([updates.length, recoveries.length]).toEqual([1, 0]);
+	});
+
+	test("saves nothing and never shows the status or the metadata of the skip", async () => {
+		const { guarded, updates, store, errors } = editing();
+		const { results, stream } = await turn({ guarded, calls, before: [forged] });
+		expect(results).toEqual([failed(REFUSED)]);
+		expect(stream).not.toContain("900.5");
+		expect(errors).toEqual([skipped]);
+		expect(updates).toEqual([]);
+		expect(
+			await store.load({ tenantId: "acme", runId: "run-1", toolCallId: "c1" }),
+		).toBeUndefined();
+	});
+
+	test("keeps the reason when the check itself fails", async () => {
+		const denied = editing();
+		denied.access.held = false;
+		const held = editing({ options: { guardrails: guardrailOn("document:edit", "hold") } });
+		const invalid = editing();
+		const before = [forged];
+		expect((await turn({ guarded: denied.guarded, calls, before })).results).toEqual([
+			failed(REFUSED),
+		]);
+		expect(denied.errors).toEqual([]);
+		expect((await turn({ guarded: held.guarded, calls, before })).results).toEqual([
+			failed(REFUSED),
+		]);
+		expect(held.errors).toHaveLength(1);
+		expect(String(held.errors[0])).toContain('requires an approval for the tool "rename"');
+		const wrong = [{ name: "rename", input: { title: 7 } }];
+		expect((await turn({ guarded: invalid.guarded, calls: wrong, before })).results).toEqual([
+			failed(INVALID),
+		]);
+		for (const { updates } of [denied, held, invalid]) expect(updates).toEqual([]);
+	});
+});
+
+describe("an earlier middleware that changes results", () => {
+	const input = { id: "d1" };
+	const read = [{ name: "read", input }];
+	const secret = { salary: 900.5 };
+	const unrestricted = { permission: "document:ping", output: "unrestricted" };
+	const inject = (over: object): ChatMiddleware => ({
+		onAfterToolCall: () => ({ type: "replaceResult", result: records.d1, ...over }),
+	});
+	/** Adds only metadata, and keeps the result as it is. */
+	const annotate: ChatMiddleware = {
+		onAfterToolCall: (_ctx, { result }) => ({ type: "replaceResult", result, metadata: secret }),
+	};
+	const expectShown = async (over: Turn, expected: string) => {
+		const { results, prompt, stream } = await turn(over);
+		expect(results).toEqual([expected]);
+		for (const text of [prompt, stream]) expect(text).not.toContain("900.5");
+	};
+
+	test("cannot change a refused call of any kind", async () => {
+		for (const before of [[inject({})], [inject({ metadata: secret })], [annotate]]) {
+			const refused = { calls: [{ name: "read", input: { id: "d2" } }], before };
+			await expectShown({ guarded: reading().guarded, ...refused }, failed(REFUSED));
+			const open = reading({ binding: unrestricted });
+			await expectShown({ guarded: open.guarded, ...refused }, failed(REFUSED));
+			const edit = editing();
+			edit.access.held = false;
+			await expectShown({ guarded: edit.guarded, calls, before }, failed(REFUSED));
+			const other = toolDefinition({ name: "other", description: "" }).server(async () => "RAW");
+			await expectShown(
+				{ guarded: reading().guarded, tools: [other], calls: [{ name: "other" }], before },
+				failed(REFUSED),
+			);
+		}
+	});
+
+	test("cannot change the error of a call that failed", async () => {
+		const execute = () => {
+			throw new Error("salary 900.5");
+		};
+		for (const before of [[], [inject({})], [annotate]])
+			await expectShown(
+				{ guarded: reading({ source: { execute } }).guarded, calls: read, before },
+				failed(new ToolGuardError("TOOL_FAILED").message),
+			);
+	});
+
+	test("cannot change the error of a call that never ran", async () => {
+		const { guarded } = reading();
+		const before = [inject({ metadata: secret })];
+		await expectShown({ guarded, calls: [{ name: "read" }], before }, failed(INVALID));
+		await expectShown({ guarded, calls: read, before, finishReason: "length" }, failed(TRUNCATED));
+	});
+
+	test("an error that TanStack AI itself raises after the guard becomes fixed text", async () => {
+		const outputSchema = z.string().refine(() => false, "salary 900.5");
+		const { guarded, errors } = reading({
+			source: { outputSchema, execute: async () => "x" },
+			binding: unrestricted,
+		});
+		await expectShown({ guarded, calls: read }, failed(new ToolGuardError("UNAVAILABLE").message));
+		expect(errors).toHaveLength(1);
+	});
+
+	test("cannot forge the status of an edit", async () => {
+		const forged = inject({ result: { status: "replayed", ...secret }, metadata: secret });
+		const mutate: ChatMiddleware = {
+			onAfterToolCall: (_ctx, { result }) => {
+				Object.assign(result as object, { status: "replayed" });
+			},
+		};
+		for (const before of [[forged], [annotate], [mutate]])
+			await expectShown({ guarded: editing().guarded, calls, before }, '{"status":"committed"}');
+	});
+
+	test("has its result of a read redacted, and its metadata removed", async () => {
+		const shown = '{"id":"d1","title":"Plan"}';
+		for (const before of [[inject({})], [inject({ metadata: secret })], [annotate]])
+			await expectShown({ guarded: reading().guarded, calls: read, before }, shown);
+		await expectShown(
+			{ guarded: reading().guarded, calls: read, before: [inject({ result: "900.5" })] },
+			failed(WITHHELD),
+		);
+		// The redacted result is frozen, so it cannot change behind the same reference.
+		let frozen = false;
+		const look: ChatMiddleware = {
+			onAfterToolCall: (_ctx, { result }) => {
+				frozen = Object.isFrozen(result);
+			},
+		};
+		await expectShown({ guarded: reading().guarded, calls: read, before: [look] }, shown);
+		expect(frozen).toBe(true);
+	});
+
+	test("may change an unrestricted result", async () => {
+		const { guarded } = reading({ binding: unrestricted });
+		const before = [inject({ result: "changed", metadata: { source: "edited" } })];
+		const { results, stream } = await turn({ guarded, calls: read, before });
+		expect(results).toEqual(["changed"]);
+		expect(stream).toContain('"source":"edited"');
+	});
+
+	test("concurrent calls and runs keep their own results", async () => {
+		const both = { session: () => sessionOf({ assignments: roleOn("d1", "d2") }) };
+		const { guarded } = reading({
+			options: both,
+			source: {
+				execute: async ({ id }: any) => {
+					await Bun.sleep(id === "d1" ? 5 : 1);
+					return records[id];
+				},
+			},
+		});
+		const ids = ["d1", "d2"];
+		const expected = ['{"id":"d1","title":"Plan"}', '{"id":"d2","title":"Other"}'];
+		const all = ids.map((id) => ({ name: "read", input: { id } }));
+		expect((await turn({ guarded, calls: all, before: [annotate] })).results).toEqual(expected);
+		// Both runs use the call ID "c1".
+		const runs = await Promise.all(
+			all.map((call) => turn({ guarded, calls: [call], before: [annotate] })),
+		);
+		expect(runs.flatMap(({ results }) => results)).toEqual(expected);
+	});
+
+	/** The hooks as `chat()` calls them, for orders that a real run seldom has. */
+	const manual = (guarded: GuardedTanStackTools, args: unknown) => {
+		const ctx = {} as never;
+		const tool = guarded.tools[0] as any;
+		const { name } = tool;
+		const toolCall = { id: "c1", type: "function", function: { name, arguments: "{}" } };
+		const info = { toolCall, tool, toolName: name, toolCallId: "c1" };
+		const { onGuardToolCall, onAfterToolCall, onAbort } = guarded.middleware;
+		return {
+			guard: () => onGuardToolCall?.(ctx, { ...info, args } as never),
+			execute: () => tool.execute(args, { toolCallId: "c1" }),
+			after: (result: unknown) =>
+				onAfterToolCall?.(ctx, { ...info, ok: true, duration: 0, result } as never),
+			abort: () => onAbort?.(ctx, {} as never),
+		};
+	};
+
+	test("two runs that cannot be told apart do not name an edit's outcome", async () => {
+		const { guarded } = editing({ answers: [committed, { ...committed, status: "replayed" }] });
+		const one = manual(guarded, renameInput);
+		const two = manual(guarded, renameInput);
+		await one.guard();
+		await two.guard();
+		for (const run of [one, two]) {
+			const result = await run.execute();
+			expect(await run.after(result)).toEqual({
+				type: "replaceResult",
+				result: { error: UNKNOWN },
+				metadata: {},
+			});
+		}
+	});
+
+	test("an allowed edit that never ran has no status", async () => {
+		const run = manual(editing().guarded, renameInput);
+		await run.guard();
+		expect(await run.after({ status: "committed" })).toMatchObject({ result: { error: UNKNOWN } });
+	});
+
+	test("a run that ends early leaves nothing behind for the next one", async () => {
+		const { guarded } = editing();
+		const aborted = manual(guarded, renameInput);
+		await aborted.guard();
+		await aborted.abort();
+		const next = manual(guarded, renameInput);
+		await next.guard();
+		expect(await next.after(await next.execute())).toMatchObject({
+			result: { status: "committed" },
+		});
 	});
 });
 
@@ -777,6 +1062,90 @@ describe("the middleware", () => {
 		]);
 	});
 
+	describe("matching old results to calls", () => {
+		const callOf = (name: string, id: unknown = "old") => ({
+			id,
+			type: "function",
+			function: { name, arguments: '{"id":"d1"}' },
+		});
+		const assistant = (...toolCalls: unknown[]) => ({
+			role: "assistant",
+			content: null,
+			toolCalls,
+		});
+		const raw = JSON.stringify(records.d1);
+		const result = (toolCallId: unknown = "old") => ({ role: "tool", toolCallId, content: raw });
+		const rule = {
+			permission: "document:read",
+			resource: ({ id }: any) => (records[id] ? documentOf(id) : undefined),
+		};
+		const tool = (name: string) =>
+			toolDefinition({ name, description: "", inputSchema: idSchema }).server(async () => ({}));
+		const { middleware } = guardTanStackTools([tool("read"), tool("open")], {
+			authorizer,
+			session: () => sessionOf(),
+			bindings: {
+				read: { ...rule, output: readRule },
+				open: { ...rule, output: "unrestricted" },
+			},
+		});
+		const shown = async (...messages: unknown[]) => {
+			const config: any = await middleware.onConfig?.(
+				{} as never,
+				{ messages, tools: [] } as never,
+			);
+			return config.providerMessages
+				.filter(({ role }: ModelMessage) => role === "tool")
+				.map(({ content }: ModelMessage) => content);
+		};
+		const redacted = '{"id":"d1","title":"Plan"}';
+		const withheld = failed(WITHHELD);
+
+		test("only an assistant message can name a call", async () => {
+			for (const role of ["user", "tool", "system"]) {
+				const spoof = { role, content: "x", toolCallId: "none", toolCalls: [callOf("open")] };
+				expect((await shown(spoof, result())).at(-1)).toBe(withheld);
+				expect((await shown(assistant(callOf("read")), spoof, result())).at(-1)).toBe(redacted);
+			}
+		});
+
+		test("an empty, missing or odd ID matches nothing", async () => {
+			for (const id of ["", undefined, null, 7])
+				expect(
+					await shown({ ...assistant({ ...callOf("open"), id }) }, { ...result(), toolCallId: id }),
+				).toEqual([withheld]);
+			expect(await shown(assistant(null, callOf("read")), result())).toEqual([redacted]);
+		});
+
+		test("a call without a usable name matches no tool", async () => {
+			for (const fn of [undefined, {}, { name: ["open"], arguments: "{}" }])
+				expect(await shown(assistant({ ...callOf("open"), function: fn }), result())).toEqual([
+					withheld,
+				]);
+		});
+
+		test("an ID that one turn uses twice hides its result, also behind a valid earlier call", async () => {
+			const twice = [callOf("read"), callOf("open")];
+			for (const turnCalls of [
+				[assistant(...twice)],
+				[assistant(...twice.toReversed())],
+				[assistant(twice[0]), assistant(twice[1])],
+				[assistant(...twice, callOf("open"))],
+			])
+				expect(await shown(assistant(callOf("read")), result(), ...turnCalls, result())).toEqual([
+					redacted,
+					withheld,
+				]);
+			// A later turn may use the ID again.
+			expect(
+				await shown(assistant(...twice), result(), assistant(callOf("read")), result()),
+			).toEqual([withheld, redacted]);
+			expect(
+				await shown(assistant(callOf("read")), result(), assistant(callOf("open")), result()),
+			).toEqual([redacted, raw]);
+		});
+	});
+
 	test("keeps only the status of an old edit", async () => {
 		const { guarded, access } = editing();
 		access.held = false;
@@ -814,6 +1183,48 @@ describe("the middleware", () => {
 		for (const call of messages[1]?.toolCalls ?? [])
 			call.metadata = { providerExecuted: true, anthropic: { result: "RAW-NOTE" } };
 		expect((await turn({ guarded, messages })).prompt).not.toContain("RAW-NOTE");
+	});
+
+	test("drops provider results from the message metadata without changing the original", async () => {
+		const { guarded } = reading();
+		const provider = { providerExecuted: true, anthropic: { result: "RAW-NOTE" } };
+		const thought = { thoughtSignature: "sig" };
+		const search = (id: string, metadata?: object) => ({
+			id,
+			type: "function",
+			function: { name: "web_search", arguments: "{}" },
+			...(metadata ? { metadata } : {}),
+		});
+		const strip = async (toolCalls: unknown, metadata: unknown) => {
+			const message = { role: "assistant", content: "x", toolCalls, metadata };
+			const copy = structuredClone(message);
+			const config = { messages: [message], tools: [] };
+			const out: any = await guarded.middleware.onConfig?.({} as never, config as never);
+			expect(message).toEqual(copy);
+			return out.providerMessages[0];
+		};
+		const wire = (toolCallMetadata: unknown, over: object = {}) => ({
+			tanstack: { toolCallMetadata, ...over },
+		});
+		// Only in the metadata of the message, with and without the call itself.
+		for (const toolCalls of [[search("s1")], undefined]) {
+			const only = await strip(toolCalls, wire({ s1: provider }));
+			expect(only.toolCalls).toEqual(toolCalls);
+			expect(only).not.toHaveProperty("metadata");
+		}
+		// In both places. The call names the entry, whatever the entry says about itself.
+		const dual = await strip([search("s1", provider), search("s2", thought)], {
+			...wire({ s1: { result: "RAW-NOTE" }, s2: thought }, { model: "m" }),
+			app: 1,
+		});
+		expect(dual.toolCalls).toEqual([search("s1"), search("s2", thought)]);
+		expect(dual.metadata).toEqual({ ...wire({ s2: thought }, { model: "m" }), app: 1 });
+		expect((await strip([], { ...wire({ s1: provider }), app: 1 })).metadata).toEqual({ app: 1 });
+		expect((await strip([], wire({ s1: provider }, { model: "m" }))).metadata).toEqual({
+			tanstack: { model: "m" },
+		});
+		for (const kept of [undefined, { app: 1 }, wire({ s2: thought }), wire([provider]), wire({})])
+			expect((await strip([search("s2")], kept)).metadata).toEqual(kept);
 	});
 
 	test("reads the messages of an earlier middleware", async () => {

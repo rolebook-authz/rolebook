@@ -265,6 +265,8 @@ export function createEngine(
 		const judged = { bound, resource, grants, ...(update === undefined ? {} : { update }) };
 		if (guarded?.code !== "APPROVAL_REQUIRED")
 			return { ...judged, outcome: !guarded || guarded.allowed ? "allowed" : "REFUSED" };
+		// Without a queue no approval can exist, so asking the guardrails again could only lose the hold.
+		if (!approvals) return { ...judged, outcome: "APPROVAL_REQUIRED", held: guarded };
 		// One line only: a line break in the input could fake the lines that follow it.
 		const line = (binding.describe?.(input.copy()) ?? call.toolName).replace(
 			/[\r\n\v\f\u0085\u2028\u2029]+/g,
