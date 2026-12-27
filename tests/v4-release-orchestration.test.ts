@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import {
 	isGhRateLimit,
 	isTransientCommandError,
 	scan,
+	system,
 } from "../scripts/release/io";
 import {
 	approvalSummary,
@@ -30,7 +31,14 @@ import {
 	validatePaths,
 } from "../scripts/release/policy";
 import { main } from "../scripts/release/promote";
-import { digest, provenance, recoverRun, archiveMembers } from "../scripts/release/registry";
+import {
+	approvedRun,
+	archiveMembers,
+	digest,
+	identifyRun,
+	provenance,
+	recoverRun,
+} from "../scripts/release/registry";
 import { ready, reviewed } from "../scripts/release/repositories";
 
 const sha = "a".repeat(40);
@@ -407,6 +415,189 @@ test("only a pending run whose title is not rendered yet may be waited for", () 
 		expect(() => awaitingTitle({ ...pending, ...delta }, sha, "10")).toThrow(/Expected a success/);
 	// A lookup without a run ID never guesses from an unrendered title.
 	expect(() => recoverRun([pending], sha)).toThrow(/wait briefly and retry resume/);
+});
+
+describe("the 60 second wait for a run title", () => {
+	const second = 1000;
+	const original = { ...system };
+	const titled = { ...run, conclusion: null };
+	const untitled = { ...titled, display_title: "Publish npm packages" };
+	const resumeHint = `Workflow run 10 did not show its title within 60s. Wait briefly and run resume ${sha} 10.`;
+	const failure = (extra: object) => Object.assign(new Error("gh failed"), extra);
+	const timeout = () => failure({ code: "ETIMEDOUT", status: null, stderr: "" });
+	const badGateway = () => failure({ status: 1, stderr: "gh: Bad Gateway (HTTP 502)" });
+
+	let now = 0;
+	/** When each read of the run started, in seconds, and the timeout it was given. */
+	let reads: { at: number; timeout: number }[] = [];
+	/** Answers a read of the run; it may move the clock to make the read take time. */
+	let answer: (at: number) => object;
+	/** The length of every wait between two reads. */
+	let delays: number[] = [];
+	let log: ReturnType<typeof spyOn>;
+	beforeEach(() => {
+		now = 0;
+		reads = [];
+		delays = [];
+		log = spyOn(console, "log").mockImplementation(() => undefined);
+		system.now = () => now;
+		system.pause = (ms) => {
+			now += ms as number;
+		};
+		system.delay = (async (ms: number) => {
+			delays.push(ms);
+			now += ms;
+		}) as typeof system.delay;
+		system.execFileSync = ((_tool: string, args: string[], options: { timeout: number }) => {
+			if (args[1]?.endsWith("/artifacts")) return JSON.stringify({ artifacts: [] });
+			const at = now / second;
+			reads.push({ at, timeout: options.timeout });
+			return JSON.stringify(answer(at));
+		}) as typeof system.execFileSync;
+	});
+	afterEach(() => {
+		Object.assign(system, original);
+		log.mockRestore();
+	});
+
+	/** Makes the read at three seconds slow, so that the reads after it start `seconds` later. */
+	const shifted =
+		(seconds: number, next: (at: number) => object = () => untitled) =>
+		(at: number) => {
+			if (at === 3) now += seconds * second;
+			return at <= 3 ? untitled : next(at);
+		};
+	const approve = (options?: { allowInitialNotFound: boolean }) =>
+		approvedRun("unused-state", "unused-tmp", "10", sha, "unused", options);
+
+	for (const [name, wait] of [
+		["identifyRun", () => identifyRun("10", sha)],
+		["approvedRun", () => approve()],
+	] as const) {
+		test(`${name} does not read again after sleeping to the deadline`, async () => {
+			answer = shifted(2);
+			await expect(wait()).rejects.toThrow(resumeHint);
+			expect(now).toBe(60 * second);
+			// The last read may only take what is left of the wait.
+			expect(reads.at(-1)).toEqual({ at: 59, timeout: second });
+		});
+
+		for (const [kind, error] of [
+			["timeout", timeout],
+			["server error", badGateway],
+		] as const)
+			test(`${name} reports the title wait when a ${kind} outlasts it`, async () => {
+				const cause = error();
+				answer = shifted(1, (at) => {
+					if (at < 58) return untitled;
+					now = 61 * second;
+					throw cause;
+				});
+				const rejection = await wait().then(
+					() => undefined,
+					(thrown: Error) => thrown,
+				);
+				expect(rejection?.message).toBe(resumeHint);
+				let origin: unknown = rejection?.cause;
+				while (origin instanceof Error && origin.cause !== undefined) origin = origin.cause;
+				expect(origin).toBe(cause);
+				expect(reads.at(-1)).toEqual({ at: 58, timeout: 2 * second });
+			});
+
+		test(`${name} does not hide a permanent failure at the deadline`, async () => {
+			answer = shifted(1, (at) => {
+				if (at < 58) return untitled;
+				now = 61 * second;
+				throw failure({ status: 1, stderr: "gh: Bad credentials (HTTP 401)" });
+			});
+			await expect(wait()).rejects.toThrow(/Bad credentials/);
+		});
+
+		test(`${name} reports a server error that ends the reads before the deadline`, async () => {
+			const cause = badGateway();
+			answer = shifted(1, (at) => {
+				if (at < 58) return untitled;
+				throw cause;
+			});
+			const rejection = await wait().then(
+				() => undefined,
+				(thrown: Error) => thrown,
+			);
+			expect(rejection?.message).toContain("Bad Gateway (HTTP 502)");
+			expect(rejection?.message).not.toContain("did not show its title");
+			expect(rejection?.cause).toBe(cause);
+			// The retry at 59 seconds failed too, and the next one would start at the deadline.
+			expect(reads.at(-1)).toEqual({ at: 59, timeout: second });
+			expect(now).toBe(59 * second);
+		});
+
+		test(`${name} refuses a title that arrives after the deadline`, async () => {
+			answer = shifted(1, (at) => {
+				if (at < 58) return untitled;
+				now = Math.max(now, 60 * second);
+				return titled;
+			});
+			await expect(wait()).rejects.toThrow(resumeHint);
+			expect(reads.at(-1)?.at).toBe(58);
+		});
+	}
+
+	test("identifyRun accepts a title that arrives just in time", async () => {
+		answer = shifted(1, (at) => {
+			if (at < 58) return untitled;
+			now = 60 * second - 1;
+			return titled;
+		});
+		await identifyRun("10", sha);
+		expect(now).toBe(60 * second - 1);
+	});
+
+	test("a run first seen after 55 seconds gets its own 60 seconds, not restarted by placeholders", async () => {
+		const visible = (next: (at: number) => object) => (at: number) => {
+			if (at < 55) throw failure({ status: 1, stderr: "gh: Not Found (HTTP 404)" });
+			return next(at);
+		};
+		answer = visible(() => untitled);
+		await expect(approve({ allowInitialNotFound: true })).rejects.toThrow(resumeHint);
+		expect(now).toBe(115 * second);
+		expect(reads.at(-1)?.at).toBe(112);
+
+		now = 0;
+		answer = visible((at) => (at < 112 ? untitled : at < 120 ? titled : run));
+		// Past the title wait: the finished run is refused only for its missing archive.
+		await expect(approve({ allowInitialNotFound: true })).rejects.toThrow(
+			/Missing release archive/,
+		);
+		expect(now).toBe(127 * second);
+	});
+
+	test("a run with a verified title is polled for the full 90 minutes", async () => {
+		answer = (at) => (at < 6 ? untitled : titled);
+		await expect(approve()).rejects.toThrow(/Approval or publication still pending/);
+		expect(now).toBeGreaterThanOrEqual(90 * 60 * second);
+		// Reads after the verification are no longer limited by the title wait.
+		expect(reads.find(({ at }) => at === 51)?.timeout).toBe(25 * second);
+		expect(reads.filter(({ at }) => at > 60).length).toBeGreaterThan(300);
+	});
+
+	for (const [when, lost] of [
+		["within", 21],
+		["after", 66],
+	] as const)
+		test(`a verified title that turns into a placeholder ${when} the title wait is refused at once`, async () => {
+			let placeholders = 0;
+			answer = (at) => {
+				if (at >= 6 && at < lost) return titled;
+				// Ends the test instead of spinning if the run is read again.
+				if (at >= lost && ++placeholders > 1) throw new Error("The run was read again");
+				return untitled;
+			};
+			await expect(approve()).rejects.toThrow(/Expected a successful live npm workflow/);
+			expect(placeholders).toBe(1);
+			expect(reads.at(-1)?.at).toBe(lost);
+			expect(now).toBe(lost * second);
+			expect(delays).not.toContain(0);
+		});
 });
 
 test("reject ambiguous release archives and never prompt for approval after a digest failure", () => {
