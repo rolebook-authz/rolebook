@@ -20,7 +20,6 @@ import {
 	findFilesystems,
 	type Machine,
 	type Mode,
-	packagingCommands,
 	readReport,
 	runDriver,
 	runVerification,
@@ -427,22 +426,6 @@ describe("the driver's report", () => {
 });
 
 describe("SDK packaging", () => {
-	test("runs the commands of the SDK release and of the maintainer guide", () => {
-		const commands = packagingCommands({
-			environment: "/build",
-			assets: '"$RELEASE_OUTPUT"',
-			version: '"$RELEASE_VERSION"',
-			commit: '"$RELEASE_COMMIT"',
-		}).map(({ argv }) => argv.join(" "));
-		expect(commands.shift()).toBe("python -m venv /build");
-		const release = read(".github/workflows/sdk-release.yml");
-		const lines = release.split("\n").map((line) => line.trim().replace(/^run: /, ""));
-		for (const command of commands) expect(lines).toContain(command);
-		const guide = read("docs/MAINTAINING.md");
-		for (const command of ["build --no-isolation sdks/python", commands[3] ?? ""])
-			expect(guide).toContain(command);
-	});
-
 	test("takes one stable version that both manifests declare", () => {
 		const python = (version: string) => `[project]\nversion = "${version}"\n`;
 		const rust = (version: string) => `[package]\nversion = "${version}"\n`;

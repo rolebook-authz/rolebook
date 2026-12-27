@@ -179,6 +179,7 @@ they name have to exist, and the README must not pin a package version that the 
 ```bash
 bun test tests/v4-http-recipe.test.ts
 bun test tests/v4-release-plan.test.ts -t "repository README"
+bun test tests/v4-sdk-packaging.test.ts
 ```
 
 Pull requests and merge groups run a subset that `.github/ci/affected.mjs` selects from the changed
