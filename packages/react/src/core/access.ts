@@ -348,6 +348,13 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 	 * would store another credential's answer under that scope's key.
 	 */
 	let active: string | undefined;
+	/**
+	 * `active`, once a sweep has dropped every entry outside it. `load()` then lets no other scope
+	 * in, so retaining the same scope again has nothing to drop.
+	 */
+	let swept: string | undefined;
+	/** Identifies the latest sweep: a listener may `retain()` again while one is dropping. */
+	let sweepGeneration = 0;
 
 	function notify(key: string): void {
 		const set = listeners.get(key);
@@ -554,12 +561,20 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 			return store.load(scope, resource, { force: true });
 		},
 		retain(scope) {
-			const base = baseScopeKey(normalizeScope(scope));
+			const base = baseScopeKey(scope);
+			if (active === base && swept === base) return;
 			active = base;
+			// Unset until the loop finishes: a listener that throws leaves the rest to the next call.
+			swept = undefined;
+			sweepGeneration += 1;
+			const sweep = sweepGeneration;
 			for (const [key, entry] of entries) {
 				if (keyBelongsTo(key, base)) continue;
 				drop(key, entry);
+				// A listener retained a scope meanwhile; what is left may belong to that one.
+				if (sweepGeneration !== sweep) return;
 			}
+			if (active === base && sweepGeneration === sweep) swept = base;
 		},
 		clear() {
 			for (const [key, entry] of entries) drop(key, entry);

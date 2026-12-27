@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createSharingClient } from "@rolebook/client";
 import { createSharingHandler } from "@rolebook/server";
 import { createFixture, editor, owner, project } from "../../client/tests/fixture.js";
@@ -13,6 +13,7 @@ import type { SharingKitClient } from "../src/core/client.js";
 import { createMemoryIntentStore } from "../src/core/intent-store.js";
 import { createIntentRegistry } from "../src/core/intents.js";
 import { createSharingMutationRunner } from "../src/core/mutations.js";
+import * as scopes from "../src/core/scope.js";
 import { type SharingResource, type SharingScope, scopeKey } from "../src/core/scope.js";
 import { type Deferred, deferred, httpError, scope, scriptedClient } from "./helpers.js";
 
@@ -705,6 +706,141 @@ describe("a superseded load starts no further read", () => {
 		expect(await loading).toEqual({ status: "unavailable", code: "REVISION_MISMATCH" });
 		const attempt = ["details:project_1", "permissions:project_1"];
 		expect(calls).toEqual([...attempt, ...attempt]);
+	});
+});
+
+describe("retain sweeps the cache once per scope", () => {
+	const other = { ...scope, actor: "user:other" };
+	const resources = ["r1", "r2", "r3"].map((id) => ({ type: "project", id }));
+	const [r1] = resources as [SharingResource];
+
+	/** A store whose reads count, and are denied: an entry is `denied` until it is dropped. */
+	function counted() {
+		const client = scriptedClient();
+		const describeAccess = spyOn(client, "describeAccess");
+		const store = createSharingAccessStore({ client, actions });
+		const status = (at: SharingScope, resource: SharingResource) =>
+			store.get(scopeKey(at, resource)).status;
+		const fill = (at: SharingScope) =>
+			Promise.all(resources.map((resource) => store.load(at, resource)));
+		return { store, describeAccess, status, fill };
+	}
+
+	test("the same scope is swept once; a change of any part sweeps again", async () => {
+		const { store, status, fill } = counted();
+		// Entries from before the first retain, in this scope and in another.
+		await fill(scope);
+		await fill(other);
+		const compared = spyOn(scopes, "keyBelongsTo");
+		try {
+			store.retain(scope);
+			expect(compared).toHaveBeenCalledTimes(6);
+			for (const resource of resources) {
+				expect(status(scope, resource)).toBe("denied");
+				expect(status(other, resource)).toBe("loading");
+			}
+
+			compared.mockClear();
+			for (let index = 0; index < 1_000; index += 1) store.retain({ ...scope });
+			expect(compared).toHaveBeenCalledTimes(0);
+			for (let index = 0; index < 1_000; index += 1) {
+				store.retain({ ...scope });
+				await store.load(scope, r1);
+			}
+			// One comparison per load, its own guard; none from a sweep of the three entries.
+			expect(compared).toHaveBeenCalledTimes(1_000);
+
+			let previous: SharingScope = scope;
+			for (const change of [
+				{ tenant: "tenant_b" },
+				{ actor: "user:b" },
+				{ policy: "p2" },
+				{ context: "mfa" },
+			]) {
+				const changed = { ...previous, ...change };
+				await fill(previous);
+				compared.mockClear();
+				store.retain(changed);
+				expect(compared).toHaveBeenCalledTimes(3);
+				expect(status(previous, r1)).toBe("loading");
+				expect(await store.load(previous, r1)).toEqual({ status: "loading" });
+				previous = changed;
+			}
+		} finally {
+			compared.mockRestore();
+		}
+	});
+
+	test("a listener that throws leaves the rest to the next retain of the same scope", async () => {
+		const { store, status, fill } = counted();
+		await fill(other);
+		const unsubscribe = store.subscribe(scopeKey(other, r1), () => {
+			throw new Error("listener");
+		});
+		expect(() => store.retain(scope)).toThrow("listener");
+		expect(resources.map((resource) => status(other, resource))).toEqual([
+			"loading",
+			"denied",
+			"denied",
+		]);
+		unsubscribe();
+		store.retain(scope);
+		expect(resources.map((resource) => status(other, resource))).toEqual([
+			"loading",
+			"loading",
+			"loading",
+		]);
+	});
+
+	test("a listener that retains and loads another scope keeps what it loaded", async () => {
+		const { store, describeAccess, status, fill } = counted();
+		const old = { ...scope, actor: "user:old" };
+		await fill(old);
+		let loaded: Promise<unknown> | undefined;
+		const unsubscribe = store.subscribe(scopeKey(old, r1), () => {
+			unsubscribe();
+			store.retain(other);
+			loaded = store.load(other, r1);
+		});
+		store.retain(scope);
+		expect(await loaded).toEqual({ status: "denied" });
+		expect(status(other, r1)).toBe("denied");
+		expect(resources.map((resource) => status(old, resource))).toEqual([
+			"loading",
+			"loading",
+			"loading",
+		]);
+		// The scope retained last is the one that is read.
+		const reads = describeAccess.mock.calls.length;
+		expect(await store.load(scope, r1)).toEqual({ status: "loading" });
+		expect(describeAccess).toHaveBeenCalledTimes(reads);
+	});
+
+	test("a listener that retains another scope and then this one again leaves this one swept", async () => {
+		const { store, status, fill } = counted();
+		await fill(scope);
+		await fill(other);
+		const old = { ...scope, actor: "user:old" };
+		await fill(old);
+		const unsubscribe = store.subscribe(scopeKey(other, r1), () => {
+			unsubscribe();
+			store.retain(old);
+			store.retain(scope);
+			void store.load(scope, r1);
+		});
+		store.retain(scope);
+		expect((await store.load(scope, r1)).status).toBe("denied");
+		for (const resource of resources) {
+			expect(status(other, resource)).toBe("loading");
+			expect(status(old, resource)).toBe("loading");
+		}
+		const compared = spyOn(scopes, "keyBelongsTo");
+		try {
+			store.retain(scope);
+			expect(compared).toHaveBeenCalledTimes(0);
+		} finally {
+			compared.mockRestore();
+		}
 	});
 });
 
