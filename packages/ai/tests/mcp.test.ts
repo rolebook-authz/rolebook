@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import { createMCPClient } from "@ai-sdk/mcp";
 import { createApprovals, createGuardrails, createMemoryApprovalStore } from "@rolebook/guardrails";
 import {
@@ -6,12 +7,14 @@ import {
 	guardMcpHandlers,
 	guardTools,
 	mcpStructuredContent,
+	ToolGuardError,
 } from "../src/index.js";
 import { ask, sdks } from "./sdk.js";
 import {
 	authorizer,
 	documentOf,
 	documentRef,
+	lateReporters,
 	manager,
 	records,
 	scriptedRun,
@@ -232,6 +235,31 @@ describe("handlers of a standalone MCP server", () => {
 			isError: true,
 		});
 	});
+
+	for (const { name, reported, onInternalError } of lateReporters())
+		test(`${name} is called once, on its options, and does not reach the client`, async () => {
+			const receivers: unknown[] = [];
+			const noKey = new Error("RAW no key");
+			const options = {
+				...base,
+				bindings: { read },
+				callId: () => {
+					throw noKey;
+				},
+				onInternalError(this: unknown, error: unknown) {
+					receivers.push(this);
+					return onInternalError(error);
+				},
+			};
+			const handlers = guardMcpHandlers({ read: ({ id }) => raw(id) }, options);
+			expect(await handlers.read?.({ id: "d1" }, {})).toEqual({
+				content: [{ type: "text", text: new ToolGuardError("INVALID_CONTEXT").message }],
+				isError: true,
+			});
+			await setImmediate();
+			expect(reported).toEqual([noKey]);
+			expect(receivers).toEqual([options]);
+		});
 
 	test("a handler may be named __proto__", async () => {
 		const name = "__proto__";

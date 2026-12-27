@@ -2,7 +2,7 @@
 import { definePolicy, type RolebookPolicy } from "@rolebook/core";
 import {
 	type ClassifiedCustomRoles,
-	policyWithCustomRoles,
+	classifiedPolicy,
 	resourcesWithCustomRoles,
 } from "./custom-roles.js";
 import { defineSharing } from "./define.js";
@@ -124,7 +124,7 @@ export function buildClassifiedTenantRuntime(
 			throw new PolicyUnavailableError("TENANT_ROLES_INVALID");
 		derivedNames.add(role.derivedName);
 	}
-	const policy = policyWithCustomRoles(active.policy, version, classified.available);
+	const policy = classifiedPolicy(active.policy, version, classified);
 	return buildRuntime(
 		shared,
 		policy,

@@ -100,7 +100,7 @@ denial) and any evaluator exception is a Rolebook error, counted as
 `rolebook_error_legacy_allow` or `rolebook_error_legacy_deny` by the legacy outcome.
 
 Mismatches and errors are retained as samples, at most `maxSamples` (1 to 10,000), with stable
-per-run `sampleId`s (the 1-based sequence number of the `compare` call). A sample holds only fresh
+per-run `sampleId`s (1-based, in the order the comparisons finish, counting every bucket). A sample holds only fresh
 frozen `{ type, id }` copies of the subject and resource references, the permission (Core's decision
 permission when there is one), the bucket and the id; a reference or permission that is not valid
 under Core's grammar is `null`. Counts keep counting when retention is full, and `dropped` records
@@ -120,7 +120,7 @@ which must itself be a safe integer); malformed evidence blocks readiness. Its `
 | Blocker | Condition |
 | --- | --- |
 | `malformed_report` | the report is malformed (reported alone) |
-| `malformed_acknowledgment` | an acknowledgment is malformed |
+| `malformed_acknowledgment` | an acknowledgment is malformed, or the list has holes, extra keys or an impossible length |
 | `counter_saturated` | the comparison reached its counting limit and ignored later calls |
 | `nothing_compared` | `compared` is 0 |
 | `false_allow_unexplained` | a `false_allow` sample has no matching acknowledgment |
@@ -129,6 +129,29 @@ which must itself be a safe integer); malformed evidence blocks readiness. Its `
 | `<bucket>_disposition_missing` | `false_allow`, `false_deny`, `noncomparable`, `rolebook_error_legacy_allow` or `rolebook_error_legacy_deny` has a non-zero count and no non-empty disposition |
 
 `ready` is true only when `blockers` is empty.
+
+## Checking Casbin files
+
+`analyzeCasbin({ model, policy })` from `@rolebook/migrate/casbin` takes the text of a Casbin model and
+its policy CSV and reports whether they have the domain role shape the
+[Casbin guide](https://rolebook.dev/docs/migrating-from-casbin) covers. It reads both only as text: it
+runs no matcher, decides no request and plans no import. Any string is answered with a frozen,
+deterministic report, and anything but a string throws `TypeError`.
+
+```ts
+import { analyzeCasbin } from "@rolebook/migrate/casbin";
+
+const report = analyzeCasbin({ model: modelText, policy: policyText });
+if (report.status !== "recognized") console.log(report.findings); // [{ code, severity, source, line }]
+```
+
+The `status` is `recognized`, `review_required` or `refused`. The report also has the `profile`, a
+SHA-256 digest of each text, totals, at most 128 findings and `truncated`. A finding is a fixed code
+with a place, and never text from the files. `CASBIN_LIMITS` holds the bounds, and input past any of
+them is always refused. The digest of a text over its size limit covers only the whole characters within
+that limit, so it does not identify the file. **A report never authorizes a cutover**, whatever its status. The
+[migration page](https://rolebook.dev/docs/migrate#check-casbin-files) lists the exact profile and
+every finding code. The `rolebook migrate casbin` command runs the same check on files.
 
 ## Runtime
 
