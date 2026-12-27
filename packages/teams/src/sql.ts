@@ -7,6 +7,7 @@ import type {
 	QualifiedIdentifier,
 } from "@rolebook/sharing-postgres";
 import { quoteIdentifier } from "@rolebook/sharing-postgres";
+import { foundExactly } from "./exact-row.js";
 import {
 	encodeTeamSet,
 	MAX_TEAMS_PER_SUBJECT,
@@ -113,11 +114,6 @@ function compileTables(tables: SqlTeamTables): CompiledTables {
  */
 function teamIdText(compiled: CompiledTables): string {
 	return `team.${compiled.teamId}::text`;
-}
-
-/** Whether a lookup of one team found exactly `id`, checked again on the text the row reports. */
-function foundExactly(rows: readonly { readonly team_id?: unknown }[], id: string): boolean {
-	return rows.some((row) => row.team_id === id);
 }
 
 /** A column's exact text: `::text` keeps the column's collation, the binary `"C"` one replaces it. */
@@ -270,12 +266,15 @@ export function createSqlTeamDirectory(
 		readonly tenantId: string;
 		readonly team: { readonly type: string; readonly id: string };
 	}): Promise<boolean> {
-		if (input.team.type !== teamType) return false;
+		// Read once, before the await: the caller may change its input while the query runs.
+		const { tenantId, team } = input;
+		const { type, id: teamId } = team;
+		if (type !== teamType) return false;
 		const result = await executor.query<{ readonly team_id?: unknown }>(existsQuery, [
-			input.tenantId,
-			input.team.id,
+			tenantId,
+			teamId,
 		]);
-		return foundExactly(result.rows, input.team.id);
+		return foundExactly(result.rows, teamId);
 	}
 
 	async function membersOf(input: {

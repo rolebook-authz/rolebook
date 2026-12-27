@@ -164,13 +164,24 @@ var inspectionFailures = map[int]struct {
 }
 
 func (c *Client) call(ctx context.Context, op string, input any, out any) error {
+	return c.callWith(ctx, operations, op, input, out)
+}
+
+// callWith is call with an explicit operation table. An operation that is not listed, or whose
+// request or response schema does not exist, is refused before credentials are resolved or any
+// request is sent.
+func (c *Client) callWith(ctx context.Context, table map[string]operationSchemas, op string, input any, out any) error {
 	if ctx == nil {
 		return errors.New("rolebook: context is required")
 	}
 	if err := ctx.Err(); err != nil {
 		return &TransportError{err}
 	}
-	data, err := encodeRequest(op, input)
+	operation, ok := lookupOperation(table, op)
+	if !ok {
+		return ErrInvalidRequest
+	}
+	data, err := encodeRequest(operation.request, input)
 	if err != nil {
 		return err
 	}
@@ -264,9 +275,11 @@ func (c *Client) call(ctx context.Context, op string, input any, out any) error 
 		if attempt+1 < attempts && (status == 500 || status == 502 || status == 503 || status == 504) {
 			continue
 		}
+		// Every schema below is checked against this one tree.
+		value, parseErr := parseResponse(raw)
 		if status != 200 {
 			if op == "sharing.explain" {
-				if failure, ok := inspectionFailures[status]; ok && validateSchema(failure.schema, raw) == nil {
+				if failure, ok := inspectionFailures[status]; ok && parseErr == nil && matchResponse(failure.schema, value) == nil {
 					if explainOut, ok := out.(*ExplainResult); ok {
 						*explainOut = ExplainResult{OK: false, Code: failure.code}
 						return nil
@@ -281,7 +294,7 @@ func (c *Client) call(ctx context.Context, op string, input any, out any) error 
 					Reason  *string `json:"reason"`
 				} `json:"error"`
 			}
-			if validateSchema("Error", raw) != nil || json.Unmarshal(raw, &payload) != nil {
+			if parseErr != nil || matchResponse("Error", value) != nil || json.Unmarshal(raw, &payload) != nil {
 				return &HTTPError{Status: status, Code: "UNEXPECTED_RESPONSE"}
 			}
 			// A reason belongs to the two unavailabilities and only to them.
@@ -304,7 +317,10 @@ func (c *Client) call(ctx context.Context, op string, input any, out any) error 
 			}
 			return &HTTPError{status, payload.Error.Code, payload.Error.Message, payload.Error.Issues}
 		}
-		if err := validate(op, raw); err != nil {
+		if parseErr != nil {
+			return parseErr
+		}
+		if err := matchResponse(operation.response, value); err != nil {
 			return err
 		}
 		if err := json.Unmarshal(raw, out); err != nil {

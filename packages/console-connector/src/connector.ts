@@ -129,7 +129,8 @@ interface DedupEntry {
 	/** The connection this envelope's result goes to. */
 	target: WebSocket;
 	running: boolean;
-	completedAt?: number;
+	/** When its last run finished; unset while it runs. */
+	completedAt?: number | undefined;
 	/** A change's definitive result, without any invitation token. */
 	result?: ResultFrame | undefined;
 	/** A result with an invitation token that no open connection accepted yet. */
@@ -615,7 +616,11 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		}
 		const fresh = (cache: Map<string, DedupEntry>) => {
 			const entry = cache.get(frame.id);
-			if (entry?.completedAt !== undefined && !(at - entry.completedAt <= DEDUP_WINDOW_MS)) {
+			if (
+				entry?.completedAt !== undefined &&
+				!entry.running &&
+				!(at - entry.completedAt <= DEDUP_WINDOW_MS)
+			) {
 				forget(cache, frame.id);
 				return undefined;
 			}
@@ -680,27 +685,36 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 				return;
 			}
 		}
+		const created = !entry;
 		if (!entry) {
 			entry = { id: frame.id, hash, expires, target, running: false };
 			cache.set(frame.id, entry);
 		}
 		const current = entry;
+		const { target: previousTarget, completedAt: previousCompletedAt } = current;
 		current.running = true;
+		current.completedAt = undefined;
 		current.target = target;
 		const ack: Frame = { type: "command.ack", v: 1, envelopeId: frame.id };
-		if (auditFrame) {
-			let acked = false;
-			try {
-				acked = send(ack, target);
-			} catch {
-				acked = false;
+		let refused = false;
+		try {
+			// Only an audit read needs its ACK sent: any other command runs on a connection that ended.
+			refused = !send(ack, target) && auditFrame;
+		} catch {
+			refused = true;
+		}
+		if (refused) {
+			// Nothing ran. An entry left running would answer every redelivery `BUSY`; one of an
+			// earlier delivery stays as it was, so its ID still refuses other bytes.
+			if (cache.get(frame.id) !== current) return;
+			if (created) forget(cache, frame.id);
+			else {
+				current.running = false;
+				current.target = previousTarget;
+				current.completedAt = previousCompletedAt;
 			}
-			if (!acked) {
-				// Nothing ran. An entry left running would answer every redelivery `BUSY`.
-				if (cache.get(frame.id) === current) forget(cache, frame.id);
-				return;
-			}
-		} else send(ack, target);
+			return;
+		}
 		if (ordered) {
 			mutating++;
 			maxMutating = Math.max(maxMutating, mutating);
@@ -885,7 +899,7 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 		// Map order is insertion order, so the first completed entries are the oldest.
 		let excess = ordered ? 0 : cache.size - MAX_DEDUP_ENTRIES + 1;
 		for (const [id, entry] of cache) {
-			if (entry.completedAt === undefined) continue;
+			if (entry.running || entry.completedAt === undefined) continue;
 			if (excess > 0 || !(at - entry.completedAt <= DEDUP_WINDOW_MS)) {
 				forget(cache, id);
 				excess--;
