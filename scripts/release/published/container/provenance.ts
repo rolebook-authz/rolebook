@@ -181,7 +181,7 @@ function verifyTarget(
 	const subject = Array.isArray(statement.subject) ? statement.subject : [];
 	if (
 		subject.length !== 1 ||
-		subject[0]?.name !== `pkg:npm/${name.replace("@", "%40")}@${version}` ||
+		subject[0]?.name !== `pkg:npm/${name.replaceAll("@", "%40")}@${version}` ||
 		!same(subject[0]?.digest, { sha512: integrityToHex(integrity) })
 	)
 		throw new CheckError("PROVENANCE_SUBJECT_MISMATCH", name);

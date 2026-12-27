@@ -756,32 +756,34 @@ describe("isolation", () => {
 	});
 
 	test("ends a child and its descendants on timeout, excess output and abort", async () => {
-		const options = { env: { PATH: process.env.PATH ?? "" }, maxOutputBytes: 1024 };
-		const marker = join(directory(), "survivor");
-		const late = `(sleep 1; touch '${marker}') & sleep 20`;
+		const cwd = join(directory(), "child's working directory");
+		mkdirSync(cwd);
+		const options = { cwd, env: { PATH: process.env.PATH ?? "" }, maxOutputBytes: 1024 };
+		// Keep the directory out of the shell program, even when it contains quotes.
+		writeFileSync(join(cwd, "parent.sh"), "(sleep 1; touch survivor) & echo started; sleep 20\n");
 		const stop = new AbortController();
-		const aborted = runChild("sh", ["-c", "sleep 20"], {
+		const aborted = runChild("sleep", ["20"], {
 			...options,
 			timeoutMs: 20_000,
 			signal: stop.signal,
 		});
 		stop.abort(new Error("stopped"));
 		const [slow, loud] = await Promise.all([
-			runChild("sh", ["-c", late], { ...options, timeoutMs: 200 }),
-			runChild("sh", ["-c", "yes"], { ...options, timeoutMs: 20_000 }),
+			runChild("sh", ["./parent.sh"], { ...options, timeoutMs: 200 }),
+			runChild("yes", [], { ...options, timeoutMs: 20_000 }),
 			expect(aborted).rejects.toThrow("stopped"),
 		]);
-		expect(slow).toMatchObject({ timedOut: true, status: null });
+		expect(slow).toMatchObject({ timedOut: true, status: null, stdout: "started\n" });
 		expect(loud.truncated).toBe(true);
 		expect(loud.stdout.length).toBeLessThanOrEqual(1024);
 		await Bun.sleep(1200);
-		expect(existsSync(marker)).toBe(false);
+		expect(existsSync(join(cwd, "survivor"))).toBe(false);
 		await expect(
 			runChild("sh", [], { ...options, timeoutMs: 1000, signal: stop.signal }),
 		).rejects.toThrow("stopped");
-		await expect(
-			runChild(join(directory(), "absent"), [], { ...options, timeoutMs: 1000 }),
-		).rejects.toMatchObject({ code: "ENOENT" });
+		await expect(runChild("./absent", [], { ...options, timeoutMs: 1000 })).rejects.toMatchObject({
+			code: "ENOENT",
+		});
 	});
 });
 
@@ -1031,13 +1033,16 @@ describe("a published check run", () => {
 	});
 
 	test("the command prints its usage and a report on invalid usage", async () => {
-		const command = join(root, "scripts/release/verify-published.ts");
-		const result = await runChild(process.execPath, [command, "--only", "sdks"], {
-			cwd: root,
-			env: { PATH: process.env.PATH ?? "" },
-			timeoutMs: 20_000,
-			maxOutputBytes: 64 * 1024,
-		});
+		const result = await runChild(
+			process.execPath,
+			["scripts/release/verify-published.ts", "--only", "sdks"],
+			{
+				cwd: root,
+				env: { PATH: process.env.PATH ?? "" },
+				timeoutMs: 20_000,
+				maxOutputBytes: 64 * 1024,
+			},
+		);
 		expect(result.status).toBe(1);
 		expect(result.stderr).toBe("Usage: bun run verify:published -- --only npm\n");
 		expect(JSON.parse(result.stdout).failures).toEqual([
