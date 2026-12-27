@@ -501,13 +501,16 @@ procedure. Never mix manual dispatches with an active coordinated release.
 3. Dispatch `.github/workflows/npm-publish.yml` with `dry_run: false` and approve the `Release`
    environment gate. `.github/scripts/npm-publish.ts` verifies `sourceCommit`, `patchSha256`, every
    tarball SHA-256, and every packed manifest before publishing each `.tgz` in `artifacts`
-   dependency order with `--access public --provenance --ignore-scripts`.
+   dependency order with `--access public --provenance --ignore-scripts`. It also applies the
+   [checks for the AI packages](#ai-packages).
 4. Confirm each package’s `dist-tags.latest` matches its planned version. Verify the original
    tarball’s SHA-256 against `release-plan.json`, then compute its SHA-512 SRI and compare it with
    `npm view <name>@<version> dist.integrity`. If a version is still missing or its `latest` tag has not updated,
    the verifier repeats registry reads for pending packages only. It makes up to 11 checks with
    increasing delays capped at one minute (up to 7 minutes 15 seconds of scheduled waiting
-   per verification phase, before the CLI upload and after the batch). A visible version with a different integrity hash fails immediately. After a visibility
+   per verification phase: before each AI package and the CLI, and after the batch). All phases of one
+   run share a budget of 15 minutes, because the job stops after 30 minutes and also has to upload. A package that was verified
+   before one upload is not checked again until the final phase, which checks all of them. A visible version with a different integrity hash fails immediately. After a visibility
    timeout, rerun the failed job to verify the original artifacts. The job skips versions already
    published with matching integrity.
 5. Create an annotated tag on the reviewed commit only after those versions match. Tags are not
@@ -522,6 +525,24 @@ procedure. Never mix manual dispatches with an active coordinated release.
 
 `.github/workflows/release-prepare.yml` runs `release:prepare` alone on demand and uploads the
 patch, the plan, and the digests without publishing.
+
+#### AI packages
+
+`@rolebook/vercel-ai-sdk`, `@rolebook/tanstack-ai` and `@rolebook/mcp` need `@rolebook/ai`, which needs
+Core, Guardrails and Sharing. The publisher refuses to make one available before the packages it needs:
+
+- **Before the first upload, also in a dry run.** Each Rolebook package that an AI package requires must be
+  earlier in the same release, or already on npm with a `latest` version in the required range. A name that
+  has only a prerelease placeholder does not count. So the first release needs `@rolebook/ai` ahead of
+  the three others, and a later release can hold one of them alone.
+- **Before each AI upload.** The packages it needs from the same release must be visible on npm with the
+  prepared integrity and as `latest`, also when a resumed run skipped their upload.
+
+If the check fails before the first upload, nothing was published. If a run stops later, rerun the failed job.
+
+To take the packages back before publication, revert the source change, but keep its changesets.
+Empty the ones it added, and restore the text of the ones it edited. The changeset check refuses a deletion.
+After publication, ship a corrective release.
 
 ## Support, compatibility, and deprecation
 
