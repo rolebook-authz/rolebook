@@ -369,10 +369,10 @@ export function createSharingMutationRunner(
 	const inflight = new Set<string>();
 	/**
 	 * Orders what this runner holds, retires and supersedes. Incremented for every key added to
-	 * `commands`, for every key retired without a boundary (`retireKey`), and just before every store
-	 * call whose answer may add, retire or supersede one, so no two of these share a value. A value
-	 * taken just before a store call tells what happened here before that call from what happened while
-	 * it ran.
+	 * `commands`, for every key retired without a boundary (`retireKey`), just before every store call
+	 * whose answer may add, retire or supersede one, and when `release` has read its key as abandoned,
+	 * so no two of these share a value. A value taken just before a store call tells what happened here
+	 * before that call from what happened while it ran.
 	 */
 	let sequence = 0;
 	/** When a key of `commands` was seen, added and admitted, as `sequence` values. */
@@ -405,11 +405,13 @@ export function createSharingMutationRunner(
 	 */
 	const retiredKeys = new Map<string, number>();
 	/**
-	 * The last `MAX_RETIRED_KEYS` keys whose release started here, oldest first, each with the
-	 * `sequence` taken just before the release asked the store to delete it. `release` has by then read
-	 * the key as abandoned, so this is a boundary after an abandonment already confirmed in storage. An
-	 * `abandon` that started earlier but is answered later uses it to tell a submission that saw the
-	 * key before it was abandoned from one that saw it restored.
+	 * The last `MAX_RETIRED_KEYS` keys a release here asked the store to delete, oldest first, each
+	 * with the `sequence` taken when that release had read the key as abandoned, before it asked for
+	 * the acknowledgment. This is a boundary after an abandonment already confirmed in storage. It is
+	 * not taken after the acknowledgment: while that is pending, another release may delete the key and
+	 * a peer restore it, and a submission that saw it restored must stay later than the boundary. An
+	 * `abandon` that started before the boundary but is answered later uses it to tell a submission
+	 * that saw the key before it was abandoned from one that saw it restored.
 	 */
 	const releasedAt = new Map<string, number>();
 	/**
@@ -1163,9 +1165,9 @@ export function createSharingMutationRunner(
 				// resolver or a later explicit retry decision is still possible. Another key admitted here,
 				// or seen by a submission that started, since `beforeTransition` may belong to a
 				// replacement, so the command stays held for it. The abandoned key itself is dropped, unless
-				// a release of it started here since `beforeTransition`: a submission that started since
-				// that release and saw the key unresolved saw it restored, so it stays held. That is also so
-				// when this abandonment itself committed only after the restore: the answer does not tell.
+				// a release here read it as abandoned since `beforeTransition`: a submission that started
+				// after that read and saw the key unresolved saw it restored, so it stays held. That is also
+				// so when this abandonment itself committed only after the restore: the answer does not tell.
 				const releaseBoundary = releasedAt.get(record.idempotencyKey);
 				const keepOwnSince =
 					releaseBoundary !== undefined && releaseBoundary > beforeTransition
@@ -1184,6 +1186,8 @@ export function createSharingMutationRunner(
 				if (record.status !== "abandoned" || acknowledgeDuplicateRisk === undefined) {
 					return blocked("ACKNOWLEDGEMENT_REQUIRED", record);
 				}
+				// Before the acknowledgment, which may take long enough for the key to be restored.
+				const observedAbandonedAt = ++sequence;
 				const acknowledged = await contained(() =>
 					acknowledgeDuplicateRisk(
 						freeze({
@@ -1199,11 +1203,19 @@ export function createSharingMutationRunner(
 				}
 				const beforeTransition = ++sequence;
 				// Before the store is asked, so an older `abandon` answered during the release sees it.
-				mark(releasedAt, record.idempotencyKey, beforeTransition);
+				mark(releasedAt, record.idempotencyKey, observedAbandonedAt);
 				const result = await registry.transition(intentId, record.idempotencyKey, (current) =>
 					current.status === "abandoned" ? null : undefined,
 				);
-				if (!result.changed) return blocked("ACKNOWLEDGEMENT_REQUIRED", result.record ?? record);
+				if (!result.changed) {
+					if (result.record === undefined) {
+						// A peer deleted the record first. Nothing was released here, so the application's
+						// stored copy stays, but what this page saw before the transition is out of date.
+						markIntentSuperseded(intentId, beforeTransition);
+						retireKey(intentId, record.idempotencyKey, beforeTransition, beforeTransition);
+					}
+					return blocked("ACKNOWLEDGEMENT_REQUIRED", result.record ?? record);
+				}
 				// Only an abandoned record is deleted here, and a submission never holds a key it saw
 				// abandoned. One that started since `beforeTransition` and holds this key therefore saw it
 				// restored after the delete, by another tab whose request timed out: it stays held, also

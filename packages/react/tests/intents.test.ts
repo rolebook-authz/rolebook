@@ -1060,6 +1060,78 @@ describe("abandon applies only to the intent it was asked about", () => {
 		});
 	}
 
+	test("a release acknowledged only after the key was restored leaves the restored key held", async () => {
+		const acknowledgments: PromiseWithResolvers<boolean>[] = [];
+		const intent = await unresolvedIntent([ALREADY]);
+		const { client, original, registry } = intent;
+		const { intentId } = original;
+		const tab = intent.openTab({
+			acknowledgeDuplicateRisk() {
+				const acknowledgment = Promise.withResolvers<boolean>();
+				acknowledgments.push(acknowledgment);
+				return acknowledgment.promise;
+			},
+		});
+		const abandon = await intent.holdAnswer(() => tab.abandon(scope, project, intentId));
+		// Both releases read the key as abandoned before either is acknowledged.
+		const first = tab.release(scope, project, intentId);
+		const second = tab.release(scope, project, intentId);
+		while (acknowledgments.length < 2) await Bun.sleep(0);
+		acknowledgments[0]?.resolve(true);
+		expect(await Promise.race([first, second])).toMatchObject({ status: "released" });
+		// Another tab's request under the same key times out and restores it.
+		expect(await registry.preserve(original, original.updatedAt)).toMatchObject({
+			fence: "restored",
+		});
+		expect(await tab.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+		acknowledgments[1]?.resolve(true);
+		const outcomes = await Promise.all([first, second]);
+		expect(outcomes.filter(({ status }) => status === "released")).toHaveLength(1);
+		expect(outcomes.find(({ status }) => status !== "released")).toMatchObject({
+			status: "blocked",
+			reason: "ACKNOWLEDGEMENT_REQUIRED",
+		});
+		expect(await abandon.resume()).toMatchObject({ status: "abandoned" });
+		expect(await tab.retry(scope, project, intentId)).toMatchObject({
+			status: "applied",
+			code: "ALREADY_APPLIED",
+		});
+		expect(client.sent).toHaveLength(2);
+		expect(client.sent[1]).toMatchObject({ idempotencyKey: original.idempotencyKey });
+	});
+
+	for (const heldHere of [true, false]) {
+		const holder = heldHere ? "held here" : "only a peer held";
+
+		test(`a release that finds the record already deleted does not bring back a key ${holder}`, async () => {
+			const { entries, store } = retryStore();
+			const intent = await unresolvedIntent([], store);
+			const { client, original, registry, values } = intent;
+			const { intentId } = original;
+			const tab = heldHere ? intent.runner : intent.openTab();
+			const delayed = await intent.holdAnswer(() => tab.submit(scope, grant));
+			const second = await readmitFromPeer(registry, original);
+			const abandoned = await registry.transition(intentId, second.idempotencyKey, (current) => ({
+				...current,
+				status: "abandoned",
+			}));
+			expect(abandoned.changed).toBe(true);
+			// A peer deletes the abandoned replacement after the release has read it.
+			intent.raceNext({ before: () => values.clear() });
+			expect(await tab.release(scope, project, intentId)).toMatchObject({
+				status: "blocked",
+				reason: "ACKNOWLEDGEMENT_REQUIRED",
+			});
+			expect(await delayed.resume()).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+			// A blocked release leaves the stored copy; without it, only the page could hold a command.
+			expect(entries.has(intentId)).toBe(true);
+			entries.clear();
+			expect((await registry.begin({ scope, command: grant })).admitted).toBe(true);
+			await expectNothingHeld(tab, intentId);
+			expect(client.sent).toHaveLength(1);
+		});
+	}
+
 	for (const released of [false, true]) {
 		const when = released ? "with a release started since" : "without a release";
 
