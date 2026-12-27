@@ -2,8 +2,10 @@
 "@rolebook/sharing-postgres": patch
 ---
 
-`createPgExecutor`: a transaction now rolls back when a query parameter throws while it is read, for example a `Date` whose `getTime()` throws, even if the callback catches the error. Before, a callback that caught it and returned could still commit its earlier writes. The transaction rejects with the same value the query rejected with.
+`createPgExecutor`: a transaction now rolls back when a query parameter throws while it is read, for example a `Date` whose `getTime()` throws, even if the callback catches the error. Before, a callback that caught it and returned could still commit its earlier writes. If the callback returns normally with no unawaited queries, the transaction rejects with the first such error. An error the callback throws itself, or the error for an unawaited query, takes precedence.
 
-Strict listing and named queries: a page now discards its connection when its time budget cannot be read after the connection arrives. Before, that connection stayed checked out. A driver client whose `removeListener` throws no longer leaves a page unfinished, and no longer replaces the result or the error of a query or transaction.
+Strict listing and named queries: a query parameter that cannot be read now ends the page the same way, with a rollback and a discarded connection. A page also discards its connection when its time budget cannot be read after the connection arrives; before, that connection stayed checked out. If a page is aborted or its connection fails while the budget is read, no further query is sent.
+
+Releasing a connection: the executor now removes its `error` listener before it releases the client. If `removeListener` throws, the client is destroyed instead of reused, and the result or error of the query, transaction or page is kept. A `release` that throws no longer replaces the error of a failed query or transaction, including `PostgresCommitOutcomeUnknownError`.
 
 Skills unchanged: no skill describes how the executor handles a failed query parameter or releases its connections.

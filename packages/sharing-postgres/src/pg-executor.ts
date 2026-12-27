@@ -95,7 +95,10 @@ export function commitWasRejected(error: unknown): boolean {
 	}
 }
 
-/** Observe server/session failures which arrive while no query promise is pending. */
+/**
+ * Observe server/session failures which arrive while no query promise is pending. The returned
+ * function stops observing; `false` means the listener may still be attached.
+ */
 function observeClientErrors(client: PgPoolConnection, listener: (error: Error) => void) {
 	if (!client.on && !client.removeListener) return undefined;
 	if (typeof client.on !== "function" || typeof client.removeListener !== "function")
@@ -105,10 +108,38 @@ function observeClientErrors(client: PgPoolConnection, listener: (error: Error) 
 	return () => {
 		try {
 			remove.call(client, "error", listener);
+			return true;
 		} catch {
-			// Runs after release: it must not replace the outcome that is already decided.
+			// It must not replace the outcome that is already decided; the client is destroyed instead.
+			return false;
 		}
 	};
+}
+
+/**
+ * Stop observing a checked-out client, then release it. A client whose listener could not be
+ * removed is destroyed, never reused. A release that throws surfaces only when there is no primary
+ * error for it to mask. `booleanArg` releases a healthy client with `false`, not `undefined`.
+ */
+function finishClient(
+	client: { release(discard?: boolean): void },
+	discard: boolean,
+	stopObserving: (() => boolean) | undefined,
+	hasPrimaryError: boolean,
+	booleanArg: boolean,
+): void {
+	const detached = stopObserving ? stopObserving() : true;
+	const destroy = discard || !detached;
+	const arg = booleanArg ? destroy : destroy ? true : undefined;
+	if (!hasPrimaryError) {
+		client.release(arg);
+		return;
+	}
+	try {
+		client.release(arg);
+	} catch {
+		// The primary error is the one the caller must see.
+	}
 }
 
 /**
@@ -603,7 +634,8 @@ export function createPgExecutor(
 			const parameters = captureValues(values);
 			const client = await pool.connect();
 			let failed: { error: Error } | undefined;
-			let stopObserving: (() => void) | undefined;
+			let primaryFailed = false;
+			let stopObserving: (() => boolean) | undefined;
 			try {
 				stopObserving = observeClientErrors(client, (error) => {
 					failed ??= { error };
@@ -611,12 +643,11 @@ export function createPgExecutor(
 				const value = await client.query(sql, parameters);
 				if (failed) throw failed.error;
 				return result<TRow>(value);
+			} catch (error) {
+				primaryFailed = true;
+				throw error;
 			} finally {
-				try {
-					client.release(failed ? true : undefined);
-				} finally {
-					stopObserving?.();
-				}
+				finishClient(client, failed !== undefined, stopObserving, primaryFailed, false);
 			}
 		},
 		async transaction<T>(
@@ -650,6 +681,7 @@ export function createPgExecutor(
 		let started = false;
 		let discard = false;
 		let committing = false;
+		let primaryFailed = false;
 		let failed: { error: unknown } | undefined;
 		const inFlight = new Set<Promise<unknown>>();
 		const assertHealthy = () => {
@@ -672,7 +704,7 @@ export function createPgExecutor(
 			check();
 			return answer;
 		};
-		let stopObserving: (() => void) | undefined;
+		let stopObserving: (() => boolean) | undefined;
 		const tx = asSerializablePostgresTransaction(
 			Object.freeze({
 				query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
@@ -757,6 +789,7 @@ export function createPgExecutor(
 			}
 			return value;
 		} catch (error) {
+			primaryFailed = true;
 			active = false;
 			// A callback may have thrown or returned while a query was outstanding.
 			// Never race a driver's pending query with ROLLBACK or pool release.
@@ -779,11 +812,7 @@ export function createPgExecutor(
 			throw error;
 		} finally {
 			active = false;
-			try {
-				client.release(discard);
-			} finally {
-				stopObserving?.();
-			}
+			finishClient(client, discard, stopObserving, primaryFailed, true);
 		}
 	}
 	// Membership verification has a separate owner. No general transaction or page lease is
@@ -801,7 +830,8 @@ export function createPgExecutor(
 		let started = false;
 		let committing = false;
 		let discard = false;
-		let stop: (() => void) | undefined;
+		let primaryFailed = false;
+		let stop: (() => boolean) | undefined;
 		let failed: { error: unknown } | undefined;
 		let scopedFailure: { error: unknown } | undefined;
 		const poison = (error: unknown) => {
@@ -914,6 +944,7 @@ export function createPgExecutor(
 			if (completion.command !== "COMMIT") unsupported();
 			return value;
 		} catch (error) {
+			primaryFailed = true;
 			active = false;
 			await Promise.allSettled(inFlight);
 			if (committing && !commitWasRejected(error)) {
@@ -946,11 +977,7 @@ export function createPgExecutor(
 		} finally {
 			active = false;
 			boundOwners.delete(tx);
-			try {
-				checkout.release(discard);
-			} finally {
-				stop?.();
-			}
+			finishClient(checkout, discard, stop, primaryFailed, true);
 		}
 	}
 	boundOpeners.set(executor, runBound);
@@ -1004,7 +1031,7 @@ function openReadPageLease(
 	tenantSql?: () => string,
 ): PgReadPageLease {
 	let client: PgPoolConnection | undefined;
-	let stopObserving: (() => void) | undefined;
+	let stopObserving: (() => boolean) | undefined;
 	let phase: "new" | "acquiring" | "open" | "done" = "new";
 	let began = false;
 	let aborted = false;
@@ -1021,16 +1048,14 @@ function openReadPageLease(
 		phase = "done";
 		const connection = client;
 		client = undefined;
+		const detached = stopObserving ? stopObserving() : true;
+		stopObserving = undefined;
 		try {
-			connection?.release(discard ? true : undefined);
+			connection?.release(discard || !detached ? true : undefined);
 		} catch {
 			// A release that throws still ends this lease's ownership of the connection.
 		} finally {
-			try {
-				stopObserving?.();
-			} finally {
-				resolveSettled();
-			}
+			resolveSettled();
 		}
 	};
 	/** Roll back (when a transaction began) and discard, once nothing is outstanding. */
@@ -1049,25 +1074,36 @@ function openReadPageLease(
 			finish(true);
 		})();
 	};
+	const assertRunnable = () => {
+		if (phase !== "open" || aborted || cleaning) throw new ReadPageEndedError();
+		if (failed) throw failed.error;
+	};
 	const run = async (
 		sql: string,
-		values: readonly unknown[],
+		values: readonly SqlValue[],
 		bounded: boolean,
 		opensTransaction = false,
 	): Promise<{ rows: Record<string, unknown>[]; rowCount: number | null; command?: string }> => {
-		if (phase !== "open" || aborted || cleaning) throw new ReadPageEndedError();
-		if (failed) throw failed.error;
+		assertRunnable();
 		if (outstanding) throw new TypeError("Read page statements must be sequential");
 		const connection = client as PgPoolConnection;
 		const statement = (async () => {
+			// Become `outstanding` first. Reading a parameter or the budget runs outside code, which can
+			// throw, abort the lease or raise a driver error: that is sticky, cleanup waits for this
+			// statement, and nothing more is sent.
+			await Promise.resolve();
+			assertRunnable();
+			const parameters = captureValues(values);
+			assertRunnable();
 			if (bounded) {
 				const remaining = Math.floor(budget.remainingMs());
+				assertRunnable();
 				// Zero would disable the timeout; an expired page sends nothing.
 				if (!(remaining >= 1)) throw new ReadPageEndedError();
 				await connection.query(READ_PAGE_BOUNDS_SQL, [`${remaining}ms`]);
-				if (aborted) throw new ReadPageEndedError();
+				assertRunnable();
 			}
-			return connection.query(sql, values as unknown[]);
+			return connection.query(sql, parameters);
 		})();
 		outstanding = statement;
 		try {
@@ -1087,7 +1123,7 @@ function openReadPageLease(
 	const transaction = asSerializablePostgresTransaction(
 		Object.freeze({
 			async query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
-				const value = await run(sql, captureValues(values), true);
+				const value = await run(sql, values, true);
 				return { rows: value.rows as TRow[], rowCount: value.rowCount ?? 0 } as SqlResult<TRow>;
 			},
 			async transaction(): Promise<never> {
