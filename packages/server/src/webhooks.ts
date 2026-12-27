@@ -245,23 +245,30 @@ const STORE_ERROR_CODES: ReadonlySet<string> = new Set([
 	"source-conflict",
 ]);
 
+/** Never throws: what a store throws is its own, and reading it can throw too. */
 function stageError(stage: WebhookStage, error: unknown): WebhookStageError {
-	const candidate = error as {
-		readonly name?: unknown;
-		readonly code?: unknown;
-		readonly message?: unknown;
-	};
-	if (
-		error instanceof Error &&
-		candidate.name === "AccessChangeDeliveryError" &&
-		typeof candidate.code === "string" &&
-		STORE_ERROR_CODES.has(candidate.code)
-	)
-		return Object.freeze({
-			stage,
-			code: candidate.code as AccessChangeDeliveryErrorCode,
-			message: error.message,
-		});
+	try {
+		if (error instanceof Error) {
+			const candidate = error as {
+				readonly name?: unknown;
+				readonly code?: unknown;
+				readonly message?: unknown;
+			};
+			// Each property is read once, so the value checked is the value reported.
+			const name = candidate.name;
+			const code = candidate.code;
+			const message = candidate.message;
+			if (
+				name === "AccessChangeDeliveryError" &&
+				typeof code === "string" &&
+				STORE_ERROR_CODES.has(code) &&
+				typeof message === "string"
+			)
+				return Object.freeze({ stage, code: code as AccessChangeDeliveryErrorCode, message });
+		}
+	} catch {
+		// An error that cannot be read is unexpected.
+	}
 	return Object.freeze({ stage, code: "unexpected" as const });
 }
 
@@ -537,13 +544,24 @@ export function createWebhookDelivery(options: WebhookDeliveryOptions): WebhookD
 					errors.push(stageError("drain", error));
 				}
 				let outcomes: readonly OutboxDeliveryOutcome[] = Object.freeze([]);
-				claimFailure.error = undefined;
 				try {
 					outcomes = (await worker.runOnce(input.signal ? { signal: input.signal } : {})).outcomes;
 				} catch (error) {
 					errors.push(stageError("delivery", claimFailure.error ?? error));
+				} finally {
+					// Classified, or not needed: the raw error is not kept between passes.
+					claimFailure.error = undefined;
 				}
-				const deadLettered = port.takeDeadLettered?.() ?? [];
+				// Read even after a failed worker: a claim can dead-letter entries and then throw. This
+				// is a diagnostic, so a store that fails here loses the IDs and nothing else.
+				let deadLettered: readonly string[] = [];
+				try {
+					deadLettered = Object.freeze([...(port.takeDeadLettered?.() ?? [])]);
+				} catch (error) {
+					// The worker's own failure is the one to report: one error per stage.
+					if (!errors.some((entry) => entry.stage === "delivery"))
+						errors.push(stageError("delivery", error));
+				}
 				let pruned = 0;
 				try {
 					pruned = await store.pruneDelivered({
@@ -561,7 +579,7 @@ export function createWebhookDelivery(options: WebhookDeliveryOptions): WebhookD
 						enqueued,
 						outcomes,
 						pruned,
-						...(deadLettered.length > 0 ? { deadLettered: Object.freeze([...deadLettered]) } : {}),
+						...(deadLettered.length > 0 ? { deadLettered } : {}),
 						...(errors.length > 0
 							? {
 									failed: Object.freeze(errors.map((entry) => entry.stage)),

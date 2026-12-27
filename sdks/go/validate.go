@@ -26,31 +26,45 @@ var schemas = func() map[string]any {
 	return s
 }()
 
-var requestSchemas = map[string]string{
-	"sharing.delegated.check":          "DelegatedCheckRequest",
-	"sharing.delegated.issueRoot":      "DelegatedIssueRootRequest",
-	"sharing.delegated.issueChild":     "DelegatedIssueChildRequest",
-	"sharing.delegated.narrow":         "DelegatedNarrowRequest",
-	"sharing.delegated.revoke":         "DelegatedRevokeRequest",
-	"sharing.delegated.listGrants":     "DelegatedListGrantsRequest",
-	"sharing.delegated.resolveOutcome": "DelegatedResolveOutcomeRequest",
+// operationSchemas names the request schema and the HTTP 200 response schema of one operation.
+type operationSchemas struct{ request, response string }
 
-	"sharing.authorize":             "AuthorizeRequest",
-	"sharing.permissions":           "ResourceRequest",
-	"sharing.describeAccess":        "ResourceRequest",
-	"sharing.describeAccessDetails": "ResourceRequest",
-	"sharing.listAccessible":        "ListAccessibleRequest",
-	"sharing.auditHistory":          "AuditHistoryRequest",
-	"sharing.execute":               "ExecuteRequest",
-	"sharing.executeIfUnchanged":    "ExecuteIfUnchangedRequest",
-	"sharing.explain":               "ExplainRequest",
+// operations is the only list of Sharing operations this client can call. It is never written
+// after initialization and holds schema names only, never request, response or tenant state.
+var operations = map[string]operationSchemas{
+	"sharing.delegated.check":          {"DelegatedCheckRequest", "DelegatedCheckResult"},
+	"sharing.delegated.issueRoot":      {"DelegatedIssueRootRequest", "GrantWriteResult"},
+	"sharing.delegated.issueChild":     {"DelegatedIssueChildRequest", "GrantWriteResult"},
+	"sharing.delegated.narrow":         {"DelegatedNarrowRequest", "GrantWriteResult"},
+	"sharing.delegated.revoke":         {"DelegatedRevokeRequest", "GrantWriteResult"},
+	"sharing.delegated.listGrants":     {"DelegatedListGrantsRequest", "GrantListResult"},
+	"sharing.delegated.resolveOutcome": {"DelegatedResolveOutcomeRequest", "AttemptResult"},
+
+	"sharing.authorize":             {"AuthorizeRequest", "AuthorizeResult"},
+	"sharing.permissions":           {"ResourceRequest", "PermissionsResult"},
+	"sharing.describeAccess":        {"ResourceRequest", "DescribeAccessResult"},
+	"sharing.describeAccessDetails": {"ResourceRequest", "DescribeAccessDetailsResult"},
+	"sharing.listAccessible":        {"ListAccessibleRequest", "ListAccessibleResult"},
+	"sharing.auditHistory":          {"AuditHistoryRequest", "AuditHistoryResult"},
+	"sharing.execute":               {"ExecuteRequest", "ExecuteResult"},
+	"sharing.executeIfUnchanged":    {"ExecuteIfUnchangedRequest", "ExecuteResult"},
+	"sharing.explain":               {"ExplainRequest", "ExplainResult"},
+}
+
+// lookupOperation returns the operation's schemas only when the operation is listed and both of
+// its schemas exist.
+func lookupOperation(table map[string]operationSchemas, op string) (operationSchemas, bool) {
+	entry, listed := table[op]
+	_, request := schemas[entry.request]
+	_, response := schemas[entry.response]
+	return entry, listed && request && response
 }
 
 const maxValidationDepth = 256
 
-// encodeRequest serializes input after checking it against the same request contract as the
+// encodeRequest serializes input after checking it against the named schema, the same request contract as the
 // Python and Rust SDKs. Invalid UTF-8 is rejected before encoding/json can replace it with U+FFFD.
-func encodeRequest(op string, input any) ([]byte, error) {
+func encodeRequest(schema string, input any) ([]byte, error) {
 	if !validUTF8(reflect.ValueOf(input)) {
 		return nil, ErrInvalidRequest
 	}
@@ -59,7 +73,7 @@ func encodeRequest(op string, input any) ([]byte, error) {
 		return nil, err
 	}
 	var value any
-	if hasLoneSurrogateEscape(data) || json.Unmarshal(data, &value) != nil || !matches(schemas[requestSchemas[op]], value) {
+	if hasLoneSurrogateEscape(data) || json.Unmarshal(data, &value) != nil || !matches(schemas[schema], value) {
 		return nil, ErrInvalidRequest
 	}
 	return data, nil
@@ -103,41 +117,27 @@ func validUTF8(v reflect.Value) bool {
 // upper-case T, no fraction or one to three fractional digits, and Z or a +hh:mm/-hh:mm offset.
 var wireDate = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$`)
 
-func validate(op string, raw []byte) error {
-	name := map[string]string{
-		"sharing.delegated.check":          "DelegatedCheckResult",
-		"sharing.delegated.issueRoot":      "GrantWriteResult",
-		"sharing.delegated.issueChild":     "GrantWriteResult",
-		"sharing.delegated.narrow":         "GrantWriteResult",
-		"sharing.delegated.revoke":         "GrantWriteResult",
-		"sharing.delegated.listGrants":     "GrantListResult",
-		"sharing.delegated.resolveOutcome": "AttemptResult",
-
-		"sharing.authorize":             "AuthorizeResult",
-		"sharing.permissions":           "PermissionsResult",
-		"sharing.describeAccess":        "DescribeAccessResult",
-		"sharing.describeAccessDetails": "DescribeAccessDetailsResult",
-		"sharing.listAccessible":        "ListAccessibleResult",
-		"sharing.auditHistory":          "AuditHistoryResult",
-		"sharing.execute":               "ExecuteResult",
-		"sharing.executeIfUnchanged":    "ExecuteResult",
-		"sharing.explain":               "ExplainResult",
-	}[op]
-	return validateSchema(name, raw)
-}
-
-func validateSchema(name string, raw []byte) error {
+// parseResponse decodes one JSON value into the map[string]any, []any, float64, string, bool or
+// nil tree encoding/json would build. It refuses what encoding/json accepts by rewriting or by
+// letting the last duplicate win: invalid UTF-8, lone surrogate escapes and duplicate keys. It
+// also refuses excessive nesting and trailing data.
+func parseResponse(raw []byte) (any, error) {
+	if !utf8.Valid(raw) || hasLoneSurrogateEscape(raw) {
+		return nil, &ProtocolError{"invalid JSON, duplicate keys, or excessive nesting"}
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
-	if !utf8.Valid(raw) || hasLoneSurrogateEscape(raw) || !uniqueValue(decoder, 1) {
-		return &ProtocolError{"invalid JSON, duplicate keys, or excessive nesting"}
+	value, ok := strictValue(decoder, 1)
+	if !ok {
+		return nil, &ProtocolError{"invalid JSON, duplicate keys, or excessive nesting"}
 	}
 	if _, err := decoder.Token(); err != io.EOF {
-		return &ProtocolError{"trailing JSON data"}
+		return nil, &ProtocolError{"trailing JSON data"}
 	}
-	var value any
-	if json.Unmarshal(raw, &value) != nil {
-		return &ProtocolError{"not valid JSON"}
-	}
+	return value, nil
+}
+
+// matchResponse checks a tree from parseResponse against the named schema.
+func matchResponse(name string, value any) error {
 	if !matches(schemas[name], value) {
 		return &ProtocolError{"response does not match " + name}
 	}
@@ -213,49 +213,59 @@ func hasLoneSurrogateEscape(raw []byte) bool {
 	return false
 }
 
-// Reject duplicate keys before decoding into Go values: JSON's last-key-wins behavior must not
-// turn a contradictory authorization response into an allow. Arrays and objects may nest at most
-// 64 levels, the top-level value counting as one, the limit of @rolebook/http's parseStrictJson.
-func uniqueValue(decoder *json.Decoder, depth int) bool {
+// strictValue rejects duplicate keys while it builds the tree: JSON's last-key-wins behavior must
+// not turn a contradictory authorization response into an allow. Arrays and objects may nest at
+// most 64 levels, the top-level value counting as one, the limit of @rolebook/http's
+// parseStrictJson.
+func strictValue(decoder *json.Decoder, depth int) (any, bool) {
 	token, err := decoder.Token()
 	if err != nil {
-		return false
+		return nil, false
 	}
 	delimiter, container := token.(json.Delim)
 	if !container {
-		return true
+		return token, true
 	}
 	if depth > 64 {
-		return false
+		return nil, false
 	}
 	switch delimiter {
 	case '{':
-		keys := make(map[string]bool)
+		object := map[string]any{}
 		for decoder.More() {
 			token, err := decoder.Token()
 			if err != nil {
-				return false
+				return nil, false
 			}
 			key, ok := token.(string)
-			if !ok || keys[key] {
-				return false
+			if !ok {
+				return nil, false
 			}
-			keys[key] = true
-			if !uniqueValue(decoder, depth+1) {
-				return false
+			// Test presence, not the value: an earlier null is stored as nil.
+			if _, exists := object[key]; exists {
+				return nil, false
 			}
+			value, ok := strictValue(decoder, depth+1)
+			if !ok {
+				return nil, false
+			}
+			object[key] = value
 		}
+		end, err := decoder.Token()
+		return object, err == nil && end == json.Delim('}')
 	case '[':
+		array := []any{}
 		for decoder.More() {
-			if !uniqueValue(decoder, depth+1) {
-				return false
+			value, ok := strictValue(decoder, depth+1)
+			if !ok {
+				return nil, false
 			}
+			array = append(array, value)
 		}
-	default:
-		return false
+		end, err := decoder.Token()
+		return array, err == nil && end == json.Delim(']')
 	}
-	end, err := decoder.Token()
-	return err == nil && ((delimiter == '{' && end == json.Delim('}')) || (delimiter == '[' && end == json.Delim(']')))
+	return nil, false
 }
 func matches(rawSchema, value any) bool {
 	return matchesDepth(rawSchema, value, 0)

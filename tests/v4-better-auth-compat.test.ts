@@ -680,6 +680,88 @@ describe("installed tarball verification", () => {
 		).rejects.toThrow(/missing index.js/);
 	});
 
+	/** Publishes `files` as a release, installs `installed`, and returns the check of that install. */
+	function published(files: Record<string, string>, installed: Record<string, string>) {
+		const directory = tempDir("rolebook-ba-tree-");
+		for (const [path, content] of Object.entries(files))
+			write(join(directory, "source", "package", path), content);
+		const root = join(directory, "installed");
+		for (const [path, content] of Object.entries(installed)) write(join(root, path), content);
+		const archive = join(directory, "published.tgz");
+		const packed = spawnSync("tar", ["-czf", archive, "-C", join(directory, "source"), "package"], {
+			env: { ...process.env, COPYFILE_DISABLE: "1" },
+		});
+		expect(packed.status).toBe(0);
+		const bytes = new Uint8Array(readFileSync(archive));
+		const serve = (async () => new Response(bytes)) as unknown as typeof fetch;
+		return () =>
+			verifyInstalledTarball(
+				root,
+				{ ...resolution, integrity: sha512Integrity(bytes) },
+				scratch(),
+				serve,
+			);
+	}
+	const differences = async (check: () => Promise<void>) =>
+		(await rejection(check())).message.split("differs from its published tarball: ")[1];
+
+	test("lists missing, extra and changed files in that order, each sorted by path", async () => {
+		const files = { "a.js": "a", "dir/b.js": "bb", "m.js": "m", "y.js": "y", "z.js": "z" };
+		await published(files, files)();
+		// The first and last published files are missing; a changed file keeps its size.
+		expect(
+			await differences(
+				published(files, { "0.js": "", "dir/b.js": "bB", "m.js": "m", "y.js": "y", "zz.js": "" }),
+			),
+		).toBe("missing a.js, missing z.js, extra 0.js, extra zz.js, changed dir/b.js");
+		// The first and last published files are changed.
+		expect(await differences(published(files, { ...files, "a.js": "A", "z.js": "z\n" }))).toBe(
+			"changed a.js, changed z.js",
+		);
+	});
+
+	test("names only the first five differences, missing files before extra and changed ones", async () => {
+		const files = { "a.js": "a", "b.js": "b", "c.js": "c", "d.js": "d", "e.js": "e" };
+		expect(
+			await differences(
+				published(files, { "0.js": "", "1.js": "", "a.js": "A", "b.js": "B", "c.js": "C" }),
+			),
+		).toBe("missing d.js, missing e.js, extra 0.js, extra 1.js, changed a.js");
+		expect(await differences(published(files, { "0.js": "" }))).toBe(
+			"missing a.js, missing b.js, missing c.js, missing d.js, missing e.js",
+		);
+	});
+
+	test("looks each file up without scanning the file lists", async () => {
+		const count = 400;
+		const files = Object.fromEntries(
+			Array.from({ length: count }, (_, index) => [`f${index}.js`, String(index)]),
+		);
+		const check = published(files, files);
+		const { includes } = Array.prototype;
+		const { has } = Set.prototype;
+		let scans = 0;
+		let lookups = 0;
+		// Only collections as large as the file lists count, not those of the runtime itself.
+		Array.prototype.includes = function (...args) {
+			if (this.length >= count) scans++;
+			return includes.apply(this, args);
+		};
+		Set.prototype.has = function (value) {
+			if (this.size >= count) lookups++;
+			return has.call(this, value);
+		};
+		try {
+			await check();
+		} finally {
+			Array.prototype.includes = includes;
+			Set.prototype.has = has;
+		}
+		expect(scans).toBe(0);
+		// One lookup per file for each of the missing, extra and changed lists.
+		expect(lookups).toBe(3 * count);
+	});
+
 	test("refuses an installed entry that is a symlink, even to identical content", async () => {
 		const linked = install();
 		const copy = join(dirname(linked), "index-copy.js");

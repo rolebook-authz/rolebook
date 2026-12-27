@@ -71,7 +71,11 @@ async function admission(dialect: "sqlite" | "postgres", options: Options = {}) 
 const refused = (reason: string) => ({ status: "refused" as const, reason }) as AdmissionResult;
 
 for (const dialect of ["sqlite", "postgres"] as const) {
-	const run = test.skipIf(dialect === "postgres" && !SETUP_CAPS.createdb);
+	// Each PostgreSQL case clones, arms and drops its own database before it can finish.
+	const run = (label: string, body: () => Promise<void>) =>
+		dialect === "postgres"
+			? test.skipIf(!SETUP_CAPS.createdb)(label, body, 30_000)
+			: test(label, body);
 	for (const single of [true, false])
 		for (const account of [false, true]) {
 			const label = `${dialect} ${single ? "single" : "membership-table"}${account ? " +account" : ""}`;

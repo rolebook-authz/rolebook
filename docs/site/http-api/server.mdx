@@ -97,6 +97,10 @@ errors to 400, maps a listing that could not read a consistent page to 503, and 
 Other unexpected failures are reported to `onInternalError` (default `console.error`; its own failures are
 swallowed) and answered with 500. A `TOO_MANY_ASSIGNMENTS` listing error is reported too.
 
+A body sent without `Content-Length` is counted while it is read. Once it passes the limit, the handler
+cancels the stream and answers 413 without waiting for the cancellation, whose failure is neither reported
+nor sent to the caller.
+
 The 503 is an expected outcome and not a fault. When `listAccessible()` rejects with the sharing module's
 `AccessListingUnavailableError` and one of its eight known reasons, the response body is an error object with
 the code `ACCESS_LISTING_UNAVAILABLE`, the fixed message `Access listing unavailable`, and that reason.
