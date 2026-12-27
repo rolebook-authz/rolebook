@@ -195,7 +195,13 @@ export async function describeWithFallback(
 	client: SharingKitClient,
 	resource: SharingResource,
 ): Promise<KitDescriptionResult> {
-	return describeNegotiated(client, resource, new Set());
+	// Nothing supersedes a one-shot read, so it always has an answer.
+	return describeNegotiated(
+		client,
+		resource,
+		new Set(),
+		() => true,
+	) as Promise<KitDescriptionResult>;
 }
 
 /**
@@ -209,16 +215,21 @@ export async function describeWithFallback(
  * one call. The store owns one set per store (the module holds no state), so a server
  * upgraded mid-session is picked up by a new store, as a page reload creates; the older
  * read keeps answering until then.
+ *
+ * Resolves to `undefined`, starting no further read, once `stillCurrent` says the load it answers
+ * was superseded. What a read proved about the server is remembered even then.
  */
 async function describeNegotiated(
 	client: SharingKitClient,
 	resource: SharingResource,
 	unknown: Set<string>,
-): Promise<KitDescriptionResult> {
+	stillCurrent: () => boolean,
+): Promise<KitDescriptionResult | undefined> {
 	for (const method of ["describeAccessDetails", "describeInheritedAccess"] as const) {
 		if (unknown.has(method)) continue;
 		const read = client[method];
 		if (typeof read !== "function") continue;
+		if (!stillCurrent()) return undefined;
 		try {
 			const result = await read.call(client, { resource });
 			if (!result.ok) return result;
@@ -231,8 +242,10 @@ async function describeNegotiated(
 		} catch (error) {
 			if (!isUnknownDescriptionOperation(error)) throw error;
 			if (errorCode(error) === "UNKNOWN_OPERATION") unknown.add(method);
+			if (!stillCurrent()) return undefined;
 		}
 	}
+	if (!stillCurrent()) return undefined;
 	const result = await client.describeAccess({ resource });
 	if (!result.ok) return result;
 	return Object.freeze({
@@ -434,18 +447,25 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 		});
 	}
 
-	async function read(resource: SharingResource): Promise<SharingAccessState> {
+	/** One load's answer, or `undefined` when it was superseded and stopped before it had one. */
+	async function read(
+		resource: SharingResource,
+		stillCurrent: () => boolean,
+	): Promise<SharingAccessState | undefined> {
 		for (let attempt = 1; ; attempt += 1) {
-			let described: KitDescriptionResult;
+			// Also reached before a revision retry.
+			if (!stillCurrent()) return undefined;
+			let described: KitDescriptionResult | undefined;
 			let permitted: WireResourcePermissionsResult;
 			try {
 				[described, permitted] = await Promise.all([
-					describeNegotiated(client, resource, unknownDescriptionReads),
+					describeNegotiated(client, resource, unknownDescriptionReads, stillCurrent),
 					client.permissions({ resource }),
 				]);
 			} catch (error) {
 				return Object.freeze({ status: "unavailable", code: errorCode(error) });
 			}
+			if (described === undefined || !stillCurrent()) return undefined;
 			if (described.ok !== true) return DENIED;
 			const access = described.direct;
 			if (access.resource.type !== resource.type || access.resource.id !== resource.id) {
@@ -470,9 +490,10 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 
 	function start(key: string, entry: Entry, resource: SharingResource) {
 		const generation = entry.generation;
-		const run = read(resource).then((state) => {
-			// A newer read, a retain() of another scope, or a newer entry owns this key now.
-			if (entries.get(key) !== entry || entry.generation !== generation) return entry.state;
+		// False once a newer read, a retain() of another scope, or a newer entry owns this key.
+		const stillCurrent = () => entries.get(key) === entry && entry.generation === generation;
+		const run = read(resource, stillCurrent).then((state) => {
+			if (!stillCurrent() || state === undefined) return entry.state;
 			delete entry.inflight;
 			set(entry, state);
 			if (state.status === "fresh") armFreshness(key, entry);

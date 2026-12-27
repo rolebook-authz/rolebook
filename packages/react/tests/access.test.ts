@@ -7,13 +7,14 @@ import {
 	describeWithFallback,
 	hintsFrom,
 	isUnknownDescriptionOperation,
+	type SharingAccessStore,
 } from "../src/core/access.js";
 import type { SharingKitClient } from "../src/core/client.js";
 import { createMemoryIntentStore } from "../src/core/intent-store.js";
 import { createIntentRegistry } from "../src/core/intents.js";
 import { createSharingMutationRunner } from "../src/core/mutations.js";
-import { scopeKey } from "../src/core/scope.js";
-import { deferred, httpError, scope } from "./helpers.js";
+import { type SharingResource, type SharingScope, scopeKey } from "../src/core/scope.js";
+import { type Deferred, deferred, httpError, scope, scriptedClient } from "./helpers.js";
 
 const actions = {
 	members: "manage_members",
@@ -554,6 +555,156 @@ describe("cache states", () => {
 		store.retain(otherPolicy);
 		expect(store.get(scopeKey(scope, project)).status).toBe("loading");
 		expect(store.get(scopeKey(otherPolicy, project)).status).toBe("fresh");
+	});
+});
+
+describe("a superseded load starts no further read", () => {
+	const later = { type: "project", id: "project_2" };
+	const other = { ...scope, actor: "user:other" };
+	const key = scopeKey(scope, project);
+	const details = (resource: SharingResource, sharingRevision = "1") =>
+		({
+			ok: true,
+			code: "DESCRIBED",
+			access: { direct: { resource, sharingRevision, members: [] }, inherited: [] },
+		}) as never;
+
+	/** Every read is logged as `operation:resource`; details reads of `project` wait for a gate. */
+	function gated() {
+		const calls: string[] = [];
+		const gates: Deferred<never>[] = [];
+		const client: SharingKitClient = {
+			...scriptedClient(),
+			describeAccessDetails: ({ resource }) => {
+				calls.push(`details:${resource.id}`);
+				if (resource.id !== project.id) return Promise.resolve(details(resource));
+				const gate = deferred<never>();
+				gates.push(gate);
+				return gate.promise;
+			},
+			describeInheritedAccess: async ({ resource }) => {
+				calls.push(`inherited:${resource.id}`);
+				return details(resource);
+			},
+			describeAccess: async ({ resource }) => {
+				calls.push(`describe:${resource.id}`);
+				return { ok: false, code: "NOT_FOUND_OR_DENIED" };
+			},
+			permissions: async ({ resource }) => {
+				calls.push(`permissions:${resource.id}`);
+				return {
+					ok: true,
+					code: "EVALUATED",
+					permissions: { resource, sharingRevision: "1", allowed: {}, decisions: {} },
+				};
+			},
+		};
+		return { client, calls, gates };
+	}
+
+	/** Supersede the load of `project` in `scope`; returns the scope a later load may use. */
+	const supersede: Record<string, (store: SharingAccessStore) => SharingScope> = {
+		"retain of another scope": (store) => {
+			store.retain(other);
+			return other;
+		},
+		clear: (store) => {
+			store.clear();
+			return scope;
+		},
+		"a forced load": (store) => {
+			void store.load(scope, project, { force: true });
+			return scope;
+		},
+	};
+
+	/** Load, supersede, answer the superseded read with `answer`, then load `later`. */
+	async function run(
+		replace: (store: SharingAccessStore) => SharingScope,
+		answer: (gate: Deferred<never>) => void,
+	) {
+		const { client, calls, gates } = gated();
+		const store = createSharingAccessStore({ client, actions });
+		let notified = 0;
+		store.subscribe(key, () => {
+			notified += 1;
+		});
+		const first = store.load(scope, project);
+		const scopeNow = replace(store);
+		const before = { calls: calls.length, notified };
+		answer(gates[0] as Deferred<never>);
+		expect(await first).toEqual({ status: "loading" });
+		expect(calls.slice(before.calls)).toEqual([]);
+		expect(notified).toBe(before.notified);
+		expect((await store.load(scopeNow, later)).status).toBe("fresh");
+		return calls.slice(before.calls);
+	}
+
+	for (const [how, replace] of Object.entries(supersede)) {
+		test(`${how}: a typed UNKNOWN_OPERATION stops there, and is remembered`, async () => {
+			expect(
+				await run(replace, (gate) => gate.reject(httpError(404, "UNKNOWN_OPERATION"))),
+			).toEqual(["inherited:project_2", "permissions:project_2"]);
+		});
+
+		test(`${how}: an ambiguous empty 404 stops there, and is not remembered`, async () => {
+			expect(
+				await run(replace, (gate) => gate.reject(httpError(404, "UNEXPECTED_RESPONSE"))),
+			).toEqual(["details:project_2", "permissions:project_2"]);
+		});
+
+		test(`${how}: a revision mismatch is not retried`, async () => {
+			expect(await run(replace, (gate) => gate.resolve(details(project, "9")))).toEqual([
+				"details:project_2",
+				"permissions:project_2",
+			]);
+		});
+	}
+
+	test("superseded during the second preferred read: the original read is not started", async () => {
+		const { client, calls, gates } = gated();
+		const inherited = deferred<never>();
+		client.describeInheritedAccess = ({ resource }) => {
+			calls.push(`inherited:${resource.id}`);
+			return inherited.promise;
+		};
+		const store = createSharingAccessStore({ client, actions });
+		const first = store.load(scope, project);
+		gates[0]?.reject(httpError(404, "UNKNOWN_OPERATION"));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const started = ["details:project_1", "permissions:project_1", "inherited:project_1"];
+		expect(calls).toEqual(started);
+		store.clear();
+		inherited.reject(httpError(404, "UNKNOWN_OPERATION"));
+		await first;
+		expect(calls).toEqual(started);
+	});
+
+	test("superseded by a listener before its first read: nothing is read", async () => {
+		const { client, calls, gates } = gated();
+		const store = createSharingAccessStore({ client, actions });
+		const loaded = store.load(scope, project);
+		gates[0]?.resolve(details(project));
+		await loaded;
+		const before = calls.length;
+		const unsubscribe = store.subscribe(key, () => {
+			unsubscribe();
+			store.retain(other);
+		});
+		expect(await store.invalidate(scope, project)).toEqual({ status: "loading" });
+		expect(calls).toHaveLength(before);
+	});
+
+	test("a load that is still current retries a revision mismatch, then fails closed", async () => {
+		const { client, calls, gates } = gated();
+		const store = createSharingAccessStore({ client, actions });
+		const loading = store.load(scope, project);
+		gates[0]?.resolve(details(project, "9"));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		gates[1]?.resolve(details(project, "9"));
+		expect(await loading).toEqual({ status: "unavailable", code: "REVISION_MISMATCH" });
+		const attempt = ["details:project_1", "permissions:project_1"];
+		expect(calls).toEqual([...attempt, ...attempt]);
 	});
 });
 
