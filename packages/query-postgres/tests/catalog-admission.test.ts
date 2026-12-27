@@ -1,10 +1,222 @@
-import { expect } from "bun:test";
-import { admit } from "../src/admission.js";
+import { expect, test } from "bun:test";
+import { admit, prove } from "../src/admission.js";
 import { decodeCatalog, fetchCatalog, preamble } from "../src/catalog.js";
 import { fixedRowCertificate } from "../src/certificate.js";
 import { qualified } from "../src/sql.js";
 import { col, documents, simple, tickets } from "./fixtures.js";
 import { inspect, postgres, registry } from "./postgres.js";
+
+type Evidence = [kind: string, value: unknown[]];
+const domains = [200, 201] as const;
+
+// Wire evidence for one table, or for a partitioned table and its leaves, with
+// 20 columns each. Leaves store the same columns under different attnums.
+function synthetic(relations: number) {
+	const evidence: Evidence[] = [
+		["type", [20, "pg_catalog", "int8", "b", 0, -1, 0, true]],
+		["type", [23, "pg_catalog", "int4", "b", 0, -1, 0, true]],
+		["type", [25, "pg_catalog", "text", "b", 0, -1, 100, true]],
+		["type", [domains[0], "app", "outer", "d", domains[1], -1, 0, true]],
+		["type", [domains[1], "app", "inner", "d", 23, -1, 0, true]],
+		["coll", [100, true]],
+	];
+	for (let r = 0; r < relations; r++) {
+		const id = 1000 + r,
+			index = 5000 + r,
+			leaf = r > 0,
+			kind = relations > 1 && !leaf ? "p" : "r";
+		evidence.push([
+			"relation",
+			[
+				id,
+				"app",
+				leaf ? `leaf_${r}` : "documents",
+				kind,
+				"p",
+				leaf,
+				false,
+				false,
+				leaf ? null : false,
+			],
+		]);
+		if (leaf) evidence.push(["link", [id, 1000, false]], ["link", [index, 5000, false]]);
+		const num = (column: number) => (leaf ? 20 - column : column + 1);
+		for (let c = 0; c < 20; c++) {
+			const name = c === 0 ? "tenant" : c === 1 ? "doc" : c === 2 ? "constructor" : `c${c}`;
+			const type = c === 0 ? 25 : c === 1 ? 20 : c === 3 ? domains[0] : 23;
+			evidence.push([
+				"attr",
+				[id, num(c), name, type, -1, c < 2, c === 0 ? 100 : 0, "", `"${name}"`, true],
+			]);
+		}
+		const keys = [num(0), num(1)];
+		evidence.push(["constraint", [8000 + r, id, "p", keys, index, true, null, false, true, null]]);
+		for (const [position, op, coll] of [
+			[0, "text_ops", 100],
+			[1, "int8_ops", 0],
+		] as const)
+			evidence.push([
+				"slot",
+				[
+					index,
+					id,
+					"btree",
+					2,
+					keys,
+					true,
+					true,
+					true,
+					true,
+					true,
+					true,
+					position,
+					"pg_catalog",
+					op,
+					coll,
+					300 + position,
+				],
+			]);
+	}
+	return evidence;
+}
+const encode = (evidence: Evidence[]) =>
+	evidence.map(([kind, value]) => [
+		"170000",
+		"UTF8",
+		"UTF8",
+		"reader",
+		"0000000000000000",
+		kind,
+		JSON.stringify(value),
+		String(evidence.length),
+		"10",
+	]);
+const wide = {
+	...simple("app"),
+	key: col("doc", "int8"),
+	observable: Array.from({ length: 18 }, (_, i) => ({
+		name: `o${i}`,
+		column: col(i ? `c${i + 2}` : "constructor", "int4"),
+	})),
+};
+
+test.each([
+	[1, "5c8dc95f13ee82f0ea8a2f172709fe5a1f63f086f0b31d5e2de94244ae008caf"],
+	[10, "1323bd6130b6c622febe577985094b016359e365965f02df97908aac6ac2d229"],
+	[100, "cb13da06f8fa12e9f9b68e983d0309a46acf675b9be3940ae96215e006c8e804"],
+])(
+	"catalog-admission: %d relations keep their fingerprint with linear work",
+	(relations, golden) => {
+		const r = registry(wide);
+		const rows = encode(synthetic(relations));
+		const { admission } = admit(r, rows);
+		// The digest covers every admitted record, so it also pins their exact bytes.
+		expect(admission.fingerprint).toBe(golden);
+		expect(admission.identityIndex).toBe(5000);
+		expect(admission.storageCertified).toBe(true);
+		expect(admit(r, [...rows].reverse(), admission).admission).toEqual(admission);
+
+		const { catalog } = decodeCatalog(rows);
+		const visits: Record<string, number> = {};
+		for (const [kind, field] of [
+			["attr", "relation"],
+			["type", "id"],
+			["relation", "id"],
+			["link", "child"],
+			["link", "parent"],
+			["slot", "id"],
+			["slot", "relation"],
+			["constraint", "index"],
+		] as const) {
+			const name = `${kind}.${field}`;
+			visits[name] = 0;
+			for (const record of catalog[kind]) {
+				const value: unknown = Reflect.get(record, field);
+				Object.defineProperty(record, field, {
+					enumerable: true,
+					get() {
+						visits[name] = (visits[name] ?? 0) + 1;
+						return value;
+					},
+				});
+			}
+		}
+		expect(prove(catalog, r)).toEqual(admission);
+		const columns = relations * 20;
+		// One visit to index each attribute and one to serialize it.
+		expect(visits["attr.relation"]).toBe(2 * columns);
+		// Every other search stays proportional to the columns, never to their square.
+		for (const [name, count] of Object.entries(visits))
+			expect(count, name).toBeLessThanOrEqual(5 + 2 * columns);
+	},
+);
+
+test("catalog-admission: indexed lookups keep duplicate, missing and detached evidence failures", () => {
+	const r = registry(wide);
+	const base = synthetic(3);
+	const { admission } = admit(r, encode(base));
+	const is = (kind: string, ...prefix: unknown[]) => {
+		const match = ([k, v]: Evidence) => k === kind && prefix.every((x, i) => v[i] === x);
+		expect(base.filter(match)).toHaveLength(1);
+		return match;
+	};
+	const without = (match: (e: Evidence) => boolean) => base.filter((e) => !match(e));
+	const twice = (match: (e: Evidence) => boolean) => [...base, ...base.filter(match)];
+	const change = (match: (e: Evidence) => boolean, position: number, value: unknown) =>
+		base.map((e): Evidence => (match(e) ? [e[0], e[1].with(position, value)] : e));
+	const attribute = is("attr", 1001, 17, "c3");
+	const slot = ([k, v]: Evidence) => k === "slot" && v[0] === 5001 && v[11] === 1;
+	const cases: Record<string, Evidence[]> = {
+		"duplicate attribute": twice(attribute),
+		"missing attribute": without(attribute),
+		"attribute under another relation": change(attribute, 0, 1002),
+		"missing prototype-named attribute": without(is("attr", 1001, 18, "constructor")),
+		"duplicate type": twice(is("type", 20)),
+		"missing domain base": without(is("type", domains[1])),
+		"cyclic domain": change(is("type", domains[1]), 4, domains[0]),
+		"different leaf type": change(attribute, 3, 23),
+		"duplicate relation": twice(is("relation", 1001)),
+		"missing relation": without(is("relation", 1001)),
+		"duplicate slot": twice(slot),
+		"missing slot": without(slot),
+		"slot under another relation": change(slot, 1, 1002),
+		"missing partition link": without(is("link", 1001)),
+		"duplicate partition link": twice(is("link", 1001)),
+		"detaching partition": change(is("link", 1001), 2, true),
+		"missing index link": without(is("link", 5001)),
+		"second index parent": [...base, ["link", [5001, 5002, false]]],
+		"detaching index": change(is("link", 5001), 2, true),
+		"deferrable owner": change(is("constraint", 8001), 7, true),
+		"owner of another relation": change(is("constraint", 8001), 1, 1002),
+		"attached root index": [...base, ["link", [5000, 4999, false]]],
+	};
+	for (const [name, evidence] of Object.entries(cases)) {
+		expect(() => admit(r, encode(evidence)), name).toThrow("SOURCE_INVALID");
+		expect(() => admit(r, encode(evidence), admission), name).toThrow("SOURCE_CHANGED");
+	}
+});
+
+test("catalog-admission: every alias of one table proves its own mapping", () => {
+	const rows = encode(synthetic(3));
+	const alias = (name: string, codec: "int4" | "int8") =>
+		registry(wide, [
+			{
+				schema: "app",
+				table: "documents",
+				name: "alias",
+				tenant: wide.tenant,
+				columns: [col(name, codec)],
+			},
+		]);
+	const { fingerprint } = admit(alias("c3", "int4"), rows).admission;
+	expect(fingerprint).toBe("264cad52089372bf41fd5118125c911bab72f18099e605e81e45bb0d19ec5815");
+	for (const [name, codec] of [
+		["c3", "int8"],
+		["absent", "int4"],
+		["__proto__", "int4"],
+	] as const)
+		expect(() => admit(alias(name, codec), rows)).toThrow("SOURCE_INVALID");
+});
 
 postgres(
 	"catalog-admission: both example schemas, unread values and drift",

@@ -9,6 +9,7 @@
 import { Database } from "bun:sqlite";
 import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { combineFailures } from "./cleanup.js";
 
 /**
  * The connection policy `@rolebook/better-auth/sqlite` requires of Better Auth's connection. The kit
@@ -26,7 +27,7 @@ export const CONNECTION_POLICY = [
 /**
  * Opens (creating when absent) the database file Better Auth uses, by its absolute canonical path,
  * and applies the connection policy. A relative, aliased or in-memory path is refused here; the kit
- * refuses it again.
+ * refuses it again. If the policy cannot be applied, the connection is closed before this throws.
  */
 export function openAuthDatabase(file: string): Database {
 	if (!isAbsolute(file)) throw new Error("The database file must be an absolute path");
@@ -34,13 +35,20 @@ export function openAuthDatabase(file: string): Database {
 	const canonical = join(directory, basename(file));
 	if (canonical !== file) throw new Error("The database file must be its canonical path");
 	const database = new Database(canonical, { create: true });
-	for (const statement of CONNECTION_POLICY) database.exec(statement);
-	const journal = database.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get();
-	if (journal?.journal_mode !== "wal") {
-		database.close();
-		throw new Error("SQLite refused WAL mode for the database file");
+	try {
+		for (const statement of CONNECTION_POLICY) database.exec(statement);
+		const journal = database.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get();
+		if (journal?.journal_mode !== "wal")
+			throw new Error("SQLite refused WAL mode for the database file");
+		return database;
+	} catch (error) {
+		try {
+			database.close(false);
+		} catch (closeError) {
+			throw combineFailures(error, closeError);
+		}
+		throw error;
 	}
-	return database;
 }
 
 /**

@@ -40,6 +40,49 @@ export interface CompiledPolicy {
 	readonly roles: ReadonlyMap<string, readonly CompiledRule[]>;
 }
 
+/** Ascending positions in one role closure, by resource type and then by action or `*`. */
+export type RulePositions = ReadonlyMap<string, ReadonlyMap<string, readonly number[]>>;
+
+/**
+ * Where a closure's rules for one permission are. It holds positions, never rules, so the closure
+ * stays the only source of a rule. An action wildcard is listed once under `*` and never expanded
+ * over the declared actions, so an index has exactly one entry for each rule of its closure.
+ */
+export interface ClosureIndex {
+	readonly allow: RulePositions;
+	readonly deny: RulePositions;
+}
+
+/**
+ * The largest closure that is walked instead of indexed. Measured locally with no index and with
+ * cutoffs of 32 and 64: up to here a walk adds little to a check, while the maps would add the most
+ * compile time and memory for each rule. Beyond it the walk soon dominates the check.
+ */
+export const UNINDEXED_CLOSURE_RULES = 32;
+
+// Keyed by the frozen closure itself, so an index can only ever answer for the rules it was built
+// from. A closure that compilation did not produce has none and is walked.
+const closureIndexes = new WeakMap<readonly CompiledRule[], ClosureIndex>();
+
+export function closureIndex(closure: readonly CompiledRule[]): ClosureIndex | undefined {
+	return closureIndexes.get(closure);
+}
+
+function indexClosure(closure: readonly CompiledRule[]): ClosureIndex {
+	const index = {
+		allow: new Map<string, Map<string, number[]>>(),
+		deny: new Map<string, Map<string, number[]>>(),
+	};
+	for (const [position, { effect, resourceType, action }] of closure.entries()) {
+		let byAction = index[effect].get(resourceType);
+		if (!byAction) index[effect].set(resourceType, (byAction = new Map()));
+		const positions = byAction.get(action);
+		if (positions) positions.push(position);
+		else byAction.set(action, [position]);
+	}
+	return index;
+}
+
 // Cache canonical frozen policies only; caller-owned mutable inputs must be snapshotted again.
 const compiledPolicies = new WeakMap<object, CompiledPolicy>();
 
@@ -319,6 +362,7 @@ function compileRoleClosures(
 		if (compiledWeight > MAX.compiledWeight)
 			compiledLimit("policy exceeds the compiled complexity limit", roleName);
 		const result = Object.freeze([...effectiveRules.values()]);
+		if (result.length > UNINDEXED_CLOSURE_RULES) closureIndexes.set(result, indexClosure(result));
 		compiledRoles.set(roleName, result);
 		return result;
 	};

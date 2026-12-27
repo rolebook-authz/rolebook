@@ -78,7 +78,10 @@ function migrator(name: string, ledger: Record<string, unknown> = LEDGER, extra 
 
 const asPool = (pool: pg.Pool) => pool as unknown as BindingPgPool;
 
-/** Relations, columns, constraints, indexes, triggers of `schema`, its row counts and locks. */
+/**
+ * Relations, columns, constraints, indexes, triggers of `schema`, its row counts and locks. Only
+ * client backends' relation locks count: autovacuum may lock a fixture table between two snapshots.
+ */
 async function fingerprint(name: string): Promise<string> {
 	const { rows } = await admin.query(
 		`SELECT 'r:' || c.relname || ':' || c.relkind::text || ':' || c.oid::text AS item FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1
@@ -89,7 +92,7 @@ ORDER BY 1`,
 		[name],
 	);
 	const counts = await admin.query(
-		`SELECT (SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1)::text || '/' || (SELECT count(*) FROM pg_locks WHERE locktype = 'advisory')::text AS n`,
+		`SELECT (SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s ON s.pid = l.pid AND s.backend_type = 'client backend' JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1)::text || '/' || (SELECT count(*) FROM pg_locks WHERE locktype = 'advisory')::text AS n`,
 		[name],
 	);
 	return `${rows.map((row) => row.item).join("\n")}\n#${counts.rows[0]?.n}`;

@@ -249,8 +249,10 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 					frame.events.push(event);
 					offset++;
 				}
-				if (!frame.events.length || !withinJsonBounds(JSON.stringify(frame)))
-					throw new RangeError("Decision frame exceeds bounds");
+				if (!frame.events.length) throw new RangeError("Decision frame exceeds bounds");
+				// The text that is checked is the text that is sent.
+				const text = JSON.stringify(frame);
+				if (!withinJsonBounds(text)) throw new RangeError("Decision frame exceeds bounds");
 				if (
 					!(await tenantEnabled(options, tenantId)) ||
 					socket !== target ||
@@ -271,7 +273,7 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 					};
 					pending = { batchId: frame.batchId, finish };
 					try {
-						if (!send(frame, target)) finish(new Error("Decision delivery unavailable"));
+						if (!sendText(text, target)) finish(new Error("Decision delivery unavailable"));
 					} catch {
 						finish(new Error("Decision delivery failed"));
 					}
@@ -289,6 +291,12 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 	function send(frame: Frame, target: WebSocket | undefined): boolean {
 		if (!target || !usable(target)) return false;
 		target.send(JSON.stringify(frame));
+		return true;
+	}
+	/** `send` for a frame already serialized. */
+	function sendText(text: string, target: WebSocket | undefined): boolean {
+		if (!target || !usable(target)) return false;
+		target.send(text);
 		return true;
 	}
 

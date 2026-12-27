@@ -1,0 +1,77 @@
+{
+	"version": "casbin-parity-effects",
+	"resources": {
+		"doc": {
+			"actions": ["read", "edit"]
+		}
+	},
+	"roles": {
+		"allow_edit": {
+			"scope": "doc",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "doc:edit"
+				}
+			]
+		},
+		"deny_edit": {
+			"scope": "doc",
+			"rules": [
+				{
+					"effect": "deny",
+					"permission": "doc:edit"
+				}
+			]
+		},
+		"allow_first": {
+			"scope": "doc",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "doc:edit"
+				},
+				{
+					"effect": "deny",
+					"permission": "doc:edit"
+				}
+			]
+		},
+		"deny_first": {
+			"scope": "doc",
+			"rules": [
+				{
+					"effect": "deny",
+					"permission": "doc:edit"
+				},
+				{
+					"effect": "allow",
+					"permission": "doc:edit"
+				}
+			]
+		},
+		"frozen_editor": {
+			"scope": "doc",
+			"inherits": ["deny_edit"],
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "doc:edit"
+				}
+			]
+		},
+		"edit_not_read": {
+			"scope": "doc",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "doc:edit"
+				},
+				{
+					"effect": "deny",
+					"permission": "doc:read"
+				}
+			]
+		}
+	}
+}

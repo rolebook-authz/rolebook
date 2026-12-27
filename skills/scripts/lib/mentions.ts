@@ -17,48 +17,81 @@ import {
 	withoutFences,
 } from "./markdown.js";
 
+/** Requirement id to every public name its package exports. */
+export type PublicNames = ReadonlyMap<string, ReadonlySet<string>>;
+
+interface MentionMatcher {
+	/** Shared by every segment. Use it only with `matchAll`, which scans with its own copy. */
+	readonly pattern: RegExp;
+	/** The requirement ids that a match can belong to. */
+	readonly ids: readonly string[];
+}
+
 export interface ExportIndex {
-	/** Requirement id to the public names, at least 6 characters, that it contributes. */
-	readonly byRequirement: ReadonlyMap<string, ReadonlySet<string>>;
-	/** Exported name to the requirement ids that export it. */
-	readonly byName: ReadonlyMap<string, readonly string[]>;
+	/** In order of precedence: packages, then words, then exported names of 6 characters or more. */
+	readonly matchers: readonly MentionMatcher[];
 }
 
-export function workspaceExportIndex(requirements: readonly Requirement[]): ExportIndex {
-	const byRequirement = new Map<string, ReadonlySet<string>>();
-	const byName = new Map<string, string[]>();
-	for (const requirement of requirements) {
-		const relative = PACKAGE_DIRS[requirement.package];
-		if (!relative) continue;
-		const names = mentionNames(readPublicNames(resolve(SKILLS_ROOT, relative)));
-		byRequirement.set(requirement.id, names);
-		for (const name of names) {
-			const owners = byName.get(name) ?? [];
-			owners.push(requirement.id);
-			byName.set(name, owners);
-		}
-	}
-	return { byRequirement, byName };
-}
-
-export function indexFromPackages(
+/**
+ * Reads the declarations of each package root once. Requirements without a root are left out.
+ * Every call reads again, so names never carry over between a workspace and an install.
+ */
+export function collectPublicNames(
 	requirements: readonly Requirement[],
-	packageRoots: ReadonlyMap<string, string>,
-): ExportIndex {
+	rootOf: (requirement: Requirement) => string | undefined,
+): Map<string, ReadonlySet<string>> {
+	const byRoot = new Map<string, ReadonlySet<string>>();
 	const byRequirement = new Map<string, ReadonlySet<string>>();
-	const byName = new Map<string, string[]>();
 	for (const requirement of requirements) {
-		const root = packageRoots.get(requirement.package);
+		const root = rootOf(requirement);
 		if (!root) continue;
-		const names = mentionNames(readPublicNames(root));
+		const names = byRoot.get(root) ?? readPublicNames(root);
+		byRoot.set(root, names);
 		byRequirement.set(requirement.id, names);
-		for (const name of names) {
-			const owners = byName.get(name) ?? [];
-			owners.push(requirement.id);
-			byName.set(name, owners);
+	}
+	return byRequirement;
+}
+
+export function workspacePackageRoot(requirement: Requirement): string | undefined {
+	const relative = PACKAGE_DIRS[requirement.package];
+	return relative ? resolve(SKILLS_ROOT, relative) : undefined;
+}
+
+export function exportIndex(
+	requirements: readonly Requirement[],
+	publicNames: PublicNames,
+): ExportIndex {
+	const packages = [...requirements]
+		.sort((left, right) => right.package.length - left.package.length)
+		.map((requirement) => ({
+			pattern: new RegExp(`${escapeRegExp(requirement.package)}(?![\\w-])`, "g"),
+			ids: [requirement.id],
+		}));
+	const words = requirements
+		.flatMap((requirement) => requirement.words.map((word) => ({ id: requirement.id, word })))
+		.sort((left, right) => right.word.length - left.word.length)
+		.map(({ id, word }) => ({
+			pattern: new RegExp(`(?<![\\w])${escapeRegExp(word)}(?![\\w])`, "g"),
+			ids: [id],
+		}));
+	const owners = new Map<string, string[]>();
+	for (const requirement of requirements) {
+		for (const name of mentionNames(publicNames.get(requirement.id) ?? new Set())) {
+			const ids = owners.get(name);
+			if (ids) ids.push(requirement.id);
+			else owners.set(name, [requirement.id]);
 		}
 	}
-	return { byRequirement, byName };
+	const names = [...owners].map(([name, ids]) => ({
+		// The plugin factory shares its name with the unscoped package, skill slugs and domain.
+		// Only a call names the factory unambiguously in prose.
+		pattern:
+			name === "rolebook"
+				? /(?<![\w$])rolebook(?=\s*\()/g
+				: new RegExp(`(?<![\\w$])${escapeRegExp(name)}(?![\\w$])`, "g"),
+		ids,
+	}));
+	return { matchers: [...packages, ...words, ...names] };
 }
 
 interface Hit {
@@ -80,52 +113,13 @@ function occupied(
 	return spans.some((span) => start < span.end && end > span.start);
 }
 
-export function mentionHits(
-	text: string,
-	requirements: readonly Requirement[],
-	index: ExportIndex,
-): Hit[] {
+export function mentionHits(text: string, index: ExportIndex): Hit[] {
 	const hits: Hit[] = [];
-	const spans: { start: number; end: number }[] = [];
-	const packages = [...requirements].sort(
-		(left, right) => right.package.length - left.package.length,
-	);
-	for (const requirement of packages) {
-		const pattern = new RegExp(`${escapeRegExp(requirement.package)}(?![\\w-])`, "g");
+	for (const { pattern, ids } of index.matchers) {
 		for (const match of text.matchAll(pattern)) {
-			const start = match.index ?? 0;
+			const start = match.index;
 			const end = start + match[0].length;
-			if (occupied(spans, start, end)) continue;
-			spans.push({ start, end });
-			hits.push({ ids: [requirement.id], start, end, text: match[0] });
-		}
-	}
-	const words = requirements.flatMap((requirement) =>
-		requirement.words.map((word) => ({ requirement, word })),
-	);
-	words.sort((left, right) => right.word.length - left.word.length);
-	for (const { requirement, word } of words) {
-		const pattern = new RegExp(`(?<![\\w])${escapeRegExp(word)}(?![\\w])`, "g");
-		for (const match of text.matchAll(pattern)) {
-			const start = match.index ?? 0;
-			const end = start + match[0].length;
-			if (occupied(spans, start, end)) continue;
-			spans.push({ start, end });
-			hits.push({ ids: [requirement.id], start, end, text: match[0] });
-		}
-	}
-	for (const [name, ids] of index.byName) {
-		// The plugin factory shares its name with the unscoped package, skill slugs and domain.
-		// Only a call names the factory unambiguously in prose.
-		const pattern =
-			name === "rolebook"
-				? /(?<![\w$])rolebook(?=\s*\()/g
-				: new RegExp(`(?<![\\w$])${escapeRegExp(name)}(?![\\w$])`, "g");
-		for (const match of text.matchAll(pattern)) {
-			const start = match.index ?? 0;
-			const end = start + match[0].length;
-			if (occupied(spans, start, end)) continue;
-			spans.push({ start, end });
+			if (occupied(hits, start, end)) continue;
 			hits.push({ ids, start, end, text: match[0] });
 		}
 	}
@@ -143,19 +137,18 @@ export function uncoveredMentions(
 	segments: readonly Segment[],
 	requires: readonly string[],
 	resolved: readonly string[],
-	requirements: readonly Requirement[],
 	index: ExportIndex,
 ): { text: string; ids: readonly string[] }[] {
-	const required = new Set(requires);
 	const resolvedSet = new Set(resolved);
 	const uncovered: { text: string; ids: readonly string[] }[] = [];
 	for (const segment of segments) {
 		const span = beforeSpan(segment.text);
-		for (const hit of mentionHits(segment.text, requirements, index)) {
+		const covered = new Set<string>([...requires, ...segment.ids]);
+		for (const hit of mentionHits(segment.text, index)) {
 			const inBefore = span !== undefined && hit.start >= span.start && hit.end <= span.end;
-			const covered = new Set<string>([...required, ...segment.ids]);
-			if (inBefore) for (const id of resolvedSet) covered.add(id);
-			if (!hit.ids.some((id) => covered.has(id))) uncovered.push({ text: hit.text, ids: hit.ids });
+			if (!hit.ids.some((id) => covered.has(id) || (inBefore && resolvedSet.has(id)))) {
+				uncovered.push({ text: hit.text, ids: hit.ids });
+			}
 		}
 	}
 	return uncovered;
@@ -166,10 +159,9 @@ export function assertMentions(
 	segments: readonly Segment[],
 	requires: readonly string[],
 	resolved: readonly string[],
-	requirements: readonly Requirement[],
 	index: ExportIndex,
 ): void {
-	const uncovered = uncoveredMentions(segments, requires, resolved, requirements, index);
+	const uncovered = uncoveredMentions(segments, requires, resolved, index);
 	if (uncovered.length === 0) return;
 	const sample = uncovered
 		.slice(0, 8)
@@ -401,7 +393,7 @@ export function apiCheckFor(
 	requires: readonly string[],
 	resolved: readonly string[],
 	requirements: readonly Requirement[],
-	publicNames: ReadonlyMap<string, ReadonlySet<string>>,
+	publicNames: PublicNames,
 	file: string,
 ): ApiCheck {
 	const chosen = new Map<string, MethodRule>();
@@ -468,7 +460,7 @@ export function collectMethodAssertions(
 	files: readonly WrittenFile[],
 	manifest: Manifest,
 	requirements: readonly Requirement[],
-	publicNames: ReadonlyMap<string, ReadonlySet<string>>,
+	publicNames: PublicNames,
 ): string {
 	const chosen = new Map<string, MethodRule>();
 	const resolvedCache = new Map<string, readonly string[]>();

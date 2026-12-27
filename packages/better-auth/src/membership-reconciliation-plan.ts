@@ -9,9 +9,9 @@ import {
 } from "./membership-catalog-inventory.js";
 import { planDeploymentAnchor } from "./membership-deployment-anchor-plan.js";
 import { consumeEnrollmentFence } from "./membership-enrollment-postgres.js";
-import { MAX_BYTES, framing } from "./membership-enrollment-source.js";
+import { MAX_BYTES, STATEMENT_BYTES, framing } from "./membership-enrollment-source.js";
 import { binder, readText, requireUtf8, wellFormed, type Row } from "./membership-evidence.js";
-import type { InspectionQuery } from "./membership-inspection-sqlite-metadata.js";
+import { integer, type InspectionQuery } from "./membership-inspection-sqlite-metadata.js";
 import { lifecycleSchema, lifecycleTable, operationTable } from "./membership-lifecycle-schema.js";
 import {
 	bytes,
@@ -32,19 +32,33 @@ import { postgresLayout, withPinnedSearchPath } from "./membership-reconciliatio
 import { sqliteLayout } from "./membership-reconciliation-sqlite.js";
 import { quote } from "./tables.js";
 
-export async function evidence(
-	{ q, c }: Session,
+const MAX_INCARNATION = 4096;
+const MAX_BATCH_KEYS = 64;
+const BATCH_SLOT = "rolebook_batch_slot";
+type Tuple = { m: string | null; u: string | null };
+
+// The checks of one key's candidate rows, shared by the point read and the activation batch.
+// Cardinality comes first, so a duplicate is never hidden by its encoding or eligibility.
+// `attributed`: a batch slot chose the row, so a row of another key is a fault, not an absence.
+function interpretCandidateRows(
+	c: CapturedBinding,
+	rows: readonly Row[],
 	tenant: string,
 	id: string,
-	departing?: { m: string | null; u: string | null },
-) {
-	requireFact(!c.source.pinnedTenantId || c.source.pinnedTenantId === tenant);
-	const b = binder(c.dialect);
-	const rows = await q(c.source.candidates(tenant, id, b.param, false).sql, b.values);
+	departing?: Tuple,
+	attributed = false,
+): Tuple | undefined {
 	requireFact(rows.length <= 1);
 	const row = rows[0];
 	if (!row) return;
 	if (c.dialect === "postgres") requireUtf8(row);
+	if (attributed)
+		requireFact(
+			readText(row, c.dialect, "identifier", "u_id") === id &&
+				(c.source.mode !== "membership-table" ||
+					(readText(row, c.dialect, "identifier", "m_tenant") === tenant &&
+						readText(row, c.dialect, "identifier", "m_subject") === id)),
+		);
 	// Suspension can hide an otherwise different tuple. A departure receipt is
 	// authoritative only for its original, exact incarnations.
 	if (departing) {
@@ -63,9 +77,96 @@ export async function evidence(
 				wellFormed(value) &&
 					!value.includes("\0") &&
 					!value.startsWith("\uFEFF") &&
-					Buffer.byteLength(value) <= 4096,
+					Buffer.byteLength(value) <= MAX_INCARNATION,
 			);
 	return { m, u };
+}
+
+export async function evidence({ q, c }: Session, tenant: string, id: string, departing?: Tuple) {
+	requireFact(!c.source.pinnedTenantId || c.source.pinnedTenantId === tenant);
+	const b = binder(c.dialect);
+	const rows = await q(c.source.candidates(tenant, id, b.param, false).sql, b.values);
+	return interpretCandidateRows(c, rows, tenant, id, departing);
+}
+
+// The most bytes one key can add to a batch: its arm of the statement, its parameters and the
+// two rows that `LIMIT 2` admits. Batching runs only on PostgreSQL under the live enrollment
+// fence (`consumeEnrollmentFence`), where `scanSource` has already enforced these text widths.
+function batchKeyBudget({ c }: Session) {
+	const { user, membership } = c.source.configuration;
+	const probe = binder(c.dialect);
+	const { sql, columns } = c.source.candidates("", "", probe.param, false);
+	requireFact(columns.every((column) => column.alias.toLowerCase() !== BATCH_SLOT));
+	// 16 bytes per column cover the slot, flags and encoding names.
+	let row = framing(true, columns.length + 1) + 16 * (columns.length + 1);
+	if (membership) row += MAX_INCARNATION;
+	if (user.incarnation) row += MAX_INCARNATION;
+	for (const check of [user.eligibility, membership?.eligibility])
+		if (typeof check?.equals === "string")
+			row += Math.max(MAX_INCARNATION, Buffer.byteLength(check.equals));
+	// 128 bytes cover the wrapper around each arm and its longer placeholders.
+	const fixed = 2 * row + Buffer.byteLength(sql) + 128;
+	return (tenant: string, id: string) =>
+		fixed +
+		3 *
+			(membership ? Buffer.byteLength(tenant) + 2 * Buffer.byteLength(id) : Buffer.byteLength(id));
+}
+
+// A driver may parse int4 as a number, a bigint or its canonical decimal text.
+function batchSlot(value: unknown, size: number) {
+	const slot = integer(
+		typeof value === "string" && /^(0|[1-9][0-9]{0,8})$/.test(value) ? Number(value) : value,
+	);
+	requireFact(slot !== undefined && slot >= 0 && slot < size);
+	return slot;
+}
+
+/**
+ * Activation only: the evidence of each key, in the order of `keys`. Fenced PostgreSQL activation
+ * (`batched`) reads it in statements of at most 64 keys, and a key that has no other to share a
+ * statement with takes the point read. SQLite has no round trip to save, and standalone arming no
+ * fence that bounds the text, so both use point reads, as do departure and locking reads.
+ */
+async function* activationEvidence(
+	s: Session,
+	keys: readonly (readonly [string, string])[],
+	batched: boolean,
+) {
+	if (!s.pg || !batched) {
+		for (const [tenant, id] of keys) yield await evidence(s, tenant, id);
+		return;
+	}
+	const { q, c } = s;
+	const budget = batchKeyBudget(s);
+	for (let offset = 0; offset < keys.length;) {
+		const page: (readonly [string, string])[] = [];
+		let size = STATEMENT_BYTES;
+		for (const [tenant, id] of keys.slice(offset, offset + MAX_BATCH_KEYS)) {
+			requireFact(!c.source.pinnedTenantId || c.source.pinnedTenantId === tenant);
+			size += budget(tenant, id);
+			if (page.length > 0 && size > MAX_BYTES) break;
+			page.push([tenant, id]);
+		}
+		offset += page.length;
+		if (page.length === 1) {
+			for (const [tenant, id] of page) yield await evidence(s, tenant, id);
+			continue;
+		}
+		const b = binder(c.dialect);
+		// A bare LIMIT would apply to the whole UNION ALL, so each arm is a subquery.
+		const arms = page.map(
+			([tenant, id], slot) =>
+				`SELECT ${slot} AS ${BATCH_SLOT}, q.* FROM (${c.source.candidates(tenant, id, b.param, false).sql}) AS q`,
+		);
+		const slots: Row[][] = page.map(() => []);
+		// UNION ALL promises no row order: only the slot attributes a row to its key.
+		for (const row of await q(arms.join(" UNION ALL "), b.values)) {
+			const slot = row && typeof row === "object" ? row[BATCH_SLOT] : undefined;
+			slots[batchSlot(slot, page.length)]?.push(row);
+		}
+		for (const [slot, [tenant, id]] of page.entries())
+			yield interpretCandidateRows(c, slots[slot] ?? [], tenant, id, undefined, true);
+	}
 }
 
 async function physical(s: Session, offline = false) {
@@ -538,10 +639,15 @@ export function planReconciliation(
 					const accounts = new Map<string, string | null>();
 					const tenants = new Set<string>();
 					const keys = new Set<string>();
+					const enrolled = activationEvidence(
+						s,
+						rows.map((row) => [row.tenant_id as string, row.subject_id as string]),
+						activation !== undefined,
+					);
 					for (const row of rows) {
 						const t = row.tenant_id as string,
 							id = row.subject_id as string;
-						const live = await evidence(s, t, id);
+						const { value: live } = await enrolled.next();
 						requireFact(
 							row.deployment_id === c.deploymentId &&
 								row.subject_type === "user" &&
@@ -573,13 +679,16 @@ export function planReconciliation(
 						[],
 					);
 					requireFact(sourceRows.length <= 100000);
+					// Check every source key before reading evidence for the unmatched ones.
+					const unmatched: [string, string][] = [];
 					for (const row of sourceRows) {
 						const t = c.source.pinnedTenantId ?? row.t;
 						opaque(t);
 						opaque(row.id);
-						if (!keys.has(JSON.stringify([t, row.id])))
-							requireFact(!(await evidence(s, t, row.id)));
+						if (!keys.has(JSON.stringify([t, row.id]))) unmatched.push([t, row.id]);
 					}
+					for await (const live of activationEvidence(s, unmatched, activation !== undefined))
+						requireFact(!live);
 					if (c.source.pinnedTenantId) tenants.add(c.source.pinnedTenantId);
 					for (const sql of layout(s)) await q(sql, []);
 					if (activation) {

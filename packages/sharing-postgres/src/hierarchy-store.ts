@@ -2520,6 +2520,8 @@ export function createPostgresHierarchyStore(options: CreatePostgresHierarchySto
  * The R6 read session (no writer locks): admission without lock, the stored chain by one recursive
  * statement, chain-scope memberships from each scope type's registered family (raw rows, expired
  * included), the target's owner, and the transaction instant — all at the caller's read point.
+ * Its only state is the decoded family registry, so one session may serve every target of one batch
+ * attempt. Never keep it beyond that attempt.
  */
 export function postgresInheritedReadSession(
 	transaction: ParameterizedSqlExecutor,
@@ -2546,10 +2548,11 @@ function plainInheritedReadSession(
 	const base = plainHierarchySession(transaction, tables);
 	const link = quoteIdentifier(tables.link);
 	const registry = quoteIdentifier(tables.descriptorProfile);
-	let families: Map<string, { prefix: string; schema: string } | "ambiguous"> | undefined;
+	let families: ReadonlyMap<string, { prefix: string; schema: string } | "ambiguous"> | undefined;
 	const family = async (type: string) => {
 		if (!families) {
-			families = new Map();
+			// Published only when complete: a failed query or a corrupt row leaves nothing cached.
+			const decoded = new Map<string, { prefix: string; schema: string } | "ambiguous">();
 			const rows = await transaction.query<SqlRow>(
 				`SELECT sharing_table_prefix, resource_type, sharing_schema FROM ${registry} WHERE profile_id = $1`,
 				[tables.profileId],
@@ -2559,8 +2562,9 @@ function plainInheritedReadSession(
 				const prefix = asString(row.sharing_table_prefix);
 				const schema = asString(row.sharing_schema);
 				if (!resourceType || !prefix || !schema) throw new HierarchyUnavailableError("corrupt");
-				families.set(resourceType, families.has(resourceType) ? "ambiguous" : { prefix, schema });
+				decoded.set(resourceType, decoded.has(resourceType) ? "ambiguous" : { prefix, schema });
 			}
+			families = decoded;
 		}
 		const found = families.get(type);
 		return found === undefined || found === "ambiguous" ? undefined : found;

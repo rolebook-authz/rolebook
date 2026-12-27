@@ -24,7 +24,6 @@ import {
 	MAX_GROUP_PRINCIPALS,
 	MAX_OPAQUE_ID_LENGTH,
 	OwnerInventoryUnavailableError,
-	sameRef,
 } from "@rolebook/sharing";
 import type { RoleUsageCount } from "@rolebook/sharing";
 import {
@@ -38,6 +37,7 @@ import {
 	type HierarchyReadRuntime,
 	HierarchyUnavailableError,
 	type InheritedRead,
+	type InheritedReadSession,
 	inheritedEvidence,
 	isInheritedTargetMissing,
 	type GraphSnapshotDecision,
@@ -57,6 +57,7 @@ import {
 	expandPostgresLineageRead,
 	observePostgresGroupGraph,
 } from "./group-graph-fence.js";
+import type { HierarchyControlTableNames } from "./hierarchy-profile.js";
 import {
 	confirmAfterInheritedCorruption,
 	inheritedActor,
@@ -67,6 +68,7 @@ import {
 	postgresTenantEnrolled,
 	validatePostgresQueryAdmission,
 } from "./hierarchy-reads.js";
+import { postgresInheritedReadSession } from "./hierarchy-store.js";
 import { storageInheriting } from "./inherited-flat-refusal.js";
 import {
 	boundAdapter,
@@ -1661,8 +1663,37 @@ export async function readQueryAccessBatchInTransaction(
 	// requested resource at this read point, or the whole page is unavailable.
 	const mode = await postgresReadMode(context, transaction, input.tenantId, input.hierarchy);
 	if (mode.kind !== "flat") refuseUnsupportedBoundRoute(context);
+	const idsParameter = Object.freeze([...ids]);
+	const wanted = new Set(ids);
 	const inherited = new Map<string, InheritedRead>();
-	if (mode.kind === "inherited")
+	if (mode.kind === "inherited") {
+		// Both live for this one attempt: a retry or another page opens its own.
+		let session: InheritedReadSession | undefined;
+		let presentIds: ReadonlySet<string> | undefined;
+		// Read on the first target that reaches its existence check, so a tenant-level refusal still
+		// comes first and issues no application-table statement.
+		const readPresentIds = async (): Promise<ReadonlySet<string>> => {
+			const rows = await transaction.query<SqlRow>(
+				`SELECT ${tenantColumn} AS tenant_id, ${idColumn} AS resource_id FROM ${resourceTable} WHERE ${tenantKey.column(tenantColumn)} = ${tenantKey.scalar(1)} AND ${resourceKey.column(idColumn)} = ANY(${resourceKey.array(2)})`,
+				values(input.tenantId, idsParameter),
+			);
+			const decoded = new Set<string>();
+			for (const { tenant_id: tenant, resource_id: id } of rows.rows) {
+				if (
+					tenant !== input.tenantId ||
+					typeof id !== "string" ||
+					!wanted.has(id) ||
+					decoded.has(id)
+				)
+					return unavailable();
+				decoded.add(id);
+			}
+			return decoded;
+		};
+		const openSession = (tables: HierarchyControlTableNames) => {
+			session ??= postgresInheritedReadSession(transaction, tables, context.tenantSqlType);
+			return session;
+		};
 		for (const id of ids) {
 			// The page's actor is its first requesting principal (the subject). B2: physical
 			// existence first — an absent id gets the page's ordinary (flat) absent-row handling
@@ -1674,17 +1705,16 @@ export async function readQueryAccessBatchInTransaction(
 				input.tenantId,
 				id,
 				inheritedActor(input.principals.slice(0, 1)),
-				async () =>
-					(
-						await transaction.query<SqlRow>(
-							`SELECT 1 AS present FROM ${resourceTable} WHERE ${tenantKey.column(tenantColumn)} = ${tenantKey.scalar(1)} AND ${resourceKey.column(idColumn)} = ${resourceKey.scalar(2)}`,
-							values(input.tenantId, id),
-						)
-					).rows.length > 0,
+				async () => {
+					presentIds ??= await readPresentIds();
+					return presentIds.has(id);
+				},
+				undefined,
+				openSession,
 			);
 			if (!isInheritedTargetMissing(read)) inherited.set(id, read);
 		}
-	const idsParameter = Object.freeze([...ids]);
+	}
 	const resourceRows = await transaction.query<ResourceRow>(
 		`SELECT ${resourceSelection} FROM ${resourceTable} WHERE ${tenantKey.column(tenantColumn)} = ${tenantKey.scalar(1)} AND ${resourceKey.column(idColumn)} = ANY(${resourceKey.array(2)})`,
 		values(input.tenantId, idsParameter),
@@ -1704,7 +1734,6 @@ export async function readQueryAccessBatchInTransaction(
 		`SELECT * FROM ${context.memberTable} AS membership WHERE tenant_id = ${tenantKey.scalar(1)} AND resource_id = ANY(${resourceKey.array(2)}) AND ${principalPairSql("membership", "$3", "$4")} AND (membership.expires_at IS NULL OR membership.expires_at > CAST($5 AS timestamptz)) ORDER BY resource_id, subject_type, subject_id`,
 		values(input.tenantId, idsParameter, types, subjectIds, input.evaluatedAt),
 	);
-	const wanted = new Set(ids);
 	const resources = new Map<string, ResourceRow>();
 	for (const row of resourceRows.rows) {
 		const id = row[descriptor.idColumn];
@@ -1729,10 +1758,21 @@ export async function readQueryAccessBatchInTransaction(
 			unavailable();
 		owners.set(id as string, row);
 	}
+	// One ordinal per distinct (type, id) pair. Nested maps keep the pair exact: no joined key.
+	const ordinals = new Map<string, Map<string, number>>();
+	let nextOrdinal = 0;
+	for (const { type, id } of expanded) {
+		const byId = ordinals.get(type) ?? new Map<string, number>();
+		ordinals.set(type, byId);
+		if (!byId.has(id)) byId.set(id, nextOrdinal++);
+	}
 	const memberships = new Map<string, SharingMembership[]>();
+	const seenByResource = new Map<string, Set<number>>();
 	for (const row of membershipRows.rows) {
 		const id = row.resource_id;
 		const membership = membershipFrom(row);
+		const ordinal = membership && ordinals.get(membership.subject.type)?.get(membership.subject.id);
+		const seen = seenByResource.get(id as string) ?? new Set<number>();
 		// The evaluator skips unrelated subjects. Verify the projection before it can
 		// silently discard a deny returned under a different subject.
 		if (
@@ -1740,18 +1780,16 @@ export async function readQueryAccessBatchInTransaction(
 			typeof id !== "string" ||
 			!wanted.has(id) ||
 			!membership ||
-			!expanded.some((principal) => sameRef(principal, membership.subject))
+			ordinal === undefined ||
+			seen.has(ordinal)
 		)
-			unavailable();
-		const {
-			expiresAt: _expiresAt,
-			expiryRemainderMicros: _micros,
-			...evaluation
-		} = membership as SharingMembership;
-		const list = memberships.get(id as string) ?? [];
-		if (list.some((item) => sameRef(item.subject, evaluation.subject))) unavailable();
+			return unavailable();
+		seen.add(ordinal);
+		seenByResource.set(id, seen);
+		const { expiresAt: _expiresAt, expiryRemainderMicros: _micros, ...evaluation } = membership;
+		const list = memberships.get(id) ?? [];
 		list.push(Object.freeze(evaluation));
-		memberships.set(id as string, list);
+		memberships.set(id, list);
 	}
 	return Object.freeze(
 		ids.map((id) => {

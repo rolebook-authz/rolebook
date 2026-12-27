@@ -95,7 +95,10 @@ export function commitWasRejected(error: unknown): boolean {
 	}
 }
 
-/** Observe server/session failures which arrive while no query promise is pending. */
+/**
+ * Observe server/session failures which arrive while no query promise is pending. The returned
+ * function stops observing; `false` means the listener may still be attached.
+ */
 function observeClientErrors(client: PgPoolConnection, listener: (error: Error) => void) {
 	if (!client.on && !client.removeListener) return undefined;
 	if (typeof client.on !== "function" || typeof client.removeListener !== "function")
@@ -103,8 +106,40 @@ function observeClientErrors(client: PgPoolConnection, listener: (error: Error) 
 	const remove = client.removeListener;
 	client.on("error", listener);
 	return () => {
-		remove.call(client, "error", listener);
+		try {
+			remove.call(client, "error", listener);
+			return true;
+		} catch {
+			// It must not replace the outcome that is already decided; the client is destroyed instead.
+			return false;
+		}
 	};
+}
+
+/**
+ * Stop observing a checked-out client, then release it. A client whose listener could not be
+ * removed is destroyed, never reused. A release that throws surfaces only when there is no primary
+ * error for it to mask. `booleanArg` releases a healthy client with `false`, not `undefined`.
+ */
+function finishClient(
+	client: { release(discard?: boolean): void },
+	discard: boolean,
+	stopObserving: (() => boolean) | undefined,
+	hasPrimaryError: boolean,
+	booleanArg: boolean,
+): void {
+	const detached = stopObserving ? stopObserving() : true;
+	const destroy = discard || !detached;
+	const arg = booleanArg ? destroy : destroy ? true : undefined;
+	if (!hasPrimaryError) {
+		client.release(arg);
+		return;
+	}
+	try {
+		client.release(arg);
+	} catch {
+		// The primary error is the one the caller must see.
+	}
 }
 
 /**
@@ -599,7 +634,8 @@ export function createPgExecutor(
 			const parameters = captureValues(values);
 			const client = await pool.connect();
 			let failed: { error: Error } | undefined;
-			let stopObserving: (() => void) | undefined;
+			let primaryFailed = false;
+			let stopObserving: (() => boolean) | undefined;
 			try {
 				stopObserving = observeClientErrors(client, (error) => {
 					failed ??= { error };
@@ -607,12 +643,11 @@ export function createPgExecutor(
 				const value = await client.query(sql, parameters);
 				if (failed) throw failed.error;
 				return result<TRow>(value);
+			} catch (error) {
+				primaryFailed = true;
+				throw error;
 			} finally {
-				try {
-					client.release(failed ? true : undefined);
-				} finally {
-					stopObserving?.();
-				}
+				finishClient(client, failed !== undefined, stopObserving, primaryFailed, false);
 			}
 		},
 		async transaction<T>(
@@ -646,6 +681,7 @@ export function createPgExecutor(
 		let started = false;
 		let discard = false;
 		let committing = false;
+		let primaryFailed = false;
 		let failed: { error: unknown } | undefined;
 		const inFlight = new Set<Promise<unknown>>();
 		const assertHealthy = () => {
@@ -668,22 +704,24 @@ export function createPgExecutor(
 			check();
 			return answer;
 		};
-		let stopObserving: (() => void) | undefined;
+		let stopObserving: (() => boolean) | undefined;
 		const tx = asSerializablePostgresTransaction(
 			Object.freeze({
 				query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
 					const run = (async () => {
 						if (!active) throw new DetachedPostgresTransactionError();
-						check();
-						// Register before invoking the driver, including drivers that throw
-						// synchronously. Shutdown must drain every accepted query.
-						const parameters = captureValues(values);
-						const query = Promise.resolve().then(() => {
-							check();
-							return client.query(sql, parameters);
-						});
-						inFlight.add(query);
+						let query: ReturnType<PgPoolConnection["query"]> | undefined;
 						try {
+							check();
+							// Reading a parameter can throw. Like a rejected statement, that is sticky.
+							const parameters = captureValues(values);
+							// Register before invoking the driver, including drivers that throw
+							// synchronously. Shutdown must drain every accepted query.
+							query = Promise.resolve().then(() => {
+								check();
+								return client.query(sql, parameters);
+							});
+							inFlight.add(query);
 							const answer = await query;
 							check();
 							return result<TRow>(answer);
@@ -691,7 +729,7 @@ export function createPgExecutor(
 							failed ??= { error };
 							throw error;
 						} finally {
-							inFlight.delete(query);
+							if (query) inFlight.delete(query);
 						}
 					})();
 					// Observe the caller-visible promise too: callback failure may skip
@@ -751,6 +789,7 @@ export function createPgExecutor(
 			}
 			return value;
 		} catch (error) {
+			primaryFailed = true;
 			active = false;
 			// A callback may have thrown or returned while a query was outstanding.
 			// Never race a driver's pending query with ROLLBACK or pool release.
@@ -773,11 +812,7 @@ export function createPgExecutor(
 			throw error;
 		} finally {
 			active = false;
-			try {
-				client.release(discard);
-			} finally {
-				stopObserving?.();
-			}
+			finishClient(client, discard, stopObserving, primaryFailed, true);
 		}
 	}
 	// Membership verification has a separate owner. No general transaction or page lease is
@@ -795,7 +830,8 @@ export function createPgExecutor(
 		let started = false;
 		let committing = false;
 		let discard = false;
-		let stop: (() => void) | undefined;
+		let primaryFailed = false;
+		let stop: (() => boolean) | undefined;
 		let failed: { error: unknown } | undefined;
 		let scopedFailure: { error: unknown } | undefined;
 		const poison = (error: unknown) => {
@@ -908,6 +944,7 @@ export function createPgExecutor(
 			if (completion.command !== "COMMIT") unsupported();
 			return value;
 		} catch (error) {
+			primaryFailed = true;
 			active = false;
 			await Promise.allSettled(inFlight);
 			if (committing && !commitWasRejected(error)) {
@@ -940,11 +977,7 @@ export function createPgExecutor(
 		} finally {
 			active = false;
 			boundOwners.delete(tx);
-			try {
-				checkout.release(discard);
-			} finally {
-				stop?.();
-			}
+			finishClient(checkout, discard, stop, primaryFailed, true);
 		}
 	}
 	boundOpeners.set(executor, runBound);
@@ -998,14 +1031,14 @@ function openReadPageLease(
 	tenantSql?: () => string,
 ): PgReadPageLease {
 	let client: PgPoolConnection | undefined;
-	let stopObserving: (() => void) | undefined;
+	let stopObserving: (() => boolean) | undefined;
 	let phase: "new" | "acquiring" | "open" | "done" = "new";
 	let began = false;
 	let aborted = false;
 	let broken = false;
 	let cleaning = false;
 	let failed: { readonly error: unknown } | undefined;
-	let outstanding: Promise<unknown> | undefined;
+	let outstanding = false;
 	let resolveSettled!: () => void;
 	const settled = new Promise<void>((resolve) => {
 		resolveSettled = resolve;
@@ -1015,12 +1048,13 @@ function openReadPageLease(
 		phase = "done";
 		const connection = client;
 		client = undefined;
+		const detached = stopObserving ? stopObserving() : true;
+		stopObserving = undefined;
 		try {
-			connection?.release(discard ? true : undefined);
+			connection?.release(discard || !detached ? true : undefined);
 		} catch {
 			// A release that throws still ends this lease's ownership of the connection.
 		} finally {
-			stopObserving?.();
 			resolveSettled();
 		}
 	};
@@ -1040,29 +1074,36 @@ function openReadPageLease(
 			finish(true);
 		})();
 	};
+	const assertRunnable = () => {
+		if (phase !== "open" || aborted || cleaning) throw new ReadPageEndedError();
+		if (failed) throw failed.error;
+	};
 	const run = async (
 		sql: string,
-		values: readonly unknown[],
+		values: readonly SqlValue[],
 		bounded: boolean,
 		opensTransaction = false,
 	): Promise<{ rows: Record<string, unknown>[]; rowCount: number | null; command?: string }> => {
-		if (phase !== "open" || aborted || cleaning) throw new ReadPageEndedError();
-		if (failed) throw failed.error;
+		assertRunnable();
 		if (outstanding) throw new TypeError("Read page statements must be sequential");
 		const connection = client as PgPoolConnection;
-		const statement = (async () => {
+		// Become `outstanding` first. Reading a parameter or the budget runs outside code, which can
+		// throw, abort the lease or raise a driver error: that is sticky, cleanup waits for this
+		// statement, and only its ROLLBACK may follow.
+		outstanding = true;
+		try {
+			// Copied before the first await, so the caller may change its values once `query` returns.
+			const parameters = captureValues(values);
+			assertRunnable();
 			if (bounded) {
 				const remaining = Math.floor(budget.remainingMs());
+				assertRunnable();
 				// Zero would disable the timeout; an expired page sends nothing.
 				if (!(remaining >= 1)) throw new ReadPageEndedError();
 				await connection.query(READ_PAGE_BOUNDS_SQL, [`${remaining}ms`]);
-				if (aborted) throw new ReadPageEndedError();
+				assertRunnable();
 			}
-			return connection.query(sql, values as unknown[]);
-		})();
-		outstanding = statement;
-		try {
-			const result = await statement;
+			const result = await connection.query(sql, parameters);
 			// Record the open transaction before `finally` can clean up: a lease aborted while BEGIN
 			// was outstanding must still roll it back before discarding the connection.
 			if (opensTransaction) began = true;
@@ -1071,14 +1112,14 @@ function openReadPageLease(
 			failed ??= { error };
 			throw error;
 		} finally {
-			outstanding = undefined;
+			outstanding = false;
 			if (aborted || failed) cleanup();
 		}
 	};
 	const transaction = asSerializablePostgresTransaction(
 		Object.freeze({
 			async query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
-				const value = await run(sql, captureValues(values), true);
+				const value = await run(sql, values, true);
 				return { rows: value.rows as TRow[], rowCount: value.rowCount ?? 0 } as SqlResult<TRow>;
 			},
 			async transaction(): Promise<never> {
@@ -1099,19 +1140,21 @@ function openReadPageLease(
 				throw error;
 			}
 			client = connection;
-			if (aborted || !(Math.floor(budget.remainingMs()) >= 1)) {
+			// Until the lease is open, only this guard owns the connection: every failure discards it.
+			try {
 				// A late connection (aborted or arrived after the monotonic deadline): never BEGIN on it,
 				// never release it as clean.
-				finish(true);
-				throw new ReadPageEndedError();
-			}
-			try {
+				if (aborted || !(Math.floor(budget.remainingMs()) >= 1)) throw new ReadPageEndedError();
 				stopObserving = observeClientErrors(connection, (error) => {
 					failed ??= { error };
 					broken = true;
 					// Discard at once unless a statement is outstanding; its completion cleans up.
 					cleanup();
 				});
+				// The budget or the driver may have aborted or failed the lease re-entrantly, while
+				// `cleanup` did not own the connection yet.
+				if (failed) throw failed.error;
+				if (aborted) throw new ReadPageEndedError();
 			} catch (error) {
 				finish(true);
 				throw error;
