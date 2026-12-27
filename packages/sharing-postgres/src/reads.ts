@@ -24,7 +24,6 @@ import {
 	MAX_GROUP_PRINCIPALS,
 	MAX_OPAQUE_ID_LENGTH,
 	OwnerInventoryUnavailableError,
-	sameRef,
 } from "@rolebook/sharing";
 import type { RoleUsageCount } from "@rolebook/sharing";
 import {
@@ -1759,10 +1758,21 @@ export async function readQueryAccessBatchInTransaction(
 			unavailable();
 		owners.set(id as string, row);
 	}
+	// One ordinal per distinct (type, id) pair. Nested maps keep the pair exact: no joined key.
+	const ordinals = new Map<string, Map<string, number>>();
+	let nextOrdinal = 0;
+	for (const { type, id } of expanded) {
+		const byId = ordinals.get(type) ?? new Map<string, number>();
+		ordinals.set(type, byId);
+		if (!byId.has(id)) byId.set(id, nextOrdinal++);
+	}
 	const memberships = new Map<string, SharingMembership[]>();
+	const seenByResource = new Map<string, Set<number>>();
 	for (const row of membershipRows.rows) {
 		const id = row.resource_id;
 		const membership = membershipFrom(row);
+		const ordinal = membership && ordinals.get(membership.subject.type)?.get(membership.subject.id);
+		const seen = seenByResource.get(id as string) ?? new Set<number>();
 		// The evaluator skips unrelated subjects. Verify the projection before it can
 		// silently discard a deny returned under a different subject.
 		if (
@@ -1770,18 +1780,16 @@ export async function readQueryAccessBatchInTransaction(
 			typeof id !== "string" ||
 			!wanted.has(id) ||
 			!membership ||
-			!expanded.some((principal) => sameRef(principal, membership.subject))
+			ordinal === undefined ||
+			seen.has(ordinal)
 		)
-			unavailable();
-		const {
-			expiresAt: _expiresAt,
-			expiryRemainderMicros: _micros,
-			...evaluation
-		} = membership as SharingMembership;
-		const list = memberships.get(id as string) ?? [];
-		if (list.some((item) => sameRef(item.subject, evaluation.subject))) unavailable();
+			return unavailable();
+		seen.add(ordinal);
+		seenByResource.set(id, seen);
+		const { expiresAt: _expiresAt, expiryRemainderMicros: _micros, ...evaluation } = membership;
+		const list = memberships.get(id) ?? [];
 		list.push(Object.freeze(evaluation));
-		memberships.set(id as string, list);
+		memberships.set(id, list);
 	}
 	return Object.freeze(
 		ids.map((id) => {
