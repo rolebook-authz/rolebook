@@ -20,7 +20,7 @@ func describe(outcome rolebook.Outcome) string {
 	case rolebook.Denied:
 		return "denied " + o.Code + " " + o.RequestID
 	case rolebook.Unavailable:
-		// A timeout, redirect or dropped connection is a *TransportError.
+		// A timeout or dropped connection is a *TransportError.
 		var protocol *rolebook.ProtocolError
 		if errors.As(o.Cause, &protocol) {
 			return "unavailable protocol"

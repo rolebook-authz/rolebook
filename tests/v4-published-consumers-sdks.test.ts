@@ -30,6 +30,7 @@ import {
 	readRelease,
 	releaseTags,
 } from "../scripts/release/published/github";
+import { currentHost } from "../scripts/release/published/host";
 import { parseArguments } from "../scripts/release/published/plan";
 import { type ExitCode, type Reason, REASONS } from "../scripts/release/published/reasons";
 import type { Network } from "../scripts/release/published/registry";
@@ -71,7 +72,7 @@ import {
 	VERSION,
 	WHEEL_SHA256,
 } from "./published-consumers/fake-sdk-release";
-import { createFixture, rehearsalOrigins, rehearse } from "./published-consumers/rehearse-sdks";
+import { createFixture, rehearsalOrigins, rehearse } from "./published-consumers/sdk-rehearsal";
 
 const root = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -324,6 +325,7 @@ describe("SDK release lookup", () => {
 			status(500),
 			new Response("{"),
 			new Response("null"),
+			new Response("[]"),
 			new Response(new Uint8Array(1024 * 1024 + 1)),
 		];
 		for (const answer of answers) {
@@ -1711,6 +1713,56 @@ describe("an SDK check run", () => {
 	});
 
 	describe("the local rehearsal", () => {
+		test("the host checks disk space and releases both interrupt handlers", () => {
+			const host = currentHost(root);
+			expect(host.root).toBe(root);
+			expect(host.execute).toBe(runChild);
+			expect(host.timeoutMs).toBe(20 * 60_000);
+			expect(host.freeBytes(directory())).toBeGreaterThan(0);
+			const stop = () => {};
+			const release = host.onInterrupt(stop);
+			try {
+				expect(process.listeners("SIGINT")).toContain(stop);
+				expect(process.listeners("SIGTERM")).toContain(stop);
+			} finally {
+				release();
+			}
+			expect(process.listeners("SIGINT")).not.toContain(stop);
+			expect(process.listeners("SIGTERM")).not.toContain(stop);
+		});
+
+		test("the CLI requires one directory and marks a failed rehearsal as local", async () => {
+			// No git on PATH, so even a Linux host must stop before Docker discovery.
+			const empty = directory();
+			const cli = (...args: string[]) =>
+				runChild(
+					process.execPath,
+					[join(root, "tests/published-consumers/rehearse-sdks.ts"), ...args],
+					{
+						env: { PATH: empty },
+						timeoutMs: 10_000,
+						maxOutputBytes: 16_384,
+					},
+				);
+			for (const args of [[], [empty, empty]]) {
+				const usage = await cli(...args);
+				expect(usage.status).toBe(1);
+				expect(usage.stderr).toContain("Usage:");
+				expect(usage.stdout).toBe("");
+			}
+			const result = await cli(empty);
+			expect(result.status).toBe(2);
+			expect(result.stderr).toContain("LOCAL REHEARSAL");
+			expect(JSON.parse(result.stdout)).toMatchObject({
+				kind: "local-rehearsal",
+				publishedRelease: false,
+				exitCode: 2,
+				failures: [
+					{ reason: process.platform === "linux" ? "SOURCE_UNREADABLE" : "HOST_UNSUPPORTED" },
+				],
+			});
+		});
+
 		const local: Execute = async (command, args, settings) => {
 			if (command === "git" && args[0] === "status") return done();
 			return runChild(command, args, {

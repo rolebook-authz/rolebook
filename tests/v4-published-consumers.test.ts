@@ -1287,6 +1287,33 @@ describe("a published check run", () => {
 		}
 	});
 
+	test("a registry 404 wins over an exhausted rate limit in either order", async () => {
+		for (const late of [404, 429]) {
+			let attempts = 0;
+			let atCleanup: number | undefined;
+			const { run, docker } = rehearsal({
+				respond: async (url) => {
+					const name = decodeURIComponent(new URL(url).pathname.split("/")[1] ?? "");
+					if (name !== "@rolebook/core" && name !== "@rolebook/sharing") return undefined;
+					const status = name === "@rolebook/core" ? 404 : 429;
+					if (status === late) await Bun.sleep(5);
+					attempts++;
+					return new Response(null, { status });
+				},
+				docker: ([name]) => {
+					if (name === "ps") atCleanup ??= attempts;
+					return undefined;
+				},
+			});
+			expect(await run()).toMatchObject({
+				exitCode: 1,
+				failures: [{ reason: "REGISTRY_NOT_FOUND", subject: "@rolebook/core" }],
+			});
+			expect(atCleanup).toBe(4);
+			expect(docker("run")).toHaveLength(0);
+		}
+	});
+
 	test("stops on registry drift before it installs anything", async () => {
 		const { run, docker } = rehearsal({
 			respond: (url) =>

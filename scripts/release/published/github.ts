@@ -62,7 +62,8 @@ async function readRecord(path: string, network: Network): Promise<Record<string
 			} catch {
 				throw new CheckError("GITHUB_UNAVAILABLE");
 			}
-			if (typeof record !== "object" || record === null) throw new CheckError("GITHUB_UNAVAILABLE");
+			if (typeof record !== "object" || record === null || Array.isArray(record))
+				throw new CheckError("GITHUB_UNAVAILABLE");
 			return { value: record as Record<string, unknown> };
 		}
 		await response.body?.cancel();

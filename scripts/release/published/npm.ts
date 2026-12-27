@@ -263,7 +263,7 @@ export async function prepare(context: Context, sources: Sources): Promise<Consu
 	const { docker, execute, network, phases, scratch } = context;
 	const consumers = await phase(phases, "read registry", async () => {
 		const records = new Map(
-			await Promise.all(
+			await settleAll(
 				sources.inventory.published.map(
 					async ({ name }) => [name, await readLatest(name, network)] as const,
 				),
