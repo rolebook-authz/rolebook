@@ -1038,7 +1038,7 @@ function openReadPageLease(
 	let broken = false;
 	let cleaning = false;
 	let failed: { readonly error: unknown } | undefined;
-	let outstanding: Promise<unknown> | undefined;
+	let outstanding = false;
 	let resolveSettled!: () => void;
 	const settled = new Promise<void>((resolve) => {
 		resolveSettled = resolve;
@@ -1087,12 +1087,12 @@ function openReadPageLease(
 		assertRunnable();
 		if (outstanding) throw new TypeError("Read page statements must be sequential");
 		const connection = client as PgPoolConnection;
-		const statement = (async () => {
-			// Become `outstanding` first. Reading a parameter or the budget runs outside code, which can
-			// throw, abort the lease or raise a driver error: that is sticky, cleanup waits for this
-			// statement, and nothing more is sent.
-			await Promise.resolve();
-			assertRunnable();
+		// Become `outstanding` first. Reading a parameter or the budget runs outside code, which can
+		// throw, abort the lease or raise a driver error: that is sticky, cleanup waits for this
+		// statement, and only its ROLLBACK may follow.
+		outstanding = true;
+		try {
+			// Copied before the first await, so the caller may change its values once `query` returns.
 			const parameters = captureValues(values);
 			assertRunnable();
 			if (bounded) {
@@ -1103,11 +1103,7 @@ function openReadPageLease(
 				await connection.query(READ_PAGE_BOUNDS_SQL, [`${remaining}ms`]);
 				assertRunnable();
 			}
-			return connection.query(sql, parameters);
-		})();
-		outstanding = statement;
-		try {
-			const result = await statement;
+			const result = await connection.query(sql, parameters);
 			// Record the open transaction before `finally` can clean up: a lease aborted while BEGIN
 			// was outstanding must still roll it back before discarding the connection.
 			if (opensTransaction) began = true;
@@ -1116,7 +1112,7 @@ function openReadPageLease(
 			failed ??= { error };
 			throw error;
 		} finally {
-			outstanding = undefined;
+			outstanding = false;
 			if (aborted || failed) cleanup();
 		}
 	};

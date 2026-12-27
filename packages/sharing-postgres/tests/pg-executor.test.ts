@@ -271,6 +271,13 @@ describe("pg executor transaction boundary", () => {
 				releaseFailure,
 			);
 			expect(f.released).toEqual([undefined, false]);
+
+			const bound = boundFixture({ releaseThrows: true });
+			await expect(openPgBoundTransaction(bound.executor, async () => 42)).rejects.toThrow(
+				"release failed",
+			);
+			expect(bound.statements.at(-1)).toBe("COMMIT");
+			expect(bound.released).toEqual([false]);
 		});
 	});
 	test("driver event during COMMIT remains an unknown outcome even with an apparent reply", async () => {

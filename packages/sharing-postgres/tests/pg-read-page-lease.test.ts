@@ -401,6 +401,19 @@ describe("named-query read-page lease", () => {
 		expect(f.released).toEqual([undefined]);
 	});
 
+	test("a release that throws keeps the error of a failed page and still settles", async () => {
+		const failure = new Error("statement failed");
+		const f = fixture({
+			releaseThrows: true,
+			fail: (sql) => (sql === "BAD" ? failure : undefined),
+		});
+		const tx = await f.lease.begin();
+		await expect(tx.query("BAD")).rejects.toBe(failure);
+		expect(await settles(f.lease)).toBe(true);
+		expect(f.sql().at(-1)).toBe("ROLLBACK");
+		expect(f.released).toEqual([true]);
+	});
+
 	test("a budget that throws after the connection arrives discards it without BEGIN", async () => {
 		const failure = new Error("clock failed");
 		let reads = 0;
@@ -484,6 +497,48 @@ describe("named-query read-page lease", () => {
 			expect(f.released).toEqual([true]);
 		});
 	}
+
+	test("a page sends the parameters as they were when the query was called", async () => {
+		const f = fixture();
+		const tx = await f.lease.begin();
+		const list = ["first", "second"];
+		const date = new Date(1_000);
+		const values: SqlValue[] = ["original", list, date];
+		const pending = tx.query("SELECT snapshot", values);
+		values[0] = "changed";
+		values.push("added");
+		list[1] = "changed";
+		date.setTime(2_000);
+		await pending;
+		expect(f.statements.at(-1)).toEqual({
+			sql: "SELECT snapshot",
+			values: ["original", ["first", "second"], new Date(1_000)],
+		});
+		await f.lease.commit();
+		expect(f.released).toEqual([undefined]);
+	});
+
+	test("a parameter that aborts the lease while it is read sends nothing but one ROLLBACK", async () => {
+		const f = fixture();
+		const tx = await f.lease.begin();
+		const before = f.sql();
+		let duringRead: string[] | undefined;
+		const parameter = Object.defineProperty(["first", "second"], 1, {
+			enumerable: true,
+			get() {
+				f.lease.abort();
+				duringRead = f.sql();
+				return "second";
+			},
+		});
+		await expect(tx.query("NEVER", [parameter])).rejects.toThrow("The read page has ended");
+		f.lease.abort();
+		expect(await settles(f.lease)).toBe(true);
+		// The abort itself starts no cleanup: that waits for the query to end.
+		expect(duringRead).toEqual(before);
+		expect(f.sql()).toEqual([...before, "ROLLBACK"]);
+		expect(f.released).toEqual([true]);
+	});
 
 	test("an ended page refuses a query without reading its parameters", async () => {
 		const f = fixture();
