@@ -124,18 +124,21 @@ import { getRequestHeaders, setResponseHeader } from "@tanstack/react-start/serv
 // import { admit } from "../server/admission.server";
 // import { readDocument } from "../server/documents.server";
 
-interface DocumentInput {
-  readonly id: string;
-  /** The scope that the caller's page was made for. */
-  readonly expected: { readonly actor: string; readonly tenant: string };
-}
+const field = (input: unknown, name: string): unknown =>
+  typeof input === "object" && input !== null
+    ? (input as Record<string, unknown>)[name]
+    : undefined;
+// An empty string never matches a valid ID in this app.
+const text = (value: unknown) => (typeof value === "string" ? value : "");
 
 const admission = createMiddleware({ type: "function" })
-  // The input is untrusted, whatever its TypeScript type says.
-  .validator(({ id, expected }: DocumentInput) => ({
-    id: String(id),
-    expected: { actor: String(expected?.actor), tenant: String(expected?.tenant) },
-  }))
+  .validator((input: unknown) => {
+    const expected = field(input, "expected");
+    return {
+      id: text(field(input, "id")),
+      expected: { actor: text(field(expected, "actor")), tenant: text(field(expected, "tenant")) },
+    };
+  })
   .server(async ({ next, data }) => {
     setResponseHeader("cache-control", "no-store");
     const current = await admit(getRequestHeaders());
@@ -170,6 +173,8 @@ export const getDocument = createServerFn({ method: "GET" })
   organization's document would be stored as the old one's.
 - **Send `expected` as data, not as a header.** While Start renders a page, it runs the function in the same
   process with the page's own request, and drops headers that you pass to the call.
+- **Check what your access logs record.** For browser calls, Start puts `GET` inputs in the URL.
+  If the actor, organization or document ID is sensitive, use `POST` and keep request bodies out of logs.
 - **Return a refusal as data.** A loader can then turn it into a redirect or a 404 page while the server
   renders. Keep the thrown `Response` of the previous section for routes that an HTTP client calls directly.
 

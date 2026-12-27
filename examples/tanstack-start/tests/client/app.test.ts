@@ -14,11 +14,10 @@ afterAll(() => page.close());
 
 const ACME = /Acme launch plan|Lisbon/;
 const GLOBEX = /Globex launch plan|solar kiln/;
-const readsDocument = (url: URL) =>
-	url.search.includes("launch-plan") && url.pathname.startsWith("/_serverFn/");
 const executes = (url: URL) => url.pathname.endsWith("/sharing.execute");
 const calls = (name: Parameters<typeof serverFunctionId>[0]) => (url: URL) =>
 	url.pathname.endsWith(serverFunctionId(name));
+const readsDocument = calls("getDocument");
 const shows = (title: string) => page.until(title, () => page.text().includes(title));
 
 /** Nothing of a document is left: on the page, in its title, in the Query cache or in the router. */
