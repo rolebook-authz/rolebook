@@ -184,6 +184,7 @@ type LockPackages = Record<
 		integrity?: unknown;
 		link?: unknown;
 		inBundle?: unknown;
+		optional?: unknown;
 		dependencies?: Record<string, string>;
 	}
 >;
@@ -250,18 +251,37 @@ export function checkLock(
  * the registry signed for that name and version.
  */
 export function checkSigned(packages: LockPackages, signed: unknown): void {
-	const integrities = new Map(
-		(Array.isArray(signed) ? (signed as Target[]) : []).map((entry) => [
-			`${entry.name}@${entry.version}`,
-			entry.integrity,
-		]),
-	);
+	const integrities = new Map<string, unknown>();
+	for (const entry of Array.isArray(signed) ? (signed as (Target | null)[]) : []) {
+		const spec = `${entry?.name}@${entry?.version}`;
+		// Two answers for one package would leave open which of them was signed.
+		if (integrities.has(spec)) throw new CheckError("SIGNATURE_CHECK_FAILED");
+		integrities.set(spec, entry?.integrity);
+	}
 	for (const [path, { version, integrity }] of Object.entries(packages)) {
 		const name = packageName(path);
 		const expected = integrities.get(`${name}@${version}`);
 		if (!expected) throw new CheckError("SIGNATURE_MISSING", name);
 		if (integrity !== expected) throw new CheckError("INTEGRITY_MISMATCH", name);
 	}
+}
+
+/**
+ * Requires the acquired tree to hold locked packages only, each once, and every required one.
+ * Returns the locations that the offline install must reproduce, optional packages included.
+ */
+export function checkInstalled(packages: LockPackages, installed: unknown): string[] {
+	if (
+		!Array.isArray(installed) ||
+		new Set(installed).size !== installed.length ||
+		!installed.every((path) => typeof path === "string" && Object.hasOwn(packages, path))
+	)
+		throw new CheckError("INSTALL_TREE_INVALID");
+	const present = new Set<string>(installed);
+	for (const [path, { optional }] of Object.entries(packages))
+		if (optional !== true && !present.has(path))
+			throw new CheckError("INSTALL_TREE_INVALID", packageName(path));
+	return [...present];
 }
 
 const clean = (result: ChildResult | undefined): result is ChildResult =>

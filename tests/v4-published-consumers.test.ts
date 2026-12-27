@@ -30,7 +30,12 @@ import {
 	runTask,
 	type Target,
 } from "../scripts/release/published/container/task";
-import { verifyTree } from "../scripts/release/published/container/tree";
+import {
+	planTree,
+	readTree,
+	requireLocations,
+	type TreeBuilder,
+} from "../scripts/release/published/container/tree";
 import {
 	Docker,
 	type Execute,
@@ -39,6 +44,7 @@ import {
 } from "../scripts/release/published/docker";
 import {
 	checkDecisions,
+	checkInstalled,
 	checkLock,
 	checkQuickstart,
 	checkRecord,
@@ -423,16 +429,27 @@ describe("published install", () => {
 				writeFileSync(join(path, location, "package.json"), JSON.stringify({ name, version }));
 			}
 			change(path);
-			return () => verifyTree(path, packages);
+			return () => readTree(path, packages);
 		};
-		expect(install()()).toBe(3);
+		expect(install()().sort()).toEqual([
+			"node_modules/@rolebook/core",
+			"node_modules/pg",
+			"node_modules/pg/node_modules/split2",
+		]);
 		const manifest = (value: object) => (path: string) =>
 			writeFileSync(join(path, "node_modules/pg/package.json"), JSON.stringify(value));
 		for (const broken of [
 			manifest({ name: "pg", version: "8.0.0" }),
 			manifest({ name: "other", version: "8.23.1" }),
-			(path: string) => rmSync(join(path, "node_modules/@rolebook/core"), { recursive: true }),
+			manifest([]),
+			(path: string) => writeFileSync(join(path, "node_modules/pg/package.json"), "{"),
+			(path: string) => rmSync(join(path, "node_modules/pg/package.json")),
 			(path: string) => mkdirSync(join(path, "node_modules/extra")),
+			// Without a version, it matches the version that the lock does not have.
+			(path: string) => {
+				mkdirSync(join(path, "node_modules/extra"));
+				writeFileSync(join(path, "node_modules/extra/package.json"), '{"name":"extra"}');
+			},
 			(path: string) => mkdirSync(join(path, "node_modules/@rolebook/extra")),
 			(path: string) =>
 				mkdirSync(join(path, "node_modules/@rolebook/core/node_modules/pg"), {
@@ -443,6 +460,108 @@ describe("published install", () => {
 				symlinkSync(join(root, "README.md"), join(path, "node_modules/pg/dist/README.md")),
 		])
 			expect(install(broken)).toThrow("INSTALL_TREE_INVALID");
+	});
+
+	describe("installed locations", () => {
+		const packages = {
+			"node_modules/pg": { version: "8.23.1" },
+			"node_modules/pg/node_modules/split2": { version: "4.2.0" },
+			"node_modules/split2": { version: "5.0.0" },
+			"node_modules/native-here": { version: "1.0.0", optional: true },
+			"node_modules/native-there": { version: "1.0.0", optional: true },
+		};
+		const all = Object.keys(packages);
+		const acquired = all.filter((path) => path !== "node_modules/native-there");
+		const without = (path: string) => acquired.filter((entry) => entry !== path);
+
+		test("accepts optional omissions at acquisition and then fixes the whole set", () => {
+			expect(checkInstalled(packages, acquired)).toEqual(acquired);
+			expect(checkInstalled(packages, all)).toEqual(all);
+			requireLocations(acquired.toReversed(), acquired);
+		});
+
+		test("refuses a missing required package, an extra one and malformed evidence", () => {
+			for (const path of acquired.slice(0, 3))
+				expect(() => checkInstalled(packages, without(path))).toThrow("INSTALL_TREE_INVALID");
+			for (const broken of [
+				undefined,
+				null,
+				acquired.length,
+				{ length: 4 },
+				[],
+				[...acquired, acquired[0]],
+				[...acquired, "node_modules/extra"],
+				[...acquired, "node_modules/pg/node_modules/native-here"],
+				[...acquired, "toString"],
+				[...acquired, null],
+				[...acquired, ["node_modules/native-there"]],
+			])
+				expect(() => checkInstalled(packages, broken)).toThrow("INSTALL_TREE_INVALID");
+		});
+
+		test("refuses another set of the same size, at any depth", () => {
+			for (const [gone, instead] of [
+				["node_modules/native-here", "node_modules/native-there"],
+				["node_modules/split2", "node_modules/native-there"],
+				["node_modules/pg/node_modules/split2", "node_modules/pg/node_modules/pg"],
+				["node_modules/pg", "node_modules/pg/node_modules/split2"],
+			] as const) {
+				const other = [...without(gone), instead];
+				expect(other).toHaveLength(acquired.length);
+				expect(() => requireLocations(other, acquired)).toThrow("INSTALL_TREE_INVALID");
+			}
+			for (const broken of [
+				undefined,
+				acquired.length,
+				without("node_modules/native-here"),
+				all,
+				[...acquired, acquired[0]],
+				[...acquired, null],
+			])
+				expect(() => requireLocations(broken, acquired)).toThrow("INSTALL_TREE_INVALID");
+			// Nothing was recorded, so nothing can match.
+			expect(() => requireLocations(acquired, [])).toThrow("INSTALL_TREE_INVALID");
+		});
+
+		test("compares acquisition with npm's own plan, and calls a gap inconclusive", async () => {
+			const planner = (nodes: { location: string; inert?: boolean }[]) =>
+				class {
+					async buildIdealTree() {
+						return {
+							inventory: new Set(
+								nodes.map(({ location, inert = false }) => ({
+									location,
+									name: location.slice(location.lastIndexOf("/") + 1),
+									inert,
+								})),
+							),
+						};
+					}
+				} as TreeBuilder;
+			const plan = (Arborist: TreeBuilder) =>
+				planTree("/project", packages, Arborist, { cache: "", npm: "", registry: "" });
+			const nodes = ["", ...all].map((location) => ({
+				location,
+				inert: location === "node_modules/native-there",
+			}));
+			const planned = await plan(planner(nodes));
+			expect(planned).toEqual(acquired);
+			requireLocations(acquired, planned, "INSTALL_INCOMPLETE");
+			// npm hid a failure to unpack the package for this platform.
+			expect(() =>
+				requireLocations(without("node_modules/native-here"), planned, "INSTALL_INCOMPLETE"),
+			).toThrow(new CheckError("INSTALL_INCOMPLETE", "native-here"));
+			// A package that npm should have left out is extra, not missing.
+			expect(() => requireLocations(all, planned, "INSTALL_INCOMPLETE")).toThrow(
+				"INSTALL_TREE_INVALID",
+			);
+			const unlocked = [...nodes, { location: "node_modules/unlocked", inert: true }];
+			await expect(plan(planner(unlocked))).rejects.toMatchObject({
+				reason: "INSTALL_INCOMPLETE",
+				subject: "unlocked",
+			});
+			expect(REASONS.INSTALL_INCOMPLETE).toBe(2);
+		});
 	});
 
 	test("requires the pinned Node", () => {
@@ -798,6 +917,15 @@ describe("a published check run", () => {
 	const commit = "c".repeat(40);
 	const id = "d".repeat(64);
 	type Script = "acquire" | "install" | "execute";
+	const nested = "node_modules/pg/node_modules/nested";
+	const native = "node_modules/native-here";
+	const elsewhere = "node_modules/native-there";
+	/** Locked for the second consumer besides its own dependencies. */
+	const transitive: Record<string, { version: string; optional?: boolean; os?: string[] }> = {
+		[nested]: { version: "1.0.0" },
+		[native]: { version: "1.0.0", optional: true },
+		[elsewhere]: { version: "1.0.0", optional: true, os: ["aix"] },
+	};
 
 	/** Answers git, tar and Docker commands. Nothing reaches a daemon, a registry or a package. */
 	function rehearsal(
@@ -809,6 +937,8 @@ describe("a published check run", () => {
 			respond?: (url: string) => Response | undefined;
 			proofs?: unknown;
 			signed?: (signed: Target[]) => unknown;
+			/** Changes the locations that a stage of the second consumer reports. */
+			installed?: (locations: string[], script: Script) => unknown;
 		} = {},
 	) {
 		const scratch = directory();
@@ -829,13 +959,32 @@ describe("a published check run", () => {
 				})[0] ?? "";
 			const inputs = source("/inputs");
 			const request = JSON.parse(readFileSync(join(inputs, "request.json"), "utf8"));
+			const report = (locations: string[]) =>
+				consumer === "roots" && options.installed
+					? options.installed(locations, script as Script)
+					: locations;
 			if (script === "acquire") {
 				const { dependencies } = JSON.parse(
 					readFileSync(join(inputs, "consumer/package.json"), "utf8"),
 				);
-				const signed = Object.entries(dependencies as Record<string, string>).map(
-					([name, version]) => ({ name, version, integrity: integrityOf(name) }),
-				);
+				const locked = Object.entries({
+					...Object.fromEntries(
+						Object.entries(dependencies as Record<string, string>).map(([name, version]) => [
+							`node_modules/${name}`,
+							{ version },
+						]),
+					),
+					...(consumer === "roots" ? transitive : {}),
+				}).map(([path, entry]) => {
+					const name = path.slice(path.lastIndexOf("node_modules/") + 13);
+					const integrity = integrityOf(name);
+					return { path, name, entry, integrity };
+				});
+				const signed = locked.map(({ name, entry, integrity }) => ({
+					name,
+					version: entry.version,
+					integrity,
+				}));
 				mkdirSync(join(source("/work"), "project"));
 				writeFileSync(
 					join(source("/work"), "project/package-lock.json"),
@@ -844,9 +993,9 @@ describe("a published check run", () => {
 						packages: {
 							"": { dependencies },
 							...Object.fromEntries(
-								signed.map(({ name, version, integrity }) => [
-									`node_modules/${name}`,
-									{ version, resolved: tarballUrl(name, version), integrity },
+								locked.map(({ path, name, entry, integrity }) => [
+									path,
+									{ ...entry, resolved: tarballUrl(name, entry.version), integrity },
 								]),
 							),
 						},
@@ -860,11 +1009,16 @@ describe("a published check run", () => {
 							packages:
 								options.proofs ??
 								request.targets.map((target: Target) => ({ ...target, sourceCommit: commit })),
+							installed: report(
+								locked.map(({ path }) => path).filter((path) => path !== elsewhere),
+							),
 						},
 					}),
 				);
 			}
-			if (script === "install") return done('{"ok":true,"value":1}');
+			// The offline install finds what it was told to reproduce.
+			if (script === "install")
+				return done(JSON.stringify({ ok: true, value: report(request.installed) }));
 			const outputs: Record<string, string> = {
 				quickstart: "ALLOWED\nNOT_GRANTED\n",
 				decisions: JSON.stringify({
@@ -1153,6 +1307,61 @@ describe("a published check run", () => {
 			const names = docker("run").map(({ args }) => args.find((arg) => arg.startsWith("--name=")));
 			expect(names.filter((name) => name?.includes("-roots-"))).toHaveLength(1);
 		}
+	});
+
+	test("runs a consumer only after the offline install reproduced the acquired tree", async () => {
+		const seen: Partial<Record<Script, string[]>> = {};
+		const passed = rehearsal({
+			installed: (locations, script) => {
+				seen[script] = locations;
+				return locations;
+			},
+		});
+		expect((await passed.run()).exitCode).toBe(0);
+		// The other platform's package is absent at both stages, and the nested one is present.
+		expect(seen.install).toEqual(seen.acquire as string[]);
+		expect(seen.install).not.toContain(elsewhere);
+		expect(seen.install).toEqual(expect.arrayContaining([nested, native]));
+
+		const drop = (gone: string) => (locations: string[]) =>
+			locations.filter((path) => path !== gone);
+		const swap = (gone: string, other: string) => (locations: string[]) => [
+			...drop(gone)(locations),
+			other,
+		];
+		const cases: [Script, (locations: string[]) => unknown, string?][] = [
+			["acquire", () => undefined],
+			["acquire", (locations) => locations.length],
+			["acquire", drop(nested), "nested"],
+			["acquire", (locations) => [...locations, "node_modules/extra"]],
+			["acquire", (locations) => [...locations, native]],
+			["install", () => undefined],
+			["install", (locations) => locations.length],
+			["install", drop(native), "native-here"],
+			["install", drop(nested), "nested"],
+			["install", swap(native, elsewhere), "native-here"],
+			["install", (locations) => [...locations, elsewhere]],
+			["install", (locations) => [...locations, null]],
+		];
+		await Promise.all(
+			cases.map(async ([stage, change, subject]) => {
+				const { run, docker } = rehearsal({
+					installed: (locations, script) => (script === stage ? change(locations) : locations),
+				});
+				expect(await run()).toMatchObject({
+					exitCode: 1,
+					failures: [
+						{ consumer: "roots", reason: "INSTALL_TREE_INVALID", ...(subject && { subject }) },
+					],
+					packages: [],
+				});
+				const names = docker("run").flatMap(
+					({ args }) =>
+						/-roots-(\w+)$/.exec(args.find((arg) => arg.startsWith("--name=")) ?? "")?.[1] ?? [],
+				);
+				expect(names).toEqual(stage === "acquire" ? ["acquire"] : ["acquire", "install"]);
+			}),
+		);
 	});
 
 	test("reports a deterministic failure over an inconclusive one", async () => {

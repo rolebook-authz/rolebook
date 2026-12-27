@@ -358,14 +358,19 @@ Docker socket or the checkout:
    checks what the registry serves now and never reads the lock, npm's own `pacote` library also
    verifies the registry signature of every locked name and version, and the signed SHA-512 must
    equal the one in the lock. This covers third-party, nested and optional packages, including those
-   for other platforms. For every Rolebook package, Sigstore's library must also verify a SLSA
-   provenance statement that this repository's `npm-publish.yml` signed on `main`, for the exact
-   package, version and bytes. Releases can come from different commits, so the report lists the
-   source commit of each package. No package code runs.
+   for other platforms. `pacote` also returns records that it did not verify, so each record must
+   have its own SHA-512 and signatures, and the result must match them. For every Rolebook package,
+   Sigstore's library must also verify a SLSA provenance statement that this repository's
+   `npm-publish.yml` signed on `main`, for the exact package, version and bytes. Releases can come
+   from different commits, so the report lists the source commit of each package. npm hides a
+   failure to read or unpack an optional package, so the installed locations must equal npm's own
+   plan for the lock. That plan leaves out only optional packages for another platform or runtime,
+   and what only those need. No package code runs.
 2. **Install, without a network.** The driver compares the lock with the signed digests outside the
    container and hands on that same text, read-only. npm installs it again from the downloaded cache
-   and checks every tarball against its locked SHA-512. The installed files must be exactly the
-   locked packages, without links.
+   and checks every tarball against its locked SHA-512. The result must have exactly the locations
+   from the first install, optional packages included, with the locked names and versions and no
+   links. The driver checks the locations of both installs against the lock before anything runs.
 3. **Execute, without a network.** The container first proves its own isolation. The Core-only
    consumer runs the README quick start unchanged and a separate program that checks both decisions
    as values. The other consumer imports the root of every published package with the peers pinned
@@ -386,7 +391,12 @@ the source of a third-party package.
 
 A locked digest that differs from the signed one fails with `INTEGRITY_MISMATCH`, an absent
 signature with `SIGNATURE_MISSING` and a wrong one with `SIGNATURE_INVALID`. An unknown or expired
-key, or a record for another package, fails with `SIGNATURE_CHECK_FAILED`.
+key, a record for another package, or a record that is incomplete or contradicts itself fails with
+`SIGNATURE_CHECK_FAILED`.
+
+`INSTALL_INCOMPLETE` means that the first install lacks a package that belongs on this platform. npm
+does not say why, so the run is inconclusive; run it again. A missing, extra or repeated location
+after that fails with `INSTALL_TREE_INVALID`.
 
 A package without a recorded release is listed under `excluded`. The check covers package roots, not
 subpaths, the CLI or other package managers. Pull requests run only its offline tests,
@@ -394,9 +404,9 @@ subpaths, the CLI or other package managers. Pull requests run only its offline 
 
 The npm version, its integrity and the Node image digest are pinned in `scripts/release/published/`.
 The `@sigstore/*` development dependencies match the versions inside that npm release, so the tests
-use the same verifier. Update them together. The tests that run `pacote` itself against a local
-server need that exact npm on `PATH` and are skipped otherwise. A container gets only the scripts
-named in `CONTAINER_SCRIPTS`; add a new one there.
+use the same verifier. Update them together. The tests that run npm's own `pacote` against a local
+server and its Arborist on a sample lock need that exact npm on `PATH` and are skipped otherwise.
+A container gets only the scripts named in `CONTAINER_SCRIPTS`; add a new one there.
 
 ### Decision algebra proof
 

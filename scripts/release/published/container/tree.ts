@@ -1,8 +1,15 @@
 import { type Dirent, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Reason } from "../reasons.ts";
 import { CheckError } from "./task.ts";
 
-type LockPackage = { version?: string; optional?: boolean };
+type LockPackage = { version?: string };
+/** The part of npm's own Arborist library that decides which packages an install leaves out. */
+export type TreeBuilder = new (options: Record<string, unknown>) => {
+	buildIdealTree(): Promise<{
+		inventory: { values(): Iterable<{ location: string; name: string; inert: boolean }> };
+	}>;
+};
 
 /** The package name in a lock path such as `node_modules/a/node_modules/@scope/b`. */
 export function packageName(path: string): string {
@@ -28,25 +35,71 @@ function packageDirectories(root: string, base: string): string[] {
 	return found;
 }
 
-/** Requires the installed packages to be the locked ones, as plain files inside the consumer. */
-export function verifyTree(root: string, packages: Readonly<Record<string, LockPackage>>): number {
+/**
+ * Returns the locked packages that belong in an install on this machine. `npm ci` makes the same
+ * plan from the same lock. It leaves out only optional packages for another platform or runtime,
+ * and what only those need. An install can leave out more, because npm hides every failure to read
+ * or unpack an optional package.
+ */
+export async function planTree(
+	project: string,
+	packages: Readonly<Record<string, LockPackage>>,
+	Arborist: TreeBuilder,
+	options: { cache: string; npm: string; registry: string },
+): Promise<string[]> {
+	const { inventory } = await new Arborist({
+		path: project,
+		cache: options.cache,
+		registry: options.registry,
+		npmVersion: options.npm,
+		strictPeerDeps: true,
+		// The lock is complete, so nothing is left to read. These keep it so.
+		offline: true,
+		save: false,
+		allowGit: "none",
+		allowRemote: "none",
+		allowFile: "none",
+		allowDirectory: "none",
+	}).buildIdealTree();
+	const planned: string[] = [];
+	for (const { location, name, inert } of inventory.values()) {
+		if (location === "") continue;
+		// npm drops an optional package from the lock when it cannot read its registry record.
+		if (!Object.hasOwn(packages, location)) throw new CheckError("INSTALL_INCOMPLETE", name);
+		if (!inert) planned.push(location);
+	}
+	return planned;
+}
+
+/** Returns the installed locations. Each must be a locked package, as plain files and unlinked. */
+export function readTree(root: string, packages: Readonly<Record<string, LockPackage>>): string[] {
 	const installed = packageDirectories(root, "node_modules");
-	const expected = Object.entries(packages).filter(([path]) => path !== "");
-	const known = new Set(expected.map(([path]) => path));
-	const nested = installed.filter((path) => !known.has(path));
-	// Packages ship folders named node_modules only by mistake or to replace a dependency.
-	if (nested.length > 0) throw new CheckError("INSTALL_TREE_INVALID");
-	const present = new Set(installed);
-	for (const [path, locked] of expected) {
+	for (const path of installed) {
+		// Packages ship folders named node_modules only by mistake or to replace a dependency.
+		if (!Object.hasOwn(packages, path)) throw new CheckError("INSTALL_TREE_INVALID");
 		const name = packageName(path);
-		if (!present.has(path)) {
-			// npm leaves out optional packages for other platforms.
-			if (locked.optional) continue;
+		let manifest: { name?: unknown; version?: unknown } | null;
+		try {
+			manifest = JSON.parse(readFileSync(join(root, path, "package.json"), "utf8"));
+		} catch {
 			throw new CheckError("INSTALL_TREE_INVALID", name);
 		}
-		const manifest = JSON.parse(readFileSync(join(root, path, "package.json"), "utf8"));
-		if (manifest.name !== name || manifest.version !== locked.version)
+		if (manifest?.name !== name || manifest.version !== packages[path]?.version)
 			throw new CheckError("INSTALL_TREE_INVALID", name);
 	}
-	return installed.length;
+	return installed;
+}
+
+/** Requires exactly the expected locations. Equal counts are not enough. */
+export function requireLocations(
+	found: unknown,
+	expected: readonly string[],
+	absent: Reason = "INSTALL_TREE_INVALID",
+): void {
+	if (!Array.isArray(found)) throw new CheckError("INSTALL_TREE_INVALID");
+	const locations = new Set<unknown>(found);
+	const missing = expected.find((path) => !locations.has(path));
+	if (missing !== undefined) throw new CheckError(absent, packageName(missing));
+	// With nothing missing, a longer list has an extra, repeated or malformed entry.
+	if (found.length !== new Set(expected).size) throw new CheckError("INSTALL_TREE_INVALID");
 }

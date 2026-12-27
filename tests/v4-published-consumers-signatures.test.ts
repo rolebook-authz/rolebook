@@ -19,6 +19,7 @@ import {
 	readRegistryKeys,
 	readSignedPackages,
 } from "../scripts/release/published/container/signatures";
+import { planTree, type TreeBuilder } from "../scripts/release/published/container/tree";
 import { CONTAINER_SCRIPTS, stageScripts } from "../scripts/release/published/npm";
 import { checkLock, checkSigned, tarballUrl } from "../scripts/release/published/plan";
 import { REASONS, type Reason } from "../scripts/release/published/reasons";
@@ -126,12 +127,17 @@ describe("signed integrity of every locked package", () => {
 		const at = spec.lastIndexOf("@");
 		return { name: spec.slice(0, at), version: spec.slice(at + 1) };
 	};
-	const answer = (spec: string) => ({
-		_id: spec,
-		...parts(spec),
-		_integrity: digest(spec),
-		_signatures: [signature("unused")],
-	});
+	const answer = (spec: string) => {
+		const integrity = digest(spec);
+		const signatures = [signature(spec)];
+		return {
+			_id: spec,
+			...parts(spec),
+			_integrity: integrity,
+			_signatures: signatures,
+			dist: { integrity, signatures },
+		};
+	};
 	const run = (manifest: ReadManifest, timeoutMs = 5000) =>
 		readSignedPackages(packages, readRegistryKeys(keysTarget()), manifest, {
 			cache: "/cache",
@@ -175,23 +181,49 @@ describe("signed integrity of every locked package", () => {
 			expect(partial).toHaveLength(signed.length - 1);
 			expect(() => checkSigned(lockWith(), partial)).toThrow("SIGNATURE_MISSING");
 		}
-		for (const missing of [undefined, null, {}, []])
+		for (const missing of [undefined, null, {}, [], [null]])
 			expect(() => checkSigned(lockWith(), missing)).toThrow("SIGNATURE_MISSING");
+		// Two answers for one package, in either order.
+		const other = { ...parts("parent@1.0.0"), integrity: digest("other bytes") };
+		for (const twice of [
+			[...signed, other],
+			[other, ...signed],
+		])
+			expect(() => checkSigned(lockWith(), twice)).toThrow("SIGNATURE_CHECK_FAILED");
 	});
 
-	test("refuses a record without a signature or for another package", async () => {
+	test("refuses a record without proof of verification or for another package", async () => {
+		const good = answer("parent@1.0.0");
 		for (const [change, reason] of [
-			[{ _signatures: undefined }, "SIGNATURE_MISSING"],
-			[{ _signatures: [] }, "SIGNATURE_MISSING"],
+			// The fields that pacote returns unverified, without what makes it verify.
+			[{ dist: undefined }, "SIGNATURE_MISSING"],
+			[{ dist: { integrity: good.dist.integrity } }, "SIGNATURE_MISSING"],
+			[{ dist: { ...good.dist, signatures: [] } }, "SIGNATURE_MISSING"],
+			[{ dist: { ...good.dist, signatures: "text" } }, "SIGNATURE_MISSING"],
+			[{ dist: { signatures: good.dist.signatures } }, "SIGNATURE_CHECK_FAILED"],
+			// Contradictions between the evidence and the result.
+			[{ dist: { ...good.dist, integrity: digest("other bytes") } }, "SIGNATURE_CHECK_FAILED"],
+			[{ _integrity: digest("other bytes") }, "SIGNATURE_CHECK_FAILED"],
+			[{ _signatures: undefined }, "SIGNATURE_CHECK_FAILED"],
+			[{ _signatures: [] }, "SIGNATURE_CHECK_FAILED"],
+			[{ _signatures: [signature("other")] }, "SIGNATURE_CHECK_FAILED"],
+			[{ _signatures: [...good._signatures, ...good._signatures] }, "SIGNATURE_CHECK_FAILED"],
+			// Both agree, but not on one SHA-512 digest.
+			...["sha1-AAAA", `${good._integrity} ${good._integrity}`, ""].map(
+				(integrity) =>
+					[
+						{ _integrity: integrity, dist: { ...good.dist, integrity } },
+						"SIGNATURE_CHECK_FAILED",
+					] as const,
+			),
 			[{ _id: "parent@1.0.1" }, "SIGNATURE_CHECK_FAILED"],
 			[{ name: "other" }, "SIGNATURE_CHECK_FAILED"],
 			[{ version: "1.0.1" }, "SIGNATURE_CHECK_FAILED"],
 			[{ _integrity: undefined }, "SIGNATURE_CHECK_FAILED"],
 		] as const) {
-			const result = run(async (spec) => ({
-				...answer(spec),
-				...(spec === "parent@1.0.0" ? change : {}),
-			}));
+			const result = run(async (spec) =>
+				spec === good._id ? { ...good, ...change } : answer(spec),
+			);
 			await expect(result).rejects.toMatchObject({ reason, subject: "parent" });
 			expect(REASONS[reason]).toBe(1);
 		}
@@ -230,7 +262,7 @@ describe("signed integrity of every locked package", () => {
 		await expect(run((_, options) => wait(options), 20)).rejects.toThrow("STAGE_TIMEOUT");
 		await expect(
 			run(async (spec, options) => {
-				if (spec === "parent@1.0.0") return { ...answer(spec), _signatures: [] };
+				if (spec === "parent@1.0.0") return { ...answer(spec), dist: {} };
 				return wait(options);
 			}),
 		).rejects.toThrow("SIGNATURE_MISSING");
@@ -253,21 +285,27 @@ describe("signed integrity of every locked package", () => {
 	});
 });
 
-/** npm's bundled pacote, only from the npm release that the live check pins. */
-function pinnedPacote(): ReadManifest | undefined {
+/** npm's bundled libraries, only from the npm release that the live check pins. */
+function pinnedNpm(): NodeJS.Require | undefined {
 	const command = Bun.which("npm");
 	if (!command) return undefined;
 	const manifest = join(dirname(dirname(realpathSync(command))), "package.json");
 	if (!existsSync(manifest)) return undefined;
 	const { name, version } = JSON.parse(readFileSync(manifest, "utf8"));
 	if (name !== "npm" || version !== NPM.version) return undefined;
-	return createRequire(manifest)("pacote").manifest;
+	return createRequire(manifest);
 }
-const pacote = pinnedPacote();
+const npm = pinnedNpm();
+const pacote: ReadManifest | undefined = npm?.("pacote").manifest;
 
 // Skipped where another npm is installed. The tests above use the results this library returns.
 describe.skipIf(!pacote)(`registry signatures with the pacote of npm ${NPM.version}`, () => {
-	type Dist = { tarball: string; integrity: string; signatures?: { keyid: string; sig: string }[] };
+	type Dist = {
+		tarball: string;
+		integrity?: string;
+		shasum?: string;
+		signatures?: { keyid: string; sig: string }[];
+	};
 	const at = "2024-01-01T00:00:00.000Z";
 	async function verify(
 		options: {
@@ -363,6 +401,54 @@ describe.skipIf(!pacote)(`registry signatures with the pacote of npm ${NPM.versi
 		await refuses("SIGNATURE_CHECK_FAILED", { end: "2023-01-01T00:00:00.000Z" });
 	});
 
+	test("refuses results that pacote returns without verifying anything", async () => {
+		const { integrity } = locked("a", "1.0.0");
+		// Not a signature by any key. pacote accepts each record and returns these fields as they are.
+		const forged = {
+			_integrity: integrity,
+			_signatures: [{ keyid: KEY_ID, sig: "forged" }],
+		};
+		await refuses("SIGNATURE_MISSING", {
+			record: forged,
+			dist: (dist) => {
+				delete dist.signatures;
+			},
+		});
+		await refuses("SIGNATURE_MISSING", {
+			record: forged,
+			dist: (dist) => {
+				dist.signatures = [];
+			},
+		});
+		await refuses("SIGNATURE_CHECK_FAILED", {
+			record: forged,
+			dist: (dist) => {
+				delete dist.integrity;
+				dist.signatures = forged._signatures;
+			},
+		});
+	});
+
+	test("replaces forged fields when it verifies, and refuses a signed SHA-1", async () => {
+		const { integrity } = locked("a", "1.0.0");
+		const forged = {
+			_integrity: digest("other bytes"),
+			_signatures: [{ keyid: KEY_ID, sig: "x" }],
+		};
+		expect(await verify({ record: forged })).toEqual([{ name: "a", version: "1.0.0", integrity }]);
+		// pacote verifies this one, but over a digest that the lock never uses.
+		const shasum = createHash("sha1").update("a").digest("hex");
+		await refuses("SIGNATURE_CHECK_FAILED", {
+			dist: (dist) => {
+				delete dist.integrity;
+				dist.shasum = shasum;
+				dist.signatures = [
+					signature(`a@1.0.0:sha1-${Buffer.from(shasum, "hex").toString("base64")}`),
+				];
+			},
+		});
+	});
+
 	test("tells an absent package and an unavailable registry apart", async () => {
 		const status = (code: number) => ({ respond: () => new Response("{}", { status: code }) });
 		await Promise.all([
@@ -371,6 +457,65 @@ describe.skipIf(!pacote)(`registry signatures with the pacote of npm ${NPM.versi
 			refuses("REGISTRY_UNAVAILABLE", status(503)),
 		]);
 	}, 30_000);
+});
+
+describe.skipIf(!npm)(`the install plan of npm ${NPM.version}`, () => {
+	const optional = (name: string, change: object = {}) => ({
+		...locked(name, "1.0.0"),
+		optional: true,
+		...change,
+	});
+	const tree: Record<string, object> = {
+		"node_modules/parent": {
+			...locked("parent", "1.0.0"),
+			dependencies: { shared: "1.0.0" },
+			optionalDependencies: { here: "1.0.0", there: "1.0.0", engine: "1.0.0" },
+		},
+		"node_modules/shared": { ...locked("shared", "2.0.0"), optional: true },
+		"node_modules/parent/node_modules/shared": locked("shared", "1.0.0"),
+		"node_modules/here": optional("here", {
+			os: [process.platform],
+			dependencies: { shared: "2.0.0" },
+		}),
+		"node_modules/there": optional("there", {
+			os: [`!${process.platform}`],
+			dependencies: { helper: "1.0.0", shared: "2.0.0" },
+		}),
+		// Names no platform itself. Only the package for another platform needs it.
+		"node_modules/helper": optional("helper"),
+		"node_modules/engine": optional("engine", { engines: { node: "<1" } }),
+	};
+	const omitted = ["node_modules/there", "node_modules/helper", "node_modules/engine"];
+	const plan = (packages = tree) => {
+		const project = directory();
+		const root = { name: "consumer", dependencies: { parent: "1.0.0" } };
+		writeFileSync(join(project, "package.json"), JSON.stringify(root));
+		writeFileSync(
+			join(project, "package-lock.json"),
+			JSON.stringify({ ...root, lockfileVersion: 3, packages: { "": root, ...packages } }),
+		);
+		return planTree(project, packages, npm?.("@npmcli/arborist") as TreeBuilder, {
+			cache: join(directory(), "_cacache"),
+			npm: NPM.version,
+			registry: REGISTRY,
+		});
+	};
+
+	test("leaves out only packages for another platform or runtime and what only they need", async () => {
+		expect((await plan()).sort()).toEqual(
+			Object.keys(tree)
+				.filter((path) => !omitted.includes(path))
+				.sort(),
+		);
+	});
+
+	test("notices an optional package that never reached the lock", async () => {
+		const { "node_modules/here": _, ...rest } = tree;
+		await expect(plan(rest)).rejects.toMatchObject({
+			reason: "INSTALL_INCOMPLETE",
+			subject: "here",
+		});
+	});
 });
 
 describe("container scripts", () => {

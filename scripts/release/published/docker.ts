@@ -140,6 +140,7 @@ export class Docker {
 		return this.#execute("docker", args, {
 			env: this.#env,
 			timeoutMs,
+			// As large as a lock may be. The evidence for a package is shorter than its lock entry.
 			maxOutputBytes: 8 * 1024 * 1024,
 			...(signal ? { signal } : {}),
 		});

@@ -10,9 +10,11 @@ import { join } from "node:path";
 import type { ChildResult } from "./container/process";
 import type { VerifiedPackage } from "./container/provenance";
 import { type Acquired, CheckError, type Request, type Target } from "./container/task";
+import { requireLocations } from "./container/tree";
 import type { Docker, Execute } from "./docker";
 import {
 	checkDecisions,
+	checkInstalled,
 	checkLock,
 	checkQuickstart,
 	checkRecord,
@@ -154,6 +156,7 @@ export class ConsumerRun {
 	readonly #context: Context;
 	readonly #consumer: Consumer;
 	readonly #directory: string;
+	#installed: string[] = [];
 
 	constructor(context: Context, consumer: Consumer) {
 		this.#context = context;
@@ -187,6 +190,7 @@ export class ConsumerRun {
 			targets: this.#consumer.targets,
 			timeouts: TIMEOUTS,
 			programs: this.#consumer.programs,
+			installed: this.#installed,
 		};
 		writeFileSync(join(directory, "request.json"), JSON.stringify(request));
 		for (const [file, text] of Object.entries(files))
@@ -227,13 +231,15 @@ export class ConsumerRun {
 		const verified = acquired?.packages;
 		const { dependencies, targets, files } = this.#consumer;
 		const lock = readContainerFile(this.#path("work/project/package-lock.json"));
-		checkSigned(checkLock(lock, dependencies, targets), acquired?.signed);
+		const packages = checkLock(lock, dependencies, targets);
+		checkSigned(packages, acquired?.signed);
 		if (
 			!Array.isArray(verified) ||
 			verified.length !== targets.length ||
 			targets.some((target, index) => verified[index]?.integrity !== target.integrity)
 		)
 			throw new CheckError("PROVENANCE_MISSING");
+		this.#installed = checkInstalled(packages, acquired?.installed);
 		this.#writeInputs("verified-inputs", {
 			...files,
 			"package.json": this.#manifest(),
@@ -243,7 +249,9 @@ export class ConsumerRun {
 	}
 
 	async install(): Promise<void> {
-		await this.#stage("install", TIMEOUTS.install + 60_000, ["/consumer"]);
+		const installed = await this.#stage("install", TIMEOUTS.install + 60_000, ["/consumer"]);
+		// Checked here as well, so that no consumer runs without the evidence.
+		requireLocations(installed, this.#installed);
 	}
 
 	async execute(): Promise<void> {

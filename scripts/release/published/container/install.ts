@@ -2,7 +2,7 @@
 import { cpSync, readFileSync } from "node:fs";
 import { assertNpm, INSTALL_FLAGS, installFailure, npm } from "./npm.ts";
 import { assertNode, CheckError, readRequest, runTask } from "./task.ts";
-import { verifyTree } from "./tree.ts";
+import { readTree, requireLocations } from "./tree.ts";
 
 await runTask(async () => {
 	const request = readRequest();
@@ -18,8 +18,8 @@ await runTask(async () => {
 	);
 	if (failure) throw new CheckError(failure);
 	// The read-only lock that the driver checked, not the copy beside the installed packages.
-	return verifyTree(
-		"/consumer",
-		JSON.parse(readFileSync("/inputs/consumer/package-lock.json", "utf8")).packages,
-	);
+	const { packages } = JSON.parse(readFileSync("/inputs/consumer/package-lock.json", "utf8"));
+	const installed = readTree("/consumer", packages);
+	requireLocations(installed, request.installed);
+	return installed;
 });

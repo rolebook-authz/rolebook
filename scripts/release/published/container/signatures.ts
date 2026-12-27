@@ -1,8 +1,10 @@
+import { isDeepStrictEqual } from "node:util";
 import { isNetworkCode, REGISTRY } from "./npm.ts";
 import { CheckError, type Target } from "./task.ts";
 import { packageName } from "./tree.ts";
 
 const CONCURRENCY = 8;
+const SHA512 = /^sha512-[A-Za-z0-9+/]{86}==$/;
 const EXACT_VERSION = /^\d+\.\d+\.\d+[0-9A-Za-z.+-]*$/;
 
 /** npm's signing keys in Sigstore's TUF repository, where `npm audit signatures` finds them too. */
@@ -19,6 +21,7 @@ export type ReadManifest = (
 	version?: unknown;
 	_integrity?: unknown;
 	_signatures?: unknown;
+	dist?: { integrity?: unknown; signatures?: unknown } | undefined;
 }>;
 
 /** Reads the keys in the form pacote takes, as npm does. */
@@ -89,18 +92,24 @@ export async function readSignedPackages(
 				name,
 			);
 		}
-		// pacote verifies the signatures it finds and accepts a package that has none.
-		if (!Array.isArray(found._signatures) || found._signatures.length === 0)
+		// pacote verifies only when `dist` has an integrity and signatures. Otherwise it returns the
+		// registry's own `_integrity` and `_signatures` fields unverified, so `dist` is the evidence.
+		const { integrity, signatures } = found.dist ?? {};
+		if (!Array.isArray(signatures) || signatures.length === 0)
 			throw new CheckError("SIGNATURE_MISSING", name);
-		// The signature covers the name and version inside the record, not the ones requested.
+		// After verifying, pacote replaces both fields with these values. A `shasum` that stands in for
+		// an absent integrity is refused too.
 		if (
-			found._id !== spec ||
-			found.name !== name ||
-			found.version !== version ||
-			typeof found._integrity !== "string"
+			typeof integrity !== "string" ||
+			!SHA512.test(integrity) ||
+			found._integrity !== integrity ||
+			!isDeepStrictEqual(found._signatures, signatures)
 		)
 			throw new CheckError("SIGNATURE_CHECK_FAILED", name);
-		return { name, version, integrity: found._integrity };
+		// The signature covers the name and version inside the record, not the ones requested.
+		if (found._id !== spec || found.name !== name || found.version !== version)
+			throw new CheckError("SIGNATURE_CHECK_FAILED", name);
+		return { name, version, integrity };
 	};
 
 	const signed: Target[] = [];

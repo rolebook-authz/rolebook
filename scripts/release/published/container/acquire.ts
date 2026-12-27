@@ -2,7 +2,7 @@
 import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { TrustedRoot } from "@sigstore/protobuf-specs";
-import { assertNpm, INSTALL_FLAGS, installFailure, NPM_FLAGS, npm } from "./npm.ts";
+import { assertNpm, INSTALL_FLAGS, installFailure, NPM_FLAGS, npm, REGISTRY } from "./npm.ts";
 import {
 	createStatementVerifier,
 	readAudit,
@@ -17,6 +17,7 @@ import {
 	type RegistryKey,
 } from "./signatures.ts";
 import { assertNode, CheckError, readRequest, runTask } from "./task.ts";
+import { planTree, readTree, requireLocations, type TreeBuilder } from "./tree.ts";
 
 const project = "/work/project";
 const state = ["--cache=/work/cache", "--logs-dir=/work/logs", "--fetch-retries=2"];
@@ -32,7 +33,8 @@ await runTask(async () => {
 	);
 	if (failure) throw new CheckError(failure);
 
-	// npm's own copies of pacote and the Sigstore libraries, covered by the integrity of its tarball.
+	// npm's own copies of Arborist, pacote and the Sigstore libraries, covered by the integrity of
+	// its tarball.
 	const require = createRequire("/tool/package.json");
 	const libraries = {
 		...require("@sigstore/core"),
@@ -40,6 +42,7 @@ await runTask(async () => {
 		...require("@sigstore/verify"),
 	} as SigstoreLibraries;
 	const { manifest } = require("pacote") as { manifest: ReadManifest };
+	const Arborist = require("@npmcli/arborist") as TreeBuilder;
 	const { getTrustedRoot, initTUF } = require("@sigstore/tuf") as {
 		getTrustedRoot(options: { cachePath: string; forceCache: boolean }): Promise<TrustedRoot>;
 		initTUF(options: { cachePath: string }): Promise<{ getTarget(name: string): Promise<string> }>;
@@ -77,5 +80,13 @@ await runTask(async () => {
 		cache: "/work/cache/_cacache",
 		timeoutMs: request.timeouts.install,
 	});
-	return { signed, packages };
+	// npm reports success, and still locks the package, when it could not unpack an optional one.
+	const planned = await planTree(project, lock.packages, Arborist, {
+		cache: "/work/cache/_cacache",
+		npm: request.npm,
+		registry: REGISTRY,
+	});
+	const installed = readTree(project, lock.packages);
+	requireLocations(installed, planned, "INSTALL_INCOMPLETE");
+	return { signed, packages, installed };
 });

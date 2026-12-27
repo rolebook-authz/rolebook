@@ -8,9 +8,15 @@ export type Request = {
 	targets: Target[];
 	timeouts: { install: number; smoke: number };
 	programs: { id: string; file: string }[];
+	/** The locations the offline install must reproduce. Empty until acquisition has proved them. */
+	installed: string[];
 };
-/** What acquisition proved: the integrity the registry signed, and who built the targets. */
-export type Acquired = { signed: Target[]; packages: (Target & { sourceCommit: string })[] };
+/** What acquisition proved: signed integrity, who built the targets, and what npm installed. */
+export type Acquired = {
+	signed: Target[];
+	packages: (Target & { sourceCommit: string })[];
+	installed: string[];
+};
 export type TaskResult =
 	| { ok: true; value: unknown }
 	| { ok: false; reason: Reason; subject?: string };
