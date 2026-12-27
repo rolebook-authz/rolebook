@@ -136,7 +136,9 @@
 		"typecheck"
 	],
 	"coreConsumers": {
-		"scripts/release/published/container/stage.py": ["sdks/python", "sdks/go", "sdks/rust"]
+		"scripts/release/published/container/stage.py": ["sdks/python", "sdks/go", "sdks/rust"],
+		"scripts/release/published/contract.ts": ["sdks/python", "sdks/go", "sdks/rust"],
+		"scripts/release/published/sdk-checks.ts": ["sdks/python", "sdks/go", "sdks/rust"]
 	},
 	"coreOnlyExclude": [
 		"examples/http",

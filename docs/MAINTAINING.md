@@ -193,7 +193,7 @@ paths with `.github/ci/affected.json`:
 | `governance` in `affected.json`: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/secret_scanning.yml` | no code checks |
 | `docs/**` and `README.md` | the docs checks, which include the tests in `tests/` that read these pages. `docs/site/cli.mdx` also selects `packages/cli`, and `docs/site/recipes/independent-groups.mdx` also selects `packages/sharing-postgres`, because tests in those packages read them |
 | `scripts/release/published/consumer/{python,go,rust}/**` | that native SDK, whose job runs the consumer program. The Python job also tests the installed contract verifier |
-| `scripts/release/published/container/stage.py` | the root core checks and related jobs above, plus all three SDK jobs to exercise the shared stub and run Ruff in the Python job |
+| `scripts/release/published/{container/stage.py,contract.ts,sdk-checks.ts}` | the root core checks and related jobs above, plus all three SDK jobs to exercise the shared verification code and run Ruff in the Python job |
 | `.changeset/*.md` | no code checks. `Check changesets` runs on every pull request and merge group and validates planned releases against `package.json` peers, `skills/manifest.json`, `packages/cli` init recipes, and `query-postgres` Core peer requirements |
 
 The root core checks are the `core` output: in `Verify core and packages` they lint the changed
@@ -449,12 +449,12 @@ run on a new machine yet, so record `diskUsedBytes` and the phase durations from
    an answer that contradicts itself. The stub preserves the raw request target and rejects duplicate
    JSON member names after decoding escapes. Requests rejected by the HTTP server still count.
    After the client exits, the stub drains queued connections and waits for active handlers.
-   A handler error or a drain longer than three seconds makes the result inconclusive unless
-   a recorded request violates the contract, the client exits with a nonzero status or its output
-   exceeds the limit. A missing reply can change what a healthy client prints, so the verifier
-   checks the output only when the stub finishes cleanly. The client must send exactly those
-   requests, return the right typed result, let only the allow through its enforcement call and
-   report the last one as a protocol error.
+   A handler error, including a socket timeout, or a drain longer than three seconds makes the
+   result inconclusive unless a recorded request violates the contract, the client exits with a
+   nonzero status or its output exceeds the limit. A missing reply can change what a healthy
+   client prints, so the verifier checks the output only when the stub finishes cleanly. The client
+   must send exactly those requests, return the right typed result, let only the allow through its
+   enforcement call and report the last one as a protocol error.
 
 The report adds the release commit, the asset digests, the Go sums, the Rust dependencies and
 `results`, with the exit code of each part that ran. One client's failure does not stop the others.

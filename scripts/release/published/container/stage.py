@@ -174,6 +174,7 @@ class Stub(ThreadingHTTPServer):
         self.pending = set()
         self.drained = threading.Condition()
         self.failed = threading.Event()
+        self.timed_out = threading.Event()
 
     def server_bind(self):
         # HTTPServer would look up the name of the address, which needs a resolver.
@@ -258,6 +259,12 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30
 
+    def log_error(self, format, *args):
+        # handle_one_request logs and swallows socket timeouts before handle_error sees them.
+        # Ordinary HTTP errors are already recorded by send_error.
+        if isinstance(sys.exc_info()[1], TimeoutError):
+            self.server.timed_out.set()
+
     def send_error(self, code, message=None, explain=None):
         # Malformed requests and unsupported methods bypass answer(). They still count.
         with self.server.lock:
@@ -339,7 +346,9 @@ def main(path="/inputs/request.json"):
             raise
         value["stubError"] = "STAGE_TIMEOUT" if isinstance(error, TimeoutError) else "STAGE_CRASHED"
     else:
-        if stub.failed.is_set():
+        if stub.timed_out.is_set():
+            value["stubError"] = "STAGE_TIMEOUT"
+        elif stub.failed.is_set():
             value["stubError"] = "STAGE_CRASHED"
     with stub.lock:
         value["requests"] = list(stub.requests)

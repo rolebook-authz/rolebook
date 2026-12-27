@@ -1300,6 +1300,8 @@ def exercise(mode):
     def delayed(handler):
         if handler.raw_requestline.startswith(b"TRACE"):
             entered.set()
+            if mode == "timeout":
+                raise TimeoutError("private handler timeout")
             if mode == "error":
                 raise OSError("private handler error")
             assert release.wait(5)
@@ -1334,7 +1336,7 @@ def exercise(mode):
             extra.close()
         else:
             extra.shutdown(socket.SHUT_WR)
-        if mode in ("accepted", "stalled", "error"):
+        if mode in ("accepted", "stalled", "error", "timeout"):
             assert entered.wait(5)
         return json.loads(sys.argv[3])
     stub = stage.Stub(contract["responses"])
@@ -1349,13 +1351,13 @@ def exercise(mode):
             return stage.main(sys.argv[1])
         finally:
             release.set()
-            if entered.is_set() and mode not in ("error", "closed"):
+            if entered.is_set() and mode not in ("error", "closed", "timeout"):
                 with extra.makefile("rb") as response:
                     response.read()
-print(json.dumps([exercise(mode) for mode in ("accepted", "queued", "unused", "stalled", "error", "closed")]))`,
+print(json.dumps([exercise(mode) for mode in ("accepted", "queued", "unused", "stalled", "error", "closed", "timeout")]))`,
 			[request([]), JSON.stringify(contract), JSON.stringify({ client: succeeded(goodOutput()) })],
 		);
-		const [accepted, queued, unused, stalled, failed, closed] = results;
+		const [accepted, queued, unused, stalled, failed, closed, timedOut] = results;
 		checkContract(contract, unused.value);
 		for (const { value } of [accepted, queued, closed]) {
 			expect(value?.requests).toHaveLength(4);
@@ -1365,7 +1367,9 @@ print(json.dumps([exercise(mode) for mode in ("accepted", "queued", "unused", "s
 		expect(closed.value.stubError).toBe("STAGE_CRASHED");
 		expect(stalled.value.stubError).toBe("STAGE_TIMEOUT");
 		expect(failed.value.stubError).toBe("STAGE_CRASHED");
-		for (const { value } of [stalled, failed]) {
+		expect(timedOut.value.requests).toHaveLength(3);
+		expect(timedOut.value.stubError).toBe("STAGE_TIMEOUT");
+		for (const { value } of [stalled, failed, timedOut]) {
 			expect(reasonOf(() => checkContract(contract, value))).toBe(value.stubError);
 			for (const change of [{ status: 1 }, { status: null, truncated: true }]) {
 				const commands = { client: succeeded(goodOutput(), change) };
@@ -1390,19 +1394,25 @@ print(json.dumps([exercise(mode) for mode in ("accepted", "queued", "unused", "s
 				env: { PATH: process.env.PATH ?? "", PYTHONPATH: join(root, "sdks/python/src") },
 			},
 		]);
-		const { value } = await python(
+		const results = await python(
 			`
-with patch.object(stage.Handler, "end_headers", side_effect=ConnectionResetError):
-    print(json.dumps(stage.main(sys.argv[1])))`,
+results = []
+for error in (ConnectionResetError, TimeoutError):
+    with patch.object(stage.Handler, "end_headers", side_effect=error):
+        results.append(stage.main(sys.argv[1]))
+print(json.dumps(results))`,
 			[path],
 		);
-		expect(value.requests).toHaveLength(3);
-		expect(value.commands.client).toMatchObject({
-			status: 0,
-			stdout: "unavailable other refuse\n".repeat(3),
-		});
-		expect(value.stubError).toBe("STAGE_CRASHED");
-		expect(reasonOf(() => checkContract(contract, value))).toBe("STAGE_CRASHED");
+		for (const [index, reason] of ["STAGE_CRASHED", "STAGE_TIMEOUT"].entries()) {
+			const { value } = results[index];
+			expect(value.requests).toHaveLength(3);
+			expect(value.commands.client).toMatchObject({
+				status: 0,
+				stdout: "unavailable other refuse\n".repeat(3),
+			});
+			expect(value.stubError).toBe(reason);
+			expect(reasonOf(() => checkContract(contract, value))).toBe(reason);
+		}
 	}, 20_000);
 
 	test("keeps a failed or output-limited client result when the reply resets", async () => {
