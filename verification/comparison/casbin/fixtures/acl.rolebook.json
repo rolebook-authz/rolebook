@@ -1,0 +1,32 @@
+{
+	"version": "casbin-parity-acl",
+	"resources": {
+		"folder": {
+			"actions": ["read"]
+		},
+		"doc": {
+			"parent": "folder",
+			"actions": ["read", "edit"]
+		}
+	},
+	"roles": {
+		"read_grant": {
+			"scope": "doc",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "doc:read"
+				}
+			]
+		},
+		"edit_grant": {
+			"scope": "doc",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "doc:edit"
+				}
+			]
+		}
+	}
+}

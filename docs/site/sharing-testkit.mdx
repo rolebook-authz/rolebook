@@ -583,7 +583,7 @@ interface SharingInheritanceContractCase {
 }
 ```
 
-One named case.
+One named case. A case from `sharingInheritanceContract` closes its fixture once, whether it passes or fails. If the case and `close()` both fail, `run()` rejects with an `AggregateError` whose `errors` are the case's error and then the `close()` error, and whose `cause` is the case's error. If only one of them fails, `run()` rejects with that error unchanged.
 
 ### `sharingInheritanceContractPolicy`
 

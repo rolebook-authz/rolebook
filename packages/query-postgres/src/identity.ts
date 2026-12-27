@@ -1,3 +1,4 @@
+import type { CatalogIndex } from "./catalog-index.js";
 import type { Catalog } from "./catalog.js";
 import { type ColumnEvidence, enforced } from "./certificate.js";
 import { requireSource as check } from "./types.js";
@@ -38,14 +39,15 @@ function usable(slot: Slot, c: ColumnEvidence, catalog: Catalog) {
 // physical attnums. Only a complete tree of the SAME index proves identity.
 function candidate(
 	catalog: Catalog,
+	indexed: CatalogIndex,
 	relation: Relation,
 	index: Slot,
 	names: string[],
 	records: unknown[],
 ): boolean {
-	const slots = catalog.slot
-		.filter((s) => s.id === index.id)
-		.sort((a, b) => a.position - b.position);
+	const slots = [...(indexed.slotsByIndex.get(index.id) ?? [])].sort(
+		(a, b) => a.position - b.position,
+	);
 	if (slots.length !== names.length) return false;
 	for (const [i, s] of slots.entries()) {
 		const column = relation.columns.find((c) => c.mapping.name === names[i]);
@@ -60,43 +62,40 @@ function candidate(
 			return false;
 		records.push({ ...s, keys: s.keys.slice(0, s.size) });
 	}
-	const owners = catalog.constraint.filter(
-		(c) => c.index === index.id && (c.kind === "p" || c.kind === "u"),
+	const owners = (indexed.constraintsByIndex.get(index.id) ?? []).filter(
+		(c) => c.kind === "p" || c.kind === "u",
 	);
 	for (const c of owners) {
 		if (c.relation !== relation.root.id || !enforced(catalog, c)) return false;
 		records.push(c);
 	}
 	for (const child of relation.children) {
-		const attached = catalog.slot.filter(
-			(s) =>
-				s.position === 0 &&
-				s.relation === child.root.id &&
-				catalog.link.some((l) => l.child === s.id && l.parent === index.id),
+		const attached = (indexed.slotsByRelation.get(child.root.id) ?? []).filter(
+			(s) => s.position === 0 && indexed.linksByChild.get(s.id)?.some((l) => l.parent === index.id),
 		);
 		const [next] = attached;
 		if (attached.length !== 1 || !next) return false;
-		const links = catalog.link.filter((l) => l.child === next.id);
+		const links = indexed.linksByChild.get(next.id) ?? [];
 		if (links.length !== 1 || links[0]?.pending !== (catalog.major === 13 ? null : false))
 			return false;
 		records.push(...links);
-		if (!candidate(catalog, child, next, names, records)) return false;
+		if (!candidate(catalog, indexed, child, next, names, records)) return false;
 	}
 	return true;
 }
 
 export function identity(
 	catalog: Catalog,
+	indexed: CatalogIndex,
 	root: Relation,
 	eligible: readonly string[],
 	required: string | undefined,
 	records: unknown[],
 	previous?: number,
 ) {
-	const candidates = catalog.slot
+	const candidates = (indexed.slotsByRelation.get(root.root.id) ?? [])
 		.filter(
 			(s) =>
-				s.relation === root.root.id &&
 				s.position === 0 &&
 				s.size >= 1 &&
 				s.size <= eligible.length &&
@@ -104,7 +103,7 @@ export function identity(
 		)
 		.sort((a, b) => a.size - b.size || a.id - b.id);
 	for (const index of candidates) {
-		if (catalog.link.some((l) => l.child === index.id)) continue;
+		if (indexed.linksByChild.has(index.id)) continue;
 		const keys = index.keys
 			.slice(0, index.size)
 			.map((n) => root.columns.find((c) => c.attr.num === n)?.mapping.name);
@@ -117,7 +116,7 @@ export function identity(
 		)
 			continue;
 		const proof: unknown[] = [];
-		if (candidate(catalog, root, index, keys, proof)) {
+		if (candidate(catalog, indexed, root, index, keys, proof)) {
 			records.push(...proof);
 			return index.id;
 		}

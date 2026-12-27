@@ -52,6 +52,27 @@ export async function fetchPublishedVersions(
 	return classifyNpmView(result.exitCode, result.stdout, result.stderr);
 }
 
+export type PublishedVersionLookup = (
+	packageName: string,
+) => Promise<readonly string[] | "unpublished">;
+
+/**
+ * Looks each package up once and then repeats that answer, so every step of one release check sees
+ * the same registry state. Create one per invocation. A failed lookup throws and is not kept.
+ */
+export function publishedVersionSnapshot(
+	lookup: PublishedVersionLookup = fetchPublishedVersions,
+): PublishedVersionLookup {
+	const known = new Map<string, readonly string[] | "unpublished">();
+	return async (packageName) => {
+		const cached = known.get(packageName);
+		if (cached !== undefined) return cached;
+		const versions = await lookup(packageName);
+		known.set(packageName, versions);
+		return versions;
+	};
+}
+
 function defaultNpmView(packageName: string): NpmResult {
 	const result = Bun.spawnSync({
 		cmd: ["npm", "view", packageName, "versions", "--json"],
@@ -131,8 +152,11 @@ export function resolveWorkspace(
 	return { resolved: true, lowest: version, highest: version };
 }
 
-export async function resolveRelease(requirement: Requirement): Promise<Resolution> {
-	const versions = await fetchPublishedVersions(requirement.package);
+export async function resolveRelease(
+	requirement: Requirement,
+	lookup: PublishedVersionLookup = fetchPublishedVersions,
+): Promise<Resolution> {
+	const versions = await lookup(requirement.package);
 	if (versions === "unpublished") return { resolved: false };
 	return satisfying(versions, requirement.range);
 }

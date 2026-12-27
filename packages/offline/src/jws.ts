@@ -49,13 +49,18 @@ const DOT = 0x2e;
  */
 export function decodeCompact(bytes: Uint8Array, frame: Frame, fail: OfflineFailure): Compact {
 	if (bytes.length > frame.compactMax) refuse(fail);
-	const dots: number[] = [];
+	let dotCount = 0;
+	let secondDot = 0;
 	for (let index = 0; index < bytes.length; index++) {
 		const byte = bytes[index] ?? 0;
-		if (byte === DOT) dots.push(index);
-		else if (!isBase64UrlByte(byte)) refuse(fail);
+		if (byte === DOT) {
+			dotCount++;
+			// Stop at the third separator, so a flood of them costs neither memory nor a full scan.
+			if (dotCount > 2) refuse(fail);
+			if (dotCount === 2) secondDot = index;
+		} else if (!isBase64UrlByte(byte)) refuse(fail);
 	}
-	if (dots.length !== 2) refuse(fail);
+	if (dotCount !== 2) refuse(fail);
 	const [header64 = "", payload64 = "", signature64 = ""] = text(bytes).split(".");
 	const header = decodeBase64Url(header64);
 	if (header === undefined || header.length === 0 || header.length > HEADER_MAX) refuse(fail);
@@ -70,7 +75,7 @@ export function decodeCompact(bytes: Uint8Array, frame: Frame, fail: OfflineFail
 	if (!matches(fields.kid, KID)) refuse(fail);
 	return {
 		kid: fields.kid,
-		signingInput: bytes.slice(0, dots[1]),
+		signingInput: bytes.slice(0, secondDot),
 		payload,
 		signature,
 	};

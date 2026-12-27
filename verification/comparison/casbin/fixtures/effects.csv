@@ -1,0 +1,19 @@
+p, role:allow-only, doc-allow, edit, allow
+p, role:deny-only, doc-deny, edit, deny
+p, role:allow-first, doc-allow-first, edit, allow
+p, role:allow-first, doc-allow-first, edit, deny
+p, role:deny-first, doc-deny-first, edit, deny
+p, role:deny-first, doc-deny-first, edit, allow
+p, role:frozen, doc-inherited, edit, deny
+p, role:frozen-editor, doc-inherited, edit, allow
+p, role:unrelated, doc-unrelated, edit, allow
+p, role:unrelated, doc-unrelated, read, deny
+p, role:unrelated, doc-other, edit, deny
+
+g, role:frozen-editor, role:frozen
+g, user:ana, role:allow-only
+g, user:ana, role:deny-only
+g, user:ana, role:allow-first
+g, user:ana, role:deny-first
+g, user:ana, role:frozen-editor
+g, user:ana, role:unrelated

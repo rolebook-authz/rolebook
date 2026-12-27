@@ -134,7 +134,8 @@ export function createEngine(
 
 	const report = (error: unknown) => {
 		try {
-			onInternalError?.(error);
+			// Observed but not awaited, so a rejected reporter cannot end the process.
+			void Promise.resolve(onInternalError?.(error)).catch(() => {});
 		} catch {
 			// A failing reporter must not change an outcome.
 		}

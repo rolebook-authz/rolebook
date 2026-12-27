@@ -26,7 +26,9 @@ account for the caller. No end-user credentials or permission results are cached
 
 The recipes return 401 for a missing/invalid host session, 403 for policy denial, and 503 for
 an unavailable/malformed Sharing response or rejected upstream credential. None reaches the
-protected handler. An upstream 401 after host authentication indicates a host-to-Sharing
+protected handler. After host authentication, the Python recipe also returns 400 for a project ID
+the Sharing API would refuse (it accepts 1-128 UTF-16 code units with no lone surrogate), without
+calling the SDK. An upstream 401 after host authentication indicates a host-to-Sharing
 credential/configuration failure; do not turn it into an ordinary policy denial.
 
 ## Rust and Axum

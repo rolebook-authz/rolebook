@@ -6,6 +6,7 @@ import {
 	type PgPoolConnection,
 	READ_PAGE_BOUNDS_SQL,
 } from "../src/pg-executor.js";
+import type { SqlValue } from "../src/sql.js";
 
 interface Deferred {
 	promise: Promise<void>;
@@ -31,6 +32,8 @@ function fixture(
 		events?: EventEmitter;
 		releaseThrows?: boolean;
 		onOnly?: boolean;
+		removeListenerThrows?: boolean;
+		remainingMs?: () => number;
 	} = {},
 ) {
 	const statements: { sql: string; values: unknown[] | undefined }[] = [];
@@ -42,7 +45,11 @@ function fixture(
 				? { on: options.events.on.bind(options.events) }
 				: {
 						on: options.events.on.bind(options.events),
-						removeListener: options.events.removeListener.bind(options.events),
+						removeListener: options.removeListenerThrows
+							? () => {
+									throw new Error("removeListener failed");
+								}
+							: options.events.removeListener.bind(options.events),
 					}
 			: {}),
 		async query(sql, values) {
@@ -75,7 +82,9 @@ function fixture(
 			return client;
 		},
 	});
-	const lease = openPgReadPageLease(executor, { remainingMs: () => remaining });
+	const lease = openPgReadPageLease(executor, {
+		remainingMs: options.remainingMs ?? (() => remaining),
+	});
 	if (!lease) throw new Error("lease");
 	return {
 		lease,
@@ -90,6 +99,9 @@ function fixture(
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+/** Whether the lease settles once everything already queued has run. */
+const settles = (lease: { readonly settled: Promise<void> }) =>
+	Promise.race([lease.settled.then(() => true), tick().then(() => false)]);
 
 describe("named-query read-page lease", () => {
 	test("only an original checked executor offers a lease", () => {
@@ -387,5 +399,232 @@ describe("named-query read-page lease", () => {
 		await f.lease.commit();
 		await f.lease.settled;
 		expect(f.released).toEqual([undefined]);
+	});
+
+	test("a release that throws keeps the error of a failed page and still settles", async () => {
+		const failure = new Error("statement failed");
+		const f = fixture({
+			releaseThrows: true,
+			fail: (sql) => (sql === "BAD" ? failure : undefined),
+		});
+		const tx = await f.lease.begin();
+		await expect(tx.query("BAD")).rejects.toBe(failure);
+		expect(await settles(f.lease)).toBe(true);
+		expect(f.sql().at(-1)).toBe("ROLLBACK");
+		expect(f.released).toEqual([true]);
+	});
+
+	test("a budget that throws after the connection arrives discards it without BEGIN", async () => {
+		const failure = new Error("clock failed");
+		let reads = 0;
+		const f = fixture({
+			remainingMs: () => {
+				reads += 1;
+				if (reads > 1) throw failure;
+				return 1_000;
+			},
+		});
+		await expect(f.lease.begin()).rejects.toBe(failure);
+		f.lease.abort();
+		f.lease.abort();
+		expect(await settles(f.lease)).toBe(true);
+		expect(reads).toBe(2);
+		expect(f.connects()).toBe(1);
+		expect(f.sql()).toEqual([]);
+		expect(f.released).toEqual([true]);
+	});
+
+	test("an abort from inside the post-connect budget check discards the connection", async () => {
+		let reads = 0;
+		const f = fixture({
+			remainingMs: () => {
+				reads += 1;
+				if (reads > 1) f.lease.abort();
+				return 1_000;
+			},
+		});
+		await expect(f.lease.begin()).rejects.toThrow("The read page has ended");
+		expect(await settles(f.lease)).toBe(true);
+		expect(f.sql()).toEqual([]);
+		expect(f.released).toEqual([true]);
+	});
+
+	test("a driver error raised while the observer is attached discards the connection", async () => {
+		const failure = new Error("terminated");
+		const events = new EventEmitter();
+		events.on("newListener", (_event, listener) => listener(failure));
+		const f = fixture({ events });
+		await expect(f.lease.begin()).rejects.toBe(failure);
+		expect(await settles(f.lease)).toBe(true);
+		expect(f.sql()).toEqual([]);
+		expect(f.released).toEqual([true]);
+		expect(events.listenerCount("error")).toBe(0);
+	});
+
+	const failure = new Error("parameter read failed");
+	const unreadable: [string, () => SqlValue][] = [
+		[
+			"an array parameter whose element read throws",
+			() =>
+				Object.defineProperty(["first", "second"], 1, {
+					enumerable: true,
+					get() {
+						throw failure;
+					},
+				}),
+		],
+		[
+			"a Date parameter whose getTime() throws",
+			() =>
+				Object.assign(new Date(0), {
+					getTime(): number {
+						throw failure;
+					},
+				}),
+		],
+	];
+	for (const [name, parameter] of unreadable) {
+		test(`${name} ends the page even when caught`, async () => {
+			const f = fixture();
+			const tx = await f.lease.begin();
+			const before = f.sql();
+			const seen = await tx.query("BAD", [parameter()]).catch((reason: unknown) => reason);
+			expect(seen).toBe(failure);
+			await expect(tx.query("LATER")).rejects.toThrow("The read page has ended");
+			await expect(f.lease.commit()).rejects.toThrow("The read page has ended");
+			expect(await settles(f.lease)).toBe(true);
+			expect(f.sql()).toEqual([...before, "ROLLBACK"]);
+			expect(f.released).toEqual([true]);
+		});
+	}
+
+	test("a page sends the parameters as they were when the query was called", async () => {
+		const f = fixture();
+		const tx = await f.lease.begin();
+		const list = ["first", "second"];
+		const date = new Date(1_000);
+		const values: SqlValue[] = ["original", list, date];
+		const pending = tx.query("SELECT snapshot", values);
+		values[0] = "changed";
+		values.push("added");
+		list[1] = "changed";
+		date.setTime(2_000);
+		await pending;
+		expect(f.statements.at(-1)).toEqual({
+			sql: "SELECT snapshot",
+			values: ["original", ["first", "second"], new Date(1_000)],
+		});
+		await f.lease.commit();
+		expect(f.released).toEqual([undefined]);
+	});
+
+	test("a parameter that aborts the lease while it is read sends nothing but one ROLLBACK", async () => {
+		const f = fixture();
+		const tx = await f.lease.begin();
+		const before = f.sql();
+		let duringRead: string[] | undefined;
+		const parameter = Object.defineProperty(["first", "second"], 1, {
+			enumerable: true,
+			get() {
+				f.lease.abort();
+				duringRead = f.sql();
+				return "second";
+			},
+		});
+		await expect(tx.query("NEVER", [parameter])).rejects.toThrow("The read page has ended");
+		f.lease.abort();
+		expect(await settles(f.lease)).toBe(true);
+		// The abort itself starts no cleanup: that waits for the query to end.
+		expect(duringRead).toEqual(before);
+		expect(f.sql()).toEqual([...before, "ROLLBACK"]);
+		expect(f.released).toEqual([true]);
+	});
+
+	test("an ended page refuses a query without reading its parameters", async () => {
+		const f = fixture();
+		const tx = await f.lease.begin();
+		await f.lease.commit();
+		await expect(tx.query("LATE", [unreadable[1]?.[1]() ?? null])).rejects.toThrow(
+			"The read page has ended",
+		);
+	});
+
+	describe("a budget read after BEGIN", () => {
+		/** Runs `react` inside the third budget read, the first one after BEGIN. */
+		const onThirdRead = (react: () => void) => {
+			let reads = 0;
+			return () => {
+				reads += 1;
+				if (reads === 3) react();
+				return 1_000;
+			};
+		};
+		const BEGIN = "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY";
+
+		test("that aborts the lease sends nothing but one ROLLBACK", async () => {
+			const f = fixture({ remainingMs: onThirdRead(() => f.lease.abort()) });
+			await expect(f.lease.begin()).rejects.toThrow("The read page has ended");
+			expect(await settles(f.lease)).toBe(true);
+			expect(f.sql()).toEqual([BEGIN, "ROLLBACK"]);
+			expect(f.released).toEqual([true]);
+		});
+
+		test("that raises a driver error sends nothing more and discards once", async () => {
+			const events = new EventEmitter();
+			const terminated = new Error("terminated");
+			const f = fixture({
+				events,
+				remainingMs: onThirdRead(() => events.emit("error", terminated)),
+			});
+			await expect(f.lease.begin()).rejects.toBe(terminated);
+			expect(await settles(f.lease)).toBe(true);
+			// The server session is gone, so there is nothing to roll back on it.
+			expect(f.sql()).toEqual([BEGIN]);
+			expect(f.released).toEqual([true]);
+			expect(events.listenerCount("error")).toBe(0);
+		});
+	});
+
+	describe("a removeListener that throws", () => {
+		const throwing = () => ({ events: new EventEmitter(), removeListenerThrows: true });
+
+		test("does not fail a committed page, whose connection is destroyed", async () => {
+			const f = fixture(throwing());
+			await f.lease.begin();
+			await f.lease.commit();
+			expect(await settles(f.lease)).toBe(true);
+			expect(f.sql().at(-1)).toBe("COMMIT");
+			expect(f.released).toEqual([true]);
+		});
+
+		test("does not strand an aborted page", async () => {
+			const f = fixture(throwing());
+			await f.lease.begin();
+			f.lease.abort();
+			f.lease.abort();
+			expect(await settles(f.lease)).toBe(true);
+			expect(f.sql().at(-1)).toBe("ROLLBACK");
+			expect(f.released).toEqual([true]);
+		});
+
+		test("does not strand a page aborted during an outstanding query", async () => {
+			const hold = deferred();
+			const f = fixture({
+				...throwing(),
+				hold: (sql) => (sql === "SELECT slow" ? hold.promise : undefined),
+			});
+			const tx = await f.lease.begin();
+			const slow = tx.query("SELECT slow");
+			await tick();
+			f.lease.abort();
+			await tick();
+			expect(f.sql()).not.toContain("ROLLBACK");
+			expect(f.released).toEqual([]);
+			hold.resolve();
+			await slow;
+			expect(await settles(f.lease)).toBe(true);
+			expect(f.sql().at(-1)).toBe("ROLLBACK");
+			expect(f.released).toEqual([true]);
+		});
 	});
 });

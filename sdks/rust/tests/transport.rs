@@ -548,6 +548,35 @@ async fn structured_http_error_retains_fields_and_redacts_diagnostics() {
     assert_eq!(requests.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn http_error_issues_are_empty_when_absent_and_refused_when_malformed() {
+    for (issues, expected) in [
+        ("", WireErrorCode::InvalidRequest),
+        (r#","issues":null"#, WireErrorCode::UnexpectedResponse),
+        (
+            r#","issues":[{"path":"p"}]"#,
+            WireErrorCode::UnexpectedResponse,
+        ),
+    ] {
+        let body = format!(r#"{{"error":{{"code":"INVALID_REQUEST","message":"m"{issues}}}}}"#);
+        let (url, _, task) = server(one(400, &body)).await;
+        let client = Client::builder(url).build().unwrap();
+        match client.authorize(&resource(), "read").await.unwrap_err() {
+            Error::Http {
+                status: 400,
+                code,
+                issues,
+                ..
+            } => {
+                assert_eq!(code, expected);
+                assert!(issues.is_empty());
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+        task.await.unwrap();
+    }
+}
+
 #[test]
 fn builder_rejects_invalid_configuration_and_invitation_debug_is_redacted() {
     for url in [
@@ -1003,4 +1032,89 @@ async fn delegated_wire() {
             );
         }
     }
+}
+
+/// Pads a response's repeated row until the body is over 1 MiB, within the default 4 MiB limit.
+fn many(row: impl Fn(usize) -> String) -> (usize, String) {
+    let count = (1024 * 1024) / row(0).len() + 1;
+    (count, (0..count).map(row).collect::<Vec<_>>().join(","))
+}
+
+#[tokio::test]
+async fn large_access_details_decode_completely() {
+    let (count, members) = many(|i| {
+        format!(
+            r#"{{"subject":{{"type":"user","id":"user_{i}"}},"role":"editor","createdAt":"2025-01-01T00:00:00.000Z","createdBy":{{"type":"user","id":"owner"}}}}"#
+        )
+    });
+    let body = format!(
+        r#"{{"ok":true,"code":"DESCRIBED","access":{{"direct":{{"resource":{{"type":"project","id":"project_1"}},"sharingRevision":"7","owner":{{"subject":{{"type":"user","id":"owner"}},"createdAt":"2025-01-01T00:00:00.000Z","createdBy":{{"type":"user","id":"owner"}}}},"members":[{members}]}},"inherited":[]}}}}"#
+    );
+    // One malformed row at the very end refuses the whole response.
+    let malformed = body.replacen(&format!(r#""id":"user_{}""#, count - 1), r#""id":7"#, 1);
+    assert_ne!(malformed, body);
+    let (url, _, task) = server(vec![
+        (200, body, Duration::ZERO),
+        (200, malformed, Duration::ZERO),
+    ])
+    .await;
+    let client = Client::builder(url).build().unwrap();
+    let AccessDetailsResult::Described(access) =
+        client.describe_access_details(&resource()).await.unwrap()
+    else {
+        panic!("details denied")
+    };
+    assert_eq!(access.direct.sharing_revision, "7");
+    assert_eq!(access.direct.members.len(), count);
+    for (i, member) in access.direct.members.iter().enumerate() {
+        assert_eq!(member.subject.id, format!("user_{i}"));
+    }
+    assert!(matches!(
+        client.describe_access_details(&resource()).await,
+        Err(Error::Protocol(_))
+    ));
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn large_audit_history_decodes_completely() {
+    let (count, events) = many(|i| {
+        format!(
+            r#"{{"id":"event_{i}","tenantId":"t","resourceType":"project","resourceId":"project_1","actor":{{"type":"user","id":"owner"}},"action":"member.granted","occurredAt":"2025-01-01T00:00:00.000Z"}}"#
+        )
+    });
+    let body = format!(
+        r#"{{"ok":true,"code":"LISTED","page":{{"resource":{{"type":"project","id":"project_1"}},"events":[{events}],"nextCursor":"next","exhausted":false}}}}"#
+    );
+    let (url, _, task) = server(vec![
+        (200, body, Duration::ZERO),
+        (
+            200,
+            r#"{"ok":false,"code":"NOT_FOUND_OR_DENIED"}"#.into(),
+            Duration::ZERO,
+        ),
+        (200, r#"{"ok":true,"code":"LISTED"}"#.into(), Duration::ZERO),
+    ])
+    .await;
+    let client = Client::builder(url).build().unwrap();
+    let AuditResult::Listed(page) = client.audit_history(&resource(), 100, None).await.unwrap()
+    else {
+        panic!("audit denied")
+    };
+    assert_eq!(page.resource, resource());
+    assert_eq!(page.next_cursor.as_deref(), Some("next"));
+    assert!(!page.exhausted);
+    assert_eq!(page.events.len(), count);
+    for (i, event) in page.events.iter().enumerate() {
+        assert_eq!(event.id, format!("event_{i}"));
+    }
+    assert!(matches!(
+        client.audit_history(&resource(), 100, None).await.unwrap(),
+        AuditResult::Denied
+    ));
+    assert!(matches!(
+        client.audit_history(&resource(), 100, None).await,
+        Err(Error::Protocol(_))
+    ));
+    task.await.unwrap();
 }

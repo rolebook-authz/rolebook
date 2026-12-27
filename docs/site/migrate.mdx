@@ -14,6 +14,8 @@ Each guide shows how to translate one policy by hand and test the resulting deci
 
 - [CASL](/docs/migrating-from-casl) covers rule order and field permissions for article edits.
 - [Casbin](/docs/migrating-from-casbin) covers domain-specific role inheritance and report access.
+  [Check your Casbin files](#check-casbin-files) first to see which parts need review, then
+  [plan the import](#plan-a-casbin-import) of files that fit the profile.
 - [Cerbos](/docs/migrating-from-cerbos) covers derived roles and rolling back an expense policy.
 
 Applying a plan is your application's code, because only it owns the store and its transactions. The
@@ -302,6 +304,461 @@ interface ShadowSample {
   readonly subject: ResourceRef | null;
   readonly permission: string | null;
   readonly resource: ResourceRef | null;
+}
+```
+
+## Check Casbin files
+
+`analyzeCasbin` from `@rolebook/migrate/casbin` reads a Casbin model and its policy CSV and reports whether they
+have the domain role shape that the [Casbin guide](/docs/migrating-from-casbin) translates. Use it before you
+start that translation, to find the parts of your files that need a decision from you. It needs
+`@rolebook/migrate` 1.1.0 or later. The [`rolebook migrate casbin`](/docs/cli#check-a-casbin-model) command runs
+the same check on two files.
+
+```ts
+import { analyzeCasbin } from "@rolebook/migrate/casbin";
+
+const report = analyzeCasbin({
+  model: `
+[request_definition]
+r = sub, dom, obj, act
+[policy_definition]
+p = sub, dom, obj, act, eft
+[role_definition]
+g = _, _, _
+[policy_effect]
+e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.obj == p.obj && r.act == p.act
+`,
+  policy: `
+p, role:reader, north, report-7, read, allow
+g, user:ana, role:reader, north
+`,
+});
+console.log(report.status, report.findings); // recognized []
+```
+
+**The report never authorizes a cutover.** `recognized` says that the files have the shape the guide covers. You
+still [plan](#plan-a-casbin-import) or write the policy and assignments, review them, and compare decisions in shadow. The analyzer reads both files
+only as text. It runs no matcher, decides no request, and writes no policy, assignments or import plan.
+
+| Status | Meaning |
+| --- | --- |
+| `recognized` | The model and every row fit the domain role profile, with no findings. |
+| `review_required` | The files were read in full, and at least one part needs your decision. |
+| `refused` | A part could not be read with certainty, or the input is over a limit. |
+
+The domain role profile is exact:
+
+- The definitions are `r = sub, dom, obj, act`, `p = sub, dom, obj, act, eft` and `g = _, _, _`.
+- The effect is `some(where (p.eft == allow)) && !some(where (p.eft == deny))`, with exactly this spacing. Where a
+  line ends in `\`, the next one is joined to it without a space.
+- The matcher is `g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.obj == p.obj && r.act == p.act`, or the same
+  comparisons with the `g` call last.
+- Every `p` row names a `role:` identity and ends in `allow` or `deny`. Every `g` row links a `user:` or `role:`
+  identity to a `role:` identity.
+- Role links form no cycle in a domain, and no chain in a domain has more than 10 links, a user's own link included.
+- No row repeats or contradicts another.
+
+`profile` names the shape of the definitions and matcher: `domain_rbac`, `rbac` or `acl` (roles or an access list
+without domains), `abac` (attributes, literals or rule expressions in the matcher), or `unrecognized`. The policy
+effect is judged separately, by findings.
+
+Numbered effects, such as `e2`, get the same findings as `e`. Numbered matchers, such as `m2`, are checked for
+malformed syntax, unsupported features and unrecognized expressions, but need not have the shape of the model's main
+definitions. Neither changes `profile`, but each gives `MULTIPLE_DEFINITIONS`, so a model with one is never
+`recognized`.
+
+### Limits
+
+The analyzer accepts a model of 65,536 UTF-8 bytes, a policy of 1,048,576 bytes, 4,096 bytes in one line, 10,000
+policy rows and 100,000 steps of work. A report holds 128 findings. With more, `truncated` is `true`. Input past any
+of these limits is always `refused`. When a size, row or work limit or an unreadable character stops the analysis,
+the report names only what stopped it, and every total is 0.
+
+The digests are SHA-256 over the UTF-8 bytes of each text. For a text over its size limit, the digest covers only
+the whole characters within the limit, so it does not identify that file.
+
+### Findings
+
+A finding has a code, a severity, the input it is about (`model` or `policy`) and, where one line is at fault, its
+1-based number. A report never contains a subject, role, domain, object or any other text from your files.
+`CASBIN_FINDING_GUIDANCE` holds the text below for each code.
+
+These codes refuse the input:
+
+| Code | Meaning |
+| --- | --- |
+| `MODEL_TOO_LARGE` | The model is larger than 65,536 UTF-8 bytes. |
+| `POLICY_TOO_LARGE` | The policy is larger than 1,048,576 UTF-8 bytes. |
+| `LINE_TOO_LONG` | A line is longer than 4,096 UTF-8 bytes. |
+| `ROW_LIMIT_EXCEEDED` | The policy has more than 10,000 rows. |
+| `WORK_LIMIT_EXCEEDED` | The analysis needs more than 100,000 steps. |
+| `INVALID_UNICODE` | The text has an unpaired surrogate, so it is not valid Unicode. |
+| `CONTROL_CHARACTER` | The text has a NUL or another control character. |
+| `UNSUPPORTED_WHITESPACE` | The text has a byte-order mark, a non-ASCII space or a Unicode line separator. |
+| `MALFORMED_MODEL` | A model line is not a section header or a complete definition. |
+| `UNKNOWN_SECTION` | The analyzer does not know this model section. |
+| `DUPLICATE_SECTION` | A model section appears more than once. |
+| `UNKNOWN_DEFINITION` | A definition has a name its section does not use. |
+| `DUPLICATE_DEFINITION` | A definition appears more than once. |
+| `MISSING_DEFINITION` | The model has no `r`, `p`, `e` or `m` definition in its section. |
+| `UNKNOWN_EFFECT` | The policy effect is not one the analyzer knows, or it is the profile's with other spacing. |
+| `MALFORMED_MATCHER` | The matcher has a token the analyzer does not read, or unbalanced brackets. |
+| `MALFORMED_ROW` | A policy row has misplaced or unterminated quotes. |
+| `AMBIGUOUS_FIELD` | A field has unbalanced parentheses, a double quote in its value, or quoted outer spaces. |
+| `EMPTY_FIELD` | A policy row has an empty field. |
+| `UNKNOWN_RECORD_TYPE` | A row's record type has no definition in the model, or one with condition parameters. |
+| `ROW_ARITY` | A row has more or fewer fields than its definition. |
+| `UNKNOWN_ROW_EFFECT` | A row's effect is neither `allow` nor `deny`. |
+
+These codes need your review:
+
+| Code | Meaning |
+| --- | --- |
+| `INLINE_COMMENT` | A model line has a comment marker after other text. Move the comment. |
+| `MULTIPLE_DEFINITIONS` | The section has a numbered definition. Review each one separately. |
+| `UNSUPPORTED_REQUEST_DEFINITION` | The request definition is not `r = sub, dom, obj, act`. |
+| `UNSUPPORTED_POLICY_DEFINITION` | The policy definition is not `p = sub, dom, obj, act, eft`. |
+| `UNSUPPORTED_ROLE_DEFINITION` | The role definition is not `g = _, _, _`. |
+| `NON_DOMAIN_ACL` | The model is an access list without domains. Choose the parent resource and roles by hand. |
+| `NON_DOMAIN_RBAC` | The model has roles without domains. Choose the parent resource of each role by hand. |
+| `EFFECT_ALLOW_OVERRIDE` | One matching allow is enough under this effect. In Rolebook a matching deny wins. |
+| `EFFECT_DENY_ONLY` | This effect permits a request that no deny matches. Rolebook needs a matching allow. |
+| `EFFECT_PRIORITY` | This effect decides by priority. Rolebook has no priorities, and a matching deny wins. |
+| `CONSTRAINT_DEFINITION` | The model has role or field constraints. Decide where your application enforces them. |
+| `MATCHER_ATTRIBUTE` | The matcher reads nested attributes. Review them as conditions on trusted attributes. |
+| `MATCHER_COMPARISON` | The matcher compares with a literal or an operator other than `==`. Review each condition. |
+| `MATCHER_RULE_EXPRESSION` | The matcher takes rule expressions from policy fields. Review each expression by hand. |
+| `MATCHER_PATTERN_FUNCTION` | The matcher calls a pattern function. Establish the exact resources it covers. |
+| `MATCHER_CUSTOM_FUNCTION` | The matcher calls a function the model does not define. Review what it decides. |
+| `UNRECOGNIZED_MATCHER` | The matcher is not one of the forms the analyzer recognizes. |
+| `EMPTY_POLICY` | The policy has no `p` rows, so there is nothing to migrate. Check the export. |
+| `UNPREFIXED_IDENTITY` | A subject or role does not start with `user:` or `role:`. |
+| `AMBIGUOUS_IDENTITY` | An identity has an empty name, a differently cased prefix, a second prefix or outer spaces. |
+| `OVERLAPPING_IDENTITY` | A `user:` identity is used as a role. |
+| `DIRECT_USER_GRANT` | A `p` row names a user instead of a role. Choose a role for this permission. |
+| `ROLE_CYCLE` | A role link closes a cycle in its domain. |
+| `ROLE_DEPTH_EXCEEDED` | A chain of role links in one domain is longer than 10. |
+| `DUPLICATE_ROW` | A row repeats an earlier row. |
+| `CONFLICTING_ROWS` | Two rows allow and deny the same subject the same permission. |
+
+## Plan a Casbin import
+
+`planCasbinImport` from `@rolebook/migrate/casbin` turns a model and policy CSV that `analyzeCasbin` recognizes into
+one Rolebook policy and an import plan for each Casbin domain. Every other input is refused, and so is the whole
+import when any part of it does not fit. It needs `@rolebook/migrate` 1.1.0 or later. The
+[`rolebook migrate casbin --emit-plan`](/docs/cli#plan-a-casbin-import) command runs the same planner on two files.
+
+```ts
+import { diffImportPlans } from "@rolebook/migrate";
+import { planCasbinImport } from "@rolebook/migrate/casbin";
+
+const result = planCasbinImport({
+  model: `
+[request_definition]
+r = sub, dom, obj, act
+[policy_definition]
+p = sub, dom, obj, act, eft
+[role_definition]
+g = _, _, _
+[policy_effect]
+e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.obj == p.obj && r.act == p.act
+`,
+  policy: `
+p, role:reader, north, report-7, read, allow
+p, role:hold, north, report-7, edit, deny
+g, user:ana, role:reader, north
+g, user:ben, role:hold, north
+`,
+  importId: "reports-1",
+  resourceType: "report",
+});
+if (!result.ok) throw new Error(result.issues.map(({ code }) => code).join());
+for (const { domain, plan } of result.plan.tenants) {
+  const { create } = diffImportPlans(undefined, plan);
+  console.log(domain, create.length); // north 2
+}
+```
+
+**The plan holds what users reach, not your Casbin roles.** The same Casbin role can inherit different roles in two
+domains, and Rolebook's `inherits` cannot vary by domain. So the planner follows the `g` rows inside each domain and
+joins them with that domain's `p` rows only. Links from one domain never reach another.
+
+| Casbin | In the plan |
+| --- | --- |
+| Each distinct effect and action in the `p` rows | A role such as `allow_read` or `deny_edit`, with one rule, scoped to `resourceType`. No role inherits another. |
+| A `user:` identity | The subject `{ type: "user", id }`. The ID is the whole identity, `user:` included. |
+| A domain | The parent resource `{ type: domainType, id: domain }`, and one entry in `tenants`. `domainType` is `tenant` unless you name another. |
+| An object in a domain | The resource `{ type: resourceType, id: JSON.stringify([domain, object]) }`. |
+| A `p` row that a user reaches | One `self` assignment on that resource. A row reached in two ways is planned once. |
+
+Denies are planned like allows, so a hold still wins. A `p` row that no user reaches adds its action and role to the
+policy, and no assignment.
+
+**A plan covers `user:` subjects only.** Casbin can allow a request whose subject is itself a `role:` identity, because
+a role matches its own `p` rows and those it inherits. The plan has no assignment for such a subject, so Rolebook denies
+the request. If your application makes requests as a role, give that caller a `user:` identity first.
+
+### Use the tenant plans
+
+Each `tenants` entry is an ordinary [`ImportPlan`](#importplan) for one domain, in a stable order. Pass it to
+`diffImportPlans` and `rollbackOfImportPlan` like any other plan.
+
+- **Store and bind each tenant separately.** Key the stored records by tenant, import ID and record ID, and bind a
+  user with the assignments of the verified tenant only.
+- **Build the same resource ID.** Use `JSON.stringify([domain, object])` with the stored tenant and local ID when you
+  load a resource, and take its parent from the stored row.
+- **Plan again after every change** to the Casbin files, and apply the policy and all tenants together. A domain
+  without assignments is still listed, so the diff against its earlier plan removes what it had. A domain that is no
+  longer in the files is not listed: remove its records with `rollbackOfImportPlan` and its earlier plan.
+
+**A plan never authorizes a cutover.** Review it, then [compare decisions in shadow](#createshadowcomparison) before
+you switch enforcement.
+
+### Plan limits and refusals
+
+A refusal has `ok: false`, the report, and at most 128 issues. With more, `truncated` is `true`. It holds no policy,
+assignment or tenant. Like a finding, an issue has a code, a severity, the input it is about and, where one line is
+at fault, its number, along with the guidance below. It never contains text from your files.
+
+| Code | Meaning |
+| --- | --- |
+| `NOT_RECOGNIZED` | The files do not have the domain role profile. Resolve every finding of the report first. |
+| `NO_POLICY_ROWS` | The policy has no `p` rows, so there is nothing to plan. Check the export. |
+| `UNSUPPORTED_ACTION_NAME` | An action, or its name after `allow_` or `deny_`, is not a valid Rolebook policy name. |
+| `TOO_MANY_ACTIONS` | The `p` rows have more than 128 distinct actions. |
+| `TOO_MANY_ROLES` | The `p` rows have more than 128 distinct pairs of an effect and an action. |
+| `ID_TOO_LONG` | A user or domain is longer than 128 UTF-16 code units. Never truncate it; use a shorter key. |
+| `ENCODED_ID_TOO_LONG` | A domain and object encoded together are longer than 128 UTF-16 code units. Never truncate them; use shorter keys. |
+| `ASSIGNMENT_LIMIT` | A user would have more than 256 assignments in one domain. The line is the user's first role link there. |
+| `TOO_LARGE` | The plan would hold more than 100,000 assignments. |
+| `PLAN_TOO_LARGE` | The plan would be longer than 67,108,864 UTF-16 code units as indented JSON. Every domain repeats the whole policy. |
+| `PLAN_WORK_LIMIT_EXCEEDED` | The plan needs more than 1,000,000 steps. |
+
+A policy name is a letter followed by at most 127 of `[A-Za-z0-9._-]`, so an `allow` action has at most 122
+characters and a `deny` action at most 123. `constructor` and `prototype` are not valid names. The planner also runs
+[`planRoleTableImport`](#planroletableimport) on every domain. Its other codes, `POLICY_REJECTED`, `ROW_REJECTED`,
+`ROW_NOT_SELF_ONLY` and `NAME_COLLISION`, would refuse the import the same way.
+
+`PLAN_TOO_LARGE` limits the length of `JSON.stringify(result, null, 2)`. Each tenant's plan works on its own, so it holds
+the whole policy, and many domains with many or long action names can pass the limit without any assignment. The largest
+plans can pass it before they reach 100,000 assignments. When the policy alone would pass it, the import is refused
+before any domain is planned.
+
+The command's JSON can be longer than that. To be safe in a terminal, it also writes invisible format and
+direction-control characters as `\uXXXX` escapes, six UTF-16 code units for each one they had. Even if every character
+grew that much, the text would still fit in the longest string of 64-bit V8, the engine of Node.js.
+
+The limits are fixed and nothing is shortened or left out to fit them. If a user has too many assignments in a domain,
+split the import by resource type, or design roles and wider assignments by hand.
+
+A wrong argument throws `TypeError`: a text that is not a string, an invalid `importId`, a type that is not a policy
+name, the same name for both types, or a property the input does not have.
+
+## Casbin API
+
+### `analyzeCasbin`
+
+```ts api="@rolebook/migrate/casbin"
+function analyzeCasbin(input: {
+  readonly model: string;
+  readonly policy: string;
+}): CasbinReport;
+```
+
+### `CASBIN_FINDING_GUIDANCE`
+
+```ts api="@rolebook/migrate/casbin"
+const CASBIN_FINDING_GUIDANCE: Readonly<Record<CasbinFindingCode, string>>;
+```
+
+### `CASBIN_LIMITS`
+
+```ts api="@rolebook/migrate/casbin"
+const CASBIN_LIMITS: Readonly<{
+  modelBytes: 65536;
+  policyBytes: 1048576;
+  lineBytes: 4096;
+  policyRows: 10000;
+  steps: 100000;
+  findings: 128;
+}>;
+```
+
+### `CASBIN_REPORT_NOTE`
+
+```ts api="@rolebook/migrate/casbin"
+const CASBIN_REPORT_NOTE: string;
+```
+
+### `CasbinCounts`
+
+```ts api="@rolebook/migrate/casbin"
+interface CasbinCounts {
+  readonly rows: number;
+  readonly policyRows: number;
+  readonly roleLinks: number;
+  readonly allowRows: number;
+  readonly denyRows: number;
+  readonly users: number;
+  readonly roles: number;
+  readonly domains: number;
+  readonly objects: number;
+  readonly actions: number;
+  readonly maxRoleDepth: number;
+}
+```
+
+### `CasbinFinding`
+
+```ts api="@rolebook/migrate/casbin"
+interface CasbinFinding {
+  readonly code: CasbinFindingCode;
+  readonly severity: "review_required" | "refused";
+  readonly source: CasbinSource;
+  readonly line?: number;
+}
+```
+
+### `CasbinFindingCode`
+
+```ts api="@rolebook/migrate/casbin"
+type CasbinFindingCode = "MODEL_TOO_LARGE" | "POLICY_TOO_LARGE" | "LINE_TOO_LONG" | "ROW_LIMIT_EXCEEDED" | "WORK_LIMIT_EXCEEDED" | "INVALID_UNICODE" | "CONTROL_CHARACTER" | "UNSUPPORTED_WHITESPACE" | "MALFORMED_MODEL" | "UNKNOWN_SECTION" | "DUPLICATE_SECTION" | "UNKNOWN_DEFINITION" | "DUPLICATE_DEFINITION" | "MISSING_DEFINITION" | "UNKNOWN_EFFECT" | "MALFORMED_MATCHER" | "MALFORMED_ROW" | "AMBIGUOUS_FIELD" | "EMPTY_FIELD" | "UNKNOWN_RECORD_TYPE" | "ROW_ARITY" | "UNKNOWN_ROW_EFFECT" | "INLINE_COMMENT" | "MULTIPLE_DEFINITIONS" | "UNSUPPORTED_REQUEST_DEFINITION" | "UNSUPPORTED_POLICY_DEFINITION" | "UNSUPPORTED_ROLE_DEFINITION" | "NON_DOMAIN_ACL" | "NON_DOMAIN_RBAC" | "EFFECT_ALLOW_OVERRIDE" | "EFFECT_DENY_ONLY" | "EFFECT_PRIORITY" | "CONSTRAINT_DEFINITION" | "MATCHER_ATTRIBUTE" | "MATCHER_COMPARISON" | "MATCHER_RULE_EXPRESSION" | "MATCHER_PATTERN_FUNCTION" | "MATCHER_CUSTOM_FUNCTION" | "UNRECOGNIZED_MATCHER" | "EMPTY_POLICY" | "UNPREFIXED_IDENTITY" | "AMBIGUOUS_IDENTITY" | "OVERLAPPING_IDENTITY" | "DIRECT_USER_GRANT" | "ROLE_CYCLE" | "ROLE_DEPTH_EXCEEDED" | "DUPLICATE_ROW" | "CONFLICTING_ROWS";
+```
+
+### `CasbinProfile`
+
+```ts api="@rolebook/migrate/casbin"
+type CasbinProfile = "domain_rbac" | "rbac" | "acl" | "abac" | "unrecognized";
+```
+
+### `CasbinReport`
+
+```ts api="@rolebook/migrate/casbin"
+interface CasbinReport {
+  readonly version: 1;
+  readonly status: CasbinStatus;
+  readonly profile: CasbinProfile;
+  readonly modelDigest: string;
+  readonly policyDigest: string;
+  readonly counts: CasbinCounts;
+  readonly findings: readonly CasbinFinding[];
+  readonly truncated: boolean;
+  readonly note: string;
+}
+```
+
+### `CasbinSource`
+
+```ts api="@rolebook/migrate/casbin"
+type CasbinSource = "model" | "policy";
+```
+
+### `CasbinStatus`
+
+```ts api="@rolebook/migrate/casbin"
+type CasbinStatus = "recognized" | "review_required" | "refused";
+```
+
+### `planCasbinImport`
+
+```ts api="@rolebook/migrate/casbin"
+function planCasbinImport(input: CasbinPlanInput): CasbinPlanResult;
+```
+
+### `CASBIN_PLAN_ISSUE_GUIDANCE`
+
+```ts api="@rolebook/migrate/casbin"
+const CASBIN_PLAN_ISSUE_GUIDANCE: Readonly<Record<CasbinPlanIssueCode, string>>;
+```
+
+### `CASBIN_PLAN_LIMITS`
+
+```ts api="@rolebook/migrate/casbin"
+const CASBIN_PLAN_LIMITS: Readonly<{
+  idLength: 128;
+  actions: 128;
+  roles: 128;
+  assignmentsPerUser: 256;
+  assignments: 100000;
+  jsonLength: 67108864;
+  steps: 1000000;
+  issues: 128;
+}>;
+```
+
+### `CasbinPlan`
+
+```ts api="@rolebook/migrate/casbin"
+interface CasbinPlan {
+  readonly version: 1;
+  readonly importId: string;
+  readonly resourceType: string;
+  readonly domainType: string;
+  readonly modelDigest: string;
+  readonly policyDigest: string;
+  readonly rolebookPolicyDigest: string;
+  readonly policy: RolebookPolicy;
+  readonly tenants: readonly CasbinTenantPlan[];
+}
+```
+
+`modelDigest` and `policyDigest` are the report's digests of the two Casbin texts. `rolebookPolicyDigest` is
+`policyDigestOf` the planned policy, and equals the `policyDigest` in every tenant's plan.
+
+### `CasbinPlanInput`
+
+```ts api="@rolebook/migrate/casbin"
+interface CasbinPlanInput {
+  readonly model: string;
+  readonly policy: string;
+  readonly importId: string;
+  readonly resourceType: string;
+  readonly domainType?: string;
+}
+```
+
+### `CasbinPlanIssue`
+
+```ts api="@rolebook/migrate/casbin"
+interface CasbinPlanIssue {
+  readonly code: CasbinPlanIssueCode;
+  readonly severity: "refused";
+  readonly source: CasbinSource;
+  readonly line?: number;
+  readonly guidance: string;
+}
+```
+
+### `CasbinPlanIssueCode`
+
+```ts api="@rolebook/migrate/casbin"
+type CasbinPlanIssueCode = "NOT_RECOGNIZED" | "NO_POLICY_ROWS" | "UNSUPPORTED_ACTION_NAME" | "TOO_MANY_ACTIONS" | "TOO_MANY_ROLES" | "ID_TOO_LONG" | "ENCODED_ID_TOO_LONG" | "PLAN_WORK_LIMIT_EXCEEDED" | "PLAN_TOO_LARGE" | ImportIssueCode;
+```
+
+### `CasbinPlanResult`
+
+```ts api="@rolebook/migrate/casbin"
+type CasbinPlanResult =
+  | { readonly ok: true; readonly report: CasbinReport; readonly plan: CasbinPlan }
+  | {
+      readonly ok: false;
+      readonly report: CasbinReport;
+      readonly issues: readonly CasbinPlanIssue[];
+      readonly truncated: boolean;
+    };
+```
+
+### `CasbinTenantPlan`
+
+```ts api="@rolebook/migrate/casbin"
+interface CasbinTenantPlan {
+  readonly domain: string;
+  readonly plan: ImportPlan;
 }
 ```
 
