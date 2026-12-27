@@ -77,6 +77,6 @@ export const sessionOf = (over: Partial<ToolSessionInput> = {}) =>
 	});
 
 export const records: Record<string, Record<string, unknown>> = {
-	d1: { id: "d1", title: "Plan", salary: 900, note: "RAW-NOTE" },
+	d1: { id: "d1", title: "Plan", salary: 900.5, note: "RAW-NOTE" },
 	d2: { id: "d2", title: "Other", salary: 901, note: "RAW-NOTE" },
 };

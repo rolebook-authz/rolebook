@@ -278,8 +278,22 @@ The default reads are trusted only when nothing else can answer them. Constructi
 missing or duplicated organization plugin, and any plugin or hook that could rewrite the session or
 the member: `customSession`, another plugin's `getSession` or `getActiveMember`, or a request hook
 (`CUSTOM_SESSION_UNSUPPORTED`). The same check runs once more on the effective options of
-`auth.$context` before the first request, since a plugin's `init()` can add hooks or plugins. With
-such a configuration, pass your own authoritative `resolveSession` and `getMember` instead.
+`auth.$context` before the first request, since a plugin's `init()` can add hooks or plugins.
+
+The error message names each plugin or hook that caused the refusal. To resolve it, do one of these:
+
+- Pass your own authoritative `resolveSession` and `getMember`. A request hook can rewrite both
+  default reads, so with any hook in place both are required and passing only one is still refused.
+  A plugin that only replaces `getSession` needs `resolveSession`, and one that only replaces
+  `getActiveMember` needs `getMember`.
+- Bind a separate server `auth` instance that uses the same options (including database, `secret`, cookie, session, `secondaryStorage`, and `organization()` settings), without the refused plugins or request hooks.
+
+No plugin is exempt by its `id`, version or hook shape, because any plugin can claim them. Two common
+plugins are therefore refused with the default reads:
+
+- `tanstackStartCookies()` registers an `after` hook that matches every endpoint.
+- `rolebook(kit)` registers an `after` hook for its default `memberRemoval: "revoke"`. With
+  `memberRemoval: "retain"` it registers none.
 
 Better Auth's Agent Auth plugin installs a request hook, so it triggers this refusal. The
 [Agent Auth recipe](/docs/recipes/better-auth-agent-auth) keeps the default reads on a separate
@@ -2105,11 +2119,23 @@ export async function renameProject(request: Request, projectId: string): Promis
 ```
 
 `forRequest()` trusts the headers it is given, and Better Auth hooks run as trusted application code:
-a `before` hook can replace a request's headers. A hook that puts one request's headers, cookies or
-session result into another request makes Better Auth, and therefore Rolebook, treat that request as
-the other user. Rolebook refuses a session result that belongs to another call, but it cannot detect
-replaced headers. Do not cache or share request context, headers or session results between
+a `before` hook can replace a request's headers. A hook that puts one request's headers or cookies
+into another request makes Better Auth, and therefore Rolebook, treat that request as
+the other user. In every tenancy mode Rolebook accepts only the session result its own endpoint made
+for that call: if a hook replaces, copies or replays it, `forRequest()` rejects with
+`RolebookUnauthenticatedError`. Rolebook cannot detect replaced headers. Do not cache or share request context, headers or session results between
 requests in a hook; a hook that must cache keys the entry by the session itself, never by path alone.
+
+Hooks that leave the session result alone keep working. Better Auth's `bearer()` plugin turns an
+`Authorization: Bearer` header into the session cookie in a `before` hook, and `forRequest()` then
+reads that session.
+
+With TanStack Start, put `tanstackStartCookies()` last, as Better Auth requires:
+`plugins: [organization(), rolebook(kit), tanstackStartCookies()]`. `forRequest()` works, a session
+cookie that Better Auth refreshes during the call is passed to TanStack Start, and removing a member
+still revokes their resource memberships. This applies to `rolebook(kit)`. The
+[`/core` binding](#core-binding-without-sharing) refuses `tanstackStartCookies()` unless you pass
+both `resolveSession` and `getMember`.
 
 ## API
 

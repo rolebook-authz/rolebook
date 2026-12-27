@@ -64,9 +64,9 @@ platform `fetch`. `credentials` defaults to `"same-origin"`.
 `timeoutMs` bounds each call, from sending the request to reading the whole response. It defaults
 to `DEFAULT_TIMEOUT_MS` (10000, the default of the Python, Go and Rust SDKs) and must be an
 integer from 1 to 2147483647. The client passes an `AbortSignal` to `fetch`; a custom `fetch` that
-ignores it is still cut off on time. A call that runs out of time rejects with `SharingHttpError`,
-`code: "TIMEOUT"` and `status: 0`, never with a result. A timed-out mutation may still have been
-applied on the server: retry it with the same idempotency key.
+ignores it is still cut off on time, and the client cancels its response body. A call that runs out
+of time rejects with `SharingHttpError`, `code: "TIMEOUT"` and `status: 0`, never with a result. A
+timed-out mutation may still have been applied on the server: retry it with the same idempotency key.
 
 ```ts
 const sharing = createSharingClient({ baseUrl: "/api/sharing", timeoutMs: 5_000 });
