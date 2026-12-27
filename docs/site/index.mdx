@@ -16,6 +16,9 @@ Clerk, Better Auth, or WorkOS handles sign-in. Rolebook handles everything after
   <Card title="Quick start" href="/docs/getting-started">
     Install `@rolebook/core`, define a type-safe policy, bind a user, and run your first permission check from one file.
   </Card>
+  <Card title="Package guide" href="/docs/packages">
+    Find the packages for your app and see how they work together.
+  </Card>
   <Card title="AI agents & LLMs" href="/docs/agents">
     Read `/llms.txt`, `/llms-full.txt`, or any page as `.md`, install the Rolebook skills bundle, or connect the local MCP server.
   </Card>
@@ -85,47 +88,9 @@ every rule it checked.
 
 ## Packages
 
-### Core & guardrails
-
-| Package | What it does |
-| --- | --- |
-| [`@rolebook/core`](/docs/api) | The core engine (`definePolicy`, `check`, `enforce`, `explain`), the `allowedScopes` list pre-filter, [list relevance analysis](/docs/api/query-analysis), `permittedFieldsOf` / `projectAllowedFields` [read projection](/docs/conditions-and-fields#projecting-allowed-fields), optional `@rolebook/core/authoring` [fact-schema checks](/docs/fact-schemas) with resource- and action-scoped facts, and [Hono](/docs/hono), [Express 5](/docs/express), and [Fastify 5](/docs/fastify) middleware. |
-| [`@rolebook/query-postgres`](/docs/authorized-lists) | List authorized rows in application-owned PostgreSQL tables, select fields, search and aggregate with tenant-scoped permissions. |
-| [`@rolebook/query-testkit`](/docs/query-testkit) | Compare a list endpoint with independent point decisions over a fixed fixture. |
-| [`@rolebook/guardrails`](/docs/guardrails) | Organization-wide guardrails that block, require time-bound approval for, or notify on allowed actions, with monitor mode and simulation. SQL approval stores ship in the PostgreSQL and SQLite adapters. |
-| [`@rolebook/ai`](/docs/ai-tools) | Guards the tool calls of an AI agent, with Vercel AI SDK 6 and 7, TanStack AI or MCP: access checks, approvals (not with TanStack AI), hidden fields, and PostgreSQL edits that commit only while access holds. |
-
-### Resource sharing & identity
-
-| Package | What it does |
-| --- | --- |
-| [`@rolebook/sharing`](/docs/sharing) | Per-resource ownership, memberships, invitations, expiring access, folder inheritance, audit logs, accessible-resource listing, `defineShareableResource`, tenant-admin reads (`listSubjectAccess`, governance requests), actor-gated dry runs (`previewCommand`), and operator-only custom-role previews and usage (`customRoles.preview()`, `customRoles.usage()`). |
-| [`@rolebook/sharing-postgres`](/docs/sharing-postgres) | PostgreSQL storage adapter, a one-call stack builder, migrations, transactional fences, authorized queries, protected writes, [hierarchy adoption](/docs/sharing/inheritance) for existing rows, and [tenant-only RLS coexistence](/docs/sharing-postgres/tenant-rls). |
-| [`@rolebook/sharing-sqlite`](/docs/sharing-sqlite) | SQLite storage adapter and stack builder for local-first, edge, and desktop apps (Bun, Node, better-sqlite3, local libSQL). |
-| [`@rolebook/teams`](/docs/teams) | Team principals for sharing: flat teams by default, with optional bounded nested team lineage on PostgreSQL and SQLite. |
-| [`@rolebook/better-auth`](/docs/better-auth) | Drop-in Better Auth plugin for Sharing: session-bound endpoints, PostgreSQL/SQLite kits, client plugin, and React bindings, plus a Sharing-free Core binding (`@rolebook/better-auth/core`). |
-| [`@rolebook/sharing-better-auth`](/docs/sharing-better-auth) | Better Auth identity adapter (users and workspace membership). |
-| [`@rolebook/sharing-clerk`](/docs/sharing-clerk) | Clerk identity adapter (users and organization membership), with PostgreSQL and SQLite local identity projection kits. |
-| [`@rolebook/sharing-workos`](/docs/sharing-workos) | WorkOS User Management identity adapter (users, memberships, Directory Sync groups), with PostgreSQL and SQLite local identity projection kits. |
-| [`@rolebook/sharing-testkit`](/docs/sharing-testkit) | Reusable security contract tests that every sharing storage adapter must pass. |
-
-### HTTP, UI, CLI & Console
-
-| Package | What it does |
-| --- | --- |
-| [`@rolebook/http`, `@rolebook/server`, `@rolebook/client`](/docs/http-api) | The Sharing HTTP API (wire contract, OpenAPI, mountable fetch/Hono/Next.js handler, typed client), a separate [tenant-admin router](/docs/http-api/http#tenant-administration), and signed [access-change webhooks](/docs/sharing/webhooks). |
-| [`@rolebook/react`](/docs/react) | Accessible React sharing components (`MembersList`, `InviteMember`, `OwnershipTransfer`, `AuditLog`), headless state (`@rolebook/react/core`), and [administration components](/docs/react-admin) (`ApprovalInbox`, `AccessExplainer`, `PersonAccessView`, `CustomRoleEditor` in `@rolebook/react/admin`). |
-| [`@rolebook/cli`](/docs/cli) | The `rolebook` CLI for setup, checks, explanations, access changes, policy diffs, policy tests and the role matrix, `what-if` change reports, sharing storage SQL, and the local [MCP server](/docs/agents/mcp). |
-| [`@rolebook/console-connector`, `@rolebook/console-protocol`](/docs/connect-to-rolebook-console) | Connects your application to Rolebook Console via signed outbound commands applied through your own Sharing instance, with opt-in inspection and preview commands. |
-
-### Remote, offline & migration
-
-| Package | What it does |
-| --- | --- |
-| [`@rolebook/decision-service`](/docs/decision-service) | A `fetch` handler for authenticated single and batch permission checks over HTTP, using an authority provider you supply, plus a [TLS sidecar and container image, JWKS and mTLS verifiers, Sharing authority providers, and Go, Python, and Rust decision clients](/docs/decision-service-deployment). |
-| [`@rolebook/offline`](/docs/offline) | Signed bundles for one exact check, verified under a root-signed trust lease and evaluated offline by the engine. |
-| [`@rolebook/scalars-p1`](/docs/scalars-p1) | The strict, bounded JSON parser shared by the decision service and offline snapshots. |
-| [`@rolebook/migrate`](/docs/migrate) | Role-table import planning, plan diffs, and read-only shadow comparison. |
+Use the [package guide](/docs/packages) to choose packages for a task, from checking one permission
+to sharing a document or guarding an AI tool. [Installation](/docs/installation#packages-and-entry-points)
+lists versions, entry points, and peer dependencies.
 
 Moving an existing policy to Rolebook? Follow the worked migration guide for
 [CASL](/docs/migrating-from-casl), [Casbin](/docs/migrating-from-casbin) or

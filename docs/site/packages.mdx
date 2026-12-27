@@ -1,0 +1,118 @@
+---
+title: Package guide
+description: Choose Rolebook packages by task. Find the right tools for permission checks, sharing, identity, AI tool calls, APIs, and administration.
+---
+
+**Start with [`@rolebook/core`](/docs/getting-started)** if your server already knows the user's
+roles and needs to check an action. Add other packages as you need them.
+
+<Cards>
+  <Card title="Share a document" href="#share-resources">
+    Store who can edit it, invite a teammate, and revoke access.
+  </Card>
+  <Card title="Build a sharing dialog" href="#build-a-sharing-ui">
+    Connect a React app to the Sharing API on your server.
+  </Card>
+  <Card title="Guard AI tools" href="#guard-ai-tools">
+    Choose the right integration for Vercel AI SDK, TanStack AI, or MCP.
+  </Card>
+  <Card title="Check access from another service" href="#check-access-across-services">
+    Run a policy over HTTP or verify a saved decision offline.
+  </Card>
+</Cards>
+
+[Installation](/docs/installation#packages-and-entry-points) lists the npm version, import paths,
+and required peers for each package. If a row says `unpublished`, [build from source](/docs/installation#build-from-source)
+to try it. An import such as `@rolebook/core/middleware/hono` comes with `@rolebook/core`.
+
+## Check permissions
+
+| Package | Use it to |
+| --- | --- |
+| [`@rolebook/core`](/docs/api) | Decide whether a user can edit a project or read a field, and explain which rule applied. Includes route middleware for [Hono](/docs/hono), [Express](/docs/express), and [Fastify](/docs/fastify). |
+| [`@rolebook/guardrails`](/docs/guardrails) | Add a restriction to an allowed action, such as requiring approval before a bulk export. Preview the impact in monitor mode. |
+| [`@rolebook/query-postgres`](/docs/authorized-lists) | Page through the rows a user can read in your own PostgreSQL tables and count them from the same snapshot. |
+| [`@rolebook/query-testkit`](/docs/query-testkit) | Test that a list endpoint returns the same records as individual permission checks, including across page boundaries. |
+
+## Share resources
+
+For a document with an owner and invited editors, use Core, Sharing, and one storage adapter.
+Your app supplies the signed-in user and tenant. Follow [Add sharing](/docs/adding-sharing)
+to connect them.
+
+| Package | Use it to |
+| --- | --- |
+| [`@rolebook/sharing`](/docs/sharing) | Grant access to individual resources, invite members, set expiry dates, transfer ownership, and read the audit history. |
+| [`@rolebook/sharing-postgres`](/docs/sharing-postgres) | Store sharing records in PostgreSQL and check access in the same transaction as a protected write. |
+| [`@rolebook/sharing-sqlite`](/docs/sharing-sqlite) | Store sharing records in SQLite, for example in a local desktop app. |
+| [`@rolebook/teams`](/docs/teams) | Share a folder with a team once. Rolebook resolves who belongs to the team when it checks access. |
+| [`@rolebook/sharing-testkit`](/docs/sharing-testkit) | Test a custom storage adapter for tenant isolation, membership changes, and invitations. |
+
+**Which PostgreSQL package?** Use `sharing-postgres` for questions like “Who has access to this
+folder?” Use `query-postgres` to answer “Which invoices in my application table can this user see?”
+An app can use both.
+
+## Connect sign-in and identity
+
+A session identifies the person making a request. A directory lets Sharing look up other people,
+such as the recipient of an invitation.
+
+| Package | Use it to |
+| --- | --- |
+| [`@rolebook/better-auth`](/docs/better-auth) | Serve Sharing operations through a Better Auth plugin. For session-based permission checks alone, import `@rolebook/better-auth/core`. |
+| [`@rolebook/sharing-better-auth`](/docs/sharing-better-auth) | Look up Better Auth users and organization memberships when your app serves the Sharing endpoints. |
+| [`@rolebook/sharing-clerk`](/docs/sharing-clerk) | Resolve Clerk users and organization memberships for Sharing. |
+| [`@rolebook/sharing-workos`](/docs/sharing-workos) | Resolve WorkOS users, organization memberships, and Directory Sync groups for Sharing. |
+
+## Build a sharing UI
+
+For a React sharing dialog, mount the server handler, point the client at it, and pass the client
+to the React components. Your server authenticates every request and enforces access.
+
+| Package | Use it to |
+| --- | --- |
+| [`@rolebook/server`](/docs/http-api/server) | Serve the Sharing API from your application with a Fetch handler or a framework adapter. |
+| [`@rolebook/client`](/docs/http-api/client) | Call the Sharing API from TypeScript to check access, list members, and send invitations. |
+| [`@rolebook/react`](/docs/react) | Build a members list, invitation form, or audit view. The [admin components](/docs/react-admin) include an approval inbox. |
+| [`@rolebook/http`](/docs/http-api/http) | Build your own integration with the OpenAPI specification, request decoders, and response serializers. |
+
+## Guard AI tools
+
+| Package | Use it to |
+| --- | --- |
+| [`@rolebook/ai`](/docs/ai-tools) | Check tool calls for the signed-in user and remove restricted fields before the model sees the result. |
+
+Create the tool session from facts your server verified. Choose the wrapper based on where the
+tool runs. These are entry points in the same package.
+
+| Your code | Import | How it works |
+| --- | --- | --- |
+| [Vercel AI SDK](/docs/ai-tools#guard-your-first-tool) | `guardTools` from `@rolebook/ai` | Wrap the tools you pass to the model. The SDK can prompt for confirmation. |
+| [TanStack AI](/docs/ai-tools#tanstack-ai) | `guardTanStackTools` from `@rolebook/ai/tanstack` | Pass the returned tools and middleware to `chat()`. Calls requiring approval are refused. |
+| [Tools from an MCP client](/docs/ai-tools#tools-from-an-mcp-client) | `guardTools` from `@rolebook/ai` | Wrap the tools returned by `@ai-sdk/mcp`. Use `mcpStructuredContent` to filter structured results. |
+| [Your own MCP server](/docs/ai-tools#your-own-mcp-server) | `guardMcpHandlers` from `@rolebook/ai` | Register the wrapped handlers on your server. A refused call returns an MCP error result. |
+
+Want a coding assistant to inspect Rolebook permissions? Run the [local MCP server](/docs/agents/mcp)
+that comes with the CLI.
+
+## Check access across services
+
+Use the [Sharing API](/docs/http-api) to manage membership. If a service only needs to ask whether
+a user can take an action, choose [where to run the check](/docs/choosing).
+
+| Package | Use it to |
+| --- | --- |
+| [`@rolebook/decision-service`](/docs/decision-service) | Let services ask a shared TypeScript policy for decisions over HTTP. Mount a handler or run a sidecar. |
+| [`@rolebook/offline`](/docs/offline) | Sign a snapshot for one exact check and verify it on a device while it is disconnected. |
+| [`@rolebook/scalars-p1`](/docs/scalars-p1) | Parse strict UTF-8 JSON with duplicate-key and number checks. Decision Service and Offline already include this parser. |
+
+For Go, Python, or Rust, see the [SDKs](/docs/sdks).
+
+## Set up, migrate, and administer Rolebook
+
+| Package | Use it to |
+| --- | --- |
+| [`@rolebook/cli`](/docs/cli) | Set up a project, test policies, preview permission changes, and run the local MCP server. |
+| [`@rolebook/migrate`](/docs/migrate) | Compare decisions from existing role tables with Rolebook before switching over and plan a rollback. |
+| [`@rolebook/console-connector`](/docs/connect-to-rolebook-console) | Connect an app to Rolebook Console and verify signed commands before applying them through Sharing. |
+| [`@rolebook/console-protocol`](/docs/connect-to-rolebook-console) | Implement or test a connector using the message formats, signing rules, and conformance tests. |
