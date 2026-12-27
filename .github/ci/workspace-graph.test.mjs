@@ -290,12 +290,6 @@ test("testParts puts every separate file in exactly one part", () => {
 		apartPattern({ one: { apart: [{ files: ["tests/a.test.ts"] }] } }, "one"),
 		"tests/a.test.ts",
 	);
-	assert.equal(
-		apartPattern(table, "big", ["tests/a.test.ts"]),
-		"{tests/b.test.ts,tests/c.test.tsx}",
-		"a part with the rest of the suite leaves out only the files of the other parts",
-	);
-
 	const refuse = (apart, message) => assert.throws(() => testParts({ big: { apart } }), message);
 	refuse([{ files: [], seconds: 1 }], /without files/);
 	refuse([{ seconds: 1 }], /without files/);
@@ -313,7 +307,18 @@ test("testParts puts every separate file in exactly one part", () => {
 	const owner = { files: ["tests/a.test.ts"], seconds: 1, owns: ["src/a.ts"] };
 	refuse([{ ...owner, owns: ["src/*.ts"] }], /not a plain source path/);
 	refuse([owner, { ...owner, files: ["tests/b.test.ts"] }], /two test parts that own src\/a\.ts/);
-	refuse([{ ...owner, owns: [], withRest: true }], /owns no source file/);
+	const shared = { ...owner, coverageTests: ["tests/shared.test.ts"] };
+	const withCoverage = { big: { apart: [shared] } };
+	assert.deepEqual(testParts(withCoverage)[0].files, ["tests/a.test.ts", "tests/shared.test.ts"]);
+	assert.equal(apartPattern(withCoverage, "big"), "tests/a.test.ts");
+	refuse([{ ...shared, owns: [] }], /owns no source file/);
+	refuse([shared, { files: shared.coverageTests, seconds: 1 }], /outside the package coverage run/);
+	for (const file of ["tests/*.test.ts", "tests/../other.test.ts", "tests/sources-loaded.test.ts"])
+		refuse([{ ...owner, coverageTests: [file] }], /invalid coverage test/);
+	refuse(
+		[{ ...owner, coverageTests: [...shared.coverageTests, ...shared.coverageTests] }],
+		/distinct coverage tests/,
+	);
 });
 
 function workflowJob(workflowText, jobId) {
@@ -436,16 +441,11 @@ test("committed CI workflow shards partition every discovered non-root workspace
 			// Bun 1.4.3 does not apply another config's ignore patterns with parallel workers.
 			assert.ok(!config.parallel, `${name} cannot own sources in parts and run parallel workers`);
 		}
-		for (const { files, seconds, owns = [], withRest } of config.apart) {
+		for (const { files, seconds, owns = [], coverageTests = [] } of config.apart) {
 			assert.ok(seconds > 0, `${name} test parts need their measured seconds`);
 			for (const file of owns)
 				assert.ok(existsSync(join(repoRoot, pkg.dir, file)), `${name} has no ${file}`);
-			if (withRest)
-				assert.ok(
-					pkg.scripts["test:coverage"].includes(`bun test ${config.suite.join(" ")} --coverage`),
-					`${name} suite must be the directories of its coverage run`,
-				);
-			for (const file of files)
+			for (const file of [...files, ...coverageTests])
 				assert.ok(existsSync(join(repoRoot, pkg.dir, file)), `${name} has no ${file}`);
 		}
 	}

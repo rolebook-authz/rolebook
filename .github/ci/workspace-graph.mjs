@@ -25,14 +25,16 @@ export function workspaceTestWeight(root, directory, seconds) {
  * part that `owns` it, or else the coverage run. That is stricter than the whole suite, because Bun
  * applies a threshold to each source file. Bun reports only the files a run loads, so each such
  * package has a `tests/sources-loaded.test.ts` that loads all of them.
- * A part `withRest` also runs the files that are in no part, for sources that need both.
+ * Only `files` leave the package run. A part can repeat specific tests from that run in
+ * `coverageTests` when they exercise other branches of a source it owns.
  */
 export function testParts(table) {
 	const parts = [];
 	for (const [name, { apart = [] }] of Object.entries(table)) {
 		const seen = new Set();
 		const owned = new Set();
-		for (const [index, { files, seconds, owns = [], withRest = false }] of apart.entries()) {
+		const repeated = new Set();
+		for (const [index, { files, seconds, owns = [], coverageTests = [] }] of apart.entries()) {
 			if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0)
 				throw new Error(`${name} test part seconds must be a positive finite number.`);
 			if (!Array.isArray(files) || files.length === 0)
@@ -49,29 +51,37 @@ export function testParts(table) {
 				if (owned.has(file)) throw new Error(`${name} has two test parts that own ${file}.`);
 				owned.add(file);
 			}
-			if (withRest && owns.length === 0)
-				throw new Error(`${name} repeats the other tests in a part that owns no source file.`);
+			if (!Array.isArray(coverageTests) || new Set(coverageTests).size !== coverageTests.length)
+				throw new Error(`${name} needs a list of distinct coverage tests.`);
+			for (const file of coverageTests) {
+				if (
+					typeof file !== "string" ||
+					!/^tests\/(?:[\w-]+\/)*[\w.-]+\.test\.tsx?$/.test(file) ||
+					file === "tests/sources-loaded.test.ts"
+				)
+					throw new Error(`${name} has an invalid coverage test: ${file}.`);
+				repeated.add(file);
+			}
+			if (coverageTests.length > 0 && owns.length === 0)
+				throw new Error(`${name} repeats tests in a part that owns no source file.`);
 			parts.push({
 				id: `${name}:tests-${index + 1}`,
 				package: name,
-				files,
+				files: [...files, ...coverageTests],
 				owns,
-				withRest,
 				weight: seconds,
 			});
 		}
+		for (const file of repeated)
+			if (seen.has(file))
+				throw new Error(`${name} repeats ${file} outside the package coverage run.`);
 	}
 	return parts;
 }
 
-/**
- * The glob of a package's files that run in its test parts, except those in `own`, for
- * `--path-ignore-patterns`.
- */
-export function apartPattern(table, name, own = []) {
-	const files = (table[name]?.apart ?? [])
-		.flatMap((part) => part.files)
-		.filter((file) => !own.includes(file));
+/** Exclude only the tests assigned to separate parts from the package coverage run. */
+export function apartPattern(table, name) {
+	const files = (table[name]?.apart ?? []).flatMap((part) => part.files);
 	return files.length > 1 ? `{${files.join(",")}}` : (files[0] ?? "");
 }
 

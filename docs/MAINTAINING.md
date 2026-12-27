@@ -287,7 +287,8 @@ and skips all tests.
 
 A package's coverage run leaves its `apart` files out. Every source file still has to meet the
 package's threshold in one run by itself: in the test part that lists it in `owns`, or else in the
-coverage run. `withRest` adds the files that are in no part to a part, for sources that need both. If
+coverage run. When a part needs tests from the package coverage run to cover its sources, list
+them in `coverageTests`. Those files still run in the package coverage run. If
 a sharded run reports a line or function that a full `bun run verify` covers, move the test file that
 covers it into the run that owns the source file, or change the owner. Bun reports only the source
 files a run loads, so each package with an `apart` list has a `tests/sources-loaded.test.ts` that loads

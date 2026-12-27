@@ -78,7 +78,14 @@ function withWorkspace(check: (cwd: string) => void) {
 				},
 			}),
 		);
-		const apart = [{ files: ["tests/apart.test.ts"], seconds: 2, owns: ["src/owned.ts"] }];
+		const apart = [
+			{
+				files: ["tests/apart.test.ts"],
+				coverageTests: ["tests/shared.test.ts"],
+				seconds: 2,
+				owns: ["src/owned.ts"],
+			},
+		];
 		writeFileSync(
 			join(cwd, ".github/ci/test-parts.json"),
 			JSON.stringify({ pkg: { seconds: 1, apart } }),
@@ -90,6 +97,10 @@ function withWorkspace(check: (cwd: string) => void) {
 		writeFileSync(
 			join(cwd, "pkg/tests/apart.test.ts"),
 			'import { test } from "bun:test"; test("apart", () => Bun.write("tested", "yes"));',
+		);
+		writeFileSync(
+			join(cwd, "pkg/tests/shared.test.ts"),
+			'import { test } from "bun:test"; test("shared", () => Bun.write("repeated", "yes"));',
 		);
 		check(cwd);
 	} finally {
@@ -132,10 +143,13 @@ describe("sharded workspace tasks", () => {
 			expect(workspace(cwd, "verify", "1/1")).toEqual(["build", "verify", "test"]);
 			expect(readFileSync(join(cwd, "pkg/verified"), "utf8")).toContain('"src/owned.ts"');
 			expect(existsSync(join(cwd, "pkg/tested"))).toBe(true);
+			expect(existsSync(join(cwd, "pkg/repeated"))).toBe(true);
 			expect(readdirSync(join(cwd, "temp files"))).toEqual([]);
 
 			writeFileSync(join(cwd, "pkg/tests/apart.test.ts"), 'throw new Error("failed part");');
 			expect(() => workspace(cwd, "verify", "1/2")).toThrow("failed part");
+			rmSync(join(cwd, "pkg/tests/shared.test.ts"));
+			expect(() => workspace(cwd, "verify", "1/2")).toThrow("missing files: tests/shared.test.ts");
 			expect(readdirSync(join(cwd, "temp files"))).toEqual([]);
 		});
 	});
