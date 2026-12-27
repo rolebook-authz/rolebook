@@ -464,3 +464,56 @@ fn explain_future_is_send_and_condition_result_serializes() {
         assert!(serde_json::from_value::<InspectionConditionResult>(bad).is_err());
     }
 }
+
+#[tokio::test]
+async fn large_explanation_decodes_completely_and_refusal_stays_a_result() {
+    let Some(fixture) = load_fixture() else {
+        return;
+    };
+    let mut large = fixture["explained"]["denied"].clone();
+    let trace = large["explanation"]["decision"]["trace"]
+        .as_array_mut()
+        .unwrap();
+    let rows = trace.clone();
+    let row_bytes = serde_json::to_string(&rows).unwrap().len();
+    // Over 1 MiB, within the default 4 MiB limit.
+    for _ in 0..(1024 * 1024) / row_bytes + 1 {
+        trace.extend(rows.iter().cloned());
+    }
+    let body = serde_json::to_string(&large).unwrap();
+    assert!(body.len() > 1024 * 1024);
+    // One malformed row at the very end refuses the whole response.
+    let mut malformed = large.clone();
+    *malformed["explanation"]["decision"]["trace"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap() = json!({"outcome": 7});
+    let refusal = fixture["fixedBodies"]["NOT_FOUND_OR_DENIED"]["text"]
+        .as_str()
+        .unwrap();
+    let (url, _, task) = server(vec![
+        (200, body, Duration::ZERO),
+        (200, malformed.to_string(), Duration::ZERO),
+        (404, refusal.into(), Duration::ZERO),
+    ])
+    .await;
+    let client = Client::builder(url).build().unwrap();
+    let explained = client
+        .explain(&project(), "read", None, None)
+        .await
+        .unwrap();
+    assert!(explained.is_ok());
+    assert!(serde_json::to_value(&explained).unwrap() == large);
+    assert!(matches!(
+        client.explain(&project(), "read", None, None).await,
+        Err(Error::Protocol(_))
+    ));
+    assert!(matches!(
+        client.explain(&project(), "read", None, None).await,
+        Ok(ExplainResult::Refused(
+            InspectionFailureCode::NotFoundOrDenied
+        ))
+    ));
+    task.await.unwrap();
+}
