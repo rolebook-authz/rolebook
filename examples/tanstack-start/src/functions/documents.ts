@@ -6,7 +6,8 @@ import type { DocumentAnswer, PeopleAnswer } from "../shared/answers.ts";
 import { DOCUMENT_ACTIONS, DOCUMENT_TYPE, isDocumentId } from "../shared/document.ts";
 import { admission } from "./admission.ts";
 
-export const getDocument = createServerFn({ method: "GET" })
+// Both reads carry actor and organization IDs. POST keeps them out of URL logs.
+export const getDocument = createServerFn({ method: "POST" })
 	.middleware([admission])
 	.handler(async ({ context, data }): Promise<DocumentAnswer> => {
 		serverOnly("server-only:get-document");
@@ -16,7 +17,7 @@ export const getDocument = createServerFn({ method: "GET" })
 	});
 
 /** The organization's people, for whoever may share this document. */
-export const getPeople = createServerFn({ method: "GET" })
+export const getPeople = createServerFn({ method: "POST" })
 	.middleware([admission])
 	.handler(async ({ context, data }): Promise<PeopleAnswer> => {
 		serverOnly("server-only:get-people");

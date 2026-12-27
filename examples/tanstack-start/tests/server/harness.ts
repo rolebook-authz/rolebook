@@ -125,7 +125,7 @@ export class Browser {
 	async call(name: ServerFunction, options: CallOptions = {}) {
 		const { createClientRpc } = await clientRpc();
 		const rpc = createClientRpc(serverFunctionId(name));
-		const method = name === "selectOrganization" || name === "signOut" ? "POST" : "GET";
+		const method = name === "getViewer" ? "GET" : "POST";
 		let response: Response | undefined;
 		const request = {
 			...options,

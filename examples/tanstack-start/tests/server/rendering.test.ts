@@ -46,6 +46,7 @@ describe("server rendering", () => {
 		const read = async (path: string) => {
 			const response = await bob.fetch(path);
 			assert.equal(response.status, 404);
+			assert.equal(response.headers.get("cache-control"), "no-store");
 			const html = await response.text();
 			assert.doesNotMatch(html, /Acme launch plan|Lisbon/);
 			return /<main[\s\S]*<\/main>/.exec(html)?.[0];

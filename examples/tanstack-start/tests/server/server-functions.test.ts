@@ -30,6 +30,20 @@ describe("direct calls", () => {
 		assert.equal(other.result.document.title, "Globex launch plan");
 	});
 
+	it("keeps the expected actor and organization out of both read URLs", async () => {
+		const browser = alice.copy((url, init) => {
+			assert.equal(init.method, "POST");
+			assert.equal(url.search, "");
+			return fetch(url, init);
+		});
+		const data = app.view("alice", "acme");
+		for (const name of ["getDocument", "getPeople"] as const) {
+			const { result, response } = await browser.call(name, { data });
+			assert.equal(result.status, "ok");
+			assert.equal(response.headers.get("cache-control"), "no-store");
+		}
+	});
+
 	it("answers a member without a role as if the document did not exist", async () => {
 		const ids = [SEEDED_DOCUMENT_ID, "no-such-plan", "", 7, null, "a".repeat(129), "Launch_Plan"];
 		for (const id of ids) {
@@ -119,6 +133,8 @@ describe("direct calls", () => {
 		const { people, organizations } = app.seeded;
 		for (const name of ["getDocument", "getPeople"] as const) {
 			for (const data of [
+				undefined,
+				null,
 				{ id, expected: { ...expected, tenant: organizations.globex } },
 				{ id, expected: { ...expected, actor: people.bob } },
 				{ id, expected: { ...expected, tenant: [expected.tenant] } },
@@ -128,6 +144,7 @@ describe("direct calls", () => {
 			]) {
 				const { result, response } = await alice.call(name, { data });
 				assert.deepEqual(result, stale, JSON.stringify(data));
+				assert.equal(response.headers.get("cache-control"), "no-store");
 				assert.doesNotMatch(await response.text(), /Lisbon|solar kiln|Bob|Oscar/);
 			}
 			// Expecting Alice's scope makes nobody Alice.

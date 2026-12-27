@@ -120,6 +120,7 @@ in the function. A function middleware (`type: "function"`) keeps it in one plac
 
 ```ts title="src/functions/documents.ts" group=start
 import { createServerFn } from "@tanstack/react-start";
+// import { createMiddleware } from "@tanstack/react-start";
 import { getRequestHeaders, setResponseHeader } from "@tanstack/react-start/server";
 // import { admit } from "../server/admission.server";
 // import { readDocument } from "../server/documents.server";
@@ -154,7 +155,7 @@ const admission = createMiddleware({ type: "function" })
     });
   });
 
-export const getDocument = createServerFn({ method: "GET" })
+export const getDocument = createServerFn({ method: "POST" })
   .middleware([admission])
   .handler(async ({ context, data }) => {
     if (!context.admission.admitted)
@@ -171,10 +172,11 @@ export const getDocument = createServerFn({ method: "GET" })
 - **`expected` can only cause a refusal.** The session still says who is calling. A session can change
   organization after a page has read its scope and before it loads its data. Without this check, the new
   organization's document would be stored as the old one's.
-- **Send `expected` as data, not as a header.** While Start renders a page, it runs the function in the same
+- **Send `expected` as function data.** While Start renders a page, it runs the function in the same
   process with the page's own request, and drops headers that you pass to the call.
-- **Check what your access logs record.** For browser calls, Start puts `GET` inputs in the URL.
-  If the actor, organization or document ID is sensitive, use `POST` and keep request bodies out of logs.
+- **Keep scope IDs out of URLs.** For browser calls, Start puts `GET` inputs in the URL. The example uses
+  `POST` for document and people reads so the actor and organization IDs travel in the request body.
+  Keep request bodies out of logs too.
 - **Return a refusal as data.** A loader can then turn it into a redirect or a 404 page while the server
   renders. Keep the thrown `Response` of the previous section for routes that an HTTP client calls directly.
 
@@ -265,8 +267,12 @@ export const Route = createFileRoute("/api/sharing/$")({
 
 ```ts title="src/routes/_app.tsx" group=start
 import { redirect } from "@tanstack/react-router";
+// import { createFileRoute } from "@tanstack/react-router";
+// import { createServerFn } from "@tanstack/react-start";
+// import { getRequestHeaders, setResponseHeader } from "@tanstack/react-start/server";
+// import { admit } from "../server/admission.server";
 
-/** The signed-in user's name and scope, or null. */
+/** The current scope, or null if the caller has none. */
 export const getViewer = createServerFn({ method: "GET" }).handler(async () => {
   setResponseHeader("cache-control", "no-store");
   const current = await admit(getRequestHeaders());
@@ -391,12 +397,17 @@ from the browser's copy, together with the imports that only they use:
 
 ```ts title="src/functions/projects.ts" group=start-kit
 import { createServerFn } from "@tanstack/react-start";
-import { getRequestHeaders } from "@tanstack/react-start/server";
+import { getRequestHeaders, setResponseHeader } from "@tanstack/react-start/server";
 // import { sharingFor } from "../server/auth.server";
 
-export const canReadProject = createServerFn({ method: "GET" })
-  .validator((input: { readonly id: string }) => ({ id: String(input.id) }))
+export const canReadProject = createServerFn({ method: "POST" })
+  .validator((input: unknown) => {
+    const id = typeof input === "object" && input !== null && "id" in input ? input.id : null;
+    return { id: typeof id === "string" ? id : "" };
+  })
   .handler(async ({ data }) => {
+    setResponseHeader("cache-control", "no-store");
+    if (!data.id) return false;
     const scope = await sharingFor(getRequestHeaders());
     return scope.can({ type: "project", id: data.id }, "read");
   });
@@ -481,6 +492,7 @@ the document. Let the loader fill the Query cache, return nothing, and give the 
 
 ```ts title="src/routes/_app.documents.$documentId.tsx" group=start
 import { notFound } from "@tanstack/react-router";
+// import { createFileRoute, redirect } from "@tanstack/react-router";
 // import { documentQuery, isDocumentId } from "../client/document-query";
 
 export const DocumentPageRoute = createFileRoute("/_app/documents/$documentId")({
