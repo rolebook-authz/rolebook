@@ -80,6 +80,13 @@ export interface FixtureOptions {
 	wait?: (delay: number) => Promise<void>;
 	beforeArm?: (q: InspectionQuery) => Promise<void>;
 	armDriver?: (q: InspectionQuery) => InspectionQuery;
+	/** Arms in place of the fixture, in the same transaction. */
+	armWith?: (
+		q: InspectionQuery,
+		c: ReturnType<typeof captureBinding>,
+	) => ReturnType<ReturnType<typeof planReconciliation>["arm"]>;
+	/** Called after a failed arming has rolled back, before the database is dropped. */
+	refused?: (q: InspectionQuery) => Promise<void>;
 	deploymentId?: string;
 	epoch?: string;
 	otherUser?: string;
@@ -360,7 +367,11 @@ export async function fixture(dialect: Dialect = "sqlite", options: FixtureOptio
 		);
 		const seal = await offline(async (q) => {
 			await options.beforeArm?.(q);
-			return arm.arm(options.armDriver?.(q) ?? q, pinned);
+			const driver = options.armDriver?.(q) ?? q;
+			return options.armWith?.(driver, c) ?? arm.arm(driver, pinned);
+		}).catch(async (error: unknown) => {
+			await options.refused?.(raw);
+			throw error;
 		});
 		if (db) worker = createBunSqliteQueryExecutor({ filename, maxConnections: 1 });
 		const executor = sql ?? worker;
