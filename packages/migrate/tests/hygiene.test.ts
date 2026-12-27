@@ -1,13 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 
 const ROOT = join(import.meta.dir, "..");
 const SRC = join(ROOT, "src");
 
 function sources(directory = SRC): [string, string][] {
-	return readdirSync(directory)
+	return readdirSync(directory, { recursive: true, encoding: "utf8" })
 		.filter((file) => file.endsWith(".ts"))
+		.sort()
 		.map((file) => [file, readFileSync(join(directory, file), "utf8")]);
 }
 
@@ -36,6 +37,12 @@ describe("A12: package hygiene", () => {
 		}
 	});
 
+	test("the checks below cover nested source files", () => {
+		const files = sources().map(([file]) => file);
+		expect(files).toContain("index.ts");
+		expect(files).toContain(join("casbin", "index.ts"));
+	});
+
 	test("src never evaluates dynamic code", () => {
 		for (const [, text] of sources()) {
 			expect(text).not.toMatch(/new Function|\beval\s*\(/);
@@ -47,10 +54,17 @@ describe("A12: package hygiene", () => {
 			const specifiers = [...text.matchAll(/(?:from|import)\s*\(?\s*["']([^"'\r\n]+)["']/g)].map(
 				(match) => match[1],
 			);
-			for (const specifier of specifiers)
+			for (const specifier of specifiers) {
+				if (/^\.\.?\//.test(specifier ?? "")) {
+					// A relative import stays inside src.
+					const target = relative(SRC, join(SRC, dirname(file), specifier as string));
+					expect({ file, outside: target.startsWith("..") }).toEqual({ file, outside: false });
+					continue;
+				}
 				expect([`${file}: @rolebook/core`, `${file}: node:crypto`]).toContain(
-					specifier?.startsWith("./") ? `${file}: @rolebook/core` : `${file}: ${specifier}`,
+					`${file}: ${specifier}`,
 				);
+			}
 			expect(text).not.toMatch(/\brequire\s*\(/);
 		}
 	});

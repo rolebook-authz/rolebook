@@ -20,7 +20,8 @@ npx --no rolebook --help
 It needs Node 24 or later, or Bun. `@rolebook/core` and `@rolebook/sharing` are its peers.
 `@rolebook/sharing-postgres` or `@rolebook/sharing-sqlite` is needed only by `schema`,
 `migrate plan` and `doctor --db` for the selected dialect, `@rolebook/guardrails` only by a
-`what-if` guardrail simulation, and `@rolebook/migrate` only by a `what-if` shadow comparison.
+`what-if` guardrail simulation, and `@rolebook/migrate` only by a `what-if` shadow comparison and by
+`migrate casbin`, which needs 1.1.0 or later.
 
 Starting with `@rolebook/cli` 1.2.0, `schema`, `migrate plan` and `doctor --db` work with
 either `@rolebook/sharing-sqlite` 1.x or 2.x. New SQLite projects use 2.x. An existing Better
@@ -37,6 +38,7 @@ Auth project can keep a compatible 1.2.x worker setup.
 | `rolebook what-if` | Reports what a policy change would do before you ship it. |
 | `rolebook schema` | Prints Drizzle or Prisma coexistence configuration and fresh-schema SQL. |
 | `rolebook migrate plan` | Prints the sharing storage migrations as SQL. |
+| `rolebook migrate casbin` | Checks a Casbin model and policy before you plan a migration. |
 | `rolebook sharing add` | Scaffolds a shareable resource and its adapter contract test. |
 | `rolebook mcp` | Runs the [MCP server](/docs/agents/mcp) for your agent. |
 
@@ -680,6 +682,45 @@ The exit status is `0` when no section found impact and `1` when one did: a chec
 differently, a changed decision, an unevaluable pair or a custom role losing availability in the
 impact preview, a guardrail match, a shadow mismatch (a false allow, a false deny or a Rolebook error), or
 a cutover assessment that is not ready. It is `2` when the command could not run.
+
+## Check a Casbin model
+
+```sh
+npx --no rolebook migrate casbin --model model.conf --policy policy.csv
+```
+
+`migrate casbin` reports whether a Casbin model and its policy CSV have the domain role shape that the
+[Casbin guide](/docs/migrating-from-casbin) translates, and lists the parts that need your review. It
+reads both files as text and runs nothing in them. It writes no file and plans no import, and its report
+never authorizes a cutover. It needs `@rolebook/migrate` 1.1.0 or later in your project. Without it, the
+command stops with exit `2` before it reads a file.
+
+```text
+Status: review_required
+Profile: rbac
+Model digest: sha256:…
+Policy digest: sha256:…
+Rows: 6 (3 policy, 3 role links)
+Effects: 3 allow, 0 deny
+Distinct: 2 users, 3 roles, 0 domains, 2 objects, 2 actions
+Longest role chain: 1
+Findings: 1
+  review_required NON_DOMAIN_RBAC (model line 2): The model has roles without domains. Choose the parent resource of each role by hand.
+This report never authorizes a cutover. A recognized model still needs a reviewed policy and assignments, and a shadow comparison, before you switch enforcement.
+```
+
+The output never contains a subject, role, domain, object or other text from the files. `--json` prints
+the [`CasbinReport`](/docs/migrate#casbinreport). The [migration page](/docs/migrate#check-casbin-files)
+lists the profile, the limits and every finding code.
+
+`--model` and `--policy` each name one regular file. A symbolic link, a directory or a pipe is an error.
+The command reads at most one byte past the limits of 64 KiB for the model and 1 MiB for the policy.
+
+| Exit status | When |
+| --- | --- |
+| `0` | The status is `recognized`. |
+| `1` | The status is `review_required` or `refused`. A file over its size limit is `refused`. |
+| `2` | The arguments are wrong, a file cannot be read or is not valid UTF-8, or `@rolebook/migrate` is missing or too old. |
 
 ## Not in this version
 

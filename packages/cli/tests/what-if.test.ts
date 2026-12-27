@@ -315,7 +315,7 @@ describe("what-if: arguments", () => {
 		expect(help.code).toBe(0);
 		expect(help.stdout).toContain("Usage: rolebook what-if");
 		expect(help.stdout).toContain("Exit status: 0 no impact, 1 impact found");
-		expect((await run(["--help"])).stdout).toContain("what-if       Report what a policy change");
+		expect((await run(["--help"])).stdout).toContain("what-if         Report what a policy change");
 	});
 
 	test("usage errors exit 2", async () => {
