@@ -581,6 +581,74 @@ LIMIT ${MAX_CUSTOM_ROLE_RECORDS_PER_TENANT + 1}`,
 		} satisfies TenantCustomRoles;
 	};
 
+	const countRoleStates = async (
+		tx: CapturedTransaction,
+		tenantId: string,
+	): Promise<StoredRoleStates> => {
+		const counts = first(
+			await tx.query<SqlRow>(
+				`SELECT count(*) FILTER (WHERE deleted_at IS NULL)::text AS live, count(*)::text AS total
+FROM ${tx.n.tenantRole} WHERE tenant_id = $1`,
+				[tenantId],
+			),
+		);
+		const live = Number(asString(counts?.live) ?? "NaN");
+		const total = Number(asString(counts?.total) ?? "NaN");
+		if (!Number.isInteger(live) || !Number.isInteger(total)) {
+			throw new PolicyStoreRowError(tables.tenantRole, "count");
+		}
+		return {
+			live,
+			total,
+			async stateOf(resourceType, name) {
+				const row = first(
+					await tx.query<SqlRow>(
+						`SELECT deleted_at FROM ${tx.n.tenantRole}
+WHERE tenant_id = $1 AND resource_type = $2 AND name = $3`,
+						[tenantId, resourceType, name],
+					),
+				);
+				return row && roleState(row);
+			},
+		};
+	};
+
+	/**
+	 * The tenant's role counts and each role's state, for the checks of `writeTenantRoleSet`. One
+	 * query reads every row of a tenant within the record limit.
+	 */
+	const readRoleStates = async (
+		tx: CapturedTransaction,
+		tenantId: string,
+	): Promise<StoredRoleStates> => {
+		const { rows } = await tx.query<SqlRow>(
+			`SELECT resource_type, name, deleted_at FROM ${tx.n.tenantRole}
+WHERE tenant_id = $1 LIMIT ${MAX_CUSTOM_ROLE_RECORDS_PER_TENANT + 1}`,
+			[tenantId],
+		);
+		// Only rows written outside this store exceed the limit. The page then holds an arbitrary part
+		// of them, so count them all and look each role up by its key.
+		if (rows.length > MAX_CUSTOM_ROLE_RECORDS_PER_TENANT) return countRoleStates(tx, tenantId);
+		const states = new Map<string, Map<string, StoredRoleState>>();
+		let live = 0;
+		for (const row of rows) {
+			const resourceType = asString(row.resource_type);
+			const name = asString(row.name);
+			if (!resourceType || !name) throw new PolicyStoreRowError(tables.tenantRole, "name");
+			const names = states.get(resourceType) ?? new Map<string, StoredRoleState>();
+			if (names.has(name)) throw new PolicyStoreRowError(tables.tenantRole, "duplicate role");
+			const state = roleState(row);
+			if (state === "live") live += 1;
+			names.set(name, state);
+			states.set(resourceType, names);
+		}
+		return {
+			live,
+			total: rows.length,
+			stateOf: async (resourceType, name) => states.get(resourceType)?.get(name),
+		};
+	};
+
 	const store: PolicyStore = {
 		readActivePointer: () => run(async (tx) => lockPointer(tx, "SHARE")),
 
@@ -892,39 +960,19 @@ WHERE tenant_id = $1 AND resource_type = $2 AND name = $3 AND deleted_at IS NULL
 				if (!sameCounter(current, input.expectedRevision)) return { status: "conflict" as const };
 				if ((parseCounter(current) ?? 0n) >= MAX_POLICY_COUNTER)
 					return { status: "exhausted" as const };
-				const counts = first(
-					await tx.query<SqlRow>(
-						`SELECT count(*) FILTER (WHERE deleted_at IS NULL)::text AS live, count(*)::text AS total
-FROM ${tx.n.tenantRole} WHERE tenant_id = $1`,
-						[input.tenantId],
-					),
-				);
-				let live = Number(asString(counts?.live) ?? "NaN");
-				let total = Number(asString(counts?.total) ?? "NaN");
-				if (!Number.isInteger(live) || !Number.isInteger(total)) {
-					throw new PolicyStoreRowError(tables.tenantRole, "count");
-				}
-				const rowOf = async (resourceType: string, name: string) =>
-					first(
-						await tx.query<SqlRow>(
-							`SELECT deleted_at FROM ${tx.n.tenantRole}
-WHERE tenant_id = $1 AND resource_type = $2 AND name = $3`,
-							[input.tenantId, resourceType, name],
-						),
-					);
-				const tombstoned = (row: SqlRow | undefined) =>
-					row !== undefined && row.deleted_at !== null && row.deleted_at !== undefined;
+				const stored = await readRoleStates(tx, input.tenantId);
+				let { live, total } = stored;
 				for (const role of input.define) {
-					const existing = await rowOf(role.resourceType, role.name);
-					if (tombstoned(existing)) return { status: "retired" as const };
-					if (!existing) {
+					const state = await stored.stateOf(role.resourceType, role.name);
+					if (state === "tombstoned") return { status: "retired" as const };
+					if (state === undefined) {
 						live += 1;
 						total += 1;
 					}
 				}
 				for (const role of input.remove) {
-					const existing = await rowOf(role.resourceType, role.name);
-					if (!existing || tombstoned(existing)) return { status: "not_found" as const };
+					const state = await stored.stateOf(role.resourceType, role.name);
+					if (state !== "live") return { status: "not_found" as const };
 					live -= 1;
 				}
 				if (live > MAX_CUSTOM_ROLES_PER_TENANT || total > MAX_CUSTOM_ROLE_RECORDS_PER_TENANT) {
@@ -1324,6 +1372,19 @@ function storedActivation(row: SqlRow, table: string): PolicyActivation {
 		activatedAt: instant(row.activated_at, table, "activated_at"),
 		activatedBy: ref(row, "activated_by_type", "activated_by_id", table),
 	};
+}
+
+type StoredRoleState = "live" | "tombstoned";
+
+interface StoredRoleStates {
+	readonly live: number;
+	readonly total: number;
+	/** `undefined` when the tenant has no row for the role. */
+	stateOf(resourceType: string, name: string): Promise<StoredRoleState | undefined>;
+}
+
+function roleState(row: SqlRow): StoredRoleState {
+	return row.deleted_at === null || row.deleted_at === undefined ? "live" : "tombstoned";
 }
 
 function storedRole(row: SqlRow, table: string): StoredCustomRole | UndecodableCustomRole {
