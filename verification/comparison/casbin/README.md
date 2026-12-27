@@ -150,8 +150,8 @@ harness cannot detect an old build.
 node measure.mjs --session s1
 node cold.mjs --session s1
 
-# Once, after both. Only when one of s1 and s2 is not accepted or is too noisy, and the other one is
-# accepted and shows the lead.
+# Once, after both regular sessions, when one or both do not count for a pair.
+# A lead still needs one regular session that counts and agrees.
 node measure.mjs --session confirm
 node cold.mjs --session confirm
 
@@ -241,7 +241,8 @@ While a session is recorded, the file `.recording.lock` reserves the whole direc
 is refused at once, also one of another runtime or kind. The lock is removed when the command ends, also after an
 error. A command that is killed or stopped with Ctrl-C leaves it behind. Then use a new directory, or delete the
 lock when no command is running. The report ignores the lock. Sessions in two directories do not block each
-other, so run one command at a time.
+other, so run one command at a time. Use a local filesystem for `--out`, because the exclusive `wx` flag of
+Node.js that creates the lock might not be enforced on network filesystems.
 
 A file also makes its runtime inconclusive when it is copied, incomplete, malformed, recorded with other pins,
 or recorded on another build or host than the other session, or when only one of the two had runtime flags. For
