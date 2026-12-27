@@ -11,7 +11,7 @@ import {
 	type TrustedResource,
 	trustedResource,
 } from "../src";
-import { createFactReader, evaluateCondition } from "../src/internal/conditions";
+import { captureCondition, createFactReader } from "../src/internal/conditions";
 import {
 	type CompiledRule,
 	closureIndex,
@@ -42,11 +42,15 @@ type Policy = RolebookPolicy<string, string>;
 const define = definePolicy as unknown as (policy: Policy) => Policy;
 type Request = { permission: string; resource: TrustedResource; field?: string };
 
-const assign = (role: string, holder: ResourceRef = subject): RoleAssignment => ({
-	subject: { type: holder.type, id: holder.id },
-	role,
-	scope: { resource: workspace, appliesTo: "descendants" },
-});
+type Scope = RoleAssignment["scope"];
+const across = (resource: ResourceRef): Scope => ({ resource, appliesTo: "descendants" });
+const only = (resource: ResourceRef): Scope => ({ resource, appliesTo: "self" });
+
+const assign = (
+	role: string,
+	holder: ResourceRef = subject,
+	scope: Scope = across(workspace),
+): RoleAssignment => ({ subject: { type: holder.type, id: holder.id }, role, scope });
 
 const report = trustedResource(document, [folder("folder-1"), workspace], {
 	tags: ["b", "a"],
@@ -57,17 +61,22 @@ const report = trustedResource(document, [folder("folder-1"), workspace], {
 const same = (left: ResourceRef, right: ResourceRef) =>
 	left.type === right.type && left.id === right.id;
 
-/** Every rule of every held role, direct assignments first, each kept at its first sight. */
-function fullWalk(policy: Policy, input: BindInput) {
+/** Every rule of every applicable role, direct assignments first, each kept at its first sight. */
+function fullWalk(policy: Policy, input: BindInput, resource: TrustedResource) {
 	const { roles } = compilePolicy(policy);
 	const found = new Map<string, { rule: CompiledRule; via?: ResourceRef }>();
 	const visit = (role: string, via?: ResourceRef) => {
 		for (const rule of roles.get(role) ?? [])
 			if (!found.has(rule.id)) found.set(rule.id, via ? { rule, via } : { rule });
 	};
-	for (const { subject: holder, role } of input.assignments)
-		if (same(holder, input.subject)) visit(role);
-	for (const { subject: holder, role } of input.assignments) {
+	const applicable = input.assignments.filter(
+		({ scope }) =>
+			same(scope.resource, resource.ref) ||
+			(scope.appliesTo === "descendants" &&
+				resource.ancestors.some((ancestor) => same(ancestor, scope.resource))),
+	);
+	for (const { subject: holder, role } of applicable) if (same(holder, input.subject)) visit(role);
+	for (const { subject: holder, role } of applicable) {
 		const via = input.principals?.find((principal) => same(holder, principal));
 		if (via) visit(role, via);
 	}
@@ -81,24 +90,47 @@ function fullWalk(policy: Policy, input: BindInput) {
  */
 function reference(policy: Policy, input: BindInput, { permission, resource, field }: Request) {
 	const [type, action] = permission.split(":");
-	const matches = (rule: CompiledRule) => {
+	const mismatch = (rule: CompiledRule) => {
 		const [ruleType, ruleAction] = rule.permission.split(":");
-		if (ruleType !== type || (ruleAction !== "*" && ruleAction !== action)) return false;
-		if (
-			rule.fields &&
+		if (ruleType !== type || (ruleAction !== "*" && ruleAction !== action))
+			return "PERMISSION_MISMATCH";
+		return rule.fields &&
 			!(field === undefined ? rule.effect === "deny" : rule.fields.includes(field))
-		)
-			return false;
-		if (!rule.where) return true;
-		const result = evaluateCondition(rule.where, createFactReader(input, resource));
-		return result === true || (result === "unknown" && rule.effect === "deny");
+			? "FIELD_MISMATCH"
+			: undefined;
 	};
-	const rules = fullWalk(policy, input);
+	/** Whether a rule matches, and its condition detail, from facts and a budget it shares with none. */
+	const judge = (rule: CompiledRule) => {
+		const ruleId = rule.id;
+		const reasonCode = mismatch(rule);
+		if (reasonCode) {
+			const condition = rule.where ? { status: "not_evaluated", reasonCode } : { status: "absent" };
+			return { matches: false, details: { ruleId, reasonCode, condition } };
+		}
+		if (!rule.where)
+			return {
+				matches: true,
+				details: { ruleId, reasonCode: "MATCHED", condition: { status: "absent" } },
+			};
+		const facts = createFactReader(input, resource);
+		const captured = captureCondition(rule.where, facts, undefined, { remaining: 1_024 });
+		const { result, node: tree, truncated } = captured;
+		const unknown = rule.effect === "deny" ? "CONDITION_UNKNOWN_DENY" : "CONDITION_UNKNOWN_ALLOW";
+		return {
+			matches: result === true || (result === "unknown" && rule.effect === "deny"),
+			details: {
+				ruleId,
+				reasonCode: result === "unknown" ? unknown : result ? "MATCHED" : "CONDITION_FALSE",
+				condition: { status: "evaluated", result, tree, truncated },
+			},
+		};
+	};
+	const rules = fullWalk(policy, input, resource);
 	const ordered = [
 		...rules.filter(({ rule }) => rule.effect === "deny"),
 		...rules.filter(({ rule }) => rule.effect === "allow"),
 	];
-	const winner = ordered.findIndex(({ rule }) => matches(rule));
+	const winner = ordered.findIndex(({ rule }) => judge(rule).matches);
 	const evaluated = winner === -1 ? ordered : ordered.slice(0, winner + 1);
 	const describeRule = ({ rule, via }: (typeof ordered)[number]) => ({
 		effect: rule.effect,
@@ -119,15 +151,26 @@ function reference(policy: Policy, input: BindInput, { permission, resource, fie
 		...(policy.version ? { policyVersion: policy.version } : {}),
 		...(matched ? { matched: describeRule(matched) } : {}),
 	} as AuthorizationDecision;
+	const kept = evaluated.slice(0, MAX_TRACE);
+	const trace = kept.map((entry) => ({
+		outcome: entry === matched ? ("matched" as const) : ("not_matched" as const),
+		reason:
+			entry === matched ? "Rule matched all constraints." : "Rule did not match all constraints.",
+		...describeRule(entry),
+	}));
+	const traceTruncated = evaluated.length > MAX_TRACE;
 	return {
 		decision,
-		trace: evaluated.slice(0, MAX_TRACE).map((entry) => ({
-			outcome: entry === matched ? ("matched" as const) : ("not_matched" as const),
-			reason:
-				entry === matched ? "Rule matched all constraints." : "Rule did not match all constraints.",
-			...describeRule(entry),
-		})),
-		traceTruncated: evaluated.length > MAX_TRACE,
+		explanation: { ...decision, trace, traceTruncated },
+		detailed: {
+			...decision,
+			trace: trace.map((entry, index) => ({
+				...entry,
+				details: judge((kept[index] as (typeof kept)[number]).rule).details,
+			})),
+			traceTruncated,
+			conditionTraceTruncated: false,
+		},
 	};
 }
 
@@ -146,18 +189,10 @@ function expectParity(policy: Policy, input: BindInput, request: Request): Autho
 		expect(authorizer.check({ ...input, ...request })).toStrictEqual(expected.decision);
 		if (expected.decision.allowed) expect(bound.enforce(request)).toStrictEqual(expected.decision);
 		else expect(() => bound.enforce(request)).toThrow(expected.decision.reason);
-		expect(bound.explain(request)).toStrictEqual({
-			...expected.decision,
-			trace: expected.trace,
-			traceTruncated: expected.traceTruncated,
-		});
-		const { trace, traceTruncated, conditionTraceTruncated, ...decision } = bound.explain(request, {
-			detail: "conditions",
-		});
-		expect(decision).toStrictEqual(expected.decision);
-		expect(trace.map(({ details: _, ...entry }) => entry)).toStrictEqual(expected.trace);
-		expect(traceTruncated).toBe(expected.traceTruncated);
-		expect(conditionTraceTruncated).toBe(false);
+		const explanation: unknown = bound.explain(request);
+		expect(explanation).toStrictEqual(expected.explanation);
+		const detailed: unknown = bound.explain(request, { detail: "conditions" });
+		expect(detailed).toStrictEqual(expected.detailed);
 	}
 	return expected.decision;
 }
@@ -243,6 +278,101 @@ describe("rule position index", () => {
 						winner % 3 === 0 ? "document:*" : "document:read",
 					);
 				}
+	});
+
+	test("an exhausted list is never read through numeric properties of Array.prototype", () => {
+		const slots = [0, 1, 2, 3];
+		/** Run with every slot past the end of a short array inheriting `value`. */
+		const inheriting = <T>(value: number, run: () => T): T => {
+			const before = slots.map((slot) => Object.getOwnPropertyDescriptor(Array.prototype, slot));
+			expect(before.every((descriptor) => descriptor === undefined)).toBe(true);
+			try {
+				for (const slot of slots)
+					Object.defineProperty(Array.prototype, slot, {
+						value,
+						configurable: true,
+						writable: true,
+					});
+				return run();
+			} finally {
+				for (const slot of slots) Reflect.deleteProperty(Array.prototype, slot);
+			}
+		};
+		const request = { permission: "document:read", resource: report };
+		const allow: Rule = { effect: "allow", permission: "document:read" };
+		// The first rule decides only when nothing later denies, so taking it early would grant.
+		for (const [first, last] of [
+			["document:read", "document:*"],
+			["document:*", "document:read"],
+		] as const)
+			for (const effect of ["deny", "allow"] as const)
+				for (const exhausted of [0, 1, 2]) {
+					const policy = member([
+						effect === "deny" ? allow : { ...allow, where: never },
+						...Array.from({ length: exhausted }, () => ({
+							effect,
+							permission: first,
+							where: never,
+						})),
+						...filler(CUTOFF),
+						{ effect, permission: last },
+					]);
+					const closure = compilePolicy(policy).roles.get("member") ?? [];
+					const byAction = closureIndex(closure)?.[effect].get("document");
+					expect(byAction?.get(last.slice("document:".length))).toContain(closure.length - 1);
+					const bound = createAuthorizer(policy).bind(held);
+					const expected = reference(policy, held, request);
+					expect(expected.decision.matched).toEqual({ effect, role: "member", permission: last });
+					for (const value of [-1, 0, 1, closure.length]) {
+						const [checked, explained] = inheriting(value, () => [
+							bound.check(request),
+							bound.explain(request),
+						]);
+						const explanation: unknown = explained;
+						expect(checked).toStrictEqual(expected.decision);
+						expect(explanation).toStrictEqual(expected.explanation);
+					}
+				}
+		expect(slots.some((slot) => slot in Array.prototype)).toBe(false);
+	});
+
+	test("an assignment whose scope does not cover the resource adds no rule or attribution", () => {
+		const elsewhere = { type: "workspace", id: "workspace-2" };
+		for (const count of [1, CUTOFF + 1]) {
+			const policy = define({
+				resources,
+				roles: {
+					reader: {
+						scope: "workspace",
+						rules: [...filler(count - 1), { effect: "allow", permission: "document:read" }],
+					},
+					blocker: {
+						scope: "workspace",
+						rules: [...filler(count - 1), { effect: "deny", permission: "document:*" }],
+					},
+					local: { scope: "folder", rules: [{ effect: "deny", permission: "document:read" }] },
+				},
+			});
+			const decide = (...assignments: RoleAssignment[]) =>
+				expectParity(
+					policy,
+					{ subject, principals: [team], assignments },
+					{ permission: "document:read", resource: report },
+				);
+			for (const scope of [across(elsewhere), only(elsewhere), only(workspace)]) {
+				expect(decide(assign("reader", subject, scope)).code).toBe("NOT_GRANTED");
+				expect(decide(assign("blocker", subject, scope), assign("reader")).code).toBe("ALLOWED");
+				// The skipped direct assignment does not hide the group's applicable one.
+				expect(
+					decide(assign("reader", subject, scope), assign("reader", team)).matched?.via,
+				).toEqual(team);
+			}
+			for (const scope of [across(folder("folder-2")), only(folder("folder-1"))])
+				expect(decide(assign("local", subject, scope), assign("reader")).code).toBe("ALLOWED");
+			expect(
+				decide(assign("local", subject, across(folder("folder-1"))), assign("reader")).code,
+			).toBe("EXPLICIT_DENY");
+		}
 	});
 
 	test("shared inherited rules keep the first applicable attribution through a diamond", () => {
@@ -376,14 +506,29 @@ describe("rule position index", () => {
 					left: { scope: "workspace", inherits: ["base"], rules: rules(next(4)) },
 					right: { scope: "workspace", inherits: ["base"], rules: rules(next(40)) },
 					both: { scope: "workspace", inherits: ["right", "left"], rules: rules(next(3)) },
+					local: { scope: "folder", rules: rules(next(4)) },
 				},
 			});
+			const assignment = () => {
+				const holder = pick([subject, team, guild]);
+				if (next(5) === 0)
+					return assign(
+						"local",
+						holder,
+						pick([across, only])(folder(pick(["folder-1", "folder-2"]))),
+					);
+				const scopes = [
+					across(workspace),
+					across(workspace),
+					only(workspace),
+					across({ type: "workspace", id: "workspace-2" }),
+				];
+				return assign(pick(["base", "left", "right", "both"]), holder, pick(scopes));
+			};
 			const input = {
 				subject,
 				principals: [team, guild],
-				assignments: Array.from({ length: 1 + next(4) }, () =>
-					assign(pick(["base", "left", "right", "both"]), pick([subject, team, guild])),
-				),
+				assignments: Array.from({ length: 1 + next(5) }, assignment),
 				context: { enabled: next(2) === 0 },
 			};
 			for (const permission of ["document:read", "document:update", "document:delete"])
@@ -451,6 +596,11 @@ describe("condition evaluation state", () => {
 	});
 
 	test("every condition of one check shares one cache", () => {
+		const tagged = (effect: Rule["effect"], value: readonly string[]): Rule => ({
+			effect,
+			permission: "document:read",
+			where: { fact: "subject.tags", operator: "containsAll", value },
+		});
 		for (const padding of [0, 200]) {
 			const { check, enforce, explain, detailed } = operations([
 				...filler(padding),
@@ -464,6 +614,30 @@ describe("condition evaluation state", () => {
 				expect(weakMapsCreated(() => results.push(run()))).toBe(3);
 				expect(results).toMatchObject([{ allowed: true, code: "ALLOWED" }]);
 			}
+
+			const bound = createAuthorizer(
+				define({
+					resources,
+					roles: {
+						first: {
+							scope: "workspace",
+							rules: [...filler(padding), tagged("deny", ["a", "x"]), tagged("allow", ["a", "z"])],
+						},
+						second: {
+							scope: "workspace",
+							rules: [...filler(padding), tagged("allow", ["b", "z"]), tagged("allow", ["a", "b"])],
+						},
+					},
+				}),
+			).bind({ subject, assignments: [assign("first"), assign("second")] });
+			const scopes: unknown[] = [];
+			// The scope pre-filter shares one cache the same way, across the rules of every held role.
+			expect(
+				weakMapsCreated(() =>
+					scopes.push(bound.allowedScopes({ permission: "document:read", scopeType: "workspace" })),
+				),
+			).toBe(3);
+			expect(scopes).toMatchObject([{ kind: "scoped", scopeIds: [workspace.id] }]);
 		}
 	});
 });

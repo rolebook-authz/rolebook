@@ -943,12 +943,15 @@ class RuleSearch {
 		let nextExact = 0;
 		let nextWildcard = 0;
 		while (nextExact < exact.length || nextWildcard < wildcard.length) {
-			// Both lists ascend and share no position, because a rule has one action.
-			const position =
-				(exact[nextExact] ?? Infinity) < (wildcard[nextWildcard] ?? Infinity)
-					? exact[nextExact++]
-					: wildcard[nextWildcard++];
-			const rule = rules[position as number] as CompiledRule;
+			// Both lists ascend and share no position, because a rule has one action. An exhausted list
+			// is never read, since a read past its end would answer from `Array.prototype`.
+			const exactPosition = nextExact < exact.length ? (exact[nextExact] as number) : Infinity;
+			const wildcardPosition =
+				nextWildcard < wildcard.length ? (wildcard[nextWildcard] as number) : Infinity;
+			const takeExact = exactPosition < wildcardPosition;
+			if (takeExact) nextExact++;
+			else nextWildcard++;
+			const rule = rules[takeExact ? exactPosition : wildcardPosition] as CompiledRule;
 			if (this.matches(rule)) return rule;
 		}
 		return undefined;
@@ -1119,10 +1122,12 @@ export interface CapturedPointRequest {
 }
 
 /**
- * The one decision path behind `check`, `enforce`, `explain`, and `evaluateOneShotPoint`: the
- * binding, then the request, permission, and resource, then the assignments, then the rules.
- * `collector` only observes. `beforeRules`, when supplied, runs right before the rules and
- * returning `false` stops evaluation with `undefined`.
+ * The path `check`, `enforce`, `explain`, and `evaluateOneShotPoint` share: the binding, then the
+ * request, permission, and resource, then the assignments, then the rules. Only the search for the
+ * deciding rule differs: with a `collector`, which only `explain` passes, `findTracedRule` walks
+ * every rule and records those it evaluates; without one, `findDecidingRule` finds the same rule and
+ * records nothing. `beforeRules`, when supplied, runs right before the rules and returning `false`
+ * stops evaluation with `undefined`.
  */
 function evaluatePreparedRequest(
 	compiled: CompiledPolicy,
