@@ -2,12 +2,13 @@ import type { AuthorizationRequest, RolebookPolicy } from "@rolebook/core";
 import { CliError } from "./io.js";
 
 /*
- * The optional peers `what-if` reads, typed here by the part of their API it calls. They are
- * imported by a constant specifier, so this package type-checks and builds without them; each is
- * loaded only when its section of the report is asked for.
+ * The optional peers `what-if` and `migrate casbin` read, typed here by the part of their API they
+ * call. They are imported by a constant specifier, so this package type-checks and builds without
+ * them; each is loaded only when its section of the report, or its command, is asked for.
  */
 const GUARDRAILS = "@rolebook/guardrails";
 const MIGRATE = "@rolebook/migrate";
+const MIGRATE_CASBIN = "@rolebook/migrate/casbin";
 
 export type GuardrailEffectName = "block" | "requireApproval" | "notify" | "exception";
 
@@ -73,6 +74,50 @@ export interface MigratePeer {
 	}): { readonly ready: boolean; readonly blockers: readonly string[] };
 }
 
+export interface CasbinReportShape {
+	readonly status: string;
+	readonly profile: string;
+	readonly modelDigest: string;
+	readonly policyDigest: string;
+	readonly counts: {
+		readonly rows: number;
+		readonly policyRows: number;
+		readonly roleLinks: number;
+		readonly allowRows: number;
+		readonly denyRows: number;
+		readonly users: number;
+		readonly roles: number;
+		readonly domains: number;
+		readonly objects: number;
+		readonly actions: number;
+		readonly maxRoleDepth: number;
+	};
+	readonly findings: readonly {
+		readonly code: string;
+		readonly severity: string;
+		readonly source: string;
+		readonly line?: number;
+	}[];
+	readonly truncated: boolean;
+	readonly note: string;
+}
+
+export interface CasbinPeer {
+	analyzeCasbin(input: { readonly model: string; readonly policy: string }): CasbinReportShape;
+	readonly CASBIN_FINDING_GUIDANCE: Readonly<Record<string, string>>;
+	readonly CASBIN_LIMITS: { readonly modelBytes: number; readonly policyBytes: number };
+}
+
+/** The code and message of a loader failure. Bun reports one with a ResolveMessage, not an Error. */
+function loaderText(error: unknown): string {
+	const fields = (error ?? {}) as { code?: unknown; message?: unknown };
+	return `${String(fields.code ?? "")} ${String(fields.message ?? "")}`;
+}
+
+function isMissing(text: string, name: string): boolean {
+	return /ERR_MODULE_NOT_FOUND|Cannot find (?:package|module)/.test(text) && text.includes(name);
+}
+
 /**
  * Imports an optional peer. A missing package is MISSING_PEER, with the package to install; any
  * other failure is PEER_FAILED. Neither message repeats the loader's own text.
@@ -85,10 +130,7 @@ export async function loadPeer<T>(
 	try {
 		return (await load()) as T;
 	} catch (error) {
-		// Bun reports a failed resolution with a ResolveMessage, which is not an Error.
-		const fields = (error ?? {}) as { code?: unknown; message?: unknown };
-		const text = `${String(fields.code ?? "")} ${String(fields.message ?? "")}`;
-		if (/ERR_MODULE_NOT_FOUND|Cannot find (?:package|module)/.test(text) && text.includes(name)) {
+		if (isMissing(loaderText(error), name)) {
 			throw new CliError(
 				"MISSING_PEER",
 				`${purpose} needs the ${name} package in your project, next to @rolebook/cli`,
@@ -108,4 +150,29 @@ export function loadMigrate(
 	load: () => Promise<unknown> = () => import(MIGRATE),
 ): Promise<MigratePeer> {
 	return loadPeer<MigratePeer>(MIGRATE, "The migration shadow comparison", load);
+}
+
+/**
+ * The Casbin analyzer. A release of the peer without the `./casbin` entry is MISSING_PEER, like no
+ * peer at all: Node reports an export that does not exist, and Bun the same error as for a missing
+ * package, so one message covers both.
+ */
+export async function loadMigrateCasbin(
+	load: () => Promise<unknown> = () => import(MIGRATE_CASBIN),
+): Promise<CasbinPeer> {
+	try {
+		return (await load()) as CasbinPeer;
+	} catch (error) {
+		const text = loaderText(error);
+		if (
+			isMissing(text, MIGRATE) ||
+			(text.includes("ERR_PACKAGE_PATH_NOT_EXPORTED") && text.includes("./casbin"))
+		) {
+			throw new CliError(
+				"MISSING_PEER",
+				`The Casbin analysis needs ${MIGRATE} 1.1.0 or later in your project, next to @rolebook/cli`,
+			);
+		}
+		throw new CliError("PEER_FAILED", `The installed ${MIGRATE} package could not be loaded`);
+	}
 }

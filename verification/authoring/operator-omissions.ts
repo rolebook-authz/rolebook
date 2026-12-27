@@ -22,19 +22,25 @@
  *
  * A broken import, a missing compiler or any other failure does not count as a caught case.
  *
+ * `operator-omissions-runner.ts` holds the part that copies the sources and runs the commands, so
+ * that its unit tests need not load this entrypoint.
+ *
  * Run from anywhere after `bun ci`: `bun verification/authoring/operator-omissions.ts`
  */
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+	type Case,
+	type Host,
+	type Judge,
+	proveCases,
+	type Rewrite,
+	SOURCE,
+} from "./operator-omissions-runner";
 
 const ROOT = join(import.meta.dir, "../..");
-const SOURCE = "src/internal/authoring-introspector.ts";
-const SUITE = "tests/v4-authoring-introspector.test.ts";
-const COPIED = ["src", "typecheck", SUITE, "package.json", "tsconfig.json", "bunfig.toml"];
 const ORDER_TEST = "offers every operator in presentation order";
 const UNIQUENESS_TEST = "offers no operator twice";
-const CONCURRENCY = 4;
 const TIMEOUT_MS = 60_000;
 
 // Handwritten on purpose: the source list must match this, not define it.
@@ -53,20 +59,6 @@ const OPERATORS = [
 	"greaterThan",
 	"greaterThanOrEqual",
 ];
-
-type Run = { readonly exitCode: number; readonly output: string };
-/** Returns why the run does not prove its case, or `undefined` when it does. */
-type Judge = (run: Run) => string | undefined;
-type Case = {
-	readonly name: string;
-	/** The edited list as TypeScript expressions; without it, the copied source stays untouched. */
-	readonly entries?: readonly string[];
-	/** Replaces the end of the list's declaration, from its closing bracket on. */
-	readonly ending?: string;
-	readonly typecheck: Judge;
-	/** The introspector tests run only for a case that judges them. */
-	readonly suite?: Judge;
-};
 
 /** The first line of each compiler error; its indented detail lines are joined on. */
 function compilerErrors(output: string): string[] {
@@ -268,7 +260,7 @@ function literalEntries(initializer: string): string[] {
 }
 
 /** Splits the source around the offered list, refusing a source this script no longer describes. */
-function offeredList(source: string): (entries: readonly string[], ending?: string) => string {
+function offeredList(source: string): Rewrite {
 	const matches = [...source.matchAll(LIST)];
 	if (matches.length !== 1)
 		throw new Error(`${SOURCE}: expected one offered-operator list, found ${matches.length}`);
@@ -281,56 +273,27 @@ function offeredList(source: string): (entries: readonly string[], ending?: stri
 		);
 }
 
-async function run(cwd: string, args: readonly string[]): Promise<Run> {
-	const child = Bun.spawn([process.execPath, ...args], {
-		cwd,
-		env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
-		stdout: "pipe",
-		stderr: "pipe",
-		timeout: TIMEOUT_MS,
-	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
-	return { exitCode, output: `${stdout}\n${stderr}` };
-}
-
-const withEntries = offeredList(await readFile(join(ROOT, SOURCE), "utf8"));
-const workspace = await mkdtemp(join(tmpdir(), "rolebook-operator-omissions-"));
-
-async function prove(entry: Case, index: number): Promise<boolean> {
-	const copy = join(workspace, String(index));
-	await mkdir(copy);
-	for (const path of COPIED) await cp(join(ROOT, path), join(copy, path), { recursive: true });
-	await symlink(join(ROOT, "node_modules"), join(copy, "node_modules"), "dir");
-	if (entry.entries !== undefined)
-		await writeFile(join(copy, SOURCE), withEntries(entry.entries, entry.ending));
-	const [typecheck, suite] = await Promise.all([
-		run(copy, ["run", "typecheck"]),
-		entry.suite && run(copy, ["test", SUITE]),
-	]);
-	const problem = entry.typecheck(typecheck) ?? (suite && entry.suite?.(suite));
-	console.log(`${problem === undefined ? "ok  " : "FAIL"} ${entry.name}`);
-	if (problem !== undefined)
-		console.log(
-			`${problem}\n--- typecheck\n${typecheck.output}\n--- tests\n${suite?.output ?? "not run"}`,
-		);
-	return problem === undefined;
-}
-
-let proven = 0;
-try {
-	const queue = [...CASES.entries()];
-	await Promise.all(
-		Array.from({ length: CONCURRENCY }, async () => {
-			for (let next = queue.shift(); next !== undefined; next = queue.shift())
-				if (await prove(next[1], next[0])) proven++;
+const HOST: Host = {
+	readFile,
+	writeFile,
+	mkdtemp,
+	mkdir,
+	cp,
+	symlink,
+	rm,
+	spawn: (cwd, args) =>
+		Bun.spawn([process.execPath, ...args], {
+			cwd,
+			env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: TIMEOUT_MS,
 		}),
-	);
-} finally {
-	await rm(workspace, { recursive: true, force: true });
+	log: (message) => console.log(message),
+};
+
+if (import.meta.main) {
+	const proven = await proveCases(CASES, HOST, ROOT, offeredList);
+	console.log(`${proven} of ${CASES.length} cases proven with Bun ${Bun.version}`);
+	if (proven !== CASES.length) process.exit(1);
 }
-console.log(`${proven} of ${CASES.length} cases proven with Bun ${Bun.version}`);
-if (proven !== CASES.length) process.exit(1);

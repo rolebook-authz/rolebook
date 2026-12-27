@@ -1,8 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { build } from "../scripts/build.js";
-import { readPublicNames } from "../scripts/lib/exports.js";
+import * as exportsModule from "../scripts/lib/exports.js";
 import {
 	CANONICAL_SKILLS,
 	loadManifest,
@@ -12,15 +12,25 @@ import {
 	SKILLS_ROOT,
 } from "../scripts/lib/manifest.js";
 import { resolvedSet } from "../scripts/lib/markdown.js";
-import { assertMentions, sourceSegments, workspaceExportIndex } from "../scripts/lib/mentions.js";
+import {
+	assertMentions,
+	collectPublicNames,
+	exportIndex,
+	sourceSegments,
+	uncoveredMentions,
+	workspacePackageRoot,
+} from "../scripts/lib/mentions.js";
 
 const manifest = loadManifest(resolve(SKILLS_ROOT, "manifest.json"));
-const index = workspaceExportIndex(manifest.requirements);
+const index = exportIndex(
+	manifest.requirements,
+	collectPublicNames(manifest.requirements, workspacePackageRoot),
+);
 const known = new Set(manifest.requirements.map((requirement) => requirement.id));
 
 test("public exports include the names the skills teach", () => {
 	const names = (packageName: string) =>
-		readPublicNames(resolve(SKILLS_ROOT, PACKAGE_DIRS[packageName] ?? ""));
+		exportsModule.readPublicNames(resolve(SKILLS_ROOT, PACKAGE_DIRS[packageName] ?? ""));
 	const rolebook = names("@rolebook/core");
 	expect(rolebook.has("createAuthorizer")).toBe(true);
 	expect(rolebook.has("definePolicy")).toBe(true);
@@ -61,7 +71,7 @@ test("source mentions are covered by requires or by the block that contains them
 		files.push(resolve(SKILLS_ROOT, "shared/security-rules.md"));
 		for (const file of files) {
 			const segments = sourceSegments(readFileSync(file, "utf8"), file, known);
-			assertMentions(file, segments, skill.requires, skill.requires, manifest.requirements, index);
+			assertMentions(file, segments, skill.requires, skill.requires, index);
 		}
 	}
 });
@@ -138,7 +148,6 @@ test("release-mode output mentions stay inside the resolved set", async () => {
 					file.segments,
 					skill.requires,
 					resolvedSet(manifest, skill.requires, kept),
-					manifest.requirements,
 					index,
 				);
 			}
@@ -146,5 +155,126 @@ test("release-mode output mentions stay inside the resolved set", async () => {
 		} finally {
 			rmSync(out, { recursive: true, force: true });
 		}
+	}
+});
+
+function requirement(id: string, words: readonly string[] = []): Requirement {
+	return { id, package: `@demo/${id}`, range: ">=1.0.0 <2.0.0", label: id, words };
+}
+
+const demoRequirements = [
+	requirement("core"),
+	requirement("store", ["Store", "Big Store"]),
+	requirement("store-extra"),
+];
+const demoIndex = exportIndex(
+	demoRequirements,
+	new Map([
+		["core", new Set(["rolebook", "createThing", "sharedName", "$dollar", "short"])],
+		["store", new Set(["createThingStore", "sharedName"])],
+		["store-extra", new Set(["sharedName", "ExtraOnly"])],
+	]),
+);
+
+function uncovered(
+	text: string,
+	options: { requires?: string[]; ids?: string[]; resolved?: string[] } = {},
+) {
+	return uncoveredMentions(
+		[{ text, ids: options.ids ?? [] }],
+		options.requires ?? [],
+		options.resolved ?? [],
+		demoIndex,
+	);
+}
+
+test("an exported name is covered by any of its owners and reports all of them", () => {
+	const ids = ["core", "store", "store-extra"];
+	expect(uncovered("Use sharedName.")).toEqual([{ text: "sharedName", ids }]);
+	for (const id of ids) expect(uncovered("Use sharedName.", { requires: [id] })).toEqual([]);
+	expect(uncovered("Use sharedName.", { ids: ["store-extra"] })).toEqual([]);
+});
+
+test("diagnostics list packages, then words, then exports, longest package and word first", () => {
+	const text =
+		"ExtraOnly createThing Store and Big Store with @demo/core, @demo/store and @demo/store-extra";
+	expect(uncovered(text)).toEqual([
+		{ text: "@demo/store-extra", ids: ["store-extra"] },
+		{ text: "@demo/store", ids: ["store"] },
+		{ text: "@demo/core", ids: ["core"] },
+		{ text: "Big Store", ids: ["store"] },
+		{ text: "Store", ids: ["store"] },
+		{ text: "createThing", ids: ["core"] },
+		{ text: "ExtraOnly", ids: ["store-extra"] },
+	]);
+	expect(() => assertMentions("a.md", [{ text, ids: [] }], ["core"], [], demoIndex)).toThrow(
+		"a.md: uncovered mention: @demo/store-extra, @demo/store, Big Store, Store, ExtraOnly",
+	);
+});
+
+test("overlapping names, `$` boundaries and short names do not add mentions", () => {
+	expect(uncovered("createThingStore")).toEqual([{ text: "createThingStore", ids: ["store"] }]);
+	expect(uncovered("$dollar")).toEqual([{ text: "$dollar", ids: ["core"] }]);
+	expect(uncovered("$$dollar $dollar$ a$dollar createThing$ $createThing")).toEqual([]);
+	expect(uncovered("short @demo/storefront Stores")).toEqual([]);
+});
+
+test("`rolebook` is a mention only when it is called, in prose and in fenced code", () => {
+	expect(uncovered("rolebook, rolebook-setup and rolebook.dev")).toEqual([]);
+	const call = { text: "rolebook", ids: ["core"] };
+	expect(uncovered("Pass `rolebook()` or rolebook ({}) to plugins.")).toEqual([call, call]);
+	expect(uncovered("```ts\nplugins: [rolebook({})]\ncreateThing();\n```\n")).toEqual([
+		call,
+		{ text: "createThing", ids: ["core"] },
+	]);
+});
+
+test("resolved ids cover only the before-start section, in every segment", () => {
+	const text = "ExtraOnly\n## Before you start\nExtraOnly\n## Next\nExtraOnly\n";
+	const hit = { text: "ExtraOnly", ids: ["store-extra"] };
+	expect(uncovered(text)).toEqual([hit, hit, hit]);
+	expect(uncovered(text, { resolved: ["store-extra"] })).toEqual([hit, hit]);
+	expect(uncovered("ExtraOnly", { resolved: ["store-extra"] })).toEqual([hit]);
+	const segments = [
+		{ text, ids: ["store-extra"] },
+		{ text, ids: [] },
+	];
+	expect(uncoveredMentions(segments, [], ["store-extra"], demoIndex)).toEqual([hit, hit]);
+});
+
+test("matchers keep no position between scans, including nested ones", () => {
+	const segments = [{ text: "createThing createThing", ids: [] }];
+	const hit = { text: "createThing", ids: ["core"] };
+	const nested: unknown[] = [];
+	for (const { pattern } of demoIndex.matchers) {
+		for (const _ of "createThing createThing".matchAll(pattern)) {
+			nested.push(uncoveredMentions(segments, [], [], demoIndex));
+		}
+	}
+	expect(nested).toEqual([
+		[hit, hit],
+		[hit, hit],
+	]);
+	expect(demoIndex.matchers.every(({ pattern }) => pattern.lastIndex === 0)).toBe(true);
+});
+
+test("requirements that share a package root read it once, and each collection reads again", () => {
+	const read = spyOn(exportsModule, "readPublicNames").mockImplementation(
+		(root) => new Set([`From${root}`]),
+	);
+	try {
+		const collect = () =>
+			collectPublicNames(demoRequirements, ({ id }) =>
+				id === "store-extra" ? undefined : "SharedRoot",
+			);
+		expect([...collect()]).toEqual([
+			["core", new Set(["FromSharedRoot"])],
+			["store", new Set(["FromSharedRoot"])],
+		]);
+		expect(read).toHaveBeenCalledTimes(1);
+		collect();
+		expect(read).toHaveBeenCalledTimes(2);
+	} finally {
+		read.mockRestore();
 	}
 });
