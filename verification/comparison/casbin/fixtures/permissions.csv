@@ -1,0 +1,21 @@
+p, role:viewer, doc-1, view, allow
+p, role:viewer, doc-1, list, allow
+p, role:viewer, doc-1, search, allow
+p, role:viewer, doc-1, preview, allow
+p, role:manager, doc-1, edit, allow
+p, role:manager, doc-1, rename, allow
+p, role:manager, doc-1, move, allow
+p, role:manager, doc-1, tag, allow
+p, role:manager, doc-1, comment, allow
+p, role:manager, doc-1, publish, allow
+p, role:manager, doc-1, archive, allow
+p, role:manager, doc-1, lock, allow
+p, role:manager, doc-1, delete, allow
+p, role:manager, doc-1, transfer, allow
+p, role:restricted, doc-1, archive, deny
+p, role:restricted, doc-1, delete, deny
+p, role:restricted, doc-1, transfer, deny
+
+g, role:manager, role:viewer
+g, user:ana, role:manager
+g, user:ana, role:restricted

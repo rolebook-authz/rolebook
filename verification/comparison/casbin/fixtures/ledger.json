@@ -1,0 +1,1060 @@
+{
+	"note": "Outside the matched comparison. The libraries differ here by design or by configuration, and each behavior is documented or follows from the documented matcher language. An observed outcome is not a recommendation.",
+	"entries": [
+		{
+			"id": "allow-override-ignores-deny",
+			"basis": "https://casbin.apache.org/docs/syntax-for-models/#policy-effect",
+			"why": "The model selects the allow-override effect, so one matching allow is enough. Rolebook has one fixed evaluation in which a matching deny wins.",
+			"casbin": [
+				{
+					"model": "ledger-allow-override",
+					"policy": "ledger-conflict",
+					"steps": [
+						{
+							"request": ["user:ana", "doc-1", "edit"],
+							"expect": "true"
+						}
+					]
+				}
+			],
+			"rolebook": [
+				{
+					"policy": "effects",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "allow_edit",
+							"scope": {
+								"resource": {
+									"type": "doc",
+									"id": "doc-1"
+								},
+								"appliesTo": "self"
+							}
+						},
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "deny_edit",
+							"scope": {
+								"resource": {
+									"type": "doc",
+									"id": "doc-1"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "doc:edit",
+					"resource": {
+						"ref": {
+							"type": "doc",
+							"id": "doc-1"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "EXPLICIT_DENY"
+				}
+			]
+		},
+		{
+			"id": "deny-only-without-match",
+			"basis": "https://casbin.apache.org/docs/syntax-for-models/#policy-effect",
+			"why": "The model selects the deny-override effect, which permits a request that no deny matches. Rolebook needs a grant.",
+			"casbin": [
+				{
+					"model": "ledger-deny-only",
+					"policy": "ledger-conflict",
+					"steps": [
+						{
+							"request": ["user:cleo", "doc-9", "edit"],
+							"expect": "true"
+						},
+						{
+							"request": ["user:ana", "doc-1", "edit"],
+							"expect": "false"
+						}
+					]
+				}
+			],
+			"rolebook": [
+				{
+					"policy": "effects",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [],
+					"permission": "doc:edit",
+					"resource": {
+						"ref": {
+							"type": "doc",
+							"id": "doc-1"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "NOT_GRANTED"
+				},
+				{
+					"policy": "effects",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "allow_edit",
+							"scope": {
+								"resource": {
+									"type": "doc",
+									"id": "doc-1"
+								},
+								"appliesTo": "self"
+							}
+						},
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "deny_edit",
+							"scope": {
+								"resource": {
+									"type": "doc",
+									"id": "doc-1"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "doc:edit",
+					"resource": {
+						"ref": {
+							"type": "doc",
+							"id": "doc-1"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "EXPLICIT_DENY"
+				}
+			]
+		},
+		{
+			"id": "deny-only-empty-policy",
+			"basis": "https://casbin.apache.org/docs/syntax-for-models/#policy-effect",
+			"why": "The same effect with no policy rows at all.",
+			"casbin": [
+				{
+					"model": "ledger-deny-only",
+					"policy": null,
+					"steps": [
+						{
+							"request": ["user:ana", "doc-1", "edit"],
+							"expect": "true"
+						}
+					]
+				}
+			],
+			"rolebook": [
+				{
+					"policy": "effects",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [],
+					"permission": "doc:edit",
+					"resource": {
+						"ref": {
+							"type": "doc",
+							"id": "doc-1"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "NOT_GRANTED"
+				}
+			]
+		},
+		{
+			"id": "priority-order",
+			"basis": "https://casbin.apache.org/docs/priority-model/",
+			"why": "The model selects the priority effect, so the matching row with the lowest number decides. Rolebook has no priorities, and the same two rules give one answer in either order.",
+			"casbin": [
+				{
+					"model": "ledger-priority",
+					"policy": "ledger-priority-deny-first",
+					"steps": [
+						{
+							"request": ["user:ana", "doc-1", "edit"],
+							"expect": "false"
+						}
+					]
+				},
+				{
+					"model": "ledger-priority",
+					"policy": "ledger-priority-allow-first",
+					"steps": [
+						{
+							"request": ["user:ana", "doc-1", "edit"],
+							"expect": "true"
+						}
+					]
+				}
+			],
+			"rolebook": [
+				{
+					"policy": "effects",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "deny_first",
+							"scope": {
+								"resource": {
+									"type": "doc",
+									"id": "doc-1"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "doc:edit",
+					"resource": {
+						"ref": {
+							"type": "doc",
+							"id": "doc-1"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "EXPLICIT_DENY"
+				},
+				{
+					"policy": "effects",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "allow_first",
+							"scope": {
+								"resource": {
+									"type": "doc",
+									"id": "doc-1"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "doc:edit",
+					"resource": {
+						"ref": {
+							"type": "doc",
+							"id": "doc-1"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "EXPLICIT_DENY"
+				}
+			]
+		},
+		{
+			"id": "unguarded-missing-hold",
+			"basis": "https://casbin.apache.org/docs/syntax-for-models/#expression-evaluators",
+			"why": "The matcher negates a missing property without a presence check. In JavaScript `!undefined` is true, so the allow matches. In Rolebook an allow whose fact is missing does not match. The matched ABAC family checks for presence in both engines.",
+			"casbin": [
+				{
+					"model": "ledger-unguarded",
+					"policy": "ledger-unguarded",
+					"steps": [
+						{
+							"request": [
+								{
+									"id": "user:ana"
+								},
+								{},
+								"pay"
+							],
+							"expect": "true"
+						},
+						{
+							"request": [
+								{
+									"id": "user:ana"
+								},
+								{
+									"hold": true
+								},
+								"pay"
+							],
+							"expect": "false"
+						}
+					]
+				}
+			],
+			"rolebook": [
+				{
+					"policy": "ledger-unguarded",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "member",
+							"scope": {
+								"resource": {
+									"type": "invoice",
+									"id": "invoice-1"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "invoice:pay",
+					"resource": {
+						"ref": {
+							"type": "invoice",
+							"id": "invoice-1"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "NOT_GRANTED"
+				},
+				{
+					"policy": "ledger-unguarded",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "member",
+							"scope": {
+								"resource": {
+									"type": "invoice",
+									"id": "invoice-1"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "invoice:pay",
+					"resource": {
+						"ref": {
+							"type": "invoice",
+							"id": "invoice-1"
+						},
+						"ancestors": [],
+						"attributes": {
+							"hold": true
+						}
+					},
+					"expect": "NOT_GRANTED"
+				}
+			]
+		},
+		{
+			"id": "loose-equality",
+			"basis": "https://casbin.apache.org/docs/syntax-for-models/#expression-evaluators",
+			"why": "The matcher language evaluates `==` as JavaScript loose equality, so the string \"90\" equals the number 90. Rolebook's `equals` does not convert types.",
+			"casbin": [
+				{
+					"model": "ledger-unguarded",
+					"policy": "ledger-unguarded",
+					"steps": [
+						{
+							"request": [
+								{
+									"id": "user:ana"
+								},
+								{
+									"amount": "90"
+								},
+								"approve"
+							],
+							"expect": "true"
+						},
+						{
+							"request": [
+								{
+									"id": "user:ana"
+								},
+								{
+									"amount": 90
+								},
+								"approve"
+							],
+							"expect": "true"
+						}
+					]
+				}
+			],
+			"rolebook": [
+				{
+					"policy": "ledger-unguarded",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "member",
+							"scope": {
+								"resource": {
+									"type": "invoice",
+									"id": "invoice-1"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "invoice:approve",
+					"resource": {
+						"ref": {
+							"type": "invoice",
+							"id": "invoice-1"
+						},
+						"ancestors": [],
+						"attributes": {
+							"amount": "90"
+						}
+					},
+					"expect": "NOT_GRANTED"
+				},
+				{
+					"policy": "ledger-unguarded",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "member",
+							"scope": {
+								"resource": {
+									"type": "invoice",
+									"id": "invoice-1"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "invoice:approve",
+					"resource": {
+						"ref": {
+							"type": "invoice",
+							"id": "invoice-1"
+						},
+						"ancestors": [],
+						"attributes": {
+							"amount": 90
+						}
+					},
+					"expect": "ALLOWED"
+				}
+			]
+		},
+		{
+			"id": "missing-nested-property",
+			"basis": "https://casbin.apache.org/docs/abac/",
+			"why": "The matcher reads a property of a missing object, which throws in JavaScript. The caller has to handle it. Rolebook treats the missing fact as unknown, and the allow does not match.",
+			"casbin": [
+				{
+					"model": "ledger-unguarded",
+					"policy": "ledger-unguarded",
+					"steps": [
+						{
+							"request": [
+								{
+									"id": "user:ana"
+								},
+								{},
+								"read"
+							],
+							"expect": {
+								"sync": "THROWN:TypeError",
+								"async": "REJECTED:TypeError"
+							}
+						},
+						{
+							"request": [
+								{
+									"id": "user:ana"
+								},
+								{
+									"owner": {
+										"id": "user:ana"
+									}
+								},
+								"read"
+							],
+							"expect": "true"
+						}
+					]
+				}
+			],
+			"rolebook": [
+				{
+					"policy": "ledger-unguarded",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "member",
+							"scope": {
+								"resource": {
+									"type": "invoice",
+									"id": "invoice-1"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "invoice:read",
+					"resource": {
+						"ref": {
+							"type": "invoice",
+							"id": "invoice-1"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "NOT_GRANTED"
+				},
+				{
+					"policy": "ledger-unguarded",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "member",
+							"scope": {
+								"resource": {
+									"type": "invoice",
+									"id": "invoice-1"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "invoice:read",
+					"resource": {
+						"ref": {
+							"type": "invoice",
+							"id": "invoice-1"
+						},
+						"ancestors": [],
+						"attributes": {
+							"owner": {
+								"id": "user:ana"
+							}
+						}
+					},
+					"expect": "ALLOWED"
+				}
+			]
+		},
+		{
+			"id": "enforcement-switched-off",
+			"basis": "https://github.com/casbin/node-casbin/blob/v5.51.1/src/coreEnforcer.ts",
+			"why": "`enableEnforce(false)` is a switch that permits every request until it is turned on again. Rolebook has no such switch.",
+			"casbin": [
+				{
+					"model": "rbac.guide-order",
+					"policy": "rbac",
+					"steps": [
+						{
+							"request": ["user:cleo", "doc-1", "edit"],
+							"expect": "false"
+						},
+						{
+							"call": "enableEnforce",
+							"args": [false]
+						},
+						{
+							"request": ["user:cleo", "doc-1", "edit"],
+							"expect": "true",
+							"arms": ["enforceSync", "enforce"]
+						},
+						{
+							"call": "enableEnforce",
+							"args": [true]
+						},
+						{
+							"request": ["user:cleo", "doc-1", "edit"],
+							"expect": "false"
+						}
+					]
+				}
+			],
+			"rolebook": [
+				{
+					"policy": "effects",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [],
+					"permission": "doc:edit",
+					"resource": {
+						"ref": {
+							"type": "doc",
+							"id": "doc-1"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "NOT_GRANTED"
+				}
+			]
+		},
+		{
+			"id": "cached-decision-after-revocation",
+			"basis": "https://github.com/casbin/node-casbin/blob/v5.51.1/src/cachedEnforcer.ts",
+			"why": "`CachedEnforcer.enforce()` returns its cached answer until the application calls `invalidateCache()`. Rolebook caches no decision. A binding is a snapshot, so the application binds again after it reloads the assignments.",
+			"casbin": [
+				{
+					"enforcer": "cached",
+					"model": "domain.guide-order",
+					"policy": "domain",
+					"steps": [
+						{
+							"request": ["user:ben", "north", "report-7", "read"],
+							"expect": "true",
+							"arms": ["enforce"]
+						},
+						{
+							"call": "enableAutoSave",
+							"args": [false]
+						},
+						{
+							"call": "removeGroupingPolicy",
+							"args": ["user:ben", "role:editor", "north"],
+							"returns": true
+						},
+						{
+							"request": ["user:ben", "north", "report-7", "read"],
+							"expect": "true",
+							"arms": ["enforce"]
+						},
+						{
+							"call": "invalidateCache",
+							"args": []
+						},
+						{
+							"request": ["user:ben", "north", "report-7", "read"],
+							"expect": "false",
+							"arms": ["enforce"]
+						}
+					]
+				}
+			],
+			"rolebook": [
+				{
+					"policy": "domain",
+					"subject": {
+						"type": "user",
+						"id": "user:ben"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ben"
+							},
+							"role": "editor",
+							"scope": {
+								"resource": {
+									"type": "report",
+									"id": "[\"north\",\"report-7\"]"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "report:read",
+					"resource": {
+						"ref": {
+							"type": "report",
+							"id": "[\"north\",\"report-7\"]"
+						},
+						"ancestors": [
+							{
+								"type": "tenant",
+								"id": "north"
+							}
+						],
+						"attributes": {}
+					},
+					"expect": "ALLOWED"
+				},
+				{
+					"policy": "domain",
+					"subject": {
+						"type": "user",
+						"id": "user:ben"
+					},
+					"assignments": [],
+					"permission": "report:read",
+					"resource": {
+						"ref": {
+							"type": "report",
+							"id": "[\"north\",\"report-7\"]"
+						},
+						"ancestors": [
+							{
+								"type": "tenant",
+								"id": "north"
+							}
+						],
+						"attributes": {}
+					},
+					"expect": "NOT_GRANTED"
+				}
+			]
+		},
+		{
+			"id": "role-depth-above-ten",
+			"basis": "https://casbin.apache.org/docs/rbac/#role-hierarchy",
+			"why": "The default role manager follows at most 10 links. An application can construct `DefaultRoleManager` with a larger maximum. Rolebook resolves the whole inheritance when it compiles the policy and bounds it by compiled size.",
+			"casbin": [
+				{
+					"model": "rbac.guide-order",
+					"policy": "ledger-role-depth",
+					"steps": [
+						{
+							"request": ["user:ben", "doc-1", "edit"],
+							"expect": "true"
+						},
+						{
+							"request": ["user:ana", "doc-1", "edit"],
+							"expect": "false"
+						},
+						{
+							"call": "setRoleManager",
+							"args": [
+								{
+									"DefaultRoleManager": 11
+								}
+							]
+						},
+						{
+							"call": "buildRoleLinks",
+							"args": []
+						},
+						{
+							"request": ["user:ana", "doc-1", "edit"],
+							"expect": "true"
+						}
+					]
+				}
+			],
+			"rolebook": [
+				{
+					"policy": "ledger-role-depth",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "level_1",
+							"scope": {
+								"resource": {
+									"type": "doc",
+									"id": "doc-1"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "doc:edit",
+					"resource": {
+						"ref": {
+							"type": "doc",
+							"id": "doc-1"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "ALLOWED"
+				}
+			]
+		},
+		{
+			"id": "wrong-request-arity",
+			"basis": "https://casbin.apache.org/docs/syntax-for-models/#request-definition",
+			"why": "A request with a missing value throws in Casbin. Rolebook returns a coded denial for a request without a permission.",
+			"casbin": [
+				{
+					"model": "rbac.guide-order",
+					"policy": "rbac",
+					"steps": [
+						{
+							"request": ["user:ana", "doc-1"],
+							"expect": {
+								"sync": "THROWN:Error",
+								"async": "REJECTED:Error"
+							}
+						}
+					]
+				}
+			],
+			"rolebook": [
+				{
+					"policy": "effects",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [],
+					"resource": {
+						"ref": {
+							"type": "doc",
+							"id": "doc-1"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "INVALID_REQUEST"
+				}
+			]
+		},
+		{
+			"id": "unknown-role",
+			"basis": "https://casbin.apache.org/docs/rbac/",
+			"why": "A link to a role without policy rows grants nothing in Casbin, because roles are plain strings. Rolebook names the unknown role in a coded denial, even when another assignment grants the request.",
+			"casbin": [
+				{
+					"model": "rbac.guide-order",
+					"policy": "rbac",
+					"steps": [
+						{
+							"call": "enableAutoSave",
+							"args": [false]
+						},
+						{
+							"call": "addGroupingPolicy",
+							"args": ["user:cleo", "role:missing"],
+							"returns": true
+						},
+						{
+							"request": ["user:cleo", "doc-1", "read"],
+							"expect": "false"
+						},
+						{
+							"call": "addGroupingPolicy",
+							"args": ["user:ana", "role:missing"],
+							"returns": true
+						},
+						{
+							"request": ["user:ana", "doc-1", "read"],
+							"expect": "true"
+						}
+					]
+				}
+			],
+			"rolebook": [
+				{
+					"policy": "effects",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "missing",
+							"scope": {
+								"resource": {
+									"type": "doc",
+									"id": "doc-1"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "doc:edit",
+					"resource": {
+						"ref": {
+							"type": "doc",
+							"id": "doc-1"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "UNKNOWN_ROLE"
+				},
+				{
+					"policy": "effects",
+					"subject": {
+						"type": "user",
+						"id": "user:ana"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "allow_edit",
+							"scope": {
+								"resource": {
+									"type": "doc",
+									"id": "doc-1"
+								},
+								"appliesTo": "self"
+							}
+						},
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ana"
+							},
+							"role": "missing",
+							"scope": {
+								"resource": {
+									"type": "doc",
+									"id": "doc-1"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "doc:edit",
+					"resource": {
+						"ref": {
+							"type": "doc",
+							"id": "doc-1"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "UNKNOWN_ROLE"
+				}
+			]
+		},
+		{
+			"id": "missing-ancestor",
+			"basis": "https://casbin.apache.org/docs/rbac-with-domains/",
+			"why": "A Casbin domain is a request string, so an empty one matches no row. Rolebook requires the declared ancestry of the resource and returns a coded denial when the tenant is missing.",
+			"casbin": [
+				{
+					"model": "domain.guide-order",
+					"policy": "domain",
+					"steps": [
+						{
+							"request": ["user:ben", "", "report-7", "read"],
+							"expect": "false"
+						}
+					]
+				}
+			],
+			"rolebook": [
+				{
+					"policy": "domain",
+					"subject": {
+						"type": "user",
+						"id": "user:ben"
+					},
+					"assignments": [
+						{
+							"subject": {
+								"type": "user",
+								"id": "user:ben"
+							},
+							"role": "editor",
+							"scope": {
+								"resource": {
+									"type": "report",
+									"id": "[\"north\",\"report-7\"]"
+								},
+								"appliesTo": "self"
+							}
+						}
+					],
+					"permission": "report:read",
+					"resource": {
+						"ref": {
+							"type": "report",
+							"id": "[\"north\",\"report-7\"]"
+						},
+						"ancestors": [],
+						"attributes": {}
+					},
+					"expect": "RESOURCE_MISMATCH"
+				}
+			]
+		}
+	],
+	"expectedChecks": {
+		"casbin": 89,
+		"rolebook": 40
+	}
+}

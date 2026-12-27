@@ -111,9 +111,12 @@ predates `sharing.executeIfUnchanged`, or a newer one whose sharing runtime does
 the change is never sent without its revision. If no valid result or 4xx refusal in the Sharing
 API's error format came back (no answer, a 5xx, a 2xx or 3xx carrying an error, or a body that is
 not the API's), the result is `OUTCOME_UNKNOWN` and the preview is kept: calling `apply_change`
-again with the same arguments retries with the same key and revision, so a change that did apply is
-reported as already applied, not applied twice, and one that did not applies only if nothing else
-changed the item meanwhile.
+again with the same arguments retries with the same key and revision. While your server still has the
+record of a change that did apply, the retry is reported as already applied, not applied twice. A
+change that did not apply is applied only if nothing else changed the item meanwhile. If the retry is
+refused as `STALE_PREVIEW`, that retry changed nothing and the preview is used up, but the first
+attempt's outcome is still unknown: it may have applied before the item was deleted and created again,
+for example. Check the current access with `describe_access` before previewing again.
 
 Set your MCP client to ask before every `apply_change` call: that prompt is where you confirm, and
 these guarantees hold only if it is shown to you. A membership reaching its expiry does not move the

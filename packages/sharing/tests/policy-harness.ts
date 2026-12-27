@@ -145,6 +145,8 @@ export async function createPolicyLab(
 		readonly defaultClock?: boolean;
 		readonly policy?: ReturnType<typeof contractPolicy>;
 		readonly allowLeave?: boolean;
+		/** Member roles besides `editor` and `viewer`, by label, naming roles of `policy`. */
+		readonly memberRoles?: Readonly<Record<string, string>>;
 		/**
 		 * Give the instance the original memory policy store instead of the counting wrapper:
 		 * strict listing pages read policy state only from an original store (a wrapper is
@@ -312,7 +314,11 @@ export async function createPolicyLab(
 			resources: {
 				project: {
 					...(options.allowLeave === undefined ? {} : { allowLeave: options.allowLeave }),
-					memberRoles: { editor: "project_editor", viewer: "project_viewer" },
+					memberRoles: {
+						...options.memberRoles,
+						editor: "project_editor",
+						viewer: "project_viewer",
+					},
 					ownershipRole: "project_owner",
 					actions: {
 						read: "project:read",
