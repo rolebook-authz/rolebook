@@ -9,6 +9,13 @@ import {
 	type SigstoreLibraries,
 	verifyProvenance,
 } from "./provenance.ts";
+import {
+	type ReadManifest,
+	readRegistryKeys,
+	readSignedPackages,
+	REGISTRY_KEYS_TARGET,
+	type RegistryKey,
+} from "./signatures.ts";
 import { assertNode, CheckError, readRequest, runTask } from "./task.ts";
 
 const project = "/work/project";
@@ -25,6 +32,30 @@ await runTask(async () => {
 	);
 	if (failure) throw new CheckError(failure);
 
+	// npm's own copies of pacote and the Sigstore libraries, covered by the integrity of its tarball.
+	const require = createRequire("/tool/package.json");
+	const libraries = {
+		...require("@sigstore/core"),
+		...require("@sigstore/bundle"),
+		...require("@sigstore/verify"),
+	} as SigstoreLibraries;
+	const { manifest } = require("pacote") as { manifest: ReadManifest };
+	const { getTrustedRoot, initTUF } = require("@sigstore/tuf") as {
+		getTrustedRoot(options: { cachePath: string; forceCache: boolean }): Promise<TrustedRoot>;
+		initTUF(options: { cachePath: string }): Promise<{ getTarget(name: string): Promise<string> }>;
+	};
+	// Read before the audit, which reports some trust data faults without a code.
+	const cachePath = "/work/cache/_tuf";
+	let keys: RegistryKey[];
+	let trustedRoot: TrustedRoot;
+	try {
+		const tuf = await initTUF({ cachePath });
+		keys = readRegistryKeys(await tuf.getTarget(REGISTRY_KEYS_TARGET));
+		trustedRoot = await getTrustedRoot({ cachePath, forceCache: true });
+	} catch {
+		throw new CheckError("TRUST_ROOT_UNAVAILABLE");
+	}
+
 	// No `--workspaces=false` here. With it, npm 11.17.0 leaves out the edges of the root project,
 	// so it silently skips every package that only the root depends on.
 	const audit = readAudit(
@@ -34,26 +65,17 @@ await runTask(async () => {
 			request.timeouts.install,
 		),
 	);
-	// npm's own copies of the Sigstore libraries, covered by the integrity of its tarball.
-	const require = createRequire("/tool/package.json");
-	const libraries = {
-		...require("@sigstore/core"),
-		...require("@sigstore/bundle"),
-		...require("@sigstore/verify"),
-	} as SigstoreLibraries;
-	const { getTrustedRoot } = require("@sigstore/tuf") as {
-		getTrustedRoot(options: { cachePath: string; forceCache: boolean }): Promise<TrustedRoot>;
-	};
-	let trustedRoot: TrustedRoot;
-	try {
-		trustedRoot = await getTrustedRoot({ cachePath: "/work/cache/_tuf", forceCache: true });
-	} catch {
-		throw new CheckError("TRUST_ROOT_UNAVAILABLE");
-	}
-	return verifyProvenance(
+	const lock = JSON.parse(readFileSync(`${project}/package-lock.json`, "utf8"));
+	// First, because it needs no network that could fail and hide its result.
+	const packages = verifyProvenance(
 		request.targets,
 		audit,
-		JSON.parse(readFileSync(`${project}/package-lock.json`, "utf8")),
+		lock,
 		createStatementVerifier(libraries, trustedRoot),
 	);
+	const signed = await readSignedPackages(lock.packages, keys, manifest, {
+		cache: "/work/cache/_cacache",
+		timeoutMs: request.timeouts.install,
+	});
+	return { signed, packages };
 });

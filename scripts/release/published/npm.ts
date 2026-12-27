@@ -1,8 +1,15 @@
-import { chownSync, cpSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	chownSync,
+	copyFileSync,
+	lstatSync,
+	mkdirSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { ChildResult } from "./container/process";
 import type { VerifiedPackage } from "./container/provenance";
-import { CheckError, type Request, type Target } from "./container/task";
+import { type Acquired, CheckError, type Request, type Target } from "./container/task";
 import type { Docker, Execute } from "./docker";
 import {
 	checkDecisions,
@@ -10,6 +17,7 @@ import {
 	checkQuickstart,
 	checkRecord,
 	checkRoots,
+	checkSigned,
 	externalPins,
 	type Inventory,
 	quickstartExample,
@@ -24,6 +32,19 @@ const NODE_VERSION = "24.22.2";
 const TIMEOUTS = { install: 120_000, smoke: 30_000 };
 const PULL_TIMEOUT = 300_000;
 const MAX_LOCK_BYTES = 8 * 1024 * 1024;
+/** The only files a container gets from the checkout, so an untracked one never enters it. */
+export const CONTAINER_SCRIPTS = [
+	"acquire.ts",
+	"execute.ts",
+	"install.ts",
+	"isolation.ts",
+	"npm.ts",
+	"process.ts",
+	"provenance.ts",
+	"signatures.ts",
+	"task.ts",
+	"tree.ts",
+];
 
 export type Phase = { phase: string; durationMs: number; result: "passed" | Reason };
 export type Sources = { inventory: Inventory; readme: string; runtimes: string; consumers: string };
@@ -117,6 +138,11 @@ export function planConsumers(
 	];
 }
 
+export function stageScripts(source: string, target: string): void {
+	mkdirSync(target);
+	for (const file of CONTAINER_SCRIPTS) copyFileSync(join(source, file), join(target, file));
+}
+
 function readContainerFile(path: string): string {
 	const file = lstatSync(path, { throwIfNoEntry: false });
 	if (!file?.isFile() || file.size > MAX_LOCK_BYTES) throw new CheckError("LOCK_INVALID");
@@ -153,7 +179,7 @@ export class ConsumerRun {
 	#writeInputs(name: string, files: Record<string, string>): void {
 		const directory = this.#path(name);
 		mkdirSync(join(directory, "consumer"), { recursive: true });
-		cpSync(join(import.meta.dir, "container"), join(directory, "scripts"), { recursive: true });
+		stageScripts(join(import.meta.dir, "container"), join(directory, "scripts"));
 		writeFileSync(join(directory, "package.json"), '{ "type": "module" }\n');
 		const request: Request = {
 			node: NODE_VERSION,
@@ -190,14 +216,18 @@ export class ConsumerRun {
 		});
 	}
 
-	/** Downloads, installs without scripts and verifies. The lock is checked again out here. */
+	/**
+	 * Downloads, installs without scripts and verifies. The lock is checked out here, against the
+	 * proofs, and the text that passed is the one installed offline.
+	 */
 	async acquire(): Promise<VerifiedPackage[]> {
-		const verified = (await this.#stage("acquire", 2 * TIMEOUTS.install + 60_000, [
+		const acquired = (await this.#stage("acquire", 3 * TIMEOUTS.install + 60_000, [
 			"/work",
-		])) as VerifiedPackage[];
+		])) as Partial<Acquired> | null;
+		const verified = acquired?.packages;
 		const { dependencies, targets, files } = this.#consumer;
 		const lock = readContainerFile(this.#path("work/project/package-lock.json"));
-		checkLock(lock, dependencies, targets);
+		checkSigned(checkLock(lock, dependencies, targets), acquired?.signed);
 		if (
 			!Array.isArray(verified) ||
 			verified.length !== targets.length ||

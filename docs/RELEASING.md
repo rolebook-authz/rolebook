@@ -340,10 +340,10 @@ to stop it. No scheduled job publishes or repairs anything.
 ### Check the published packages
 
 After the release record merges, run `bun run verify:published -- --only npm` on a disposable Linux
-machine with Docker. It verifies the signed provenance of every recorded release and runs the README
-quick start against the package that npm serves. Exit code 1 means that a published package failed a
-check. Exit code 2 means that the run was inconclusive, so it is not a pass. See
-[Published package check](./MAINTAINING.md#published-package-check).
+machine with Docker. It verifies the signed provenance of every recorded release and the registry
+signature of every locked dependency, then runs the README quick start against the package that npm
+serves. Exit code 1 means that a published package failed a check. Exit code 2 means that the run was
+inconclusive, so it is not a pass. See [Published package check](./MAINTAINING.md#published-package-check).
 
 ### Pull request coverage
 

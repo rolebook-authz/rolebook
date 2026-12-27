@@ -4,6 +4,11 @@ import { CheckError } from "./task.ts";
 
 type LockPackage = { version?: string; optional?: boolean };
 
+/** The package name in a lock path such as `node_modules/a/node_modules/@scope/b`. */
+export function packageName(path: string): string {
+	return path.slice(path.lastIndexOf("node_modules/") + "node_modules/".length);
+}
+
 function packageDirectories(root: string, base: string): string[] {
 	const found: string[] = [];
 	const visit = (directory: string, entries: Dirent[]) => {
@@ -33,7 +38,7 @@ export function verifyTree(root: string, packages: Readonly<Record<string, LockP
 	if (nested.length > 0) throw new CheckError("INSTALL_TREE_INVALID");
 	const present = new Set(installed);
 	for (const [path, locked] of expected) {
-		const name = path.slice(path.lastIndexOf("node_modules/") + "node_modules/".length);
+		const name = packageName(path);
 		if (!present.has(path)) {
 			// npm leaves out optional packages for other platforms.
 			if (locked.optional) continue;

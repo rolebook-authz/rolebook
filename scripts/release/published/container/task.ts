@@ -9,6 +9,8 @@ export type Request = {
 	timeouts: { install: number; smoke: number };
 	programs: { id: string; file: string }[];
 };
+/** What acquisition proved: the integrity the registry signed, and who built the targets. */
+export type Acquired = { signed: Target[]; packages: (Target & { sourceCommit: string })[] };
 export type TaskResult =
 	| { ok: true; value: unknown }
 	| { ok: false; reason: Reason; subject?: string };

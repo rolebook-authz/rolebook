@@ -3,6 +3,7 @@ import { REGISTRY } from "./container/npm";
 import type { ChildResult } from "./container/process";
 import { SLSA_PROVENANCE, SOURCE_REPOSITORY } from "./container/provenance";
 import { CheckError, type Target } from "./container/task";
+import { packageName } from "./container/tree";
 
 const CORE = "@rolebook/core";
 const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/;
@@ -174,31 +175,29 @@ export function rootsDependencies(
 	return dependencies;
 }
 
-type Lock = {
-	lockfileVersion?: unknown;
-	packages?: Record<
-		string,
-		{
-			name?: unknown;
-			version?: unknown;
-			resolved?: unknown;
-			integrity?: unknown;
-			link?: unknown;
-			inBundle?: unknown;
-			dependencies?: Record<string, string>;
-		}
-	>;
-};
+type LockPackages = Record<
+	string,
+	{
+		name?: unknown;
+		version?: unknown;
+		resolved?: unknown;
+		integrity?: unknown;
+		link?: unknown;
+		inBundle?: unknown;
+		dependencies?: Record<string, string>;
+	}
+>;
+type Lock = { lockfileVersion?: unknown; packages?: LockPackages };
 
 /**
  * Requires a lock that installs only registry tarballs, each under its own name, and exactly the
- * verified Rolebook packages.
+ * verified Rolebook packages. Returns the packages without the consumer itself.
  */
 export function checkLock(
 	text: string,
 	dependencies: Readonly<Record<string, string>>,
 	targets: readonly Target[],
-): void {
+): LockPackages {
 	let lock: Lock | null;
 	try {
 		lock = JSON.parse(text);
@@ -243,6 +242,26 @@ export function checkLock(
 	for (const [name, version] of Object.entries(dependencies))
 		if (packages[`node_modules/${name}`]?.version !== version)
 			throw new CheckError("LOCK_INVALID", name);
+	return packages;
+}
+
+/**
+ * Requires every locked package, at every depth and for every platform, to have the integrity that
+ * the registry signed for that name and version.
+ */
+export function checkSigned(packages: LockPackages, signed: unknown): void {
+	const integrities = new Map(
+		(Array.isArray(signed) ? (signed as Target[]) : []).map((entry) => [
+			`${entry.name}@${entry.version}`,
+			entry.integrity,
+		]),
+	);
+	for (const [path, { version, integrity }] of Object.entries(packages)) {
+		const name = packageName(path);
+		const expected = integrities.get(`${name}@${version}`);
+		if (!expected) throw new CheckError("SIGNATURE_MISSING", name);
+		if (integrity !== expected) throw new CheckError("INTEGRITY_MISMATCH", name);
+	}
 }
 
 const clean = (result: ChildResult | undefined): result is ChildResult =>

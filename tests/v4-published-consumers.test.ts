@@ -808,6 +808,7 @@ describe("a published check run", () => {
 			stage?: (consumer: string, script: Script) => ChildResult | undefined;
 			respond?: (url: string) => Response | undefined;
 			proofs?: unknown;
+			signed?: (signed: Target[]) => unknown;
 		} = {},
 	) {
 		const scratch = directory();
@@ -832,6 +833,9 @@ describe("a published check run", () => {
 				const { dependencies } = JSON.parse(
 					readFileSync(join(inputs, "consumer/package.json"), "utf8"),
 				);
+				const signed = Object.entries(dependencies as Record<string, string>).map(
+					([name, version]) => ({ name, version, integrity: integrityOf(name) }),
+				);
 				mkdirSync(join(source("/work"), "project"));
 				writeFileSync(
 					join(source("/work"), "project/package-lock.json"),
@@ -840,13 +844,9 @@ describe("a published check run", () => {
 						packages: {
 							"": { dependencies },
 							...Object.fromEntries(
-								Object.entries(dependencies as Record<string, string>).map(([name, version]) => [
+								signed.map(({ name, version, integrity }) => [
 									`node_modules/${name}`,
-									{
-										version,
-										resolved: tarballUrl(name, version),
-										integrity: integrityOf(name),
-									},
+									{ version, resolved: tarballUrl(name, version), integrity },
 								]),
 							),
 						},
@@ -855,9 +855,12 @@ describe("a published check run", () => {
 				return done(
 					JSON.stringify({
 						ok: true,
-						value:
-							options.proofs ??
-							request.targets.map((target: Target) => ({ ...target, sourceCommit: commit })),
+						value: {
+							signed: options.signed?.(signed) ?? signed,
+							packages:
+								options.proofs ??
+								request.targets.map((target: Target) => ({ ...target, sourceCommit: commit })),
+						},
 					}),
 				);
 			}
@@ -1120,8 +1123,9 @@ describe("a published check run", () => {
 
 	test("checks the lock and the proofs again outside the container", async () => {
 		const unlocked = rehearsal({
-			stage: (_, script) => (script === "acquire" ? done('{"ok":true,"value":[]}') : undefined),
+			stage: (_, script) => (script === "acquire" ? done('{"ok":true,"value":null}') : undefined),
 		});
+		const external = (name: string) => !name.startsWith("@rolebook/");
 		for (const [{ run, docker }, reason] of [
 			[unlocked, "LOCK_INVALID"],
 			[rehearsal({ proofs: [] }), "PROVENANCE_MISSING"],
@@ -1130,6 +1134,24 @@ describe("a published check run", () => {
 			expect(report.exitCode).toBe(1);
 			expect(report.failures.map((failure) => failure.reason)).toEqual([reason, reason]);
 			expect(docker("run")).toHaveLength(2);
+		}
+		// Only the second consumer has third-party packages. None of its code runs after a mismatch.
+		for (const [signed, reason] of [
+			[
+				(all: Target[]) =>
+					all.map((entry) =>
+						external(entry.name) ? { ...entry, integrity: integrityOf("other bytes") } : entry,
+					),
+				"INTEGRITY_MISMATCH",
+			],
+			[(all: Target[]) => all.filter(({ name }) => !external(name)), "SIGNATURE_MISSING"],
+		] as const) {
+			const { run, docker } = rehearsal({ signed });
+			const report = await run();
+			expect(report).toMatchObject({ exitCode: 1, failures: [{ consumer: "roots", reason }] });
+			expect(external(report.failures[0]?.subject ?? "@rolebook/")).toBe(true);
+			const names = docker("run").map(({ args }) => args.find((arg) => arg.startsWith("--name=")));
+			expect(names.filter((name) => name?.includes("-roots-"))).toHaveLength(1);
 		}
 	});
 

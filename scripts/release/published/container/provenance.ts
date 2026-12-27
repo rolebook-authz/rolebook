@@ -4,7 +4,7 @@ import type { TrustedRoot } from "@sigstore/protobuf-specs";
 import type { Signer, toSignedEntity, toTrustMaterial, Verifier } from "@sigstore/verify";
 import { isNetworkCode, REGISTRY } from "./npm.ts";
 import type { ChildResult } from "./process.ts";
-import { CheckError, type Target } from "./task.ts";
+import { type Acquired, CheckError, type Target } from "./task.ts";
 
 export const SLSA_PROVENANCE = "https://slsa.dev/provenance/v1";
 export const SOURCE_REPOSITORY = "https://github.com/rolebook-authz/rolebook";
@@ -33,7 +33,7 @@ export type SignedStatement = {
 	payloadType: string;
 	payload: Buffer;
 };
-export type VerifiedPackage = Target & { sourceCommit: string };
+export type VerifiedPackage = Acquired["packages"][number];
 
 export type SigstoreLibraries = {
 	ASN1Obj: typeof ASN1Obj;

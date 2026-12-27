@@ -17,8 +17,9 @@ await runTask(async () => {
 		),
 	);
 	if (failure) throw new CheckError(failure);
+	// The read-only lock that the driver checked, not the copy beside the installed packages.
 	return verifyTree(
 		"/consumer",
-		JSON.parse(readFileSync("/consumer/package-lock.json", "utf8")).packages,
+		JSON.parse(readFileSync("/inputs/consumer/package-lock.json", "utf8")).packages,
 	);
 });
