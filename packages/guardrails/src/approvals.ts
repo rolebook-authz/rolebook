@@ -439,6 +439,9 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
 					);
 				return { policy, terms, key: operationKey(tenant, policy.id, terms, operation) };
 			});
+			// Read once, before any wait: every request of this decision records the same reason.
+			// An empty reason, such as an untouched form field, is no reason.
+			const reason = input.reason || undefined;
 			const created: ApprovalRequest[] = [];
 			for (const { policy, terms, key } of planned) {
 				const effect = policy.effect;
@@ -467,8 +470,7 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
 								status: "pending",
 								...operation,
 								approvers: effect.approvers,
-								// An empty reason, such as an untouched form field, is no reason.
-								...(input.reason ? { reason: input.reason } : {}),
+								...(reason === undefined ? {} : { reason }),
 								createdAt: now.toISOString(),
 								expiresAt: new Date(now.getTime() + effect.requestTtlSeconds * 1000).toISOString(),
 								grantTtlSeconds: effect.grantTtlSeconds,

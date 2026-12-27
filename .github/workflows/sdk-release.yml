@@ -29,6 +29,7 @@ jobs:
     outputs:
       commit: ${{ steps.identity.outputs.commit }}
       version: ${{ steps.identity.outputs.version }}
+      artifact: ${{ steps.artifact.outputs.name }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -111,9 +112,14 @@ jobs:
       run: |
         python sdks/release/release.py prepare --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT" --output "$RELEASE_OUTPUT"
         python sdks/release/release.py verify --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT" --output "$RELEASE_OUTPUT"
+    # The publish job reads this name from the job output. When only that job is re-run, its own
+    # attempt number is higher than the one these assets were uploaded under.
+    - name: Name the release artifact
+      id: artifact
+      run: echo "name=sdk-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: sdk-release-${{ github.run_id }}-${{ github.run_attempt }}
+        name: ${{ steps.artifact.outputs.name }}
         path: ${{ env.RELEASE_OUTPUT }}
         if-no-files-found: error
         retention-days: 14
@@ -134,9 +140,19 @@ jobs:
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.13.9'
+    # With an empty name, download-artifact downloads every artifact of the run.
+    - name: Require the artifact name from this run
+      shell: bash
+      env:
+        ARTIFACT_NAME: ${{ needs.package.outputs.artifact }}
+      run: |
+        if ! [[ "$ARTIFACT_NAME" =~ ^sdk-release-${GITHUB_RUN_ID}-[1-9][0-9]*$ ]]; then
+          echo "::error::The package job did not report a release artifact name for this run."
+          exit 1
+        fi
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
-        name: sdk-release-${{ github.run_id }}-${{ github.run_attempt }}
+        name: ${{ needs.package.outputs.artifact }}
         path: ${{ runner.temp }}/sdk-publish-${{ github.run_id }}-${{ github.run_attempt }}
     - name: Create immutable version tags and release checked assets
       env:

@@ -259,10 +259,35 @@ type CustomRoleSetPreviewResult = {
 
 What `customRoles.preview()` answers. It refuses an invalid set with the same codes as
 `customRoles.set()`, and otherwise lists each role whose status would change, and each role that
-stays available with changed rules. `permissions` is what the role's holders gain and lose: a role
-that becomes unavailable loses everything it granted, one that becomes available gains it, and a
-rule edit lists the permissions it adds and withdraws. It reads only that
-tenant's roles and writes nothing.
+stays available with changed rules. The rules can change because you edited them, or because you
+moved the role to a template that carries different deny rules. Moving a role to another template
+with the same effective rules, in any order, is not listed when the role's own rules are unchanged.
+Reordering the role's own rules still counts as an edit.
+
+`permissions` is what the role's holders gain and lose:
+
+- A role grants a permission its allow rules name unless a deny rule names the same permission or
+  its type's `type:*` wildcard. A deny on one permission does not withdraw a wildcard allow: a new
+  role that allows `project:*` and denies `project:export` lists `project:*` in `gained` and
+  `project:export` in `lost`.
+- A role that becomes unavailable loses every permission its rules name, including one it only
+  denied. One that becomes available lists the permissions it grants in `gained`, and every other
+  permission its rules name in `lost`.
+- A rule edit or a template change lists the permissions it grants and withdraws. Widening a deny
+  on `project:export` to `project:*` lists both in `lost`, along with any `project` permission the
+  role granted before.
+- Removing the deny rules for a permission lists it in `gained`, as long as the role stays available,
+  no remaining deny rule overlaps it, and the allow rules that overlap it stay the same. Two rules
+  overlap when they name the same permission or one is the `type:*` wildcard of the other's type.
+  Lifting a deny on `project:export` from a role that keeps its allow on `project:*` lists only
+  `project:export` in `gained`.
+- If no allow rule overlaps the permission, only the restriction is gone. That does not guarantee
+  access: another role must still allow the permission.
+- Any other changed permission is listed in `lost`, because access to it may narrow. That includes
+  removing an allow rule together with its deny rule, and adding an allow rule for a permission that
+  a deny rule names directly or through its type's wildcard.
+
+The preview reads only that tenant's roles and writes nothing.
 
 With `expectedGeneration`, a preview answers `GENERATION_CONFLICT` when the store's active generation
 is another one. With `expectedRevision`, it answers `REVISION_CONFLICT` when the tenant's stored

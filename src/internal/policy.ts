@@ -13,6 +13,13 @@ import {
 	snapshot,
 } from "./input.js";
 
+/** One validated field pattern, split into segments once at compile time. */
+export type FieldPattern = Readonly<{
+	segments: readonly string[];
+	/** Whether any segment is `**`, the only one that can match more than one way. */
+	hasGlobstar: boolean;
+}>;
+
 export type CompiledRule = Readonly<{
 	id: string;
 	effect: "allow" | "deny";
@@ -23,6 +30,8 @@ export type CompiledRule = Readonly<{
 	action: string;
 	where?: PolicyCondition;
 	fields?: readonly string[];
+	/** `fields` in the same order, present exactly when `fields` is. Never leaves the evaluator. */
+	fieldPatterns?: readonly FieldPattern[];
 	role: string;
 }>;
 
@@ -236,6 +245,11 @@ function validateRoles(roles: Plain, resources: Plain): string[] {
 	return roleNames;
 }
 
+function compileFieldPattern(pattern: string): FieldPattern {
+	const segments = Object.freeze(pattern.split("."));
+	return Object.freeze({ segments, hasGlobstar: segments.includes("**") });
+}
+
 function compileRule(item: PolicyRule, roleName: string, index: number): CompiledRule {
 	// validateRule has already proven this is exactly `resource:action`.
 	const [resourceType, action] = item.permission.split(":") as [string, string];
@@ -246,6 +260,9 @@ function compileRule(item: PolicyRule, roleName: string, index: number): Compile
 		role: roleName,
 		resourceType,
 		action,
+		...(Object.hasOwn(item, "fields") && item.fields
+			? { fieldPatterns: Object.freeze(item.fields.map(compileFieldPattern)) }
+			: {}),
 	});
 }
 

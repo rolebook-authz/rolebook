@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 import { canonicalValueJson, trustedResource } from "@rolebook/core";
 import { createApprovals, createGuardrails, createMemoryApprovalStore } from "@rolebook/guardrails";
 import { convertToModelMessages, tool } from "ai";
@@ -18,6 +19,7 @@ import {
 	authorizer,
 	documentOf,
 	documentRef,
+	lateReporters,
 	manager,
 	records,
 	roleOn,
@@ -74,7 +76,7 @@ describe("a guarded read", () => {
 			const call = { toolName: "read", toolCallId: "c1", input: { id: "d1" } };
 			const turn = await sdk({ tools, messages: ask(), call });
 			expect(turn.prompt).toContain('"title":"Plan"');
-			for (const secret of ["900", "salary", "RAW-NOTE"]) {
+			for (const secret of ["900.5", "salary", "RAW-NOTE"]) {
 				expect(turn.prompt).not.toContain(secret);
 				expect(JSON.stringify(turn.parts)).not.toContain(secret);
 			}
@@ -150,16 +152,16 @@ describe("a guarded read", () => {
 	test("hides the reason a tool failed and an output it cannot redact", async () => {
 		const failing = [
 			async () => {
-				throw new Error("row d1 has salary 900");
+				throw new Error("row d1 has salary 900.5");
 			},
-			async () => new Map([["salary", 900]]),
-			async () => "salary 900",
+			async () => new Map([["salary", 900.5]]),
+			async () => "salary 900.5",
 		];
 		for (const execute of failing) {
 			const { tools, errors } = setup({ source: { execute } });
 			const error = await run(tools, "read", { id: "d1" }).catch((value) => value);
 			expect(error).toEqual(code("TOOL_FAILED"));
-			expect(`${error.message}${error.cause}`).not.toContain("900");
+			expect(`${error.message}${error.cause}`).not.toContain("900.5");
 			expect(errors).toHaveLength(1);
 		}
 		const list = setup({ binding: { output: { ...readRule, each: () => documentOf("d1") } } });
@@ -188,13 +190,13 @@ describe("a guarded read", () => {
 		] as never;
 		const shown = JSON.stringify(await convertToModelMessages(history, { tools }));
 		expect(shown).toContain("Plan");
-		expect(shown).not.toContain("900");
+		expect(shown).not.toContain("900.5");
 		access.ids = [];
 		const withheld = JSON.stringify(await convertToModelMessages(history, { tools }));
 		expect(withheld).toContain("The tool ran, but its result cannot be shown.");
 		expect(withheld).not.toContain("Plan");
 		// Without `tools` the SDK cannot call the guard, so the caller must pass them.
-		expect(JSON.stringify(await convertToModelMessages(history))).toContain("900");
+		expect(JSON.stringify(await convertToModelMessages(history))).toContain("900.5");
 	});
 
 	for (const [name, sdk] of sdks)
@@ -418,6 +420,22 @@ describe("failing closed", () => {
 		await expect(run(tools, "read", { id: "d1" })).rejects.toEqual(code("UNAVAILABLE"));
 		expect(ran).toBe(false);
 	});
+
+	for (const { name, reported, onInternalError } of lateReporters())
+		test(`${name} is called once and changes nothing`, async () => {
+			const down = new Error("RAW database down");
+			const { tools } = setup({
+				session: () => {
+					throw down;
+				},
+				onInternalError,
+			});
+			const error = await run(tools, "read", { id: "d1" }).catch((caught: unknown) => caught);
+			expect(error).toEqual(code("UNAVAILABLE"));
+			expect(String(error)).not.toContain("RAW");
+			await setImmediate();
+			expect(reported).toEqual([down]);
+		});
 
 	test("a session without principals or context leaves them unknown to guardrails", async () => {
 		const guardrails = createGuardrails({
@@ -648,6 +666,27 @@ describe("guardrail approvals", () => {
 		await expect(run(tools, "read", { id: "d1" }, { toolCallId: undefined })).rejects.toEqual(
 			code("APPROVAL_REQUIRED"),
 		);
+	});
+
+	test("without a queue, a hold is final and the guardrails are asked once", async () => {
+		const { guardrails } = queue();
+		let asked = 0;
+		let described = 0;
+		const ran: unknown[] = [];
+		const { tools } = setup({
+			// Later answers would let the call run.
+			guardrails: () =>
+				asked++ === 0
+					? guardrails
+					: createGuardrails({ format: "rolebook.guardrails/1", policies: [] }),
+			binding: { describe: () => `${described++}` },
+			source: { execute: async () => ran.push("ran") },
+		});
+		await expect(run(tools, "read", { id: "d1" })).rejects.toEqual(code("APPROVAL_REQUIRED"));
+		expect([asked, described, ran]).toEqual([1, 0, []]);
+		asked = 0;
+		expect(await guardedToolApproval(tools)(call("d1"))).toMatchObject({ type: "denied" });
+		expect(asked).toBe(1);
 	});
 
 	test("a guardrail that blocks while the approval is loaded refuses the call", async () => {

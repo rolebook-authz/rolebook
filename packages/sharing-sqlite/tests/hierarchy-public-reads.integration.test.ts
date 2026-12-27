@@ -1041,6 +1041,162 @@ VALUES (?, 'f0', 'user', 'gina', 'viewer', 0, 'user', 'owner')`,
 			30_000,
 		);
 		test(
+			"an inherited batch reads all principal generations of a target in one statement",
+			() =>
+				withDatabase(async ({ admin, executor, store, sharing, projection }) => {
+					if (driver === "worker") return; // ordinary adapter transactions only
+					const bridge = getVersionedTransactionRuntime(sharing);
+					const authority = getSqlitePolicyAuthority(store);
+					if (!authority) throw new Error("authority");
+					const built = await withImmediateRetry(executor, async (tx) =>
+						bridge.buildFromStoredState({
+							...(await authority.readInTransaction(tx, TENANT)),
+							tenantId: TENANT,
+							evaluatedAt: new Date().toISOString(),
+						}),
+					);
+					const runtime = hierarchyReadRuntime(built.runtime.access);
+					if (!runtime) throw new Error("runtime");
+					let selects = 0;
+					const counting = (inner: ParameterizedSqliteExecutor): ParameterizedSqliteExecutor => ({
+						query(sql, values) {
+							if (sql.includes(tables.principalGeneration)) selects += 1;
+							return inner.query(sql, values);
+						},
+						transaction: (options, operation) =>
+							inner.transaction(options, (tx) => operation(counting(tx))),
+					});
+					const adapter = createSqliteSharingAdapter({
+						executor: counting(executor),
+						resource: hierarchyFamily("document").descriptor,
+						lockEligibleSubjects: projection.lockEligibleSubjects,
+					});
+					configureSqliteAdapterHierarchyReads(adapter, {
+						bootstrap: BOOTSTRAP,
+						authorityEpoch: "epoch-1",
+						configurationGeneration: "config-1",
+						identity: projection.identity,
+					});
+					// 200 documents under f0, stored exactly as d1 is.
+					const targets = Array.from({ length: 200 }, (_, index) => `bulk${index}`);
+					const copy = (table: string, column: string, where: string) => {
+						const columns = (
+							admin.query(`PRAGMA table_info("${table}")`).all() as { name: string }[]
+						).map(({ name }) => name);
+						const selected = columns.map((name) =>
+							name === column
+								? "?"
+								: name === "incarnation_id"
+									? "lower(hex(randomblob(16)))"
+									: `"${name}"`,
+						);
+						return admin.prepare(
+							`INSERT INTO "${table}" (${columns.map((name) => `"${name}"`).join(", ")}) SELECT ${selected.join(", ")} FROM "${table}" WHERE ${where} AND "${column}" = 'd1'`,
+						);
+					};
+					const copies = [
+						copy("document", "id", `workspace_id = '${TENANT}'`),
+						copy("document_rolebook_owner", "resource_id", `tenant_id = '${TENANT}'`),
+						copy(
+							tables.link,
+							"resource_id",
+							`tenant_id = '${TENANT}' AND resource_type = 'document'`,
+						),
+					];
+					admin.transaction(() => {
+						for (const id of targets) for (const statement of copies) statement.run(id);
+					})();
+					// Only the last group holds a grant, on the shared folder.
+					const groups = Array.from({ length: 64 }, (_, index) => ({
+						type: "team",
+						id: `g${index}`,
+					}));
+					for (const [id, list] of [
+						["solo", []],
+						["grouped", groups],
+					] as const)
+						admin.run(
+							`INSERT INTO identity_projection (tenant_id, subject_type, id, eligible, revision, assignments, groups, attributes, expires_at)
+VALUES (?, 'user', ?, 1, 1, '[]', ?, '{}', NULL)`,
+							[TENANT, id, JSON.stringify(list)],
+						);
+					admin.run(
+						`INSERT INTO folder_rolebook_member (tenant_id, resource_id, subject_type, subject_id, role, created_at, created_by_type, created_by_id)
+VALUES (?, 'f0', 'team', 'g63', 'viewer', 0, 'user', 'owner')`,
+						[TENANT],
+					);
+					const generation = admin.prepare(
+						`INSERT INTO main."${tables.principalGeneration}" (tenant_id, subject_type, subject_id, generation) VALUES (?, ?, ?, ?)`,
+					);
+					generation.run(TENANT, "user", "solo", 2);
+					generation.run(TENANT, "user", "grouped", 3);
+					// Same ID, another subject type: never the actor's generation.
+					generation.run(TENANT, "team", "grouped", 99);
+					// Even groups only; an odd group has no row.
+					for (let index = 0; index < 64; index += 2)
+						generation.run(TENANT, "team", `g${index}`, index + 10);
+					const expected = {
+						solo: [{ type: "user", id: "solo", generation: "2" }],
+						grouped: [
+							{ type: "user", id: "grouped", generation: "3" },
+							...groups.map((group, index) => ({
+								...group,
+								generation: index % 2 === 0 ? String(index + 10) : "0",
+							})),
+						],
+					};
+					const counts: Record<string, number> = {};
+					for (const actor of ["solo", "grouped"] as const)
+						for (const size of [1, 200]) {
+							const requested = targets.slice(0, size);
+							selects = 0;
+							const batch = await adapter.readAccessBatch({
+								tenantId: TENANT,
+								resourceIds: requested,
+								requiredEligibleSubjects: [user(actor)],
+								hierarchy: runtime,
+							});
+							counts[`${actor}:${size}`] = selects;
+							expect(batch.map((snapshot) => snapshot.resourceId).sort()).toEqual(
+								requested.toSorted(),
+							);
+							for (const snapshot of batch) {
+								expect(
+									inheritedEvidence(snapshot)?.metadata.hierarchy.principalGenerations,
+								).toEqual(expected[actor]);
+							}
+						}
+					for (const id of [targets[0], targets[199]] as string[]) {
+						const as = (actor: string) =>
+							sharing.forTenant({ tenantId: TENANT, actor: user(actor) }).authorize(read(id));
+						expect(await as("solo")).toMatchObject({ allowed: false });
+						expect(await as("grouped")).toMatchObject({ allowed: true });
+					}
+					// An ineligible actor has no principals, so nothing is looked up.
+					admin.run(
+						"UPDATE identity_projection SET eligible = 0, revision = 2 WHERE tenant_id = ? AND id = 'solo'",
+						[TENANT],
+					);
+					selects = 0;
+					expect(
+						await adapter.readAccessBatch({
+							tenantId: TENANT,
+							resourceIds: targets,
+							requiredEligibleSubjects: [user("solo")],
+							hierarchy: runtime,
+						}),
+					).toEqual([]);
+					expect(selects).toBe(0);
+					expect(counts).toEqual({
+						"solo:1": 1,
+						"solo:200": 200,
+						"grouped:1": 1,
+						"grouped:200": 200,
+					});
+				}),
+			60_000,
+		);
+		test(
 			"enrolled tenant on an adapter without the internal read configuration: unavailable before generic identity",
 			() =>
 				withDatabase(async ({ store, resources, adapterFor }) => {

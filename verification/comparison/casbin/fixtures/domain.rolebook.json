@@ -1,0 +1,51 @@
+{
+	"version": "casbin-parity-domain",
+	"resources": {
+		"tenant": {
+			"actions": ["read"]
+		},
+		"report": {
+			"parent": "tenant",
+			"actions": ["read", "edit"]
+		}
+	},
+	"roles": {
+		"reader": {
+			"scope": "report",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "report:read"
+				}
+			]
+		},
+		"editor": {
+			"scope": "report",
+			"inherits": ["reader"],
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "report:edit"
+				}
+			]
+		},
+		"edit_only": {
+			"scope": "report",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "report:edit"
+				}
+			]
+		},
+		"hold": {
+			"scope": "report",
+			"rules": [
+				{
+					"effect": "deny",
+					"permission": "report:edit"
+				}
+			]
+		}
+	}
+}

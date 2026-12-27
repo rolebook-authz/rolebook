@@ -1355,6 +1355,31 @@ test("Core sources, shared configuration and unknown root files select every Jav
 	}
 });
 
+test("only a change to the Cedar comparison selects its evidence check", () => {
+	const directory = "verification/comparison/cedar";
+	const { selected: others, ...root } = projectScope(["verification/unknown.ts"]);
+	assert.equal(root.cedar_evidence, false);
+	for (const path of ["README.md", "report.mjs", "results/summary.md", "results/a/s1-node.jsonl"]) {
+		const { selected, ...scope } = projectScope([`${directory}/${path}`]);
+		assert.equal(scope.cedar_evidence, true, path);
+		// Everything an unnamed root file selects still runs.
+		assert.deepEqual(selected, [...others, directory].sort(), path);
+		for (const group of ["root", "core", "g0", "g6", "g15"])
+			assert.equal(scope[group], root[group], `${path}: ${group}`);
+	}
+	for (const path of [
+		"src/authorizer.ts",
+		"package.json",
+		"tests/v4-principals.test.ts",
+		"experiments/reproducer.ts",
+		"verification/decision/run.ts",
+		`${directory}-other/a.ts`,
+	])
+		assert.equal(projectScope([path]).cedar_evidence, false, path);
+	assert.equal(projectScope([".github/ci/cedar-evidence.mjs"]).cedar_evidence, true);
+	assert.equal(projectScope([]).cedar_evidence, false);
+});
+
 test("a core-only change with a non-sharded workspace runs both sets of checks", () => {
 	for (const [path, folder, postgres] of [
 		["packages/offline/src/index.ts", "packages/offline", false],
