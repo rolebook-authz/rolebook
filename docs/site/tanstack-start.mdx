@@ -1,0 +1,593 @@
+---
+title: TanStack Start
+description: Authorize TanStack Start server routes and server functions, mount the Sharing HTTP API, and keep one user's Query cache away from another's.
+---
+
+In [TanStack Start](https://tanstack.com/start), a server route and a server function are both public HTTP
+endpoints. Each one has to decide who is calling and what they may do. A route's `beforeLoad` does not
+protect them, because a caller can reach them without the router.
+
+This guide uses one admission function for every entry point. It covers middleware, server functions, the
+Sharing HTTP API, Better Auth, TanStack Router and TanStack Query.
+
+<InstallNote>
+  `@rolebook/server/tanstack-start` needs `@rolebook/server` 1.4.0 or later. If npm does not have that version yet, run the example from a checkout, or [mount the handler yourself](#mount-it-with-rolebookserver-13) with 1.3.
+</InstallNote>
+
+## Run the example
+
+[`examples/tanstack-start`](https://github.com/rolebook-authz/rolebook/tree/main/examples/tanstack-start)
+is a small app that does everything on this page: two organizations, documents shared through
+`@rolebook/react`, Better Auth sign-in, and one SQLite file. It runs on Node.js 24, and its tests call the
+production build over HTTP. Its
+[README](https://github.com/rolebook-authz/rolebook/blob/main/examples/tanstack-start/README.md) has the
+commands.
+
+The code on this page is type-checked against the TanStack versions that the example pins: Start 1.170.3,
+Router 1.172.1 and Query 5.108.11.
+
+## Decide who is calling once
+
+Write one server-only function that turns request headers into a tenant and an actor. Everything else
+calls it:
+
+```ts title="src/server/admission.server.ts" group=start prelude=tanstack-start
+import type { TenantContext } from "@rolebook/sharing";
+// import { startAuth as auth } from "./auth.server";
+// import { findMember } from "./directory.server";
+
+export type Admission =
+  | { readonly admitted: true; readonly tenant: TenantContext }
+  | { readonly admitted: false; readonly reason: "unauthenticated" | "no_organization" };
+
+export async function admit(headers: Headers): Promise<Admission> {
+  // Read the stored session, not the copy in the cookie, so that a revoked session stops at once.
+  const session = await auth.api.getSession({ headers, query: { disableCookieCache: true } });
+  if (!session) return { admitted: false, reason: "unauthenticated" };
+
+  const userId = session.user.id;
+  const organizationId = session.session.activeOrganizationId;
+  // The session can still name an organization that the user has left.
+  if (!organizationId || !(await findMember({ organizationId, userId })))
+    return { admitted: false, reason: "no_organization" };
+
+  return {
+    admitted: true,
+    tenant: { tenantId: organizationId, actor: { type: "user", id: userId } },
+  };
+}
+```
+
+- **The tenant and the actor come only from the session.** Do not read them from a route parameter, a
+  request body, `sendContext` or a header that the browser sets.
+- **Membership is not access.** It makes a user eligible to hold a role. Each document still needs its own
+  check.
+- **Name server files `*.server.ts`.** Start's
+  [import protection](https://tanstack.com/start/latest/docs/framework/react/guide/import-protection)
+  then fails the build if browser code imports one.
+
+## Guard a server route
+
+Request middleware runs before the handlers of a server route. Throw a `Response` to refuse:
+
+```ts title="src/middleware/require-tenant.ts" group=start
+import { createMiddleware } from "@tanstack/react-start";
+// import { admit } from "../server/admission.server";
+
+export const requireTenant = createMiddleware().server(async ({ next, request }) => {
+  const admission = await admit(request.headers);
+  if (!admission.admitted)
+    throw new Response("Unauthorized", {
+      status: 401,
+      headers: { "cache-control": "no-store" },
+    });
+  // Always set the key, so that an earlier value under the same name is replaced.
+  return next({ context: { tenant: admission.tenant } });
+});
+```
+
+The handler gets `context.tenant` with its type, and still authorizes the document:
+
+```ts title="src/routes/api/documents.$documentId.ts" group=start
+import { createFileRoute } from "@tanstack/react-router";
+// import { requireTenant } from "../../middleware/require-tenant";
+// import { readDocument } from "../../server/documents.server";
+
+export const DocumentRoute = createFileRoute("/api/documents/$documentId")({
+  server: {
+    middleware: [requireTenant],
+    handlers: {
+      GET: async ({ context, params }) => {
+        const document = await readDocument(context.tenant, params.documentId);
+        const headers = { "cache-control": "no-store" };
+        // Missing, in another tenant, and not allowed all get the same answer.
+        if (document === undefined)
+          return Response.json({ error: "Not found" }, { status: 404, headers });
+        return Response.json({ document }, { headers });
+      },
+    },
+  },
+});
+```
+
+Start finds a route only if its file exports it as `Route`. Some routes on this page have another name, because
+the examples are type-checked together as one module. Call them `Route` in your files.
+
+## Guard a server function
+
+A server function has its own URL under `/_serverFn/`. Anyone can call it with any input, so put the check
+in the function. A function middleware (`type: "function"`) keeps it in one place:
+
+```ts title="src/functions/documents.ts" group=start
+import { createServerFn } from "@tanstack/react-start";
+// import { createMiddleware } from "@tanstack/react-start";
+import { getRequestHeaders, setResponseHeader } from "@tanstack/react-start/server";
+// import { admit } from "../server/admission.server";
+// import { readDocument } from "../server/documents.server";
+
+const field = (input: unknown, name: string): unknown =>
+  typeof input === "object" && input !== null
+    ? (input as Record<string, unknown>)[name]
+    : undefined;
+// An empty string never matches a valid ID in this app.
+const text = (value: unknown) => (typeof value === "string" ? value : "");
+
+const admission = createMiddleware({ type: "function" })
+  .validator((input: unknown) => {
+    const expected = field(input, "expected");
+    return {
+      id: text(field(input, "id")),
+      expected: { actor: text(field(expected, "actor")), tenant: text(field(expected, "tenant")) },
+    };
+  })
+  .server(async ({ next, data }) => {
+    setResponseHeader("cache-control", "no-store");
+    const current = await admit(getRequestHeaders());
+    const stale =
+      current.admitted &&
+      (current.tenant.actor.id !== data.expected.actor ||
+        current.tenant.tenantId !== data.expected.tenant);
+    // Always set `admission`. It replaces a value that the caller sent under the same key.
+    return next({
+      context: {
+        admission: stale ? ({ admitted: false, reason: "stale_scope" } as const) : current,
+      },
+    });
+  });
+
+export const getDocument = createServerFn({ method: "POST" })
+  .middleware([admission])
+  .handler(async ({ context, data }) => {
+    if (!context.admission.admitted)
+      return { status: "refused", reason: context.admission.reason } as const;
+    const document = await readDocument(context.admission.tenant, data.id);
+    return document === undefined
+      ? ({ status: "not_found" } as const)
+      : ({ status: "ok", document } as const);
+  });
+```
+
+- **`sendContext` is input from the browser.** Client middleware can put any key in it, and so can a forged
+  request. Read identity only from a key that server middleware always sets.
+- **`expected` can only cause a refusal.** The session still says who is calling. A session can change
+  organization after a page has read its scope and before it loads its data. Without this check, the new
+  organization's document would be stored as the old one's.
+- **Send `expected` as function data.** While Start renders a page, it runs the function in the same
+  process with the page's own request, and drops headers that you pass to the call.
+- **Keep scope IDs out of URLs.** For browser calls, Start puts `GET` inputs in the URL. The example uses
+  `POST` for document and people reads so the actor and organization IDs travel in the request body.
+  Keep request bodies out of logs too.
+- **Return a refusal as data.** A loader can then turn it into a redirect or a 404 page while the server
+  renders. Keep the thrown `Response` of the previous section for routes that an HTTP client calls directly.
+
+## Keep the CSRF check for server functions
+
+Start checks the origin of server function requests by default. If you create `src/start.ts`, you replace
+that default, so add the check back:
+
+```ts title="src/start.ts"
+import { createCsrfMiddleware, createStart } from "@tanstack/react-start";
+
+export const startInstance = createStart(() => ({
+  requestMiddleware: [createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" })],
+}));
+```
+
+Keep the filter. The Sharing HTTP API has its own [origin and CORS rules](/docs/http-api/server#request-handling),
+and a check on every request would refuse the cross-origin clients that you configure there.
+
+## Mount the Sharing HTTP API
+
+With [Rolebook Sharing](/docs/sharing), create the handlers in a server-only file:
+
+```ts title="src/server/sharing-route.server.ts" group=start
+import { createSharingRouteHandlers } from "@rolebook/server/tanstack-start";
+// import { admit } from "./admission.server";
+// import { sharing } from "./sharing.server";
+
+export const sharingHandlers = createSharingRouteHandlers({
+  basePath: "/api/sharing",
+  sharing,
+  async getContext(request) {
+    const admission = await admit(request.headers);
+    // `undefined` is answered with 401. An exception would be answered with 500.
+    return admission.admitted ? admission.tenant : undefined;
+  },
+});
+```
+
+Then mount them on a splat route:
+
+```ts title="src/routes/api/sharing/$.ts" group=start
+// import { createFileRoute } from "@tanstack/react-router";
+// import { sharingHandlers } from "../../../server/sharing-route.server";
+
+export const Route = createFileRoute("/api/sharing/$")({
+  server: { handlers: sharingHandlers },
+});
+```
+
+`sharingHandlers` is `{ ANY }`. Pass it as it is. If the route lists only `POST`, Start answers other
+methods with a rendered page instead of `405`. See
+[`@rolebook/server`](/docs/http-api/server) for the details.
+
+### Mount it with `@rolebook/server` 1.3
+
+Version 1.3 has no `/tanstack-start` entry point. Build the same `{ ANY }` in the server-only file yourself:
+
+```ts title="src/server/sharing-route.server.ts" group=start-13 prelude=tanstack-start
+import { createSharingHandler } from "@rolebook/server";
+import type { TenantContext } from "@rolebook/sharing";
+// import { sharing } from "./sharing.server";
+
+// Your admission function. Undefined is answered with 401.
+declare function getContext(request: Request): Promise<TenantContext | undefined>;
+
+const handler = createSharingHandler({ basePath: "/api/sharing", sharing, getContext });
+
+export const sharingHandlers = {
+  ANY: ({ request }: { readonly request: Request }) => handler(request),
+};
+```
+
+The route file is the same as with 1.4:
+
+```ts title="src/routes/api/sharing/$.ts" group=start-13
+import { createFileRoute } from "@tanstack/react-router";
+// import { sharingHandlers } from "../../../server/sharing-route.server";
+
+export const Route = createFileRoute("/api/sharing/$")({
+  server: { handlers: sharingHandlers },
+});
+```
+
+## Use `beforeLoad` only to choose the page
+
+`beforeLoad` runs before a page loads, which makes it a good place to send a signed-out visitor to sign in:
+
+```ts title="src/routes/_app.tsx" group=start
+import { redirect } from "@tanstack/react-router";
+// import { createFileRoute } from "@tanstack/react-router";
+// import { createServerFn } from "@tanstack/react-start";
+// import { getRequestHeaders, setResponseHeader } from "@tanstack/react-start/server";
+// import { admit } from "../server/admission.server";
+
+/** The current scope, or null if the caller has none. */
+export const getViewer = createServerFn({ method: "GET" }).handler(async () => {
+  setResponseHeader("cache-control", "no-store");
+  const current = await admit(getRequestHeaders());
+  if (!current.admitted) return null;
+  const { actor, tenantId } = current.tenant;
+  // `policy` is your policy's version.
+  return { scope: { actor: actor.id, tenant: tenantId, policy: "1" } };
+});
+
+export const AppRoute = createFileRoute("/_app")({
+  beforeLoad: async () => {
+    const viewer = await getViewer();
+    if (viewer === null) throw redirect({ href: "/login" });
+    return { viewer };
+  },
+});
+```
+
+It protects nothing. A direct call to `getDocument` or `/api/sharing` never runs it, so both check again.
+
+## Set up Better Auth
+
+Put `tanstackStartCookies()` last, as
+[Better Auth requires](https://www.better-auth.com/docs/integrations/tanstack). A cookie that `auth.api`
+sets inside a server function then reaches the browser:
+
+```ts title="src/server/auth.server.ts" prelude=tanstack-start
+import { betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
+import { tanstackStartCookies } from "better-auth/tanstack-start";
+
+declare const database: import("better-auth").BetterAuthOptions["database"];
+
+export const startAuth = betterAuth({
+  database,
+  emailAndPassword: { enabled: true },
+  plugins: [organization(), tanstackStartCookies()],
+});
+```
+
+What comes next depends on which part of Rolebook you use.
+
+### Core, without Sharing
+
+[`createBetterAuthCoreBinding()`](/docs/better-auth#core-binding-without-sharing) refuses this instance
+with its default reads. `tanstackStartCookies()` adds a hook that runs after every endpoint, and Rolebook
+cannot tell a hook that copies cookies from one that changes the session.
+
+The simplest fix is a second instance for reading, with the same options and without the cookie plugin:
+
+```ts title="src/server/binding.server.ts" prelude=tanstack-start
+import { createBetterAuthCoreBinding } from "@rolebook/better-auth/core";
+import { type BetterAuthOptions, betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
+import { tanstackStartCookies } from "better-auth/tanstack-start";
+
+declare const database: BetterAuthOptions["database"];
+const options = { database, emailAndPassword: { enabled: true } } satisfies BetterAuthOptions;
+
+/** Serves /api/auth, and every call that sets a cookie. */
+export const browserAuth = betterAuth({
+  ...options,
+  plugins: [organization(), tanstackStartCookies()],
+});
+
+/** Has no hooks. Only the binding uses it, to read the session and the member. */
+const readerAuth = betterAuth({ ...options, plugins: [organization()] });
+
+export const getBinding = createBetterAuthCoreBinding({
+  auth: readerAuth,
+  roleMap: { owner: "workspace_admin", member: "workspace_member" },
+});
+```
+
+Or keep one instance and pass both reads yourself. One of them is not enough, because a hook could change
+either answer. By passing them, you vouch that your own hooks do not:
+
+```ts title="src/server/binding.server.ts" prelude=tanstack-start
+import { createBetterAuthCoreBinding } from "@rolebook/better-auth/core";
+
+export const getBinding = createBetterAuthCoreBinding({
+  roleMap: { owner: "workspace_admin", member: "workspace_member" },
+  async resolveSession(headers) {
+    const session = await auth.api.getSession({ headers, query: { disableCookieCache: true } });
+    if (!session) return undefined;
+    return {
+      userId: session.user.id,
+      activeOrganizationId: session.session.activeOrganizationId,
+    };
+  },
+  // Your own query, by organization and user together.
+  getMember: ({ organizationId, userId }) => findMember({ organizationId, userId }),
+});
+```
+
+### Sharing, with the `rolebook(kit)` plugin
+
+The [Better Auth plugin](/docs/better-auth) works with TanStack Start. Set it up in a server-only file, with
+the cookie plugin last:
+
+```ts title="src/server/auth.server.ts" group=start-kit
+import { type BetterAuthSharingKit, getRolebook, rolebook } from "@rolebook/better-auth";
+import { type BetterAuthOptions, betterAuth } from "better-auth";
+import { organization } from "better-auth/plugins";
+import { tanstackStartCookies } from "better-auth/tanstack-start";
+
+declare const database: BetterAuthOptions["database"];
+// From createBetterAuthSharing().
+declare const kit: BetterAuthSharingKit;
+
+export const auth = betterAuth({
+  database,
+  plugins: [organization(), rolebook(kit), tanstackStartCookies()],
+});
+
+/** Sharing for the session in these headers. Rejects if there is none. */
+export const sharingFor = (headers: Headers) => getRolebook(auth).forRequest(headers);
+```
+
+Browser code imports your server functions, so keep the setup out of their file. Start removes the handlers
+from the browser's copy, together with the imports that only they use:
+
+```ts title="src/functions/projects.ts" group=start-kit
+import { createServerFn } from "@tanstack/react-start";
+import { getRequestHeaders, setResponseHeader } from "@tanstack/react-start/server";
+// import { sharingFor } from "../server/auth.server";
+
+export const canReadProject = createServerFn({ method: "POST" })
+  .validator((input: unknown) => {
+    const id = typeof input === "object" && input !== null && "id" in input ? input.id : null;
+    return { id: typeof id === "string" ? id : "" };
+  })
+  .handler(async ({ data }) => {
+    setResponseHeader("cache-control", "no-store");
+    if (!data.id) return false;
+    const scope = await sharingFor(getRequestHeaders());
+    return scope.can({ type: "project", id: data.id }, "read");
+  });
+```
+
+- **`forRequest()` accepts only the session that its own endpoint read for that call.** If a hook replaces
+  or replays the result, it rejects with `RolebookUnauthenticatedError`. The cookie plugin only copies
+  cookies, so it works, and a refreshed session cookie still reaches the browser.
+- **The plugin serves its own Sharing endpoints under `/api/auth`.** Do not mount `/api/sharing` as well.
+- **On SQLite, the kit needs Bun.** On Node.js, use it with [PostgreSQL](/docs/better-auth#set-up-on-postgresql).
+
+### Sharing on Node.js with SQLite
+
+The example runs on Node.js with SQLite, so it builds the same parts by hand. The code is in
+[`src/server/`](https://github.com/rolebook-authz/rolebook/tree/main/examples/tanstack-start/src/server):
+
+| Part | What it does |
+| --- | --- |
+| [`createBetterAuthIdentityAdapter()`](/docs/sharing-better-auth) | Reads the current member and user from Better Auth's tables |
+| [`createSqliteSharingAdapter()`](/docs/sharing-sqlite) | Stores owners, roles and audit events, on an executor that opens `node:sqlite` connections |
+| `createSqliteMembershipEligibilityFence()` | Checks Better Auth's `member` table again inside every Rolebook write |
+
+With this setup a removed member cannot read or be given a role. Their stored roles are not deleted, so the
+roles work again if the person rejoins. If you build the parts yourself, revoke those roles before you let
+someone back in.
+
+By default, the `rolebook(kit)` plugin tries to revoke them after Better Auth's own `remove-member` and `leave`
+endpoints. That has limits: it leaves ownership as it is, it does not run when a member row is deleted another
+way, and it can fail after the member is already gone. [Member removal](/docs/better-auth#member-removal)
+explains what to do in each case.
+
+## Give every request its own Query cache
+
+`getRouter()` runs once for each request on the server. Create the `QueryClient` inside it. A client at
+module level would be shared by everyone the server renders for:
+
+```ts title="src/router.tsx" group=start
+import { QueryClient } from "@tanstack/react-query";
+import { createRouter } from "@tanstack/react-router";
+import { setupRouterSsrQueryIntegration } from "@tanstack/react-router-ssr-query";
+// import { routeTree } from "./routeTree.gen";
+
+export function getRouter() {
+  const queryClient = new QueryClient();
+  const router = createRouter({ routeTree, context: { queryClient } });
+  setupRouterSsrQueryIntegration({ router, queryClient });
+  return router;
+}
+```
+
+### Put the scope in every key
+
+Two organizations can both have a document called `launch-plan`. `scopeKey()` builds a key from the actor,
+the tenant, the policy version and the resource. `baseScopeKey()` does the same without a resource, for
+data such as a list of people:
+
+```ts title="src/client/document-query.ts" group=start
+import { scopeKey, type SharingScope } from "@rolebook/react/core";
+import { queryOptions } from "@tanstack/react-query";
+// import { getDocument } from "../functions/documents";
+
+/** Use the rule that your server uses. `scopeKey()` throws for an ID of more than 128 characters. */
+export const isDocumentId = (id: string) => /^[a-z0-9-]{1,64}$/.test(id);
+
+export function documentQuery(scope: SharingScope, id: string) {
+  const expected = { actor: scope.actor, tenant: scope.tenant };
+  return queryOptions({
+    queryKey: ["document", scopeKey(scope, { type: "document", id })],
+    queryFn: ({ signal }) => getDocument({ data: { id, expected }, signal }),
+  });
+}
+```
+
+`expected` and the key come from the same scope, so an answer for another scope is never stored under this key.
+Because a refusal is data, a refetch after access ends replaces the document that was on the screen.
+
+### Return nothing private from a loader
+
+The router has a cache of its own. When a route loads again and the new load fails, the router keeps the
+loader data of the last one, and `head()` still gets it. A title made from that data outlives the access to
+the document. Let the loader fill the Query cache, return nothing, and give the page a general title:
+
+```ts title="src/routes/_app.documents.$documentId.tsx" group=start
+import { notFound } from "@tanstack/react-router";
+// import { createFileRoute, redirect } from "@tanstack/react-router";
+// import { documentQuery, isDocumentId } from "../client/document-query";
+
+export const DocumentPageRoute = createFileRoute("/_app/documents/$documentId")({
+  loader: async ({ context, params }) => {
+    const { queryClient, viewer } = context;
+    if (!isDocumentId(params.documentId)) throw notFound();
+    const query = documentQuery(viewer.scope, params.documentId);
+    const answer = await queryClient.query(query);
+    if (answer.status === "not_found") throw notFound();
+    if (answer.status === "refused") {
+      // The session has changed since `beforeLoad`. Forget the refusal, and start over.
+      queryClient.removeQueries({ queryKey: query.queryKey, exact: true });
+      throw redirect({ href: `/documents/${params.documentId}`, replace: true });
+    }
+  },
+  head: () => ({ meta: [{ title: "Document" }] }),
+});
+```
+
+The page then reads the document with `useQuery(documentQuery(scope, id))`.
+
+### Clear it when the user or organization changes
+
+Run every sign-in, sign-out and organization switch through one function:
+
+```ts title="src/client/change-scope.ts" group=start
+// import type { getRouter } from "../router";
+
+export async function changeScope(
+  router: ReturnType<typeof getRouter>,
+  action: () => Promise<unknown>,
+): Promise<void> {
+  const { queryClient } = router.options.context;
+  const drop = async () => {
+    await queryClient.cancelQueries();
+    queryClient.clear();
+    router.clearCache();
+  };
+  await drop();
+  try {
+    await action();
+  } finally {
+    // Again, for anything that was read while the action ran.
+    await drop();
+    // Wait for the new load. Without `forcePending`, the router shows its old matches again first,
+    // and keeps them in its cache if the load ends in a redirect to the sign-in page.
+    await router.invalidate({ forcePending: true });
+  }
+}
+```
+
+If `action` fails, the page still loads again, so it shows who the server says is signed in. `changeScope`
+then rejects: tell the user that the sign-out or the switch did not happen.
+
+Two cases need more than an empty cache:
+
+- **The old page is still on the screen** while the action runs. Hide it first. The example's
+  [`scope-session.ts`](https://github.com/rolebook-authz/rolebook/blob/main/examples/tanstack-start/src/client/scope-session.ts)
+  does that.
+- **A request from the old page can leave late,** after the cookie has changed, or from another tab. For a
+  server function, `expected` refuses it. For `/api/sharing`, the example sends the same scope in two
+  headers, and its admission function refuses the request if the session does not match.
+
+## Add the sharing screens
+
+Put [`SharingProvider`](/docs/react) around the sharing screens, with `baseScopeKey(scope)` as its React
+`key`, so a new user or organization starts with an empty one. Its components and hooks send changes through
+`/api/sharing`, and they track a change whose result is unknown. Do not wrap them in a Query mutation.
+
+The example's
+[`SharePanel.tsx`](https://github.com/rolebook-authz/rolebook/blob/main/examples/tanstack-start/src/components/SharePanel.tsx)
+is compiled and tested. It lists members with `MembersList` and grants a role with `useSharingMutations()`.
+
+## TanStack DB
+
+A [TanStack DB](https://tanstack.com/db) collection is a copy of your data in the browser. A live query
+that filters it is not an access check, because the rows are already there.
+
+- **Authorize what fills the collection.** The endpoint or sync service behind it must return only rows that
+  the user may read. [Authorized lists](/docs/authorized-lists) do this for your own PostgreSQL tables.
+- **Send writes to a server function or route that checks them.** An optimistic change is only a preview.
+- **Clean up collections when the scope changes,** together with the Query cache. This includes any that you
+  persist in the browser.
+
+<Cards>
+  <Card title="Sharing HTTP API" href="/docs/http-api/server">
+    The handler's options, checks and responses.
+  </Card>
+  <Card title="React components" href="/docs/react">
+    Members, invitations, ownership transfer and history.
+  </Card>
+  <Card title="Better Auth" href="/docs/better-auth">
+    The Sharing plugin and the Core binding.
+  </Card>
+  <Card title="Next.js App Router" href="/docs/nextjs">
+    The same ideas in Next.js.
+  </Card>
+</Cards>

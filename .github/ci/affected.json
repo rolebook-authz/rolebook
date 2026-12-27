@@ -91,6 +91,9 @@
 		"examples/delegated-agent-sqlite": {
 			"manifest": "examples/delegated-agent-sqlite/package.json"
 		},
+		"examples/tanstack-start": {
+			"manifest": "examples/tanstack-start/package.json"
+		},
 		"packages/query-postgres": {
 			"manifest": "packages/query-postgres/package.json"
 		},
@@ -157,6 +160,7 @@
 		"packages/cli": ["scripts/docs"],
 		"packages/migrate": ["scripts/docs"],
 		"skills": ["scripts/docs"],
+		"examples/tanstack-start": ["scripts/docs"],
 		".": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
 		"packages/scalars-p1": ["scripts/docs"],
 		"packages/decision-service": ["scripts/docs"],
@@ -196,7 +200,8 @@
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start"
 		],
 		"bun.lock": [
 			"scripts/docs",
@@ -227,7 +232,8 @@
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start"
 		],
 		"bun.lockb": [
 			"scripts/docs",
@@ -258,7 +264,8 @@
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start"
 		],
 		"package-lock.json": [
 			"scripts/docs",
@@ -289,7 +296,8 @@
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start"
 		],
 		"turbo.json": [
 			"scripts/docs",
@@ -320,7 +328,8 @@
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start"
 		],
 		"tsconfig.json": [
 			"scripts/docs",
@@ -351,7 +360,8 @@
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start"
 		],
 		".oxlintrc.json": [
 			"scripts/docs",
@@ -382,7 +392,8 @@
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start"
 		],
 		".oxfmtrc.json": [
 			"scripts/docs",
@@ -413,7 +424,8 @@
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start"
 		],
 		"packages/sharing-testkit": ["packages/sharing-testkit", "experiments"],
 		"packages/teams/tests/lineage-hops.integration.test.ts": [
@@ -494,7 +506,8 @@
 				"packages/react",
 				"packages/better-auth",
 				"examples/sharing-hono-sqlite",
-				"examples/delegated-agent-sqlite"
+				"examples/delegated-agent-sqlite",
+				"examples/tanstack-start"
 			],
 			"root": true
 		},
@@ -574,7 +587,8 @@
 				"packages/react",
 				"packages/better-auth",
 				"examples/sharing-hono-sqlite",
-				"examples/delegated-agent-sqlite"
+				"examples/delegated-agent-sqlite",
+				"examples/tanstack-start"
 			],
 			"dependencies": true
 		},
@@ -662,6 +676,7 @@
 		"packages/react",
 		"packages/better-auth",
 		"examples/sharing-hono-sqlite",
-		"examples/delegated-agent-sqlite"
+		"examples/delegated-agent-sqlite",
+		"examples/tanstack-start"
 	]
 }

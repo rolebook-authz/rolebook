@@ -184,10 +184,13 @@ test("representative selections still include the package that changed", () => {
 		"examples/sharing-hono-sqlite/src/app.ts": "examples/sharing-hono-sqlite",
 		"examples/delegated-agent-sqlite/src/demo.ts": "examples/delegated-agent-sqlite",
 		"examples/delegated-agent-sqlite/tests/demo.test.ts": "examples/delegated-agent-sqlite",
+		"examples/tanstack-start/src/router.tsx": "examples/tanstack-start",
 		// The reference app builds against these, so a change to any of them reruns its smoke test.
 		"packages/better-auth/src/plugin.ts": "examples/sharing-hono-sqlite",
 		"packages/server/src/hono.ts": "examples/sharing-hono-sqlite",
 		"packages/sharing-sqlite/src/protected-authority.ts": "examples/delegated-agent-sqlite",
+		"packages/server/src/tanstack-start.ts": "examples/tanstack-start",
+		"packages/react/src/react/context.tsx": "examples/tanstack-start",
 	};
 	for (const [path, folder] of Object.entries(expectSelected)) {
 		const scope = select([path], policy, manifests);
@@ -203,6 +206,12 @@ test("representative selections still include the package that changed", () => {
 		assert.equal(scope.g0, true);
 		assert.equal(scope.g15, true);
 	}
+	// The guide's snippets are checked against the TanStack packages this example installs.
+	const start = select(["examples/tanstack-start/src/router.tsx"], policy, manifests);
+	assert.deepEqual([...start.selected].sort(), ["examples/tanstack-start", "scripts/docs"]);
+	assert.equal(start.full, false);
+	assert.equal(start.g0, true);
+	assert.equal(start.g15, true);
 	const docs = select(["docs/SECURITY_MODEL.md"], policy, manifests);
 	assert.ok(docs.selected.includes("scripts/docs"));
 	assert.ok(!docs.selected.includes("packages/sharing-sqlite"));

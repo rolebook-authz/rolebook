@@ -83,6 +83,11 @@ const MODULES: Record<string, string> = {
 	"@types/pg": "packages/sharing-postgres/node_modules/@types/pg",
 	"@electric-sql/pglite": "packages/sharing-postgres/node_modules/@electric-sql/pglite",
 	"@libsql/client": "packages/sharing-sqlite/node_modules/@libsql/client",
+	"@tanstack/react-query": "examples/tanstack-start/node_modules/@tanstack/react-query",
+	"@tanstack/react-router": "examples/tanstack-start/node_modules/@tanstack/react-router",
+	"@tanstack/react-router-ssr-query":
+		"examples/tanstack-start/node_modules/@tanstack/react-router-ssr-query",
+	"@tanstack/react-start": "examples/tanstack-start/node_modules/@tanstack/react-start",
 	"@types/node": "node_modules/@types/node",
 	"@types/bun": "node_modules/@types/bun",
 };

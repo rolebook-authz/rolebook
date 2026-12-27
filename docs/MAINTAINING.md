@@ -33,11 +33,16 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/offline` | Signed exact-check snapshot issuer/verifier | scalars-p1 and core | Node or Bun; enforcement requires a separately qualified host |
 | `skills` | Agent skills bundle | the packages above, as devDependencies | private workspace package |
 | `examples/sharing-hono-sqlite` | Runnable Hono, Better Auth and SQLite reference app with agent runs, tests and a demo | core, sharing, sharing-sqlite, server and better-auth, through their built exports | private workspace package; Bun only |
+| `examples/tanstack-start` | Runnable TanStack Start, Router and Query reference app with Better Auth and SQLite. Pins Start, Router and Query, and the guide's snippets are type-checked against them | client, core, react, server, sharing, sharing-better-auth and sharing-sqlite, through their built exports | private workspace package; Bun runs the scripts, and the app runs on the pinned Node 24 |
 | `docs/site/` | Public documentation MDX served at `rolebook.dev/docs` | checked by `scripts/docs/` against built package declarations | not an npm workspace |
 
-The `skills` workspace package and `examples/sharing-hono-sqlite` are `private: true` and are not
-npm releases; the example is not in `.github/ci/release-inventory.json`. Its `verify` script
-type-checks it, runs its smoke test and runs its demo with a one-off random secret.
+The `skills` workspace package, `examples/sharing-hono-sqlite` and `examples/tanstack-start` are
+`private: true` and are not npm releases; the examples are not in `.github/ci/release-inventory.json`.
+The `verify` script of `examples/sharing-hono-sqlite` type-checks it, runs its smoke test and runs its
+demo with a one-off random secret. The `verify` script of `examples/tanstack-start` type-checks it,
+builds it, fails if the build changed the committed `src/routeTree.gen.ts`, and tests the built app over
+HTTP on the pinned Node 24. A change to it also runs the docs checks, because the TanStack Start guide
+compiles against its dependencies.
 `skills/scripts/publish.ts` copies the built bundle into a clone of `rolebook-authz/rolebook-skills`.
 
 The application supplies the subject, the assignments, and the resource. Rolebook does not
@@ -184,7 +189,7 @@ paths with `.github/ci/affected.json`:
 | Anything under `.github/` not listed below, known or not | everything |
 | `src/**`, root manifests, lockfiles, `tsconfig.json`, `tsconfig.build.json`, lint and format configuration, and any path no rule names | the root core checks, every JavaScript workspace, docs and the native SDKs |
 | A workspace, such as `packages/offline/**` | that workspace, its dependents, packed exports and installed runtimes. `@rolebook/sharing-postgres` also runs the root core checks and the sharded workspace jobs |
-| `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside `examples/sharing-hono-sqlite`, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
+| `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside `examples/sharing-hono-sqlite`, `examples/tanstack-start`, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
 | `governance` in `affected.json`: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/secret_scanning.yml` | no code checks |
 | `docs/**` and `README.md` | the docs checks, which include the tests in `tests/` that read these pages. `docs/site/cli.mdx` also selects `packages/cli`, and `docs/site/recipes/independent-groups.mdx` also selects `packages/sharing-postgres`, because tests in those packages read them |
 | `.changeset/*.md` | no code checks. `Check changesets` runs on every pull request and merge group and validates planned releases against `package.json` peers, `skills/manifest.json`, `packages/cli` init recipes, and `query-postgres` Core peer requirements |
