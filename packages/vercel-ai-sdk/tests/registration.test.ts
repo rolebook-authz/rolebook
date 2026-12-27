@@ -31,6 +31,33 @@ describe("registration", () => {
 			expect(() => guard(tools, options)).toThrow(message);
 	});
 
+	test("rejects malformed needsApproval on ordinary tools and edits at registration", () => {
+		const invocations = createMemoryInvocationStore();
+		for (const needsApproval of ["true", "false", 1, 0, {}]) {
+			for (const [tool, binding] of [
+				[{ execute, needsApproval }, read],
+				[{ needsApproval }, edit],
+			] as const)
+				expect(() => guard({ a: tool }, { invocations, bindings: { a: binding } })).toThrow(
+					new TypeError('Tool "a" needs a boolean or function for needsApproval'),
+				);
+		}
+	});
+
+	test("preserves static and dynamic approval settings and treats null as absent", async () => {
+		for (const [needsApproval, expected] of [
+			[undefined, false],
+			[null, false],
+			[false, false],
+			[true, true],
+			[() => false, false],
+			[async () => true, true],
+		] as const) {
+			const tools = guard({ a: { execute, needsApproval } }, { bindings: { a: read } });
+			expect(await tools.a.needsApproval({ id: "d1" }, call)).toBe(expected);
+		}
+	});
+
 	test("an inherited confirm still asks the user", async () => {
 		const bindings = { a: Object.create({ ...read, confirm: true }) };
 		const tools = guard({ a: { execute } }, { bindings });

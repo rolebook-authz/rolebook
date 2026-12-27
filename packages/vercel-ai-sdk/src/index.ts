@@ -120,6 +120,13 @@ export function guardTools<const TOOLS extends ToolSet, const BINDINGS extends T
 					? `Tool "${name}" has an edit binding, so it must not have its own execute`
 					: `Tool "${name}" needs an execute function that runs on the server`,
 			);
+		if (
+			needsApproval !== undefined &&
+			needsApproval !== null &&
+			typeof needsApproval !== "boolean" &&
+			typeof needsApproval !== "function"
+		)
+			throw new TypeError(`Tool "${name}" needs a boolean or function for needsApproval`);
 		const target = (extra: object): Target => ({
 			...(typeof execute === "function"
 				? { execute: (input: unknown) => execute.call(source, input, extra) }

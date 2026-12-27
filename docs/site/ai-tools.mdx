@@ -162,8 +162,9 @@ and an MCP server [has no prompt](#your-own-mcp-server). There are two kinds, an
 
 **The signed-in user confirms.** Set `confirm: true` on a binding, or keep `needsApproval` on the
 tool. The AI SDK shows its approval prompt, and the call runs only after a yes for the same tool, call ID
-and input. Use a boolean for `confirm`. A value such as the string `"true"` throws `TypeError` when you register
-the tools.
+and input. Use a boolean for `confirm`. For `needsApproval`, use a boolean or a function that returns
+a boolean, synchronously or asynchronously. The SDK treats `null` on `needsApproval` as absent.
+A string such as `"true"` on either setting makes `guardTools()` throw `TypeError` at registration.
 
 **Someone else approves.** Add [guardrails](/docs/guardrails) and an approval queue. A call that a
 guardrail holds opens a request for the approvers you named:
@@ -530,8 +531,8 @@ Rolebook's checks, so a call that needs an approval cannot continue:
 - **A call that a [guardrail](/docs/guardrails) holds is refused.** The tool does not run, no edit is saved and no approval
   request is opened. The model reads "This tool call is not allowed." `onInternalError` receives an
   error that names the tool and says that a guardrail required an approval.
-- **`approvals`, `confirm` and `needsApproval` throw `TypeError`** when you call `guardTanStackTools()`. A
-  `needsApproval` function throws too, whatever it would answer.
+- **`guardTanStackTools()` throws `TypeError`** if you supply `approvals`, set `confirm: true` or
+  `needsApproval: true`, or pass a `needsApproval` function, whatever it would answer.
 - **Your own TanStack interrupts do not count as an approval.** You can pause a run with an interrupt, but
   the answer changes nothing for Rolebook. The guardrail still refuses the call.
 
@@ -702,7 +703,7 @@ If you register the handlers with `@modelcontextprotocol/sdk`:
   (`isError: true`, with `-32602` in its text) in place of the record, not a JSON-RPC error.
 
 A refusal is returned as a result with `isError: true`. A list is returned as `{ items: [...] }`.
-MCP has no approval prompt, so `confirm` throws `TypeError`. A call that a guardrail holds fails with "needs an
+MCP has no approval prompt, so `confirm: true` throws `TypeError`. A call that a guardrail holds fails with "needs an
 approval", and works when the client repeats it after the approval.
 
 MCP gives a call no ID that stays the same when it is repeated. Edits and approvals need one, so return it from

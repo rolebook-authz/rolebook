@@ -44,8 +44,9 @@ chat({
 
 Put `guarded.middleware` after your other middleware.
 
-**There are no approvals.** A call that a guardrail holds is always refused, and `approvals`, `confirm` and
-`needsApproval` throw `TypeError`. A TanStack interrupt of your own does not count as an approval.
+**There are no approvals.** A call that a guardrail holds is always refused. Passing `approvals`, setting
+`confirm: true` or `needsApproval: true`, or supplying a `needsApproval` function throws `TypeError`.
+A TanStack interrupt of your own does not count as an approval.
 
 ## Peers
 

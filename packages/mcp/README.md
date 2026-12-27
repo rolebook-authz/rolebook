@@ -54,7 +54,7 @@ Register the returned handlers in place of the originals.
   fields that it requires. Mark those fields as optional, or leave the schema out.
 - **Set `callId` for edits and approvals.** MCP has no ID that stays the same when a call is repeated. Do not
   use the JSON-RPC request ID.
-- **There is no approval prompt.** `confirm` throws `TypeError`. A call that a guardrail holds works when the
+- **There is no approval prompt.** `confirm: true` throws `TypeError`. A call that a guardrail holds works when the
   client repeats it after the approval.
 
 ## Peers

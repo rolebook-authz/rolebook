@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createMCPClient } from "@ai-sdk/mcp";
 import { mcpStructuredContent } from "@rolebook/ai";
+import { z } from "zod";
 import { guardTools } from "../src/index.js";
 import { ask, sdks } from "./sdk.js";
 import { authorizer, documentOf, records, sessionOf } from "./support.js";
@@ -14,7 +15,7 @@ const resource = ({ id }: any) => documentOf(id);
 const read = { permission: "document:read", resource, output };
 
 /** A client connected to a small MCP server in this process. */
-function connect() {
+function connect(respond: (id: string) => unknown = raw) {
 	const transport: any = {
 		async start() {},
 		async close() {},
@@ -34,7 +35,7 @@ function connect() {
 						},
 					],
 				}),
-				"tools/call": () => raw(message.params.arguments.id),
+				"tools/call": () => respond(message.params.arguments.id),
 			};
 			const result = results[message.method]?.();
 			queueMicrotask(() => transport.onmessage?.({ jsonrpc: "2.0", id: message.id, result }));
@@ -59,6 +60,32 @@ describe("tools of an @ai-sdk/mcp client", () => {
 			expect(turn.prompt).not.toContain("RAW-NOTE");
 			await client.close();
 		});
+
+	test("with outputSchema, the client extracts only successes and the guard hides error text", async () => {
+		let failed = false;
+		const error = { isError: true, content: [{ type: "text", text: "RAW-FAILURE" }] };
+		const client = await connect((id) => (failed ? error : raw(id)));
+		try {
+			const remote = await client.tools({
+				schemas: {
+					read: {
+						inputSchema: z.object({ id: z.string() }),
+						outputSchema: z.object({ id: z.string(), title: z.string(), salary: z.number() }),
+					},
+				},
+			});
+			const tools = guardTools(remote, { authorizer, session: sessionOf(), bindings: { read } });
+			if (!tools.read.execute || !remote.read.execute) throw new Error("Missing read handler");
+			const input = { id: "d1" };
+			const call = { toolCallId: "c1", messages: [], context: {} };
+			expect(await tools.read.execute(input, call)).toEqual({ id: "d1", title: "Plan" });
+			failed = true;
+			expect(await remote.read.execute(input, call)).toMatchObject(error);
+			expect(await tools.read.execute(input, call)).toEqual({});
+		} finally {
+			await client.close();
+		}
+	});
 
 	test("a failed or unstructured MCP result is not a record", () => {
 		for (const value of [null, { content: [] }, { ...raw("d1"), isError: true }])
