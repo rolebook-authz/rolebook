@@ -63,6 +63,43 @@ Both organizations have a document with the ID `launch-plan`, so a mix-up betwee
 Try this: sign in as Bob and see that the plan is not shared. Sign in as Alice, give Bob the viewer role,
 and sign in as Bob again. Then switch Alice between Acme and Globex.
 
+## Make your first change
+
+Give Acme a second document. It starts private to its owner, and you share it on its own.
+
+1. In `src/server/seed.server.ts`, add this after the call that creates Acme's launch plan:
+
+   ```ts
+   await createDocument(adapter, {
+     organizationId: organizations.acme,
+     ownerId: people.alice,
+     id: "budget",
+     title: "Acme budget",
+     body: "Hold ten percent in reserve.",
+   });
+   ```
+
+2. Stop the server, then build and seed again:
+
+   ```sh
+   bun run reset -- --yes
+   bun run build:app && bun run seed && bun run start
+   ```
+
+3. Open `http://127.0.0.1:8788/documents/budget` as each person:
+
+| Person | `budget` | Why |
+| --- | --- | --- |
+| Alice, in Acme | Allowed | She owns it |
+| Bob | Refused | He is in Acme, and has no role on it |
+| Bob, after Alice shares `launch-plan` | Still refused | A role covers one document |
+| Bob, after Alice shares `budget` | Allowed | Now he is a viewer of it |
+| Oscar | Refused | Globex has no such document |
+
+Remove Bob on the budget page, and his next read is refused. Run `bun run test` to check the exercise
+over HTTP. In a temporary database, `tests/server/first-change.test.ts` uses the budget from your seed or
+creates it if you have not made the edit yet. To go back, undo the edit and repeat step 2.
+
 ## Routes
 
 | Route | What |
@@ -131,6 +168,7 @@ whatever directory you start them from.
 - a direct call to a server function is refused without a session, across sites, or with a forged context;
 - granting and revoking a role works, and revoking it, removing the member or revoking the session stops
   the next request;
+- a second document stays private to its owner until it is shared, whatever roles exist on the first;
 - a request from an outdated page is refused, and so is the read of a page whose session switches organization
   while it renders;
 - a wrong setting stops the server before it listens, and a reset leaves other directories alone;
