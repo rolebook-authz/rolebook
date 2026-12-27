@@ -1,14 +1,30 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	constants,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import * as files from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { CASBIN_FINDING_GUIDANCE, CASBIN_REPORT_NOTE } from "@rolebook/migrate/casbin";
-import { CASBIN_HELP, readBoundedText } from "../src/commands/casbin.js";
+import { diffImportPlans } from "@rolebook/migrate";
+import {
+	CASBIN_FINDING_GUIDANCE,
+	CASBIN_PLAN_ISSUE_GUIDANCE,
+	CASBIN_REPORT_NOTE,
+	planCasbinImport,
+} from "@rolebook/migrate/casbin";
+import { CASBIN_HELP, createFlags, readBoundedText, writeNewFile } from "../src/commands/casbin.js";
 import { MIGRATE_HELP, MIGRATE_PLAN_HELP } from "../src/commands/sharing-storage.js";
-import { loadMigrateCasbin } from "../src/peers.js";
+import { casbinPlanner, loadMigrateCasbin } from "../src/peers.js";
 import { run } from "./harness.js";
 import { project } from "./temp.js";
 
@@ -273,6 +289,231 @@ describe("a file that changes while it is read", () => {
 		});
 		expect(await readBoundedText("model.conf", cwd, 8)).toBe("abcdefgh");
 		expect(await readBoundedText("model.conf", cwd, 4)).toBe("abcde");
+	});
+});
+
+describe("rolebook migrate casbin --emit-plan", () => {
+	const PLAN = ["--emit-plan", "--json", "--import-id", "guide-1", "--resource-type", "report"];
+	const INPUT = { "model.conf": MODEL, "policy.csv": POLICY };
+	const plan = (cwd: string, ...flags: string[]) => run([...ARGS, ...PLAN, ...flags], { cwd });
+	const expected = (domainType?: string) =>
+		planCasbinImport({
+			model: MODEL,
+			policy: POLICY,
+			importId: "guide-1",
+			resourceType: "report",
+			...(domainType === undefined ? {} : { domainType }),
+		});
+
+	test("prints the planner's own result, which works once parsed again", async () => {
+		const cwd = project(INPUT);
+		for (const domainType of [undefined, "workspace"]) {
+			const flags = domainType === undefined ? [] : ["--domain-type", domainType];
+			const result = await plan(cwd, ...flags);
+			expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" });
+			const printed = JSON.parse(result.stdout);
+			expect(printed).toEqual(JSON.parse(JSON.stringify(expected(domainType))));
+			expect(printed.plan.domainType).toBe(domainType ?? "tenant");
+			for (const tenant of printed.plan.tenants)
+				expect(diffImportPlans(undefined, tenant.plan).create).toEqual(tenant.plan.assignments);
+		}
+		expect(readdirSync(cwd).sort()).toEqual(["model.conf", "policy.csv"]);
+	});
+
+	test("--out creates a private file with the same bytes, and prints only totals", async () => {
+		const cwd = project(INPUT);
+		const printed = await plan(cwd);
+		const written = await plan(cwd, "--out", "plan.json");
+		expect(written).toEqual({
+			code: 0,
+			stdout: `${JSON.stringify({ ok: true, out: "plan.json", tenants: 2, assignments: 6 }, null, 2)}\n`,
+			stderr: "",
+		});
+		expect(readFileSync(join(cwd, "plan.json"), "utf8")).toBe(printed.stdout);
+		expect(lstatSync(join(cwd, "plan.json")).mode & 0o777).toBe(0o600);
+	});
+
+	test("--out never replaces a file or follows a symbolic link", async () => {
+		const cwd = project({ ...INPUT, "taken.json": "keep" });
+		mkdirSync(join(cwd, "folder"));
+		symlinkSync(join(cwd, "taken.json"), join(cwd, "link.json"));
+		symlinkSync(join(cwd, "nothing.json"), join(cwd, "dangling.json"));
+		const before = readdirSync(cwd).sort();
+		for (const [out, message] of [
+			["taken.json", "taken.json already exists; choose a new file"],
+			["link.json", "link.json already exists; choose a new file"],
+			["dangling.json", "dangling.json already exists; choose a new file"],
+			["folder", "folder already exists; choose a new file"],
+			["policy.csv", "policy.csv already exists; choose a new file"],
+			["none/plan.json", "Could not create none/plan.json"],
+			["folder/", '"folder/" is not a file path'],
+			["a\0b", '"a\\u0000b" is not a file path'],
+		] as const)
+			expect({ out, result: await plan(cwd, "--out", out) }).toEqual({
+				out,
+				result: { code: 2, stdout: "", stderr: `rolebook: ${message}\n` },
+			});
+		expect(readdirSync(cwd).sort()).toEqual(before);
+		expect(readFileSync(join(cwd, "taken.json"), "utf8")).toBe("keep");
+		expect(readFileSync(join(cwd, "policy.csv"), "utf8")).toBe(POLICY);
+	});
+
+	test("a refusal exits 1 with redacted JSON, and writes nothing", async () => {
+		const secret = "zq7secret";
+		const cwd = project({
+			...INPUT,
+			"review.csv": `${POLICY}\np, user:${secret}, north, ${secret}, read, allow`,
+			"refused.csv": `${secret}, "`,
+			"long.csv": `${POLICY}\np, role:reader, north, ${secret.repeat(20)}, read, allow`,
+			"action.csv": `${POLICY}\np, role:reader, north, report-7, ${secret}/x, allow`,
+		});
+		const before = readdirSync(cwd).sort();
+		for (const [policy, code] of [
+			["review.csv", "NOT_RECOGNIZED"],
+			["refused.csv", "NOT_RECOGNIZED"],
+			["long.csv", "ENCODED_ID_TOO_LONG"],
+			["action.csv", "UNSUPPORTED_ACTION_NAME"],
+		] as const)
+			for (const out of [[], ["--out", "plan.json"], ["--out", "model.conf"]]) {
+				const argv = ["migrate", "casbin", "--model", "model.conf", "--policy", policy];
+				const result = await run([...argv, ...PLAN, ...out], { cwd });
+				expect({ policy, code: result.code, stderr: result.stderr }).toEqual({
+					policy,
+					code: 1,
+					stderr: "",
+				});
+				const refusal = JSON.parse(result.stdout);
+				expect(Object.keys(refusal).sort()).toEqual(["issues", "ok", "report", "truncated"]);
+				expect(refusal.ok).toBe(false);
+				expect(refusal.issues).toHaveLength(1);
+				expect(refusal.issues[0]).toMatchObject({
+					code,
+					guidance: CASBIN_PLAN_ISSUE_GUIDANCE[code],
+				});
+				expect(result.stdout).not.toContain(secret);
+				expect(result.stdout).not.toContain("user:ana");
+			}
+		expect(readdirSync(cwd).sort()).toEqual(before);
+		expect(readFileSync(join(cwd, "model.conf"), "utf8")).toBe(MODEL);
+	});
+
+	test("usage errors exit 2, print no plan and write nothing", async () => {
+		const cwd = project(INPUT);
+		const emit = ["--emit-plan", "--json"];
+		const typed = [...emit, "--import-id", "a", "--resource-type"];
+		const importId = "--import-id must be 1 to 128 characters of [A-Za-z0-9._-]";
+		const typeName = "must be a letter, then at most 127 characters of [A-Za-z0-9._-]";
+		for (const [flags, message] of [
+			[["--emit-plan"], "--emit-plan needs --json"],
+			[
+				["--emit-plan", "--import-id", "a", "--resource-type", "report"],
+				"--emit-plan needs --json",
+			],
+			[emit, "--import-id is required"],
+			[[...emit, "--resource-type", "report"], "--import-id is required"],
+			[[...emit, "--import-id", "a"], "--resource-type is required"],
+			[["--import-id", "a"], "--import-id needs --emit-plan"],
+			[["--json", "--resource-type", "report"], "--resource-type needs --emit-plan"],
+			[["--json", "--domain-type", "tenant"], "--domain-type needs --emit-plan"],
+			[["--json", "--out", "plan.json"], "--out needs --emit-plan"],
+			[[...emit, "--import-id", "a b", "--resource-type", "report"], importId],
+			[[...emit, "--import-id", "a".repeat(129), "--resource-type", "report"], importId],
+			[[...emit, "--import-id", "-h", "--resource-type", "report"], "--import-id needs a value"],
+			[[...typed, "-h"], "--resource-type needs a value"],
+			[[...typed, "7"], `--resource-type ${typeName}`],
+			[[...typed, "constructor"], `--resource-type ${typeName}`],
+			[[...typed, "r".repeat(129)], `--resource-type ${typeName}`],
+			[[...typed, "report", "--domain-type", "a:b"], `--domain-type ${typeName}`],
+			[[...typed, "tenant"], "--resource-type and --domain-type must be different"],
+			[
+				[...typed, "report", "--domain-type", "report"],
+				"--resource-type and --domain-type must be different",
+			],
+			[[...typed, "report", "--out=-h"], "--out needs a value"],
+			[["--emit-plan=yes"], "--emit-plan takes no value"],
+		] as const)
+			expect({ flags, result: await run([...ARGS, ...flags], { cwd }) }).toEqual({
+				flags,
+				result: {
+					code: 2,
+					stdout: "",
+					stderr: `rolebook: ${message}\nRun rolebook --help for usage.\n`,
+				},
+			});
+		expect(readdirSync(cwd).sort()).toEqual(["model.conf", "policy.csv"]);
+	});
+
+	test("accepts every type name the planner accepts, and no other", async () => {
+		const cwd = project(INPUT);
+		for (const name of ["a", "A.b_c-9", "r".repeat(128), "__proto__", "prototype", "é", "a b"]) {
+			let planned = true;
+			try {
+				planCasbinImport({ model: MODEL, policy: POLICY, importId: "a", resourceType: name });
+			} catch {
+				planned = false;
+			}
+			const flags = ["--emit-plan", "--json", "--import-id", "a", "--resource-type", name];
+			const { code } = await run([...ARGS, ...flags], { cwd });
+			expect({ name, code }).toEqual({ name, code: planned ? 0 : 2 });
+		}
+	});
+
+	test("an unreadable input leaves --out alone", async () => {
+		const cwd = project({ "model.conf": MODEL });
+		expect(await plan(cwd, "--out", "plan.json")).toEqual({
+			code: 2,
+			stdout: "",
+			stderr: "rolebook: No file at policy.csv\n",
+		});
+		expect(existsSync(join(cwd, "plan.json"))).toBe(false);
+	});
+
+	test("the file is created exclusively, with or without O_NOFOLLOW", () => {
+		const { O_CREAT, O_EXCL, O_NOFOLLOW, O_WRONLY } = constants;
+		expect(createFlags()).toBe(O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW);
+		expect(createFlags({})).toBe(O_WRONLY | O_CREAT | O_EXCL);
+	});
+
+	test("a failed write removes the file it created, and nothing that replaced it", async () => {
+		const open = files.open;
+		const failing = (before: () => void) =>
+			spyOn(files, "open").mockImplementation(async (...args) => {
+				const handle = await open(...args);
+				handle.writeFile = async () => {
+					before();
+					throw new Error("ENOSPC: secret detail");
+				};
+				return handle;
+			});
+		const cwd = project({});
+		const failure = { code: "WRITE_FAILED", exitCode: 2, message: "Could not write plan.json" };
+		const spy = failing(() => {});
+		try {
+			await expect(writeNewFile("plan.json", cwd, "text")).rejects.toMatchObject(failure);
+			expect(readdirSync(cwd)).toEqual([]);
+			spy.mockRestore();
+			const replaced = failing(() => {
+				renameSync(join(cwd, "plan.json"), join(cwd, "moved.json"));
+				writeFileSync(join(cwd, "plan.json"), "other");
+			});
+			await expect(writeNewFile("plan.json", cwd, "text")).rejects.toMatchObject(failure);
+			replaced.mockRestore();
+			expect(readFileSync(join(cwd, "plan.json"), "utf8")).toBe("other");
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("a peer that only has the analyzer is MISSING_PEER", async () => {
+		const { planCasbinImport: _, ...older } = await loadMigrateCasbin();
+		expect(() => casbinPlanner(older)).toThrow(
+			expect.objectContaining({
+				code: "MISSING_PEER",
+				exitCode: 2,
+				message:
+					"--emit-plan needs a version of @rolebook/migrate that has planCasbinImport (1.1.0 or later) in your project, next to @rolebook/cli",
+			}),
+		);
 	});
 });
 

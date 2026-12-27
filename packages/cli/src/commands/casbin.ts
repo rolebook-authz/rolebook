@@ -1,5 +1,5 @@
-import type { Stats } from "node:fs";
-import { type FileHandle, lstat, open } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { type FileHandle, lstat, open, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
 	booleanFlag,
@@ -7,25 +7,43 @@ import {
 	type ParsedArgs,
 	parseArgs,
 	requiredFlag,
+	stringFlag,
 	usage,
 } from "../args.js";
 import { CliError, type CliIo, EXIT } from "../io.js";
 import { assertFilePath, openFlags, sameFile } from "../json-file.js";
 import { emit } from "../output.js";
-import { type CasbinPeer, type CasbinReportShape, loadMigrateCasbin } from "../peers.js";
+import {
+	type CasbinPeer,
+	type CasbinReportShape,
+	casbinPlanner,
+	loadMigrateCasbin,
+} from "../peers.js";
+import { safeJson } from "../safe.js";
 
 export const CASBIN_HELP = `Usage: rolebook migrate casbin --model <path> --policy <path> [--json]
+       rolebook migrate casbin --model <path> --policy <path> --emit-plan --json
+         --import-id <id> --resource-type <type> [--domain-type <type>] [--out <path>]
 Check whether a Casbin model and its policy CSV have the domain role shape the migration guide covers.
 
   --model <path>    The Casbin model file, at most 64 KiB
   --policy <path>   The policy CSV file, at most 1 MiB
   --json            Print the report as JSON
 
-Both files are read as text and nothing in them runs. The command writes no file and plans no
-import. The report names codes, lines and totals, never a subject, role, domain or object. It never
-authorizes a cutover. Needs @rolebook/migrate 1.1.0 or later in your project.
+Both files are read as text and nothing in them runs. Without --emit-plan the command writes no file
+and plans no import. The report names codes, lines and totals, never a subject, role, domain or
+object. It never authorizes a cutover. Needs @rolebook/migrate 1.1.0 or later in your project.
 
-Exit status: 0 recognized, 1 review_required or refused, 2 the command could not run.`;
+  --emit-plan             Plan a Rolebook policy and each domain's assignments. Needs --json
+  --import-id <id>        Names the import: 1 to 128 of [A-Za-z0-9._-]
+  --resource-type <type>  The Rolebook resource type for the Casbin objects
+  --domain-type <type>    The parent resource type for the Casbin domains (default: tenant)
+  --out <path>            Write the plan to this new file, which only you can read, and print totals
+
+A plan holds the users, domains and objects of your files. A refused plan holds none of them, and
+no file is written. An existing file or symbolic link at --out is never replaced.
+
+Exit status: 0 recognized or planned, 1 review_required or refused, 2 the command could not run.`;
 
 function fileError(message: string): CliError {
 	return new CliError("FILE", message);
@@ -93,11 +111,114 @@ export async function readBoundedText(path: string, cwd: string, limit: number):
 	}
 }
 
-/** A required path. A help flag is never taken as one, however it is spelled. */
-function pathFlag(args: ParsedArgs, name: string): string {
-	const path = requiredFlag(args, name);
-	if (path === "--help" || path === "-h") throw usage(`--${name} needs a value`);
-	return path;
+/** A flag's value. A help flag is never taken as one, however it is spelled. */
+function valueFlag(args: ParsedArgs, name: string): string | undefined {
+	const value = stringFlag(args, name);
+	if (value === "--help" || value === "-h") throw usage(`--${name} needs a value`);
+	return value;
+}
+
+function requiredValue(args: ParsedArgs, name: string): string {
+	return valueFlag(args, name) ?? requiredFlag(args, name);
+}
+
+interface PlanOptions {
+	readonly importId: string;
+	readonly resourceType: string;
+	readonly domainType: string;
+	readonly out: string | undefined;
+}
+
+const PLAN_FLAGS = ["import-id", "resource-type", "domain-type", "out"] as const;
+/** The grammars `planCasbinImport` has, checked here so that a wrong flag is a usage error. */
+const IMPORT_ID = /^[A-Za-z0-9._-]{1,128}$/;
+const TYPE_NAME = /^(?!(?:prototype|constructor)$)[A-Za-z][A-Za-z0-9._-]{0,127}$/;
+
+/** The options of `--emit-plan`, or undefined without it. Its other flags mean nothing alone. */
+function planOptions(args: ParsedArgs): PlanOptions | undefined {
+	if (!booleanFlag(args, "emit-plan")) {
+		const stray = PLAN_FLAGS.find((name) => stringFlag(args, name) !== undefined);
+		if (stray !== undefined) throw usage(`--${stray} needs --emit-plan`);
+		return undefined;
+	}
+	if (!booleanFlag(args, "json")) throw usage("--emit-plan needs --json");
+	const importId = requiredValue(args, "import-id");
+	const resourceType = requiredValue(args, "resource-type");
+	const domainType = valueFlag(args, "domain-type") ?? "tenant";
+	const out = valueFlag(args, "out");
+	if (!IMPORT_ID.test(importId))
+		throw usage("--import-id must be 1 to 128 characters of [A-Za-z0-9._-]");
+	for (const [name, value] of [
+		["resource-type", resourceType],
+		["domain-type", domainType],
+	] as const)
+		if (!TYPE_NAME.test(value))
+			throw usage(`--${name} must be a letter, then at most 127 characters of [A-Za-z0-9._-]`);
+	if (resourceType === domainType)
+		throw usage("--resource-type and --domain-type must be different");
+	if (out !== undefined) assertFilePath(out, "FILE");
+	return { importId, resourceType, domainType, out };
+}
+
+/**
+ * The flags a plan is created with. `O_EXCL` refuses anything already at the path, a symbolic link
+ * included, in the same step that creates the file. Windows has no `O_NOFOLLOW`.
+ */
+export function createFlags(platform: { readonly O_NOFOLLOW?: number } = constants): number {
+	return constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (platform.O_NOFOLLOW ?? 0);
+}
+
+/** Removes the file a failed write created, unless something else is at its path by now. */
+async function removeCreated(absolute: string, created: Stats | undefined): Promise<void> {
+	if (created !== undefined && sameFile(created, await lstat(absolute))) await unlink(absolute);
+}
+
+/** Writes a new file that only its owner can read. A failure leaves no file behind. */
+export async function writeNewFile(path: string, cwd: string, text: string): Promise<void> {
+	const absolute = resolve(cwd, path);
+	let handle: FileHandle;
+	try {
+		handle = await open(absolute, createFlags(), 0o600);
+	} catch (error) {
+		const { code } = error as { code?: unknown };
+		throw new CliError(
+			"WRITE_FAILED",
+			code === "EEXIST" || code === "ELOOP"
+				? `${path} already exists; choose a new file`
+				: `Could not create ${path}`,
+		);
+	}
+	let created: Stats | undefined;
+	try {
+		created = await handle.stat();
+		await handle.writeFile(text);
+		await handle.close();
+	} catch {
+		// Clean-up is best effort: a failure here must not hide the write failure.
+		await Promise.allSettled([handle.close()]);
+		await Promise.allSettled([removeCreated(absolute, created)]);
+		throw new CliError("WRITE_FAILED", `Could not write ${path}`);
+	}
+}
+
+/** Prints or writes the planner's own result. A refusal is only ever printed. */
+async function emitPlan(
+	peer: CasbinPeer,
+	files: { readonly model: string; readonly policy: string },
+	{ out, ...names }: PlanOptions,
+	io: CliIo,
+): Promise<number> {
+	const result = casbinPlanner(peer)({ ...files, ...names });
+	const text = `${safeJson(result, 2)}\n`;
+	if (!result.ok || out === undefined) {
+		io.stdout(text);
+		return result.ok ? EXIT.ok : EXIT.negative;
+	}
+	await writeNewFile(out, io.cwd, text);
+	const { tenants } = result.plan;
+	const assignments = tenants.reduce((total, { plan }) => total + plan.assignments.length, 0);
+	io.stdout(`${safeJson({ ok: true, out, tenants: tenants.length, assignments }, 2)}\n`);
+	return EXIT.ok;
 }
 
 function reportLines(report: CasbinReportShape, guidance: CasbinPeer["CASBIN_FINDING_GUIDANCE"]) {
@@ -121,13 +242,27 @@ function reportLines(report: CasbinReportShape, guidance: CasbinPeer["CASBIN_FIN
 }
 
 export async function runCasbin(argv: readonly string[], io: CliIo): Promise<number> {
-	const args = parseArgs(argv, { model: "string", policy: "string", json: "boolean" });
+	const args = parseArgs(argv, {
+		model: "string",
+		policy: "string",
+		json: "boolean",
+		"emit-plan": "boolean",
+		"import-id": "string",
+		"resource-type": "string",
+		"domain-type": "string",
+		out: "string",
+	});
 	noPositionals(args);
-	const modelPath = pathFlag(args, "model");
-	const policyPath = pathFlag(args, "policy");
-	const { analyzeCasbin, CASBIN_FINDING_GUIDANCE, CASBIN_LIMITS } = await loadMigrateCasbin();
+	const modelPath = requiredValue(args, "model");
+	const policyPath = requiredValue(args, "policy");
+	const options = planOptions(args);
+	const peer = await loadMigrateCasbin();
+	const { analyzeCasbin, CASBIN_FINDING_GUIDANCE, CASBIN_LIMITS } = peer;
+	// A peer without the planner is reported before a file is read.
+	if (options !== undefined) casbinPlanner(peer);
 	const model = await readBoundedText(modelPath, io.cwd, CASBIN_LIMITS.modelBytes);
 	const policy = await readBoundedText(policyPath, io.cwd, CASBIN_LIMITS.policyBytes);
+	if (options !== undefined) return emitPlan(peer, { model, policy }, options, io);
 	const report = analyzeCasbin({ model, policy });
 	emit(io, booleanFlag(args, "json"), report, () => reportLines(report, CASBIN_FINDING_GUIDANCE));
 	return report.status === "recognized" ? EXIT.ok : EXIT.negative;
