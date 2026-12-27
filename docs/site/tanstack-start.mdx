@@ -33,7 +33,7 @@ calls it:
 
 ```ts title="src/server/admission.server.ts" group=start prelude=tanstack-start
 import type { TenantContext } from "@rolebook/sharing";
-// import { auth } from "./auth.server";
+// import { startAuth as auth } from "./auth.server";
 // import { findMember } from "./directory.server";
 
 export type Admission =
@@ -519,6 +519,8 @@ The page then reads the document with `useQuery(documentQuery(scope, id))`.
 Run every sign-in, sign-out and organization switch through one function:
 
 ```ts title="src/client/change-scope.ts" group=start
+// import type { getRouter } from "../router";
+
 export async function changeScope(
   router: ReturnType<typeof getRouter>,
   action: () => Promise<unknown>,
