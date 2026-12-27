@@ -101,20 +101,26 @@ function recordIdOf(importId: string, assignment: RoleAssignment): string {
 	return canonicalDigest({ importId, assignment });
 }
 
+/** An assignment with its JSON text, which identifies it within one plan. */
+interface KeyedAssignment {
+	readonly key: string;
+	readonly assignment: RoleAssignment;
+}
+
 /**
  * Give each assignment its record id, sorted by it. A record id two different assignments share
  * is a collision and refuses the import.
  */
 function planned(
 	importId: string,
-	assignments: readonly RoleAssignment[],
+	entries: readonly KeyedAssignment[],
 	issues: IssueList,
 ): PlannedAssignment[] {
 	const claimed = new Map<string, string>();
 	const records: PlannedAssignment[] = [];
-	for (const assignment of assignments) {
+	for (const { key, assignment } of entries) {
 		const recordId = recordIdOf(importId, assignment);
-		if (!claimName(claimed, recordId, JSON.stringify(assignment))) issues.add("NAME_COLLISION");
+		if (!claimName(claimed, recordId, key)) issues.add("NAME_COLLISION");
 		records.push(Object.freeze({ recordId, assignment }));
 	}
 	return records.sort((left, right) => compareText(left.recordId, right.recordId));
@@ -231,16 +237,21 @@ export function planRoleTableImport(input: {
 		issues.add("TOO_LARGE");
 		return issues.result();
 	}
+	// Read once, so the plan carries the policy its digest and rows were checked against.
+	let policy: RolebookPolicy;
 	let compiled: RolebookPolicy;
 	let policyDigest: string;
 	try {
-		compiled = definePolicy(input.policy as never) as RolebookPolicy;
+		policy = input.policy;
+		compiled = definePolicy(policy as never) as RolebookPolicy;
 		policyDigest = policyDigestOf(compiled);
 	} catch {
 		issues.add("POLICY_REJECTED");
 		return issues.result();
 	}
-	const unique = new Map<string, { assignment: RoleAssignment; line: number }>();
+	const unique = new Map<string, KeyedAssignment & { readonly line: number }>();
+	// Many rows name the same role, and the answer depends only on the role and this policy.
+	const selfOnlyRoles = new Map<string, boolean>();
 	for (let index = 0; index < rows.length; index++) {
 		const line = index + 1;
 		const assignment = rowAssignment(rows[index]);
@@ -257,12 +268,17 @@ export function planRoleTableImport(input: {
 			issues.add("ROW_REJECTED", { line });
 			continue;
 		}
-		if (!selfOnly(compiled, assignment.role)) {
+		let direct = selfOnlyRoles.get(assignment.role);
+		if (direct === undefined) {
+			direct = selfOnly(compiled, assignment.role);
+			selfOnlyRoles.set(assignment.role, direct);
+		}
+		if (!direct) {
 			issues.add("ROW_NOT_SELF_ONLY", { line });
 			continue;
 		}
 		const key = JSON.stringify(assignment);
-		if (!unique.has(key)) unique.set(key, { assignment, line });
+		if (!unique.has(key)) unique.set(key, { key, assignment, line });
 	}
 	if (!issues.empty) return issues.result();
 	const entries = [...unique.values()];
@@ -277,16 +293,16 @@ export function planRoleTableImport(input: {
 	for (const { count, line } of counts.values())
 		if (count > MAX_ASSIGNMENTS_PER_SUBJECT) issues.add("ASSIGNMENT_LIMIT", { line });
 	if (!issues.empty) return issues.result();
-	const assignments = entries.map((entry) => entry.assignment);
-	if (!coreAcceptsEachSubject(assignments)) issues.add("POLICY_REJECTED");
-	const records = planned(importId, assignments, issues);
+	if (!coreAcceptsEachSubject(entries.map((entry) => entry.assignment)))
+		issues.add("POLICY_REJECTED");
+	const records = planned(importId, entries, issues);
 	if (!issues.empty) return issues.result();
 	const sourceDigest = canonicalDigest({
 		source: ROLE_TABLE_SOURCE,
 		policyDigest,
-		rows: assignments.map((assignment) => JSON.stringify(assignment)).sort(compareText),
+		rows: entries.map((entry) => entry.key).sort(compareText),
 	});
-	return freezePlan(importId, sourceDigest, policyDigest, input.policy, records);
+	return freezePlan(importId, sourceDigest, policyDigest, policy, records);
 }
 
 /** Validate a plan's identity, policy digest and records; a forged or edited plan throws. */
