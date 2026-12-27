@@ -26,7 +26,10 @@ import {
 } from "../src/index.js";
 import { runAuthorizedKeyRead } from "../src/internal/transaction-runtime.js";
 import {
+	anyActionCandidatePlan,
+	type ListingCandidatePlan,
 	listingCandidatePlan,
+	resourceTypeIsWithinScope,
 	roleGrantsUnconditionally,
 	roleMayDeny,
 	roleMayGrantResourceWide,
@@ -1031,6 +1034,341 @@ describe("listing pre-filter", () => {
 		const expected = await allowedIds(harness.sharing, alice, "update");
 		expect(await interleaved(wide, harness.sharing)).toEqual(expected);
 		expect(await interleaved(harness.sharing, wide)).toEqual(expected);
+	});
+});
+
+describe("role summaries of a candidate plan", () => {
+	const planPolicy = definePolicy({
+		resources: {
+			workspace: { actions: ["read"] },
+			project: { parent: "workspace", actions: ["read", "update", "manage"] },
+		},
+		roles: {
+			owner: { scope: "project", rules: [{ effect: "allow", permission: "project:*" }] },
+			viewer: { scope: "project", rules: [{ effect: "allow", permission: "project:read" }] },
+			editor: {
+				scope: "project",
+				inherits: ["viewer"],
+				rules: [{ effect: "allow", permission: "project:update" }],
+			},
+			drafter: {
+				scope: "project",
+				inherits: ["viewer"],
+				rules: [{ effect: "allow", permission: "project:update", where: draft }],
+			},
+			titles: {
+				scope: "project",
+				rules: [{ effect: "allow", permission: "project:update", fields: ["title"] }],
+			},
+			lock: {
+				scope: "project",
+				rules: [{ effect: "deny", permission: "project:update", where: locked }],
+			},
+			title_lock: {
+				scope: "project",
+				rules: [{ effect: "deny", permission: "project:update", fields: ["title"] }],
+			},
+			locked_editor: { scope: "project", inherits: ["editor", "lock"], rules: [] },
+			blocked: { scope: "project", rules: [{ effect: "deny", permission: "project:*" }] },
+			ws_reader: { scope: "workspace", rules: [{ effect: "allow", permission: "project:read" }] },
+			ws_all: { scope: "workspace", rules: [{ effect: "allow", permission: "project:*" }] },
+			ws_drafts: {
+				scope: "workspace",
+				inherits: ["ws_reader"],
+				rules: [{ effect: "allow", permission: "project:update", where: draft }],
+			},
+			ws_titles: {
+				scope: "workspace",
+				rules: [{ effect: "allow", permission: "project:update", fields: ["title"] }],
+			},
+			ws_lock: {
+				scope: "workspace",
+				rules: [{ effect: "deny", permission: "project:update", where: locked }],
+			},
+			ws_locked_all: { scope: "workspace", inherits: ["ws_all", "ws_lock"], rules: [] },
+		},
+	});
+	const permissions = ["project:read", "project:update", "project:manage"] as const;
+	const labels = (roles: Readonly<Record<string, string>>, ownershipRole = "owner") =>
+		({
+			memberRoles: roles,
+			ownershipRole,
+			actions: {
+				read: "project:read",
+				update: "project:update",
+				edit: "project:update",
+				manage: "project:manage",
+			},
+			management: {
+				members: "project:manage",
+				invitations: "project:manage",
+				ownership: "project:manage",
+			},
+			adapter: createMemorySharingAdapter(),
+		}) as unknown as SharingResourceConfiguration;
+	const allowing = labels({ viewer: "viewer", editor: "editor", drafter: "drafter" });
+
+	/** The plan as the single-question role helpers define it, one traversal per question. */
+	function planByQuestion(
+		source: RolebookPolicy,
+		configuration: SharingResourceConfiguration,
+		principal: TenantPrincipal,
+		permission: string,
+	): ListingCandidatePlan {
+		const { tenantScope } = principal;
+		const holders = [principal.subject, ...(principal.groups ?? [])].map(
+			(ref) => `${ref.type}:${ref.id}`,
+		);
+		const valid = principal.assignments.filter(
+			({ role, scope }) =>
+				Object.hasOwn(source.roles, role) && source.roles[role]?.scope === scope.resource.type,
+		);
+		const held = valid.filter(({ subject }) => holders.includes(`${subject.type}:${subject.id}`));
+		const granting = held.filter(({ role }) => roleMayGrantResourceWide(source, role, permission));
+		const wide = granting.filter(
+			({ scope: { resource, appliesTo } }) =>
+				resource.type !== "project" &&
+				appliesTo === "descendants" &&
+				(resource.type !== tenantScope.type || resource.id === tenantScope.id) &&
+				resourceTypeIsWithinScope(source, "project", resource.type),
+		);
+		const ids = granting
+			.filter(({ scope }) => scope.resource.type === "project" && scope.resource.id.length > 0)
+			.map(({ scope }) => scope.resource.id);
+		const grantingLabels = Object.entries(configuration.memberRoles)
+			.filter(([, role]) => roleMayGrantResourceWide(source, role as string, permission))
+			.map(([label]) => label);
+		const mayDeny = (role: string) => roleMayDeny(source, role, permission);
+		return {
+			includeAllTenantResources: wide.length > 0,
+			resourceIds: wide.length > 0 ? [] : [...new Set(ids)],
+			memberRoles:
+				wide.length > 0 || grantingLabels.length > MAX_CANDIDATE_HINT_SIZE
+					? undefined
+					: grantingLabels,
+			dense:
+				wide.some(
+					({ role, scope }) =>
+						scope.resource.type === tenantScope.type &&
+						roleGrantsUnconditionally(source, role, permission),
+				) &&
+				valid.length === principal.assignments.length &&
+				!held.some(({ role }) => mayDeny(role)) &&
+				!mayDeny(configuration.ownershipRole) &&
+				!Object.values(configuration.memberRoles).some((role) => mayDeny(role as string)),
+		};
+	}
+
+	function unionByQuestion(
+		source: RolebookPolicy,
+		configuration: SharingResourceConfiguration,
+		principal: TenantPrincipal,
+	): ListingCandidatePlan {
+		const plans = permissions.map((permission) =>
+			planByQuestion(source, configuration, principal, permission),
+		);
+		const all = plans.some((plan) => plan.includeAllTenantResources);
+		const roles = new Set(plans.flatMap((plan) => plan.memberRoles ?? []));
+		return {
+			includeAllTenantResources: all,
+			resourceIds: all ? [] : [...new Set(plans.flatMap((plan) => plan.resourceIds))],
+			memberRoles:
+				all ||
+				roles.size > MAX_CANDIDATE_HINT_SIZE ||
+				plans.some((plan) => plan.memberRoles === undefined)
+					? undefined
+					: [...roles],
+			dense: false,
+		};
+	}
+
+	function expectParity(
+		configuration: SharingResourceConfiguration,
+		assignments: readonly RoleAssignment[],
+		source: RolebookPolicy = planPolicy,
+	): void {
+		const principal = principalFor(assignments);
+		for (const permission of permissions)
+			expect(
+				listingCandidatePlan(source, configuration, principal, "project", permission),
+			).toStrictEqual(planByQuestion(source, configuration, principal, permission));
+		expect(anyActionCandidatePlan(source, configuration, principal, "project")).toStrictEqual(
+			unionByQuestion(source, configuration, principal),
+		);
+	}
+
+	/** `planPolicy` with every read of a role's rules counted: one per role in each traversal. */
+	function countedPolicy() {
+		const reads: Record<string, number> = {};
+		const roles = Object.fromEntries(
+			Object.entries(planPolicy.roles).map(([name, role]) => [
+				name,
+				{
+					...role,
+					get rules() {
+						reads[name] = (reads[name] ?? 0) + 1;
+						return role.rules;
+					},
+				},
+			]),
+		);
+		return { reads, counted: { ...planPolicy, roles } as RolebookPolicy };
+	}
+	const manyScopes = Array.from({ length: MAX_CANDIDATE_HINT_SIZE }, (_, index) =>
+		assignment("drafter", "project", `p${index}`, "self"),
+	);
+	const sharedLabels = labels({
+		drafter: "drafter",
+		contractor: "drafter",
+		guest: "drafter",
+		editor: "editor",
+	});
+
+	test("256 scopes and several labels of one role traverse it once per permission", () => {
+		const { reads, counted } = countedPolicy();
+		const plan = listingCandidatePlan(
+			counted,
+			sharedLabels,
+			principalFor(manyScopes),
+			"project",
+			"project:update",
+		);
+		expect(plan.resourceIds).toHaveLength(MAX_CANDIDATE_HINT_SIZE);
+		expect(plan.memberRoles).toEqual(["drafter", "contractor", "guest", "editor"]);
+		// `viewer` is inherited by both roles, so each of their two traversals reads it.
+		expect(reads).toEqual({ drafter: 1, viewer: 2, editor: 1, owner: 1 });
+	});
+
+	test("the any-action plan traverses each role once per distinct permission", () => {
+		const { reads, counted } = countedPolicy();
+		anyActionCandidatePlan(counted, sharedLabels, principalFor(manyScopes), "project");
+		expect(reads).toEqual({ drafter: 3, viewer: 6, editor: 3, owner: 3 });
+	});
+
+	test("plans equal the single-question answers for every pair of assignments", () => {
+		const held: readonly RoleAssignment[] = [
+			...["viewer", "editor", "drafter", "titles", "locked_editor", "blocked"].map((role) =>
+				assignment(role, "project", `only-${role}`, "self"),
+			),
+			...["ws_reader", "ws_all", "ws_drafts", "ws_titles", "ws_lock", "ws_locked_all"].map((role) =>
+				assignment(role, "workspace", tenantId, "descendants"),
+			),
+			assignment("ws_all", "workspace", tenantId, "self"),
+			assignment("ws_all", "workspace", "workspace_b", "descendants"),
+			// Faulty: unknown role, inherited property name, role of another scope type.
+			assignment("gone", "project", "p1", "self"),
+			assignment("toString", "project", "p2", "self"),
+			assignment("viewer", "workspace", tenantId, "descendants"),
+			assignment("viewer", "project", "", "self"),
+			{ ...assignment("ws_all", "workspace", tenantId, "descendants"), subject: owner },
+			{ ...assignment("blocked", "project", "p3", "self"), subject: design },
+		];
+		const configurations = [
+			allowing,
+			labels({ z: "titles", a: "drafter", m: "editor", gone: "missing", proto: "toString" }),
+			labels({ viewer: "viewer", title_lock: "title_lock" }),
+			labels({ viewer: "viewer" }, "locked_editor"),
+			labels({}),
+		];
+		for (const configuration of configurations) {
+			expectParity(configuration, []);
+			for (const first of held)
+				for (const second of held) expectParity(configuration, [first, second]);
+		}
+	});
+
+	test("denies, field limits and faulty assignments keep a plan from being dense", () => {
+		const all = assignment("ws_all", "workspace", tenantId, "descendants");
+		const dense = (
+			assignments: readonly RoleAssignment[],
+			configuration = allowing,
+			permission = "project:update",
+		) =>
+			listingCandidatePlan(
+				planPolicy,
+				configuration,
+				principalFor(assignments),
+				"project",
+				permission,
+			).dense;
+		expect(dense([all])).toBe(true);
+		// An inherited conditional deny, a field-only deny and a wildcard deny all count.
+		expect(dense([assignment("ws_locked_all", "workspace", tenantId, "descendants")])).toBe(false);
+		expect(dense([all], labels({ title_lock: "title_lock" }))).toBe(false);
+		expect(dense([all], labels({ blocked: "blocked" }))).toBe(false);
+		expect(dense([all], labels({}, "locked_editor"))).toBe(false);
+		// The answers belong to one permission: the lock does not touch reads.
+		expect(dense([all], labels({ title_lock: "title_lock" }), "project:read")).toBe(true);
+		expect(dense([all, assignment("gone", "project", "p1", "self")])).toBe(false);
+		expect(dense([assignment("ws_drafts", "workspace", tenantId, "descendants")])).toBe(false);
+		expect(anyActionCandidatePlan(planPolicy, allowing, principalFor([all]), "project").dense).toBe(
+			false,
+		);
+	});
+
+	test("cycles end and more labels than a hint holds drop the role filter", () => {
+		const cyclic = {
+			...planPolicy,
+			roles: {
+				...planPolicy.roles,
+				loop_a: { scope: "project", inherits: ["loop_b"], rules: [] },
+				loop_b: {
+					scope: "project",
+					inherits: ["loop_a", "gone"],
+					rules: [{ effect: "allow", permission: "project:update" }],
+				},
+			},
+		} as RolebookPolicy;
+		expectParity(
+			labels({ a: "loop_a", b: "loop_b" }),
+			[assignment("loop_a", "project", "p1", "self")],
+			cyclic,
+		);
+		const many = (count: number) =>
+			labels(Object.fromEntries(Array.from({ length: count }, (_, i) => [`label${i}`, "editor"])));
+		for (const count of [MAX_CANDIDATE_HINT_SIZE, MAX_CANDIDATE_HINT_SIZE + 1]) {
+			expectParity(many(count), manyScopes);
+			const plan = listingCandidatePlan(
+				planPolicy,
+				many(count),
+				principalFor([]),
+				"project",
+				"project:update",
+			);
+			expect(plan.memberRoles?.length).toBe(count > MAX_CANDIDATE_HINT_SIZE ? undefined : count);
+		}
+	});
+
+	test("listAccess pages equal the per-resource answers for every scenario", async () => {
+		const harness = await createHarness();
+		const tenant = harness.sharing.forTenant({ tenantId, actor: alice });
+		const extra = {
+			foreign: [assignment("workspace_reader", "workspace", "workspace_b", "descendants")],
+			mixed: [...scenarios.S3, ...scenarios.S5, ...scenarios.S6],
+		};
+		for (const [name, assignments] of Object.entries({ ...scenarios, ...extra })) {
+			// An unknown role is malformed authority, so its pages are unavailable (see P1).
+			if (name === "S7") continue;
+			harness.assignmentsFor.current = assignments;
+			const allowed = new Set([
+				...(await allowedIds(harness.sharing, alice, "read")),
+				...(await allowedIds(harness.sharing, alice, "update")),
+			]);
+			for (const limit of [3, 100]) {
+				const listed: string[] = [];
+				let cursor: string | undefined;
+				do {
+					const page = await tenant.listAccess({
+						type: "project",
+						limit,
+						...(cursor === undefined ? {} : { cursor }),
+					});
+					listed.push(...page.resources.map((entry) => entry.resource.id));
+					cursor = page.exhausted ? undefined : page.nextCursor;
+				} while (cursor !== undefined);
+				expect(listed, `${name} limit ${limit}`).toEqual([...allowed].sort());
+			}
+		}
 	});
 });
 
