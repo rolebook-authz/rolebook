@@ -47,8 +47,8 @@ const WHITESPACE = /[^\P{Z} ]|\ufeff/u;
 
 /** Whether a line has more UTF-8 bytes than the bound. Only a line that could is encoded. */
 function isTooLong(line: string): boolean {
-	// No UTF-16 unit takes more than four bytes.
-	if (line.length * 4 <= CASBIN_LIMITS.lineBytes) return false;
+	// Each UTF-16 code unit encodes to at most three UTF-8 bytes.
+	if (line.length * 3 <= CASBIN_LIMITS.lineBytes) return false;
 	return encoder.encode(line).length > CASBIN_LIMITS.lineBytes;
 }
 

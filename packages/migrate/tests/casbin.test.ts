@@ -172,7 +172,7 @@ describe("report", () => {
 
 	test("only the domain profile without findings is recognized", () => {
 		expect(analyze().status).toBe("recognized");
-		// A numbered matcher, a comment line, blank lines, CRLF and a continued line change nothing.
+		// A comment line, blank lines, CRLF and a continued line change nothing.
 		const text = `# a comment\r\n; another\r\n\r\n${model().replaceAll("\n", "\r\n")}`;
 		expect(analyze(`# a comment\r\n\r\n${GRANT}\r\n`, text).status).toBe("recognized");
 		const continued = MATCHER.replace("&& r.obj", "\\\n  && r.obj").replace(
@@ -422,6 +422,7 @@ describe("findings", () => {
 	test("the profile's effect may continue where its text has no space", () => {
 		for (const [from, to] of [
 			["== deny", "== de\\\n  ny"],
+			["p.eft == allow", "p.\\\neft == allow"],
 			["!some", "!\\\nsome"],
 			["some(where (p.eft == allow))", "\\\nsome(where (p.eft == allow))"],
 		] as const) {
@@ -441,6 +442,13 @@ describe("findings", () => {
 			expect(places(analyze(GRANT, model({ policy_effect: `e = ${effect}` })))).toEqual([
 				`${code}@model:8`,
 			]);
+	});
+
+	test("another effect is known when a line continues inside a name", () => {
+		const effect = "some(where (p.\\\neft == allow))";
+		const report = analyze(GRANT, model({ policy_effect: `e = ${effect}` }));
+		expect(places(report)).toEqual(["EFFECT_ALLOW_OVERRIDE@model:8"]);
+		expect(report.status).toBe("review_required");
 	});
 
 	test("rows of a role type with condition parameters are refused", () => {
@@ -729,6 +737,18 @@ describe("bounds", () => {
 		expect(places(wide)).toEqual(["WORK_LIMIT_EXCEEDED@policy"]);
 		expect(wide).toMatchObject(refusal);
 		expect(wide.counts as object).toEqual(noCounts);
+	});
+
+	test("an effect that continues inside a name takes a step for each token", () => {
+		const continued = EFFECT.replace("p.eft == allow", "p.\\\neft == allow");
+		const source = model({ policy_effect: `e = ${continued}` });
+		// 2 other policy lines, 11 model lines, 20 effect and 20 matcher tokens, 6 fields.
+		const spent = 2 + 11 + 20 + 20 + 6;
+		const padded = (lines: number) => analyze(`${GRANT}\n${"#\n".repeat(lines)}`, source);
+		expect(padded(100_000 - spent).status).toBe("recognized");
+		const over = padded(100_000 - spent + 1);
+		expect(places(over)).toEqual(["WORK_LIMIT_EXCEEDED@policy"]);
+		expect(over).toMatchObject(refusal);
 	});
 
 	test("each role graph node and link takes exactly one step", () => {

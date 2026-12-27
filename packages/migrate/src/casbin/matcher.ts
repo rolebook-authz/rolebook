@@ -54,10 +54,10 @@ const EFFECTS: ReadonlyMap<string, CasbinFindingCode> = new Map([
  * Casbin reads it, and only that spelling is the profile's. Any other effect is told by its tokens.
  */
 export function classifyEffect(
-	{ value, exact }: { readonly value: string; readonly exact: string },
+	{ exact }: { readonly exact: string },
 	steps: Steps,
 ): CasbinFindingCode | undefined {
-	const tokens = tokenize(value, steps);
+	const tokens = tokenize(exact, steps);
 	if (exact === PROFILE_EFFECT) return undefined;
 	return EFFECTS.get(tokens?.join(" ") ?? "") ?? "UNKNOWN_EFFECT";
 }

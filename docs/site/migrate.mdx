@@ -362,8 +362,12 @@ The domain role profile is exact:
 
 `profile` names the shape of the definitions and matcher: `domain_rbac`, `rbac` or `acl` (roles or an access list
 without domains), `abac` (attributes, literals or rule expressions in the matcher), or `unrecognized`. The policy
-effect is judged separately, by findings. Numbered effects and matchers, such as `e2` and `m2`, get the same findings
-as `e` and `m`, and do not change the profile.
+effect is judged separately, by findings.
+
+Numbered effects, such as `e2`, get the same findings as `e`. Numbered matchers, such as `m2`, are checked for
+malformed syntax, unsupported features and unrecognized expressions, but need not have the shape of the model's main
+definitions. Neither changes `profile`, but each gives `MULTIPLE_DEFINITIONS`, so a model with one is never
+`recognized`.
 
 ### Limits
 
