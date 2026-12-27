@@ -34,7 +34,7 @@ authentication-provider, framework, or UI dependency, and nothing in its request
 Use it when the code that asks runs on your server in TypeScript or JavaScript. It is the shortest path:
 a check adds no network hop and does not depend on another service being available. Route checks for [Hono](/docs/hono),
 [Express 5](/docs/express), and [Fastify 5](/docs/fastify) are thin middleware over it, and
-[Next.js](/docs/nextjs) calls it directly.
+[Next.js](/docs/nextjs) and [TanStack Start](/docs/tanstack-start) call it directly.
 
 Your application owns the inputs: the authenticated subject, assignments from an authoritative store,
 and a resource loaded through a tenant-scoped query with its complete ancestry. Start with the

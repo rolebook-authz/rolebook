@@ -107,7 +107,7 @@ folders. Each resource type can have at most one parent type, which rules out ar
 ## Integrations
 
 - **HTTP routes** — Use Core middleware with [Hono](https://rolebook.dev/docs/hono), [Express](https://rolebook.dev/docs/express) or [Fastify](https://rolebook.dev/docs/fastify).
-- **Web apps** — Check access on the server in [Next.js](https://rolebook.dev/docs/nextjs) and build sharing controls with [React](https://rolebook.dev/docs/react).
+- **Web apps** — Check access on the server in [Next.js](https://rolebook.dev/docs/nextjs) or [TanStack Start](https://rolebook.dev/docs/tanstack-start) and build sharing controls with [React](https://rolebook.dev/docs/react).
 - **Identity** — Connect [Better Auth](https://rolebook.dev/docs/better-auth), [Clerk](https://rolebook.dev/docs/sharing-clerk) or [WorkOS](https://rolebook.dev/docs/sharing-workos) to Sharing. Your identity provider handles sign-in.
 - **Other languages** — The [Go, Python and Rust SDKs](https://rolebook.dev/docs/sdks) call your Sharing API or Decision Service. Your server evaluates the policy.
 - **Coding assistants** — Use the [Rolebook skills](https://rolebook.dev/docs/agents/skills) for setup and integration guidance.

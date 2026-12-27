@@ -33,11 +33,16 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/offline` | Signed exact-check snapshot issuer/verifier | scalars-p1 and core | Node or Bun; enforcement requires a separately qualified host |
 | `skills` | Agent skills bundle | the packages above, as devDependencies | private workspace package |
 | `examples/sharing-hono-sqlite` | Runnable Hono, Better Auth and SQLite reference app with agent runs, tests and a demo | core, sharing, sharing-sqlite, server and better-auth, through their built exports | private workspace package; Bun only |
+| `examples/tanstack-start` | Runnable TanStack Start, Router and Query reference app with Better Auth and SQLite. Pins Start, Router and Query, and the guide's snippets are type-checked against them | client, core, react, server, sharing, sharing-better-auth and sharing-sqlite, through their built exports | private workspace package; Bun runs the scripts, and the app runs on the pinned Node 24 |
 | `docs/site/` | Public documentation MDX served at `rolebook.dev/docs` | checked by `scripts/docs/` against built package declarations | not an npm workspace |
 
-The `skills` workspace package and `examples/sharing-hono-sqlite` are `private: true` and are not
-npm releases; the example is not in `.github/ci/release-inventory.json`. Its `verify` script
-type-checks it, runs its smoke test and runs its demo with a one-off random secret.
+The `skills` workspace package, `examples/sharing-hono-sqlite` and `examples/tanstack-start` are
+`private: true` and are not npm releases; the examples are not in `.github/ci/release-inventory.json`.
+The `verify` script of `examples/sharing-hono-sqlite` type-checks it, runs its smoke test and runs its
+demo with a one-off random secret. The `verify` script of `examples/tanstack-start` type-checks it,
+builds it, fails if the build changed the committed `src/routeTree.gen.ts`, and tests the built app over
+HTTP on the pinned Node 24. A change to it also runs the docs checks, because the TanStack Start guide
+compiles against its dependencies.
 `skills/scripts/publish.ts` copies the built bundle into a clone of `rolebook-authz/rolebook-skills`.
 
 The application supplies the subject, the assignments, and the resource. Rolebook does not
@@ -184,7 +189,7 @@ paths with `.github/ci/affected.json`:
 | Anything under `.github/` not listed below, known or not | everything |
 | `src/**`, root manifests, lockfiles, `tsconfig.json`, `tsconfig.build.json`, lint and format configuration, and any path no rule names | the root core checks, every JavaScript workspace, docs and the native SDKs |
 | A workspace, such as `packages/offline/**` | that workspace, its dependents, packed exports and installed runtimes. `@rolebook/sharing-postgres` also runs the root core checks and the sharded workspace jobs |
-| `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside `examples/sharing-hono-sqlite`, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
+| `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside `examples/sharing-hono-sqlite`, `examples/tanstack-start`, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
 | `governance` in `affected.json`: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/secret_scanning.yml` | no code checks |
 | `docs/**` and `README.md` | the docs checks, which include the tests in `tests/` that read these pages. `docs/site/cli.mdx` also selects `packages/cli`, and `docs/site/recipes/independent-groups.mdx` also selects `packages/sharing-postgres`, because tests in those packages read them |
 | `.changeset/*.md` | no code checks. `Check changesets` runs on every pull request and merge group and validates planned releases against `package.json` peers, `skills/manifest.json`, `packages/cli` init recipes, and `query-postgres` Core peer requirements |
@@ -336,6 +341,77 @@ no shard or in two. Correct the seconds when one shard becomes much slower than 
   `tests/v4-authoring-operator-omissions.test.ts` checks that refusal. After adding a
   `ValueOperator`, update the handwritten lists in the script and in
   `tests/v4-authoring-introspector.test.ts`.
+
+### Published package check
+
+`bun run verify:published -- --only npm` installs the npm releases recorded in
+`.github/ci/release-inventory.json` into clean consumers and runs their first decision. Run it from
+an unmodified checkout after the pull request that records a release merges.
+
+Use a disposable Linux machine with Docker, at least 3 GB of free disk space and no other work on
+it. Install Bun 1.4.3, the version in `packageManager`, and run `bun ci` in the checkout first; the
+command stops with `TOOL_VERSION_MISMATCH` on another Bun version. The command runs published code,
+so do not use a personal computer. It stops on any system other than Linux. It needs no npm or
+GitHub credentials and publishes nothing. Remove the machine afterwards. The command removes its own
+containers and files but keeps the Node image.
+
+Each consumer goes through separate containers. All of them run without root, capabilities, the
+Docker socket or the checkout:
+
+1. **Acquire, with a network.** A pinned npm installs exact versions with strict peers and no
+   lifecycle scripts. `npm audit signatures` must then pass for the installed packages. Because it
+   checks what the registry serves now and never reads the lock, npm's own `pacote` library also
+   verifies the registry signature of every locked name and version, and the signed SHA-512 must
+   equal the one in the lock. This covers third-party, nested and optional packages, including those
+   for other platforms. `pacote` also returns records that it did not verify, so each record must
+   have its own SHA-512 and signatures, and the result must match them. For every Rolebook package,
+   Sigstore's library must also verify a SLSA provenance statement that this repository's
+   `npm-publish.yml` signed on `main`, for the exact package, version and bytes. Releases can come
+   from different commits, so the report lists the source commit of each package. npm hides a
+   failure to read or unpack an optional package, so the installed locations must equal npm's own
+   plan for the lock. That plan leaves out only optional packages for another platform or runtime,
+   and what only those need. No package code runs.
+2. **Install, without a network.** The driver compares the lock with the signed digests outside the
+   container and hands on that same text, read-only. npm installs it again from the downloaded cache
+   and checks every tarball against its locked SHA-512. The result must have exactly the locations
+   from the first install, optional packages included, with the locked names and versions and no
+   links. The driver checks the locations of both installs against the lock before anything runs.
+3. **Execute, without a network.** The container first proves its own isolation. The Core-only
+   consumer runs the README quick start unchanged and a separate program that checks both decisions
+   as values. The other consumer imports the root of every published package with the peers pinned
+   in `.github/ci/package-consumers.json` and `.github/ci/runtimes.json`.
+
+The command prints a JSON report with the tested commit, package versions, phase durations and a
+reason code for each failure. It contains no package output or local paths.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Every recorded release passed. |
+| 1 | A check failed, or the command or checkout is invalid. Repeating the run gives the same result. |
+| 2 | The run proved nothing. Docker, the registry, the trust data or the isolation was unavailable, or the run was interrupted. Correct that and run it again. |
+
+A registry signature proves that npm published those bytes under that name and version. It does not
+prove who built them. Only the Rolebook packages need provenance, so the check says nothing about
+the source of a third-party package.
+
+A locked digest that differs from the signed one fails with `INTEGRITY_MISMATCH`, an absent
+signature with `SIGNATURE_MISSING` and a wrong one with `SIGNATURE_INVALID`. An unknown or expired
+key, a record for another package, or a record that is incomplete or contradicts itself fails with
+`SIGNATURE_CHECK_FAILED`.
+
+`INSTALL_INCOMPLETE` means that the first install lacks a package that belongs on this platform. npm
+does not say why, so the run is inconclusive; run it again. A missing, extra or repeated location
+after that fails with `INSTALL_TREE_INVALID`.
+
+A package without a recorded release is listed under `excluded`. The check covers package roots, not
+subpaths, the CLI or other package managers. Pull requests run only its offline tests,
+`tests/v4-published-consumers*.test.ts`, which never contact a registry or Docker.
+
+The npm version, its integrity and the Node image digest are pinned in `scripts/release/published/`.
+The `@sigstore/*` development dependencies match the versions inside that npm release, so the tests
+use the same verifier. Update them together. The tests that run npm's own `pacote` against a local
+server and its Arborist on a sample lock need that exact npm on `PATH` and are skipped otherwise.
+A container gets only the scripts named in `CONTAINER_SCRIPTS`; add a new one there.
 
 ### Decision algebra proof
 

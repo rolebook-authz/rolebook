@@ -45,7 +45,8 @@
 		"packages/*",
 		"skills",
 		"examples/sharing-hono-sqlite",
-		"examples/delegated-agent-sqlite"
+		"examples/delegated-agent-sqlite",
+		"examples/tanstack-start"
 	],
 	"peerDependenciesMeta": {
 		"hono": {
@@ -88,6 +89,7 @@
 		"changeset:check": "bun .github/scripts/changeset-check-cli.ts",
 		"release:orchestrate": "bun scripts/release/promote.ts",
 		"release:audit": "bun scripts/release/audit.ts",
+		"verify:published": "bun scripts/release/verify-published.ts",
 		"release:status": "bun .github/scripts/release-plan-cli.ts status",
 		"release:prepare": "bun .github/scripts/release-plan-cli.ts prepare"
 	},
@@ -103,6 +105,10 @@
 		"@changesets/read": "1.1.0",
 		"@changesets/types": "7.1.0",
 		"@manypkg/get-packages": "3.1.0",
+		"@sigstore/bundle": "4.0.0",
+		"@sigstore/core": "3.2.1",
+		"@sigstore/protobuf-specs": "0.5.1",
+		"@sigstore/verify": "3.1.1",
 		"@types/bun": "^1.4.3",
 		"@types/node": "^26.6.11",
 		"@types/semver": "7.8.0",

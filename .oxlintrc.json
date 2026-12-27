@@ -10,6 +10,7 @@
 	},
 	"ignorePatterns": [
 		"**/dist",
+		"examples/tanstack-start/src/routeTree.gen.ts",
 		"scripts/docs/.snippets",
 		"skills/.snippets",
 		"skills/.release",
