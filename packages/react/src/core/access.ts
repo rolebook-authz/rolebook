@@ -195,7 +195,13 @@ export async function describeWithFallback(
 	client: SharingKitClient,
 	resource: SharingResource,
 ): Promise<KitDescriptionResult> {
-	return describeNegotiated(client, resource, new Set());
+	// Nothing supersedes a one-shot read, so it always has an answer.
+	return describeNegotiated(
+		client,
+		resource,
+		new Set(),
+		() => true,
+	) as Promise<KitDescriptionResult>;
 }
 
 /**
@@ -209,16 +215,21 @@ export async function describeWithFallback(
  * one call. The store owns one set per store (the module holds no state), so a server
  * upgraded mid-session is picked up by a new store, as a page reload creates; the older
  * read keeps answering until then.
+ *
+ * Resolves to `undefined`, starting no further read, once `stillCurrent` says the load it answers
+ * was superseded or has failed. What a read proved about the server is remembered even then.
  */
 async function describeNegotiated(
 	client: SharingKitClient,
 	resource: SharingResource,
 	unknown: Set<string>,
-): Promise<KitDescriptionResult> {
+	stillCurrent: () => boolean,
+): Promise<KitDescriptionResult | undefined> {
 	for (const method of ["describeAccessDetails", "describeInheritedAccess"] as const) {
 		if (unknown.has(method)) continue;
 		const read = client[method];
 		if (typeof read !== "function") continue;
+		if (!stillCurrent()) return undefined;
 		try {
 			const result = await read.call(client, { resource });
 			if (!result.ok) return result;
@@ -231,8 +242,10 @@ async function describeNegotiated(
 		} catch (error) {
 			if (!isUnknownDescriptionOperation(error)) throw error;
 			if (errorCode(error) === "UNKNOWN_OPERATION") unknown.add(method);
+			if (!stillCurrent()) return undefined;
 		}
 	}
+	if (!stillCurrent()) return undefined;
 	const result = await client.describeAccess({ resource });
 	if (!result.ok) return result;
 	return Object.freeze({
@@ -335,6 +348,13 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 	 * would store another credential's answer under that scope's key.
 	 */
 	let active: string | undefined;
+	/**
+	 * `active`, once a sweep has dropped every entry outside it. `load()` then lets no other scope
+	 * in, so retaining the same scope again has nothing to drop.
+	 */
+	let swept: string | undefined;
+	/** Identifies the latest sweep: a listener may `retain()` again while one is dropping. */
+	let sweepGeneration = 0;
 
 	function notify(key: string): void {
 		const set = listeners.get(key);
@@ -434,18 +454,35 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 		});
 	}
 
-	async function read(resource: SharingResource): Promise<SharingAccessState> {
+	/** One load's answer, or `undefined` when it was superseded and stopped before it had one. */
+	async function read(
+		resource: SharingResource,
+		stillCurrent: () => boolean,
+	): Promise<SharingAccessState | undefined> {
 		for (let attempt = 1; ; attempt += 1) {
-			let described: KitDescriptionResult;
+			// Also reached before a revision retry.
+			if (!stillCurrent()) return undefined;
+			// A failed `permissions()` ends the attempt while its description read is still pending.
+			// That read must not go on to an older one when it settles, even in the same turn, which
+			// is before `Promise.all` has passed the failure on: the `catch` below runs first.
+			let attemptActive = true;
+			const attemptCurrent = () => attemptActive && stillCurrent();
+			let described: KitDescriptionResult | undefined;
 			let permitted: WireResourcePermissionsResult;
 			try {
 				[described, permitted] = await Promise.all([
-					describeNegotiated(client, resource, unknownDescriptionReads),
-					client.permissions({ resource }),
+					describeNegotiated(client, resource, unknownDescriptionReads, attemptCurrent),
+					Promise.resolve(client.permissions({ resource })).catch((error) => {
+						attemptActive = false;
+						throw error;
+					}),
 				]);
 			} catch (error) {
 				return Object.freeze({ status: "unavailable", code: errorCode(error) });
+			} finally {
+				attemptActive = false;
 			}
+			if (described === undefined || !stillCurrent()) return undefined;
 			if (described.ok !== true) return DENIED;
 			const access = described.direct;
 			if (access.resource.type !== resource.type || access.resource.id !== resource.id) {
@@ -470,9 +507,10 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 
 	function start(key: string, entry: Entry, resource: SharingResource) {
 		const generation = entry.generation;
-		const run = read(resource).then((state) => {
-			// A newer read, a retain() of another scope, or a newer entry owns this key now.
-			if (entries.get(key) !== entry || entry.generation !== generation) return entry.state;
+		// False once a newer read, a retain() of another scope, or a newer entry owns this key.
+		const stillCurrent = () => entries.get(key) === entry && entry.generation === generation;
+		const run = read(resource, stillCurrent).then((state) => {
+			if (!stillCurrent() || state === undefined) return entry.state;
 			delete entry.inflight;
 			set(entry, state);
 			if (state.status === "fresh") armFreshness(key, entry);
@@ -518,27 +556,41 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 			const entry = entryFor(key, scope, resource);
 			if (entry.inflight !== undefined) {
 				if (!loadOptions.force) return entry.inflight;
-				entry.generation = nextGeneration++;
 			} else if (!loadOptions.force && entry.state.status === "fresh" && !aged(entry.state)) {
 				// Reused only while young enough by the clock, not merely because no timer fired yet.
 				return Promise.resolve(entry.state);
 			}
+			// The read this load replaces ends here, before any listener is told: one that throws
+			// must not leave that read able to publish, or to be reused by the next load.
+			entry.generation = nextGeneration++;
+			delete entry.inflight;
 			cancelTimer(entry);
 			const stale = staleFrom(entry.state);
 			if (stale !== undefined) set(entry, stale);
 			else if (entry.state.status !== "loading") set(entry, LOADING);
+			// Taken again, because a listener told above may have started a load of its own, which
+			// this one replaces.
+			entry.generation = nextGeneration++;
 			return start(key, entry, resource);
 		},
 		invalidate(scope, resource) {
 			return store.load(scope, resource, { force: true });
 		},
 		retain(scope) {
-			const base = baseScopeKey(normalizeScope(scope));
+			const base = baseScopeKey(scope);
+			if (active === base && swept === base) return;
 			active = base;
+			// Unset until the loop finishes: a listener that throws leaves the rest to the next call.
+			swept = undefined;
+			sweepGeneration += 1;
+			const sweep = sweepGeneration;
 			for (const [key, entry] of entries) {
 				if (keyBelongsTo(key, base)) continue;
 				drop(key, entry);
+				// A listener retained a scope meanwhile; what is left may belong to that one.
+				if (sweepGeneration !== sweep) return;
 			}
+			if (active === base && sweepGeneration === sweep) swept = base;
 		},
 		clear() {
 			for (const [key, entry] of entries) drop(key, entry);

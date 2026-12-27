@@ -101,14 +101,12 @@ export function useSharingMutations(resourceInput: SharingResource): SharingMuta
 		setOutcome(undefined);
 		setBusyCount(0);
 		refresh();
-		const onStorage = () => refresh();
-		const target = typeof window === "undefined" ? undefined : window;
-		target?.addEventListener("storage", onStorage);
+		const unwatch = intents.watchStorage(scope, resource);
 		return () => {
 			generation.current += 1;
-			target?.removeEventListener("storage", onStorage);
+			unwatch();
 		};
-	}, [refresh]);
+	}, [refresh, intents, scope, resource]);
 
 	const run = useCallback(
 		async (operation: () => Promise<SharingMutationOutcome>) => {
