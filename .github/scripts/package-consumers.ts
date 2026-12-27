@@ -234,6 +234,39 @@ export function unscopedCoreSourceFailures(
 		);
 }
 
+/**
+ * What the packed AI packages may import, in declarations and in modules. The engine and the MCP
+ * package work without any AI framework, and each framework package knows only its own.
+ */
+const AI_PACKAGE_IMPORTS: Readonly<Record<string, readonly string[]>> = {
+	"@rolebook/ai": ["@rolebook/core", "@rolebook/guardrails", "@rolebook/sharing"],
+	"@rolebook/mcp": ["@rolebook/ai"],
+	"@rolebook/tanstack-ai": ["@rolebook/ai", "@tanstack/ai"],
+	"@rolebook/vercel-ai-sdk": ["@rolebook/ai", "ai"],
+};
+const IMPORT_SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(["'])([^"'\s]+)\1/g;
+
+/** Imports of a packed AI package beyond the packages it may load or name in a type. */
+export function aiPackageImportFailures(
+	label: string,
+	files: readonly { readonly path: string; readonly text: string }[],
+): string[] {
+	const allowed = AI_PACKAGE_IMPORTS[label];
+	if (!allowed) return [];
+	return files
+		.filter((file) => /\.(?:[cm]?js|d\.[cm]?ts)$/.test(file.path))
+		.flatMap((file) =>
+			[...file.text.matchAll(IMPORT_SPECIFIER)]
+				.map((match) => match[2] ?? "")
+				.filter(
+					(specifier) =>
+						!specifier.startsWith("./") &&
+						!allowed.some((name) => specifier === name || specifier.startsWith(`${name}/`)),
+				)
+				.map((specifier) => `${label}: ${file.path} imports ${specifier}`),
+		);
+}
+
 function packedFiles(directory: string): { path: string; text: string }[] {
 	return readdirSync(directory, { recursive: true, withFileTypes: true })
 		.filter((entry) => entry.isFile())
@@ -597,9 +630,11 @@ export type NormalPeerRecipe = {
 	readonly packages: readonly string[];
 	/**
 	 * Registry packages the application installs beside them, at their pin (`externalPeers`). The
-	 * recipe runs again for each of their variants (`externalPeerVariants`).
+	 * recipe runs again for each of their variants (`externalPeerVariants`), unless `pinsOnly`.
 	 */
 	readonly externals: readonly string[];
+	/** Set when a variant of one external does not go with the pin of another. */
+	readonly pinsOnly?: boolean;
 	/** Matrix entry fixtures that must typecheck. */
 	readonly entries: readonly EntryRef[];
 	/** Hand-written fixtures in the fixture root that must typecheck. */
@@ -672,8 +707,97 @@ const sharingNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 	];
 });
 
+const AI_ENGINE = ["@rolebook/core", "@rolebook/guardrails", "@rolebook/sharing", "@rolebook/ai"];
+/** AI packages, frameworks and other packages that an AI recipe must not receive unless it lists them. */
+const AI_UNUSED = [
+	"@rolebook/mcp",
+	"@rolebook/tanstack-ai",
+	"@rolebook/vercel-ai-sdk",
+	"@ai-sdk/mcp",
+	"@tanstack/ai",
+	"ai",
+	"@rolebook/sharing-postgres",
+	"@rolebook/sharing-sqlite",
+	"@rolebook/teams",
+	...UI_PACKAGES,
+];
+
+/** One recipe for each AI package alone, and recipes for the combinations that must share one engine. */
+const aiNormalPeerRecipes: readonly NormalPeerRecipe[] = (
+	[
+		{
+			label: "recipe-ai",
+			trigger: "@rolebook/ai",
+			externals: [],
+			entries: [
+				["@rolebook/ai", "."],
+				["@rolebook/ai", "./adapter"],
+			],
+			fixtures: ["ai-adapter.ts"],
+		},
+		{
+			label: "recipe-mcp",
+			trigger: "@rolebook/mcp",
+			adapters: ["@rolebook/mcp"],
+			externals: [],
+			entries: [["@rolebook/mcp", "."]],
+			fixtures: [],
+		},
+		{
+			label: "recipe-vercel-ai-sdk",
+			trigger: "@rolebook/vercel-ai-sdk",
+			adapters: ["@rolebook/vercel-ai-sdk"],
+			// The SDK's own declarations import `json-schema` types.
+			externals: ["ai", "@types/json-schema", "zod"],
+			entries: [["@rolebook/vercel-ai-sdk", "."]],
+			fixtures: [],
+			// AI SDK 6 is supported from 6.0.202.
+			refused: { peer: "ai", version: "6.0.201" },
+		},
+		{
+			label: "recipe-vercel-ai-sdk-mcp-client",
+			trigger: "@rolebook/vercel-ai-sdk",
+			adapters: ["@rolebook/vercel-ai-sdk"],
+			// `@ai-sdk/mcp` 2 goes with AI SDK 7 only.
+			externals: ["ai", "@ai-sdk/mcp", "@types/json-schema", "zod"],
+			pinsOnly: true,
+			entries: [],
+			fixtures: ["ai-mcp-client.ts"],
+		},
+		{
+			label: "recipe-tanstack-ai",
+			trigger: "@rolebook/tanstack-ai",
+			adapters: ["@rolebook/tanstack-ai"],
+			externals: ["@tanstack/ai"],
+			entries: [["@rolebook/tanstack-ai", "."]],
+			fixtures: [],
+			refused: { peer: "@tanstack/ai", version: "1.15.0" },
+		},
+		{
+			label: "recipe-ai-adapters",
+			trigger: "@rolebook/ai",
+			adapters: ["@rolebook/mcp", "@rolebook/tanstack-ai", "@rolebook/vercel-ai-sdk"],
+			externals: ["ai", "@tanstack/ai", "@types/json-schema", "zod"],
+			entries: [],
+			fixtures: ["ai-adapters.ts"],
+		},
+	] as const satisfies readonly (Omit<NormalPeerRecipe, "packages" | "absent"> & {
+		readonly adapters?: readonly string[];
+	})[]
+).map((recipe): NormalPeerRecipe => {
+	const {
+		adapters = [],
+		...rest
+	}: { readonly adapters?: readonly string[] } & Omit<NormalPeerRecipe, "packages" | "absent"> =
+		recipe;
+	const packages = [...AI_ENGINE, ...adapters];
+	const installed = new Set([...packages, ...rest.externals]);
+	return { ...rest, packages, absent: AI_UNUSED.filter((name) => !installed.has(name)) };
+});
+
 export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	...sharingNormalPeerRecipes,
+	...aiNormalPeerRecipes,
 	{
 		label: "recipe-core-query-analysis",
 		trigger: "@rolebook/core",
@@ -910,9 +1034,9 @@ export async function verifyPackageConsumers(options: {
 			const unpacked = join(directory, "unpacked", pkg.directory);
 			mkdirSync(unpacked, { recursive: true });
 			await readArchive(runTar, pkg.name, "extraction", ["-xzf", tarball, "-C", unpacked], root);
-			failures.push(
-				...unscopedCoreSourceFailures(pkg.name, packedFiles(join(unpacked, "package"))),
-			);
+			const sources = packedFiles(join(unpacked, "package"));
+			failures.push(...unscopedCoreSourceFailures(pkg.name, sources));
+			failures.push(...aiPackageImportFailures(pkg.name, sources));
 			const archiveFiles = (
 				await readArchive(runTar, pkg.name, "file listing", ["-tzf", tarball], root)
 			)
@@ -1214,7 +1338,8 @@ export async function verifyPackageConsumers(options: {
 					.filter((pkg) => !direct.has(pkg.name))
 					.map((pkg) => [pkg.name, `file:${pkg.tarball}`]),
 			);
-			for (const { suffix, versions } of peerVersionSets(recipe.externals, matrix)) {
+			const sets = peerVersionSets(recipe.externals, matrix);
+			for (const { suffix, versions } of recipe.pinsOnly ? sets.slice(0, 1) : sets) {
 				jobs.push(async (report) => {
 					const label = `${recipe.label}${suffix}`;
 					const { consumer, output } = await install(

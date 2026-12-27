@@ -1,67 +1,25 @@
 import assert from "node:assert/strict";
-import { createToolSession, guardedToolApproval, guardTools } from "@rolebook/ai";
-import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
-import { jsonSchema, tool } from "ai";
+import { createToolSession, ToolGuardError } from "@rolebook/ai";
+import { createToolEngine } from "@rolebook/ai/adapter";
+import { load, options, sessionInput, shown } from "./ai-shared.mjs";
 
-// The packed AI package on Node with a real AI SDK tool: denied fields are removed, another record
-// is refused, and a session that the server did not make is refused.
-const policy = definePolicy({
-	version: "runtime-1",
-	resources: { customer: { actions: ["read"] } },
-	roles: {
-		support: {
-			scope: "customer",
-			rules: [
-				{ effect: "allow", permission: "customer:read" },
-				{ effect: "deny", permission: "customer:read", fields: ["iban"] },
-			],
-		},
-	},
+// The packed engine on Node with an adapter written here. No AI framework is installed.
+for (const name of ["ai", "@tanstack/ai", "@ai-sdk/mcp"])
+	await assert.rejects(import(name), { code: "ERR_MODULE_NOT_FOUND" });
+
+const call = { toolName: "readCustomer", toolCallId: "call-1" };
+const target = { execute: load };
+const make = (over = {}) =>
+	createToolEngine(["readCustomer"], options.bindings, { ...options, ...over });
+const engine = make();
+assert.deepEqual(await engine.execute(call, { id: "c1" }, target), shown);
+await assert.rejects(engine.execute(call, { id: "c2" }, target), (error) => {
+	assert.ok(error instanceof ToolGuardError);
+	return error.code === "REFUSED";
 });
-const subject = { type: "user", id: "alice" };
-const assignments = [
-	{
-		subject,
-		role: "support",
-		scope: { resource: { type: "customer", id: "c1" }, appliesTo: "self" },
-	},
-];
-const guard = (session) =>
-	guardTools(
-		{
-			readCustomer: tool({
-				inputSchema: jsonSchema({ type: "object", properties: { id: { type: "string" } } }),
-				execute: async ({ id }) => ({ id, name: "Ada", iban: "DE00" }),
-			}),
-		},
-		{
-			authorizer: createAuthorizer(policy),
-			session,
-			bindings: {
-				readCustomer: {
-					permission: "customer:read",
-					resource: ({ id }) => trustedResource({ type: "customer", id }, []),
-					output: { permission: "customer:read", fields: ["id", "name", "iban"] },
-				},
-			},
-		},
-	);
-const options = { toolCallId: "call-1", messages: [] };
-const tools = guard(() => createToolSession({ tenantId: "acme", subject, assignments }));
-
-const output = await tools.readCustomer.execute({ id: "c1" }, options);
-assert.deepEqual(output, { id: "c1", name: "Ada" });
-const shown = await tools.readCustomer.toModelOutput({
-	toolCallId: "call-1",
-	input: { id: "c1" },
-	output: { id: "c1", name: "Ada", iban: "DE00" },
-});
-assert.deepEqual(shown, { type: "json", value: { id: "c1", name: "Ada" } });
-await assert.rejects(tools.readCustomer.execute({ id: "c2" }, options), { code: "REFUSED" });
-const toolCall = { toolName: "readCustomer", toolCallId: "call-1", input: { id: "c2" } };
-assert.equal((await guardedToolApproval(tools)({ toolCall, messages: [] })).type, "denied");
-
-const forged = guard(() => ({ tenantId: "acme", subject, assignments }));
-await assert.rejects(forged.readCustomer.execute({ id: "c1" }, options), {
+const session = createToolSession(sessionInput);
+assert.deepEqual(await make({ session }).execute(call, { id: "c1" }, target), shown);
+await assert.rejects(make({ session: sessionInput }).execute(call, { id: "c1" }, target), {
 	code: "INVALID_CONTEXT",
 });
+assert.throws(() => createToolEngine(["other"], options.bindings, options), TypeError);

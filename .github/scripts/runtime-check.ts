@@ -30,6 +30,8 @@ type Matrix = {
 	 * versions: peers such as `react` that no Rolebook tarball provides.
 	 */
 	externalDependencies?: Record<string, Record<string, string>>;
+	/** Versions that replace some of those pins in a second run, such as an earlier major. */
+	externalVariants?: Record<string, Record<string, string>>;
 };
 
 type Channel = {
@@ -69,6 +71,9 @@ const directories: Record<string, string> = {
 	"@rolebook/migrate": "packages/migrate",
 	"@rolebook/guardrails": "packages/guardrails",
 	"@rolebook/ai": "packages/ai",
+	"@rolebook/vercel-ai-sdk": "packages/vercel-ai-sdk",
+	"@rolebook/tanstack-ai": "packages/tanstack-ai",
+	"@rolebook/mcp": "packages/mcp",
 	"@rolebook/scalars-p1": "packages/scalars-p1",
 	"@rolebook/decision-service": "packages/decision-service",
 	"@rolebook/offline": "packages/offline",
@@ -100,6 +105,9 @@ const requiredPeers: Record<string, readonly string[]> = {
 	"@rolebook/migrate": ["@rolebook/core"],
 	"@rolebook/guardrails": ["@rolebook/core"],
 	"@rolebook/ai": ["@rolebook/core", "@rolebook/guardrails", "@rolebook/sharing"],
+	"@rolebook/vercel-ai-sdk": ["@rolebook/ai"],
+	"@rolebook/tanstack-ai": ["@rolebook/ai"],
+	"@rolebook/mcp": ["@rolebook/ai"],
 	"@rolebook/query-testkit": ["@rolebook/core"],
 	"@rolebook/query-postgres": ["@rolebook/core"],
 	"@rolebook/decision-service": ["@rolebook/core", "@rolebook/scalars-p1"],
@@ -170,6 +178,9 @@ const buildOrder = [
 	"@rolebook/client",
 	"@rolebook/guardrails",
 	"@rolebook/ai",
+	"@rolebook/vercel-ai-sdk",
+	"@rolebook/tanstack-ai",
+	"@rolebook/mcp",
 	"@rolebook/sharing-sqlite",
 	"@rolebook/sharing-postgres",
 	"@rolebook/cli",
@@ -186,6 +197,34 @@ const buildOrder = [
 	"@rolebook/offline",
 	"@rolebook/react",
 	"@rolebook/better-auth",
+];
+
+/**
+ * The AI scenarios. Each has an install of its own with only the packages it names, so an import of
+ * another framework cannot go unnoticed.
+ */
+const aiScenarios: readonly {
+	readonly name: string;
+	readonly fixture: string;
+	readonly packages: readonly string[];
+	/** Use the pins in `externalVariants` for this package. */
+	readonly variantOf?: string;
+}[] = [
+	{ name: "ai", fixture: "ai.mjs", packages: ["@rolebook/ai"] },
+	{ name: "ai-mcp", fixture: "ai-mcp.mjs", packages: ["@rolebook/mcp"] },
+	{ name: "ai-tanstack", fixture: "ai-tanstack.mjs", packages: ["@rolebook/tanstack-ai"] },
+	{ name: "ai-vercel", fixture: "ai-vercel.mjs", packages: ["@rolebook/vercel-ai-sdk"] },
+	{
+		name: "ai-vercel-v6",
+		fixture: "ai-vercel.mjs",
+		packages: ["@rolebook/vercel-ai-sdk"],
+		variantOf: "@rolebook/vercel-ai-sdk",
+	},
+	{
+		name: "ai-adapters",
+		fixture: "ai-adapters.mjs",
+		packages: ["@rolebook/mcp", "@rolebook/tanstack-ai", "@rolebook/vercel-ai-sdk"],
+	},
 ];
 
 export function readMatrix(): Matrix {
@@ -595,35 +634,27 @@ export async function verifyRuntimes(options: {
 			runScenario(options.nodeBin, consumer, join(localFixtures, "guardrails.mjs"));
 			report.scenarios.push({ name: "guardrails", status: "passed" });
 		}
-		if (selected.has("@rolebook/ai")) {
-			runScenario(options.nodeBin, consumer, join(localFixtures, "ai.mjs"));
-			report.scenarios.push({ name: "ai", status: "passed" });
-			// Its own install without the optional peer `ai`, so an import of it cannot go unnoticed.
-			const tanstackConsumer = join(work, "consumer-ai-tanstack");
-			const tanstackFixtures = join(tanstackConsumer, "fixtures");
-			const tanstackVersion = externalDependenciesFor(["@rolebook/ai"], readMatrix())[
-				"@tanstack/ai"
-			];
-			if (!tanstackVersion)
-				throw new Error("runtime check failed: @tanstack/ai has no pinned version");
-			mkdirSync(tanstackConsumer);
+		for (const { name, fixture, packages, variantOf } of aiScenarios) {
+			if (!packages.every((entry) => selected.has(entry))) continue;
+			const isolated = join(work, `consumer-${name}`);
+			const needs = closure(packages);
+			const matrix = readMatrix();
+			mkdirSync(isolated);
 			installConsumer(
-				tanstackConsumer,
-				Object.fromEntries(
-					Object.entries(tarballs).filter(([name]) => closure(["@rolebook/ai"]).has(name)),
-				),
-				{ "@tanstack/ai": tanstackVersion },
+				isolated,
+				Object.fromEntries(Object.entries(tarballs).filter(([entry]) => needs.has(entry))),
+				{
+					...externalDependenciesFor(packages, matrix),
+					...externalDependenciesFor(variantOf ? [variantOf] : [], {
+						externalDependencies: matrix.externalVariants ?? {},
+					}),
+				},
 			);
-			cpSync(fixtures, tanstackFixtures, { recursive: true });
-			if (peerPresent(tanstackConsumer, "ai"))
-				throw new Error("runtime check failed: the TanStack AI consumer has `ai` installed");
-			assertInstalledHere(
-				"@rolebook/ai/tanstack",
-				fileURLToPath(installedPath(tanstackConsumer, "@rolebook/ai/tanstack")),
-				tanstackConsumer,
-			);
-			runScenario(options.nodeBin, tanstackConsumer, join(tanstackFixtures, "ai-tanstack.mjs"));
-			report.scenarios.push({ name: "ai-tanstack", status: "passed" });
+			for (const entry of packages)
+				assertInstalledHere(entry, fileURLToPath(installedPath(isolated, entry)), isolated);
+			cpSync(fixtures, join(isolated, "fixtures"), { recursive: true });
+			runScenario(options.nodeBin, isolated, join(isolated, "fixtures", fixture));
+			report.scenarios.push({ name, status: "passed" });
 		}
 		// `@rolebook/console-protocol/testing` needs `bun:test` and `Bun.serve`; it is Bun-only test
 		// tooling and is not executed on Node.

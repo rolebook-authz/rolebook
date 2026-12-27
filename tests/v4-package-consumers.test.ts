@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import {
+	aiPackageImportFailures,
 	assertOutsideCheckout,
 	buildOrder,
 	consumerFixtures,
@@ -970,19 +971,25 @@ describe("packed package consumers", () => {
 		]);
 	});
 
-	test("the normal-peer recipes cover Hono, Drizzle, and each SQL backend with and without guardrails and Better Auth", () => {
+	test("the normal-peer recipes cover the AI packages, Hono, Drizzle, and each SQL backend with and without guardrails and Better Auth", () => {
 		expect(NORMAL_PEER_RECIPES.map((recipe) => recipe.label).sort()).toEqual([
+			"recipe-ai",
+			"recipe-ai-adapters",
 			"recipe-better-auth-drizzle",
 			"recipe-better-auth-postgres",
 			"recipe-better-auth-sqlite",
 			"recipe-core-hono",
 			"recipe-core-query-analysis",
+			"recipe-mcp",
 			"recipe-query-postgres",
 			"recipe-server-hono",
 			"recipe-sharing-postgres",
 			"recipe-sharing-postgres-guardrails",
 			"recipe-sharing-sqlite",
 			"recipe-sharing-sqlite-guardrails",
+			"recipe-tanstack-ai",
+			"recipe-vercel-ai-sdk",
+			"recipe-vercel-ai-sdk-mcp-client",
 		]);
 		for (const recipe of NORMAL_PEER_RECIPES) {
 			if (recipe.trigger === "@rolebook/core") {
@@ -1004,6 +1011,53 @@ describe("packed package consumers", () => {
 			const withGuardrails = recipe.packages.includes("@rolebook/guardrails");
 			expect(recipe.absent.includes("@rolebook/guardrails")).toBe(!withGuardrails);
 		}
+	});
+
+	test("each AI recipe refuses the AI packages and frameworks that it does not list", () => {
+		const others = [
+			"@rolebook/mcp",
+			"@rolebook/tanstack-ai",
+			"@rolebook/vercel-ai-sdk",
+			"@ai-sdk/mcp",
+			"@tanstack/ai",
+			"ai",
+		];
+		const recipes = NORMAL_PEER_RECIPES.filter(({ packages }) => packages.includes("@rolebook/ai"));
+		expect(recipes).toHaveLength(6);
+		for (const { packages, externals, absent } of recipes) {
+			const listed = [...packages, ...externals];
+			expect(others.filter((name) => !absent.includes(name))).toEqual(
+				others.filter((name) => listed.includes(name)),
+			);
+		}
+	});
+
+	test("a packed AI package may import only what it declares, in modules and in declarations", () => {
+		const file = (path: string, text: string) => [{ path, text }];
+		for (const [name, allowed, refused] of [
+			["@rolebook/ai", "@rolebook/sharing/agent-runs", "ai"],
+			["@rolebook/mcp", "@rolebook/ai/adapter", "@modelcontextprotocol/sdk/types.js"],
+			["@rolebook/tanstack-ai", "@tanstack/ai", "ai"],
+			["@rolebook/vercel-ai-sdk", "ai", "@tanstack/ai"],
+		] as const)
+			for (const path of ["dist/index.js", "dist/index.d.ts"])
+				for (const statement of [
+					(from: string) => `import { value } from "${from}";\n`,
+					(from: string) => `export type Value = import("${from}").Value;\n`,
+					(from: string) => `import "${from}";\n`,
+				]) {
+					expect(aiPackageImportFailures(name, file(path, statement(allowed)))).toEqual([]);
+					expect(aiPackageImportFailures(name, file(path, statement("./types.js")))).toEqual([]);
+					expect(aiPackageImportFailures(name, file(path, statement(refused)))).toEqual([
+						`${name}: ${path} imports ${refused}`,
+					]);
+				}
+		// Neither a name that only starts the same way nor a README example counts as declared.
+		expect(
+			aiPackageImportFailures("@rolebook/vercel-ai-sdk", file("dist/index.js", 'import "ai-v6";')),
+		).toHaveLength(1);
+		expect(aiPackageImportFailures("@rolebook/ai", file("README.md", 'import "ai";'))).toEqual([]);
+		expect(aiPackageImportFailures("@rolebook/react", file("a.js", 'import "react";'))).toEqual([]);
 	});
 
 	test("a normal-peer recipe fails closed when a required package was not packed", async () => {

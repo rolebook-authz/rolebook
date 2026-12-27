@@ -145,6 +145,24 @@
 			"latestPublished": null
 		},
 		{
+			"name": "@rolebook/vercel-ai-sdk",
+			"directory": "packages/vercel-ai-sdk",
+			"intendedVersion": "1.0.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/tanstack-ai",
+			"directory": "packages/tanstack-ai",
+			"intendedVersion": "1.0.0",
+			"latestPublished": null
+		},
+		{
+			"name": "@rolebook/mcp",
+			"directory": "packages/mcp",
+			"intendedVersion": "1.0.0",
+			"latestPublished": null
+		},
+		{
 			"name": "@rolebook/query-postgres",
 			"directory": "packages/query-postgres",
 			"intendedVersion": "1.0.0",
