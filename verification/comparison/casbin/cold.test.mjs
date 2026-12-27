@@ -1,5 +1,6 @@
 /* global process */
-// The clock is a counter. One test starts real processes and checks only the shape of what they print.
+// Most tests use a counter as the clock. The last one starts real processes, which read the real clock, and
+// checks only the shape of what they print.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { test } from "node:test";

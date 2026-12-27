@@ -28,12 +28,14 @@ const COPIED = [
 let copies = 0;
 
 /** A private copy of the harness beside the same build, so no test edits a tracked file. */
-export function copyHarness(scratch, { ownPackages = false } = {}) {
+export function copyHarness(scratch, { ownPackages = false, ownBuild = false } = {}) {
 	copies += 1;
 	const repo = join(scratch, String(copies));
 	const root = join(repo, "verification/comparison/casbin");
 	mkdirSync(root, { recursive: true });
-	symlinkSync(`${REPO}dist`, join(repo, "dist"));
+	// A copied link would let a test change the real build.
+	if (ownBuild) cpSync(`${REPO}dist`, join(repo, "dist"), { recursive: true, dereference: true });
+	else symlinkSync(`${REPO}dist`, join(repo, "dist"));
 	for (const name of COPIED) cpSync(`${ROOT}${name}`, join(root, name), { recursive: true });
 	if (ownPackages) cpSync(`${ROOT}node_modules`, join(root, "node_modules"), { recursive: true });
 	else symlinkSync(`${ROOT}node_modules`, join(root, "node_modules"));
@@ -71,6 +73,23 @@ export function copyHarness(scratch, { ownPackages = false } = {}) {
 
 export const IDLE = { idleCpu: 0.95, load: [1, 1, 1] };
 export const BUSY = { idleCpu: 0.2, load: [9, 9, 9] };
+/** Every value looks acceptable after a conversion or a rounding, and none of them is. */
+export const NEVER_IDLE = [
+	[{ ...IDLE, idleCpu: true }, 10],
+	[{ ...IDLE, idleCpu: null }, 10],
+	[{ ...IDLE, idleCpu: "0.95" }, 10],
+	[{ ...IDLE, idleCpu: 1.01 }, 10],
+	[{ ...IDLE, load: [null, 0, 0] }, 10],
+	[{ ...IDLE, load: [0, 0, null] }, 10],
+	[{ ...IDLE, load: ["0", 0, 0] }, 10],
+	[{ ...IDLE, load: [-1, 0, 0] }, 10],
+	[{ ...IDLE, load: [0] }, 10],
+	[IDLE, -1],
+	[IDLE, "8"],
+	[IDLE, 0],
+	[IDLE, 7.5],
+	[{ ...IDLE, load: [4.004, 0, 0] }, 8],
+];
 const START = { s1: 0, s2: 10, confirm: 20 };
 const at = (minute) => new Date(Date.UTC(2030, 0, 1, 0, minute)).toISOString();
 
@@ -85,6 +104,8 @@ export const FACTS = {
 	rolebookSourceTree: "1".repeat(40),
 	rolebookSourceClean: true,
 	rolebookBuildSha256: "2".repeat(64),
+	nodeOptionsSet: false,
+	execArgvNonEmpty: false,
 };
 
 /**

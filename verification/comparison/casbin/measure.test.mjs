@@ -1,21 +1,37 @@
 /* global process */
-// The clock is a counter and the host is invented, so nothing here depends on time.
+// The clock is a counter and the accepted hosts are invented, so no result here depends on time.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import {
+	appendFileSync,
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { hostname, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { sessionArguments } from "./lib/arguments.mjs";
 import { fixtureJson } from "./lib/fixtures.mjs";
-import { environment, isIdle } from "./lib/host.mjs";
+import { environment, hostSample, isIdle } from "./lib/host.mjs";
 import { readJson, ROOT } from "./lib/pins.mjs";
 import { fileName } from "./lib/results.mjs";
 import { observeRun, prepareVariant, sampleArms, schedule } from "./lib/sample.mjs";
 import { runSession } from "./lib/session.mjs";
 import { expectedParity, planColdStarts, planWorkloads } from "./lib/workloads.mjs";
-import { BUSY, copyHarness, FACTS, IDLE, pins, plan, syntheticSession } from "./testing.mjs";
+import {
+	BUSY,
+	copyHarness,
+	FACTS,
+	IDLE,
+	NEVER_IDLE,
+	pins,
+	plan,
+	syntheticSession,
+} from "./testing.mjs";
 
 const scratch = mkdtempSync(join(tmpdir(), "casbin-measure-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -33,12 +49,15 @@ test("sizes come from the plan unless they are overridden", () => {
 		const { pairs, warmups, allowBusyHost } = sessionArguments(args, plan);
 		return [pairs, warmups, allowBusyHost];
 	};
-	assert.deepEqual(parsed("--session", "s1"), [21, 10, false]);
-	assert.deepEqual(parsed("--session", "confirm"), [101, 10, false]);
+	assert.deepEqual(parsed("--session", "s1"), [21, 5, false]);
+	assert.deepEqual(parsed("--session", "confirm"), [101, 5, false]);
 	assert.deepEqual(parsed("--session", "s2", "--smoke", "--allow-busy-host"), [2, 1, true]);
 	assert.deepEqual(parsed("--session=s2", "--pairs", "3", "--warmups", "0"), [3, 0, false]);
 	assert.equal(sessionArguments(["--session", "s1"], plan).out, `${ROOT}results`);
-	assert.equal(sessionArguments(["--session", "s1", "--out", "/tmp/x"], plan).out, "/tmp/x");
+	assert.equal(
+		sessionArguments(["--session", "s1", "--out", "/tmp/x"], plan).out,
+		resolve("/tmp/x"),
+	);
 });
 
 test("unknown, repeated, missing and malformed arguments are refused", () => {
@@ -154,7 +173,7 @@ test("every variant of every workload gives the expected answers", async () => {
 	await assert.rejects(prepareVariant("other/check", {}), /unknown engine/);
 });
 
-test("a wrong answer, an exception or an internal error ends the run", async () => {
+test("a wrong answer or an exception ends the run", async () => {
 	const workload = planWorkloads(plan)[0];
 	const [first, ...others] = workload.cases;
 	const wrong = { ...workload, cases: [{ ...first, expect: ["NOT_GRANTED"] }, ...others] };
@@ -168,14 +187,76 @@ test("a wrong answer, an exception or an internal error ends the run", async () 
 	}
 });
 
-test("a host is idle only within both limits, and missing values are never idle", () => {
+test("a fault inside the Rolebook evaluator ends the run, although it is answered with a denial", async () => {
+	const workloads = planWorkloads(plan);
+	for (const [id, variants] of [
+		["abac", ["rolebook/check", "rolebook/bound", "rolebook/explain"]],
+		["items-8", ["rolebook/bound-list"]],
+	]) {
+		const workload = workloads.find((each) => each.id === id);
+		for (const variant of variants) {
+			const engine = await prepareVariant(variant, workload.world);
+			const answers = [];
+			// The evaluator looks its rules up in a `Map`. Only the timed call sees the broken one.
+			const call = (input) => {
+				const { get } = Map.prototype;
+				Map.prototype.get = () => {
+					throw new Error("broken lookup");
+				};
+				try {
+					answers.push(engine.call(input));
+					return answers.at(-1);
+				} finally {
+					Map.prototype.get = get;
+				}
+			};
+			await assert.rejects(
+				observeRun({ ...engine, call }, workload, counter()),
+				/Rolebook reported an internal error/,
+			);
+			// Taken alone, each answer would pass as an ordinary denial.
+			assert.equal(answers.flat()[0].code, "INVALID_REQUEST");
+			assert.ok(answers.flat().every(({ allowed }) => allowed === false));
+		}
+	}
+});
+
+test("a request that Casbin rejects ends the run", async () => {
+	const workload = planWorkloads(plan).find(({ id }) => id === "abac");
+	const [first] = workload.cases;
+	// The matcher reads a property of the resource, and there is no resource.
+	const requests = [{ ...first.requests[0], attributes: null }];
+	const unreadable = { cases: [{ ...first, requests }], caseOrder: [first.id] };
+	for (const matcher of plan.matchers)
+		for (const method of ["enforce", "enforce-list", "batchEnforce"]) {
+			const engine = await prepareVariant(`casbin/${matcher}/${method}`, workload.world);
+			const answer = engine.call(engine.input(requests));
+			assert.ok(answer instanceof Promise);
+			await assert.rejects(answer, TypeError);
+			await assert.rejects(observeRun(engine, unreadable, counter()), TypeError);
+		}
+});
+
+test("a host is idle only within both limits, and malformed values are never idle", () => {
 	const idle = (sample, cpus = 10) => isIdle({ ...IDLE, ...sample }, plan.idleHost, cpus);
 	assert.equal(idle({ idleCpu: 0.8, load: [5, 9, 9] }), true);
 	assert.equal(idle({ idleCpu: 0.79 }), false);
 	assert.equal(idle({ load: [5.01, 0, 0] }), false);
 	assert.equal(idle({ idleCpu: Number.NaN }), false);
 	assert.equal(idle({ load: null }), false);
-	assert.equal(idle({}, 0), false);
+	assert.equal(isIdle({ ...IDLE, load: [4, 0, 0] }, plan.idleHost, 8), true);
+	for (const [sample, cpus] of NEVER_IDLE)
+		assert.equal(isIdle(sample, plan.idleHost, cpus), false, JSON.stringify([sample, cpus]));
+	for (const sample of [undefined, null, 1, "idle", [], {}])
+		assert.equal(isIdle(sample, plan.idleHost, 10), false);
+});
+
+test("a host sample keeps the load unrounded, and Windows has none", async () => {
+	const averages = () => [4.004, 1.23456, 0];
+	const sample = (os) => hostSample({ wait: 0, averages, os });
+	assert.deepEqual((await sample("Linux")).load, [4.004, 1.23456, 0]);
+	assert.deepEqual((await sample("Darwin")).load, [4.004, 1.23456, 0]);
+	assert.equal((await sample("Windows_NT")).load, null);
 });
 
 /** Runs a session with an invented host and parity result, and records which steps ran. */
@@ -218,7 +299,7 @@ test("parity and the host check come before the samples, and an idle session is 
 	]);
 	const saved = readJson(join(out, "measure-s1-node.json"));
 	assert.deepEqual([saved.status, saved.accepted, saved.rejections], ["finished", true, []]);
-	assert.deepEqual([saved.pairs, saved.warmups], [21, 10]);
+	assert.deepEqual([saved.pairs, saved.warmups], [21, 5]);
 });
 
 test("a busy host is refused, and a waived check is never accepted", async () => {
@@ -240,7 +321,7 @@ test("a busy host is refused, and a waived check is never accepted", async () =>
 	]);
 	assert.deepEqual(await recorded("confirm", ["--smoke"]), [
 		"2 pairs instead of 101",
-		"1 warmups instead of 10",
+		"1 warmups instead of 5",
 	]);
 });
 
@@ -260,7 +341,115 @@ test("a session is recorded once, on one build, and the confirmation comes last"
 	// The interrupted session stays visible and is not repeated.
 	assert.equal(readJson(join(out, "cold-s2-node.json")).status, "started");
 	await assert.rejects(run("s2"), /recorded once/);
-	await assert.rejects(run("confirm"), /needs s1 and s2 first/);
+	await assert.rejects(run("confirm"), /s2 is still running or was interrupted/);
+});
+
+test("no session starts beside an unfinished one or after one of another method", async () => {
+	const place = (out, kind, name, change) =>
+		writeFileSync(
+			join(out, fileName(kind, name, FACTS.runtime)),
+			JSON.stringify({ ...syntheticSession({ kind, session: name }, () => 100), ...change }),
+		);
+	const refuses = async (out, name, pattern, steps) => {
+		let samples = 0;
+		const sample = async () => {
+			samples += 1;
+		};
+		const args = ["--session", name, "--out", out];
+		await assert.rejects(session("cold", args, { sample, ...steps }), pattern);
+		assert.equal(samples, 0);
+		assert.equal(existsSync(join(out, `cold-${name}-node.json`)), false);
+	};
+	for (const [unfinished, next] of [
+		["s1", "s2"],
+		["s2", "s1"],
+		["confirm", "s1"],
+	]) {
+		const out = directory();
+		place(out, "cold", unfinished, { status: "started" });
+		await refuses(out, next, new RegExp(`${unfinished} is still running or was interrupted`));
+	}
+	const other = directory();
+	place(other, "cold", "s1", { method: "4".repeat(64) });
+	await refuses(other, "s2", /s1 was recorded with other pins, another plan or other code/);
+	// The other session claims its file while this one still runs its parity checks.
+	const late = directory();
+	const verifyParity = async () => {
+		place(late, "cold", "s1", { status: "started" });
+		return expectedParity();
+	};
+	await refuses(late, "s2", /s1 is still running/, { verifyParity });
+	// A session of the other kind is judged apart.
+	const apart = directory();
+	place(apart, "measure", "s1", { status: "started" });
+	await session("cold", ["--session", "s1", "--out", apart]);
+});
+
+test("a build, a source or a pinned file that changes during the samples is never accepted", async () => {
+	const args = (out) => ["--session", "s1", "--out", out];
+	const unfinished = (out) => {
+		const saved = readJson(join(out, "measure-s1-node.json"));
+		assert.deepEqual(
+			[saved.status, saved.accepted, saved.samples],
+			["started", undefined, undefined],
+		);
+	};
+	for (const change of [
+		{ rolebookBuildSha256: "3".repeat(64) },
+		{ rolebookSourceTree: "3".repeat(40) },
+		{ rolebookSourceClean: false },
+		{ rolebookCommit: "3".repeat(40) },
+	]) {
+		const out = directory();
+		let facts = FACTS;
+		const sample = async () => {
+			facts = { ...FACTS, ...change };
+			return {};
+		};
+		await assert.rejects(
+			session("measure", args(out), { sample, environment: () => facts }),
+			new RegExp(`stays unfinished.*: ${Object.keys(change)[0]}$`),
+		);
+		unfinished(out);
+	}
+
+	// The same with real files, in a copy that has its own build.
+	const edits = [
+		[
+			({ root }) => appendFileSync(join(root, "../../../dist/index.js"), "\n"),
+			/unfinished.*: rolebookBuildSha256$/,
+		],
+		[({ add }) => add("lib/extra.mjs", ""), /unfinished.*Pinned inputs changed:\nlib\/extra\.mjs/],
+		// New pins that match the changed file are another method.
+		[
+			async ({ add, repin }) => {
+				add("lib/extra.mjs", "");
+				await repin();
+			},
+			/unfinished.*: pins\.json$/,
+		],
+	];
+	for (const [edit, pattern] of edits) {
+		const copy = copyHarness(scratch, { ownBuild: true });
+		const load = (name) => import(pathToFileURL(join(copy.root, "lib", name)).href);
+		const [{ runSession: runCopy }, { buildDigest }] = [
+			await load("session.mjs"),
+			await load("pins.mjs"),
+		];
+		const out = directory();
+		const steps = {
+			runtime: FACTS.runtime,
+			environment: () => ({ ...FACTS, rolebookBuildSha256: buildDigest() }),
+			hostSample: async () => IDLE,
+			verifyParity: async () => expectedParity(),
+			log() {},
+		};
+		await assert.rejects(
+			runCopy("measure", args(out), () => edit(copy), steps),
+			pattern,
+		);
+		unfinished(out);
+	}
 });
 
 test("a parity mismatch or a changed pin stops a session before any sample", async () => {
@@ -326,5 +515,38 @@ test("Git ignores recorded sessions, and a session names no machine or person", 
 	assert.deepEqual(Object.keys(facts), Object.keys(FACTS));
 	assert.equal(facts.casbin, "5.51.1");
 	const { samples: _samples, ...head } = syntheticSession({ kind: "cold" }, () => 100);
-	assert.ok(!JSON.stringify({ facts, head }).includes(process.env.USER ?? "\0"));
+	const keysOf = (value) =>
+		value !== null && typeof value === "object"
+			? Object.entries(value).flatMap(([key, below]) => [key, ...keysOf(below)])
+			: [];
+	const forbidden =
+		/^(user(name)?|host_?name|home(dir)?|cwd|path|out|env|argv|execArgv|nodeOptions)$/i;
+	assert.deepEqual(
+		keysOf({ facts, head }).filter((key) => forbidden.test(key)),
+		[],
+	);
+	assert.ok(!Object.values(facts).includes(hostname()));
+});
+
+test("runtime flags are recorded as set or not set, never with their text", () => {
+	const { NODE_OPTIONS } = process.env;
+	try {
+		process.env.NODE_OPTIONS = "--require /private-marker.cjs";
+		const facts = environment(pins);
+		assert.equal(facts.nodeOptionsSet, true);
+		assert.ok(!JSON.stringify(facts).includes("private-marker"));
+		delete process.env.NODE_OPTIONS;
+		assert.equal(environment(pins).nodeOptionsSet, false);
+	} finally {
+		if (NODE_OPTIONS === undefined) delete process.env.NODE_OPTIONS;
+		else process.env.NODE_OPTIONS = NODE_OPTIONS;
+	}
+	const script = `import { environment } from ${JSON.stringify(pathToFileURL(`${ROOT}lib/host.mjs`).href)};
+		console.log(environment({ packages: { casbin: { version: "" } } }).execArgvNonEmpty);`;
+	const file = join(directory(), "flags.mjs");
+	writeFileSync(file, script);
+	const flag = process.versions.bun ? "--smol" : "--no-warnings";
+	const printed = (...args) =>
+		spawnSync(process.execPath, [...args, file], { encoding: "utf8" }).stdout.trim();
+	assert.deepEqual([printed(), printed(flag)], ["false", "true"]);
 });

@@ -1,9 +1,16 @@
 /* global console, process */
-// The order of one session: arguments, pins, runtime, host, parity, claim, samples, host.
+// The order of one session: arguments, pins, runtime, host, parity, claim, samples, host, pins again.
 import { sessionArguments } from "./arguments.mjs";
 import { environment, hostSample, isIdle, runtime } from "./host.mjs";
 import { readJson, ROOT, verifyPins } from "./pins.mjs";
-import { checkSession, claimSession, FORMAT, methodDigest, rejections } from "./results.mjs";
+import {
+	checkSession,
+	claimSession,
+	factDifferences,
+	FORMAT,
+	methodDigest,
+	rejections,
+} from "./results.mjs";
 import { expectedParity } from "./workloads.mjs";
 
 export const now = () => process.hrtime.bigint();
@@ -33,6 +40,23 @@ export async function verifyParity(pins) {
 
 const STEPS = { runtime, verifyPins, verifyParity, hostSample, environment, log: console.log };
 
+/**
+ * Compares the pins, the build and the source after the samples with those before them. A difference
+ * throws, so the claimed file stays unfinished and can never be accepted.
+ */
+function refuseDrift(step, before) {
+	const changed = "The session stays unfinished, because something changed while it ran";
+	let pins;
+	try {
+		pins = step.verifyPins();
+	} catch (error) {
+		throw new Error(`${changed}. ${error.message}`, { cause: error });
+	}
+	const differences = factDifferences(before.environment, step.environment(pins));
+	if (methodDigest() !== before.method) differences.unshift("pins.json");
+	if (differences.length > 0) throw new Error(`${changed}: ${differences.join(", ")}`);
+}
+
 /** `sample({ pairs, warmups })` takes the timed samples. The tests replace single steps. */
 export async function runSession(kind, args, sample, steps = {}) {
 	const step = { ...STEPS, ...steps };
@@ -42,7 +66,9 @@ export async function runSession(kind, args, sample, steps = {}) {
 	if (!plan.runtimes.includes(step.runtime))
 		throw new Error(`${step.runtime} is outside the plan: ${plan.runtimes.join(", ")}`);
 	const facts = step.environment(pins);
-	const path = checkSession({ out, kind, session, environment: facts }, plan);
+	const method = methodDigest();
+	const check = () => checkSession({ out, kind, session, environment: facts, method }, plan);
+	check();
 	const started = await step.hostSample();
 	if (!allowBusyHost && !isIdle(started, plan.idleHost, facts.logicalCpus))
 		throw new Error(`The host is not idle, nothing was timed: ${JSON.stringify(started)}`);
@@ -51,16 +77,19 @@ export async function runSession(kind, args, sample, steps = {}) {
 		format: FORMAT,
 		kind,
 		session,
-		method: methodDigest(),
+		method,
 		pairs,
 		warmups,
 		hostCheckWaived: allowBusyHost,
 		environment: facts,
 		parity,
 	};
+	// Another session may have started during the host check and the parity run.
+	const path = check();
 	const finish = claimSession(path, head);
 	const samples = await sample({ plan, pairs, warmups, log: step.log });
 	const host = { started, finished: await step.hostSample() };
+	refuseDrift(step, head);
 	const reasons = rejections({ ...head, host }, plan);
 	finish({ host, accepted: reasons.length === 0, rejections: reasons, samples });
 	step.log(`${step.runtime}, ${kind} ${session}: ${pairs} pairs, wrote ${path}`);

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { reportArguments } from "./lib/arguments.mjs";
 import { ROOT } from "./lib/pins.mjs";
@@ -21,7 +21,16 @@ import {
 	rank,
 	STATISTICS,
 } from "./lib/stats.mjs";
-import { BUSY, copyHarness, FACTS, pins, plan, syntheticSession } from "./testing.mjs";
+import {
+	BUSY,
+	copyHarness,
+	FACTS,
+	IDLE,
+	NEVER_IDLE,
+	pins,
+	plan,
+	syntheticSession,
+} from "./testing.mjs";
 
 const scratch = mkdtempSync(join(tmpdir(), "casbin-report-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -182,7 +191,10 @@ test("two accepted sessions give a lead to the faster engine, whichever it is", 
 	assert.deepEqual(forward.problems, []);
 	assert.deepEqual(forward.verdicts, { rolebook: LEAD, casbin: NO_LEAD });
 	assert.match(forward.text, /\| rolebook \| \*\*lead\*\* \|/);
-	assert.match(forward.text, /\| s1 \| 21 \| 95\.0% idle, load 1 \| 95\.0% idle, load 1 \| yes \|/);
+	assert.match(
+		forward.text,
+		/\| s1 \| 21 \| 95\.0% idle, load 1\.00 \| 95\.0% idle, load 1\.00 \| yes \|/,
+	);
 	const reverse = report(both((variant) => 1_800 - rolebookFast(variant)));
 	assert.deepEqual(reverse.verdicts, { rolebook: NO_LEAD, casbin: LEAD });
 	const cold = report(both(rolebookFast, { kind: "cold" }), "cold");
@@ -218,7 +230,7 @@ test("busy, waived, short and changed sessions never give a lead", () => {
 		[{ finished: BUSY }, "the host was not idle when the session finished"],
 		[{ hostCheckWaived: true }, "the idle host check was waived"],
 		[{ pairs: 2 }, "2 pairs instead of 21"],
-		[{ warmups: 1 }, "1 warmups instead of 10"],
+		[{ warmups: 1 }, "1 warmups instead of 5"],
 		[
 			{ environment: { ...FACTS, rolebookSourceClean: false } },
 			"the Rolebook source had local changes",
@@ -261,6 +273,8 @@ test("missing, unfinished, copied and inconsistent sessions are inconclusive", (
 		[{ ...second, environment: { ...FACTS, casbin: "5.51.0" } }, /Casbin 5\.51\.0/],
 		[{ ...second, environment: { ...FACTS, runtime: "node 1.0.0" } }, /recorded on node 1\.0\.0/],
 		[{ ...second, environment: { ...FACTS, cpu: "Other" } }, /s1 and s2 differ in cpu/],
+		[{ ...second, environment: { ...FACTS, nodeOptionsSet: true } }, /differ in nodeOptionsSet/],
+		[{ ...second, environment: { ...FACTS, execArgvNonEmpty: true } }, /differ in execArgvNon/],
 		[{ ...second, host: { started: second.host.started } }, /host observations/],
 		[{ ...second, accepted: false }, /stored acceptance/],
 		[changed((copy) => delete copy.samples["items-8"]), /workloads are not the planned/],
@@ -284,6 +298,150 @@ test("missing, unfinished, copied and inconsistent sessions are inconclusive", (
 	assert.deepEqual(report(busy).verdicts, noVerdict);
 });
 
+test("copied samples are found in any order of their keys", () => {
+	const reversed = (value) => {
+		if (Array.isArray(value)) return value.map(reversed);
+		if (value === null || typeof value !== "object") return value;
+		return Object.fromEntries(
+			Object.entries(value)
+				.reverse()
+				.map(([key, below]) => [key, reversed(below)]),
+		);
+	};
+	for (const kind of ["measure", "cold"]) {
+		const [first, second] = both(rolebookFast, { kind });
+		const copied = { ...second, samples: reversed(first.samples) };
+		assert.notEqual(JSON.stringify(copied.samples), JSON.stringify(first.samples));
+		const { problems, verdicts } = report([first, copied], kind);
+		assert.deepEqual(problems, ["two sessions hold the same samples"]);
+		assert.deepEqual(verdicts, noVerdict);
+		// Another order alone is no problem.
+		const honest = { ...second, samples: reversed(second.samples) };
+		assert.equal(report([first, honest], kind).verdicts.rolebook, LEAD);
+		// A key that no statistic reads does not make a copy look new.
+		const [arm] = Object.values(Object.values(copied.samples)[0].arms);
+		arm.main[0].note = "new";
+		assert.deepEqual(report([first, copied], kind).problems, problems);
+	}
+});
+
+test("sessions that overlap, or a confirmation that is not the last, are inconclusive", () => {
+	const loud = (variant, arm) => rolebookFast(variant) * (arm === "control-1" ? 1.2 : 1);
+	const time = (minute) => new Date(Date.UTC(2030, 0, 1, 0, minute)).toISOString();
+	const span = (each, from, to) => ({
+		...each,
+		host: { started: { ...IDLE, at: time(from) }, finished: { ...IDLE, at: time(to) } },
+	});
+	const [first, second] = both(rolebookFast);
+	const noisy = synthetic({ session: "s2" }, loud);
+	const confirm = synthetic({ session: "confirm" }, rolebookFast);
+	const overlap = "s1 and s2 overlap in time";
+	for (const [from, to] of [
+		[14, 24],
+		[6, 14],
+		[12, 13],
+		[5, 25],
+		[20, 30],
+	]) {
+		const { problems, verdicts } = report([span(first, 10, 20), span(second, from, to)]);
+		assert.deepEqual([problems, verdicts], [[overlap], noVerdict]);
+	}
+	// The two regular sessions may run in either order.
+	assert.equal(report([span(first, 10, 20), span(second, 0, 5)]).verdicts.rolebook, LEAD);
+	const confirmed = (from, to) =>
+		report([span(first, 0, 5), span(noisy, 10, 15), span(confirm, from, to)]);
+	assert.equal(confirmed(16, 30).verdicts.rolebook, LEAD);
+	const after = (session) => `confirm did not start after ${session} had finished`;
+	for (const [from, to, expected] of [
+		[15, 30, [after("s2")]],
+		[6, 9, [after("s2")]],
+		[4, 30, [after("s1"), after("s2")]],
+	]) {
+		const { problems, verdicts } = confirmed(from, to);
+		assert.deepEqual([problems, verdicts], [expected, noVerdict]);
+	}
+});
+
+test("malformed host samples and facts are never accepted, whatever the stored flag says", () => {
+	const refused = (options) => {
+		for (const accepted of [false, true]) {
+			const sessions = both(rolebookFast, options).map((each) => {
+				assert.equal(each.accepted, false);
+				return accepted ? { ...each, accepted, rejections: [] } : each;
+			});
+			const { problems, verdicts } = report(sessions);
+			assert.deepEqual(verdicts, noVerdict);
+			if (accepted) assert.notDeepEqual(problems, []);
+		}
+	};
+	for (const [sample, logicalCpus] of NEVER_IDLE) {
+		const environment = { ...FACTS, logicalCpus };
+		refused({ environment, started: sample });
+		refused({ environment, finished: sample });
+	}
+	// The limit is compared with the load as it was recorded, not as the report prints it.
+	const loaded = { ...IDLE, load: [4.004, 0, 0] };
+	const { problems, text } = report(
+		both(rolebookFast, { environment: { ...FACTS, logicalCpus: 8 }, started: loaded }),
+	);
+	assert.deepEqual(problems, []);
+	assert.match(text, /load 4\.00 .*the host was not idle when the session started/);
+	for (const [name, values] of Object.entries({
+		runtime: [""],
+		casbin: [null],
+		os: ["", 1],
+		cpu: [" ", undefined],
+		logicalCpus: [-1, 0, 1.5, "8", null],
+		memoryGiB: [0, -1, "32"],
+		rolebookCommit: [undefined, "0".repeat(39), "A".repeat(40), "main"],
+		rolebookSourceTree: ["1".repeat(41), `${"1".repeat(40)}\n`, 1],
+		rolebookSourceClean: ["true", undefined],
+		rolebookBuildSha256: ["2".repeat(40), "Z".repeat(64), null],
+		nodeOptionsSet: ["--require x", undefined],
+		execArgvNonEmpty: [0, undefined],
+	}))
+		for (const value of values) {
+			const found = report(both(rolebookFast, { environment: { ...FACTS, [name]: value } }));
+			assert.match(found.problems.join("\n"), new RegExp(`${name} is missing or malformed`));
+			assert.deepEqual(found.verdicts, noVerdict);
+		}
+	const [first, second] = both(rolebookFast);
+	for (const at of [undefined, 1, "2030", "2030-01-01 00:20"]) {
+		const host = { ...second.host, finished: { ...second.host.finished, at } };
+		assert.match(report([first, { ...second, host }]).problems.join("\n"), /host observations/);
+	}
+});
+
+test("a session on Windows is never accepted, with or without a load average", () => {
+	const environment = { ...FACTS, os: "Windows_NT 10.0.26100 x64" };
+	const none = { ...IDLE, load: null };
+	const recorded = both(rolebookFast, { environment, started: none, finished: none });
+	const honest = report(recorded);
+	assert.ok(recorded.every(({ accepted }) => accepted === false));
+	assert.deepEqual([honest.problems, honest.verdicts], [[], noVerdict]);
+	assert.match(honest.text, /95\.0% idle, load unknown/);
+	assert.match(honest.text, /Not accepted: the host was not idle when the session started/);
+	const flagged = report(recorded.map((each) => ({ ...each, accepted: true, rejections: [] })));
+	assert.match(flagged.problems.join("\n"), /stored acceptance/);
+	assert.deepEqual(flagged.verdicts, noVerdict);
+	// Its runtimes answer zeros, which would look like an idle host.
+	const zeros = { ...IDLE, load: [0, 0, 0] };
+	for (const options of [
+		{ started: zeros, finished: zeros },
+		{ started: none, finished: zeros },
+	]) {
+		const { problems, verdicts } = report(
+			both(rolebookFast, { environment, ...options }).map((each) => ({
+				...each,
+				accepted: true,
+				rejections: [],
+			})),
+		);
+		assert.match(problems.join("\n"), /holds a load average, and Windows has none/);
+		assert.deepEqual(verdicts, noVerdict);
+	}
+});
+
 test("an empty directory and an unexpected file are refused", () => {
 	const read = (directory) => () => readEvidence(directory, { plan: small, pins, method });
 	assert.throws(read(write([])), /holds no session/);
@@ -295,7 +453,7 @@ test("an empty directory and an unexpected file are refused", () => {
 test("report arguments", () => {
 	assert.deepEqual(reportArguments([]), { directory: `${ROOT}results`, json: false });
 	assert.deepEqual(reportArguments(["--in", "/tmp/x", "--json"]), {
-		directory: "/tmp/x",
+		directory: resolve("/tmp/x"),
 		json: true,
 	});
 	assert.throws(() => reportArguments(["--in"]));

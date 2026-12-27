@@ -125,21 +125,28 @@ A complete run makes 3,744 checks: 2,373 on the hand-written families, 1,242 on 
 the ledger. The fixtures state the number for each group, so a loop that runs empty fails. Any mismatch gives
 a non-zero exit code. `parity.test.mjs` changes copies of the harness and proves that a wrong expectation, a changed
 byte, a nested package copy, a removed pin, a missing or repeated case, an empty loop, an exception and leftover state each fail. It also compares the
-domain fixture with the migration guide. The other tests cover the timing code with a counter for a clock and
-invented samples, so no test depends on how fast a machine is.
+domain fixture with the migration guide. The other tests cover the timing code, mostly with a counter for a
+clock and invented samples. One test in `cold.test.mjs` starts real processes, which read the real clock, and
+checks only the shape of what they print. No test depends on how fast a machine is.
 
 ## Time it locally
 
 `plan.json` fixes the method before any session is recorded: the variants, pairs, workloads, sample sizes, limits,
-runtimes and rules. It needs exactly Node.js 24.22.2 and Bun 1.4.3. Install and build as above, close other
-programs, and run one command at a time:
+runtimes and rules. A regular session has 5 warmups and 21 pairs, and a confirmation has 5 warmups and 101
+pairs. It needs exactly Node.js 24.22.2 and Bun 1.4.3. Install and build as above, close other programs, and
+run one command at a time.
+
+**Run `bun run build` in the repository root before the first session.** A session records the digest of `dist/`
+and whether `src/` has local changes. A clean `src/` does not prove that `dist/` was built from it, and the
+harness cannot detect an old build.
 
 ```sh
 # For both runtimes: node, then the same with bun. Repeat with --session s2.
 node measure.mjs --session s1
 node cold.mjs --session s1
 
-# Once, only when s1 or s2 is not accepted or is too noisy.
+# Once, after both. Only when one of s1 and s2 is not accepted or is too noisy, and the other one is
+# accepted and shows the lead.
 node measure.mjs --session confirm
 node cold.mjs --session confirm
 
@@ -192,20 +199,27 @@ rules.
   difference between those two unchanged arms is the noise.
 - **Cold starts** run in a process of their own. The clock covers loading the engine, loading the policy, and
   building and answering the first request, including `bind()`. It leaves out the start of the runtime itself and reading the fixtures.
-- **Clock.** `process.hrtime.bigint()` on both runtimes. Raw values are whole nanoseconds. A coarse clock or a
-  very short operation can only add noise, which makes a verdict inconclusive.
+- **Clock.** `process.hrtime.bigint()` on both runtimes. Raw values are whole nanoseconds, but the clock of a
+  host can be coarser. With very short operations a coarse clock can add noise. It can also turn a small
+  difference into zero, which gives `no lead`, or distort a tiny difference for each operation, also near the
+  10% margin of the median. The noise check does not detect every such case.
 
 ### How it is judged
 
 `plan.json` states the rules, and `report.mjs` recomputes everything from the raw samples.
 
 - **Idle host.** At least 80% idle CPU over two seconds, and a one-minute load of at most 0.5 for each logical
-  CPU, before and after the session. Windows reports no load, so no session there is accepted.
+  CPU, before and after the session. The load is recorded and compared unrounded, and rounded only in the
+  report. Windows has no load average, so no session there is accepted, and a recorded load there is refused.
+- **Same build and method.** The pins, the digest of `dist/` and the state of `src/` are checked again after the
+  last sample. After any difference the command fails and the session stays unfinished. A change that was
+  undone before the end is not seen.
 - **Pair.** A lead needs a median that is at least 10% lower, and every statistic, including p50 and p95 of
   every case, must improve by more than its noise. Noise of 10% or more in any statistic of either side means that
   the session does not count for that pair.
 - **Sessions.** Both s1 and s2 must count and lead. If one does not count, the confirmation decides, and a lead
-  still needs one regular session that agrees.
+  still needs one regular session that agrees. Sessions of one runtime and kind must not overlap in time, and
+  the confirmation must start after both others have finished.
 - **Method.** A method leads on a workload only over every method of the other engine there. A Rolebook method
   must therefore lead over both matchers, and a Casbin method must lead with both.
 - **Engine.** An engine leads only when every pair leads on every workload. Each runtime is judged alone, and
@@ -213,9 +227,14 @@ rules.
 - **Everything else** is `no lead` or `inconclusive`. No sample is discarded and no noise is subtracted.
 
 A session file is created before the first sample and is never replaced. An interrupted session therefore stays
-visible, and makes its runtime inconclusive in that directory. So does a file that is copied, incomplete, recorded
-with other pins, or recorded on another build or host than the other session. For a new attempt use a new
-directory, and report every directory that was started. The files cannot show a directory that was deleted.
+visible, and makes its runtime inconclusive in that directory. No other session of the same runtime and kind
+starts there while one is unfinished. A file also makes its runtime inconclusive when it is copied, incomplete,
+malformed, recorded with other pins, or recorded on another build or host or with other runtime flags than the
+other session. For a new attempt use a new directory, and report every directory that was started. The files
+cannot show a directory that was deleted.
+
+A session names the operating system, the processor model, the number of logical CPUs and the memory. It also
+records whether `NODE_OPTIONS` was set and whether the runtime got arguments of its own, but not their text.
 
 ## Limits
 

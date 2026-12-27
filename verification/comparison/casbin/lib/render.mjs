@@ -11,7 +11,7 @@ const table = (header, rows) => [
 ];
 const bold = (verdict) => (verdict === LEAD ? `**${verdict}**` : verdict);
 const hostText = ({ idleCpu, load }) =>
-	`${percent(idleCpu)} idle, load ${load === null ? "unknown" : load[0]}`;
+	`${percent(idleCpu)} idle, load ${load === null ? "unknown" : load[0].toFixed(2)}`;
 
 /** Warm times per operation in microseconds, cold times in milliseconds. */
 const UNITS = {
@@ -84,9 +84,11 @@ export function renderMarkdown({ method, reports }) {
 		const [first] = recorded;
 		if (first) {
 			const { cpu, logicalCpus, memoryGiB, os, casbin, rolebookSourceTree } = first.environment;
+			const { nodeOptionsSet, execArgvNonEmpty } = first.environment;
 			lines.push(
 				`${cpu}, ${logicalCpus} CPUs, ${memoryGiB} GiB, ${os}. Casbin ${casbin}, Rolebook source`,
 				`\`${rolebookSourceTree}\`, build \`${first.environment.rolebookBuildSha256}\`.`,
+				`\`NODE_OPTIONS\` ${nodeOptionsSet ? "set" : "not set"}, runtime arguments ${execArgvNonEmpty ? "given" : "not given"}.`,
 				...table(
 					["Session", "Pairs", "Host before", "Host after", "Accepted"],
 					recorded.map(({ session, pairs, host, accepted, rejections }) => [

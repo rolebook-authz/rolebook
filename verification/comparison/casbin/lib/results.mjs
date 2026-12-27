@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { plannedSizes } from "./arguments.mjs";
-import { isIdle } from "./host.mjs";
+import { isCount, isIdle, isLoad, isShare, isWindows } from "./host.mjs";
 import { digest, readJson, ROOT, sha256 } from "./pins.mjs";
 import { ARMS } from "./sample.mjs";
 import { summarize } from "./stats.mjs";
@@ -55,28 +55,45 @@ const OBSERVATION = {
 		startupNs === loadNs + policyNs + firstDecisionNs,
 };
 
+/** Exactly what `toISOString` writes. Runtimes may read any other text differently. */
+const isTimestamp = (value) =>
+	typeof value === "string" &&
+	Number.isFinite(Date.parse(value)) &&
+	new Date(value).toISOString() === value;
 const isHostSample = (sample) =>
-	Number.isFinite(Date.parse(sample?.at)) &&
-	sample.idleCpu >= 0 &&
-	sample.idleCpu <= 1 &&
-	(sample.load === null ||
-		(Array.isArray(sample.load) &&
-			sample.load.length === 3 &&
-			sample.load.every((value) => Number.isFinite(value) && value >= 0)));
+	isTimestamp(sample?.at) &&
+	isShare(sample.idleCpu) &&
+	(sample.load === null || isLoad(sample.load));
 
-const FACTS = [
-	"runtime",
-	"casbin",
-	"os",
-	"cpu",
-	"logicalCpus",
-	"memoryGiB",
-	"rolebookSourceTree",
-	"rolebookBuildSha256",
-];
-/** The build and host facts in which two sessions differ. The commit may differ, the source may not. */
+const isText = (value) => typeof value === "string" && value.trim() !== "";
+const isFlag = (value) => typeof value === "boolean";
+const isObjectId = (value) => typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
+const isSha256 = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+/** Every fact of `environment()` and its only accepted form. */
+const FACTS = {
+	runtime: isText,
+	casbin: isText,
+	os: isText,
+	cpu: isText,
+	logicalCpus: isCount,
+	memoryGiB: isCount,
+	rolebookCommit: isObjectId,
+	rolebookSourceTree: isObjectId,
+	rolebookSourceClean: isFlag,
+	rolebookBuildSha256: isSha256,
+	nodeOptionsSet: isFlag,
+	execArgvNonEmpty: isFlag,
+};
+export const factDifferences = (left, right) =>
+	Object.keys(FACTS).filter((name) => left?.[name] !== right?.[name]);
+/**
+ * The build and host facts in which two sessions differ. The commit may differ, the source may not. A
+ * source with local changes is a rejection of its own.
+ */
 export const identityDifferences = (left, right) =>
-	FACTS.filter((name) => left[name] !== right[name]);
+	factDifferences(left, right).filter(
+		(name) => name !== "rolebookCommit" && name !== "rolebookSourceClean",
+	);
 
 /** Compares one session with the frozen matrix. Returns every problem, or an empty list. */
 export function validateSession(result, { kind, session, runtime, plan, pins, matrix, method }) {
@@ -94,17 +111,23 @@ export function validateSession(result, { kind, session, runtime, plan, pins, ma
 		environment?.casbin === pins.packages.casbin.version,
 		`it was recorded with Casbin ${environment?.casbin}`,
 	);
-	for (const name of FACTS)
-		expect(["string", "number"].includes(typeof environment?.[name]), `${name} is missing`);
+	for (const [name, isValid] of Object.entries(FACTS))
+		expect(isValid(environment?.[name]), `${name} is missing or malformed`);
 	expect(
 		isDeepStrictEqual(result.parity, expectedParity()),
 		"its parity run was not the complete one",
 	);
-	expect(Number.isSafeInteger(result.pairs) && result.pairs > 0, "the number of pairs is missing");
+	expect(isCount(result.pairs), "the number of pairs is missing");
 	const observed = isHostSample(host?.started) && isHostSample(host?.finished);
 	expect(
 		observed && Date.parse(host.started.at) < Date.parse(host.finished.at),
 		"the host observations are missing or malformed",
+	);
+	expect(
+		!observed ||
+			!isWindows(environment?.os) ||
+			[host.started, host.finished].every(({ load }) => load === null),
+		"it holds a load average, and Windows has none",
 	);
 	if (problems.length > 0) return problems;
 
@@ -147,28 +170,31 @@ export function validateSession(result, { kind, session, runtime, plan, pins, ma
 	return problems;
 }
 
-/** The finished regular sessions that a new one has to agree with. */
+/** Every recorded session of one runtime and kind, finished or not, as pairs of name and content. */
 function earlierSessions(directory, kind, runtime, plan) {
-	return plan.sessions
-		.map((session) => join(directory, fileName(kind, session, runtime)))
-		.filter((path) => existsSync(path))
-		.map((path) => readJson(path));
+	return [...plan.sessions, plan.confirmation]
+		.map((session) => [session, join(directory, fileName(kind, session, runtime))])
+		.filter(([, path]) => existsSync(path))
+		.map(([session, path]) => [session, readJson(path)]);
 }
 
 /** Refuses, before anything is sampled, a session that could never be used. */
-export function checkSession({ out, kind, session, environment }, plan) {
+export function checkSession({ out, kind, session, environment, method }, plan) {
 	const { runtime } = environment;
 	const path = join(out, fileName(kind, session, runtime));
 	if (existsSync(path)) throw new Error(`${path} exists. A session is recorded once`);
 	const earlier = earlierSessions(out, kind, runtime, plan);
-	const finished = earlier.filter(({ status }) => status === "finished");
-	if (session === plan.confirmation && finished.length < plan.sessions.length)
-		throw new Error(`The confirmation needs ${plan.sessions.join(" and ")} first`);
-	for (const each of finished) {
+	for (const [name, each] of earlier) {
+		if (each?.status !== "finished")
+			throw new Error(`${name} is still running or was interrupted. Use a new directory`);
+		if (each.method !== method)
+			throw new Error(`${name} was recorded with other pins, another plan or other code`);
 		const differences = identityDifferences(each.environment, environment);
 		if (differences.length > 0)
-			throw new Error(`${each.session} was recorded with another ${differences.join(", ")}`);
+			throw new Error(`${name} was recorded with another ${differences.join(", ")}`);
 	}
+	if (session === plan.confirmation && earlier.length < plan.sessions.length)
+		throw new Error(`The confirmation needs ${plan.sessions.join(" and ")} first`);
 	return path;
 }
 
@@ -181,6 +207,47 @@ export function claimSession(path, head) {
 	writeFileSync(path, `${JSON.stringify({ ...head, status: "started" })}\n`, { flag: "wx" });
 	return (result) =>
 		writeFileSync(path, `${JSON.stringify({ ...head, status: "finished", ...result })}\n`);
+}
+
+const FIELDS = {
+	measure: ["runNs", "operationsNs"],
+	cold: ["loadNs", "policyNs", "firstDecisionNs", "startupNs"],
+};
+/**
+ * The digest of validated samples, read in the order of the plan. The order of the keys in a file, or a
+ * key that is not part of an observation, therefore cannot hide a copy.
+ */
+const samplesDigest = (kind, samples, matrix) =>
+	digest(
+		JSON.stringify(
+			matrix.map(({ id, variants }) =>
+				variants.map((variant) =>
+					ARMS.map((arm) =>
+						samples[id].arms[variant][arm].map((each) => FIELDS[kind].map((name) => each[name])),
+					),
+				),
+			),
+		),
+	);
+
+/** Sessions are independent only when they ran one after the other, the confirmation last. */
+function orderProblems(recorded, plan) {
+	const spans = recorded.map(({ session, host }) => ({
+		session,
+		from: Date.parse(host.started.at),
+		to: Date.parse(host.finished.at),
+	}));
+	return spans.flatMap((later, index) =>
+		spans.slice(0, index).flatMap((earlier) => {
+			if (later.session === plan.confirmation)
+				return later.from > earlier.to
+					? []
+					: [`${later.session} did not start after ${earlier.session} had finished`];
+			return later.from > earlier.to || earlier.from > later.to
+				? []
+				: [`${earlier.session} and ${later.session} overlap in time`];
+		}),
+	);
 }
 
 /** Reads every session in a directory, for one entry per runtime and kind. */
@@ -218,7 +285,8 @@ export function readEvidence(directory, { plan, pins, method }) {
 						`${first.session} and ${other.session} differ in ${differences.join(", ")}`,
 					);
 			}
-			const copies = new Set(recorded.map(({ samples }) => digest(JSON.stringify(samples))));
+			problems.push(...orderProblems(recorded, plan));
+			const copies = new Set(recorded.map(({ samples }) => samplesDigest(kind, samples, matrix)));
 			if (copies.size < recorded.length) problems.push("two sessions hold the same samples");
 			evidence.push({
 				runtime,

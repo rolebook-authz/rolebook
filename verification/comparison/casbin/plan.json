@@ -70,7 +70,7 @@
 		"domain": "ana-north-report-7-read",
 		"dense-same-action/1000": "late-allow"
 	},
-	"warmupsPerVariant": 10,
+	"warmupsPerVariant": 5,
 	"sessionPairs": 21,
 	"confirmationPairs": 101,
 	"sessions": ["s1", "s2"],
@@ -91,6 +91,7 @@
 		"A session is accepted when the host was idle before and after it, the host check was not waived, the planned pairs and warmups ran and the Rolebook source had no local change.",
 		"A session counts for a pair on a workload when it is accepted and every statistic of both variants has noise below the ceiling.",
 		"A pair leads in a session when its median run, or its median cold start, is at least 10% lower and every statistic improves by more than its noise.",
+		"Sessions of one runtime and kind never overlap, and a confirmation starts after both regular sessions have finished.",
 		"A pair leads when both sessions count and lead. If one or both do not count, one confirmation of 101 pairs decides, and a lead still needs one session that counts and agrees.",
 		"A method leads on a workload only when all its pairs there lead, so a Rolebook method must lead over both matchers and a Casbin method must lead with both.",
 		"An engine leads only when all its pairs lead on every workload. Warm and cold sessions are judged apart, and so is each runtime.",
