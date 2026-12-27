@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { type CatalogIndex, indexCatalog } from "./catalog-index.js";
 import { type Catalog, type Constraint, decodeCatalog, type Registry } from "./catalog.js";
 import { type ColumnEvidence, localChecks, provesPoint } from "./certificate.js";
 import { databaseProof, type DatabaseProof } from "./database-proof.js";
@@ -53,19 +54,20 @@ const builtins = new Map<number, string>([
 	[3802, "jsonb"],
 ]);
 
-function one<T>(matches: T[]): T {
-	const [value] = matches;
-	check(matches.length === 1 && value !== undefined);
+function one<T>(matches: readonly T[] | undefined): T {
+	const value = matches?.[0];
+	check(matches?.length === 1 && value !== undefined);
 	return value;
 }
 
 function columnEvidence(
 	catalog: Catalog,
+	index: CatalogIndex,
 	relation: number,
 	mapping: Mapping,
 	records: unknown[],
 ): ColumnEvidence {
-	const attr = one(catalog.attr.filter((a) => a.relation === relation && a.name === mapping.name));
+	const attr = one(index.attributes.get(relation)?.get(mapping.name));
 	check(attr.selectable && attr.num > 0 && (attr.generated === "" || attr.generated === "s"));
 	records.push(attr);
 	if (mapping.required) {
@@ -78,7 +80,7 @@ function columnEvidence(
 	for (;;) {
 		check(!seen.has(type));
 		seen.add(type);
-		const base = one(catalog.type.filter((t) => t.id === type));
+		const base = one(index.types.get(type));
 		records.push(base);
 		if (base.kind === "d") {
 			if (mod === -1) mod = base.mod;
@@ -104,6 +106,7 @@ function columnEvidence(
 
 function tree(
 	catalog: Catalog,
+	index: CatalogIndex,
 	root: Relation["root"],
 	columns: Mapping[],
 	records: unknown[],
@@ -114,7 +117,7 @@ function tree(
 		!visited.has(root.id) && root.persistence === "p" && (root.kind === "r" || root.kind === "p"),
 	);
 	visited.add(root.id);
-	const links = catalog.link.filter((l) => l.child === root.id);
+	const links = index.linksByChild.get(root.id);
 	if (parent) {
 		const link = one(links);
 		check(
@@ -124,9 +127,9 @@ function tree(
 				link.pending === (catalog.major === 13 ? null : false),
 		);
 		records.push(link);
-	} else check(!root.partition && root.active !== null && links.length === 0);
+	} else check(!root.partition && root.active !== null && !links);
 	records.push(root);
-	const local = columns.map((m) => columnEvidence(catalog, root.id, m, records));
+	const local = columns.map((m) => columnEvidence(catalog, index, root.id, m, records));
 	if (parent) {
 		for (const [i, c] of local.entries()) {
 			const inherited = parent.columns[i];
@@ -139,10 +142,10 @@ function tree(
 		}
 	}
 	const relation: Relation = { root, columns: local, children: [] };
-	for (const link of catalog.link.filter((l) => l.parent === root.id)) {
+	for (const link of index.linksByParent.get(root.id) ?? []) {
 		check(root.kind === "p");
-		const child = one(catalog.relation.filter((r) => r.id === link.child));
-		relation.children.push(tree(catalog, child, columns, records, visited, relation));
+		const child = one(index.relations.get(link.child));
+		relation.children.push(tree(catalog, index, child, columns, records, visited, relation));
 	}
 	return relation;
 }
@@ -226,12 +229,13 @@ function nonNullColumn(
 	return node.children.every((child) => nonNullColumn(catalog, child, name, records));
 }
 
-function prove(
+export function prove(
 	catalog: Catalog,
 	registry: Registry,
 	previous?: Admission,
 	database = false,
 ): Admission {
+	const index = indexCatalog(catalog);
 	let proof: DatabaseProof | undefined;
 	const { source, authorityTables, tenantSetting, dimensions = [] } = registry;
 	check(!catalog.namespace.some(({ prefix }) => tenantSetting.startsWith(`${prefix}.`)));
@@ -266,7 +270,7 @@ function prove(
 	for (const t of [source, ...authorityTables, ...dimensions, ...relationshipTables(source)]) {
 		const root = one(catalog.relation.filter((r) => r.schema === t.schema && r.table === t.table));
 		const branch = new Set<number>();
-		const relation = tree(catalog, root, mappings(t), records, branch);
+		const relation = tree(catalog, index, root, mappings(t), records, branch);
 		for (const id of branch) visited.add(id);
 		scans[qualified(t)] = scan(t, root.kind === "p");
 		// enum_out requires a concrete enum even for a domain over an enum.
@@ -281,8 +285,9 @@ function prove(
 		}
 		if ("left" in t && t.scalar) {
 			const eligible = [t.tenant.name, ...endpoints(t).map(([c]) => c.name)];
-			const index = identity(
+			const selected = identity(
 				catalog,
+				index,
 				relation,
 				eligible,
 				undefined,
@@ -294,7 +299,7 @@ function prove(
 			const name = t.scalar.column.name;
 			const nonNull = nonNullColumn(catalog, relation, name, records);
 			scalars[t.fact] = Object.freeze({
-				index,
+				index: selected,
 				nonNull,
 				domain: evidence.domains[name],
 				dynamic: evidence.dynamic.includes(name),
@@ -312,6 +317,7 @@ function prove(
 			coverageIndexes.push(
 				identity(
 					catalog,
+					index,
 					relation,
 					[t.tenant.name],
 					t.tenant.name,
@@ -323,6 +329,7 @@ function prove(
 			dimensionIndexes.push(
 				identity(
 					catalog,
+					index,
 					relation,
 					[t.key.name, t.tenant.name],
 					t.key.name,
@@ -350,6 +357,7 @@ function prove(
 			}
 			identityIndex = identity(
 				catalog,
+				index,
 				relation,
 				[source.key.name, source.tenant.name],
 				source.key.name,

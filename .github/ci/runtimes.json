@@ -70,7 +70,7 @@
 		"@rolebook/better-auth"
 	],
 	"externalDependencies": {
-		"@rolebook/ai": { "ai": "7.1.20", "zod": "4.6.7" },
+		"@rolebook/ai": { "@tanstack/ai": "1.16.0", "ai": "7.1.20", "zod": "4.6.7" },
 		"@rolebook/query-postgres": { "pg": "8.23.1" },
 		"@rolebook/sharing-postgres": { "pg": "8.23.1" },
 		"@rolebook/sharing-better-auth": { "better-auth": "1.7.29" },

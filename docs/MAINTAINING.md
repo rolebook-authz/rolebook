@@ -16,17 +16,18 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/http` | Wire types, the tenant-admin operation table, `./webhooks` signing and verification, and `./openapi.json` | sharing types | browser or server |
 | `@rolebook/server` | Request enforcement, the tenant-admin handler, `./webhooks` delivery, and `./hono`, `./next`, and `./tanstack-start` adapters. `./core` is the handler's response core for hosts that own admission (session, routing, CORS, CSRF) themselves | http, sharing, and optional `hono` for `./hono` | server |
 | `@rolebook/client` | Typed fetch client | http. `@rolebook/sharing` is a required peer because the declarations import it | browser |
-| `@rolebook/cli` | The `rolebook` bin: setup, checks (`doctor`, with `--db` storage inspection), access reads and previewed changes over the Sharing HTTP API, `test` and `test matrix`, `what-if`, `schema`, `migrate plan`, `sharing add`, and a stdio MCP server. `.` exports `runCli`, `EXIT` and `VERSION` | `@rolebook/client`, `@rolebook/http` and `pg`. `@rolebook/core` and `@rolebook/sharing` are peers; `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite`, `@rolebook/guardrails` and `@rolebook/migrate` are optional peers, each for the commands that use it | Node 24 or later, or Bun. Contacts only the configured server, and the database only for `doctor --db` |
+| `@rolebook/cli` | The `rolebook` bin: setup, checks (`doctor`, with `--db` storage inspection), access reads and previewed changes over the Sharing HTTP API, `test` and `test matrix`, `what-if`, `schema`, `migrate plan`, `migrate casbin`, `sharing add`, and a stdio MCP server. `.` exports `runCli`, `EXIT` and `VERSION` | `@rolebook/client`, `@rolebook/http` and `pg`. `@rolebook/core` and `@rolebook/sharing` are peers; `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite`, `@rolebook/guardrails` and `@rolebook/migrate` are optional peers, each for the commands that use it | Node 24 or later, or Bun. Contacts only the configured server, and the database only for `doctor --db` |
 | `@rolebook/react` | Headless sharing state (`./core`), React components over `@rolebook/client` (`.`), and administration components over injected transports (`./admin`) | nothing at runtime. `react`, `@rolebook/client` and `@rolebook/sharing` are peers; the declarations import the last two | browser; `./core` also server and worker |
 | `@rolebook/better-auth` | Better Auth plugin: session-bound Sharing operations and scope endpoint (`.`), a Sharing-free Core binding (`./core`), dialect-bound kit factories with each backend's adapter type (`./postgres`, `./sqlite`), client plugin and scope controller (`./client`), React bindings (`./react`) | `@rolebook/server` (`./core`), `@rolebook/http` and `@rolebook/sharing-better-auth`. `better-auth` and `@rolebook/core` are peers; `@rolebook/sharing`, the SQL adapters, teams, `@rolebook/client`, `@rolebook/react`, `nanostores` and `react` are optional peers. `./core` loads no `@rolebook/*` module at runtime | `.`, `./core`, `./postgres` and `./sqlite` server; `./client` and `./react` browser |
 | `@rolebook/sharing-testkit` | Contract fixtures | sharing and `@rolebook/core` | tests |
 | `@rolebook/query-postgres` | Checked and database-mode tenant lists and point decisions on application tables, with operation-owned authority and sealed keyset pagination | `@rolebook/core` ^1.1.0 and `pg` peers, `@types/pg` for declarations, query-testkit in tests | Node 24 or Bun, PostgreSQL 13–18 |
 | `@rolebook/query-testkit` | Differential comparison of an application's authorized list with independent point decisions (`compareAuthorizedList`), and nine broken example lists shipped as TypeScript under `fixtures/broken` (no export) | `@rolebook/core` | tests; Node or Bun |
 | `@rolebook/guardrails` | Guardrails that block, hold for approval, or notify on an allowed check, with monitor mode, simulation and the `ApprovalStore` contract | `@rolebook/core` | Node or Bun |
+| `@rolebook/ai` | Tool-call guards for the Vercel AI SDK and MCP (`.`) and for TanStack AI (`./tanstack`), which must not import `ai` | `@rolebook/core`, plus types from guardrails and sharing. `ai` and `@tanstack/ai` are optional peers | Node or Bun |
 | `@rolebook/console-connector` | Outbound Rolebook Console connector that applies signed commands through the application's own Sharing instance, with opt-in inspection and preview commands | `@rolebook/console-protocol` and `zod`. `@rolebook/core` and `@rolebook/sharing` are peers | server |
 | `@rolebook/console-protocol` | Connector wire protocol: frames, commands, canonical signing (`.`) and a conformance suite (`./testing`) | `zod`. `@rolebook/core` and `@rolebook/http` are peers | server and tests |
 | `@rolebook/teams` | Team principals. Flat `withTeams` stays the default. `./sqlite` is the optional nested-lineage directory and does not load from the package root | sharing, `@rolebook/core`, `@rolebook/sharing-postgres` for `./sql` and `./better-auth`, and optional `@rolebook/sharing-sqlite` for `./sqlite` | server |
-| `@rolebook/migrate` | Role-table import planning, plan diffs, shadow comparison. Pure, no I/O | `@rolebook/core` | Node or Bun. The built package imports `node:crypto` |
+| `@rolebook/migrate` | Role-table import planning, plan diffs and shadow comparison (`.`), and a check and import planner for Casbin model and policy text (`./casbin`). Pure, no I/O. `verification/comparison/casbin-projection/verify.mjs` compares its plans with the pinned Casbin | `@rolebook/core` | Node or Bun. The built package imports `node:crypto` |
 | `@rolebook/scalars-p1` | `rolebook/scalars-p1/v1` byte parser and shared exact-byte fixtures (ROLEBOOK-88) | nothing | modern JavaScript with `Object.hasOwn`, `BigInt`, and 64-bit `DataView` operations; tested on the pinned Node/Bun matrix |
 | `@rolebook/decision-service` | Authenticated authority-loader single/batch checks (`.`), the HTTP/TLS sidecar and container entry point (`./server`), JWKS and mTLS credential verifiers (`./jwks`, `./mtls`), and Sharing authority providers (`./sharing-postgres`, `./sharing-sqlite`) | scalars-p1 and core | Node or Bun with Fetch; deployment adapters require qualification |
 | `@rolebook/offline` | Signed exact-check snapshot issuer/verifier | scalars-p1 and core | Node or Bun; enforcement requires a separately qualified host |
@@ -210,12 +211,12 @@ building, the Rust job cleans cached first-party crate artifacts with `cargo cle
 source and fixture edits always recompile without relying on timestamps, and trims
 `$CARGO_TARGET_DIR/{doc,package}` before saving the cache.
 
-The selection, the task graph, the CI Gate and the [release hold](#release-hold) have their own
-tests, which CI runs before it selects anything:
+The selection, the task graph, the CI Gate, the [release hold](#release-hold) and the Cedar evidence
+check have their own tests, which CI runs before it selects anything:
 
 ```bash
 node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs \
-  .github/ci/queue-hold.test.mjs
+  .github/ci/queue-hold.test.mjs .github/ci/cedar-evidence.test.mjs
 ```
 
 The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits for has exactly the result
@@ -230,6 +231,7 @@ The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits fo
 | `verify-workspaces-postgres`, `verify-workspaces` | `g6` and `g15` |
 | `authoring-operators` | `core` |
 | `decision-service-container`, `experiment-184`, `experiment-206`, `experiment-230`, `sdk-python`, `sdk-go`, `sdk-rust` | its own flag |
+| `cedar-evidence` | `cedar_evidence`, on a pull request or a merge group |
 | `runtimes` | `g15`, unless `experiments` is the only selected component |
 
 Otherwise the job must be skipped, so a selected job that did not run fails the gate, and so does an
@@ -285,9 +287,11 @@ and skips all tests.
 
 A package's coverage run leaves its `apart` files out. Every source file still has to meet the
 package's threshold in one run by itself: in the test part that lists it in `owns`, or else in the
-coverage run. `withRest` adds the files that are in no part to a part, for sources that need both. If
-a sharded run reports a line or function that a full `bun run verify` covers, move the test file that
-covers it into the run that owns the source file, or change the owner. Bun reports only the source
+coverage run. When a part needs tests from the package coverage run to cover its sources, list
+them in `coverageTests`. Those files still run in the package coverage run, so they cannot appear in
+any part's `files`, and the part must own at least one source file. If a sharded run reports a line or
+function that a full `bun run verify` covers, move the test file that covers it into the run that owns
+the source file, or change the owner. Bun reports only the source
 files a run loads, so each package with an `apart` list has a `tests/sources-loaded.test.ts` that loads
 all of them. Without `--shard`, every file runs in one coverage run, as in `bun run verify`.
 `workspace-graph.test.mjs` fails when a listed file is missing or when a workspace or test part is in

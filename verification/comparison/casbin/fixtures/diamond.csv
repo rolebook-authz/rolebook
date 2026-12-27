@@ -1,0 +1,11 @@
+p, role:base, north, report-1, read, allow
+p, role:writer, north, report-1, edit, allow
+p, role:auditor, north, report-1, audit, allow
+p, role:lead, north, report-1, publish, allow
+
+g, role:writer, role:base, north
+g, role:auditor, role:base, north
+g, role:lead, role:writer, north
+g, role:lead, role:auditor, north
+g, user:eve, role:lead, north
+g, user:fay, role:writer, north

@@ -40,6 +40,7 @@ jobs:
       experiment_184: ${{ steps.scope.outputs.experiment_184 }}
       experiment_206: ${{ steps.scope.outputs.experiment_206 }}
       experiment_230: ${{ steps.scope.outputs.experiment_230 }}
+      cedar_evidence: ${{ steps.scope.outputs.cedar_evidence }}
       postgres: ${{ steps.scope.outputs.postgres }}
       full: ${{ steps.scope.outputs.full }}
       paths: ${{ steps.scope.outputs.paths }}
@@ -68,6 +69,7 @@ jobs:
           execFileSync(process.execPath, ['--test', '.github/ci/workspace-graph.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['--test', '.github/ci/gate.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['--test', '.github/ci/queue-hold.test.mjs'], {stdio: 'inherit'});
+          execFileSync(process.execPath, ['--test', '.github/ci/cedar-evidence.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['.github/ci/affected.mjs'], {stdio: 'inherit'});
   verify-core:
     name: Verify core and packages
@@ -994,6 +996,26 @@ jobs:
       env:
         BASE_SHA: ${{ needs.affected.outputs.base }}
       run: bun run changeset:check -- --base "$BASE_SHA"
+  # Published Cedar comparison evidence may only grow. Its README explains the rules.
+  cedar-evidence:
+    name: Check Cedar evidence
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    needs:
+    - affected
+    if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.affected.outputs.cedar_evidence == 'true' }}
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Verify that published evidence is unchanged and summaries are current
+      env:
+        BASE_SHA: ${{ needs.affected.outputs.base }}
+      run: node .github/ci/cedar-evidence.mjs
   # Decision baselines (tests/rolebook-baseline and the suites the manifest in
   # .github/scripts/rolebook-baseline.ts names) run only on the manual full path that full-ci.yml
   # calls, never on pull requests or merge groups, and stay outside the CI Gate. Each suite job writes
@@ -1233,6 +1255,7 @@ jobs:
     - experiment-184
     - experiment-206
     - experiment-230
+    - cedar-evidence
     - verify
     - sdk-python
     - sdk-go

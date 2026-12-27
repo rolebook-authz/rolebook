@@ -1,0 +1,3 @@
+p, any, not-held, pay, allow
+p, any, amount-is-90, approve, allow
+p, any, owner, read, allow
