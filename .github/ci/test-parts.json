@@ -1,16 +1,28 @@
 {
 	"@rolebook/better-auth": {
 		"seconds": 240,
-		"suite": ["tests", "journey"],
 		"apart": [
 			{
 				"seconds": 530,
-				"withRest": true,
 				"files": [
 					"tests/delegated-postgres.test.ts",
 					"tests/publish1-e2e.test.ts",
 					"tests/tenancy-kit-sqlite.test.ts",
 					"tests/tenancy-server-contract.test.ts"
+				],
+				"coverageTests": [
+					"tests/delegated-executor-identity.test.ts",
+					"tests/delegated-sharing-version.test.ts",
+					"tests/drizzle-postgres.test.ts",
+					"tests/listing-postgres.test.ts",
+					"tests/server-sqlite.test.ts",
+					"tests/tenancy-audit-reader.test.ts",
+					"tests/tenancy-cursors.test.ts",
+					"tests/tenancy-kit.test.ts",
+					"tests/tenancy-server-sqlite.test.ts",
+					"tests/tenancy-transaction-bridge.test.ts",
+					"tests/versioned-lifecycle.test.ts",
+					"tests/versioned-postgres.test.ts"
 				],
 				"owns": [
 					"src/factory.ts",
@@ -25,12 +37,30 @@
 			},
 			{
 				"seconds": 515,
-				"withRest": true,
 				"files": [
 					"tests/membership-catalog-inspection-postgres.test.ts",
 					"tests/membership-enrollment-postgres.test.ts",
 					"tests/membership-reconciliation-admission.test.ts",
 					"tests/membership-structure-inspection-postgres.test.ts"
+				],
+				"coverageTests": [
+					"tests/membership-binding-postgres.test.ts",
+					"tests/membership-catalog-anchor-integration.test.ts",
+					"tests/membership-catalog-inspection-sqlite.test.ts",
+					"tests/membership-deployment-anchor-postgres.test.ts",
+					"tests/membership-deployment-anchor-sqlite.test.ts",
+					"tests/membership-enrollment-reconciliation.test.ts",
+					"tests/membership-inspection-postgres.test.ts",
+					"tests/membership-inspection-sqlite.test.ts",
+					"tests/membership-ledger-migration-postgres.test.ts",
+					"tests/membership-lifecycle-activation.test.ts",
+					"tests/membership-registration-inspection-postgres.test.ts",
+					"tests/membership-registration-inspection-sqlite.test.ts",
+					"tests/membership-structure-inspection-sqlite.test.ts",
+					"tests/tenancy-audit-reader.test.ts",
+					"tests/tenancy-cursors.test.ts",
+					"tests/tenancy-kit.test.ts",
+					"tests/tenancy-server-sqlite.test.ts"
 				],
 				"owns": [
 					"src/membership-catalog-inspection-checks.ts",
@@ -44,11 +74,15 @@
 			},
 			{
 				"seconds": 395,
-				"withRest": true,
 				"files": [
 					"tests/membership-reconciliation-host.test.ts",
 					"tests/membership-reconciliation-postgres.test.ts",
 					"tests/tenancy-kit-postgres.test.ts"
+				],
+				"coverageTests": [
+					"tests/listing-postgres.test.ts",
+					"tests/membership-reconciliation-sqlite.test.ts",
+					"tests/tenancy-cursors.test.ts"
 				],
 				"owns": ["src/identity.ts", "src/membership-reconciliation-actions.ts"]
 			},

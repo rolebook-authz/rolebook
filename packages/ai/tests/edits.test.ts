@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import { createApprovals, createGuardrails, createMemoryApprovalStore } from "@rolebook/guardrails";
 import type { RunUpdateResult } from "@rolebook/sharing/agent-runs";
 import { tool } from "ai";
@@ -11,7 +12,15 @@ import {
 	type ToolInvocationStore,
 } from "../src/index.js";
 import { answer, ask, sdks } from "./sdk.js";
-import { authorizer, documentOf, documentRef, manager, scriptedRun, sessionOf } from "./support.js";
+import {
+	authorizer,
+	documentOf,
+	documentRef,
+	lateReporters,
+	manager,
+	scriptedRun,
+	sessionOf,
+} from "./support.js";
 
 type Answer = RunUpdateResult<{ receiptId: string }>;
 const handle = "handle" as never;
@@ -257,6 +266,24 @@ describe("a guarded edit", () => {
 		// Honest: the edit may have been saved, so the answer is not a plain refusal.
 		await expect(run()).rejects.toEqual(code("OUTCOME_UNKNOWN"));
 	});
+
+	for (const { name, reported, onInternalError } of lateReporters())
+		test(`${name} does not change a commit whose handle cannot be saved`, async () => {
+			const memory = createMemoryInvocationStore();
+			const full = new Error("disk full");
+			const store: ToolInvocationStore = {
+				...memory,
+				async markAttempted(at, saved) {
+					if (saved) throw full;
+					await memory.markAttempted(at);
+				},
+			};
+			const { run, updates } = setup({ answers: [committed], store, options: { onInternalError } });
+			expect(await run()).toEqual({ status: "committed", receipt: { receiptId: "r1" } });
+			await setImmediate();
+			expect(reported).toEqual([full]);
+			expect(updates).toHaveLength(1);
+		});
 
 	test("access lost before any attempt is a plain refusal", async () => {
 		const { run, access, updates, recoveries } = setup({ answers: [committed] });

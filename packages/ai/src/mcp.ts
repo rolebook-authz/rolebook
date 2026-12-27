@@ -72,7 +72,8 @@ export function guardMcpHandlers<Extra = any>(
 				try {
 					toolCallId = options.callId?.(toolName, args, extra);
 				} catch (error) {
-					options.onInternalError?.(error);
+					// Observed but not awaited, so a rejected reporter cannot end the process.
+					void Promise.resolve(options.onInternalError?.(error)).catch(() => {});
 					throw new ToolGuardError("INVALID_CONTEXT");
 				}
 				const call = { toolName, ...(toolCallId === undefined ? {} : { toolCallId }) };

@@ -152,6 +152,9 @@ export async function serveMcp(
 ): Promise<void> {
 	const decoder = new TextDecoder();
 	let buffer = "";
+	// At least the UTF-8 size of `buffer`: a UTF-16 code unit takes at most three bytes, unpaired
+	// surrogates included. The exact size is measured only when this bound passes the limit.
+	let upperBound = 0;
 	let skipping = false;
 	const send = (message: Message | undefined) => {
 		// The whole frame, ids and reflected values included, carries no raw control characters.
@@ -189,24 +192,45 @@ export async function serveMcp(
 		send(answer);
 	};
 	for await (const chunk of streams.input) {
-		buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
-		for (;;) {
-			const newline = buffer.indexOf("\n");
-			if (newline === -1) break;
-			const text = buffer.slice(0, newline);
-			buffer = buffer.slice(newline + 1);
-			if (skipping) {
-				skipping = false;
-				continue;
+		const decoded = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+		let cursor = 0;
+		while (cursor < decoded.length) {
+			// The pending text holds no newline, so only the new text is searched.
+			const newline = decoded.indexOf("\n", cursor);
+			if (newline !== -1) {
+				if (skipping) {
+					skipping = false;
+					buffer = "";
+					upperBound = 0;
+					cursor = newline + 1;
+					continue;
+				}
+				const piece = decoded.slice(cursor, newline);
+				const full = buffer.length === 0 ? piece : buffer + piece;
+				buffer = "";
+				upperBound = 0;
+				cursor = newline + 1;
+				await line(full);
+			} else {
+				if (skipping) break;
+				const tail = cursor === 0 ? decoded : decoded.slice(cursor);
+				buffer += tail;
+				upperBound += tail.length * 3;
+				if (upperBound > MAX_LINE_BYTES) {
+					const bytes = Buffer.byteLength(buffer, "utf8");
+					if (bytes > MAX_LINE_BYTES) {
+						send(error(null, -32600, "Message too large"));
+						skipping = true;
+						buffer = "";
+						upperBound = 0;
+					} else {
+						upperBound = bytes;
+					}
+				}
+				break;
 			}
-			await line(text);
-		}
-		if (Buffer.byteLength(buffer, "utf8") > MAX_LINE_BYTES) {
-			if (!skipping) send(error(null, -32600, "Message too large"));
-			skipping = true;
-			buffer = "";
 		}
 	}
-	buffer += decoder.decode();
-	if (!skipping) await line(buffer);
+	const tail = decoder.decode();
+	if (!skipping) await line(buffer + tail);
 }
