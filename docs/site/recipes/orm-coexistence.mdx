@@ -82,10 +82,14 @@ export function toAssignment(userId: string, row: AssignmentRow): RoleAssignment
 }
 ```
 
-An invalid row throws, so the request fails before any handler runs. Do not skip the row or fill in a
-missing `appliesTo`: a skipped row can be the one that denies, and a guessed `"descendants"` grants
-more than was stored. For the same reason, do not add a `LIMIT` to the queries below. A binding with
-more than 256 assignments is denied, not truncated.
+An unknown `role` or an invalid `applies_to` throws, so the request fails before any handler runs. A
+`scope_type` that does not match the role, or an invalid `scope_id`, does not throw here: Core validates
+the assignments at the check and denies every request on that binding with
+[`INVALID_ASSIGNMENT`](/docs/subjects-and-assignments#the-whole-collection-is-validated).
+
+Do not skip an invalid row or fill in a missing `appliesTo`: a skipped row can be the one that denies,
+and a guessed `"descendants"` grants more than was stored. For the same reason, do not add a `LIMIT` to
+the queries below. A binding with more than 256 assignments is denied, not truncated.
 
 ### Query with Drizzle
 
@@ -161,7 +165,11 @@ declare const prisma: {
   };
 };
 
-export function prismaAssignmentRows(tenantId: string, userId: string): Promise<AssignmentRow[]> {
+export async function prismaAssignmentRows(tenantId: string, userId: string): Promise<AssignmentRow[]> {
+  // Prisma drops an undefined filter, so check here too, whoever calls this function.
+  for (const id of [tenantId, userId])
+    if (typeof id !== "string" || id === "") throw new Error("Missing authenticated tenant or user");
+
   return prisma.roleAssignment.findMany({
     where: { tenantId, userId },
     select: { role: true, scopeType: true, scopeId: true, appliesTo: true },
@@ -170,7 +178,8 @@ export function prismaAssignmentRows(tenantId: string, userId: string): Promise<
 ```
 
 By default Prisma drops a `where` field whose value is `undefined`, so a missing `tenantId` would read
-that user's rows in every tenant. `bindingFor` below refuses a missing ID before it runs the query.
+that user's rows in every tenant. The loader refuses a missing ID itself, and `bindingFor` below checks
+again before it calls any loader.
 
 ### Query with Kysely
 
@@ -220,9 +229,11 @@ export async function bindingFor(tenantId: string, userId: string) {
   every check.
 - **Tenant membership is a separate fact.** The session must prove that the user is a current member of
   this tenant, or check membership here as the [multi-tenant guide](/docs/multi-tenant) does.
-- **This loads direct assignments only.** If groups can hold roles, load the user's groups and their
-  assignments with the same tenant filter and pass them as
-  [`principals`](/docs/subjects-and-assignments#group-principals).
+- **This loads direct assignments only.** If groups can hold roles, load the user's groups and the groups'
+  role assignments with the same tenant filter. Pass the group references in
+  [`principals`](/docs/subjects-and-assignments#group-principals) and add the groups' assignments to
+  `assignments`, each with its group as the `subject`, not the user. Do not leave the group assignments
+  out: one of them can hold the deny.
 - **Load the resource with the same tenant.** Filter by `tenantId` and the resource ID, then build
   the [trusted resource](/docs/trusted-resources) from the stored parent links.
 

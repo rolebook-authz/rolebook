@@ -36,7 +36,7 @@ is the tenant.
 
 Every entry point calls the same function, so the order of the checks cannot drift between them:
 
-```ts title="lib/authz/guard.ts" prelude=next group=next-guard
+```ts title="lib/authz/guard.ts" group=next-guard
 import { trustedResource, type BoundAuthorizer } from "@rolebook/core";
 // import { cookies } from "next/headers";
 declare function cookies(): Promise<{ get(name: string): { value: string } | undefined }>;
@@ -49,6 +49,8 @@ interface Session {
 interface ProjectRow {
   readonly id: string;
   readonly workspaceId: string;
+  /** Every write to the row, including a move to another workspace, stores a new version. */
+  readonly version: string;
   readonly title: string;
 }
 
@@ -59,8 +61,14 @@ declare function bindingFor(tenantId: string, userId: string): Promise<BoundAuth
 declare const projects: {
   // WHERE tenant_id = $1 AND id = $2
   find(tenantId: string, id: string): Promise<ProjectRow | undefined>;
-  // Same WHERE clause. False when no row matched.
-  rename(tenantId: string, id: string, title: string): Promise<boolean>;
+  // WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3 AND version = $4
+  // Stores a new version in the same UPDATE. False when no row matched.
+  rename(
+    tenantId: string,
+    id: string,
+    expected: { readonly workspaceId: string; readonly expectedVersion: string },
+    title: string,
+  ): Promise<boolean>;
 };
 
 export type Guarded =
@@ -86,6 +94,7 @@ export async function guardProject(permission: Permission, id: unknown): Promise
   ]);
   // A missing project, another tenant's project, and a denied one get the same 404.
   if (!authorization.check({ permission, resource }).allowed) return { ok: false, status: 404 };
+  // The exact row that was checked. Callers use it instead of querying by ID again.
   return { ok: true, session, project };
 }
 ```
@@ -132,10 +141,26 @@ A server action is a public endpoint: check inside it, not only in the page that
 export async function renameProject(id: string, title: string): Promise<{ ok: boolean }> {
   const guarded = await guardProject("project:update", id);
   if (!guarded.ok || typeof title !== "string" || title === "") return { ok: false };
-  // The write names the session's tenant again, and zero matched rows is a failure.
-  return { ok: await projects.rename(guarded.session.tenantId, guarded.project.id, title) };
+  const { session, project } = guarded;
+  // Zero matched rows is a failure: the project moved, changed, or was deleted after the check.
+  const renamed = await projects.rename(
+    session.tenantId,
+    project.id,
+    { workspaceId: project.workspaceId, expectedVersion: project.version },
+    title,
+  );
+  return { ok: renamed };
 }
 ```
+
+The guard's check and the write are separate statements. The write repeats the tenant and requires the
+`workspaceId` and `version` the guard saw, so a project that moved to another workspace is not renamed.
+
+The version does not cover a role assignment revoked after the guard loads it and before the write. When
+that matters, use one transaction: take a lock that every assignment change also takes, then load the
+assignments and the project, check, and write. Or use Rolebook Sharing's protected writes for
+[PostgreSQL](/docs/sharing-postgres/protected-updates) or
+[SQLite](/docs/sharing-sqlite/protected-updates), which check and write in one transaction.
 
 ## Guard a server component
 

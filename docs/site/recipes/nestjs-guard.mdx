@@ -11,19 +11,26 @@ denies a route nobody annotated, so a forgotten decorator closes the route inste
 npm install @rolebook/core
 ```
 
-`@rolebook/core` has [no CommonJS build](/docs/installation). Compile the application to ES modules, with
-`"type": "module"` in `package.json` and `"module": "nodenext"` in `tsconfig.json`. In an application
-compiled to CommonJS, loading the package fails at startup with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
+`@rolebook/core` has [no CommonJS build](/docs/installation), and its exports have only the `"import"`
+condition. Compile the application to ES modules, with `"type": "module"` in `package.json` and
+`"module": "nodenext"` in `tsconfig.json`. In an application compiled to CommonJS, a static import
+becomes `require("@rolebook/core")` and fails at startup with `ERR_PACKAGE_PATH_NOT_EXPORTED`. A native
+`import("@rolebook/core")` still works from CommonJS, but ES modules are the simpler setup.
+
+Keep `experimentalDecorators` and `emitDecoratorMetadata` enabled in `tsconfig.json`. NestJS reads the
+emitted metadata to inject `Reflector` into the guard's constructor.
 
 | Request | Answer |
 | --- | --- |
 | The handler has no `@RequirePermission(...)` and no `@PublicRoute()` | 403 |
 | No verified session | 401 |
 | The resource is missing, is in another tenant, or the check denies | 404, always the same body |
-| A loader throws | 500 |
+| A loader throws an error that is not an `HttpException` | 500 from the default exception filter |
 | The check allows, or the handler has only `@PublicRoute()` | The handler runs |
 
-Every row except the last stops before the handler.
+Every row except the last stops before the handler. If a loader throws an `HttpException`, NestJS answers
+with that exception's status instead of 500. The default filter also keeps the status of errors shaped
+like those from `http-errors`. Your own exception filters can change any of these answers.
 
 ## NestJS names used here
 
@@ -31,8 +38,8 @@ The examples are type-checked without a NestJS dependency, so this block declare
 they use. In your application, delete it and use the two imports in its comment:
 
 ```ts group=nest-guard
-// import { Bind, Controller, Get, Injectable, Module, NotFoundException, Param, Post, Req,
-//   SetMetadata, UnauthorizedException, type CanActivate, type ExecutionContext } from "@nestjs/common";
+// import { Bind, Controller, Get, Injectable, Module, NotFoundException, Post, Req, SetMetadata,
+//   UnauthorizedException, type CanActivate, type ExecutionContext } from "@nestjs/common";
 // import { APP_GUARD, Reflector } from "@nestjs/core";
 interface ExecutionContext {
   getType(): string;
@@ -53,7 +60,6 @@ declare function Module(options: { controllers: unknown[]; providers: unknown[] 
 declare function Get(path?: string): Decorator;
 declare function Post(path?: string): Decorator;
 declare function Bind(...parameters: unknown[]): Decorator;
-declare function Param(name: string): unknown;
 declare function Req(): unknown;
 declare class UnauthorizedException extends Error {}
 declare class NotFoundException extends Error {}
@@ -103,21 +109,26 @@ declare function verifiedSession(request: unknown): Promise<Session | undefined>
 // Selects this user's assignments in this tenant and returns authorizer.bind(...).
 declare function bindingFor(tenantId: string, userId: string): Promise<BoundAuthorizer<Permission>>;
 
-interface ProjectRow {
+export interface ProjectRow {
   readonly id: string;
   readonly workspaceId: string;
+  /** Every write to the row, including a move to another workspace, stores a new version. */
+  readonly version: string;
   readonly title: string;
 }
 declare const projects: {
   // WHERE tenant_id = $1 AND id = $2
   find(tenantId: string, id: string): Promise<ProjectRow | undefined>;
-  // Same WHERE clause. False when no row matched.
-  archive(tenantId: string, id: string): Promise<boolean>;
+  // WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3 AND version = $4
+  // Stores a new version in the same UPDATE. False when no row matched.
+  archive(
+    tenantId: string,
+    id: string,
+    expected: { readonly workspaceId: string; readonly expectedVersion: string },
+  ): Promise<boolean>;
 };
 
-export async function loadProject(tenantId: string, id: string): Promise<TrustedResource | undefined> {
-  const row = await projects.find(tenantId, id);
-  if (row === undefined) return undefined;
+export function projectResource(tenantId: string, row: ProjectRow): TrustedResource {
   return trustedResource({ type: "project", id: row.id }, [
     { type: "workspace", id: row.workspaceId },
     { type: "organization", id: tenantId },
@@ -134,9 +145,9 @@ return that value.
 
 ```ts title="authz/permission.guard.ts" group=nest-guard
 export interface GuardedRequest {
-  readonly params: Readonly<Record<string, unknown>>;
-  /** Set by PermissionGuard after an allow. */
-  authorizedSession?: Session;
+  readonly params?: Readonly<Record<string, unknown>>;
+  /** Set by PermissionGuard after an allow: the session and the exact row that was checked. */
+  authorized?: { readonly session: Session; readonly project: ProjectRow };
 }
 
 @Injectable()
@@ -157,21 +168,24 @@ export class PermissionGuard implements CanActivate {
     const session = await verifiedSession(request);
     if (session === undefined) throw new UnauthorizedException();
 
-    const id = request.params[requirement.idParam];
+    const id = request.params?.[requirement.idParam];
     if (typeof id !== "string") throw new NotFoundException();
 
     const [authorization, project] = await Promise.all([
       bindingFor(session.tenantId, session.userId),
-      loadProject(session.tenantId, id),
+      projects.find(session.tenantId, id),
     ]);
     // A missing project, another tenant's project, and a denied one answer the same 404.
     if (
       project === undefined ||
-      !authorization.check({ permission: requirement.permission, resource: project }).allowed
+      !authorization.check({
+        permission: requirement.permission,
+        resource: projectResource(session.tenantId, project),
+      }).allowed
     )
       throw new NotFoundException();
 
-    request.authorizedSession = session;
+    request.authorized = { session, project };
     return true;
   }
 }
@@ -190,18 +204,24 @@ export class PermissionGuard implements CanActivate {
 export class ProjectsController {
   @Get(":id")
   @RequirePermission("project:read", "id")
-  @Bind(Param("id"), Req())
-  async read(id: string, request: GuardedRequest) {
-    const project = await projects.find(sessionOf(request).tenantId, id);
-    if (project === undefined) throw new NotFoundException();
+  @Bind(Req())
+  read(request: GuardedRequest) {
+    // The row the guard checked. A second query could return a row that has moved since.
+    const { project } = authorizedOf(request);
     return { id: project.id, title: project.title };
   }
 
   @Post(":id/archive")
   @RequirePermission("project:update", "id")
-  @Bind(Param("id"), Req())
-  async archive(id: string, request: GuardedRequest) {
-    if (!(await projects.archive(sessionOf(request).tenantId, id))) throw new NotFoundException();
+  @Bind(Req())
+  async archive(request: GuardedRequest) {
+    const { session, project } = authorizedOf(request);
+    const archived = await projects.archive(session.tenantId, project.id, {
+      workspaceId: project.workspaceId,
+      expectedVersion: project.version,
+    });
+    // Zero rows: the project moved, changed, or was deleted after the check.
+    if (!archived) throw new NotFoundException();
     return { ok: true };
   }
 }
@@ -215,9 +235,9 @@ export class HealthController {
   }
 }
 
-function sessionOf(request: GuardedRequest): Session {
-  if (request.authorizedSession === undefined) throw new UnauthorizedException();
-  return request.authorizedSession;
+function authorizedOf(request: GuardedRequest) {
+  if (request.authorized === undefined) throw new UnauthorizedException();
+  return request.authorized;
 }
 ```
 
@@ -233,10 +253,22 @@ export class AppModule {}
 
 - **Use `APP_GUARD`, not `@UseGuards()` per controller.** A controller that forgets `@UseGuards()` never
   runs the guard, so the default denial would not cover it.
-- **`@Bind(Param("id"), Req())` is the method form of parameter decorators.**
-  `read(@Param("id") id: string, @Req() request: GuardedRequest)` does the same.
-- **Keep the tenant in every handler query.** The guard's check and the handler's query are separate
-  statements, so the handler filters by the session's tenant again and treats zero rows as a 404.
+- **`@Bind(Req())` is the method form of parameter decorators.** `read(@Req() request: GuardedRequest)`
+  does the same, and you can add `@Param("id") id: string` beside it. In either form, import the
+  interface with `import type { GuardedRequest }`. With `isolatedModules` and `emitDecoratorMetadata`
+  enabled, a plain import of it fails to compile with TS1272.
+- **Read from the row the guard checked.** The handler uses `request.authorized.project` and does not
+  query by ID again. The project could have moved to a workspace this user cannot read.
+- **Make every write conditional on that row.** The guard's check and the handler's write are separate
+  statements. The write repeats the tenant and requires the `workspaceId` and `version` the guard saw, so
+  a project that moved or changed matches zero rows and answers 404.
+- **The version does not cover a revoked assignment.** If an assignment is revoked after the guard
+  loads it and before the write, the write still succeeds. When that matters, use one transaction: take
+  a lock that every assignment change also takes, then load the assignments and the project, check, and
+  write. Or use the protected writes of
+  [`@rolebook/sharing-postgres`](/docs/sharing-postgres/protected-updates) or
+  [`@rolebook/sharing-sqlite`](/docs/sharing-sqlite/protected-updates), which check and write in one
+  transaction.
 - **Global guards cover controllers, not everything.** Express or Fastify middleware and static assets
   run outside NestJS guards. Protect them separately.
 
@@ -250,6 +282,8 @@ route by accident:
    or a header.
 3. A project of another tenant and a project ID that does not exist answer the same 404 body.
 4. A user with no assignment for the project answers 404, and the handler does not run.
+5. A project that moves to another workspace between the check and the write answers 404 and is not
+   archived.
 
 <Cards>
   <Card title="Tenant-scoped bindings" href="/docs/recipes/orm-coexistence#load-a-tenant-scoped-core-binding">
