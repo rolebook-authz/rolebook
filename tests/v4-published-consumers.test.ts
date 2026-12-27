@@ -31,7 +31,12 @@ import {
 	type Target,
 } from "../scripts/release/published/container/task";
 import { verifyTree } from "../scripts/release/published/container/tree";
-import { type Execute, readTaskResult, runArguments } from "../scripts/release/published/docker";
+import {
+	Docker,
+	type Execute,
+	readTaskResult,
+	runArguments,
+} from "../scripts/release/published/docker";
 import {
 	checkDecisions,
 	checkLock,
@@ -953,6 +958,7 @@ describe("a published check run", () => {
 		expect(report.packages.map(({ name, version }) => ({ name, version }))).toEqual(inventory);
 		expect(report.phases.every(({ result }) => result === "passed")).toBe(true);
 		expect(docker("run")).toHaveLength(6);
+		for (const { args } of docker("run")) expect(args).toContain("--user=1234:1234");
 		expect(docker("rm")[0]?.args).toEqual(["rm", "--force", "--volumes", id]);
 		expect(readdirSync(scratch)).toEqual([]);
 		// Only the first command, which finds the daemon, sees the caller's Docker settings.
@@ -1025,11 +1031,20 @@ describe("a published check run", () => {
 		expect(await stopped.run()).toMatchObject({ failures: [{ reason: "INTERRUPTED" }] });
 	});
 
-	test("never runs a container as root", async () => {
-		const { run, docker } = rehearsal({ host: { uid: 0, gid: 0 } });
-		// Only root can hand the writable directories over, so for other users this run stops there.
-		await run();
-		for (const { args } of docker("run")) expect(args).toContain("--user=1000:1000");
+	test("chooses an unprivileged container user when the operator is root", async () => {
+		const { run } = rehearsal({ host: { uid: 0, gid: 0 } });
+		// Stop before changing ownership, so this also tests the root branch on unprivileged CI.
+		const open = spyOn(Docker, "open").mockImplementation(async () => {
+			throw new CheckError("DOCKER_UNAVAILABLE");
+		});
+		try {
+			const report = await run();
+			expect(open).toHaveBeenCalledTimes(1);
+			expect(open.mock.calls[0]?.[0].user).toBe("1000:1000");
+			expect(report.failures).toEqual([{ consumer: "run", reason: "DOCKER_UNAVAILABLE" }]);
+		} finally {
+			open.mockRestore();
+		}
 	});
 
 	test("the command prints its usage and a report on invalid usage", async () => {
