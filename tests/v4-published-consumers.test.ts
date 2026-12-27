@@ -60,6 +60,12 @@ import {
 import { aggregate, REASONS, type Reason } from "../scripts/release/published/reasons";
 import { type Network, readLatest, readNpmTarball } from "../scripts/release/published/registry";
 import { type Host, verifyPublished } from "../scripts/release/published/run";
+import {
+	githubRecords,
+	respondFrom,
+	runSdkStage,
+	VERSION,
+} from "./published-consumers/fake-sdk-release";
 
 const root = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -101,15 +107,14 @@ const record = (name: string, version: string) => ({
 });
 
 describe("published check inputs", () => {
-	test("accepts only the npm selection", () => {
-		expect(parseArguments(["--only", "npm"])).toBe("npm");
-		expect(parseArguments(["--", "--only", "npm"])).toBe("npm");
+	test("takes the npm selection without an SDK version", () => {
+		expect(parseArguments(["--only", "npm"])).toEqual({ ecosystem: "npm" });
+		expect(parseArguments(["--", "--only", "npm"])).toEqual({ ecosystem: "npm" });
 		for (const argv of [
 			[],
 			["--only"],
-			["--only", "sdks"],
-			["--only", "all"],
 			["npm"],
+			["--only", "npm", "--only", "npm"],
 			["--only", "npm", "--sdk-version", "0.1.0"],
 		])
 			expect(() => parseArguments(argv)).toThrow("INVALID_USAGE");
@@ -1112,8 +1117,9 @@ describe("a published check run", () => {
 		const report = await run();
 		expect(report.failures).toEqual([]);
 		expect(report).toMatchObject({ exitCode: 0, sourceCommit: commit, npm: "11.17.0" });
-		expect(report.packages.map(({ name, version }) => ({ name, version }))).toEqual(inventory);
+		expect(report.packages?.map(({ name, version }) => ({ name, version }))).toEqual(inventory);
 		expect(report.phases.every(({ result }) => result === "passed")).toBe(true);
+		expect(report).not.toContainAnyKeys(["results", "sdk", "diskUsedBytes"]);
 		expect(docker("run")).toHaveLength(6);
 		for (const { args } of docker("run")) expect(args).toContain("--user=1234:1234");
 		expect(docker("rm")[0]?.args).toEqual(["rm", "--force", "--volumes", id]);
@@ -1216,7 +1222,10 @@ describe("a published check run", () => {
 			},
 		);
 		expect(result.status).toBe(1);
-		expect(result.stderr).toBe("Usage: bun run verify:published -- --only npm\n");
+		expect(result.stderr).toBe(
+			"Usage: bun run verify:published -- --only npm\n" +
+				"       bun run verify:published -- --only <sdks|all> --sdk-version <0.x.y>\n",
+		);
 		expect(JSON.parse(result.stdout).failures).toEqual([
 			{ consumer: "run", reason: "INVALID_USAGE" },
 		]);
@@ -1377,6 +1386,45 @@ describe("a published check run", () => {
 			"ROOT_IMPORT_FAILED",
 			"STAGE_TIMEOUT",
 		]);
+	});
+
+	test("checks npm and the SDK in one run, and passes only when both did", async () => {
+		const all = ["--only", "all", "--sdk-version", VERSION];
+		const sdk = (records: Record<string, unknown>) => ({
+			docker: (args: readonly string[]) => runSdkStage(args),
+			respond: (url: string) => respondFrom(records, url),
+		});
+		const both = rehearsal(sdk(githubRecords()));
+		const passed = await both.run(all);
+		expect(passed.failures).toEqual([]);
+		expect(passed).toMatchObject({ exitCode: 0, results: { npm: 0, sdks: 0 } });
+		expect(passed.packages).toHaveLength(inventory.length);
+		// Six stages for npm. For the SDK, one for the assets, two for Python and three each for the rest.
+		expect(both.docker("run")).toHaveLength(6 + 9);
+
+		const { "": repository } = githubRecords();
+		const unpublished = await rehearsal(sdk({ "": repository })).run(all);
+		expect(unpublished).toMatchObject({
+			exitCode: 3,
+			results: { npm: 0, sdks: 3 },
+			failures: [{ consumer: "sdks", reason: "SDK_UNPUBLISHED" }],
+		});
+
+		const down = () => new Response(null, { status: 503 });
+		for (const [registry, npmExit, exitCode] of [
+			[() => new Response(null, { status: 404 }), 1, 1],
+			[down, 2, 2],
+		] as const) {
+			const report = await rehearsal({
+				...sdk({}),
+				respond: (url) =>
+					url.startsWith("https://registry.npmjs.org/")
+						? registry()
+						: respondFrom({ "": repository }, url),
+			}).run(all);
+			// A failure of npm neither hides the SDK result nor stops it.
+			expect(report).toMatchObject({ exitCode, results: { npm: npmExit, sdks: 3 } });
+		}
 	});
 
 	test("cleans up after an interruption and after the deadline", async () => {

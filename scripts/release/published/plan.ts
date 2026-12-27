@@ -12,11 +12,28 @@ const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i;
 export type Recorded = { name: string; version: string };
 export type Inventory = { published: Recorded[]; excluded: { name: string; reason: string }[] };
 
-export function parseArguments(argv: readonly string[]): "npm" {
+export type Selection =
+	| { ecosystem: "npm" }
+	/** The same stable versions as `validate_identity` in `sdks/release/release.py`. */
+	| { ecosystem: "sdks" | "all"; sdkVersion: string };
+
+export function parseArguments(argv: readonly string[]): Selection {
 	const args = argv[0] === "--" ? argv.slice(1) : argv;
-	if (args.length !== 2 || args[0] !== "--only" || args[1] !== "npm")
-		throw new CheckError("INVALID_USAGE");
-	return "npm";
+	const options = new Map<string | undefined, string | undefined>();
+	for (let index = 0; index < args.length; index += 2) options.set(args[index], args[index + 1]);
+	const ecosystem = options.get("--only");
+	const sdkVersion = options.get("--sdk-version");
+	// A repeated option leaves fewer entries than arguments.
+	if (args.length === options.size * 2) {
+		if (ecosystem === "npm" && options.size === 1) return { ecosystem };
+		if (
+			(ecosystem === "sdks" || ecosystem === "all") &&
+			options.size === 2 &&
+			/^0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(sdkVersion ?? "")
+		)
+			return { ecosystem, sdkVersion: sdkVersion ?? "" };
+	}
+	throw new CheckError("INVALID_USAGE");
 }
 
 function parse(text: string, reason: "INVENTORY_INVALID" | "PIN_INVALID"): unknown {

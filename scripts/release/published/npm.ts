@@ -1,17 +1,11 @@
-import {
-	chownSync,
-	copyFileSync,
-	lstatSync,
-	mkdirSync,
-	readFileSync,
-	writeFileSync,
-} from "node:fs";
+import { chownSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ChildResult } from "./container/process";
 import type { VerifiedPackage } from "./container/provenance";
 import { type Acquired, CheckError, type Request, type Target } from "./container/task";
 import { requireLocations } from "./container/tree";
 import type { Docker, Execute } from "./docker";
+import { readStageFile } from "./files";
 import {
 	checkDecisions,
 	checkInstalled,
@@ -32,8 +26,7 @@ import { type Network, type NPM, readLatest, readNpmTarball } from "./registry";
 
 const NODE_VERSION = "24.22.2";
 const TIMEOUTS = { install: 120_000, smoke: 30_000 };
-const PULL_TIMEOUT = 300_000;
-const MAX_LOCK_BYTES = 8 * 1024 * 1024;
+export const PULL_TIMEOUT = 300_000;
 /** The only files a container gets from the checkout, so an untracked one never enters it. */
 export const CONTAINER_SCRIPTS = [
 	"acquire.ts",
@@ -145,12 +138,6 @@ export function stageScripts(source: string, target: string): void {
 	for (const file of CONTAINER_SCRIPTS) copyFileSync(join(source, file), join(target, file));
 }
 
-function readContainerFile(path: string): string {
-	const file = lstatSync(path, { throwIfNoEntry: false });
-	if (!file?.isFile() || file.size > MAX_LOCK_BYTES) throw new CheckError("LOCK_INVALID");
-	return readFileSync(path, "utf8");
-}
-
 /** Each consumer has its own inputs, cache and install tree, so none can affect another. */
 export class ConsumerRun {
 	readonly #context: Context;
@@ -230,7 +217,8 @@ export class ConsumerRun {
 		])) as Partial<Acquired> | null;
 		const verified = acquired?.packages;
 		const { dependencies, targets, files } = this.#consumer;
-		const lock = readContainerFile(this.#path("work/project/package-lock.json"));
+		const lock = readStageFile(this.#path("work/project/package-lock.json"));
+		if (lock === undefined) throw new CheckError("LOCK_INVALID");
 		const packages = checkLock(lock, dependencies, targets);
 		checkSigned(packages, acquired?.signed);
 		if (

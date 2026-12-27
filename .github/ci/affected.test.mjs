@@ -617,6 +617,17 @@ test("SDK and example edits select only their language, while wire changes selec
 		assert.equal(scope.sdk_go, true, path);
 		assert.equal(scope.sdk_rust, true, path);
 	}
+	// Only the SDK jobs build and run the consumer programs of the published check.
+	for (const [file, language] of [
+		["python/main.py", "python"],
+		["go/main.go", "go"],
+		["rust/main.rs", "rust"],
+	]) {
+		const path = `scripts/release/published/consumer/${file}`;
+		const scope = select([path], policy, manifests);
+		for (const sdk of ["python", "go", "rust"])
+			assert.equal(scope[`sdk_${sdk}`], sdk === language, path);
+	}
 	assert.equal(select(null, policy, manifests).sdk_python, true);
 	assert.equal(select(null, policy, manifests).sdk_go, true);
 	assert.equal(select(null, policy, manifests).sdk_rust, true);

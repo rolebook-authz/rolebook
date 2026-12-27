@@ -11,6 +11,8 @@ export type Mount = { source: string; target: string; writable?: boolean };
 export type Stage = {
 	id: string;
 	script: "acquire" | "install" | "execute";
+	/** What an SDK stage runs. The default is the npm stage script on the pinned Node. */
+	program?: { image: string; command: readonly [string, ...string[]] };
 	mounts: readonly Mount[];
 	timeoutMs: number;
 };
@@ -22,6 +24,11 @@ export function containerName(run: string, id: string): string {
 
 /** Only acquisition gets a network. Every stage is unprivileged and gets only the mounts it names. */
 export function runArguments(run: string, user: string, stage: Stage): string[] {
+	const { image, command } = stage.program ?? {
+		image: NODE_IMAGE,
+		command: ["node", `/inputs/scripts/${stage.script}.ts`] as const,
+	};
+	const [entrypoint, ...args] = command;
 	return [
 		"run",
 		"--rm",
@@ -46,9 +53,9 @@ export function runArguments(run: string, user: string, stage: Stage): string[] 
 			({ source, target, writable }) =>
 				`--mount=type=bind,source=${source},target=${target}${writable ? "" : ",readonly"}`,
 		),
-		"--entrypoint=node",
-		NODE_IMAGE,
-		`/inputs/scripts/${stage.script}.ts`,
+		`--entrypoint=${entrypoint}`,
+		image,
+		...args,
 	];
 }
 
@@ -146,11 +153,11 @@ export class Docker {
 		});
 	}
 
-	async pull(timeoutMs: number): Promise<void> {
-		const present = ["image", "inspect", "--format", "{{.Id}}", NODE_IMAGE];
+	async pull(timeoutMs: number, image = NODE_IMAGE): Promise<void> {
+		const present = ["image", "inspect", "--format", "{{.Id}}", image];
 		if ((await this.#docker(present, 15_000, this.#signal)).status === 0) return;
 		for (let attempt = 0; attempt < 2; attempt++) {
-			const args = ["pull", "--quiet", NODE_IMAGE];
+			const args = ["pull", "--quiet", image];
 			if ((await this.#docker(args, timeoutMs, this.#signal)).status === 0) return;
 		}
 		throw new CheckError("IMAGE_UNAVAILABLE");

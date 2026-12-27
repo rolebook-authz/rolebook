@@ -345,6 +345,9 @@ signature of every locked dependency, then runs the README quick start against t
 serves. Exit code 1 means that a published package failed a check. Exit code 2 means that the run was
 inconclusive, so it is not a pass. See [Published package check](./MAINTAINING.md#published-package-check).
 
+SDK releases have their own version and are checked with `--only sdks --sdk-version <version>`, as
+[SDK releases](../sdks/RELEASING.md#check-the-published-release) explains.
+
 ### Pull request coverage
 
 The existing PR changeset check also checks runtime source changes for documentation and

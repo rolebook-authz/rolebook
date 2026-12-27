@@ -1,0 +1,258 @@
+"""Runs one SDK stage inside its container and prints the result as the only line on stdout.
+
+The Python, Go and Rust images all have a Python 3 for this file. It uses only the standard library.
+The driver decides what to run and judges the results. This file proves the isolation, runs the
+commands within their limits and answers the client from a stub on the same loopback interface.
+"""
+
+import json
+import os
+import re
+import selectors
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
+
+# What the pinned images set, besides what Docker and the driver set.
+ALLOWED_ENV = {
+    "PATH", "HOME", "HOSTNAME", "LC_CTYPE",
+    "GPG_KEY", "PYTHON_VERSION", "PYTHON_SHA256",
+    "GOLANG_VERSION", "GOTOOLCHAIN", "GOPATH",
+    "RUSTUP_HOME", "CARGO_HOME", "RUST_VERSION",
+}  # fmt: skip
+SYSTEM_MOUNTS = re.compile(r"/|/(proc|dev|sys)(/.*)?|/etc/(resolv\.conf|hostname|hosts)|/tmp")
+CAPABILITIES = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+MAX_OUTPUT = 1024 * 1024
+MAX_BODY = 64 * 1024
+
+
+def isolation_faults(found, mounts):
+    """Names what is wrong with the surroundings, or nothing when they are isolated."""
+    fields = dict(re.findall(r"^(\w+):\s*(\S+)$", found["status"], re.M))
+    mounted = [line.split(" ")[4] for line in found["mountinfo"].splitlines() if line]
+    faults = {
+        "root user": found["uid"] == 0,
+        "capabilities": any(not re.fullmatch("0+", fields.get(name, "")) for name in CAPABILITIES),
+        "new privileges": fields.get("NoNewPrivs") != "1",
+        "mounts": not set(mounts) <= set(mounted)
+        or any(m not in mounts and not SYSTEM_MOUNTS.fullmatch(m) for m in mounted),
+        "network interfaces": any(name != "lo" for name in found["interfaces"]),
+        "environment": not set(found["env"]) <= ALLOWED_ENV,
+        "Docker socket": found["docker_socket"],
+        "writable inputs": bool(found["writable"]),
+        "network access": bool(found["reachable"]),
+    }
+    return [name for name, wrong in faults.items() if wrong]
+
+
+def can_write(directory):
+    try:
+        with open(os.path.join(directory, ".write-probe"), "w"):
+            return True
+    except OSError:
+        return False
+
+
+def connects(address):
+    try:
+        with socket.create_connection(address, timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def resolves(name):
+    try:
+        return bool(socket.getaddrinfo(name, 443))
+    except OSError:
+        return False
+
+
+def is_up(interface):
+    """The kernel can add tunnel interfaces that are down to every network namespace."""
+    try:
+        with open(f"/sys/class/net/{interface}/flags") as flags:
+            return bool(int(flags.read(), 16) & 1)
+    except OSError:
+        return True
+
+
+def inspect_surroundings(
+    read_only,
+    process="/proc/self",
+    sockets=("/var/run/docker.sock", "/run/docker.sock"),
+    address=("1.1.1.1", 443),
+    name="github.com",
+):
+    with open(f"{process}/status") as status, open(f"{process}/mountinfo") as mountinfo:
+        return {
+            "uid": os.getuid(),
+            "status": status.read(),
+            "mountinfo": mountinfo.read(),
+            "interfaces": [name for _, name in socket.if_nameindex() if is_up(name)],
+            "env": list(os.environ),
+            "docker_socket": any(os.path.exists(path) for path in sockets),
+            "writable": [path for path in read_only if can_write(path)],
+            "reachable": [
+                kind
+                for kind, reached in (("tcp", connects(address)), ("dns", resolves(name)))
+                if reached
+            ],
+        }
+
+
+def run(argv, cwd, env, timeout, max_output=MAX_OUTPUT):
+    """Runs a command in its own process group, and ends the group on timeout or excess output."""
+    child = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    chunks = {child.stdout: [], child.stderr: []}
+    deadline = time.monotonic() + timeout
+    size = 0
+    timed_out = truncated = False
+    with selectors.DefaultSelector() as selector:
+        for stream in chunks:
+            selector.register(stream, selectors.EVENT_READ)
+        while selector.get_map() and not truncated:
+            ready = selector.select(max(0, deadline - time.monotonic()))
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            for key, _ in ready:
+                data = os.read(key.fd, 65536)
+                size += len(data)
+                if size > max_output:
+                    truncated = True
+                elif data:
+                    chunks[key.fileobj].append(data)
+                else:
+                    selector.unregister(key.fileobj)
+    if not timed_out and not truncated:
+        try:
+            child.wait(max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    try:
+        # Also ends what a finished command left running.
+        os.killpg(child.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    child.wait()
+    child.stdout.close()
+    child.stderr.close()
+    return {
+        "status": child.returncode if child.returncode >= 0 else None,
+        "stdout": b"".join(chunks[child.stdout]).decode("utf-8", "replace"),
+        "stderr": b"".join(chunks[child.stderr]).decode("utf-8", "replace"),
+        "timedOut": timed_out,
+        "truncated": truncated,
+    }
+
+
+class Stub(ThreadingHTTPServer):
+    """Answers each request on loopback with the next recorded response and keeps what was sent."""
+
+    daemon_threads = True
+
+    def __init__(self, responses):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.responses = responses
+        self.requests = []
+        self.lock = threading.Lock()
+
+    def server_bind(self):
+        # HTTPServer would look up the name of the address, which needs a resolver.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server_port}"
+
+    def __enter__(self):
+        threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
+        return self
+
+    def __exit__(self, *_):
+        self.shutdown()
+        self.server_close()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+
+    def answer(self):
+        length = self.headers.get("Content-Length", "0")
+        size = int(length) if re.fullmatch("[0-9]{1,6}", length) else MAX_BODY + 1
+        body = self.rfile.read(size) if size <= MAX_BODY else b""
+        with self.server.lock:
+            index = len(self.server.requests)
+            self.server.requests.append(
+                {
+                    "method": self.command,
+                    "path": self.path,
+                    "headers": [[name.lower(), value] for name, value in self.headers.items()],
+                    "body": body.decode("utf-8", "replace"),
+                }
+            )
+        recorded = self.server.responses
+        # A request too many gets no usable answer. The driver refuses the run because of it.
+        response = recorded[index] if index < len(recorded) else {"status": 500}
+        payload = response.get("body", "").encode()
+        self.send_response_only(response["status"])
+        for name, value in response.get("headers", {}).items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = answer
+
+    def log_message(self, format, *args):
+        pass
+
+
+def run_commands(commands, url=""):
+    """Runs the commands in order and stops at the first that does not succeed."""
+    results = {}
+    for command in commands:
+        argv = [url if argument == "{stub}" else argument for argument in command["argv"]]
+        result = run(argv, command["cwd"], command["env"], command["timeoutMs"] / 1000)
+        results[command["id"]] = result
+        if result["status"] != 0 or result["timedOut"] or result["truncated"]:
+            break
+    return results
+
+
+def main(path="/inputs/request.json"):
+    with open(path, encoding="utf-8") as file:
+        request = json.load(file)
+    isolation = request.get("isolation")
+    if isolation:
+        found = inspect_surroundings(["/", *isolation["readOnly"]])
+        if isolation_faults(found, isolation["mounts"]):
+            return {"ok": False, "reason": "ISOLATION_UNPROVEN"}
+    with Stub(request.get("responses", [])) as stub:
+        commands = run_commands(request["commands"], stub.url)
+        return {"ok": True, "value": {"commands": commands, "requests": stub.requests}}
+
+
+if __name__ == "__main__":
+    try:
+        outcome = main(*sys.argv[1:])
+    except Exception:
+        # The message could hold a path or output, so only the reason leaves the container.
+        outcome = {"ok": False, "reason": "STAGE_CRASHED"}
+    print(json.dumps(outcome))
