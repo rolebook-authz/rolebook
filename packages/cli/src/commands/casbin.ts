@@ -49,6 +49,9 @@ followed. The file system must have hard links, and a network file system may no
 file is new. The file has mode 0600, so only you can read it on POSIX systems. On Windows, the
 directory's access control list decides who can.
 
+An interrupted run or a failed cleanup can leave a file named .rolebook-casbin-<random>.tmp in that
+directory. It can hold plan data, so delete it when no command is running.
+
 Exit status: 0 recognized or planned, 1 review_required or refused, 2 the command could not run.`;
 
 function fileError(message: string): CliError {

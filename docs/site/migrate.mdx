@@ -544,10 +544,14 @@ characters and a `deny` action at most 123. `constructor` and `prototype` are no
 [`planRoleTableImport`](#planroletableimport) on every domain. Its other codes, `POLICY_REJECTED`, `ROW_REJECTED`,
 `ROW_NOT_SELF_ONLY` and `NAME_COLLISION`, would refuse the import the same way.
 
-`PLAN_TOO_LARGE` limits the length of `JSON.stringify(result, null, 2)`, the text the command prints. Each tenant's plan
-works on its own, so it holds the whole policy, and many domains with many or long action names can pass the limit
-without any assignment. The largest plans can pass it before they reach 100,000 assignments. When the policy alone would
-pass it, the import is refused before any domain is planned.
+`PLAN_TOO_LARGE` limits the length of `JSON.stringify(result, null, 2)`. Each tenant's plan works on its own, so it holds
+the whole policy, and many domains with many or long action names can pass the limit without any assignment. The largest
+plans can pass it before they reach 100,000 assignments. When the policy alone would pass it, the import is refused
+before any domain is planned.
+
+The command's JSON can be longer than that. To be safe in a terminal, it also writes invisible format and
+direction-control characters as `\uXXXX` escapes, six UTF-16 code units for each one they had. Even if every character
+grew that much, the text would still fit in the longest string of 64-bit V8, the engine of Node.js.
 
 The limits are fixed and nothing is shortened or left out to fit them. If a user has too many assignments in a domain,
 split the import by resource type, or design roles and wider assignments by hand.

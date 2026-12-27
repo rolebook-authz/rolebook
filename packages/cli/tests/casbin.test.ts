@@ -673,6 +673,9 @@ describe("help", () => {
 				expect(await run([...argv, flag])).toEqual({ code: 0, stdout: `${help}\n`, stderr: "" });
 		expect(MIGRATE_HELP).toContain(MIGRATE_PLAN_HELP);
 		expect(MIGRATE_HELP).toContain(CASBIN_HELP);
+		expect(CASBIN_HELP).toContain(
+			"An interrupted run or a failed cleanup can leave a file named .rolebook-casbin-<random>.tmp in that\ndirectory. It can hold plan data, so delete it when no command is running.",
+		);
 		expect((await run(["--help"])).stdout).toContain("\n  migrate casbin  Check a Casbin model");
 	});
 });

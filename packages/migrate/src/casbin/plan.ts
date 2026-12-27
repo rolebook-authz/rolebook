@@ -33,7 +33,7 @@ export const CASBIN_PLAN_LIMITS = Object.freeze({
 	assignments: MAX_PLANNED_ASSIGNMENTS,
 	/**
 	 * UTF-16 code units of the whole result as `JSON.stringify(result, null, 2)`, where every domain
-	 * repeats the policy. An engine's longest string is more than six times this, so the text still
+	 * repeats the policy. 64-bit V8's longest string is more than six times this, so the text still
 	 * fits in one when a printer writes a character as a six-character escape.
 	 */
 	jsonLength: 67_108_864,
