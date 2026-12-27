@@ -20,7 +20,7 @@
   </p>
 </div>
 
-Can Alice read a project because she belongs to its workspace? Can she edit it too?
+Can Alice read this project? Can she edit it too?
 Rolebook checks your policy against the facts your app supplies and gives a reason for each decision.
 
 - **Keep checks local.** Core runs in your process with zero runtime dependencies, no network calls and no telemetry.

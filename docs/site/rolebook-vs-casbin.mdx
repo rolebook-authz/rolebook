@@ -48,12 +48,13 @@ Choose Casbin, or keep it, when one of these describes you:
 ## Versions compared
 
 Casbin's implementations [do not all behave the same way](https://casbin.apache.org/docs/overview/#feature-set-by-language).
-Every Casbin statement below names the version it applies to.
+Every table below names the version it applies to. Other statements apply to both named releases unless
+stated otherwise.
 
 | Name on this page | Release |
 | --- | --- |
-| Node 5.51.1 | `casbin@5.51.1` on npm, from the `node-casbin` project |
-| Go v3.12.0 | `github.com/casbin/casbin/v3` at `v3.12.0` |
+| Node 5.51.1 | [`casbin@5.51.1`](https://github.com/casbin/node-casbin/tree/v5.51.1) on npm, from the `node-casbin` project |
+| Go v3.12.0 | `github.com/casbin/casbin/v3` at [`v3.12.0`](https://github.com/casbin/casbin/tree/v3.12.0) |
 | Rolebook | `@rolebook/core@1.3.0` |
 
 ## How rules combine
@@ -136,18 +137,27 @@ compares a fact with the wrong type.
 | Behavior | Node 5.51.1 | Go v3.12.0 | Rolebook |
 | --- | --- | --- | --- |
 | How far role inheritance reaches | [10 links by default](https://casbin.apache.org/docs/rbac/#role-hierarchy), configurable on the role manager | 10 links by default, configurable on the role manager | All of it, within the [policy limits](/docs/limits#policy). A policy over a limit fails in `definePolicy()` |
-| A user's role link is removed through a `CachedEnforcer` that already answered | Repeats the cached answer until you call `invalidateCache()` | The next call returns the new answer | Caches no decisions |
+| With caching enabled, a `CachedEnforcer` answers an all-string request. You remove the user's grouping policy and repeat the same request | Asynchronous `enforce()` repeats the cached answer until you call `invalidateCache()` | `Enforce()` returns the new answer | Caches no decisions |
 | Turning enforcement off | `enableEnforce(false)` permits every request | `EnableEnforce(false)` permits every request | No such switch |
 
-`CachedEnforcer` is optional in Casbin. The standard enforcer does not cache decisions.
+`CachedEnforcer` is optional in Casbin. The standard enforcer does not cache decisions. In Node 5.51.1, a request that
+contains an object bypasses the `CachedEnforcer` cache. So does `enforceSync()`, which is inherited from the standard
+enforcer.
 
 **A Rolebook binding is a snapshot too.** It keeps the assignments you passed to `bind()`. After a revocation, load the
 assignments again and create a new binding. If you load and bind on every request, that happens anyway.
 
 ## What a denial tells you
 
-Casbin's `enforce()` answers with a boolean, and `enforceEx()` adds the policy row that decided. Rolebook's
-`check()` returns a decision with a code, and [`explain()`](/docs/authorization-decisions#explain) adds the
+Casbin answers with a boolean, and a second method adds the policy row that decided:
+
+- **Node 5.51.1:** `enforce()` resolves to a boolean. `enforceEx()` resolves to the boolean and an array with the policy row.
+- **Go v3.12.0:** `Enforce()` returns a boolean and an error. `EnforceEx()` returns the boolean, a slice with the policy
+  row, and an error.
+
+The array or slice is empty when no policy row decided, for example because none matched.
+
+Rolebook's `check()` returns a decision with a code, and [`explain()`](/docs/authorization-decisions#explain) adds the
 rules it evaluated.
 
 | Request | Node 5.51.1 | Go v3.12.0 | Rolebook |
@@ -156,8 +166,8 @@ rules it evaluated.
 | The user has a role that no policy defines | The link grants nothing. Other roles still count | The link grants nothing. Other roles still count | `UNKNOWN_ROLE`, even if another assignment would allow it |
 | The tenant is missing: an empty domain in Casbin, no parent in Rolebook | `false` | `false` | `RESOURCE_MISMATCH` |
 
-`check()` does not throw on malformed input, so a denial never depends on a `catch` block. Use `enforce()` when
-you want an exception.
+Rolebook's `check()` does not throw on malformed input, so a denial never depends on a `catch` block. Use Rolebook's
+[`enforce()`](/docs/authorization-decisions#enforce) when you want a denial to throw an exception.
 
 Casbin's documentation also describes Go features that are not in v3.12.0, such as
 [`EnforceWithEvidence()`](https://casbin.apache.org/docs/management-api/#enforcewithevidence). This page leaves them out.
