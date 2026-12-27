@@ -286,6 +286,9 @@ describe("rule position index", () => {
 		const inheriting = <T>(value: number, run: () => T): T => {
 			const before = slots.map((slot) => Object.getOwnPropertyDescriptor(Array.prototype, slot));
 			expect(before.every((descriptor) => descriptor === undefined)).toBe(true);
+			// Defining a slot also raises `length`, and deleting the slot does not lower it again.
+			const previousLength = Array.prototype.length;
+			let result: T;
 			try {
 				for (const slot of slots)
 					Object.defineProperty(Array.prototype, slot, {
@@ -293,14 +296,18 @@ describe("rule position index", () => {
 						configurable: true,
 						writable: true,
 					});
-				return run();
+				result = run();
 			} finally {
 				for (const slot of slots) Reflect.deleteProperty(Array.prototype, slot);
+				Array.prototype.length = previousLength;
 			}
+			expect(Array.prototype.length).toBe(previousLength);
+			return result;
 		};
 		const request = { permission: "document:read", resource: report };
-		const allow: Rule = { effect: "allow", permission: "document:read" };
-		// The first rule decides only when nothing later denies, so taking it early would grant.
+		// In the deny cases the first rule would grant if it were taken early. In the allow cases it is
+		// for another action, so the exhausted list has exactly `exhausted` entries.
+		const decoy = { deny: "document:read", allow: "document:share" } as const;
 		for (const [first, last] of [
 			["document:read", "document:*"],
 			["document:*", "document:read"],
@@ -308,7 +315,7 @@ describe("rule position index", () => {
 			for (const effect of ["deny", "allow"] as const)
 				for (const exhausted of [0, 1, 2]) {
 					const policy = member([
-						effect === "deny" ? allow : { ...allow, where: never },
+						{ effect: "allow", permission: decoy[effect] },
 						...Array.from({ length: exhausted }, () => ({
 							effect,
 							permission: first,
@@ -319,7 +326,10 @@ describe("rule position index", () => {
 					]);
 					const closure = compilePolicy(policy).roles.get("member") ?? [];
 					const byAction = closureIndex(closure)?.[effect].get("document");
-					expect(byAction?.get(last.slice("document:".length))).toContain(closure.length - 1);
+					const listed = (permission: string) =>
+						byAction?.get(permission.slice("document:".length)) ?? [];
+					expect(listed(first)).toHaveLength(exhausted);
+					expect(listed(last)).toEqual([closure.length - 1]);
 					const bound = createAuthorizer(policy).bind(held);
 					const expected = reference(policy, held, request);
 					expect(expected.decision.matched).toEqual({ effect, role: "member", permission: last });
