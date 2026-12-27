@@ -17,7 +17,7 @@ roles and needs to check an action. Add other packages as you need them.
     Choose the right integration for Vercel AI SDK, TanStack AI, or MCP.
   </Card>
   <Card title="Check access from another service" href="#check-access-across-services">
-    Run a policy over HTTP or verify a saved decision offline.
+    Run a policy over HTTP or evaluate a signed snapshot offline.
   </Card>
 </Cards>
 
@@ -31,7 +31,7 @@ to try it. An import such as `@rolebook/core/middleware/hono` comes with `@roleb
 | --- | --- |
 | [`@rolebook/core`](/docs/api) | Decide whether a user can edit a project or read a field, and explain which rule applied. Includes route middleware for [Hono](/docs/hono), [Express](/docs/express), and [Fastify](/docs/fastify). |
 | [`@rolebook/guardrails`](/docs/guardrails) | Add a restriction to an allowed action, such as requiring approval before a bulk export. Preview the impact in monitor mode. |
-| [`@rolebook/query-postgres`](/docs/authorized-lists) | Page through the rows a user can read in your own PostgreSQL tables and count them from the same snapshot. |
+| [`@rolebook/query-postgres`](/docs/authorized-lists) | Return a page of authorized keys and its exact total from one PostgreSQL snapshot with `pageWithTotal`. |
 | [`@rolebook/query-testkit`](/docs/query-testkit) | Test that a list endpoint returns the same records as individual permission checks, including across page boundaries. |
 
 ## Share resources
@@ -71,7 +71,7 @@ to the React components. Your server authenticates every request and enforces ac
 
 | Package | Use it to |
 | --- | --- |
-| [`@rolebook/server`](/docs/http-api/server) | Serve the Sharing API from your application with a Fetch handler or a framework adapter. |
+| [`@rolebook/server`](/docs/http-api/server) | Serve the Sharing API from your application with a Fetch handler or a framework adapter. Send signed [access-change webhooks](/docs/sharing/webhooks). |
 | [`@rolebook/client`](/docs/http-api/client) | Call the Sharing API from TypeScript to check access, list members, and send invitations. |
 | [`@rolebook/react`](/docs/react) | Build a members list, invitation form, or audit view. The [admin components](/docs/react-admin) include an approval inbox. |
 | [`@rolebook/http`](/docs/http-api/http) | Build your own integration with the OpenAPI specification, request decoders, and response serializers. |
@@ -89,7 +89,7 @@ tool runs. These are entry points in the same package.
 | --- | --- | --- |
 | [Vercel AI SDK](/docs/ai-tools#guard-your-first-tool) | `guardTools` from `@rolebook/ai` | Wrap the tools you pass to the model. The SDK can prompt for confirmation. |
 | [TanStack AI](/docs/ai-tools#tanstack-ai) | `guardTanStackTools` from `@rolebook/ai/tanstack` | Pass the returned tools and middleware to `chat()`. Calls requiring approval are refused. |
-| [Tools from an MCP client](/docs/ai-tools#tools-from-an-mcp-client) | `guardTools` from `@rolebook/ai` | Wrap the tools returned by `@ai-sdk/mcp`. Use `mcpStructuredContent` to filter structured results. |
+| [Tools from an MCP client](/docs/ai-tools#tools-from-an-mcp-client) | `guardTools` from `@rolebook/ai` | Wrap the tools returned by `@ai-sdk/mcp`. Set `output.from` to `mcpStructuredContent` to extract the record, then declare which fields Rolebook may return. |
 | [Your own MCP server](/docs/ai-tools#your-own-mcp-server) | `guardMcpHandlers` from `@rolebook/ai` | Register the wrapped handlers on your server. A refused call returns an MCP error result. |
 
 Want a coding assistant to inspect Rolebook permissions? Run the [local MCP server](/docs/agents/mcp)

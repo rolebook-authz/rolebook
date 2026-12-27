@@ -22,7 +22,7 @@ permissions: it only applies the policy, [guardrails](/docs/guardrails) and runs
 
 Use the [package guide](/docs/packages#guard-ai-tools) to match your framework or MCP integration to an import.
 
-Its peers are `@rolebook/core`, `@rolebook/guardrails` and `@rolebook/sharing` 2.1.0 or later. Add the
+The peers of `@rolebook/ai` are `@rolebook/core`, `@rolebook/guardrails` and `@rolebook/sharing` 2.1.0 or later. Add the
 framework of the entry point that you import: `ai` `^6.0.202 || ^7.0.82` for `@rolebook/ai`, or
 `@tanstack/ai` `^1.16.0` for `@rolebook/ai/tanstack`. Both are optional peers, so an application with TanStack
 AI does not need `ai`. The declarations refer to these packages. Only `@rolebook/core` is loaded when your program runs.
