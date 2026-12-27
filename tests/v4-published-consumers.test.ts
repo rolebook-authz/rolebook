@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readReport } from "../.github/scripts/docker-verification";
 import {
 	assertIsolated,
 	inspectSurroundings,
@@ -1122,6 +1123,11 @@ describe("a published check run", () => {
 		expect(report.packages?.map(({ name, version }) => ({ name, version }))).toEqual(inventory);
 		expect(report.phases.every(({ result }) => result === "passed")).toBe(true);
 		expect(report).not.toContainAnyKeys(["results", "sdk", "diskUsedBytes"]);
+		// The workflow accepts only a complete report, so a changed phase or field must fail here.
+		const expected = { mode: "npm", commit, inventory: parseInventory(inventoryText) } as const;
+		expect(readReport(JSON.stringify(report), 0, expected)?.evidence).toHaveLength(
+			inventory.length,
+		);
 		expect(docker("run")).toHaveLength(6);
 		for (const { args } of docker("run")) expect(args).toContain("--user=1234:1234");
 		expect(docker("rm")[0]?.args).toEqual(["rm", "--force", "--volumes", id]);
