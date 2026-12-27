@@ -597,6 +597,25 @@ points below the floor its label says "below floor …, expected incompatible"; 
 green run is that advisory result. A passing lane does not change the peer range; widening it is a
 separate, reviewed change.
 
+To check one prerelease, name it exactly. `beta` and the `next` lane test whatever the tag names at that
+moment, so neither is evidence for a particular candidate:
+
+```bash
+npm view better-auth dist-tags
+bun run compat:better-auth -- run 1.8.0-beta.13
+```
+
+Also run the newest stable 1.7 release by its exact version, `run 1.7.32` for example. While `latest`
+is a 1.7 release, that lane covers it. Once `latest` moves to 1.8, no lane does: `floor` and `pinned`
+stay on the lower bound of the peer range and the `bun.lock` version.
+
+Some tests expect different behavior from Better Auth 1.7 and 1.8. `dispatchesCompletion` in
+`packages/better-auth/tests/auth-completion.ts` says whether a release runs the auth-completion hook a
+plugin registers outside `hooks`. It decides from the installed version, never from whether the hook ran,
+and throws for a version nobody has checked. When it throws, or when a test that uses it fails, read
+`dist/api/dispatch.mjs` in that `better-auth` release before you change it. The Core binding's guard in
+`packages/better-auth/src/core.ts` has no version check: it refuses the registration on every release.
+
 ### Releases
 
 `bun run changeset`, `bun run release:status`, and `bun run release:prepare` are described in

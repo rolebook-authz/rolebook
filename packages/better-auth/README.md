@@ -188,11 +188,13 @@ The default reads are used only when nothing else in the configuration can answe
 throws `BetterAuthCoreConfigurationError`: `STATELESS_SESSIONS_UNSUPPORTED` without a database or
 secondary storage, `ORGANIZATION_PLUGIN_REQUIRED` without the organization plugin's
 `getActiveMember`, and `CUSTOM_SESSION_UNSUPPORTED` for `customSession`, another plugin's
-`getSession` or `getActiveMember`, a second organization plugin, or any request hook (including the
-`rolebook()` plugin's member-removal hook). The same check runs again, once it passes, on the
+`getSession` or `getActiveMember`, a second organization plugin, any request hook (including the
+`rolebook()` plugin's member-removal hook), or a plugin's auth-completion hook. A plugin registers that
+one with Better Auth outside its `hooks` option: Better Auth 1.7 never runs it, 1.8 prereleases do since
+`1.8.0-beta.5`, and the binding refuses it on every version. 1.8 stays outside the supported range. The same check runs again, once it passes, on the
 effective options of `await auth.$context` before the first request, because a plugin's `init()` can
 add hooks and plugins. The error names the plugins and hooks it refuses. For such configurations pass
-your own authoritative `resolveSession` and `getMember` (a request hook needs both), or bind a server
+your own authoritative `resolveSession` and `getMember` (a request or auth-completion hook needs both), or bind a server
 `auth` instance without them. No plugin is exempt by its `id`: `tanstackStartCookies()` is refused too. `getActiveMember` answers for "no member" (`401`, `403`, `404`, and `400` with
 `NO_ACTIVE_ORGANIZATION` or `MEMBER_NOT_FOUND`) bind nothing; server errors propagate.
 `buildBetterAuthBindInput` builds the same `BindInput` from a session and member row the application
