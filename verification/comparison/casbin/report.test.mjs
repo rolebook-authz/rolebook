@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 import { reportArguments } from "./lib/arguments.mjs";
 import { ROOT } from "./lib/pins.mjs";
 import { renderMarkdown } from "./lib/render.mjs";
-import { fileName, methodDigest, readEvidence } from "./lib/results.mjs";
+import { fileName, LOCK, methodDigest, readEvidence } from "./lib/results.mjs";
 import {
 	combineSessions,
 	combineVerdicts,
@@ -277,6 +277,15 @@ test("missing, unfinished, copied and inconsistent sessions are inconclusive", (
 		[{ ...second, environment: { ...FACTS, execArgvNonEmpty: true } }, /differ in execArgvNon/],
 		[{ ...second, host: { started: second.host.started } }, /host observations/],
 		[{ ...second, accepted: false }, /stored acceptance/],
+		// These files state the rejections that follow from the malformed value.
+		...["bad", "5", -1, 1.5, null].map((warmups) => [
+			synthetic({ session: "s2", warmups }, rolebookFast),
+			/^measure-s2-node\.json: the number of warmups is missing or malformed$/,
+		]),
+		...["false", 0, null].map((hostCheckWaived) => [
+			synthetic({ session: "s2", hostCheckWaived }, rolebookFast),
+			/^measure-s2-node\.json: hostCheckWaived is missing or malformed$/,
+		]),
 		[changed((copy) => delete copy.samples["items-8"]), /workloads are not the planned/],
 		[changed((copy) => delete acl(copy)["casbin/guide-order/enforce"]), /variants are not/],
 		[changed((copy) => acl(copy)["rolebook/check"].main.pop()), /malformed observations/],
@@ -442,10 +451,16 @@ test("a session on Windows is never accepted, with or without a load average", (
 	}
 });
 
-test("an empty directory and an unexpected file are refused", () => {
+test("an empty directory and an unexpected file are refused, and the lock is no evidence", () => {
 	const read = (directory) => () => readEvidence(directory, { plan: small, pins, method });
-	assert.throws(read(write([])), /holds no session/);
+	const empty = write([]);
+	assert.throws(read(empty), /holds no session/);
+	writeFileSync(join(empty, LOCK), "");
+	assert.throws(read(empty), /holds no session/);
 	const directory = write([synthetic({}, rolebookFast)]);
+	const evidence = read(directory)();
+	writeFileSync(join(directory, LOCK), "");
+	assert.deepEqual(read(directory)(), evidence);
 	writeFileSync(join(directory, "measure-s3-node.json"), "{}");
 	assert.throws(read(directory), /Unexpected files: measure-s3-node\.json/);
 });

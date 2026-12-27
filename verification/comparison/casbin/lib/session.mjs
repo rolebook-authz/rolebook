@@ -1,5 +1,5 @@
 /* global console, process */
-// The order of one session: arguments, pins, runtime, host, parity, claim, samples, host, pins again.
+// The order of one session: arguments, pins, runtime, lock, host, parity, claim, samples, host, pins again.
 import { sessionArguments } from "./arguments.mjs";
 import { environment, hostSample, isIdle, runtime } from "./host.mjs";
 import { readJson, ROOT, verifyPins } from "./pins.mjs";
@@ -8,6 +8,7 @@ import {
 	claimSession,
 	factDifferences,
 	FORMAT,
+	lockDirectory,
 	methodDigest,
 	rejections,
 } from "./results.mjs";
@@ -69,29 +70,35 @@ export async function runSession(kind, args, sample, steps = {}) {
 	const method = methodDigest();
 	const check = () => checkSession({ out, kind, session, environment: facts, method }, plan);
 	check();
-	const started = await step.hostSample();
-	if (!allowBusyHost && !isIdle(started, plan.idleHost, facts.logicalCpus))
-		throw new Error(`The host is not idle, nothing was timed: ${JSON.stringify(started)}`);
-	const parity = await step.verifyParity(pins);
-	const head = {
-		format: FORMAT,
-		kind,
-		session,
-		method,
-		pairs,
-		warmups,
-		hostCheckWaived: allowBusyHost,
-		environment: facts,
-		parity,
-	};
-	// Another session may have started during the host check and the parity run.
-	const path = check();
-	const finish = claimSession(path, head);
-	const samples = await sample({ plan, pairs, warmups, log: step.log });
-	const host = { started, finished: await step.hostSample() };
-	refuseDrift(step, head);
-	const reasons = rejections({ ...head, host }, plan);
-	finish({ host, accepted: reasons.length === 0, rejections: reasons, samples });
-	step.log(`${step.runtime}, ${kind} ${session}: ${pairs} pairs, wrote ${path}`);
-	step.log(reasons.length === 0 ? "accepted" : `not accepted: ${reasons.join("; ")}`);
+	// Held from here to the end, so a second session cannot even run its parity checks beside this one.
+	const unlock = lockDirectory(out);
+	try {
+		const started = await step.hostSample();
+		if (!allowBusyHost && !isIdle(started, plan.idleHost, facts.logicalCpus))
+			throw new Error(`The host is not idle, nothing was timed: ${JSON.stringify(started)}`);
+		const parity = await step.verifyParity(pins);
+		const head = {
+			format: FORMAT,
+			kind,
+			session,
+			method,
+			pairs,
+			warmups,
+			hostCheckWaived: allowBusyHost,
+			environment: facts,
+			parity,
+		};
+		// Files may have changed during the host check and the parity run.
+		const path = check();
+		const finish = claimSession(path, head);
+		const samples = await sample({ plan, pairs, warmups, log: step.log });
+		const host = { started, finished: await step.hostSample() };
+		refuseDrift(step, head);
+		const reasons = rejections({ ...head, host }, plan);
+		finish({ host, accepted: reasons.length === 0, rejections: reasons, samples });
+		step.log(`${step.runtime}, ${kind} ${session}: ${pairs} pairs, wrote ${path}`);
+		step.log(reasons.length === 0 ? "accepted" : `not accepted: ${reasons.join("; ")}`);
+	} finally {
+		unlock();
+	}
 }

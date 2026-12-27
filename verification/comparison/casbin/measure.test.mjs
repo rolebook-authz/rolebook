@@ -7,6 +7,7 @@ import {
 	existsSync,
 	mkdtempSync,
 	readdirSync,
+	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -18,7 +19,7 @@ import { sessionArguments } from "./lib/arguments.mjs";
 import { fixtureJson } from "./lib/fixtures.mjs";
 import { environment, hostSample, isIdle } from "./lib/host.mjs";
 import { readJson, ROOT } from "./lib/pins.mjs";
-import { fileName } from "./lib/results.mjs";
+import { fileName, LOCK } from "./lib/results.mjs";
 import { observeRun, prepareVariant, sampleArms, schedule } from "./lib/sample.mjs";
 import { runSession } from "./lib/session.mjs";
 import { expectedParity, planColdStarts, planWorkloads } from "./lib/workloads.mjs";
@@ -385,6 +386,95 @@ test("no session starts beside an unfinished one or after one of another method"
 	await session("cold", ["--session", "s1", "--out", apart]);
 });
 
+test("one session at a time records in a directory, whatever its name, kind or runtime", async () => {
+	const out = directory();
+	const lock = join(out, LOCK);
+	const args = (name) => ["--session", name, "--out", out];
+	const bun = plan.runtimes[1];
+	const others = [
+		["measure", "s2", {}],
+		["cold", "s1", {}],
+		["measure", "s1", { runtime: bun, environment: () => ({ ...FACTS, runtime: bun }) }],
+	];
+	/** Every other session is refused before its host check, and the lock of the first one stays. */
+	const refuseOthers = async (chosen, pattern) => {
+		for (const [kind, name, steps] of chosen) {
+			const ran = [];
+			const step = (id) => async () => ran.push(id);
+			await assert.rejects(
+				session(kind, args(name), {
+					sample: step("sample"),
+					hostSample: step("host"),
+					verifyParity: step("parity"),
+					...steps,
+				}),
+				pattern,
+			);
+			assert.deepEqual(ran, []);
+			assert.equal(existsSync(lock), true);
+		}
+	};
+	let samples = 0;
+	await session("measure", args("s1"), {
+		// No session file exists yet, so only the lock can refuse the others.
+		verifyParity: async () => {
+			assert.deepEqual(readdirSync(out), [LOCK]);
+			await refuseOthers(others, /\.recording\.lock exists/);
+			return expectedParity();
+		},
+		sample: async () => {
+			samples += 1;
+			await refuseOthers(others.slice(0, 1), /s1 is still running/);
+			await refuseOthers(others.slice(1), /\.recording\.lock exists/);
+			return {};
+		},
+	});
+	assert.equal(samples, 1);
+	assert.deepEqual(readdirSync(out), ["measure-s1-node.json"]);
+	assert.equal(readJson(join(out, "measure-s1-node.json")).accepted, true);
+	// The lock is free again, also after a session that failed.
+	const sample = async () => {
+		throw new Error("interrupted");
+	};
+	await assert.rejects(session("cold", args("s1"), { sample }), /interrupted/);
+	assert.equal(existsSync(lock), false);
+	await session("measure", args("s2"));
+
+	// Two attempts that start together: one records, the other never samples.
+	const together = directory();
+	const attempts = ["s1", "s2"].map((name) => {
+		const ran = [];
+		const done = session("measure", ["--session", name, "--out", together], {
+			sample: async () => {
+				ran.push(name);
+				return {};
+			},
+		});
+		return { name, ran, done };
+	});
+	const settled = await Promise.allSettled(attempts.map(({ done }) => done));
+	const won = settled.findIndex(({ status }) => status === "fulfilled");
+	assert.deepEqual(settled.map(({ status }) => status).sort(), ["fulfilled", "rejected"]);
+	assert.match(settled[1 - won].reason.message, /\.recording\.lock exists/);
+	assert.deepEqual(attempts[won].ran, [attempts[won].name]);
+	assert.deepEqual(attempts[1 - won].ran, []);
+	assert.deepEqual(readdirSync(together), [`measure-${attempts[won].name}-node.json`]);
+
+	// A lock that somebody removed is no error, and a lock of another holder is never removed.
+	const removed = directory();
+	await session("measure", ["--session", "s1", "--out", removed], {
+		sample: async () => {
+			rmSync(join(removed, LOCK));
+			return {};
+		},
+	});
+	const held = directory();
+	writeFileSync(join(held, LOCK), "other");
+	await assert.rejects(session("cold", ["--session", "s1", "--out", held]), /lock exists/);
+	assert.deepEqual(readdirSync(held), [LOCK]);
+	assert.equal(readFileSync(join(held, LOCK), "utf8"), "other");
+});
+
 test("a build, a source or a pinned file that changes during the samples is never accepted", async () => {
 	const args = (out) => ["--session", "s1", "--out", out];
 	const unfinished = (out) => {
@@ -477,7 +567,8 @@ test("a parity mismatch or a changed pin stops a session before any sample", asy
 			pattern,
 		);
 		assert.equal(samples, 0);
-		assert.equal(existsSync(out), false);
+		// Neither a session nor the lock is left behind.
+		assert.deepEqual(existsSync(out) ? readdirSync(out) : [], []);
 	};
 	copy.editJson("fixtures/cases.json", ({ oracle }) => {
 		oracle.find(([id]) => id === "acl/exact")[1] = "NOT_GRANTED";
@@ -546,7 +637,9 @@ test("runtime flags are recorded as set or not set, never with their text", () =
 	const file = join(directory(), "flags.mjs");
 	writeFileSync(file, script);
 	const flag = process.versions.bun ? "--smol" : "--no-warnings";
+	// Bun turns `BUN_OPTIONS` into arguments, so the flags of the caller must not reach the child.
+	const { NODE_OPTIONS: _node, BUN_OPTIONS: _bun, ...env } = process.env;
 	const printed = (...args) =>
-		spawnSync(process.execPath, [...args, file], { encoding: "utf8" }).stdout.trim();
+		spawnSync(process.execPath, [...args, file], { encoding: "utf8", env }).stdout.trim();
 	assert.deepEqual([printed(), printed(flag)], ["false", "true"]);
 });

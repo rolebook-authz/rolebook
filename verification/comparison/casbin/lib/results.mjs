@@ -1,5 +1,5 @@
 // The format of a session file and its comparison with the frozen matrix. Loads no engine.
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { plannedSizes } from "./arguments.mjs";
@@ -16,6 +16,9 @@ export const methodDigest = () => sha256(`${ROOT}pins.json`);
 export const runtimeName = (runtime) => runtime.split(" ")[0];
 export const fileName = (kind, session, runtime) =>
 	`${kind}-${session}-${runtimeName(runtime)}.json`;
+
+/** Exists in an output directory only while a session is being recorded there. */
+export const LOCK = ".recording.lock";
 
 /** What every session of one kind must contain. */
 export const matrixOf = (kind, plan) =>
@@ -118,6 +121,8 @@ export function validateSession(result, { kind, session, runtime, plan, pins, ma
 		"its parity run was not the complete one",
 	);
 	expect(isCount(result.pairs), "the number of pairs is missing");
+	expect(isAmount(result.warmups), "the number of warmups is missing or malformed");
+	expect(isFlag(result.hostCheckWaived), "hostCheckWaived is missing or malformed");
 	const observed = isHostSample(host?.started) && isHostSample(host?.finished);
 	expect(
 		observed && Date.parse(host.started.at) < Date.parse(host.finished.at),
@@ -199,11 +204,35 @@ export function checkSession({ out, kind, session, environment, method }, plan) 
 }
 
 /**
+ * Lets one session at a time record in a directory, whatever its name, kind or runtime. Creating the
+ * lock is atomic, so of two simultaneous attempts one is refused. Returns the function that removes it.
+ */
+export function lockDirectory(directory) {
+	const path = join(directory, LOCK);
+	mkdirSync(directory, { recursive: true });
+	try {
+		writeFileSync(path, "", { flag: "wx" });
+	} catch (error) {
+		if (error.code !== "EEXIST") throw error;
+		throw new Error(
+			`${path} exists. Another session is running there or was interrupted. Wait for it, or use a new directory`,
+			{ cause: error },
+		);
+	}
+	return () => {
+		try {
+			unlinkSync(path);
+		} catch (error) {
+			if (error.code !== "ENOENT") throw error;
+		}
+	};
+}
+
+/**
  * Creates the file before the first sample and never replaces an existing one. An interrupted session
  * therefore leaves a trace that the report shows.
  */
 export function claimSession(path, head) {
-	mkdirSync(join(path, ".."), { recursive: true });
 	writeFileSync(path, `${JSON.stringify({ ...head, status: "started" })}\n`, { flag: "wx" });
 	return (result) =>
 		writeFileSync(path, `${JSON.stringify({ ...head, status: "finished", ...result })}\n`);
@@ -253,7 +282,7 @@ function orderProblems(recorded, plan) {
 /** Reads every session in a directory, for one entry per runtime and kind. */
 export function readEvidence(directory, { plan, pins, method }) {
 	const names = [...plan.sessions, plan.confirmation];
-	const files = readdirSync(directory).filter((name) => name !== ".DS_Store");
+	const files = readdirSync(directory).filter((name) => ![".DS_Store", LOCK].includes(name));
 	const known = new Set();
 	const evidence = [];
 	for (const runtime of plan.runtimes)

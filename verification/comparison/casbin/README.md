@@ -86,7 +86,7 @@ recommendation.
 ## Pins
 
 `parity.mjs`, `measure.mjs` and `cold.mjs` check `pins.json` before they load either engine, and stop on any
-difference. `report.mjs` loads no engine and checks everything except the installed packages:
+difference:
 
 - `casbin` 5.51.1, `@casbin/expression-eval` 5.3.0 and `jsep` 0.3.5: version, npm integrity in `bun.lock`, and
   digests of the installed entry files. The runtime must resolve each of the three, from the package that imports
@@ -95,7 +95,12 @@ difference. `report.mjs` loads no engine and checks everything except the instal
 - `package.json` and `bun.lock`.
 - Every file in `fixtures/` and `lib/`, `plan.json` and the five commands. An added or missing file also stops
   the run.
-- The digest of every generated scaling world.
+- The digest of every generated scaling world, compared during the parity checks.
+
+`report.mjs` works offline and loads no engine. It checks that `pins.json` names everything it must, and the
+digests of the files in `fixtures/` and `lib/`, `plan.json` and the five commands. It does not check
+`package.json`, `bun.lock`, the installed packages or the scaling worlds. `parity.mjs`, `measure.mjs` and
+`cold.mjs` do.
 
 `lib/pins.mjs` states which install files, packages and package files must be pinned. A pin that is missing from
 `pins.json`, or that is not on that list, stops the run too.
@@ -189,7 +194,7 @@ all 13 scaling cells. The cold starts use the policy of the migration guide and 
 rules.
 
 - **Parity first.** The pins and all 3,744 checks must pass before the first sample. Any failure ends the
-  command and writes nothing. Every timed answer is also compared with its expected outcome, after the clock has stopped.
+  command and records no session. Every timed answer is also compared with its expected outcome, after the clock has stopped.
 - **Inside the time:** the call of the public method, and the `await` where the method is asynchronous. An ordered
   list includes its one `bind()`.
 - **Outside the time:** turning an application request into the input of the engine, loading the policy and, for
@@ -211,15 +216,17 @@ rules.
 - **Idle host.** At least 80% idle CPU over two seconds, and a one-minute load of at most 0.5 for each logical
   CPU, before and after the session. The load is recorded and compared unrounded, and rounded only in the
   report. Windows has no load average, so no session there is accepted, and a recorded load there is refused.
-- **Same build and method.** The pins, the digest of `dist/` and the state of `src/` are checked again after the
-  last sample. After any difference the command fails and the session stays unfinished. A change that was
-  undone before the end is not seen.
+- **Same build and method.** After the last sample the pins and the digest of `pins.json` are checked again, and
+  every recorded environment fact is read again. These include the Rolebook commit, the digest of `dist/`, and
+  the tree and the cleanliness of `src/`. After any difference the command fails and the session stays
+  unfinished. A change that was undone before the end is not seen.
 - **Pair.** A lead needs a median that is at least 10% lower, and every statistic, including p50 and p95 of
   every case, must improve by more than its noise. Noise of 10% or more in any statistic of either side means that
   the session does not count for that pair.
-- **Sessions.** Both s1 and s2 must count and lead. If one does not count, the confirmation decides, and a lead
-  still needs one regular session that agrees. Sessions of one runtime and kind must not overlap in time, and
-  the confirmation must start after both others have finished.
+- **Sessions.** Both s1 and s2 must count and lead. If one or both do not count, one confirmation of 101 pairs
+  decides, and a lead still needs one session that counts and agrees. Sessions of one runtime and kind must not
+  overlap in time, and the confirmation must start after both others have finished. `report.mjs` checks these
+  times within each runtime and kind only.
 - **Method.** A method leads on a workload only over every method of the other engine there. A Rolebook method
   must therefore lead over both matchers, and a Casbin method must lead with both.
 - **Engine.** An engine leads only when every pair leads on every workload. Each runtime is judged alone, and
@@ -228,13 +235,23 @@ rules.
 
 A session file is created before the first sample and is never replaced. An interrupted session therefore stays
 visible, and makes its runtime inconclusive in that directory. No other session of the same runtime and kind
-starts there while one is unfinished. A file also makes its runtime inconclusive when it is copied, incomplete,
-malformed, recorded with other pins, or recorded on another build or host or with other runtime flags than the
-other session. For a new attempt use a new directory, and report every directory that was started. The files
-cannot show a directory that was deleted.
+starts there while one is unfinished.
+
+While a session is recorded, the file `.recording.lock` reserves the whole directory. Every other session there
+is refused at once, also one of another runtime or kind. The lock is removed when the command ends, also after an
+error. A command that is killed or stopped with Ctrl-C leaves it behind. Then use a new directory, or delete the
+lock when no command is running. The report ignores the lock. Sessions in two directories do not block each
+other, so run one command at a time.
+
+A file also makes its runtime inconclusive when it is copied, incomplete, malformed, recorded with other pins,
+or recorded on another build or host than the other session, or when only one of the two had runtime flags. For
+a new attempt use a new directory, and report every directory that was started. The files cannot show a
+directory that was deleted.
 
 A session names the operating system, the processor model, the number of logical CPUs and the memory. It also
-records whether `NODE_OPTIONS` was set and whether the runtime got arguments of its own, but not their text.
+records whether `NODE_OPTIONS` was set (`nodeOptionsSet`) and whether the runtime got arguments of its own
+(`execArgvNonEmpty`), but not their text. The comparison of two sessions sees only whether flags were
+present. It does not notice different flags, so use the same ones for every session.
 
 ## Limits
 
