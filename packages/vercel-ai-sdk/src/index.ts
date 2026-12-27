@@ -1,16 +1,22 @@
 /* oxlint-disable typescript/no-explicit-any -- inference matches a tool of any input and output */
+import {
+	ToolGuardError,
+	type RedactedOutput,
+	type ToolBinding,
+	type ToolCallBinding,
+	type ToolEditBinding,
+	type ToolEditResult,
+	type ToolGuardApproval,
+	type ToolGuardOptions,
+} from "@rolebook/ai";
+import {
+	createToolEngine,
+	RESULT_WITHHELD,
+	type Call,
+	type Engine,
+	type Target,
+} from "@rolebook/ai/adapter";
 import type { Tool, ToolSet } from "ai";
-import { assertBindings, createEngine, type Call, type Engine, type Target } from "./engine.js";
-import { RESULT_WITHHELD, ToolGuardError } from "./errors.js";
-import type {
-	RedactedOutput,
-	ToolBinding,
-	ToolCallBinding,
-	ToolEditBinding,
-	ToolEditResult,
-	ToolGuardApproval,
-	ToolGuardOptions,
-} from "./types.js";
 
 // The SDK's own InferToolInput rejects a ToolSet member under exactOptionalPropertyTypes.
 type InputOf<TOOL> = TOOL extends Tool<infer INPUT, any> ? INPUT : never;
@@ -94,18 +100,13 @@ export function guardTools<const TOOLS extends ToolSet, const BINDINGS extends T
 	options: GuardToolsOptions<TOOLS, BINDINGS>,
 ): GuardedTools<TOOLS, BINDINGS> {
 	const names = Object.keys(tools);
+	const engine = createToolEngine(names, options.bindings, options);
 	// Without a prototype, a tool may have any name, such as "__proto__".
-	const bindings: Record<string, ToolBinding> = Object.assign(
-		Object.create(null),
-		options.bindings,
-	);
-	assertBindings(names, bindings, options);
-	const engine = createEngine(options, bindings);
 	const targets: Record<string, (extra: object) => Target> = Object.create(null);
 	const result: Record<string, ToolRecord> = Object.create(null);
 	for (const name of names) {
 		const source = tools[name] as unknown as ToolRecord;
-		const binding = bindings[name] as ToolBinding;
+		const binding = engine.bindings[name] as ToolBinding;
 		const { execute, needsApproval, toModelOutput, outputSchema: _schema, ...rest } = source;
 		// AI SDK 7 marks these tools. In AI SDK 6 they are provider tools without an `execute`.
 		if (

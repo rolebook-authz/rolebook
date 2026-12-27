@@ -1,38 +1,23 @@
 /* oxlint-disable typescript/no-explicit-any -- inference matches a tool of any input and output */
+import {
+	ToolGuardError,
+	type ToolBinding,
+	type ToolBindingBase,
+	type ToolCallBinding,
+	type ToolEditBinding,
+	type ToolEditResult,
+	type ToolGuardErrorCode,
+	type ToolGuardOptions,
+} from "@rolebook/ai";
+import {
+	createToolEngine,
+	RESULT_WITHHELD,
+	validateBindings,
+	type Call,
+} from "@rolebook/ai/adapter";
 import type { ChatMiddleware, InferToolInput, ModelMessage, ServerTool, Tool } from "@tanstack/ai";
-import { assertBindings, createEngine, type Call } from "./engine.js";
-import { RESULT_WITHHELD, ToolGuardError, type ToolGuardErrorCode } from "./errors.js";
-import type {
-	ToolBindingBase,
-	ToolCallBinding,
-	ToolEditBinding,
-	ToolEditResult,
-	ToolGuardOptions,
-} from "./types.js";
 
-export { ToolGuardError, type ToolGuardErrorCode } from "./errors.js";
-export {
-	createMemoryInvocationStore,
-	type ToolInvocation,
-	type ToolInvocationKey,
-	type ToolInvocationStore,
-} from "./invocations.js";
-export { mcpStructuredContent } from "./project.js";
-export {
-	createToolSession,
-	type ToolSession,
-	type ToolSessionInput,
-	type ToolSessionRun,
-} from "./session.js";
-export type {
-	RedactedOutput,
-	RedactedRecord,
-	ToolCallRef,
-	ToolEditResult,
-	ToolOutputRule,
-} from "./types.js";
-
-/** The options of `guardTools()` without `approvals`: a call that a guardrail holds is refused. */
+/** The engine options without `approvals`: a call that a guardrail holds is refused. */
 export type TanStackToolGuardOptions = Omit<ToolGuardOptions, "approvals">;
 
 /** What every binding has. There is no `confirm`, and `describe` is never shown to anyone. */
@@ -189,31 +174,27 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 		throw new TypeError(
 			`Tools ${quoted} cannot use approvals: TanStack AI has no approval support`,
 		);
-	// Without a prototype, a tool may have any name, such as "__proto__".
-	const bindings: Record<string, TanStackToolBinding> = Object.assign(
-		Object.create(null),
-		options.bindings,
-	);
 	for (const [index, name] of names.entries())
 		if (names.indexOf(name) !== index) throw new TypeError(`Tool "${name}" is given twice`);
-	assertBindings(names, bindings, options);
-	for (const name of names) {
-		const { describe: _describe, ...binding } = bindings[name] as TanStackToolBinding;
-		if ((binding as AnyRecord).confirm)
-			throw new TypeError(`Tool "${name}" cannot use confirm: TanStack AI has no approval support`);
-		bindings[name] = binding as TanStackToolBinding;
-	}
 	const { authorizer, session, guardrails, invocations, onInternalError } = options;
-	const engine = createEngine(
-		{
-			authorizer,
-			session,
-			...(guardrails === undefined ? {} : { guardrails }),
-			...(invocations === undefined ? {} : { invocations }),
-			...(onInternalError === undefined ? {} : { onInternalError }),
-		},
-		bindings,
-	);
+	const engineOptions: ToolGuardOptions = {
+		authorizer,
+		session,
+		...(guardrails === undefined ? {} : { guardrails }),
+		...(invocations === undefined ? {} : { invocations }),
+		...(onInternalError === undefined ? {} : { onInternalError }),
+	};
+	// Without a prototype, a tool may have any name, such as "__proto__".
+	const undescribed: Record<string, ToolBinding> = Object.create(null);
+	const checked = validateBindings(names, options.bindings, engineOptions);
+	for (const name of names) {
+		const { describe: _describe, ...binding } = checked[name] as ToolBinding;
+		if (binding.confirm)
+			throw new TypeError(`Tool "${name}" cannot use confirm: TanStack AI has no approval support`);
+		undescribed[name] = binding as ToolBinding;
+	}
+	const engine = createToolEngine(names, undescribed, engineOptions);
+	const { bindings } = engine;
 
 	/** The error to show for a call. A held call reads as refused, because nobody can approve it. */
 	const refusal = (toolName: string, error: unknown): ToolGuardError => {
@@ -224,7 +205,7 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 		if (error.code !== "APPROVAL_REQUIRED") return error;
 		engine.report(
 			new Error(
-				`A guardrail requires an approval for the tool "${toolName}". @rolebook/ai/tanstack does not support approvals, so it refused the call`,
+				`A guardrail requires an approval for the tool "${toolName}". @rolebook/tanstack-ai does not support approvals, so it refused the call`,
 			),
 		);
 		return new ToolGuardError("REFUSED");
@@ -248,7 +229,7 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 	};
 	for (const source of sources) {
 		const { name } = source;
-		const binding = bindings[name] as TanStackToolBinding;
+		const binding = bindings[name] as ToolBinding;
 		assertServerTool(name, source as unknown as AnyRecord);
 		const {
 			execute,
@@ -447,7 +428,7 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 	};
 
 	/** The call failed before the guard. The error can quote values, so the model gets fixed text. */
-	function notRun(binding: TanStackToolBinding | undefined, error: unknown) {
+	function notRun(binding: ToolBinding | undefined, error: unknown) {
 		if (!binding) return replace(failure(new ToolGuardError("REFUSED").message));
 		if ((error as { code?: unknown } | null | undefined)?.code === "max_tokens")
 			return replace(failure(TRUNCATED_CALL));

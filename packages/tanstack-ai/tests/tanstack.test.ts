@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { setImmediate } from "node:timers/promises";
+import {
+	createMemoryInvocationStore,
+	createToolSession,
+	mcpStructuredContent,
+	ToolGuardError,
+} from "@rolebook/ai";
 import { createGuardrails, type Guardrails } from "@rolebook/guardrails";
 import type { RunUpdateResult } from "@rolebook/sharing/agent-runs";
 import { chat, toolDefinition, type ChatMiddleware, type ModelMessage } from "@tanstack/ai";
@@ -7,15 +13,11 @@ import { toolCacheMiddleware } from "@tanstack/ai/middlewares";
 import { fakeText } from "@tanstack/ai/testing";
 import { z } from "zod";
 import {
-	createMemoryInvocationStore,
-	createToolSession,
 	guardTanStackTools,
-	mcpStructuredContent,
-	ToolGuardError,
 	type GuardedTanStackTools,
 	type TanStackToolBinding,
 	type TanStackToolGuardOptions,
-} from "../src/tanstack.js";
+} from "../src/index.js";
 import {
 	alice,
 	authorizer,
