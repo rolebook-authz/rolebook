@@ -6,11 +6,11 @@ import {
 	planRoleTableImport,
 	rollbackOfImportPlan,
 } from "@rolebook/migrate";
-import { analyzeCasbin } from "@rolebook/migrate/casbin";
+import { analyzeCasbin, planCasbinImport } from "@rolebook/migrate/casbin";
 
 // The packed migration package on Node: plan a role-table import, decide with the packed Core,
-// diff and roll back the plan, refuse a non-self-only role, run a shadow comparison, and analyze a
-// Casbin model and policy.
+// diff and roll back the plan, refuse a non-self-only role, run a shadow comparison, and analyze and
+// plan a Casbin model and policy.
 const policy = definePolicy({
 	version: "runtime-1",
 	resources: {
@@ -151,5 +151,29 @@ if (
 	refusedCasbin.findings[0]?.code !== "ROW_ARITY"
 ) {
 	throw new Error(JSON.stringify([recognized, refusedCasbin]));
+}
+const casbinInput = { model, importId: "runtime", resourceType: "report" };
+const casbinPlan = planCasbinImport({ ...casbinInput, policy: rows });
+if (!casbinPlan.ok) throw new Error(JSON.stringify(casbinPlan));
+const [north] = casbinPlan.plan.tenants;
+const casbinSubject = { type: "user", id: "user:ana" };
+const mayRead = (object) =>
+	check(casbinPlan.plan.policy, {
+		subject: casbinSubject,
+		assignments: north.plan.assignments.map((record) => record.assignment),
+		permission: "report:read",
+		resource: trustedResource({ type: "report", id: JSON.stringify(["north", object]) }, [
+			{ type: "tenant", id: "north" },
+		]),
+	}).allowed;
+const refusedPlan = planCasbinImport({ ...casbinInput, policy: "p, role:reader" });
+if (
+	!mayRead("report-1") ||
+	mayRead("report-2") ||
+	diffImportPlans(undefined, north.plan).create.length !== 1 ||
+	refusedPlan.ok ||
+	"plan" in refusedPlan
+) {
+	throw new Error(JSON.stringify([casbinPlan, refusedPlan]));
 }
 console.log(JSON.stringify({ ok: true, migrate: import.meta.resolve("@rolebook/migrate") }));

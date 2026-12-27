@@ -14,7 +14,8 @@ Each guide shows how to translate one policy by hand and test the resulting deci
 
 - [CASL](/docs/migrating-from-casl) covers rule order and field permissions for article edits.
 - [Casbin](/docs/migrating-from-casbin) covers domain-specific role inheritance and report access.
-  [Check your Casbin files](#check-casbin-files) first to see which parts need review.
+  [Check your Casbin files](#check-casbin-files) first to see which parts need review, then
+  [plan the import](#plan-a-casbin-import) of files that fit the profile.
 - [Cerbos](/docs/migrating-from-cerbos) covers derived roles and rolling back an expense policy.
 
 Applying a plan is your application's code, because only it owns the store and its transactions. The
@@ -339,7 +340,7 @@ console.log(report.status, report.findings); // recognized []
 ```
 
 **The report never authorizes a cutover.** `recognized` says that the files have the shape the guide covers. You
-still write the policy and assignments, review them, and compare decisions in shadow. The analyzer reads both files
+still [plan](#plan-a-casbin-import) or write the policy and assignments, review them, and compare decisions in shadow. The analyzer reads both files
 only as text. It runs no matcher, decides no request, and writes no policy, assignments or import plan.
 
 | Status | Meaning |
@@ -443,6 +444,123 @@ These codes need your review:
 | `DUPLICATE_ROW` | A row repeats an earlier row. |
 | `CONFLICTING_ROWS` | Two rows allow and deny the same subject the same permission. |
 
+## Plan a Casbin import
+
+`planCasbinImport` from `@rolebook/migrate/casbin` turns a model and policy CSV that `analyzeCasbin` recognizes into
+one Rolebook policy and an import plan for each Casbin domain. Every other input is refused, and so is the whole
+import when any part of it does not fit. It needs `@rolebook/migrate` 1.1.0 or later. The
+[`rolebook migrate casbin --emit-plan`](/docs/cli#plan-a-casbin-import) command runs the same planner on two files.
+
+```ts
+import { diffImportPlans } from "@rolebook/migrate";
+import { planCasbinImport } from "@rolebook/migrate/casbin";
+
+const result = planCasbinImport({
+  model: `
+[request_definition]
+r = sub, dom, obj, act
+[policy_definition]
+p = sub, dom, obj, act, eft
+[role_definition]
+g = _, _, _
+[policy_effect]
+e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+[matchers]
+m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.obj == p.obj && r.act == p.act
+`,
+  policy: `
+p, role:reader, north, report-7, read, allow
+p, role:hold, north, report-7, edit, deny
+g, user:ana, role:reader, north
+g, user:ben, role:hold, north
+`,
+  importId: "reports-1",
+  resourceType: "report",
+});
+if (!result.ok) throw new Error(result.issues.map(({ code }) => code).join());
+for (const { domain, plan } of result.plan.tenants) {
+  const { create } = diffImportPlans(undefined, plan);
+  console.log(domain, create.length); // north 2
+}
+```
+
+**The plan holds what users reach, not your Casbin roles.** The same Casbin role can inherit different roles in two
+domains, and Rolebook's `inherits` cannot vary by domain. So the planner follows the `g` rows inside each domain and
+joins them with that domain's `p` rows only. Links from one domain never reach another.
+
+| Casbin | In the plan |
+| --- | --- |
+| Each distinct effect and action in the `p` rows | A role such as `allow_read` or `deny_edit`, with one rule, scoped to `resourceType`. No role inherits another. |
+| A `user:` identity | The subject `{ type: "user", id }`. The ID is the whole identity, `user:` included. |
+| A domain | The parent resource `{ type: domainType, id: domain }`, and one entry in `tenants`. `domainType` is `tenant` unless you name another. |
+| An object in a domain | The resource `{ type: resourceType, id: JSON.stringify([domain, object]) }`. |
+| A `p` row that a user reaches | One `self` assignment on that resource. A row reached in two ways is planned once. |
+
+Denies are planned like allows, so a hold still wins. A `p` row that no user reaches adds its action and role to the
+policy, and no assignment.
+
+**A plan covers `user:` subjects only.** Casbin can allow a request whose subject is itself a `role:` identity, because
+a role matches its own `p` rows and those it inherits. The plan has no assignment for such a subject, so Rolebook denies
+the request. If your application makes requests as a role, give that caller a `user:` identity first.
+
+### Use the tenant plans
+
+Each `tenants` entry is an ordinary [`ImportPlan`](#importplan) for one domain, in a stable order. Pass it to
+`diffImportPlans` and `rollbackOfImportPlan` like any other plan.
+
+- **Store and bind each tenant separately.** Key the stored records by tenant, import ID and record ID, and bind a
+  user with the assignments of the verified tenant only.
+- **Build the same resource ID.** Use `JSON.stringify([domain, object])` with the stored tenant and local ID when you
+  load a resource, and take its parent from the stored row.
+- **Plan again after every change** to the Casbin files, and apply the policy and all tenants together. A domain
+  without assignments is still listed, so the diff against its earlier plan removes what it had. A domain that is no
+  longer in the files is not listed: remove its records with `rollbackOfImportPlan` and its earlier plan.
+
+**A plan never authorizes a cutover.** Review it, then [compare decisions in shadow](#createshadowcomparison) before
+you switch enforcement.
+
+### Plan limits and refusals
+
+A refusal has `ok: false`, the report, and at most 128 issues. With more, `truncated` is `true`. It holds no policy,
+assignment or tenant. Like a finding, an issue has a code, a severity, the input it is about and, where one line is
+at fault, its number, along with the guidance below. It never contains text from your files.
+
+| Code | Meaning |
+| --- | --- |
+| `NOT_RECOGNIZED` | The files do not have the domain role profile. Resolve every finding of the report first. |
+| `NO_POLICY_ROWS` | The policy has no `p` rows, so there is nothing to plan. Check the export. |
+| `UNSUPPORTED_ACTION_NAME` | An action, or its name after `allow_` or `deny_`, is not a valid Rolebook policy name. |
+| `TOO_MANY_ACTIONS` | The `p` rows have more than 128 distinct actions. |
+| `TOO_MANY_ROLES` | The `p` rows have more than 128 distinct pairs of an effect and an action. |
+| `ID_TOO_LONG` | A user or domain is longer than 128 UTF-16 code units. Never truncate it; use a shorter key. |
+| `ENCODED_ID_TOO_LONG` | A domain and object encoded together are longer than 128 UTF-16 code units. Never truncate them; use shorter keys. |
+| `ASSIGNMENT_LIMIT` | A user would have more than 256 assignments in one domain. The line is the user's first role link there. |
+| `TOO_LARGE` | The plan would hold more than 100,000 assignments. |
+| `PLAN_TOO_LARGE` | The plan would be longer than 67,108,864 UTF-16 code units as indented JSON. Every domain repeats the whole policy. |
+| `PLAN_WORK_LIMIT_EXCEEDED` | The plan needs more than 1,000,000 steps. |
+
+A policy name is a letter followed by at most 127 of `[A-Za-z0-9._-]`, so an `allow` action has at most 122
+characters and a `deny` action at most 123. `constructor` and `prototype` are not valid names. The planner also runs
+[`planRoleTableImport`](#planroletableimport) on every domain. Its other codes, `POLICY_REJECTED`, `ROW_REJECTED`,
+`ROW_NOT_SELF_ONLY` and `NAME_COLLISION`, would refuse the import the same way.
+
+`PLAN_TOO_LARGE` limits the length of `JSON.stringify(result, null, 2)`. Each tenant's plan works on its own, so it holds
+the whole policy, and many domains with many or long action names can pass the limit without any assignment. The largest
+plans can pass it before they reach 100,000 assignments. When the policy alone would pass it, the import is refused
+before any domain is planned.
+
+The command's JSON can be longer than that. To be safe in a terminal, it also writes invisible format and
+direction-control characters as `\uXXXX` escapes, six UTF-16 code units for each one they had. Even if every character
+grew that much, the text would still fit in the longest string of 64-bit V8, the engine of Node.js.
+
+The limits are fixed and nothing is shortened or left out to fit them. If a user has too many assignments in a domain,
+split the import by resource type, or design roles and wider assignments by hand.
+
+A wrong argument throws `TypeError`: a text that is not a string, an invalid `importId`, a type that is not a policy
+name, the same name for both types, or a property the input does not have.
+
+## Casbin API
+
 ### `analyzeCasbin`
 
 ```ts api="@rolebook/migrate/casbin"
@@ -544,6 +662,104 @@ type CasbinSource = "model" | "policy";
 
 ```ts api="@rolebook/migrate/casbin"
 type CasbinStatus = "recognized" | "review_required" | "refused";
+```
+
+### `planCasbinImport`
+
+```ts api="@rolebook/migrate/casbin"
+function planCasbinImport(input: CasbinPlanInput): CasbinPlanResult;
+```
+
+### `CASBIN_PLAN_ISSUE_GUIDANCE`
+
+```ts api="@rolebook/migrate/casbin"
+const CASBIN_PLAN_ISSUE_GUIDANCE: Readonly<Record<CasbinPlanIssueCode, string>>;
+```
+
+### `CASBIN_PLAN_LIMITS`
+
+```ts api="@rolebook/migrate/casbin"
+const CASBIN_PLAN_LIMITS: Readonly<{
+  idLength: 128;
+  actions: 128;
+  roles: 128;
+  assignmentsPerUser: 256;
+  assignments: 100000;
+  jsonLength: 67108864;
+  steps: 1000000;
+  issues: 128;
+}>;
+```
+
+### `CasbinPlan`
+
+```ts api="@rolebook/migrate/casbin"
+interface CasbinPlan {
+  readonly version: 1;
+  readonly importId: string;
+  readonly resourceType: string;
+  readonly domainType: string;
+  readonly modelDigest: string;
+  readonly policyDigest: string;
+  readonly rolebookPolicyDigest: string;
+  readonly policy: RolebookPolicy;
+  readonly tenants: readonly CasbinTenantPlan[];
+}
+```
+
+`modelDigest` and `policyDigest` are the report's digests of the two Casbin texts. `rolebookPolicyDigest` is
+`policyDigestOf` the planned policy, and equals the `policyDigest` in every tenant's plan.
+
+### `CasbinPlanInput`
+
+```ts api="@rolebook/migrate/casbin"
+interface CasbinPlanInput {
+  readonly model: string;
+  readonly policy: string;
+  readonly importId: string;
+  readonly resourceType: string;
+  readonly domainType?: string;
+}
+```
+
+### `CasbinPlanIssue`
+
+```ts api="@rolebook/migrate/casbin"
+interface CasbinPlanIssue {
+  readonly code: CasbinPlanIssueCode;
+  readonly severity: "refused";
+  readonly source: CasbinSource;
+  readonly line?: number;
+  readonly guidance: string;
+}
+```
+
+### `CasbinPlanIssueCode`
+
+```ts api="@rolebook/migrate/casbin"
+type CasbinPlanIssueCode = "NOT_RECOGNIZED" | "NO_POLICY_ROWS" | "UNSUPPORTED_ACTION_NAME" | "TOO_MANY_ACTIONS" | "TOO_MANY_ROLES" | "ID_TOO_LONG" | "ENCODED_ID_TOO_LONG" | "PLAN_WORK_LIMIT_EXCEEDED" | "PLAN_TOO_LARGE" | ImportIssueCode;
+```
+
+### `CasbinPlanResult`
+
+```ts api="@rolebook/migrate/casbin"
+type CasbinPlanResult =
+  | { readonly ok: true; readonly report: CasbinReport; readonly plan: CasbinPlan }
+  | {
+      readonly ok: false;
+      readonly report: CasbinReport;
+      readonly issues: readonly CasbinPlanIssue[];
+      readonly truncated: boolean;
+    };
+```
+
+### `CasbinTenantPlan`
+
+```ts api="@rolebook/migrate/casbin"
+interface CasbinTenantPlan {
+  readonly domain: string;
+  readonly plan: ImportPlan;
+}
 ```
 
 ## Importing into the Sharing schema

@@ -102,10 +102,30 @@ export interface CasbinReportShape {
 	readonly note: string;
 }
 
+/** What `planCasbinImport` returns. The command prints it whole and reads only these fields. */
+export type CasbinPlanResultShape =
+	| {
+			readonly ok: true;
+			readonly plan: {
+				readonly tenants: readonly {
+					readonly plan: { readonly assignments: readonly unknown[] };
+				}[];
+			};
+	  }
+	| { readonly ok: false };
+
 export interface CasbinPeer {
 	analyzeCasbin(input: { readonly model: string; readonly policy: string }): CasbinReportShape;
 	readonly CASBIN_FINDING_GUIDANCE: Readonly<Record<string, string>>;
 	readonly CASBIN_LIMITS: { readonly modelBytes: number; readonly policyBytes: number };
+	/** Absent in a build of the peer that only has the analyzer. */
+	readonly planCasbinImport?: (input: {
+		readonly model: string;
+		readonly policy: string;
+		readonly importId: string;
+		readonly resourceType: string;
+		readonly domainType?: string;
+	}) => CasbinPlanResultShape;
 }
 
 /** The code and message of a loader failure. Bun reports one with a ResolveMessage, not an Error. */
@@ -175,4 +195,15 @@ export async function loadMigrateCasbin(
 		}
 		throw new CliError("PEER_FAILED", `The installed ${MIGRATE} package could not be loaded`);
 	}
+}
+
+/** The planner of a loaded analyzer. A peer without one is MISSING_PEER, like one that is too old. */
+export function casbinPlanner({
+	planCasbinImport,
+}: CasbinPeer): NonNullable<CasbinPeer["planCasbinImport"]> {
+	if (typeof planCasbinImport === "function") return planCasbinImport;
+	throw new CliError(
+		"MISSING_PEER",
+		`--emit-plan needs a version of ${MIGRATE} that has planCasbinImport (1.1.0 or later) in your project, next to @rolebook/cli`,
+	);
 }

@@ -50,7 +50,7 @@ export function readImportId(value: unknown, what = "importId"): string {
 }
 
 /** Own enumerable data properties of a plain object, read without invoking accessors. */
-function dataRecord(value: unknown, what: string): Map<string, unknown> {
+export function dataRecord(value: unknown, what: string): Map<string, unknown> {
 	if (value === null || typeof value !== "object" || Array.isArray(value))
 		throw new TypeError(`${what} must be a plain object`);
 	const prototype = Object.getPrototypeOf(value);
