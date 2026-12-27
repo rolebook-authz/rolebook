@@ -11,7 +11,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { select } from "./affected.mjs";
@@ -290,12 +290,6 @@ test("testParts puts every separate file in exactly one part", () => {
 		apartPattern({ one: { apart: [{ files: ["tests/a.test.ts"] }] } }, "one"),
 		"tests/a.test.ts",
 	);
-	assert.equal(
-		apartPattern(table, "big", ["tests/a.test.ts"]),
-		"{tests/b.test.ts,tests/c.test.tsx}",
-		"a part with the rest of the suite leaves out only the files of the other parts",
-	);
-
 	const refuse = (apart, message) => assert.throws(() => testParts({ big: { apart } }), message);
 	refuse([{ files: [], seconds: 1 }], /without files/);
 	refuse([{ seconds: 1 }], /without files/);
@@ -313,7 +307,70 @@ test("testParts puts every separate file in exactly one part", () => {
 	const owner = { files: ["tests/a.test.ts"], seconds: 1, owns: ["src/a.ts"] };
 	refuse([{ ...owner, owns: ["src/*.ts"] }], /not a plain source path/);
 	refuse([owner, { ...owner, files: ["tests/b.test.ts"] }], /two test parts that own src\/a\.ts/);
-	refuse([{ ...owner, owns: [], withRest: true }], /owns no source file/);
+	const shared = { ...owner, coverageTests: ["tests/shared.test.ts"] };
+	const withCoverage = { big: { apart: [shared] } };
+	assert.deepEqual(testParts(withCoverage)[0].files, ["tests/a.test.ts", "tests/shared.test.ts"]);
+	assert.equal(apartPattern(withCoverage, "big"), "tests/a.test.ts");
+	refuse([{ ...shared, owns: [] }], /owns no source file/);
+	refuse([shared, { files: shared.coverageTests, seconds: 1 }], /outside the package coverage run/);
+	for (const file of ["tests/*.test.ts", "tests/../other.test.ts", "tests/sources-loaded.test.ts"])
+		refuse([{ ...owner, coverageTests: [file] }], /invalid coverage test/);
+	refuse(
+		[{ ...owner, coverageTests: [...shared.coverageTests, ...shared.coverageTests] }],
+		/distinct coverage tests/,
+	);
+});
+
+test("testParts accepts one spelling of each path and no unknown keys", () => {
+	const valid = {
+		files: ["tests/a.test.ts", "tests/sub/b.test.tsx"],
+		seconds: 1,
+		owns: ["src/a.ts", "src/sub/b.tsx"],
+		coverageTests: ["tests/c.test.ts", "tests/sub/d.test.ts"],
+	};
+	const workspace = { seconds: 1, testArgs: ["--timeout", "30000"], parallel: true };
+	assert.equal(testParts({ big: { ...workspace, apart: [valid] } }).length, 1);
+
+	const paths = {
+		files: ["tests", "a.test.ts", /not a plain test file path/],
+		owns: ["src", "a.ts", /not a plain source path/],
+		coverageTests: ["tests", "a.test.ts", /invalid coverage test/],
+	};
+	for (const [field, [dir, file, message]] of Object.entries(paths)) {
+		for (const path of [
+			`${dir}/../${dir}/${file}`,
+			`${dir}/sub/../${file}`,
+			`../${dir}/${file}`,
+			`./${dir}/${file}`,
+			`${dir}/./${file}`,
+			`/${dir}/${file}`,
+			`${dir}//${file}`,
+			`${dir}/${file}/`,
+			`${dir}/*/${file}`,
+			`${dir}/*${file}`,
+			[`${dir}/${file}`],
+			1,
+			null,
+		])
+			assert.throws(
+				() => testParts({ big: { apart: [{ ...valid, [field]: [path] }] } }),
+				message,
+				`${field} must reject ${JSON.stringify(path)}`,
+			);
+		assert.throws(() => testParts({ big: { apart: [{ ...valid, [field]: `${dir}/${file}` }] } }));
+	}
+
+	for (const key of ["withRest", "coverageTest"]) {
+		for (const value of [true, valid.coverageTests, undefined])
+			assert.throws(
+				() => testParts({ big: { apart: [{ ...valid, [key]: value }] } }),
+				new RegExp(`big test part 1 has unknown keys: ${key}`),
+			);
+		assert.throws(
+			() => testParts({ big: { [key]: true, apart: [valid] } }),
+			new RegExp(`big has unknown keys: ${key}`),
+		);
+	}
 });
 
 function workflowJob(workflowText, jobId) {
@@ -409,6 +466,14 @@ test("committed CI workflow shards partition every discovered non-root workspace
 		const { name, scripts } = JSON.parse(readFileSync(join(repoRoot, dir, "package.json"), "utf8"));
 		return { name, dir, scripts };
 	});
+	// The journey directory holds tests too, and the shared pattern below only requires `tests`.
+	const betterAuth = packages.find(({ name }) => name === "@rolebook/better-auth");
+	assert.ok(existsSync(join(repoRoot, betterAuth.dir, "journey/signup-share.test.ts")));
+	assert.match(
+		betterAuth.scripts["test:coverage"],
+		/(?:^|&& )bun test tests journey --coverage(?: |$)/,
+		"@rolebook/better-auth must run both tests and journey with coverage",
+	);
 	for (const [name, config] of Object.entries(table)) {
 		const pkg = packages.find((item) => item.name === name);
 		assert.ok(pkg, `test-parts.json names ${name}, which is not a workspace`);
@@ -436,16 +501,20 @@ test("committed CI workflow shards partition every discovered non-root workspace
 			// Bun 1.4.3 does not apply another config's ignore patterns with parallel workers.
 			assert.ok(!config.parallel, `${name} cannot own sources in parts and run parallel workers`);
 		}
-		for (const { files, seconds, owns = [], withRest } of config.apart) {
+		const sources = new Set(
+			readdirSync(join(repoRoot, pkg.dir, "src"), { recursive: true, withFileTypes: true })
+				.filter((entry) => entry.isFile() && /\.tsx?$/.test(entry.name))
+				.map((entry) =>
+					relative(join(repoRoot, pkg.dir), join(entry.parentPath, entry.name)).replaceAll(
+						"\\",
+						"/",
+					),
+				),
+		);
+		for (const { files, seconds, owns = [], coverageTests = [] } of config.apart) {
 			assert.ok(seconds > 0, `${name} test parts need their measured seconds`);
-			for (const file of owns)
-				assert.ok(existsSync(join(repoRoot, pkg.dir, file)), `${name} has no ${file}`);
-			if (withRest)
-				assert.ok(
-					pkg.scripts["test:coverage"].includes(`bun test ${config.suite.join(" ")} --coverage`),
-					`${name} suite must be the directories of its coverage run`,
-				);
-			for (const file of files)
+			for (const file of owns) assert.ok(sources.has(file), `${name} has no source file ${file}`);
+			for (const file of [...files, ...coverageTests])
 				assert.ok(existsSync(join(repoRoot, pkg.dir, file)), `${name} has no ${file}`);
 		}
 	}

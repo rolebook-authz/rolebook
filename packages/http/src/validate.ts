@@ -169,10 +169,21 @@ function isStrictJson(text: string): boolean {
 		const char = text[index];
 		if (char === '"') {
 			let end = index + 1;
-			while (text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
+			let escaped = false;
+			while (text[end] !== '"') {
+				if (text[end] === "\\") {
+					escaped = true;
+					end += 2;
+				} else {
+					end += 1;
+				}
+			}
 			const keys = stack[stack.length - 1];
 			if (keys !== undefined && text[skipWhitespace(text, end + 1)] === ":") {
-				const key = JSON.parse(text.slice(index, end + 1)) as string;
+				// Keys are compared decoded, so "a" and "\u0061" are duplicates. Only an escape needs decoding.
+				const key = escaped
+					? (JSON.parse(text.slice(index, end + 1)) as string)
+					: text.slice(index + 1, end);
 				if (keys.has(key)) return false;
 				keys.add(key);
 			}
