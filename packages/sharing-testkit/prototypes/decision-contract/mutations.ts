@@ -138,8 +138,8 @@ export const MUTATIONS: readonly MutationDefinition[] = [
 		[
 			edit(
 				RUNTIME,
-				"if (denied)",
-				'if (denied && !findMatchingRule(applicable, "allow", ruleTarget, conditionCache, facts, collector))',
+				"const waiting: WaitingAllows[] = [];",
+				'const waiting: WaitingAllows[] = [];\n\tconst allowed = findMatchingRule(collectApplicableRules(compiled, input, resource), "allow", target, conditions, new TraceCollector(undefined));\n\tif (allowed) return allowed;',
 			),
 		],
 		["dp-deny-wins", "dp-deny-same-role"],

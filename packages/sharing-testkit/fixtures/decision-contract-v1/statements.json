@@ -2640,7 +2640,7 @@
 			"text": "An assignment applies when its subject is the bound subject or a principal and its scope is the resource, or an ancestor with appliesTo descendants.",
 			"evidence": {
 				"file": "src/internal/runtime.ts",
-				"symbol": "function collectApplicableRules"
+				"symbol": "function collectApplicableRoles"
 			},
 			"links": [
 				"dp-ancestor-scope",
