@@ -11,6 +11,7 @@ import { attemptAll, closeAll, combineFailures } from "./cleanup.js";
 import type { ExampleKeys } from "./config.js";
 import { openAuthDatabase } from "./database.js";
 import { createDirectory } from "./directory.js";
+import type { DocumentAction } from "./document.js";
 import { createSharingKit, type SharingKit } from "./sharing.js";
 
 export async function openExample(options: {
@@ -19,6 +20,8 @@ export async function openExample(options: {
 	/** The one origin the app is served from, for example `http://127.0.0.1:8787`. */
 	readonly origin: string;
 	readonly keys: ExampleKeys;
+	/** Instead of `OPEN_DOCUMENT_ACTION`. The test of the README's first change passes it. */
+	readonly openDocumentAction?: DocumentAction;
 }) {
 	const database = openAuthDatabase(options.databaseFile);
 	const closeDatabase = () => database.close(false);
@@ -57,7 +60,15 @@ export async function openExample(options: {
 			});
 			return agents;
 		};
-		const app = createApp({ auth, kit, database, directory, agentStack, origin: options.origin });
+		const app = createApp({
+			auth,
+			kit,
+			database,
+			directory,
+			agentStack,
+			origin: options.origin,
+			openDocumentAction: options.openDocumentAction,
+		});
 		let closePromise: Promise<void> | undefined;
 		return {
 			app,

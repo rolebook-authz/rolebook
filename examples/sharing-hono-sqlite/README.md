@@ -83,6 +83,42 @@ curl -b alice.txt -H "Origin: $O" -H "x-organization-id: <acme id>" -H 'content-
   $O/api/sharing/v1/sharing.execute
 ```
 
+A revoke is the same request with `"kind":"revokeMember"`, no `role` and a new `idempotencyKey`.
+
+## Make your first change
+
+The app ships with this rule: anyone who may `read` a document can open it. Change it so that only people who
+may `update` a document can.
+
+1. Before the change, sign in as Alice and Bob with `curl`, and grant Bob the viewer role as above.
+   `GET /api/documents/<roadmap id>` answers 200 for both.
+2. In `src/document.ts`, change one word, then restart `bun run start`:
+
+   ```diff
+   -export const OPEN_DOCUMENT_ACTION: DocumentAction = "read";
+   +export const OPEN_DOCUMENT_ACTION: DocumentAction = "update";
+   ```
+
+3. Ask again with the same cookies. Alice still gets 200. Bob gets 404, although he is still signed in and
+   still a viewer.
+4. As Alice, send `{"kind":"changeRole","role":"editor",…}` for Bob with a new `idempotencyKey`. He gets 200.
+   Revoke him and he gets 404.
+
+| Caller | As shipped | After the change |
+| --- | --- | --- |
+| Alice, owner | 200 | 200 |
+| Bob, editor | 200 | 200 |
+| Bob, viewer | 200 | 404 |
+| Bob, no role | 404 | 404 |
+| Oscar, not in Acme | 403 | 403 |
+| Not signed in | 401 | 401 |
+
+`bun test --timeout 60000 tests/first-change.test.ts` runs both versions on a temporary database. The demo and the smoke test
+expect a viewer to open the document, so they fail until you undo the change or update them. The session,
+organization and CSRF checks run before this one and stay as they are.
+
+To start over, stop the server and run `bun run reset -- --yes`, `bun run migrate` and `bun run seed`.
+
 ## How trust flows
 
 1. **Origin.** Every request must address `http://127.0.0.1:<port>` exactly. A different `Host`
@@ -205,6 +241,7 @@ path or a symlink, is refused. `reset` deletes only `app.db`, `app.db-wal`, `app
 | `src/agent.ts` | A cookie-keeping HTTP client for the demo and the tests (not an AI agent) |
 | `scripts/*.ts` | The `bun run` entry points |
 | `tests/smoke.test.ts`, `tests/agent-runs.test.ts` | The smoke test, and the agent run test |
+| `tests/first-change.test.ts` | The first change above, before and after |
 | `tests/lifecycle.test.ts` | Start-up and shutdown failures |
 
 Browser code that calls the Sharing API types its client from the server's resources with a

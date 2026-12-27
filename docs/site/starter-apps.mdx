@@ -1,0 +1,175 @@
+---
+title: Starter apps
+description: Run a small Next.js, Better Auth or TanStack Start app, watch it allow and refuse a request, then make a first change.
+---
+
+Each starter is a working app in the [Rolebook repository](https://github.com/rolebook-authz/rolebook/tree/main/examples).
+It uses fictional people and data, serves `127.0.0.1` only, and needs no account, API key or outside database.
+Run one, see who is refused, then follow its first change.
+
+| Starter | What it shows | Sign-in | Data | Runs on |
+| --- | --- | --- | --- | --- |
+| [Next.js](#nextjs) | One protected route handler with [Rolebook Core](/docs/getting-started) | None. One fixed person | In memory | Node.js 24 |
+| [Better Auth and Hono](#better-auth-and-hono) | [Sharing](/docs/sharing) one document, and an agent run | Better Auth | One SQLite file | Bun |
+| [TanStack Start](#tanstack-start) | Sharing documents from a React page | Better Auth | One SQLite file | Node.js 24 |
+| [AI agent](#ai-agent) | An agent's edits under [delegated authority](/docs/sharing/delegated-authority) | None. Fixed people and agents | In memory | Bun |
+
+Start with Next.js if your app already stores its roles. Start with one of the other two web apps if people
+share items with each other.
+
+<Callout type="warn" title="For your own machine only">
+  The starters show where each check belongs. They are not deployment templates. In particular, the Next.js
+  starter has no sign-in, so everyone who can reach it is the same fictional person.
+</Callout>
+
+## Before you start
+
+Use Git, a POSIX shell and [Bun](https://bun.sh) 1.4.3. The Node.js starters use `curl` and `tar` with xz
+support to download and unpack the pinned Node.js 24 release on first use. They check its checksum before
+unpacking it. The TanStack Start example uses `openssl` to generate a local secret.
+
+```sh
+git clone https://github.com/rolebook-authz/rolebook.git
+cd rolebook
+bun ci
+bun run build:packages
+```
+
+The workspace build refreshes the copy of Core that the starters import. For Next.js alone, you can
+replace `bun run build:packages` with `bun run workspaces -- build --package @rolebook/example-nextjs-app-router`.
+
+Start each example from the repository root.
+
+## Next.js
+
+```sh
+cd examples/nextjs-app-router
+bun run dev   # http://127.0.0.1:3000
+```
+
+Maya works at one organization and is a viewer of one document. The page has a button for each case.
+
+| Maya opens | Answer |
+| --- | --- |
+| Atlas, which she may view | 200 with the document |
+| Budget, in her organization | 404 |
+| Permits, in another organization | 404 |
+| A document that does not exist | 404 |
+
+**First change:** [share the budget with Maya](https://github.com/rolebook-authz/rolebook/blob/main/examples/nextjs-app-router/README.md#make-your-first-change)
+by adding one role assignment. Budget becomes 200 and Permits stays 404.
+
+**Start over:** stop the server and undo your edit. Nothing is stored.
+
+**Next:** replace the fixed person with your session and tenant-scoped queries, as in the
+[Next.js guide](/docs/nextjs).
+
+## Better Auth and Hono
+
+```sh
+cd examples/sharing-hono-sqlite
+bun run demo:ephemeral
+```
+
+The demo starts the server, runs these requests against a temporary database, and deletes it.
+
+| Bob opens Alice's document | Answer |
+| --- | --- |
+| As a member of her organization, with no role | 404 |
+| After Alice makes him a viewer | 200 |
+| After Alice revokes the role | 404 |
+
+It then lets an agent rename a page, stops the agent's run, and checks that the next edit is refused.
+
+**First change:** [require edit access to open a document](https://github.com/rolebook-authz/rolebook/blob/main/examples/sharing-hono-sqlite/README.md#make-your-first-change)
+by changing one word. A viewer is then refused, and an editor is still allowed.
+
+**Start over:** the demo leaves nothing behind. If you ran `migrate`, `seed` and `start` instead, stop the server
+and run `bun run reset -- --yes`.
+
+**Next:** read the [Better Auth guide](/docs/better-auth) and the [Hono guide](/docs/hono).
+
+## TanStack Start
+
+```sh
+cd examples/tanstack-start
+export ROLEBOOK_EXAMPLE_SECRET="$(openssl rand -base64 48)"
+bun run build:app
+bun run seed    # prints the people and their password
+bun run start   # http://127.0.0.1:8788
+```
+
+Sign in as each person and open the launch plan.
+
+| Person | Acme's launch plan |
+| --- | --- |
+| Alice, its owner | Allowed |
+| Bob, in the same organization | Refused until Alice shares it |
+| Oscar, in another organization | Refused. He sees his own organization's plan |
+
+**First change:** [add a second document](https://github.com/rolebook-authz/rolebook/blob/main/examples/tanstack-start/README.md#make-your-first-change).
+Bob cannot open it, even while he is a viewer of the first one.
+
+**Start over:** stop the server, run `bun run reset -- --yes`, then seed again.
+
+**Next:** read the [TanStack Start guide](/docs/tanstack-start), which explains the same code.
+
+## AI agent
+
+```sh
+cd examples/delegated-agent-sqlite
+bun run demo
+```
+
+This is a script, not a web app. It calls no model, so it gives the same result every time.
+
+| The agent tries to | Result |
+| --- | --- |
+| Edit the title that Alice delegated to it | Committed |
+| Edit another document | Refused |
+| Pass on more access than it has | Refused |
+| Edit again after Alice loses her own role | Refused |
+
+**Start over:** run it again. Its database is in memory.
+
+**Next:** use [agent runs](/docs/sharing/agent-runs) to give an agent one task that its owner can stop, or
+[guard AI tools](/docs/ai-tools) in the framework you use.
+
+## Check your change
+
+Every starter has tests for the requests in these tables. Run them from its folder:
+
+```sh
+bun run test
+```
+
+Run the full suite before editing. The Next.js and Hono suites include checks for the original access
+rules. Their READMEs explain which checks need the original rules and how to try the new ones.
+The TanStack Start exercise works with either version of the seed.
+
+## Take it into your app
+
+Copy the order of the checks, not the demo data:
+
+1. Verify the session on the server. Never take the person, the organization or a role from the request.
+2. Load that person's roles, and the item, with queries that filter by organization.
+3. Ask Rolebook, and return data only after `allowed: true`.
+4. Give missing and forbidden items the same answer.
+5. Check again at the next request, so a revoked role stops working at once.
+
+The [security model](/docs/security-model) lists what your application must establish before each check.
+
+<Cards>
+  <Card title="Quick start" href="/docs/getting-started">
+    One policy and two checks in one file, with no framework.
+  </Card>
+  <Card title="Multi-tenant setup" href="/docs/multi-tenant">
+    Load roles and items for one organization, safely.
+  </Card>
+  <Card title="Adding sharing" href="/docs/adding-sharing">
+    Let people share single items in your own database.
+  </Card>
+  <Card title="Testing your integration" href="/docs/testing">
+    Test allowed and refused requests against your own policy.
+  </Card>
+</Cards>

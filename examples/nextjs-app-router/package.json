@@ -1,0 +1,39 @@
+{
+	"name": "@rolebook/example-nextjs-app-router",
+	"version": "0.0.0",
+	"private": true,
+	"description": "Runnable starter app: a Next.js App Router route that checks Rolebook Core before it returns a document. Fictional data, one fixed person, loopback only. Never published.",
+	"license": "Apache-2.0",
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "examples/nextjs-app-router"
+	},
+	"type": "module",
+	"scripts": {
+		"build": "bun run typecheck",
+		"typecheck": "bun scripts/on-node.ts node_modules/next/dist/bin/next typegen && tsc -p tsconfig.json",
+		"build:app": "bun scripts/on-node.ts node_modules/next/dist/bin/next build",
+		"dev": "ROLEBOOK_LOCAL_DEMO=1 bun scripts/on-node.ts node_modules/next/dist/bin/next dev --hostname 127.0.0.1",
+		"start": "ROLEBOOK_LOCAL_DEMO=1 bun scripts/on-node.ts node_modules/next/dist/bin/next start --hostname 127.0.0.1",
+		"test:unit": "bun scripts/on-node.ts --conditions=react-server --test tests/documents.test.ts",
+		"test:app": "bun scripts/on-node.ts --test tests/app.test.ts",
+		"test": "bun run test:unit && bun run build:app && bun run test:app",
+		"verify": "bun run typecheck && bun run test"
+	},
+	"dependencies": {
+		"@rolebook/core": "workspace:*",
+		"next": "16.5.3",
+		"react": "19.3.1",
+		"react-dom": "19.3.1",
+		"server-only": "0.0.1"
+	},
+	"devDependencies": {
+		"@types/node": "26.6.11",
+		"@types/react": "19.3.0",
+		"@types/react-dom": "19.3.0",
+		"bun-types": "1.4.3",
+		"typescript": "7.0.2"
+	}
+}
