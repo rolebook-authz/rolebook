@@ -10,6 +10,9 @@ read access.
 Giving every editor the north tenant's permissions would let Ana read the south report. To see
 where the difference comes from, put the Casbin model next to the policy rows.
 
+Not sure you should move? [Rolebook vs Casbin](/docs/rolebook-vs-casbin) starts with when Casbin is the
+better choice, and lists the behavior that differs.
+
 ## Map Casbin concepts to Rolebook
 
 **The main shift is where the logic lives.** A Casbin model defines its matcher and selects a policy effect.
@@ -39,7 +42,7 @@ in `report.ts`.
 </InstallNote>
 
 ```bash
-bun add --exact @rolebook/core@1.1.0 casbin@5.51.1
+bun add --exact @rolebook/core@1.3.0 casbin@5.51.1
 ```
 
 The matcher checks role membership in the request domain and requires the domain, object and

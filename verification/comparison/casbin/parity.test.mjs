@@ -1,60 +1,18 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { fixtureJson, fixtureText, uniqueById } from "./lib/fixtures.mjs";
 import { createTally } from "./lib/parity.mjs";
-import { readJson, readText, REPO, ROOT } from "./lib/pins.mjs";
+import { readText, REPO } from "./lib/pins.mjs";
 import { settle, settleAsync } from "./lib/records.mjs";
 import { readDecision, rolebookArms } from "./lib/rolebook.mjs";
+import { copyHarness } from "./testing.mjs";
 
 const scratch = mkdtempSync(join(tmpdir(), "casbin-parity-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
-let copies = 0;
-
-/** A private copy of the harness beside the same build, so no test edits a tracked file. */
-function harness({ ownPackages = false } = {}) {
-	copies += 1;
-	const repo = join(scratch, String(copies));
-	const root = join(repo, "verification/comparison/casbin");
-	mkdirSync(root, { recursive: true });
-	symlinkSync(`${REPO}dist`, join(repo, "dist"));
-	for (const name of ["fixtures", "lib", "bun.lock", "package.json", "parity.mjs", "pin.mjs"])
-		cpSync(`${ROOT}${name}`, join(root, name), { recursive: true });
-	cpSync(`${ROOT}pins.json`, join(root, "pins.json"));
-	if (ownPackages) cpSync(`${ROOT}node_modules`, join(root, "node_modules"), { recursive: true });
-	else symlinkSync(`${ROOT}node_modules`, join(root, "node_modules"));
-	const run = (script) =>
-		new Promise((resolve) => {
-			execFile(
-				process.execPath,
-				[join(root, script)],
-				{ cwd: root, encoding: "utf8" },
-				(error, stdout, stderr) => resolve({ status: error ? error.code : 0, stdout, stderr }),
-			);
-		});
-	return {
-		edit(name, change) {
-			const before = readText(join(root, name));
-			const text = change(before);
-			assert.notEqual(text, before, `${name} was not changed`);
-			writeFileSync(join(root, name), text);
-		},
-		editJson(name, change) {
-			const value = readJson(join(root, name));
-			change(value);
-			writeFileSync(join(root, name), JSON.stringify(value));
-		},
-		copyDirectory: (from, to) => cpSync(join(root, from), join(root, to), { recursive: true }),
-		remove: (name) => rmSync(join(root, name), { recursive: true }),
-		add: (name, text) => writeFileSync(join(root, name), text),
-		/** Accepts the change in the copy, so that only the parity checks can catch it. */
-		repin: async () => assert.equal((await run("pin.mjs")).status, 0),
-		parity: () => run("parity.mjs"),
-	};
-}
+const harness = (options) => copyHarness(scratch, options);
 
 /** The run judged the cases and failed on them. */
 async function refusesDecision(copy, pattern) {

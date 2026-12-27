@@ -130,6 +130,29 @@ which must itself be a safe integer); malformed evidence blocks readiness. Its `
 
 `ready` is true only when `blockers` is empty.
 
+## Checking Casbin files
+
+`analyzeCasbin({ model, policy })` from `@rolebook/migrate/casbin` takes the text of a Casbin model and
+its policy CSV and reports whether they have the domain role shape the
+[Casbin guide](https://rolebook.dev/docs/migrating-from-casbin) covers. It reads both only as text: it
+runs no matcher, decides no request and plans no import. Any string is answered with a frozen,
+deterministic report, and anything but a string throws `TypeError`.
+
+```ts
+import { analyzeCasbin } from "@rolebook/migrate/casbin";
+
+const report = analyzeCasbin({ model: modelText, policy: policyText });
+if (report.status !== "recognized") console.log(report.findings); // [{ code, severity, source, line }]
+```
+
+The `status` is `recognized`, `review_required` or `refused`. The report also has the `profile`, a
+SHA-256 digest of each text, totals, at most 128 findings and `truncated`. A finding is a fixed code
+with a place, and never text from the files. `CASBIN_LIMITS` holds the bounds, and input past any of
+them is always refused. The digest of a text over its size limit covers only the whole characters within
+that limit, so it does not identify the file. **A report never authorizes a cutover**, whatever its status. The
+[migration page](https://rolebook.dev/docs/migrate#check-casbin-files) lists the exact profile and
+every finding code. The `rolebook migrate casbin` command runs the same check on files.
+
 ## Runtime
 
 Hashing uses the synchronous `createHash` from `node:crypto`, as the other hashing packages in this
