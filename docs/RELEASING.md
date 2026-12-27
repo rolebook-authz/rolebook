@@ -337,6 +337,14 @@ It sends a local notification on failure or recovery. Inspect `audit-status.json
 `audit.log` in the state directory. Use `bash scripts/release/install-audit.sh --remove`
 to stop it. No scheduled job publishes or repairs anything.
 
+### Check the published packages
+
+After the release record merges, run `bun run verify:published -- --only npm` on a disposable Linux
+machine with Docker. It verifies the signed provenance of every recorded release and the registry
+signature of every locked dependency, then runs the README quick start against the package that npm
+serves. Exit code 1 means that a published package failed a check. Exit code 2 means that the run was
+inconclusive, so it is not a pass. See [Published package check](./MAINTAINING.md#published-package-check).
+
 ### Pull request coverage
 
 The existing PR changeset check also checks runtime source changes for documentation and
