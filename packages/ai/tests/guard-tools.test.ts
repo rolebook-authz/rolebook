@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 import { canonicalValueJson, trustedResource } from "@rolebook/core";
 import { createApprovals, createGuardrails, createMemoryApprovalStore } from "@rolebook/guardrails";
 import { convertToModelMessages, tool } from "ai";
@@ -18,6 +19,7 @@ import {
 	authorizer,
 	documentOf,
 	documentRef,
+	lateReporters,
 	manager,
 	records,
 	roleOn,
@@ -418,6 +420,22 @@ describe("failing closed", () => {
 		await expect(run(tools, "read", { id: "d1" })).rejects.toEqual(code("UNAVAILABLE"));
 		expect(ran).toBe(false);
 	});
+
+	for (const { name, reported, onInternalError } of lateReporters())
+		test(`${name} is called once and changes nothing`, async () => {
+			const down = new Error("RAW database down");
+			const { tools } = setup({
+				session: () => {
+					throw down;
+				},
+				onInternalError,
+			});
+			const error = await run(tools, "read", { id: "d1" }).catch((caught: unknown) => caught);
+			expect(error).toEqual(code("UNAVAILABLE"));
+			expect(String(error)).not.toContain("RAW");
+			await setImmediate();
+			expect(reported).toEqual([down]);
+		});
 
 	test("a session without principals or context leaves them unknown to guardrails", async () => {
 		const guardrails = createGuardrails({
