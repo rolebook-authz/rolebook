@@ -1301,7 +1301,7 @@ def exercise(mode):
         if handler.raw_requestline.startswith(b"TRACE"):
             entered.set()
             if mode == "timeout":
-                raise TimeoutError("private handler timeout")
+                raise socket.timeout("private handler timeout")
             if mode == "error":
                 raise OSError("private handler error")
             assert release.wait(5)
@@ -1380,6 +1380,25 @@ print(json.dumps([exercise(mode) for mode in ("accepted", "queued", "unused", "s
 		}
 	}, 20_000);
 
+	test("records a real socket timeout while reading an unfinished header", async () => {
+		const value = await python(
+			String.raw`
+def client(commands, url):
+    address = ("127.0.0.1", int(url.split(":")[-1]))
+    with socket.create_connection(address, timeout=5) as conn:
+        conn.sendall(b"TRACE /extra HTTP/1.1\r\nHost: local")
+        # Wait for the handler to close the connection without completing the header.
+        assert conn.recv(1) == b""
+    return json.loads(sys.argv[2])
+with patch.object(stage.Handler, "timeout", 0.15), patch.object(stage, "run_commands", client):
+    print(json.dumps(stage.main(sys.argv[1])["value"]))`,
+			[request([]), JSON.stringify({ client: succeeded(goodOutput()) })],
+		);
+		expect(value.requests).toEqual([]);
+		expect(value.stubError).toBe("STAGE_TIMEOUT");
+		expect(reasonOf(() => checkContract(contract, value))).toBe("STAGE_TIMEOUT");
+	}, 20_000);
+
 	test("a broken stub reply is inconclusive with the real Python client", async () => {
 		const path = request([
 			{
@@ -1397,7 +1416,7 @@ print(json.dumps([exercise(mode) for mode in ("accepted", "queued", "unused", "s
 		const results = await python(
 			`
 results = []
-for error in (ConnectionResetError, TimeoutError):
+for error in (ConnectionResetError, socket.timeout):
     with patch.object(stage.Handler, "end_headers", side_effect=error):
         results.append(stage.main(sys.argv[1]))
 print(json.dumps(results))`,

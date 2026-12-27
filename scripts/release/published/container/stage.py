@@ -262,7 +262,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_error(self, format, *args):
         # handle_one_request logs and swallows socket timeouts before handle_error sees them.
         # Ordinary HTTP errors are already recorded by send_error.
-        if isinstance(sys.exc_info()[1], TimeoutError):
+        # Before Python 3.10, socket.timeout was distinct from TimeoutError.
+        if isinstance(sys.exc_info()[1], socket.timeout):
             self.server.timed_out.set()
 
     def send_error(self, code, message=None, explain=None):
