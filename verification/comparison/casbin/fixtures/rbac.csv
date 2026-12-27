@@ -1,0 +1,7 @@
+p, role:reader, doc-1, read, allow
+p, role:editor, doc-1, edit, allow
+p, role:reader-3, doc-3, read, allow
+
+g, user:ana, role:reader
+g, user:ben, role:editor
+g, user:ben, role:reader-3
