@@ -218,8 +218,18 @@ export async function verifyPublished(argv: readonly string[], host: Host): Prom
 			});
 		}
 		if (sources.sdks && sdk) {
-			const inputs = sources.sdks;
-			await attempt("sdks", () => verifySdks(context, inputs, sdk.version, sdk));
+			const { signal } = context.network;
+			if (!signal.aborted) {
+				const inputs = sources.sdks;
+				await attempt("sdks", () => verifySdks(context, inputs, sdk.version, sdk));
+			} else if (
+				!report.failures.some(
+					({ reason }) => reason === "INTERRUPTED" || reason === "DEADLINE_EXCEEDED",
+				)
+			) {
+				// Cancellation can arrive just as the last npm stage succeeds.
+				fail(report, "run", signal.reason);
+			}
 			report.diskUsedBytes = free - host.freeBytes(context.scratch);
 		}
 	});

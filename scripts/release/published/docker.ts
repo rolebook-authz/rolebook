@@ -166,6 +166,12 @@ export class Docker {
 	async stage(stage: Stage): Promise<unknown> {
 		const args = runArguments(this.#run, this.#user, stage);
 		const result = await this.#docker(args, stage.timeoutMs, this.#signal);
+		if (result.timedOut || result.truncated) {
+			// The CLI was killed. Stop this stage now, even if other consumers are still busy.
+			// Final cleanup checks the whole run again if removal races --rm or fails.
+			const name = containerName(this.#run, stage.id);
+			await this.#docker(["rm", "--force", "--volumes", name], 30_000).catch(() => {});
+		}
 		return readTaskResult(result);
 	}
 

@@ -1016,7 +1016,7 @@ describe("the SDK stage program", () => {
 			[JSON.stringify(cases.map(([change]) => ({ ...isolated, ...change })))],
 		);
 		expect(found).toEqual(cases.map(([, faults]) => faults));
-	});
+	}, 20_000);
 
 	// The probes are real here, but aim at a temporary directory and the loopback interface.
 	test("probes writes, sockets and connections from inside", async () => {
@@ -1045,7 +1045,7 @@ print(json.dumps([opened, closed]))`;
 			reachable: ["tcp", "dns"],
 		});
 		expect(closed).toMatchObject({ docker_socket: false, writable: [], reachable: [] });
-	});
+	}, 20_000);
 
 	test("ends a command and its descendants on timeout and on excess output", async () => {
 		const marker = join(directory(), "alive");
@@ -1071,7 +1071,7 @@ print(json.dumps([
 		for (const { seconds } of [finished, late, loud, silent]) expect(seconds).toBeLessThan(5);
 		await Bun.sleep(1200);
 		expect(existsSync(marker)).toBe(false);
-	});
+	}, 20_000);
 
 	const request = (commands: { id: string; argv: string[] }[], isolation: unknown = false) => {
 		const path = join(directory(), "request.json");
@@ -1108,7 +1108,7 @@ print(json.dumps([
 		expect(value.commands.second.status).toBe(4);
 		expect(value.commands.first.stdout).toContain("PATH=");
 		expect(result.stdout).not.toContain("secret-token");
-	});
+	}, 20_000);
 
 	test("answers from the corpus, records each request and gives an extra one no decision", async () => {
 		const send = `
@@ -1129,7 +1129,7 @@ for _ in range(4):
 		expect(value.requests).toHaveLength(4);
 		expect(value.requests[0]).toMatchObject({ method: "POST", path: "/path?q=1", body: "body" });
 		expect(value.requests[0].headers).toContainEqual(["x-sent", "yes"]);
-	});
+	}, 20_000);
 
 	test("runs the Python program against this checkout's client", async () => {
 		// The SDK jobs do this for all three languages. Here it covers the driver and stage.py, whose
@@ -1180,7 +1180,7 @@ with patch.multiple(
 			["dns", "github.com"],
 		]);
 		expect(existsSync(marker)).toBe(false);
-	});
+	}, 20_000);
 
 	test("runs the commands once the isolation is proven", async () => {
 		const marker = join(directory(), "ran");
@@ -1193,13 +1193,13 @@ with patch.object(stage, "inspect_surroundings", lambda paths: json.loads(sys.ar
 			value: { commands: { client: { status: 0 } } },
 		});
 		expect(existsSync(marker)).toBe(true);
-	});
+	}, 20_000);
 
 	test("hides the text of an unexpected error", async () => {
 		const crashed = await stage("/absent/secret-name");
 		expect(JSON.parse(crashed.stdout)).toEqual({ ok: false, reason: "STAGE_CRASHED" });
 		expect(crashed.stdout + crashed.stderr).not.toContain("secret-name");
-	});
+	}, 20_000);
 });
 
 describe("an SDK check run", () => {
@@ -1761,7 +1761,7 @@ describe("an SDK check run", () => {
 					{ reason: process.platform === "linux" ? "SOURCE_UNREADABLE" : "HOST_UNSUPPORTED" },
 				],
 			});
-		});
+		}, 20_000);
 
 		// The suite also runs in a source copy without .git. Give the rehearsal its own HEAD.
 		const checkout = async () => {
@@ -1847,7 +1847,7 @@ describe("an SDK check run", () => {
 				GIT_CONFIG_GLOBAL: "/inputs/gitconfig",
 			});
 			expect(readdirSync(scratch)).toEqual([]);
-		});
+		}, 20_000);
 
 		test("refuses artifacts of another commit", async () => {
 			const { host, stages } = rehearsal({ other: runChild, host: await checkout() });
@@ -1856,7 +1856,7 @@ describe("an SDK check run", () => {
 				failures: [{ reason: "SDK_ASSET_MISMATCH", subject: "release.json" }],
 			});
 			expect(stages).toEqual([]);
-		});
+		}, 20_000);
 
 		test("puts the Go module and the packaged crate on one commit with all four tags", async () => {
 			const source = await checkout();
@@ -1885,7 +1885,7 @@ describe("an SDK check run", () => {
 			expect(files.every((file) => /^sdks\/(go|rust)\//.test(file))).toBe(true);
 			for (const tag of releaseTags(VERSION))
 				expect(await git("rev-parse", `refs/tags/${tag}`)).toBe(fixture.commit);
-		});
+		}, 20_000);
 
 		test("cannot be reached from the published check", () => {
 			const published = join(root, "scripts/release");

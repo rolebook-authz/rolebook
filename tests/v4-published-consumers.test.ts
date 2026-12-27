@@ -1430,6 +1430,41 @@ describe("a published check run", () => {
 		);
 	});
 
+	for (const [limit, reason] of [
+		["timedOut", "STAGE_TIMEOUT"],
+		["truncated", "STAGE_CRASHED"],
+	] as const) {
+		test(`removes the failed container before its sibling finishes (${reason})`, async () => {
+			let name = "";
+			let removed: readonly string[] | undefined;
+			const { run, docker } = rehearsal({
+				docker: async (args) => {
+					if (args[0] === "rm" && args[3] !== id && limit === "timedOut")
+						throw new Error("The daemon did not answer");
+					if (args[0] !== "run") return undefined;
+					const container = args.find((arg) => arg.startsWith("--name="))?.slice(7);
+					if (container?.endsWith("-core-acquire")) {
+						name = container;
+						return done("", { status: null, [limit]: true });
+					}
+					if (container?.endsWith("-roots-acquire")) {
+						// Let the failed stage settle before returning the sibling's result.
+						await new Promise<void>((resolve) => setImmediate(resolve));
+						removed = docker("rm")[0]?.args;
+					}
+					return undefined;
+				},
+			});
+			const report = await run();
+			expect(name).toMatch(/^rolebook-verify-[0-9a-f]{12}-core-acquire$/);
+			expect(removed).toEqual(["rm", "--force", "--volumes", name]);
+			expect(report.failures).toEqual([{ consumer: "core", reason }]);
+			expect(docker("ps").length).toBeGreaterThan(0);
+			if (limit === "timedOut")
+				expect(docker("rm")[1]?.args).toEqual(["rm", "--force", "--volumes", id]);
+		});
+	}
+
 	test("reports a deterministic failure over an inconclusive one", async () => {
 		const { run } = rehearsal({
 			stage: (consumer, script) => {
@@ -1484,33 +1519,55 @@ describe("a published check run", () => {
 		}
 	});
 
-	test("cleans up after an interruption and after the deadline", async () => {
-		const interrupted = rehearsal({
-			docker: ([name]) => {
-				if (name === "run") interrupted.interrupt();
+	for (const mode of ["npm", "all"]) {
+		test(`cleans up after interruption and deadline without starting more work (--only ${mode})`, async () => {
+			const interrupted = rehearsal({
+				docker: ([name]) => {
+					if (name === "run") interrupted.interrupt();
+					return undefined;
+				},
+			});
+			const late = rehearsal({
+				host: {
+					timeoutMs: 100,
+					fetch: (_, { signal }) =>
+						new Promise((_resolve, reject) =>
+							signal?.addEventListener("abort", () => reject(signal.reason)),
+						),
+				},
+			});
+			for (const [{ run, docker, scratch }, reason] of [
+				[interrupted, "INTERRUPTED"],
+				[late, "DEADLINE_EXCEEDED"],
+			] as const) {
+				const report = await run(
+					mode === "all" ? ["--only", "all", "--sdk-version", VERSION] : undefined,
+				);
+				if (mode === "all") {
+					expect(report.results).toEqual({ npm: 2 });
+					expect(report.diskUsedBytes).toBe(0);
+					expect(report.phases.some(({ phase }) => phase.startsWith("sdks:"))).toBe(false);
+				}
+				expect(report.exitCode).toBe(2);
+				expect(report.failures.every((failure) => failure.reason === reason)).toBe(true);
+				expect(docker("rm").length).toBeLessThanOrEqual(1);
+				expect(readdirSync(scratch)).toEqual([]);
+			}
+			expect(interrupted.docker("rm")).toHaveLength(1);
+		});
+	}
+
+	test("cannot pass if interrupted between npm and the SDKs", async () => {
+		const check = rehearsal({
+			stage: (consumer, script) => {
+				if (consumer === "roots" && script === "execute") check.interrupt();
 				return undefined;
 			},
 		});
-		const late = rehearsal({
-			host: {
-				timeoutMs: 20,
-				fetch: (_, { signal }) =>
-					new Promise((_resolve, reject) =>
-						signal?.addEventListener("abort", () => reject(signal.reason)),
-					),
-			},
-		});
-		for (const [{ run, docker, scratch }, reason] of [
-			[interrupted, "INTERRUPTED"],
-			[late, "DEADLINE_EXCEEDED"],
-		] as const) {
-			const report = await run();
-			expect(report.exitCode).toBe(2);
-			expect(report.failures.every((failure) => failure.reason === reason)).toBe(true);
-			expect(docker("rm").length).toBeLessThanOrEqual(1);
-			expect(readdirSync(scratch)).toEqual([]);
-		}
-		expect(interrupted.docker("rm")).toHaveLength(1);
+		const report = await check.run(["--only", "all", "--sdk-version", VERSION]);
+		expect(report.results).toEqual({ npm: 0 });
+		expect(report.exitCode).toBe(2);
+		expect(report.failures).toEqual([{ consumer: "run", reason: "INTERRUPTED" }]);
 	});
 
 	test("does not pass when a container of the run cannot be removed", async () => {
