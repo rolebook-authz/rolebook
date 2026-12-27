@@ -229,7 +229,8 @@ export function createTools(context: ToolContext): {
 		} catch (error) {
 			if (error instanceof CliError && error.code === "OUTCOME_UNKNOWN") {
 				// Keep the plan: a retry sends the same idempotency key and the same expected revision, so
-				// the server replays a committed first attempt and refuses anything else that moved it.
+				// the server replays a committed first attempt it still has a record of, and refuses the
+				// retry if anything else moved the revision. That refusal does not settle the first attempt.
 				plan.outcomeUnknown = true;
 				throw new CliError(
 					"OUTCOME_UNKNOWN",
