@@ -6,7 +6,11 @@ from importlib.metadata import distribution, distributions
 from importlib.resources import files
 
 import rolebook
+from rolebook._validation import SCHEMAS, valid
 
+# The client reads this contract from the wheel. It has to accept a right answer and refuse one that
+# contradicts itself, so an empty or altered schema does not pass.
+RESULT = SCHEMAS["AuthorizeResult"]
 package = distribution("rolebook")
 print(
     json.dumps(
@@ -17,9 +21,8 @@ print(
             # The record pip writes for a local file, with the hash of the wheel it installed.
             "origin": json.loads(package.read_text("direct_url.json") or "null"),
             "typed": files("rolebook").joinpath("py.typed").is_file(),
-            "schemas": len(
-                json.loads(files("rolebook").joinpath("_schemas.json").read_text("utf-8"))
-            ),
+            "contract": valid({"allowed": True, "code": "ALLOWED"}, RESULT)
+            and not valid({"allowed": True, "code": "FORBIDDEN"}, RESULT),
         }
     )
 )

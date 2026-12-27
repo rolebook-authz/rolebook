@@ -26,7 +26,7 @@ export function checkPythonInstall(
 	release: { version: string; wheelSha256: string },
 	python: string,
 ): void {
-	const found = parse<"python" | "distributions" | "module" | "origin" | "typed" | "schemas">(
+	const found = parse<"python" | "distributions" | "module" | "origin" | "typed" | "contract">(
 		stdout,
 	);
 	const origin = found?.origin as
@@ -43,8 +43,7 @@ export function checkPythonInstall(
 		origin?.url !== `file:///assets/${assetNames(release.version).wheel}` ||
 		origin.archive_info?.hashes?.sha256 !== release.wheelSha256 ||
 		found.typed !== true ||
-		typeof found.schemas !== "number" ||
-		found.schemas === 0
+		found.contract !== true
 	)
 		throw new CheckError("SDK_INSTALL_FAILED");
 }

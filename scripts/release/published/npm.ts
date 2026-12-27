@@ -272,7 +272,7 @@ export async function prepare(context: Context, sources: Sources): Promise<Consu
 		return planConsumers(sources, records, join(import.meta.dir, "consumer"));
 	});
 	await phase(phases, "prepare tools", async () => {
-		const [tarball] = await Promise.all([
+		const [tarball] = await settleAll([
 			readNpmTarball(context.npm, network),
 			docker.pull(PULL_TIMEOUT),
 		]);
@@ -323,4 +323,23 @@ export async function verifyNpm(context: Context, sources: Sources): Promise<Npm
 
 export function toCheckError(error: unknown): CheckError {
 	return error instanceof CheckError ? error : new CheckError("INTERNAL_ERROR");
+}
+
+/**
+ * Waits for all the work, so that none of it is still running during cleanup. Then it throws the
+ * most serious failure, or the first in the given order when several are equally serious.
+ */
+export async function settleAll<Work extends readonly unknown[]>(
+	work: readonly [...Work],
+): Promise<{ -readonly [Index in keyof Work]: Awaited<Work[Index]> }> {
+	const settled = await Promise.allSettled(work);
+	const errors = settled.flatMap((result) =>
+		result.status === "rejected" ? [toCheckError(result.reason)] : [],
+	);
+	const exitCode = aggregate(errors.map(({ reason }) => REASONS[reason]));
+	const error = errors.find(({ reason }) => REASONS[reason] === exitCode);
+	if (error) throw error;
+	return settled.map((result) => (result as PromiseFulfilledResult<unknown>).value) as {
+		-readonly [Index in keyof Work]: Awaited<Work[Index]>;
+	};
 }

@@ -71,10 +71,21 @@ async function readRecord(path: string, network: Network): Promise<Record<string
 	});
 }
 
-function readTags(version: string, network: Network) {
-	return Promise.all(
-		releaseTags(version).map((tag) => readRecord(`/git/ref/tags/${tag}`, network)),
+/**
+ * Waits for the answer about every tag. An unreadable one is returned beside the others, because
+ * what GitHub did answer can already contradict the release.
+ */
+async function readTags(version: string, network: Network) {
+	const settled = await Promise.allSettled(
+		releaseTags(version).map(async (name) => ({
+			name,
+			record: await readRecord(`/git/ref/tags/${name}`, network),
+		})),
 	);
+	return {
+		answers: settled.flatMap((tag) => (tag.status === "fulfilled" ? [tag.value] : [])),
+		unreadable: settled.find((tag) => tag.status === "rejected"),
+	};
 }
 
 /** Explains why the release is not visible. Only a complete absence means that it is unpublished. */
@@ -82,10 +93,10 @@ async function explainAbsence(version: string, network: Network): Promise<never>
 	const repository = await readRecord("", network);
 	if (repository?.full_name !== REPOSITORY || repository.private !== false)
 		throw new CheckError("GITHUB_UNAVAILABLE");
-	const tags = await readTags(version, network);
-	throw new CheckError(
-		tags.every((tag) => tag === null) ? "SDK_UNPUBLISHED" : "SDK_RELEASE_INCOMPLETE",
-	);
+	const { answers, unreadable } = await readTags(version, network);
+	if (answers.some(({ record }) => record !== null)) throw new CheckError("SDK_RELEASE_INCOMPLETE");
+	if (unreadable) throw unreadable.reason;
+	throw new CheckError("SDK_UNPUBLISHED");
 }
 
 function readAssets(version: string, assets: unknown): Asset[] {
@@ -125,10 +136,10 @@ export async function readRelease(version: string, network: Network): Promise<Re
 	)
 		throw new CheckError("SDK_RELEASE_INVALID");
 	const assets = readAssets(version, release.assets);
-	const tags = await readTags(version, network);
-	if (tags.includes(null)) throw new CheckError("SDK_RELEASE_INCOMPLETE");
-	const commits = releaseTags(version).map((name, index) => {
-		const { ref, object } = tags[index] as { ref?: unknown; object?: Record<string, unknown> };
+	const { answers, unreadable } = await readTags(version, network);
+	if (answers.some(({ record }) => record === null)) throw new CheckError("SDK_RELEASE_INCOMPLETE");
+	const commits = answers.map(({ name, record }) => {
+		const { ref, object } = record as { ref?: unknown; object?: Record<string, unknown> };
 		// An annotated tag has its own object, so its commit is not in this record.
 		if (
 			ref !== `refs/tags/${name}` ||
@@ -141,6 +152,8 @@ export async function readRelease(version: string, network: Network): Promise<Re
 	});
 	const [commit = ""] = commits;
 	if (commits.some((other) => other !== commit)) throw new CheckError("SDK_TAG_MISMATCH");
+	// Only now, so that a rate limit on one tag never hides what is wrong with another.
+	if (unreadable) throw unreadable.reason;
 	return { version, commit, assets };
 }
 

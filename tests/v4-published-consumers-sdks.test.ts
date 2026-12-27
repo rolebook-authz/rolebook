@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -103,14 +104,15 @@ const at = <Item>(items: Item[], index: number): Item => {
 };
 
 type Requested = { url: string; init: RequestInit };
-function network(respond: (url: string) => Response | Error | undefined) {
+type Answer = Response | Error | undefined;
+function network(respond: (url: string) => Answer | Promise<Answer>) {
 	const requests: Requested[] = [];
 	const waits: number[] = [];
 	const value: Network = {
 		signal: new AbortController().signal,
 		fetch: async (url, init) => {
 			requests.push({ url, init });
-			const response = respond(url);
+			const response = await respond(url);
 			if (!response) throw new Error(`Unexpected request: ${url}`);
 			if (response instanceof Error) throw response;
 			return response;
@@ -121,6 +123,9 @@ function network(respond: (url: string) => Response | Error | undefined) {
 }
 const status = (code: number, headers: Record<string, string> = {}) =>
 	new Response(null, { status: code, headers });
+/** Both orders in which a definite answer and an unreadable one can arrive, by which one is late. */
+const ORDERS = ["definite", "unreadable"] as const;
+const LATE_MS = 5;
 
 describe("SDK selection", () => {
 	test("needs an explicit version, under the same rule as the release tool", () => {
@@ -240,6 +245,70 @@ describe("SDK release lookup", () => {
 			const { result } = lookup((records) => delete records[tagPath(tag)]);
 			await expect(result).rejects.toMatchObject({ reason: "SDK_RELEASE_INCOMPLETE" });
 		}
+	});
+
+	/** Answers some tags with a rate limit and lets either those or the other tags answer late. */
+	const partlyLimited = (
+		late: (typeof ORDERS)[number],
+		limited: readonly string[],
+		edit: (records: Record<string, any>) => void,
+	) => {
+		const records = githubRecords();
+		edit(records);
+		const paths = limited.map((tag) => `${API}${tagPath(tag)}`);
+		return network(async (url) => {
+			const unreadable = paths.includes(url);
+			if (url.includes("/git/ref/") && unreadable === (late === "unreadable"))
+				await Bun.sleep(LATE_MS);
+			return unreadable ? status(429) : respondFrom(records, url);
+		});
+	};
+	const [releaseTag, pythonTag = "", goTag = "", rustTag = ""] = releaseTags(VERSION);
+	const absentExcept =
+		(...kept: string[]) =>
+		(records: Record<string, unknown>) => {
+			for (const path of Object.keys(records))
+				if (path !== "" && !kept.map(tagPath).includes(path)) delete records[path];
+		};
+
+	test("reports a definite contradiction between tags, whatever else is unreadable", async () => {
+		const others = [releaseTag, pythonTag, goTag];
+		const cases: [Reason, readonly string[], (records: Record<string, any>) => void][] = [
+			// No visible release, but a tag that a stopped publish left behind.
+			["SDK_RELEASE_INCOMPLETE", others, absentExcept(rustTag)],
+			["SDK_RELEASE_INCOMPLETE", [rustTag], absentExcept(releaseTag)],
+			// A visible release with a tag that is absent, annotated or on another commit.
+			["SDK_RELEASE_INCOMPLETE", others, (records) => delete records[tagPath(rustTag)]],
+			[
+				"SDK_TAG_MISMATCH",
+				others,
+				(records) => {
+					records[tagPath(rustTag)] = tagRecord(rustTag, COMMIT, "tag");
+				},
+			],
+			[
+				"SDK_TAG_MISMATCH",
+				[releaseTag],
+				(records) => {
+					records[tagPath(rustTag)] = tagRecord(rustTag, "d".repeat(40));
+				},
+			],
+			// The rest is as it should be, so the unreadable tags decide.
+			["GITHUB_UNAVAILABLE", [goTag], () => {}],
+			["GITHUB_UNAVAILABLE", releaseTags(VERSION), () => {}],
+			["GITHUB_UNAVAILABLE", [goTag], absentExcept()],
+			["GITHUB_UNAVAILABLE", releaseTags(VERSION), absentExcept()],
+		];
+		for (const late of ORDERS)
+			for (const [reason, limited, edit] of cases) {
+				const { value, requests } = partlyLimited(late, limited, edit);
+				const found = await readRelease(VERSION, value).catch((error) => error);
+				expect({ late, limited, reason: found.reason }).toEqual({ late, limited, reason });
+				// It waited for every tag: one request each, and three for each that is limited.
+				expect(requests.filter(({ url }) => url.includes("/git/ref/"))).toHaveLength(
+					4 + 2 * limited.length,
+				);
+			}
 	});
 
 	test("never takes an unreadable answer for an absent release", async () => {
@@ -828,11 +897,61 @@ describe("Python evidence", () => {
 			{ origin: { ...pythonInstall(WHEEL_SHA256).origin, archive_info: {} } },
 			{ origin: pythonInstall("0".repeat(64)).origin },
 			{ typed: false },
-			{ schemas: 0 },
-			{ schemas: null },
+			{ contract: false },
+			{ contract: undefined },
+			{ contract: 73 },
 		])
 			expect(() => check((found) => Object.assign(found, change))).toThrow("SDK_INSTALL_FAILED");
 	});
+});
+
+describe("the installed Python contract", () => {
+	/** Runs the real program on a copy of this checkout's package, with an edited contract file. */
+	const installed = async (edit: (text: string) => string) => {
+		const site = directory();
+		const source = join(root, "sdks/python/src/rolebook");
+		cpSync(source, join(site, "rolebook"), {
+			recursive: true,
+			filter: (path) => !path.endsWith("__pycache__"),
+		});
+		const information = join(site, `rolebook-${VERSION}.dist-info`);
+		mkdirSync(information);
+		writeFileSync(
+			join(information, "METADATA"),
+			`Metadata-Version: 2.1\nName: rolebook\nVersion: ${VERSION}\n`,
+		);
+		const text = edit(readFileSync(join(source, "_schemas.json"), "utf8"));
+		writeFileSync(join(site, "rolebook/_schemas.json"), text);
+		const program = join(root, "scripts/release/published/consumer/python/installed.py");
+		const { status: exit, stdout } = await runChild("python3", ["-B", program], {
+			env: { PATH: process.env.PATH ?? "", PYTHONPATH: site },
+			timeoutMs: 20_000,
+			maxOutputBytes: 1024 * 1024,
+		});
+		return exit === 0 ? JSON.parse(stdout).contract : "failed";
+	};
+	const withResult = (schema: unknown) => (text: string) =>
+		JSON.stringify({ ...JSON.parse(text), AuthorizeResult: schema });
+
+	test("accepts the contract of the client", async () => {
+		expect(await installed((text) => text)).toBe(true);
+	});
+
+	test("refuses a file that has entries but not the contract", async () => {
+		const cases: [(text: string) => string, unknown][] = [
+			[(text) => text.slice(0, -10), "failed"],
+			[() => '["AuthorizeResult"]', "failed"],
+			[() => '{"Other":{"type":"object"}}', "failed"],
+			[withResult(undefined), "failed"],
+			// These load, but accept everything or nothing.
+			[withResult({}), false],
+			[withResult({ type: "object" }), false],
+			[withResult({ type: "string" }), false],
+		];
+		expect(await Promise.all(cases.map(([edit]) => installed(edit)))).toEqual(
+			cases.map(([, result]) => result),
+		);
+	}, 20_000);
 });
 
 describe("files from a container", () => {
@@ -851,7 +970,7 @@ describe("the SDK stage program", () => {
 	const container = join(root, "scripts/release/published/container");
 	/** Runs Python with the stage program imported. A machine without Python fails, never skips. */
 	const python = async (code: string, args: string[] = [], timeoutMs = 20_000) => {
-		const prelude = `import json, os, sys, time\nsys.path.insert(0, ${JSON.stringify(container)})\nimport stage\n`;
+		const prelude = `import json, os, socket, sys, time\nfrom unittest.mock import patch\nsys.path.insert(0, ${JSON.stringify(container)})\nimport stage\n`;
 		const result = await runChild("python3", ["-I", "-B", "-c", prelude + code, ...args], {
 			env: { PATH: process.env.PATH ?? "" },
 			timeoutMs,
@@ -897,6 +1016,7 @@ describe("the SDK stage program", () => {
 		expect(found).toEqual(cases.map(([, faults]) => faults));
 	});
 
+	// The probes are real here, but aim at a temporary directory and the loopback interface.
 	test("probes writes, sockets and connections from inside", async () => {
 		const base = directory();
 		writeFileSync(join(base, "status"), "status text");
@@ -906,7 +1026,13 @@ with stage.Stub([]) as stub:
     port = stub.server_port
     ask = lambda paths, socket, name: stage.inspect_surroundings(paths, process=sys.argv[1], sockets=(socket,), address=("127.0.0.1", port), name=name)
     opened = ask([sys.argv[1], "/absent"], sys.argv[1], "127.0.0.1")
-closed = ask(["/absent"], "/absent", "name.invalid.")
+lookup = socket.getaddrinfo
+def without_resolver(host, *rest, **options):
+    if host == "127.0.0.1":
+        return lookup(host, *rest, **options)
+    raise socket.gaierror("no resolver")
+with patch.object(socket, "getaddrinfo", without_resolver):
+    closed = ask(["/absent"], "/absent", "name.invalid.")
 print(json.dumps([opened, closed]))`;
 		const [open, closed] = await python(code, [base]);
 		expect(open).toMatchObject({
@@ -1018,20 +1144,56 @@ for _ in range(4):
 		expect(result).toMatchObject({ status: 0, stderr: "" });
 	}, 20_000);
 
-	test("runs nothing when it cannot prove the isolation, and hides an unexpected error", async () => {
-		const marker = join(directory(), "ran");
-		const open = await stage(
-			request([{ id: "client", argv: ["/usr/bin/touch", marker] }], {
-				mounts: ["/inputs"],
-				readOnly: ["/inputs"],
-			}),
-		);
-		// This process is not in a container. macOS has no /proc to read, so it stops there instead.
-		expect(JSON.parse(open.stdout)).toEqual({
-			ok: false,
-			reason: process.platform === "linux" ? "ISOLATION_UNPROVEN" : "STAGE_CRASHED",
+	/** This test is not in a container, so nothing here may run the real probes on the machine. */
+	const isolatedRequest = (marker: string) =>
+		request([{ id: "client", argv: ["/usr/bin/touch", marker] }], {
+			mounts: ["/inputs"],
+			readOnly: ["/inputs"],
 		});
+
+	test("asks about the root, the inputs and the internet, and runs nothing when they are open", async () => {
+		const base = directory();
+		const marker = join(base, "ran");
+		writeFileSync(join(base, "status"), isolated.status);
+		writeFileSync(join(base, "mountinfo"), isolated.mountinfo);
+		const code = `
+asked = []
+def answer(kind):
+    return lambda target: asked.append([kind, target]) or True
+inspect = stage.inspect_surroundings
+with patch.multiple(
+    stage,
+    can_write=answer("write"),
+    connects=answer("tcp"),
+    resolves=answer("dns"),
+    inspect_surroundings=lambda paths: inspect(paths, process=sys.argv[2]),
+):
+    print(json.dumps([stage.main(sys.argv[1]), asked]))`;
+		const [outcome, asked] = await python(code, [isolatedRequest(marker), base]);
+		expect(outcome).toEqual({ ok: false, reason: "ISOLATION_UNPROVEN" });
+		expect(asked).toEqual([
+			["write", "/"],
+			["write", "/inputs"],
+			["tcp", ["1.1.1.1", 443]],
+			["dns", "github.com"],
+		]);
 		expect(existsSync(marker)).toBe(false);
+	});
+
+	test("runs the commands once the isolation is proven", async () => {
+		const marker = join(directory(), "ran");
+		const code = `
+with patch.object(stage, "inspect_surroundings", lambda paths: json.loads(sys.argv[2])):
+    print(json.dumps(stage.main(sys.argv[1])))`;
+		const args = [isolatedRequest(marker), JSON.stringify(isolated)];
+		expect(await python(code, args)).toMatchObject({
+			ok: true,
+			value: { commands: { client: { status: 0 } } },
+		});
+		expect(existsSync(marker)).toBe(true);
+	});
+
+	test("hides the text of an unexpected error", async () => {
 		const crashed = await stage("/absent/secret-name");
 		expect(JSON.parse(crashed.stdout)).toEqual({ ok: false, reason: "STAGE_CRASHED" });
 		expect(crashed.stdout + crashed.stderr).not.toContain("secret-name");
@@ -1049,8 +1211,10 @@ describe("an SDK check run", () => {
 	function rehearsal(
 		options: Changes & {
 			records?: Record<string, unknown>;
-			respond?: (url: string) => Response | undefined;
-			docker?: (args: readonly string[]) => ChildResult | undefined;
+			respond?: (url: string) => Response | undefined | Promise<Response | undefined>;
+			docker?: (
+				args: readonly string[],
+			) => ChildResult | undefined | Promise<ChildResult | undefined>;
 			other?: Execute;
 			host?: Partial<Host>;
 		} = {},
@@ -1067,7 +1231,7 @@ describe("an SDK check run", () => {
 					? options.other(command, args, settings)
 					: done(args[0] === "rev-parse" ? "a".repeat(40) : "");
 			calls.push({ args, env: settings.env });
-			const answer = options.docker?.(args);
+			const answer = await options.docker?.(args);
 			if (settings.signal?.aborted) throw settings.signal.reason;
 			if (answer) return answer;
 			if (args[0] === "context") return done("unix:///var/run/docker.sock\n");
@@ -1103,7 +1267,7 @@ describe("an SDK check run", () => {
 			fetch: async (url) => {
 				urls.push(url);
 				return (
-					options.respond?.(url) ??
+					(await options.respond?.(url)) ??
 					respondFrom(options.records ?? githubRecords(), url) ??
 					new Response(null, { status: 418 })
 				);
@@ -1354,6 +1518,59 @@ describe("an SDK check run", () => {
 			expect(stages.filter(({ client }) => client !== "release")).toEqual([]);
 			expect(readdirSync(scratch)).toEqual([]);
 		}
+	});
+
+	test("finishes every download before cleanup, and reports a definite failure first", async () => {
+		const names = Object.values(assetNames(VERSION));
+		for (const late of ORDERS) {
+			let written: string[] = [];
+			const check = rehearsal({
+				respond: async (url) => {
+					if (!url.startsWith(STORAGE)) return undefined;
+					// The first asset is rate limited and the last one has other bytes.
+					const id = new URL(url).pathname.slice(1);
+					const answer = { 1: "unreadable", 5: "definite" }[id];
+					// The good downloads outlast both failures.
+					await Bun.sleep(answer === undefined ? 5 * LATE_MS : answer === late ? LATE_MS : 0);
+					if (answer === undefined) return undefined;
+					return answer === "definite" ? new Response("other") : status(429);
+				},
+				docker: ([name]) => {
+					const [run = ""] = name === "ps" ? readdirSync(check.scratch) : [];
+					if (run) written = readdirSync(join(check.scratch, run, "sdk-assets"));
+					return undefined;
+				},
+			});
+			expect(await check.run()).toMatchObject({
+				exitCode: 1,
+				failures: [{ consumer: "sdks", reason: "SDK_ASSET_MISMATCH", subject: at(names, 4) }],
+			});
+			expect(written.sort()).toEqual(names.slice(1, 4).sort());
+			expect(readdirSync(check.scratch)).toEqual([]);
+		}
+	});
+
+	test("finishes every image pull before cleanup", async () => {
+		const finished: string[] = [];
+		let atCleanup: string[] | undefined;
+		const { run, stages, scratch } = rehearsal({
+			docker: async ([name, , image = ""]) => {
+				if (name === "image") return done("", { status: 1 });
+				if (name === "ps") atCleanup ??= [...finished];
+				if (name !== "pull") return undefined;
+				if (image === RUNTIMES.python.image) return done("", { status: 1 });
+				await Bun.sleep(LATE_MS);
+				finished.push(image);
+				return done();
+			},
+		});
+		expect(await run()).toMatchObject({
+			exitCode: 2,
+			failures: [{ consumer: "sdks", reason: "IMAGE_UNAVAILABLE" }],
+		});
+		expect(atCleanup?.sort()).toEqual([RUNTIMES.go.image, RUNTIMES.rust.image].sort());
+		expect(stages).toEqual([]);
+		expect(readdirSync(scratch)).toEqual([]);
 	});
 
 	test("reports each client's own failure, and finishes the others", async () => {

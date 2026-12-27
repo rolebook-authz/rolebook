@@ -13,7 +13,7 @@ import {
 import type { Mount } from "./docker";
 import { readStageFile } from "./files";
 import { assetNames, downloadAsset, type Release, readRelease } from "./github";
-import { type Context, type NpmOutcome, PULL_TIMEOUT, phase, toCheckError } from "./npm";
+import { type Context, type NpmOutcome, PULL_TIMEOUT, phase, settleAll, toCheckError } from "./npm";
 import { aggregate, REASONS } from "./reasons";
 import {
 	cargoManifest,
@@ -558,7 +558,7 @@ export async function verifyClients(
 
 export function pullRuntimes(context: Context): Promise<void> {
 	return phase(context.phases, "sdks: prepare images", async () => {
-		await Promise.all(
+		await settleAll(
 			Object.values(RUNTIMES).map(({ image }) => context.docker.pull(PULL_TIMEOUT, image)),
 		);
 	});
@@ -578,7 +578,7 @@ export async function verifySdks(
 	const assets = join(scratch, "sdk-assets");
 	await phase(phases, "sdks: download assets", async () => {
 		mkdirSync(assets);
-		await Promise.all(
+		await settleAll(
 			release.assets.map(async (asset) => {
 				const bytes = await downloadAsset(asset, network);
 				evidence.assets[asset.name] = sha256(bytes);

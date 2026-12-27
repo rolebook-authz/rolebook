@@ -937,9 +937,11 @@ describe("a published check run", () => {
 		options: {
 			status?: string;
 			host?: Partial<Host>;
-			docker?: (args: readonly string[]) => ChildResult | Error | undefined;
+			docker?: (
+				args: readonly string[],
+			) => ChildResult | Error | undefined | Promise<ChildResult | undefined>;
 			stage?: (consumer: string, script: Script) => ChildResult | undefined;
-			respond?: (url: string) => Response | undefined;
+			respond?: (url: string) => Response | undefined | Promise<Response | undefined>;
 			proofs?: unknown;
 			signed?: (signed: Target[]) => unknown;
 			/** Changes the locations that a stage of the second consumer reports. */
@@ -1056,7 +1058,7 @@ describe("a published check run", () => {
 			calls.push({ command, args, env });
 			if (command === "git") return done(args[0] === "rev-parse" ? commit : (options.status ?? ""));
 			if (command === "tar") return done();
-			const answer = options.docker?.(args);
+			const answer = await options.docker?.(args);
 			if (answer instanceof Error) throw answer;
 			if (signal?.aborted) throw signal.reason;
 			if (answer) return answer;
@@ -1084,7 +1086,7 @@ describe("a published check run", () => {
 			freeBytes: () => 100 * 1024 ** 3,
 			execute,
 			fetch: async (url) => {
-				const response = options.respond?.(url);
+				const response = await options.respond?.(url);
 				if (response) return response;
 				if (url.endsWith(".tgz")) return new Response("npm");
 				const name = decodeURIComponent(url.split("/")[3] ?? "");
@@ -1254,6 +1256,34 @@ describe("a published check run", () => {
 			expect(await run()).toMatchObject({ exitCode: 2, failures: [{ reason }] });
 			expect(called("run")).toHaveLength(0);
 			if (reason === "IMAGE_UNAVAILABLE") expect(called("pull")).toHaveLength(2);
+		}
+	});
+
+	test("finishes the image pull before cleanup when the npm tool is refused", async () => {
+		for (const late of ["pull", "tool"]) {
+			let pulls = 0;
+			let atCleanup: number | undefined;
+			const { run, docker } = rehearsal({
+				respond: async (url) => {
+					if (!url.endsWith(".tgz")) return undefined;
+					if (late === "tool") await Bun.sleep(5);
+					return new Response("other bytes");
+				},
+				docker: async ([name]) => {
+					if (name === "ps") atCleanup ??= pulls;
+					if (name !== "image" && name !== "pull") return undefined;
+					if (late === "pull") await Bun.sleep(5);
+					if (name === "pull") pulls++;
+					return done("", { status: 1 });
+				},
+			});
+			// The wrong bytes are a definite failure. An unavailable image is not.
+			expect(await run()).toMatchObject({
+				exitCode: 1,
+				failures: [{ reason: "TOOL_INTEGRITY_MISMATCH" }],
+			});
+			expect(atCleanup).toBe(2);
+			expect(docker("run")).toHaveLength(0);
 		}
 	});
 

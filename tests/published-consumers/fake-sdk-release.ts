@@ -142,7 +142,7 @@ export const pythonInstall = (wheelSha256: string) => ({
 		archive_info: { hashes: { sha256: wheelSha256 } as Record<string, string> },
 	},
 	typed: true,
-	schemas: 73,
+	contract: true,
 });
 export const WHEEL_SHA256 = sha256(`bytes of ${assetNames(VERSION).wheel}`);
 

@@ -441,7 +441,8 @@ run on a new machine yet, so record `diskUsedBytes` and the phase durations from
    commit and a checksum for each of the others. No client code runs. Python has nothing to acquire.
 4. **Install, without a network.** pip installs the verified wheel into a new environment. Go and
    Cargo build a small program from the downloads, with the checked sums and lock.
-5. **Execute, without a network.** Each program sends three checks from
+5. **Execute, without a network.** The contract bundled in the installed wheel must accept a right
+   answer and refuse a contradictory one. Then each program sends three checks from
    `sdks/conformance/decision-service-v1.json` to a stub in its own container: an allow, a denial and
    an answer that contradicts itself. The client must send exactly those requests, return the right
    typed result, let only the allow through its enforcement call and report the last one as a
@@ -457,7 +458,8 @@ The exit codes above apply, with one more:
 
 The most serious code wins, in the order 1, 2, 3, 0. A tag without a visible release, which a failed
 publish can leave behind, is `SDK_RELEASE_INCOMPLETE` with exit code 1. An answer that GitHub limits
-or refuses is `GITHUB_UNAVAILABLE` with exit code 2, never proof that a release is absent.
+or refuses is `GITHUB_UNAVAILABLE` with exit code 2, never proof that a release is absent. The driver
+waits for all four tags and all five downloads, so such an answer never hides a definite failure.
 `GO_ORIGIN_MISSING` and `GO_CHECKSUM_UNPROVEN` mean that Go did not record where the module came from
 or what the checksum database said. Those runs are inconclusive, and the command has no fallback.
 
