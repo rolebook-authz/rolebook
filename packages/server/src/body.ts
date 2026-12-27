@@ -7,6 +7,18 @@ function declaredLength(request: Request): number | undefined {
 	return Number.isSafeInteger(value) ? value : undefined;
 }
 
+/**
+ * Ask the source to stop, without waiting for it: a source may take forever to cancel, or refuse,
+ * and neither changes the answer.
+ */
+function abandon(reader: ReadableStreamDefaultReader<Uint8Array>): void {
+	try {
+		reader.cancel().catch(() => {});
+	} catch {
+		/* The body is abandoned either way. */
+	}
+}
+
 async function readStream(
 	body: ReadableStream<Uint8Array>,
 	maxBodyBytes: number,
@@ -14,15 +26,24 @@ async function readStream(
 	const reader = body.getReader();
 	const chunks: Uint8Array[] = [];
 	let total = 0;
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		total += value.byteLength;
-		if (total > maxBodyBytes) {
-			await reader.cancel();
-			return undefined;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			total += value.byteLength;
+			if (total > maxBodyBytes) {
+				abandon(reader);
+				return undefined;
+			}
+			chunks.push(value);
 		}
-		chunks.push(value);
+	} finally {
+		// Every read has settled by now, so releasing the lock interrupts nothing.
+		try {
+			reader.releaseLock();
+		} catch {
+			/* A lock that cannot be released must not replace the outcome. */
+		}
 	}
 	const bytes = new Uint8Array(total);
 	let offset = 0;

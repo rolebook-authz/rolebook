@@ -37,6 +37,8 @@ import {
 	teamRefsFromIds,
 	withTeams,
 } from "../src/index.js";
+import { createSqliteTeamDirectory } from "../src/sqlite.js";
+import { deferredTeamLookupContract } from "./deferred-team-lookup.js";
 
 /*
  * The teams contract on SQLite. @rolebook/teams ships PostgreSQL fences only, so the team
@@ -410,6 +412,10 @@ describe("teams contract: SQLite adapter", () => {
 	for (const contract of sharingTeamsContract(sqliteTeamsFactory())) {
 		test(contract.name, contract.run);
 	}
+});
+
+describe("SQLite team directory with a deferred executor", () => {
+	deferredTeamLookupContract((executor) => createSqliteTeamDirectory({ executor }));
 });
 
 describe("SQLite teams strict listing profile", () => {

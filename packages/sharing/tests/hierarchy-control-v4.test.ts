@@ -1299,6 +1299,162 @@ describe("C1 verifier: bounded passes, reads and CAS", () => {
 		);
 	});
 
+	const recursiveGraph = hierarchyTypeGraph({
+		...policy.resources,
+		folder: { parent: "workspace", recursive: true, actions: structural },
+	} as never);
+	const folder = (prefix: string, index: number) =>
+		ref("folder", `${prefix}${String(index).padStart(2, "0")}`);
+	/** 64 siblings `a00`–`a63` that scan first, all below the same chain `c14` … `c00`, `w`. */
+	const sharedChain = async () => {
+		const { fx, admission } = await quarantined();
+		const { putLink, session } = fx.memory;
+		putLink(TENANT, ref("workspace", "w"), null, 16);
+		for (let index = 0; index < 15; index += 1)
+			putLink(
+				TENANT,
+				folder("c", index),
+				index === 0 ? ref("workspace", "w") : folder("c", index - 1),
+				15 - index,
+			);
+		for (let index = 0; index < 64; index += 1)
+			putLink(TENANT, folder("a", index), folder("c", 14), 0);
+		const calls = { links: [] as string[], aggregates: 0, rows: [] as number[] };
+		const counted: typeof session = {
+			...session,
+			readLink(tenantId, at) {
+				calls.links.push(`${at.type}:${at.id}`);
+				return session.readLink(tenantId, at);
+			},
+			highestChildHeight(tenantId, at) {
+				calls.aggregates += 1;
+				return session.highestChildHeight(tenantId, at);
+			},
+		};
+		const batch = (mode: "verify" | "repair", batchSize = 64, using = counted) => {
+			calls.links = [];
+			calls.aggregates = 0;
+			calls.rows = [];
+			return runVerifierBatch(using, {
+				admission: admission(),
+				graph: recursiveGraph,
+				mode,
+				batchSize,
+				onRowReads: (count) => calls.rows.push(count),
+			});
+		};
+		return { fx, calls, batch, counted };
+	};
+
+	test("a verify batch reads a shared ancestor once, and every row still counts its whole chain", async () => {
+		const { calls, batch } = await sharedChain();
+		expect(await batch("verify")).toMatchObject({
+			status: "progress",
+			progress: { pass: 1, cursor: folder("a", 63), changedInPass: false },
+		});
+		expect(calls.links).toEqual([
+			...Array.from({ length: 15 }, (_, index) => `folder:${folder("c", 14 - index).id}`),
+			"workspace:w",
+		]);
+		expect(calls.aggregates).toBe(64);
+		expect(calls.rows).toEqual(Array(64).fill(VERIFIER_MAX_READS_PER_ROW));
+		// The next batch keeps nothing: it reads the 15 ancestors of its own rows again.
+		expect(await batch("verify")).toMatchObject({ status: "clean" });
+		expect(calls.links).toHaveLength(15);
+		expect(new Set(calls.links).size).toBe(15);
+		expect(calls.rows).toEqual([...Array.from({ length: 15 }, (_, index) => index + 3), 2]);
+	});
+
+	test("a repair batch reads every ancestor of every row", async () => {
+		const { fx, calls, batch } = await sharedChain();
+		fx.memory.putLink(TENANT, folder("c", 14), folder("c", 13), 0);
+		expect(await batch("repair")).toMatchObject({ status: "progress" });
+		expect(calls.links).toHaveLength(64 * 16);
+		expect(calls.aggregates).toBe(64);
+		expect(calls.rows).toEqual(Array(64).fill(VERIFIER_MAX_READS_PER_ROW));
+		expect(await batch("repair")).toMatchObject({ progress: { pass: 2 } });
+		expect(fx.memory.links(TENANT).get("folder\u0000c14")?.subtreeHeight).toBe(1);
+	});
+
+	test("a link that breaks after one batch is found by the next revision's batch", async () => {
+		for (const broken of ["missing", "malformed", "cycle"] as const) {
+			const { fx, batch } = await sharedChain();
+			expect(await batch("verify", 1)).toMatchObject({ progress: { hRevision: "2" } });
+			expect(await batch("verify", 1)).toMatchObject({ progress: { hRevision: "3" } });
+			if (broken === "missing") fx.memory.links(TENANT).delete("folder\u0000c07");
+			else if (broken === "malformed")
+				fx.memory.putLink(TENANT, folder("c", 7), folder("c", 6), 8, { linkRevision: "x" });
+			else fx.memory.putLink(TENANT, folder("c", 7), folder("c", 14), 8);
+			const saved = fx.memory.progress.get(TENANT);
+			await refusal(batch("verify", 1), "corrupt");
+			expect(fx.memory.progress.get(TENANT)).toEqual(saved);
+		}
+	});
+
+	test("a row one level too deep is corrupt when its whole chain is already known", async () => {
+		const { fx, calls, batch } = await sharedChain();
+		fx.memory.putLink(TENANT, folder("a", 0), folder("c", 14), 1);
+		fx.memory.putLink(TENANT, folder("a", 1), folder("a", 0), 0);
+		await refusal(batch("verify"), "corrupt");
+		// `a00` passed with 18 reads; `a01` read only its new direct parent before the refusal.
+		expect(calls.rows).toEqual([VERIFIER_MAX_READS_PER_ROW]);
+		expect(calls.links).toHaveLength(17);
+	});
+
+	test("a missing or malformed parent of a later row is corrupt after a sound row", async () => {
+		for (const parent of ["missing", "malformed"] as const) {
+			const { fx, calls, batch } = await sharedChain();
+			fx.memory.putLink(TENANT, folder("a", 1), folder("b", 0), 0);
+			if (parent === "malformed")
+				fx.memory.putLink(TENANT, folder("b", 0), folder("c", 0), 1, { linkRevision: "0" });
+			await refusal(batch("verify"), "corrupt");
+			expect(calls.rows).toEqual([VERIFIER_MAX_READS_PER_ROW]);
+		}
+	});
+
+	test("known ancestors are told apart by type and exact ID", async () => {
+		const { fx, admission } = await quarantined();
+		const { putLink, session } = fx.memory;
+		// One ID under two types, and IDs that contain the characters of an encoded key.
+		putLink(TENANT, ref("workspace", "same"), null, 2);
+		putLink(TENANT, ref("folder", "same"), ref("workspace", "same"), 1);
+		putLink(TENANT, ref("folder", "a1"), ref("folder", "same"), 0);
+		putLink(TENANT, ref("workspace", 'x","y'), null, 1);
+		putLink(TENANT, ref("folder", "a2"), ref("workspace", 'x","y'), 0);
+		putLink(TENANT, ref("workspace", "x"), null, 1);
+		putLink(TENANT, ref("folder", "a3"), ref("workspace", "x"), 0);
+		const rows: number[] = [];
+		expect(
+			await runVerifierBatch(session, {
+				admission: admission(),
+				graph: recursiveGraph,
+				mode: "verify",
+				onRowReads: (count) => rows.push(count),
+			}),
+		).toMatchObject({ status: "clean" });
+		// a1, a2, a3, folder "same", then the three roots.
+		expect(rows).toEqual([4, 3, 3, 3, 2, 2, 2]);
+	});
+
+	test("a session that reuses one row object cannot change a checked parent", async () => {
+		const { calls, batch, counted } = await sharedChain();
+		const parent = { type: "", id: "" };
+		const reused = { type: "", id: "", parent: null, subtreeHeight: 0, linkRevision: "1" };
+		const reusing: typeof counted = {
+			...counted,
+			async readLink(tenantId, at) {
+				const row = await counted.readLink(tenantId, at);
+				if (row === undefined) return undefined;
+				return Object.assign(reused, row, {
+					parent: row.parent && Object.assign(parent, row.parent),
+				});
+			},
+		};
+		expect(await batch("verify", 64, reusing)).toMatchObject({ status: "progress" });
+		expect(calls.links).toHaveLength(16);
+		expect(calls.rows).toEqual(Array(64).fill(VERIFIER_MAX_READS_PER_ROW));
+	});
+
 	test("structural findings are corrupt; cache findings: verify refuses, repair rewrites only heights", async () => {
 		const graph = hierarchyTypeGraph(policy.resources);
 		const cases: [

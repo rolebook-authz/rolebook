@@ -3,12 +3,21 @@ import { EventEmitter } from "node:events";
 import {
 	createPgExecutor,
 	DetachedPostgresTransactionError,
+	openPgBoundTransaction,
 	type PgPoolConnection,
 	PostgresCommitOutcomeUnknownError,
 } from "../src/pg-executor.js";
-import { type SerializablePostgresTransaction, withSerializableRetry } from "../src/sql.js";
+import {
+	type SerializablePostgresTransaction,
+	type SqlValue,
+	withSerializableRetry,
+} from "../src/sql.js";
 
-function fixture(hook?: (sql: string) => Promise<void>, events?: EventEmitter) {
+function fixture(
+	hook?: (sql: string) => Promise<void>,
+	events?: EventEmitter,
+	onRelease?: () => void,
+) {
 	const statements: string[] = [];
 	const released: (Error | boolean | undefined)[] = [];
 	let connections = 0;
@@ -25,6 +34,7 @@ function fixture(hook?: (sql: string) => Promise<void>, events?: EventEmitter) {
 		},
 		release(error) {
 			released.push(error);
+			onRelease?.();
 		},
 	};
 	const executor = createPgExecutor({
@@ -35,6 +45,51 @@ function fixture(hook?: (sql: string) => Promise<void>, events?: EventEmitter) {
 	});
 	return { executor, statements, released, connections: () => connections };
 }
+
+/** A pool that announces its checkouts and reports transaction status, as a bound transaction needs. */
+function boundFixture(
+	options: { fail?: (sql: string) => Error | undefined; releaseThrows?: boolean } = {},
+) {
+	const statements: string[] = [];
+	const released: (Error | boolean | undefined)[] = [];
+	const events = new EventEmitter();
+	let status = "I";
+	const client = {
+		on: events.on.bind(events),
+		removeListener: events.removeListener.bind(events) as (
+			...args: Parameters<EventEmitter["removeListener"]>
+		) => unknown,
+		pipeline: false,
+		getTransactionStatus: () => status,
+		async query(sql: string) {
+			statements.push(sql);
+			const failure = options.fail?.(sql);
+			if (failure) throw failure;
+			const command = sql.split(" ")[0] ?? "";
+			if (command === "BEGIN") status = "T";
+			if (command === "COMMIT" || command === "ROLLBACK") status = "I";
+			return {
+				rows: [{ transaction_isolation: "serializable", transaction_read_only: "off" }],
+				rowCount: 1,
+				command,
+			};
+		},
+		release(error?: Error | boolean) {
+			released.push(error);
+			pool.emit("release", undefined, client);
+			if (options.releaseThrows) throw new Error("release failed");
+		},
+	};
+	const pool = Object.assign(new EventEmitter(), {
+		async connect(): Promise<PgPoolConnection> {
+			pool.emit("acquire", client);
+			return client;
+		},
+	});
+	return { executor: createPgExecutor(pool), client, events, statements, released };
+}
+
+const serializable = { isolationLevel: "serializable" } as const;
 
 describe("pg executor transaction boundary", () => {
 	test("an asynchronous checked-out client error is sticky and discards the transaction", async () => {
@@ -65,6 +120,165 @@ describe("pg executor transaction boundary", () => {
 		await expect(f.executor.query("SELECT 1")).rejects.toBe(failure);
 		expect(f.released).toEqual([true]);
 		expect(events.listenerCount("error")).toBe(0);
+	});
+	test("a removeListener that throws replaces no outcome and destroys the client", async () => {
+		const events = new EventEmitter();
+		events.removeListener = () => {
+			throw new Error("removeListener failed");
+		};
+		const failure = new Error("statement failed");
+		const f = fixture(async (sql) => {
+			if (sql === "BAD") throw failure;
+		}, events);
+		expect((await f.executor.query("SELECT 1")).rows).toEqual([{ value: 1 }]);
+		await expect(f.executor.query("BAD")).rejects.toBe(failure);
+		expect(await f.executor.transaction(serializable, async () => 42)).toBe(42);
+		await expect(
+			f.executor.transaction(serializable, async (tx) => {
+				await tx.query("BAD");
+			}),
+		).rejects.toBe(failure);
+		expect(f.connections()).toBe(4);
+		expect(f.released).toEqual([true, true, true, true]);
+	});
+	test("a removeListener that throws destroys the client of a bound transaction", async () => {
+		const removeListener = () => {
+			throw new Error("removeListener failed");
+		};
+		const committed = boundFixture();
+		committed.client.removeListener = removeListener;
+		expect(await openPgBoundTransaction(committed.executor, async () => 42)).toBe(42);
+		expect(committed.statements.at(-1)).toBe("COMMIT");
+		expect(committed.released).toEqual([true]);
+
+		const failure = new Error("callback failed");
+		const rolledBack = boundFixture();
+		rolledBack.client.removeListener = removeListener;
+		await expect(
+			openPgBoundTransaction(rolledBack.executor, async () => {
+				throw failure;
+			}),
+		).rejects.toBe(failure);
+		expect(rolledBack.statements.at(-1)).toBe("ROLLBACK");
+		expect(rolledBack.released).toEqual([true]);
+	});
+	test("the listener is removed before the client is released", async () => {
+		const events = new EventEmitter();
+		const counts: number[] = [];
+		const f = fixture(undefined, events, () => counts.push(events.listenerCount("error")));
+		await f.executor.query("SELECT 1");
+		await f.executor.transaction(serializable, async () => {});
+		expect(counts).toEqual([0, 0]);
+		expect(f.released).toEqual([undefined, false]);
+
+		const bound = boundFixture();
+		const release = bound.client.release;
+		bound.client.release = (error) => {
+			counts.push(bound.events.listenerCount("error"));
+			release(error);
+		};
+		await openPgBoundTransaction(bound.executor, async () => {});
+		expect(counts).toEqual([0, 0, 0]);
+		expect(bound.released).toEqual([false]);
+	});
+	describe("a release that throws", () => {
+		const releaseFailure = new Error("release failed");
+		const failure = new Error("primary failure");
+		/** `removeListener` throws too, so every release must also destroy the client. */
+		const throwing = (hook?: (sql: string) => Promise<void>) => {
+			const events = new EventEmitter();
+			events.removeListener = () => {
+				throw new Error("removeListener failed");
+			};
+			return fixture(hook, events, () => {
+				throw releaseFailure;
+			});
+		};
+		const failOn = (failing: string) => async (sql: string) => {
+			if (sql === failing) throw failure;
+		};
+
+		test("does not mask a standalone query's error", async () => {
+			const f = throwing(failOn("BAD"));
+			await expect(f.executor.query("BAD")).rejects.toBe(failure);
+			expect(f.released).toEqual([true]);
+		});
+		test("does not mask a transaction's statement or callback error", async () => {
+			const f = throwing(failOn("BAD"));
+			await expect(
+				f.executor.transaction(serializable, async (tx) => {
+					await tx.query("BAD");
+				}),
+			).rejects.toBe(failure);
+			await expect(
+				f.executor.transaction(serializable, async () => {
+					throw failure;
+				}),
+			).rejects.toBe(failure);
+			expect(f.released).toEqual([true, true]);
+		});
+		test("does not mask an unreadable parameter", async () => {
+			const f = throwing();
+			const parameter = Object.assign(new Date(0), {
+				getTime(): number {
+					throw failure;
+				},
+			});
+			await expect(
+				f.executor.transaction(serializable, async (tx) => {
+					await tx.query("BAD", [parameter]);
+				}),
+			).rejects.toBe(failure);
+			expect(f.statements.at(-1)).toBe("ROLLBACK");
+			expect(f.released).toEqual([true]);
+		});
+		test("does not mask an unknown COMMIT outcome", async () => {
+			const f = throwing(failOn("COMMIT"));
+			const error = await f.executor
+				.transaction(serializable, async () => {})
+				.catch((reason: unknown) => reason);
+			expect(error).toBeInstanceOf(PostgresCommitOutcomeUnknownError);
+			expect((error as Error).cause).toBe(failure);
+			expect(f.released).toEqual([true]);
+		});
+		test("does not mask a bound transaction's error", async () => {
+			const statement = boundFixture({
+				releaseThrows: true,
+				fail: (sql) => (sql === "BAD" || sql === "ROLLBACK" ? failure : undefined),
+			});
+			await expect(
+				openPgBoundTransaction(statement.executor, async (tx) => {
+					await tx.query("BAD");
+				}),
+			).rejects.toBe(failure);
+			expect(statement.released).toEqual([true]);
+
+			const commit = boundFixture({
+				releaseThrows: true,
+				fail: (sql) => (sql === "COMMIT" ? failure : undefined),
+			});
+			await expect(openPgBoundTransaction(commit.executor, async () => {})).rejects.toBeInstanceOf(
+				PostgresCommitOutcomeUnknownError,
+			);
+			expect(commit.released).toEqual([true]);
+		});
+		test("surfaces when the work itself succeeded", async () => {
+			const f = fixture(undefined, undefined, () => {
+				throw releaseFailure;
+			});
+			await expect(f.executor.query("SELECT 1")).rejects.toBe(releaseFailure);
+			await expect(f.executor.transaction(serializable, async () => 42)).rejects.toBe(
+				releaseFailure,
+			);
+			expect(f.released).toEqual([undefined, false]);
+
+			const bound = boundFixture({ releaseThrows: true });
+			await expect(openPgBoundTransaction(bound.executor, async () => 42)).rejects.toThrow(
+				"release failed",
+			);
+			expect(bound.statements.at(-1)).toBe("COMMIT");
+			expect(bound.released).toEqual([false]);
+		});
 	});
 	test("driver event during COMMIT remains an unknown outcome even with an apparent reply", async () => {
 		const events = new EventEmitter(),
@@ -177,6 +391,66 @@ describe("pg executor transaction boundary", () => {
 		expect(f.statements.at(-1)).toBe("ROLLBACK");
 		expect(f.statements).not.toContain("COMMIT");
 	});
+	const unreadable = (failure: unknown): [string, () => SqlValue][] => [
+		[
+			"an array parameter whose element read throws",
+			() =>
+				Object.defineProperty(["first", "second"], 1, {
+					enumerable: true,
+					get() {
+						throw failure;
+					},
+				}),
+		],
+		[
+			"a Date parameter whose getTime() throws",
+			() =>
+				Object.assign(new Date(0), {
+					getTime(): number {
+						throw failure;
+					},
+				}),
+		],
+	];
+	for (const failure of [new Error("parameter read failed"), "not an Error", undefined]) {
+		for (const [name, parameter] of unreadable(failure)) {
+			for (const awaited of [true, false]) {
+				test(`${name} rolls back earlier writes (${awaited ? "caught" : "unawaited"}, ${String(failure)})`, async () => {
+					const f = fixture();
+					const outcome = await f.executor
+						.transaction({ isolationLevel: "serializable" }, async (tx) => {
+							await tx.query("UPDATE business");
+							const bad = tx.query("BAD", [parameter()]);
+							if (!awaited) return;
+							const seen = await bad.then(
+								() => ({ status: "fulfilled" }),
+								(reason: unknown) => ({ status: "rejected", reason }),
+							);
+							expect(seen).toEqual({ status: "rejected", reason: failure });
+							// The first failure stays: a later statement is refused with the same value.
+							const laterError = await tx.query("LATER").then(
+								() => "fulfilled",
+								(reason: unknown) => reason,
+							);
+							expect(laterError).toBe(failure);
+						})
+						.then(
+							() => ({ rejected: false, reason: undefined as unknown }),
+							(reason: unknown) => ({ rejected: true, reason }),
+						);
+					expect(outcome.rejected).toBe(true);
+					expect(outcome.reason).toBe(failure);
+					expect(f.statements).toEqual([
+						"BEGIN ISOLATION LEVEL SERIALIZABLE",
+						"SHOW transaction_isolation",
+						"UPDATE business",
+						"ROLLBACK",
+					]);
+					expect(f.released).toEqual([false]);
+				});
+			}
+		}
+	}
 	test("nested transaction rejection is sticky even when caught", async () => {
 		const f = fixture();
 		await expect(

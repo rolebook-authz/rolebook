@@ -100,46 +100,58 @@ function ruleKey(rule: PolicyRule): string {
 	return canonicalValueJson(rule);
 }
 
+/** Each rule's canonical key by position, and how often each key occurs. */
+function keyRules(rules: readonly PolicyRule[]): {
+	readonly keys: readonly string[];
+	readonly counts: Map<string, number>;
+} {
+	const keys: string[] = [];
+	const counts = new Map<string, number>();
+	for (const rule of rules) {
+		const key = ruleKey(rule);
+		keys.push(key);
+		counts.set(key, (counts.get(key) ?? 0) + 1);
+	}
+	return { keys, counts };
+}
+
+/** The rules left over once each has used up one equal rule from `counts`, which this consumes. */
+function unmatchedRules(
+	rules: readonly PolicyRule[],
+	keys: readonly string[],
+	counts: Map<string, number>,
+): readonly PolicyRule[] {
+	return Object.freeze(
+		rules.filter((_, index) => {
+			const key = keys[index] as string;
+			const remaining = counts.get(key) ?? 0;
+			if (remaining === 0) return true;
+			counts.set(key, remaining - 1);
+			return false;
+		}),
+	);
+}
+
+/** `reordered` is always false without `checkOrder`. */
 function multisetDelta(
 	from: readonly PolicyRule[],
 	to: readonly PolicyRule[],
+	checkOrder: boolean,
 ): {
 	readonly added: readonly PolicyRule[];
 	readonly removed: readonly PolicyRule[];
 	readonly reordered: boolean;
 } {
-	const fromCounts = new Map<string, number>();
-	for (const rule of from) fromCounts.set(ruleKey(rule), (fromCounts.get(ruleKey(rule)) ?? 0) + 1);
-	const toCounts = new Map<string, number>();
-	for (const rule of to) toCounts.set(ruleKey(rule), (toCounts.get(ruleKey(rule)) ?? 0) + 1);
-	const added: PolicyRule[] = [];
-	const fromLeft = new Map(fromCounts);
-	for (const rule of to) {
-		const key = ruleKey(rule);
-		const remaining = fromLeft.get(key) ?? 0;
-		if (remaining > 0) fromLeft.set(key, remaining - 1);
-		else added.push(rule);
-	}
-	const removed: PolicyRule[] = [];
-	const toLeft = new Map(toCounts);
-	for (const rule of from) {
-		const key = ruleKey(rule);
-		const remaining = toLeft.get(key) ?? 0;
-		if (remaining > 0) toLeft.set(key, remaining - 1);
-		else removed.push(rule);
-	}
-	const sameMultiset = added.length === 0 && removed.length === 0;
+	const { keys: fromKeys, counts: fromCounts } = keyRules(from);
+	const { keys: toKeys, counts: toCounts } = keyRules(to);
+	const added = unmatchedRules(to, toKeys, fromCounts);
+	const removed = unmatchedRules(from, fromKeys, toCounts);
 	const reordered =
-		sameMultiset &&
-		from.some((rule, index) => {
-			const other = to[index];
-			return other === undefined || ruleKey(rule) !== ruleKey(other);
-		});
-	return {
-		added: Object.freeze(added),
-		removed: Object.freeze(removed),
-		reordered,
-	};
+		checkOrder &&
+		added.length === 0 &&
+		removed.length === 0 &&
+		fromKeys.some((key, index) => key !== toKeys[index]);
+	return { added, removed, reordered };
 }
 
 function effectRule(rule: CompiledRule): PolicyRule {
@@ -190,8 +202,12 @@ function diffRoles(
 				? Object.freeze({ from: before.scope, to: after.scope })
 				: undefined;
 		const inherits = setDelta(inheritsOf(before), inheritsOf(after));
-		const direct = multisetDelta(rulesOf(before), rulesOf(after));
-		const effective = multisetDelta(effectiveOf(compiledFrom, role), effectiveOf(compiledTo, role));
+		const direct = multisetDelta(rulesOf(before), rulesOf(after), true);
+		const effective = multisetDelta(
+			effectiveOf(compiledFrom, role),
+			effectiveOf(compiledTo, role),
+			false,
+		);
 		const touched =
 			scope !== undefined ||
 			inherits.added.length > 0 ||

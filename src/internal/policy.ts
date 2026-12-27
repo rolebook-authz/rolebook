@@ -13,6 +13,13 @@ import {
 	snapshot,
 } from "./input.js";
 
+/** One validated field pattern, split into segments once at compile time. */
+export type FieldPattern = Readonly<{
+	segments: readonly string[];
+	/** Whether any segment is `**`, the only one that can match more than one way. */
+	hasGlobstar: boolean;
+}>;
+
 export type CompiledRule = Readonly<{
 	id: string;
 	effect: "allow" | "deny";
@@ -23,12 +30,57 @@ export type CompiledRule = Readonly<{
 	action: string;
 	where?: PolicyCondition;
 	fields?: readonly string[];
+	/** `fields` in the same order, present exactly when `fields` is. Never leaves the evaluator. */
+	fieldPatterns?: readonly FieldPattern[];
 	role: string;
 }>;
 
 export interface CompiledPolicy {
 	readonly policy: Readonly<RolebookPolicy>;
 	readonly roles: ReadonlyMap<string, readonly CompiledRule[]>;
+}
+
+/** Ascending positions in one role closure, by resource type and then by action or `*`. */
+export type RulePositions = ReadonlyMap<string, ReadonlyMap<string, readonly number[]>>;
+
+/**
+ * Where a closure's rules for one permission are. It holds positions, never rules, so the closure
+ * stays the only source of a rule. An action wildcard is listed once under `*` and never expanded
+ * over the declared actions, so an index has exactly one entry for each rule of its closure.
+ */
+export interface ClosureIndex {
+	readonly allow: RulePositions;
+	readonly deny: RulePositions;
+}
+
+/**
+ * The largest closure that is walked instead of indexed. Measured locally with no index and with
+ * cutoffs of 32 and 64: up to here a walk adds little to a check, while the maps would add the most
+ * compile time and memory for each rule. Beyond it the walk soon dominates the check.
+ */
+export const UNINDEXED_CLOSURE_RULES = 32;
+
+// Keyed by the frozen closure itself, so an index can only ever answer for the rules it was built
+// from. A closure that compilation did not produce has none and is walked.
+const closureIndexes = new WeakMap<readonly CompiledRule[], ClosureIndex>();
+
+export function closureIndex(closure: readonly CompiledRule[]): ClosureIndex | undefined {
+	return closureIndexes.get(closure);
+}
+
+function indexClosure(closure: readonly CompiledRule[]): ClosureIndex {
+	const index = {
+		allow: new Map<string, Map<string, number[]>>(),
+		deny: new Map<string, Map<string, number[]>>(),
+	};
+	for (const [position, { effect, resourceType, action }] of closure.entries()) {
+		let byAction = index[effect].get(resourceType);
+		if (!byAction) index[effect].set(resourceType, (byAction = new Map()));
+		const positions = byAction.get(action);
+		if (positions) positions.push(position);
+		else byAction.set(action, [position]);
+	}
+	return index;
 }
 
 // Cache canonical frozen policies only; caller-owned mutable inputs must be snapshotted again.
@@ -236,6 +288,11 @@ function validateRoles(roles: Plain, resources: Plain): string[] {
 	return roleNames;
 }
 
+function compileFieldPattern(pattern: string): FieldPattern {
+	const segments = Object.freeze(pattern.split("."));
+	return Object.freeze({ segments, hasGlobstar: segments.includes("**") });
+}
+
 function compileRule(item: PolicyRule, roleName: string, index: number): CompiledRule {
 	// validateRule has already proven this is exactly `resource:action`.
 	const [resourceType, action] = item.permission.split(":") as [string, string];
@@ -246,6 +303,9 @@ function compileRule(item: PolicyRule, roleName: string, index: number): Compile
 		role: roleName,
 		resourceType,
 		action,
+		...(Object.hasOwn(item, "fields") && item.fields
+			? { fieldPatterns: Object.freeze(item.fields.map(compileFieldPattern)) }
+			: {}),
 	});
 }
 
@@ -302,6 +362,7 @@ function compileRoleClosures(
 		if (compiledWeight > MAX.compiledWeight)
 			compiledLimit("policy exceeds the compiled complexity limit", roleName);
 		const result = Object.freeze([...effectiveRules.values()]);
+		if (result.length > UNINDEXED_CLOSURE_RULES) closureIndexes.set(result, indexClosure(result));
 		compiledRoles.set(roleName, result);
 		return result;
 	};

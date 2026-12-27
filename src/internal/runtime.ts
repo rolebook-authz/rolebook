@@ -1,5 +1,6 @@
 import type { DecisionObserver } from "../decision-telemetry.js";
 import type { ListRelevance } from "../query-analysis.js";
+import { isTrustedResource } from "../resource.js";
 import type {
 	AllowedScopesResult,
 	AuthorizationDecision,
@@ -28,6 +29,7 @@ import type {
 } from "../types.js";
 import {
 	captureCondition,
+	type CapturedCondition,
 	type ConditionEvaluationCache,
 	type ConditionResult,
 	createConditionEvaluationCache,
@@ -51,7 +53,14 @@ import {
 	subjectShape,
 	trustedResourceShape,
 } from "./input.js";
-import { type CompiledPolicy, type CompiledRule, resourceIsWithinScope } from "./policy.js";
+import {
+	closureIndex,
+	type CompiledPolicy,
+	type CompiledRule,
+	type FieldPattern,
+	resourceIsWithinScope,
+	type RulePositions,
+} from "./policy.js";
 
 interface BoundState {
 	readonly subject?: ResourceRef;
@@ -326,27 +335,38 @@ function normalizeResource(
 	requiredType: string,
 ): NormalizedResource {
 	try {
-		const resource = snapshot(value);
-		if (!trustedResourceShape(resource, requiredType))
-			return resourceFailure(resourceShapeProblem(resource, requiredType));
+		let resource: TrustedResource;
+		if (isTrustedResource(value)) {
+			// Already the deeply frozen copy, with the shape, that the other branch would produce. Only
+			// the checks that depend on this request and policy are left.
+			if (value.ref.type !== requiredType)
+				return resourceFailure(resourceShapeProblem(value, requiredType));
+			resource = value;
+		} else {
+			const copy = snapshot(value);
+			if (!trustedResourceShape(copy, requiredType))
+				return resourceFailure(resourceShapeProblem(copy, requiredType));
+			resource = copy;
+		}
 		// core.recursive-ancestry/1: an entry either advances to the declared parent type or, only
 		// for a `recursive: true` type, stays at the same type. Its type is tested before its
 		// repetition, and the declared parent is never the type itself, so the two cannot both
 		// apply. Without a recursive type every accepted chain strictly advances through distinct
 		// types, so the repeat test never fires and the old answers are unchanged.
 		// At most 16 entries, so the repeat test is at most 136 reference comparisons.
+		const { ancestors } = resource;
 		let level = resource.ref.type;
-		for (const [index, ancestor] of resource.ancestors.entries()) {
+		for (let index = 0; index < ancestors.length; index++) {
+			const ancestor = ancestors[index] as ResourceRef;
 			const definition = policy.resources[level] as ResourceDefinition | undefined;
 			const advances = definition?.parent !== undefined && ancestor.type === definition.parent;
 			const stays = ancestor.type === level && definition?.recursive === true;
 			if (!advances && !stays)
 				return resourceFailure(`ancestor ${index} is not the declared parent type`);
-			if (
-				sameRef(ancestor, resource.ref) ||
-				resource.ancestors.slice(0, index).some((earlier) => sameRef(earlier, ancestor))
-			)
-				return resourceFailure(`ancestor ${index} repeats a resource`);
+			let repeats = sameRef(ancestor, resource.ref);
+			for (let earlier = 0; !repeats && earlier < index; earlier++)
+				repeats = sameRef(ancestors[earlier] as ResourceRef, ancestor);
+			if (repeats) return resourceFailure(`ancestor ${index} repeats a resource`);
 			level = ancestor.type;
 		}
 		if ((policy.resources[level] as ResourceDefinition).parent !== undefined)
@@ -365,11 +385,31 @@ function normalizeResource(
  * an ancestor of it, or is a descendant of it, because reading the field may expose that path. A
  * walk that consumes either side without a mismatch proves this: the consumed field prefix is a
  * matched path, or the remaining pattern segments always extend the field to one. Both sides are
- * capped at `MAX.depth` segments and every state is visited once.
+ * capped at `MAX.depth` segments.
  */
-function matchesField(pattern: string, field: string, overlap: boolean): boolean {
-	const patternSegments = pattern.split(".");
-	const fieldSegments = field.split(".");
+function matchesField(
+	pattern: FieldPattern,
+	fieldSegments: readonly string[],
+	overlap: boolean,
+): boolean {
+	const { segments } = pattern;
+	if (pattern.hasGlobstar) return matchesGlobstar(segments, fieldSegments, overlap);
+	// Without `**` every segment pairs with exactly one field segment, so there is one walk.
+	if (!overlap && segments.length !== fieldSegments.length) return false;
+	const shared = Math.min(segments.length, fieldSegments.length);
+	for (let index = 0; index < shared; index++) {
+		const segment = segments[index];
+		if (segment !== "*" && segment !== fieldSegments[index]) return false;
+	}
+	return true;
+}
+
+/** `matchesField` for a pattern with `**`, which can match several ways: visit each state once. */
+function matchesGlobstar(
+	patternSegments: readonly string[],
+	fieldSegments: readonly string[],
+	overlap: boolean,
+): boolean {
 	const states = new Map<string, boolean>();
 	const visit = (patternIndex: number, fieldIndex: number): boolean => {
 		const patternDone = patternIndex === patternSegments.length;
@@ -415,32 +455,44 @@ interface ApplicableRule {
 	readonly via: ResourceRef | undefined;
 }
 
+/** A role that applies to a check, with the group principal that contributed it, if any. */
+interface ApplicableRole {
+	readonly role: string;
+	readonly via: ResourceRef | undefined;
+}
+
 /**
- * Collect the rules of every assignment whose subject is the bound subject or one of its flat
+ * Collect the role of every assignment whose subject is the bound subject or one of its flat
  * group principals and whose scope covers the resource. Assignments to the subject itself are
  * collected first, so a rule both the subject and a group contribute is attributed to the subject.
  * Deny precedence does not depend on this order: every applicable deny is evaluated before any
- * allow, whichever principal contributed it.
+ * allow, whichever principal contributed it. A role is kept once per check, for the first
+ * assignment that applies: walking its closure again could only repeat the same rules.
  */
-function collectApplicableRules(
-	compiled: CompiledPolicy,
+function collectApplicableRoles(
 	input: Readonly<BindInput>,
 	resource: TrustedResource,
-): ApplicableRule[] {
-	const applicable: ApplicableRule[] = [];
-	const seenRules = new Set<string>();
+): ApplicableRole[] {
+	const applicable: ApplicableRole[] = [];
 	const principals = input.principals ?? [];
+	// Most checks apply one role, so the set exists only once a second distinct role applies.
+	let firstRole: string | undefined;
+	let expandedRoles: Set<string> | undefined;
 	const collect = (assignment: RoleAssignment, via: ResourceRef | undefined) => {
 		const applies =
 			sameRef(assignment.scope.resource, resource.ref) ||
 			(assignment.scope.appliesTo === "descendants" &&
 				resource.ancestors.some((ancestor) => sameRef(ancestor, assignment.scope.resource)));
 		if (!applies) return;
-		for (const rule of compiled.roles.get(assignment.role) ?? []) {
-			if (seenRules.has(rule.id)) continue;
-			seenRules.add(rule.id);
-			applicable.push({ rule, via });
+		// Mark a role only here: an assignment that does not apply must not suppress a later one.
+		const { role } = assignment;
+		if (firstRole === undefined) firstRole = role;
+		else {
+			if (role === firstRole || expandedRoles?.has(role)) return;
+			expandedRoles ??= new Set<string>([firstRole]);
+			expandedRoles.add(role);
 		}
+		applicable.push({ role, via });
 	};
 	for (const assignment of input.assignments) {
 		if (sameRef(assignment.subject, input.subject)) collect(assignment, undefined);
@@ -449,6 +501,24 @@ function collectApplicableRules(
 		for (const assignment of input.assignments) {
 			const via = principals.find((principal) => sameRef(assignment.subject, principal));
 			if (via) collect(assignment, via);
+		}
+	}
+	return applicable;
+}
+
+/** Every rule of every applicable role, each kept at its first sight, for a traced evaluation. */
+function collectApplicableRules(
+	compiled: CompiledPolicy,
+	input: Readonly<BindInput>,
+	resource: TrustedResource,
+): ApplicableRule[] {
+	const applicable: ApplicableRule[] = [];
+	const seenRules = new Set<string>();
+	for (const { role, via } of collectApplicableRoles(input, resource)) {
+		for (const rule of compiled.roles.get(role) ?? []) {
+			if (seenRules.has(rule.id)) continue;
+			seenRules.add(rule.id);
+			applicable.push({ rule, via });
 		}
 	}
 	return applicable;
@@ -557,6 +627,15 @@ interface RuleTarget {
 	readonly requiredType: string;
 	readonly requiredAction: string;
 	readonly field: unknown;
+	/** `field` split into segments, filled by the first field-restricted rule that needs it. */
+	fieldSegments: readonly string[] | undefined;
+}
+
+function permissionMatches(rule: CompiledRule, target: RuleTarget): boolean {
+	return (
+		rule.resourceType === target.requiredType &&
+		(rule.action === "*" || rule.action === target.requiredAction)
+	);
 }
 
 /**
@@ -568,19 +647,16 @@ function ruleMismatch(
 	rule: CompiledRule,
 	target: RuleTarget,
 ): "PERMISSION_MISMATCH" | "FIELD_MISMATCH" | undefined {
-	if (
-		rule.resourceType !== target.requiredType ||
-		(rule.action !== "*" && rule.action !== target.requiredAction)
-	)
-		return "PERMISSION_MISMATCH";
-	const fieldMatches =
-		rule.fields === undefined ||
-		(typeof target.field === "string"
-			? rule.fields.some((pattern) =>
-					matchesField(pattern, target.field as string, rule.effect === "deny"),
-				)
-			: rule.effect === "deny");
-	return fieldMatches ? undefined : "FIELD_MISMATCH";
+	if (!permissionMatches(rule, target)) return "PERMISSION_MISMATCH";
+	const patterns = rule.fieldPatterns;
+	if (patterns === undefined) return undefined;
+	const overlap = rule.effect === "deny";
+	if (typeof target.field !== "string") return overlap ? undefined : "FIELD_MISMATCH";
+	target.fieldSegments ??= target.field.split(".");
+	const { fieldSegments } = target;
+	return patterns.some((pattern) => matchesField(pattern, fieldSegments, overlap))
+		? undefined
+		: "FIELD_MISMATCH";
 }
 
 /** A known true condition matches either effect; an unknown one matches only a deny. */
@@ -588,18 +664,44 @@ function conditionMatches(effect: CompiledRule["effect"], result: ConditionResul
 	return result === true || (effect === "deny" && result === "unknown");
 }
 
-/** The decision path for `check` and `enforce`: no trace, no capture. */
+/**
+ * Evaluates the conditions of one check. The fact reader and the evaluation cache exist only once a
+ * first condition is evaluated, and every later condition of the same check shares them, so each
+ * subject and resource fact root is built at most once.
+ */
+class ConditionEvaluator {
+	readonly #input: Readonly<BindInput>;
+	readonly #resource: TrustedResource;
+	#facts: FactReader | undefined;
+	#cache: ConditionEvaluationCache | undefined;
+
+	constructor(input: Readonly<BindInput>, resource: TrustedResource) {
+		this.#input = input;
+		this.#resource = resource;
+	}
+
+	evaluate(where: PolicyCondition): ConditionResult {
+		this.#facts ??= createFactReader(this.#input, this.#resource);
+		this.#cache ??= createConditionEvaluationCache();
+		return evaluateCondition(where, this.#facts, this.#cache);
+	}
+
+	/** `evaluate`, also retaining the condition's tree while `budget` allows. */
+	capture(where: PolicyCondition, budget: { remaining: number }): CapturedCondition {
+		this.#facts ??= createFactReader(this.#input, this.#resource);
+		this.#cache ??= createConditionEvaluationCache();
+		return captureCondition(where, this.#facts, this.#cache, budget);
+	}
+}
+
+/** The match without a trace or capture. */
 function ruleMatches(
 	rule: CompiledRule,
 	target: RuleTarget,
-	conditionCache: ConditionEvaluationCache,
-	facts: FactReader,
+	conditions: ConditionEvaluator,
 ): boolean {
 	if (ruleMismatch(rule, target) !== undefined) return false;
-	return (
-		rule.where === undefined ||
-		conditionMatches(rule.effect, evaluateCondition(rule.where, facts, conditionCache))
-	);
+	return rule.where === undefined || conditionMatches(rule.effect, conditions.evaluate(rule.where));
 }
 
 const ABSENT_CONDITION: RuleConditionTrace = Object.freeze({ status: "absent" });
@@ -627,8 +729,7 @@ function ruleDetails(
 function explainRule(
 	rule: CompiledRule,
 	target: RuleTarget,
-	conditionCache: ConditionEvaluationCache,
-	facts: FactReader,
+	conditions: ConditionEvaluator,
 	budget: { remaining: number },
 ): { readonly matched: boolean; readonly details: DecisionTraceDetails } {
 	const mismatch = ruleMismatch(rule, target);
@@ -646,10 +747,10 @@ function explainRule(
 	const where = rule.where;
 	if (where === undefined)
 		return { matched: true, details: ruleDetails(rule, "MATCHED", ABSENT_CONDITION) };
-	let captured = captureCondition(where, facts, conditionCache, budget);
+	let captured = conditions.capture(where, budget);
 	const matched = conditionMatches(rule.effect, captured.result);
 	if (matched && captured.truncated)
-		captured = captureCondition(where, facts, conditionCache, { remaining: MAX.conditionNodes });
+		captured = conditions.capture(where, { remaining: MAX.conditionNodes });
 	const reasonCode =
 		captured.result === true
 			? "MATCHED"
@@ -729,26 +830,21 @@ class TraceCollector {
 	}
 
 	/** Record one evaluated rule, or note it as omitted once the trace is full. */
-	record(
-		candidate: ApplicableRule,
-		target: RuleTarget,
-		conditionCache: ConditionEvaluationCache,
-		facts: FactReader,
-	): boolean {
+	record(candidate: ApplicableRule, target: RuleTarget, conditions: ConditionEvaluator): boolean {
 		const { rule } = candidate;
 		if (this.trace.length >= MAX.trace) {
 			this.traceTruncated = true;
-			return ruleMatches(rule, target, conditionCache, facts);
+			return ruleMatches(rule, target, conditions);
 		}
 		let matched: boolean;
 		let details: DecisionTraceDetails | undefined;
 		if (this.verdict() === "conditions") {
-			({ matched, details } = explainRule(rule, target, conditionCache, facts, this.budget));
+			({ matched, details } = explainRule(rule, target, conditions, this.budget));
 			const condition = details.condition;
 			if (condition.status === "evaluated" && condition.truncated)
 				this.conditionTraceTruncated = true;
 		} else {
-			matched = ruleMatches(rule, target, conditionCache, facts);
+			matched = ruleMatches(rule, target, conditions);
 		}
 		this.trace.push(
 			Object.freeze({
@@ -789,16 +885,124 @@ function findMatchingRule(
 	applicable: readonly ApplicableRule[],
 	effect: "allow" | "deny",
 	target: RuleTarget,
-	conditionCache: ConditionEvaluationCache,
-	facts: FactReader,
-	collector: TraceCollector | undefined,
+	conditions: ConditionEvaluator,
+	collector: TraceCollector,
 ): ApplicableRule | undefined {
 	for (const candidate of applicable) {
 		if (candidate.rule.effect !== effect) continue;
-		const matched = collector
-			? collector.record(candidate, target, conditionCache, facts)
-			: ruleMatches(candidate.rule, target, conditionCache, facts);
-		if (matched) return candidate;
+		if (collector.record(candidate, target, conditions)) return candidate;
+	}
+	return undefined;
+}
+
+/** The deciding rule of a traced evaluation: the first matching deny, or else allow. */
+function findTracedRule(
+	compiled: CompiledPolicy,
+	input: Readonly<BindInput>,
+	resource: TrustedResource,
+	target: RuleTarget,
+	conditions: ConditionEvaluator,
+	collector: TraceCollector,
+): ApplicableRule | undefined {
+	const applicable = collectApplicableRules(compiled, input, resource);
+	return (
+		findMatchingRule(applicable, "deny", target, conditions, collector) ??
+		findMatchingRule(applicable, "allow", target, conditions, collector)
+	);
+}
+
+const NO_POSITIONS: readonly number[] = [];
+
+/** Evaluates candidate rules without a trace, each at most once per check. */
+class RuleSearch {
+	readonly #target: RuleTarget;
+	readonly #conditions: ConditionEvaluator;
+	/** Two roles can offer one inherited rule. A single role cannot, so it needs no set. */
+	readonly #seenRules: Set<string> | undefined;
+
+	constructor(target: RuleTarget, conditions: ConditionEvaluator, roleCount: number) {
+		this.#target = target;
+		this.#conditions = conditions;
+		this.#seenRules = roleCount > 1 ? new Set<string>() : undefined;
+	}
+
+	matches(rule: CompiledRule): boolean {
+		if (this.#seenRules) {
+			if (this.#seenRules.has(rule.id)) return false;
+			this.#seenRules.add(rule.id);
+		}
+		return ruleMatches(rule, this.#target, this.#conditions);
+	}
+
+	/** The first matching rule among the indexed ones for the target's permission, in closure order. */
+	firstIndexed(rules: readonly CompiledRule[], positions: RulePositions): CompiledRule | undefined {
+		const byAction = positions.get(this.#target.requiredType);
+		if (byAction === undefined) return undefined;
+		const exact = byAction.get(this.#target.requiredAction) ?? NO_POSITIONS;
+		const wildcard = byAction.get("*") ?? NO_POSITIONS;
+		let nextExact = 0;
+		let nextWildcard = 0;
+		while (nextExact < exact.length || nextWildcard < wildcard.length) {
+			// Both lists ascend and share no position, because a rule has one action. An exhausted list
+			// is never read, since a read past its end would answer from `Array.prototype`.
+			const exactPosition = nextExact < exact.length ? (exact[nextExact] as number) : Infinity;
+			const wildcardPosition =
+				nextWildcard < wildcard.length ? (wildcard[nextWildcard] as number) : Infinity;
+			const takeExact = exactPosition < wildcardPosition;
+			if (takeExact) nextExact++;
+			else nextWildcard++;
+			const rule = rules[takeExact ? exactPosition : wildcardPosition] as CompiledRule;
+			if (this.matches(rule)) return rule;
+		}
+		return undefined;
+	}
+}
+
+/** The allow rules of one role that wait until no applicable role has a matching deny. */
+interface WaitingAllows {
+	readonly via: ResourceRef | undefined;
+	/** The whole closure when `positions` is present, otherwise only its candidate allows. */
+	readonly rules: readonly CompiledRule[];
+	readonly positions: RulePositions | undefined;
+}
+
+/**
+ * The deciding rule for `check` and `enforce`: the rule `findTracedRule` finds, evaluating the
+ * same candidates in the same order. An indexed closure is read only at the positions of the
+ * requested permission. Any other closure is walked once, evaluating its denies on the way.
+ */
+function findDecidingRule(
+	compiled: CompiledPolicy,
+	input: Readonly<BindInput>,
+	resource: TrustedResource,
+	target: RuleTarget,
+	conditions: ConditionEvaluator,
+): ApplicableRule | undefined {
+	const applicable = collectApplicableRoles(input, resource);
+	const search = new RuleSearch(target, conditions, applicable.length);
+	const waiting: WaitingAllows[] = [];
+	for (const { role, via } of applicable) {
+		const closure = compiled.roles.get(role) ?? [];
+		const index = closureIndex(closure);
+		if (index) {
+			const rule = search.firstIndexed(closure, index.deny);
+			if (rule) return { rule, via };
+			waiting.push({ via, rules: closure, positions: index.allow });
+			continue;
+		}
+		const allows: CompiledRule[] = [];
+		for (const rule of closure) {
+			if (!permissionMatches(rule, target)) continue;
+			if (rule.effect === "allow") allows.push(rule);
+			else if (search.matches(rule)) return { rule, via };
+		}
+		waiting.push({ via, rules: allows, positions: undefined });
+	}
+	for (const { via, rules, positions } of waiting) {
+		const rule = positions
+			? search.firstIndexed(rules, positions)
+			: rules.find((candidate) => search.matches(candidate));
+		if (rule) return { rule, via };
 	}
 	return undefined;
 }
@@ -868,51 +1072,42 @@ function decideByRules(
 	input: Readonly<BindInput>,
 	target: RequestTarget,
 	request: PreparedRequest,
-	conditionCache: ConditionEvaluationCache,
 	collector: TraceCollector | undefined,
 ): AuthorizationDecision {
 	const { requiredType, requiredAction, resource } = target;
-	const ruleTarget: RuleTarget = { requiredType, requiredAction, field: request.field };
-	const applicable = collectApplicableRules(compiled, input, resource);
-	// One reader per check, so each subject and resource fact root is built at most once.
-	const facts = createFactReader(input, resource);
-	const denied = findMatchingRule(applicable, "deny", ruleTarget, conditionCache, facts, collector);
-	if (denied)
+	const ruleTarget: RuleTarget = {
+		requiredType,
+		requiredAction,
+		field: request.field,
+		fieldSegments: undefined,
+	};
+	const conditions = new ConditionEvaluator(input, resource);
+	const found = collector
+		? findTracedRule(compiled, input, resource, ruleTarget, conditions, collector)
+		: findDecidingRule(compiled, input, resource, ruleTarget, conditions);
+	if (!found)
 		return decision(
 			false,
-			"EXPLICIT_DENY",
-			"A deny rule matched.",
+			"NOT_GRANTED",
+			"No allow rule matched.",
 			request.permissionName,
 			compiled.policy,
-			{
-				effect: "deny",
-				role: denied.rule.role,
-				permission: denied.rule.permission,
-				...attribution(denied.via),
-			},
 		);
-	const allowed = findMatchingRule(
-		applicable,
-		"allow",
-		ruleTarget,
-		conditionCache,
-		facts,
-		collector,
+	const { rule, via } = found;
+	const allowed = rule.effect === "allow";
+	return decision(
+		allowed,
+		allowed ? "ALLOWED" : "EXPLICIT_DENY",
+		allowed ? "An allow rule matched." : "A deny rule matched.",
+		request.permissionName,
+		compiled.policy,
+		{
+			effect: rule.effect,
+			role: rule.role,
+			permission: rule.permission,
+			...attribution(via),
+		},
 	);
-	return allowed
-		? decision(true, "ALLOWED", "An allow rule matched.", request.permissionName, compiled.policy, {
-				effect: "allow",
-				role: allowed.rule.role,
-				permission: allowed.rule.permission,
-				...attribution(allowed.via),
-			})
-		: decision(
-				false,
-				"NOT_GRANTED",
-				"No allow rule matched.",
-				request.permissionName,
-				compiled.policy,
-			);
 }
 
 /**
@@ -927,17 +1122,18 @@ export interface CapturedPointRequest {
 }
 
 /**
- * The one decision path behind `check`, `enforce`, `explain`, and `evaluateOneShotPoint`: the
- * binding, then the request, permission, and resource, then the assignments, then the rules.
- * `collector` only observes. `beforeRules`, when supplied, runs right before the rules and
- * returning `false` stops evaluation with `undefined`.
+ * The path `check`, `enforce`, `explain`, and `evaluateOneShotPoint` share: the binding, then the
+ * request, permission, and resource, then the assignments, then the rules. Only the search for the
+ * deciding rule differs: with a `collector`, which only `explain` passes, `findTracedRule` walks
+ * every rule and records those it evaluates; without one, `findDecidingRule` finds the same rule and
+ * records nothing. `beforeRules`, when supplied, runs right before the rules and returning `false`
+ * stops evaluation with `undefined`.
  */
 function evaluatePreparedRequest(
 	compiled: CompiledPolicy,
 	state: BoundState,
 	binding: SettledBinding | undefined,
 	request: PreparedRequest,
-	conditionCache: ConditionEvaluationCache,
 	collector: TraceCollector | undefined,
 ): AuthorizationDecision;
 function evaluatePreparedRequest(
@@ -945,7 +1141,6 @@ function evaluatePreparedRequest(
 	state: BoundState,
 	binding: SettledBinding | undefined,
 	request: PreparedRequest,
-	conditionCache: ConditionEvaluationCache,
 	collector: undefined,
 	beforeRules: (candidate: CapturedPointRequest) => boolean,
 ): AuthorizationDecision | undefined;
@@ -954,7 +1149,6 @@ function evaluatePreparedRequest(
 	state: BoundState,
 	binding: SettledBinding | undefined,
 	request: PreparedRequest,
-	conditionCache: ConditionEvaluationCache,
 	collector: TraceCollector | undefined,
 	beforeRules?: (candidate: CapturedPointRequest) => boolean,
 ): AuthorizationDecision | undefined {
@@ -987,7 +1181,7 @@ function evaluatePreparedRequest(
 		})
 	)
 		return undefined;
-	return decideByRules(compiled, binding.input, target, request, conditionCache, collector);
+	return decideByRules(compiled, binding.input, target, request, collector);
 }
 
 function reportEvaluationFault(
@@ -1073,7 +1267,13 @@ function resolveScopeTarget(
 		};
 	return {
 		ok: true,
-		target: { requiredType, requiredAction, field: request.field, scopeType },
+		target: {
+			requiredType,
+			requiredAction,
+			field: request.field,
+			fieldSegments: undefined,
+			scopeType,
+		},
 	};
 }
 
@@ -1113,17 +1313,15 @@ function judgeRoles(
 	input: Readonly<BindInput>,
 	target: ScopeTarget,
 ): (role: string) => RoleScopeVerdict {
-	const facts = createFactReader(input, {
+	const conditions = new ConditionEvaluator(input, {
 		ref: { type: target.requiredType, id: "__prefilter__" },
 		ancestors: [],
 		attributes: {},
 	});
-	const cache = createConditionEvaluationCache();
 	const verdicts = new Map<string, RoleScopeVerdict>();
 	const decided = (where: PolicyCondition | undefined, effect: CompiledRule["effect"]) =>
 		where === undefined ||
-		(!usesDynamicResourceFact(where) &&
-			conditionMatches(effect, evaluateCondition(where, facts, cache)));
+		(!usesDynamicResourceFact(where) && conditionMatches(effect, conditions.evaluate(where)));
 	return (role) => {
 		const known = verdicts.get(role);
 		if (known) return known;
@@ -1354,14 +1552,7 @@ function createBoundAuthorizer(
 		const prepared = prepareRequest(request, requestKeys);
 		let result: AuthorizationDecision;
 		try {
-			result = evaluatePreparedRequest(
-				compiled,
-				state,
-				binding,
-				prepared,
-				createConditionEvaluationCache(),
-				collector,
-			);
+			result = evaluatePreparedRequest(compiled, state, binding, prepared, collector);
 		} catch (error) {
 			collector?.discard();
 			// Report before building the decision, and never let a reporter change the outcome or
@@ -1498,15 +1689,7 @@ export function evaluateOneShotPoint(
 	const binding = settledInput(compiled, state);
 	const prepared = prepareRequest(captured, ONE_SHOT_KEYS);
 	try {
-		return evaluatePreparedRequest(
-			compiled,
-			state,
-			binding,
-			prepared,
-			createConditionEvaluationCache(),
-			undefined,
-			beforeRules,
-		);
+		return evaluatePreparedRequest(compiled, state, binding, prepared, undefined, beforeRules);
 	} catch {
 		return malformedDecision(compiled, prepared.permissionName);
 	}
