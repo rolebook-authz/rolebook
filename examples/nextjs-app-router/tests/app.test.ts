@@ -31,17 +31,22 @@ async function serve(t: TestContext, settings: Record<string, string>): Promise<
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 	const lines = createInterface(server.stdout);
-	// A failed spawn also emits close. Never wait for an exit event that cannot arrive.
-	const closed = new Promise<void>((resolve) => server.once("close", () => resolve()));
+	// Drain output until the server exits. Descendants can keep inherited pipes open after exit.
+	const exited = new Promise<void>((resolve) => server.once("exit", () => resolve()));
 	t.after(async () => {
-		lines.close();
-		if (server.pid === undefined || server.exitCode !== null || server.signalCode !== null) return;
-		server.kill("SIGTERM");
-		const force = setTimeout(() => server.kill("SIGKILL"), 5_000);
+		let force: ReturnType<typeof setTimeout> | undefined;
 		try {
-			await closed;
+			// A failed spawn reports an error without ever emitting exit.
+			if (server.pid === undefined || server.exitCode !== null || server.signalCode !== null)
+				return;
+			server.kill("SIGTERM");
+			force = setTimeout(() => server.kill("SIGKILL"), 5_000);
+			await exited;
 		} finally {
 			clearTimeout(force);
+			lines.close();
+			server.stdout.destroy();
+			server.stderr.destroy();
 		}
 	});
 
@@ -55,7 +60,7 @@ async function serve(t: TestContext, settings: Record<string, string>): Promise<
 		30_000,
 	);
 	server.on("error", reject);
-	void closed.then(() => reject(new Error(`The server stopped: ${output}`)));
+	void exited.then(() => reject(new Error(`The server stopped: ${output}`)));
 	let origin: string | undefined;
 	let ready = false;
 	lines.on("line", (line) => {
@@ -73,9 +78,10 @@ async function serve(t: TestContext, settings: Record<string, string>): Promise<
 
 async function read(origin: string, path: string, headers: Record<string, string> = {}) {
 	const response = await fetch(`${origin}/api/documents/${path}`, { headers });
+	const body = await response.json();
 	assert.equal(response.headers.get("cache-control"), "private, no-store", path);
 	assert.equal(response.headers.get("access-control-allow-origin"), null);
-	return { status: response.status, body: await response.json() };
+	return { status: response.status, body };
 }
 
 const DEMO = { ROLEBOOK_LOCAL_DEMO: "1" };

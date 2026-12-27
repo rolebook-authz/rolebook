@@ -6,8 +6,8 @@ export default function Home() {
 		<main>
 			<h1>What can Maya read?</h1>
 			<p>
-				Maya works at Studio and is a viewer of one document, Atlas. The server checks her access
-				each time you press a button.
+				Maya starts with viewer access to Atlas at Studio. The server checks her access each time
+				you press a button.
 			</p>
 			<DocumentReader />
 		</main>

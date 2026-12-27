@@ -69,8 +69,11 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-	await example?.close();
-	rmSync(directory, { recursive: true, force: true });
+	try {
+		await example?.close();
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
 });
 
 test("as shipped, a viewer opens the document", async () => {
