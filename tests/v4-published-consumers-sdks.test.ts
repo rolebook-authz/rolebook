@@ -1167,7 +1167,8 @@ describe("an SDK check run", () => {
 			"rust install",
 		]);
 		expect(readdirSync(scratch)).toEqual([]);
-		expect(urls.some((url) => url.startsWith("https://registry.npmjs.org"))).toBe(false);
+		const origins = new Set(urls.map((url) => new URL(url).origin));
+		expect(origins).toEqual(new Set([new URL(API).origin, STORAGE]));
 		const text = JSON.stringify([calls, stages, report]);
 		for (const secret of ["secret-token", "proxy.example.com", SIGNATURE])
 			expect(text).not.toContain(secret);
