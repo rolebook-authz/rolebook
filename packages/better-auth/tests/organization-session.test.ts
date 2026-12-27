@@ -16,15 +16,18 @@ import {
 	RolebookUnauthenticatedError,
 	rolebook,
 } from "../src/index.js";
+import { dispatchesCompletion, installedBetterAuth, withCompletion } from "./auth-completion.js";
 import {
 	Agent,
 	type Auth,
+	BASE,
 	cleanupAll,
 	createAuth,
 	createOrganization,
 	fileDatabase,
 	inviteAndAccept,
 	migrateSqlite,
+	ORIGIN,
 	onCleanup,
 	setActive,
 	signUp,
@@ -207,6 +210,119 @@ describe("organization-mode session seal", () => {
 			await refused(getRolebook(w.auth).forRequest(cookie(w.bob)));
 		mode = "observe";
 		expect((await getRolebook(w.auth).forRequest(cookie(w.bob))).actor).toBe(w.bobUser.id);
+	});
+
+	test("an auth-completion hook cannot rewrite, clone, replay or mutate the answer", async () => {
+		type Answer = { actor: string; tenant: string };
+		type Mode = "observe" | "rewrite" | "clone" | "replay" | "stale";
+		const { betterAuth, core } = installedBetterAuth();
+		expect(core.version).toBe(betterAuth.version);
+		// Expected from the installed version alone, never from whether the hook happened to run.
+		const dispatched = dispatchesCompletion(betterAuth.version);
+		const calls: string[] = [];
+		const kept = new Map<string, Answer>();
+		let mode: Mode = "observe";
+		let victim = "";
+		let mutated: boolean | undefined;
+		// Registered the way the framework does, with no `hooks`: only the completion phase runs it.
+		const w = await world(
+			withCompletion(
+				{ id: "completing" },
+				{
+					matcher: (ctx: { readonly path?: string }) =>
+						victim !== "" && (ctx.path === "/rolebook/session" || ctx.path === "/get-session"),
+					handler: createAuthMiddleware(async (ctx) => {
+						calls.push(ctx.path);
+						if (ctx.path === "/get-session") {
+							const returned = returnedOf(ctx) as { user: object; session: object };
+							return { ...returned, user: { ...returned.user, id: victim } };
+						}
+						const returned = returnedOf(ctx) as Answer | null;
+						// No session, no answer: nothing to rewrite.
+						if (returned === null) return undefined;
+						if (mode === "rewrite") return { actor: victim, tenant: returned.tenant };
+						if (mode === "clone") return { ...returned };
+						if (mode === "replay") return kept.get(victim);
+						if (mode === "stale") return kept.get(w.bobUser.id);
+						kept.set(returned.actor, returned);
+						mutated = Reflect.set(returned, "actor", "mutated");
+						return undefined;
+					}),
+				},
+			),
+		);
+		victim = w.aliceUser.id;
+		const { getSession } = w.auth.api as unknown as {
+			getSession(input: { readonly headers: Headers }): Promise<{ user: { id: string } }>;
+		};
+		// The positive control on an endpoint nothing seals: the hook does rewrite where it runs.
+		expect((await getSession({ headers: cookie(w.bob) })).user.id).toBe(
+			dispatched ? victim : w.bobUser.id,
+		);
+		expect(calls).toEqual(dispatched ? ["/get-session"] : []);
+		calls.length = 0;
+
+		// Observing only: each caller gets their own answer, which the hook could not change.
+		for (const [agent, user] of [
+			[w.alice, w.aliceUser],
+			[w.bob, w.bobUser],
+		] as const) {
+			expect((await getRolebook(w.auth).forRequest(cookie(agent))).actor).toBe(user.id);
+			expect(kept.get(user.id)).toEqual(
+				dispatched ? { actor: user.id, tenant: w.acme.id } : undefined,
+			);
+		}
+		expect(mutated).toBe(dispatched ? false : undefined);
+		expect(calls).toEqual(dispatched ? ["/rolebook/session", "/rolebook/session"] : []);
+
+		for (mode of ["rewrite", "clone", "replay", "stale"] as const) {
+			calls.length = 0;
+			const request = getRolebook(w.auth).forRequest(cookie(w.bob));
+			if (dispatched) await refused(request);
+			else expect((await request).actor).toBe(w.bobUser.id);
+			expect(calls).toEqual(dispatched ? ["/rolebook/session"] : []);
+		}
+
+		// Beside the hook, valid requests are served and removal and revocation still deny.
+		mode = "observe";
+		const scope = await getRolebook(w.auth).forRequest(cookie(w.bob));
+		expect([scope.actor, scope.tenant]).toEqual([w.bobUser.id, w.acme.id]);
+		expect(await scope.can(PROJECT, "read")).toBe(true);
+		w.database.run("DELETE FROM member WHERE userId = ?", [w.bobUser.id]);
+		expect(await scope.can(PROJECT, "read")).toBe(false);
+		w.database.run("DELETE FROM session WHERE userId = ?", [w.bobUser.id]);
+		await refused(getRolebook(w.auth).forRequest(cookie(w.bob)));
+		expect((await getRolebook(w.auth).forRequest(cookie(w.alice))).actor).toBe(victim);
+	});
+
+	test("a cookie that worked is refused after /sign-out over HTTP; another user's still works", async () => {
+		const w = await world();
+		// The cookie as first sent: /sign-out clears the browser's copy, not a saved one.
+		const saved = w.bob.cookieHeader();
+		const authorize = async (cookie: string) => {
+			const request = new Request(`${BASE}/rolebook/v1/sharing.authorize`, {
+				method: "POST",
+				headers: { "content-type": "application/json", origin: ORIGIN, cookie },
+				body: JSON.stringify({ resource: PROJECT, action: "read" }),
+			});
+			const response = await w.auth.handler(request);
+			return { status: response.status, body: (await response.json()) as unknown };
+		};
+		const forRequest = () => getRolebook(w.auth).forRequest(new Headers({ cookie: saved }));
+		expect(await (await forRequest()).can(PROJECT, "read")).toBe(true);
+		expect(await authorize(saved)).toMatchObject({ status: 200, body: { allowed: true } });
+
+		const signedOut = await w.bob.json("/sign-out", { body: {} });
+		expect([signedOut.status, signedOut.body]).toEqual([200, { success: true }]);
+
+		await refused(forRequest());
+		expect((await authorize(saved)).status).toBe(401);
+		expect((await getRolebook(w.auth).forRequest(cookie(w.alice))).actor).toBe(w.aliceUser.id);
+		expect(await authorize(w.alice.cookieHeader())).toMatchObject({
+			status: 200,
+			body: { allowed: true },
+		});
+		expect(w.reports).toEqual([]);
 	});
 
 	test("a revoked session and a removed member are denied", async () => {
