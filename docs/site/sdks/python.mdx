@@ -9,10 +9,10 @@ at runtime. It needs Python 3.9 or later. It is a client: authorization stays on
 
 ## Install
 
-Once an SDK version is released, download its wheel and checksums from the matching
-[SDK release on GitHub](https://github.com/rolebook-authz/rolebook/releases?q=sdk%2F) into a virtual
-environment, verify the checksum, and install it. GitHub's `Latest` badge tracks the npm package
-releases, so choose the `sdk/v` release instead:
+Choose a version from the [SDK releases](/docs/sdks#choose-a-release) first. Until one is listed there,
+no wheel is available. Then download the assets of that `sdk/v` release, verify their checksums and
+install the wheel into a virtual environment. `0.1.0` is an example; replace it in the tag and in the
+file name:
 
 ```sh
 python3 -m venv .venv
@@ -22,6 +22,9 @@ cd rolebook-sdk-download
 # Linux: sha256sum -c SHA256SUMS; macOS: shasum -a 256 -c SHA256SUMS
 python -m pip install ./rolebook-0.1.0-py3-none-any.whl
 ```
+
+Install the file you downloaded, not the name `rolebook` from a package index. The SDK is released only
+on GitHub.
 
 Keep the SDK version aligned with your Rolebook server version, and upgrade them together.
 

@@ -9,9 +9,15 @@ server, in `@rolebook/core`.
 
 ## Install
 
+Choose a version from the [SDK releases](/docs/sdks#choose-a-release) first. Until one is listed there,
+the module has no released version to install. Then ask for that exact version. `v0.1.0` is an example:
+
 ```sh
-go get github.com/rolebook-authz/rolebook/sdks/go@latest
+go get github.com/rolebook-authz/rolebook/sdks/go@v0.1.0
 ```
+
+The version is the one in the release's `sdks/go/v` tag, without the `sdks/go/` prefix. Avoid
+`@latest`: when no version is released, Go falls back to the newest commit.
 
 Keep the SDK version aligned with your Rolebook server version, and upgrade them together.
 

@@ -1,6 +1,7 @@
 /**
  * Every reason a run can stop, with its exit code. 1 is a deterministic failure or invalid usage.
- * 2 means the run proved nothing: a missing prerequisite or a transient fault.
+ * 2 means the run proved nothing: a missing prerequisite or a transient fault. 3 means that the
+ * requested SDK version does not exist.
  */
 export const REASONS = {
 	INVALID_USAGE: 1,
@@ -31,6 +32,21 @@ export const REASONS = {
 	QUICKSTART_FAILED: 1,
 	DECISION_FAILED: 1,
 	ROOT_IMPORT_FAILED: 1,
+	CONTRACT_INVALID: 1,
+	SDK_RELEASE_INCOMPLETE: 1,
+	SDK_RELEASE_INVALID: 1,
+	SDK_TAG_MISMATCH: 1,
+	SDK_ASSET_MISMATCH: 1,
+	ASSET_REDIRECT_REFUSED: 1,
+	TOOL_SETTINGS_MISMATCH: 1,
+	GO_MODULE_MISMATCH: 1,
+	GO_ORIGIN_MISMATCH: 1,
+	GO_CHECKSUM_MISMATCH: 1,
+	RUST_LOCK_INVALID: 1,
+	RUST_SOURCE_MISMATCH: 1,
+	RUST_CHECKSUM_MISMATCH: 1,
+	SDK_INSTALL_FAILED: 1,
+	SDK_CONTRACT_FAILED: 1,
 	HOST_UNSUPPORTED: 2,
 	SOURCE_UNREADABLE: 2,
 	DISK_LOW: 2,
@@ -38,6 +54,11 @@ export const REASONS = {
 	IMAGE_UNAVAILABLE: 2,
 	REGISTRY_UNAVAILABLE: 2,
 	TRUST_ROOT_UNAVAILABLE: 2,
+	GITHUB_UNAVAILABLE: 2,
+	GO_MODULE_UNAVAILABLE: 2,
+	GO_ORIGIN_MISSING: 2,
+	GO_CHECKSUM_UNPROVEN: 2,
+	RUST_FETCH_FAILED: 2,
 	INSTALL_INCOMPLETE: 2,
 	STAGE_TIMEOUT: 2,
 	STAGE_CRASHED: 2,
@@ -46,6 +67,7 @@ export const REASONS = {
 	INTERRUPTED: 2,
 	CLEANUP_FAILED: 2,
 	INTERNAL_ERROR: 2,
+	SDK_UNPUBLISHED: 3,
 } as const;
 
 export type Reason = keyof typeof REASONS;
@@ -55,7 +77,7 @@ export function isReason(value: unknown): value is Reason {
 	return typeof value === "string" && Object.hasOwn(REASONS, value);
 }
 
-/** The most serious result wins. 3 is reserved for a requested SDK version that is unpublished. */
+/** The most serious result wins, so an unpublished SDK version never hides another failure. */
 export function aggregate(codes: readonly ExitCode[]): ExitCode {
 	return ([1, 2, 3] as const).find((code) => codes.includes(code)) ?? 0;
 }

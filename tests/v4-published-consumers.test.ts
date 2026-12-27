@@ -60,6 +60,12 @@ import {
 import { aggregate, REASONS, type Reason } from "../scripts/release/published/reasons";
 import { type Network, readLatest, readNpmTarball } from "../scripts/release/published/registry";
 import { type Host, verifyPublished } from "../scripts/release/published/run";
+import {
+	githubRecords,
+	respondFrom,
+	runSdkStage,
+	VERSION,
+} from "./published-consumers/fake-sdk-release";
 
 const root = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -101,15 +107,14 @@ const record = (name: string, version: string) => ({
 });
 
 describe("published check inputs", () => {
-	test("accepts only the npm selection", () => {
-		expect(parseArguments(["--only", "npm"])).toBe("npm");
-		expect(parseArguments(["--", "--only", "npm"])).toBe("npm");
+	test("takes the npm selection without an SDK version", () => {
+		expect(parseArguments(["--only", "npm"])).toEqual({ ecosystem: "npm" });
+		expect(parseArguments(["--", "--only", "npm"])).toEqual({ ecosystem: "npm" });
 		for (const argv of [
 			[],
 			["--only"],
-			["--only", "sdks"],
-			["--only", "all"],
 			["npm"],
+			["--only", "npm", "--only", "npm"],
 			["--only", "npm", "--sdk-version", "0.1.0"],
 		])
 			expect(() => parseArguments(argv)).toThrow("INVALID_USAGE");
@@ -932,9 +937,11 @@ describe("a published check run", () => {
 		options: {
 			status?: string;
 			host?: Partial<Host>;
-			docker?: (args: readonly string[]) => ChildResult | Error | undefined;
+			docker?: (
+				args: readonly string[],
+			) => ChildResult | Error | undefined | Promise<ChildResult | undefined>;
 			stage?: (consumer: string, script: Script) => ChildResult | undefined;
-			respond?: (url: string) => Response | undefined;
+			respond?: (url: string) => Response | undefined | Promise<Response | undefined>;
 			proofs?: unknown;
 			signed?: (signed: Target[]) => unknown;
 			/** Changes the locations that a stage of the second consumer reports. */
@@ -1051,7 +1058,7 @@ describe("a published check run", () => {
 			calls.push({ command, args, env });
 			if (command === "git") return done(args[0] === "rev-parse" ? commit : (options.status ?? ""));
 			if (command === "tar") return done();
-			const answer = options.docker?.(args);
+			const answer = await options.docker?.(args);
 			if (answer instanceof Error) throw answer;
 			if (signal?.aborted) throw signal.reason;
 			if (answer) return answer;
@@ -1079,7 +1086,7 @@ describe("a published check run", () => {
 			freeBytes: () => 100 * 1024 ** 3,
 			execute,
 			fetch: async (url) => {
-				const response = options.respond?.(url);
+				const response = await options.respond?.(url);
 				if (response) return response;
 				if (url.endsWith(".tgz")) return new Response("npm");
 				const name = decodeURIComponent(url.split("/")[3] ?? "");
@@ -1112,8 +1119,9 @@ describe("a published check run", () => {
 		const report = await run();
 		expect(report.failures).toEqual([]);
 		expect(report).toMatchObject({ exitCode: 0, sourceCommit: commit, npm: "11.17.0" });
-		expect(report.packages.map(({ name, version }) => ({ name, version }))).toEqual(inventory);
+		expect(report.packages?.map(({ name, version }) => ({ name, version }))).toEqual(inventory);
 		expect(report.phases.every(({ result }) => result === "passed")).toBe(true);
+		expect(report).not.toContainAnyKeys(["results", "sdk", "diskUsedBytes"]);
 		expect(docker("run")).toHaveLength(6);
 		for (const { args } of docker("run")) expect(args).toContain("--user=1234:1234");
 		expect(docker("rm")[0]?.args).toEqual(["rm", "--force", "--volumes", id]);
@@ -1216,7 +1224,10 @@ describe("a published check run", () => {
 			},
 		);
 		expect(result.status).toBe(1);
-		expect(result.stderr).toBe("Usage: bun run verify:published -- --only npm\n");
+		expect(result.stderr).toBe(
+			"Usage: bun run verify:published -- --only npm\n" +
+				"       bun run verify:published -- --only <sdks|all> --sdk-version <0.x.y>\n",
+		);
 		expect(JSON.parse(result.stdout).failures).toEqual([
 			{ consumer: "run", reason: "INVALID_USAGE" },
 		]);
@@ -1245,6 +1256,61 @@ describe("a published check run", () => {
 			expect(await run()).toMatchObject({ exitCode: 2, failures: [{ reason }] });
 			expect(called("run")).toHaveLength(0);
 			if (reason === "IMAGE_UNAVAILABLE") expect(called("pull")).toHaveLength(2);
+		}
+	});
+
+	test("finishes the image pull before cleanup when the npm tool is refused", async () => {
+		for (const late of ["pull", "tool"]) {
+			let pulls = 0;
+			let atCleanup: number | undefined;
+			const { run, docker } = rehearsal({
+				respond: async (url) => {
+					if (!url.endsWith(".tgz")) return undefined;
+					if (late === "tool") await Bun.sleep(5);
+					return new Response("other bytes");
+				},
+				docker: async ([name]) => {
+					if (name === "ps") atCleanup ??= pulls;
+					if (name !== "image" && name !== "pull") return undefined;
+					if (late === "pull") await Bun.sleep(5);
+					if (name === "pull") pulls++;
+					return done("", { status: 1 });
+				},
+			});
+			// The wrong bytes are a definite failure. An unavailable image is not.
+			expect(await run()).toMatchObject({
+				exitCode: 1,
+				failures: [{ reason: "TOOL_INTEGRITY_MISMATCH" }],
+			});
+			expect(atCleanup).toBe(2);
+			expect(docker("run")).toHaveLength(0);
+		}
+	});
+
+	test("a registry 404 wins over an exhausted rate limit in either order", async () => {
+		for (const late of [404, 429]) {
+			let attempts = 0;
+			let atCleanup: number | undefined;
+			const { run, docker } = rehearsal({
+				respond: async (url) => {
+					const name = decodeURIComponent(new URL(url).pathname.split("/")[1] ?? "");
+					if (name !== "@rolebook/core" && name !== "@rolebook/sharing") return undefined;
+					const status = name === "@rolebook/core" ? 404 : 429;
+					if (status === late) await Bun.sleep(5);
+					attempts++;
+					return new Response(null, { status });
+				},
+				docker: ([name]) => {
+					if (name === "ps") atCleanup ??= attempts;
+					return undefined;
+				},
+			});
+			expect(await run()).toMatchObject({
+				exitCode: 1,
+				failures: [{ reason: "REGISTRY_NOT_FOUND", subject: "@rolebook/core" }],
+			});
+			expect(atCleanup).toBe(4);
+			expect(docker("run")).toHaveLength(0);
 		}
 	});
 
@@ -1364,6 +1430,41 @@ describe("a published check run", () => {
 		);
 	});
 
+	for (const [limit, reason] of [
+		["timedOut", "STAGE_TIMEOUT"],
+		["truncated", "STAGE_CRASHED"],
+	] as const) {
+		test(`removes the failed container before its sibling finishes (${reason})`, async () => {
+			let name = "";
+			let removed: readonly string[] | undefined;
+			const { run, docker } = rehearsal({
+				docker: async (args) => {
+					if (args[0] === "rm" && args[3] !== id && limit === "timedOut")
+						throw new Error("The daemon did not answer");
+					if (args[0] !== "run") return undefined;
+					const container = args.find((arg) => arg.startsWith("--name="))?.slice(7);
+					if (container?.endsWith("-core-acquire")) {
+						name = container;
+						return done("", { status: null, [limit]: true });
+					}
+					if (container?.endsWith("-roots-acquire")) {
+						// Let the failed stage settle before returning the sibling's result.
+						await new Promise<void>((resolve) => setImmediate(resolve));
+						removed = docker("rm")[0]?.args;
+					}
+					return undefined;
+				},
+			});
+			const report = await run();
+			expect(name).toMatch(/^rolebook-verify-[0-9a-f]{12}-core-acquire$/);
+			expect(removed).toEqual(["rm", "--force", "--volumes", name]);
+			expect(report.failures).toEqual([{ consumer: "core", reason }]);
+			expect(docker("ps").length).toBeGreaterThan(0);
+			if (limit === "timedOut")
+				expect(docker("rm")[1]?.args).toEqual(["rm", "--force", "--volumes", id]);
+		});
+	}
+
 	test("reports a deterministic failure over an inconclusive one", async () => {
 		const { run } = rehearsal({
 			stage: (consumer, script) => {
@@ -1379,33 +1480,94 @@ describe("a published check run", () => {
 		]);
 	});
 
-	test("cleans up after an interruption and after the deadline", async () => {
-		const interrupted = rehearsal({
-			docker: ([name]) => {
-				if (name === "run") interrupted.interrupt();
+	test("checks npm and the SDK in one run, and passes only when both did", async () => {
+		const all = ["--only", "all", "--sdk-version", VERSION];
+		const sdk = (records: Record<string, unknown>) => ({
+			docker: (args: readonly string[]) => runSdkStage(args),
+			respond: (url: string) => respondFrom(records, url),
+		});
+		const both = rehearsal(sdk(githubRecords()));
+		const passed = await both.run(all);
+		expect(passed.failures).toEqual([]);
+		expect(passed).toMatchObject({ exitCode: 0, results: { npm: 0, sdks: 0 } });
+		expect(passed.packages).toHaveLength(inventory.length);
+		// Six stages for npm. For the SDK, one for the assets, two for Python and three each for the rest.
+		expect(both.docker("run")).toHaveLength(6 + 9);
+
+		const { "": repository } = githubRecords();
+		const unpublished = await rehearsal(sdk({ "": repository })).run(all);
+		expect(unpublished).toMatchObject({
+			exitCode: 3,
+			results: { npm: 0, sdks: 3 },
+			failures: [{ consumer: "sdks", reason: "SDK_UNPUBLISHED" }],
+		});
+
+		const down = () => new Response(null, { status: 503 });
+		for (const [registry, npmExit, exitCode] of [
+			[() => new Response(null, { status: 404 }), 1, 1],
+			[down, 2, 2],
+		] as const) {
+			const report = await rehearsal({
+				...sdk({}),
+				respond: (url) =>
+					url.startsWith("https://registry.npmjs.org/")
+						? registry()
+						: respondFrom({ "": repository }, url),
+			}).run(all);
+			// A failure of npm neither hides the SDK result nor stops it.
+			expect(report).toMatchObject({ exitCode, results: { npm: npmExit, sdks: 3 } });
+		}
+	});
+
+	for (const mode of ["npm", "all"]) {
+		test(`cleans up after interruption and deadline without starting more work (--only ${mode})`, async () => {
+			const interrupted = rehearsal({
+				docker: ([name]) => {
+					if (name === "run") interrupted.interrupt();
+					return undefined;
+				},
+			});
+			const late = rehearsal({
+				host: {
+					timeoutMs: 100,
+					fetch: (_, { signal }) =>
+						new Promise((_resolve, reject) =>
+							signal?.addEventListener("abort", () => reject(signal.reason)),
+						),
+				},
+			});
+			for (const [{ run, docker, scratch }, reason] of [
+				[interrupted, "INTERRUPTED"],
+				[late, "DEADLINE_EXCEEDED"],
+			] as const) {
+				const report = await run(
+					mode === "all" ? ["--only", "all", "--sdk-version", VERSION] : undefined,
+				);
+				if (mode === "all") {
+					expect(report.results).toEqual({ npm: 2 });
+					expect(report.diskUsedBytes).toBe(0);
+					expect(report.phases.some(({ phase }) => phase.startsWith("sdks:"))).toBe(false);
+				}
+				expect(report.exitCode).toBe(2);
+				expect(report.failures.every((failure) => failure.reason === reason)).toBe(true);
+				expect(docker("rm").length).toBeLessThanOrEqual(1);
+				expect(readdirSync(scratch)).toEqual([]);
+			}
+			expect(interrupted.docker("rm")).toHaveLength(1);
+		});
+	}
+
+	test("cannot pass if interrupted between npm and the SDKs", async () => {
+		const check = rehearsal({
+			stage: (consumer, script) => {
+				if (consumer === "roots" && script === "execute") check.interrupt();
 				return undefined;
 			},
 		});
-		const late = rehearsal({
-			host: {
-				timeoutMs: 20,
-				fetch: (_, { signal }) =>
-					new Promise((_resolve, reject) =>
-						signal?.addEventListener("abort", () => reject(signal.reason)),
-					),
-			},
-		});
-		for (const [{ run, docker, scratch }, reason] of [
-			[interrupted, "INTERRUPTED"],
-			[late, "DEADLINE_EXCEEDED"],
-		] as const) {
-			const report = await run();
-			expect(report.exitCode).toBe(2);
-			expect(report.failures.every((failure) => failure.reason === reason)).toBe(true);
-			expect(docker("rm").length).toBeLessThanOrEqual(1);
-			expect(readdirSync(scratch)).toEqual([]);
-		}
-		expect(interrupted.docker("rm")).toHaveLength(1);
+		const report = await check.run(["--only", "all", "--sdk-version", VERSION]);
+		expect(report.results).toEqual({ npm: 0 });
+		expect(report.exitCode).toBe(2);
+		expect(report.failures).toEqual([{ consumer: "run", reason: "INTERRUPTED" }]);
 	});
 
 	test("does not pass when a container of the run cannot be removed", async () => {

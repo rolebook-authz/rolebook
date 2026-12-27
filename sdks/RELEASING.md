@@ -60,7 +60,25 @@ The automatic `GITHUB_TOKEN` provides publication access; no repository secrets 
 Organization rules must permit that token to create release tags and releases. No package is
 uploaded to PyPI or crates.io, and the workflow does not change repository visibility.
 
+## Check the published release
+
+After the release is visible, run this from an unmodified checkout on a disposable Linux machine with
+Docker, with the version you released:
+
+```sh
+bun run verify:published -- --only sdks --sdk-version 0.1.0
+```
+
+It downloads the five assets without credentials, runs `release.py verify` on them, installs each
+client the way the sections below describe and runs three contract checks. Exit code 1 means that a
+check failed, 2 that the run was inconclusive and 3 that the version is not published. Only 0 is a
+pass. See [Check an SDK release](../docs/MAINTAINING.md#check-an-sdk-release).
+
 ## Install Python
+
+`0.1.0` is an example in the sections below. Use a version from the
+[SDK releases](https://github.com/rolebook-authz/rolebook/releases?q=sdk%2F). If the list is empty, no
+SDK version is published yet.
 
 After a release exists, download the wheel and checksums into a new directory, verify the checksum,
 and install the wheel:

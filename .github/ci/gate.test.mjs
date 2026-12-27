@@ -77,6 +77,21 @@ const FIXTURES = {
 		succeed: [...ALWAYS, "changeset-check", "verify-core", "experiment-184", "authoring-operators"],
 		docs: { lint: "skipped", verify: "skipped" },
 	},
+	"SDK stage program only": {
+		event: "pull_request",
+		paths: ["scripts/release/published/container/stage.py"],
+		succeed: [
+			...ALWAYS,
+			"changeset-check",
+			"verify-core",
+			"experiment-184",
+			"authoring-operators",
+			"sdk-python",
+			"sdk-go",
+			"sdk-rust",
+		],
+		docs: { lint: "skipped", verify: "skipped" },
+	},
 	"experiments only": {
 		event: "pull_request",
 		paths: ["experiments/rolebook-184/reproduce.ts"],

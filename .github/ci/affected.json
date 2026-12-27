@@ -135,6 +135,11 @@
 		"tsconfig.tests.json",
 		"typecheck"
 	],
+	"coreConsumers": {
+		"scripts/release/published/container/stage.py": ["sdks/python", "sdks/go", "sdks/rust"],
+		"scripts/release/published/contract.ts": ["sdks/python", "sdks/go", "sdks/rust"],
+		"scripts/release/published/sdk-checks.ts": ["sdks/python", "sdks/go", "sdks/rust"]
+	},
 	"coreOnlyExclude": [
 		"examples/http",
 		"tests/hono4-cell/preload.ts",
@@ -474,6 +479,9 @@
 		"examples/http/go": ["sdks/go"],
 		"examples/http/rust": ["sdks/rust"],
 		"sdks/tests": ["sdks/python", "sdks/go", "sdks/rust"],
+		"scripts/release/published/consumer/python": ["sdks/python"],
+		"scripts/release/published/consumer/go": ["sdks/go"],
+		"scripts/release/published/consumer/rust": ["sdks/rust"],
 		"sdks/conformance": ["sdks/python", "sdks/go", "sdks/rust", "packages/decision-service"]
 	},
 	"groups": {

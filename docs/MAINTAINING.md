@@ -192,14 +192,17 @@ paths with `.github/ci/affected.json`:
 | `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside `examples/sharing-hono-sqlite`, `examples/tanstack-start`, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
 | `governance` in `affected.json`: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/secret_scanning.yml` | no code checks |
 | `docs/**` and `README.md` | the docs checks, which include the tests in `tests/` that read these pages. `docs/site/cli.mdx` also selects `packages/cli`, and `docs/site/recipes/independent-groups.mdx` also selects `packages/sharing-postgres`, because tests in those packages read them |
+| `scripts/release/published/consumer/{python,go,rust}/**` | that native SDK, whose job runs the consumer program. The Python job also tests the installed contract verifier |
+| `scripts/release/published/{container/stage.py,contract.ts,sdk-checks.ts}` | the root core checks and related jobs above, plus all three SDK jobs to exercise the shared verification code and run Ruff in the Python job |
 | `.changeset/*.md` | no code checks. `Check changesets` runs on every pull request and merge group and validates planned releases against `package.json` peers, `skills/manifest.json`, `packages/cli` init recipes, and `query-postgres` Core peer requirements |
 
 The root core checks are the `core` output: in `Verify core and packages` they lint the changed
 paths, type-check and build Core, type-check the examples and tests, and run
 `bun run test:coverage` and `bun run test:hono4`. The `g6` output runs the sharded workspace jobs. A pull request that changes
-both a core-only path and a workspace gets both sets of checks. Add a path to `coreOnly` only when
-the core checks catch every break in it (no workspace, SDK or docs check may be the only one that
-reads it), and to `governance` only when no test reads it.
+both a core-only path and a workspace gets both sets of checks. Use `coreOnly` for paths covered by
+the root checks. If an individual file also needs a native check, name that exact file and its SDK
+in `coreConsumers`. An `inputs` entry instead replaces the core checks. Use `governance` only when
+no test reads a path.
 
 `tests/rolebook-baseline/` is core-only too. Pull requests lint it and type-check its TypeScript,
 but `test:coverage` runs only `tests/v4-*.test.ts`; the baseline suites and `matrix.test.ts` run in
@@ -412,6 +415,100 @@ The `@sigstore/*` development dependencies match the versions inside that npm re
 use the same verifier. Update them together. The tests that run npm's own `pacote` against a local
 server and its Arborist on a sample lock need that exact npm on `PATH` and are skipped otherwise.
 A container gets only the scripts named in `CONTAINER_SCRIPTS`; add a new one there.
+
+#### Check an SDK release
+
+```bash
+bun run verify:published -- --only sdks --sdk-version 0.1.0
+bun run verify:published -- --only all --sdk-version 0.1.0
+```
+
+`--only sdks` installs one SDK release from GitHub into a clean Python, Go and Rust consumer. `--only
+all` also runs the npm check. Replace `0.1.0` with the released version: there is no default, and
+the command never looks up the newest one. It uses the same kind of disposable Linux machine and
+needs no credentials. It stops with `DISK_LOW` below 6 GB of free space for `sdks` and 9 GB for
+`all`. Those limits, and the overall limit of 20 minutes, are estimates. Nobody has measured a first
+run on a new machine yet, so record `diskUsedBytes` and the phase durations from the first report.
+
+1. **Read the release.** The driver reads GitHub's public API without credentials and refuses
+   redirects. `sdk/v<version>` must be a published, stable release with exactly its five assets, and
+   it and the three `sdks/<language>/v<version>` tags must point at one commit. It downloads each
+   asset by ID, only from GitHub's two storage hosts, and checks its size and digest.
+2. **Verify the assets, without a network.** `sdks/release/release.py verify` from the checkout runs
+   on a directory with only the five assets.
+3. **Acquire, with a network.** Go reads the module directly from the repository (`GOPROXY=direct`)
+   and checks it with `sum.golang.org`. No exception to either is possible. Go's own record must
+   name the repository, the `sdks/go` directory, the tag and the release commit. Cargo reads the
+   crate from its Git tag and the other crates from crates.io, and the lock must have the release
+   commit and a checksum for each of the others. No client code runs. Python has nothing to acquire.
+4. **Install, without a network.** pip installs the verified wheel into a new environment. Go and
+   Cargo build a small program from the downloads, with the checked sums and lock.
+5. **Execute, without a network.** The contract bundled in the installed wheel must accept a right
+   answer and refuse a contradictory one. Then each program sends three checks from
+   `sdks/conformance/decision-service-v1.json` to a stub in its own container: an allow, a denial and
+   an answer that contradicts itself. The stub preserves the raw request target and rejects duplicate
+   JSON member names after decoding escapes. Requests rejected by the HTTP server still count.
+   After the client exits, the stub drains queued connections and waits for active handlers.
+   A handler error, including a socket timeout, or a drain longer than three seconds makes the
+   result inconclusive unless a recorded request violates the contract, the client exits with a
+   nonzero status or its output exceeds the limit. A missing reply can change what a healthy
+   client prints, so the verifier checks the output only when the stub finishes cleanly. The client
+   must send exactly those requests, return the right typed result, let only the allow through its
+   enforcement call and report the last one as a protocol error.
+
+The report adds the release commit, the asset digests, the Go sums, the Rust dependencies and
+`results`, with the exit code of each part that ran. One client's failure does not stop the others.
+If an interrupt or the overall deadline stops `--only all` during npm verification, the SDK check
+never starts and `results.sdks` is absent.
+
+The exit codes above apply, with one more:
+
+| Exit code | Meaning |
+| --- | --- |
+| 3 | GitHub has no release and none of the four tags for this version (`SDK_UNPUBLISHED`). This is not a pass. |
+
+The most serious code wins, in the order 1, 2, 3, 0. A tag without a visible release, which a failed
+publish can leave behind, is `SDK_RELEASE_INCOMPLETE` with exit code 1. An answer that GitHub limits
+or refuses is `GITHUB_UNAVAILABLE` with exit code 2, never proof that a release is absent. The driver
+waits for all four tags and all five downloads, so such an answer never hides a definite failure.
+`GO_ORIGIN_MISSING` and `GO_CHECKSUM_UNPROVEN` mean that Go did not record where the module came from
+or what the checksum database said. Those runs are inconclusive, and the command has no fallback.
+
+The check shows that the three clients of a release install and honor these three answers. It does
+not cover the Sharing clients, other runtimes or platforms, the source distribution, or the archived
+`.crate`, beyond their digests. SDK releases have no signed provenance, so the digests prove only
+that the files are the ones that GitHub serves for the release.
+
+The images in `scripts/release/published/sdks.ts` are pinned by digest and match the versions in
+`sdk-release.yml`. Tokio matches `sdks/rust/Cargo.lock`. Tests compare both, so update them together.
+Pull requests that change an SDK also run its consumer program against the checkout with
+`bun sdks/tests/published-consumer.ts <python|go|rust>`.
+
+#### Rehearse the SDK check
+
+Before a release exists, you can run the same containers on artifacts from your checkout. This is
+**not** a check of a published release. The report says `"kind": "local-rehearsal"` and
+`"publishedRelease": false`, and `verify:published` has no option that uses local files.
+
+Use the same kind of disposable Linux machine, with Python 3.13, Rust 1.96 and an unmodified
+checkout. Build the assets the way `sdk-release.yml` does:
+
+```bash
+version=0.1.0
+python3 -m venv /tmp/sdk-build
+/tmp/sdk-build/bin/pip install -r sdks/python/requirements-dev.txt
+/tmp/sdk-build/bin/python -m build --no-isolation sdks/python
+cargo package --locked --manifest-path sdks/rust/Cargo.toml
+/tmp/sdk-build/bin/python sdks/release/release.py prepare \
+  --version "$version" --commit "$(git rev-parse HEAD)" --output /tmp/sdk-assets
+bun tests/published-consumers/rehearse-sdks.ts /tmp/sdk-assets
+```
+
+`version` must equal the one in `pyproject.toml` and `Cargo.toml`. The rehearsal commits the
+checkout's Go module and the packaged crate to a temporary Git repository with the release tags, and
+sends Go and Cargo there instead of GitHub. The public checksum database cannot know that module, so
+the rehearsal turns it off. It therefore tests neither GitHub, the release record, the downloads nor
+the checksum database.
 
 ### Decision algebra proof
 

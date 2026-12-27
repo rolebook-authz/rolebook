@@ -617,6 +617,18 @@ test("SDK and example edits select only their language, while wire changes selec
 		assert.equal(scope.sdk_go, true, path);
 		assert.equal(scope.sdk_rust, true, path);
 	}
+	// Only the SDK jobs build and run the consumer programs of the published check.
+	for (const [file, language] of [
+		["python/main.py", "python"],
+		["python/installed.py", "python"],
+		["go/main.go", "go"],
+		["rust/main.rs", "rust"],
+	]) {
+		const path = `scripts/release/published/consumer/${file}`;
+		const scope = select([path], policy, manifests);
+		for (const sdk of ["python", "go", "rust"])
+			assert.equal(scope[`sdk_${sdk}`], sdk === language, path);
+	}
 	assert.equal(select(null, policy, manifests).sdk_python, true);
 	assert.equal(select(null, policy, manifests).sdk_go, true);
 	assert.equal(select(null, policy, manifests).sdk_rust, true);
@@ -1168,6 +1180,23 @@ test("release tooling, its tests, docs and changesets run only the core and docs
 	);
 	assert.deepEqual(scope.selected, ["scripts/docs"]);
 	assert.equal(scope.docs, true);
+});
+
+test("shared SDK checks keep core coverage and run all SDK consumers", () => {
+	for (const file of ["container/stage.py", "contract.ts", "sdk-checks.ts"]) {
+		const path = `scripts/release/published/${file}`;
+		assert.ok(existsSync(new URL(`../../${path}`, import.meta.url)), path);
+		const { scope, jobs, steps } = planned([path]);
+		assert.equal(scope.core, true);
+		assert.equal(scope.experiment_184, true);
+		assert.equal(jobs["verify-core"], true);
+		assert.ok(steps.has("Run core tests and enforce coverage thresholds"));
+		assert.equal(jobs["sdk-python"], true);
+		assert.equal(jobs["sdk-go"], true);
+		assert.equal(jobs["sdk-rust"], true);
+		assert.deepEqual(scope.selected, ["sdks/go", "sdks/python", "sdks/rust"]);
+	}
+	assertCoreOnly(["scripts/release/published/container/process.ts"], ["scripts/release"]);
 });
 
 test("each core-only path runs the core checks and lints itself", () => {

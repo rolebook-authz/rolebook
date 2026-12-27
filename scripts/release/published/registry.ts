@@ -3,6 +3,7 @@ import { isTransientFetchError } from "../io";
 import { REGISTRY } from "./container/npm";
 import { CheckError } from "./container/task";
 import type { RegistryRecord } from "./plan";
+import type { Reason } from "./reasons";
 
 export const NPM = {
 	version: "11.17.0",
@@ -17,15 +18,43 @@ export type Network = {
 	signal: AbortSignal;
 };
 
-async function readBody(response: Response, limit: number): Promise<Buffer> {
+export async function readBody(
+	response: Response,
+	limit: number,
+	oversized: Reason,
+): Promise<Buffer> {
 	const chunks: Uint8Array[] = [];
 	let bytes = 0;
 	for await (const chunk of response.body ?? []) {
 		bytes += chunk.length;
-		if (bytes > limit) throw new CheckError("REGISTRY_REFUSED");
+		if (bytes > limit) throw new CheckError(oversized);
 		chunks.push(chunk);
 	}
 	return Buffer.concat(chunks);
+}
+
+/** Repeats an idempotent read after a transient fault only. Any other fault stops it at once. */
+export async function readWithRetries<T>(
+	network: Network,
+	reasons: { refused: Reason; unavailable: Reason },
+	read: () => Promise<{ value: T } | { transient: boolean }>,
+): Promise<T> {
+	for (let attempt = 0; ; attempt++) {
+		let transient: boolean;
+		try {
+			const result = await read();
+			if ("value" in result) return result.value;
+			transient = result.transient;
+		} catch (error) {
+			if (network.signal.aborted) throw network.signal.reason;
+			if (error instanceof CheckError) throw error;
+			transient = isTransientFetchError(error);
+		}
+		if (!transient) throw new CheckError(reasons.refused);
+		const wait = RETRY_DELAYS[attempt];
+		if (wait === undefined) throw new CheckError(reasons.unavailable);
+		await network.delay(wait);
+	}
 }
 
 /** Reads one registry path without following redirects, and retries only transient faults. */
@@ -34,28 +63,19 @@ export async function readRegistry(
 	limits: { bytes: number; timeoutMs: number },
 	network: Network,
 ): Promise<Buffer> {
-	for (let attempt = 0; ; attempt++) {
-		let transient: boolean;
-		try {
-			const response = await network.fetch(`${REGISTRY}${path}`, {
-				redirect: "manual",
-				credentials: "omit",
-				signal: AbortSignal.any([network.signal, AbortSignal.timeout(limits.timeoutMs)]),
-			});
-			if (response.status === 200) return await readBody(response, limits.bytes);
-			await response.body?.cancel();
-			if (response.status === 404) throw new CheckError("REGISTRY_NOT_FOUND");
-			transient = response.status === 429 || response.status >= 500;
-		} catch (error) {
-			if (network.signal.aborted) throw network.signal.reason;
-			if (error instanceof CheckError) throw error;
-			transient = isTransientFetchError(error);
-		}
-		if (!transient) throw new CheckError("REGISTRY_REFUSED");
-		const wait = RETRY_DELAYS[attempt];
-		if (wait === undefined) throw new CheckError("REGISTRY_UNAVAILABLE");
-		await network.delay(wait);
-	}
+	const reasons = { refused: "REGISTRY_REFUSED", unavailable: "REGISTRY_UNAVAILABLE" } as const;
+	return readWithRetries(network, reasons, async () => {
+		const response = await network.fetch(`${REGISTRY}${path}`, {
+			redirect: "manual",
+			credentials: "omit",
+			signal: AbortSignal.any([network.signal, AbortSignal.timeout(limits.timeoutMs)]),
+		});
+		if (response.status === 200)
+			return { value: await readBody(response, limits.bytes, "REGISTRY_REFUSED") };
+		await response.body?.cancel();
+		if (response.status === 404) throw new CheckError("REGISTRY_NOT_FOUND");
+		return { transient: response.status === 429 || response.status >= 500 };
+	});
 }
 
 export async function readLatest(name: string, network: Network): Promise<RegistryRecord> {

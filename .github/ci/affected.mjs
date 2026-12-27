@@ -43,7 +43,7 @@ export function select(paths, policy, manifests) {
 		const component = Object.keys(policy.components)
 			.sort((a, b) => b.length - a.length)
 			.find((prefix) => prefix !== "." && path.startsWith(`${prefix}/`));
-		// Root files no package ships or imports: the root core checks cover them completely.
+		// Root files covered by core. Explicit inputs and components have their own routing.
 		const exactCore = coreOnlySet.has(path) ? path : undefined;
 		const prefixCore =
 			!coreOnlyExclude.some((prefix) => isUnder(path, prefix)) &&
@@ -51,6 +51,8 @@ export function select(paths, policy, manifests) {
 		const core = explicit.length === 0 && !component && (exactCore || prefixCore);
 		if (core) {
 			corePaths.add(core);
+			// Exact files can also need a native check without losing the root tests.
+			for (const target of policy.coreConsumers?.[path] ?? []) selected.add(target);
 			continue;
 		}
 		// Native dependency manifests belong to their own toolchain, not JavaScript dependency checks.
