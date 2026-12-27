@@ -24,19 +24,21 @@ share items with each other.
 
 ## Before you start
 
-You need Git, a POSIX shell such as the one on macOS or Linux, and [Bun](https://bun.sh) 1.4.3, the version that
-the repository pins. The starters that run on Node.js download the pinned Node.js 24 the first time and check its
-checksum.
+Use Git, a POSIX shell and [Bun](https://bun.sh) 1.4.3. The Node.js starters use `curl` and `tar` with xz
+support to download and unpack the pinned Node.js 24 release on first use. They check its checksum before
+unpacking it. The TanStack Start example uses `openssl` to generate a local secret.
 
 ```sh
 git clone https://github.com/rolebook-authz/rolebook.git
 cd rolebook
 bun ci
-bun run build            # enough for the Next.js starter
-bun run build:packages   # also needed for the other three
+bun run build:packages
 ```
 
-Run each block below from the repository root.
+The workspace build refreshes the copy of Core that the starters import. For Next.js alone, you can
+replace `bun run build:packages` with `bun run workspaces -- build --package @rolebook/example-nextjs-app-router`.
+
+Start each example from the repository root.
 
 ## Next.js
 
@@ -141,8 +143,9 @@ Every starter has tests for the requests in these tables. Run them from its fold
 bun run test
 ```
 
-Each web starter also tests its first change. Some of the original tests describe the original rules, so they
-fail after you make the change. The README of each starter says which.
+Run the full suite before editing. The Next.js and Hono suites include checks for the original access
+rules. Their READMEs explain which checks need the original rules and how to try the new ones.
+The TanStack Start exercise works with either version of the seed.
 
 ## Take it into your app
 

@@ -113,7 +113,7 @@ may `update` a document can.
 | Oscar, not in Acme | 403 | 403 |
 | Not signed in | 401 | 401 |
 
-`bun test tests/first-change.test.ts` runs both versions on a temporary database. The demo and the smoke test
+`bun test --timeout 60000 tests/first-change.test.ts` runs both versions on a temporary database. The demo and the smoke test
 expect a viewer to open the document, so they fail until you undo the change or update them. The session,
 organization and CSRF checks run before this one and stay as they are.
 

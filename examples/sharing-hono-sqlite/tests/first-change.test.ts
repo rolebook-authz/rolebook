@@ -24,13 +24,13 @@ let seeded: SeedResult;
 const people = {} as Record<SeedUser, Agent>;
 
 /** Restarts the app on the same database, as you do after editing the constant. */
-async function restart(openDocumentAction?: DocumentAction): Promise<void> {
+async function restart(openDocumentAction: DocumentAction): Promise<void> {
 	await example.close();
 	example = await openExample({
 		databaseFile,
 		origin: ORIGIN,
 		keys,
-		...(openDocumentAction && { openDocumentAction }),
+		openDocumentAction,
 	});
 }
 
@@ -59,7 +59,7 @@ const open = async (person: SeedUser): Promise<number> =>
 		.status;
 
 beforeAll(async () => {
-	example = await openExample({ databaseFile, origin: ORIGIN, keys });
+	example = await openExample({ databaseFile, origin: ORIGIN, keys, openDocumentAction: "read" });
 	await migrate(example);
 	seeded = await seed(example);
 	for (const person of ["alice", "bob", "oscar"] as const) {

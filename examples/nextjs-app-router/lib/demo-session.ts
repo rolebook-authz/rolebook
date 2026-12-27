@@ -26,8 +26,7 @@ export function viewerOf(documentId: string): RoleAssignment<Role> {
 
 /**
  * The person, the tenant and the roles come from this file and the server's environment, never from
- * the request. Without `ROLEBOOK_LOCAL_DEMO=1`, which only `bun run dev` and `bun run start` set,
- * there is no session, so a copy that is deployed by mistake answers 404 for every document.
+ * the request. Without the explicit opt-in, there is no session and every document returns 404.
  */
 export function currentSession(
 	env: Readonly<Record<string, string | undefined>> = process.env,
@@ -37,6 +36,6 @@ export function currentSession(
 		tenantId: "studio",
 		subject: maya,
 		// Any value takes the role away, so a typo cannot leave it in place.
-		assignments: env.ROLEBOOK_DEMO_REVOKED ? [] : [viewerOf("atlas")],
+		assignments: env.ROLEBOOK_DEMO_REVOKED !== undefined ? [] : [viewerOf("atlas")],
 	};
 }

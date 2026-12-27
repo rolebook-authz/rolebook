@@ -4,7 +4,6 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -31,24 +30,45 @@ async function serve(t: TestContext, settings: Record<string, string>): Promise<
 		},
 		stdio: ["ignore", "pipe", "pipe"],
 	});
-	const exited = once(server, "exit");
+	const lines = createInterface(server.stdout);
+	// A failed spawn also emits close. Never wait for an exit event that cannot arrive.
+	const closed = new Promise<void>((resolve) => server.once("close", () => resolve()));
 	t.after(async () => {
+		lines.close();
+		if (server.pid === undefined || server.exitCode !== null || server.signalCode !== null) return;
 		server.kill("SIGTERM");
-		await exited;
+		const force = setTimeout(() => server.kill("SIGKILL"), 5_000);
+		try {
+			await closed;
+		} finally {
+			clearTimeout(force);
+		}
 	});
+
 	let output = "";
 	server.stderr.on("data", (chunk: Buffer) => {
 		output += chunk.toString();
 	});
-	return new Promise((resolve, reject) => {
-		let origin: string | undefined;
-		createInterface(server.stdout).on("line", (line) => {
-			output += `${line}\n`;
-			origin ??= /http:\/\/127\.0\.0\.1:\d+/.exec(line)?.[0];
-			if (origin !== undefined && line.includes("Ready")) resolve(origin);
-		});
-		void exited.then(() => reject(new Error(`The server stopped: ${output}`)));
+	const { promise, resolve, reject } = Promise.withResolvers<string>();
+	const timeout = setTimeout(
+		() => reject(new Error(`Next.js startup timed out: ${output}`)),
+		30_000,
+	);
+	server.on("error", reject);
+	void closed.then(() => reject(new Error(`The server stopped: ${output}`)));
+	let origin: string | undefined;
+	let ready = false;
+	lines.on("line", (line) => {
+		output += `${line}\n`;
+		origin ??= /http:\/\/127\.0\.0\.1:[1-9]\d*/.exec(line)?.[0];
+		ready ||= line.includes("Ready");
+		if (origin && ready) resolve(origin);
 	});
+	try {
+		return await promise;
+	} finally {
+		clearTimeout(timeout);
+	}
 }
 
 async function read(origin: string, path: string, headers: Record<string, string> = {}) {
@@ -79,6 +99,7 @@ it("answers for the fixed person, whatever the request claims", async (t) => {
 		assert.deepEqual((await read(origin, `${id}?${claims}&id=atlas`, forged)).body, NOT_FOUND, id);
 
 	const write = await fetch(`${origin}/api/documents/atlas`, { method: "POST", body: "{}" });
+	await write.arrayBuffer();
 	assert.equal(write.status, 405);
 	const page = await (await fetch(origin)).text();
 	assert.match(page, /What can Maya read\?/);

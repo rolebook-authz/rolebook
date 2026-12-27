@@ -18,7 +18,7 @@ describe("the demo session", () => {
 	});
 
 	it("loses its role for any value of the revoke switch", () => {
-		for (const value of ["1", "0", "true"]) {
+		for (const value of ["", "1", "0", "true"]) {
 			const session = currentSession({ ROLEBOOK_LOCAL_DEMO: "1", ROLEBOOK_DEMO_REVOKED: value });
 			assert.deepEqual(session?.assignments, []);
 			assert.equal(readDocument(session, "atlas"), undefined);

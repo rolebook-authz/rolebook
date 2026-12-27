@@ -96,9 +96,9 @@ Give Acme a second document. It starts private to its owner, and you share it on
 | Bob, after Alice shares `budget` | Allowed | Now he is a viewer of it |
 | Oscar | Refused | Globex has no such document |
 
-Remove Bob on the budget page, and his next read is refused. `tests/server/first-change.test.ts` adds the same
-document to a temporary database and checks these answers over HTTP. To go back, undo the edit and repeat
-step 2.
+Remove Bob on the budget page, and his next read is refused. Run `bun run test` to check the exercise
+over HTTP. In a temporary database, `tests/server/first-change.test.ts` uses the budget from your seed or
+creates it if you have not made the edit yet. To go back, undo the edit and repeat step 2.
 
 ## Routes
 

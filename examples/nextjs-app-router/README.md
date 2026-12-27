@@ -10,15 +10,15 @@ sign-in: everyone who can reach the server is one fictional person, Maya. The pa
 
 It needs no account, key or database. Bun installs the packages and starts the scripts. Next.js runs on the
 Node.js 24 version that this repository pins. The first command that needs it downloads it from nodejs.org
-and checks its checksum.
+and checks its checksum. Have `curl` and `tar` with xz support available.
 
 ## Run it
 
-From the repository root, once:
+Run these commands from the repository root to build Core and refresh the copy the starter imports.
 
 ```sh
 bun ci
-bun run build   # the starter imports the built @rolebook/core
+bun run workspaces -- build --package @rolebook/example-nextjs-app-router
 ```
 
 Then, in `examples/nextjs-app-router`:
@@ -54,7 +54,9 @@ curl -i http://127.0.0.1:3000/api/documents/atlas
 The three refusals are identical, so the answer does not reveal which documents exist. The other
 organization also has a document called `atlas`. Maya never gets that one.
 
-Now take the role away. The same build answers differently:
+To take the role away, stop the server. After `bun run build:app`, start the same build with the
+revocation switch set. Any value, including an empty string, removes the role. Unset the variable
+and restart to restore access.
 
 ```sh
 ROLEBOOK_DEMO_REVOKED=1 bun run start   # atlas is 404 too
@@ -65,8 +67,8 @@ ROLEBOOK_DEMO_REVOKED=1 bun run start   # atlas is 404 too
 Share the budget with Maya. In `lib/demo-session.ts`, give her a second role assignment:
 
 ```diff
--		assignments: env.ROLEBOOK_DEMO_REVOKED ? [] : [viewerOf("atlas")],
-+		assignments: env.ROLEBOOK_DEMO_REVOKED ? [] : [viewerOf("atlas"), viewerOf("budget")],
+-		assignments: env.ROLEBOOK_DEMO_REVOKED !== undefined ? [] : [viewerOf("atlas")],
++		assignments: env.ROLEBOOK_DEMO_REVOKED !== undefined ? [] : [viewerOf("atlas"), viewerOf("budget")],
 ```
 
 With `bun run dev` running, ask again:
@@ -83,8 +85,9 @@ expect `budget` to be refused, so `bun run test` fails until you undo the change
 1. **Person, organization and roles.** They come from `lib/demo-session.ts` and the server's environment.
    The route reads only the document ID from the request. Query parameters, cookies and headers cannot
    change who is asking.
-2. **Opt-in.** Without `ROLEBOOK_LOCAL_DEMO=1` there is no session, and every document is 404. Only
-   `bun run dev` and `bun run start` set it.
+2. **Opt-in.** Without `ROLEBOOK_LOCAL_DEMO=1` there is no session, and every document is 404. The
+   `dev` and `start` scripts set it for local use. Next.js also reads `.env*` files in this directory.
+   Leave both demo variables out of those files so they cannot enable the demo or change test results.
 3. **Document.** `lib/documents.ts` finds the record by organization and ID together, then asks Rolebook,
    then returns only the fields that the browser may have.
 4. **No stored answers.** The route is `force-dynamic` and sends `Cache-Control: private, no-store`.

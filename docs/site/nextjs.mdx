@@ -27,7 +27,7 @@ an allow, a denial and a lost role without setting up sign-in. From a checkout:
 
 ```sh
 bun ci
-bun run build
+bun run workspaces -- build --package @rolebook/example-nextjs-app-router
 cd examples/nextjs-app-router
 bun run dev   # http://127.0.0.1:3000
 ```

@@ -18,17 +18,24 @@ let people: Record<Person, Browser>;
 
 before(async () => {
 	app = await startApp();
-	const executor = openExecutor(resolveDatabaseFile(app.env, EXAMPLE_ROOT));
-	try {
-		await createDocument(createDocumentAdapter(executor), {
-			organizationId: app.seeded.organizations.acme,
-			ownerId: app.seeded.people.alice,
-			id: "budget",
-			title: "Acme budget",
-			body: "Hold ten percent in reserve.",
-		});
-	} finally {
-		await executor.close();
+	// The README edit may already have added this document to the seed.
+	const organizationId = app.seeded.organizations.acme;
+	const existing = app.database
+		.prepare("SELECT 1 FROM document WHERE organization_id = ? AND id = ?")
+		.get(organizationId, "budget");
+	if (!existing) {
+		const executor = openExecutor(resolveDatabaseFile(app.env, EXAMPLE_ROOT));
+		try {
+			await createDocument(createDocumentAdapter(executor), {
+				organizationId,
+				ownerId: app.seeded.people.alice,
+				id: "budget",
+				title: "Acme budget",
+				body: "Hold ten percent in reserve.",
+			});
+		} finally {
+			await executor.close();
+		}
 	}
 	const [alice, bob, oscar] = await Promise.all([
 		app.signIn("alice"),
@@ -37,10 +44,14 @@ before(async () => {
 	]);
 	people = { alice, bob, oscar };
 });
-after(() => app.stop());
+after(() => app?.stop());
 
-const status = async (person: Person, id: string) =>
-	(await people[person].fetch(`/api/documents/${id}`)).status;
+async function status(person: Person | "anonymous", id: string) {
+	const browser = person === "anonymous" ? app.browser() : people[person];
+	const response = await browser.fetch(`/api/documents/${id}`);
+	await response.arrayBuffer();
+	return response.status;
+}
 
 const change = async (kind: "grantRole" | "revokeMember", id: string) => {
 	const response = await people.alice.execute({
@@ -56,10 +67,13 @@ const change = async (kind: "grantRole" | "revokeMember", id: string) => {
 it("lets its owner in, and nobody else", async () => {
 	const response = await people.alice.fetch("/api/documents/budget");
 	assert.equal(response.status, 200);
-	assert.equal((await response.json()).document.title, "Acme budget");
+	const { document } = await response.json();
+	assert.equal(document.title, "Acme budget");
+	assert.equal(document.body, "Hold ten percent in reserve.");
+	assert.equal(document.canManage, true);
 	assert.equal(await status("bob", "budget"), 404);
 	assert.equal(await status("oscar", "budget"), 404);
-	assert.equal((await app.browser().fetch("/api/documents/budget")).status, 401);
+	assert.equal(await status("anonymous", "budget"), 401);
 });
 
 it("is shared and unshared on its own", async () => {
