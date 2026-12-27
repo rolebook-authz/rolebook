@@ -387,9 +387,11 @@ For the same situations as a table of what happens and what to do, see
   waiting the same way.
   While disconnected, no command reaches the connector, so nothing is applied. A command that was
   received but not yet acknowledged when its connection closed, or began to close, is not started;
-  the console delivers it again. One already acknowledged finishes, and `stop()` waits for it. A
-  command that arrives after its expiry is refused `COMMAND_EXPIRED`, except that a delivery of a
-  change can still read that change's recorded outcome.
+  the console delivers it again. Nor is a command started when the `WebSocket` throws while its
+  acknowledgement is sent; its next delivery is handled as if that one had not arrived, except that
+  an `audit.list` has used its rate allowance. One already acknowledged finishes, and `stop()` waits
+  for it. A command that arrives after its expiry is refused `COMMAND_EXPIRED`, except that a delivery
+  of a change can still read that change's recorded outcome.
 - **Refused connection.** After an authentication, environment, replacement or protocol-version
   refusal (close codes 4401, 4403, 4409, 4426) the connector stops reconnecting and sweeping, and emits
   `disconnected` and then `halted`, also when a `disconnected` listener has called `start()` again.
@@ -452,8 +454,9 @@ For the same situations as a table of what happens and what to do, see
   later reader call, the connector ends collection and checks the page for release with a cursor at the
   last consumed row.
 - **Duplicate envelopes.** Envelope IDs are remembered for 10 minutes, reads and changes apart. Reads
-  are capped at 4096 entries, oldest first. Changes are kept for the whole window unless you call
-  `stop()` or `start()`, which forget every remembered result; a redelivery of a committed change
+  are capped at 4096 entries: the oldest finished one makes room, never one that is running. A read
+  that runs again is remembered for 10 minutes from the end of its last run. Changes are kept for the
+  whole window unless you call `stop()` or `start()`, which forget every remembered result; a redelivery of a committed change
   after that is answered from the durable record (`ALREADY_APPLIED`). A change that would exceed 4096
   entries answers `BUSY`. `hello` reports custom-role revisions only for tenants `isTenantEnabled`
   allows.
@@ -593,8 +596,10 @@ const audit: ConsoleAuditOptions = {
 
 - Only the primary connection sends audit batches, one at a time. Rows are acknowledged in the outbox
   only after the console's `audit.ack`. A nack retries them
-  [after a backoff](#when-the-console-rejects-a-batch); a disconnect or timeout leaves them for
-  replay after the lease expires.
+  [after a backoff](#when-the-console-rejects-a-batch); a disconnect, a timeout or a
+  `WebSocket` that throws while the batch is sent leaves them for replay after the lease expires, and
+  a late `audit.ack` for that batch is ignored. After such a throw, the events of later claims are
+  still sent on the same connection.
 - Delivery is at least once. The event ID is the outbox event ID, so a redelivered event has the same
   ID and the console deduplicates on it.
 - An event your mapping returns `undefined` for is quarantined with the reason
@@ -1010,6 +1015,20 @@ object from the `state` function.
 function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleConnector;
 ```
 
+Each option is read once, by name, when the connector is created, so an option may also be inherited or
+not enumerable. Each property of `audit` and `connector` is read once at that time too:
+
+- `schema` is validated and copied, and the properties of `connector` are copied. Changing those objects
+  later has no effect.
+- The `audit` settings, `toEvent` and the reference to `outbox` are captured. Replacing one of those
+  properties later does not change what the connector uses.
+- `toEvent` still runs with your original `audit` object as `this`, so it sees later changes to that
+  object.
+
+Create a new connector to change a captured value. The services you pass, such as `sharing`, `state`,
+`directory` and `audit.outbox`, are not copied: they remain live references, and the connector calls the
+methods of the objects you gave it.
+
 ### `ConsoleConnector`
 
 `maxConcurrentMutations` is a diagnostic: the highest number of state-changing commands that ran at
@@ -1030,7 +1049,7 @@ interface ConsoleConnector {
 Starts the connector from `ROLEBOOK_CONSOLE_URL`, `ROLEBOOK_ENVIRONMENT_ID`, `ROLEBOOK_SERVICE_KEY`
 and `ROLEBOOK_SIGNING_KEYS`. With none set it returns `undefined` and builds nothing; with some set,
 or any malformed, it throws naming the variables, never their values. An unreachable console does not
-fail startup.
+fail startup. Every other option is read as [`createConsoleConnector`](#createconsoleconnector) reads it.
 
 ```ts api="@rolebook/console-connector"
 function startConsoleConnector(options: StartConsoleConnectorOptions): ConsoleConnector | undefined;

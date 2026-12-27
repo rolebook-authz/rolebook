@@ -83,18 +83,18 @@ const OTHER_ENCODINGS: ReadonlySet<unknown> = new Set([
 ]);
 
 /**
- * The audit rows of a UTF-8 database, or what its answer says instead. Only the exact answer of a
- * database in another encoding, which is its name and no audit row, says that it has one. Any other
- * answer that does not say UTF-8 in every row says nothing certain, nor does a result without an
- * array of rows, or a value that cannot be read.
+ * The decoded audit rows of a UTF-8 database, or what its answer says instead. Only the exact answer
+ * of a database in another encoding, which is its name and no audit row, says that it has one. Any
+ * other answer that does not say UTF-8 in every row says nothing certain, nor does a result without
+ * an array of rows, or a value that cannot be read.
  *
  * The result, its rows and these two columns are read once each, and the rows by index into an array
  * of its own: what an executor's array gives a second time, or through its iterator or its methods,
- * could be rows that were never checked.
+ * could be rows that were never checked. The other columns are read only once every row says UTF-8.
  */
 function databaseAnswer(result: {
 	readonly rows: readonly SqlRow[];
-}): readonly SqlRow[] | "another encoding" | "nothing certain" {
+}): readonly StoredAuditRow[] | "another encoding" | "nothing certain" {
 	try {
 		const { rows } = result;
 		if (!Array.isArray(rows)) return "nothing certain";
@@ -114,7 +114,7 @@ function databaseAnswer(result: {
 		const [first] = captured;
 		const alone = captured.length === 1 && first?.stored === null;
 		if (first && captured.every(({ encoding }) => encoding === "UTF8"))
-			return alone ? [] : captured.map(({ row }) => row);
+			return alone ? [] : captured.map(({ row }) => storedRow(row));
 		return alone && OTHER_ENCODINGS.has(first.encoding) ? "another encoding" : "nothing certain";
 	} catch {
 		return "nothing certain";
@@ -122,13 +122,49 @@ function databaseAnswer(result: {
 }
 
 /**
- * The refusal of any database but one in UTF-8, marked as an unsupported store when it is `confirmed`
- * to have another encoding. An older `@rolebook/sharing` peer has no mark.
+ * The refusal of any answer but a readable one of a database in UTF-8, marked as an unsupported store
+ * when the database is `confirmed` to have another encoding. An older `@rolebook/sharing` peer has no
+ * mark.
  */
 function refusal(confirmed: boolean): Error {
 	const error = new Error("The Sharing audit reader requires a UTF-8 PostgreSQL database");
 	const { unsupportedAuditStore } = sharingRuntime as Partial<typeof sharingRuntime>;
 	return confirmed && unsupportedAuditStore ? unsupportedAuditStore(error) : error;
+}
+
+/**
+ * Wait for what an executor answers, as `await` does. `await` also reads the `then` of the answer and
+ * of what it is fulfilled with. When reading `then` throws, as on a proxy, the answer is `undefined`
+ * here. What a callable `then` rejects with, or throws when it is called, is the driver's own and
+ * passes unchanged. Only the first settlement counts; a later one is not looked at.
+ */
+async function settled<T>(answer: T | PromiseLike<T>): Promise<{ readonly value: T } | undefined> {
+	let then: unknown;
+	try {
+		then = (answer as Partial<PromiseLike<T>> | null | undefined)?.then;
+	} catch {
+		return undefined;
+	}
+	if (typeof then !== "function") return { value: answer as T };
+	const method = then;
+	return new Promise((resolve, reject) => {
+		let done = false;
+		const onFulfilled = (value: T) => {
+			if (done) return;
+			done = true;
+			resolve(settled(value));
+		};
+		const onRejected = (reason: unknown) => {
+			if (done) return;
+			done = true;
+			reject(reason);
+		};
+		try {
+			Reflect.apply(method, answer, [onFulfilled, onRejected]);
+		} catch (error) {
+			onRejected(error);
+		}
+	});
 }
 
 /** The stored bytes of a value. In a UTF-8 database this converts nothing. */
@@ -244,8 +280,9 @@ async function scanAuditRows(
 	}
 	const ordered = (key: readonly string[]) =>
 		key.map((part) => `${part} ${order === "asc" ? "ASC" : "DESC"}`).join(", ");
-	const result = await context.sql.query<SqlRow>(
-		`SELECT current_setting('server_encoding') AS "encoding", page.*
+	const result = await settled(
+		context.sql.query<SqlRow>(
+			`SELECT current_setting('server_encoding') AS "encoding", page.*
 FROM (SELECT 1) AS answer
 LEFT JOIN (
   SELECT true AS "stored",
@@ -256,11 +293,12 @@ LEFT JOIN (
   LIMIT ${bind(limit + 1, "bigint")}
 ) AS page ON true
 ORDER BY ${ordered(PAGE_KEY)}`,
-		parameters,
+			parameters,
+		),
 	);
-	const rows = databaseAnswer(result);
+	const rows = result ? databaseAnswer(result.value) : "nothing certain";
 	if (typeof rows === "string") throw refusal(rows === "another encoding");
-	return rows.map(storedRow);
+	return rows;
 }
 
 /**

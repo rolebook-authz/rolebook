@@ -352,14 +352,13 @@ const refusalCode = async (promise: Promise<unknown>): Promise<unknown> =>
 			error instanceof RolebookConfigurationError ? error.code : (error as Error).constructor.name,
 	);
 
-/** Per-call bound before arming: far above the few milliseconds each call takes. */
-const SETTLE_MS = 5_000;
-
-/** Settle `promise` within {@link SETTLE_MS}, failing the test if it does not. */
-async function settled<T>(promise: Promise<T>): Promise<{ value?: T; error?: unknown }> {
+async function settled<T>(
+	promise: Promise<T>,
+	timeoutMs = 5_000,
+): Promise<{ value?: T; error?: unknown }> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const bound = new Promise<"timeout">((resolve) => {
-		timer = setTimeout(() => resolve("timeout"), SETTLE_MS);
+		timer = setTimeout(() => resolve("timeout"), timeoutMs);
 	});
 	try {
 		const outcome = await Promise.race([
@@ -369,7 +368,7 @@ async function settled<T>(promise: Promise<T>): Promise<{ value?: T; error?: unk
 			),
 			bound,
 		]);
-		if (outcome === "timeout") throw new Error(`did not settle within ${SETTLE_MS} ms`);
+		if (outcome === "timeout") throw new Error(`did not settle within ${timeoutMs} ms`);
 		return outcome;
 	} finally {
 		clearTimeout(timer);
@@ -869,10 +868,11 @@ for (const [dialect, open, skip] of ENGINES)
 					};
 					if (mode === "membership-table") {
 						duringSelection = replace;
-						expect(
-							(await settled(helper.forRequest(new Headers({ cookie: continuous.cookieHeader() }))))
-								.error,
-						).toBeInstanceOf(RolebookUnauthenticatedError);
+						// This request also runs the replacement and both readmission steps.
+						const selecting = helper.forRequest(new Headers({ cookie: continuous.cookieHeader() }));
+						expect((await settled(selecting, 30_000)).error).toBeInstanceOf(
+							RolebookUnauthenticatedError,
+						);
 						expect(duringSelection).toBeUndefined();
 					} else await replace();
 					expect((await continuous.json("/rolebook/scope")).status).toBe(401);

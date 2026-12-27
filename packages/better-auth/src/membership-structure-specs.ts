@@ -746,9 +746,14 @@ function sqliteShape(owned: OwnedShape): NonNullable<StructureSpec["owned"]>["sq
 function assertCoverage(captured: CapturedBinding, specs: readonly StructureSpec[]): void {
 	const plan = captured.catalog;
 	const key = (schema: string, name: string) => `${schema}\0${name}`;
-	const same = (left: readonly string[], right: readonly string[]) =>
-		left.length === right.length &&
-		[...left].sort().every((entry, at) => entry === [...right].sort()[at]);
+	const same = (left: readonly string[], right: readonly string[]) => {
+		if (left.length !== right.length) return false;
+		const sortedLeft = [...left].sort();
+		const sortedRight = [...right].sort();
+		for (let at = 0; at < sortedLeft.length; at++)
+			if (sortedLeft[at] !== sortedRight[at]) return false;
+		return true;
+	};
 	const planned = plan.relations
 		.filter(
 			(relation) => !relation.role.startsWith("source_") && !relation.role.startsWith("ledger_"),
