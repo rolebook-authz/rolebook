@@ -155,7 +155,7 @@ Casbin answers with a boolean, and a second method adds the policy row that deci
 - **Go v3.12.0:** `Enforce()` returns a boolean and an error. `EnforceEx()` returns the boolean, a slice with the policy
   row, and an error.
 
-The array or slice is empty when no policy row decided, for example because none matched.
+With enforcement enabled and a matcher that evaluates policy rows, the default effector returns an empty array or slice when no row decides the result, for example because none matched.
 
 Rolebook's `check()` returns a decision with a code, and [`explain()`](/docs/authorization-decisions#explain) adds the
 rules it evaluated.
