@@ -27,7 +27,12 @@ import {
 	type PostgresResourceDescriptor,
 	type ResourceSharingMigration,
 } from "./schema.js";
-import { withSerializableRetry, type ParameterizedSqlExecutor, type SqlRow } from "./sql.js";
+import {
+	withSerializableRetry,
+	type ParameterizedSqlExecutor,
+	type SqlRow,
+	type SqlValue,
+} from "./sql.js";
 
 const MAX_GENERATION = "9223372036854775807";
 /** A claimed entry's generation: claiming increments it, so a live token is never `0`. */
@@ -36,6 +41,56 @@ const XID8 = /^(0|[1-9]\d{0,19})$/;
 const EPOCH = /^[1-9]\d{0,18}$/;
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ORIGIN_TABLE = quoteIdentifier(ACCESS_DELIVERY_ORIGIN_TABLE);
+/** Bounds of one queue `INSERT`: rows, and UTF-8 bytes of their payloads and other strings. */
+const MAX_BATCH_ROWS = 64;
+const MAX_BATCH_BYTES = 262_144;
+
+/** A queue row prepared once per audit page, so a retried transaction does not serialize again. */
+interface QueueEntry {
+	readonly eventId: string;
+	readonly resourceId: string;
+	readonly action: AccessChangeEvent["action"];
+	/** The event as JSON. */
+	readonly payload: string;
+	/** UTF-8 bytes of the four strings above. */
+	readonly bytes: number;
+}
+
+function queueEntry(eventId: string, event: AccessChangeEvent): QueueEntry {
+	const { resourceId, action } = event;
+	const payload = JSON.stringify(event);
+	let bytes = 0;
+	for (const part of [eventId, resourceId, action, payload]) bytes += Buffer.byteLength(part);
+	return Object.freeze({ eventId, resourceId, action, payload, bytes });
+}
+
+/**
+ * `entries` in source order, the first of each event ID only, in batches of at most
+ * `MAX_BATCH_ROWS` rows and `MAX_BATCH_BYTES` bytes. An entry over the byte bound is a batch of
+ * its own. Exported for tests, not from the package.
+ */
+export function queueBatches(entries: readonly QueueEntry[]): readonly (readonly QueueEntry[])[] {
+	const batches: QueueEntry[][] = [];
+	const seen = new Set<string>();
+	let batch: QueueEntry[] = [];
+	let bytes = 0;
+	for (const entry of entries) {
+		if (seen.has(entry.eventId)) continue;
+		seen.add(entry.eventId);
+		if (
+			batch.length === 0 ||
+			batch.length === MAX_BATCH_ROWS ||
+			bytes + entry.bytes > MAX_BATCH_BYTES
+		) {
+			batch = [];
+			bytes = 0;
+			batches.push(batch);
+		}
+		batch.push(entry);
+		bytes += entry.bytes;
+	}
+	return batches;
+}
 
 /** Table names of the access-change delivery state for one prefix. */
 function deliveryTables(tablePrefix: string) {
@@ -512,7 +567,10 @@ LIMIT $5`,
 		).rows;
 	}
 
-	/** The access changes among `rows`, captured through the allow-list, and the last position. */
+	/**
+	 * The access changes among `rows`, captured through the allow-list and serialized for the queue,
+	 * and the last position.
+	 */
 	async function entriesOf(
 		source: (typeof sources)[number],
 		tenantId: string,
@@ -520,7 +578,7 @@ LIMIT $5`,
 		from: Position,
 		options: { readonly skipInvalid?: boolean } = {},
 	) {
-		const entries: { eventId: string; event: AccessChangeEvent }[] = [];
+		const entries: QueueEntry[] = [];
 		let last = from;
 		let skipped = 0;
 		for (const row of rows) {
@@ -571,17 +629,79 @@ LIMIT $5`,
 				}
 				throw rowError("an audit row that does not decode");
 			}
-			entries.push({
-				event,
-				eventId: await accessChangeDeliveryId({
-					resourceType: source.resourceType,
-					tenantId,
-					resourceId: event.resourceId,
-					auditEventId: event.id,
-				}),
+			const eventId = await accessChangeDeliveryId({
+				resourceType: source.resourceType,
+				tenantId,
+				resourceId: event.resourceId,
+				auditEventId: event.id,
 			});
+			entries.push(queueEntry(eventId, event));
 		}
 		return { entries, last, skipped };
+	}
+
+	/** The event IDs of a queue result; a row that does not decode is refused. */
+	function queuedIds(rows: readonly SqlRow[]): Set<string> {
+		const ids = new Set<string>();
+		for (const row of rows) {
+			const eventId = text(row.event_id);
+			if (!eventId) throw rowError("a queue entry that does not decode");
+			ids.add(eventId);
+		}
+		return ids;
+	}
+
+	/**
+	 * Queue the entries of `batch` that are not queued yet, in order, from `ordinal`; returns how
+	 * many there were. Entries already queued take no ordinal. The caller holds the cursor's lock.
+	 */
+	async function insertBatch(
+		tx: Query,
+		subscriptionId: string,
+		tenantId: string,
+		resourceType: string,
+		ordinal: bigint,
+		batch: readonly QueueEntry[],
+	): Promise<number> {
+		const queued = queuedIds(
+			(
+				await tx.query<SqlRow>(
+					`SELECT event_id FROM ${queue}
+WHERE environment_id = $1 AND subscription_id = $2 AND event_id = ANY($3::text[])`,
+					[environmentId, subscriptionId, batch.map((entry) => entry.eventId)],
+				)
+			).rows,
+		);
+		const fresh = batch.filter((entry) => !queued.has(entry.eventId));
+		if (fresh.length === 0) return 0;
+		const values: SqlValue[] = [environmentId, subscriptionId, resourceType, tenantId];
+		const tuples = fresh.map((entry, index) => {
+			const at = values.length;
+			values.push(
+				entry.eventId,
+				entry.resourceId,
+				(ordinal + BigInt(index)).toString(),
+				entry.action,
+				entry.payload,
+			);
+			return `($1, $2, $${at + 1}, $3, $4, $${at + 2}, $${at + 3}::bigint, $${at + 4}, $${at + 5}::jsonb, clock_timestamp())`;
+		});
+		const { rows } = await tx.query<SqlRow>(
+			`INSERT INTO ${queue} (environment_id, subscription_id, event_id, resource_type, tenant_id, resource_id, ordinal, kind, payload, next_attempt_at)
+VALUES ${tuples.join(",\n")}
+ON CONFLICT (environment_id, subscription_id, event_id) DO NOTHING RETURNING event_id`,
+			values,
+		);
+		// The ordinals are assigned already, so every row must have been inserted: anything else
+		// rolls the page back. RETURNING promises no row order.
+		const inserted = queuedIds(rows);
+		if (
+			rows.length !== fresh.length ||
+			inserted.size !== fresh.length ||
+			!fresh.every((entry) => inserted.has(entry.eventId))
+		)
+			throw rowError("other queue entries than the ones inserted");
+		return fresh.length;
 	}
 
 	/**
@@ -598,7 +718,7 @@ LIMIT $5`,
 		epoch: string,
 		stored: StoredCursor,
 		to: Position,
-		entries: readonly { eventId: string; event: AccessChangeEvent }[],
+		entries: readonly QueueEntry[],
 		options: { readonly whileHalted?: boolean } = {},
 	): Promise<number | undefined> {
 		// A plain read: the transaction is SERIALIZABLE, so a rebaseline committing alongside it
@@ -647,27 +767,17 @@ FROM ${cursor} WHERE environment_id = $1 AND subscription_id = $2 AND resource_t
 			return undefined;
 		let ordinal = BigInt(nextOrdinal);
 		let added = 0;
-		for (const { eventId, event } of entries) {
-			const inserted = await tx.query(
-				`INSERT INTO ${queue} (environment_id, subscription_id, event_id, resource_type, tenant_id, resource_id, ordinal, kind, payload, next_attempt_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7::bigint, $8, $9::jsonb, clock_timestamp())
-ON CONFLICT (environment_id, subscription_id, event_id) DO NOTHING RETURNING event_id`,
-				[
-					environmentId,
-					subscriptionId,
-					eventId,
-					source.resourceType,
-					tenantId,
-					event.resourceId,
-					ordinal.toString(),
-					event.action,
-					JSON.stringify(event),
-				],
+		for (const batch of queueBatches(entries)) {
+			const count = await insertBatch(
+				tx,
+				subscriptionId,
+				tenantId,
+				source.resourceType,
+				ordinal,
+				batch,
 			);
-			if (inserted.rows.length === 1) {
-				ordinal += 1n;
-				added += 1;
-			}
+			ordinal += BigInt(count);
+			added += count;
 		}
 		await tx.query(
 			`UPDATE ${cursor} SET position_xid = $4::xid8, position_resource = $5, position_event = $6, next_ordinal = $7::bigint, epoch = $8::bigint
