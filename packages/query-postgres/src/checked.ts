@@ -34,8 +34,40 @@ async function validate(snapshot: Snapshot, request: Request) {
 	} while (length === 128);
 }
 
+// A first key_asc page reads the same rows in the same order as validate, so one
+// walk does both. The page and its budget stop at the frontier. The proof does not:
+// it checks every later row, and any refusal there still discards the page.
+async function provenFirstPage(snapshot: Snapshot, request: Request, remaining: number) {
+	const read = scanner(snapshot, request, null);
+	const keys: string[] = [];
+	let position: Frontier | null = null,
+		stopped: Frontier | null = null;
+	let more = false;
+	let length: number;
+	do {
+		const batch = await read(position, 128);
+		length = batch.length;
+		for (let i = 0; i < length; i++) {
+			const { decision, frontier } = batch.consume(i);
+			position = frontier;
+			if (stopped) {
+				more = true;
+				continue;
+			}
+			remaining--;
+			if (decision.allowed) keys.push(frontier.key);
+			if (keys.length === request.size || !remaining) stopped = frontier;
+		}
+	} while (length === 128);
+	return result(keys, more ? stopped : null, keys.length < request.size);
+}
+
 export async function page(snapshot: Snapshot, request: Request, remaining: number) {
-	if (!snapshot.certified) await validate(snapshot, request);
+	if (!snapshot.certified) {
+		if (request.parts.length === 0 && request.after === null)
+			return provenFirstPage(snapshot, request, remaining);
+		await validate(snapshot, request);
+	}
 	const read = scanner(snapshot, request, null);
 	const keys: string[] = [];
 	let position = request.after;

@@ -1,0 +1,112 @@
+{
+	"install": {
+		"package.json": "03048df1df3230184ff65e23340254eda5168de548c128c97e0355294a152197",
+		"bun.lock": "4057807a3c6f3787f5d391ffcfc4d3eea311e56b611ede83708649b24a348df0"
+	},
+	"packages": {
+		"casbin": {
+			"version": "5.51.1",
+			"integrity": "sha512-90AzVZ39sCAeytW/mc5UyKnr3nfhTT2uf8Qu1YiRwGoEdtoMa4CL+fqDHHdsPrvbG6JWz7njvJCFb/NIrCMwWA==",
+			"entry": "lib/esm/index.mjs",
+			"files": {
+				"package.json": "2f1411b944984d93bbc5befff2e999be94474bc7eb28da8ae09f6d72b285cfb8",
+				"lib/esm/index.mjs": "84066e268aa6eb89cca034634179cdd881888316c642fc0dcf8cb2895a05aacc"
+			}
+		},
+		"@casbin/expression-eval": {
+			"version": "5.3.0",
+			"integrity": "sha512-mMTHMYXcnBBv/zMvxMpcdVyt2bfw8Y0GnmRLbkFQ1CVJZb4XZp7xWjRh7ymOLuJdsu58rci9gmOOv/99DtJvPA==",
+			"entry": "dist/expression-eval.js",
+			"files": {
+				"package.json": "00c02eda5a56dd139a3ad4193ce33fad07bef0ef91fa30cc3e87f1883b893eae",
+				"dist/expression-eval.js": "16afe1a8c728863a8ced758c012036f9ebcd07c9323f6a9c15ede0518388aba7"
+			}
+		},
+		"jsep": {
+			"version": "0.3.5",
+			"integrity": "sha512-AoRLBDc6JNnKjNcmonituEABS5bcfqDhQAWWXNTFrqu6nVXBpBAGfcoTGZMFlIrh9FjmE1CQyX9CTNwZrXMMDA==",
+			"entry": "build/jsep.js",
+			"files": {
+				"package.json": "de11c8a3e0e79715e38e70c8f5b70697ecd1db94df883ac2057e9255acd0cd92",
+				"build/jsep.js": "7c94f97eaca00c186177325a0ae4e797dad64b121a630d1486be59e72e5986f2"
+			}
+		}
+	},
+	"files": {
+		"fixtures/abac.csv": "f87274292577299351c9c163cd71e7741cf0feed22a7adb5715547e0bad3faca",
+		"fixtures/abac.equality-first.conf": "5f4f92b59194ba98ce28f77aa3bd3ad60d6e6edb4903b55ad73312c30e51daf5",
+		"fixtures/abac.guide-order.conf": "5db12791e40dd8cf8383b863f6231565cf10b0e2d8d82efad5568a0a806bd660",
+		"fixtures/abac.rolebook.json": "64dabcd9e039e484b6c3945fd7772de340374d4a39c4b3cdcaf3a4879b58ea22",
+		"fixtures/acl.csv": "566fb2d47e5ab7260bfa7799e2e9840599c53064a122b44328b5ae1813584157",
+		"fixtures/acl.equality-first.conf": "5986d46b18bcd9569a3807cb23043804184d33c8abb0d44133b56ee6a96f135b",
+		"fixtures/acl.guide-order.conf": "10f281d006f6e3b3210e56fa0ffc1771993156fdc5e131f8bdc975b03ef0ef26",
+		"fixtures/acl.rolebook.json": "a8cd9045295d4771d7009d16ac98f49d68c84d774c46a442240a590e8721cd0e",
+		"fixtures/cases.json": "8a5a468ff17d4b2390084d0e86390eb934564b5e73fde4ecf3dc4a3b9be927f4",
+		"fixtures/diamond.csv": "639b3765e6a1d9b9424045eb41dbd241b28c7be425eeebac00a0514e0b52c2ba",
+		"fixtures/diamond.rolebook.json": "26fc61109d849a35ba12c89f41253bb8bcb3f5162e9285cc4af4d4ebf38358c9",
+		"fixtures/domain.csv": "3405b055d5a43507c48c441546f6926e8502b1c5b47b49f43b9b482d1a6ca711",
+		"fixtures/domain.equality-first.conf": "57e6055cedf403955beb49b6918caab98a94be4f6c5bb08f28ee0e0656795dd2",
+		"fixtures/domain.guide-order.conf": "57805812924fb659717baa8974adc8ae556755c10ec3d7e11f4ee845406d727f",
+		"fixtures/domain.rolebook.json": "8d39c73c08d3957c7a799895888e87ff1ef4e5608071071bb437ab26fa420fb6",
+		"fixtures/effects.csv": "71b915f94e4135f016946473f7dabd122e515b5434eca10e7779f80ed3fd6e30",
+		"fixtures/effects.rolebook.json": "7fcdcc20aa5c2fe60ba7aa0e064ba95413b01e427fbf6a20ad8ee918f7d3339b",
+		"fixtures/ledger-allow-override.conf": "80c85f0d4e3933b128d62cbc782c487e6bd8219ebdcba6efddd60947f32bf219",
+		"fixtures/ledger-conflict.csv": "33aea95cf5b83286db02b716b19868dcc60311bdff7a083957da0880cc29bf70",
+		"fixtures/ledger-deny-only.conf": "88ee13383c27357765155afe090627b988684b0890e746696bf5523f3ea64778",
+		"fixtures/ledger-priority-allow-first.csv": "157a263314d19c440004c8a5109f04106f310b34ec8274422c00f5f54cd4c8ca",
+		"fixtures/ledger-priority-deny-first.csv": "1fed7b663878e96ce005850096274df1a01efcbff2e869a934cedc13b5866952",
+		"fixtures/ledger-priority.conf": "092ad03f01111dbc52f75aa79a8ec2e85b2fea42a2616e1cb8cb043399498b1c",
+		"fixtures/ledger-role-depth.csv": "18d9da67132856ddb31e6c3eae7afd80c3eae44b012216a83ea6b05b49c4c2db",
+		"fixtures/ledger-role-depth.rolebook.json": "3f12a7da92ba9f85d3794163e19bb305f21b164abd918a8225528a750f2556cd",
+		"fixtures/ledger-unguarded.conf": "b39114cbf32b86b2adb9984cb3c0ddbe1a2a53abb5e8993f56483958acb1237f",
+		"fixtures/ledger-unguarded.csv": "c813959804105da1a154363abee719ada481e9519f8979d2bb18782233798224",
+		"fixtures/ledger-unguarded.rolebook.json": "7c809f01e9a7ee1b6aa8c95722c193f5c3d48affd9010320f0212792e83519b0",
+		"fixtures/ledger.json": "1c33e6e11f54c1fc9fba57e0e422dbae5efe6726e5dc72ba9930b619b87cf775",
+		"fixtures/permissions.csv": "f6386f6aa9ecd0e018e826063cecc78ecd603bf239ae34677bf95eaaa4455998",
+		"fixtures/permissions.rolebook.json": "63437ec171e53c58c43f18bd03ee64889fa13e308bc6ed08b9086323c4a8e41b",
+		"fixtures/rbac.csv": "73e56c2f6938d1358f8f90418e4b7e6a64a0936767cff741404e3ba79fc4c59f",
+		"fixtures/rbac.equality-first.conf": "ca7752448ed3538b9254b2734ec09231c2196206f306811206f3b46c05a169c3",
+		"fixtures/rbac.guide-order.conf": "07c7fe8ac18d427f829f5ef08353a5a9e6112cb113ee8a659a5d9139cc044bc0",
+		"fixtures/rbac.rolebook.json": "14673d319b36712f100310252581c7ef460290d17852caa349255afd6ea04cdc",
+		"fixtures/scaling.json": "268c4f567a5ece881b6f0c824b0f23bd2741e87757e66502e5749dcdd7dd93db",
+		"lib/arguments.mjs": "1ef239ce67c4152c9b86fc67ff83b633f3aee7f46c5791e4213855a8ffd8c696",
+		"lib/casbin.mjs": "6799efb02e9504c896d5f7634f1888d6818d034df1c6f7c7775add504f291fe2",
+		"lib/cold-child.mjs": "158bb995b1906ece6d77b49a3db90e65cf8cf707a25ff6952d76f5318eafecc8",
+		"lib/fixtures.mjs": "f35e142bfee6b11530ad7aea9ad56bf6225f56b46b7c994ad6aedd42731c66d7",
+		"lib/host.mjs": "a66dfee42d5994f87e735621ae47dcfc595168da9a407627d283678f43e04c4c",
+		"lib/parity.mjs": "8c90d729cb286d1ddffc7e48d6ffa2e719d4098f0a8db0ed88a328a420dc0419",
+		"lib/pins.mjs": "8c7772cc20b907c6c0237f371ce75ecb5476bd1510606dcf8d381369a91e799b",
+		"lib/records.mjs": "13edc113a70c01b89a5317d061df50c65ec24fb6e0b5683dbe8fdbb0d32cca4d",
+		"lib/render.mjs": "f5949b8e8de1e8d4080ec46543e7e53aa88d6476c19e2a80c4b92ff1cf999ff7",
+		"lib/results.mjs": "80508fd19b92e4dace490316bc17d23d59add7b32c136adc864c27542c66c854",
+		"lib/rolebook.mjs": "b3e9628839c15527c6786a32424dbdc59d5c323453c1c497a644518e84f936bb",
+		"lib/sample.mjs": "0b563faf92e8201153427109aa9ba91fbfe91ec4d9a1963c85f19e85899f9cad",
+		"lib/scaling.mjs": "645b94601ba172d0c106ed03da0f70d1cdaf51732691789544b463e704694943",
+		"lib/session.mjs": "becc5ad6425e41eaa292d1c03ce1d2065dbed85ae16db9a85c07ec51c4378343",
+		"lib/stats.mjs": "2d4e76022622089f8ecc185ba57e1f9fda67566c4c9fcd1e52d2f5ee4bd4f6a8",
+		"lib/timed-casbin.mjs": "7f0a2f31b937722e65670cfa7639a00b059368ef2b71308c66cf08c24a1ac566",
+		"lib/timed-rolebook.mjs": "b2d0a99115e46186e8b3822b0271db909b27a7a363165fbb983917cea26387ac",
+		"lib/workloads.mjs": "692b45dfd55d5b56f7d20627185ccb979f4fffff81c5902a45a0de76d89c65f9",
+		"cold.mjs": "c65fff4ef89084043437163032f62281feafa336af41cb5ec4bfd4949030d5ac",
+		"measure.mjs": "ae4fd7cf4f4d514fae7caf4068e477171d7871690bfdcadc5a6cf57991eb2817",
+		"parity.mjs": "64b3731772c40dfee3f3134c3142d8ba7050486db846216086b71f4f44ee8024",
+		"pin.mjs": "c4315e1442d793d95abe6a8702f1fccbe1560cae6b22d8e7918dd07ad2487e8b",
+		"plan.json": "14ddd5ad448db19a591cf3d9bf24a8576e0fc77ad28e194771f6e837a98f8c19",
+		"report.mjs": "ca90f38ed7363df4fd0fab78fe28d67938f189fdbb6ce372bf77a1565fc9d6dd"
+	},
+	"scaling": {
+		"dense-same-action/4": "0c0f1efb09e739a93285956333b19be2e6994c2b047c0f4ef5cf421951120ebc",
+		"sparse-same-type-multi-action/4": "af0a5f2290fab4c63bd9ca2565cec95013b315008c2d994b80fe92e608c0053f",
+		"sparse-multi-type/4": "9e94180c986d4125ee6ff762f765a1cca28c0601a8df7b110dcba669d9d36d85",
+		"dense-same-action/16": "f452ca21328c3cd84c7e5864c8898101ea829ab90d0c6794c85dc0f41b5e7366",
+		"sparse-same-type-multi-action/16": "d10caeb94eaca5e4a10a2d5e85b5b6998988ae13f97adf9662d23ec89381eaa5",
+		"sparse-multi-type/16": "b289a11a7df8b923d5746381dda8c48db276839b44a8ad93f3b43e1406d4fc66",
+		"dense-same-action/100": "7a9aba50ac38b3c56314e01498f55bca48b6d43537c4ff86bf9134f2385cf09b",
+		"sparse-same-type-multi-action/100": "48adccbbf17e121ec7ad5e2f839c27a2bd6c35f40abac4876a155745747af8f7",
+		"sparse-multi-type/100": "d625cb85e2bed5e976d10568b7973c78101583eb01c037abdad482749f56c20e",
+		"dense-same-action/1000": "343bdc3734b5ca33717452e8bd940a1bf05909d7bbc67b73461c2cf751014278",
+		"sparse-same-type-multi-action/1000": "c1fa866001cc7fe105205b806b993a91b6a050fcdda804cb01cf12d43647137b",
+		"sparse-multi-type/1000": "42af77c4b00559731e45fb194b27a82047e3cefb14dc4df6ceacfe6d15b7f6aa",
+		"inherited-closure/1000": "161f3e6b9b4fb0947b24188afa31b48af555803871fda90a03f239d4346446ed"
+	}
+}
