@@ -28,6 +28,7 @@ import {
 	type ResourceSharingMigration,
 } from "./schema.js";
 import {
+	RollbackOutcome,
 	withSerializableRetry,
 	type ParameterizedSqlExecutor,
 	type SqlRow,
@@ -44,8 +45,13 @@ const ORIGIN_TABLE = quoteIdentifier(ACCESS_DELIVERY_ORIGIN_TABLE);
 /** Bounds of one queue `INSERT`: rows, and UTF-8 bytes of their payloads and other strings. */
 const MAX_BATCH_ROWS = 64;
 const MAX_BATCH_BYTES = 262_144;
+/** Rolls back a page that was written without lookups and met a change already queued. */
+const NEEDS_PRECHECK = Symbol("needs-precheck");
 
-/** A queue row prepared once per audit page, so a retried transaction does not serialize again. */
+/**
+ * A prepared queue row. `drainSource` serializes a page's payloads once, outside its retry loop;
+ * `rebaseline` prepares them page by page inside its transaction.
+ */
 interface QueueEntry {
 	readonly eventId: string;
 	readonly resourceId: string;
@@ -640,12 +646,14 @@ LIMIT $5`,
 		return { entries, last, skipped };
 	}
 
-	/** The event IDs of a queue result; a row that does not decode is refused. */
-	function queuedIds(rows: readonly SqlRow[]): Set<string> {
+	/** The event IDs of a queue result, each of which must decode and belong to an `asked` entry. */
+	function queuedIds(rows: readonly SqlRow[], asked: readonly QueueEntry[]): Set<string> {
+		const allowed = new Set(asked.map((entry) => entry.eventId));
 		const ids = new Set<string>();
 		for (const row of rows) {
 			const eventId = text(row.event_id);
 			if (!eventId) throw rowError("a queue entry that does not decode");
+			if (!allowed.has(eventId)) throw rowError("a queue entry that was not asked for");
 			ids.add(eventId);
 		}
 		return ids;
@@ -653,7 +661,13 @@ LIMIT $5`,
 
 	/**
 	 * Queue the entries of `batch` that are not queued yet, in order, from `ordinal`; returns how
-	 * many there were. Entries already queued take no ordinal. The caller holds the cursor's lock.
+	 * many there were. The caller holds the cursor's lock.
+	 *
+	 * Without `precheck` every entry is taken to be new. If fewer rows are inserted, the ordinals
+	 * already assigned are wrong, so `RollbackOutcome(NEEDS_PRECHECK)` rolls the page back. With
+	 * `precheck` the entries already queued are looked up first and take no ordinal. That lookup is
+	 * a SERIALIZABLE read of the queue, which inserts for other subscriptions can conflict with, so
+	 * a drain does it only when it has to.
 	 */
 	async function insertBatch(
 		tx: Query,
@@ -662,18 +676,19 @@ LIMIT $5`,
 		resourceType: string,
 		ordinal: bigint,
 		batch: readonly QueueEntry[],
+		precheck: boolean,
 	): Promise<number> {
-		const queued = queuedIds(
-			(
-				await tx.query<SqlRow>(
-					`SELECT event_id FROM ${queue}
+		let fresh = batch;
+		if (precheck) {
+			const existing = await tx.query<SqlRow>(
+				`SELECT event_id FROM ${queue}
 WHERE environment_id = $1 AND subscription_id = $2 AND event_id = ANY($3::text[])`,
-					[environmentId, subscriptionId, batch.map((entry) => entry.eventId)],
-				)
-			).rows,
-		);
-		const fresh = batch.filter((entry) => !queued.has(entry.eventId));
-		if (fresh.length === 0) return 0;
+				[environmentId, subscriptionId, batch.map((entry) => entry.eventId)],
+			);
+			const queued = queuedIds(existing.rows, batch);
+			fresh = batch.filter((entry) => !queued.has(entry.eventId));
+			if (fresh.length === 0) return 0;
+		}
 		const values: SqlValue[] = [environmentId, subscriptionId, resourceType, tenantId];
 		const tuples = fresh.map((entry, index) => {
 			const at = values.length;
@@ -692,15 +707,14 @@ VALUES ${tuples.join(",\n")}
 ON CONFLICT (environment_id, subscription_id, event_id) DO NOTHING RETURNING event_id`,
 			values,
 		);
-		// The ordinals are assigned already, so every row must have been inserted: anything else
-		// rolls the page back. RETURNING promises no row order.
-		const inserted = queuedIds(rows);
-		if (
-			rows.length !== fresh.length ||
-			inserted.size !== fresh.length ||
-			!fresh.every((entry) => inserted.has(entry.eventId))
-		)
-			throw rowError("other queue entries than the ones inserted");
+		// RETURNING promises no row order. The IDs are all of `fresh`, so as many distinct ones as
+		// `fresh` has are exactly its IDs.
+		const inserted = queuedIds(rows, fresh);
+		if (rows.length !== inserted.size) throw rowError("a queue entry twice");
+		if (inserted.size < fresh.length) {
+			if (precheck) throw rowError("fewer queue entries than were inserted");
+			throw new RollbackOutcome(NEEDS_PRECHECK);
+		}
 		return fresh.length;
 	}
 
@@ -708,7 +722,8 @@ ON CONFLICT (environment_id, subscription_id, event_id) DO NOTHING RETURNING eve
 	 * Queue `entries` and move the cursor to `to` inside `tx`, only if the source is still in
 	 * `epoch`, the subscription is not halted (unless `halted` is allowed) and the cursor is still
 	 * as `stored` was read. Returns how many entries were new, or `undefined` when any of that
-	 * changed after the read: another drain or a rebaseline got there first.
+	 * changed after the read: another drain or a rebaseline got there first. Without `precheck`, an
+	 * entry already queued rolls the page back; see `insertBatch`.
 	 */
 	async function writePage(
 		tx: Query,
@@ -719,7 +734,7 @@ ON CONFLICT (environment_id, subscription_id, event_id) DO NOTHING RETURNING eve
 		stored: StoredCursor,
 		to: Position,
 		entries: readonly QueueEntry[],
-		options: { readonly whileHalted?: boolean } = {},
+		options: { readonly whileHalted?: boolean; readonly precheck?: boolean } = {},
 	): Promise<number | undefined> {
 		// A plain read: the transaction is SERIALIZABLE, so a rebaseline committing alongside it
 		// conflicts with it, and a cursor written under an older epoch is treated as reset anyway.
@@ -775,6 +790,7 @@ FROM ${cursor} WHERE environment_id = $1 AND subscription_id = $2 AND resource_t
 				source.resourceType,
 				ordinal,
 				batch,
+				options.precheck === true,
 			);
 			ordinal += BigInt(count);
 			added += count;
@@ -857,11 +873,19 @@ VALUES ($1, $2, $3, '0'::xid8, $4::bigint, $5, '', '', 1) ON CONFLICT DO NOTHING
 		const rows = await readPage(executor, source, tenantId, position, limit, true);
 		if (rows.length === 0) return { enqueued: 0, scanned: 0, discarded: false };
 		const { entries, last } = await entriesOf(source, tenantId, rows, position);
+		const write = (precheck: boolean) =>
+			withSerializableRetry(executor, (tx) =>
+				writePage(tx, subscriptionId, tenantId, source, epoch, stored, last, entries, { precheck }),
+			);
 		let enqueued: number | undefined;
 		try {
-			enqueued = await withSerializableRetry(executor, (tx) =>
-				writePage(tx, subscriptionId, tenantId, source, epoch, stored, last, entries),
-			);
+			try {
+				enqueued = await write(false);
+			} catch (error) {
+				if (!(error instanceof RollbackOutcome && error.value === NEEDS_PRECHECK)) throw error;
+				// The whole page rolled back: write it again, looking up what is queued already.
+				enqueued = await write(true);
+			}
 		} catch (error) {
 			throw privilegeError(error);
 		}
@@ -1390,7 +1414,7 @@ ON CONFLICT DO NOTHING`,
 								stored,
 								page.last,
 								page.entries,
-								{ whileHalted: true },
+								{ whileHalted: true, precheck: true },
 							);
 							if (added === undefined) throw rowError("a cursor that moved during a rebaseline");
 							if (added > 0) queuedFor.add(subscriptionId);

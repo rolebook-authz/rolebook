@@ -2,6 +2,8 @@
 "@rolebook/sharing-postgres": patch
 ---
 
-An access-change drain, and `rebaseline`, now queue changes in batches of up to 64 rows and 256 KiB instead of one statement per change: 1,000 new changes take 16 lookups and 16 inserts, where they took 1,000 inserts. What is queued, its order and its ordinals are the same, and replaying a page still queues nothing twice. If the database answers an insert with other rows than it was given, the drain now fails with code `invalid-row` and queues nothing of that page. Drains that run at the same moment for different subscriptions can now abort each other with SQLSTATE `40001`; each page is tried up to three times, and a drain that still fails queues nothing of it and can be run again.
+An access-change drain, and `rebaseline`, now queue changes in batches of up to 64 rows and 256 KiB instead of one statement per change. A drain that reads 1,000 new changes within the byte limit takes 16 inserts and no lookup, where it took 1,000 inserts. If a page holds a change that is already queued, the drain rolls the page back and writes it again, this time looking up the queued changes by primary key in batches, so a replay still queues nothing twice and takes no ordinal. `rebaseline` always looks them up. What is queued, its order and its ordinals are the same as before. If the database answers an insert or a lookup with a row that does not decode or was not asked for, or an insert that follows a lookup with too few rows, the call fails with code `invalid-row` and the page is rolled back.
 
-Skills unchanged: no skill describes how a drain writes its queue or handles concurrent drains.
+Docs unchanged: the webhooks page lists the `invalid-row` code and does not describe how a drain writes its queue.
+
+Skills unchanged: no skill describes how a drain writes its queue.

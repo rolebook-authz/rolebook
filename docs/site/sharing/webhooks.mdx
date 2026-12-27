@@ -186,11 +186,6 @@ throws is listed in the endpoint's `failed` (`"drain"`, `"delivery"` or `"prune"
 in `errors` (see [retries and dead letters](#retries-and-dead-letters)). A failed drain does not
 stop the delivery of entries already queued.
 
-On PostgreSQL, drains that queue changes at the same moment, for example from several worker
-processes, can abort each other with SQLSTATE `40001`, even for different subscriptions. A drain
-tries each page up to three times. If the last attempt fails too, the drain is reported as failed,
-nothing of that page is queued, and the next pass reads it again.
-
 ```ts
 import { createWebhookDelivery } from "@rolebook/server/webhooks";
 import {

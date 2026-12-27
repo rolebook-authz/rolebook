@@ -1,7 +1,7 @@
 /**
- * Batched queue inserts of an access-change drain: statement counts, ordinals under replays and
- * duplicates, the byte bound, races, and rollback of the whole page when a batch fails or answers
- * with other rows than it was given. Runs against a real server when ROLEBOOK_POSTGRES_TEST_URL is
+ * Batched queue inserts of an access-change drain: statement counts, the second write with lookups
+ * after a replay or duplicate, ordinals, the byte bound, races, and rollback of the whole page when
+ * a batch fails or answers with other rows than it was given. Runs against a real server when ROLEBOOK_POSTGRES_TEST_URL is
  * set, otherwise on embedded PGlite.
  */
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
@@ -82,13 +82,17 @@ describe("batched access-change queue inserts", () => {
 		readonly page?: (rows: readonly SqlRow[]) => readonly SqlRow[];
 	}
 	/** A store of its own environment, with what it sent to the queue. */
-	function observed(environmentId: string, hooks: Hooks = {}) {
+	function observed(environmentId: string, hooks: Hooks = {}, via = executor) {
 		const seen = {
 			prechecks: 0,
 			inserts: 0,
 			transactions: 0,
-			batches: [] as (readonly SqlValue[])[],
+			committed: 0,
+			/** Transactions PostgreSQL aborted with SQLSTATE 40001. */
+			conflicts: 0,
 		};
+		/** The parameters of every insert. */
+		const batches: (readonly SqlValue[])[] = [];
 		const wrap = (inner: ParameterizedSqlExecutor): ParameterizedSqlExecutor => ({
 			async query<TRow extends SqlRow = SqlRow>(sql: string, values?: readonly SqlValue[]) {
 				let result: SqlResult = await inner.query(sql, values);
@@ -97,7 +101,7 @@ describe("batched access-change queue inserts", () => {
 					result = hooks.precheck?.(seen.prechecks, result) ?? result;
 				} else if (isInsert(sql)) {
 					seen.inserts += 1;
-					seen.batches.push(values ?? []);
+					batches.push(values ?? []);
 					result = hooks.insert?.(seen.inserts, result) ?? result;
 				} else if (hooks.page && sql.startsWith("SELECT audit.tenant_id"))
 					result = { ...result, rows: hooks.page(result.rows) };
@@ -106,18 +110,25 @@ describe("batched access-change queue inserts", () => {
 			async transaction(options, operation) {
 				seen.transactions += 1;
 				await hooks.beforeTransaction?.();
-				return inner.transaction(options, (tx) =>
-					operation(asSerializablePostgresTransaction(wrap(tx))),
-				);
+				try {
+					const value = await inner.transaction(options, (tx) =>
+						operation(asSerializablePostgresTransaction(wrap(tx))),
+					);
+					seen.committed += 1;
+					return value;
+				} catch (error) {
+					if ((error as { code?: unknown }).code === "40001") seen.conflicts += 1;
+					throw error;
+				}
 			},
 		});
 		const store = createPostgresAccessChangeDeliveryStore({
-			executor: wrap(executor),
+			executor: wrap(via),
 			tablePrefix: "acdb",
 			environmentId,
 			resources: [descriptor],
 		});
-		return { store, seen };
+		return { store, seen, batches };
 	}
 
 	/** `count` access changes of `tenant` in one transaction, each on its own resource. */
@@ -170,6 +181,10 @@ FROM generate_series(1, $2::int) AS n`,
 			await executor.query(migration.sql);
 		for (const migration of createAccessChangeDeliveryMigrations({ tablePrefix: "acdb" }))
 			await executor.query(migration.sql);
+		// With statistics PostgreSQL reads a cursor table this small with a sequential scan, whose
+		// predicate lock covers the whole table, so concurrent drains conflict there whatever they do
+		// to the queue. An autovacuum must not collect them while the tests of the queue run.
+		await executor.query(`ALTER TABLE ${CURSOR} SET (autovacuum_enabled = false)`);
 	});
 	afterAll(async () => {
 		try {
@@ -180,13 +195,11 @@ FROM generate_series(1, $2::int) AS n`,
 		}
 	});
 
-	test("1,000 new changes take at most 16 lookups and 16 inserts, in order and unchanged", async () => {
+	test("1,000 new changes take no lookup and 16 inserts, in order and unchanged", async () => {
 		await seed("t-many", 1000);
 		const { store, seen } = observed("many");
 		expect(await drain(store, "t-many")).toEqual({ enqueued: 1000, caughtUp: false });
-		expect(seen.inserts).toBeGreaterThan(0);
-		expect(seen.inserts).toBeLessThanOrEqual(16);
-		expect(seen.prechecks).toBeLessThanOrEqual(16);
+		expect(seen).toMatchObject({ prechecks: 0, inserts: 16, transactions: 1, committed: 1 });
 		expect(await queued("many")).toEqual(range(1, 1000).map((n) => [name(n), n]));
 		expect(await cursor("many")).toMatchObject({
 			position_resource: "r01000",
@@ -227,7 +240,8 @@ FROM generate_series(1, $2::int) AS n`,
 			],
 		});
 		expect((await drain(store, "t-mixed")).enqueued).toBe(66);
-		expect(seen.inserts).toBe(4);
+		// One insert met a queued change; the second write looked up and inserted all four batches.
+		expect(seen).toMatchObject({ prechecks: 4, inserts: 5, transactions: 2, committed: 1 });
 		const missing = range(1, 200).filter((n) => n % 3 === 0);
 		expect((await queued("mixed")).filter(([, ordinal]) => Number(ordinal) > 200)).toEqual(
 			missing.map((n, index) => [name(n), 201 + index]),
@@ -235,14 +249,35 @@ FROM generate_series(1, $2::int) AS n`,
 		expect(await cursor("mixed")).toMatchObject({ position_event: "e00200", next: 267 });
 	});
 
-	test("a complete replay inserts nothing, takes no ordinal and moves the cursor", async () => {
+	test("a queued change in the second batch rolls the first one back and leaves no ordinal gap", async () => {
+		await seed("t-second", 200);
+		await drain(observed("second").store, "t-second");
+		await executor.query(`DELETE FROM ${QUEUE} WHERE environment_id = 'second' AND ordinal <> 100`);
+		await rewind("second");
+		const { store, seen, batches } = observed("second");
+		expect((await drain(store, "t-second")).enqueued).toBe(199);
+		// Two inserts before the rollback, then four lookups and four inserts.
+		expect(seen).toMatchObject({ prechecks: 4, inserts: 6, transactions: 2, committed: 1 });
+		// The first batch was sent twice with the same ordinals: the first time left nothing.
+		expect(batches[2]).toEqual(batches[0] as readonly SqlValue[]);
+		expect(await queued("second")).toEqual([
+			[name(100), 100],
+			...range(1, 200)
+				.filter((n) => n !== 100)
+				.map((n, index) => [name(n), 201 + index]),
+		]);
+		expect(await cursor("second")).toMatchObject({ position_event: "e00200", next: 400 });
+	});
+
+	test("a complete replay queues nothing, takes no ordinal and moves the cursor", async () => {
 		await seed("t-replay", 100);
 		await drain(observed("replay").store, "t-replay");
 		const before = { queue: await queued("replay"), cursor: await cursor("replay") };
 		await rewind("replay");
 		const { store, seen } = observed("replay");
 		expect((await drain(store, "t-replay")).enqueued).toBe(0);
-		expect(seen).toMatchObject({ prechecks: 2, inserts: 0 });
+		// The first insert returned no row; the second write only looked up.
+		expect(seen).toMatchObject({ prechecks: 2, inserts: 1, transactions: 2, committed: 1 });
 		expect({ queue: await queued("replay"), cursor: await cursor("replay") }).toEqual(before);
 	});
 
@@ -255,10 +290,10 @@ SELECT 'e' || lpad(n::text, 5, '0'), 't-wide', 'r' || lpad(n::text, 5, '0'), $1,
 FROM generate_series(1, 64) AS n`,
 			[wide],
 		);
-		const { store, seen } = observed("wide");
+		const { store, seen, batches } = observed("wide");
 		expect((await drain(store, "t-wide")).enqueued).toBe(64);
 		expect(seen.inserts).toBe(2);
-		for (const values of seen.batches) {
+		for (const values of batches) {
 			// After the four shared values, each row has five, the payload last.
 			const payloads = values.filter((_, index) => index >= 4 && (index - 4) % 5 === 4);
 			const bytes = payloads.reduce<number>(
@@ -282,7 +317,7 @@ FROM generate_series(1, 64) AS n`,
 		});
 		expect(await drain(store, "t-stale")).toEqual({ enqueued: 0, caughtUp: false });
 		// Only the drain that won wrote: 70 changes in two batches.
-		expect(seen).toMatchObject({ prechecks: 2, inserts: 2 });
+		expect(seen).toMatchObject({ prechecks: 0, inserts: 2 });
 		expect(await queued("stale")).toEqual(range(1, 70).map((n) => [name(n), n]));
 		expect(await cursor("stale")).toMatchObject({ position_event: "e00070", next: 71 });
 	});
@@ -302,9 +337,59 @@ FROM generate_series(1, 64) AS n`,
 		expect(await cursor("race")).toMatchObject({ position_event: "e00300", next: 301 });
 	});
 
+	serverTest("concurrent drains of different subscriptions never abort each other", async () => {
+		const subscribers = range(1, 8);
+		const pages = 6;
+		const wide = new Pool({
+			max: subscribers.length,
+			connectionTimeoutMillis: 5000,
+			connectionString: postgresTestUrl,
+			options: `-c search_path=${schema}`,
+		});
+		try {
+			for (const n of subscribers) await seed(`t-fan-${n}`, pages * 100);
+			// Every connection is open before the first drain, so the drains do overlap.
+			await Promise.all(subscribers.map(() => wide.query("SELECT pg_sleep(0.05)")));
+			const { store, seen } = observed("fan", {}, createPgExecutor(wide));
+			const results = await Promise.allSettled(
+				subscribers.map(async (n) => {
+					for (let page = 0; page < pages; page += 1)
+						expect(
+							await store.drain({ subscriptionId: `sub-${n}`, tenantId: `t-fan-${n}`, limit: 100 }),
+						).toMatchObject({ enqueued: 100 });
+				}),
+			);
+			const drains = subscribers.length * pages;
+			// One transaction for each drain: none was aborted, so none was retried.
+			expect(seen).toEqual({
+				prechecks: 0,
+				inserts: drains * 2,
+				transactions: drains,
+				committed: drains,
+				conflicts: 0,
+			});
+			expect(results.filter((result) => result.status === "rejected")).toEqual([]);
+			for (const n of subscribers) {
+				const { rows } = await executor.query(
+					`SELECT payload->>'id' AS id, tenant_id, ordinal::int AS ordinal FROM ${QUEUE} WHERE environment_id = 'fan' AND subscription_id = $1 ORDER BY ordinal`,
+					[`sub-${n}`],
+				);
+				expect(rows).toEqual(
+					range(1, pages * 100).map((change) => ({
+						id: name(change),
+						tenant_id: `t-fan-${n}`,
+						ordinal: change,
+					})),
+				);
+			}
+		} finally {
+			await wide.end();
+		}
+	});
+
 	test("a serialization failure in the second batch retries the page without serializing again", async () => {
 		await seed("t-retry", 100);
-		const { store, seen } = observed("retry", {
+		const { store, seen, batches } = observed("retry", {
 			insert: (nth, result) => {
 				if (nth === 2) throw Object.assign(new Error("could not serialize"), { code: "40001" });
 				return result;
@@ -320,18 +405,24 @@ FROM generate_series(1, 64) AS n`,
 		} finally {
 			stringify.mockRestore();
 		}
-		expect(seen).toMatchObject({ transactions: 2, inserts: 4 });
-		expect(seen.batches.slice(2)).toEqual(seen.batches.slice(0, 2));
+		expect(seen).toMatchObject({ transactions: 2, prechecks: 0, inserts: 4 });
+		expect(batches.slice(2)).toEqual(batches.slice(0, 2));
 		expect(await queued("retry")).toEqual(range(1, 100).map((n) => [name(n), n]));
 	});
 
 	describe("a failure in the second batch leaves nothing behind", () => {
+		/** Changes the answer to the second statement of its kind, and of a second write too. */
 		const second =
 			(change: (rows: readonly SqlRow[]) => readonly SqlRow[]) =>
 			(nth: number, result: SqlResult): SqlResult =>
-				nth === 2 ? { ...result, rows: change(result.rows) } : result;
+				nth % 2 === 0 ? { ...result, rows: change(result.rows) } : result;
 		const invalid = { code: "invalid-row" };
-		const cases: readonly (readonly [string, Hooks, object])[] = [
+		// Too few rows look like a change already queued, so the page is written again with lookups.
+		// Every other wrong answer is refused at once.
+		const once = { transactions: 1, prechecks: 0, inserts: 2 };
+		const twice = { transactions: 2, prechecks: 2, inserts: 4 };
+		const looked = { transactions: 2, prechecks: 2, inserts: 3 };
+		const cases: readonly (readonly [string, Hooks, object, object])[] = [
 			[
 				"the insert fails",
 				{
@@ -341,36 +432,54 @@ FROM generate_series(1, 64) AS n`,
 					},
 				},
 				{ code: "53100" },
+				once,
 			],
-			["a returned row is missing", { insert: second((rows) => rows.slice(1)) }, invalid],
-			["no row is returned", { insert: second(() => []) }, invalid],
+			["a returned row is missing", { insert: second((rows) => rows.slice(1)) }, invalid, twice],
+			["no row is returned", { insert: second(() => []) }, invalid, twice],
+			[
+				"no row is returned for the first batch either",
+				{ insert: (_nth, result) => ({ ...result, rows: [] }) },
+				invalid,
+				{ transactions: 2, prechecks: 1, inserts: 2 },
+			],
 			[
 				"another event ID is returned",
 				{ insert: second((rows) => [...rows.slice(1), { event_id: "evt_other" }]) },
 				invalid,
+				once,
 			],
 			[
 				"an event ID is returned twice in place of another",
 				{ insert: second((rows) => [...rows.slice(1), rows[1] as SqlRow]) },
 				invalid,
+				once,
 			],
 			[
 				"a row is returned twice in addition",
 				{ insert: second((rows) => [...rows, rows[0] as SqlRow]) },
 				invalid,
+				once,
 			],
 			[
 				"a returned event ID does not decode",
 				{ insert: second((rows) => [...rows.slice(1), { event_id: 7 }]) },
 				invalid,
+				once,
 			],
 			[
 				"a looked-up event ID does not decode",
-				{ precheck: second(() => [{ event_id: null }]) },
+				{ insert: second(() => []), precheck: second(() => [{ event_id: null }]) },
 				invalid,
+				looked,
+			],
+			[
+				"another event ID is looked up",
+				{ insert: second(() => []), precheck: second(() => [{ event_id: "evt_other" }]) },
+				invalid,
+				looked,
 			],
 		];
-		for (const [index, [title, hooks, error]] of cases.entries())
+		for (const [index, [title, hooks, error, sent]] of cases.entries())
 			test(title, async () => {
 				const environmentId = `fail-${index}`;
 				const tenant = `t-fail-${index}`;
@@ -381,13 +490,23 @@ FROM generate_series(1, 64) AS n`,
 				await seed(tenant, 100);
 				const { store, seen } = observed(environmentId, hooks);
 				await expect(drain(store, tenant)).rejects.toMatchObject(error);
-				expect(seen).toMatchObject({ transactions: 1, prechecks: 2 });
+				expect(seen).toMatchObject({ ...sent, committed: 0 });
 				expect(await queued(environmentId)).toEqual([]);
 				expect(await cursor(environmentId)).toEqual(before);
 				// The same changes are queued by the next drain, from the first ordinal.
 				expect((await drain(observed(environmentId).store, tenant)).enqueued).toBe(100);
 				expect(await queued(environmentId)).toEqual(range(1, 100).map((n) => [name(n), n]));
 			});
+	});
+
+	test("one insert that wrongly returns no row costs a second write, not a change", async () => {
+		await seed("t-empty", 100);
+		const { store, seen } = observed("empty", {
+			insert: (nth, result) => (nth === 1 ? { ...result, rows: [] } : result),
+		});
+		expect((await drain(store, "t-empty")).enqueued).toBe(100);
+		expect(seen).toMatchObject({ prechecks: 2, inserts: 3, transactions: 2, committed: 1 });
+		expect(await queued("empty")).toEqual(range(1, 100).map((n) => [name(n), n]));
 	});
 
 	test("a returned row order other than the inserted one is accepted", async () => {
@@ -409,8 +528,8 @@ FROM generate_series(1, 64) AS n`,
 			entries: 140,
 			rowsSkipped: 0,
 		});
-		// One batch for the drain, three for the 140 changes of the rebaseline.
-		expect(seen).toMatchObject({ prechecks: 4, inserts: 4 });
+		// One insert for the drain; three lookups and inserts for the 140 changes of the rebaseline.
+		expect(seen).toMatchObject({ prechecks: 3, inserts: 4, transactions: 2, committed: 2 });
 		expect(await queued("rebase")).toEqual(range(1, 150).map((n) => [name(n), n]));
 		expect(await cursor("rebase")).toMatchObject({ next: 151 });
 	});
