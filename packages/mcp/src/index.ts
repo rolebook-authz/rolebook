@@ -7,7 +7,7 @@ import {
 	type ToolEditResult,
 	type ToolGuardOptions,
 } from "@rolebook/ai";
-import { createToolEngine, validateBindings } from "@rolebook/ai/adapter";
+import { captureOptions, createToolEngine, validateBindings } from "@rolebook/ai/adapter";
 
 /** A tool callback of an MCP server: the parsed arguments, then the request's extra data. */
 export type McpToolHandler<Extra = any> = (args: any, extra: Extra) => unknown;
@@ -51,9 +51,10 @@ export function guardMcpHandlers<Extra = any>(
 	handlers: Readonly<Record<string, McpToolHandler<Extra>>>,
 	options: GuardMcpHandlersOptions<Extra>,
 ): Record<string, (args: unknown, extra: Extra) => Promise<any>> {
-	// Each is read once and called on the options, like a method.
-	const { callId, onInternalError } = options;
-	const checked = validateBindings(Object.keys(handlers), options.bindings, options, {
+	// Each option is read once and called on the options, like a method.
+	const { callId, bindings } = options;
+	const captured = captureOptions(options);
+	const checked = validateBindings(Object.keys(handlers), bindings, captured, {
 		editsAreTools: true,
 	});
 	// Without a prototype, a tool may have any name, such as "__proto__".
@@ -74,7 +75,7 @@ export function guardMcpHandlers<Extra = any>(
 					{ ...binding, output: { from: mcpStructuredContent, ...binding.output } }
 				: binding;
 	}
-	const engine = createToolEngine(Object.keys(normalized), normalized, options);
+	const engine = createToolEngine(Object.keys(normalized), normalized, captured);
 	const guarded: Record<string, (args: unknown, extra: Extra) => Promise<any>> =
 		Object.create(null);
 	for (const [toolName, binding] of Object.entries(engine.bindings)) {
@@ -86,7 +87,7 @@ export function guardMcpHandlers<Extra = any>(
 					toolCallId = callId?.call(options, toolName, args, extra);
 				} catch (error) {
 					// Observed but not awaited, so a rejected reporter cannot end the process.
-					void Promise.resolve(onInternalError?.call(options, error)).catch(() => {});
+					void Promise.resolve(captured.onInternalError?.(error)).catch(() => {});
 					throw new ToolGuardError("INVALID_CONTEXT");
 				}
 				const call = { toolName, ...(toolCallId === undefined ? {} : { toolCallId }) };

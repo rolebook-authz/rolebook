@@ -13,6 +13,7 @@ import {
 	parseCliArgs,
 	parseSemver,
 	publishRelease,
+	runNpmCommand,
 	satisfiesCaret,
 	sha256Hex,
 	sriSha512,
@@ -775,7 +776,8 @@ describe("AI package publication", () => {
 
 	/**
 	 * A registry where an upload is visible only after `visibleAfter` milliseconds, on a clock that
-	 * only waits and registry reads move. `latest` holds the versions that are released already.
+	 * only waits and registry reads move. `latest` holds the versions that are released already. A
+	 * read that needs more than its time limit is stopped, unless `overrun` lets it succeed late.
 	 */
 	function registry(
 		packages: readonly Fixture[],
@@ -783,6 +785,8 @@ describe("AI package publication", () => {
 			latest?: Record<string, string>;
 			visibleAfter?: (name: string) => number;
 			viewMs?: number;
+			uploadMs?: number;
+			overrun?: boolean;
 		} = {},
 	) {
 		const { dir, integrities } = makeFixtureRelease(packages);
@@ -794,7 +798,14 @@ describe("AI package publication", () => {
 		const answer: { change?: (args: readonly string[]) => CommandResult | undefined } = {};
 		const ok = (stdout: string) => ({ status: 0, stdout, stderr: "" });
 		const absent = { status: 1, stdout: "", stderr: "npm error code E404" };
-		const runCommand = (_command: string, args: readonly string[]): CommandResult => {
+		const limits = { reads: [] as (number | undefined)[], uploads: [] as (number | undefined)[] };
+		const runCommand = (
+			_command: string,
+			args: readonly string[],
+			_env: NodeJS.ProcessEnv,
+			timeoutMs?: number,
+		): CommandResult => {
+			limits[args[0] === "publish" ? "uploads" : "reads"].push(timeoutMs);
 			if (args[0] === "--version") return ok("11.17.0");
 			const changed = answer.change?.(args);
 			if (changed) return changed;
@@ -804,10 +815,16 @@ describe("AI package publication", () => {
 				);
 				if (!found) throw new Error(`unexpected tarball ${args[1]}`);
 				events.push(`publish ${found.name}`);
+				clock.ms += options.uploadMs ?? 0;
 				if (!args.includes("--dry-run")) uploaded.set(found.name, clock.ms);
 				return ok("");
 			}
-			clock.ms += options.viewMs ?? 0;
+			const viewMs = options.viewMs ?? 0;
+			if (!options.overrun && timeoutMs !== undefined && viewMs > timeoutMs) {
+				clock.ms += timeoutMs;
+				throw new Error("npm-publish failed to run npm: spawnSync npm ETIMEDOUT");
+			}
+			clock.ms += viewMs;
 			const [, spec = "", field] = args;
 			const name = spec.replace(/(?!^)@.*$/, "");
 			if (args.includes("--prefer-online")) events.push(`${field} ${name}`);
@@ -837,7 +854,7 @@ describe("AI package publication", () => {
 			});
 		const uploads = () =>
 			events.filter((event) => event.startsWith("publish ")).map((event) => event.slice(8));
-		return { publish, uploads, events, waits, clock, answer, uploaded };
+		return { publish, uploads, events, waits, clock, answer, uploaded, limits };
 	}
 	const names = (packages: readonly Fixture[]) => packages.map(({ name }) => name);
 
@@ -974,6 +991,16 @@ describe("AI package publication", () => {
 		expect(host.uploads()).toEqual([]);
 	});
 
+	test("an incompatible engine in the same release is not reported as missing on npm", async () => {
+		const host = registry([core, guardrails, sharing, engine, adapter("mcp", "1.1.0", "^1.2.0")], {
+			latest: { "@rolebook/ai": "1.4.0" },
+		});
+		await expect(host.publish()).rejects.toThrow(
+			"@rolebook/mcp needs @rolebook/ai ^1.2.0, but this release has 1.0.0",
+		);
+		expect(host.uploads()).toEqual([]);
+	});
+
 	test("a later release of one adapter uses the engine that is on npm", async () => {
 		const host = registry([adapter("mcp", "1.0.1")], { latest: { "@rolebook/ai": "1.4.2" } });
 		expect((await host.publish()).published).toEqual(["@rolebook/mcp@1.0.1"]);
@@ -1011,6 +1038,85 @@ describe("AI package publication", () => {
 		await expect(slow.publish()).resolves.toMatchObject({
 			published: ["@rolebook/cli@1.4.0"],
 		});
+	});
+
+	test("slow reads use the same budget, and nothing is uploaded once it is used up", async () => {
+		// A minute for every read would add up to more than an hour for the whole release.
+		for (const overrun of [false, true]) {
+			const slow = registry(full, { viewMs: 60_000, overrun });
+			for (let run = 0; run < 2; run++) {
+				const started = slow.clock.ms;
+				slow.limits.reads.length = 0;
+				await expect(slow.publish()).rejects.toThrow(/verification timed out/);
+				expect(slow.clock.ms - started).toBeLessThanOrEqual(VERIFICATION_BUDGET_MS);
+				// Each read may take only what the reads and waits before it have left.
+				for (const [index, limit] of slow.limits.reads.entries())
+					if (index > 0) expect(limit).toBe(VERIFICATION_BUDGET_MS - (index - 1) * 60_000);
+				// The resumed run spends its own budget on reads of what is on npm already.
+				expect(slow.uploads()).toEqual(names([core, guardrails, sharing, engine, mcp, tanstack]));
+			}
+			expect(slow.limits.uploads.every((limit) => limit === undefined)).toBe(true);
+		}
+
+		const control = registry(full, { viewMs: 1, uploadMs: 10 * 60_000 });
+		expect((await control.publish()).published).toHaveLength(full.length);
+		// The uploads took much longer than the budget. They neither count nor have a limit.
+		expect(control.limits.uploads).toEqual(full.map(() => undefined));
+		for (const limit of control.limits.reads) {
+			expect(limit).toBeGreaterThan(VERIFICATION_BUDGET_MS - 1_000);
+			expect(limit).toBeLessThanOrEqual(VERIFICATION_BUDGET_MS);
+		}
+	});
+
+	test("a read that ends after the budget does not count, also when it succeeds", async () => {
+		for (const viewMs of [VERIFICATION_BUDGET_MS, VERIFICATION_BUDGET_MS + 1])
+			for (const dryRun of [true, false]) {
+				const host = registry([core], { viewMs, overrun: true });
+				await expect(host.publish(dryRun)).rejects.toThrow(/verification timed out/);
+				expect(host.uploads()).toEqual([]);
+			}
+	});
+
+	test("the reads before the first upload share the budget too", async () => {
+		const latest = {
+			"@rolebook/core": "1.3.0",
+			"@rolebook/guardrails": "1.0.1",
+			"@rolebook/sharing": "2.1.0",
+		};
+		const host = registry([engine, mcp], { latest, viewMs: 299_999 });
+		await expect(host.publish()).rejects.toThrow(/verification timed out/);
+		expect(host.limits.reads.slice(1)).toEqual([900_000, 600_001, 300_002, 3]);
+		expect(host.uploads()).toEqual([]);
+	});
+
+	test("a resumed run that only skips still stops when its reads take too long", async () => {
+		const host = registry(full);
+		await host.publish();
+		host.events.length = 0;
+		const slow = host.clock.ms;
+		host.answer.change = (args) => {
+			if (args[0] === "view") host.clock.ms += 60_000;
+			return undefined;
+		};
+		await expect(host.publish()).rejects.toThrow(/verification timed out/);
+		expect(host.uploads()).toEqual([]);
+		expect(host.clock.ms - slow).toBeLessThanOrEqual(VERIFICATION_BUDGET_MS);
+	});
+
+	test("the real runner stops a read that ignores SIGTERM, and fails", () => {
+		const node = (script: string, timeoutMs?: number) =>
+			runNpmCommand("node", ["-e", script], process.env, timeoutMs);
+		const started = performance.now();
+		expect(() =>
+			node("process.on('SIGTERM', () => {}); setTimeout(() => process.exit(0), 20_000)", 1_000),
+		).toThrow(/failed to run node: .*ETIMEDOUT/);
+		expect(performance.now() - started).toBeLessThan(10_000);
+		for (const timeoutMs of [undefined, 20_000])
+			expect(node("console.log('ok'); process.exit(3)", timeoutMs)).toEqual({
+				status: 3,
+				stdout: "ok\n",
+				stderr: "",
+			});
 	});
 
 	test("understands only caret ranges", () => {

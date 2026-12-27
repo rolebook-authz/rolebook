@@ -6,6 +6,7 @@ import {
 	type ToolGuardOptions,
 } from "@rolebook/ai";
 import {
+	captureOptions,
 	createToolEngine,
 	RESULT_WITHHELD,
 	validateBindings,
@@ -16,7 +17,7 @@ import {
 } from "@rolebook/ai/adapter";
 import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
 
-const options: ToolGuardOptions = {
+const options: ToolGuardOptions = captureOptions({
 	authorizer: createAuthorizer(
 		definePolicy({
 			version: "1",
@@ -32,7 +33,7 @@ const options: ToolGuardOptions = {
 		assignments: [],
 	}),
 	invocations: createMemoryInvocationStore(),
-};
+});
 const registration: ToolRegistration = validateBindings(
 	["read"],
 	{

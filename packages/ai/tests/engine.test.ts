@@ -101,6 +101,7 @@ test("the public values are the engine, and the boundary holds no unchecked way 
 	]);
 	expect(Object.keys(adapter).sort()).toEqual([
 		"RESULT_WITHHELD",
+		"captureOptions",
 		"createToolEngine",
 		"validateBindings",
 	]);

@@ -508,8 +508,10 @@ procedure. Never mix manual dispatches with an active coordinated release.
    `npm view <name>@<version> dist.integrity`. If a version is still missing or its `latest` tag has not updated,
    the verifier repeats registry reads for pending packages only. It makes up to 11 checks with
    increasing delays capped at one minute (up to 7 minutes 15 seconds of scheduled waiting
-   per verification phase: before each AI package and the CLI, and after the batch). All phases of one
-   run share a budget of 15 minutes, because the job stops after 30 minutes and also has to upload. A package that was verified
+   per verification phase: before each AI package and the CLI, and after the batch). All registry
+   reads and waits of one run share a budget of 15 minutes, because the job stops after 30 minutes and also has to
+   upload. The budget includes the checks before the first upload and the reads for versions that a rerun skips. Each
+   read is stopped when the budget ends, and nothing more is uploaded. An upload does not count and is never cut off. A package that was verified
    before one upload is not checked again until the final phase, which checks all of them. A visible version with a different integrity hash fails immediately. After a visibility
    timeout, rerun the failed job to verify the original artifacts. The job skips versions already
    published with matching integrity.

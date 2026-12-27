@@ -568,6 +568,8 @@ Keep these points in mind:
 
 ### What changes on a guarded tool
 
+- **A call cannot outlive its run.** When the run finishes, is aborted or fails, a check that is still waiting
+  refuses its call, and the tool does not run.
 - **Client tools and provider tools throw `TypeError`,** because your server does not run them.
 - **A redacted tool loses `outputSchema`, `resultMetadataSchema` and `metadata.mcp`.** The last one can link an MCP
   UI resource that would show the raw record. An `"unrestricted"` tool keeps all three.
@@ -627,9 +629,12 @@ export const tools = guardTools(remote, {
 The guard checks the call against your own records, but the remote server chooses the record that it
 returns. Connect the client with credentials for the signed-in user's tenant, so that server cannot answer from another one.
 
-Leave `from` out if you give the client an `outputSchema`. It then returns the structured content
-itself. Name the tools you want with `schemas`: a tool that the remote server adds later has no
-binding, and `guardTools()` throws.
+Leave `from` out if you give the client an `outputSchema` for the tool. The client then returns the structured
+content itself.
+
+**Name the tools you want with `schemas`.** The client then leaves out every other tool, so a tool that the remote
+server adds later never reaches the model. Without `schemas`, the client returns every tool that the server lists. A new
+one then has no binding, and `guardTools()` throws until you add one.
 
 ### Your own MCP server
 
@@ -1141,7 +1146,7 @@ and Rolebook cannot detect a wrong one. Whoever writes an adapter can let any ca
 code that authenticates your users.
 
 ```ts
-import type { ToolBinding, ToolGuardOptions } from "@rolebook/ai";
+import type { ToolBinding, ToolEditResult, ToolGuardOptions } from "@rolebook/ai";
 import { createToolEngine } from "@rolebook/ai/adapter";
 
 type Execute = (input: unknown) => unknown;
@@ -1156,7 +1161,11 @@ export function guard(
   const engine = createToolEngine([...handlers.keys()], bindings, options);
   return async (toolName: string, toolCallId: string, input: unknown) => {
     const execute = handlers.get(toolName);
-    return engine.execute({ toolName, toolCallId }, input, execute ? { execute } : {});
+    const output = await engine.execute({ toolName, toolCallId }, input, execute ? { execute } : {});
+    // An edit also returns its receipt, which is for your code. The framework gets only the status.
+    return engine.bindings[toolName]?.edit
+      ? { status: (output as ToolEditResult).status }
+      : output;
   };
 }
 ```
@@ -1171,8 +1180,10 @@ export function guard(
 - **Leave `messages` out** unless the framework uses the message format of the Vercel AI SDK. Rolebook reads
   confirmations from it.
 - **Read `engine.bindings`, not the bindings that you were given.** They are a frozen copy that later changes cannot affect.
-- **Keep unredacted values away from the model.** The output of a tool is redacted, but the events, logs and
-  metadata of the framework are not.
+- **Keep unredacted values away from the model.** The output of a tool is redacted, but the receipt of an edit, and
+  the events, logs and metadata of the framework, are not.
+- **Read each option once.** `createToolEngine()` does. If your adapter also uses the options itself, call
+  [`captureOptions()`](#captureoptions) first and use only its result.
 - **Make `@rolebook/ai` a peer dependency,** so that your adapter shares the application's copy.
 
 ### `createToolEngine`
@@ -1239,6 +1250,14 @@ function validateBindings(names: readonly string[], bindings: Readonly<Record<st
 ```
 
 The check that `createToolEngine()` does, for an adapter that has to change the bindings first. Pass the changed bindings to `createToolEngine()`, which checks them again. Set `editsAreTools` when an edit binding makes a tool by itself, so its name does not have to be in `names`.
+
+### `captureOptions`
+
+```ts api="@rolebook/ai/adapter"
+function captureOptions(options: ToolGuardOptions): ToolGuardOptions;
+```
+
+Reads each engine option once and returns a frozen copy, so every later step uses the same values. Functions, also inherited ones, still run as methods of `options`. The authorizer, stores and other objects stay the same objects. Use it when your adapter passes the options to `validateBindings()` and `createToolEngine()`, or reads one itself. It leaves out options that are not the engine's, so read your own from `options`, also once.
 
 ### `ToolRegistration`
 

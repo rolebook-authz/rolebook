@@ -60,7 +60,14 @@ const plan = {
 	patchSha256: sha,
 	releases: [{ name, directory: ".", type: "minor", oldVersion: "1.0.0", newVersion: "1.1.0" }],
 };
-const artifact = { name, version: "1.1.0", integrity: "sha512-AQ==", sha256: "", tarballPath: "" };
+const artifact = {
+	name,
+	version: "1.1.0",
+	integrity: "sha512-AQ==",
+	sha256: "",
+	tarballPath: "",
+	requires: {},
+};
 
 test("refuse unexpected or incomplete run identity, including dry runs", () => {
 	checkRun(run, sha, "10");

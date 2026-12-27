@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import {
 	aiPackageImportFailures,
+	applicableRecipes,
 	assertOutsideCheckout,
 	buildOrder,
 	consumerFixtures,
@@ -28,6 +29,7 @@ import {
 	unscopedCoreManifestFailures,
 	unscopedCoreSourceFailures,
 	verifyPackageConsumers,
+	workspacePackages,
 } from "../.github/scripts/package-consumers";
 import { nonWorkspaceDirectories } from "../.github/scripts/selection";
 
@@ -992,10 +994,10 @@ describe("packed package consumers", () => {
 			"recipe-vercel-ai-sdk-mcp-client",
 		]);
 		for (const recipe of NORMAL_PEER_RECIPES) {
-			if (recipe.trigger === "@rolebook/core") {
+			if (recipe.triggers.includes("@rolebook/core")) {
 				expect(recipe.packages).toEqual(["@rolebook/core"]);
 				expect(recipe.absent).toContain("@rolebook/query-postgres");
-			} else if (recipe.trigger === "@rolebook/query-postgres") {
+			} else if (recipe.triggers.includes("@rolebook/query-postgres")) {
 				expect(recipe.packages).toEqual(["@rolebook/core", "@rolebook/query-postgres"]);
 				expect(recipe.absent).toContain("@rolebook/sharing");
 				expect(recipe.compilerOptions).toMatchObject({
@@ -1011,6 +1013,36 @@ describe("packed package consumers", () => {
 			const withGuardrails = recipe.packages.includes("@rolebook/guardrails");
 			expect(recipe.absent.includes("@rolebook/guardrails")).toBe(!withGuardrails);
 		}
+	});
+
+	test("a selection of AI packages runs only the recipes whose packages it packs", () => {
+		const adapters = ["@rolebook/mcp", "@rolebook/tanstack-ai", "@rolebook/vercel-ai-sdk"];
+		const packages = workspacePackages(join(import.meta.dir, ".."));
+		const select = (...names: string[]) => {
+			const recipes = applicableRecipes(new Set(names));
+			// What the verifier packs for this selection, from the real manifests.
+			const packed = buildOrder(packages, new Set(names)).map(({ name }) => name);
+			for (const recipe of recipes)
+				expect(recipe.packages.filter((name) => !packed.includes(name))).toEqual([]);
+			return recipes.map(({ label }) => label);
+		};
+		const vercel = ["recipe-vercel-ai-sdk", "recipe-vercel-ai-sdk-mcp-client"];
+		expect(select("@rolebook/ai")).toEqual(["recipe-ai"]);
+		expect(select("@rolebook/mcp")).toEqual(["recipe-mcp"]);
+		expect(select("@rolebook/tanstack-ai")).toEqual(["recipe-tanstack-ai"]);
+		expect(select("@rolebook/vercel-ai-sdk")).toEqual(vercel);
+		expect(select("@rolebook/ai", "@rolebook/mcp")).toEqual(["recipe-ai", "recipe-mcp"]);
+		expect(select(...adapters)).toEqual(["recipe-mcp", ...vercel, "recipe-tanstack-ai"]);
+		expect(select("@rolebook/ai", ...adapters)).toEqual([
+			"recipe-ai",
+			"recipe-mcp",
+			...vercel,
+			"recipe-tanstack-ai",
+			"recipe-ai-adapters",
+		]);
+		expect(applicableRecipes(new Set(packages.map(({ name }) => name)))).toEqual(
+			NORMAL_PEER_RECIPES,
+		);
 	});
 
 	test("each AI recipe refuses the AI packages and frameworks that it does not list", () => {

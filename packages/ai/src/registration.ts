@@ -1,13 +1,8 @@
+import { on } from "./capture.js";
 import type { ToolBinding, ToolGuardOptions, ToolOutputRule } from "./types.js";
 
 /** The checked bindings of one set of tools, by tool name. Nothing can change them. */
 export type ToolRegistration = Readonly<Record<string, ToolBinding>>;
-
-type Method = (this: unknown, ...args: never[]) => unknown;
-
-/** Calls a method on the object it was read from, so a binding may be an instance of a class. */
-const on = <T>(receiver: unknown, method: T): T =>
-	((...args: never[]) => (method as Method).apply(receiver, args)) as T;
 
 /**
  * Reads each known field once, by ordinary access. A field that a class or a prototype supplies
@@ -41,7 +36,7 @@ function snapshotOutput(name: string, output: unknown): ToolOutputRule | "unrest
 	return Object.freeze({
 		permission,
 		fields: Object.freeze(copied),
-		...("from" in output ? { from } : {}),
+		...("from" in output ? { from: from === undefined ? from : on(output, from) } : {}),
 		...(each === undefined ? {} : { each: on(output, each) }),
 	}) as ToolOutputRule;
 }

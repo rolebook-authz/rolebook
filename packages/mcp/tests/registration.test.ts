@@ -129,6 +129,74 @@ describe("registration", () => {
 		expect(receivers).toEqual([options]);
 	});
 
+	test("reads every engine option once and keeps the receiver of each function", async () => {
+		const reads: string[] = [];
+		const receivers: unknown[] = [];
+		const errors: unknown[] = [];
+		const values: Record<string, unknown> = {
+			...base,
+			invocations,
+			bindings: { a: read, b: edit },
+			session(this: unknown) {
+				receivers.push(this);
+				return sessionOf();
+			},
+			callId(this: unknown, _name: string, input: any) {
+				receivers.push(this);
+				if (input.fail) throw new Error("No ID");
+				return "k1";
+			},
+			onInternalError(this: unknown, error: unknown) {
+				receivers.push(this);
+				errors.push(error);
+			},
+		};
+		const options = Object.create(
+			Object.defineProperties(
+				{},
+				Object.fromEntries(
+					Object.keys(values).map((key) => [
+						key,
+						{
+							get: () => {
+								reads.push(key);
+								return values[key];
+							},
+						},
+					]),
+				),
+			),
+		);
+		const guarded = guardMcpHandlers({ a: structured }, options);
+		expect(reads.sort()).toEqual(Object.keys(values).sort());
+		for (const key of Object.keys(values)) values[key] = undefined;
+		expect(await guarded.a?.(args, {})).toMatchObject({ structuredContent: plan });
+		expect(await guarded.a?.({ ...args, fail: true }, {})).toMatchObject({
+			content: [{ text: new ToolGuardError("INVALID_CONTEXT").message }],
+		});
+		expect(errors).toEqual([new Error("No ID")]);
+		expect(receivers.length).toBeGreaterThan(3);
+		for (const receiver of receivers) expect(receiver).toBe(options);
+		expect(reads).toHaveLength(Object.keys(values).length);
+	});
+
+	test("a failing reporter gives the same results as before for a failing callId", async () => {
+		const failing = () => {
+			throw new Error("SECRET");
+		};
+		for (const [onInternalError, code] of [
+			[failing, "UNAVAILABLE"],
+			[async () => failing(), "INVALID_CONTEXT"],
+			[undefined, "INVALID_CONTEXT"],
+		] as const) {
+			const options = { bindings: { a: read }, callId: failing, onInternalError };
+			expect(await guard({ a: structured }, options).a?.(args, {})).toEqual({
+				content: [{ type: "text", text: new ToolGuardError(code).message }],
+				isError: true,
+			});
+		}
+	});
+
 	test("a handler that is missing gives a failed tool, not a raw error", async () => {
 		const guarded = guard({ a: undefined }, { bindings: { a: read } });
 		expect(await guarded.a?.(args, {})).toMatchObject({

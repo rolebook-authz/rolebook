@@ -898,20 +898,65 @@ describe("an earlier middleware that changes results", () => {
 	});
 
 	/** The hooks as `chat()` calls them, for orders that a real run seldom has. */
-	const manual = (guarded: GuardedTanStackTools, args: unknown) => {
+	const manual = (guarded: GuardedTanStackTools, args: unknown, id = "c1") => {
 		const ctx = {} as never;
 		const tool = guarded.tools[0] as any;
 		const { name } = tool;
-		const toolCall = { id: "c1", type: "function", function: { name, arguments: "{}" } };
-		const info = { toolCall, tool, toolName: name, toolCallId: "c1" };
-		const { onGuardToolCall, onAfterToolCall, onAbort } = guarded.middleware;
+		const toolCall = { id, type: "function", function: { name, arguments: JSON.stringify(args) } };
+		const info = { toolCall, tool, toolName: name, toolCallId: id };
+		const { onGuardToolCall, onAfterToolCall, onFinish, onAbort, onError } = guarded.middleware;
 		return {
-			guard: () => onGuardToolCall?.(ctx, { ...info, args } as never),
-			execute: () => tool.execute(args, { toolCallId: "c1" }),
+			guard: (input = args) => onGuardToolCall?.(ctx, { ...info, args: input } as never),
+			execute: () => tool.execute(args, { toolCallId: id }),
 			after: (result: unknown) =>
 				onAfterToolCall?.(ctx, { ...info, ok: true, duration: 0, result } as never),
+			finish: () => onFinish?.(ctx, {} as never),
 			abort: () => onAbort?.(ctx, {} as never),
+			error: () => onError?.(ctx, {} as never),
 		};
+	};
+	const ENDS = ["finish", "abort", "error"] as const;
+	const skipped = { type: "skip", result: { error: REFUSED } } as const;
+	const shows = (result: unknown) => ({ type: "replaceResult", result, metadata: {} }) as const;
+	const replayed = { ...committed, status: "replayed" } as Answer;
+
+	/** An edit tool whose session, and so whose check, waits for `release()` once it is closed. */
+	const gatedEditing = (answers: Answer[] = [committed, replayed]) => {
+		const scripted = scriptedRun(answers, undefined);
+		const state = { closed: false, held: true, loads: 0 };
+		let waiting = Promise.withResolvers<undefined>();
+		let gate = Promise.withResolvers<undefined>();
+		const session = async () => {
+			state.loads += 1;
+			if (state.closed) {
+				waiting.resolve(undefined);
+				await gate.promise;
+			}
+			return sessionOf({ run: scripted.run, ...(state.held ? {} : { assignments: [] }) });
+		};
+		const { guarded, errors } = editing({ options: { session } });
+		return {
+			guarded,
+			errors,
+			state,
+			updates: scripted.updates,
+			close() {
+				waiting = Promise.withResolvers();
+				gate = Promise.withResolvers();
+				state.closed = true;
+			},
+			reached: () => waiting.promise,
+			release() {
+				state.closed = false;
+				gate.resolve(undefined);
+			},
+		};
+	};
+	/** A later run with the same name, ID and input object must still be told apart. */
+	const nextCommits = async (guarded: GuardedTanStackTools) => {
+		const next = manual(guarded, renameInput);
+		expect(await next.guard()).toBeUndefined();
+		expect(await next.after(await next.execute())).toEqual(shows({ status: "committed" }));
 	};
 
 	test("two runs that cannot be told apart do not name an edit's outcome", async () => {
@@ -934,6 +979,173 @@ describe("an earlier middleware that changes results", () => {
 		const run = manual(editing().guarded, renameInput);
 		await run.guard();
 		expect(await run.after({ status: "committed" })).toMatchObject({ result: { error: UNKNOWN } });
+	});
+
+	test("a check that is still waiting when its run ends allows and leaves nothing", async () => {
+		for (const end of ENDS)
+			for (const held of [true, false]) {
+				const { guarded, errors, updates, ...gate } = gatedEditing();
+				const ended = manual(guarded, renameInput);
+				gate.close();
+				const guard = ended.guard();
+				await gate.reached();
+				await ended[end]();
+				// The check can also fail after the end.
+				gate.state.held = held;
+				gate.release();
+				expect(await guard).toEqual(skipped);
+				expect(await ended.after(skipped.result)).toEqual(shows(skipped.result));
+				gate.state.held = true;
+				await nextCommits(guarded);
+				expect(updates).toHaveLength(1);
+				expect(errors).toEqual([]);
+			}
+	});
+
+	test("work of other runs goes on while the check of an ended run waits", async () => {
+		const { guarded, ...gate } = gatedEditing();
+		const ended = manual(guarded, renameInput);
+		gate.close();
+		const guard = ended.guard();
+		await gate.reached();
+		await ended.abort();
+		// Only new sessions load at once. The first check still waits.
+		gate.state.closed = false;
+		const other = manual(guarded, { title: "Other" }, "c2");
+		expect(await other.guard()).toBeUndefined();
+		const same = manual(guarded, renameInput);
+		expect(await same.guard()).toBeUndefined();
+		gate.release();
+		expect(await guard).toEqual(skipped);
+		// The late end of the check does not make the pending call of the other run ambiguous.
+		expect(await same.after(await same.execute())).toEqual(shows({ status: "committed" }));
+		expect(await other.after(await other.execute())).toEqual(shows({ status: "replayed" }));
+	});
+
+	test("a call after the end of its run is refused without a check", async () => {
+		for (const end of ENDS) {
+			const { guarded, state } = gatedEditing();
+			const ended = manual(guarded, renameInput);
+			await ended.guard();
+			await ended[end]();
+			const { loads } = state;
+			expect(await ended.guard()).toEqual(skipped);
+			expect(state.loads).toBe(loads);
+			await nextCommits(guarded);
+		}
+	});
+
+	test("an edit that was running when its run ended has no known status", async () => {
+		const { guarded, errors } = gatedEditing();
+		const ended = manual(guarded, renameInput);
+		await ended.guard();
+		await ended.abort();
+		const result = await ended.execute();
+		expect(await ended.after(result)).toEqual(shows({ error: UNKNOWN }));
+		// It did reach Rolebook, so it is not reported as skipped.
+		expect(errors).toEqual([]);
+	});
+
+	test("a call that is checked again keeps one match", async () => {
+		const { guarded, ...gate } = gatedEditing();
+		const again = manual(guarded, renameInput);
+		await again.guard();
+		await again.guard();
+		expect(await again.after(await again.execute())).toEqual(shows({ status: "committed" }));
+
+		// Also when both checks wait at the same time.
+		const both = manual(guarded, renameInput);
+		gate.close();
+		const guards = [both.guard(), both.guard()];
+		await gate.reached();
+		gate.release();
+		expect(await Promise.all(guards)).toEqual([undefined, undefined]);
+		expect(await both.after(await both.execute())).toEqual(shows({ status: "replayed" }));
+	});
+
+	test("a call that is refused the second time leaves nothing behind", async () => {
+		const { guarded, state } = gatedEditing();
+		const call = manual(guarded, renameInput);
+		await call.guard();
+		state.held = false;
+		const decision = await call.guard();
+		expect(decision).toEqual(skipped);
+		state.held = true;
+		expect(await call.after((decision as typeof skipped).result)).toBeUndefined();
+		await nextCommits(guarded);
+	});
+
+	test("a call that ran twice, or ran before its refusal, has no known status", async () => {
+		const twice = manual(gatedEditing().guarded, renameInput);
+		for (let run = 0; run < 2; run++) {
+			await twice.guard();
+			await twice.execute();
+		}
+		expect(await twice.after({ status: "committed" })).toEqual(shows({ error: UNKNOWN }));
+
+		const { guarded, updates } = gatedEditing();
+		const refused = manual(guarded, renameInput);
+		await refused.guard();
+		await refused.execute();
+		const decision = (await refused.guard({ title: "Changed" })) as { result: unknown };
+		expect(decision).toMatchObject({ type: "skip", result: { error: expect.any(String) } });
+		expect(updates).toHaveLength(1);
+		expect(await refused.after(decision.result)).toEqual(shows({ error: UNKNOWN }));
+	});
+
+	test("a chat that is aborted during the check never runs the tool", async () => {
+		const reached = Promise.withResolvers<undefined>();
+		const gate = Promise.withResolvers<undefined>();
+		const settled = Promise.withResolvers<unknown>();
+		const abortController = new AbortController();
+		const { guarded, ran } = reading({
+			options: {
+				session: async () => {
+					reached.resolve(undefined);
+					await gate.promise;
+					return sessionOf();
+				},
+			},
+		});
+		const { onGuardToolCall, onAbort } = guarded.middleware;
+		let aborts = 0;
+		const middleware: ChatMiddleware = {
+			...guarded.middleware,
+			async onGuardToolCall(ctx, info) {
+				const decision = await onGuardToolCall?.(ctx, info);
+				settled.resolve(decision);
+				return decision;
+			},
+			async onAbort(ctx, info) {
+				aborts += 1;
+				await onAbort?.(ctx, info);
+			},
+		};
+		const adapter = fakeText();
+		adapter.setResponses([
+			{ toolCalls: [{ id: "c1", name: "read", input: { id: "d1" } }] },
+			{ text: "done" },
+		] as never);
+		const stream = chat({
+			adapter,
+			threadId: "thread-1",
+			messages: [{ role: "user", content: "go" }],
+			tools: guarded.tools,
+			middleware: [middleware],
+			abortController,
+		} as never) as AsyncIterable<unknown>;
+		const consumed = (async () => {
+			for await (const _chunk of stream);
+		})();
+		await reached.promise;
+		abortController.abort();
+		// Whichever comes first, the end of the run or the end of the check, no tool runs.
+		await Promise.race([consumed.catch(() => {}), Bun.sleep(20)]);
+		gate.resolve(undefined);
+		await settled.promise;
+		await consumed.catch(() => {});
+		expect(aborts).toBe(1);
+		expect(ran).toEqual([]);
 	});
 
 	test("a run that ends early leaves nothing behind for the next one", async () => {

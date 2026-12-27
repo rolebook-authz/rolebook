@@ -70,6 +70,8 @@ export type CommandRunner = (
 	command: string,
 	args: readonly string[],
 	env: NodeJS.ProcessEnv,
+	/** Set for a read. The runner must throw when the command does not end in this time. */
+	timeoutMs?: number,
 ) => CommandResult;
 
 export interface PublishOptions {
@@ -163,15 +165,19 @@ export function normalizeRepositoryUrl(url: string | undefined): string {
 		.replace(/\.git$/, "");
 }
 
-function defaultRunCommand(
+export function runNpmCommand(
 	command: string,
 	args: readonly string[],
 	env: NodeJS.ProcessEnv,
+	timeoutMs?: number,
 ): CommandResult {
 	const result = spawnSync(command, [...args], {
 		env,
 		encoding: "utf8",
+		// A process can ignore SIGTERM and still exit with 0 after the timeout.
+		...(timeoutMs === undefined ? {} : { timeout: timeoutMs, killSignal: "SIGKILL" as const }),
 	});
+	// A timeout sets `error` too, also when there is an exit status.
 	if (result.error) {
 		throw new Error(`npm-publish failed to run ${command}: ${result.error.message}`);
 	}
@@ -253,11 +259,15 @@ function assertAiPackagesInstallable(
 			if (artifacts.findIndex((candidate) => candidate.name === name) > index)
 				throw new Error(`npm-publish refused: ${artifact.name} is ordered before ${name}`);
 		for (const [name, range] of Object.entries(artifact.requires)) {
-			let version = artifacts.find((candidate) => candidate.name === name)?.version;
-			if (version === undefined) {
-				if (!live.has(name)) live.set(name, readLatest(name));
-				version = live.get(name);
+			const released = artifacts.find((candidate) => candidate.name === name)?.version;
+			if (released !== undefined) {
+				if (satisfiesCaret(released, range)) continue;
+				throw new Error(
+					`npm-publish refused: ${artifact.name} needs ${name} ${range}, but this release has ${released}`,
+				);
 			}
+			if (!live.has(name)) live.set(name, readLatest(name));
+			const version = live.get(name);
 			if (version === undefined || !satisfiesCaret(version, range))
 				throw new Error(
 					`npm-publish refused: ${artifact.name} needs ${name} ${range}, but the release has none and npm has ${version ?? "no release"}`,
@@ -436,10 +446,49 @@ export function classifyRegistryIntegrityLookup(
 }
 
 /**
- * The most time that all the registry checks of one run may take together. The publish job stops
- * after 30 minutes and also needs time for the uploads.
+ * The most time that all the registry reads and the waits between them may take together in one
+ * run. The publish job stops after 30 minutes and also needs time for the uploads, which do not
+ * count and are never cut off.
  */
 export const VERIFICATION_BUDGET_MS = 15 * 60_000;
+
+function verificationBudget(now: () => number) {
+	let spentMs = 0;
+	const left = () => VERIFICATION_BUDGET_MS - spentMs;
+	const exhausted = (cause?: unknown) =>
+		new Error(
+			`npm-publish verification timed out: the registry reads and waits of this run used up ${VERIFICATION_BUDGET_MS / 60_000} minutes`,
+			{ cause },
+		);
+	const assertLeft = () => {
+		if (left() <= 0) throw exhausted();
+	};
+	return {
+		left,
+		assertLeft,
+		/** Runs one read with the time that is left. A read that ends too late does not count. */
+		read(command: (timeoutMs: number) => CommandResult): CommandResult {
+			assertLeft();
+			const started = now();
+			let result: CommandResult;
+			try {
+				// Never 0, which would mean no timeout.
+				result = command(Math.max(1, Math.ceil(left())));
+			} catch (error) {
+				spentMs += now() - started;
+				throw left() <= 0 ? exhausted(error) : error;
+			}
+			spentMs += now() - started;
+			if (left() < 0) throw exhausted();
+			return result;
+		},
+		async wait(sleep: () => Promise<void>): Promise<void> {
+			const started = now();
+			await sleep();
+			spentMs += now() - started;
+		},
+	};
+}
 
 // Shared by the packages of one check; a slow registry must not multiply the wait by their count.
 const verificationDelaysMs = [
@@ -492,12 +541,18 @@ function pendingRegistryCheck(
 export async function publishRelease(options: PublishOptions): Promise<PublishOutcome> {
 	const env = options.env ?? process.env;
 	const npmCommand = options.npmCommand ?? "npm";
-	const run = options.runCommand ?? defaultRunCommand;
+	const run = options.runCommand ?? runNpmCommand;
 	const log = options.log ?? console.log;
 	const nodeVersion = options.nodeVersion ?? process.versions.node;
 
+	const wait = options.wait ?? delay;
+	// Monotonic, so a change of the system clock cannot add time.
+	const budget = verificationBudget(options.now ?? (() => performance.now()));
+	const read = (args: readonly string[]) =>
+		budget.read((timeoutMs) => run(npmCommand, args, env, timeoutMs));
+
 	assertNoAuthTokens(env);
-	const npmVersionResult = run(npmCommand, ["--version"], env);
+	const npmVersionResult = read(["--version"]);
 	if (npmVersionResult.status !== 0) {
 		throw new Error(`npm-publish refused: could not read npm version: ${npmVersionResult.stderr}`);
 	}
@@ -509,27 +564,19 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 	);
 
 	const view = (spec: string, field: string) =>
-		run(
-			npmCommand,
-			["view", spec, field, "--json", "--prefer-online", "--registry", NPM_REGISTRY_URL],
-			env,
-		);
+		read(["view", spec, field, "--json", "--prefer-online", "--registry", NPM_REGISTRY_URL]);
 	assertAiPackagesInstallable(artifacts, (name) => readLatestTag(name, view));
 
-	const wait = options.wait ?? delay;
-	const now = options.now ?? Date.now;
-	let verificationMs = 0;
 	const visible = new Set<VerifiedArtifact>();
 	const verifyVisible = async (batch: readonly VerifiedArtifact[]) => {
 		const pending = new Set(batch);
-		const started = now();
-		const spent = () => verificationMs + now() - started;
 		let reasons: string[] = [];
 		let checks = 0;
 		for (const ms of verificationDelaysMs) {
 			if (ms > 0) {
-				if (spent() + ms > VERIFICATION_BUDGET_MS) break;
-				await wait(ms);
+				// A wait must leave time to read again.
+				if (ms >= budget.left()) break;
+				await budget.wait(() => wait(ms));
 			}
 			checks += 1;
 			reasons = [];
@@ -543,7 +590,6 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 			if (pending.size === 0) break;
 			log(`Pending registry verification: ${reasons.join("; ")}`);
 		}
-		verificationMs = spent();
 		if (pending.size > 0)
 			throw new Error(
 				`npm-publish verification timed out after ${checks} checks: ${reasons.join("; ")}`,
@@ -556,11 +602,7 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 	for (const [index, artifact] of artifacts.entries()) {
 		const spec = `${artifact.name}@${artifact.version}`;
 		const lookup = classifyRegistryIntegrityLookup(
-			run(
-				npmCommand,
-				["view", spec, "dist.integrity", "--json", "--registry", NPM_REGISTRY_URL],
-				env,
-			),
+			read(["view", spec, "dist.integrity", "--json", "--registry", NPM_REGISTRY_URL]),
 			spec,
 		);
 		if (lookup.kind === "present") {
@@ -595,6 +637,8 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 			"--ignore-scripts",
 			...(options.dryRun ? ["--dry-run"] : ["--provenance"]),
 		];
+		// The last read can use up the budget, and the upload would then have no final check.
+		budget.assertLeft();
 		const publishResult = run(npmCommand, publishArgs, env);
 		if (publishResult.status !== 0) {
 			throw new Error(

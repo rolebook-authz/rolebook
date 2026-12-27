@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { createToolEngine, validateBindings } from "../src/adapter.js";
+import { createApprovals, createMemoryApprovalStore } from "@rolebook/guardrails";
+import { captureOptions, createToolEngine, validateBindings } from "../src/adapter.js";
 import { createMemoryInvocationStore } from "../src/index.js";
 import { authorizer, documentOf, sessionOf } from "./support.js";
 
@@ -140,6 +141,10 @@ describe("registration", () => {
 			get fields() {
 				return ["id"];
 			}
+			from(value: unknown) {
+				seen.push(this);
+				return value;
+			}
 			each() {
 				seen.push(this);
 				return undefined;
@@ -166,8 +171,11 @@ describe("registration", () => {
 		expect(a.output.fields).toEqual(["id"]);
 		a.resource();
 		a.describe();
+		a.output.from();
 		a.output.each();
-		expect(seen).toEqual([binding, binding, binding.output]);
+		expect(seen).toEqual([binding, binding, binding.output, binding.output]);
+		for (const [index, receiver] of [binding, binding, binding.output, binding.output].entries())
+			expect(seen[index]).toBe(receiver);
 		expect(b.edit).toBeFunction();
 	});
 
@@ -194,5 +202,115 @@ describe("registration", () => {
 		expect(Object.keys(second.a)).toEqual(["permission", "resource", "output"]);
 		expect(second.a.output).toEqual(first.a.output);
 		expect(second.a.resource().ref).toEqual({ type: "document", id: "d1" });
+	});
+});
+
+describe("options", () => {
+	const allows = { decide: ({ decision }: any) => ({ ...decision, code: "ALLOWED" }) };
+	const call = { toolName: "a", toolCallId: "c1" };
+	const target = { execute: () => ({ id: "d1", title: "Plan" }) };
+
+	test("each is read once, and all steps use that value", async () => {
+		const first = {
+			authorizer,
+			session: () => sessionOf(),
+			guardrails: allows,
+			approvals: () => createApprovals({ store: createMemoryApprovalStore() } as never),
+			invocations,
+			onInternalError: () => {},
+		};
+		const { proxy, reads } = counted({ ...first } as Record<string, unknown>);
+		const engine = createToolEngine(["a"], { a: read } as never, proxy as never);
+		const once = Object.fromEntries(Object.keys(first).map((key) => [key, 1]));
+		expect(reads).toEqual(once);
+		// A later change of the options has no effect.
+		for (const key of Object.keys(first)) proxy[key] = null;
+		expect(await engine.execute(call, {}, target)).toEqual({ id: "d1", title: "Plan" });
+		expect(reads).toEqual(once);
+	});
+
+	test("the invocation store that was checked is the one that is used", () => {
+		let reads = 0;
+		const options = {
+			authorizer,
+			session: sessionOf(),
+			get invocations() {
+				return reads++ === 0 ? undefined : invocations;
+			},
+		};
+		expect(() => createToolEngine(["a"], { a: edit } as never, options as never)).toThrow(
+			"needs an invocation store",
+		);
+		expect(reads).toBe(1);
+	});
+
+	test("inherited functions run on the options, and services stay the same objects", async () => {
+		const seen: [string, unknown][] = [];
+		const queue = { grantsFor: () => [], request: () => [] };
+		class Options {
+			readonly authorizer = authorizer;
+			readonly invocations = invocations;
+			session() {
+				seen.push(["session", this]);
+				return sessionOf();
+			}
+			guardrails() {
+				seen.push(["guardrails", this]);
+				return {
+					decide: ({ decision }: any) => ({
+						...decision,
+						code: "APPROVAL_REQUIRED",
+						allowed: false,
+					}),
+				};
+			}
+			approvals() {
+				seen.push(["approvals", this]);
+				return queue;
+			}
+			onInternalError() {
+				seen.push(["onInternalError", this]);
+			}
+		}
+		const options = new Options();
+		const captured = captureOptions(options as never);
+		expect(captured.authorizer).toBe(options.authorizer);
+		expect(captured.invocations).toBe(options.invocations);
+		expect(Object.isFrozen(captured)).toBe(true);
+		expect(Object.isFrozen(options)).toBe(false);
+
+		// Capturing twice, as an adapter and then the engine do, keeps the first receiver.
+		const engine = createToolEngine(["a"], { a: read } as never, captured);
+		await expect(engine.execute(call, {}, target)).rejects.toMatchObject({
+			code: "APPROVAL_REQUIRED",
+		});
+		engine.report(new Error("x"));
+		expect([...new Set(seen.map(([name]) => name))].sort()).toEqual([
+			"approvals",
+			"guardrails",
+			"onInternalError",
+			"session",
+		]);
+		for (const [, receiver] of seen) expect(receiver).toBe(options);
+
+		const guardrails = { ...allows };
+		const session = sessionOf();
+		const objects = captureOptions({ authorizer, session, guardrails } as never);
+		expect(objects.session).toBe(session);
+		expect(objects.guardrails).toBe(guardrails as never);
+		expect(Object.keys(objects)).toEqual(["authorizer", "session", "guardrails"]);
+	});
+
+	test("a wrong value is never read as a missing one", async () => {
+		expect(captureOptions({ ...options, guardrails: null } as never).guardrails).toBeNull();
+		const engine = createToolEngine(
+			["a"],
+			{ a: read } as never,
+			{
+				...options,
+				guardrails: null,
+			} as never,
+		);
+		await expect(engine.execute(call, {}, target)).rejects.toMatchObject({ code: "UNAVAILABLE" });
 	});
 });

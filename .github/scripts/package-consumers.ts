@@ -281,7 +281,7 @@ function exportKeys(value: unknown): string[] {
 	return keys.length > 0 ? keys : ["."];
 }
 
-function workspacePackages(root: string): PackageInfo[] {
+export function workspacePackages(root: string): PackageInfo[] {
 	const rootManifest = readJson<Manifest>(join(root, "package.json"));
 	const directories = ["."];
 	for (const pattern of rootManifest.workspaces ?? []) {
@@ -624,8 +624,8 @@ type EntryRef = readonly [name: string, subpath: string];
 
 export type NormalPeerRecipe = {
 	readonly label: string;
-	/** The recipe runs when this package is selected. */
-	readonly trigger: string;
+	/** The recipe runs when all of these packages are selected. */
+	readonly triggers: readonly string[];
 	/** The application's direct dependencies from this checkout, as the docs advertise them. */
 	readonly packages: readonly string[];
 	/**
@@ -673,7 +673,7 @@ const sharingNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		{
 			// `@rolebook/guardrails` is an optional peer: the root entries must not need it.
 			label: `recipe-sharing-${dialect}`,
-			trigger: adapter,
+			triggers: [adapter],
 			packages: sharing,
 			externals: [],
 			entries: roots,
@@ -686,7 +686,7 @@ const sharingNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		},
 		{
 			label: `recipe-sharing-${dialect}-guardrails`,
-			trigger: adapter,
+			triggers: [adapter],
 			packages: [...sharing, "@rolebook/guardrails"],
 			externals: [],
 			entries: [...roots, [adapter, "./guardrails"]],
@@ -695,7 +695,7 @@ const sharingNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		},
 		{
 			label: `recipe-better-auth-${dialect}`,
-			trigger: "@rolebook/better-auth",
+			triggers: ["@rolebook/better-auth"],
 			packages: [...sharing, "@rolebook/better-auth"],
 			// Better Auth 1.7.14's own declarations import `bun:sqlite` types.
 			externals: ["better-auth", "bun-types"],
@@ -727,7 +727,7 @@ const aiNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 	[
 		{
 			label: "recipe-ai",
-			trigger: "@rolebook/ai",
+			triggers: ["@rolebook/ai"],
 			externals: [],
 			entries: [
 				["@rolebook/ai", "."],
@@ -737,7 +737,7 @@ const aiNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		},
 		{
 			label: "recipe-mcp",
-			trigger: "@rolebook/mcp",
+			triggers: ["@rolebook/mcp"],
 			adapters: ["@rolebook/mcp"],
 			externals: [],
 			entries: [["@rolebook/mcp", "."]],
@@ -745,7 +745,7 @@ const aiNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		},
 		{
 			label: "recipe-vercel-ai-sdk",
-			trigger: "@rolebook/vercel-ai-sdk",
+			triggers: ["@rolebook/vercel-ai-sdk"],
 			adapters: ["@rolebook/vercel-ai-sdk"],
 			// The SDK's own declarations import `json-schema` types.
 			externals: ["ai", "@types/json-schema", "zod"],
@@ -756,7 +756,7 @@ const aiNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		},
 		{
 			label: "recipe-vercel-ai-sdk-mcp-client",
-			trigger: "@rolebook/vercel-ai-sdk",
+			triggers: ["@rolebook/vercel-ai-sdk"],
 			adapters: ["@rolebook/vercel-ai-sdk"],
 			// `@ai-sdk/mcp` 2 goes with AI SDK 7 only.
 			externals: ["ai", "@ai-sdk/mcp", "@types/json-schema", "zod"],
@@ -766,7 +766,7 @@ const aiNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		},
 		{
 			label: "recipe-tanstack-ai",
-			trigger: "@rolebook/tanstack-ai",
+			triggers: ["@rolebook/tanstack-ai"],
 			adapters: ["@rolebook/tanstack-ai"],
 			externals: ["@tanstack/ai"],
 			entries: [["@rolebook/tanstack-ai", "."]],
@@ -775,7 +775,13 @@ const aiNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		},
 		{
 			label: "recipe-ai-adapters",
-			trigger: "@rolebook/ai",
+			// The engine alone selects no adapter, and an adapter alone does not select the others.
+			triggers: [
+				"@rolebook/ai",
+				"@rolebook/mcp",
+				"@rolebook/tanstack-ai",
+				"@rolebook/vercel-ai-sdk",
+			],
 			adapters: ["@rolebook/mcp", "@rolebook/tanstack-ai", "@rolebook/vercel-ai-sdk"],
 			externals: ["ai", "@tanstack/ai", "@types/json-schema", "zod"],
 			entries: [],
@@ -800,7 +806,7 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	...aiNormalPeerRecipes,
 	{
 		label: "recipe-core-query-analysis",
-		trigger: "@rolebook/core",
+		triggers: ["@rolebook/core"],
 		packages: ["@rolebook/core"],
 		externals: [],
 		entries: [
@@ -819,7 +825,7 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	{
 		// npm never installs an optional peer by itself, so the application lists hono directly.
 		label: "recipe-core-hono",
-		trigger: "@rolebook/core",
+		triggers: ["@rolebook/core"],
 		packages: ["@rolebook/core"],
 		externals: ["hono"],
 		entries: [["@rolebook/core", "./middleware/hono"]],
@@ -836,7 +842,7 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	},
 	{
 		label: "recipe-server-hono",
-		trigger: "@rolebook/server",
+		triggers: ["@rolebook/server"],
 		packages: ["@rolebook/core", "@rolebook/sharing", "@rolebook/server"],
 		externals: ["hono"],
 		entries: [["@rolebook/server", "./hono"]],
@@ -845,7 +851,7 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	},
 	{
 		label: "recipe-better-auth-drizzle",
-		trigger: "@rolebook/better-auth",
+		triggers: ["@rolebook/better-auth"],
 		packages: [
 			"@rolebook/core",
 			"@rolebook/sharing",
@@ -869,7 +875,7 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	},
 	{
 		label: "recipe-query-postgres",
-		trigger: "@rolebook/query-postgres",
+		triggers: ["@rolebook/query-postgres"],
 		packages: ["@rolebook/core", "@rolebook/query-postgres"],
 		externals: ["pg"],
 		entries: [["@rolebook/query-postgres", "."]],
@@ -891,6 +897,10 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 		],
 	},
 ];
+
+/** The recipes for a selection. Each package they list must then have been packed. */
+export const applicableRecipes = (selected: ReadonlySet<string>): readonly NormalPeerRecipe[] =>
+	NORMAL_PEER_RECIPES.filter(({ triggers }) => triggers.every((name) => selected.has(name)));
 
 async function typecheck(
 	tsc: string,
@@ -1325,8 +1335,7 @@ export async function verifyPackageConsumers(options: {
 					fixtureRoot,
 				);
 			});
-		for (const recipe of NORMAL_PEER_RECIPES) {
-			if (!selected.some((pkg) => pkg.name === recipe.trigger)) continue;
+		for (const recipe of applicableRecipes(names)) {
 			const unpacked = recipe.packages.filter((name) => !tarballOf.has(name));
 			if (unpacked.length > 0) {
 				failures.push(`${recipe.label}: ${unpacked.join(", ")} was not packed`);

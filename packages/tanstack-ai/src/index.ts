@@ -10,6 +10,7 @@ import {
 	type ToolGuardOptions,
 } from "@rolebook/ai";
 import {
+	captureOptions,
 	createToolEngine,
 	RESULT_WITHHELD,
 	validateBindings,
@@ -70,7 +71,8 @@ type ChatRun = Parameters<NonNullable<ChatMiddleware["onConfig"]>>[0];
 interface Flight {
 	readonly toolName: string;
 	readonly toolCallId: string;
-	readonly input: unknown;
+	/** The input of the last check that allowed the call. */
+	input: unknown;
 	/** Only exactly one run names the result. More than one says that the match is ambiguous. */
 	runs: number;
 	/** The redacted result. It is frozen, so the same reference is the same value. */
@@ -79,7 +81,12 @@ interface Flight {
 	editStatus?: unknown;
 }
 type GuardDecision =
-	| { readonly kind: "refused"; readonly result: { readonly error: string } }
+	| {
+			readonly kind: "refused";
+			readonly result: { readonly error: string };
+			/** What an earlier decision of the same call allowed. It can have run already. */
+			readonly flight: Flight | undefined;
+	  }
 	| { readonly kind: "allowed"; readonly flight: Flight };
 
 const EDIT_STATUS = new Set<unknown>(["committed", "replayed", "recovered"]);
@@ -170,30 +177,25 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 	const sources = tools as readonly AnyTool[];
 	const names = sources.map((tool) => tool.name);
 	const quoted = names.map((name) => `"${name}"`).join(", ");
-	if ((options as unknown as AnyRecord).approvals !== undefined)
+	// Each option is read once. The rest of this function uses only these copies.
+	const { bindings: given } = options;
+	const captured = captureOptions(options);
+	if (captured.approvals !== undefined)
 		throw new TypeError(
 			`Tools ${quoted} cannot use approvals: TanStack AI has no approval support`,
 		);
 	for (const [index, name] of names.entries())
 		if (names.indexOf(name) !== index) throw new TypeError(`Tool "${name}" is given twice`);
-	const { authorizer, session, guardrails, invocations, onInternalError } = options;
-	const engineOptions: ToolGuardOptions = {
-		authorizer,
-		session,
-		...(guardrails === undefined ? {} : { guardrails }),
-		...(invocations === undefined ? {} : { invocations }),
-		...(onInternalError === undefined ? {} : { onInternalError }),
-	};
 	// Without a prototype, a tool may have any name, such as "__proto__".
 	const undescribed: Record<string, ToolBinding> = Object.create(null);
-	const checked = validateBindings(names, options.bindings, engineOptions);
+	const checked = validateBindings(names, given, captured);
 	for (const name of names) {
 		const { describe: _describe, ...binding } = checked[name] as ToolBinding;
 		if (binding.confirm)
 			throw new TypeError(`Tool "${name}" cannot use confirm: TanStack AI has no approval support`);
 		undescribed[name] = binding as ToolBinding;
 	}
-	const engine = createToolEngine(names, undescribed, engineOptions);
+	const engine = createToolEngine(names, undescribed, captured);
 	const { bindings } = engine;
 
 	/** The error to show for a call. A held call reads as refused, because nobody can approve it. */
@@ -295,10 +297,12 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 	interface Run {
 		readonly inputs: Map<string, unknown>;
 		readonly decisions: Map<object, GuardDecision>;
+		/** A check can still be waiting when the run ends. It must not leave anything behind. */
+		ended: boolean;
 	}
 	const runs = new WeakMap<object, Run>();
 	const runOf = (ctx: ChatRun): Run => {
-		const run = runs.get(ctx) ?? { inputs: new Map(), decisions: new Map() };
+		const run = runs.get(ctx) ?? { inputs: new Map(), decisions: new Map(), ended: false };
 		runs.set(ctx, run);
 		return run;
 	};
@@ -307,12 +311,15 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 		const { decisions } = runOf(ctx);
 		const decision = decisions.get(toolCall);
 		decisions.delete(toolCall);
-		if (decision?.kind === "allowed") flights.delete(decision.flight);
+		if (decision?.flight) flights.delete(decision.flight);
 		return decision;
 	};
 	/** A run can end between the guard and the result, for example when it is aborted. */
 	const endRun = (ctx: ChatRun) => {
-		for (const toolCall of runOf(ctx).decisions.keys()) takeDecision(ctx, toolCall);
+		const run = runOf(ctx);
+		run.ended = true;
+		for (const toolCall of run.decisions.keys()) takeDecision(ctx, toolCall);
+		run.inputs.clear();
 	};
 	const callOf = (call: HistoryCall) => ({ toolName: call.function.name, toolCallId: call.id });
 
@@ -380,20 +387,32 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 			return { providerMessages };
 		},
 		async onGuardToolCall(ctx, { toolCall, tool, toolName, toolCallId, args }) {
-			const { inputs, decisions } = runOf(ctx);
+			const run = runOf(ctx);
+			const { inputs, decisions } = run;
 			try {
 				// Not only the name: `chat()` may have been given the original tool.
 				if (!tool?.execute || tool.execute !== guarded[toolName]?.execute)
 					throw new ToolGuardError("REFUSED");
-				await engine.check({ toolName, toolCallId }, args);
+				if (!run.ended) await engine.check({ toolName, toolCallId }, args);
+				if (run.ended) throw new ToolGuardError("REFUSED");
 				inputs.set(keyOf(toolCall), args);
-				const flight: Flight = { toolName, toolCallId, input: args, runs: 0 };
+				// A call that is checked again keeps its flight, so an earlier run of it still counts.
+				const flight: Flight = decisions.get(toolCall)?.flight ?? {
+					toolName,
+					toolCallId,
+					input: args,
+					runs: 0,
+				};
+				flight.input = args;
 				flights.add(flight);
 				decisions.set(toolCall, { kind: "allowed", flight });
 				return undefined;
 			} catch (error) {
 				const result = Object.freeze(failure(refusal(toolName, error).message));
-				decisions.set(toolCall, { kind: "refused", result });
+				if (!run.ended) {
+					const flight = takeDecision(ctx, toolCall)?.flight;
+					decisions.set(toolCall, { kind: "refused", result, flight });
+				}
 				return { type: "skip", result };
 			}
 		},
@@ -401,8 +420,13 @@ export function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(
 			const decision = takeDecision(ctx, toolCall);
 			const binding = bindings[toolName];
 			const hasMetadata = metadata !== undefined;
+			// The run has ended, so nothing here knows whether the edit ran. Only a refusal is certain.
+			if (!decision && binding?.edit && runOf(ctx).ended)
+				return replace(await review(ctx, toolCall, { error: errorOf(result) }));
 			if (!decision) return ok ? answered(ctx, toolCall, result) : notRun(binding, error);
 			// Rolebook decided this call. An earlier middleware may have changed the result since.
+			if (decision.kind === "refused" && binding?.edit && decision.flight?.runs)
+				return replace(failure(new ToolGuardError("OUTCOME_UNKNOWN").message));
 			if (decision.kind === "refused")
 				return result !== decision.result || hasMetadata ? replace(decision.result) : undefined;
 			if (!ok)

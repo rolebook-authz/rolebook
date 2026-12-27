@@ -62,6 +62,48 @@ describe("registration", () => {
 		expect(await tools[0].execute({ id: "d1" })).toEqual({ id: "d1", title: "Plan" });
 		expect(reads).toBe(1);
 	});
+
+	test("reads each option once, also approvals, and calls functions on the options", async () => {
+		const reads: string[] = [];
+		const receivers: unknown[] = [];
+		const values: Record<string, unknown> = {
+			authorizer,
+			bindings: { a: read, b: edit },
+			invocations: createMemoryInvocationStore(),
+			session(this: unknown) {
+				receivers.push(this);
+				throw new Error("No session");
+			},
+			onInternalError(this: unknown) {
+				receivers.push(this);
+			},
+			approvals: undefined,
+			guardrails: undefined,
+		};
+		const options = Object.create(
+			Object.defineProperties(
+				{},
+				Object.fromEntries(
+					Object.keys(values).map((key) => [
+						key,
+						{
+							get: () => {
+								reads.push(key);
+								return values[key];
+							},
+						},
+					]),
+				),
+			),
+		);
+		const { tools } = guardTanStackTools([server("a"), definition("b")] as never, options) as any;
+		expect(reads.sort()).toEqual(Object.keys(values).sort());
+		for (const key of Object.keys(values)) values[key] = null;
+		await expect(tools[0].execute({ id: "d1" })).rejects.toMatchObject({ code: "UNAVAILABLE" });
+		expect(receivers).toHaveLength(2);
+		for (const receiver of receivers) expect(receiver).toBe(options);
+		expect(reads).toHaveLength(Object.keys(values).length);
+	});
 });
 
 test("messages in the tool context never approve a held call", async () => {
