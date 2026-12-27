@@ -1,6 +1,11 @@
 /** Reconnect backoff, the bound on unanswered commands, and an invalid clock. */
 import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
-import { generateSigningKeyPair, MAX_FRAME_BYTES, signEnvelope } from "@rolebook/console-protocol";
+import {
+	DecisionEventWire,
+	generateSigningKeyPair,
+	MAX_FRAME_BYTES,
+	signEnvelope,
+} from "@rolebook/console-protocol";
 import { FakeCloud } from "@rolebook/console-protocol/testing";
 import { createDecisionEvent } from "@rolebook/core";
 import { GUARDRAILS_KEY, guardrailsHash, storedGuardrails } from "../src/guardrails.js";
@@ -2045,3 +2050,296 @@ test.each([false, true])(
 		expect(socket.sent).toHaveLength(1);
 	},
 );
+
+describe("decision frames", () => {
+	const decision = (note?: string) =>
+		createDecisionEvent({
+			surface: "core",
+			tenantId: TENANT,
+			operation: "project:read",
+			evaluatedAt: 1,
+			actor: PRIYA,
+			resource: PROJECT,
+			guarantee: "best-effort",
+			code: "ALLOWED",
+			outcome: "allowed",
+			...(note === undefined ? {} : { allowlistedAttributes: { note } }),
+		});
+	type Sent = ReturnType<typeof decision>;
+	const receive = (socket: ScriptedSocket, frame: Record<string, unknown>) =>
+		socket.dispatchEvent(
+			Object.assign(new Event("message"), { data: JSON.stringify({ v: 1, ...frame }) }),
+		);
+	const batches = (socket: ScriptedSocket) =>
+		socket.sent.filter((text) => text.startsWith('{"type":"decision.batch"'));
+	const batchId = (text: string | undefined) =>
+		(JSON.parse(text as string) as { batchId: string }).batchId;
+
+	/** A connector the console accepted as primary, with decision events negotiated. */
+	async function delivering(
+		overrides: Partial<ConsoleConnectorOptions> = {},
+		socketClass: typeof ScriptedSocket = ScriptedSocket,
+	) {
+		ScriptedSocket.made.length = 0;
+		const { signingKeys } = await keys();
+		const own = createConsoleConnector(
+			base(signingKeys, {
+				WebSocket: socketClass as unknown as typeof WebSocket,
+				enableDecisionEvents: true,
+				...overrides,
+			}),
+		);
+		connector = own;
+		let connected = false;
+		own.events.on("connected", () => {
+			connected = true;
+		});
+		const opened = own.start();
+		const socket = ScriptedSocket.made[0] as ScriptedSocket;
+		socket.open();
+		await opened;
+		await until(() => socket.sent.length > 0);
+		receive(socket, {
+			type: "hello.ok",
+			sessionId: "ses_1",
+			serverTime: new Date().toISOString(),
+			heartbeatMs: 20_000,
+			primary: true,
+			desiredPolicy: null,
+			signingKeys: [],
+			decisionEvents: true,
+		});
+		await until(() => connected);
+		return { own, socket };
+	}
+
+	/** Delivers `events`, acknowledging every batch, and returns the frames sent. */
+	async function delivered(
+		{ own, socket }: Awaited<ReturnType<typeof delivering>>,
+		events: readonly Sent[],
+		dropped?: number,
+	) {
+		const before = batches(socket).length;
+		let settled = false;
+		const delivery = own.sendDecisionEvents(TENANT, events, dropped).finally(() => {
+			settled = true;
+		});
+		delivery.catch(() => undefined);
+		let answered = before;
+		await until(() => {
+			const sent = batches(socket);
+			if (sent.length > answered)
+				receive(socket, { type: "decision.ack", batchId: batchId(sent[answered++]) });
+			return settled;
+		});
+		await delivery;
+		return batches(socket).slice(before);
+	}
+
+	/** How a delivery ends. Bun's `rejects` would block the test until then. */
+	const outcome = (delivery: Promise<void>) =>
+		delivery.then(
+			() => "delivered",
+			(error: Error) => error.message,
+		);
+
+	/** Counts serializations of a decision batch that holds events, while `work` runs. */
+	async function serializations(work: () => Promise<unknown>) {
+		const original = JSON.stringify;
+		let count = 0;
+		const stringify = spyOn(JSON, "stringify").mockImplementation(((
+			...args: Parameters<typeof original>
+		) => {
+			// Read as the call is made: the connector fills the same frame's `events` later.
+			const frame = args[0] as { type?: unknown; events?: unknown[] } | null | undefined;
+			if (frame?.type === "decision.batch" && (frame.events?.length ?? 0) > 0) count++;
+			return original(...args);
+		}) as typeof original);
+		try {
+			await work();
+			return count;
+		} finally {
+			stringify.mockRestore();
+		}
+	}
+
+	const large = "z".repeat(7_800);
+	for (const [name, note, count, frames] of [
+		["500 events", undefined, 1_500, 3],
+		["nearly 1 MiB", large, 360, 3],
+	] as const)
+		test(`a frame of ${name} is serialized once`, async () => {
+			const session = await delivering();
+			const events = Array.from({ length: count }, () => decision(note));
+			let sent: string[] = [];
+			const serialized = await serializations(async () => {
+				sent = await delivered(session, events);
+			});
+			expect(sent).toHaveLength(frames);
+			const [first] = sent as [string];
+			if (note === undefined) expect(JSON.parse(first).events).toHaveLength(500);
+			else expect(Buffer.byteLength(first)).toBeGreaterThan(MAX_FRAME_BYTES - 10_000);
+			expect(serialized).toBe(frames);
+		});
+
+	for (const [name, note, sizes] of [
+		["at 500 events", undefined, [500, 500, 201]],
+		["at the byte bound", large, undefined],
+		[
+			"at the byte bound, with escaped and multibyte text",
+			'"\\\n\u0001\u2028\ud800é漢😀'.repeat(250),
+			undefined,
+		],
+	] as const)
+		test(`frames split ${name} and carry exactly the events given`, async () => {
+			const session = await delivering();
+			const events = Array.from({ length: sizes ? 1_201 : 400 }, () => decision(note));
+			const wire = events.map((event) => DecisionEventWire.parse(event));
+			let ids = 0;
+			const id = (index: number) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+			const uuid = spyOn(crypto, "randomUUID").mockImplementation(
+				() => id(ids++) as ReturnType<typeof crypto.randomUUID>,
+			);
+			let sent: string[];
+			try {
+				sent = await delivered(session, events, 7);
+			} finally {
+				uuid.mockRestore();
+			}
+			const frame = (index: number, from: number, to: number) =>
+				JSON.stringify({
+					type: "decision.batch",
+					v: 1,
+					batchId: id(index),
+					tenantId: TENANT,
+					events: wire.slice(from, to),
+					droppedSinceLastBatch: index === 0 ? 7 : 0,
+				});
+			let from = 0;
+			for (const [index, text] of sent.entries()) {
+				const to = from + (JSON.parse(text) as { events: unknown[] }).events.length;
+				// Compared as a boolean: a difference would print a megabyte of text.
+				expect(text === frame(index, from, to)).toBe(true);
+				expect(Buffer.byteLength(text)).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+				if (sizes) expect(to - from).toBe(sizes[index] as number);
+				else if (to < wire.length)
+					// One more event would not have fitted.
+					expect(Buffer.byteLength(frame(index, from, to + 1))).toBeGreaterThan(MAX_FRAME_BYTES);
+				from = to;
+			}
+			expect(from).toBe(wire.length);
+			expect(sent.length).toBeGreaterThan(1);
+		});
+
+	test("an invalid last event refuses the delivery before anything is serialized or sent", async () => {
+		const { own, socket } = await delivering();
+		const events = Array.from({ length: 600 }, () => decision());
+		for (const bad of [
+			{ ...decision(), tenantId: "other" },
+			{ ...decision(), evaluatedAt: -1 },
+		])
+			expect(
+				await serializations(async () => {
+					await expect(own.sendDecisionEvents(TENANT, [...events, bad])).rejects.toThrow();
+				}),
+			).toBe(0);
+		expect(batches(socket)).toEqual([]);
+	});
+
+	/** Holds the tenant check of the batch numbered `at` until the test answers it. */
+	function heldCheck(at: number) {
+		const asked = Promise.withResolvers<true>();
+		const answer = Promise.withResolvers<boolean>();
+		let checks = 0;
+		return {
+			asked: asked.promise,
+			answer: answer.resolve,
+			isTenantEnabled: () => {
+				if (++checks !== at) return true;
+				asked.resolve(true);
+				return answer.promise;
+			},
+		};
+	}
+
+	for (const [name, change, enabled] of [
+		["the tenant is disabled", () => undefined, false],
+		[
+			"the console makes another connection primary",
+			(socket: ScriptedSocket) => receive(socket, { type: "primary", primary: false }),
+			true,
+		],
+		["the connection ends", (socket: ScriptedSocket) => socket.drop(1006), true],
+		[
+			"the connection starts closing",
+			(socket: ScriptedSocket) => {
+				socket.readyState = 2;
+			},
+			true,
+		],
+	] as const)
+		test(`a batch is not sent when ${name} during its tenant check`, async () => {
+			const check = heldCheck(2);
+			const { own, socket } = await delivering({ isTenantEnabled: check.isTenantEnabled });
+			const events = Array.from({ length: 501 }, () => decision());
+			const refused = outcome(own.sendDecisionEvents(TENANT, events));
+			await until(() => batches(socket).length === 1);
+			receive(socket, { type: "decision.ack", batchId: batchId(batches(socket)[0]) });
+			await check.asked;
+			change(socket);
+			check.answer(enabled);
+			expect(await refused).toBe("Decision delivery unavailable");
+			expect(batches(socket)).toHaveLength(1);
+		});
+
+	test("changing an event during the tenant check does not change what is sent", async () => {
+		const check = heldCheck(1);
+		const { own, socket } = await delivering({ isTenantEnabled: check.isTenantEnabled });
+		const event = { ...decision(), allowlistedAttributes: { note: "before" } };
+		const delivery = own.sendDecisionEvents(TENANT, [event]);
+		await check.asked;
+		event.allowlistedAttributes.note = "after";
+		check.answer(true);
+		await until(() => batches(socket).length === 1);
+		const [text] = batches(socket) as [string];
+		expect(JSON.parse(text).events).toMatchObject([{ allowlistedAttributes: { note: "before" } }]);
+		receive(socket, { type: "decision.ack", batchId: batchId(text) });
+		await delivery;
+	});
+
+	test("a refused, unanswered or failed batch ends its delivery and leaves the next one working", async () => {
+		let failing = false;
+		class FailingSocket extends ScriptedSocket {
+			override send(data: string) {
+				if (failing) throw new Error("socket failure");
+				super.send(data);
+			}
+		}
+		const session = await delivering({ commandTimeoutMs: 200 }, FailingSocket);
+		const { own, socket } = session;
+		const events = Array.from({ length: 501 }, () => decision());
+
+		const refused = outcome(own.sendDecisionEvents(TENANT, events));
+		await expect(own.sendDecisionEvents(TENANT, events)).rejects.toThrow("unavailable");
+		await until(() => batches(socket).length === 1);
+		const first = batchId(batches(socket)[0]);
+		receive(socket, { type: "decision.nack", batchId: first, reason: "not_primary" });
+		expect(await refused).toBe("not_primary");
+		expect(batches(socket)).toHaveLength(1);
+
+		await expect(own.sendDecisionEvents(TENANT, events)).rejects.toThrow("timed out");
+		expect(batches(socket)).toHaveLength(2);
+
+		failing = true;
+		await expect(own.sendDecisionEvents(TENANT, events)).rejects.toThrow(
+			"Decision delivery failed",
+		);
+		failing = false;
+		expect(batches(socket)).toHaveLength(2);
+
+		// Late answers to the ended batches settle nothing.
+		for (const text of batches(socket))
+			receive(socket, { type: "decision.ack", batchId: batchId(text) });
+		expect(await delivered(session, events)).toHaveLength(2);
+	});
+});
