@@ -518,7 +518,23 @@ describe("SQLite writeTenantRoleSet failures", () => {
 	/** Changes one of the two rows the lookup of a set of two roles returns. */
 	const change = (index: 0 | 1, fields: SqlRow) => (rows: Rows) =>
 		rows.map((row, at) => (at === index ? { ...row, ...fields } : row));
-	const notCounts = [undefined, null, true, "", "-1", -1, 1.5, "1.0", "01", " 1", "1e3", 2 ** 53];
+	const notCounts = [
+		undefined,
+		null,
+		true,
+		"",
+		"-1",
+		-1,
+		1.5,
+		"1.0",
+		"01",
+		" 1",
+		"1e3",
+		"-0",
+		2 ** 53,
+		2n ** 53n,
+		1e20,
+	];
 	const notSlots = [undefined, null, true, "", "-1", -1, -1n, 0.5, "00", "+1", "1 ", 2, 2n, "2"];
 	const corrupt: readonly (readonly [string, (rows: Rows) => Rows])[] = [
 		...notCounts.flatMap((value) => [
@@ -533,7 +549,7 @@ describe("SQLite writeTenantRoleSet failures", () => {
 		["slot", (rows) => rows.slice(1)],
 		["slot", () => []],
 		["duplicate role", (rows) => [...rows, ...rows.slice(1)]],
-		["duplicate role", change(1, { slot: 0 })],
+		["duplicate role", (rows) => rows.map((row) => ({ ...row, slot: 0 }))],
 		...[undefined, null, true, 1, "", "LIVE", "retired"].map(
 			(value) => ["state", change(1, { state: value })] as const,
 		),

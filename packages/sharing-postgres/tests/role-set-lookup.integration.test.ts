@@ -481,13 +481,73 @@ describe("PostgreSQL writeTenantRoleSet with a type the driver reads back change
 		expect(error).toMatchObject({ code: "22021" });
 		expect(await stored()).toEqual(before);
 	}, 30_000);
+
+	const nul: Ref = ["document\u0000x", "custom:a"];
+	const gone = project("custom:gone");
+	const missing = project("custom:missing");
+	const refusedFirst = [
+		["a retired definition before a removal", { define: gone, remove: [nul] }, "retired"],
+		["a retired definition before a definition", { define: [...gone, nul] }, "retired"],
+		["a missing removal before a removal", { remove: [...missing, nul] }, "not_found"],
+		[
+			"a missing removal after a valid definition",
+			{ define: project("custom:new"), remove: [...missing, nul] },
+			"not_found",
+		],
+	] as const;
+	for (const [name, change, status] of refusedFirst) {
+		test(`${name} with U+0000 is refused without sending that type`, async () => {
+			const { insertRoles, roleQueries, stored } = await openStore();
+			await insertRoles(gone, true);
+			const before = await stored();
+			const { result, queries } = await roleQueries({ ...change, revision: "0" });
+			expect(result).toEqual({ status });
+			expect(queries).toHaveLength(1);
+			expect(await stored()).toEqual(before);
+		}, 30_000);
+	}
+
+	test("a type with U+0000 fails before a later refusal or a limit, and writes nothing", async () => {
+		const { insertRoles, set, stored } = await openStore();
+		await insertRoles(gone, true);
+		const fails = async (change: { define: readonly Ref[]; remove?: readonly Ref[] }) => {
+			const before = await stored();
+			const error = await set({ ...change, revision: "0" }).catch((thrown: unknown) => thrown);
+			expect(error).toMatchObject({ code: "22021" });
+			expect(await stored()).toEqual(before);
+		};
+		await fails({ define: project("custom:new"), remove: [nul] });
+		await fails({ define: [nul, ...gone] });
+		// At the live limit, the new role alone is too many.
+		await insertRoles(range("live", LIVE), false);
+		expect(await set({ define: project("custom:new"), revision: "0" })).toEqual({
+			status: "too_many",
+		});
+		await fails({ define: project("custom:new"), remove: [nul] });
+	}, 30_000);
 });
 
 describe("PostgreSQL writeTenantRoleSet failures", () => {
 	/** Changes one of the two rows the lookup of a set of two roles returns. */
 	const change = (index: 0 | 1, fields: SqlRow) => (rows: Rows) =>
 		rows.map((row, at) => (at === index ? { ...row, ...fields } : row));
-	const notCounts = [undefined, null, true, "", "-1", -1, 1.5, "1.0", "01", " 1", "1e3", 2 ** 53];
+	const notCounts = [
+		undefined,
+		null,
+		true,
+		"",
+		"-1",
+		-1,
+		1.5,
+		"1.0",
+		"01",
+		" 1",
+		"1e3",
+		"-0",
+		2 ** 53,
+		2n ** 53n,
+		1e20,
+	];
 	const notSlots = [undefined, null, true, "", "-1", -1, -1n, 0.5, "00", "+1", "1 ", 2, 2n, "2"];
 	const corrupt: readonly (readonly [string, (rows: Rows) => Rows])[] = [
 		...notCounts.flatMap((value) => [
@@ -502,7 +562,7 @@ describe("PostgreSQL writeTenantRoleSet failures", () => {
 		["slot", (rows) => rows.slice(1)],
 		["slot", () => []],
 		["duplicate role", (rows) => [...rows, ...rows.slice(1)]],
-		["duplicate role", change(1, { slot: 0 })],
+		["duplicate role", (rows) => rows.map((row) => ({ ...row, slot: 0 }))],
 		...[undefined, null, true, 1, "", "LIVE", "retired"].map(
 			(value) => ["state", change(1, { state: value })] as const,
 		),
