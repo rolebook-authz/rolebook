@@ -9,14 +9,28 @@ import {
 } from "../src/core/mutations.js";
 import { resourceDigestFor } from "../src/core/projection.js";
 import { scopeKey } from "../src/core/scope.js";
-import { createUnresolvedStore, NO_UNRESOLVED } from "../src/react/unresolved.js";
+import {
+	createUnresolvedStore,
+	NO_UNRESOLVED,
+	type UnresolvedStore,
+} from "../src/react/unresolved.js";
 import { type Deferred, deferred, httpError, project, scope, scriptedClient } from "./helpers.js";
 
 const second = { type: "project", id: "project_2" };
 const key = scopeKey(scope, project);
 const secondKey = scopeKey(scope, second);
 
-const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+/** Awaited, lets every microtask queued so far run: a queued listing starts, a held one answers. */
+const checkpoint = () => Promise.resolve();
+
+/** Resolves when `store` next tells the subscribers of `at` about a snapshot. */
+const published = (store: UnresolvedStore, at: string) =>
+	new Promise<void>((resolve) => {
+		const stop = store.subscribe(at, () => {
+			stop();
+			resolve();
+		});
+	});
 
 /** A real runner over 1,000 stored intents: 3 of `project`, 2 of `second`, the rest elsewhere. */
 async function populated() {
@@ -74,8 +88,9 @@ describe("same-turn refreshes share one listing", () => {
 		const unsubscribe = [0, 1].map((panel) =>
 			store.subscribe(key, () => (seen[panel] as unknown[]).push(store.get(key))),
 		);
+		const first = published(store, key);
 		for (let index = 0; index < 20; index += 1) store.refresh({ ...scope }, { ...project });
-		await turn();
+		await first;
 		expect(listing).toHaveBeenCalledTimes(1);
 		expect(entries).toHaveBeenCalledTimes(1);
 		const snapshot = store.get(key);
@@ -89,8 +104,9 @@ describe("same-turn refreshes share one listing", () => {
 		expect(seen).toEqual([[snapshot], [snapshot]]);
 		for (const [shown] of seen as unknown[][]) expect(shown).toBe(snapshot);
 		// The next turn lists again.
+		const next = published(store, key);
 		store.refresh(scope, project);
-		await turn();
+		await next;
 		expect(entries).toHaveBeenCalledTimes(2);
 		for (const stop of unsubscribe) stop();
 	});
@@ -100,12 +116,13 @@ describe("same-turn refreshes share one listing", () => {
 		const store = createUnresolvedStore(runner);
 		store.subscribe(key, () => {});
 		store.subscribe(secondKey, () => {});
+		const both = Promise.all([published(store, key), published(store, secondKey)]);
 		for (let index = 0; index < 20; index += 1) {
 			store.refresh(scope, project);
 			store.refresh(scope, second);
 			store.refresh({ ...scope, actor: "user:other" }, project);
 		}
-		await turn();
+		await both;
 		expect(listing.mock.calls.map(([, resource]) => resource)).toEqual([project, second]);
 		expect(store.get(key).unresolved).toHaveLength(3);
 		expect(store.get(secondKey).unresolved).toHaveLength(2);
@@ -124,16 +141,16 @@ describe("the newest refresh wins", () => {
 				notified += 1;
 			});
 			store.refresh(scope, project);
-			await turn();
+			await checkpoint();
 			store.refresh(scope, project);
-			await turn();
+			await checkpoint();
 			expect(listings).toHaveLength(2);
 			listings[1]?.resolve(answer("new"));
-			await turn();
+			await checkpoint();
 			const snapshot = store.get(key);
 			expect(snapshot.unresolved).toEqual(answer("new"));
 			late(listings[0] as Deferred<readonly UnresolvedIntent[]>);
-			await turn();
+			await checkpoint();
 			expect(store.get(key)).toBe(snapshot);
 			expect(notified).toBe(1);
 		}
@@ -143,19 +160,19 @@ describe("the newest refresh wins", () => {
 		const { listings, store } = held();
 		store.subscribe(key, () => {});
 		store.refresh(scope, project);
-		await turn();
+		await checkpoint();
 		listings[0]?.resolve(answer("old"));
 		store.refresh(scope, project);
-		await turn();
+		await checkpoint();
 		expect(store.get(key)).toBe(NO_UNRESOLVED);
 		// The newer one fails: its error is what shows, by code when it has one.
 		listings[1]?.reject(new SharingKitUnavailableError("CRYPTO_UNAVAILABLE", "no crypto"));
-		await turn();
+		await checkpoint();
 		expect(store.get(key)).toEqual({ unresolved: [], error: "CRYPTO_UNAVAILABLE" });
 		store.refresh(scope, project);
-		await turn();
+		await checkpoint();
 		listings[2]?.reject(new Error("disk"));
-		await turn();
+		await checkpoint();
 		expect(store.get(key)).toEqual({ unresolved: [], error: "STORAGE_UNAVAILABLE" });
 		expect(Object.isFrozen(store.get(key))).toBe(true);
 	});
@@ -172,22 +189,33 @@ describe("the last unsubscribe cancels", () => {
 		const queued = store.subscribe(key, listener);
 		store.refresh(scope, project);
 		queued();
-		await turn();
+		await checkpoint();
 		expect(listings).toHaveLength(0);
 
 		const inFlight = store.subscribe(key, listener);
 		store.refresh(scope, project);
-		await turn();
+		await checkpoint();
 		inFlight();
 		// A new subscriber does not inherit the cancelled listing either.
 		store.subscribe(key, listener);
 		listings[0]?.resolve(answer("old"));
-		await turn();
+		await checkpoint();
 		expect(notified).toBe(0);
 		expect(store.get(key)).toBe(NO_UNRESOLVED);
 	});
 
-	test("unsubscribing and subscribing again in one turn lists once", async () => {
+	test("subscribing again in the same turn does not revive a cancelled listing", async () => {
+		const { listings, store } = held();
+		const first = store.subscribe(key, () => {});
+		store.refresh(scope, project);
+		first();
+		store.subscribe(key, () => {});
+		await checkpoint();
+		expect(listings).toHaveLength(0);
+		expect(store.get(key)).toBe(NO_UNRESOLVED);
+	});
+
+	test("unsubscribing and subscribing again in one turn with a new refresh lists once", async () => {
 		const { listings, store } = held();
 		let notified = 0;
 		const listener = () => {
@@ -198,10 +226,10 @@ describe("the last unsubscribe cancels", () => {
 		first();
 		store.subscribe(key, listener);
 		store.refresh(scope, project);
-		await turn();
+		await checkpoint();
 		expect(listings).toHaveLength(1);
 		listings[0]?.resolve(answer("new"));
-		await turn();
+		await checkpoint();
 		expect(store.get(key).unresolved).toEqual(answer("new"));
 		expect(notified).toBe(1);
 	});

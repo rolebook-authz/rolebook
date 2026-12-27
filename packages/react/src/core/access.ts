@@ -217,7 +217,7 @@ export async function describeWithFallback(
  * read keeps answering until then.
  *
  * Resolves to `undefined`, starting no further read, once `stillCurrent` says the load it answers
- * was superseded. What a read proved about the server is remembered even then.
+ * was superseded or has failed. What a read proved about the server is remembered even then.
  */
 async function describeNegotiated(
 	client: SharingKitClient,
@@ -462,15 +462,21 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 		for (let attempt = 1; ; attempt += 1) {
 			// Also reached before a revision retry.
 			if (!stillCurrent()) return undefined;
+			// A failed `permissions()` ends the attempt while its description read is still pending.
+			// That read must not go on to an older one when it settles.
+			let attemptActive = true;
+			const attemptCurrent = () => attemptActive && stillCurrent();
 			let described: KitDescriptionResult | undefined;
 			let permitted: WireResourcePermissionsResult;
 			try {
 				[described, permitted] = await Promise.all([
-					describeNegotiated(client, resource, unknownDescriptionReads, stillCurrent),
+					describeNegotiated(client, resource, unknownDescriptionReads, attemptCurrent),
 					client.permissions({ resource }),
 				]);
 			} catch (error) {
 				return Object.freeze({ status: "unavailable", code: errorCode(error) });
+			} finally {
+				attemptActive = false;
 			}
 			if (described === undefined || !stillCurrent()) return undefined;
 			if (described.ok !== true) return DENIED;
@@ -546,7 +552,6 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 			const entry = entryFor(key, scope, resource);
 			if (entry.inflight !== undefined) {
 				if (!loadOptions.force) return entry.inflight;
-				entry.generation = nextGeneration++;
 			} else if (!loadOptions.force && entry.state.status === "fresh" && !aged(entry.state)) {
 				// Reused only while young enough by the clock, not merely because no timer fired yet.
 				return Promise.resolve(entry.state);
@@ -555,6 +560,9 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 			const stale = staleFrom(entry.state);
 			if (stale !== undefined) set(entry, stale);
 			else if (entry.state.status !== "loading") set(entry, LOADING);
+			// Every load owns its own generation. Taken last, because a listener told above may have
+			// started a load of its own, which this one replaces.
+			entry.generation = nextGeneration++;
 			return start(key, entry, resource);
 		},
 		invalidate(scope, resource) {

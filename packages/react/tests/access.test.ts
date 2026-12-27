@@ -696,6 +696,84 @@ describe("a superseded load starts no further read", () => {
 		expect(calls).toHaveLength(before);
 	});
 
+	/** What follows the failed load of `project` before its description read settles. */
+	const following: Record<
+		string,
+		((store: SharingAccessStore) => Promise<{ readonly status: string }>) | undefined
+	> = {
+		"on its own": undefined,
+		"before a new load": (store) => store.load(scope, project),
+		"before an invalidate": (store) => store.invalidate(scope, project),
+	};
+
+	/** Fail `permissions` first, start `next`, then reject the orphaned details read with `code`. */
+	async function orphan(
+		next: ((store: SharingAccessStore) => Promise<{ readonly status: string }>) | undefined,
+		code: string,
+	) {
+		const { client, calls, gates } = gated();
+		const { permissions } = client;
+		const refused = deferred<never>();
+		client.permissions = (input) => {
+			client.permissions = permissions;
+			calls.push(`permissions:${input.resource.id}`);
+			return refused.promise;
+		};
+		const store = createSharingAccessStore({ client, actions });
+		const failed = store.load(scope, project);
+		refused.reject(httpError(503, "UNAVAILABLE"));
+		expect(await failed).toEqual({ status: "unavailable", code: "UNAVAILABLE" });
+		const replacement = next?.(store);
+		const attempt = ["details:project_1", "permissions:project_1"];
+		const started = replacement === undefined ? attempt : [...attempt, ...attempt];
+		expect(calls).toEqual(started);
+
+		gates[0]?.reject(httpError(404, code));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(calls).toEqual(started);
+		if (replacement !== undefined) {
+			gates[1]?.resolve(details(project));
+			expect((await replacement).status).toBe("fresh");
+		}
+		expect((await store.load(scope, later)).status).toBe("fresh");
+		return calls.slice(started.length);
+	}
+
+	for (const [when, next] of Object.entries(following)) {
+		test(`permissions failed first, ${when}: a late UNKNOWN_OPERATION stops there, and is remembered`, async () => {
+			expect(await orphan(next, "UNKNOWN_OPERATION")).toEqual([
+				"inherited:project_2",
+				"permissions:project_2",
+			]);
+		});
+
+		test(`permissions failed first, ${when}: a late ambiguous 404 stops there, and is not remembered`, async () => {
+			expect(await orphan(next, "UNEXPECTED_RESPONSE")).toEqual([
+				"details:project_2",
+				"permissions:project_2",
+			]);
+		});
+	}
+
+	test("a listener that loads while a load begins does not share its turn to publish", async () => {
+		const { client, gates } = gated();
+		const store = createSharingAccessStore({ client, actions });
+		const loaded = store.load(scope, project);
+		gates[0]?.resolve(details(project));
+		await loaded;
+		let inner: Promise<unknown> | undefined;
+		const unsubscribe = store.subscribe(key, () => {
+			unsubscribe();
+			inner = store.load(scope, project);
+		});
+		const outer = store.invalidate(scope, project);
+		gates[1]?.reject(httpError(503, "UNAVAILABLE"));
+		await inner;
+		expect(store.get(key).status).toBe("stale");
+		gates[2]?.resolve(details(project));
+		expect((await outer).status).toBe("fresh");
+	});
+
 	test("a load that is still current retries a revision mismatch, then fails closed", async () => {
 		const { client, calls, gates } = gated();
 		const store = createSharingAccessStore({ client, actions });

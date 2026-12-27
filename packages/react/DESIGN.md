@@ -366,9 +366,10 @@ picker's result count lives in a status region that is mounted before the first 
 Unresolved intents are listed through one store per provider, keyed by scope and resource, so every
 panel on a resource (`MembersList`, `InviteMember`, `OwnershipTransfer`) shows the same list and
 updates as soon as any of them changes it, without a remount. Each panel asks for a new listing after
-a change and on every `storage` event. Requests for one resource in the same turn share one listing,
-because a listing reads the whole intent store. A request made after that listing started begins
-another, and only the newest one is shown.
+a change. For changes from other tabs, one `storage` listener per provider refreshes each watched
+resource once per event. Requests for one resource in the same turn share one listing, because a
+listing reads the whole intent store. A request made after that listing started begins another, and
+only the newest one is shown.
 
 ## Server rendering
 
