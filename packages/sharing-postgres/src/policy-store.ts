@@ -66,16 +66,8 @@ const AUDIT_ACTIONS = new Set<PolicyAuditEvent["action"]>([
 	"custom_role.defined",
 	"custom_role.deleted",
 ]);
-const LONE_SURROGATE =
-	/(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]|[\uD800-\uDBFF](?:[^\uDC00-\uDFFF]|$)/;
-
-/**
- * Whether a resource type may read back as other text than it was written: UTF-8 has no spelling for
- * a lone surrogate, and a driver's decoder may drop a leading byte order mark.
- */
-function mayReadBackChanged(resourceType: string): boolean {
-	return LONE_SURROGATE.test(resourceType) || resourceType.startsWith("\ufeff");
-}
+/** The most roles one lookup query of `writeTenantRoleSet` names, which bounds its parameters. */
+const MAX_LOOKUP_BATCH = 256;
 
 export interface PolicyStoreTableNames {
 	readonly version: string;
@@ -592,79 +584,69 @@ LIMIT ${MAX_CUSTOM_ROLE_RECORDS_PER_TENANT + 1}`,
 		} satisfies TenantCustomRoles;
 	};
 
-	const countRoleStates = async (
-		tx: CapturedTransaction,
-		tenantId: string,
-	): Promise<StoredRoleStates> => {
-		const counts = first(
-			await tx.query<SqlRow>(
-				`SELECT count(*) FILTER (WHERE deleted_at IS NULL)::text AS live, count(*)::text AS total
-FROM ${tx.n.tenantRole} WHERE tenant_id = $1`,
-				[tenantId],
-			),
-		);
-		const live = Number(asString(counts?.live) ?? "NaN");
-		const total = Number(asString(counts?.total) ?? "NaN");
-		if (!Number.isInteger(live) || !Number.isInteger(total)) {
-			throw new PolicyStoreRowError(tables.tenantRole, "count");
-		}
-		return {
-			live,
-			total,
-			async stateOf(resourceType, name) {
-				const row = first(
-					await tx.query<SqlRow>(
-						`SELECT deleted_at FROM ${tx.n.tenantRole}
-WHERE tenant_id = $1 AND resource_type = $2 AND name = $3`,
-						[tenantId, resourceType, name],
-					),
-				);
-				return row && roleState(row);
-			},
-		};
-	};
-
 	/**
-	 * The tenant's role counts and each role's state, for the checks of `writeTenantRoleSet`. One
-	 * query reads every row of a tenant within the record limit.
+	 * The tenant's role counts and the state of each role a set names, for the checks of
+	 * `writeTenantRoleSet`. The database compares the keys, because a driver may change stored text
+	 * as it reads it: each row answers with the position of its role in the query, not with its key.
 	 */
 	const readRoleStates = async (
 		tx: CapturedTransaction,
 		{ tenantId, define, remove }: TenantRoleSetWrite,
 	): Promise<StoredRoleStates> => {
-		// Such a type may not match the text of its own row, so let the database compare the keys.
-		if ([...define, ...remove].some((role) => mayReadBackChanged(role.resourceType))) {
-			return countRoleStates(tx, tenantId);
-		}
-		const { rows } = await tx.query<SqlRow>(
-			`SELECT resource_type, name, deleted_at FROM ${tx.n.tenantRole}
-WHERE tenant_id = $1 LIMIT ${MAX_CUSTOM_ROLE_RECORDS_PER_TENANT + 1}`,
-			[tenantId],
-		);
-		// Only rows written outside this store exceed the limit. The page then holds an arbitrary part
-		// of them, so count them all and look each role up by its key.
-		if (rows.length > MAX_CUSTOM_ROLE_RECORDS_PER_TENANT) return countRoleStates(tx, tenantId);
-		const states = new Map<string, Map<string, StoredRoleState>>();
+		const keys = [...define, ...remove];
+		const states = new Array<StoredRoleState | undefined>(keys.length);
 		let live = 0;
-		for (const row of rows) {
-			// An empty type is valid stored text, unlike an empty name.
-			const resourceType = typeof row.resource_type === "string" ? row.resource_type : undefined;
-			const name = typeof row.name === "string" && row.name.length > 0 ? row.name : undefined;
-			if (resourceType === undefined || name === undefined) {
-				throw new PolicyStoreRowError(tables.tenantRole, "name");
+		let total = 0;
+		for (let offset = 0; offset < keys.length; offset += MAX_LOOKUP_BATCH) {
+			const page = keys.slice(offset, offset + MAX_LOOKUP_BATCH);
+			const requested = page.map(
+				(_, slot) => `(${slot}, $${2 * slot + 2}::text, $${2 * slot + 3}::text)`,
+			);
+			const { rows } = await tx.query<SqlRow>(
+				`WITH counts AS (
+  SELECT count(*) FILTER (WHERE deleted_at IS NULL)::text AS live, count(*)::text AS total
+  FROM ${tx.n.tenantRole}
+  WHERE tenant_id = $1
+),
+requested(slot, resource_type, name) AS (
+  VALUES ${requested.join(", ")}
+)
+SELECT c.live, c.total, r.slot,
+  CASE
+    WHEN t.tenant_id IS NULL THEN 'missing'
+    WHEN t.deleted_at IS NULL THEN 'live'
+    ELSE 'tombstoned'
+  END AS state
+FROM counts c
+CROSS JOIN requested r
+LEFT JOIN ${tx.n.tenantRole} t
+  ON t.tenant_id = $1 AND t.resource_type = r.resource_type AND t.name = r.name`,
+				[tenantId, ...page.flatMap(({ resourceType, name }) => [resourceType, name])],
+			);
+			const seen = new Set<number>();
+			for (const row of rows) {
+				const rowLive = nonNegativeInteger(row.live);
+				const rowTotal = nonNegativeInteger(row.total);
+				if (rowLive === undefined || rowTotal === undefined) {
+					throw new PolicyStoreRowError(tables.tenantRole, "count");
+				}
+				if (offset === 0 && seen.size === 0) {
+					live = rowLive;
+					total = rowTotal;
+				} else if (rowLive !== live || rowTotal !== total) {
+					throw new PolicyStoreRowError(tables.tenantRole, "count");
+				}
+				const slot = nonNegativeInteger(row.slot);
+				if (slot === undefined || slot >= page.length) {
+					throw new PolicyStoreRowError(tables.tenantRole, "slot");
+				}
+				if (seen.has(slot)) throw new PolicyStoreRowError(tables.tenantRole, "duplicate role");
+				seen.add(slot);
+				states[offset + slot] = lookupState(row.state, tables.tenantRole);
 			}
-			const names = states.get(resourceType) ?? new Map<string, StoredRoleState>();
-			if (names.has(name)) throw new PolicyStoreRowError(tables.tenantRole, "duplicate role");
-			const state = roleState(row);
-			if (state === "live") live += 1;
-			names.set(name, state);
-			states.set(resourceType, names);
+			if (seen.size !== page.length) throw new PolicyStoreRowError(tables.tenantRole, "slot");
 		}
-		return {
-			live,
-			total: rows.length,
-			stateOf: async (resourceType, name) => states.get(resourceType)?.get(name),
-		};
+		return { live, total, states };
 	};
 
 	const store: PolicyStore = {
@@ -980,16 +962,16 @@ WHERE tenant_id = $1 AND resource_type = $2 AND name = $3 AND deleted_at IS NULL
 					return { status: "exhausted" as const };
 				const stored = await readRoleStates(tx, input);
 				let { live, total } = stored;
-				for (const role of input.define) {
-					const state = await stored.stateOf(role.resourceType, role.name);
+				for (const index of input.define.keys()) {
+					const state = stored.states[index];
 					if (state === "tombstoned") return { status: "retired" as const };
 					if (state === undefined) {
 						live += 1;
 						total += 1;
 					}
 				}
-				for (const role of input.remove) {
-					const state = await stored.stateOf(role.resourceType, role.name);
+				for (const index of input.remove.keys()) {
+					const state = stored.states[input.define.length + index];
 					if (state !== "live") return { status: "not_found" as const };
 					live -= 1;
 				}
@@ -1397,12 +1379,22 @@ type StoredRoleState = "live" | "tombstoned";
 interface StoredRoleStates {
 	readonly live: number;
 	readonly total: number;
-	/** `undefined` when the tenant has no row for the role. */
-	stateOf(resourceType: string, name: string): Promise<StoredRoleState | undefined>;
+	/** One per role the set names, `define` then `remove`; `undefined` when the role has no row. */
+	readonly states: readonly (StoredRoleState | undefined)[];
 }
 
-function roleState(row: SqlRow): StoredRoleState {
-	return row.deleted_at === null || row.deleted_at === undefined ? "live" : "tombstoned";
+function lookupState(value: unknown, table: string): StoredRoleState | undefined {
+	if (value === "missing") return undefined;
+	if (value === "live" || value === "tombstoned") return value;
+	throw new PolicyStoreRowError(table, "state");
+}
+
+/** A safe integer from zero up, returned as a number, a bigint or canonical decimal text. */
+function nonNegativeInteger(value: unknown): number | undefined {
+	const text = asString(value);
+	if (text === undefined || !/^(0|[1-9][0-9]*)$/.test(text)) return undefined;
+	const parsed = Number(text);
+	return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
 function storedRole(row: SqlRow, table: string): StoredCustomRole | UndecodableCustomRole {

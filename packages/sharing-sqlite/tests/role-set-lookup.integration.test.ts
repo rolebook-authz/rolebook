@@ -1,9 +1,11 @@
 /**
- * How `writeTenantRoleSet` reads a tenant's stored roles on SQLite: one query for a tenant within
- * the record limit, the same refusals in the same order whatever is stored, and nothing written by a
- * refused or failed set.
+ * How `writeTenantRoleSet` looks up a tenant's stored roles on SQLite: one query per 256 roles a set
+ * names, keys compared by the database, the same refusals in the same order whatever is stored, and
+ * nothing written by a refused or failed set.
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { createClient } from "@libsql/client";
 import {
 	isPolicyStoreRowError,
 	MAX_CUSTOM_ROLE_RECORDS_PER_TENANT,
@@ -13,12 +15,15 @@ import {
 	type TenantRoleSetWrite,
 } from "@rolebook/sharing";
 import {
+	applyPolicyStoreMigrations,
 	createSqlitePolicyStore,
 	type ParameterizedSqliteExecutor,
 	type SqlRow,
 	type SqlValue,
 } from "../src/index.js";
+import { createLibsqlExecutor } from "../src/libsql.js";
 import { openMemoryPolicyDatabase } from "./policy-sqlite-harness.js";
+import { temporaryDirectory } from "./support.js";
 
 type Label = `custom:${string}`;
 type Ref = readonly [resourceType: string, name: Label];
@@ -87,11 +92,25 @@ function roleSet(input: {
 
 type Rows = readonly SqlRow[];
 
-/** A migrated store whose transactions are recorded, and may have a statement changed or failed. */
-async function openStore() {
+async function bunExecutor(): Promise<ParameterizedSqliteExecutor> {
 	const database = await openMemoryPolicyDatabase();
 	cleanup.push(() => database.dispose());
-	const inner = database.executor;
+	return database.executor;
+}
+
+async function libsqlExecutor(): Promise<ParameterizedSqliteExecutor> {
+	const directory = temporaryDirectory();
+	cleanup.push(async () => directory.dispose());
+	const url = `file:${join(directory.path, "policy.sqlite")}`;
+	const executor = createLibsqlExecutor(() => createClient({ url }));
+	cleanup.push(() => executor.close());
+	await applyPolicyStoreMigrations(executor);
+	return executor;
+}
+
+/** A migrated store whose transactions are recorded, and may have a statement changed or failed. */
+async function openStore(open = bunExecutor) {
+	const inner = await open();
 	const statements: string[] = [];
 	const hooks: {
 		/** Replaces the rows a query on the role table answers. */
@@ -164,10 +183,19 @@ ON CONFLICT (tenant_id) DO UPDATE SET revision = excluded.revision`,
 			for (const table of tables) rows.push((await inner.query(`SELECT * FROM ${table}`)).rows);
 			return rows;
 		},
+		/** The state of the role stored under exactly this key, which the database compares. */
+		async stateOf([resourceType, name]: Ref, tenantId = "tenant_a") {
+			const { rows } = await inner.query(
+				`SELECT CASE WHEN deleted_at IS NULL THEN 'live' ELSE 'tombstoned' END AS state
+FROM rolebook_tenant_role WHERE tenant_id = ? AND resource_type = ? AND name = ?`,
+				[tenantId, resourceType, name],
+			);
+			return rows[0]?.state;
+		},
 	};
 }
 
-const ROLE_QUERY = /^SELECT\b[\s\S]*\bFROM \S*rolebook_tenant_role"/;
+const ROLE_QUERY = /^(?:SELECT|WITH)\b[\s\S]*\bFROM \S*rolebook_tenant_role"/;
 
 describe("SQLite writeTenantRoleSet queries", () => {
 	test("replacing every live role reads the role table once", async () => {
@@ -192,16 +220,37 @@ describe("SQLite writeTenantRoleSet queries", () => {
 		expect(queries).toHaveLength(1);
 	}, 30_000);
 
-	test("only a tenant over the record limit is counted and looked up role by role", async () => {
+	test("a tenant over the record limit is read with one query too", async () => {
 		const { insertRoles, roleQueries } = await openStore();
-		await insertRoles(range("r", RECORDS), true);
-		const atLimit = await roleQueries({ remove: project("custom:missing"), revision: "0" });
-		expect(atLimit.result).toEqual({ status: "not_found" });
-		expect(atLimit.queries).toHaveLength(1);
-		await insertRoles(project("custom:extra"), true);
-		const over = await roleQueries({ remove: project("custom:missing"), revision: "0" });
-		expect(over.result).toEqual({ status: "not_found" });
-		expect(over.queries).toHaveLength(3);
+		await insertRoles(range("r", RECORDS + 1), true);
+		const { result, queries } = await roleQueries({
+			remove: project("custom:missing"),
+			revision: "0",
+		});
+		expect(result).toEqual({ status: "not_found" });
+		expect(queries).toHaveLength(1);
+	}, 30_000);
+
+	test("a set that names more than 256 roles looks them up 256 at a time", async () => {
+		const { insertRoles, roleQueries, stored } = await openStore();
+		await insertRoles(project("custom:gone"), true);
+		await insertRoles(project("custom:kept"), false);
+		const before = await stored();
+		const page = range("n", 256);
+		const cases = [
+			[{ define: page }, "too_many", 1],
+			[{ define: range("n", 257) }, "too_many", 2],
+			// The only role of the second page is judged by its own state.
+			[{ define: [...page, ...project("custom:gone")] }, "retired", 2],
+			[{ define: page, remove: project("custom:gone") }, "not_found", 2],
+			[{ define: page, remove: project("custom:kept") }, "too_many", 2],
+		] as const;
+		for (const [change, status, count] of cases) {
+			const { result, queries } = await roleQueries({ ...change, revision: "0" });
+			expect(result).toEqual({ status });
+			expect(queries).toHaveLength(count);
+		}
+		expect(await stored()).toEqual(before);
 	}, 30_000);
 });
 
@@ -242,46 +291,31 @@ describe("SQLite writeTenantRoleSet role lookup", () => {
 		});
 	}, 30_000);
 
-	test("an empty resource type is a key like any other", async () => {
-		const { roleQueries, set, stored } = await openStore();
-		const empty: Ref[] = [["", "custom:a"]];
-		expect(await set({ define: empty, revision: "0" })).toEqual({
-			status: "applied",
-			revision: "1",
-		});
-		const other = await roleQueries({ define: project("custom:a"), revision: "1" });
-		expect(other.result).toEqual({ status: "applied", revision: "2" });
-		expect(other.queries).toHaveLength(1);
-		const removed = await roleQueries({ remove: empty, revision: "2" });
-		expect(removed.result).toEqual({ status: "applied", revision: "3" });
-		expect(removed.queries).toHaveLength(1);
-		const before = await stored();
-		expect(await set({ define: empty, revision: "3" })).toEqual({ status: "retired" });
-		expect(await stored()).toEqual(before);
-	}, 30_000);
-
-	for (const resourceType of ["a\ud800", "\ufeffa", "\ufffea"]) {
-		test(`a removed role of type ${JSON.stringify(resourceType)} stays retired`, async () => {
-			const { roleQueries, set, stored } = await openStore();
-			const role: Ref[] = [[resourceType, "custom:a"]];
-			expect(await set({ define: role, revision: "0" })).toEqual({
-				status: "applied",
-				revision: "1",
-			});
-			expect(await set({ remove: role, revision: "1" })).toEqual({
-				status: "applied",
-				revision: "2",
-			});
+	const unusual = ["", "a😀b", "a\ud800", "\udc00a", "a\ud800b", "\ufeffa", "\ufffea"];
+	for (const resourceType of unusual) {
+		test(`type ${JSON.stringify(resourceType)} is a key like any other`, async () => {
+			const { roleQueries, stateOf, stored } = await openStore();
+			const role: Ref = [resourceType, "custom:a"];
+			let revision = 0;
+			const applied = async (change: { define: Ref[] } | { remove: Ref[] }) => {
+				const { result, queries } = await roleQueries({ ...change, revision: String(revision) });
+				revision += 1;
+				expect(result).toEqual({ status: "applied", revision: String(revision) });
+				expect(queries).toHaveLength(1);
+			};
+			await applied({ define: [role] });
+			await applied({ define: [role] });
+			await applied({ remove: [role] });
+			expect(await stateOf(role)).toBe("tombstoned");
 			const before = await stored();
-			// The count, then the lookup by key.
-			const again = await roleQueries({ define: role, revision: "2" });
+			const again = await roleQueries({ define: [role], revision: "3" });
 			expect(again.result).toEqual({ status: "retired" });
-			expect(again.queries).toHaveLength(2);
-			expect(await set({ remove: role, revision: "2" })).toEqual({ status: "not_found" });
+			expect(again.queries).toHaveLength(1);
+			const gone = await roleQueries({ remove: [role], revision: "3" });
+			expect(gone.result).toEqual({ status: "not_found" });
+			expect(gone.queries).toHaveLength(1);
 			expect(await stored()).toEqual(before);
-			const normal = await roleQueries({ define: project("custom:a"), revision: "2" });
-			expect(normal.result).toEqual({ status: "applied", revision: "3" });
-			expect(normal.queries).toHaveLength(1);
+			await applied({ define: project("custom:a") });
 		}, 30_000);
 	}
 
@@ -418,49 +452,156 @@ describe("SQLite writeTenantRoleSet role lookup", () => {
 	}, 30_000);
 });
 
+// The local libSQL client cuts text at U+0000 as it reads it, so these two types read back as one.
+describe("SQLite writeTenantRoleSet with a type the driver reads back changed", () => {
+	const cut: Ref = ["document\0x", "custom:a"];
+	const plain: Ref = ["document", "custom:a"];
+
+	test("a role deleted under it stays retired, found with one query", async () => {
+		const { roleQueries, set, stateOf, store, stored } = await openStore(libsqlExecutor);
+		await set({ define: [cut], revision: "0" });
+		expect(
+			await store.deleteTenantRole({
+				tenantId: "tenant_a",
+				resourceType: cut[0],
+				name: cut[1],
+				expectedRevision: "1",
+				deletedAt: now,
+				deletedBy: actor,
+				audit: {
+					id: "delete",
+					tenantId: "tenant_a",
+					action: "custom_role.deleted",
+					resourceType: cut[0],
+					roleName: cut[1],
+					actor,
+					occurredAt: now,
+				},
+			}),
+		).toEqual({ status: "applied", revision: "2" });
+		const before = await stored();
+		const { result, queries } = await roleQueries({ define: [cut], revision: "2" });
+		expect(result).toEqual({ status: "retired" });
+		expect(queries).toHaveLength(1);
+		expect(await stored()).toEqual(before);
+		expect(await stateOf(cut)).toBe("tombstoned");
+	}, 30_000);
+
+	test("a set removes the stored role only when it names the stored type", async () => {
+		const { set, stateOf, stored } = await openStore(libsqlExecutor);
+		await set({ define: [cut], revision: "0" });
+		const before = await stored();
+		expect(await set({ remove: [plain], revision: "1" })).toEqual({ status: "not_found" });
+		expect(await stored()).toEqual(before);
+		expect(await stateOf(cut)).toBe("live");
+		expect(await set({ remove: [cut], revision: "1" })).toEqual({
+			status: "applied",
+			revision: "2",
+		});
+		expect(await stateOf(cut)).toBe("tombstoned");
+	}, 30_000);
+
+	test("defining the type it reads back as counts as a new role at both limits", async () => {
+		const live = await openStore(libsqlExecutor);
+		await live.insertRoles([cut, ...range("a", LIVE - 1)], false);
+		expect(await live.set({ define: [plain], revision: "0" })).toEqual({ status: "too_many" });
+		expect(await live.stateOf(plain)).toBeUndefined();
+		const records = await openStore(libsqlExecutor);
+		await records.insertRoles([cut], false);
+		await records.insertRoles(range("gone", RECORDS - 1), true);
+		expect(await records.set({ define: [plain], revision: "0" })).toEqual({ status: "too_many" });
+		expect(await records.stateOf(plain)).toBeUndefined();
+	}, 30_000);
+});
+
 describe("SQLite writeTenantRoleSet failures", () => {
-	const corrupt: readonly (readonly [string, (row: SqlRow) => Rows])[] = [
-		["no name", ({ name: _, ...row }) => [row]],
-		["an empty name", (row) => [{ ...row, name: "" }]],
-		["a name that is not text", (row) => [{ ...row, name: true }]],
-		["no resource type", ({ resource_type: _, ...row }) => [row]],
-		["a null resource type", (row) => [{ ...row, resource_type: null }]],
-		["a numeric resource type", (row) => [{ ...row, resource_type: 42 }]],
-		["a bigint resource type", (row) => [{ ...row, resource_type: 42n }]],
-		["a numeric name", (row) => [{ ...row, name: 42 }]],
-		["a bigint name", (row) => [{ ...row, name: 42n }]],
-		["the same role twice", (row) => [row, { ...row, deleted_at: null }]],
+	/** Changes one of the two rows the lookup of a set of two roles returns. */
+	const change = (index: 0 | 1, fields: SqlRow) => (rows: Rows) =>
+		rows.map((row, at) => (at === index ? { ...row, ...fields } : row));
+	const notCounts = [undefined, null, true, "", "-1", -1, 1.5, "1.0", "01", " 1", "1e3", 2 ** 53];
+	const notSlots = [undefined, null, true, "", "-1", -1, -1n, 0.5, "00", "+1", "1 ", 2, 2n, "2"];
+	const corrupt: readonly (readonly [string, (rows: Rows) => Rows])[] = [
+		...notCounts.flatMap((value) => [
+			["count", change(0, { live: value })] as const,
+			["count", change(0, { total: value })] as const,
+			["count", change(1, { live: value })] as const,
+			["count", change(1, { total: value })] as const,
+		]),
+		["count", change(1, { live: "0" })],
+		["count", change(1, { total: "2" })],
+		...notSlots.map((value) => ["slot", change(1, { slot: value })] as const),
+		["slot", (rows) => rows.slice(1)],
+		["slot", () => []],
+		["duplicate role", (rows) => [...rows, ...rows.slice(1)]],
+		["duplicate role", change(1, { slot: 0 })],
+		...[undefined, null, true, 1, "", "LIVE", "retired"].map(
+			(value) => ["state", change(1, { state: value })] as const,
+		),
 	];
-	test("a returned role row that does not decode rejects the set, which writes nothing", async () => {
+	test("a lookup row that does not decode rejects the set, which writes nothing", async () => {
 		const { hooks, set, stored } = await openStore();
 		await set({ define: project("custom:a"), revision: "0" });
 		const before = await stored();
-		for (const [what, change] of corrupt) {
-			hooks.rows = (_sql, rows) => rows.flatMap(change);
-			const error = await set({ define: project("custom:b"), revision: "1" }).catch(
-				(thrown: unknown) => thrown,
-			);
-			expect([what, isPolicyStoreRowError(error)]).toEqual([what, true]);
-			expect(error).toMatchObject({ table: "rolebook_tenant_role" });
+		const two = { define: project("custom:b", "custom:c"), revision: "1" };
+		for (const [index, [reason, corrupted]] of corrupt.entries()) {
+			hooks.rows = (_sql, rows) => corrupted(rows);
+			const error = await set(two).catch((thrown: unknown) => thrown);
+			expect([index, isPolicyStoreRowError(error)]).toEqual([index, true]);
+			expect(error).toMatchObject({ table: "rolebook_tenant_role", reason });
 		}
 		hooks.rows = undefined;
 		expect(await stored()).toEqual(before);
-		expect(await set({ define: project("custom:b"), revision: "1" })).toMatchObject({
-			status: "applied",
-		});
+		expect(await set(two)).toMatchObject({ status: "applied" });
 	}, 30_000);
 
-	test("a count that does not decode rejects a set for a tenant over the record limit", async () => {
-		const { hooks, insertRoles, set, stored } = await openStore();
-		await insertRoles(range("gone", RECORDS + 1), true);
+	test("a second page that disagrees with the first or is incomplete rejects the set", async () => {
+		const { hooks, set, stored } = await openStore();
+		await set({ define: project("custom:a"), revision: "0" });
 		const before = await stored();
-		hooks.rows = (sql, rows) => (sql.includes("count(*)") ? [{ live: null, total: "1" }] : rows);
-		const error = await set({ define: project("custom:a"), revision: "0" }).catch(
-			(thrown: unknown) => thrown,
-		);
-		expect(isPolicyStoreRowError(error)).toBe(true);
-		expect(error).toMatchObject({ table: "rolebook_tenant_role", reason: "count" });
+		const pages: readonly (readonly [string, (rows: Rows) => Rows])[] = [
+			["count", (rows) => rows.map((row) => ({ ...row, live: "0" }))],
+			["count", (rows) => rows.map((row) => ({ ...row, total: "2" }))],
+			["slot", () => []],
+			["slot", (rows) => rows.map((row) => ({ ...row, slot: 256 }))],
+		];
+		for (const [reason, corrupted] of pages) {
+			let page = 0;
+			hooks.rows = (_sql, rows) => (++page === 2 ? corrupted(rows) : rows);
+			const error = await set({ define: range("n", 257), revision: "1" }).catch(
+				(thrown: unknown) => thrown,
+			);
+			expect(page).toBe(2);
+			expect(isPolicyStoreRowError(error)).toBe(true);
+			expect(error).toMatchObject({ table: "rolebook_tenant_role", reason });
+		}
 		expect(await stored()).toEqual(before);
+	}, 30_000);
+
+	test("numbers may arrive as bigints or text, and the rows in any order", async () => {
+		const { hooks, set, stateOf } = await openStore();
+		const accepted: readonly ((rows: Rows) => Rows)[] = [
+			(rows) => rows.map((row) => ({ ...row, slot: BigInt(row.slot as number) })),
+			(rows) => rows.map((row) => ({ ...row, slot: String(row.slot) })),
+			(rows) => rows.map((row) => ({ ...row, live: 1, total: 1n })),
+			(rows) => rows.toReversed(),
+		];
+		for (const [index, changed] of accepted.entries()) {
+			const tenantId = `tenant_${index}`;
+			hooks.rows = undefined;
+			await set({ tenantId, define: project("custom:a"), revision: "0" });
+			hooks.rows = (_sql, rows) => changed(rows);
+			// Exchanged positions would find nothing to remove.
+			expect(
+				await set({
+					tenantId,
+					define: project("custom:b"),
+					remove: project("custom:a"),
+					revision: "1",
+				}),
+			).toEqual({ status: "applied", revision: "2" });
+			expect(await stateOf(["project", "custom:a"], tenantId)).toBe("tombstoned");
+			expect(await stateOf(["project", "custom:b"], tenantId)).toBe("live");
+		}
 	}, 30_000);
 
 	test("a failed audit insert rolls back every change of the set", async () => {
