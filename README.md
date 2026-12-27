@@ -20,7 +20,7 @@
   </p>
 </div>
 
-Can Alice read a project because she belongs to its workspace? Can she edit it too?
+Can Alice read this project? Can she edit it too?
 Rolebook checks your policy against the facts your app supplies and gives a reason for each decision.
 
 - **Keep checks local.** Core runs in your process with zero runtime dependencies, no network calls and no telemetry.
@@ -38,37 +38,38 @@ npm install @rolebook/core
 Core uses ES modules. With Node.js 24 or later, save the example as `quickstart.mts`
 and run `node quickstart.mts`.
 
-Alice is a viewer in the design workspace. Her role lets her read projects in that workspace.
-When she tries to edit one, the check returns `NOT_GRANTED`.
+Alice is a viewer of one project, `atlas`. Her role lets her read it.
+When she tries to edit it, the check returns `NOT_GRANTED`.
 
 ```ts
 import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
 
 const policy = definePolicy({
   resources: {
-    workspace: { actions: ["read"] },
-    project: { parent: "workspace", actions: ["read", "update"] },
+    project: { actions: ["read", "update"] },
   },
   roles: {
     viewer: {
-      scope: "workspace",
+      scope: "project",
       rules: [{ effect: "allow", permission: "project:read" }],
     },
   },
 });
 
+// Sample data. In your app, load it with queries scoped to the signed-in user's tenant.
 const alice = { type: "user", id: "alice" } as const;
-const workspace = { type: "workspace", id: "design" } as const;
+const atlas = { type: "project", id: "atlas" } as const;
+
 const authorization = createAuthorizer(policy).bind({
   subject: alice,
   assignments: [{
     subject: alice,
     role: "viewer",
-    scope: { resource: workspace, appliesTo: "descendants" },
+    scope: { resource: atlas, appliesTo: "self" },
   }],
 });
 
-const project = trustedResource({ type: "project", id: "atlas" }, [workspace]);
+const project = trustedResource(atlas);
 const read = authorization.check({ permission: "project:read", resource: project });
 const edit = authorization.check({ permission: "project:update", resource: project });
 
@@ -76,12 +77,15 @@ console.log(read.code); // ALLOWED
 console.log(edit.code); // NOT_GRANTED
 ```
 
-**In your app**, authenticate the caller and load their assignments, the project and its
-full parent chain from trusted, tenant-scoped data. `trustedResource()` records the facts you
-supply. It cannot verify where they came from. Rolebook fails closed on invalid input.
-Only perform the operation if its check returns `allowed: true`.
+> [!WARNING]
+> **Rolebook cannot tell where your data came from.** In production, authenticate the caller, then load
+> their assignments and the project through queries scoped to their tenant. Never build either from IDs in
+> the request alone. `trustedResource()` checks the shape of the facts you supply, not their origin.
 
-Follow the [quick start](https://rolebook.dev/docs/getting-started) for a walkthrough.
+Rolebook fails closed on invalid input. Only perform the operation if its check returns `allowed: true`.
+To check several requests for the same person, reuse the binding: `requests.map((r) => authorization.check(r))`.
+
+Follow the [quick start](https://rolebook.dev/docs/getting-started) to add workspaces and organizations above the project.
 For guided setup, run `npx @rolebook/cli init` to preview the files and dependencies for your stack.
 
 ## What you can build
