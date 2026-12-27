@@ -468,18 +468,24 @@ export async function sqliteInheritedTargetRead(
 	pageLabel?: string,
 	/** `describeAccess` only: every subject's chain memberships (bounded). */
 	memberSelection?: "all",
+	/**
+	 * Called once the issuer is accepted. A batch supplies its own to serve every target of one
+	 * attempt from one session.
+	 */
+	openSession: () => InheritedReadSession = () =>
+		sqliteInheritedReadSession(
+			transaction,
+			context.writerBarrier,
+			instant,
+			pageLabel ?? mode.readPointLabel,
+		),
 ): Promise<InheritedRead | InheritedTargetMissing> {
 	const issuer = mode.hierarchy.runtime.policyIssuer;
 	const store = issuer === undefined ? undefined : decodeStoreId(issuer);
 	if (store === undefined || store.schema !== "main")
 		throw new HierarchyUnavailableError("policy_profile_mismatch");
 	const tables = context.writerBarrier;
-	const session = sqliteInheritedReadSession(
-		transaction,
-		tables,
-		instant,
-		pageLabel ?? mode.readPointLabel,
-	);
+	const session = openSession();
 	const provider = sqliteQualifiedPolicyProvider(
 		transaction,
 		tables,
