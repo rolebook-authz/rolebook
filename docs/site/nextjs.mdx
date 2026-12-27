@@ -1,11 +1,11 @@
 ---
 title: Next.js App Router
-description: Check permissions in Next.js route handlers and server actions, and mount the Sharing HTTP API.
+description: Guard Next.js route handlers, server actions, and server components with one fail-closed check, and mount the Sharing HTTP API.
 ---
 
 Next.js needs no adapter: `@rolebook/core` is an ordinary library, so a route handler, a server action,
-or a server component calls `check()` directly. Bind the signed-in user once per request, load the
-target as a trusted resource, and answer from the decision.
+and a server component can share one guard. The guard verifies the session, binds the signed-in user,
+loads the target as a trusted resource in the user's tenant, and hands out data only after an allow.
 
 <InstallNote>
   The Rolebook packages are on npm under the `@rolebook` scope. From a checkout, `bun examples/acl.ts` runs the same checks without a framework.
@@ -29,70 +29,165 @@ import { createAuthorizer } from "@rolebook/core";
 export const authorizer = createAuthorizer(policy);
 ```
 
-`getBinding()` is your code: read the session (for example with `cookies()` from `next/headers`),
-then load that user's scoped assignments from your own store. Never read roles, a tenant, or an actor
-from the request body.
+The policy in these examples has the hierarchy organization, workspace, project, and the organization
+is the tenant.
+
+## Write one guard
+
+Every entry point calls the same function, so the order of the checks cannot drift between them:
+
+```ts title="lib/authz/guard.ts" group=next-guard
+import { trustedResource, type BoundAuthorizer } from "@rolebook/core";
+// import { cookies } from "next/headers";
+declare function cookies(): Promise<{ get(name: string): { value: string } | undefined }>;
+
+type Permission = "project:read" | "project:update";
+interface Session {
+  readonly tenantId: string;
+  readonly userId: string;
+}
+interface ProjectRow {
+  readonly id: string;
+  readonly workspaceId: string;
+  /** Every write to the row, including a move to another workspace, stores a new version. */
+  readonly version: string;
+  readonly title: string;
+}
+
+// Your code. Verifies the token and returns the tenant and user it proves, or undefined.
+declare function verifySessionToken(token: string): Promise<Session | undefined>;
+// Your code. Selects this user's assignments in this tenant and returns authorizer.bind(...).
+declare function bindingFor(tenantId: string, userId: string): Promise<BoundAuthorizer<Permission>>;
+declare const projects: {
+  // WHERE tenant_id = $1 AND id = $2
+  find(tenantId: string, id: string): Promise<ProjectRow | undefined>;
+  // WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3 AND version = $4
+  // Stores a new version in the same UPDATE. False when no row matched.
+  rename(
+    tenantId: string,
+    id: string,
+    expected: { readonly workspaceId: string; readonly expectedVersion: string },
+    title: string,
+  ): Promise<boolean>;
+};
+
+export type Guarded =
+  | { readonly ok: true; readonly session: Session; readonly project: ProjectRow }
+  | { readonly ok: false; readonly status: 401 | 404 };
+
+export async function guardProject(permission: Permission, id: unknown): Promise<Guarded> {
+  const token = (await cookies()).get("session")?.value;
+  const session = token === undefined ? undefined : await verifySessionToken(token);
+  if (session === undefined) return { ok: false, status: 401 };
+  // Server action arguments are untrusted at run time, whatever their TypeScript type says.
+  if (typeof id !== "string") return { ok: false, status: 404 };
+
+  const [authorization, project] = await Promise.all([
+    bindingFor(session.tenantId, session.userId),
+    projects.find(session.tenantId, id),
+  ]);
+  if (project === undefined) return { ok: false, status: 404 };
+
+  const resource = trustedResource({ type: "project", id: project.id }, [
+    { type: "workspace", id: project.workspaceId },
+    { type: "organization", id: session.tenantId },
+  ]);
+  // A missing project, another tenant's project, and a denied one get the same 404.
+  if (!authorization.check({ permission, resource }).allowed) return { ok: false, status: 404 };
+  // The exact row that was checked. Callers use it instead of querying by ID again.
+  return { ok: true, session, project };
+}
+```
+
+- **The tenant and the user come only from the verified session.** Never read roles, a tenant, or an
+  actor from the request body, the query string, a route parameter, or a header the client sets. The
+  route's `id` only selects a row inside the session's tenant.
+- **`bindingFor(tenantId, userId)` runs on every request.** Copy it from
+  [Load a tenant-scoped Core binding](/docs/recipes/orm-coexistence#load-a-tenant-scoped-core-binding),
+  which has it for Drizzle, Prisma, and Kysely. If you started from `rolebook init`, call `bindingFor` in
+  the guard instead of the `getBinding` hook.
+- **The guard fails closed.** `check()` never throws for malformed input: it returns a denial with a
+  stable code. An error from a loader leaves the guard as an exception, so no data is returned.
+- **The row is reachable only through `ok: true`.** TypeScript rejects a caller that reads `project`
+  without testing the result first.
 
 ## Guard a route handler
 
 In `app/api/projects/[id]/route.ts`. `params` is a promise in the App Router:
 
-```ts title="app/api/projects/[id]/route.ts" prelude=next
-import { createAuthorizer } from "@rolebook/core";
-
-const authorizer = createAuthorizer(policy);
-
+```ts title="app/api/projects/[id]/route.ts" group=next-guard
+// import { guardProject } from "@/lib/authz/guard";
 export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const binding = await getBinding();
-  if (binding === undefined) return Response.json({ error: "Unauthorized" }, { status: 401 });
-
   const { id } = await params;
-  const project = await loadTrustedProject(id);
-  const decision =
-    project === undefined
-      ? undefined
-      : authorizer.bind(binding).check({ permission: "project:read", resource: project });
-
-  // A missing project and a denied one answer the same 404.
-  if (decision === undefined || !decision.allowed)
-    return Response.json({ error: "Not found" }, { status: 404 });
-  return Response.json({ id });
+  const guarded = await guardProject("project:read", id);
+  if (!guarded.ok) {
+    const error = guarded.status === 401 ? "Unauthorized" : "Not found";
+    return Response.json({ error }, { status: guarded.status });
+  }
+  return Response.json({ id: guarded.project.id, title: guarded.project.title });
 }
 ```
 
-`check()` never throws for malformed input: it returns a denial with a stable code, so the handler
-stays fail-closed.
+Call the guard in every exported method. A check in `GET` does not cover `PATCH` in the same file.
 
 ## Guard a server action
 
 A server action is a public endpoint: check inside it, not only in the page that renders its form.
-`enforce()` throws `AuthorizationError` on a denial.
 
-```ts title="app/projects/actions.ts" prelude=next
+```ts title="app/projects/actions.ts" group=next-guard
 "use server";
 
-import { AuthorizationError, createAuthorizer } from "@rolebook/core";
-
-const authorizer = createAuthorizer(policy);
-
+// import { guardProject } from "@/lib/authz/guard";
 export async function renameProject(id: string, title: string): Promise<{ ok: boolean }> {
-  const binding = await getBinding();
-  const project = await loadTrustedProject(id);
-  if (binding === undefined || project === undefined) return { ok: false };
-  try {
-    authorizer.bind(binding).enforce({ permission: "project:update", resource: project });
-  } catch (error) {
-    if (error instanceof AuthorizationError) return { ok: false };
-    throw error;
-  }
-  // Write the new title through your tenant-scoped data path.
-  void title;
-  return { ok: true };
+  const guarded = await guardProject("project:update", id);
+  if (!guarded.ok || typeof title !== "string" || title === "") return { ok: false };
+  const { session, project } = guarded;
+  // Zero matched rows is a failure: the project moved, changed, or was deleted after the check.
+  const renamed = await projects.rename(
+    session.tenantId,
+    project.id,
+    { workspaceId: project.workspaceId, expectedVersion: project.version },
+    title,
+  );
+  return { ok: renamed };
 }
 ```
 
-In a server component, run the same `check()` before rendering protected data, and call `notFound()`
-from `next/navigation` on a denial. Hiding a button in the UI is a convenience, never the check.
+The guard's check and the write are separate statements. The write repeats the tenant and requires the
+`workspaceId` and `version` the guard saw, so a project that moved to another workspace is not renamed.
+
+The version does not cover a role assignment revoked after the guard loads it and before the write. When
+that matters, use one transaction: take a lock that every assignment change also takes, then load the
+assignments and the project, check, and write. Or use Rolebook Sharing's protected writes for
+[PostgreSQL](/docs/sharing-postgres/protected-updates) or
+[SQLite](/docs/sharing-sqlite/protected-updates), which check and write in one transaction.
+
+## Guard a server component
+
+Run the guard in the page that reads the data, before it renders anything protected:
+
+```ts title="app/projects/[id]/page.tsx" group=next-guard
+// import { notFound, redirect } from "next/navigation";
+// import { guardProject } from "@/lib/authz/guard";
+declare function notFound(): never;
+declare function redirect(path: string): never;
+
+export default async function ProjectPage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const guarded = await guardProject("project:read", id);
+  if (!guarded.ok) {
+    if (guarded.status === 401) redirect("/login");
+    notFound();
+  }
+  return guarded.project.title;
+}
+```
+
+A page sends a signed-out visitor to sign in, where a route handler answers 401. `notFound()` and
+`redirect()` work by throwing, so do not wrap them in a `try` block that swallows the error.
+
+Do not move the check to a layout: a layout does not render again on every navigation and does not stop
+the page below it from running. Hiding a button in the UI is a convenience, never the check.
 
 ## Mount the Sharing HTTP API
 
@@ -122,6 +217,9 @@ packages import `node:crypto` and use your database driver, so routes that use S
 runtime, which is the default for route handlers.
 
 <Cards>
+  <Card title="Tenant-scoped bindings" href="/docs/recipes/orm-coexistence#load-a-tenant-scoped-core-binding">
+    `bindingFor(tenantId, userId)` with Drizzle, Prisma, and Kysely.
+  </Card>
   <Card title="Multi-tenant setup" href="/docs/multi-tenant">
     Load assignments and resources per tenant, safely.
   </Card>
