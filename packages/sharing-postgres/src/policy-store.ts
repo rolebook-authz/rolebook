@@ -65,6 +65,8 @@ const AUDIT_ACTIONS = new Set<PolicyAuditEvent["action"]>([
 	"custom_role.defined",
 	"custom_role.deleted",
 ]);
+/** The most roles one lookup query of `writeTenantRoleSet` names, which bounds its parameters. */
+const MAX_LOOKUP_BATCH = 256;
 
 export interface PolicyStoreTableNames {
 	readonly version: string;
@@ -581,6 +583,75 @@ LIMIT ${MAX_CUSTOM_ROLE_RECORDS_PER_TENANT + 1}`,
 		} satisfies TenantCustomRoles;
 	};
 
+	/**
+	 * The tenant's role counts and the state of each role a set names, for the checks of
+	 * `writeTenantRoleSet`. The database compares the keys, because a driver may change stored text
+	 * as it reads it: each row answers with the position of its role in the query, not with its key.
+	 * Every row must repeat the same counts, and those of an earlier read when `expected` is given.
+	 */
+	const readRoleStates = async (
+		tx: CapturedTransaction,
+		tenantId: string,
+		keys: readonly { readonly resourceType: string; readonly name: string }[],
+		expected?: { readonly live: number; readonly total: number },
+	): Promise<StoredRoleStates> => {
+		const states = new Array<StoredRoleState | undefined>(keys.length);
+		let live = expected?.live ?? 0;
+		let total = expected?.total ?? 0;
+		let haveCounts = expected !== undefined;
+		for (let offset = 0; offset < keys.length; offset += MAX_LOOKUP_BATCH) {
+			const page = keys.slice(offset, offset + MAX_LOOKUP_BATCH);
+			const requested = page.map(
+				(_, slot) => `(${slot}, $${2 * slot + 2}::text, $${2 * slot + 3}::text)`,
+			);
+			const { rows } = await tx.query<SqlRow>(
+				`WITH counts AS (
+  SELECT count(*) FILTER (WHERE deleted_at IS NULL)::text AS live, count(*)::text AS total
+  FROM ${tx.n.tenantRole}
+  WHERE tenant_id = $1
+),
+requested(slot, resource_type, name) AS (
+  VALUES ${requested.join(", ")}
+)
+SELECT c.live, c.total, r.slot,
+  CASE
+    WHEN t.tenant_id IS NULL THEN 'missing'
+    WHEN t.deleted_at IS NULL THEN 'live'
+    ELSE 'tombstoned'
+  END AS state
+FROM counts c
+CROSS JOIN requested r
+LEFT JOIN ${tx.n.tenantRole} t
+  ON t.tenant_id = $1 AND t.resource_type = r.resource_type AND t.name = r.name`,
+				[tenantId, ...page.flatMap(({ resourceType, name }) => [resourceType, name])],
+			);
+			const seen = new Set<number>();
+			for (const row of rows) {
+				const rowLive = nonNegativeInteger(row.live);
+				const rowTotal = nonNegativeInteger(row.total);
+				if (rowLive === undefined || rowTotal === undefined) {
+					throw new PolicyStoreRowError(tables.tenantRole, "count");
+				}
+				if (!haveCounts) {
+					live = rowLive;
+					total = rowTotal;
+					haveCounts = true;
+				} else if (rowLive !== live || rowTotal !== total) {
+					throw new PolicyStoreRowError(tables.tenantRole, "count");
+				}
+				const slot = nonNegativeInteger(row.slot);
+				if (slot === undefined || slot >= page.length) {
+					throw new PolicyStoreRowError(tables.tenantRole, "slot");
+				}
+				if (seen.has(slot)) throw new PolicyStoreRowError(tables.tenantRole, "duplicate role");
+				seen.add(slot);
+				states[offset + slot] = lookupState(row.state, tables.tenantRole);
+			}
+			if (seen.size !== page.length) throw new PolicyStoreRowError(tables.tenantRole, "slot");
+		}
+		return { live, total, states };
+	};
+
 	const store: PolicyStore = {
 		readActivePointer: () => run(async (tx) => lockPointer(tx, "SHARE")),
 
@@ -892,40 +963,34 @@ WHERE tenant_id = $1 AND resource_type = $2 AND name = $3 AND deleted_at IS NULL
 				if (!sameCounter(current, input.expectedRevision)) return { status: "conflict" as const };
 				if ((parseCounter(current) ?? 0n) >= MAX_POLICY_COUNTER)
 					return { status: "exhausted" as const };
-				const counts = first(
-					await tx.query<SqlRow>(
-						`SELECT count(*) FILTER (WHERE deleted_at IS NULL)::text AS live, count(*)::text AS total
-FROM ${tx.n.tenantRole} WHERE tenant_id = $1`,
-						[input.tenantId],
-					),
-				);
-				let live = Number(asString(counts?.live) ?? "NaN");
-				let total = Number(asString(counts?.total) ?? "NaN");
-				if (!Number.isInteger(live) || !Number.isInteger(total)) {
-					throw new PolicyStoreRowError(tables.tenantRole, "count");
-				}
-				const rowOf = async (resourceType: string, name: string) =>
-					first(
-						await tx.query<SqlRow>(
-							`SELECT deleted_at FROM ${tx.n.tenantRole}
-WHERE tenant_id = $1 AND resource_type = $2 AND name = $3`,
-							[input.tenantId, resourceType, name],
-						),
-					);
-				const tombstoned = (row: SqlRow | undefined) =>
-					row !== undefined && row.deleted_at !== null && row.deleted_at !== undefined;
-				for (const role of input.define) {
-					const existing = await rowOf(role.resourceType, role.name);
-					if (tombstoned(existing)) return { status: "retired" as const };
-					if (!existing) {
-						live += 1;
-						total += 1;
+				const keys = [...input.define, ...input.remove];
+				// PostgreSQL text cannot hold U+0000, so a query that names such a type fails. The roles
+				// before the first one are read and judged on their own: their refusal comes first.
+				const nulAt = keys.findIndex((role) => role.resourceType.includes("\0"));
+				let live = 0;
+				let total = 0;
+				let baseCounts: { readonly live: number; readonly total: number } | undefined;
+				let offset = 0;
+				for (const group of nulAt > 0 ? [keys.slice(0, nulAt), keys.slice(nulAt)] : [keys]) {
+					const stored = await readRoleStates(tx, input.tenantId, group, baseCounts);
+					if (!baseCounts) {
+						baseCounts = { live: stored.live, total: stored.total };
+						({ live, total } = stored);
 					}
-				}
-				for (const role of input.remove) {
-					const existing = await rowOf(role.resourceType, role.name);
-					if (!existing || tombstoned(existing)) return { status: "not_found" as const };
-					live -= 1;
+					for (const [slot, state] of stored.states.entries()) {
+						const index = offset + slot;
+						if (index < input.define.length) {
+							if (state === "tombstoned") return { status: "retired" as const };
+							if (state === undefined) {
+								live += 1;
+								total += 1;
+							}
+						} else {
+							if (state !== "live") return { status: "not_found" as const };
+							live -= 1;
+						}
+					}
+					offset += group.length;
 				}
 				if (live > MAX_CUSTOM_ROLES_PER_TENANT || total > MAX_CUSTOM_ROLE_RECORDS_PER_TENANT) {
 					return { status: "too_many" as const };
@@ -1324,6 +1389,29 @@ function storedActivation(row: SqlRow, table: string): PolicyActivation {
 		activatedAt: instant(row.activated_at, table, "activated_at"),
 		activatedBy: ref(row, "activated_by_type", "activated_by_id", table),
 	};
+}
+
+type StoredRoleState = "live" | "tombstoned";
+
+interface StoredRoleStates {
+	readonly live: number;
+	readonly total: number;
+	/** One per role the set names, `define` then `remove`; `undefined` when the role has no row. */
+	readonly states: readonly (StoredRoleState | undefined)[];
+}
+
+function lookupState(value: unknown, table: string): StoredRoleState | undefined {
+	if (value === "missing") return undefined;
+	if (value === "live" || value === "tombstoned") return value;
+	throw new PolicyStoreRowError(table, "state");
+}
+
+/** A safe integer from zero up, returned as a number, a bigint or canonical decimal text. */
+function nonNegativeInteger(value: unknown): number | undefined {
+	const text = asString(value);
+	if (text === undefined || !/^(0|[1-9][0-9]*)$/.test(text)) return undefined;
+	const parsed = Number(text);
+	return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
 function storedRole(row: SqlRow, table: string): StoredCustomRole | UndecodableCustomRole {

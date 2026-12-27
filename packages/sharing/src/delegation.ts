@@ -281,6 +281,33 @@ export interface DelegationChange {
 	readonly nextEnd: number;
 }
 
+/**
+ * What replacing the rules `before` with `after` hands out, as allow rules the actor must cover:
+ * each permission a new allow adds, then each deny it lifts. `undefined` when a permission cannot
+ * be resolved against the policy.
+ */
+function ruleDifference(
+	policy: RolebookPolicy,
+	before: readonly PolicyRule[],
+	after: readonly PolicyRule[],
+	guard: "allow" | "deny" | "both",
+): readonly PolicyRule[] | undefined {
+	const obligations: PolicyRule[] = [];
+	for (const rule of guard === "deny" ? [] : after) {
+		if (rule.effect !== "allow") continue;
+		const permissions = concretePermissions(policy, rule.permission);
+		if (!permissions) return undefined;
+		for (const permission of permissions) {
+			if (!holdsRule(before, rule, permission, after)) obligations.push({ ...rule, permission });
+		}
+	}
+	for (const rule of guard === "allow" ? [] : before) {
+		if (rule.effect === "deny" && !after.some((candidate) => sameRule(rule, candidate)))
+			obligations.push({ effect: "allow", permission: rule.permission });
+	}
+	return obligations;
+}
+
 /** Check the post-state minus the pre-state on each interval of constant live evidence. */
 export function temporalCeiling(
 	actor: DelegatingActor,
@@ -330,29 +357,27 @@ export function temporalCeiling(
 	}
 	// Core admits at most 256 assignments. Bound the number of independent Core rebindings too.
 	if (starts.size > 64) return false;
+	// The rule difference depends only on which of the two roles are live, so intervals share it.
+	// The actor's authority is never shared: every interval below rebinds and checks its own.
+	const differences = new Map<number, readonly PolicyRule[]>();
 	for (const start of [...starts].sort((a, b) => a - b)) {
-		const before = start < currentEnd ? current : [];
-		const after = start < nextEnd ? next : [];
-		const obligations: PolicyRule[] = [];
-		for (const rule of guard === "deny" ? [] : after) {
-			if (rule.effect !== "allow") continue;
-			const permissions = concretePermissions(actor.policy, rule.permission);
-			if (!permissions) return false;
-			for (const permission of permissions) {
-				if (!holdsRule(before, rule, permission, after)) obligations.push({ ...rule, permission });
-			}
-		}
-		for (const rule of guard === "allow" ? [] : before) {
-			if (rule.effect === "deny" && !after.some((candidate) => sameRule(rule, candidate)))
-				obligations.push({ effect: "allow", permission: rule.permission });
+		const beforeLive = start < currentEnd;
+		const afterLive = start < nextEnd;
+		const after = afterLive ? next : [];
+		const pair = (beforeLive ? 1 : 0) + (afterLive ? 2 : 0);
+		let obligations = differences.get(pair);
+		if (!obligations) {
+			obligations = ruleDifference(actor.policy, beforeLive ? current : [], after, guard);
+			if (!obligations) return false;
+			differences.set(pair, obligations);
 		}
 		if (
 			!obligations.length &&
 			!(
 				guard !== "deny" &&
 				change.next !== undefined &&
-				start < nextEnd &&
-				(change.current === undefined || start >= currentEnd)
+				afterLive &&
+				(change.current === undefined || !beforeLive)
 			)
 		)
 			continue;

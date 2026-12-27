@@ -8,14 +8,12 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { relative, resolve, sep } from "node:path";
-import { readPublicNames } from "./lib/exports.js";
 import { parseFrontmatter } from "./lib/frontmatter.js";
 import {
 	BuildFailure,
 	loadManifest,
 	type Manifest,
 	type Mode,
-	PACKAGE_DIRS,
 	REPO_ROOT,
 	type Resolution,
 	type Resolver,
@@ -39,7 +37,14 @@ import {
 	validateSkillMarkdown,
 	type WrittenFile,
 } from "./lib/markdown.js";
-import { apiCheckFor, assertMentions, workspaceExportIndex } from "./lib/mentions.js";
+import {
+	apiCheckFor,
+	assertMentions,
+	collectPublicNames,
+	exportIndex,
+	type PublicNames,
+	workspacePackageRoot,
+} from "./lib/mentions.js";
 import { resolveAll, skipReason } from "./lib/requirements.js";
 
 export interface BuildOptions {
@@ -192,21 +197,20 @@ function renderSkill(
 	return { spec, resolved, files };
 }
 
-function publicNames(manifest: Manifest): Map<string, Set<string>> | undefined {
-	const names = new Map<string, Set<string>>();
-	for (const requirement of manifest.requirements) {
-		const directory = PACKAGE_DIRS[requirement.package];
-		if (!directory) return undefined;
-		names.set(requirement.id, readPublicNames(resolve(SKILLS_ROOT, directory)));
-	}
-	return names;
+/** Undefined when a requirement has no workspace package. Packages before it are still read. */
+function workspacePublicNames(manifest: Manifest): PublicNames | undefined {
+	const { requirements } = manifest;
+	const missing = requirements.findIndex((requirement) => !workspacePackageRoot(requirement));
+	if (missing === -1) return collectPublicNames(requirements, workspacePackageRoot);
+	collectPublicNames(requirements.slice(0, missing), workspacePackageRoot);
+	return undefined;
 }
 
 function validateOutput(
 	files: readonly WrittenFile[],
 	manifest: Manifest,
 	titles: ReadonlyMap<string, string>,
-	checkApis: boolean,
+	publicNames: () => PublicNames | undefined,
 ): void {
 	const markdown = files.filter((file) => file.path.endsWith(".md"));
 	for (const file of markdown) {
@@ -217,17 +221,16 @@ function validateOutput(
 	validateLinks(markdown, manifest.bundle.repository);
 	const readme = files.find((file) => file.path === "README.md");
 	if (readme) readmeInstalls(joinSegments(readme.segments), manifest.bundle.repository);
-	if (!checkApis) return;
-	const names = publicNames(manifest);
+	const names = publicNames();
 	if (!names) return;
-	const index = workspaceExportIndex(manifest.requirements);
+	const index = exportIndex(manifest.requirements, names);
 	for (const file of markdown) {
 		const skillName = /^skills\/([^/]+)\//.exec(file.path)?.[1];
 		if (!skillName) continue;
 		const spec = manifest.skills.find((skill) => skill.name === skillName);
 		if (!spec) continue;
 		const resolved = resolvedIdsOf(files, manifest, spec);
-		assertMentions(file.path, file.segments, spec.requires, resolved, manifest.requirements, index);
+		assertMentions(file.path, file.segments, spec.requires, resolved, index);
 		apiCheckFor(file.segments, spec.requires, resolved, manifest.requirements, names, file.path);
 	}
 }
@@ -343,8 +346,11 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
 	files.push({ path: "NOTICE", segments: [{ text: noticeText, ids: [] }] });
 
 	const titles = new Map(shipped.map((skill) => [skill.spec.name, skill.spec.title]));
-	const checkApis = options.checkApis ?? publicNames(manifest) !== undefined;
-	validateOutput(files, manifest, titles, checkApis);
+	// By default a missing declaration is reported before any problem in the output.
+	const names = options.checkApis === undefined ? workspacePublicNames(manifest) : undefined;
+	validateOutput(files, manifest, titles, () =>
+		options.checkApis ? workspacePublicNames(manifest) : names,
+	);
 
 	for (const file of files) {
 		if (file.path === "LICENSE" || file.path === "NOTICE") continue;

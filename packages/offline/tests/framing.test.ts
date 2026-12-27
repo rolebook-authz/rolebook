@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import type { OfflineResult } from "../src/index.js";
+import { BUNDLE_COMPACT_MAX, LEASE_COMPACT_MAX } from "../src/constants.js";
+import { Refusal } from "../src/failure.js";
+import type { OfflineFailure, OfflineResult } from "../src/index.js";
+import { BUNDLE_FRAME, decodeCompact, type Frame, LEASE_FRAME } from "../src/jws.js";
 import { signBytes } from "./support/ed25519.js";
+import { sha256 } from "./support/simulated.js";
 import {
 	ascii,
 	b64u,
@@ -327,5 +331,108 @@ describe("acceptance 2: compact framing", () => {
 		});
 		// The same garbage, validly signed, reaches P1 and is malformed.
 		expect(await verifyText(world, garbage)).toEqual(MALFORMED);
+	});
+});
+
+describe("compact separator count", () => {
+	/** Inputs with a wrong separator count, or two separators around invalid components. */
+	function badSeparators(valid: Uint8Array, max: number): [string, Uint8Array][] {
+		const good = Buffer.from(valid).toString("latin1");
+		return [
+			["0 dots", ascii("AAAA")],
+			["1 dot", ascii("AAAA.AAAA")],
+			["2 dots", ascii("AAAA.AAAA.AAAA")],
+			["2 dots alone", ascii("..")],
+			["3 dots", ascii("AAAA.AAAA.AAAA.AAAA")],
+			["3 dots alone", ascii("...")],
+			["a valid frame, then a 3rd dot", ascii(`${good}.`)],
+			["a valid frame, then dots up to the limit", ascii(good.padEnd(max, "."))],
+			["a 3rd dot, then a byte outside base64url", ascii(`${good}.\n`)],
+			["a byte outside base64url, then a 3rd dot", ascii(`${good}\n.`)],
+			["one dot below the limit", new Uint8Array(max - 1).fill(0x2e)],
+			["dots at the limit", new Uint8Array(max).fill(0x2e)],
+			["dots over the limit", new Uint8Array(max + 1).fill(0x2e)],
+		];
+	}
+
+	test("a bundle is malformed_bundle", async () => {
+		const world = createWorld();
+		const verifier = world.verifier();
+		for (const [name, bytes] of badSeparators(world.bundle(), BUNDLE_COMPACT_MAX))
+			expect([name, await verifier.verifySnapshot(bytes, world.enforcement)]).toEqual([
+				name,
+				MALFORMED,
+			]);
+	});
+
+	test("a lease to install is malformed_bundle", async () => {
+		const world = createWorld();
+		const verifier = world.verifier();
+		for (const [name, bytes] of badSeparators(world.lease({ revision: 2 }), LEASE_COMPACT_MAX))
+			expect([name, await verifier.installTrustLease(bytes)]).toEqual([
+				name,
+				{ kind: "no_decision", reason: "malformed_bundle" },
+			]);
+		expect(world.store.installCalls).toBe(0);
+	});
+
+	test("an installed lease is trust_unavailable", async () => {
+		const world = createWorld();
+		const verifier = world.verifier();
+		const installed = world.store.lease;
+		if (installed === undefined) throw new Error("the world starts with a lease");
+		for (const [name, bytes] of badSeparators(installed.bytes, LEASE_COMPACT_MAX)) {
+			// The store port itself refuses a lease over the limit, before any framing.
+			const reason = bytes.length > LEASE_COMPACT_MAX ? "state_unavailable" : "trust_unavailable";
+			world.store.lease = { ...installed, bytes, digest: sha256(bytes) };
+			expect([name, await verifier.verifySnapshot(world.bundle(), world.enforcement)]).toEqual([
+				name,
+				{ kind: "no_decision", mode: "enforcement", reason },
+			]);
+		}
+	});
+
+	/** Decodes through a proxy that records the highest index and the number of byte reads. */
+	function observe(bytes: Uint8Array, frame: Frame, fail: OfflineFailure) {
+		let reads = 0;
+		let highest = -1;
+		const watched = new Proxy(bytes, {
+			get(target, key) {
+				if (typeof key === "string" && /^\d+$/.test(key)) {
+					reads++;
+					highest = Math.max(highest, Number(key));
+				}
+				// The typed array is the receiver, because its getters need its internal slots.
+				return Reflect.get(target, key, target);
+			},
+		});
+		let thrown: unknown;
+		try {
+			decodeCompact(watched, frame, fail);
+		} catch (error) {
+			thrown = error;
+		}
+		return { reads, highest, thrown };
+	}
+
+	test("decoding reads nothing past the 3rd dot", () => {
+		for (const [frame, fail] of [
+			[BUNDLE_FRAME, "malformed_bundle"],
+			[LEASE_FRAME, "trust_unavailable"],
+		] as const) {
+			const flood = new Uint8Array(frame.compactMax).fill(0x2e);
+			const prefixed = flood.slice();
+			prefixed.set(ascii("AAAA.AAAA.AAAA."));
+			for (const [bytes, expected] of [
+				[flood, 3],
+				[prefixed, 15],
+			] as const) {
+				const { reads, highest, thrown } = observe(bytes, frame, fail);
+				// Three separators seen in total, so nothing kept per separator can grow with the input.
+				expect({ reads, highest }).toEqual({ reads: expected, highest: expected - 1 });
+				expect(thrown).toEqual(new Refusal(fail));
+				expect((thrown as Refusal).reason).toBe(fail);
+			}
+		}
 	});
 });

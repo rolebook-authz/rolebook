@@ -424,16 +424,32 @@ function same(actual: unknown, expected: unknown, message: string): void {
 	if (left !== right) throw new Error(`${message}: expected ${right}, received ${left}`);
 }
 
+/** Closes the fixture once, whatever `run` does; a close failure never hides why `run` failed. */
 async function withFixture(
 	factory: SharingInheritanceContractFactory,
 	run: (fixture: SharingInheritanceContractFixture) => Promise<void>,
 ): Promise<void> {
 	const fixture = await factory.create();
+	// A flag, not a check on the error: a case can throw `undefined`.
+	let bodyFailed = false;
+	let bodyError: unknown;
 	try {
 		await run(fixture);
-	} finally {
-		await fixture.close();
+	} catch (error) {
+		bodyFailed = true;
+		bodyError = error;
 	}
+	try {
+		await fixture.close();
+	} catch (closeError) {
+		if (!bodyFailed) throw closeError;
+		throw new AggregateError(
+			[bodyError, closeError],
+			"Inheritance contract case and fixture cleanup both failed",
+			{ cause: bodyError },
+		);
+	}
+	if (bodyFailed) throw bodyError;
 }
 
 /** r1 > f1 > { d1, f2 > d2 }, r2 > f3 in `tenantId`. */
