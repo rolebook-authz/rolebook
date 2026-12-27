@@ -40,6 +40,7 @@ Better Auth's secret, the invitation token key and the seeded users' password ar
 `ROLEBOOK_EXAMPLE_SECRET`. It must be the output of `openssl rand -base64 48`. Without it, `seed` and
 `start` stop before they open anything. Keep the same secret for one database.
 
+Keep `data/`, its subdirectories and SQLite files free of symlinks. The example also refuses hard-linked SQLite files.
 Stop the server before a reset. Seeding a database that already has people is refused, so reset first.
 
 | Variable | What |
