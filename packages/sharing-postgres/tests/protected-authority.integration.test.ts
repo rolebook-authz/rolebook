@@ -3981,7 +3981,9 @@ VALUES ($1, 'f1', 'user', 'alice', 'viewer', now(), 'user', 'alice', clock_times
 						)
 					)[0]?.incarnation_id,
 				);
-			const committed = await f.authority.forScope(f.scope).withManagedUpdates({
+			// This full-size batch checks receipt shape. The lifetime tests use their own short budgets.
+			const authority = f.makeAuthority({ maxLifetimeMs: 30_000 });
+			const committed = await authority.forScope(f.scope).withManagedUpdates({
 				idempotencyKey: crypto.randomUUID(),
 				updates: await Promise.all(
 					ids.map(async (id) => ({

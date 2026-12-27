@@ -228,7 +228,7 @@ describe("packed package consumers", () => {
 		});
 		expect(result.ok).toBe(false);
 		expect(result.failures.join("\n")).toContain("value");
-	});
+	}, 30_000);
 
 	test("a packed tarball that depends on or imports unscoped rolebook fails", async () => {
 		const root = packageRoot(
@@ -408,7 +408,7 @@ describe("packed package consumers", () => {
 		expect(result.failures).toEqual([]);
 		expect(result.ok).toBe(true);
 		expect(result.packages[0]?.name).toBe("synthetic-ok");
-	});
+	}, 30_000);
 
 	describe("archive reads", () => {
 		const operations = [

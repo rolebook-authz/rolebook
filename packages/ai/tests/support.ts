@@ -28,6 +28,29 @@ export const roleOn = (...ids: string[]) =>
 		scope: { resource: documentRef(id), appliesTo: "self" as const },
 	}));
 
+/** Reporters that fail after they return, and the errors each of them received. */
+export const lateReporters = () =>
+	(
+		[
+			["an async reporter that rejects", () => Promise.reject(new Error("RAW-LOGGER"))],
+			[
+				"a reporter that returns a rejecting thenable",
+				() => ({
+					// oxlint-disable-next-line unicorn/no-thenable -- the test needs a thenable
+					then: (_resolve: unknown, reject: (error: Error) => void) =>
+						reject(new Error("RAW-LOGGER")),
+				}),
+			],
+		] as const
+	).map(([name, answer]) => {
+		const reported: unknown[] = [];
+		const onInternalError = (error: unknown): void => {
+			reported.push(error);
+			return answer() as never;
+		};
+		return { name, reported, onInternalError };
+	});
+
 type Receipt = { receiptId: string };
 /** A run whose answers a test scripts. */
 export function scriptedRun(
