@@ -1,0 +1,46 @@
+{
+	"version": "casbin-parity-ledger-unguarded",
+	"resources": {
+		"invoice": {
+			"actions": ["pay", "approve", "read"]
+		}
+	},
+	"roles": {
+		"member": {
+			"scope": "invoice",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "invoice:pay",
+					"where": {
+						"not": {
+							"fact": "resource.hold",
+							"operator": "equals",
+							"value": true
+						}
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"fact": "resource.amount",
+						"operator": "equals",
+						"value": 90
+					}
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:read",
+					"where": {
+						"fact": "resource.owner.id",
+						"operator": "equals",
+						"value": {
+							"fact": "subject.id"
+						}
+					}
+				}
+			]
+		}
+	}
+}

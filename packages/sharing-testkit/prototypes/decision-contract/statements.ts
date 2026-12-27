@@ -320,7 +320,7 @@ export const STATEMENT_SOURCES: readonly StatementSource[] = [
 		"C17",
 		"An assignment applies when its subject is the bound subject or a principal and its scope is the resource, or an ancestor with appliesTo descendants.",
 		RUNTIME,
-		"function collectApplicableRules",
+		"function collectApplicableRoles",
 	),
 	c(
 		"C18",

@@ -561,6 +561,8 @@ export async function policyPreviewCommand(
 	// Custom roles whose availability or permissions the candidate changes, in every tenant that
 	// has custom roles: their holders gain or lose what the role granted.
 	const roles: RoleChange[] = [];
+	// The same changes by tenant, in the order each tenant was first seen.
+	const rolesByTenant = new Map<string, RoleChange[]>();
 	let rolesTruncated = false;
 	if (typeof policies.previewCustomRoles === "function") {
 		let cursor: string | undefined;
@@ -579,30 +581,28 @@ export async function policyPreviewCommand(
 			if (!listed.ok) throw new ReadRefusal("INVALID_PARAMS", { code: listed.code });
 			for (const tenant of listed.tenants) {
 				if (!(await enabled(options, tenant.tenantId))) continue;
-				for (const role of tenant.roles)
-					if (role.permissions.gained.length > 0 || role.permissions.lost.length > 0)
-						roles.push({
-							tenantId: tenant.tenantId,
-							resourceType: role.resourceType,
-							label: role.name,
-							gained: role.permissions.gained,
-							lost: role.permissions.lost,
-						});
+				for (const role of tenant.roles) {
+					if (role.permissions.gained.length === 0 && role.permissions.lost.length === 0) continue;
+					const change: RoleChange = {
+						tenantId: tenant.tenantId,
+						resourceType: role.resourceType,
+						label: role.name,
+						gained: role.permissions.gained,
+						lost: role.permissions.lost,
+					};
+					roles.push(change);
+					const tenantRoles = rolesByTenant.get(change.tenantId);
+					if (tenantRoles) tenantRoles.push(change);
+					else rolesByTenant.set(change.tenantId, [change]);
+				}
 			}
 			cursor = listed.nextCursor;
 			if (cursor === undefined) break;
 		}
 	}
 	const counted = new Map<string, Map<string, number>>();
-	for (const tenantId of new Set(roles.map((role) => role.tenantId)))
-		counted.set(
-			tenantId,
-			await roleMemberships(
-				options,
-				tenantId,
-				roles.filter((role) => role.tenantId === tenantId),
-			),
-		);
+	for (const [tenantId, tenantRoles] of rolesByTenant)
+		counted.set(tenantId, await roleMemberships(options, tenantId, tenantRoles));
 	// Asked again just before release: a tenant disabled during the preview is not disclosed.
 	const released = new Set<string>();
 	for (const tenantId of new Set([...scans, ...roles].map((entry) => entry.tenantId)))

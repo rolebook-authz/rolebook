@@ -114,7 +114,7 @@ postgres(
 		await admin.query(`create table documents(tenant text,doc text,primary key(tenant,doc));
  insert into documents values ('b','foreign'),('a','ok'),('a','')`);
 		let fault = "";
-		const driver = instrument(pool, async (sql, _client, send) => {
+		const driver = instrument(pool, async (sql, _client, send, binds) => {
 			if (sql === "COMMIT" && fault === "commit") throw Error("unacknowledged");
 			const response = await send();
 			if (sql.startsWith("SELECT ") && sql.includes(" AS r WHERE ")) {
@@ -125,7 +125,9 @@ postgres(
 				if (fault === "arity") response.rows[0].push(null);
 				if (fault === "suffix") response.rows[0][1] = null;
 				if (fault === "extra") {
-					response.rows.push(...response.rows, ...response.rows);
+					// One row more than the statement's own LIMIT, its last operand.
+					const limit = Number(binds.at(-1));
+					while (response.rows.length <= limit) response.rows.push(response.rows[0]);
 					response.rowCount = response.rows.length;
 				}
 			}
