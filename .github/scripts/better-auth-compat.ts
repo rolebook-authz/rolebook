@@ -774,11 +774,13 @@ export async function verifyInstalledTarball(
 	const packed = join(extract, "package");
 	const expected = filesUnder(packed);
 	const installed = filesUnder(installedRoot);
+	const expectedSet = new Set(expected);
+	const installedSet = new Set(installed);
 	const differences = [
-		...expected.filter((file) => !installed.includes(file)).map((file) => `missing ${file}`),
-		...installed.filter((file) => !expected.includes(file)).map((file) => `extra ${file}`),
+		...expected.filter((file) => !installedSet.has(file)).map((file) => `missing ${file}`),
+		...installed.filter((file) => !expectedSet.has(file)).map((file) => `extra ${file}`),
 		...expected
-			.filter((file) => installed.includes(file))
+			.filter((file) => installedSet.has(file))
 			.filter(
 				(file) => !readFileSync(join(packed, file)).equals(readFileSync(join(installedRoot, file))),
 			)
