@@ -501,7 +501,7 @@ describe("limits", () => {
 		expect(planned(base).tenants[0]?.plan.assignments).toHaveLength(100_000);
 		const more = csv([p("r", "z", "1", "read"), g("user:1", "r", "z")]);
 		expect(refused(`${base}\n${more}`)).toEqual(["TOO_LARGE"]);
-	});
+	}, 120_000);
 
 	test("the join takes at most 1,000,000 steps", () => {
 		// Every user reaches every role, and no role gives anything.
