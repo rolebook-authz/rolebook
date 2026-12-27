@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import { createGuardrails, type Guardrails } from "@rolebook/guardrails";
 import type { RunUpdateResult } from "@rolebook/sharing/agent-runs";
 import { chat, toolDefinition, type ChatMiddleware, type ModelMessage } from "@tanstack/ai";
@@ -20,6 +21,7 @@ import {
 	authorizer,
 	documentOf,
 	documentRef,
+	lateReporters,
 	manager,
 	records,
 	roleOn,
@@ -669,6 +671,16 @@ describe("guardrails", () => {
 		const { results } = await turn({ guarded, calls: [{ name: "read", input }] });
 		expect(results).toEqual([JSON.stringify({ error: REFUSED })]);
 	});
+
+	for (const { name, reported, onInternalError } of lateReporters())
+		test(`${name} is called once and changes nothing`, async () => {
+			const { run } = reading({
+				options: { guardrails: guardrailOn("document:read", "hold"), onInternalError },
+			});
+			await expect(run(input)).rejects.toEqual(code("REFUSED"));
+			await setImmediate();
+			expect(reported).toHaveLength(1);
+		});
 
 	test("guardrails that are configured but missing stop the call", async () => {
 		const { guarded, ran, errors } = reading({ options: { guardrails: () => undefined } });
