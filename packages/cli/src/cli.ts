@@ -1,4 +1,5 @@
 import { ACCESS_HELP, runAccess } from "./commands/access.js";
+import { CASBIN_HELP } from "./commands/casbin.js";
 import { DOCTOR_HELP, runDoctor } from "./commands/doctor.js";
 import { EXPLAIN_HELP, runExplain } from "./commands/explain.js";
 import { INIT_HELP, runInit } from "./commands/init.js";
@@ -8,6 +9,7 @@ import {
 	SCHEMA_HELP,
 	runSchema,
 	MIGRATE_HELP,
+	MIGRATE_PLAN_HELP,
 	SHARING_HELP,
 	runMigrate,
 	runSharing,
@@ -24,17 +26,18 @@ export const HELP = `rolebook ${VERSION}
 Usage: rolebook <command> [options]
 
 Commands:
-  init          Plan and set up Rolebook in your project: Core only, or with resource sharing
-  doctor        Check your Rolebook setup
-  explain       Ask your Rolebook server why someone can or cannot do something
-  access        Read and change access through your Rolebook server
-  schema        Print ORM coexistence configuration and migration SQL
-  migrate plan  Print sharing migration SQL
-  sharing add   Scaffold a sharing resource and contract tests
-  policy diff   Compare two policies, for example staging and production
-  test          Run authorization test cases and the role matrix against a policy
-  what-if       Report what a policy change would do: checks, guardrails, shadow comparison
-  mcp           Run the MCP server for your agent, next to your Rolebook server
+  init            Plan and set up Rolebook in your project: Core only, or with resource sharing
+  doctor          Check your Rolebook setup
+  explain         Ask your Rolebook server why someone can or cannot do something
+  access          Read and change access through your Rolebook server
+  schema          Print ORM coexistence configuration and migration SQL
+  migrate plan    Print sharing migration SQL
+  migrate casbin  Check a Casbin model and policy before you plan a migration
+  sharing add     Scaffold a sharing resource and contract tests
+  policy diff     Compare two policies, for example staging and production
+  test            Run authorization test cases and the role matrix against a policy
+  what-if         Report what a policy change would do: checks, guardrails, shadow comparison
+  mcp             Run the MCP server for your agent, next to your Rolebook server
 
 Run rolebook <command> --help for a command's options. Before it is installed in a project, run
 it as npx @rolebook/cli <command>, for example npx @rolebook/cli init. Never npx rolebook: the
@@ -57,6 +60,12 @@ const COMMANDS: Readonly<Record<string, { readonly help: string }>> = {
 	"what-if": { help: WHAT_IF_HELP },
 	mcp: { help: MCP_HELP },
 };
+
+/** The subcommands with their own help: `rolebook migrate casbin --help`. */
+const MIGRATE_TOPICS: ReadonlyMap<string, string> = new Map([
+	["plan", MIGRATE_PLAN_HELP],
+	["casbin", CASBIN_HELP],
+]);
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
 
@@ -107,7 +116,8 @@ export async function runCli(
 		if (entry === undefined)
 			throw new CliError("USAGE", `Unknown command ${command}. Run rolebook --help`);
 		if (isHelp(rest) && helpApplies(command, rest)) {
-			io.stdout(`${entry.help}\n`);
+			const topic = command === "migrate" ? MIGRATE_TOPICS.get(rest[0] as string) : undefined;
+			io.stdout(`${topic ?? entry.help}\n`);
 			return EXIT.ok;
 		}
 		switch (command) {

@@ -65,7 +65,7 @@ func TestClientLogRedaction(t *testing.T) {
 func TestRawRequestSurrogates(t *testing.T) {
 	for _, escaped := range []string{`\udc00`, `\ud800`, `\ud800\ud800`, `\ud800\udc00`} {
 		input := json.RawMessage(`{"resource":{"type":"document","id":"` + escaped + `"},"action":"read"}`)
-		_, err := encodeRequest("sharing.authorize", input)
+		_, err := encodeRequest("AuthorizeRequest", input)
 		if (err == nil) != (escaped == `\ud800\udc00`) {
 			t.Fatalf("unexpected validation for %s: %v", escaped, err)
 		}

@@ -1,0 +1,1047 @@
+{
+	"note": "Requests carry no expected result. `oracle` holds the expected outcome of each request and was written from the policy text, not from the output of either engine.",
+	"worlds": {
+		"acl": {
+			"family": "acl",
+			"models": "acl",
+			"request": "flat",
+			"assignments": [
+				{
+					"user": "user:ana",
+					"role": "read_grant",
+					"scope": {
+						"type": "doc",
+						"id": "doc-1"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ben",
+					"role": "edit_grant",
+					"scope": {
+						"type": "doc",
+						"id": "doc-1"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ben",
+					"role": "read_grant",
+					"scope": {
+						"type": "doc",
+						"id": "doc-3"
+					},
+					"appliesTo": "self"
+				}
+			],
+			"cases": [
+				{
+					"id": "exact",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "read",
+					"parents": [["folder", "folder-1"]]
+				},
+				{
+					"id": "other-action",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "edit",
+					"parents": [["folder", "folder-1"]]
+				},
+				{
+					"id": "other-user",
+					"user": "user:ben",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "read",
+					"parents": [["folder", "folder-1"]]
+				},
+				{
+					"id": "second-user",
+					"user": "user:ben",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "edit",
+					"parents": [["folder", "folder-1"]]
+				},
+				{
+					"id": "other-object",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-3",
+					"action": "read",
+					"parents": [["folder", "folder-2"]]
+				},
+				{
+					"id": "sibling",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-2",
+					"action": "read",
+					"parents": [["folder", "folder-1"]]
+				},
+				{
+					"id": "no-grant",
+					"user": "user:cleo",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "read",
+					"parents": [["folder", "folder-1"]]
+				}
+			]
+		},
+		"rbac": {
+			"family": "acl",
+			"models": "rbac",
+			"request": "flat",
+			"assignments": [
+				{
+					"user": "user:ana",
+					"role": "reader",
+					"scope": {
+						"type": "doc",
+						"id": "doc-1"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ben",
+					"role": "editor",
+					"scope": {
+						"type": "doc",
+						"id": "doc-1"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ben",
+					"role": "reader",
+					"scope": {
+						"type": "doc",
+						"id": "doc-3"
+					},
+					"appliesTo": "self"
+				}
+			],
+			"cases": [
+				{
+					"id": "exact",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "read",
+					"parents": [["folder", "folder-1"]]
+				},
+				{
+					"id": "other-action",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "edit",
+					"parents": [["folder", "folder-1"]]
+				},
+				{
+					"id": "other-user",
+					"user": "user:ben",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "read",
+					"parents": [["folder", "folder-1"]]
+				},
+				{
+					"id": "second-user",
+					"user": "user:ben",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "edit",
+					"parents": [["folder", "folder-1"]]
+				},
+				{
+					"id": "other-object",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-3",
+					"action": "read",
+					"parents": [["folder", "folder-2"]]
+				},
+				{
+					"id": "sibling",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-2",
+					"action": "read",
+					"parents": [["folder", "folder-1"]]
+				},
+				{
+					"id": "no-grant",
+					"user": "user:cleo",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "read",
+					"parents": [["folder", "folder-1"]]
+				}
+			]
+		},
+		"domain": {
+			"family": "domain",
+			"models": "domain",
+			"request": "domain",
+			"assignments": [
+				{
+					"user": "user:ana",
+					"role": "editor",
+					"scope": {
+						"type": "report",
+						"id": "report-7",
+						"tenant": "north"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ana",
+					"role": "edit_only",
+					"scope": {
+						"type": "report",
+						"id": "report-7",
+						"tenant": "south"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ben",
+					"role": "editor",
+					"scope": {
+						"type": "report",
+						"id": "report-7",
+						"tenant": "north"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ben",
+					"role": "hold",
+					"scope": {
+						"type": "report",
+						"id": "report-7",
+						"tenant": "north"
+					},
+					"appliesTo": "self"
+				}
+			],
+			"cases": [
+				{
+					"id": "ana-north-report-7-read",
+					"user": "user:ana",
+					"type": "report",
+					"object": "report-7",
+					"action": "read",
+					"tenant": "north"
+				},
+				{
+					"id": "ana-north-report-7-edit",
+					"user": "user:ana",
+					"type": "report",
+					"object": "report-7",
+					"action": "edit",
+					"tenant": "north"
+				},
+				{
+					"id": "ana-south-report-7-read",
+					"user": "user:ana",
+					"type": "report",
+					"object": "report-7",
+					"action": "read",
+					"tenant": "south"
+				},
+				{
+					"id": "ana-south-report-7-edit",
+					"user": "user:ana",
+					"type": "report",
+					"object": "report-7",
+					"action": "edit",
+					"tenant": "south"
+				},
+				{
+					"id": "ben-north-report-7-read",
+					"user": "user:ben",
+					"type": "report",
+					"object": "report-7",
+					"action": "read",
+					"tenant": "north"
+				},
+				{
+					"id": "ben-north-report-7-edit",
+					"user": "user:ben",
+					"type": "report",
+					"object": "report-7",
+					"action": "edit",
+					"tenant": "north"
+				},
+				{
+					"id": "ana-north-report-8-read",
+					"user": "user:ana",
+					"type": "report",
+					"object": "report-8",
+					"action": "read",
+					"tenant": "north"
+				},
+				{
+					"id": "ana-north-report-8-edit",
+					"user": "user:ana",
+					"type": "report",
+					"object": "report-8",
+					"action": "edit",
+					"tenant": "north"
+				},
+				{
+					"id": "ben-south-report-7-read",
+					"user": "user:ben",
+					"type": "report",
+					"object": "report-7",
+					"action": "read",
+					"tenant": "south"
+				},
+				{
+					"id": "ben-south-report-7-edit",
+					"user": "user:ben",
+					"type": "report",
+					"object": "report-7",
+					"action": "edit",
+					"tenant": "south"
+				}
+			]
+		},
+		"diamond": {
+			"family": "domain",
+			"models": "domain",
+			"request": "domain",
+			"assignments": [
+				{
+					"user": "user:eve",
+					"role": "lead",
+					"scope": {
+						"type": "report",
+						"id": "report-1",
+						"tenant": "north"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:fay",
+					"role": "writer",
+					"scope": {
+						"type": "report",
+						"id": "report-1",
+						"tenant": "north"
+					},
+					"appliesTo": "self"
+				}
+			],
+			"cases": [
+				{
+					"id": "both-paths-read",
+					"user": "user:eve",
+					"type": "report",
+					"object": "report-1",
+					"action": "read",
+					"tenant": "north"
+				},
+				{
+					"id": "left-path-edit",
+					"user": "user:eve",
+					"type": "report",
+					"object": "report-1",
+					"action": "edit",
+					"tenant": "north"
+				},
+				{
+					"id": "right-path-audit",
+					"user": "user:eve",
+					"type": "report",
+					"object": "report-1",
+					"action": "audit",
+					"tenant": "north"
+				},
+				{
+					"id": "own-rule-publish",
+					"user": "user:eve",
+					"type": "report",
+					"object": "report-1",
+					"action": "publish",
+					"tenant": "north"
+				},
+				{
+					"id": "one-side-read",
+					"user": "user:fay",
+					"type": "report",
+					"object": "report-1",
+					"action": "read",
+					"tenant": "north"
+				},
+				{
+					"id": "one-side-audit",
+					"user": "user:fay",
+					"type": "report",
+					"object": "report-1",
+					"action": "audit",
+					"tenant": "north"
+				},
+				{
+					"id": "wrong-tenant-read",
+					"user": "user:eve",
+					"type": "report",
+					"object": "report-1",
+					"action": "read",
+					"tenant": "south"
+				}
+			]
+		},
+		"effects": {
+			"family": "effects",
+			"models": "rbac",
+			"request": "flat",
+			"assignments": [
+				{
+					"user": "user:ana",
+					"role": "allow_edit",
+					"scope": {
+						"type": "doc",
+						"id": "doc-allow"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ana",
+					"role": "deny_edit",
+					"scope": {
+						"type": "doc",
+						"id": "doc-deny"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ana",
+					"role": "allow_first",
+					"scope": {
+						"type": "doc",
+						"id": "doc-allow-first"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ana",
+					"role": "deny_first",
+					"scope": {
+						"type": "doc",
+						"id": "doc-deny-first"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ana",
+					"role": "frozen_editor",
+					"scope": {
+						"type": "doc",
+						"id": "doc-inherited"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ana",
+					"role": "edit_not_read",
+					"scope": {
+						"type": "doc",
+						"id": "doc-unrelated"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ana",
+					"role": "deny_edit",
+					"scope": {
+						"type": "doc",
+						"id": "doc-other"
+					},
+					"appliesTo": "self"
+				}
+			],
+			"cases": [
+				{
+					"id": "allow-only",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-allow",
+					"action": "edit"
+				},
+				{
+					"id": "deny-only",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-deny",
+					"action": "edit"
+				},
+				{
+					"id": "allow-then-deny",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-allow-first",
+					"action": "edit"
+				},
+				{
+					"id": "deny-then-allow",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-deny-first",
+					"action": "edit"
+				},
+				{
+					"id": "inherited-deny",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-inherited",
+					"action": "edit"
+				},
+				{
+					"id": "unrelated-deny",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-unrelated",
+					"action": "edit"
+				}
+			]
+		},
+		"abac": {
+			"family": "abac",
+			"models": "abac",
+			"request": "abac",
+			"assignments": [
+				{
+					"user": "user:ana",
+					"role": "member",
+					"scope": {
+						"type": "tenant",
+						"id": "north"
+					},
+					"appliesTo": "descendants"
+				}
+			],
+			"cases": [
+				{
+					"id": "owner",
+					"user": "user:ana",
+					"subject": {
+						"limit": 90
+					},
+					"tenant": "north",
+					"type": "invoice",
+					"object": "invoice-owner",
+					"action": "read",
+					"attributes": {
+						"owner": "user:ana",
+						"amount": 10
+					}
+				},
+				{
+					"id": "not-owner",
+					"user": "user:ana",
+					"subject": {
+						"limit": 90
+					},
+					"tenant": "north",
+					"type": "invoice",
+					"object": "invoice-not-owner",
+					"action": "read",
+					"attributes": {
+						"owner": "user:ben",
+						"amount": 10
+					}
+				},
+				{
+					"id": "owner-missing",
+					"user": "user:ana",
+					"subject": {
+						"limit": 90
+					},
+					"tenant": "north",
+					"type": "invoice",
+					"object": "invoice-owner-missing",
+					"action": "read",
+					"attributes": {
+						"amount": 10
+					}
+				},
+				{
+					"id": "below-limit",
+					"user": "user:ana",
+					"subject": {
+						"limit": 90
+					},
+					"tenant": "north",
+					"type": "invoice",
+					"object": "invoice-below-limit",
+					"action": "approve",
+					"attributes": {
+						"owner": "user:ben",
+						"amount": 89,
+						"hold": false
+					}
+				},
+				{
+					"id": "at-limit",
+					"user": "user:ana",
+					"subject": {
+						"limit": 90
+					},
+					"tenant": "north",
+					"type": "invoice",
+					"object": "invoice-at-limit",
+					"action": "approve",
+					"attributes": {
+						"owner": "user:ben",
+						"amount": 90,
+						"hold": false
+					}
+				},
+				{
+					"id": "above-limit",
+					"user": "user:ana",
+					"subject": {
+						"limit": 90
+					},
+					"tenant": "north",
+					"type": "invoice",
+					"object": "invoice-above-limit",
+					"action": "approve",
+					"attributes": {
+						"owner": "user:ben",
+						"amount": 91,
+						"hold": false
+					}
+				},
+				{
+					"id": "hold-true",
+					"user": "user:ana",
+					"subject": {
+						"limit": 90
+					},
+					"tenant": "north",
+					"type": "invoice",
+					"object": "invoice-hold-true",
+					"action": "approve",
+					"attributes": {
+						"owner": "user:ben",
+						"amount": 89,
+						"hold": true
+					}
+				},
+				{
+					"id": "hold-absent",
+					"user": "user:ana",
+					"subject": {
+						"limit": 90
+					},
+					"tenant": "north",
+					"type": "invoice",
+					"object": "invoice-hold-absent",
+					"action": "approve",
+					"attributes": {
+						"owner": "user:ben",
+						"amount": 89
+					}
+				},
+				{
+					"id": "wrong-tenant",
+					"user": "user:ana",
+					"subject": {
+						"limit": 90
+					},
+					"tenant": "south",
+					"type": "invoice",
+					"object": "invoice-wrong-tenant",
+					"action": "approve",
+					"attributes": {
+						"owner": "user:ana",
+						"amount": 10,
+						"hold": false
+					}
+				}
+			]
+		},
+		"permissions": {
+			"family": "loops",
+			"models": "rbac",
+			"request": "flat",
+			"assignments": [
+				{
+					"user": "user:ana",
+					"role": "manager",
+					"scope": {
+						"type": "doc",
+						"id": "doc-1"
+					},
+					"appliesTo": "self"
+				},
+				{
+					"user": "user:ana",
+					"role": "restricted",
+					"scope": {
+						"type": "doc",
+						"id": "doc-1"
+					},
+					"appliesTo": "self"
+				}
+			],
+			"cases": [
+				{
+					"id": "view",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "view"
+				},
+				{
+					"id": "list",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "list"
+				},
+				{
+					"id": "search",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "search"
+				},
+				{
+					"id": "download",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "download"
+				},
+				{
+					"id": "preview",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "preview"
+				},
+				{
+					"id": "edit",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "edit"
+				},
+				{
+					"id": "rename",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "rename"
+				},
+				{
+					"id": "move",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "move"
+				},
+				{
+					"id": "tag",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "tag"
+				},
+				{
+					"id": "comment",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "comment"
+				},
+				{
+					"id": "share",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "share"
+				},
+				{
+					"id": "publish",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "publish"
+				},
+				{
+					"id": "archive",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "archive"
+				},
+				{
+					"id": "restore",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "restore"
+				},
+				{
+					"id": "export",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "export"
+				},
+				{
+					"id": "print",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "print"
+				},
+				{
+					"id": "lock",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "lock"
+				},
+				{
+					"id": "unlock",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "unlock"
+				},
+				{
+					"id": "delete",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "delete"
+				},
+				{
+					"id": "transfer",
+					"user": "user:ana",
+					"type": "doc",
+					"object": "doc-1",
+					"action": "transfer"
+				}
+			]
+		}
+	},
+	"oracle": [
+		["acl/exact", "ALLOWED"],
+		["acl/other-action", "NOT_GRANTED"],
+		["acl/other-user", "NOT_GRANTED"],
+		["acl/second-user", "ALLOWED"],
+		["acl/other-object", "NOT_GRANTED"],
+		["acl/sibling", "NOT_GRANTED"],
+		["acl/no-grant", "NOT_GRANTED"],
+		["rbac/exact", "ALLOWED"],
+		["rbac/other-action", "NOT_GRANTED"],
+		["rbac/other-user", "NOT_GRANTED"],
+		["rbac/second-user", "ALLOWED"],
+		["rbac/other-object", "NOT_GRANTED"],
+		["rbac/sibling", "NOT_GRANTED"],
+		["rbac/no-grant", "NOT_GRANTED"],
+		["domain/ana-north-report-7-read", "ALLOWED"],
+		["domain/ana-north-report-7-edit", "ALLOWED"],
+		["domain/ana-south-report-7-read", "NOT_GRANTED"],
+		["domain/ana-south-report-7-edit", "ALLOWED"],
+		["domain/ben-north-report-7-read", "ALLOWED"],
+		["domain/ben-north-report-7-edit", "EXPLICIT_DENY"],
+		["domain/ana-north-report-8-read", "NOT_GRANTED"],
+		["domain/ana-north-report-8-edit", "NOT_GRANTED"],
+		["domain/ben-south-report-7-read", "NOT_GRANTED"],
+		["domain/ben-south-report-7-edit", "NOT_GRANTED"],
+		["diamond/both-paths-read", "ALLOWED"],
+		["diamond/left-path-edit", "ALLOWED"],
+		["diamond/right-path-audit", "ALLOWED"],
+		["diamond/own-rule-publish", "ALLOWED"],
+		["diamond/one-side-read", "ALLOWED"],
+		["diamond/one-side-audit", "NOT_GRANTED"],
+		["diamond/wrong-tenant-read", "NOT_GRANTED"],
+		["effects/allow-only", "ALLOWED"],
+		["effects/deny-only", "EXPLICIT_DENY"],
+		["effects/allow-then-deny", "EXPLICIT_DENY"],
+		["effects/deny-then-allow", "EXPLICIT_DENY"],
+		["effects/inherited-deny", "EXPLICIT_DENY"],
+		["effects/unrelated-deny", "ALLOWED"],
+		["abac/owner", "ALLOWED"],
+		["abac/not-owner", "NOT_GRANTED"],
+		["abac/owner-missing", "NOT_GRANTED"],
+		["abac/below-limit", "ALLOWED"],
+		["abac/at-limit", "ALLOWED"],
+		["abac/above-limit", "NOT_GRANTED"],
+		["abac/hold-true", "EXPLICIT_DENY"],
+		["abac/hold-absent", "EXPLICIT_DENY"],
+		["abac/wrong-tenant", "NOT_GRANTED"],
+		["permissions/view", "ALLOWED"],
+		["permissions/list", "ALLOWED"],
+		["permissions/search", "ALLOWED"],
+		["permissions/download", "NOT_GRANTED"],
+		["permissions/preview", "ALLOWED"],
+		["permissions/edit", "ALLOWED"],
+		["permissions/rename", "ALLOWED"],
+		["permissions/move", "ALLOWED"],
+		["permissions/tag", "ALLOWED"],
+		["permissions/comment", "ALLOWED"],
+		["permissions/share", "NOT_GRANTED"],
+		["permissions/publish", "ALLOWED"],
+		["permissions/archive", "EXPLICIT_DENY"],
+		["permissions/restore", "NOT_GRANTED"],
+		["permissions/export", "NOT_GRANTED"],
+		["permissions/print", "NOT_GRANTED"],
+		["permissions/lock", "ALLOWED"],
+		["permissions/unlock", "NOT_GRANTED"],
+		["permissions/delete", "EXPLICIT_DENY"],
+		["permissions/transfer", "EXPLICIT_DENY"]
+	],
+	"loops": [
+		{
+			"id": "items-1",
+			"world": "abac",
+			"count": 1,
+			"cycle": ["below-limit", "above-limit", "hold-true", "at-limit", "hold-absent"]
+		},
+		{
+			"id": "items-8",
+			"world": "abac",
+			"count": 8,
+			"cycle": ["below-limit", "above-limit", "hold-true", "at-limit", "hold-absent"]
+		},
+		{
+			"id": "items-32",
+			"world": "abac",
+			"count": 32,
+			"cycle": ["below-limit", "above-limit", "hold-true", "at-limit", "hold-absent"]
+		},
+		{
+			"id": "items-100",
+			"world": "abac",
+			"count": 100,
+			"cycle": ["below-limit", "above-limit", "hold-true", "at-limit", "hold-absent"]
+		},
+		{
+			"id": "permissions-20",
+			"world": "permissions",
+			"count": 20,
+			"cycle": [
+				"view",
+				"list",
+				"search",
+				"download",
+				"preview",
+				"edit",
+				"rename",
+				"move",
+				"tag",
+				"comment",
+				"share",
+				"publish",
+				"archive",
+				"restore",
+				"export",
+				"print",
+				"lock",
+				"unlock",
+				"delete",
+				"transfer"
+			]
+		}
+	],
+	"tenantGate": {
+		"note": "The application's own check, before any engine. It compares the tenant of the session with the tenant of the stored row.",
+		"rows": [
+			{
+				"key": "row-1",
+				"tenant": "north",
+				"object": "report-7"
+			},
+			{
+				"key": "row-2",
+				"tenant": "south",
+				"object": "report-7"
+			}
+		],
+		"cases": [
+			{
+				"id": "own-tenant",
+				"session": "north",
+				"key": "row-1",
+				"expect": "LOADED"
+			},
+			{
+				"id": "other-tenant",
+				"session": "north",
+				"key": "row-2",
+				"expect": "NOT_FOUND"
+			},
+			{
+				"id": "unknown-row",
+				"session": "north",
+				"key": "row-3",
+				"expect": "NOT_FOUND"
+			}
+		]
+	},
+	"revocation": {
+		"world": "domain",
+		"user": "user:ben",
+		"tenant": "north",
+		"object": "report-7",
+		"links": {
+			"editor": ["user:ben", "role:editor", "north"],
+			"hold": ["user:ben", "role:hold", "north"]
+		},
+		"steps": [
+			{
+				"id": "granted",
+				"read": "ALLOWED",
+				"edit": "EXPLICIT_DENY"
+			},
+			{
+				"id": "editor-revoked",
+				"remove": "editor",
+				"read": "NOT_GRANTED",
+				"edit": "EXPLICIT_DENY"
+			},
+			{
+				"id": "editor-regranted",
+				"add": "editor",
+				"read": "ALLOWED",
+				"edit": "EXPLICIT_DENY"
+			},
+			{
+				"id": "hold-lifted",
+				"remove": "hold",
+				"read": "ALLOWED",
+				"edit": "ALLOWED"
+			},
+			{
+				"id": "clean-snapshot",
+				"reset": true,
+				"read": "ALLOWED",
+				"edit": "EXPLICIT_DENY"
+			}
+		]
+	},
+	"expectedChecks": {
+		"acl": 260,
+		"domain": 314,
+		"effects": 112,
+		"abac": 166,
+		"loops": 1360,
+		"tenant-gate": 3,
+		"revocation": 158
+	}
+}

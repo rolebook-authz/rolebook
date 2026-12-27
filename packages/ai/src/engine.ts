@@ -123,6 +123,28 @@ function confirmedInHistory(call: Call, input: Captured): boolean {
 	return named && relevant.length > 0 && relevant.every((part) => part.approved === true);
 }
 
+type LoadMatching = (
+	subject: ResourceRef,
+	permission: string,
+	resource: ResourceRef,
+	reason: string,
+) => Promise<readonly ApprovalGrant[]>;
+
+const MATCHING_GRANTS = Symbol.for("@rolebook/guardrails/matching-grants.v1");
+
+/**
+ * The single-read lookup that `createApprovals()` registered for exactly this queue object. A
+ * wrapped, copied or custom queue has none, and neither does one of an older guardrails version.
+ */
+function registeredLoad(queue: object): LoadMatching | undefined {
+	const table = (globalThis as { [MATCHING_GRANTS]?: unknown })[MATCHING_GRANTS];
+	if (!(table instanceof WeakMap)) return undefined;
+	const entry: unknown = table.get(queue);
+	if (entry === null || typeof entry !== "object") return undefined;
+	const { version, load } = entry as { readonly version?: unknown; readonly load?: unknown };
+	return version === 1 && typeof load === "function" ? (load as LoadMatching) : undefined;
+}
+
 export type Engine = ReturnType<typeof createEngine>;
 
 export function createEngine(
@@ -134,7 +156,8 @@ export function createEngine(
 
 	const report = (error: unknown) => {
 		try {
-			onInternalError?.(error);
+			// Observed but not awaited, so a rejected reporter cannot end the process.
+			void Promise.resolve(onInternalError?.(error)).catch(() => {});
 		} catch {
 			// A failing reporter must not change an outcome.
 		}
@@ -192,14 +215,14 @@ export function createEngine(
 		permission: string,
 		target: ResourceRef,
 		reason: string,
-	) => {
+	): Promise<readonly ApprovalGrant[]> => {
 		if (!approvals) return [];
 		const queue = approvals(session.tenantId);
+		const subject = { type: session.subject.type, id: session.subject.id };
+		const loadMatching = registeredLoad(queue);
+		if (loadMatching) return await loadMatching(subject, permission, target, reason);
 		const matching: ApprovalGrant[] = [];
-		for (const grant of await queue.grantsFor({
-			type: session.subject.type,
-			id: session.subject.id,
-		})) {
+		for (const grant of await queue.grantsFor(subject)) {
 			if (grant.permission !== permission || !sameRef(grant.resource, target)) continue;
 			if ((await queue.get(grant.requestId))?.reason === reason) matching.push(grant);
 		}
