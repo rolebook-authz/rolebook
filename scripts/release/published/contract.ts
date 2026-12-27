@@ -24,7 +24,11 @@ export type CommandResult = {
 	timedOut: boolean;
 	truncated: boolean;
 };
-export type StageResult = { commands: Record<string, CommandResult>; requests: unknown };
+export type StageResult = {
+	commands: Record<string, CommandResult>;
+	requests: unknown;
+	stubError?: "STAGE_TIMEOUT" | "STAGE_CRASHED";
+};
 
 export type Contract = {
 	/** What each consumer program gets after the address of the stub. */
@@ -109,7 +113,7 @@ export function requireSuccess(
 }
 
 function sent(found: unknown, request: Vector["expectedRequest"], headers: Contract["headers"]) {
-	const { method, path, headers: received, body } = (found ?? {}) as Record<string, unknown>;
+	const { method, path, headers: received, body } = found as Record<string, unknown>;
 	if (method !== request.method || path !== request.path || !Array.isArray(received)) return false;
 	for (const [name, value] of Object.entries(headers)) {
 		const values = received.filter((entry) => entry?.[0] === name).map((entry) => entry[1]);
@@ -121,17 +125,26 @@ function sent(found: unknown, request: Vector["expectedRequest"], headers: Contr
 
 /** Requires the exact requests, one for each case, and the right typed result for every answer. */
 export function checkContract(contract: Contract, result: StageResult | null): void {
-	const { stdout, stderr } = requireSuccess(result?.commands, "client", "SDK_CONTRACT_FAILED");
 	const requests = Array.isArray(result?.requests) ? result.requests : [];
-	const lines = stdout.split("\n");
-	for (const [index, { name, request, line }] of contract.cases.entries())
-		if (!sent(requests[index], request, contract.headers) || lines[index] !== line)
+	// A partial snapshot can prove an extra or incorrect request, never a missing one.
+	if (requests.length > contract.cases.length) throw new CheckError("SDK_CONTRACT_FAILED");
+	for (const [index, { name, request }] of contract.cases.entries()) {
+		const found = requests[index];
+		if (found != null && !sent(found, request, contract.headers))
 			throw new CheckError("SDK_CONTRACT_FAILED", name);
+	}
+	const { stdout, stderr } = requireSuccess(result?.commands, "client", "SDK_CONTRACT_FAILED");
+	const lines = stdout.split("\n");
+	for (const [index, { name, line }] of contract.cases.entries())
+		if (lines[index] !== line) throw new CheckError("SDK_CONTRACT_FAILED", name);
+	if (lines.length !== contract.cases.length + 1 || lines.at(-1) !== "" || stderr !== "")
+		throw new CheckError("SDK_CONTRACT_FAILED");
+	if (result?.stubError !== undefined)
+		throw new CheckError(result.stubError === "STAGE_TIMEOUT" ? "STAGE_TIMEOUT" : "STAGE_CRASHED");
 	if (
 		requests.length !== contract.cases.length ||
-		lines.length !== contract.cases.length + 1 ||
-		lines.at(-1) !== "" ||
-		stderr !== ""
+		requests.includes(null) ||
+		requests.includes(undefined)
 	)
 		throw new CheckError("SDK_CONTRACT_FAILED");
 }

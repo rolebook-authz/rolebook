@@ -220,6 +220,9 @@ class Stub(ThreadingHTTPServer):
                     request, address = self.get_request()
                 except BlockingIOError:
                     break
+                except ConnectionAbortedError:
+                    self.failed.set()
+                    continue
                 try:
                     self.process_request(request, address)
                 except Exception:
@@ -314,16 +317,29 @@ def main(path="/inputs/request.json"):
         found = inspect_surroundings(["/", *isolation["readOnly"]])
         if isolation_faults(found, isolation["mounts"]):
             return {"ok": False, "reason": "ISOLATION_UNPROVEN"}
+    responses = request.get("responses")
+    if not responses:
+        return {
+            "ok": True,
+            "value": {"commands": run_commands(request["commands"]), "requests": []},
+        }
+
+    # A handler can fail writing back to an exited client after recording a bad request.
+    # Preserve both kinds of evidence for the contract check, even on a drain timeout.
+    value = {}
     try:
-        with Stub(request.get("responses", [])) as stub:
-            commands = run_commands(request["commands"], stub.url)
-    except TimeoutError:
-        return {"ok": False, "reason": "STAGE_TIMEOUT"}
-    if stub.failed.is_set():
-        return {"ok": False, "reason": "STAGE_CRASHED"}
+        with Stub(responses) as stub:
+            value["commands"] = run_commands(request["commands"], stub.url)
+    except Exception as error:
+        if "commands" not in value:
+            raise
+        value["stubError"] = "STAGE_TIMEOUT" if isinstance(error, TimeoutError) else "STAGE_CRASHED"
+    else:
+        if stub.failed.is_set():
+            value["stubError"] = "STAGE_CRASHED"
     with stub.lock:
-        requests = list(stub.requests)
-    return {"ok": True, "value": {"commands": commands, "requests": requests}}
+        value["requests"] = list(stub.requests)
+    return {"ok": True, "value": value}
 
 
 if __name__ == "__main__":

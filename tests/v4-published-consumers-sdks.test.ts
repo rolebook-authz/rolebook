@@ -642,6 +642,22 @@ describe("SDK contract checks", () => {
 		}
 	});
 
+	test("a stub fault cannot prove a missing request or erase a recorded failure", () => {
+		const requests = goodRequests();
+		const partial = [at(requests, 0), null, at(requests, 2)];
+		expect(reasonOf(() => checkContract(contract, { ...good(), requests: partial }))).toBe(
+			"SDK_CONTRACT_FAILED",
+		);
+		for (const stubError of ["STAGE_CRASHED", "STAGE_TIMEOUT"] as const) {
+			for (const snapshot of [requests, partial, []]) {
+				const result = { ...good(), requests: snapshot, stubError };
+				expect(reasonOf(() => checkContract(contract, result))).toBe(stubError);
+			}
+			const bad = { ...good(), requests: [{ error: 400 }], stubError };
+			expect(reasonOf(() => checkContract(contract, bad))).toBe("SDK_CONTRACT_FAILED");
+		}
+	});
+
 	test("separates a client that failed from one that proved nothing", () => {
 		const cases: [Partial<CommandResult> | undefined, Reason][] = [
 			[{ status: 1 }, "SDK_CONTRACT_FAILED"],
@@ -1123,6 +1139,22 @@ print(json.dumps([
 			maxOutputBytes: 4 * 1024 * 1024,
 		});
 
+	test("stages without contract responses run without a stub", async () => {
+		const path = request([{ id: "install", argv: ["/bin/echo", "installed"] }]);
+		const input = JSON.parse(readFileSync(path, "utf8"));
+		writeFileSync(path, JSON.stringify({ ...input, responses: [] }));
+		const outcome = await python(
+			`
+with patch.object(stage, "Stub", side_effect=AssertionError):
+    print(json.dumps(stage.main(sys.argv[1])))`,
+			[path],
+		);
+		expect(outcome).toMatchObject({
+			ok: true,
+			value: { commands: { install: { status: 0 } }, requests: [] },
+		});
+	}, 20_000);
+
 	test("runs the commands in order, stops at a failure and gives each only its own environment", async () => {
 		const result = await stage(
 			request([
@@ -1256,6 +1288,12 @@ def exercise(mode):
                 raise OSError("private handler error")
             assert release.wait(5)
         return parse(handler)
+    end_headers = stage.Handler.end_headers
+    def reply(handler):
+        if mode == "closed" and handler.command == "TRACE":
+            # Make the write failure deterministic even when the kernel buffers the reply.
+            raise BrokenPipeError
+        end_headers(handler)
     close = stage.Stub.server_close
     def closing(stub):
         close(stub)
@@ -1269,46 +1307,96 @@ def exercise(mode):
             connection.request("POST", req["path"], json.dumps(req["body"]), contract["headers"])
             connection.getresponse().read()
         connection.close()
-        if mode in ("queued", "unused"):
+        if mode in ("queued", "unused", "closed"):
             # Freeze the accept loop while the listening socket can still receive a connection.
             stub.shutdown()
             release.set()
         extra.connect(address)
         if mode != "unused":
             extra.sendall(b"TRACE /extra HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        extra.shutdown(socket.SHUT_WR)
+        if mode == "closed":
+            extra.close()
+        else:
+            extra.shutdown(socket.SHUT_WR)
         if mode in ("accepted", "stalled", "error"):
             assert entered.wait(5)
-        return {}
+        return json.loads(sys.argv[3])
     stub = stage.Stub(contract["responses"])
     if mode == "stalled":
         stub.drain_seconds = 0.1
     with socket.socket() as extra, patch.object(stage, "Stub", return_value=stub), \
             patch.object(stage, "run_commands", client), patch.object(stage.Handler, "parse_request", delayed), \
+            patch.object(stage.Handler, "end_headers", reply), \
             patch.object(stub, "server_close", lambda: closing(stub)):
         extra.settimeout(5)
         try:
             return stage.main(sys.argv[1])
         finally:
             release.set()
-            if entered.is_set() and mode != "error":
+            if entered.is_set() and mode not in ("error", "closed"):
                 with extra.makefile("rb") as response:
                     response.read()
-print(json.dumps([exercise(mode) for mode in ("accepted", "queued", "unused", "stalled", "error")]))`,
-			[request([]), JSON.stringify(contract)],
+print(json.dumps([exercise(mode) for mode in ("accepted", "queued", "unused", "stalled", "error", "closed")]))`,
+			[request([]), JSON.stringify(contract), JSON.stringify({ client: succeeded(goodOutput()) })],
 		);
-		const [accepted, queued, unused, stalled, failed] = results;
-		const commands = { client: succeeded(goodOutput()) };
-		checkContract(contract, { commands, requests: unused.value.requests });
-		for (const { value } of [accepted, queued]) {
-			expect(value.requests).toHaveLength(4);
+		const [accepted, queued, unused, stalled, failed, closed] = results;
+		checkContract(contract, unused.value);
+		for (const { value } of [accepted, queued, closed]) {
+			expect(value?.requests).toHaveLength(4);
 			expect(value.requests[3]).toEqual({ error: 501 });
-			expect(() => checkContract(contract, { commands, requests: value.requests })).toThrow(
-				"SDK_CONTRACT_FAILED",
-			);
+			expect(() => checkContract(contract, value)).toThrow("SDK_CONTRACT_FAILED");
 		}
-		expect(stalled).toEqual({ ok: false, reason: "STAGE_TIMEOUT" });
-		expect(failed).toEqual({ ok: false, reason: "STAGE_CRASHED" });
+		expect(closed.value.stubError).toBe("STAGE_CRASHED");
+		expect(stalled.value.stubError).toBe("STAGE_TIMEOUT");
+		expect(failed.value.stubError).toBe("STAGE_CRASHED");
+		for (const { value } of [stalled, failed]) {
+			expect(reasonOf(() => checkContract(contract, value))).toBe(value.stubError);
+			for (const change of [{ status: 1 }, { status: null, truncated: true }]) {
+				const commands = { client: succeeded(goodOutput(), change) };
+				expect(reasonOf(() => checkContract(contract, { ...value, commands }))).toBe(
+					"SDK_CONTRACT_FAILED",
+				);
+			}
+		}
+	}, 20_000);
+
+	test("keeps a failed or output-limited client result when the reply resets", async () => {
+		const client = String.raw`
+import json, sys
+from http.client import HTTPConnection
+client = HTTPConnection("127.0.0.1", int(sys.argv[1].split(":")[-1]), timeout=5)
+contract = json.loads(sys.argv[3])
+req = contract["cases"][0]["request"]
+client.request("POST", req["path"], json.dumps(req["body"]), contract["headers"])
+assert not client.sock.recv(1)
+client.close()
+if sys.argv[2] == "loud":
+    print("x" * 10000)
+sys.exit(1)`;
+		const paths = ["failed", "loud"].map((mode) =>
+			request([
+				{
+					id: "client",
+					argv: ["python3", "-I", "-c", client, "{stub}", mode, JSON.stringify(contract)],
+				},
+			]),
+		);
+		const results = await python(
+			`
+from functools import partial
+with patch.object(stage.Handler, "end_headers", side_effect=ConnectionResetError), patch.object(stage, "run", partial(stage.run, max_output=1024)):
+    print(json.dumps([stage.main(path) for path in sys.argv[1:]]))`,
+			paths,
+		);
+		expect(results[0].value.commands.client.status).toBe(1);
+		expect(results[1].value.commands.client.truncated).toBe(true);
+		for (const { value } of results) {
+			expect(value.stubError).toBe("STAGE_CRASHED");
+			expect(value.requests).toHaveLength(1);
+			const commands = { client: succeeded(goodOutput()) };
+			expect(reasonOf(() => checkContract(contract, { ...value, commands }))).toBe("STAGE_CRASHED");
+			expect(reasonOf(() => checkContract(contract, value))).toBe("SDK_CONTRACT_FAILED");
+		}
 	}, 20_000);
 
 	test("a short body cannot match even when the bytes received form valid JSON", async () => {
