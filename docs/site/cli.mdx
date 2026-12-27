@@ -743,9 +743,20 @@ nothing, and a plan never authorizes a cutover.
 | `--domain-type <type>` | The parent resource type for the Casbin domains. The default is `tenant`. |
 | `--out <path>` | Writes the plan to a new file, and prints only its path and totals. Without it, the plan goes to standard output. |
 
-**A plan contains the users, domains and objects in your files**, unlike the report. `--out` creates a file that only
-you can read (mode `0600`). It never replaces a file or follows a symbolic link: if anything exists at the path, the
-command stops with exit `2`.
+**A plan contains the users, domains and objects in your files**, unlike the report. `--out` never replaces a file or
+follows a symbolic link: if anything exists at the path, the command stops with exit `2`. The plan is written to a
+private temporary file in the same directory first, and gets its own name only when it is complete. So a failed write
+leaves nothing at the path.
+
+**Give `--out` a path in a local directory you trust.** These protections depend on where the file goes:
+
+- Only the last part of the path is protected. Symbolic links in its parent directories are followed.
+- The file system must support hard links. Without them, as on exFAT, the command stops with exit `2`.
+- A network file system, such as an old version of NFS, may not enforce that the file is new.
+- The file has mode `0600`, so only you can read it on POSIX file systems. Windows ignores that mode: the access control
+  list of the directory decides who can read the file.
+- If the command is killed, or cannot clean up, a file named `.rolebook-casbin-<random>.tmp` can remain in the directory.
+  It can hold plan data, so delete it.
 
 ```json
 {

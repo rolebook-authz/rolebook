@@ -1,6 +1,7 @@
+import { randomBytes } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import { type FileHandle, lstat, open, unlink } from "node:fs/promises";
-import { resolve } from "node:path";
+import { type FileHandle, link, lstat, open, unlink } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import {
 	booleanFlag,
 	noPositionals,
@@ -38,10 +39,15 @@ object. It never authorizes a cutover. Needs @rolebook/migrate 1.1.0 or later in
   --import-id <id>        Names the import: 1 to 128 of [A-Za-z0-9._-]
   --resource-type <type>  The Rolebook resource type for the Casbin objects
   --domain-type <type>    The parent resource type for the Casbin domains (default: tenant)
-  --out <path>            Write the plan to this new file, which only you can read, and print totals
+  --out <path>            Write the plan to this new file and print only totals
 
 A plan holds the users, domains and objects of your files. A refused plan holds none of them, and
-no file is written. An existing file or symbolic link at --out is never replaced.
+no file is written. An existing file or symbolic link at --out is never replaced or followed.
+
+Give --out a path in a local directory you trust. Symbolic links in its parent directories are
+followed. The file system must have hard links, and a network file system may not enforce that the
+file is new. The file has mode 0600, so only you can read it on POSIX systems. On Windows, the
+directory's access control list decides who can.
 
 Exit status: 0 recognized or planned, 1 review_required or refused, 2 the command could not run.`;
 
@@ -161,43 +167,54 @@ function planOptions(args: ParsedArgs): PlanOptions | undefined {
 }
 
 /**
- * The flags a plan is created with. `O_EXCL` refuses anything already at the path, a symbolic link
+ * The flags a plan is staged with. `O_EXCL` refuses anything already at the path, a symbolic link
  * included, in the same step that creates the file. Windows has no `O_NOFOLLOW`.
  */
 export function createFlags(platform: { readonly O_NOFOLLOW?: number } = constants): number {
 	return constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (platform.O_NOFOLLOW ?? 0);
 }
 
-/** Removes the file a failed write created, unless something else is at its path by now. */
-async function removeCreated(absolute: string, created: Stats | undefined): Promise<void> {
-	if (created !== undefined && sameFile(created, await lstat(absolute))) await unlink(absolute);
+function createError(error: unknown, path: string): CliError {
+	const { code } = error as { code?: unknown };
+	const messages: Readonly<Record<string, string>> = {
+		EEXIST: `${path} already exists; choose a new file`,
+		ELOOP: `${path} cannot be opened because of a symbolic link loop`,
+	};
+	return new CliError("WRITE_FAILED", messages[String(code)] ?? `Could not create ${path}`);
 }
 
-/** Writes a new file that only its owner can read. A failure leaves no file behind. */
+/**
+ * Writes a new file that only its owner can read. The text goes to a private file with a random
+ * name in the same directory, and that file is hard-linked to `path` once it is complete. The link
+ * fails when anything is at `path`, a symbolic link included, so nothing is replaced or followed
+ * and `path` never holds part of a plan. Only the private file is ever removed.
+ */
 export async function writeNewFile(path: string, cwd: string, text: string): Promise<void> {
 	const absolute = resolve(cwd, path);
+	const name = `.rolebook-casbin-${randomBytes(12).toString("hex")}.tmp`;
+	const staging = join(dirname(absolute), name);
 	let handle: FileHandle;
 	try {
-		handle = await open(absolute, createFlags(), 0o600);
+		handle = await open(staging, createFlags(), 0o600);
 	} catch (error) {
-		const { code } = error as { code?: unknown };
-		throw new CliError(
-			"WRITE_FAILED",
-			code === "EEXIST" || code === "ELOOP"
-				? `${path} already exists; choose a new file`
-				: `Could not create ${path}`,
-		);
+		throw createError(error, path);
 	}
-	let created: Stats | undefined;
 	try {
-		created = await handle.stat();
-		await handle.writeFile(text);
-		await handle.close();
-	} catch {
-		// Clean-up is best effort: a failure here must not hide the write failure.
-		await Promise.allSettled([handle.close()]);
-		await Promise.allSettled([removeCreated(absolute, created)]);
-		throw new CliError("WRITE_FAILED", `Could not write ${path}`);
+		try {
+			await handle.writeFile(text);
+			await handle.close();
+		} catch {
+			await Promise.allSettled([handle.close()]);
+			throw new CliError("WRITE_FAILED", `Could not write ${path}`);
+		}
+		try {
+			await link(staging, absolute);
+		} catch (error) {
+			throw createError(error, path);
+		}
+	} finally {
+		// Clean-up is best effort: a failure here must not hide the outcome.
+		await Promise.allSettled([unlink(staging)]);
 	}
 }
 

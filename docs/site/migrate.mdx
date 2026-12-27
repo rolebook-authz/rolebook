@@ -497,7 +497,11 @@ joins them with that domain's `p` rows only. Links from one domain never reach a
 | A `p` row that a user reaches | One `self` assignment on that resource. A row reached in two ways is planned once. |
 
 Denies are planned like allows, so a hold still wins. A `p` row that no user reaches adds its action and role to the
-policy, and no assignment. Requests whose subject is a `role:` identity are not planned: Rolebook denies them.
+policy, and no assignment.
+
+**A plan covers `user:` subjects only.** Casbin can allow a request whose subject is itself a `role:` identity, because
+a role matches its own `p` rows and those it inherits. The plan has no assignment for such a subject, so Rolebook denies
+the request. If your application makes requests as a role, give that caller a `user:` identity first.
 
 ### Use the tenant plans
 
@@ -532,12 +536,18 @@ at fault, its number, along with the guidance below. It never contains text from
 | `ENCODED_ID_TOO_LONG` | A domain and object encoded together are longer than 128 UTF-16 code units. Never truncate them; use shorter keys. |
 | `ASSIGNMENT_LIMIT` | A user would have more than 256 assignments in one domain. The line is the user's first role link there. |
 | `TOO_LARGE` | The plan would hold more than 100,000 assignments. |
+| `PLAN_TOO_LARGE` | The plan would be longer than 67,108,864 UTF-16 code units as indented JSON. Every domain repeats the whole policy. |
 | `PLAN_WORK_LIMIT_EXCEEDED` | The plan needs more than 1,000,000 steps. |
 
 A policy name is a letter followed by at most 127 of `[A-Za-z0-9._-]`, so an `allow` action has at most 122
 characters and a `deny` action at most 123. `constructor` and `prototype` are not valid names. The planner also runs
 [`planRoleTableImport`](#planroletableimport) on every domain. Its other codes, `POLICY_REJECTED`, `ROW_REJECTED`,
 `ROW_NOT_SELF_ONLY` and `NAME_COLLISION`, would refuse the import the same way.
+
+`PLAN_TOO_LARGE` limits the length of `JSON.stringify(result, null, 2)`, the text the command prints. Each tenant's plan
+works on its own, so it holds the whole policy, and many domains with many or long action names can pass the limit
+without any assignment. The largest plans can pass it before they reach 100,000 assignments. When the policy alone would
+pass it, the import is refused before any domain is planned.
 
 The limits are fixed and nothing is shortened or left out to fit them. If a user has too many assignments in a domain,
 split the import by resource type, or design roles and wider assignments by hand.
@@ -671,6 +681,7 @@ const CASBIN_PLAN_LIMITS: Readonly<{
   roles: 128;
   assignmentsPerUser: 256;
   assignments: 100000;
+  jsonLength: 67108864;
   steps: 1000000;
   issues: 128;
 }>;
@@ -722,7 +733,7 @@ interface CasbinPlanIssue {
 ### `CasbinPlanIssueCode`
 
 ```ts api="@rolebook/migrate/casbin"
-type CasbinPlanIssueCode = "NOT_RECOGNIZED" | "NO_POLICY_ROWS" | "UNSUPPORTED_ACTION_NAME" | "TOO_MANY_ACTIONS" | "TOO_MANY_ROLES" | "ID_TOO_LONG" | "ENCODED_ID_TOO_LONG" | "PLAN_WORK_LIMIT_EXCEEDED" | ImportIssueCode;
+type CasbinPlanIssueCode = "NOT_RECOGNIZED" | "NO_POLICY_ROWS" | "UNSUPPORTED_ACTION_NAME" | "TOO_MANY_ACTIONS" | "TOO_MANY_ROLES" | "ID_TOO_LONG" | "ENCODED_ID_TOO_LONG" | "PLAN_WORK_LIMIT_EXCEEDED" | "PLAN_TOO_LARGE" | ImportIssueCode;
 ```
 
 ### `CasbinPlanResult`

@@ -5,11 +5,14 @@
  *   (cd verification/comparison/casbin && bun ci)
  *   node verification/comparison/casbin-projection/verify.mjs
  *
- * It reads the built packages and the harness next to it, and writes nothing. Each part below runs in
- * a thread of its own.
+ * It reads the built packages and the harness next to it, and writes nothing. It prints a digest of
+ * each build it loaded, so a stale one shows. Each part below runs in a thread of its own, and the
+ * long ones in several.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import { check, trustedResource } from "../../../dist/index.js";
 import { planCasbinImport } from "../../../packages/migrate/dist/casbin/index.js";
@@ -39,15 +42,23 @@ const count = (family, kind, amount = 1) => {
 };
 const mismatches = [];
 
-/** Rolebook's decision for one tuple, bound to the tenant's assignments or to every tenant's. */
+/**
+ * Rolebook's decision for one tuple, bound to the tenant's assignments or to every tenant's. Core
+ * refuses a resource whose ID is over 128 units, so no request for it can be made: that is a denial.
+ */
 function decide(plan, assignments, [user, domain, object, action]) {
+	const id = JSON.stringify([domain, object]);
+	const load = () =>
+		trustedResource({ type: plan.resourceType, id }, [{ type: plan.domainType, id: domain }]);
+	if (id.length > 128) {
+		assert.throws(load);
+		return { allowed: false, code: "NO_RESOURCE" };
+	}
 	return check(plan.policy, {
 		subject: { type: "user", id: user },
 		assignments,
 		permission: `${plan.resourceType}:${action}`,
-		resource: trustedResource({ type: plan.resourceType, id: JSON.stringify([domain, object]) }, [
-			{ type: plan.domainType, id: domain },
-		]),
+		resource: load(),
 	});
 }
 
@@ -83,11 +94,14 @@ async function compare(family, plan, enforcers, tuples) {
 		const isolated = all.length > 256 || decide(plan, all, tuple).allowed === decision.allowed;
 		for (const enforcer of enforcers) {
 			const [allowed, row] = enforcer.enforceExSync(...tuple);
+			const [allowedEx, rowEx] = await enforcer.enforceEx(...tuple);
 			const agrees =
 				isolated &&
 				decision.allowed === allowed &&
 				decision.allowed === enforcer.enforceSync(...tuple) &&
 				decision.allowed === (await enforcer.enforce(...tuple)) &&
+				decision.allowed === allowedEx &&
+				row.join("\n") === rowEx.join("\n") &&
 				// Casbin's deciding row is a deny exactly when Rolebook reports an explicit deny.
 				(decision.code === "EXPLICIT_DENY") === (row[4] === "deny");
 			if (!agrees)
@@ -307,6 +321,18 @@ async function specialCharacters() {
 	]);
 }
 
+/** The rows the count limits are about: actions, actions of both effects, and objects of one user. */
+const link = g("user:ana", "r", "north");
+const hold = [p("held", "north", "o0", "read", "deny"), g("user:ana", "held", "north")];
+const actions = (length, effect) =>
+	[...Array(length).keys()].map((index) => p("r", "north", "o", `a${index}`, effect));
+const both = (length) => [
+	...actions(length, "allow"),
+	...actions(length, "deny").map(([type, , ...rest]) => [type, "role:held", ...rest]),
+];
+const objects = (length) =>
+	[...Array(length).keys()].map((index) => p("r", "north", `o${index}`, "read"));
+
 async function limits() {
 	// Each length limit exactly, in UTF-16 code units.
 	const user = `user:${"u".repeat(121)}📄`;
@@ -324,13 +350,20 @@ async function limits() {
 		[
 			...product([
 				[user, "user:absent"],
-				["north", "other"],
+				["north", long, "other"],
 				[object, "near"],
 				["read", "a".repeat(122), "b".repeat(123)],
 			]),
 		],
 	);
-	const link = g("user:ana", "r", "north");
+	// The longest domain that can still have an object: the two encoded together are 128 units.
+	const widest = "w".repeat(120);
+	assert.equal(JSON.stringify([widest, "o"]).length, 128);
+	await accept("length limits", [
+		p("r", widest, "o", "read"),
+		p("r", widest, "o", "edit", "deny"),
+		g(user, "r", widest),
+	]);
 	const base = [p("r", "north", "o", "read"), link];
 	const one = (rows, codes) =>
 		refuse("past a limit", csv(rows), codes, MODEL, ["zq7", "xxxx", "d".repeat(20)]);
@@ -340,32 +373,41 @@ async function limits() {
 	one([p("r", "north", "o", "a".repeat(123)), link], ["UNSUPPORTED_ACTION_NAME"]);
 	for (const action of ["zq7 read", "7zq7", "zq7/x", "é", "constructor", "prototype", "__proto__"])
 		one([p("r", "north", "o", action), link], ["UNSUPPORTED_ACTION_NAME"]);
-	const actions = (length, effect) =>
-		[...Array(length).keys()].map((index) => p("r", "north", "o", `a${index}`, effect));
-	await accept("count limits", [...actions(128, "allow"), link]);
+	// Every domain repeats the policy, so many domains with long action names are too much text.
+	one(
+		[
+			...[...Array(127).keys()].map((index) => p("r", "north", "o", `a${index}`.padEnd(122, "x"))),
+			...[...Array(9_872).keys()].map((index) => g("r", "other", `zq7-${index}`)),
+		],
+		["PLAN_TOO_LARGE"],
+	);
 	one([...actions(129, "allow"), link], ["TOO_MANY_ACTIONS", "TOO_MANY_ROLES"]);
-	const both = (length) => [
-		...actions(length, "allow"),
-		...actions(length, "deny").map(([type, , ...rest]) => [type, "role:held", ...rest]),
-	];
-	await accept("count limits", [...both(64), link, g("user:ana", "held", "north")]);
 	one([...both(65), link], ["TOO_MANY_ROLES"]);
-	const objects = (length) =>
-		[...Array(length).keys()].map((index) => p("r", "north", `o${index}`, "read"));
-	const hold = [p("held", "north", "o0", "read", "deny"), g("user:ana", "held", "north")];
-	await accept("count limits", [...objects(255), link, ...hold]);
 	one([...objects(256), link, ...hold], ["ASSIGNMENT_LIMIT"]);
+}
+
+/** Policies exactly at the count limits. */
+const AT_COUNT_LIMITS = [
+	[...actions(128, "allow"), link],
+	[...both(64), link, g("user:ana", "held", "north")],
+	[...objects(255), link, ...hold],
 	// The limit is for one domain, so the same user can have as many in another.
-	await accept("count limits", [
+	[
 		...objects(256),
 		...objects(256).map(([type, role, , ...rest]) => [type, role, "south", ...rest]),
 		link,
 		g("user:ana", "r", "south"),
-	]);
+	],
+];
+
+async function countLimits(shard) {
+	await accept("count limits", AT_COUNT_LIMITS[shard]);
 }
 
-async function smallPolicies() {
-	// Every policy over a small universe: each p row absent, allow or deny, and each link absent or not.
+async function smallPolicies(shard, shards) {
+	// Every policy over a small universe: each p row absent, allow or deny, each membership absent or
+	// not, and in each domain no inheritance, a from b, or b from a. So the two domains can also inherit
+	// in opposite directions. Both directions in one domain are a cycle, which is refused.
 	const family = "every small policy";
 	const cells = [
 		...product([
@@ -374,9 +416,9 @@ async function smallPolicies() {
 		]),
 	];
 	const links = ["n", "s"].flatMap((domain) => [
-		g("user:u", "a", domain),
-		g("user:u", "b", domain),
-		g("a", "b", domain),
+		[undefined, g("user:u", "a", domain)],
+		[undefined, g("user:u", "b", domain)],
+		[undefined, g("a", "b", domain), g("b", "a", domain)],
 	]);
 	const tuples = [
 		...product([
@@ -386,19 +428,21 @@ async function smallPolicies() {
 			["x", "y"],
 		]),
 	];
+	let index = 0;
 	for (const effects of product(cells.map(() => [undefined, "allow", "deny"]))) {
-		const grants = cells.flatMap(([role, domain], index) =>
-			effects[index] === undefined ? [] : [p(role, domain, "o", "x", effects[index])],
+		if (index++ % shards !== shard) continue;
+		const grants = cells.flatMap(([role, domain], cell) =>
+			effects[cell] === undefined ? [] : [p(role, domain, "o", "x", effects[cell])],
 		);
-		for (const chosen of product(links.map(() => [false, true]))) {
-			const rows = [...grants, ...links.filter((_, index) => chosen[index])];
+		for (const chosen of product(links)) {
+			const rows = [...grants, ...chosen.filter((link) => link !== undefined)];
 			if (grants.length > 0) await accept(family, rows, tuples);
 			else refuse(family, csv(rows), ["NOT_RECOGNIZED", "NO_POLICY_ROWS"]);
 		}
 	}
 }
 
-async function seededPolicies() {
+async function seededPolicies(shard, shards) {
 	// Larger policies from a fixed seed. Links go from a lower role to a higher one, so none is a cycle.
 	let state = 0x9e3779b9;
 	const random = (limit) => {
@@ -431,6 +475,8 @@ async function seededPolicies() {
 				add(`g${from}-${to}${domain}`, g(`r${from}`, `r${to}`, domain));
 			}
 		}
+		// Every thread draws all the policies, so each one is the same however many threads there are.
+		if (round % shards !== shard) continue;
 		// The order of the rows never matters, so half of the policies list them backwards.
 		const list = [...rows.values()];
 		await accept("seeded policies", round % 2 ? list : list.reverse());
@@ -464,30 +510,72 @@ function refusals() {
 		}
 }
 
-const PARTS = { curated, specialCharacters, limits, smallPolicies, seededPolicies, refusals };
+const PARTS = {
+	curated,
+	specialCharacters,
+	limits,
+	countLimits,
+	smallPolicies,
+	seededPolicies,
+	refusals,
+};
+/** The threads of the long parts. What they compare together does not depend on the core count. */
+const cores = availableParallelism();
+const SHARDS = {
+	countLimits: AT_COUNT_LIMITS.length,
+	smallPolicies: Math.min(8, cores),
+	seededPolicies: Math.min(3, cores),
+};
 
-/** Runs one part in a thread, and rejects when it throws or ends without an answer. */
-const inThread = (part) =>
+/** Runs one shard of a part in a thread, and rejects when it throws or ends without an answer. */
+const inThread = (task) =>
 	new Promise((resolve, reject) => {
-		const worker = new Worker(new URL(import.meta.url), { workerData: part });
+		const worker = new Worker(new URL(import.meta.url), { workerData: task });
 		worker.once("message", resolve);
 		worker.once("error", reject);
-		worker.once("exit", (code) => reject(new Error(`${part} ended with ${code} and no result`)));
+		worker.once("exit", (code) =>
+			reject(new Error(`${task.part} ended with ${code} and no result`)),
+		);
 	});
 
+const sha256 = (...chunks) => {
+	const hash = createHash("sha256");
+	for (const chunk of chunks) hash.update(chunk);
+	return hash.digest("hex");
+};
+
+/** The digest of a loaded entry, and one of every module of its build, as the entry only re-exports. */
+function buildDigests(root, entry) {
+	const folder = new URL(`../../../${root}/`, import.meta.url);
+	const modules = readdirSync(folder, { recursive: true })
+		.map((name) => name.replaceAll("\\", "/"))
+		.filter((name) => name.endsWith(".js"))
+		.sort();
+	const all = modules.flatMap((name) => [`${name}\n`, sha256(readFileSync(new URL(name, folder)))]);
+	return [
+		`sha256 ${sha256(readFileSync(new URL(entry, folder)))}  ${root}/${entry}`,
+		`sha256 ${sha256(...all)}  ${root}, all ${modules.length} modules`,
+	];
+}
+
 if (!isMainThread) {
-	await PARTS[workerData]();
+	const { part, shard, shards } = workerData;
+	await PARTS[part](shard, shards);
 	parentPort.postMessage({ totals, mismatches });
 } else {
-	for (const part of await Promise.all(Object.keys(PARTS).map(inThread))) {
-		for (const [family, entry] of part.totals) {
-			assert.ok(!totals.has(family), `${family} is in two parts`);
-			totals.set(family, entry);
-		}
-		mismatches.push(...part.mismatches);
+	const tasks = Object.keys(PARTS).flatMap((part) => {
+		const shards = SHARDS[part] ?? 1;
+		return [...Array(shards).keys()].map((shard) => ({ part, shard, shards }));
+	});
+	for (const result of await Promise.all(tasks.map(inThread))) {
+		for (const [family, entry] of result.totals)
+			for (const [kind, amount] of Object.entries(entry)) count(family, kind, amount);
+		mismatches.push(...result.mismatches);
 	}
 	const sum = (kind) => [...totals.values()].reduce((total, entry) => total + entry[kind], 0);
 	const runtime = process.versions.bun ? `Bun ${process.versions.bun}` : `Node ${process.version}`;
+	for (const line of buildDigests("dist", "index.js")) console.log(line);
+	for (const line of buildDigests("packages/migrate/dist", "casbin/index.js")) console.log(line);
 	console.log(`casbin ${pins.packages.casbin.version}, ${runtime}`);
 	console.table(Object.fromEntries(totals));
 	console.log(

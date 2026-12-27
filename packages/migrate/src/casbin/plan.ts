@@ -32,6 +32,12 @@ export const CASBIN_PLAN_LIMITS = Object.freeze({
 	/** Assignments in all domains together. */
 	assignments: MAX_PLANNED_ASSIGNMENTS,
 	/**
+	 * UTF-16 code units of the whole result as `JSON.stringify(result, null, 2)`, where every domain
+	 * repeats the policy. An engine's longest string is more than six times this, so the text still
+	 * fits in one when a printer writes a character as a six-character escape.
+	 */
+	jsonLength: 67_108_864,
+	/**
 	 * One step for each line and CSV field, then for each identity a user reaches, and each role link
 	 * and `p` row read from it.
 	 */
@@ -50,6 +56,7 @@ export type CasbinPlanIssueCode =
 	| "ID_TOO_LONG"
 	| "ENCODED_ID_TOO_LONG"
 	| "PLAN_WORK_LIMIT_EXCEEDED"
+	| "PLAN_TOO_LARGE"
 	| ImportIssueCode;
 
 /** What each code means. The text is fixed, so it never repeats anything from the files. */
@@ -67,6 +74,8 @@ export const CASBIN_PLAN_ISSUE_GUIDANCE: Readonly<Record<CasbinPlanIssueCode, st
 		ENCODED_ID_TOO_LONG:
 			"A domain and object encoded together are longer than 128 UTF-16 code units. Never truncate them; use shorter keys.",
 		PLAN_WORK_LIMIT_EXCEEDED: "The plan needs more than 1,000,000 steps.",
+		PLAN_TOO_LARGE:
+			"The plan would be longer than 67,108,864 UTF-16 code units as indented JSON. Every domain repeats the whole policy.",
 		TOO_LARGE: "The plan would hold more than 100,000 assignments.",
 		POLICY_REJECTED: "Rolebook refused the planned policy or a user's assignments.",
 		ASSIGNMENT_LIMIT:
@@ -162,7 +171,8 @@ function readInput(input: unknown): Required<CasbinPlanInput> {
 		throw new TypeError("model and policy must be strings");
 	const importId = readImportId(fields.get("importId"));
 	const resourceType = fields.get("resourceType");
-	const domainType = fields.get("domainType") ?? "tenant";
+	const rawDomainType = fields.get("domainType");
+	const domainType = rawDomainType === undefined ? "tenant" : rawDomainType;
 	if (!isPolicyName(resourceType) || !isPolicyName(domainType))
 		throw new TypeError(
 			"resourceType and domainType must be policy names: a letter, then at most 127 of [A-Za-z0-9._-]",
@@ -347,15 +357,46 @@ function projectDomain(
 	return rows;
 }
 
+/** The length of `value` as JSON indented by two spaces, where it begins `indent` spaces deep. */
+function jsonLength(value: unknown, indent: number): number {
+	const text = JSON.stringify(value, null, 2);
+	let { length } = text;
+	// Text inside a string has its line feeds escaped, so each one here begins an indented line.
+	for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) length += indent;
+	return length;
+}
+
+/**
+ * The length one tenant adds to the result's JSON, without its policy: its own text, and the line
+ * feed, indentation and comma around it. The assignments are measured one at a time.
+ */
+function tenantLength({ domain, plan }: CasbinTenantPlan): number {
+	const { assignments } = plan;
+	let length = jsonLength({ domain, plan: { ...plan, policy: 0, assignments: [] } }, 6) - 1 + 8;
+	for (const assignment of assignments) length += jsonLength(assignment, 12) + 14;
+	// The last assignment has no comma, and the closing bracket is on a line of its own.
+	return assignments.length === 0 ? length : length + 10;
+}
+
 /** Plans every domain, or adds the issues that refuse them all. */
 function planTenants(
 	domains: ReadonlyMap<string, Domain>,
-	policy: RolebookPolicy,
-	{ importId, resourceType }: Required<CasbinPlanInput>,
+	header: Omit<CasbinPlan, "tenants">,
+	report: CasbinReport,
 	steps: Steps,
 	issues: PlanIssues,
 ): CasbinTenantPlan[] {
+	const { importId, resourceType, policy } = header;
 	const tenants: CasbinTenantPlan[] = [];
+	// Every tenant repeats the policy, so many domains are refused here, before any is planned.
+	let length =
+		jsonLength({ ok: true, report, plan: { ...header, tenants: [] } }, 0) +
+		4 +
+		domains.size * jsonLength(policy, 10);
+	if (length > CASBIN_PLAN_LIMITS.jsonLength) {
+		issues.add("PLAN_TOO_LARGE", "policy");
+		return tenants;
+	}
 	let room = CASBIN_PLAN_LIMITS.assignments;
 	for (const [name, domain] of sorted(domains)) {
 		const rows = projectDomain(domain, resourceType, room, steps);
@@ -369,8 +410,15 @@ function planTenants(
 			importId,
 			rows: rows.map(({ subject, role, resource }) => ({ subject, role, resource })),
 		});
-		if (result.ok) tenants.push(Object.freeze({ domain: name, plan: result.plan }));
-		else {
+		if (result.ok) {
+			const tenant = Object.freeze({ domain: name, plan: result.plan });
+			length += tenantLength(tenant);
+			if (length > CASBIN_PLAN_LIMITS.jsonLength) {
+				issues.add("PLAN_TOO_LARGE", "policy");
+				break;
+			}
+			tenants.push(tenant);
+		} else {
 			for (const { code, line } of result.issues)
 				issues.add(code, "policy", line === undefined ? undefined : rows[line - 1]?.line);
 			issues.truncated ||= result.truncated;
@@ -397,11 +445,9 @@ function project(
 		roles: Object.fromEntries(sorted(source.roles)),
 	});
 	if (policy === undefined) issues.add("POLICY_REJECTED", "policy");
-	const tenants =
-		policy === undefined ? [] : planTenants(source.domains, policy, input, steps, issues);
-	if (policy === undefined || issues.list.length > 0) return undefined;
-	return Object.freeze({
-		version: 1,
+	if (policy === undefined) return undefined;
+	const header = {
+		version: 1 as const,
 		importId,
 		resourceType,
 		domainType,
@@ -409,8 +455,10 @@ function project(
 		policyDigest: report.policyDigest,
 		rolebookPolicyDigest: policyDigestOf(policy),
 		policy,
-		tenants: Object.freeze(tenants),
-	});
+	};
+	const tenants = planTenants(source.domains, header, report, steps, issues);
+	if (issues.list.length > 0) return undefined;
+	return Object.freeze({ ...header, tenants: Object.freeze(tenants) });
 }
 
 /**

@@ -8,7 +8,6 @@ import {
 	mkdirSync,
 	readdirSync,
 	readFileSync,
-	renameSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -397,6 +396,34 @@ describe("rolebook migrate casbin --emit-plan", () => {
 		expect(readFileSync(join(cwd, "model.conf"), "utf8")).toBe(MODEL);
 	});
 
+	test("many domains with a long policy are refused, and nothing is written", async () => {
+		const lines = (count: number, line: (index: number) => string) =>
+			[...Array(count).keys()].map(line).join("\n");
+		// The largest input the analyzer takes: 10,000 rows, and no user reaches any of them.
+		const policy = `${lines(
+			127,
+			(index) => `p, role:r, zq7, 1, ${`a${index}`.padEnd(122, "x")}, allow`,
+		)}\n${lines(9_872, (index) => `g, role:r, role:s, zq7-${index}`)}`;
+		const cwd = project({ "model.conf": MODEL, "policy.csv": policy });
+		for (const out of [[], ["--out", "plan.json"]]) {
+			const { code, stdout, stderr } = await plan(cwd, ...out);
+			expect({ code, stderr }).toEqual({ code: 1, stderr: "" });
+			const refusal = JSON.parse(stdout);
+			expect(Object.keys(refusal).sort()).toEqual(["issues", "ok", "report", "truncated"]);
+			expect(refusal.report).toMatchObject({ status: "recognized", counts: { domains: 9_873 } });
+			expect(refusal.issues).toEqual([
+				{
+					code: "PLAN_TOO_LARGE",
+					severity: "refused",
+					source: "policy",
+					guidance: CASBIN_PLAN_ISSUE_GUIDANCE.PLAN_TOO_LARGE,
+				},
+			]);
+			for (const value of ["zq7", "a1x", "role:"]) expect(stdout).not.toContain(value);
+			expect(readdirSync(cwd).sort()).toEqual(["model.conf", "policy.csv"]);
+		}
+	});
+
 	test("usage errors exit 2, print no plan and write nothing", async () => {
 		const cwd = project(INPUT);
 		const emit = ["--emit-plan", "--json"];
@@ -474,34 +501,152 @@ describe("rolebook migrate casbin --emit-plan", () => {
 		expect(createFlags({})).toBe(O_WRONLY | O_CREAT | O_EXCL);
 	});
 
-	test("a failed write removes the file it created, and nothing that replaced it", async () => {
-		const open = files.open;
-		const failing = (before: () => void) =>
+	/** Runs one `writeNewFile` with some file-system calls replaced, and restores them. */
+	async function writeWith(
+		cwd: string,
+		replace: () => { mockRestore(): void }[],
+		out = "plan.json",
+	): Promise<unknown> {
+		const spies = replace();
+		try {
+			return await writeNewFile(out, cwd, "text").then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+		} finally {
+			for (const spy of spies) spy.mockRestore();
+		}
+	}
+	const failure = (message: string) => ({ code: "WRITE_FAILED", exitCode: 2, message });
+	const systemError = (code: string) => Object.assign(new Error(`${code}: secret`), { code });
+
+	test("the plan is staged in a private file next to --out, and linked once it is closed", async () => {
+		const cwd = project({});
+		const [open, link] = [files.open, files.link];
+		const calls: unknown[] = [];
+		const outcome = await writeWith(cwd, () => [
 			spyOn(files, "open").mockImplementation(async (...args) => {
 				const handle = await open(...args);
-				handle.writeFile = async () => {
-					before();
-					throw new Error("ENOSPC: secret detail");
+				const close = handle.close.bind(handle);
+				handle.close = async () => {
+					await close();
+					calls.push("closed");
 				};
+				calls.push(args);
 				return handle;
-			});
-		const cwd = project({});
-		const failure = { code: "WRITE_FAILED", exitCode: 2, message: "Could not write plan.json" };
-		const spy = failing(() => {});
-		try {
-			await expect(writeNewFile("plan.json", cwd, "text")).rejects.toMatchObject(failure);
+			}),
+			spyOn(files, "link").mockImplementation(async (from, to) => {
+				expect(readFileSync(from as string, "utf8")).toBe("text");
+				expect(lstatSync(from as string).mode & 0o777).toBe(0o600);
+				expect(existsSync(to as string)).toBe(false);
+				calls.push([from, to]);
+				await link(from, to);
+			}),
+		]);
+		expect(outcome).toBeUndefined();
+		const [[staging]] = calls as [[string]];
+		expect(staging.slice(cwd.length + 1)).toMatch(/^\.rolebook-casbin-[0-9a-f]{24}\.tmp$/);
+		expect(calls).toEqual([
+			[staging, createFlags(), 0o600],
+			"closed",
+			[staging, join(cwd, "plan.json")],
+		]);
+		expect(readdirSync(cwd)).toEqual(["plan.json"]);
+		expect(readFileSync(join(cwd, "plan.json"), "utf8")).toBe("text");
+		expect(lstatSync(join(cwd, "plan.json"))).toMatchObject({ nlink: 1 });
+	});
+
+	test("a failed write or close leaves nothing, and never touches what is at --out", async () => {
+		const open = files.open;
+		for (const method of ["writeFile", "close"] as const)
+			for (const taken of [false, true]) {
+				const cwd = project({});
+				let failed = 0;
+				const outcome = await writeWith(cwd, () => [
+					spyOn(files, "open").mockImplementation(async (...args) => {
+						const handle = await open(...args);
+						const original = handle[method].bind(handle) as () => Promise<void>;
+						handle[method] = async () => {
+							if (failed > 0) return original();
+							failed += 1;
+							if (taken) writeFileSync(join(cwd, "plan.json"), "other");
+							throw new Error("ENOSPC: secret detail");
+						};
+						return handle;
+					}),
+				]);
+				expect(outcome).toMatchObject(failure("Could not write plan.json"));
+				expect(failed).toBe(1);
+				expect(readdirSync(cwd)).toEqual(taken ? ["plan.json"] : []);
+				if (taken) expect(readFileSync(join(cwd, "plan.json"), "utf8")).toBe("other");
+			}
+	});
+
+	test("a failed link leaves no file, and its message says why", async () => {
+		for (const [code, message] of [
+			["EEXIST", "plan.json already exists; choose a new file"],
+			["ELOOP", "plan.json cannot be opened because of a symbolic link loop"],
+			["EPERM", "Could not create plan.json"],
+			["EIO", "Could not create plan.json"],
+		] as const) {
+			const cwd = project({});
+			const outcome = await writeWith(cwd, () => [
+				spyOn(files, "link").mockImplementation(() => Promise.reject(systemError(code))),
+			]);
+			expect(outcome).toMatchObject(failure(message));
 			expect(readdirSync(cwd)).toEqual([]);
-			spy.mockRestore();
-			const replaced = failing(() => {
-				renameSync(join(cwd, "plan.json"), join(cwd, "moved.json"));
-				writeFileSync(join(cwd, "plan.json"), "other");
-			});
-			await expect(writeNewFile("plan.json", cwd, "text")).rejects.toMatchObject(failure);
-			replaced.mockRestore();
-			expect(readFileSync(join(cwd, "plan.json"), "utf8")).toBe("other");
-		} finally {
-			spy.mockRestore();
 		}
+	});
+
+	test("what appears at --out while the plan is written is kept", async () => {
+		const link = files.link;
+		for (const appear of [
+			(path: string) => writeFileSync(path, "other"),
+			(path: string) => symlinkSync("target.json", path),
+			(path: string) => symlinkSync("nothing.json", path),
+			(path: string) => symlinkSync("plan.json", path),
+		]) {
+			const cwd = project({ "target.json": "keep" });
+			let before: unknown;
+			const state = () => {
+				const info = lstatSync(join(cwd, "plan.json"));
+				return { ino: info.ino, size: info.size, symbolic: info.isSymbolicLink() };
+			};
+			const outcome = await writeWith(cwd, () => [
+				spyOn(files, "link").mockImplementation(async (from, to) => {
+					appear(to as string);
+					before = state();
+					await link(from, to);
+				}),
+			]);
+			expect(outcome).toMatchObject(failure("plan.json already exists; choose a new file"));
+			expect(state()).toEqual(before as never);
+			expect(readdirSync(cwd).sort()).toEqual(["plan.json", "target.json"]);
+			expect(readFileSync(join(cwd, "target.json"), "utf8")).toBe("keep");
+		}
+	});
+
+	test("a parent directory may be a symbolic link, but not a loop", async () => {
+		const cwd = project({ "real/keep": "" });
+		symlinkSync("real", join(cwd, "linked"));
+		symlinkSync("loop", join(cwd, "loop"));
+		expect(await writeWith(cwd, () => [], "linked/plan.json")).toBeUndefined();
+		expect(readdirSync(join(cwd, "real")).sort()).toEqual(["keep", "plan.json"]);
+		expect(await writeWith(cwd, () => [], "loop/plan.json")).toMatchObject(
+			failure("loop/plan.json cannot be opened because of a symbolic link loop"),
+		);
+		expect(readdirSync(cwd).sort()).toEqual(["linked", "loop", "real"]);
+	});
+
+	test("a clean-up that fails does not hide the outcome", async () => {
+		const unlink = () =>
+			spyOn(files, "unlink").mockImplementation(() => Promise.reject(systemError("EBUSY")));
+		const cwd = project({});
+		expect(await writeWith(cwd, () => [unlink()])).toBeUndefined();
+		expect(readFileSync(join(cwd, "plan.json"), "utf8")).toBe("text");
+		expect(await writeWith(cwd, () => [unlink()])).toMatchObject(
+			failure("plan.json already exists; choose a new file"),
+		);
 	});
 
 	test("a peer that only has the analyzer is MISSING_PEER", async () => {

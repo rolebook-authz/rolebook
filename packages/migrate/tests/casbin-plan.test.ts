@@ -442,6 +442,7 @@ describe("limits", () => {
 			roles: 128,
 			assignmentsPerUser: 256,
 			assignments: 100_000,
+			jsonLength: 67_108_864,
 			steps: 1_000_000,
 			issues: 128,
 		});
@@ -511,6 +512,58 @@ describe("limits", () => {
 		expect(planned(wide(400)).tenants[0]?.plan.assignments).toEqual([]);
 		expect(refused(wide(700))).toEqual(["PLAN_WORK_LIMIT_EXCEEDED"]);
 	});
+
+	/** 126 allowed actions with the longest names a role can have, so a plan has a long policy. */
+	const longActions = rows(126, (index) => p("r", "d", "1", `a${index}`.padEnd(122, "x")));
+
+	test("many domains with a long policy are refused before any domain is planned", () => {
+		const domains = rows(9_600, (index) => g("r", "other", `zq7-${index}`));
+		// Planning this domain would add an ASSIGNMENT_LIMIT issue, so nothing was planned.
+		const over = `${rows(257, (index) => p("s", "a", `${index}`, "read"))}\n${csv([g("user:ana", "s", "a")])}`;
+		expect(refused(`${longActions}\n${over}`)).toEqual(["ASSIGNMENT_LIMIT:384"]);
+		const policy = `${longActions}\n${over}\n${domains}`;
+		expect(refused(policy)).toEqual(["PLAN_TOO_LARGE"]);
+		const text = JSON.stringify(plan(policy), null, 2);
+		for (const value of ["zq7", "a1x", "user:ana", '"assignments"', '"tenants"'])
+			expect(text).not.toContain(value);
+	});
+
+	test("a plan may be exactly 67,108,864 units of indented JSON, and one more is refused", () => {
+		const measure = (result: CasbinPlanResult) => JSON.stringify(result, null, 2).length;
+		// Assignments with one, several and escaped values, in the first and the last domain.
+		const users = csv([
+			g("user:ana", "r", "d"),
+			g("user:ben", "s", "\\é😀"),
+			g("user:eve", "s", "\\é😀"),
+			p("s", "\\é😀", "a\\b, c", "a0".padEnd(122, "x"), "deny"),
+		]);
+		/** `count` domains without assignments. The first ones have longer names, `extra` units in all. */
+		const sized = (count: number, extra: number) =>
+			plan(
+				`${longActions}\n${users}\n${rows(count, (index) =>
+					g(
+						"r",
+						"other",
+						`n${index}-`.padEnd(8 + Math.min(120, Math.max(0, extra - index * 120)), "y"),
+					),
+				)}`,
+			);
+		const limit = CASBIN_PLAN_LIMITS.jsonLength;
+		const one = measure(sized(1, 0));
+		// The report's counts of rows and domains have more digits in a larger plan.
+		const each = measure(sized(2, 0)) - one;
+		const count = Math.floor((limit - one - 100) / each) + 1;
+		const extra = limit - measure(sized(count, 0));
+		expect(extra).toBeGreaterThan(0);
+		const exact = sized(count, extra);
+		expect(exact.ok).toBe(true);
+		expect(measure(exact)).toBe(limit);
+		expect(sized(count, extra + 1)).toMatchObject({
+			ok: false,
+			truncated: false,
+			issues: [{ code: "PLAN_TOO_LARGE", source: "policy" }],
+		});
+	}, 60_000);
 
 	test("a refusal holds 128 issues", () => {
 		const long = (count: number) =>
@@ -602,6 +655,7 @@ describe("arguments", () => {
 			{ ...input, resourceType: "constructor" },
 			{ ...input, domainType: secret },
 			{ ...input, domainType: 1 },
+			{ ...input, domainType: null },
 			{ ...input, resourceType: "tenant" },
 			{ ...input, domainType: "report" },
 			{ ...input, [secret]: 1 },

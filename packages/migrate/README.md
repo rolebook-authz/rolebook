@@ -182,7 +182,8 @@ else
 - Bind a user with one tenant's assignments only, and store each tenant's records under that tenant. A domain
   without assignments still has a plan. Roll back a domain that is no longer in the files with its earlier plan.
 - It is all or nothing. Past 128 UTF-16 code units in an ID, 128 actions, 128 roles, 256 assignments for one user in
-  one domain, 100,000 assignments or 1,000,000 steps, the whole import is refused. Nothing is truncated or dropped.
+  one domain, 100,000 assignments, 1,000,000 steps, or 67,108,864 UTF-16 code units of indented JSON, the whole import
+  is refused. Every domain's plan repeats the policy, so many domains count. Nothing is truncated or dropped.
 - A refusal has the report and redacted issues, and no part of a plan. `CASBIN_PLAN_ISSUE_GUIDANCE` explains each
   code, and `CASBIN_PLAN_LIMITS` holds the limits. A wrong argument throws `TypeError`.
 
