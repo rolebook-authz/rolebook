@@ -79,7 +79,8 @@
 			}
 		},
 		"@rolebook/migrate": {
-			".": { "profile": "server", "value": "planRoleTableImport", "type": "ImportPlan" }
+			".": { "profile": "server", "value": "planRoleTableImport", "type": "ImportPlan" },
+			"./casbin": { "profile": "server", "value": "analyzeCasbin", "type": "CasbinReport" }
 		},
 		"@rolebook/http": {
 			".": { "profile": "browser", "value": "SHARING_OPERATIONS", "type": "WireError" },

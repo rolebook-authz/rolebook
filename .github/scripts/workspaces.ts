@@ -58,13 +58,11 @@ type TestTable = Record<
 		readonly testArgs?: readonly string[];
 		/** The suite gives each parallel worker its own PostgreSQL server. */
 		readonly parallel?: boolean;
-		/** The directories of the package's coverage run, for parts `withRest`. */
-		readonly suite?: readonly string[];
 		readonly apart?: readonly {
 			readonly files: readonly string[];
 			readonly seconds: number;
 			readonly owns?: readonly string[];
-			readonly withRest?: boolean;
+			readonly coverageTests?: readonly string[];
 		}[];
 	}
 >;
@@ -73,7 +71,6 @@ type TestPart = {
 	readonly package: string;
 	readonly files: readonly string[];
 	readonly owns: readonly string[];
-	readonly withRest: boolean;
 	readonly weight: number;
 };
 type Task = { id: string; task: string; directory: string; package: string; part?: TestPart };
@@ -251,19 +248,14 @@ function parallelWorkers(table: TestTable, name: string): string {
 
 /** Runs a test part. The source files it owns have to meet the package's coverage threshold here. */
 function runTestPart(directory: string, part: TestPart, table: TestTable): void {
-	const { testArgs = [], suite = [] } = table[part.package] ?? {};
+	const { testArgs = [] } = table[part.package] ?? {};
 	const files = [...part.files, ...(part.owns.length > 0 ? [SOURCES_LOADED] : [])];
 	// Bun ignores a named file that does not exist and passes on the others.
 	const missing = [...files, ...part.owns].filter((file) => !existsSync(join(directory, file)));
 	if (missing.length > 0) throw new Error(`${part.id} names missing files: ${missing.join(", ")}`);
 	const workers = parallelWorkers(table, part.package);
 	const args = ["test", ...testArgs, ...(workers ? [`--parallel=${workers}`] : [])];
-	if (part.withRest) {
-		if (suite.length === 0) throw new Error(`${part.id} needs the suite directories.`);
-		args.push(...suite);
-		const others = apartPattern(table, part.package, part.files);
-		if (others) args.push(`--path-ignore-patterns=${others}`);
-	} else args.push(...files.map((file) => `./${file}`));
+	args.push(...files.map((file) => `./${file}`));
 	if (part.owns.length > 0) {
 		const sources = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync(directory)];
 		const others = sources.filter((file) => !part.owns.includes(file));

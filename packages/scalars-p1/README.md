@@ -138,10 +138,24 @@ maximal token is scanned, these checks run in order:
 Fractional values may round to integers inside the admitted range. `4503599627370496.5` becomes
 `4503599627370496`. P1 is not an exact-decimal promise. String IDs are never parsed as numbers.
 
+### Short plain integers
+
+After checks 1 and 2, a token with no fraction, no exponent and 1 to 15 integer digits skips steps
+3 to 6. Its value is accumulated one digit at a time as `value = value * 10 + digit`, starting from
+0, and negated for a leading `-`. Every intermediate is a non-negative integer of at most
+`999999999999999`, which is below `2^53 - 1`. Binary64 represents each of those integers exactly, so
+no multiplication, addition or negation rounds. The steps skipped could not have rejected the
+token: its magnitude is under the bound, and a nonzero integer cannot underflow. Negating 0 gives
+-0, so `-0` keeps its sign.
+
+The result has the same bits as the exact `BigInt` conversion below. That conversion still handles
+every other admitted nonzero token, including 16-digit integers. Neither path consults the host's
+float parser.
+
 ### Correctly rounded conversion
 
-This applies to admitted, nonzero `v = s * 10^q`, with `n <= 255` and `-324 <= a <= 15`, which
-gives `-579 <= q <= 15`. All arithmetic uses exact `BigInt` integers. The host's float parser
+This applies to every admitted, nonzero `v = s * 10^q` not covered by the short integer path, with
+`n <= 255` and `-324 <= a <= 15`, which gives `-579 <= q <= 15`. All arithmetic here uses exact `BigInt` integers. The host's float parser
 (`Number()`, `parseFloat`, `JSON.parse`) is never consulted. `tests/hygiene.test.ts` is a
 regression denylist of those names (and of I/O and clock APIs) in `src/`; it catches the obvious
 spellings but is not a proof that no other syntax could reach a host parser.
@@ -194,10 +208,14 @@ itself:
   below. Random tokens across the admitted range, the subnormal band and the magnitude bound are
   also checked against the oracle. Agreement with the host's `Number()` is checked as well, as a
   secondary signal only.
-- **Mutations.** `tests/mutation.test.ts` applies 33 source edits to a temporary copy of `src/`,
+- **Short integers.** `tests/short-integer.test.ts` compares the raw bits of plain integers of 1
+  to 17 digits with the same value written with a `.0` fraction or an `e0` exponent, which takes
+  the `BigInt` path, and with the oracle. It also counts `ArrayBuffer`, `DataView` and `BigInt`
+  use to show which path each token takes.
+- **Mutations.** `tests/mutation.test.ts` applies 37 source edits to a temporary copy of `src/`,
   one at a time. The edits include ties away from zero, truncation, off-by-one magnitude and
-  underflow bounds, flush-to-zero, cap changes, dropped signs, admitted duplicates and
-  surrogates, and limit off-by-ones. Each copy runs the shared corpus in a child process, and
+  underflow bounds, flush-to-zero, cap changes, dropped signs, a widened short
+  integer path, admitted duplicates and surrogates, and limit off-by-ones. Each copy runs the shared corpus in a child process, and
   each mutant must be killed by its named witness case.
 
 ## Shared fixtures
