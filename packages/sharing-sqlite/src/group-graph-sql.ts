@@ -32,6 +32,18 @@ function sqlLiteral(value: string): string {
 	return `'${value.replaceAll("'", "''")}'`;
 }
 
+/**
+ * Whether SQLite refused a statement because the graph's relation does not exist. An error that
+ * throws when it is read is another failure, which the caller passes on.
+ */
+function missingGraphTable(error: unknown): boolean {
+	try {
+		return error instanceof Error && error.message.includes("no such table");
+	} catch {
+		return false;
+	}
+}
+
 function asText(value: unknown): string | undefined {
 	if (typeof value === "string" && value.length > 0) return value;
 	if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
@@ -171,8 +183,7 @@ export async function alignEnrolledGraphProtocol(
 			])
 		).rows[0];
 	} catch (error) {
-		const message = error instanceof Error ? error.message : "";
-		if (message.includes("no such table")) return;
+		if (missingGraphTable(error)) return;
 		throw error;
 	}
 	if (!row) return;
@@ -663,8 +674,7 @@ export async function lockSqliteGroupGraph(
 			[profile.tenantId],
 		);
 	} catch (error) {
-		const message = error instanceof Error ? error.message : "";
-		if (message.includes("no such table"))
+		if (missingGraphTable(error))
 			throw new HierarchyUnavailableError("profile_unbound", { cause: error });
 		throw error;
 	}
@@ -696,9 +706,7 @@ export async function readSqliteGraphSnapshot(
 			throw new HierarchyUnavailableError("graph_corrupt");
 		return { teamType, bootstrapDescriptor };
 	} catch (error) {
-		if (error instanceof HierarchyUnavailableError) throw error;
-		const message = error instanceof Error ? error.message : "";
-		if (message.includes("no such table")) return undefined;
+		if (missingGraphTable(error)) return undefined;
 		throw error;
 	}
 }
@@ -728,8 +736,7 @@ export async function sqliteGroupGraphPresent(
 		);
 		return result.rows.length > 0;
 	} catch (error) {
-		const message = error instanceof Error ? error.message : "";
-		if (message.includes("no such table")) return false;
+		if (missingGraphTable(error)) return false;
 		throw error;
 	}
 }

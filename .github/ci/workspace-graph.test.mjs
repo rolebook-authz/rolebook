@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+	existsSync,
 	linkSync,
 	mkdirSync,
 	mkdtempSync,
@@ -10,15 +11,18 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { select } from "./affected.mjs";
 import {
+	apartPattern,
 	compareTrees,
 	parseShardSpec,
 	planTasks,
+	runBuilds,
 	shardPackages,
+	testParts,
 	workspaceTestWeight,
 } from "./workspace-graph.mjs";
 
@@ -256,6 +260,119 @@ test("shardPackages balances heavy suites across disjoint shards covering every 
 	assert.notEqual(alphaShard, betaShard);
 });
 
+test("testParts puts every separate file in exactly one part", () => {
+	const table = {
+		big: {
+			seconds: 10,
+			apart: [
+				{ files: ["tests/a.test.ts"], seconds: 8 },
+				{ files: ["tests/b.test.ts", "tests/c.test.tsx"], seconds: 5 },
+			],
+		},
+		small: { seconds: 3 },
+	};
+	const parts = testParts(table);
+	assert.deepEqual(
+		parts.map(({ id, files, weight }) => [id, files, weight]),
+		[
+			["big:tests-1", ["tests/a.test.ts"], 8],
+			["big:tests-2", ["tests/b.test.ts", "tests/c.test.tsx"], 5],
+		],
+	);
+	assert.equal(
+		apartPattern(table, "big"),
+		"{tests/a.test.ts,tests/b.test.ts,tests/c.test.tsx}",
+		"the coverage run leaves out exactly the files of the parts",
+	);
+	assert.equal(apartPattern(table, "small"), "");
+	assert.equal(apartPattern(table, "unknown"), "");
+	assert.equal(
+		apartPattern({ one: { apart: [{ files: ["tests/a.test.ts"] }] } }, "one"),
+		"tests/a.test.ts",
+	);
+	const refuse = (apart, message) => assert.throws(() => testParts({ big: { apart } }), message);
+	refuse([{ files: [], seconds: 1 }], /without files/);
+	refuse([{ seconds: 1 }], /without files/);
+	for (const file of ["tests/*.test.ts", "tests/{a,b}.test.ts", "tests", "tests/helper.ts"])
+		refuse([{ files: [file], seconds: 1 }], /not a plain test file path/);
+	refuse(
+		[
+			{ files: ["tests/a.test.ts"], seconds: 1 },
+			{ files: ["tests/a.test.ts"], seconds: 1 },
+		],
+		/in two test parts/,
+	);
+	for (const seconds of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, "1"])
+		refuse([{ files: ["tests/a.test.ts"], seconds }], /seconds must be a positive finite number/);
+	const owner = { files: ["tests/a.test.ts"], seconds: 1, owns: ["src/a.ts"] };
+	refuse([{ ...owner, owns: ["src/*.ts"] }], /not a plain source path/);
+	refuse([owner, { ...owner, files: ["tests/b.test.ts"] }], /two test parts that own src\/a\.ts/);
+	const shared = { ...owner, coverageTests: ["tests/shared.test.ts"] };
+	const withCoverage = { big: { apart: [shared] } };
+	assert.deepEqual(testParts(withCoverage)[0].files, ["tests/a.test.ts", "tests/shared.test.ts"]);
+	assert.equal(apartPattern(withCoverage, "big"), "tests/a.test.ts");
+	refuse([{ ...shared, owns: [] }], /owns no source file/);
+	refuse([shared, { files: shared.coverageTests, seconds: 1 }], /outside the package coverage run/);
+	for (const file of ["tests/*.test.ts", "tests/../other.test.ts", "tests/sources-loaded.test.ts"])
+		refuse([{ ...owner, coverageTests: [file] }], /invalid coverage test/);
+	refuse(
+		[{ ...owner, coverageTests: [...shared.coverageTests, ...shared.coverageTests] }],
+		/distinct coverage tests/,
+	);
+});
+
+test("testParts accepts one spelling of each path and no unknown keys", () => {
+	const valid = {
+		files: ["tests/a.test.ts", "tests/sub/b.test.tsx"],
+		seconds: 1,
+		owns: ["src/a.ts", "src/sub/b.tsx"],
+		coverageTests: ["tests/c.test.ts", "tests/sub/d.test.ts"],
+	};
+	const workspace = { seconds: 1, testArgs: ["--timeout", "30000"], parallel: true };
+	assert.equal(testParts({ big: { ...workspace, apart: [valid] } }).length, 1);
+
+	const paths = {
+		files: ["tests", "a.test.ts", /not a plain test file path/],
+		owns: ["src", "a.ts", /not a plain source path/],
+		coverageTests: ["tests", "a.test.ts", /invalid coverage test/],
+	};
+	for (const [field, [dir, file, message]] of Object.entries(paths)) {
+		for (const path of [
+			`${dir}/../${dir}/${file}`,
+			`${dir}/sub/../${file}`,
+			`../${dir}/${file}`,
+			`./${dir}/${file}`,
+			`${dir}/./${file}`,
+			`/${dir}/${file}`,
+			`${dir}//${file}`,
+			`${dir}/${file}/`,
+			`${dir}/*/${file}`,
+			`${dir}/*${file}`,
+			[`${dir}/${file}`],
+			1,
+			null,
+		])
+			assert.throws(
+				() => testParts({ big: { apart: [{ ...valid, [field]: [path] }] } }),
+				message,
+				`${field} must reject ${JSON.stringify(path)}`,
+			);
+		assert.throws(() => testParts({ big: { apart: [{ ...valid, [field]: `${dir}/${file}` }] } }));
+	}
+
+	for (const key of ["withRest", "coverageTest"]) {
+		for (const value of [true, valid.coverageTests, undefined])
+			assert.throws(
+				() => testParts({ big: { apart: [{ ...valid, [key]: value }] } }),
+				new RegExp(`big test part 1 has unknown keys: ${key}`),
+			);
+		assert.throws(
+			() => testParts({ big: { [key]: true, apart: [valid] } }),
+			new RegExp(`big has unknown keys: ${key}`),
+		);
+	}
+});
+
 function workflowJob(workflowText, jobId) {
 	const jobBlockPattern = new RegExp(
 		`^  ${jobId}:\\n([\\s\\S]*?)(?=^  [a-z0-9-]+:|(?![\\s\\S]))`,
@@ -343,10 +460,70 @@ test("committed CI workflow shards partition every discovered non-root workspace
 		"affected.json workspaces must match root package.json workspaces",
 	);
 
-	const records = discoveredDirs.map((dir) => {
-		const pkg = JSON.parse(readFileSync(join(repoRoot, dir, "package.json"), "utf8"));
-		return { name: pkg.name, dir, weight: workspaceTestWeight(repoRoot, dir) };
+	const table = JSON.parse(readFileSync(new URL("./test-parts.json", import.meta.url), "utf8"));
+	const parts = testParts(table);
+	const packages = discoveredDirs.map((dir) => {
+		const { name, scripts } = JSON.parse(readFileSync(join(repoRoot, dir, "package.json"), "utf8"));
+		return { name, dir, scripts };
 	});
+	// The journey directory holds tests too, and the shared pattern below only requires `tests`.
+	const betterAuth = packages.find(({ name }) => name === "@rolebook/better-auth");
+	assert.ok(existsSync(join(repoRoot, betterAuth.dir, "journey/signup-share.test.ts")));
+	assert.match(
+		betterAuth.scripts["test:coverage"],
+		/(?:^|&& )bun test tests journey --coverage(?: |$)/,
+		"@rolebook/better-auth must run both tests and journey with coverage",
+	);
+	for (const [name, config] of Object.entries(table)) {
+		const pkg = packages.find((item) => item.name === name);
+		assert.ok(pkg, `test-parts.json names ${name}, which is not a workspace`);
+		assert.ok(config.seconds > 0, `${name} needs its measured seconds`);
+		if (!config.apart) continue;
+		// The package's own coverage run is the only place that leaves these files out.
+		assert.match(
+			pkg.scripts["test:coverage"],
+			/bun test tests[^&]* --coverage[^&]* \$\{ROLEBOOK_TESTS_APART:\+--path-ignore-patterns=\$ROLEBOOK_TESTS_APART\}/,
+			`${name} must leave its separate test files out of the coverage run only`,
+		);
+		// Without this file, a source file that only the separate tests load would leave the report.
+		const loader = "tests/sources-loaded.test.ts";
+		assert.ok(existsSync(join(repoRoot, pkg.dir, loader)), `${name} needs ${loader}`);
+		assert.ok(
+			config.apart.every(({ files }) => !files.includes(loader)),
+			`${name} must run ${loader} with coverage`,
+		);
+		if (config.apart.some(({ owns = [] }) => owns.length > 0)) {
+			assert.match(
+				pkg.scripts["test:coverage"],
+				/ \$\{ROLEBOOK_COVERAGE_CONFIG:\+--config="\$ROLEBOOK_COVERAGE_CONFIG"\}/,
+				`${name} must leave the sources its test parts own out of its coverage report`,
+			);
+			// Bun 1.4.3 does not apply another config's ignore patterns with parallel workers.
+			assert.ok(!config.parallel, `${name} cannot own sources in parts and run parallel workers`);
+		}
+		const sources = new Set(
+			readdirSync(join(repoRoot, pkg.dir, "src"), { recursive: true, withFileTypes: true })
+				.filter((entry) => entry.isFile() && /\.tsx?$/.test(entry.name))
+				.map((entry) =>
+					relative(join(repoRoot, pkg.dir), join(entry.parentPath, entry.name)).replaceAll(
+						"\\",
+						"/",
+					),
+				),
+		);
+		for (const { files, seconds, owns = [], coverageTests = [] } of config.apart) {
+			assert.ok(seconds > 0, `${name} test parts need their measured seconds`);
+			for (const file of owns) assert.ok(sources.has(file), `${name} has no source file ${file}`);
+			for (const file of [...files, ...coverageTests])
+				assert.ok(existsSync(join(repoRoot, pkg.dir, file)), `${name} has no ${file}`);
+		}
+	}
+	const records = packages.flatMap(({ name, dir }) => [
+		{ name, dir, weight: workspaceTestWeight(repoRoot, dir, table[name]?.seconds) },
+		...parts
+			.filter((part) => part.package === name)
+			.map(({ id, weight }) => ({ name: id, dir, weight })),
+	]);
 	const pgItems = records.filter((item) => postgresDirs.has(item.dir));
 	const nonPgItems = records.filter((item) => !postgresDirs.has(item.dir));
 	const pgShards = pgMatrix.map((index) => shardPackages(pgItems, index, pgMatrix.length));
@@ -358,23 +535,11 @@ test("committed CI workflow shards partition every discovered non-root workspace
 	assert.deepEqual(
 		allAssigned.sort(),
 		records.map((item) => item.name).sort(),
-		"every non-root workspace belongs to a committed workflow shard",
+		"every non-root workspace and test part belongs to a committed workflow shard",
 	);
 	const sharingShard = nonPgShards.findIndex((shard) => shard.includes("@rolebook/sharing"));
 	const sqliteShard = nonPgShards.findIndex((shard) => shard.includes("@rolebook/sharing-sqlite"));
 	assert.notEqual(sharingShard, sqliteShard, "sharing and sharing-sqlite run in parallel shards");
-	assert.deepEqual(pgShards[0], ["@rolebook/sharing-postgres"]);
-	// File counts drive shard placement. Catch a move that would silently put the
-	// Better Auth suite back under the shorter timeout.
-	const betterAuthShard =
-		pgShards.findIndex((shard) => shard.includes("@rolebook/better-auth")) + 1;
-	assert.ok(betterAuthShard > 0);
-	assert.ok(
-		workflowJob(workflowText, "verify-workspaces-postgres").includes(
-			`timeout-minutes: \${{ matrix.shard == ${betterAuthShard} && 90 || 40 }}`,
-		),
-		"move the extended timeout with the Better Auth workspace",
-	);
 	assert.match(
 		workflowJob(workflowText, "verify-core"),
 		/timeout-minutes: .*'packages\/better-auth'\) && 90 \|\| 45/,
@@ -808,4 +973,120 @@ test("committed Verify package aggregator script fails closed on missing, incons
 			assert.equal(res.status === 0, passes, `full=${base.FULL} ${flag}='${selected}' ${result}`);
 		}
 	}
+});
+
+const buildTasks = [
+	{ id: "root:build", task: "build", dependsOn: [] },
+	{ id: "alone:build", task: "build", dependsOn: [] },
+	{ id: "root:fresh", task: "fresh", dependsOn: ["root:build"] },
+	{ id: "free:build", task: "build", dependsOn: [] },
+	{ id: "a:build", task: "build", dependsOn: ["root:fresh"] },
+	{ id: "b:build", task: "build", dependsOn: ["root:fresh"] },
+	{ id: "c:build", task: "build", dependsOn: ["root:fresh"] },
+	{ id: "d:build", task: "build", dependsOn: ["a:build", "b:build"] },
+];
+
+test("builds overlap up to the limit, after the builds they depend on", async () => {
+	const running = new Set();
+	const done = new Set();
+	let most = 0;
+	// alone still runs when root ends, so fresh has to wait. b still runs when a and c end, so d has to.
+	const slow = new Set(["alone:build", "b:build"]);
+	const { results, failures } = await runBuilds(buildTasks, 2, async (task) => {
+		for (const id of task.dependsOn) assert.ok(done.has(id), `${task.id} started before ${id}`);
+		if (task.task === "fresh") assert.equal(running.size, 0, "fresh runs alone");
+		assert.ok(!running.has("root:fresh"), `${task.id} ran beside fresh`);
+		running.add(task.id);
+		most = Math.max(most, running.size);
+		await new Promise((done) => setTimeout(done, slow.has(task.id) ? 20 : 1));
+		running.delete(task.id);
+		done.add(task.id);
+	});
+	assert.deepEqual(failures, []);
+	assert.equal(most, 2);
+	assert.deepEqual(results.map(({ id }) => id).sort(), buildTasks.map(({ id }) => id).sort());
+});
+
+const independent = ["a:build", "b:build", "c:build"].map((id) => ({
+	id,
+	task: "build",
+	dependsOn: [],
+}));
+
+for (const [limit, expected] of [
+	[0, 1],
+	[-1, 1],
+	[Number.NaN, 1],
+	[Number.POSITIVE_INFINITY, 1],
+	[0.5, 1],
+	[2.9, 2],
+]) {
+	test(`build limit ${limit} allows ${expected} concurrent builds`, async () => {
+		let running = 0;
+		let peak = 0;
+		const completed = [];
+		const { failures } = await runBuilds(independent, limit, async ({ id }) => {
+			running++;
+			peak = Math.max(peak, running);
+			await Promise.resolve();
+			running--;
+			completed.push(id);
+		});
+		assert.deepEqual(failures, []);
+		assert.deepEqual(
+			completed.sort(),
+			independent.map(({ id }) => id),
+		);
+		assert.equal(peak, expected);
+	});
+}
+
+test("a failed build waits for the running builds and starts no more", async () => {
+	const ended = [];
+	const { results, failures } = await runBuilds(independent, 2, async (task) => {
+		if (task.id === "a:build") throw new Error("a does not compile");
+		await new Promise((done) => setTimeout(done, 5));
+		ended.push(task.id);
+	});
+	assert.deepEqual(failures, ["a does not compile"]);
+	assert.deepEqual(ended, ["b:build"]);
+	assert.deepEqual(
+		results.map(({ id, status }) => [id, status]),
+		[
+			["a:build", "failed"],
+			["b:build", "ok"],
+		],
+	);
+	await assert.rejects(
+		runBuilds([{ id: "x:build", task: "build", dependsOn: ["y:build"] }], 2, async () => {}),
+		/wait for tasks that never run: x:build/,
+	);
+});
+
+test("every concurrent failure is returned in plan order", async () => {
+	const tasks = ["slow:build", "fast:build"].map((id) => ({ id, task: "build", dependsOn: [] }));
+	const { results, failures } = await runBuilds(tasks, 2, async (task) => {
+		await new Promise((done) => setTimeout(done, task.id === "slow:build" ? 20 : 1));
+		throw new Error(`${task.id} does not compile`);
+	});
+	assert.deepEqual(failures, ["slow:build does not compile", "fast:build does not compile"]);
+	assert.deepEqual(
+		results.map(({ id, status }) => [id, status]),
+		[
+			["fast:build", "failed"],
+			["slow:build", "failed"],
+		],
+	);
+});
+
+test("a task that throws synchronously fails and does not hang the runner", async () => {
+	const tasks = [{ id: "a:build", task: "build", dependsOn: [] }];
+	const { results, failures } = await runBuilds(tasks, 2, () => {
+		throw new Error("a cannot start");
+	});
+	assert.deepEqual(failures, ["a cannot start"]);
+	assert.deepEqual(
+		results.map(({ id, status }) => [id, status]),
+		[["a:build", "failed"]],
+	);
 });

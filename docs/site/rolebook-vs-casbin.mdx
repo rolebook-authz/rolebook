@@ -1,0 +1,199 @@
+---
+title: Rolebook vs Casbin
+description: When Casbin is the better choice, when Rolebook fits, and how their decisions differ in node-casbin 5.51.1 and Go casbin v3.12.0.
+---
+
+Casbin and Rolebook both decide whether someone may do something, and they start from opposite ends.
+**With Casbin you write the decision model:** the shape of a request, the matcher and the policy effect.
+**With Rolebook the model is fixed:** you declare resources, roles and rules, and every policy is
+evaluated the same way.
+
+This page compares behavior only.
+
+## When Casbin is better
+
+Choose Casbin, or keep it, when one of these describes you:
+
+- **You already run it across several languages.** Casbin lists
+  [Go, Java, Node.js, PHP, Python, .NET, C++ and Rust](https://casbin.apache.org/docs/overview/#languages-supported-by-casbin)
+  as production-ready, so each service can evaluate in its own process. Rolebook has one engine, in
+  TypeScript. Other languages [call your server](/docs/sdks).
+- **You need your own access model.** A Casbin model can define its own request fields,
+  [matcher expressions and functions](https://casbin.apache.org/docs/function/), and choose among
+  [built-in policy effects](https://casbin.apache.org/docs/syntax-for-models/#policy-effect). Rolebook has no
+  custom matchers, functions or effects.
+- **Your rules depend on priority.** Casbin's [priority models](https://casbin.apache.org/docs/priority-model/)
+  let a higher-priority allow win over a deny. In Rolebook nothing overrides a matching deny.
+- **Your permissions are patterns.** Casbin matchers can compare URL paths, regular expressions and IP
+  ranges. Rolebook checks a declared action on a declared resource type.
+- **Your store is already covered.** Casbin has a long list of
+  [adapters](https://casbin.apache.org/docs/adapters/) for databases, ORMs and cloud stores, many of them
+  maintained by third parties. Rolebook's own storage packages cover PostgreSQL and SQLite.
+- **Role inheritance differs by tenant.** Casbin's
+  [RBAC with domains](https://casbin.apache.org/docs/rbac-with-domains/) can link two roles in one domain and
+  not in another. Rolebook's `inherits` belongs to the policy and is the same everywhere.
+- **You use Go and want limits on role assignment in the model.** Go `casbin` v3.12.0 supports
+  [`[constraint_definition]`](https://casbin.apache.org/docs/syntax-for-models/#constraint-definition) for
+  separation of duties, role limits and prerequisite roles. `node-casbin` 5.51.1 does not. In Rolebook Core,
+  your application decides which assignments may exist.
+
+## When Rolebook fits
+
+- Your server runs TypeScript or JavaScript, and you want permission names checked by the compiler.
+- You want one evaluation rule to review: a request needs an allow, and any matching deny wins.
+- You want a denial to say why, with a stable [decision code](/docs/authorization-decisions#decision-codes).
+- You want [memberships, invitations, expiry and audit history](/docs/sharing) in your own PostgreSQL or SQLite
+  database, built on the same policy.
+
+## Versions compared
+
+Casbin's implementations [do not all behave the same way](https://casbin.apache.org/docs/overview/#feature-set-by-language).
+Every table below names the version it applies to. Other statements apply to both named releases unless
+stated otherwise.
+
+| Name on this page | Release |
+| --- | --- |
+| Node 5.51.1 | [`casbin@5.51.1`](https://github.com/casbin/node-casbin/tree/v5.51.1) on npm, from the `node-casbin` project |
+| Go v3.12.0 | `github.com/casbin/casbin/v3` at [`v3.12.0`](https://github.com/casbin/casbin/tree/v3.12.0) |
+| Rolebook | `@rolebook/core@1.3.0` |
+
+## How rules combine
+
+In Casbin the model selects the effect. In Rolebook there is nothing to select. These three
+[effects](https://casbin.apache.org/docs/syntax-for-models/#policy-effect) give a different answer from Rolebook:
+
+| Effect and request | Node 5.51.1 | Go v3.12.0 | Rolebook |
+| --- | --- | --- | --- |
+| Allow-override, `some(where (p.eft == allow))`: an allow and a deny both match | Allowed | Allowed | `EXPLICIT_DENY` |
+| Deny-only, which Casbin calls deny-override, `!some(where (p.eft == deny))`: nothing matches | Allowed | Allowed | `NOT_GRANTED` |
+| `priority(p.eft) \|\| deny`: the matching allow has higher priority than the matching deny | Allowed | Allowed | `EXPLICIT_DENY` |
+
+Casbin can also require an allow and no deny, with
+`some(where (p.eft == allow)) && !some(where (p.eft == deny))`. That effect combines rules the way Rolebook does.
+
+## Types and missing facts
+
+A Casbin matcher is an expression, and
+[each implementation has its own evaluator](https://casbin.apache.org/docs/syntax-for-models/#expression-evaluators).
+Node evaluates JavaScript expressions. A Rolebook condition is a [typed operator](/docs/conditions-and-fields#operators)
+that never converts a value.
+
+The Go column passes the resource as a map. The Rolebook column shows an allow rule with the equivalent condition.
+
+| Matcher and input | Node 5.51.1 | Go v3.12.0 | Rolebook |
+| --- | --- | --- | --- |
+| `r.obj.amount == 90`, and the amount is the string `"90"` | Allowed, because JavaScript `==` converts types | Denied | `NOT_GRANTED` |
+| `!r.obj.hold`, and `hold` is missing | Allowed, because `!undefined` is true | Returns an error | `NOT_GRANTED` |
+| `r.obj.owner.id == r.sub.id`, and `owner` is missing | Throws or rejects with `TypeError` | Returns an error | `NOT_GRANTED` |
+
+You can write a Casbin matcher that tests for a value before it reads it. In Rolebook the handling of missing facts is
+built in: a comparison with a missing fact is **unknown**. Unknown never satisfies an allow and always
+satisfies a deny.
+
+A wrong type needs more care, because `equals` and the ordered operators treat it differently:
+
+```ts
+import assert from "node:assert/strict";
+import { check, definePolicy, trustedResource, type PolicyRule } from "@rolebook/core";
+
+const ana = { type: "user", id: "ana" } as const;
+const invoice = { type: "invoice", id: "invoice-1" } as const;
+
+function decide(...rules: PolicyRule<"invoice:approve">[]) {
+  const policy = definePolicy({
+    resources: { invoice: { actions: ["approve"] } },
+    roles: { approver: { scope: "invoice", rules } },
+  });
+  return check(policy, {
+    subject: ana,
+    assignments: [
+      { subject: ana, role: "approver", scope: { resource: invoice, appliesTo: "self" } },
+    ],
+    permission: "invoice:approve",
+    // The amount is a string. Both conditions below compare it with a number.
+    resource: trustedResource(invoice, [], { amount: "90" }),
+  }).code;
+}
+
+const permission = "invoice:approve";
+const equal = { fact: "resource.amount", operator: "equals", value: 90 } as const;
+const atMost = { fact: "resource.amount", operator: "lessThanOrEqual", value: 90 } as const;
+
+// On an allow, neither condition grants access.
+assert.equal(decide({ effect: "allow", permission, where: equal }), "NOT_GRANTED");
+assert.equal(decide({ effect: "allow", permission, where: atMost }), "NOT_GRANTED");
+
+// On a deny, "equals" is false and does not match. "lessThanOrEqual" is unknown and does.
+const allow = { effect: "allow", permission } as const;
+assert.equal(decide(allow, { effect: "deny", permission, where: equal }), "ALLOWED");
+assert.equal(decide(allow, { effect: "deny", permission, where: atMost }), "EXPLICIT_DENY");
+```
+
+Convert values before you build the resource. A [fact schema](/docs/fact-schemas) reports a policy that
+compares a fact with the wrong type.
+
+## Roles, revocation and switches
+
+| Behavior | Node 5.51.1 | Go v3.12.0 | Rolebook |
+| --- | --- | --- | --- |
+| How far role inheritance reaches | [10 links by default](https://casbin.apache.org/docs/rbac/#role-hierarchy), configurable on the role manager | 10 links by default, configurable on the role manager | All of it, within the [policy limits](/docs/limits#policy). A policy over a limit fails in `definePolicy()` |
+| With caching enabled, a `CachedEnforcer` answers an all-string request. You remove the user's grouping policy and repeat the same request | Asynchronous `enforce()` repeats the cached answer until you call `invalidateCache()` | `Enforce()` returns the new answer | Caches no decisions |
+| Turning enforcement off | `enableEnforce(false)` permits every request | `EnableEnforce(false)` permits every request | No such switch |
+
+`CachedEnforcer` is optional in Casbin. The standard enforcer does not cache decisions. In Node 5.51.1, a request that
+contains an object bypasses the `CachedEnforcer` cache. So does `enforceSync()`, which is inherited from the standard
+enforcer.
+
+**A Rolebook binding is a snapshot too.** It keeps the assignments you passed to `bind()`. After a revocation, load the
+assignments again and create a new binding. If you load and bind on every request, that happens anyway.
+
+## What a denial tells you
+
+Casbin answers with a boolean, and a second method adds the policy row that decided:
+
+- **Node 5.51.1:** `enforce()` resolves to a boolean. `enforceEx()` resolves to the boolean and an array with the policy row.
+- **Go v3.12.0:** `Enforce()` returns a boolean and an error. `EnforceEx()` returns the boolean, a slice with the policy
+  row, and an error.
+
+With enforcement enabled and a matcher that evaluates policy rows, the default effector returns an empty array or slice when no row decides the result, for example because none matched.
+
+Rolebook's `check()` returns a decision with a code, and [`explain()`](/docs/authorization-decisions#explain) adds the
+rules it evaluated.
+
+| Request | Node 5.51.1 | Go v3.12.0 | Rolebook |
+| --- | --- | --- | --- |
+| A required value is missing, such as the action | Throws or rejects | Returns `false` and an error | `INVALID_REQUEST` |
+| The user has a role that no policy defines | The link grants nothing. Other roles still count | The link grants nothing. Other roles still count | `UNKNOWN_ROLE`, even if another assignment would allow it |
+| The tenant is missing: an empty domain in Casbin, no parent in Rolebook | `false` | `false` | `RESOURCE_MISMATCH` |
+
+Rolebook's `check()` does not throw on malformed input, so a denial never depends on a `catch` block. Use Rolebook's
+[`enforce()`](/docs/authorization-decisions#enforce) when you want a denial to throw an exception.
+
+Casbin's documentation also describes Go features that are not in v3.12.0, such as
+[`EnforceWithEvidence()`](https://casbin.apache.org/docs/management-api/#enforcewithevidence). This page leaves them out.
+
+## How this was checked
+
+- **Node 5.51.1 and Rolebook.** A [parity harness](https://github.com/rolebook-authz/rolebook/tree/main/verification/comparison/casbin)
+  in the Rolebook repository runs both libraries on the same requests. Its
+  [ledger of documented differences](https://github.com/rolebook-authz/rolebook/blob/main/verification/comparison/casbin/fixtures/ledger.json)
+  holds the requests behind the tables above, with the expected outcome of each.
+- **Go v3.12.0.** The same models and policies were run once against that release. The harness does not
+  include Go.
+
+Both use small in-memory policies. They do not cover databases or several server
+instances. Your own model may behave differently, so replay your real requests before you decide.
+
+## Next steps
+
+<Cards>
+  <Card title="Migrating from Casbin" href="/docs/migrating-from-casbin">
+    Translate a model with domains, compare both engines on the same cases, and cut over.
+  </Card>
+  <Card title="Quick start" href="/docs/getting-started">
+    Check one resource with Rolebook in one file.
+  </Card>
+  <Card title="Choose how decisions run" href="/docs/choosing">
+    The embedded engine, Sharing, the decision service and offline snapshots.
+  </Card>
+</Cards>

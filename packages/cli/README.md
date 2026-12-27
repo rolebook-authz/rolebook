@@ -21,6 +21,7 @@ npx --no rolebook --help
 | `rolebook policy diff` | Compares two policy files, for example staging and production. |
 | `rolebook test` | Runs a JSON suite of authorization cases against a policy, and prints or checks the role × permission matrix. |
 | `rolebook what-if` | Reports what a policy change would do: the sample checks it decides differently (a check either policy refuses as malformed is an error), a saved server impact preview (`--impact`), a guardrail replay over recorded decisions (with `@rolebook/guardrails`), and a shadow comparison with a legacy system (with `@rolebook/migrate`). Exits 1 when it finds impact. |
+| `rolebook migrate casbin` | Checks a Casbin model and policy CSV against the domain role shape the migration guide covers, and lists what needs review (with `@rolebook/migrate` 1.1.0 or later). It runs nothing in the files. `--emit-plan --json --import-id <id> --resource-type <type>` plans the import of files that fit, to standard output or a new file at `--out`. Neither the report nor a plan authorizes a cutover. |
 | `rolebook mcp` | Runs the MCP server on stdin and stdout. |
 
 ## Set up a project: `init`

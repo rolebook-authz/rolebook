@@ -14,19 +14,20 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/sharing-better-auth` | Identity adapter | sharing and core, plus `better-auth` | the provider's server SDK |
 | `@rolebook/sharing-clerk`, `@rolebook/sharing-workos` | Identity adapters (`.`) and local identity projection kits (`./postgres`, `./sqlite`) | sharing and core, plus that provider's SDK. `@rolebook/sharing-postgres` and `@rolebook/sharing-sqlite` are optional peers, each for its kit | the provider's server SDK |
 | `@rolebook/http` | Wire types, the tenant-admin operation table, `./webhooks` signing and verification, and `./openapi.json` | sharing types | browser or server |
-| `@rolebook/server` | Request enforcement, the tenant-admin handler, `./webhooks` delivery, and `./hono` and `./next` adapters. `./core` is the handler's response core for hosts that own admission (session, routing, CORS, CSRF) themselves | http, sharing, and optional `hono` for `./hono` | server |
+| `@rolebook/server` | Request enforcement, the tenant-admin handler, `./webhooks` delivery, and `./hono`, `./next`, and `./tanstack-start` adapters. `./core` is the handler's response core for hosts that own admission (session, routing, CORS, CSRF) themselves | http, sharing, and optional `hono` for `./hono` | server |
 | `@rolebook/client` | Typed fetch client | http. `@rolebook/sharing` is a required peer because the declarations import it | browser |
-| `@rolebook/cli` | The `rolebook` bin: setup, checks (`doctor`, with `--db` storage inspection), access reads and previewed changes over the Sharing HTTP API, `test` and `test matrix`, `what-if`, `schema`, `migrate plan`, `sharing add`, and a stdio MCP server. `.` exports `runCli`, `EXIT` and `VERSION` | `@rolebook/client`, `@rolebook/http` and `pg`. `@rolebook/core` and `@rolebook/sharing` are peers; `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite`, `@rolebook/guardrails` and `@rolebook/migrate` are optional peers, each for the commands that use it | Node 24 or later, or Bun. Contacts only the configured server, and the database only for `doctor --db` |
+| `@rolebook/cli` | The `rolebook` bin: setup, checks (`doctor`, with `--db` storage inspection), access reads and previewed changes over the Sharing HTTP API, `test` and `test matrix`, `what-if`, `schema`, `migrate plan`, `migrate casbin`, `sharing add`, and a stdio MCP server. `.` exports `runCli`, `EXIT` and `VERSION` | `@rolebook/client`, `@rolebook/http` and `pg`. `@rolebook/core` and `@rolebook/sharing` are peers; `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite`, `@rolebook/guardrails` and `@rolebook/migrate` are optional peers, each for the commands that use it | Node 24 or later, or Bun. Contacts only the configured server, and the database only for `doctor --db` |
 | `@rolebook/react` | Headless sharing state (`./core`), React components over `@rolebook/client` (`.`), and administration components over injected transports (`./admin`) | nothing at runtime. `react`, `@rolebook/client` and `@rolebook/sharing` are peers; the declarations import the last two | browser; `./core` also server and worker |
 | `@rolebook/better-auth` | Better Auth plugin: session-bound Sharing operations and scope endpoint (`.`), a Sharing-free Core binding (`./core`), dialect-bound kit factories with each backend's adapter type (`./postgres`, `./sqlite`), client plugin and scope controller (`./client`), React bindings (`./react`) | `@rolebook/server` (`./core`), `@rolebook/http` and `@rolebook/sharing-better-auth`. `better-auth` and `@rolebook/core` are peers; `@rolebook/sharing`, the SQL adapters, teams, `@rolebook/client`, `@rolebook/react`, `nanostores` and `react` are optional peers. `./core` loads no `@rolebook/*` module at runtime | `.`, `./core`, `./postgres` and `./sqlite` server; `./client` and `./react` browser |
 | `@rolebook/sharing-testkit` | Contract fixtures | sharing and `@rolebook/core` | tests |
 | `@rolebook/query-postgres` | Checked and database-mode tenant lists and point decisions on application tables, with operation-owned authority and sealed keyset pagination | `@rolebook/core` ^1.1.0 and `pg` peers, `@types/pg` for declarations, query-testkit in tests | Node 24 or Bun, PostgreSQL 13–18 |
 | `@rolebook/query-testkit` | Differential comparison of an application's authorized list with independent point decisions (`compareAuthorizedList`), and nine broken example lists shipped as TypeScript under `fixtures/broken` (no export) | `@rolebook/core` | tests; Node or Bun |
 | `@rolebook/guardrails` | Guardrails that block, hold for approval, or notify on an allowed check, with monitor mode, simulation and the `ApprovalStore` contract | `@rolebook/core` | Node or Bun |
+| `@rolebook/ai` | Tool-call guards for the Vercel AI SDK and MCP (`.`) and for TanStack AI (`./tanstack`), which must not import `ai` | `@rolebook/core`, plus types from guardrails and sharing. `ai` and `@tanstack/ai` are optional peers | Node or Bun |
 | `@rolebook/console-connector` | Outbound Rolebook Console connector that applies signed commands through the application's own Sharing instance, with opt-in inspection and preview commands | `@rolebook/console-protocol` and `zod`. `@rolebook/core` and `@rolebook/sharing` are peers | server |
 | `@rolebook/console-protocol` | Connector wire protocol: frames, commands, canonical signing (`.`) and a conformance suite (`./testing`) | `zod`. `@rolebook/core` and `@rolebook/http` are peers | server and tests |
 | `@rolebook/teams` | Team principals. Flat `withTeams` stays the default. `./sqlite` is the optional nested-lineage directory and does not load from the package root | sharing, `@rolebook/core`, `@rolebook/sharing-postgres` for `./sql` and `./better-auth`, and optional `@rolebook/sharing-sqlite` for `./sqlite` | server |
-| `@rolebook/migrate` | Role-table import planning, plan diffs, shadow comparison. Pure, no I/O | `@rolebook/core` | Node or Bun. The built package imports `node:crypto` |
+| `@rolebook/migrate` | Role-table import planning, plan diffs and shadow comparison (`.`), and a check and import planner for Casbin model and policy text (`./casbin`). Pure, no I/O. `verification/comparison/casbin-projection/verify.mjs` compares its plans with the pinned Casbin | `@rolebook/core` | Node or Bun. The built package imports `node:crypto` |
 | `@rolebook/scalars-p1` | `rolebook/scalars-p1/v1` byte parser and shared exact-byte fixtures (ROLEBOOK-88) | nothing | modern JavaScript with `Object.hasOwn`, `BigInt`, and 64-bit `DataView` operations; tested on the pinned Node/Bun matrix |
 | `@rolebook/decision-service` | Authenticated authority-loader single/batch checks (`.`), the HTTP/TLS sidecar and container entry point (`./server`), JWKS and mTLS credential verifiers (`./jwks`, `./mtls`), and Sharing authority providers (`./sharing-postgres`, `./sharing-sqlite`) | scalars-p1 and core | Node or Bun with Fetch; deployment adapters require qualification |
 | `@rolebook/offline` | Signed exact-check snapshot issuer/verifier | scalars-p1 and core | Node or Bun; enforcement requires a separately qualified host |
@@ -121,6 +122,12 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   `bunfig.toml` keeps `hono-v4` out of Bun's fallback directory, `node_modules/.bun/node_modules`.
   Without it Bun links either major there as `hono`, the installed copy of Core can pick up Hono 4's
   types, and the `packages/better-auth` type check fails intermittently.
+- `packages/better-auth` develops and tests against `drizzle-orm` 0.45. Its `test:drizzle1`, which its
+  `verify` runs, repeats the Drizzle PostgreSQL suite and the Core adapter suite on Drizzle 1.0,
+  installed under the alias `drizzle-orm-v1`, and adds the refusals only 1.0 needs. The preload,
+  `packages/better-auth/drizzle1-cell/preload.ts`, works like the Hono one, and `hoistPattern` keeps
+  this alias out of Bun's fallback directory too. `tests/orm/drizzle-release.ts` holds what the two
+  releases spell differently. `verify:packages` checks that npm installs both releases and refuses `1.0.0-rc.5`.
 - `bun run test:coverage` refuses any Bun other than 1.4.3, because another Bun counts lines
   differently.
 - PostgreSQL contract tests skip unless `ROLEBOOK_POSTGRES_TEST_URL` is set. CI sets it, and sets
@@ -204,12 +211,12 @@ building, the Rust job cleans cached first-party crate artifacts with `cargo cle
 source and fixture edits always recompile without relying on timestamps, and trims
 `$CARGO_TARGET_DIR/{doc,package}` before saving the cache.
 
-The selection, the task graph, the CI Gate and the [release hold](#release-hold) have their own
-tests, which CI runs before it selects anything:
+The selection, the task graph, the CI Gate, the [release hold](#release-hold) and the Cedar evidence
+check have their own tests, which CI runs before it selects anything:
 
 ```bash
 node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs \
-  .github/ci/queue-hold.test.mjs
+  .github/ci/queue-hold.test.mjs .github/ci/cedar-evidence.test.mjs
 ```
 
 The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits for has exactly the result
@@ -224,6 +231,7 @@ The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits fo
 | `verify-workspaces-postgres`, `verify-workspaces` | `g6` and `g15` |
 | `authoring-operators` | `core` |
 | `decision-service-container`, `experiment-184`, `experiment-206`, `experiment-230`, `sdk-python`, `sdk-go`, `sdk-rust` | its own flag |
+| `cedar-evidence` | `cedar_evidence`, on a pull request or a merge group |
 | `runtimes` | `g15`, unless `experiments` is the only selected component |
 
 Otherwise the job must be skipped, so a selected job that did not run fails the gate, and so does an
@@ -261,15 +269,41 @@ and include the first failed task. Root verification delegated to another step i
 - `bun run verify:workspaces` is `workspaces verify --preset workspaces`: every workspace except
   the root.
 - `bun run build:packages` is `workspaces build --preset publishable`.
+- `workspaces build` starts a package as soon as the packages it depends on are built, up to four at a
+  time. Each package's output is printed in one piece when its build ends. After a failure no further
+  build starts, and the failed build's output is printed last. A package that needs another one at
+  build time must therefore declare it. `devBuild` in `.github/ci/workspace-tasks.json` lists the
+  packages whose development dependencies count too.
 - `bun run verify:skills` is `workspaces verify --package @rolebook/skills-bundle`.
 
 The root task inside the runner is `verify:core`, never `verify`, so the runner cannot call itself.
+
+With `--shard <index>/<total>` the runner takes one share of the selection, as the
+`verify-workspaces-postgres` and `verify-workspaces` jobs do. `.github/ci/test-parts.json` balances
+the shards: `seconds` is the measured CI time of a package's verify task. A package that is not listed
+counts one second for each test file. Each `apart` entry groups test files into one shard item
+with its own measured time. With `--build-only`, the runner balances only the selected packages
+and skips all tests.
+
+A package's coverage run leaves its `apart` files out. Every source file still has to meet the
+package's threshold in one run by itself: in the test part that lists it in `owns`, or else in the
+coverage run. When a part needs tests from the package coverage run to cover its sources, list
+them in `coverageTests`. Those files still run in the package coverage run, so they cannot appear in
+any part's `files`, and the part must own at least one source file. If a sharded run reports a line or
+function that a full `bun run verify` covers, move the test file that covers it into the run that owns
+the source file, or change the owner. Bun reports only the source
+files a run loads, so each package with an `apart` list has a `tests/sources-loaded.test.ts` that loads
+all of them. Without `--shard`, every file runs in one coverage run, as in `bun run verify`.
+`workspace-graph.test.mjs` fails when a listed file is missing or when a workspace or test part is in
+no shard or in two. Correct the seconds when one shard becomes much slower than the others:
+**Workspace timings** shows the current ones.
 
 ### Package and runtime checks
 
 - `bun run verify:packages -- --all`, `--package <name>`, or `--selection-file <path>`, with
   optional `--keep` and `--result <file>`, packs the packages and type-checks consumers of every
-  export in `.github/ci/package-consumers.json`.
+  export in `.github/ci/package-consumers.json`. It builds and packs one package at a time,
+  then checks the tarballs and up to four consumers at once, each in its own temporary directory.
 - `bun run verify:runtimes -- --node-bin <absolute-node> --channel floor|current`, optionally with
   `--selection-file`, installs the packed tarballs and runs the runtime fixtures. See
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).

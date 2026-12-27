@@ -94,6 +94,12 @@ rejects. `replaceRegistry(next)` validates and compiles the whole next registry 
 it in one step; a failure throws and keeps the current one. `close()` refuses new calls, aborts active
 work and resolves once every started verifier and provider call has settled.
 
+`replaceRegistry` is synchronous, so no request makes progress while it runs. A policy whose bytes are
+identical to one in the current registry, or to another scope's in the same call, is not compiled
+again; its bytes are still copied, size-checked and hashed. Adding a grant or a scope therefore costs
+little. New policy bytes are compiled in full: changing every scope's policy in one call blocks for
+as long as creating the service with them did.
+
 ## Routes and requests
 
 | Route | Body |

@@ -15,8 +15,8 @@ over `pg`, Postgres.js, Kysely, Drizzle, or your own database boundary.
   the idempotency record and audit event before committing. Serialization failures and deadlocks retry.
 - [Membership transactions](/docs/sharing-postgres/membership-transactions) commit your own SQL with a grant, role change or revocation using `pg` or the [optional postgres.js executor](/docs/sharing-postgres/membership-transactions#using-postgresjs).
 - Migrations are generated per resource, idempotent, and validate the existing schema before changing it.
-- PostgreSQL 13 or later is required (`gen_random_uuid()`). See
-  [PostgreSQL versions](#postgresql-versions) for what newer releases add.
+- PostgreSQL 13 or later is required (`gen_random_uuid()`). Governance and the guardrails approval
+  store need 16 or later. See [PostgreSQL versions](#postgresql-versions) for what newer releases add.
 - [Named authorized queries](/docs/sharing/authorized-queries) serve registered, filtered and sorted
   queries over a resource table on the checked `createPgExecutor(pool)` executor.
 - [Authorized keys](/docs/sharing-postgres/authorized-keys) let you join and page your own content
@@ -184,7 +184,11 @@ protected-write journals, backups or other stores.
 
 ## PostgreSQL versions
 
-- **Baseline: PostgreSQL 13 or later.** The schema and every mutation need no newer release.
+- **Baseline: PostgreSQL 13 or later.** The sharing schema, its mutations and
+  [delegated authority](/docs/sharing/delegated-authority) need no newer release.
+- **Governance and the approval store need PostgreSQL 16 or later.** The tables of a descriptor's
+  `governance` option and of [`createPostgresApprovalStore`](/docs/sharing-postgres/api#createpostgresapprovalstore)
+  use the `IS JSON` check. On PostgreSQL 13 to 15 their migrations fail with a syntax error.
 - **Verified in CI on PostgreSQL 18.** The repository's PostgreSQL contract tests run against a
   PostgreSQL 18 server.
 - **Definitive negative lookups need PostgreSQL 17 or 18.** Proving that a change did *not* commit

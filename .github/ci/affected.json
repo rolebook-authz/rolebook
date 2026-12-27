@@ -79,6 +79,9 @@
 		"packages/guardrails": {
 			"manifest": "packages/guardrails/package.json"
 		},
+		"packages/ai": {
+			"manifest": "packages/ai/package.json"
+		},
 		"packages/query-testkit": {
 			"manifest": "packages/query-testkit/package.json"
 		},
@@ -91,7 +94,10 @@
 		"packages/query-postgres": {
 			"manifest": "packages/query-postgres/package.json"
 		},
-		"experiments": {}
+		"experiments": {},
+		"verification/comparison/cedar": {
+			"ownChangesOnly": true
+		}
 	},
 	"rootPaths": [
 		".oxfmtrc.json",
@@ -156,6 +162,7 @@
 		"packages/decision-service": ["scripts/docs"],
 		"packages/offline": ["scripts/docs"],
 		"packages/guardrails": ["scripts/docs"],
+		"packages/ai": ["scripts/docs"],
 		"packages/query-testkit": ["scripts/docs"],
 		"packages/query-postgres": ["scripts/docs"]
 	},
@@ -183,6 +190,7 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
@@ -213,6 +221,7 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
@@ -243,6 +252,7 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
@@ -273,6 +283,7 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
@@ -303,6 +314,7 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
@@ -333,6 +345,7 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
@@ -363,6 +376,7 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
@@ -393,6 +407,7 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
@@ -473,6 +488,7 @@
 				"packages/decision-service",
 				"packages/offline",
 				"packages/guardrails",
+				"packages/ai",
 				"packages/query-testkit",
 				"packages/query-postgres",
 				"packages/react",
@@ -552,6 +568,7 @@
 				"packages/decision-service",
 				"packages/offline",
 				"packages/guardrails",
+				"packages/ai",
 				"packages/query-testkit",
 				"packages/query-postgres",
 				"packages/react",
@@ -584,7 +601,8 @@
 				"packages/console-connector",
 				"packages/query-testkit",
 				"packages/query-postgres",
-				"packages/decision-service"
+				"packages/decision-service",
+				"packages/ai"
 			]
 		},
 		"g20": {
@@ -611,6 +629,9 @@
 		},
 		"experiment_230": {
 			"components": ["packages/query-postgres", "experiments"]
+		},
+		"cedar_evidence": {
+			"components": ["verification/comparison/cedar"]
 		}
 	},
 	"workspaces": [
@@ -635,6 +656,7 @@
 		"packages/decision-service",
 		"packages/offline",
 		"packages/guardrails",
+		"packages/ai",
 		"packages/query-testkit",
 		"packages/query-postgres",
 		"packages/react",

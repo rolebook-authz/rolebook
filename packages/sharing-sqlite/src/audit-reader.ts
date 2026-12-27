@@ -3,6 +3,7 @@
  * type's audit table across resources and incarnations, for a first-party caller that authorizes
  * the read itself. Sharing checks the request before the scan and every row after it.
  */
+import { types } from "node:util";
 import * as sharingRuntime from "@rolebook/sharing/internal/transaction-runtime";
 import type { AuditRowScan, StoredAuditRow } from "@rolebook/sharing/internal/transaction-runtime";
 import type { SqlRow, SqlValue } from "./sql.js";
@@ -59,8 +60,8 @@ function namedEncoding(result: { readonly rows: readonly SqlRow[] }): unknown {
 }
 
 /**
- * The refusal of a database that does not say it is UTF-8, marked as an unsupported store when it
- * says that it is UTF-16. An older `@rolebook/sharing` peer has no mark.
+ * The refusal of a database that does not say it is UTF-8, or whose answer cannot be read, marked as
+ * an unsupported store when it says that it is UTF-16. An older `@rolebook/sharing` peer has no mark.
  */
 function refusal(encoding: unknown): Error {
 	const error = new Error("The Sharing audit reader requires a UTF-8 SQLite database");
@@ -68,6 +69,41 @@ function refusal(encoding: unknown): Error {
 	return OTHER_ENCODINGS.includes(encoding) && unsupportedAuditStore
 		? unsupportedAuditStore(error)
 		: error;
+}
+
+/**
+ * Wait for what an executor answers, as `await` does. `await` also reads the `then` of the answer and
+ * of what it is fulfilled with. When reading `then` throws, as on a proxy, the answer is `undefined`
+ * here. What a callable `then` rejects with, or throws when it is called, is the driver's own and
+ * passes unchanged. Only the first settlement counts; a later one is not looked at.
+ */
+async function settled<T>(answer: T | PromiseLike<T>): Promise<{ readonly value: T } | undefined> {
+	let then: unknown;
+	try {
+		then = (answer as Partial<PromiseLike<T>> | null | undefined)?.then;
+	} catch {
+		return undefined;
+	}
+	if (typeof then !== "function") return { value: answer as T };
+	const method = then;
+	return new Promise((resolve, reject) => {
+		let done = false;
+		const onFulfilled = (value: T) => {
+			if (done) return;
+			done = true;
+			resolve(settled(value));
+		};
+		const onRejected = (reason: unknown) => {
+			if (done) return;
+			done = true;
+			reject(reason);
+		};
+		try {
+			Reflect.apply(method, answer, [onFulfilled, onRejected]);
+		} catch (error) {
+			onRejected(error);
+		}
+	});
 }
 
 /** The first stored millisecond at or after an instant given with six fractional digits. */
@@ -101,6 +137,27 @@ function storedRow(row: SqlRow): StoredAuditRow {
 		// Epoch milliseconds inside the requested range, which lies in the years 0001 to 9999.
 		occurredAt: new Date(Number(row.occurredAt)).toISOString().replace("Z", "000Z"),
 	};
+}
+
+/**
+ * The decoded audit rows of a result, or `undefined` when it has no array of rows or a value cannot be
+ * read. The result, its rows and every column are read once each, the rows by index.
+ */
+function auditRows(result: {
+	readonly rows: readonly SqlRow[];
+}): readonly StoredAuditRow[] | undefined {
+	try {
+		const { rows } = result;
+		if (!Array.isArray(rows)) return undefined;
+		const { length } = rows;
+		// An array proxy may report anything here, and the comparison below would turn it into a number.
+		if (!Number.isInteger(length) || length < 0 || length > 0xffff_ffff) return undefined;
+		const stored: StoredAuditRow[] = [];
+		for (let index = 0; index < length; index += 1) stored.push(storedRow(rows[index] as SqlRow));
+		return stored;
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -139,13 +196,31 @@ ORDER BY ${KEY.map((part) => `${part} ${ascending ? "ASC" : "DESC"}`).join(", ")
 LIMIT ?`;
 	// One attempt, without the busy retry of the adapter's other reads: a retry has to inspect the
 	// rejection first, and the port promises the caller the driver's own, whatever it is.
-	return context.sql.transaction({ behavior: "deferred" }, async (transaction) => {
-		const answer = await transaction.query<SqlRow>("SELECT encoding FROM pragma_encoding");
-		const encoding = namedEncoding(answer);
+	const reading = context.sql.transaction({ behavior: "deferred" }, async (transaction) => {
+		const answer = await settled(transaction.query<SqlRow>("SELECT encoding FROM pragma_encoding"));
+		const encoding = answer && namedEncoding(answer.value);
 		// BINARY compares the stored bytes, which only in UTF-8 are in the order the port promises.
 		if (encoding !== "UTF-8") throw refusal(encoding);
-		return (await transaction.query<SqlRow>(statement, parameters)).rows.map(storedRow);
+		const page = await settled(transaction.query<SqlRow>(statement, parameters));
+		const rows = page && auditRows(page.value);
+		if (!rows) throw refusal(undefined);
+		return rows;
 	});
+	const outcome = await settled(reading);
+	if (!outcome) throw refusal(undefined);
+	const rows = outcome.value;
+	// Returning from an async function reads `then` again, outside `settled`. An executor's own object,
+	// proxy or array with a `then` could throw or settle anew there, so only a plain array is returned.
+	// Sharing checks its rows. None of these checks runs the executor's code; a revoked proxy would make
+	// `Array.isArray` throw, so proxies are refused first.
+	if (
+		types.isProxy(rows) ||
+		!Array.isArray(rows) ||
+		Object.getPrototypeOf(rows) !== Array.prototype ||
+		Object.hasOwn(rows, "then")
+	)
+		throw refusal(undefined);
+	return rows;
 }
 
 /**

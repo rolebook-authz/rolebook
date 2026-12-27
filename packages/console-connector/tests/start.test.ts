@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { generateSigningKeyPair } from "@rolebook/console-protocol";
 import { FakeCloud } from "@rolebook/console-protocol/testing";
+import type { ConsoleConnectorOptions } from "../src/index.js";
 import {
 	createMemoryConnectorStateStore,
 	type StartConsoleConnectorOptions,
@@ -127,6 +128,86 @@ test("starts the connector when all four settings are present", async () => {
 		await connector?.stop();
 	}
 });
+
+test.each(["own", "not enumerable", "inherited"])(
+	"reads each option once, as createConsoleConnector does, when it is %s",
+	async (place) => {
+		const key = await generateSigningKeyPair();
+		cloud = new FakeCloud().start({
+			port: 0,
+			environmentId: "env_server",
+			serviceKey: "rbsk_server_key",
+			signingKey: key,
+		});
+		const env = {
+			ROLEBOOK_CONSOLE_URL: cloud.url,
+			ROLEBOOK_ENVIRONMENT_ID: "env_server",
+			ROLEBOOK_SERVICE_KEY: "rbsk_server_key",
+			ROLEBOOK_SIGNING_KEYS: `${key.kid}:${key.publicKey}`,
+		};
+		// Every option by name; the type refuses a list that misses one.
+		const passed: Record<
+			Exclude<
+				keyof ConsoleConnectorOptions,
+				"url" | "environmentId" | "serviceKey" | "signingKeys" | "state"
+			>,
+			unknown
+		> = {
+			...base(env),
+			directory: undefined,
+			inspection: false,
+			audit: undefined,
+			auditRead: undefined,
+			enableDecisionEvents: false,
+			guardrails: undefined,
+			authorizeAdministration: () => true,
+			exportInvitationTokens: false,
+			accessRead: false,
+			policyPreview: false,
+			previewSample: () => [],
+			delegatedGrants: undefined,
+			connector: { name: "app", version: "2" },
+			instanceId: "instance_by_name",
+			clock: () => new Date(),
+			random: () => 0.01,
+			WebSocket,
+			idleTimeoutMs: 5_000,
+			commandTimeoutMs: 200,
+			maxPendingBytes: 2_048,
+		};
+		const reads: Record<string, number> = {};
+		const holder: object = Object.defineProperties(
+			{},
+			Object.fromEntries(
+				Object.entries(passed).map(([name, value]) => [
+					name,
+					{
+						enumerable: place === "own",
+						get: () => {
+							reads[name] = (reads[name] ?? 0) + 1;
+							return value;
+						},
+					},
+				]),
+			),
+		);
+		const options = (
+			place === "inherited" ? Object.create(holder) : holder
+		) as StartConsoleConnectorOptions;
+		const connector = startConsoleConnector(options);
+		try {
+			expect(reads).toEqual(Object.fromEntries(Object.keys(passed).map((name) => [name, 1])));
+			expect(built).toEqual(["env_server"]);
+			const hello = await cloud.nextFrame("hello", 3000);
+			expect(hello).toMatchObject({
+				connector: { name: "app", version: "2" },
+				instanceId: "instance_by_name",
+			});
+		} finally {
+			await connector?.stop();
+		}
+	},
+);
 
 test("an unreachable console does not fail startup", async () => {
 	const key = await generateSigningKeyPair();

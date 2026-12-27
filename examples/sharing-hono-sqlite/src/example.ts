@@ -1,15 +1,17 @@
 /**
  * Wires the example together over one database file. Close order matters: Rolebook's connections
- * first, then Better Auth's connection.
+ * first (the agent stack's, then the kit's), then Better Auth's connection. The same order unwinds
+ * a failed start, and a failure to close one never skips the others.
  */
 import { callerOf } from "./agent-runs/caller.js";
 import { type AgentStack, createAgentStack } from "./agent-runs/stack.js";
 import { createApp } from "./app.js";
 import { createAuth } from "./auth.js";
+import { attemptAll, closeAll, combineFailures } from "./cleanup.js";
 import type { ExampleKeys } from "./config.js";
 import { openAuthDatabase } from "./database.js";
 import { createDirectory } from "./directory.js";
-import { createSharingKit } from "./sharing.js";
+import { createSharingKit, type SharingKit } from "./sharing.js";
 
 export async function openExample(options: {
 	/** Absolute canonical path of the SQLite file; created when absent. */
@@ -19,55 +21,52 @@ export async function openExample(options: {
 	readonly keys: ExampleKeys;
 }) {
 	const database = openAuthDatabase(options.databaseFile);
-	let kit: Awaited<ReturnType<typeof createSharingKit>>;
+	const closeDatabase = () => database.close(false);
+	let kit: SharingKit;
 	try {
 		kit = await createSharingKit(database, options.keys);
 	} catch (error) {
-		database.close();
-		throw error;
+		throw combineFailures(error, ...(await attemptAll([closeDatabase])));
 	}
-	const auth = createAuth({ database, kit, keys: options.keys, origin: options.origin });
-	const directory = createDirectory(auth, database);
-	// Built on first use: it loads the active policy, whose table the migration creates.
 	let agents: Promise<AgentStack> | undefined;
-	const agentStack = () => {
-		agents ??= createAgentStack({
+	const closeSteps = [async () => (await agents)?.close(), () => kit.close(), closeDatabase];
+	try {
+		const auth = createAuth({ database, kit, keys: options.keys, origin: options.origin });
+		const directory = createDirectory(auth, database);
+		// Built on first use: it loads the active policy, whose table the migration creates.
+		const agentStack = () => {
+			agents ??= createAgentStack({
+				databaseFile: options.databaseFile,
+				origin: options.origin,
+				keys: options.keys,
+				getContext: (request) => callerOf(request, directory, database),
+			}).catch((error: unknown) => {
+				agents = undefined;
+				throw error;
+			});
+			return agents;
+		};
+		const app = createApp({ auth, kit, database, directory, agentStack, origin: options.origin });
+		let closePromise: Promise<void> | undefined;
+		return {
+			app,
+			auth,
+			kit,
+			database,
 			databaseFile: options.databaseFile,
+			directory,
+			agentStack,
 			origin: options.origin,
 			keys: options.keys,
-			getContext: (request) => callerOf(request, directory, database),
-		}).catch((error: unknown) => {
-			agents = undefined;
-			throw error;
-		});
-		return agents;
-	};
-	const app = createApp({ auth, kit, database, directory, agentStack, origin: options.origin });
-	let closed = false;
-	return {
-		app,
-		auth,
-		kit,
-		database,
-		databaseFile: options.databaseFile,
-		directory,
-		agentStack,
-		origin: options.origin,
-		keys: options.keys,
-		async close() {
-			if (closed) return;
-			closed = true;
-			try {
-				await (await agents)?.close();
-			} finally {
-				try {
-					await kit.close();
-				} finally {
-					database.close(false);
-				}
-			}
-		},
-	};
+			/** Closes once. Every caller gets the same completion or the same failure. */
+			close(): Promise<void> {
+				closePromise ??= closeAll(closeSteps);
+				return closePromise;
+			},
+		};
+	} catch (error) {
+		throw combineFailures(error, ...(await attemptAll(closeSteps)));
+	}
 }
 
 export type Example = Awaited<ReturnType<typeof openExample>>;

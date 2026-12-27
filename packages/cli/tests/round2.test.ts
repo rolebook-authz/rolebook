@@ -1,15 +1,37 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { link } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { trustedResource } from "@rolebook/core";
+import { applyChange, type ChangePreview } from "../src/changes.js";
 import { createExclusive } from "../src/commands/init.js";
 import { resolveServerConfig } from "../src/config.js";
 import { createMcpHandler } from "../src/mcp/server.js";
 import { loadPolicy } from "../src/policy-file.js";
+import type { Client } from "../src/remote.js";
+import { START, TENANT } from "./fixture.js";
 import { BASE_URL, confirmed, env, isCommandUrl, OWNER_TOKEN, run, testServer } from "./harness.js";
 import { POLICY, project } from "./temp.js";
 
 const DATA = JSON.stringify(POLICY);
+const caseInsensitive = (() => {
+	const probe = mkdtempSync(join(tmpdir(), "rolebook-cli-case-"));
+	try {
+		writeFileSync(join(probe, "Probe"), "");
+		return existsSync(join(probe, "probe"));
+	} finally {
+		rmSync(probe, { recursive: true, force: true });
+	}
+})();
 
 describe("policy modules", () => {
 	test("a .env file beside the module is not loaded into it, and the token is not passed", async () => {
@@ -95,10 +117,34 @@ export const policy = ${DATA};`,
 describe("unknown outcomes", () => {
 	const PROJECT_2 = { type: "project", id: "project_2" };
 	const VIEWER = { type: "user", id: "viewer" };
+	const OWNER = { type: "user", id: "owner" };
+	const UNCERTAIN_RETRY =
+		"Access to project:project_2 changed after the preview. This retry changed nothing. The earlier attempt's outcome is still unknown. Check current access with describe_access before previewing again.";
+	const FIRST_SEND_STALE =
+		"Access to project:project_2 changed after the preview. Nothing was changed; preview it again";
+
+	/** Every viewer grant the server ever committed on project_2, across deletions of the item. */
+	const viewerGrants = (server: ReturnType<typeof testServer>) =>
+		server.fixture.adapter
+			.readAudit()
+			.filter(
+				(event) =>
+					event.resourceId === PROJECT_2.id &&
+					event.action === "member.granted" &&
+					event.subject?.id === VIEWER.id,
+			);
+
+	const memberIds = async (server: ReturnType<typeof testServer>) => {
+		const access = await server.fixture.sharing
+			.forTenant(server.fixture.context(OWNER))
+			.describeAccess({ resource: PROJECT_2 });
+		return access.ok ? access.access.members.map((member) => member.subject.id) : access.code;
+	};
 
 	function session(
 		execute: (forward: () => Promise<Response>, attempt: number) => Promise<Response>,
 		describeFails: (count: number) => boolean = () => false,
+		now?: () => number,
 	) {
 		const server = testServer();
 		let attempts = 0;
@@ -123,6 +169,7 @@ describe("unknown outcomes", () => {
 			config: resolveServerConfig({ ROLEBOOK_URL: BASE_URL, ROLEBOOK_TOKEN: OWNER_TOKEN }),
 			cwd: process.cwd(),
 			fetch,
+			...(now === undefined ? {} : { now }),
 		});
 		const tool = async (name: string, args: unknown) =>
 			(
@@ -154,7 +201,7 @@ describe("unknown outcomes", () => {
 		["a malformed 200", malformed200],
 	] as const) {
 		test(`${label} after the change was applied is an unknown outcome, and the retry finds it applied`, async () => {
-			const { tool, restate, keys, revisions } = session(async (forward, attempt) => {
+			const { tool, restate, server, keys, revisions } = session(async (forward, attempt) => {
 				const response = await forward();
 				return attempt === 1 ? answer() : response;
 			});
@@ -174,6 +221,10 @@ describe("unknown outcomes", () => {
 				preview.structuredContent.preview.sharingRevision,
 				preview.structuredContent.preview.sharingRevision,
 			]);
+			expect(viewerGrants(server)).toHaveLength(1);
+			expect((await tool("apply_change", restate(preview))).structuredContent.code).toBe(
+				"NO_PREVIEW",
+			);
 		});
 	}
 
@@ -215,7 +266,7 @@ describe("unknown outcomes", () => {
 		expect(describes()).toBe(1);
 	});
 
-	test("a retry whose item changed meanwhile is refused by the server, and was not applied", async () => {
+	test("a retry whose item changed meanwhile is refused, and the first attempt stays unknown", async () => {
 		const { tool, restate, server, keys } = session(async (forward, attempt) => {
 			// The first attempt never reaches the server; the retry does.
 			if (attempt === 1) throw new TypeError("socket hang up");
@@ -229,29 +280,138 @@ describe("unknown outcomes", () => {
 		expect((await tool("apply_change", restate(preview))).structuredContent.code).toBe(
 			"OUTCOME_UNKNOWN",
 		);
-		await server.fixture.sharing
-			.forTenant(server.fixture.context({ type: "user", id: "owner" }))
-			.execute({
-				kind: "grantRole",
-				resource: PROJECT_2,
-				subject: { type: "user", id: "editor" },
-				role: "editor",
-				idempotencyKey: "elsewhere",
-			});
+		await server.fixture.sharing.forTenant(server.fixture.context(OWNER)).execute({
+			kind: "grantRole",
+			resource: PROJECT_2,
+			subject: { type: "user", id: "editor" },
+			role: "editor",
+			idempotencyKey: "elsewhere",
+		});
 		const retry = await tool("apply_change", restate(preview));
-		expect(retry.structuredContent.code).toBe("STALE_PREVIEW");
-		// The server's replay check makes this definite: had the first attempt committed, the retry
-		// would have answered ALREADY_APPLIED.
-		expect(retry.structuredContent.message).toContain("the earlier attempt was not applied");
-		expect(retry.structuredContent.message).toContain("Nothing was changed");
+		expect(retry).toMatchObject({
+			isError: true,
+			structuredContent: { code: "STALE_PREVIEW", message: UNCERTAIN_RETRY },
+		});
 		expect(keys).toHaveLength(2);
 		expect(keys[0]).toBe(keys[1] as string);
-		const access = await server.fixture.sharing
-			.forTenant(server.fixture.context({ type: "user", id: "owner" }))
-			.describeAccess({ resource: PROJECT_2 });
-		expect(access.ok && access.access.members.map((member) => member.subject.id)).toEqual([
-			"editor",
-		]);
+		expect(viewerGrants(server)).toHaveLength(0);
+		expect(await memberIds(server)).toEqual(["editor"]);
+		expect((await tool("apply_change", restate(preview))).structuredContent.code).toBe(
+			"NO_PREVIEW",
+		);
+		expect(keys).toHaveLength(2);
+	});
+
+	test("a retry after the item was deleted and created again does not deny the grant that committed", async () => {
+		const answers: unknown[] = [];
+		let clock = 0;
+		const { tool, restate, server, keys } = session(
+			async (forward, attempt) => {
+				const response = await forward();
+				answers.push(await response.clone().json());
+				// The first attempt commits, and its reply is lost.
+				if (attempt === 1) throw new TypeError("socket hang up");
+				return response;
+			},
+			undefined,
+			() => clock,
+		);
+		const preview = await tool("grant_role", {
+			resource: PROJECT_2,
+			subject: VIEWER,
+			role: "viewer",
+		});
+		expect((await tool("apply_change", restate(preview))).structuredContent.code).toBe(
+			"OUTCOME_UNKNOWN",
+		);
+		expect(answers).toEqual([expect.objectContaining({ ok: true, code: "APPLIED" })]);
+		expect(await memberIds(server)).toEqual(["viewer"]);
+
+		// The replay record goes with the item, so the server can no longer recognise the retry.
+		const { adapter } = server.fixture;
+		expect(
+			await adapter.resourceDeleted({
+				tenantId: TENANT,
+				resourceId: PROJECT_2.id,
+				actor: OWNER,
+				occurredAt: START,
+				idempotencyKey: "delete-project-2",
+			}),
+		).toBe("applied");
+		adapter.seed({
+			tenantId: TENANT,
+			resourceId: PROJECT_2.id,
+			resource: trustedResource(PROJECT_2, [], { visibility: "private" }),
+			owner: OWNER,
+			createdAt: START,
+		});
+
+		// Still within the ten minutes the preview is kept for.
+		clock = 9 * 60 * 1000;
+		const retry = await tool("apply_change", restate(preview));
+		expect(retry).toMatchObject({
+			isError: true,
+			structuredContent: { code: "STALE_PREVIEW", message: UNCERTAIN_RETRY },
+		});
+		expect(answers[1]).toMatchObject({ ok: false, code: "SHARING_REVISION_CHANGED" });
+		expect(keys).toHaveLength(2);
+		expect(keys[0]).toBe(keys[1] as string);
+		// One grant on the deleted item, none on the new one.
+		expect(viewerGrants(server).map((event) => event.idempotencyKey)).toEqual([keys[0] as string]);
+		expect(await memberIds(server)).toEqual([]);
+		expect((await tool("apply_change", restate(preview))).structuredContent.code).toBe(
+			"NO_PREVIEW",
+		);
+		expect(keys).toHaveLength(2);
+	});
+
+	test("a stale first send says that nothing was changed, and uses up the preview", async () => {
+		const { tool, restate, server, keys } = session((forward) => forward());
+		const preview = await tool("grant_role", {
+			resource: PROJECT_2,
+			subject: VIEWER,
+			role: "viewer",
+		});
+		await server.fixture.sharing.forTenant(server.fixture.context(OWNER)).execute({
+			kind: "grantRole",
+			resource: PROJECT_2,
+			subject: { type: "user", id: "editor" },
+			role: "editor",
+			idempotencyKey: "elsewhere",
+		});
+		expect(await tool("apply_change", restate(preview))).toMatchObject({
+			isError: true,
+			structuredContent: { code: "STALE_PREVIEW", message: FIRST_SEND_STALE },
+		});
+		expect(viewerGrants(server)).toHaveLength(0);
+		expect((await tool("apply_change", restate(preview))).structuredContent.code).toBe(
+			"NO_PREVIEW",
+		);
+		expect(keys).toHaveLength(1);
+	});
+
+	test("a stale send exits 1, on the first send and on a retry", async () => {
+		const stale = {
+			execute: async () => ({ ok: false, code: "SHARING_REVISION_CHANGED" }),
+		} as unknown as Client;
+		const preview: ChangePreview = {
+			change: { kind: "grantRole", resource: PROJECT_2, subject: VIEWER, role: "viewer" },
+			sharingRevision: "1",
+			before: null,
+			after: { role: "viewer" },
+			summary: "",
+			warnings: [],
+		};
+		for (const [retry, message] of [
+			[false, FIRST_SEND_STALE],
+			[true, UNCERTAIN_RETRY],
+		] as const) {
+			await expect(applyChange(stale, preview, "key", retry)).rejects.toMatchObject({
+				code: "STALE_PREVIEW",
+				exitCode: 1,
+				message,
+			});
+		}
 	});
 
 	test("the CLI reports a 5xx on the change as an unknown outcome", async () => {
@@ -419,10 +579,6 @@ describe("init writes", () => {
 		expect(readFileSync(join(dir, ".policy.ts.fixed.tmp"), "utf8")).toBe("not ours");
 	});
 
-	const caseInsensitive = (() => {
-		const dir = project({ Probe: "" });
-		return existsSync(join(dir, "probe"));
-	})();
 	// Runs only on a case-insensitive file system, such as the macOS default; Linux CI skips it.
 	test.skipIf(!caseInsensitive)(
 		"a Src directory on a case-insensitive file system (macOS) is used, not refused",

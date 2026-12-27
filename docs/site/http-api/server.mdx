@@ -1,6 +1,6 @@
 ---
 title: "@rolebook/server"
-description: A mountable fetch handler for the sharing HTTP API, with Hono and Next.js adapters.
+description: A mountable fetch handler for the sharing HTTP API, with Hono, Next.js and TanStack Start adapters.
 ---
 
 `@rolebook/server` turns a sharing instance into a web-standard handler. See the [HTTP API guide](/docs/http-api)
@@ -58,6 +58,35 @@ declare function getContext(request: Request): Promise<TenantContext | undefined
 export const { POST, OPTIONS } = createSharingRouteHandlers({ basePath: "/api/sharing", sharing, getContext });
 ```
 
+With TanStack Start, create the handlers in a server-only module, such as `src/server/sharing-route.server.ts`
+(from `@rolebook/server` 1.4.0):
+
+```ts
+import { createSharingRouteHandlers } from "@rolebook/server/tanstack-start";
+import type { ResourceSharing, SharingResourceConfigurations, TenantContext } from "@rolebook/sharing";
+
+declare const sharing: ResourceSharing<SharingResourceConfigurations>;
+declare function getContext(request: Request): Promise<TenantContext | undefined>;
+
+export const sharingHandlers = createSharingRouteHandlers({ basePath: "/api/sharing", sharing, getContext });
+```
+
+Then mount them on a splat route, in `src/routes/api/sharing/$.ts`:
+
+```tsx
+import { createFileRoute } from "@tanstack/react-router";
+import { sharingHandlers } from "../../../server/sharing-route.server";
+
+export const Route = createFileRoute("/api/sharing/$")({
+  server: { handlers: sharingHandlers },
+});
+```
+
+Pass `ANY` as it is; do not narrow the route to `{ POST, OPTIONS }`. TanStack Start does not answer `405` for a
+method the route leaves out: the request falls through to server-side rendering, which returns a page, or a `406`
+when the client does not accept HTML. With `ANY`, every method reaches the handler, which answers `405` with
+`Allow` and `Cache-Control: no-store`.
+
 ## Request handling
 
 For each request the handler checks, in order: the path names a known operation (404), a CORS preflight
@@ -67,6 +96,10 @@ object (400). It then runs the operation on `sharing.forTenant(context)`, maps l
 errors to 400, maps a listing that could not read a consistent page to 503, and serializes the result with 200.
 Other unexpected failures are reported to `onInternalError` (default `console.error`; its own failures are
 swallowed) and answered with 500. A `TOO_MANY_ASSIGNMENTS` listing error is reported too.
+
+A body sent without `Content-Length` is counted while it is read. Once it passes the limit, the handler
+cancels the stream and answers 413 without waiting for the cancellation, whose failure is neither reported
+nor sent to the caller.
 
 The 503 is an expected outcome and not a fault. When `listAccessible()` rejects with the sharing module's
 `AccessListingUnavailableError` and one of its eight known reasons, the response body is an error object with
@@ -91,8 +124,9 @@ The constructor throws a `TypeError` for a missing `sharing` or `getContext`, a 
 path starting with `/` and not ending with one, a `maxBodyBytes` outside 1 to 1,048,576, or an invalid origin.
 
 `import { ... } from "@rolebook/server"`, `"@rolebook/server/hono"` (needs `hono`
-`>=4.12.34 <5 || >=5.0.3 <6`; Hono 5 needs `@rolebook/server` and `@rolebook/core` 1.3.0 or later), and
-`"@rolebook/server/next"`. Signatures are checked against the built declarations.
+`>=4.12.34 <5 || >=5.0.3 <6`; Hono 5 needs `@rolebook/server` and `@rolebook/core` 1.3.0 or later),
+`"@rolebook/server/next"`, and `"@rolebook/server/tanstack-start"` (from 1.4.0; it imports nothing from TanStack).
+Signatures are checked against the built declarations.
 
 ## @rolebook/server
 
@@ -260,6 +294,22 @@ function createSharingRouteHandlers<TResources extends SharingResourceConfigurat
 ```
 
 Frozen `{ POST, OPTIONS }` route handlers for a Next.js App Router catch-all route.
+
+## @rolebook/server/tanstack-start
+
+### `createSharingRouteHandlers`
+
+```ts api="@rolebook/server/tanstack-start"
+function createSharingRouteHandlers<TResources extends SharingResourceConfigurations>(
+  options: SharingHandlerOptions<TResources>,
+): {
+  readonly ANY: (context: { readonly request: Request }) => Promise<Response>;
+};
+```
+
+A frozen `{ ANY }` for the `server.handlers` of a TanStack Start splat route. `ANY` serves `context.request`
+exactly as [`createSharingHandler`](#createsharinghandler) does. If `context.request` is not a `Request`, it answers
+`400` `INVALID_REQUEST` without calling `getContext`.
 
 ## @rolebook/server/core
 

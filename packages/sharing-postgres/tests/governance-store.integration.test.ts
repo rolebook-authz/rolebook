@@ -387,6 +387,10 @@ suite("governance SQL store on PostgreSQL", () => {
 			createPostgresGovernanceMigrations({ schema: "Bad-Schema", tablePrefix: PREFIX }),
 		).toThrow("schema");
 		expect(() => postgresGovernanceTableNames("bad prefix")).toThrow("prefix");
+		// The longest prefix whose derived names all fit PostgreSQL's 63 bytes.
+		const longest = Object.values(postgresGovernanceTableNames("a".repeat(30)));
+		expect(Math.max(...longest.map((name) => name.length))).toBe(63);
+		expect(() => postgresGovernanceTableNames("a".repeat(31))).toThrow("at most 30 characters");
 	});
 
 	test("SQL constraints themselves refuse a second receipt, an unknown kind and a codeless refusal", async () => {

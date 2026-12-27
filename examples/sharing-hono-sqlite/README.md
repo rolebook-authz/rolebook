@@ -29,7 +29,7 @@ bun run seed      # two organizations, three users, two documents, two pages and
 bun run start     # serve http://127.0.0.1:8787 (PORT to change it)
 bun run reset -- --yes   # delete data/app.db and its -wal/-shm files
 
-bun run test      # the smoke test and the agent run test
+bun run test      # the smoke test, the agent run test, and start-up and shutdown failures
 ```
 
 Every key comes from `ROLEBOOK_EXAMPLE_SECRET`: Better Auth's secret, the invitation token key, the
@@ -191,6 +191,7 @@ path or a symlink, is refused. `reset` deletes only `app.db`, `app.db-wal`, `app
 | `src/documents.ts` | Atomic document creation |
 | `src/app.ts` | The Hono app and its routes |
 | `src/example.ts`, `src/server.ts` | Wiring, and serving on loopback |
+| `src/cleanup.ts` | Runs every cleanup step and reports all failures together |
 | `src/migrate.ts`, `src/seed.ts`, `src/reset.ts` | Migration, seed data, reset |
 | `src/agent-runs/pages.ts` | The page policy, descriptor and the tables of agent runs |
 | `src/agent-runs/stack.ts` | Sharing, protected writes and agent runs for pages |
@@ -201,6 +202,7 @@ path or a symlink, is refused. `reset` deletes only `app.db`, `app.db-wal`, `app
 | `src/agent.ts` | A cookie-keeping HTTP client for the demo and the tests (not an AI agent) |
 | `scripts/*.ts` | The `bun run` entry points |
 | `tests/smoke.test.ts`, `tests/agent-runs.test.ts` | The smoke test, and the agent run test |
+| `tests/lifecycle.test.ts` | Start-up and shutdown failures |
 
 Browser code that calls the Sharing API types its client from the server's resources with a
 type-only import, so no server code reaches the bundle:

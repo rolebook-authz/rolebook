@@ -155,12 +155,12 @@ function id(value: unknown): asserts value is string {
 		typeof value === "string" && value.length > 0 && value.length <= 128 && !value.includes("\0"),
 	);
 }
+const UNSAFE = ["__proto__", "prototype", "constructor"];
 function ref(subject: ResourceRef) {
 	id(subject.type);
 	id(subject.id);
 	requireValue(
-		/^[A-Za-z][A-Za-z0-9._-]{0,127}$/.test(subject.type) &&
-			!["__proto__", "prototype", "constructor"].includes(subject.type),
+		/^[A-Za-z][A-Za-z0-9._-]{0,127}$/.test(subject.type) && !UNSAFE.includes(subject.type),
 	);
 	requireValue(Object.keys(subject).length === 2);
 	return canonicalValueJson(subject);
@@ -218,6 +218,13 @@ function denies(rules: readonly PolicyRule[]) {
 		...new Set(rules.filter((rule) => rule.effect === "deny").map((rule) => rule.permission)),
 	].sort();
 }
+// Core's permission grammar: a type and an action, each a policy name, or `*` for every action.
+// The names in `UNSAFE` are refused as well.
+const PERMISSION = /^[A-Za-z][A-Za-z0-9._-]{0,127}:(?:[A-Za-z][A-Za-z0-9._-]{0,127}|\*)$/;
+/** The resource type a permission is on. */
+function scopeOf(permission: string) {
+	return permission.split(":")[0] as string;
+}
 function validateAssignments(rows: readonly SharingImportAssignment[]) {
 	requireValue(Array.isArray(rows));
 	for (const row of rows) {
@@ -231,10 +238,17 @@ function validateAssignments(rows: readonly SharingImportAssignment[]) {
 					(rule: PolicyRule) =>
 						(rule.effect === "allow" || rule.effect === "deny") &&
 						typeof rule.permission === "string" &&
-						/^[a-z][a-z0-9_]*:(?:[a-z][a-z0-9_]*|\*)$/.test(rule.permission),
+						PERMISSION.test(rule.permission) &&
+						!rule.permission.split(":").some((part) => UNSAFE.includes(part)),
 				),
 		);
 	}
+}
+/** A configured member role: its effective rules as canonical text, and what they deny. */
+interface MemberRole {
+	readonly label: string;
+	readonly rules: string;
+	readonly denies: readonly string[];
 }
 export interface SharingImportPlan {
 	readonly manifest: {
@@ -291,23 +305,24 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 		}
 		const policy = definePolicy(t.policy as never) as RolebookPolicy;
 		const ownerDenies = denies(rulesOf(policy, t.ownershipRole, t.resourceType));
-		const configured = new Map<string, readonly PolicyRule[]>();
+		const groupTypes = new Set(t.groupSubjectTypes);
+		const configured = new Map<string, MemberRole>();
 		for (const [label, role] of Object.entries(t.memberRoles)) {
 			requireValue(/^[a-z][a-z0-9_]{0,127}$/.test(label) && role !== t.ownershipRole);
-			configured.set(label, rulesOf(policy, role, t.resourceType));
+			const rules = rulesOf(policy, role, t.resourceType);
+			configured.set(label, { label, rules: ruleSet(rules), denies: denies(rules) });
 		}
-		const signatures = new Map([...configured].map(([label, rules]) => [label, ruleSet(rules)]));
 		requireValue(
 			configured.size > 0 &&
 				source.roleMap !== null &&
 				typeof source.roleMap === "object" &&
 				!Array.isArray(source.roleMap),
 		);
-		const mapped = new Map<string, { label: string; rules: string; denies: readonly string[] }>();
+		const mapped = new Map<string, MemberRole>();
 		for (const [role, mapping] of Object.entries(source.roleMap)) {
-			const rules = configured.get(mapping.label);
-			requireValue(rules && ruleSet(mapping.rules) === ruleSet(rules), "ROLE_REDESIGN_REQUIRED");
-			mapped.set(role, { label: mapping.label, rules: ruleSet(rules), denies: denies(rules) });
+			const member = configured.get(mapping.label);
+			requireValue(member && ruleSet(mapping.rules) === member.rules, "ROLE_REDESIGN_REQUIRED");
+			mapped.set(role, member);
 		}
 		validateAssignments(t.priorMemberships);
 		validateAssignments(t.unrelatedAssignments);
@@ -320,14 +335,22 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 				MAX_PLANNED_ASSIGNMENTS,
 			"ASSIGNMENT_LIMIT",
 		);
+		// Core's limit is per binding. For one resource, Sharing adds one owner or member row to the
+		// subject's other assignments, which arrive here expanded to one row per resource.
 		const counts = new Map<string, number>();
-		function count(key: string) {
-			const n = (counts.get(key) ?? 0) + 1;
+		const bindingKey = (resourceId: string, subject: ResourceRef) =>
+			canonicalValueJson([resourceId, ref(subject)]);
+		for (const row of [...t.unrelatedAssignments, ...t.priorMemberships]) {
+			const key = bindingKey(row.resourceId, row.subject),
+				n = (counts.get(key) ?? 0) + 1;
 			requireValue(n <= MAX_ASSIGNMENTS_PER_SUBJECT, "ASSIGNMENT_LIMIT");
 			counts.set(key, n);
 		}
+		function requireRoom(resourceId: string, subject: ResourceRef) {
+			const held = counts.get(bindingKey(resourceId, subject)) ?? 0;
+			requireValue(held < MAX_ASSIGNMENTS_PER_SUBJECT, "ASSIGNMENT_LIMIT");
+		}
 		const prior = new Set(t.priorMemberships.map((row) => row.resourceId));
-		for (const row of [...t.priorMemberships, ...t.unrelatedAssignments]) count(ref(row.subject));
 		const resources = new Map<
 			string,
 			{ owner: ResourceRef; members: Map<string, SharingImportMember> }
@@ -339,11 +362,11 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 				),
 			);
 			id(row.resourceId);
-			count(ref(row.owner));
+			requireRoom(row.resourceId, row.owner);
 			requireValue(
 				row.tenantId === t.tenantId &&
 					row.eligible === true &&
-					!t.groupSubjectTypes.includes(row.owner.type) &&
+					!groupTypes.has(row.owner.type) &&
 					!resources.has(row.resourceId),
 				"OWNER_REJECTED",
 			);
@@ -361,7 +384,7 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 			);
 			const resource = resources.get(row.resourceId),
 				key = ref(row.subject);
-			count(key);
+			requireRoom(row.resourceId, row.subject);
 			requireValue(
 				row.tenantId === t.tenantId && resource && ref(resource.owner) !== key,
 				"OWNER_REJECTED",
@@ -370,14 +393,14 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 			requireValue(
 				mapping &&
 					(!mapping.denies.length ||
-						!t.groupSubjectTypes.includes(row.subject.type) ||
+						!groupTypes.has(row.subject.type) ||
 						source.acknowledgeGroupDenies === true),
 				"ROLE_REDESIGN_REQUIRED",
 			);
 			const expiresAt = expiry(row.expiresAt, source.missingExpiry === "permanent"),
 				old = resource.members.get(key);
 			requireValue(
-				!old || (old.expiresAt === expiresAt && signatures.get(old.label) === mapping.rules),
+				!old || (old.expiresAt === expiresAt && configured.get(old.label)?.rules === mapping.rules),
 				"ROLE_REDESIGN_REQUIRED",
 			);
 			if (!old || mapping.label < old.label)
@@ -395,9 +418,9 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 					resourceId,
 					owner: resource.owner,
 					ownerDenies,
-					members: [...resource.members.values()].sort((a, b) =>
-						compareText(ref(a.subject), ref(b.subject)),
-					),
+					members: [...resource.members]
+						.sort(([left], [right]) => compareText(left, right))
+						.map(([, member]) => member),
 				};
 				return { body, chunkDigest: canonicalDigest(body) };
 			});
@@ -497,9 +520,16 @@ export function planSharingImportRollback(
 		expiry(commit.appliedAt, false);
 		requireValue(reviewedAt >= commit.appliedAt);
 		validateAssignments(unrelatedAssignments);
+		requireValue(Array.isArray(plan.manifest.groupSubjectTypes));
+		const groupTypes = new Set(plan.manifest.groupSubjectTypes);
+		// Allowed permissions, and beside each set the resource types they are on. Only a wildcard
+		// deny consults the scopes: any allow on its resource type overlaps it.
 		const all = new Set<string>(),
+			allScopes = new Set<string>(),
 			groups = new Set<string>(),
-			direct = new Map<string, Set<string>>();
+			groupScopes = new Set<string>(),
+			direct = new Map<string, Set<string>>(),
+			directScopes = new Map<string, Set<string>>();
 		for (const row of unrelatedAssignments) {
 			if (
 				row.resourceId !== chunk.body.resourceId ||
@@ -507,31 +537,43 @@ export function planSharingImportRollback(
 			)
 				continue;
 			const key = ref(row.subject),
-				permissions = direct.get(key) ?? new Set<string>();
+				isGroup = groupTypes.has(row.subject.type),
+				permissions = direct.get(key) ?? new Set<string>(),
+				scopes = directScopes.get(key) ?? new Set<string>();
 			direct.set(key, permissions);
-			for (const rule of row.rules)
-				if (rule.effect === "allow") {
-					all.add(rule.permission);
-					permissions.add(rule.permission);
-					if (plan.manifest.groupSubjectTypes.includes(row.subject.type))
-						groups.add(rule.permission);
+			directScopes.set(key, scopes);
+			for (const { effect, permission } of row.rules)
+				if (effect === "allow") {
+					const scope = scopeOf(permission);
+					all.add(permission);
+					allScopes.add(scope);
+					permissions.add(permission);
+					scopes.add(scope);
+					if (isGroup) {
+						groups.add(permission);
+						groupScopes.add(scope);
+					}
 				}
 		}
 		// Group populations and conditional or field-restricted rules may overlap.
 		const risk = new Set<string>();
 		function review(subject: ResourceRef, denied: readonly string[]) {
-			const applicable = plan.manifest.groupSubjectTypes.includes(subject.type)
-				? [all]
-				: [groups, direct.get(ref(subject))];
+			const key = groupTypes.has(subject.type) ? undefined : ref(subject);
+			const applicable =
+				key === undefined
+					? [{ permissions: all, scopes: allScopes }]
+					: [
+							{ permissions: groups, scopes: groupScopes },
+							{ permissions: direct.get(key), scopes: directScopes.get(key) },
+						];
 			for (const p of denied) {
-				const scope = p.split(":")[0];
+				const scope = scopeOf(p);
 				if (
 					applicable.some(
-						(set) =>
-							set &&
-							(set.has(p) ||
-								set.has(`${scope}:*`) ||
-								(p.endsWith(":*") && [...set].some((a) => a.split(":")[0] === scope))),
+						({ permissions, scopes }) =>
+							permissions?.has(p) ||
+							permissions?.has(`${scope}:*`) ||
+							(p.endsWith(":*") && scopes?.has(scope)),
 					)
 				)
 					risk.add(p);

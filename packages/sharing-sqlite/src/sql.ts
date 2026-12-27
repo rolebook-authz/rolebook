@@ -285,9 +285,20 @@ const NEVER_RETRIED_CODES: ReadonlySet<unknown> = new Set([
  * walk reaches the end within `MAX_CAUSE_DEPTH` causes with a busy error and no terminal one on
  * the way. A busy error wrapped around a terminal one, or the other way round, is not retried, and
  * neither is a chain the bound cuts short or a cyclic chain: a terminal error past the walk
- * cannot be ruled out.
+ * cannot be ruled out. An error that throws when it is read (a getter, a proxy, a revoked proxy) is
+ * not retried for the same reason. This never throws, so the caller can always pass the driver's
+ * own rejection on.
  */
 export function isRetryableBusyError(error: unknown): boolean {
+	try {
+		return busyErrorChain(error);
+	} catch {
+		return false;
+	}
+}
+
+/** The walk behind `isRetryableBusyError`. It throws whatever reading the chain throws. */
+function busyErrorChain(error: unknown): boolean {
 	const seen = new Set<object>();
 	let current: unknown = error;
 	let busy = false;
@@ -310,6 +321,31 @@ export function isRetryableBusyError(error: unknown): boolean {
 	if (!current || (typeof current !== "object" && typeof current !== "function")) return busy;
 	// The bound cut the chain short: a terminal error further down cannot be ruled out, so it is
 	// never retried, busy or not.
+	return false;
+}
+
+/** How many errors of a `cause` chain `errorChainMessage` reads. */
+const MAX_MESSAGE_DEPTH = 8;
+
+/**
+ * Whether an error, or one of its nearest causes, has a message that `matches`. An error that throws
+ * when it is read has none, so the caller can always pass the driver's own rejection on.
+ */
+export function errorChainMessage(error: unknown, matches: (message: string) => boolean): boolean {
+	try {
+		let current = error;
+		for (
+			let depth = 0;
+			depth < MAX_MESSAGE_DEPTH && current && typeof current === "object";
+			depth += 1
+		) {
+			const { message } = current as { readonly message?: unknown };
+			if (typeof message === "string" && matches(message)) return true;
+			current = (current as { readonly cause?: unknown }).cause;
+		}
+	} catch {
+		// Falls through: what cannot be read does not match.
+	}
 	return false;
 }
 

@@ -138,12 +138,14 @@ interface Observed {
 	scope?: ScopeState;
 	hints: string[];
 	activations: number;
+	/** Every mutation the control submitted, settled or not. */
+	submissions: Promise<unknown>[];
 	mounts: number;
 	unmounts: number;
 }
 
 function observer(): Observed {
-	return { hints: [], activations: 0, mounts: 0, unmounts: 0 };
+	return { hints: [], activations: 0, submissions: [], mounts: 0, unmounts: 0 };
 }
 
 function Probe({ seen, audit = false }: { readonly seen: Observed; readonly audit?: boolean }) {
@@ -198,14 +200,16 @@ function OperationControl({ seen }: { readonly seen: Observed }) {
 	const operate = () => {
 		seen.activations += 1;
 		void ctx.client.permissions({ resource: PROJECT }).catch(() => undefined);
-		void mutations
-			.submit({
-				kind: "grantRole",
-				resource: PROJECT,
-				subject: { type: "user", id: "operation-control-target" },
-				role: "viewer",
-			})
-			.catch(() => undefined);
+		seen.submissions.push(
+			mutations
+				.submit({
+					kind: "grantRole",
+					resource: PROJECT,
+					subject: { type: "user", id: "operation-control-target" },
+					role: "viewer",
+				})
+				.catch(() => undefined),
+		);
 	};
 	return (
 		<button
@@ -792,6 +796,11 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			// The control works while ready: one activation sends a read and records an intent.
 			const requestsBefore = sharingRequests(world).length;
 			await act(async () => control().click());
+			// The operation records its intent when it starts and removes it when it settles. Wait for
+			// that second write: a slow response would otherwise add it after the counts below are taken.
+			await act(async () => {
+				await Promise.all(seen.submissions);
+			});
 			await settle();
 			expect(seen.activations).toBe(1);
 			expect(sharingRequests(world).length).toBeGreaterThan(requestsBefore);
