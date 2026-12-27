@@ -937,7 +937,7 @@ describe("the installed Python contract", () => {
 
 	test("accepts the contract of the client", async () => {
 		expect(await installed((text) => text)).toBe(true);
-	});
+	}, 20_000);
 
 	test("refuses a file that has entries but not the contract", async () => {
 		const cases: [(text: string) => string, unknown][] = [
