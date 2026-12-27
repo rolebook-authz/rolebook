@@ -6,7 +6,7 @@
  * presented credential back into that stored run. Nothing the agent sends besides the credential
  * decides which run, agent, owner or organization it acts for.
  */
-import { createHash, randomBytes } from "node:crypto";
+import { hkdfSync, randomBytes } from "node:crypto";
 import type { TenantContext } from "@rolebook/sharing";
 import {
 	type ImmediateSqliteTransaction,
@@ -26,8 +26,15 @@ import {
 const RUN_MS = 20 * 60_000;
 export const MAX_RUN_MS = 30 * 60_000;
 
-/** Hashes a random high-entropy credential (`randomBytes(32)`), never a human-chosen password. */
-export const secretDigest = (secret: string) => createHash("sha256").update(secret).digest("hex");
+/**
+ * The one-way digest a credential is stored and looked up by. HKDF is fast, which suits a random
+ * 256-bit credential (`randomBytes(32)`) that nobody can guess. Never use it for a password a person
+ * chose: that needs a slow, salted password hash.
+ */
+export const secretDigest = (secret: string) =>
+	Buffer.from(
+		hkdfSync("sha256", secret, "rolebook-example-sharing-hono-sqlite", "credential-digest", 32),
+	).toString("hex");
 
 const JOB = `SELECT owner_id, mandate, cancelled_at, run_id, audience, restore_epoch
 	FROM agent_job WHERE organization_id = ? AND id = ?`;
