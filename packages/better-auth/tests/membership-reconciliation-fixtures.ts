@@ -24,7 +24,11 @@ import {
 import { createBunSqliteQueryExecutor } from "@rolebook/sharing-sqlite/bun-query";
 import pg from "pg";
 import { captureBinding } from "../src/membership-binding-config.js";
-import type { BindingPgPool } from "../src/membership-binding.js";
+import {
+	createMembershipBindingVerifier,
+	type BindingPgPool,
+	type BindingVerifierOptions,
+} from "../src/membership-binding.js";
 import { planDeploymentAnchor } from "../src/membership-deployment-anchor-plan.js";
 import type { Dialect, Row } from "../src/membership-evidence.js";
 import type { InspectionQuery } from "../src/membership-inspection-sqlite-metadata.js";
@@ -156,33 +160,32 @@ function openStore(dialect: Dialect, options: FixtureOptions, url?: string) {
 		resourceFromRow: (row: Row) => trustedResource({ type, id: String(row.id) }, []),
 	});
 	const descriptors = Object.fromEntries(types.map((type) => [type, descriptor(type)]));
-	const c = captureBinding(
-		{
-			deploymentId,
-			ledger,
-			tenancy: {
-				...(options.single
-					? { mode: "single", tenantId: "t" }
-					: {
-							mode: "membership-table",
-							membership: {
-								table: "member",
-								tenant: "tenant",
-								subject: "uid",
-								tenure: "tenure",
-								eligibility: { column: "status", equals: "on" },
-							},
-						}),
-				...(options.account ? { user: { incarnation: "account" } } : {}),
-			},
-			catalog: {
-				resourceTypes: types,
-				descriptors,
-				...(postgres ? { sharingSchema: "rolebook" } : {}),
-			},
+	const config = {
+		deploymentId,
+		ledger,
+		tenancy: {
+			...(options.single
+				? { mode: "single", tenantId: "t" }
+				: {
+						mode: "membership-table",
+						membership: {
+							table: "member",
+							tenant: "tenant",
+							subject: "uid",
+							tenure: "tenure",
+							eligibility: { column: "status", equals: "on" },
+						},
+					}),
+			...(options.account ? { user: { incarnation: "account" } } : {}),
 		},
-		{ dialect, tables: resolveTables(postgres ? { schema: "app" } : undefined) },
-	);
+		catalog: {
+			resourceTypes: types,
+			descriptors,
+			...(postgres ? { sharingSchema: "rolebook" } : {}),
+		},
+	};
+	const context = { dialect, tables: resolveTables(postgres ? { schema: "app" } : undefined) };
+	const c = captureBinding(config, context);
 	const anchor = planDeploymentAnchor(c).compose;
 	const tenants = options.twoTenants ? [defaultTenant, "u"] : [defaultTenant];
 	const users = ["alice", "boss", options.otherUser ?? "ben"];
@@ -303,28 +306,40 @@ function openStore(dialect: Dialect, options: FixtureOptions, url?: string) {
 		query,
 		types,
 		descriptors,
+		config,
+		context,
 		c,
 		tenants,
 		users,
 		offline,
+		migrate,
 		prepare,
 		close,
 	};
 }
 
 /**
- * A copy of the enrolled PostgreSQL database for these options. The copy keeps every relation OID
- * that the anchor binds, but is not armed: the seal binds the database it was made in.
+ * A copy of the migrated or enrolled PostgreSQL database for these options. The copy keeps every
+ * relation OID that the anchor binds, but is not armed: the seal binds the database it was made in.
  */
-function enrolledCopy(options: FixtureOptions) {
+function copyOf(state: "migrate" | "prepare", options: FixtureOptions) {
 	const { single, uuidTenant, account, families, twoTenants, deploymentId, otherUser } = options;
 	return createScratchCopy(
 		`rbrec_${crypto.randomUUID().replaceAll("-", "")}`,
-		JSON.stringify({ single, uuidTenant, account, families, twoTenants, deploymentId, otherUser }),
+		JSON.stringify({
+			state,
+			single,
+			uuidTenant,
+			account,
+			families,
+			twoTenants,
+			deploymentId,
+			otherUser,
+		}),
 		async (url) => {
 			const store = openStore("postgres", options, url);
 			try {
-				await store.prepare();
+				await store[state]();
 			} finally {
 				await store.close();
 			}
@@ -332,9 +347,37 @@ function enrolledCopy(options: FixtureOptions) {
 	);
 }
 
+/** A migrated database with source rows and an empty ledger, ready for atomic activation. */
+export async function activationFixture(dialect: Dialect, options: FixtureOptions = {}) {
+	const scratch = dialect === "postgres" ? await copyOf("migrate", options) : undefined;
+	const store = openStore(dialect, options, scratch?.url);
+	const close = async () => {
+		try {
+			await store.close();
+		} finally {
+			if (scratch) await dropScratchDatabase(scratch);
+		}
+	};
+	try {
+		if (!scratch) await store.migrate();
+	} catch (error) {
+		await close();
+		throw error;
+	}
+	const { context } = store;
+	const config = store.config as BindingVerifierOptions;
+	return {
+		...store,
+		config,
+		close,
+		url: scratch?.url,
+		verifier: () => createMembershipBindingVerifier(config, context),
+	};
+}
+
 export type Fixture = Awaited<ReturnType<typeof fixture>>;
 export async function fixture(dialect: Dialect = "sqlite", options: FixtureOptions = {}) {
-	const scratch = dialect === "postgres" ? await enrolledCopy(options) : undefined;
+	const scratch = dialect === "postgres" ? await copyOf("prepare", options) : undefined;
 	const store = openStore(dialect, options, scratch?.url);
 	const { postgres, defaultTenant, deploymentId, filename, db, pool, sql, app, resource } = store;
 	const { raw, query, types, descriptors, c, tenants, users, offline } = store;

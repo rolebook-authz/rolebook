@@ -2,7 +2,7 @@
 "@rolebook/better-auth": patch
 ---
 
-Membership activation reads user and membership rows in statements of up to 64 keys. Before, it sent one query for each enrolled member and one for each source row outside the enrollment. The checks on each row, and the errors when one fails, are the same.
+PostgreSQL membership activation reads user and membership rows in statements of up to 64 keys. Before, it sent one query for each enrolled member and one for each source row outside the enrollment. SQLite activation, and arming that runs apart from activation, still read one key at a time. The checks on each row, and the errors when one fails, are the same. A batched row that names another key than the one it was read for also stops activation.
 
 Docs unchanged: activation accepts and refuses the same installations with the same errors.
 
