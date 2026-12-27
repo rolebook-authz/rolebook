@@ -330,8 +330,8 @@ async function contained<T>(
 }
 
 /**
- * How many retired idempotency keys, and how many cleared intents, one runner remembers. The oldest
- * is dropped beyond this.
+ * How many retired idempotency keys, released keys and superseded intents one runner remembers, each
+ * counted separately. The oldest is dropped beyond this.
  */
 const MAX_RETIRED_KEYS = 4096;
 
@@ -368,10 +368,11 @@ export function createSharingMutationRunner(
 	/** Intents this runner is sending now. */
 	const inflight = new Set<string>();
 	/**
-	 * Orders what this runner holds, retires and clears. Incremented for every key added to `commands`,
-	 * and just before every store call whose answer may add, retire or clear one, so no two of these
-	 * share a value. A value taken just before a store call tells what happened here before that call
-	 * from what happened while it ran.
+	 * Orders what this runner holds, retires and supersedes. Incremented for every key added to
+	 * `commands`, for every key retired without a boundary (`retireKey`), and just before every store
+	 * call whose answer may add, retire or supersede one, so no two of these share a value. A value
+	 * taken just before a store call tells what happened here before that call from what happened while
+	 * it ran.
 	 */
 	let sequence = 0;
 	/** When a key of `commands` was seen, added and admitted, as `sequence` values. */
@@ -404,11 +405,20 @@ export function createSharingMutationRunner(
 	 */
 	const retiredKeys = new Map<string, number>();
 	/**
-	 * The last `MAX_RETIRED_KEYS` intents for which a transition here confirmed nothing is stored, oldest
-	 * first, each with the `sequence` taken just before that transition. A submission that started
-	 * earlier and found an existing record adds nothing, even for a key this page never held.
+	 * The last `MAX_RETIRED_KEYS` keys whose release started here, oldest first, each with the
+	 * `sequence` taken just before the release asked the store to delete it. `release` has by then read
+	 * the key as abandoned, so this is a boundary after an abandonment already confirmed in storage. An
+	 * `abandon` that started earlier but is answered later uses it to tell a submission that saw the
+	 * key before it was abandoned from one that saw it restored.
 	 */
-	const intentClearedAt = new Map<string, number>();
+	const releasedAt = new Map<string, number>();
+	/**
+	 * The last `MAX_RETIRED_KEYS` intents for which a transition here confirmed that nothing is stored,
+	 * or that the key it abandoned was the only one stored, oldest first, each with the `sequence` taken
+	 * just before that transition. A submission that started earlier and found an existing record adds
+	 * nothing, even for a key this page never held.
+	 */
+	const intentSupersededAt = new Map<string, number>();
 	/** Invitation ids already handed to the application. */
 	const delivered = new Set<string>();
 
@@ -436,18 +446,18 @@ export function createSharingMutationRunner(
 		mark(retiredKeys, idempotencyKey, at);
 	}
 
-	function markIntentCleared(intentId: string, at: number): void {
-		mark(intentClearedAt, intentId, at);
+	function markIntentSuperseded(intentId: string, at: number): void {
+		mark(intentSupersededAt, intentId, at);
 	}
 
 	/**
 	 * Hold `command` for `idempotencyKey`, the key the store reported to a submission. `startedAt` is
 	 * the `sequence` taken just before that submission asked the store. Does nothing when the key was
-	 * retired, or the intent confirmed as not stored, as of a later point: the answer may then be out of
-	 * date. A key this very submission `admitted` is new, so an earlier record being cleared meanwhile
-	 * does not matter. Seeing an existing record again never changes when its key was admitted. Other
-	 * keys last added before `startedAt` are superseded and retired; keys added while the store was
-	 * answering stay.
+	 * retired, or the intent's earlier records superseded, as of a later point: the answer may then be
+	 * out of date. A key this very submission `admitted` is new, so an earlier record being superseded
+	 * meanwhile does not matter. Seeing an existing record again never changes when its key was
+	 * admitted. Other keys last added before `startedAt` are superseded and retired; keys added while
+	 * the store was answering stay.
 	 */
 	function rememberCommand(
 		intentId: string,
@@ -457,7 +467,7 @@ export function createSharingMutationRunner(
 		admitted: boolean,
 	): void {
 		if ((retiredKeys.get(idempotencyKey) ?? startedAt) > startedAt) return;
-		if (!admitted && (intentClearedAt.get(intentId) ?? startedAt) > startedAt) return;
+		if (!admitted && (intentSupersededAt.get(intentId) ?? startedAt) > startedAt) return;
 		const addedAt = ++sequence;
 		const existing = commands.get(intentId);
 		const previous = existing?.keys.get(idempotencyKey);
@@ -532,8 +542,8 @@ export function createSharingMutationRunner(
 	/**
 	 * Retire `idempotencyKey` (see `retireKey` for `keepOwnSince`). `clearedSince` is the `sequence`
 	 * taken just before the caller's transition, given only when that transition confirmed nothing is
-	 * stored, whether it deleted the record or found it already gone: the intent is marked cleared as
-	 * of that point, and its other keys are retired as `retireKey` describes for `supersededBefore`.
+	 * stored, whether it deleted the record or found it already gone: the intent is marked superseded
+	 * as of that point, and its other keys are retired as `retireKey` describes for `supersededBefore`.
 	 * The application's stored copy is per intent, not per key. It is kept when this page still holds
 	 * the command for a key, or when `deleteRetryStore` is false because the caller's own committed
 	 * transition reported another record in storage. A record a peer writes after that transition is
@@ -546,7 +556,7 @@ export function createSharingMutationRunner(
 		clearedSince?: number,
 		keepOwnSince?: number,
 	): Promise<void> {
-		if (clearedSince !== undefined) markIntentCleared(intentId, clearedSince);
+		if (clearedSince !== undefined) markIntentSuperseded(intentId, clearedSince);
 		const empty = retireKey(intentId, idempotencyKey, clearedSince, keepOwnSince);
 		if (deleteRetryStore && empty && retryCommands !== undefined) {
 			await contained(() => retryCommands.delete(intentId));
@@ -960,7 +970,7 @@ export function createSharingMutationRunner(
 				if (!begun.admitted) {
 					// The identical command, submitted again, is a complete command for an explicit retry.
 					// It is held for the stored key, which a peer may have admitted or restored, unless this
-					// runner retired that key or cleared the intent while the store was answering. An
+					// runner retired that key or superseded the intent while the store was answering. An
 					// abandoned intent can never be retried.
 					if (record.status !== "abandoned") {
 						rememberCommand(record.intentId, record.idempotencyKey, projected, beforeBegin, false);
@@ -1150,10 +1160,19 @@ export function createSharingMutationRunner(
 					return blocked("NOT_FOUND");
 				}
 				// The command is no longer needed in this page; an application store keeps its copy so a
-				// resolver or a later explicit retry decision is still possible. A key admitted here, or
-				// seen by a submission that started, since `beforeTransition` may belong to a
-				// replacement, so the command stays held for it.
-				retireKey(intentId, record.idempotencyKey, beforeTransition);
+				// resolver or a later explicit retry decision is still possible. Another key admitted here,
+				// or seen by a submission that started, since `beforeTransition` may belong to a
+				// replacement, so the command stays held for it. The abandoned key itself is dropped, unless
+				// a release of it started here since `beforeTransition`: a submission that started since
+				// that release and saw the key unresolved saw it restored, so it stays held. That is also so
+				// when this abandonment itself committed only after the restore: the answer does not tell.
+				const releaseBoundary = releasedAt.get(record.idempotencyKey);
+				const keepOwnSince =
+					releaseBoundary !== undefined && releaseBoundary > beforeTransition
+						? releaseBoundary
+						: undefined;
+				markIntentSuperseded(intentId, beforeTransition);
+				retireKey(intentId, record.idempotencyKey, beforeTransition, keepOwnSince);
 				return freeze({ status: "abandoned", kind: record.kind, intentId });
 			});
 		},
@@ -1179,6 +1198,8 @@ export function createSharingMutationRunner(
 					return blocked("ACKNOWLEDGEMENT_REQUIRED", record);
 				}
 				const beforeTransition = ++sequence;
+				// Before the store is asked, so an older `abandon` answered during the release sees it.
+				mark(releasedAt, record.idempotencyKey, beforeTransition);
 				const result = await registry.transition(intentId, record.idempotencyKey, (current) =>
 					current.status === "abandoned" ? null : undefined,
 				);

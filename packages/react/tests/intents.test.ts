@@ -1007,6 +1007,175 @@ describe("abandon applies only to the intent it was asked about", () => {
 		expect(client.sent[3]).toMatchObject({ idempotencyKey: "key-2" });
 	});
 
+	/** The parameterless retry has no command left, once a peer has admitted a replacement. */
+	async function expectNothingHeld(
+		tab: ReturnType<typeof createSharingMutationRunner>,
+		intentId: string,
+	) {
+		expect(await tab.retry(scope, project, intentId)).toMatchObject({
+			status: "blocked",
+			reason: "RETRY_COMMAND_UNAVAILABLE",
+		});
+	}
+
+	for (const { name, releaseDelayed, submissionDelayed } of [
+		{
+			name: "after the release and the submission",
+			releaseDelayed: false,
+			submissionDelayed: false,
+		},
+		{
+			name: "between the release and the submission",
+			releaseDelayed: false,
+			submissionDelayed: true,
+		},
+		{ name: "before the release", releaseDelayed: true, submissionDelayed: false },
+	]) {
+		test(`an abandon answered ${name} keeps the restored key`, async () => {
+			const intent = await unresolvedIntent([ALREADY]);
+			const { client, original, registry, runner } = intent;
+			const { intentId } = original;
+			const abandon = await intent.holdAnswer(() => runner.abandon(scope, project, intentId));
+			const release = await intent.holdAnswer(() => runner.release(scope, project, intentId));
+			if (!releaseDelayed) expect(await release.resume()).toMatchObject({ status: "released" });
+			// Another tab's request under the same key times out and restores it.
+			expect(await registry.preserve(original, original.updatedAt)).toMatchObject({
+				fence: "restored",
+			});
+			const submission = await intent.holdAnswer();
+			if (!submissionDelayed) {
+				expect(await submission.resume()).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+			}
+			expect(await abandon.resume()).toMatchObject({ status: "abandoned" });
+			if (submissionDelayed) {
+				expect(await submission.resume()).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+			}
+			if (releaseDelayed) expect(await release.resume()).toMatchObject({ status: "released" });
+			expect(await runner.retry(scope, project, intentId)).toMatchObject({
+				status: "applied",
+				code: "ALREADY_APPLIED",
+			});
+			expect(client.sent).toHaveLength(2);
+			expect(client.sent[1]).toMatchObject({ idempotencyKey: original.idempotencyKey });
+		});
+	}
+
+	for (const released of [false, true]) {
+		const when = released ? "with a release started since" : "without a release";
+
+		test(`a delayed abandon ${when} drops a key seen before it was abandoned`, async () => {
+			const intent = await unresolvedIntent();
+			const { client, original, registry, runner } = intent;
+			const { intentId } = original;
+			const submission = await intent.holdAnswer();
+			const abandon = await intent.holdAnswer(() => runner.abandon(scope, project, intentId));
+			const release = released
+				? await intent.holdAnswer(() => runner.release(scope, project, intentId))
+				: undefined;
+			expect(await submission.resume()).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+			expect(await abandon.resume()).toMatchObject({ status: "abandoned" });
+			if (release === undefined) {
+				await intent.replaceFromPeer();
+			} else {
+				// Checked before the release is answered, so only `abandon` can have dropped the key.
+				expect((await registry.begin({ scope, command: grant })).admitted).toBe(true);
+			}
+			await expectNothingHeld(runner, intentId);
+			await release?.resume();
+			expect(client.sent).toHaveLength(1);
+		});
+	}
+
+	test("a second abandon after a release and a restore drops the key", async () => {
+		const intent = await unresolvedIntent();
+		const { client, original, registry, runner } = intent;
+		const { intentId } = original;
+		expect(await runner.abandon(scope, project, intentId)).toMatchObject({ status: "abandoned" });
+		expect(await runner.release(scope, project, intentId)).toMatchObject({ status: "released" });
+		expect(await registry.preserve(original, original.updatedAt)).toMatchObject({
+			fence: "restored",
+		});
+		expect(await runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+		expect(await runner.abandon(scope, project, intentId)).toMatchObject({ status: "abandoned" });
+		await intent.replaceFromPeer();
+		await expectNothingHeld(runner, intentId);
+		expect(client.sent).toHaveLength(1);
+	});
+
+	for (const answered of ["before", "after"] as const) {
+		test(`a key only a peer held, answered ${answered} its replacement is abandoned, is not held`, async () => {
+			const intent = await unresolvedIntent();
+			const { client, original, registry } = intent;
+			const { intentId } = original;
+			const tab = intent.openTab();
+			const delayed = await intent.holdAnswer(() => tab.submit(scope, grant));
+			const second = await readmitFromPeer(registry, original);
+			const abandon = await intent.holdAnswer(() => tab.abandon(scope, project, intentId));
+			if (answered === "before") {
+				expect(await delayed.resume()).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+			}
+			expect(await abandon.resume()).toMatchObject({ status: "abandoned" });
+			if (answered === "after") {
+				expect(await delayed.resume()).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+			}
+			const third = await readmitFromPeer(registry, second);
+			expect([original.idempotencyKey, second.idempotencyKey]).not.toContain(third.idempotencyKey);
+			await expectNothingHeld(tab, intentId);
+			expect(client.sent).toHaveLength(1);
+		});
+	}
+
+	test("a submission older than an abandon keeps the key it admits afterwards", async () => {
+		const intent = await unresolvedIntent([httpError(0, "TIMEOUT")]);
+		const { client, original, registry } = intent;
+		const { intentId } = original;
+		const tab = intent.openTab();
+		const second = await readmitFromPeer(registry, original);
+		const delayed = await intent.holdAnswer(() => tab.submit(scope, grant), "arrived");
+		expect(await tab.abandon(scope, project, intentId)).toMatchObject({ status: "abandoned" });
+		const released = await registry.transition(intentId, second.idempotencyKey, () => null);
+		expect(released.changed).toBe(true);
+		expect(await delayed.resume()).toMatchObject({ status: "unknown" });
+		expect(await tab.retry(scope, project, intentId)).toMatchObject({ status: "applied" });
+		expect(client.sent).toHaveLength(3);
+		const { idempotencyKey } = client.sent[1] as { idempotencyKey: string };
+		expect([original.idempotencyKey, second.idempotencyKey]).not.toContain(idempotencyKey);
+		expect(client.sent[2]).toMatchObject({ idempotencyKey });
+	});
+
+	for (const answered of ["before", "after"] as const) {
+		for (const stored of [false, true]) {
+			const what = stored
+				? "is retried from the retry store"
+				: "needs the command again before a retry";
+
+			test(`a peer's replacement seen by an older submission answered ${answered} abandon ${what}`, async () => {
+				const { store } = retryStore();
+				const intent = await unresolvedIntent([], stored ? store : undefined);
+				const { client, original, runner } = intent;
+				const { intentId } = original;
+				// The submission starts before `abandon`, and reaches the store after the replacement.
+				const submission = await intent.holdAnswer(undefined, "arrived");
+				const abandon = await intent.holdAnswer(() => runner.abandon(scope, project, intentId));
+				const idempotencyKey = await intent.replaceFromPeer();
+				if (answered === "before") {
+					expect(await submission.resume()).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+				}
+				expect(await abandon.resume()).toMatchObject({ status: "abandoned" });
+				if (answered === "after") {
+					expect(await submission.resume()).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+				}
+				if (!stored) {
+					await expectNothingHeld(runner, intentId);
+					expect(await runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+				}
+				expect(await runner.retry(scope, project, intentId)).toMatchObject({ status: "applied" });
+				expect(client.sent).toHaveLength(2);
+				expect(client.sent[1]).toMatchObject({ idempotencyKey });
+			});
+		}
+	}
+
 	test("a committed change reported with another key's record is NOT_FOUND", async () => {
 		const { abandonDuring, client, original, runner, values } = await unresolvedIntent();
 		const replacement = { ...original, idempotencyKey: "replacement-key" };
