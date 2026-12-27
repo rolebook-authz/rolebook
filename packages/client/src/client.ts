@@ -311,15 +311,18 @@ export function createSharingClient<
 		throw new TypeError("maxResponseBytes must be an integer from 1 to 67108864");
 	}
 
-	/** Stop reading a response the client is about to reject. A failed cancel changes nothing. */
-	async function discard(response: Response): Promise<void> {
+	/** Stop reading a response the client is about to reject. Never awaited: the source decides when cancel settles. */
+	function discard(response: Response, reason?: unknown): void {
 		try {
-			await response.body?.cancel();
+			void response.body?.cancel(reason).catch(() => {});
 		} catch {}
 	}
 
-	/** The body as text, read no further than `maxResponseBytes`. */
-	async function readBounded(response: Response): Promise<string> {
+	/**
+	 * The body as text, read no further than `maxResponseBytes` and no longer than `signal` allows.
+	 * Cancelling on abort settles a stalled read even when the source ignores the signal.
+	 */
+	async function readBounded(response: Response, signal: AbortSignal): Promise<string> {
 		const tooLarge = (): SharingHttpError =>
 			new SharingHttpError(
 				response.status,
@@ -328,7 +331,7 @@ export function createSharingClient<
 			);
 		const declared = Number(response.headers.get("content-length") ?? "");
 		if (Number.isFinite(declared) && declared > maxResponseBytes) {
-			await discard(response);
+			discard(response);
 			throw tooLarge();
 		}
 		if (response.body === null) return "";
@@ -336,41 +339,61 @@ export function createSharingClient<
 		const decoder = new TextDecoder();
 		let received = 0;
 		let text = "";
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) return text + decoder.decode();
-			received += value.byteLength;
-			if (received > maxResponseBytes) {
-				try {
-					await reader.cancel();
-				} catch {}
-				throw tooLarge();
+		// Never awaited: the source decides when its cancel settles, if it ever does.
+		const cancel = (): void => {
+			try {
+				void reader.cancel(signal.reason).catch(() => {});
+			} catch {}
+		};
+		signal.addEventListener("abort", cancel, { once: true });
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				// A cancelled read reports `done`, which must not pass for the end of the body.
+				if (signal.aborted) throw signal.reason;
+				if (done) return text + decoder.decode();
+				received += value.byteLength;
+				if (received > maxResponseBytes) {
+					try {
+						void reader.cancel().catch(() => {});
+					} catch {}
+					throw tooLarge();
+				}
+				text += decoder.decode(value, { stream: true });
 			}
-			text += decoder.decode(value, { stream: true });
+		} finally {
+			signal.removeEventListener("abort", cancel);
+			reader.releaseLock();
 		}
 	}
 
 	async function exchange(
 		url: string,
 		init: RequestInit,
+		signal: AbortSignal,
 	): Promise<{ readonly status: number; readonly text: string }> {
-		const response = await fetchImpl(url, init);
+		const response = await fetchImpl(url, { ...init, signal });
+		// A custom `fetch` that ignores the signal can answer after the deadline settled the call.
+		if (signal.aborted) {
+			discard(response, signal.reason);
+			throw signal.reason;
+		}
 		// `redirect: "error"` makes the platform fetch refuse a redirect before it re-sends the
 		// headers and body. This check covers a custom `fetch` that follows or returns one anyway.
 		if (response.redirected || (response.status >= 300 && response.status < 400)) {
-			await discard(response);
+			discard(response);
 			throw new SharingHttpError(
 				response.status,
 				"UNEXPECTED_RESPONSE",
 				"The sharing server answered with a redirect, which the client does not follow",
 			);
 		}
-		return { status: response.status, text: await readBounded(response) };
+		return { status: response.status, text: await readBounded(response, signal) };
 	}
 
 	/**
 	 * One exchange under the deadline. The signal asks `fetch` to stop, and the race settles the
-	 * call on time even when a custom `fetch` ignores the signal; a late result is discarded.
+	 * call on time even when a custom `fetch` ignores the signal; a late response is cancelled.
 	 */
 	async function exchangeWithin(
 		url: string,
@@ -390,7 +413,7 @@ export function createSharingClient<
 			}, timeoutMs);
 		});
 		try {
-			return await Promise.race([exchange(url, { ...init, signal: controller.signal }), deadline]);
+			return await Promise.race([exchange(url, init, controller.signal), deadline]);
 		} finally {
 			clearTimeout(timer);
 		}
@@ -400,6 +423,10 @@ export function createSharingClient<
 		operation: SharingOperation,
 		input: unknown,
 	): Promise<{ readonly status: number; readonly text: string }> {
+		// Encoded before the first await, so a caller that reuses its input cannot change this request.
+		const body = encodeRequestBody(operation, input);
+		// `JSON.stringify` returns `undefined`, without throwing, when `toJSON` does.
+		if (typeof body !== "string") throw new TypeError("Request body must serialize to JSON.");
 		const supplied =
 			typeof options.headers === "function" ? await options.headers() : options.headers;
 		const headers = new Headers(supplied as ConstructorParameters<typeof Headers>[0]);
@@ -407,7 +434,7 @@ export function createSharingClient<
 		return exchangeWithin(`${base}/v1/${operation}`, {
 			method: "POST",
 			headers,
-			body: encodeRequestBody(operation, input),
+			body,
 			credentials,
 			// A redirect to another origin would re-send credentials, and a body that can hold an
 			// invitation token. The Python, Go and Rust SDKs refuse redirects too.

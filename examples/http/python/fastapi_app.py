@@ -5,6 +5,20 @@ from typing import Callable, Optional
 from fastapi import Depends, FastAPI, HTTPException, Request
 from rolebook import RolebookError, SharingClient
 
+# The most UTF-16 code units a Sharing resource ID may have.
+MAX_ID_LENGTH = 128
+
+
+def is_resource_id(value: object) -> bool:
+    """True for an ID the Sharing API accepts: 1-128 UTF-16 code units, no lone surrogate."""
+    if not isinstance(value, str):
+        return False
+    try:
+        length = len(value.encode("utf-16-le")) // 2
+    except UnicodeEncodeError:
+        return False
+    return 1 <= length <= MAX_ID_LENGTH
+
 
 def create_app(base_url: str, authenticate: Callable[[Request], Optional[str]]) -> FastAPI:
     """authenticate verifies the host session and returns its Sharing bearer token.
@@ -20,6 +34,10 @@ def create_app(base_url: str, authenticate: Callable[[Request], Optional[str]]) 
         token = authenticate(request)
         if not token:
             raise HTTPException(401, "Authentication required")
+        # Checked here, not by catching the SDK's ValueError, which also reports host
+        # configuration mistakes. The ID is refused as sent, never shortened or normalized.
+        if not is_resource_id(project_id):
+            raise HTTPException(400, "Invalid project ID")
         # Type/action are fixed by the route. The Sharing handler loads the
         # authoritative tenant-scoped project; the URL ID cannot grant access.
         try:

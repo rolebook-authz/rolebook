@@ -6,9 +6,11 @@ import {
 	planRoleTableImport,
 	rollbackOfImportPlan,
 } from "@rolebook/migrate";
+import { analyzeCasbin } from "@rolebook/migrate/casbin";
 
 // The packed migration package on Node: plan a role-table import, decide with the packed Core,
-// diff and roll back the plan, refuse a non-self-only role, and run a shadow comparison.
+// diff and roll back the plan, refuse a non-self-only role, run a shadow comparison, and analyze a
+// Casbin model and policy.
 const policy = definePolicy({
 	version: "runtime-1",
 	resources: {
@@ -125,5 +127,29 @@ if (
 		"false_deny_over_budget,false_deny_disposition_missing,noncomparable_disposition_missing"
 ) {
 	throw new Error(JSON.stringify(cutover));
+}
+
+const model = [
+	"[request_definition]",
+	"r = sub, dom, obj, act",
+	"[policy_definition]",
+	"p = sub, dom, obj, act, eft",
+	"[role_definition]",
+	"g = _, _, _",
+	"[policy_effect]",
+	"e = some(where (p.eft == allow)) && !some(where (p.eft == deny))",
+	"[matchers]",
+	"m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.obj == p.obj && r.act == p.act",
+].join("\n");
+const rows = "p, role:reader, north, report-1, read, allow\ng, user:ana, role:reader, north";
+const recognized = analyzeCasbin({ model, policy: rows });
+const refusedCasbin = analyzeCasbin({ model, policy: "p, role:reader" });
+if (
+	recognized.status !== "recognized" ||
+	recognized.counts.roleLinks !== 1 ||
+	refusedCasbin.status !== "refused" ||
+	refusedCasbin.findings[0]?.code !== "ROW_ARITY"
+) {
+	throw new Error(JSON.stringify([recognized, refusedCasbin]));
 }
 console.log(JSON.stringify({ ok: true, migrate: import.meta.resolve("@rolebook/migrate") }));

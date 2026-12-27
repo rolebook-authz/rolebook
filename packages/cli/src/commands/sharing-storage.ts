@@ -10,6 +10,7 @@ import type {
 import type { SqliteResourceDescriptor } from "@rolebook/sharing-sqlite";
 import { parseArgs, stringFlag, usage } from "../args.js";
 import { CliError, type CliIo, EXIT } from "../io.js";
+import { CASBIN_HELP, runCasbin } from "./casbin.js";
 import type { DoctorCheck } from "./doctor.js";
 import { containedDirectory, createExclusive } from "./init.js";
 
@@ -431,11 +432,15 @@ export async function runSchema(argv: readonly string[], io: CliIo) {
 	return EXIT.ok;
 }
 
-export const MIGRATE_HELP =
+export const MIGRATE_PLAN_HELP =
 	"Usage: rolebook migrate plan [--config rolebook.storage.json]\nPrint the descriptor migrations as SQL. Install @rolebook/sharing-postgres or @rolebook/sharing-sqlite for the selected dialect.";
+export const MIGRATE_HELP = `${MIGRATE_PLAN_HELP}
+
+${CASBIN_HELP}`;
 export async function runMigrate(argv: readonly string[], io: CliIo) {
+	if (argv[0] === "casbin") return runCasbin(argv.slice(1), io);
 	const args = parseArgs(argv, { config: "string" });
-	if (args.positionals.join(" ") !== "plan") throw usage(MIGRATE_HELP);
+	if (args.positionals.join(" ") !== "plan") throw usage(MIGRATE_PLAN_HELP);
 	const config = await loadStorage(io.cwd, stringFlag(args, "config"));
 	let steps: readonly MigrationStep[];
 	const tablePrefix = config.policyStoreTablePrefix;

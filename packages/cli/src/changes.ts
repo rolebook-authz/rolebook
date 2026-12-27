@@ -183,10 +183,12 @@ function preconditionUnsupported(error: unknown): boolean {
  * same commit as the write, so a change that lands after the preview, even one between the
  * server's own read and its write, is `STALE_PREVIEW` and nothing is applied.
  *
- * A retry after an unknown outcome sends the same command with the same key and the same revision:
- * when the first attempt committed, the server answers ALREADY_APPLIED for it even though its own
- * write moved the revision; when it did not, the change applies only if nothing else changed.
- * The server still decides whether the configured identity may make the change.
+ * A retry after an unknown outcome sends the same command with the same key and the same revision.
+ * While the server still holds the first attempt's record, it answers ALREADY_APPLIED for a commit
+ * even though that write moved the revision. Without a record, the change applies only if nothing
+ * else changed. A stale answer to a retry says only that the retry changed nothing: the first
+ * attempt may have committed and its record gone since, as when the item was deleted and created
+ * again. The server still decides whether the configured identity may make the change.
  *
  * A server too old to check the revision refuses the operation, and the change is refused as
  * `PRECONDITION_UNSUPPORTED` rather than sent without its condition.
@@ -244,7 +246,7 @@ export async function applyChange(
 		throw new CliError(
 			"STALE_PREVIEW",
 			retry
-				? `Access to ${formatRef(change.resource)} changed after the preview, and the earlier attempt was not applied. Nothing was changed; preview it again`
+				? `Access to ${formatRef(change.resource)} changed after the preview. This retry changed nothing. The earlier attempt's outcome is still unknown. Check current access with describe_access before previewing again.`
 				: `Access to ${formatRef(change.resource)} changed after the preview. Nothing was changed; preview it again`,
 			1,
 		);

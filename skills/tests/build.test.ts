@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
 	mkdirSync,
@@ -12,7 +12,14 @@ import {
 import { tmpdir } from "node:os";
 import { basename, relative, resolve } from "node:path";
 import { build } from "../scripts/build.js";
-import { CANONICAL_SKILLS, REPO_ROOT, SKILLS_ROOT } from "../scripts/lib/manifest.js";
+import * as exportsModule from "../scripts/lib/exports.js";
+import {
+	CANONICAL_SKILLS,
+	loadManifest,
+	PACKAGE_DIRS,
+	REPO_ROOT,
+	SKILLS_ROOT,
+} from "../scripts/lib/manifest.js";
 
 function filesIn(dir: string): Map<string, Buffer> {
 	const found = new Map<string, Buffer>();
@@ -130,6 +137,43 @@ test("dist is the plugin bundle and a second build matches it", async () => {
 	} finally {
 		rmSync(again, { recursive: true, force: true });
 	}
+});
+
+test("a build reads each package once and prepares each mention matcher once", async () => {
+	const out = resolve(SKILLS_ROOT, ".release/build-counts");
+	const manifest = resolve(SKILLS_ROOT, "manifest.json");
+	const read = spyOn(exportsModule, "readPublicNames");
+	const NativeRegExp = globalThis.RegExp;
+	const patterns: string[] = [];
+	globalThis.RegExp = new Proxy(NativeRegExp, {
+		construct(target, args: [string, string?], newTarget) {
+			patterns.push(String(args[0]));
+			return Reflect.construct(target, args, newTarget);
+		},
+	});
+	try {
+		await build({
+			mode: "release",
+			out,
+			src: resolve(SKILLS_ROOT, "src"),
+			manifest,
+			resolver: async () => ({ resolved: true, lowest: "1.0.0", highest: "1.0.0" }),
+		});
+		expect(read.mock.calls.map(([root]) => root)).toEqual(
+			loadManifest(manifest).requirements.map((item) =>
+				resolve(SKILLS_ROOT, PACKAGE_DIRS[item.package] ?? ""),
+			),
+		);
+	} finally {
+		globalThis.RegExp = NativeRegExp;
+		read.mockRestore();
+		rmSync(out, { recursive: true, force: true });
+	}
+	const matchers = patterns.filter((source) => /\(\?!\[\\w[$-]?\]\)$/.test(source));
+	expect(matchers).toContain("@rolebook/core(?![\\w-])");
+	expect(matchers).toContain("(?<![\\w])PostgreSQL(?![\\w])");
+	expect(matchers).toContain("(?<![\\w$])createAuthorizer(?![\\w$])");
+	expect(matchers).toHaveLength(new Set(matchers).size);
 });
 
 test("a symlinked output ancestor cannot delete a directory outside skills/", async () => {
