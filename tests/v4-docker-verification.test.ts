@@ -330,6 +330,7 @@ describe("the driver's report", () => {
 		const otherTokio = TOKIO.replace(TOKIO_VERSION, "0.0.0");
 		const shared: Edit[] = [
 			["results", { npm: 1 }],
+			["diskUsedBytes", 0],
 			["exitCode", 1],
 			["exitCode", undefined],
 			["sourceCommit", "b".repeat(40)],
@@ -355,7 +356,10 @@ describe("the driver's report", () => {
 				["phases", phases.slice(1)],
 				["node", "node:latest"],
 				["npm", "1.0.0"],
-				["excluded", []],
+				[
+					"excluded",
+					[...inventory.excluded, { name: "@rolebook/unknown", reason: "no recorded release" }],
+				],
 				["packages", undefined],
 				["packages", packages.slice(1)],
 				["packages", packages.toReversed()],

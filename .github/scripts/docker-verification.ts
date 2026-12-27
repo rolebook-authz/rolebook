@@ -464,6 +464,7 @@ export function readReport(text: string, status: number, expected: Expected): Re
 		report.exitCode !== status ||
 		(report.sourceCommit !== commit && (status === 0 || report.sourceCommit !== undefined)) ||
 		report.results !== undefined ||
+		report.diskUsedBytes !== undefined ||
 		(mode === "npm"
 			? report.schemaVersion !== 1 ||
 				report.ecosystem !== "npm" ||
