@@ -86,7 +86,7 @@ describe("a guarded edit", () => {
 			type: "json",
 			value: { status: "committed" },
 		});
-		for (const output of [null, { status: "salary 900" }])
+		for (const output of [null, { status: "salary 900.5" }])
 			expect(await toModelOutput({ output })).toMatchObject({ type: "error-text" });
 	});
 

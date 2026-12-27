@@ -204,9 +204,15 @@ function snapshotError(path: string, detail: string): CliError {
 	return new CliError("SNAPSHOT_INVALID", `${path} is not a role matrix snapshot: ${detail}`);
 }
 
+/** Compares keys with a small fixed shape: the work is the product of the two lengths. */
 function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
 	const own = Object.keys(value);
 	return own.length === keys.length && own.every((key) => keys.includes(key));
+}
+
+/** Whether `key` is an own enumerable property: never an inherited one, whatever its name. */
+function hasOwnKey(value: Record<string, unknown>, key: string): boolean {
+	return Object.prototype.propertyIsEnumerable.call(value, key);
 }
 
 function ascendingStrings(value: unknown): value is string[] {
@@ -282,15 +288,19 @@ export function validateSnapshot(
 	}
 	const cells = root.cells;
 	const names = roles.map((entry: { role: string }) => entry.role);
+	// Roles and permissions are already known to be unique, so an object with as many keys as there
+	// are names, and every name among them, has exactly those keys. That takes one probe per name;
+	// `exactKeys` would scan the whole list for each key.
 	if (
 		!isPlain(cells) ||
-		!exactKeys(cells, names) ||
+		Object.keys(cells).length !== names.length ||
 		!names.every((role) => {
+			if (!hasOwnKey(cells, role)) return false;
 			const row = cells[role];
 			return (
 				isPlain(row) &&
-				exactKeys(row, permissions) &&
-				permissions.every((permission) => validCell(row[permission]))
+				Object.keys(row).length === permissions.length &&
+				permissions.every((permission) => hasOwnKey(row, permission) && validCell(row[permission]))
 			);
 		})
 	) {
