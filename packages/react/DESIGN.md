@@ -365,7 +365,10 @@ picker's result count lives in a status region that is mounted before the first 
 
 Unresolved intents are listed through one store per provider, keyed by scope and resource, so every
 panel on a resource (`MembersList`, `InviteMember`, `OwnershipTransfer`) shows the same list and
-updates as soon as any of them changes it, without a remount.
+updates as soon as any of them changes it, without a remount. Each panel asks for a new listing after
+a change and on every `storage` event. Requests for one resource in the same turn share one listing,
+because a listing reads the whole intent store. A request made after that listing started begins
+another, and only the newest one is shown.
 
 ## Server rendering
 
@@ -403,6 +406,7 @@ refuses, so a mutation attempted there is `unavailable` with zero sends.
 | Cache scoping by the current scope; every inconclusive ending under same-key racing attempts (U1 original unknown after a peer's `ALREADY_APPLIED`, U2 retry unknown after the original applied, U3 refusals, U4 post-delete acknowledgement fault, U5 a different-key winner kept and acting as the fence, U6 double storage fault and its recovery/resolution); abandonment surviving late unknowns; single retry claim; contained callbacks; default expiry | `tests/corrections-core.test.ts` |
 | Stale controls kept mounted and disabled; recipient integrity (typed vs chosen, failed search); views fenced by actor, tenant, policy, context and resource (invitation link, late outcome, dialogs, audit log); modal dialog; contained formatting | `tests/corrections.test.tsx` |
 | Repeated identical announcements; focus after removal, transfer and "Load older"; unresolved intents shared by sibling panels; persistent search status; role drafts that follow the offered roles; a half-typed access end with a role change | `tests/review-106.test.tsx` |
+| Same-turn refreshes share one listing; the newest listing wins; unsubscribing cancels it; one digest per listing without a storage fault | `tests/unresolved.test.ts` |
 | Demo same-request session assertion (missing, malformed, mismatched, newer cookie) on Sharing and directory requests, and HMAC-only invitation storage | `tests/demo.test.ts` |
 | Focus kept across a held re-read with visible disabled styling; two-page session sync (signal, focus, refusal); held execute, held read and held directory search under a switched cookie or tenant; modal inertness | `e2e/corrections.spec.ts` in Chromium |
 

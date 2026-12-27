@@ -26,7 +26,9 @@ export const NO_UNRESOLVED: UnresolvedSnapshot = Object.freeze({
  * the same resource reads the same entry, so a change made through one panel (or a `storage`
  * event from another tab) updates its siblings at once instead of on their next mount. A listing
  * that was overtaken by a later one for the same key is dropped, so an older answer never
- * replaces a newer one. Entries without subscribers are discarded.
+ * replaces a newer one. Refreshes of one key in the same turn share one listing, started in a
+ * microtask: every panel re-lists after each change and each `storage` event, and a listing reads
+ * the whole intent store. Entries without subscribers are discarded.
  */
 export interface UnresolvedStore {
 	get(key: string): UnresolvedSnapshot;
@@ -37,7 +39,13 @@ export interface UnresolvedStore {
 export function createUnresolvedStore(runner: SharingMutationRunner): UnresolvedStore {
 	const snapshots = new Map<string, UnresolvedSnapshot>();
 	const listeners = new Map<string, Set<() => void>>();
+	/** The latest refresh of each key. Only its listing may publish. */
 	const requests = new Map<string, number>();
+	/** Refreshes whose listing has not started yet, by key: the latest one of the turn. */
+	const queued = new Map<
+		string,
+		{ readonly request: number; readonly scope: SharingScope; readonly resource: SharingResource }
+	>();
 	let sequence = 0;
 
 	const publish = (key: string, snapshot: UnresolvedSnapshot) => {
@@ -45,6 +53,31 @@ export function createUnresolvedStore(runner: SharingMutationRunner): Unresolved
 		if (subscribed === undefined) return;
 		snapshots.set(key, snapshot);
 		for (const listener of subscribed) listener();
+	};
+
+	const list = (key: string) => {
+		const pending = queued.get(key);
+		// Before the listing starts, so a refresh from now on starts another and can overtake it.
+		queued.delete(key);
+		if (pending === undefined || !listeners.has(key) || requests.get(key) !== pending.request) {
+			return;
+		}
+		const current = () => requests.get(key) === pending.request;
+		runner.unresolved(pending.scope, pending.resource).then(
+			(unresolved) => {
+				if (current()) publish(key, Object.freeze({ unresolved, error: undefined }));
+			},
+			(error: unknown) => {
+				if (!current()) return;
+				publish(
+					key,
+					Object.freeze({
+						unresolved: Object.freeze([]),
+						error: error instanceof SharingKitUnavailableError ? error.code : "STORAGE_UNAVAILABLE",
+					}),
+				);
+			},
+		);
 	};
 
 	return {
@@ -62,6 +95,7 @@ export function createUnresolvedStore(runner: SharingMutationRunner): Unresolved
 				listeners.delete(key);
 				snapshots.delete(key);
 				requests.delete(key);
+				queued.delete(key);
 			};
 		},
 		refresh(scopeInput, resourceInput) {
@@ -72,23 +106,9 @@ export function createUnresolvedStore(runner: SharingMutationRunner): Unresolved
 			sequence += 1;
 			const request = sequence;
 			requests.set(key, request);
-			const current = () => requests.get(key) === request;
-			runner.unresolved(scope, resource).then(
-				(list) => {
-					if (current()) publish(key, Object.freeze({ unresolved: list, error: undefined }));
-				},
-				(error: unknown) => {
-					if (!current()) return;
-					publish(
-						key,
-						Object.freeze({
-							unresolved: Object.freeze([]),
-							error:
-								error instanceof SharingKitUnavailableError ? error.code : "STORAGE_UNAVAILABLE",
-						}),
-					);
-				},
-			);
+			const alreadyQueued = queued.has(key);
+			queued.set(key, { request, scope, resource });
+			if (!alreadyQueued) queueMicrotask(() => list(key));
 		},
 	};
 }
