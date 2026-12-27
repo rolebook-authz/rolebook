@@ -717,6 +717,8 @@ jobs:
         bun run build
         bun run --cwd packages/sharing build
         bun run --cwd packages/http build
+    - name: Test the installed Python contract verifier
+      run: bun test tests/v4-published-consumers-sdks.test.ts -t 'the installed Python contract'
     - name: Check SDK against the HTTP handler
       run: python sdks/tests/run.py --language python
     - name: Lint and format-check FastAPI recipe

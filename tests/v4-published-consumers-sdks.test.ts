@@ -624,10 +624,10 @@ describe("SDK contract checks", () => {
 					at(requests, index).path += "?x=1";
 				},
 				(requests: Sent) => {
-					at(requests, index).body = "{}";
+					at(requests, index).body = {};
 				},
 				(requests: Sent) => {
-					at(requests, index).body = "{";
+					at(requests, index).body = null;
 				},
 				(requests: Sent) => {
 					at(requests, index).headers = at(requests, index).headers.slice(1);
@@ -724,6 +724,23 @@ describe("Go evidence", () => {
 			expect(reasonOf(partial)).toBe("GO_ORIGIN_MISMATCH");
 		}
 		expect(REASONS.GO_ORIGIN_MISMATCH).toBe(1);
+	});
+
+	test("keeps a contradictory origin when the download later fails", () => {
+		const failed = (change: Partial<CommandResult>) =>
+			module(
+				(record) => {
+					record.Origin.Hash = "d".repeat(40);
+					record.Error = "dial tcp: i/o timeout";
+					delete record.Sum;
+				},
+				{ status: 1, ...change },
+			);
+		expect(reasonOf(() => failed({}))).toBe("GO_ORIGIN_MISMATCH");
+		expect(reasonOf(() => failed({ status: 0 }))).toBe("GO_ORIGIN_MISMATCH");
+		expect(reasonOf(() => failed({ truncated: true }))).toBe("GO_MODULE_UNAVAILABLE");
+		expect(reasonOf(() => failed({ timedOut: true }))).toBe("STAGE_TIMEOUT");
+		expect(reasonOf(() => failed({ stderr: "checksum mismatch" }))).toBe("GO_CHECKSUM_MISMATCH");
 	});
 
 	test("is inconclusive when the origin or any of its fields is absent", () => {
@@ -990,7 +1007,7 @@ describe("the SDK stage program", () => {
 			.join("")}NoNewPrivs:\t1\n`,
 		mountinfo: mountinfo("/", "/proc", "/dev/shm", "/sys", "/etc/hosts", "/tmp", "/inputs"),
 		interfaces: ["lo"],
-		env: ["PATH", "HOME"],
+		env: ["PATH", "HOME", "HOSTNAME", "LC_CTYPE"],
 		docker_socket: false,
 		writable: [] as string[],
 		reachable: [] as string[],
@@ -999,6 +1016,10 @@ describe("the SDK stage program", () => {
 	test("names every way the client's surroundings can be open", async () => {
 		const cases: [Partial<typeof isolated>, string[]][] = [
 			[{}, []],
+			[{ env: [...isolated.env, "GPG_KEY", "PYTHON_VERSION", "PYTHON_SHA256"] }, []],
+			[{ env: [...isolated.env, "GOLANG_VERSION", "GOTOOLCHAIN", "GOPATH"] }, []],
+			[{ env: [...isolated.env, "RUSTUP_HOME", "CARGO_HOME", "RUST_VERSION"] }, []],
+			[{ env: [...isolated.env, "LANG"] }, ["environment"]],
 			[{ uid: 0 }, ["root user"]],
 			[{ status: isolated.status.replace("CapEff:\t0", "CapEff:\t1") }, ["capabilities"]],
 			[{ status: isolated.status.replace("CapBnd", "Other") }, ["capabilities"]],
@@ -1114,7 +1135,7 @@ print(json.dumps([
 		const send = `
 import json, sys, urllib.request
 for _ in range(4):
-    request = urllib.request.Request(sys.argv[1] + "/path?q=1", b"body", {"X-Sent": "yes"})
+    request = urllib.request.Request(sys.argv[1] + "/path?q=1", b'{"sent":true}', {"X-Sent": "yes"})
     try:
         with urllib.request.urlopen(request) as response: print(response.status, len(response.read()))
     except urllib.error.HTTPError as error: print(error.code, len(error.read()))`;
@@ -1127,8 +1148,55 @@ for _ in range(4):
 			"500 0",
 		]);
 		expect(value.requests).toHaveLength(4);
-		expect(value.requests[0]).toMatchObject({ method: "POST", path: "/path?q=1", body: "body" });
+		expect(value.requests[0]).toMatchObject({
+			method: "POST",
+			path: "/path?q=1",
+			body: { sent: true },
+		});
 		expect(value.requests[0].headers).toContainEqual(["x-sent", "yes"]);
+	}, 20_000);
+
+	test("checks the raw target and duplicate decoded names in requests to the real stub", async () => {
+		const { path, body: expected } = at(contract.cases, 0).request;
+		const body = JSON.stringify(expected);
+		const reordered = JSON.stringify(
+			Object.fromEntries(Object.entries(expected as object).reverse()),
+		);
+		const duplicate = body.replace('"contract":', '"contract":"other","contract":');
+		const escaped = body.replace('"contract":', '"contr\\u0061ct":"other","contract":');
+		const nested = body.replace('"id":', '"id":"other","id":');
+		const requests = await python(
+			`
+from http.client import HTTPConnection
+with stage.Stub([]) as stub:
+    for path, body in json.loads(sys.argv[1]):
+        client = HTTPConnection("127.0.0.1", stub.server_port)
+        client.request("POST", path, body, json.loads(sys.argv[2]))
+        client.getresponse().read()
+        client.close()
+    print(json.dumps(stub.requests))`,
+			[
+				JSON.stringify([
+					[path, reordered],
+					[`/${path}`, body],
+					[path, duplicate],
+					[path, escaped],
+					[path, nested],
+					[path, "{"],
+					[path, "NaN"],
+				]),
+				JSON.stringify(contract.headers),
+			],
+		);
+		const check = (index: number) =>
+			checkContract(contract, {
+				commands: { client: succeeded(goodOutput()) },
+				requests: [at(requests, index), ...goodRequests().slice(1)],
+			});
+		check(0);
+		expect(requests[1].path).toBe(`/${path}`);
+		for (const index of [1, 2, 3, 4, 5, 6])
+			expect(() => check(index)).toThrow("SDK_CONTRACT_FAILED");
 	}, 20_000);
 
 	test("runs the Python program against this checkout's client", async () => {

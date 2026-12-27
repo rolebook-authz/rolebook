@@ -74,14 +74,15 @@ export function checkGoModule(
 		result.stdout,
 	);
 	if (result.timedOut) throw new CheckError("STAGE_TIMEOUT");
-	if (result.status !== 0 || result.truncated || !found || found.Error) {
+	const failed = result.status !== 0 || result.truncated || !found || found.Error;
+	if (failed) {
 		// Go reports a checksum failure in the record or, when it stops at once, on stderr.
-		const mismatch = /checksum mismatch|SECURITY ERROR/.test(`${found?.Error} ${result.stderr}`);
-		throw new CheckError(mismatch ? "GO_CHECKSUM_MISMATCH" : "GO_MODULE_UNAVAILABLE");
+		if (/checksum mismatch|SECURITY ERROR/.test(`${found?.Error} ${result.stderr}`))
+			throw new CheckError("GO_CHECKSUM_MISMATCH");
 	}
+	if (!found || result.truncated) throw new CheckError("GO_MODULE_UNAVAILABLE");
 	const version = `v${release.version}`;
-	if (found.Path !== GO_MODULE || found.Version !== version || found.Replace !== undefined)
-		throw new CheckError("GO_MODULE_MISMATCH");
+	// Go can resolve the origin before a later step of the same download fails.
 	const expected = {
 		VCS: "git",
 		URL: `https://github.com/${REPOSITORY}`,
@@ -96,6 +97,9 @@ export function checkGoModule(
 	}));
 	const wrong = fields.find(({ value, actual }) => actual !== undefined && actual !== value);
 	if (wrong) throw new CheckError("GO_ORIGIN_MISMATCH", wrong.name);
+	if (failed) throw new CheckError("GO_MODULE_UNAVAILABLE");
+	if (found.Path !== GO_MODULE || found.Version !== version || found.Replace !== undefined)
+		throw new CheckError("GO_MODULE_MISMATCH");
 	const missing = fields.find(({ actual }) => actual === undefined);
 	if (missing) throw new CheckError("GO_ORIGIN_MISSING", missing.name);
 	const [sum, goModSum] = [String(found.Sum), String(found.GoModSum)];

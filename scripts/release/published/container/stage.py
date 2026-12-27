@@ -189,6 +189,24 @@ class Stub(ThreadingHTTPServer):
         self.server_close()
 
 
+def request_body(raw):
+    """Keep member order irrelevant, but reject repeated names before a dict loses them."""
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate member")
+        return obj
+
+    try:
+        body = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+        # Non-finite numbers would make the stage report itself invalid JSON.
+        json.dumps(body, allow_nan=False)
+        return body
+    except (ValueError, RecursionError):
+        return None
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30
@@ -202,9 +220,10 @@ class Handler(BaseHTTPRequestHandler):
             self.server.requests.append(
                 {
                     "method": self.command,
-                    "path": self.path,
+                    # BaseHTTPRequestHandler collapses leading slashes in self.path.
+                    "path": self.requestline.split()[1],
                     "headers": [[name.lower(), value] for name, value in self.headers.items()],
-                    "body": body.decode("utf-8", "replace"),
+                    "body": request_body(body),
                 }
             )
         recorded = self.server.responses

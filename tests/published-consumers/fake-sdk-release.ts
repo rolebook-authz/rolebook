@@ -151,7 +151,7 @@ export const goodRequests = () =>
 		method: request.method,
 		path: request.path,
 		headers: Object.entries(contract.headers),
-		body: JSON.stringify(request.body),
+		body: structuredClone(request.body),
 	}));
 export const goodOutput = () => `${contract.cases.map(({ line }) => line).join("\n")}\n`;
 

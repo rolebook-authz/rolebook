@@ -192,7 +192,7 @@ paths with `.github/ci/affected.json`:
 | `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside `examples/sharing-hono-sqlite`, `examples/tanstack-start`, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
 | `governance` in `affected.json`: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/secret_scanning.yml` | no code checks |
 | `docs/**` and `README.md` | the docs checks, which include the tests in `tests/` that read these pages. `docs/site/cli.mdx` also selects `packages/cli`, and `docs/site/recipes/independent-groups.mdx` also selects `packages/sharing-postgres`, because tests in those packages read them |
-| `scripts/release/published/consumer/{python,go,rust}/**` | that native SDK, whose job builds and runs the program |
+| `scripts/release/published/consumer/{python,go,rust}/**` | that native SDK, whose job runs the consumer program. The Python job also tests the installed contract verifier |
 | `.changeset/*.md` | no code checks. `Check changesets` runs on every pull request and merge group and validates planned releases against `package.json` peers, `skills/manifest.json`, `packages/cli` init recipes, and `query-postgres` Core peer requirements |
 
 The root core checks are the `core` output: in `Verify core and packages` they lint the changed
@@ -444,12 +444,15 @@ run on a new machine yet, so record `diskUsedBytes` and the phase durations from
 5. **Execute, without a network.** The contract bundled in the installed wheel must accept a right
    answer and refuse a contradictory one. Then each program sends three checks from
    `sdks/conformance/decision-service-v1.json` to a stub in its own container: an allow, a denial and
-   an answer that contradicts itself. The client must send exactly those requests, return the right
+   an answer that contradicts itself. The stub preserves the raw request target and rejects duplicate
+   JSON member names after decoding escapes. The client must send exactly those requests, return the right
    typed result, let only the allow through its enforcement call and report the last one as a
    protocol error.
 
 The report adds the release commit, the asset digests, the Go sums, the Rust dependencies and
 `results`, with the exit code of each part that ran. One client's failure does not stop the others.
+If an interrupt or the overall deadline stops `--only all` during npm verification, the SDK check
+never starts and `results.sdks` is absent.
 The exit codes above apply, with one more:
 
 | Exit code | Meaning |

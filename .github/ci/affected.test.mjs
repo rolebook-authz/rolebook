@@ -620,6 +620,7 @@ test("SDK and example edits select only their language, while wire changes selec
 	// Only the SDK jobs build and run the consumer programs of the published check.
 	for (const [file, language] of [
 		["python/main.py", "python"],
+		["python/installed.py", "python"],
 		["go/main.go", "go"],
 		["rust/main.rs", "rust"],
 	]) {

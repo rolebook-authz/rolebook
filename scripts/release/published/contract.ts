@@ -115,11 +115,8 @@ function sent(found: unknown, request: Vector["expectedRequest"], headers: Contr
 		const values = received.filter((entry) => entry?.[0] === name).map((entry) => entry[1]);
 		if (!isDeepStrictEqual(values, [value])) return false;
 	}
-	try {
-		return isDeepStrictEqual(JSON.parse(String(body)), request.body);
-	} catch {
-		return false;
-	}
+	// The stub decodes JSON while it can still detect duplicate member names.
+	return isDeepStrictEqual(body, request.body);
 }
 
 /** Requires the exact requests, one for each case, and the right typed result for every answer. */
