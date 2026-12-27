@@ -1275,14 +1275,27 @@ describe("init plans", () => {
 				floor: false,
 			});
 		const packagesDir = join(import.meta.dir, "..", "..");
-		for (const directory of readdirSync(packagesDir)) {
-			const path = join(packagesDir, directory, "package.json");
-			if (!existsSync(path)) continue;
-			const manifest = JSON.parse(readFileSync(path, "utf8")) as {
-				name: string;
-				peerDependencies?: Record<string, string>;
-			};
-			const peer = manifest.peerDependencies?.["@rolebook/sharing"];
+		interface Manifest {
+			name: string;
+			private?: boolean;
+			peerDependencies?: Record<string, string>;
+		}
+		const manifests = readdirSync(packagesDir)
+			.map((directory) => join(packagesDir, directory, "package.json"))
+			.filter((path) => existsSync(path))
+			.map((path) => JSON.parse(readFileSync(path, "utf8")) as Manifest)
+			.filter((manifest) => manifest.private !== true);
+		/** The package's own Sharing peer, or the one of a peer whose every release needs Sharing 2.x. */
+		const sharingPeer = ({ peerDependencies = {} }: Manifest): string | undefined =>
+			peerDependencies["@rolebook/sharing"] ??
+			manifests
+				.filter(
+					({ name }) =>
+						Object.hasOwn(peerDependencies, name) && Object.hasOwn(SHARING_2_ONLY_PEERS, name),
+				)
+				.map(sharingPeer)[0];
+		for (const manifest of manifests) {
+			const peer = sharingPeer(manifest);
 			if (peer === undefined) continue;
 			expect({
 				name: manifest.name,
@@ -1330,6 +1343,38 @@ describe("init plans", () => {
 			);
 		const planned = (result: Awaited<ReturnType<typeof init>>) =>
 			result.json().dependencies.find((pkg: PlannedPackage) => pkg.name === sharing);
+
+		test("counts each AI package alone, and all of them together", async () => {
+			const adapters = ["@rolebook/mcp", "@rolebook/tanstack-ai", "@rolebook/vercel-ai-sdk"];
+			expect(Object.keys(SHARING_2_ONLY_PEERS)).toEqual([ai, ...adapters]);
+			// An adapter counts even if the project does not list the engine that it needs.
+			for (const names of [...[ai, ...adapters].map((name) => [name]), adapters, [ai, ...adapters]])
+				for (const db of databases) {
+					const declared = Object.fromEntries(names.map((name) => [name, "^1.0.0"]));
+					const added = await plan(db, { dependencies: declared });
+					expect({ db, names, code: added.code }).toEqual({ db, names, code: 0 });
+					expect(planned(added)).toEqual({ name: sharing, range: "^2.1.0", status: "add" });
+
+					const old = { dependencies: { ...declared, [sharing]: "^2.0.0" } };
+					const refused = await plan(db, old);
+					expect({ db, names, code: refused.code }).toEqual({ db, names, code: 2 });
+					expect(await errorCode(db, old)).toBe("INCOMPATIBLE_SHARING_PEERS");
+					expect(refused.stderr).toContain(
+						`${names.join(", ")} in package.json ${names.length === 1 ? "requires" : "require"} ${sharing} ^2.1.0. Update ${sharing}@^2.0.0 to a version matching ^2.1.0`,
+					);
+					// The update that the message asks for is enough.
+					const updated = await plan(db, {
+						dependencies: { ...declared, [sharing]: "^2.1.0" },
+					});
+					expect({ db, names, code: updated.code }).toEqual({ db, names, code: 0 });
+
+					const mixed = await plan(db, {
+						dependencies: { ...declared, "@rolebook/server": "1.1.0" },
+					});
+					expect({ db, names, code: mixed.code }).toEqual({ db, names, code: 2 });
+					expect(mixed.stderr).toContain("Update @rolebook/server@1.1.0 to support Sharing 2");
+				}
+		});
 
 		test("raises the added Sharing range, whatever its own range and section", async () => {
 			for (const db of databases)
