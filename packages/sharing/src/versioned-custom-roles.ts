@@ -17,6 +17,7 @@ import {
 	type DerivedRoleSource,
 	policyLimitFailure,
 	policyWithCustomRoles,
+	ruleSetsDiffer,
 	storedRulesJson,
 } from "./custom-roles.js";
 import { permissionsAboveTemplate, templateDerivedRules } from "./delegation.js";
@@ -966,7 +967,13 @@ async function previewRoleSet(
 			was !== undefined &&
 			will !== undefined &&
 			JSON.stringify(was.rules) !== JSON.stringify(will.rules);
-		if (beforeStatus === afterStatus && !rulesChanged) continue;
+		// Another template can carry other denies under the same operator rules.
+		const templateChangedRules =
+			was?.status === "available" &&
+			will?.status === "available" &&
+			was.template !== will.template &&
+			ruleSetsDiffer(was.effectiveRules, will.effectiveRules);
+		if (beforeStatus === afterStatus && !rulesChanged && !templateChangedRules) continue;
 		changes.push(
 			Object.freeze({
 				resourceType: view.resourceType,

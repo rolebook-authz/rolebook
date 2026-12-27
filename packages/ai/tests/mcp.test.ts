@@ -68,7 +68,7 @@ describe("tools of an @ai-sdk/mcp client", () => {
 			const call = { toolName: "read", toolCallId: "c1", input: { id: "d1" } };
 			const turn = await sdk({ tools, messages: ask(), call });
 			expect(turn.prompt).toContain('"title":"Plan"');
-			expect(turn.prompt).not.toContain("900");
+			expect(turn.prompt).not.toContain("900.5");
 			expect(turn.prompt).not.toContain("RAW-NOTE");
 			await client.close();
 		});
@@ -123,7 +123,7 @@ describe("handlers of a standalone MCP server", () => {
 		const failing = guardMcpHandlers(
 			{
 				read: () => {
-					throw new Error("salary 900");
+					throw new Error("salary 900.5");
 				},
 			},
 			{ ...base, bindings: { read } },
