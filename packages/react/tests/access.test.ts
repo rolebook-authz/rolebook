@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createSharingClient } from "@rolebook/client";
 import { createSharingHandler } from "@rolebook/server";
 import { createFixture, editor, owner, project } from "../../client/tests/fixture.js";
@@ -7,13 +7,15 @@ import {
 	describeWithFallback,
 	hintsFrom,
 	isUnknownDescriptionOperation,
+	type SharingAccessStore,
 } from "../src/core/access.js";
 import type { SharingKitClient } from "../src/core/client.js";
 import { createMemoryIntentStore } from "../src/core/intent-store.js";
 import { createIntentRegistry } from "../src/core/intents.js";
 import { createSharingMutationRunner } from "../src/core/mutations.js";
-import { scopeKey } from "../src/core/scope.js";
-import { deferred, httpError, scope } from "./helpers.js";
+import * as scopes from "../src/core/scope.js";
+import { type SharingResource, type SharingScope, scopeKey } from "../src/core/scope.js";
+import { type Deferred, deferred, httpError, scope, scriptedClient } from "./helpers.js";
 
 const actions = {
 	members: "manage_members",
@@ -554,6 +556,443 @@ describe("cache states", () => {
 		store.retain(otherPolicy);
 		expect(store.get(scopeKey(scope, project)).status).toBe("loading");
 		expect(store.get(scopeKey(otherPolicy, project)).status).toBe("fresh");
+	});
+});
+
+describe("a superseded load starts no further read", () => {
+	const later = { type: "project", id: "project_2" };
+	const other = { ...scope, actor: "user:other" };
+	const key = scopeKey(scope, project);
+	const details = (resource: SharingResource, sharingRevision = "1") =>
+		({
+			ok: true,
+			code: "DESCRIBED",
+			access: { direct: { resource, sharingRevision, members: [] }, inherited: [] },
+		}) as never;
+
+	/** Every read is logged as `operation:resource`; details reads of `project` wait for a gate. */
+	function gated() {
+		const calls: string[] = [];
+		const gates: Deferred<never>[] = [];
+		const client: SharingKitClient = {
+			...scriptedClient(),
+			describeAccessDetails: ({ resource }) => {
+				calls.push(`details:${resource.id}`);
+				if (resource.id !== project.id) return Promise.resolve(details(resource));
+				const gate = deferred<never>();
+				gates.push(gate);
+				return gate.promise;
+			},
+			describeInheritedAccess: async ({ resource }) => {
+				calls.push(`inherited:${resource.id}`);
+				return details(resource);
+			},
+			describeAccess: async ({ resource }) => {
+				calls.push(`describe:${resource.id}`);
+				return { ok: false, code: "NOT_FOUND_OR_DENIED" };
+			},
+			permissions: async ({ resource }) => {
+				calls.push(`permissions:${resource.id}`);
+				return {
+					ok: true,
+					code: "EVALUATED",
+					permissions: { resource, sharingRevision: "1", allowed: {}, decisions: {} },
+				};
+			},
+		};
+		return { client, calls, gates };
+	}
+
+	/** Supersede the load of `project` in `scope`; returns the scope a later load may use. */
+	const supersede: Record<string, (store: SharingAccessStore) => SharingScope> = {
+		"retain of another scope": (store) => {
+			store.retain(other);
+			return other;
+		},
+		clear: (store) => {
+			store.clear();
+			return scope;
+		},
+		"a forced load": (store) => {
+			void store.load(scope, project, { force: true });
+			return scope;
+		},
+	};
+
+	/** Load, supersede, answer the superseded read with `answer`, then load `later`. */
+	async function run(
+		replace: (store: SharingAccessStore) => SharingScope,
+		answer: (gate: Deferred<never>) => void,
+	) {
+		const { client, calls, gates } = gated();
+		const store = createSharingAccessStore({ client, actions });
+		let notified = 0;
+		store.subscribe(key, () => {
+			notified += 1;
+		});
+		const first = store.load(scope, project);
+		const scopeNow = replace(store);
+		const before = { calls: calls.length, notified };
+		answer(gates[0] as Deferred<never>);
+		expect(await first).toEqual({ status: "loading" });
+		expect(calls.slice(before.calls)).toEqual([]);
+		expect(notified).toBe(before.notified);
+		expect((await store.load(scopeNow, later)).status).toBe("fresh");
+		return calls.slice(before.calls);
+	}
+
+	for (const [how, replace] of Object.entries(supersede)) {
+		test(`${how}: a typed UNKNOWN_OPERATION stops there, and is remembered`, async () => {
+			expect(
+				await run(replace, (gate) => gate.reject(httpError(404, "UNKNOWN_OPERATION"))),
+			).toEqual(["inherited:project_2", "permissions:project_2"]);
+		});
+
+		test(`${how}: an ambiguous empty 404 stops there, and is not remembered`, async () => {
+			expect(
+				await run(replace, (gate) => gate.reject(httpError(404, "UNEXPECTED_RESPONSE"))),
+			).toEqual(["details:project_2", "permissions:project_2"]);
+		});
+
+		test(`${how}: a revision mismatch is not retried`, async () => {
+			expect(await run(replace, (gate) => gate.resolve(details(project, "9")))).toEqual([
+				"details:project_2",
+				"permissions:project_2",
+			]);
+		});
+	}
+
+	test("superseded during the second preferred read: the original read is not started", async () => {
+		const { client, calls, gates } = gated();
+		const inherited = deferred<never>();
+		client.describeInheritedAccess = ({ resource }) => {
+			calls.push(`inherited:${resource.id}`);
+			return inherited.promise;
+		};
+		const store = createSharingAccessStore({ client, actions });
+		const first = store.load(scope, project);
+		gates[0]?.reject(httpError(404, "UNKNOWN_OPERATION"));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const started = ["details:project_1", "permissions:project_1", "inherited:project_1"];
+		expect(calls).toEqual(started);
+		store.clear();
+		inherited.reject(httpError(404, "UNKNOWN_OPERATION"));
+		await first;
+		expect(calls).toEqual(started);
+	});
+
+	test("superseded by a listener before its first read: nothing is read", async () => {
+		const { client, calls, gates } = gated();
+		const store = createSharingAccessStore({ client, actions });
+		const loaded = store.load(scope, project);
+		gates[0]?.resolve(details(project));
+		await loaded;
+		const before = calls.length;
+		const unsubscribe = store.subscribe(key, () => {
+			unsubscribe();
+			store.retain(other);
+		});
+		expect(await store.invalidate(scope, project)).toEqual({ status: "loading" });
+		expect(calls).toHaveLength(before);
+	});
+
+	/** What follows the failed load of `project` before its description read settles. */
+	const following: Record<
+		string,
+		((store: SharingAccessStore) => Promise<{ readonly status: string }>) | undefined
+	> = {
+		"on its own": undefined,
+		"before a new load": (store) => store.load(scope, project),
+		"before an invalidate": (store) => store.invalidate(scope, project),
+	};
+
+	/** Fail `permissions` first, start `next`, then reject the orphaned details read with `code`. */
+	async function orphan(
+		next: ((store: SharingAccessStore) => Promise<{ readonly status: string }>) | undefined,
+		code: string,
+	) {
+		const { client, calls, gates } = gated();
+		const { permissions } = client;
+		const refused = deferred<never>();
+		client.permissions = (input) => {
+			client.permissions = permissions;
+			calls.push(`permissions:${input.resource.id}`);
+			return refused.promise;
+		};
+		const store = createSharingAccessStore({ client, actions });
+		const failed = store.load(scope, project);
+		refused.reject(httpError(503, "UNAVAILABLE"));
+		expect(await failed).toEqual({ status: "unavailable", code: "UNAVAILABLE" });
+		const replacement = next?.(store);
+		const attempt = ["details:project_1", "permissions:project_1"];
+		const started = replacement === undefined ? attempt : [...attempt, ...attempt];
+		expect(calls).toEqual(started);
+
+		gates[0]?.reject(httpError(404, code));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(calls).toEqual(started);
+		if (replacement !== undefined) {
+			gates[1]?.resolve(details(project));
+			expect((await replacement).status).toBe("fresh");
+		}
+		expect((await store.load(scope, later)).status).toBe("fresh");
+		return calls.slice(started.length);
+	}
+
+	for (const [when, next] of Object.entries(following)) {
+		test(`permissions failed first, ${when}: a late UNKNOWN_OPERATION stops there, and is remembered`, async () => {
+			expect(await orphan(next, "UNKNOWN_OPERATION")).toEqual([
+				"inherited:project_2",
+				"permissions:project_2",
+			]);
+		});
+
+		test(`permissions failed first, ${when}: a late ambiguous 404 stops there, and is not remembered`, async () => {
+			expect(await orphan(next, "UNEXPECTED_RESPONSE")).toEqual([
+				"details:project_2",
+				"permissions:project_2",
+			]);
+		});
+	}
+
+	for (const [code, remembered] of [
+		["UNKNOWN_OPERATION", true],
+		["UNEXPECTED_RESPONSE", false],
+	] as const) {
+		test(`permissions and then details fail in one turn: a 404 ${code} stops there, and is ${remembered ? "" : "not "}remembered`, async () => {
+			const { client, calls, gates } = gated();
+			const { permissions } = client;
+			const refused = deferred<never>();
+			client.permissions = ({ resource }) => {
+				calls.push(`permissions:${resource.id}`);
+				return refused.promise;
+			};
+			const store = createSharingAccessStore({ client, actions });
+			const failed = store.load(scope, project);
+			// Nothing is awaited between the two, so no microtask runs before both have failed.
+			refused.reject(httpError(503, "UNAVAILABLE"));
+			gates[0]?.reject(httpError(404, code));
+			expect(await failed).toEqual({ status: "unavailable", code: "UNAVAILABLE" });
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(calls).toEqual(["details:project_1", "permissions:project_1"]);
+
+			client.permissions = permissions;
+			expect((await store.load(scope, later)).status).toBe("fresh");
+			expect(calls.slice(2)).toEqual([
+				remembered ? "inherited:project_2" : "details:project_2",
+				"permissions:project_2",
+			]);
+		});
+	}
+
+	/** Cache an answer, hold a forced re-read of it, then have a listener throw out of `replace`. */
+	async function interrupted(replace: (store: SharingAccessStore) => unknown) {
+		const { client, calls, gates } = gated();
+		const store = createSharingAccessStore({ client, actions });
+		const loaded = store.load(scope, project);
+		gates[0]?.resolve(details(project));
+		expect((await loaded).status).toBe("fresh");
+		const held = store.load(scope, project, { force: true });
+		const unsubscribe = store.subscribe(key, () => {
+			throw new Error("listener");
+		});
+		expect(() => replace(store)).toThrow("listener");
+		unsubscribe();
+		const seen: string[] = [];
+		store.subscribe(key, () => seen.push(store.get(key).status));
+		return { store, calls, gates, held, seen };
+	}
+
+	for (const [how, replace] of [
+		["an invalidate", (store: SharingAccessStore) => store.invalidate(scope, project)],
+		["a forced load", (store: SharingAccessStore) => store.load(scope, project, { force: true })],
+	] as const) {
+		test(`a listener that throws out of ${how}: the read it replaced does not publish`, async () => {
+			const { store, gates, held, seen } = await interrupted(replace);
+			gates[1]?.resolve(details(project));
+			expect((await held).status).toBe("stale");
+			expect(store.get(key).status).toBe("stale");
+			expect(seen).toEqual([]);
+		});
+
+		test(`a listener that throws out of ${how}: the next load reads again`, async () => {
+			const { store, calls, gates, held, seen } = await interrupted(replace);
+			const before = calls.length;
+			const next = store.load(scope, project);
+			expect(calls.slice(before)).toEqual(["details:project_1", "permissions:project_1"]);
+			gates[1]?.resolve(details(project));
+			expect((await held).status).toBe("stale");
+			expect(seen).not.toContain("fresh");
+			gates[2]?.resolve(details(project));
+			expect((await next).status).toBe("fresh");
+			expect(store.get(key).status).toBe("fresh");
+		});
+	}
+
+	test("a listener that loads while a load begins does not share its turn to publish", async () => {
+		const { client, gates } = gated();
+		const store = createSharingAccessStore({ client, actions });
+		const loaded = store.load(scope, project);
+		gates[0]?.resolve(details(project));
+		await loaded;
+		let inner: Promise<unknown> | undefined;
+		const unsubscribe = store.subscribe(key, () => {
+			unsubscribe();
+			inner = store.load(scope, project);
+		});
+		const outer = store.invalidate(scope, project);
+		gates[1]?.reject(httpError(503, "UNAVAILABLE"));
+		await inner;
+		expect(store.get(key).status).toBe("stale");
+		gates[2]?.resolve(details(project));
+		expect((await outer).status).toBe("fresh");
+	});
+
+	test("a load that is still current retries a revision mismatch, then fails closed", async () => {
+		const { client, calls, gates } = gated();
+		const store = createSharingAccessStore({ client, actions });
+		const loading = store.load(scope, project);
+		gates[0]?.resolve(details(project, "9"));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		gates[1]?.resolve(details(project, "9"));
+		expect(await loading).toEqual({ status: "unavailable", code: "REVISION_MISMATCH" });
+		const attempt = ["details:project_1", "permissions:project_1"];
+		expect(calls).toEqual([...attempt, ...attempt]);
+	});
+});
+
+describe("retain sweeps the cache once per scope", () => {
+	const other = { ...scope, actor: "user:other" };
+	const resources = ["r1", "r2", "r3"].map((id) => ({ type: "project", id }));
+	const [r1] = resources as [SharingResource];
+
+	/** A store whose reads count, and are denied: an entry is `denied` until it is dropped. */
+	function counted() {
+		const client = scriptedClient();
+		const describeAccess = spyOn(client, "describeAccess");
+		const store = createSharingAccessStore({ client, actions });
+		const status = (at: SharingScope, resource: SharingResource) =>
+			store.get(scopeKey(at, resource)).status;
+		const fill = (at: SharingScope) =>
+			Promise.all(resources.map((resource) => store.load(at, resource)));
+		return { store, describeAccess, status, fill };
+	}
+
+	test("the same scope is swept once; a change of any part sweeps again", async () => {
+		const { store, status, fill } = counted();
+		// Entries from before the first retain, in this scope and in another.
+		await fill(scope);
+		await fill(other);
+		const compared = spyOn(scopes, "keyBelongsTo");
+		try {
+			store.retain(scope);
+			expect(compared).toHaveBeenCalledTimes(6);
+			for (const resource of resources) {
+				expect(status(scope, resource)).toBe("denied");
+				expect(status(other, resource)).toBe("loading");
+			}
+
+			compared.mockClear();
+			for (let index = 0; index < 1_000; index += 1) store.retain({ ...scope });
+			expect(compared).toHaveBeenCalledTimes(0);
+			for (let index = 0; index < 1_000; index += 1) {
+				store.retain({ ...scope });
+				await store.load(scope, r1);
+			}
+			// One comparison per load, its own guard; none from a sweep of the three entries.
+			expect(compared).toHaveBeenCalledTimes(1_000);
+
+			let previous: SharingScope = scope;
+			for (const change of [
+				{ tenant: "tenant_b" },
+				{ actor: "user:b" },
+				{ policy: "p2" },
+				{ context: "mfa" },
+			]) {
+				const changed = { ...previous, ...change };
+				await fill(previous);
+				compared.mockClear();
+				store.retain(changed);
+				expect(compared).toHaveBeenCalledTimes(3);
+				expect(status(previous, r1)).toBe("loading");
+				expect(await store.load(previous, r1)).toEqual({ status: "loading" });
+				previous = changed;
+			}
+		} finally {
+			compared.mockRestore();
+		}
+	});
+
+	test("a listener that throws leaves the rest to the next retain of the same scope", async () => {
+		const { store, status, fill } = counted();
+		await fill(other);
+		const unsubscribe = store.subscribe(scopeKey(other, r1), () => {
+			throw new Error("listener");
+		});
+		expect(() => store.retain(scope)).toThrow("listener");
+		expect(resources.map((resource) => status(other, resource))).toEqual([
+			"loading",
+			"denied",
+			"denied",
+		]);
+		unsubscribe();
+		store.retain(scope);
+		expect(resources.map((resource) => status(other, resource))).toEqual([
+			"loading",
+			"loading",
+			"loading",
+		]);
+	});
+
+	test("a listener that retains and loads another scope keeps what it loaded", async () => {
+		const { store, describeAccess, status, fill } = counted();
+		const old = { ...scope, actor: "user:old" };
+		await fill(old);
+		let loaded: Promise<unknown> | undefined;
+		const unsubscribe = store.subscribe(scopeKey(old, r1), () => {
+			unsubscribe();
+			store.retain(other);
+			loaded = store.load(other, r1);
+		});
+		store.retain(scope);
+		expect(await loaded).toEqual({ status: "denied" });
+		expect(status(other, r1)).toBe("denied");
+		expect(resources.map((resource) => status(old, resource))).toEqual([
+			"loading",
+			"loading",
+			"loading",
+		]);
+		// The scope retained last is the one that is read.
+		const reads = describeAccess.mock.calls.length;
+		expect(await store.load(scope, r1)).toEqual({ status: "loading" });
+		expect(describeAccess).toHaveBeenCalledTimes(reads);
+	});
+
+	test("a listener that retains another scope and then this one again leaves this one swept", async () => {
+		const { store, status, fill } = counted();
+		await fill(scope);
+		await fill(other);
+		const old = { ...scope, actor: "user:old" };
+		await fill(old);
+		const unsubscribe = store.subscribe(scopeKey(other, r1), () => {
+			unsubscribe();
+			store.retain(old);
+			store.retain(scope);
+			void store.load(scope, r1);
+		});
+		store.retain(scope);
+		expect((await store.load(scope, r1)).status).toBe("denied");
+		for (const resource of resources) {
+			expect(status(other, resource)).toBe("loading");
+			expect(status(old, resource)).toBe("loading");
+		}
+		const compared = spyOn(scopes, "keyBelongsTo");
+		try {
+			store.retain(scope);
+			expect(compared).toHaveBeenCalledTimes(0);
+		} finally {
+			compared.mockRestore();
+		}
 	});
 });
 

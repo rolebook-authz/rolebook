@@ -1236,23 +1236,27 @@ export function createSharingMutationRunner(
 			const resource = normalizeResource(resourceInput);
 			const records = await registry.list(scope, resource);
 			const at = now();
-			const digest = await resourceDigestFor(scope, resource);
-			const listed = new Set(records.map((record) => record.intentId));
-			const local = [...faulted.values()]
-				.map(({ record }) => record)
-				.filter((record) => record.resourceDigest === digest && !listed.has(record.intentId))
-				.map((record) =>
-					freeze({
-						intentId: record.intentId,
-						kind: record.kind,
-						status: "unknown" as const,
-						createdAt: record.createdAt,
-						sentAt: record.sentAt,
-						attempts: record.attempts,
-						inFlight: inflight.has(record.intentId),
-						storageFault: true as const,
-					}),
-				);
+			// Almost always empty; the digest and the comparison are only for a runner that saw a fault.
+			let local: readonly UnresolvedIntent[] = [];
+			if (faulted.size > 0) {
+				const digest = await resourceDigestFor(scope, resource);
+				const listed = new Set(records.map((record) => record.intentId));
+				local = [...faulted.values()]
+					.map(({ record }) => record)
+					.filter((record) => record.resourceDigest === digest && !listed.has(record.intentId))
+					.map((record) =>
+						freeze({
+							intentId: record.intentId,
+							kind: record.kind,
+							status: "unknown" as const,
+							createdAt: record.createdAt,
+							sentAt: record.sentAt,
+							attempts: record.attempts,
+							inFlight: inflight.has(record.intentId),
+							storageFault: true as const,
+						}),
+					);
+			}
 			return Object.freeze([
 				...local,
 				...records.map((record) => {
