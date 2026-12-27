@@ -11,7 +11,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { select } from "./affected.mjs";
@@ -321,6 +321,58 @@ test("testParts puts every separate file in exactly one part", () => {
 	);
 });
 
+test("testParts accepts one spelling of each path and no unknown keys", () => {
+	const valid = {
+		files: ["tests/a.test.ts", "tests/sub/b.test.tsx"],
+		seconds: 1,
+		owns: ["src/a.ts", "src/sub/b.tsx"],
+		coverageTests: ["tests/c.test.ts", "tests/sub/d.test.ts"],
+	};
+	const workspace = { seconds: 1, testArgs: ["--timeout", "30000"], parallel: true };
+	assert.equal(testParts({ big: { ...workspace, apart: [valid] } }).length, 1);
+
+	const paths = {
+		files: ["tests", "a.test.ts", /not a plain test file path/],
+		owns: ["src", "a.ts", /not a plain source path/],
+		coverageTests: ["tests", "a.test.ts", /invalid coverage test/],
+	};
+	for (const [field, [dir, file, message]] of Object.entries(paths)) {
+		for (const path of [
+			`${dir}/../${dir}/${file}`,
+			`${dir}/sub/../${file}`,
+			`../${dir}/${file}`,
+			`./${dir}/${file}`,
+			`${dir}/./${file}`,
+			`/${dir}/${file}`,
+			`${dir}//${file}`,
+			`${dir}/${file}/`,
+			`${dir}/*/${file}`,
+			`${dir}/*${file}`,
+			[`${dir}/${file}`],
+			1,
+			null,
+		])
+			assert.throws(
+				() => testParts({ big: { apart: [{ ...valid, [field]: [path] }] } }),
+				message,
+				`${field} must reject ${JSON.stringify(path)}`,
+			);
+		assert.throws(() => testParts({ big: { apart: [{ ...valid, [field]: `${dir}/${file}` }] } }));
+	}
+
+	for (const key of ["withRest", "coverageTest"]) {
+		for (const value of [true, valid.coverageTests, undefined])
+			assert.throws(
+				() => testParts({ big: { apart: [{ ...valid, [key]: value }] } }),
+				new RegExp(`big test part 1 has unknown keys: ${key}`),
+			);
+		assert.throws(
+			() => testParts({ big: { [key]: true, apart: [valid] } }),
+			new RegExp(`big has unknown keys: ${key}`),
+		);
+	}
+});
+
 function workflowJob(workflowText, jobId) {
 	const jobBlockPattern = new RegExp(
 		`^  ${jobId}:\\n([\\s\\S]*?)(?=^  [a-z0-9-]+:|(?![\\s\\S]))`,
@@ -414,6 +466,14 @@ test("committed CI workflow shards partition every discovered non-root workspace
 		const { name, scripts } = JSON.parse(readFileSync(join(repoRoot, dir, "package.json"), "utf8"));
 		return { name, dir, scripts };
 	});
+	// The journey directory holds tests too, and the shared pattern below only requires `tests`.
+	const betterAuth = packages.find(({ name }) => name === "@rolebook/better-auth");
+	assert.ok(existsSync(join(repoRoot, betterAuth.dir, "journey/signup-share.test.ts")));
+	assert.match(
+		betterAuth.scripts["test:coverage"],
+		/(?:^|&& )bun test tests journey --coverage(?: |$)/,
+		"@rolebook/better-auth must run both tests and journey with coverage",
+	);
 	for (const [name, config] of Object.entries(table)) {
 		const pkg = packages.find((item) => item.name === name);
 		assert.ok(pkg, `test-parts.json names ${name}, which is not a workspace`);
@@ -441,10 +501,19 @@ test("committed CI workflow shards partition every discovered non-root workspace
 			// Bun 1.4.3 does not apply another config's ignore patterns with parallel workers.
 			assert.ok(!config.parallel, `${name} cannot own sources in parts and run parallel workers`);
 		}
+		const sources = new Set(
+			readdirSync(join(repoRoot, pkg.dir, "src"), { recursive: true, withFileTypes: true })
+				.filter((entry) => entry.isFile() && /\.tsx?$/.test(entry.name))
+				.map((entry) =>
+					relative(join(repoRoot, pkg.dir), join(entry.parentPath, entry.name)).replaceAll(
+						"\\",
+						"/",
+					),
+				),
+		);
 		for (const { files, seconds, owns = [], coverageTests = [] } of config.apart) {
 			assert.ok(seconds > 0, `${name} test parts need their measured seconds`);
-			for (const file of owns)
-				assert.ok(existsSync(join(repoRoot, pkg.dir, file)), `${name} has no ${file}`);
+			for (const file of owns) assert.ok(sources.has(file), `${name} has no source file ${file}`);
 			for (const file of [...files, ...coverageTests])
 				assert.ok(existsSync(join(repoRoot, pkg.dir, file)), `${name} has no ${file}`);
 		}

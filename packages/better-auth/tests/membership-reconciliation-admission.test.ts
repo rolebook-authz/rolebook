@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { mutationTransactionPort } from "@rolebook/sharing/internal/transaction-runtime";
 import { FIRST_ADMISSION_GENERATION } from "../src/membership-reconciliation-admission.js";
 import {
@@ -17,8 +17,6 @@ import { createSharingBindingRuntime } from "../src/membership-runtime.js";
 import { fixture } from "./membership-reconciliation-fixtures.js";
 import { dropScratchTemplates, SETUP_CAPS } from "./pg-setup.js";
 
-// Each PostgreSQL case clones, arms and drops its own database before it can finish.
-setDefaultTimeout(30_000);
 afterAll(dropScratchTemplates, 60_000);
 
 type Options = NonNullable<Parameters<typeof fixture>[1]>;
@@ -73,7 +71,11 @@ async function admission(dialect: "sqlite" | "postgres", options: Options = {}) 
 const refused = (reason: string) => ({ status: "refused" as const, reason }) as AdmissionResult;
 
 for (const dialect of ["sqlite", "postgres"] as const) {
-	const run = test.skipIf(dialect === "postgres" && !SETUP_CAPS.createdb);
+	// Each PostgreSQL case clones, arms and drops its own database before it can finish.
+	const run = (label: string, body: () => Promise<void>) =>
+		dialect === "postgres"
+			? test.skipIf(!SETUP_CAPS.createdb)(label, body, 30_000)
+			: test(label, body);
 	for (const single of [true, false])
 		for (const account of [false, true]) {
 			const label = `${dialect} ${single ? "single" : "membership-table"}${account ? " +account" : ""}`;

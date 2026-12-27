@@ -17,6 +17,27 @@ export function workspaceTestWeight(root, directory, seconds) {
 	return Math.max(1, count);
 }
 
+const workspaceKeys = new Set(["seconds", "testArgs", "parallel", "apart"]);
+const partKeys = new Set(["files", "seconds", "owns", "coverageTests"]);
+// Directory names cannot contain dots, so each file has exactly one accepted spelling.
+const testFile = /^(?:[\w-]+\/)*[\w.-]+\.test\.tsx?$/;
+const sourceFile = /^src\/(?:[\w-]+\/)*[\w.-]+\.tsx?$/;
+const coverageTestFile = /^tests\/(?:[\w-]+\/)*[\w.-]+\.test\.tsx?$/;
+
+function rejectUnknownKeys(value, allowed, label) {
+	const unknown = Object.keys(value).filter((key) => !allowed.has(key));
+	if (unknown.length > 0) throw new Error(`${label} has unknown keys: ${unknown.join(", ")}.`);
+}
+
+/** RegExp.test converts its argument to a string, so check the type first. */
+function isPlainPath(value, pattern) {
+	return (
+		typeof value === "string" &&
+		pattern.test(value) &&
+		!value.split("/").some((segment) => segment === "." || segment === "..")
+	);
+}
+
 /**
  * Test files that run apart from their package's coverage run, one entry per shard item.
  *
@@ -30,23 +51,28 @@ export function workspaceTestWeight(root, directory, seconds) {
  */
 export function testParts(table) {
 	const parts = [];
-	for (const [name, { apart = [] }] of Object.entries(table)) {
+	for (const [name, workspace] of Object.entries(table)) {
+		rejectUnknownKeys(workspace, workspaceKeys, name);
+		const { apart = [] } = workspace;
 		const seen = new Set();
 		const owned = new Set();
 		const repeated = new Set();
-		for (const [index, { files, seconds, owns = [], coverageTests = [] }] of apart.entries()) {
+		for (const [index, part] of apart.entries()) {
+			rejectUnknownKeys(part, partKeys, `${name} test part ${index + 1}`);
+			const { files, seconds, owns = [], coverageTests = [] } = part;
 			if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0)
 				throw new Error(`${name} test part seconds must be a positive finite number.`);
 			if (!Array.isArray(files) || files.length === 0)
 				throw new Error(`${name} has a test part without files.`);
 			for (const file of files) {
-				if (!/^[\w./-]+\.test\.tsx?$/.test(file))
+				if (!isPlainPath(file, testFile))
 					throw new Error(`${name} test part names ${file}, which is not a plain test file path.`);
 				if (seen.has(file)) throw new Error(`${name} lists ${file} in two test parts.`);
 				seen.add(file);
 			}
+			if (!Array.isArray(owns)) throw new Error(`${name} needs a list of owned source files.`);
 			for (const file of owns) {
-				if (!/^src\/[\w./-]+\.tsx?$/.test(file))
+				if (!isPlainPath(file, sourceFile))
 					throw new Error(`${name} test part owns ${file}, which is not a plain source path.`);
 				if (owned.has(file)) throw new Error(`${name} has two test parts that own ${file}.`);
 				owned.add(file);
@@ -54,11 +80,7 @@ export function testParts(table) {
 			if (!Array.isArray(coverageTests) || new Set(coverageTests).size !== coverageTests.length)
 				throw new Error(`${name} needs a list of distinct coverage tests.`);
 			for (const file of coverageTests) {
-				if (
-					typeof file !== "string" ||
-					!/^tests\/(?:[\w-]+\/)*[\w.-]+\.test\.tsx?$/.test(file) ||
-					file === "tests/sources-loaded.test.ts"
-				)
+				if (!isPlainPath(file, coverageTestFile) || file === "tests/sources-loaded.test.ts")
 					throw new Error(`${name} has an invalid coverage test: ${file}.`);
 				repeated.add(file);
 			}
