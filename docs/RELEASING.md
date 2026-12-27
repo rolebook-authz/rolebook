@@ -345,6 +345,10 @@ signature of every locked dependency, then runs the README quick start against t
 serves. Exit code 1 means that a published package failed a check. Exit code 2 means that the run was
 inconclusive, so it is not a pass. See [Published package check](./MAINTAINING.md#published-package-check).
 
+Without such a machine, run the **Docker verification** workflow on `main` with the mode `npm`. Start a
+new run after each release record merges, because a re-run keeps the old commit. See
+[Run a Docker check on GitHub](./MAINTAINING.md#run-a-docker-check-on-github).
+
 SDK releases have their own version and are checked with `--only sdks --sdk-version <version>`, as
 [SDK releases](../sdks/RELEASING.md#check-the-published-release) explains.
 

@@ -1,0 +1,110 @@
+# Hand-maintained. Runs one of the two Docker checks of docs/MAINTAINING.md on a new GitHub-hosted
+# machine. Manual dispatch only: it is not part of the pull request gate, a release or a schedule, and
+# it publishes nothing. The guard prevents a mistaken run. It is not a security boundary, because
+# another ref can change this file, so only a run of reviewed `main` is evidence.
+name: Docker verification
+run-name: ${{ inputs.mode == 'npm' && 'Verify the published npm packages' || inputs.mode == 'sdk-rehearsal' && 'Rehearse the SDK check (not a published release)' || 'Refused - unknown mode' }}
+'on':
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: npm checks the recorded npm releases. sdk-rehearsal checks SDK assets built from this commit, not a published release.
+        type: choice
+        required: true
+        options:
+        - npm
+        - sdk-rehearsal
+permissions:
+  contents: read
+# A second run of a mode on the same ref waits for the first. GitHub keeps one waiting run and cancels older ones.
+concurrency:
+  group: docker-verification-${{ github.ref }}-${{ inputs.mode }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    name: Docker verification
+    # Never vars.CI_RUNNER: the check runs published code and needs a machine that is then discarded.
+    runs-on: ubuntu-24.04
+    # More than the sum of the step limits. The check itself stops after 20 minutes.
+    timeout-minutes: 85
+    steps:
+    - name: Refuse any run but a dispatch of main on a hosted runner
+      id: guard
+      timeout-minutes: 1
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+      run: |
+        refuse() {
+          echo "::error::Refused: $1"
+          exit 1
+        }
+        [ "$GITHUB_REPOSITORY" = "rolebook-authz/rolebook" ] || refuse "this is not the public Rolebook repository."
+        [ "$REPOSITORY_PRIVATE" = "false" ] || refuse "the repository is not public."
+        [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] || refuse "this is not a manual dispatch."
+        [ "$GITHUB_REF" = "refs/heads/main" ] || refuse "the ref is not main."
+        [ "$GITHUB_WORKFLOW_REF" = "rolebook-authz/rolebook/.github/workflows/docker-verification.yml@refs/heads/main" ] || refuse "the workflow is not the one on main."
+        [ -n "$GITHUB_SHA" ] && [ "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA" ] || refuse "the workflow and the event have different commits."
+        [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] || refuse "the runner is not hosted by GitHub."
+        [ "$RUNNER_OS" = "Linux" ] && [ "$RUNNER_ARCH" = "X64" ] || refuse "the runner is not Linux x64."
+        case "$MODE" in
+          npm | sdk-rehearsal) ;;
+          *) refuse "the mode is unknown." ;;
+        esac
+    - name: Check out the dispatched commit
+      timeout-minutes: 5
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - name: Require the checkout to be the dispatched commit
+      timeout-minutes: 1
+      shell: bash
+      run: |
+        head="$(git rev-parse HEAD)"
+        if [ "$head" != "$GITHUB_SHA" ] || [ "$head" != "$GITHUB_WORKFLOW_SHA" ]; then
+          echo "::error::The checkout is not the dispatched commit."
+          exit 1
+        fi
+    - name: Set up Bun
+      timeout-minutes: 5
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+        no-cache: true
+    - name: Install the locked dependencies
+      timeout-minutes: 5
+      run: bun ci
+    - name: Set up Python
+      if: ${{ inputs.mode == 'sdk-rehearsal' }}
+      timeout-minutes: 5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.13.9'
+    - name: Set up Rust
+      if: ${{ inputs.mode == 'sdk-rehearsal' }}
+      timeout-minutes: 5
+      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      with:
+        toolchain: '1.96.0'
+    # `exec` makes the script the process that GitHub interrupts, so a cancelled run can stop its
+    # containers. The exit code is the one of the check: 1 failed, 2 inconclusive, 3 unpublished.
+    - name: Run the check
+      id: check
+      timeout-minutes: 50
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+      run: exec bun .github/scripts/docker-verification-cli.ts "$MODE"
+    # The job stays failed or cancelled. This only says so when the check wrote no summary.
+    - name: Report a run without a result
+      if: ${{ (failure() || cancelled()) && steps.check.outputs.summary != 'written' }}
+      timeout-minutes: 1
+      shell: bash
+      run: |
+        {
+          echo "### Docker verification: no result"
+          echo
+          echo "The run was refused, failed or was cancelled before it had a result. This is not a pass."
+        } >> "$GITHUB_STEP_SUMMARY"

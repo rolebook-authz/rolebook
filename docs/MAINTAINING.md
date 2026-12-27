@@ -179,6 +179,7 @@ they name have to exist, and the README must not pin a package version that the 
 ```bash
 bun test tests/v4-http-recipe.test.ts
 bun test tests/v4-release-plan.test.ts -t "repository README"
+bun test tests/v4-sdk-packaging.test.ts
 ```
 
 Pull requests and merge groups run a subset that `.github/ci/affected.mjs` selects from the changed
@@ -356,7 +357,8 @@ it. Install Bun 1.4.3, the version in `packageManager`, and run `bun ci` in the 
 command stops with `TOOL_VERSION_MISMATCH` on another Bun version. The command runs published code,
 so do not use a personal computer. It stops on any system other than Linux. It needs no npm or
 GitHub credentials and publishes nothing. Remove the machine afterwards. The command removes its own
-containers and files but keeps the Node image.
+containers and files but keeps the Node image. You can also
+[run it on a GitHub-hosted machine](#run-a-docker-check-on-github).
 
 Each consumer goes through separate containers. All of them run without root, capabilities, the
 Docker socket or the checkout:
@@ -509,6 +511,56 @@ checkout's Go module and the packaged crate to a temporary Git repository with t
 sends Go and Cargo there instead of GitHub. The public checksum database cannot know that module, so
 the rehearsal turns it off. It therefore tests neither GitHub, the release record, the downloads nor
 the checksum database.
+
+#### Run a Docker check on GitHub
+
+The **Docker verification** workflow (`.github/workflows/docker-verification.yml`) runs the npm check
+or the SDK rehearsal on a new GitHub-hosted machine. It starts only by hand, never as part of a pull
+request, a release or a schedule. It has a read-only token, uses no secret, shared cache or artifact,
+and publishes nothing.
+
+1. Choose **Actions → Docker verification → Run workflow** on `main`.
+2. Choose a mode. One run does one mode.
+
+| Mode | What it runs |
+| --- | --- |
+| `npm` | `bun run verify:published -- --only npm` on the inventory in `main`. Start it after the pull request that records a release merges. |
+| `sdk-rehearsal` | The [SDK rehearsal](#rehearse-the-sdk-check) on assets that it builds from the same commit as `sdk-release.yml` does. It is not a check of a published release, and its summary says `publishedRelease` `false`. |
+
+There is no mode for a published SDK release. Use the command in
+[Check an SDK release](#check-an-sdk-release).
+
+The first step refuses every repository, ref, event, runner and mode except these. That prevents
+mistakes, but another branch could change its own copy of the workflow, so accept only a run of `main`
+as evidence. The dispatched commit, the workflow's commit, the checkout and the report must agree.
+**Re-run jobs** uses the commit of the first run. After `main` changes, start a new run instead. A
+second run of a mode waits for the first, and GitHub keeps only the newest waiting run.
+
+The job preserves a nonzero exit code from the check. With a valid report, the summary names the
+outcome as `failed`, `inconclusive` or `unpublished`. If the report is missing, cut off, incomplete or
+contradictory, the summary says `inconclusive` even when the check failed. A zero exit with invalid
+evidence or a cleanup failure becomes exit 2. A stop before the check, such as a failed package
+build, names its reason and step. Only a green run is a pass.
+
+The summary has only fields that `.github/scripts/docker-verification.ts` validated: the versions and
+source commits or asset digests, the reason codes, the duration of each phase, the runner image, the
+Docker version and free disk space. It leaves out the `subject` of a failure, and the raw report is not
+in the log. For the subject, run the same command on a disposable Linux machine as described above.
+That also works when GitHub Actions is unavailable.
+
+Know the limits of this evidence:
+
+- Each filesystem used by the checkout, temporary files or Docker's data directory needs at least
+  3 GiB free for npm or 8 GiB for the SDK rehearsal at startup. The job samples free space once per
+  second. The lowest sample can miss a shorter dip.
+- The disk and time limits are estimates until the first runs. Whether the read-only npm cache and the
+  2 GB container limit hold on this machine is also open. Do not weaken the isolation to make a run pass.
+- A timeout or a cancelled run first asks the check to remove its containers. GitHub kills the step
+  after ten seconds, so a cancelled run can leave containers behind until GitHub discards the machine.
+  A cancelled run proves nothing.
+
+When the phases or the fields of a report change, update that script. The driver's own tests fail until
+it accepts a complete report again.
 
 ### Decision algebra proof
 

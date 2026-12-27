@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readReport } from "../.github/scripts/docker-verification";
 import { type ChildResult, runChild } from "../scripts/release/published/container/process";
 import {
 	type CommandResult,
@@ -2198,6 +2199,10 @@ describe("an SDK check run", () => {
 				exitCode: 0,
 			});
 			expect(report).not.toContainAnyKeys(["schemaVersion", "ecosystem", "results"]);
+			// The workflow accepts only a complete report, so a changed phase or field must fail here.
+			const assets = report.sdk?.assets ?? {};
+			const expected = { mode: "sdk-rehearsal", commit, version: VERSION, assets } as const;
+			expect(readReport(JSON.stringify(report), 0, expected)).toBeDefined();
 			expect(urls).toEqual([]);
 			expect(stages).toHaveLength(9);
 			for (const { client, script, source } of stages)
