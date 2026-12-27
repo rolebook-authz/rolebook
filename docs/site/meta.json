@@ -30,6 +30,7 @@
 		"express",
 		"fastify",
 		"nextjs",
+		"tanstack-start",
 		"testing",
 		"query-testkit",
 		"fact-schemas",

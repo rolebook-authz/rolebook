@@ -45,7 +45,8 @@
 		"packages/*",
 		"skills",
 		"examples/sharing-hono-sqlite",
-		"examples/delegated-agent-sqlite"
+		"examples/delegated-agent-sqlite",
+		"examples/tanstack-start"
 	],
 	"peerDependenciesMeta": {
 		"hono": {

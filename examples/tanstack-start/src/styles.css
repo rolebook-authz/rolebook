@@ -1,0 +1,308 @@
+/* A sheet of paper on a desk. Each organization's letterhead sets the one accent colour. */
+:root {
+	color-scheme: light dark;
+	--desk: light-dark(#e9ecee, #14171a);
+	--sheet: light-dark(#ffffff, #1e2226);
+	--ink: light-dark(#1b2126, #e8ebed);
+	--quiet: light-dark(#55606a, #a4afb8);
+	--rule: light-dark(#c9d0d5, #3a4249);
+	--accent: light-dark(#1f4fa3, #9dbcff);
+	--on-accent: light-dark(#ffffff, #14171a);
+	--alert: light-dark(#a3261d, #ffa79f);
+	--serif: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+	font:
+		1rem/1.5 system-ui,
+		sans-serif;
+	color: var(--ink);
+	background: var(--desk);
+}
+[data-tone="1"] {
+	--accent: light-dark(#8a2b3a, #f2a6b0);
+}
+[data-tone="2"] {
+	--accent: light-dark(#17614a, #84d6b4);
+}
+[data-tone="3"] {
+	--accent: light-dark(#74500f, #e4be78);
+}
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+body {
+	margin: 0;
+}
+h1,
+h2,
+p {
+	margin: 0;
+}
+h1 {
+	font: 400 clamp(1.75rem, 1.3rem + 2vw, 2.5rem) / 1.15 var(--serif);
+	text-wrap: balance;
+}
+h2 {
+	font-size: 1rem;
+	font-weight: 600;
+}
+code {
+	font-size: 0.9em;
+}
+a {
+	color: var(--accent);
+}
+:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+}
+
+button,
+input,
+select {
+	font: inherit;
+	color: inherit;
+}
+button,
+select,
+input[type="password"] {
+	min-height: 2.75rem;
+	padding: 0.5rem 0.875rem;
+	border: 1px solid var(--rule);
+	border-radius: 0.375rem;
+	background: var(--sheet);
+}
+button {
+	cursor: pointer;
+}
+button:hover {
+	border-color: currentcolor;
+}
+button.primary {
+	border-color: var(--accent);
+	background: var(--accent);
+	color: var(--on-accent);
+	font-weight: 600;
+}
+button[aria-disabled="true"] {
+	cursor: default;
+	opacity: 0.55;
+}
+.field {
+	display: grid;
+	gap: 0.25rem;
+	font-weight: 600;
+}
+.field > * {
+	width: 100%;
+	font-weight: 400;
+}
+.rolebook-visually-hidden {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+}
+
+.frame > header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.75rem 1.5rem;
+	padding: 0.75rem clamp(1rem, 4vw, 2.5rem);
+	border-bottom: 1px solid var(--rule);
+}
+.brand {
+	font: 1.125rem var(--serif);
+}
+nav {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.5rem;
+}
+nav button[aria-pressed="true"] {
+	border-color: var(--accent);
+	color: var(--accent);
+	font-weight: 600;
+	box-shadow: inset 0 -2px var(--accent);
+}
+.account {
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+	margin-inline-start: auto;
+}
+
+.frame > main {
+	padding: clamp(1rem, 4vw, 2.5rem);
+}
+.desk {
+	display: grid;
+	grid-template-columns: minmax(0, 40rem) minmax(0, 24rem);
+	align-items: start;
+	justify-content: center;
+	gap: clamp(1.5rem, 4vw, 3rem);
+}
+article {
+	display: grid;
+	gap: 1.5rem;
+	min-height: 32rem;
+	grid-template-rows: auto auto 1fr auto;
+	padding: clamp(1.5rem, 6vw, 4rem);
+	background: var(--sheet);
+	box-shadow:
+		0 1px 2px rgb(0 0 0 / 0.12),
+		0 12px 32px -20px rgb(0 0 0 / 0.45);
+	font-family: var(--serif);
+	font-size: 1.1875rem;
+	line-height: 1.6;
+}
+.letterhead {
+	padding-bottom: 0.5rem;
+	border-bottom: 3px double var(--accent);
+	color: var(--accent);
+	font-size: 1.375rem;
+	line-height: 1.2;
+}
+article footer {
+	color: var(--quiet);
+	font:
+		0.875rem system-ui,
+		sans-serif;
+}
+
+.sharing {
+	display: grid;
+	gap: 2rem;
+}
+.sharing section,
+.sharing form {
+	display: grid;
+	gap: 0.75rem;
+}
+.sharing table {
+	width: 100%;
+	border-collapse: collapse;
+}
+.sharing caption {
+	padding-bottom: 0.25rem;
+	color: var(--quiet);
+	font-size: 0.875rem;
+	text-align: start;
+}
+.sharing th,
+.sharing td {
+	padding: 0.5rem 0.5rem 0.5rem 0;
+	border-bottom: 1px solid var(--rule);
+	font-weight: 400;
+	text-align: start;
+}
+.sharing thead th {
+	color: var(--quiet);
+	font-size: 0.875rem;
+}
+/* The demo sets no end dates, so the column would only ever say "Never". */
+.sharing :is(th, td):nth-child(3) {
+	display: none;
+}
+[role="alert"] {
+	color: var(--alert);
+}
+/* Out of the layout while empty, but never `display: none`: a live region has to exist before its
+   text does, or it is not announced. */
+:is([role="alert"], output):empty {
+	position: absolute;
+}
+dialog {
+	max-width: 26rem;
+	padding: 1.5rem;
+	border: 1px solid var(--rule);
+	border-radius: 0.5rem;
+	background: var(--sheet);
+	color: inherit;
+}
+dialog > div:not(:last-child) {
+	margin-block: 0.5rem 1.25rem;
+}
+dialog > div:last-child {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: 0.5rem;
+}
+dialog::backdrop {
+	background: rgb(0 0 0 / 0.5);
+}
+
+.notice {
+	display: grid;
+	justify-items: start;
+	gap: 1rem;
+	max-width: 34rem;
+	margin: 12vh auto 0;
+}
+
+.sign-in {
+	display: grid;
+	gap: 1.5rem;
+	max-width: 30rem;
+	margin: 0 auto;
+	padding: clamp(2rem, 10vh, 6rem) 1rem 3rem;
+}
+.sign-in form {
+	display: grid;
+	gap: 1rem;
+}
+.sign-in fieldset {
+	display: grid;
+	gap: 0.5rem;
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+.sign-in legend {
+	padding: 0 0 0.5rem;
+	font-weight: 600;
+}
+.person {
+	display: flex;
+	align-items: center;
+	gap: 0.875rem;
+	padding: 0.75rem 1rem;
+	border: 1px solid var(--rule);
+	border-radius: 0.375rem;
+	background: var(--sheet);
+	cursor: pointer;
+}
+.person:has(:checked) {
+	border-color: var(--accent);
+	box-shadow: inset 0 0 0 1px var(--accent);
+}
+.person input {
+	accent-color: var(--accent);
+}
+.person span {
+	font-weight: 600;
+}
+.person small {
+	display: block;
+	font-weight: 400;
+	color: var(--quiet);
+	font-size: 0.875rem;
+}
+.help {
+	color: var(--quiet);
+	font-size: 0.875rem;
+}
+
+@media (width < 60rem) {
+	.desk {
+		grid-template-columns: minmax(0, 40rem);
+	}
+	article {
+		min-height: 0;
+	}
+}
