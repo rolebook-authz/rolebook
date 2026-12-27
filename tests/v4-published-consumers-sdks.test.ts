@@ -46,7 +46,7 @@ import {
 	GO_MODULE,
 	TOKIO_VERSION,
 } from "../scripts/release/published/sdk-checks";
-import { GO_SETTINGS, RUNTIMES } from "../scripts/release/published/sdks";
+import { GO_SETTINGS, readSdkSources, RUNTIMES } from "../scripts/release/published/sdks";
 import {
 	API,
 	type Changes,
@@ -1763,15 +1763,46 @@ describe("an SDK check run", () => {
 			});
 		});
 
-		const local: Execute = async (command, args, settings) => {
-			if (command === "git" && args[0] === "status") return done();
-			return runChild(command, args, {
-				...settings,
-				env: { ...settings.env, PATH: process.env.PATH ?? "" },
-			});
+		// The suite also runs in a source copy without .git. Give the rehearsal its own HEAD.
+		const checkout = async () => {
+			const path = directory();
+			const copy = (name: string) => {
+				cpSync(join(root, name), join(path, name));
+				return read(name);
+			};
+			copy("package.json");
+			copy("sdks/go/go.mod");
+			readSdkSources(copy);
+			const env = {
+				PATH: process.env.PATH ?? "",
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_CONFIG_GLOBAL: "/dev/null",
+			};
+			const git = async (...args: string[]) => {
+				const result = await runChild("git", args, {
+					cwd: path,
+					env,
+					timeoutMs: 10_000,
+					maxOutputBytes: 1024,
+				});
+				expect(result.status).toBe(0);
+				return result.stdout.trim();
+			};
+			await git("init", "--quiet");
+			await git("add", "--all");
+			await git(
+				"-c",
+				"user.name=Rehearsal",
+				"-c",
+				"user.email=rehearsal@example.invalid",
+				"commit",
+				"-qm",
+				"Fixture",
+			);
+			return { root: path, env, commit: await git("rev-parse", "HEAD") };
 		};
 		/** Five files as a release build leaves them, with a small crate in place of the real one. */
-		const built = async (commit?: string) => {
+		const built = async (commit: string) => {
 			const base = directory();
 			const { wheel, sdist, crate, manifest, sums } = assetNames(VERSION);
 			const source = join(directory(), `rolebook-${VERSION}`);
@@ -1783,17 +1814,8 @@ describe("an SDK check run", () => {
 				{ env: { PATH: process.env.PATH ?? "" }, timeoutMs: 10_000, maxOutputBytes: 1024 },
 			);
 			expect(packed.status).toBe(0);
-			const head = await runChild("git", ["rev-parse", "HEAD"], {
-				cwd: root,
-				env: { PATH: process.env.PATH ?? "" },
-				timeoutMs: 10_000,
-				maxOutputBytes: 1024,
-			});
 			for (const name of [wheel, sdist, sums]) writeFileSync(join(base, name), `local ${name}`);
-			writeFileSync(
-				join(base, manifest),
-				JSON.stringify({ version: VERSION, commit: commit ?? head.stdout.trim() }),
-			);
+			writeFileSync(join(base, manifest), JSON.stringify({ version: VERSION, commit }));
 			return base;
 		};
 		const wheelSha256 = createHash("sha256")
@@ -1801,8 +1823,13 @@ describe("an SDK check run", () => {
 			.digest("hex");
 
 		test("runs the same containers on a local fixture and never calls it a release", async () => {
-			const { host, stages, urls, scratch } = rehearsal({ other: local, wheelSha256 });
-			const report = await rehearse(await built(), host);
+			const { commit, ...source } = await checkout();
+			const { host, stages, urls, scratch } = rehearsal({
+				other: runChild,
+				host: source,
+				wheelSha256,
+			});
+			const report = await rehearse(await built(commit), host);
 			expect(report.failures).toEqual([]);
 			expect(report).toMatchObject({
 				kind: "local-rehearsal",
@@ -1823,7 +1850,7 @@ describe("an SDK check run", () => {
 		});
 
 		test("refuses artifacts of another commit", async () => {
-			const { host, stages } = rehearsal({ other: local });
+			const { host, stages } = rehearsal({ other: runChild, host: await checkout() });
 			expect(await rehearse(await built("b".repeat(40)), host)).toMatchObject({
 				exitCode: 1,
 				failures: [{ reason: "SDK_ASSET_MISMATCH", subject: "release.json" }],
@@ -1832,14 +1859,15 @@ describe("an SDK check run", () => {
 		});
 
 		test("puts the Go module and the packaged crate on one commit with all four tags", async () => {
-			const assets = await built();
+			const source = await checkout();
+			const assets = await built(source.commit);
 			const fixture = await createFixture(
 				{
 					execute: runChild,
 					network: network(() => undefined).value,
 					scratch: directory(),
 				},
-				root,
+				source.root,
 				VERSION,
 				join(assets, assetNames(VERSION).crate),
 			);
