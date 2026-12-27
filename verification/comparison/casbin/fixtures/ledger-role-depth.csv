@@ -1,0 +1,14 @@
+p, role:level-11, doc-1, edit, allow
+
+g, user:ana, role:level-1
+g, user:ben, role:level-2
+g, role:level-1, role:level-2
+g, role:level-2, role:level-3
+g, role:level-3, role:level-4
+g, role:level-4, role:level-5
+g, role:level-5, role:level-6
+g, role:level-6, role:level-7
+g, role:level-7, role:level-8
+g, role:level-8, role:level-9
+g, role:level-9, role:level-10
+g, role:level-10, role:level-11
