@@ -23,6 +23,7 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/query-postgres` | Checked and database-mode tenant lists and point decisions on application tables, with operation-owned authority and sealed keyset pagination | `@rolebook/core` ^1.1.0 and `pg` peers, `@types/pg` for declarations, query-testkit in tests | Node 24 or Bun, PostgreSQL 13–18 |
 | `@rolebook/query-testkit` | Differential comparison of an application's authorized list with independent point decisions (`compareAuthorizedList`), and nine broken example lists shipped as TypeScript under `fixtures/broken` (no export) | `@rolebook/core` | tests; Node or Bun |
 | `@rolebook/guardrails` | Guardrails that block, hold for approval, or notify on an allowed check, with monitor mode, simulation and the `ApprovalStore` contract | `@rolebook/core` | Node or Bun |
+| `@rolebook/ai` | Tool-call guards for the Vercel AI SDK and MCP (`.`) and for TanStack AI (`./tanstack`), which must not import `ai` | `@rolebook/core`, plus types from guardrails and sharing. `ai` and `@tanstack/ai` are optional peers | Node or Bun |
 | `@rolebook/console-connector` | Outbound Rolebook Console connector that applies signed commands through the application's own Sharing instance, with opt-in inspection and preview commands | `@rolebook/console-protocol` and `zod`. `@rolebook/core` and `@rolebook/sharing` are peers | server |
 | `@rolebook/console-protocol` | Connector wire protocol: frames, commands, canonical signing (`.`) and a conformance suite (`./testing`) | `zod`. `@rolebook/core` and `@rolebook/http` are peers | server and tests |
 | `@rolebook/teams` | Team principals. Flat `withTeams` stays the default. `./sqlite` is the optional nested-lineage directory and does not load from the package root | sharing, `@rolebook/core`, `@rolebook/sharing-postgres` for `./sql` and `./better-auth`, and optional `@rolebook/sharing-sqlite` for `./sqlite` | server |
@@ -210,12 +211,12 @@ building, the Rust job cleans cached first-party crate artifacts with `cargo cle
 source and fixture edits always recompile without relying on timestamps, and trims
 `$CARGO_TARGET_DIR/{doc,package}` before saving the cache.
 
-The selection, the task graph, the CI Gate and the [release hold](#release-hold) have their own
-tests, which CI runs before it selects anything:
+The selection, the task graph, the CI Gate, the [release hold](#release-hold) and the Cedar evidence
+check have their own tests, which CI runs before it selects anything:
 
 ```bash
 node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs \
-  .github/ci/queue-hold.test.mjs
+  .github/ci/queue-hold.test.mjs .github/ci/cedar-evidence.test.mjs
 ```
 
 The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits for has exactly the result
@@ -230,6 +231,7 @@ The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits fo
 | `verify-workspaces-postgres`, `verify-workspaces` | `g6` and `g15` |
 | `authoring-operators` | `core` |
 | `decision-service-container`, `experiment-184`, `experiment-206`, `experiment-230`, `sdk-python`, `sdk-go`, `sdk-rust` | its own flag |
+| `cedar-evidence` | `cedar_evidence`, on a pull request or a merge group |
 | `runtimes` | `g15`, unless `experiments` is the only selected component |
 
 Otherwise the job must be skipped, so a selected job that did not run fails the gate, and so does an
@@ -285,9 +287,11 @@ and skips all tests.
 
 A package's coverage run leaves its `apart` files out. Every source file still has to meet the
 package's threshold in one run by itself: in the test part that lists it in `owns`, or else in the
-coverage run. `withRest` adds the files that are in no part to a part, for sources that need both. If
-a sharded run reports a line or function that a full `bun run verify` covers, move the test file that
-covers it into the run that owns the source file, or change the owner. Bun reports only the source
+coverage run. When a part needs tests from the package coverage run to cover its sources, list
+them in `coverageTests`. Those files still run in the package coverage run, so they cannot appear in
+any part's `files`, and the part must own at least one source file. If a sharded run reports a line or
+function that a full `bun run verify` covers, move the test file that covers it into the run that owns
+the source file, or change the owner. Bun reports only the source
 files a run loads, so each package with an `apart` list has a `tests/sources-loaded.test.ts` that loads
 all of them. Without `--shard`, every file runs in one coverage run, as in `bun run verify`.
 `workspace-graph.test.mjs` fails when a listed file is missing or when a workspace or test part is in

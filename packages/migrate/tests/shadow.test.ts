@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+	type AuthorizationDecision,
 	type AuthorizationRequest,
 	definePolicy,
 	PolicyError,
@@ -9,6 +10,7 @@ import {
 import {
 	assessCutover,
 	createShadowComparison,
+	policyDigestOf,
 	type ShadowBucket,
 	type ShadowComparability,
 	type ShadowNoncomparableReason,
@@ -625,6 +627,197 @@ describe("A10 / S75-5, S75-8: cutover assessment", () => {
 			).toEqual(["malformed_acknowledgment", "false_allow_unexplained"]);
 	});
 
+	test("malformed evidence never throws and is never read again after validation", () => {
+		const report = realReport();
+		const assess = (evidence: unknown, acknowledgments: unknown = [ack(report, 2)]) =>
+			assessCutover({
+				report: evidence as ShadowReport,
+				explainedFalseAllows: acknowledgments as never,
+				falseDenyBudget: 0,
+				dispositions: allDisposed,
+			});
+		const ready = { ready: true, blockers: [] };
+		expect(assess(report)).toEqual(ready);
+		expect(assess(JSON.parse(JSON.stringify(report)))).toEqual(ready);
+
+		// Dense and valid, but the array methods and the iterator are unusable.
+		const bare = () => {
+			const samples = [...report.samples];
+			Object.setPrototypeOf(samples, null);
+			return samples;
+		};
+		expect(assess({ ...report, samples: bare() })).toEqual(ready);
+		expect(assess({ ...report, samples: bare() }, []).blockers).toEqual([
+			"false_allow_unexplained",
+		]);
+
+		// A report whose fields change once validation has read them through their descriptors.
+		const changing = new Proxy(
+			{ ...report },
+			{
+				get() {
+					throw new Error("read after validation");
+				},
+			},
+		);
+		expect(assess(changing)).toEqual(ready);
+
+		const malformed = { ready: false, blockers: ["malformed_report"] };
+		const accessor = Object.defineProperty([...report.samples], 0, {
+			get: () => report.samples[0],
+			enumerable: true,
+		});
+		const { length } = report.samples;
+		for (const samples of [
+			null,
+			{ length, 0: report.samples[0] },
+			Array(length),
+			accessor,
+			new Proxy([...report.samples], {
+				getOwnPropertyDescriptor() {
+					throw new Error("trap");
+				},
+			}),
+		])
+			expect(assess({ ...report, samples })).toEqual(malformed);
+	});
+
+	test("acknowledgments that throw or have holes are malformed_acknowledgment", () => {
+		const report = realReport();
+		const blockersOf = (acknowledgments: unknown) =>
+			assessCutover({
+				report,
+				explainedFalseAllows: acknowledgments as never,
+				falseDenyBudget: 0,
+				dispositions: allDisposed,
+			}).blockers;
+		const throwing = <T extends object>(target: T) =>
+			new Proxy(target, {
+				getOwnPropertyDescriptor() {
+					throw new Error("trap");
+				},
+			});
+		const { proxy: revoked, revoke } = Proxy.revocable([], {});
+		revoke();
+		for (const acknowledgments of [
+			throwing([ack(report, 2)]),
+			[throwing(ack(report, 2))],
+			revoked,
+			Array(1),
+		])
+			expect(blockersOf(acknowledgments)).toEqual([
+				"malformed_acknowledgment",
+				"false_allow_unexplained",
+			]);
+		// A valid acknowledgment beside a malformed one still explains its sample.
+		const holed = [ack(report, 2)];
+		holed.length = 2;
+		expect(blockersOf(holed)).toEqual(["malformed_acknowledgment"]);
+		const unusable = [ack(report, 2)];
+		Object.setPrototypeOf(unusable, null);
+		expect(blockersOf(unusable)).toEqual([]);
+	});
+
+	/** `target` behind a proxy whose `length` descriptor reports `length`. */
+	function claiming<T>(target: T[], length: unknown): T[] {
+		return new Proxy(target, {
+			getOwnPropertyDescriptor(array, key) {
+				const descriptor = Reflect.getOwnPropertyDescriptor(array, key);
+				return key === "length" ? { ...descriptor, value: length } : descriptor;
+			},
+		});
+	}
+
+	test.each([[-1], [Number.NaN], ["bad"], [0.5], [2 ** 32], [Number.POSITIVE_INFINITY]])(
+		"a samples list reporting length %p is a malformed report",
+		(length) => {
+			for (const report of [realReport("run-1", 0), realReport()]) {
+				const assess = (samples: ShadowReport["samples"]) =>
+					assessCutover({
+						report: { ...report, samples },
+						explainedFalseAllows: report.samples.map(({ sampleId }) => ack(report, sampleId)),
+						falseDenyBudget: 0,
+						dispositions: allDisposed,
+					});
+				expect(assess(report.samples)).toEqual({ ready: true, blockers: [] });
+				expect(assess(claiming([...report.samples], length))).toEqual({
+					ready: false,
+					blockers: ["malformed_report"],
+				});
+			}
+		},
+	);
+
+	test.each([[-1], [Number.NaN], ["bad"], [0], [2], [2 ** 32], [Number.POSITIVE_INFINITY]])(
+		"an acknowledgment list reporting length %p over one malformed entry is never ready",
+		(length) => {
+			const report = realReport("run-1", 0);
+			const assess = (acknowledgments: unknown) =>
+				assessCutover({
+					report,
+					explainedFalseAllows: acknowledgments as never,
+					falseDenyBudget: 0,
+					dispositions: allDisposed,
+				});
+			expect(assess([])).toEqual({ ready: true, blockers: [] });
+			expect(assess(claiming([{ sampleId: "bad" }], length))).toEqual({
+				ready: false,
+				blockers: ["malformed_acknowledgment"],
+			});
+		},
+	);
+
+	test("a sparse or decorated acknowledgment list is refused without walking its length", () => {
+		const report = realReport();
+		const blockersOf = (acknowledgments: unknown) =>
+			assessCutover({
+				report,
+				explainedFalseAllows: acknowledgments as never,
+				falseDenyBudget: 0,
+				dispositions: allDisposed,
+			}).blockers;
+		// The valid entry still explains its sample; only the holes are reported.
+		const sparse = Array(2 ** 32 - 1);
+		sparse[0] = ack(report, 2);
+		expect(blockersOf(sparse)).toEqual(["malformed_acknowledgment"]);
+		expect(blockersOf(Object.assign([ack(report, 2)], { "01": ack(report, 2) }))).toEqual([
+			"malformed_acknowledgment",
+		]);
+		expect(blockersOf([ack(report, 2), { sampleId: 2 }])).toEqual(["malformed_acknowledgment"]);
+		expect(blockersOf([{ sampleId: 2 }, ack(report, 2)])).toEqual(["malformed_acknowledgment"]);
+	});
+
+	test("a throwing entry or a symbol key does not hide a valid acknowledgment", () => {
+		const report = realReport();
+		const blockersOf = (acknowledgments: unknown) =>
+			assessCutover({
+				report,
+				explainedFalseAllows: acknowledgments as never,
+				falseDenyBudget: 0,
+				dispositions: allDisposed,
+			}).blockers;
+		const valid = ack(report, 2);
+		const throwing = new Proxy(ack(report, 2), {
+			getOwnPropertyDescriptor() {
+				throw new Error("trap");
+			},
+		});
+		// The list itself throws when index 0 is read; the entry is present, not a hole.
+		const throwingIndex = new Proxy([valid, valid], {
+			getOwnPropertyDescriptor(array, key) {
+				if (key === "0") throw new Error("trap");
+				return Reflect.getOwnPropertyDescriptor(array, key);
+			},
+		});
+		for (const acknowledgments of [
+			[throwing, valid],
+			[valid, throwing],
+			throwingIndex,
+			Object.assign([valid], { [Symbol("extra")]: valid }),
+		])
+			expect(blockersOf(acknowledgments)).toEqual(["malformed_acknowledgment"]);
+	});
+
 	test("a malformed budget or dispositions object throws TypeError", () => {
 		const report = realReport();
 		const base = { report, explainedFalseAllows: [], falseDenyBudget: 0, dispositions: {} };
@@ -635,6 +828,138 @@ describe("A10 / S75-5, S75-8: cutover assessment", () => {
 			{ ...base, dispositions: null },
 		])
 			expect(() => assessCutover(input as never)).toThrow(TypeError);
+	});
+});
+
+describe("reentrant comparisons and a changing policy option", () => {
+	const identity = { runId: "run-1", policyDigest: "a".repeat(64) };
+	const subjectOf = (id: string) => ({ type: "user", id });
+	const allowed = (permission: string) =>
+		({ allowed: true, code: "ALLOWED", permission }) as unknown as AuthorizationDecision;
+	const assess = (report: ShadowReport) =>
+		assessCutover({
+			report,
+			explainedFalseAllows: report.samples.map(({ sampleId }) => ({
+				runId: report.runId,
+				policyDigest: report.policyDigest,
+				sampleId,
+			})),
+			falseDenyBudget: 0,
+			dispositions: { false_allow: "reviewed" },
+		}).blockers;
+
+	test("a comparison started during evaluation numbers samples as they finish", () => {
+		let midway: ShadowReport | undefined;
+		const shadow = createShadowComparisonWith(
+			(asked) => {
+				if (asked.subject.id === "outer") {
+					shadow.compare({
+						request: request({ subject: subjectOf("inner") }),
+						legacy: "deny",
+						comparability: SAME,
+					});
+					midway = shadow.report();
+				}
+				return allowed(asked.permission);
+			},
+			{ ...identity, maxSamples: 10 },
+		);
+		shadow.compare({
+			request: request({ subject: subjectOf("outer") }),
+			legacy: "deny",
+			comparability: SAME,
+		});
+		const report = shadow.report();
+		expect(report.samples.map(({ sampleId, subject }) => [sampleId, subject?.id])).toEqual([
+			[1, "inner"],
+			[2, "outer"],
+		]);
+		expect(assess(report)).toEqual([]);
+		// The outer comparison was unfinished here: only the inner one is counted and numbered.
+		expect(midway?.counts).toEqual({ ...zero(), false_allow: 1 });
+		expect(assess(midway as ShadowReport)).toEqual([]);
+	});
+
+	test("a comparison started during evaluation counts toward the call limit", () => {
+		const shadow = createShadowComparisonWith(
+			(asked) => {
+				shadow.compare({ request: asked, legacy: "deny", comparability: SAME });
+				return allowed(asked.permission);
+			},
+			{ ...identity, maxSamples: 10, limit: 3 },
+		);
+		shadow.compare({ request: request(), legacy: "deny", comparability: SAME });
+		const report = shadow.report();
+		expect(report.counts).toEqual({ ...zero(), false_allow: 3 });
+		expect(report.samples.map(({ sampleId }) => sampleId)).toEqual([1, 2, 3]);
+		expect(assess(report)).toEqual(["counter_saturated"]);
+	});
+
+	test("a comparison started during redaction never exceeds maxSamples", () => {
+		const shadow = createShadowComparisonWith((asked) => allowed(asked.permission), {
+			...identity,
+			maxSamples: 1,
+		});
+		let during: ShadowReport | undefined;
+		let midway: ShadowReport | undefined;
+		const hostile = new Proxy(request({ subject: subjectOf("outer") }), {
+			getOwnPropertyDescriptor(target, key) {
+				if (key === "subject" && during === undefined) {
+					during = shadow.report();
+					shadow.compare({
+						request: request({ subject: subjectOf("inner") }),
+						legacy: "deny",
+						comparability: SAME,
+					});
+					midway = shadow.report();
+				}
+				return Reflect.getOwnPropertyDescriptor(target, key);
+			},
+		});
+		shadow.compare({ request: hostile, legacy: "deny", comparability: SAME });
+		// The unfinished comparison is in neither the counters nor the samples.
+		expect(during?.counts).toEqual(zero());
+		const report = shadow.report();
+		expect(report.samples.map(({ sampleId, subject }) => [sampleId, subject?.id])).toEqual([
+			[1, "inner"],
+		]);
+		expect(assess(midway as ShadowReport)).toEqual([]);
+		expect(report.counts.false_allow).toBe(2);
+		expect(report.dropped.false_allow).toBe(1);
+		expect(assess(report)).toEqual(["false_allow_dropped"]);
+	});
+
+	test("a full comparison does not read the request again to redact it", () => {
+		const shadow = createShadowComparisonWith((asked) => allowed(asked.permission), {
+			...identity,
+			maxSamples: 1,
+		});
+		let reads = 0;
+		const counted = new Proxy(request(), {
+			getOwnPropertyDescriptor(target, key) {
+				reads++;
+				return Reflect.getOwnPropertyDescriptor(target, key);
+			},
+		});
+		shadow.compare({ request: counted, legacy: "deny", comparability: SAME });
+		expect(reads).toBeGreaterThan(0);
+		reads = 0;
+		shadow.compare({ request: counted, legacy: "deny", comparability: SAME });
+		expect(reads).toBe(0);
+		expect(shadow.report().dropped.false_allow).toBe(1);
+	});
+
+	test("the policy option is read once, so the digest names the policy that decided", () => {
+		let reads = 0;
+		const shadow = createShadowComparison({
+			get policy() {
+				return reads++ === 0 ? policy : otherPolicy;
+			},
+			maxSamples: 1,
+			runId: "run-1",
+		});
+		expect(reads).toBe(1);
+		expect(shadow.report().policyDigest).toBe(policyDigestOf(policy));
 	});
 });
 
