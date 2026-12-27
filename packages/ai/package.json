@@ -1,7 +1,7 @@
 {
 	"name": "@rolebook/ai",
 	"version": "1.0.0",
-	"description": "Check, approve and redact AI tool calls with Rolebook. Guards Vercel AI SDK and MCP tools, and commits agent edits only while access still holds.",
+	"description": "Check, approve and redact AI tool calls with Rolebook. Guards Vercel AI SDK, TanStack AI and MCP tools, and commits agent edits only while access still holds.",
 	"keywords": [
 		"rolebook",
 		"authorization",
@@ -10,6 +10,7 @@
 		"ai-sdk",
 		"ai-agents",
 		"mcp",
+		"tanstack-ai",
 		"tool-approval"
 	],
 	"type": "module",
@@ -20,6 +21,10 @@
 		".": {
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
+		},
+		"./tanstack": {
+			"types": "./dist/tanstack.d.ts",
+			"import": "./dist/tanstack.js"
 		}
 	},
 	"scripts": {
@@ -35,7 +40,16 @@
 		"@rolebook/core": "^1.0.0",
 		"@rolebook/guardrails": "^1.0.0",
 		"@rolebook/sharing": "^2.1.0",
+		"@tanstack/ai": "^1.16.0",
 		"ai": "^6.0.202 || ^7.0.82"
+	},
+	"peerDependenciesMeta": {
+		"@tanstack/ai": {
+			"optional": true
+		},
+		"ai": {
+			"optional": true
+		}
 	},
 	"devDependencies": {
 		"@ai-sdk/mcp": "2.0.122",
@@ -44,6 +58,7 @@
 		"@rolebook/guardrails": "workspace:*",
 		"@rolebook/sharing": "workspace:*",
 		"@rolebook/sharing-postgres": "workspace:*",
+		"@tanstack/ai": "1.16.0",
 		"@types/pg": "^8.23.1",
 		"ai": "7.1.20",
 		"ai-v6": "npm:ai@6.0.353",
