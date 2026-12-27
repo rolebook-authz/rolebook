@@ -598,6 +598,32 @@ export async function verifyRuntimes(options: {
 		if (selected.has("@rolebook/ai")) {
 			runScenario(options.nodeBin, consumer, join(localFixtures, "ai.mjs"));
 			report.scenarios.push({ name: "ai", status: "passed" });
+			// Its own install without the optional peer `ai`, so an import of it cannot go unnoticed.
+			const tanstackConsumer = join(work, "consumer-ai-tanstack");
+			const tanstackFixtures = join(tanstackConsumer, "fixtures");
+			const tanstackVersion = externalDependenciesFor(["@rolebook/ai"], readMatrix())[
+				"@tanstack/ai"
+			];
+			if (!tanstackVersion)
+				throw new Error("runtime check failed: @tanstack/ai has no pinned version");
+			mkdirSync(tanstackConsumer);
+			installConsumer(
+				tanstackConsumer,
+				Object.fromEntries(
+					Object.entries(tarballs).filter(([name]) => closure(["@rolebook/ai"]).has(name)),
+				),
+				{ "@tanstack/ai": tanstackVersion },
+			);
+			cpSync(fixtures, tanstackFixtures, { recursive: true });
+			if (peerPresent(tanstackConsumer, "ai"))
+				throw new Error("runtime check failed: the TanStack AI consumer has `ai` installed");
+			assertInstalledHere(
+				"@rolebook/ai/tanstack",
+				fileURLToPath(installedPath(tanstackConsumer, "@rolebook/ai/tanstack")),
+				tanstackConsumer,
+			);
+			runScenario(options.nodeBin, tanstackConsumer, join(tanstackFixtures, "ai-tanstack.mjs"));
+			report.scenarios.push({ name: "ai-tanstack", status: "passed" });
 		}
 		// `@rolebook/console-protocol/testing` needs `bun:test` and `Bun.serve`; it is Bun-only test
 		// tooling and is not executed on Node.
