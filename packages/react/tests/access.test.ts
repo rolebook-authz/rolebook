@@ -755,6 +755,80 @@ describe("a superseded load starts no further read", () => {
 		});
 	}
 
+	for (const [code, remembered] of [
+		["UNKNOWN_OPERATION", true],
+		["UNEXPECTED_RESPONSE", false],
+	] as const) {
+		test(`permissions and then details fail in one turn: a 404 ${code} stops there, and is ${remembered ? "" : "not "}remembered`, async () => {
+			const { client, calls, gates } = gated();
+			const { permissions } = client;
+			const refused = deferred<never>();
+			client.permissions = ({ resource }) => {
+				calls.push(`permissions:${resource.id}`);
+				return refused.promise;
+			};
+			const store = createSharingAccessStore({ client, actions });
+			const failed = store.load(scope, project);
+			// Nothing is awaited between the two, so no microtask runs before both have failed.
+			refused.reject(httpError(503, "UNAVAILABLE"));
+			gates[0]?.reject(httpError(404, code));
+			expect(await failed).toEqual({ status: "unavailable", code: "UNAVAILABLE" });
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(calls).toEqual(["details:project_1", "permissions:project_1"]);
+
+			client.permissions = permissions;
+			expect((await store.load(scope, later)).status).toBe("fresh");
+			expect(calls.slice(2)).toEqual([
+				remembered ? "inherited:project_2" : "details:project_2",
+				"permissions:project_2",
+			]);
+		});
+	}
+
+	/** Cache an answer, hold a forced re-read of it, then have a listener throw out of `replace`. */
+	async function interrupted(replace: (store: SharingAccessStore) => unknown) {
+		const { client, calls, gates } = gated();
+		const store = createSharingAccessStore({ client, actions });
+		const loaded = store.load(scope, project);
+		gates[0]?.resolve(details(project));
+		expect((await loaded).status).toBe("fresh");
+		const held = store.load(scope, project, { force: true });
+		const unsubscribe = store.subscribe(key, () => {
+			throw new Error("listener");
+		});
+		expect(() => replace(store)).toThrow("listener");
+		unsubscribe();
+		const seen: string[] = [];
+		store.subscribe(key, () => seen.push(store.get(key).status));
+		return { store, calls, gates, held, seen };
+	}
+
+	for (const [how, replace] of [
+		["an invalidate", (store: SharingAccessStore) => store.invalidate(scope, project)],
+		["a forced load", (store: SharingAccessStore) => store.load(scope, project, { force: true })],
+	] as const) {
+		test(`a listener that throws out of ${how}: the read it replaced does not publish`, async () => {
+			const { store, gates, held, seen } = await interrupted(replace);
+			gates[1]?.resolve(details(project));
+			expect((await held).status).toBe("stale");
+			expect(store.get(key).status).toBe("stale");
+			expect(seen).toEqual([]);
+		});
+
+		test(`a listener that throws out of ${how}: the next load reads again`, async () => {
+			const { store, calls, gates, held, seen } = await interrupted(replace);
+			const before = calls.length;
+			const next = store.load(scope, project);
+			expect(calls.slice(before)).toEqual(["details:project_1", "permissions:project_1"]);
+			gates[1]?.resolve(details(project));
+			expect((await held).status).toBe("stale");
+			expect(seen).not.toContain("fresh");
+			gates[2]?.resolve(details(project));
+			expect((await next).status).toBe("fresh");
+			expect(store.get(key).status).toBe("fresh");
+		});
+	}
+
 	test("a listener that loads while a load begins does not share its turn to publish", async () => {
 		const { client, gates } = gated();
 		const store = createSharingAccessStore({ client, actions });

@@ -463,7 +463,8 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 			// Also reached before a revision retry.
 			if (!stillCurrent()) return undefined;
 			// A failed `permissions()` ends the attempt while its description read is still pending.
-			// That read must not go on to an older one when it settles.
+			// That read must not go on to an older one when it settles, even in the same turn, which
+			// is before `Promise.all` has passed the failure on: the `catch` below runs first.
 			let attemptActive = true;
 			const attemptCurrent = () => attemptActive && stillCurrent();
 			let described: KitDescriptionResult | undefined;
@@ -471,7 +472,10 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 			try {
 				[described, permitted] = await Promise.all([
 					describeNegotiated(client, resource, unknownDescriptionReads, attemptCurrent),
-					client.permissions({ resource }),
+					Promise.resolve(client.permissions({ resource })).catch((error) => {
+						attemptActive = false;
+						throw error;
+					}),
 				]);
 			} catch (error) {
 				return Object.freeze({ status: "unavailable", code: errorCode(error) });
@@ -556,12 +560,16 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 				// Reused only while young enough by the clock, not merely because no timer fired yet.
 				return Promise.resolve(entry.state);
 			}
+			// The read this load replaces ends here, before any listener is told: one that throws
+			// must not leave that read able to publish, or to be reused by the next load.
+			entry.generation = nextGeneration++;
+			delete entry.inflight;
 			cancelTimer(entry);
 			const stale = staleFrom(entry.state);
 			if (stale !== undefined) set(entry, stale);
 			else if (entry.state.status !== "loading") set(entry, LOADING);
-			// Every load owns its own generation. Taken last, because a listener told above may have
-			// started a load of its own, which this one replaces.
+			// Taken again, because a listener told above may have started a load of its own, which
+			// this one replaces.
 			entry.generation = nextGeneration++;
 			return start(key, entry, resource);
 		},
