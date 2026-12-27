@@ -1,9 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as core from "@rolebook/core";
 import { definePolicy, PolicyError, type PolicyRule, trustedResource } from "@rolebook/core";
 import {
+	classifiedPolicy,
 	classifyCustomRoles,
 	customRoleDerivedName,
+	customRolePermissionChanges,
 	policyLimitFailure,
+	policyWithCustomRoles,
 } from "../src/custom-roles.js";
 import { permissionsAboveTemplate, templateDerivedRules } from "../src/delegation.js";
 import type { StoredCustomRole } from "../src/policy-store.js";
@@ -256,6 +260,47 @@ describe("custom roles", () => {
 		expect(classified.available.map((role) => role.name)).toEqual([]);
 	});
 
+	test("a permission a role only denied is gained by an edit, never by losing the role", () => {
+		const denied = [allow("project:read"), { effect: "deny", permission: "project:export" }];
+		const view = (rules: readonly unknown[], template = "viewer", deletedAt?: Date) =>
+			classifyCustomRoles(
+				contractPolicy("contract-v1"),
+				catalog,
+				{
+					revision: "1",
+					roles: [stored("custom:reader", template, JSON.stringify(rules), deletedAt)],
+				},
+				"1:test",
+			).views[0];
+		const before = view(denied);
+		expect(before?.status).toBe("available");
+		expect(customRolePermissionChanges(before, view([allow("project:read")]))).toEqual({
+			gained: ["project:export"],
+			lost: [],
+		});
+		const unavailable = [
+			["retired", view(denied, "viewer", new Date(0))],
+			["template_missing", view(denied, "ghost")],
+			["exceeds_template", view([allow("project:update")])],
+			[undefined, undefined],
+		] as const;
+		for (const [status, after] of unavailable) {
+			expect(after?.status).toBe(status as never);
+			expect(customRolePermissionChanges(before, after)).toEqual({
+				gained: [],
+				lost: ["project:export", "project:read"],
+			});
+		}
+		// One of two denies left, or a changed condition, still restricts: not a gain.
+		const conditional = { effect: "deny", permission: "project:export", where: draftWhere };
+		expect(
+			customRolePermissionChanges(
+				view([...denied, conditional]),
+				view([allow("project:read"), conditional]),
+			),
+		).toEqual({ gained: [], lost: ["project:export"] });
+	});
+
 	test("an addition that breaks policy limits is marked invalid without dropping the others", () => {
 		const policy = contractPolicy("contract-v1");
 		const roles = Array.from({ length: 126 }, (_, index) =>
@@ -271,6 +316,80 @@ describe("custom roles", () => {
 		expect(invalid).toHaveLength(1);
 		expect(invalid[0]?.name).toBe("custom:r125");
 		expect(classified.available.some((role) => role.name === "custom:r000")).toBe(true);
+		// The policy kept from the one-at-a-time pass holds exactly the admitted roles.
+		const kept = classifiedPolicy(policy, "1:test", classified);
+		expect(classifiedPolicy(policy, "1:test", classified)).toBe(kept);
+		expect(kept).toEqual(policyWithCustomRoles(policy, "1:test", classified.available));
+	});
+
+	test("a cold tenant load compiles its combined policy once", async () => {
+		const lab = await createPolicyLab();
+		lab.seed(undefined, [{ subject: editor, role: "custom:reader" }]);
+		const defined = await lab.sharing.customRoles.define({
+			tenantId: "tenant_a",
+			resourceType: "project",
+			name: "custom:reader",
+			template: "viewer",
+			rules: [allow("project:read")],
+			expectedRevision: "0",
+			actor,
+		});
+		expect(defined).toMatchObject({ ok: true, revision: "1" });
+		const cold = await lab.open();
+		const define = spyOn(core, "definePolicy");
+		try {
+			const decided = await cold
+				.forTenant({ tenantId: "tenant_a", actor: editor })
+				.authorize({ resource: projectRef, action: "read" });
+			expect(decided.allowed).toBe(true);
+			const combined = define.mock.calls.filter(([policy]) =>
+				(policy as { version?: string }).version?.endsWith(";tenant-roles:1"),
+			);
+			expect(combined).toHaveLength(1);
+		} finally {
+			define.mockRestore();
+		}
+	});
+
+	test("a policy compiled during admission is reused only for its own base, version and roles", () => {
+		const base = contractPolicy("contract-v1");
+		const tenant = (name: StoredCustomRole["name"], permission: string) =>
+			classifyCustomRoles(
+				base,
+				catalog,
+				{
+					revision: "1",
+					roles: [stored(name, "viewer", JSON.stringify([allow(permission)]))],
+				},
+				"1:test",
+			);
+		const a = tenant("custom:a", "project:read");
+		const b = tenant("custom:b", "project:comment");
+		const policyA = classifiedPolicy(base, "1:test", a);
+		const policyB = classifiedPolicy(base, "1:test", b);
+		expect(classifiedPolicy(base, "1:test", a)).toBe(policyA);
+		// Two tenants under one base and version keep their own roles.
+		expect(Object.keys(policyA.roles)).toContain("rolebook.custom.project.a");
+		expect(Object.keys(policyA.roles)).not.toContain("rolebook.custom.project.b");
+		expect(Object.keys(policyB.roles)).toContain("rolebook.custom.project.b");
+		expect(Object.keys(policyB.roles)).not.toContain("rolebook.custom.project.a");
+		// Another version, base or classification object compiles again.
+		const relabelled = classifiedPolicy(base, "2:test", a);
+		expect(relabelled).not.toBe(policyA);
+		expect(relabelled.version).toBe("2:test");
+		const narrower = contractPolicy("contract-v2");
+		const rebased = classifiedPolicy(narrower, "1:test", a);
+		expect(rebased.roles.project_viewer).toEqual(narrower.roles.project_viewer as never);
+		const copied = classifiedPolicy(base, "1:test", { ...a });
+		expect(copied).not.toBe(policyA);
+		expect(copied).toEqual(policyA);
+		// The compiled policy stays private.
+		expect(Reflect.ownKeys(a).sort()).toEqual([
+			"available",
+			"retiredRoles",
+			"unavailableRoles",
+			"views",
+		]);
 	});
 
 	test("tenant runtimes are evicted beyond tenantCacheSize", async () => {
