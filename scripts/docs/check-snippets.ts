@@ -153,6 +153,7 @@ export const ENTRY_POINTS: readonly {
 	{ module: "@rolebook/react/admin", page: "react-admin.mdx" },
 	{ module: "@rolebook/cli", page: "cli.mdx" },
 	{ module: "@rolebook/migrate", page: "migrate.mdx" },
+	{ module: "@rolebook/migrate/casbin", page: "migrate.mdx" },
 	{ module: "@rolebook/scalars-p1", page: "scalars-p1.mdx" },
 	{ module: "@rolebook/decision-service", page: "decision-service.mdx" },
 	{ module: "@rolebook/decision-service/server", page: "decision-service-deployment.mdx" },
