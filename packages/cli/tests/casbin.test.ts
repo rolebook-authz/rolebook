@@ -204,7 +204,10 @@ describe("arguments and files", () => {
 			["folder", "folder is not a file"],
 			["pipe", "pipe is not a file"],
 			["link.csv", "link.csv is a symbolic link; give the file it points to"],
-			["a\0b", "Could not open a\\u{0}b"],
+			["policy.csv/", '"policy.csv/" is not a file path'],
+			["folder/", '"folder/" is not a file path'],
+			["policy.csv\\", '"policy.csv\\\\" is not a file path'],
+			["a\0b", '"a\\u0000b" is not a file path'],
 		] as const) {
 			const result = await run(["migrate", "casbin", "--model", "model.conf", "--policy", path], {
 				cwd,
@@ -297,7 +300,7 @@ describe("migrate plan is unchanged", () => {
 
 	test("its help and errors are the same bytes as before", async () => {
 		const cwd = project({});
-		const wrong = usage(HELP.replace("\n", "\\u{a}"));
+		const wrong = usage(HELP.replaceAll("\n", "\\u{a}"));
 		for (const [argv, expected] of [
 			[["plan", "--help"], { code: 0, stdout: `${HELP}\n`, stderr: "" }],
 			[["plan"], { code: 2, stdout: "", stderr: CONFIG }],

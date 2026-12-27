@@ -45,15 +45,36 @@ const CONTROL = /[^\P{Cc}\t]/u;
 /** Every space, line or paragraph separator except the ASCII space, and the byte-order mark. */
 const WHITESPACE = /[^\P{Z} ]|\ufeff/u;
 
-/** Splits a text at LF or CRLF, reporting each line that is too long or has an unsafe character. */
-export function readLines(text: string, source: CasbinSource, findings: Findings): string[] {
-	const lines = text.split(/\r?\n/);
-	for (const [index, line] of lines.entries()) {
-		if (encoder.encode(line).length > CASBIN_LIMITS.lineBytes)
-			findings.add("LINE_TOO_LONG", source, index + 1);
-		if (SURROGATE.test(line)) findings.add("INVALID_UNICODE", source, index + 1);
-		if (CONTROL.test(line)) findings.add("CONTROL_CHARACTER", source, index + 1);
-		if (WHITESPACE.test(line)) findings.add("UNSUPPORTED_WHITESPACE", source, index + 1);
+/** Whether a line has more UTF-8 bytes than the bound. Only a line that could is encoded. */
+function isTooLong(line: string): boolean {
+	// No UTF-16 unit takes more than four bytes.
+	if (line.length * 4 <= CASBIN_LIMITS.lineBytes) return false;
+	return encoder.encode(line).length > CASBIN_LIMITS.lineBytes;
+}
+
+/**
+ * Splits a text at LF or CRLF, reporting each line that is too long or has an unsafe character.
+ * Each line takes its step before it is read, so a text with too many lines is never split whole.
+ */
+export function readLines(
+	text: string,
+	source: CasbinSource,
+	steps: Steps,
+	findings: Findings,
+): string[] {
+	const lines: string[] = [];
+	let start = 0;
+	while (start <= text.length) {
+		steps.spend();
+		const feed = text.indexOf("\n", start);
+		const end = feed === -1 ? text.length : feed;
+		const line = text.slice(start, feed > start && text[feed - 1] === "\r" ? feed - 1 : end);
+		start = end + 1;
+		lines.push(line);
+		if (isTooLong(line)) findings.add("LINE_TOO_LONG", source, lines.length);
+		if (SURROGATE.test(line)) findings.add("INVALID_UNICODE", source, lines.length);
+		if (CONTROL.test(line)) findings.add("CONTROL_CHARACTER", source, lines.length);
+		if (WHITESPACE.test(line)) findings.add("UNSUPPORTED_WHITESPACE", source, lines.length);
 	}
 	return lines;
 }

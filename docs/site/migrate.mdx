@@ -351,7 +351,8 @@ only as text. It runs no matcher, decides no request, and writes no policy, assi
 The domain role profile is exact:
 
 - The definitions are `r = sub, dom, obj, act`, `p = sub, dom, obj, act, eft` and `g = _, _, _`.
-- The effect is `some(where (p.eft == allow)) && !some(where (p.eft == deny))`.
+- The effect is `some(where (p.eft == allow)) && !some(where (p.eft == deny))`, with exactly this spacing. Where a
+  line ends in `\`, the next one is joined to it without a space.
 - The matcher is `g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.obj == p.obj && r.act == p.act`, or the same
   comparisons with the `g` call last.
 - Every `p` row names a `role:` identity and ends in `allow` or `deny`. Every `g` row links a `user:` or `role:`
@@ -361,7 +362,8 @@ The domain role profile is exact:
 
 `profile` names the shape of the definitions and matcher: `domain_rbac`, `rbac` or `acl` (roles or an access list
 without domains), `abac` (attributes, literals or rule expressions in the matcher), or `unrecognized`. The policy
-effect is judged separately, by findings.
+effect is judged separately, by findings. Numbered effects and matchers, such as `e2` and `m2`, get the same findings
+as `e` and `m`, and do not change the profile.
 
 ### Limits
 
@@ -397,12 +399,12 @@ These codes refuse the input:
 | `UNKNOWN_DEFINITION` | A definition has a name its section does not use. |
 | `DUPLICATE_DEFINITION` | A definition appears more than once. |
 | `MISSING_DEFINITION` | The model has no `r`, `p`, `e` or `m` definition in its section. |
-| `UNKNOWN_EFFECT` | The policy effect is not one the analyzer knows. |
+| `UNKNOWN_EFFECT` | The policy effect is not one the analyzer knows, or it is the profile's with other spacing. |
 | `MALFORMED_MATCHER` | The matcher has a token the analyzer does not read, or unbalanced brackets. |
 | `MALFORMED_ROW` | A policy row has misplaced or unterminated quotes. |
 | `AMBIGUOUS_FIELD` | A field has unbalanced parentheses, a double quote in its value, or quoted outer spaces. |
 | `EMPTY_FIELD` | A policy row has an empty field. |
-| `UNKNOWN_RECORD_TYPE` | A row's record type has no definition in the model. |
+| `UNKNOWN_RECORD_TYPE` | A row's record type has no definition in the model, or one with condition parameters. |
 | `ROW_ARITY` | A row has more or fewer fields than its definition. |
 | `UNKNOWN_ROW_EFFECT` | A row's effect is neither `allow` nor `deny`. |
 

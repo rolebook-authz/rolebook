@@ -713,7 +713,8 @@ The output never contains a subject, role, domain, object or other text from the
 the [`CasbinReport`](/docs/migrate#casbinreport). The [migration page](/docs/migrate#check-casbin-files)
 lists the profile, the limits and every finding code.
 
-`--model` and `--policy` each name one regular file. A symbolic link, a directory or a pipe is an error.
+`--model` and `--policy` each name one regular file. A symbolic link, a directory, a pipe or a path
+that ends in a slash is an error.
 The command reads at most one byte past the limits of 64 KiB for the model and 1 MiB for the policy.
 
 | Exit status | When |

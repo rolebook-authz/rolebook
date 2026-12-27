@@ -261,7 +261,7 @@ const CASES: Record<
 	ROW_ARITY: ["refused", "policy:1", "p, role:reader, north, report-1, read"],
 	UNKNOWN_ROW_EFFECT: ["refused", "policy:1", GRANT.replace("allow", "Allow")],
 	INLINE_COMMENT: [review, "model:10", GRANT, `${model()} # note`],
-	MULTIPLE_DEFINITIONS: [review, "model:11", GRANT, `${model()}\nm2 = r.sub == p.sub`],
+	MULTIPLE_DEFINITIONS: [review, "model:11", GRANT, `${model()}\nm2 = ${MATCHER}`],
 	UNSUPPORTED_REQUEST_DEFINITION: [
 		review,
 		"model:2",
@@ -277,7 +277,7 @@ const CASES: Record<
 	UNSUPPORTED_ROLE_DEFINITION: [
 		review,
 		"model:6",
-		`${GRANT}\ng, user:ana, role:reader, north, a`,
+		GRANT,
 		model({ role_definition: "g = _, _, _, (_, _)" }),
 	],
 	NON_DOMAIN_ACL: [
@@ -379,13 +379,123 @@ describe("findings", () => {
 		["a continuation before a section", `${model()}\nm2 = a \\\n[other]`],
 		["a repeated field", model({ request_definition: "r = sub, sub" })],
 		["an invalid field", model({ policy_definition: "p = sub, 1x" })],
-		["an unreadable role definition", model({ role_definition: "g = user, role" })],
+		...[
+			"user, role",
+			"((((",
+			",,,",
+			"_",
+			"_, _,",
+			"_ _, _",
+			"_, _, ()",
+			"_, _, (_",
+			"_, _, _)",
+			"_, _, (_,)",
+			"_, _ (_)",
+			"(_, _)",
+			"_, _, ((_, _))",
+		].map(
+			(value) =>
+				[`the role definition ${value}`, model({ role_definition: `g = ${value}` })] as const,
+		),
 	])("%s is a malformed model", (_name, source) => {
 		const report = analyze(GRANT, source);
 		expect(report).toMatchObject({ status: "refused", profile: "unrecognized" });
 		expect(report.findings.map(({ code }) => code)).toContain("MALFORMED_MODEL");
 		// Without readable definitions the rows are only checked as CSV.
 		expect(report.counts).toMatchObject({ rows: 1, policyRows: 0 });
+	});
+
+	test.each([
+		["no spaces", EFFECT.replaceAll(" ", "")],
+		["compact operators", EFFECT.replace(" && ", "&&")],
+		["no space after where", EFFECT.replaceAll("where (", "where(")],
+		["a doubled space", EFFECT.replace(" && ", "  && ")],
+		["a tab", EFFECT.replace(" && ", "\t&& ")],
+		["a space inside a bracket", EFFECT.replace("(p.eft", "( p.eft")],
+		["a line continued at a space", EFFECT.replace(" && ", " \\\n && ")],
+	])("the profile's effect with %s is not recognized", (_name, effect) => {
+		const report = analyze(GRANT, model({ policy_effect: `e = ${effect}` }));
+		expect(places(report)).toEqual(["UNKNOWN_EFFECT@model:8"]);
+		expect(report.status).toBe("refused");
+	});
+
+	test("the profile's effect may continue where its text has no space", () => {
+		for (const [from, to] of [
+			["== deny", "== de\\\n  ny"],
+			["!some", "!\\\nsome"],
+			["some(where (p.eft == allow))", "\\\nsome(where (p.eft == allow))"],
+		] as const) {
+			const source = model({ policy_effect: `e = ${EFFECT.replace(from, to)}` });
+			expect({ to, status: analyze(GRANT, source).status }).toEqual({ to, status: "recognized" });
+		}
+		const commented = analyze(GRANT, model({ policy_effect: `e = ${EFFECT} # note` }));
+		expect(places(commented)).toEqual(["INLINE_COMMENT@model:8"]);
+	});
+
+	test("another effect is known by its tokens, whatever its spacing", () => {
+		for (const [effect, code] of [
+			["some(where(p.eft==allow))", "EFFECT_ALLOW_OVERRIDE"],
+			["! some( where (p.eft == deny) )", "EFFECT_DENY_ONLY"],
+			["priority(p.eft)||deny", "EFFECT_PRIORITY"],
+		] as const)
+			expect(places(analyze(GRANT, model({ policy_effect: `e = ${effect}` })))).toEqual([
+				`${code}@model:8`,
+			]);
+	});
+
+	test("rows of a role type with condition parameters are refused", () => {
+		const rows = `${GRANT}\ng, user:ana, role:reader, north, a, b`;
+		const conditional = analyze(rows, model({ role_definition: "g = _, _, _, (_, _)" }));
+		expect(places(conditional)).toEqual([
+			"UNSUPPORTED_ROLE_DEFINITION@model:6",
+			"UNKNOWN_RECORD_TYPE@policy:2",
+		]);
+		expect(conditional).toMatchObject({ status: "refused", counts: { rows: 2, roleLinks: 0 } });
+		const source = model({ role_definition: "g = _, _, _\ng2 = _,_,( _ )" });
+		expect(places(analyze(`${GRANT}\ng2, a, b, c`, source))).toEqual([
+			"MULTIPLE_DEFINITIONS@model:7",
+			"UNKNOWN_RECORD_TYPE@policy:2",
+		]);
+		expect(places(analyze(GRANT, source))).toEqual(["MULTIPLE_DEFINITIONS@model:7"]);
+	});
+
+	test("a matcher outside the known forms is reported beside unsupported definitions", () => {
+		const withoutEffect = (matchers: string) =>
+			places(
+				analyze(
+					"p, role:reader, north, report-1, read",
+					model({ policy_definition: "p = sub, dom, obj, act", matchers }),
+				),
+			);
+		expect(withoutEffect("m = r.sub == p.sub || r.obj == p.obj")).toEqual([
+			"UNSUPPORTED_POLICY_DEFINITION@model:4",
+			"UNRECOGNIZED_MATCHER@model:10",
+		]);
+		for (const known of [
+			MATCHER,
+			"g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act",
+			"r.sub == p.sub && r.obj == p.obj && r.act == p.act",
+		])
+			expect(withoutEffect(`m = ${known}`)).toEqual(["UNSUPPORTED_POLICY_DEFINITION@model:4"]);
+	});
+
+	test.each([
+		["policy_effect", `e2 = ${EFFECT}`, undefined],
+		["policy_effect", "e2 = any(allow)", "UNKNOWN_EFFECT"],
+		["policy_effect", "e2 = some(where (p.eft == allow))", "EFFECT_ALLOW_OVERRIDE"],
+		["matchers", `m2 = ${MATCHER}`, undefined],
+		["matchers", "m2 = ((r.sub", "MALFORMED_MATCHER"],
+		["matchers", "m2 = eval(p.obj)", "MATCHER_RULE_EXPRESSION"],
+		["matchers", "m2 = r.sub == p.sub", "UNRECOGNIZED_MATCHER"],
+	] as const)("in %s, %s gives its own finding", (section, numbered, code) => {
+		const source = model({ [section]: `${SECTIONS[section]}\n${numbered}` });
+		const line = section === "matchers" ? 11 : 9;
+		const report = analyze(GRANT, source);
+		expect(places(report)).toEqual([
+			`MULTIPLE_DEFINITIONS@model:${line}`,
+			...(code === undefined ? [] : [`${code}@model:${line}`]),
+		]);
+		expect(report.profile).toBe("domain_rbac");
 	});
 
 	test("a name split over two lines is never read as one", () => {
@@ -464,6 +574,8 @@ describe("findings", () => {
 	test.each([
 		['p, role:reader, north, "a""b", read, allow', "AMBIGUOUS_FIELD"],
 		['p, role:reader, north, " a", read, allow', "AMBIGUOUS_FIELD"],
+		["p, role:reader, north, report)(, read, allow", "AMBIGUOUS_FIELD"],
+		["p, role:reader, north, a) (b, read, allow", "AMBIGUOUS_FIELD"],
 		['p, role:reader, north, "a"b, read, allow', "MALFORMED_ROW"],
 		['p, role:reader, north, a"b", read, allow', "MALFORMED_ROW"],
 		["p, role:reader, north, a, read, allow,", "EMPTY_FIELD"],
@@ -480,6 +592,15 @@ describe("findings", () => {
 		// Links listed from the end, so each chain is walked again from a longer start.
 		const over = analyze([GRANT, ...chain(12, "north").reverse()].join("\n"));
 		expect(places(over)).toEqual(["ROLE_DEPTH_EXCEEDED@policy:13"]);
+		// The finding is at the link the longest chain starts with, not at the first link of its node.
+		const branching = [
+			GRANT,
+			"g, role:start, role:short, north",
+			"g, role:start, role:0, north",
+			"g, role:start, role:9, north",
+			...chain(10, "north"),
+		];
+		expect(places(analyze(branching.join("\n")))).toEqual(["ROLE_DEPTH_EXCEEDED@policy:3"]);
 		// Opposite links in two domains form no cycle in either.
 		expect(analyze(`${GRANT}\ng, role:a, role:b, north\ng, role:b, role:a, south`).status).toBe(
 			"recognized",
@@ -550,6 +671,29 @@ describe("bounds", () => {
 		const report = analyze(`${GRANT}\n${line}a`, `${line}a\n${model()}`);
 		expect(report).toMatchObject(refusal);
 		expect(places(report)).toEqual(["LINE_TOO_LONG@model:1", "LINE_TOO_LONG@policy:2"]);
+		// The bound counts bytes, also for lines with far fewer characters.
+		for (const [character, most] of [
+			["€", 1_365],
+			["𝒳", 1_023],
+		] as const) {
+			const text = `#${character.repeat(most)}`;
+			expect(analyze(`${GRANT}\n${text}`).status).toBe("recognized");
+			expect(places(analyze(`${GRANT}\n${text}${character}`))).toEqual(["LINE_TOO_LONG@policy:2"]);
+		}
+	});
+
+	test("lines past the last step are never read", () => {
+		for (const policy of [
+			"\n".repeat(1_048_576),
+			"\r\n".repeat(524_288),
+			`${"\n".repeat(100_000)}\0`,
+			`\0${"\n".repeat(100_000)}`,
+		]) {
+			const report = analyze(policy);
+			expect(places(report)).toEqual(["WORK_LIMIT_EXCEEDED@policy"]);
+			expect(report).toMatchObject({ ...refusal, policyDigest: sha256(policy) });
+			expect(report.counts as object).toEqual(noCounts);
+		}
 	});
 
 	test("10,000 rows are analyzed within the steps, whichever type they have", () => {
@@ -585,6 +729,24 @@ describe("bounds", () => {
 		expect(places(wide)).toEqual(["WORK_LIMIT_EXCEEDED@policy"]);
 		expect(wide).toMatchObject(refusal);
 		expect(wide.counts as object).toEqual(noCounts);
+	});
+
+	test("each role graph node and link takes exactly one step", () => {
+		// 10 layers of 10 roles, each linked to the whole next layer: 100 nodes and 900 links.
+		const links: string[] = [];
+		for (let layer = 0; layer < 9; layer += 1)
+			for (let from = 0; from < 10; from += 1)
+				for (let to = 0; to < 10; to += 1)
+					links.push(`g, role:${layer}-${from}, role:${layer + 1}-${to}, north`);
+		// 10 model lines, 20 effect and 20 matcher tokens, 901 rows, 6 and 900 times 4 fields.
+		const spent = 10 + 20 + 20 + 901 + 6 + 900 * 4 + 100 + 900;
+		const padded = (lines: number) =>
+			analyze([GRANT, ...links, ...Array<string>(lines).fill("#")].join("\n"));
+		expect(padded(100_000 - spent)).toMatchObject({
+			status: "recognized",
+			counts: { roleLinks: 900, maxRoleDepth: 9 },
+		});
+		expect(places(padded(100_000 - spent + 1))).toEqual(["WORK_LIMIT_EXCEEDED@policy"]);
 	});
 
 	test("a long chain and a dense graph stay within the steps", () => {

@@ -3,6 +3,7 @@ import {
 	classifyEffect,
 	inspectMatcher,
 	matchesShape,
+	SHAPES,
 	type Shape,
 	tokenize,
 } from "./matcher.js";
@@ -20,7 +21,10 @@ const SECTIONS: ReadonlyMap<string, string> = new Map([
 ]);
 
 interface Definition {
+	/** The text after the equals sign, with a space where one line continues in the next. */
 	readonly value: string;
+	/** The same text as Casbin joins it: each line trimmed, with nothing in between. */
+	readonly exact: string;
 	readonly line: number;
 }
 
@@ -28,7 +32,7 @@ interface Definition {
 export interface RecordTypes {
 	/** The field names of each `p` type. */
 	readonly policy: ReadonlyMap<string, readonly string[]>;
-	/** The field count of each `g` type, or undefined when its definition is unsupported. */
+	/** The field count of each `g` type, or undefined when its links take condition parameters. */
 	readonly roles: ReadonlyMap<string, number | undefined>;
 }
 
@@ -41,7 +45,6 @@ export interface ModelAnalysis {
 /** Reads the sections and definitions. Returns undefined when any line could not be read. */
 function parseModel(
 	lines: readonly string[],
-	steps: Steps,
 	findings: Findings,
 ): Map<string, Definition> | undefined {
 	const definitions = new Map<string, Definition>();
@@ -54,21 +57,21 @@ function parseModel(
 		readable = false;
 		findings.add(code, "model", line);
 	};
-	const define = ({ value: text, line }: Definition) => {
+	const define = ({ value: text, exact: joined, line }: Definition) => {
 		const equals = text.indexOf("=");
 		const name = text.slice(0, Math.max(equals, 0)).trim();
 		const value = text.slice(equals + 1).trim();
+		const exact = joined.slice(joined.indexOf("=") + 1).trim();
 		if (letter === undefined || name === "" || value === "") refuse("MALFORMED_MODEL", line);
 		else if (letter === "") return;
 		else if (!/^\w\d*$/.test(name) || !name.startsWith(letter)) refuse("UNKNOWN_DEFINITION", line);
 		else if (definitions.has(name)) refuse("DUPLICATE_DEFINITION", line);
 		else {
-			definitions.set(name, { value, line });
+			definitions.set(name, { value, exact, line });
 			if (name !== letter && letter !== "c") findings.add("MULTIPLE_DEFINITIONS", "model", line);
 		}
 	};
 	for (const [index, raw] of lines.entries()) {
-		steps.spend();
 		const line = index + 1;
 		let text = raw.trim();
 		const comment = text.search(/[#;]/);
@@ -97,16 +100,19 @@ function parseModel(
 			}
 			continue;
 		}
-		// Joined with a space, so a name split over two lines is never read as one name.
+		const continued = text.endsWith("\\");
+		const part = continued ? text.slice(0, -1).trim() : text;
+		// `value` is joined with a space, so a name split over two lines is never read as one name.
 		const joined: Definition =
 			pending === undefined
-				? { value: text, line }
-				: { value: `${pending.value} ${text}`, line: pending.line };
-		if (text.endsWith("\\")) pending = { value: joined.value.slice(0, -1), line: joined.line };
-		else {
-			pending = undefined;
-			define(joined);
-		}
+				? { value: part, exact: part, line }
+				: {
+						value: `${pending.value} ${part}`,
+						exact: `${pending.exact}${part}`,
+						line: pending.line,
+					};
+		pending = continued ? joined : undefined;
+		if (!continued) define(joined);
 	}
 	if (pending !== undefined) refuse("MALFORMED_MODEL", pending.line);
 	for (const required of ["r", "p", "e", "m"]) {
@@ -125,6 +131,9 @@ function fieldNames(value: string): string[] | undefined {
 		: undefined;
 }
 
+/** Two or more `_` fields, then for a conditional role definition one group of its parameters. */
+const ROLE_FIELDS = /^_(?:\s*,\s*_)+(\s*,\s*\(\s*_(?:\s*,\s*_)*\s*\))?$/;
+
 const DOMAIN_REQUEST = "sub,dom,obj,act";
 const DOMAIN_POLICY = "sub,dom,obj,act,eft";
 const PLAIN_REQUEST = "sub,obj,act";
@@ -136,7 +145,7 @@ export function analyzeModel(
 	steps: Steps,
 	findings: Findings,
 ): ModelAnalysis {
-	const definitions = parseModel(lines, steps, findings);
+	const definitions = parseModel(lines, findings);
 	if (definitions === undefined) return { profile: "unrecognized" };
 
 	const fields = new Map<string, readonly string[]>();
@@ -150,12 +159,12 @@ export function analyzeModel(
 				continue;
 			}
 		} else if (!name.startsWith("g")) continue;
-		else if (/^_(?:\s*,\s*_)+$/.test(value)) {
-			roles.set(name, value.split(",").length);
-			continue;
-		} else if (/^[_,()\s]+$/.test(value)) {
-			roles.set(name, undefined);
-			continue;
+		else {
+			const match = ROLE_FIELDS.exec(value);
+			if (match !== null) {
+				roles.set(name, match[1] === undefined ? value.split(",").length : undefined);
+				continue;
+			}
 		}
 		readable = false;
 		findings.add("MALFORMED_MODEL", "model", line);
@@ -184,17 +193,25 @@ export function analyzeModel(
 			findings.add("UNSUPPORTED_ROLE_DEFINITION", "model", definitions.get("g")?.line);
 	}
 
-	const effect = definition("e");
-	const effectCode = classifyEffect(effect.value, steps);
-	if (effectCode !== undefined) findings.add(effectCode, "model", effect.line);
-
 	const types: RecordTypes = {
 		policy: new Map([...fields].filter(([name]) => name.startsWith("p"))),
 		roles,
 	};
-	return { profile: analyzeMatcher(definition("m"), shape, types, steps, findings), types };
+	let profile: CasbinProfile = "unrecognized";
+	for (const [name, defined] of definitions) {
+		if (name.startsWith("e")) {
+			const code = classifyEffect(defined, steps);
+			if (code !== undefined) findings.add(code, "model", defined.line);
+		} else if (name === "m") profile = analyzeMatcher(defined, shape, types, steps, findings);
+		else if (name.startsWith("m")) analyzeMatcher(defined, undefined, types, steps, findings);
+	}
+	return { profile, types };
 }
 
+/**
+ * Reports what a matcher needs reviewed, and returns the profile it gives the model. The matcher of
+ * a known shape must be that shape's own. Without one, any shape's matcher needs no finding.
+ */
 function analyzeMatcher(
 	{ value, line }: Definition,
 	shape: Shape | undefined,
@@ -208,9 +225,10 @@ function analyzeMatcher(
 		return "unrecognized";
 	}
 	if (shape !== undefined && matchesShape(tokens, shape)) return shape;
+	const standard = shape === undefined && SHAPES.some((known) => matchesShape(tokens, known));
 	const codes = inspectMatcher(tokens, new Set(roles.keys()));
 	for (const code of codes) findings.add(code, "model", line);
-	if (shape !== undefined && codes.size === 0) findings.add("UNRECOGNIZED_MATCHER", "model", line);
+	if (!standard && codes.size === 0) findings.add("UNRECOGNIZED_MATCHER", "model", line);
 	return codes.has("MATCHER_ATTRIBUTE") ||
 		codes.has("MATCHER_COMPARISON") ||
 		codes.has("MATCHER_RULE_EXPRESSION")

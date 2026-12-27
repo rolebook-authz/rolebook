@@ -85,13 +85,15 @@ export const CASBIN_FINDING_GUIDANCE: Readonly<Record<CasbinFindingCode, string>
 	UNKNOWN_DEFINITION: "A definition has a name its section does not use.",
 	DUPLICATE_DEFINITION: "A definition appears more than once.",
 	MISSING_DEFINITION: "The model has no r, p, e or m definition in its section.",
-	UNKNOWN_EFFECT: "The policy effect is not one the analyzer knows.",
+	UNKNOWN_EFFECT:
+		"The policy effect is not one the analyzer knows, or it is the profile's with other spacing.",
 	MALFORMED_MATCHER: "The matcher has a token the analyzer does not read, or unbalanced brackets.",
 	MALFORMED_ROW: "A policy row has misplaced or unterminated quotes.",
 	AMBIGUOUS_FIELD:
 		"A field has unbalanced parentheses, a double quote in its value, or quoted outer spaces.",
 	EMPTY_FIELD: "A policy row has an empty field.",
-	UNKNOWN_RECORD_TYPE: "A row's record type has no definition in the model.",
+	UNKNOWN_RECORD_TYPE:
+		"A row's record type has no definition in the model, or one with condition parameters.",
 	ROW_ARITY: "A row has more or fewer fields than its definition.",
 	UNKNOWN_ROW_EFFECT: "A row's effect is neither allow nor deny.",
 	INLINE_COMMENT: "A model line has a comment marker after other text. Move the comment.",
@@ -208,7 +210,13 @@ export interface CasbinReport {
 	readonly version: 1;
 	readonly status: CasbinStatus;
 	readonly profile: CasbinProfile;
+	/**
+	 * `sha256:` and the hex digest of the model's UTF-8 bytes. For a model over
+	 * `CASBIN_LIMITS.modelBytes` it covers only the whole characters within that limit, so two
+	 * oversized models that start the same share a digest, and it does not identify the file.
+	 */
 	readonly modelDigest: string;
+	/** The same for the policy, with `CASBIN_LIMITS.policyBytes` as the limit. */
 	readonly policyDigest: string;
 	readonly counts: CasbinCounts;
 	readonly findings: readonly CasbinFinding[];

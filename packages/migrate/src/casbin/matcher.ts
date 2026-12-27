@@ -37,9 +37,11 @@ export function balanced(tokens: readonly string[]): boolean {
 const ALLOW = "some ( where ( p.eft == allow ) )";
 const NO_DENY = "! some ( where ( p.eft == deny ) )";
 
-/** The known policy effects, and the finding for each one that is not the profile's own. */
-const EFFECTS: ReadonlyMap<string, CasbinFindingCode | undefined> = new Map([
-	[`${ALLOW} && ${NO_DENY}`, undefined],
+/** The profile's own policy effect. Casbin compares an effect as text, so its spacing counts. */
+const PROFILE_EFFECT = "some(where (p.eft == allow)) && !some(where (p.eft == deny))";
+
+/** The other effects the analyzer knows, as tokens, and the finding for each. */
+const EFFECTS: ReadonlyMap<string, CasbinFindingCode> = new Map([
 	[ALLOW, "EFFECT_ALLOW_OVERRIDE"],
 	[NO_DENY, "EFFECT_DENY_ONLY"],
 	["priority ( p.eft ) || deny", "EFFECT_PRIORITY"],
@@ -47,14 +49,22 @@ const EFFECTS: ReadonlyMap<string, CasbinFindingCode | undefined> = new Map([
 	["subjectPriority ( p.eft ) || deny", "EFFECT_PRIORITY"],
 ]);
 
-/** The finding for a policy effect, or undefined for the profile's own. */
-export function classifyEffect(expression: string, steps: Steps): CasbinFindingCode | undefined {
-	const known = tokenize(expression, steps)?.join(" ") ?? "";
-	return EFFECTS.has(known) ? EFFECTS.get(known) : "UNKNOWN_EFFECT";
+/**
+ * The finding for a policy effect, or undefined for the profile's own. `exact` is the effect as
+ * Casbin reads it, and only that spelling is the profile's. Any other effect is told by its tokens.
+ */
+export function classifyEffect(
+	{ value, exact }: { readonly value: string; readonly exact: string },
+	steps: Steps,
+): CasbinFindingCode | undefined {
+	const tokens = tokenize(value, steps);
+	if (exact === PROFILE_EFFECT) return undefined;
+	return EFFECTS.get(tokens?.join(" ") ?? "") ?? "UNKNOWN_EFFECT";
 }
 
 /** The model shapes whose matchers the analyzer knows. */
-export type Shape = "domain_rbac" | "rbac" | "acl";
+export const SHAPES = ["domain_rbac", "rbac", "acl"] as const;
+export type Shape = (typeof SHAPES)[number];
 
 const DOMAIN_LINK = "g ( r.sub , p.sub , r.dom )";
 const DOMAIN_EQUALITY = "r.dom == p.dom && r.obj == p.obj && r.act == p.act";

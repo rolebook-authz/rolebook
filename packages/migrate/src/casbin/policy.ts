@@ -17,10 +17,9 @@ export interface Row {
 }
 
 /** The rows of a policy. At most one more than the bound is collected. */
-export function collectRows(lines: readonly string[], steps: Steps): Row[] {
+export function collectRows(lines: readonly string[]): Row[] {
 	const rows: Row[] = [];
 	for (const [index, raw] of lines.entries()) {
-		steps.spend();
 		const text = raw.trim();
 		if (text !== "" && !text.startsWith("#")) rows.push({ text, line: index + 1 });
 		if (rows.length > CASBIN_LIMITS.policyRows) break;
@@ -66,13 +65,20 @@ function splitRow(text: string, steps: Steps): string[] | undefined {
 	return fields;
 }
 
+/** Whether every closing parenthesis follows its opening one, and none is left open. */
+function hasPairedParentheses(value: string): boolean {
+	let depth = 0;
+	for (const character of value) {
+		if (character === "(") depth += 1;
+		else if (character === ")") depth -= 1;
+		if (depth < 0) return false;
+	}
+	return depth === 0;
+}
+
 /** Whether a value could be split or trimmed in more than one way. */
 function isAmbiguous(value: string): boolean {
-	return (
-		value.includes('"') ||
-		value !== value.trim() ||
-		value.split("(").length !== value.split(")").length
-	);
+	return value.includes('"') || value !== value.trim() || !hasPairedParentheses(value);
 }
 
 /** Whether an identity is a user or a role, or the finding for one that is not clearly either. */
@@ -95,46 +101,55 @@ type RoleGraph = Map<string, Link[]>;
 interface Visit {
 	readonly node: string;
 	next: number;
+	/** The longest chain found from this node, and the line of the link it starts with. */
 	depth: number;
+	line: number;
 }
 
 /**
- * Walks one domain's links depth first, without recursion and each link once. Returns the line of
- * every link that closes a cycle, and the longest chain with the line of its first link.
+ * Walks one domain's links depth first, without recursion. Each node and each link takes one step.
+ * Returns the line of every link that closes a cycle, and the longest chain with the line of its
+ * first link.
  */
 function walkRoles(graph: RoleGraph, steps: Steps) {
 	const cycles: number[] = [];
 	const longest = { depth: 0, line: 0 };
 	const finished = new Map<string, number>();
 	const active = new Set<string>();
+	const stack: Visit[] = [];
+	const enter = (node: string) => {
+		steps.spend();
+		stack.push({ node, next: 0, depth: 0, line: 0 });
+		active.add(node);
+	};
 	for (const start of graph.keys()) {
 		if (finished.has(start)) continue;
-		const stack: Visit[] = [{ node: start, next: 0, depth: 0 }];
-		active.add(start);
+		enter(start);
 		for (let visit = stack.at(-1); visit !== undefined; visit = stack.at(-1)) {
-			steps.spend();
-			const links = graph.get(visit.node) ?? [];
-			const link = links[visit.next];
+			const link = graph.get(visit.node)?.[visit.next];
 			if (link === undefined) {
 				finished.set(visit.node, visit.depth);
 				active.delete(visit.node);
 				stack.pop();
 				if (visit.depth > longest.depth) {
 					longest.depth = visit.depth;
-					longest.line = (links[0] as Link).line;
+					longest.line = visit.line;
 				}
 				continue;
 			}
 			const known = finished.get(link.to);
 			if (known === undefined && !active.has(link.to)) {
-				// The link is read again, with its depth known, once this visit is finished.
-				stack.push({ node: link.to, next: 0, depth: 0 });
-				active.add(link.to);
+				// The link is read again, and takes its step, once the depth of its node is known.
+				enter(link.to);
 				continue;
 			}
+			steps.spend();
 			visit.next += 1;
 			if (known === undefined) cycles.push(link.line);
-			else visit.depth = Math.max(visit.depth, known + 1);
+			else if (known + 1 > visit.depth) {
+				visit.depth = known + 1;
+				visit.line = link.line;
+			}
 		}
 	}
 	return { cycles, longest };
@@ -234,14 +249,13 @@ export function analyzePolicy(
 		}
 		if (types === undefined) continue;
 		const definition = types.policy.get(type);
-		if (definition === undefined && !types.roles.has(type)) {
+		const arity = definition?.length ?? types.roles.get(type);
+		// A link that takes condition parameters is refused too: skipping it would hide a role.
+		if (arity === undefined) {
 			findings.add("UNKNOWN_RECORD_TYPE", "policy", line);
 			continue;
 		}
 		if (definition !== undefined) hasPolicyRow = true;
-		const arity = definition?.length ?? types.roles.get(type);
-		// The fields of an unsupported role definition are unknown, and the model is reported for it.
-		if (arity === undefined) continue;
 		if (values.length !== arity) {
 			findings.add("ROW_ARITY", "policy", line);
 			continue;

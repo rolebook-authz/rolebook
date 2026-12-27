@@ -148,7 +148,8 @@ if (report.status !== "recognized") console.log(report.findings); // [{ code, se
 The `status` is `recognized`, `review_required` or `refused`. The report also has the `profile`, a
 SHA-256 digest of each text, totals, at most 128 findings and `truncated`. A finding is a fixed code
 with a place, and never text from the files. `CASBIN_LIMITS` holds the bounds, and input past any of
-them is always refused. **A report never authorizes a cutover**, whatever its status. The
+them is always refused. The digest of a text over its size limit covers only the whole characters within
+that limit, so it does not identify the file. **A report never authorizes a cutover**, whatever its status. The
 [migration page](https://rolebook.dev/docs/migrate#check-casbin-files) lists the exact profile and
 every finding code. The `rolebook migrate casbin` command runs the same check on files.
 

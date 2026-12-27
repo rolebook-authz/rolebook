@@ -36,13 +36,13 @@ function stopped(findings: Findings): Analysis {
 }
 
 function analyzeText(model: string, policy: string): Analysis {
+	const steps = new Steps();
 	const unreadable = new Findings();
-	const modelLines = readLines(model, "model", unreadable);
-	const policyLines = readLines(policy, "policy", unreadable);
+	const modelLines = readLines(model, "model", steps, unreadable);
+	const policyLines = readLines(policy, "policy", steps, unreadable);
 	if (unreadable.list.length > 0) return stopped(unreadable);
 
-	const steps = new Steps();
-	const rows = collectRows(policyLines, steps);
+	const rows = collectRows(policyLines);
 	const extra = rows[CASBIN_LIMITS.policyRows];
 	if (extra !== undefined) {
 		const tooMany = new Findings();

@@ -10,7 +10,7 @@ import {
 	usage,
 } from "../args.js";
 import { CliError, type CliIo, EXIT } from "../io.js";
-import { openFlags, sameFile } from "../json-file.js";
+import { assertFilePath, openFlags, sameFile } from "../json-file.js";
 import { emit } from "../output.js";
 import { type CasbinPeer, type CasbinReportShape, loadMigrateCasbin } from "../peers.js";
 
@@ -54,6 +54,7 @@ async function fill(handle: FileHandle, buffer: Uint8Array): Promise<number> {
  * device never blocks. The text of a file over the limit is itself over the limit.
  */
 export async function readBoundedText(path: string, cwd: string, limit: number): Promise<string> {
+	assertFilePath(path, "FILE");
 	const absolute = resolve(cwd, path);
 	let before: Stats;
 	let handle: FileHandle;
@@ -66,22 +67,22 @@ export async function readBoundedText(path: string, cwd: string, limit: number):
 	} catch (error) {
 		throw error instanceof CliError ? error : openError(error, path);
 	}
-	const buffer = new Uint8Array(limit + 1);
-	let size: number;
+	let bytes: Uint8Array;
 	try {
 		const info = await handle.stat();
 		if (!info.isFile() || !sameFile(before, info))
 			throw fileError(`${path} changed while it was opened`);
-		size = await fill(handle, buffer);
+		const buffer = new Uint8Array(limit + 1);
+		bytes = buffer.subarray(0, await fill(handle, buffer));
 	} catch (error) {
 		throw error instanceof CliError ? error : fileError(`Could not read ${path}`);
 	} finally {
 		await handle.close();
 	}
-	const oversized = size > limit;
+	const oversized = bytes.length > limit;
 	try {
 		const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-			buffer.subarray(0, size),
+			bytes,
 			// The read may stop inside a character, which is not invalid UTF-8.
 			{ stream: oversized },
 		);
