@@ -50,6 +50,8 @@ describe("workspace Bun configuration", () => {
 	test.each([
 		["hono-v4", "hono", "node_modules/hono"],
 		["drizzle-orm-v1", "drizzle-orm", "packages/better-auth/node_modules/drizzle-orm"],
+		["ai-v6", "ai", "packages/vercel-ai-sdk/node_modules/ai"],
+		["@ai-sdk/mcp-v1", "@ai-sdk/mcp", "packages/vercel-ai-sdk/node_modules/@ai-sdk/mcp"],
 	])("keeps the %s alias out of Bun's fallback directory", (alias, name, installed) => {
 		const config = Bun.TOML.parse(readFileSync(join(root, "bunfig.toml"), "utf8")) as {
 			install?: { hoistPattern?: string[] };

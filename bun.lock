@@ -128,30 +128,31 @@
       "name": "@rolebook/ai",
       "version": "1.0.0",
       "devDependencies": {
-        "@ai-sdk/mcp": "2.0.122",
-        "@ai-sdk/mcp-v1": "npm:@ai-sdk/mcp@1.0.110",
         "@electric-sql/pglite": "^0.5.8",
         "@rolebook/guardrails": "workspace:*",
         "@rolebook/sharing": "workspace:*",
         "@rolebook/sharing-postgres": "workspace:*",
-        "@tanstack/ai": "1.16.0",
         "@types/pg": "^8.23.1",
-        "ai": "7.1.20",
-        "ai-v6": "npm:ai@6.0.353",
         "pg": "^8.23.1",
-        "zod": "^4.1.8",
       },
       "peerDependencies": {
         "@rolebook/core": "^1.0.0",
         "@rolebook/guardrails": "^1.0.0",
         "@rolebook/sharing": "^2.1.0",
-        "@tanstack/ai": "^1.16.0",
-        "ai": "^6.0.202 || ^7.0.82",
       },
-      "optionalPeers": [
-        "@tanstack/ai",
-        "ai",
-      ],
+    },
+    "packages/ai-integration": {
+      "name": "@rolebook/ai-integration",
+      "version": "0.0.0",
+      "devDependencies": {
+        "@rolebook/ai": "workspace:*",
+        "@rolebook/guardrails": "workspace:*",
+        "@rolebook/mcp": "workspace:*",
+        "@rolebook/sharing": "workspace:*",
+        "@rolebook/sharing-postgres": "workspace:*",
+        "@rolebook/tanstack-ai": "workspace:*",
+        "@rolebook/vercel-ai-sdk": "workspace:*",
+      },
     },
     "packages/better-auth": {
       "name": "@rolebook/better-auth",
@@ -338,6 +339,18 @@
       },
       "peerDependencies": {
         "@rolebook/sharing": "^1.0.0 || ^2.0.0",
+      },
+    },
+    "packages/mcp": {
+      "name": "@rolebook/mcp",
+      "version": "1.0.0",
+      "devDependencies": {
+        "@rolebook/ai": "workspace:*",
+        "@rolebook/guardrails": "workspace:*",
+        "@rolebook/sharing": "workspace:*",
+      },
+      "peerDependencies": {
+        "@rolebook/ai": "^1.0.0",
       },
     },
     "packages/migrate": {
@@ -568,6 +581,21 @@
         "@rolebook/sharing-sqlite",
       ],
     },
+    "packages/tanstack-ai": {
+      "name": "@rolebook/tanstack-ai",
+      "version": "1.0.0",
+      "devDependencies": {
+        "@rolebook/ai": "workspace:*",
+        "@rolebook/guardrails": "workspace:*",
+        "@rolebook/sharing": "workspace:*",
+        "@tanstack/ai": "1.16.0",
+        "zod": "^4.1.8",
+      },
+      "peerDependencies": {
+        "@rolebook/ai": "^1.0.0",
+        "@tanstack/ai": "^1.16.0",
+      },
+    },
     "packages/teams": {
       "name": "@rolebook/teams",
       "version": "1.3.0",
@@ -590,6 +618,25 @@
         "@rolebook/sharing-postgres",
         "@rolebook/sharing-sqlite",
       ],
+    },
+    "packages/vercel-ai-sdk": {
+      "name": "@rolebook/vercel-ai-sdk",
+      "version": "1.0.0",
+      "devDependencies": {
+        "@ai-sdk/mcp": "2.0.122",
+        "@ai-sdk/mcp-v1": "npm:@ai-sdk/mcp@1.0.110",
+        "@rolebook/ai": "workspace:*",
+        "@rolebook/guardrails": "workspace:*",
+        "@rolebook/sharing": "workspace:*",
+        "@rolebook/sharing-postgres": "workspace:*",
+        "ai": "7.1.20",
+        "ai-v6": "npm:ai@6.0.353",
+        "zod": "^4.1.8",
+      },
+      "peerDependencies": {
+        "@rolebook/ai": "^1.0.0",
+        "ai": "^6.0.202 || ^7.0.82",
+      },
     },
     "skills": {
       "name": "@rolebook/skills-bundle",
@@ -1122,6 +1169,8 @@
 
     "@rolebook/ai": ["@rolebook/ai@workspace:packages/ai"],
 
+    "@rolebook/ai-integration": ["@rolebook/ai-integration@workspace:packages/ai-integration"],
+
     "@rolebook/better-auth": ["@rolebook/better-auth@workspace:packages/better-auth"],
 
     "@rolebook/cli": ["@rolebook/cli@workspace:packages/cli"],
@@ -1147,6 +1196,8 @@
     "@rolebook/guardrails": ["@rolebook/guardrails@workspace:packages/guardrails"],
 
     "@rolebook/http": ["@rolebook/http@workspace:packages/http"],
+
+    "@rolebook/mcp": ["@rolebook/mcp@workspace:packages/mcp"],
 
     "@rolebook/migrate": ["@rolebook/migrate@workspace:packages/migrate"],
 
@@ -1178,7 +1229,11 @@
 
     "@rolebook/skills-bundle": ["@rolebook/skills-bundle@workspace:skills"],
 
+    "@rolebook/tanstack-ai": ["@rolebook/tanstack-ai@workspace:packages/tanstack-ai"],
+
     "@rolebook/teams": ["@rolebook/teams@workspace:packages/teams"],
+
+    "@rolebook/vercel-ai-sdk": ["@rolebook/vercel-ai-sdk@workspace:packages/vercel-ai-sdk"],
 
     "@rolldown/binding-android-arm-eabi": ["@rolldown/binding-android-arm-eabi@1.6.0", "", { "os": "android", "cpu": "arm" }, "sha512-YMjMgmqf/nk+tzo2uKPmggduG4Ep9PU55Q9neFpo1b22ptLEl0+Ojww4pPh9uFaI7En7ylfX/RUh9WU6RBGq6w=="],
 
@@ -2270,7 +2325,43 @@
 
     "@prisma/get-platform/@prisma/debug": ["@prisma/debug@7.2.0", "", {}, "sha512-YSGTiSlBAVJPzX4ONZmMotL+ozJwQjRmZweQNIq/ER0tQJKJynNkRB3kyvt37eOfsbMCXk3gnLF6J9OJ4QWftw=="],
 
+    "@rolebook/better-auth/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/cli/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/console-connector/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/console-protocol/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/decision-service/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/example-delegated-agent-sqlite/@rolebook/core": ["@rolebook/core@root:", {}],
+
     "@rolebook/example-nextjs-app-router/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/example-sharing-hono-sqlite/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/example-tanstack-start/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/migrate/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/offline/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/query-postgres/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/query-testkit/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/sharing-better-auth/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/sharing-clerk/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/sharing-sqlite/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/sharing-workos/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/skills-bundle/@rolebook/core": ["@rolebook/core@root:", {}],
+
+    "@rolebook/teams/@rolebook/core": ["@rolebook/core@root:", {}],
 
     "@visx/vendor/d3-array": ["d3-array@3.2.1", "", { "dependencies": { "internmap": "1 - 2" } }, "sha512-gUY/qeHq/yNqqoCKNq4vtpFLdoCdvyNpWoC/KNjhGbhDuQpAM9sIQQKkXSNpXa9h5KySs/gzm7R88WkUutgwWQ=="],
 

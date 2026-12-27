@@ -534,7 +534,7 @@ async function checkSharing2Companions(
 	required: string,
 ) {
 	const sharing = "@rolebook/sharing";
-	const needs = `${companions.join(", ")} in package.json requires ${sharing} ${required}.`;
+	const needs = `${companions.join(", ")} in package.json ${companions.length === 1 ? "requires" : "require"} ${sharing} ${required}.`;
 	const ranges = everyDeclaredRange(manifest)[sharing] ?? [];
 	const candidates = ranges.length > 0 ? await versionCandidates(root, sharing, ranges) : [];
 	const incompatible = candidates.find(

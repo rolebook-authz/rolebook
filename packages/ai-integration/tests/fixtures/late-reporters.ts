@@ -1,12 +1,9 @@
 /** Runs in plain Node.js, where a rejection that nobody observes ends the process. */
 import { setImmediate } from "node:timers/promises";
-import {
-	createMemoryInvocationStore,
-	guardMcpHandlers,
-	guardTools,
-	type ToolGuardOptions,
-} from "../../src/index.js";
-import { guardTanStackTools } from "../../src/tanstack.js";
+import { createMemoryInvocationStore, type ToolGuardOptions } from "@rolebook/ai";
+import { guardMcpHandlers } from "@rolebook/mcp";
+import { guardTanStackTools } from "@rolebook/tanstack-ai";
+import { guardTools } from "@rolebook/vercel-ai-sdk";
 import {
 	authorizer,
 	documentOf,

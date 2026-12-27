@@ -1,3 +1,4 @@
+import { type ToolGuardOptions } from "@rolebook/ai";
 /** The tool context of AI SDK 7, which version 6 does not have. Compiled only, never run. */
 import { trustedResource } from "@rolebook/core";
 import {
@@ -10,7 +11,7 @@ import {
 	type Tool,
 } from "ai";
 import { z } from "zod";
-import { guardTools, type ToolGuardOptions } from "../src/index.js";
+import { guardTools } from "../src/index.js";
 
 declare const model: LanguageModel;
 declare const options: ToolGuardOptions;

@@ -221,6 +221,45 @@ describe("published check inputs", () => {
 		expect(() => rootExports(published, '{"exports":{}}')).toThrow("ROOT_EXPORT_UNDECLARED");
 	});
 
+	test("plans the AI packages with one exact version of each framework, once they are released", () => {
+		const inventory = JSON.parse(inventoryText);
+		const names = ["ai", "vercel-ai-sdk", "tanstack-ai", "mcp"];
+		for (const entry of inventory.packages)
+			if (names.includes(entry.name.slice("@rolebook/".length))) entry.latestPublished = "1.0.0";
+		const { published } = parseInventory(JSON.stringify(inventory));
+		const manifests = new Map(
+			inventory.packages.map(({ name, directory }: { name: string; directory: string }) => [
+				name,
+				JSON.parse(read(join(directory, "package.json"))),
+			]),
+		);
+		const dependencies = rootsDependencies(
+			published,
+			manifests as Map<string, any>,
+			runtimes,
+			externalPins(runtimes, matrix),
+		);
+		expect(dependencies).toMatchObject({
+			"@rolebook/ai": "1.0.0",
+			"@rolebook/mcp": "1.0.0",
+			"@rolebook/tanstack-ai": "1.0.0",
+			"@rolebook/vercel-ai-sdk": "1.0.0",
+			"@tanstack/ai": "1.16.0",
+			ai: "7.1.20",
+			zod: "4.6.7",
+		});
+		expect(Object.values(dependencies).every((version) => /^\d+\.\d+\.\d+$/.test(version))).toBe(
+			true,
+		);
+		const roots = new Map(rootExports(published, matrix).map(({ name, value }) => [name, value]));
+		expect(names.map((name) => roots.get(`@rolebook/${name}`))).toEqual([
+			"createToolSession",
+			"guardTools",
+			"guardTanStackTools",
+			"guardMcpHandlers",
+		]);
+	});
+
 	test("refuses registry drift from the recorded release", () => {
 		const recorded = { name: "@rolebook/core", version: "1.3.0" };
 		const good = record(recorded.name, recorded.version);

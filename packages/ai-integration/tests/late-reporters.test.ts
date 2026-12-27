@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ToolGuardError } from "../src/index.js";
+import { ToolGuardError } from "@rolebook/ai";
 
 const NODE = process.env.ROLEBOOK_TEST_NODE ?? "node";
 const directory = mkdtempSync(join(tmpdir(), "rolebook-ai-"));

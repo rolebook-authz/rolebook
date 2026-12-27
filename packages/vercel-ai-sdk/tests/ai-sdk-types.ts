@@ -1,5 +1,13 @@
 /** Compiled against AI SDK 7 and, through tsconfig.ai-v6.json, against AI SDK 6. Never run. */
 import type { createMCPClient } from "@ai-sdk/mcp";
+import {
+	createToolSession,
+	mcpStructuredContent,
+	type RedactedOutput,
+	type ToolBinding,
+	type ToolEditResult,
+	type ToolGuardOptions,
+} from "@rolebook/ai";
 import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
 import {
 	generateText,
@@ -10,15 +18,7 @@ import {
 	type ToolSet,
 } from "ai";
 import { z } from "zod";
-import {
-	createToolSession,
-	guardTools,
-	mcpStructuredContent,
-	type RedactedOutput,
-	type ToolBinding,
-	type ToolEditResult,
-	type ToolGuardOptions,
-} from "../src/index.js";
+import { guardTools } from "../src/index.js";
 
 declare const model: LanguageModel;
 const authorizer = createAuthorizer(

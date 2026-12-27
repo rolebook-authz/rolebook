@@ -34,8 +34,8 @@ const MESSAGES: Readonly<Record<ToolGuardErrorCode, string>> = Object.freeze({
 export const RESULT_WITHHELD = "The tool ran, but its result cannot be shown.";
 
 /**
- * The only error a guarded tool throws. It carries no cause, input or record value: the AI SDK
- * sends an error's message to the model. The original error goes to `onInternalError`.
+ * The only error a guarded tool throws. It carries no cause, input or record value: AI
+ * frameworks send an error's message to the model. The original error goes to `onInternalError`.
  */
 export class ToolGuardError extends Error {
 	readonly code: ToolGuardErrorCode;

@@ -1357,6 +1357,34 @@ describe("Changesets release plan", () => {
 	});
 });
 
+test("the AI engine is packed after its guards, and before every adapter and the CLI", () => {
+	const names = ["cli", "mcp", "vercel-ai-sdk", "ai", "tanstack-ai", "sharing", "guardrails"];
+	const releases = [...names.map((name) => `packages/${name}`), "."].map((directory) => ({
+		name: directory === "." ? "@rolebook/core" : `@rolebook/${directory.split("/")[1]}`,
+		directory,
+		type: "none" as const,
+		oldVersion: "1.0.0",
+		peerUpdates: {},
+	}));
+	const build = releaseBuildOrder(
+		join(import.meta.dir, ".."),
+		releases.map(({ name }) => name),
+	);
+	const order = releasePackOrder(releases, build).map(({ name }) => name);
+	const engine = order.indexOf("@rolebook/ai");
+	expect(order.slice(0, engine).sort()).toEqual([
+		"@rolebook/core",
+		"@rolebook/guardrails",
+		"@rolebook/sharing",
+	]);
+	expect(order.slice(engine + 1, -1).sort()).toEqual([
+		"@rolebook/mcp",
+		"@rolebook/tanstack-ai",
+		"@rolebook/vercel-ai-sdk",
+	]);
+	expect(order.at(-1)).toBe("@rolebook/cli");
+});
+
 test("each publication prefix containing the new CLI includes its recipe releases", () => {
 	const build = [
 		"sharing-sqlite",

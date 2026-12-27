@@ -23,7 +23,8 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/query-postgres` | Checked and database-mode tenant lists and point decisions on application tables, with operation-owned authority and sealed keyset pagination | `@rolebook/core` ^1.1.0 and `pg` peers, `@types/pg` for declarations, query-testkit in tests | Node 24 or Bun, PostgreSQL 13–18 |
 | `@rolebook/query-testkit` | Differential comparison of an application's authorized list with independent point decisions (`compareAuthorizedList`), and nine broken example lists shipped as TypeScript under `fixtures/broken` (no export) | `@rolebook/core` | tests; Node or Bun |
 | `@rolebook/guardrails` | Guardrails that block, hold for approval, or notify on an allowed check, with monitor mode, simulation and the `ApprovalStore` contract | `@rolebook/core` | Node or Bun |
-| `@rolebook/ai` | Tool-call guards for the Vercel AI SDK and MCP (`.`) and for TanStack AI (`./tanstack`), which must not import `ai` | `@rolebook/core`, plus types from guardrails and sharing. `ai` and `@tanstack/ai` are optional peers | Node or Bun |
+| `@rolebook/ai` | Engine of the AI tool-call guards: sessions, bindings, redaction, approvals and stored edits (`.`), and the checked entry for trusted adapters (`./adapter`). It must not import a framework, also not in its declarations | `@rolebook/core`, plus types from guardrails and sharing. All three are required peers | Node or Bun |
+| `@rolebook/vercel-ai-sdk`, `@rolebook/tanstack-ai`, `@rolebook/mcp` | Tool-call guards for the Vercel AI SDK 6 and 7 and `@ai-sdk/mcp` clients, for TanStack AI, and for the handlers of your own MCP server | `@rolebook/ai` as a required peer, through `.` and `./adapter` only. `ai` and `@tanstack/ai` are the peers of their own package. None depends on another | Node or Bun |
 | `@rolebook/console-connector` | Outbound Rolebook Console connector that applies signed commands through the application's own Sharing instance, with opt-in inspection and preview commands | `@rolebook/console-protocol` and `zod`. `@rolebook/core` and `@rolebook/sharing` are peers | server |
 | `@rolebook/console-protocol` | Connector wire protocol: frames, commands, canonical signing (`.`) and a conformance suite (`./testing`) | `zod`. `@rolebook/core` and `@rolebook/http` are peers | server and tests |
 | `@rolebook/teams` | Team principals. Flat `withTeams` stays the default. `./sqlite` is the optional nested-lineage directory and does not load from the package root | sharing, `@rolebook/core`, `@rolebook/sharing-postgres` for `./sql` and `./better-auth`, and optional `@rolebook/sharing-sqlite` for `./sqlite` | server |
@@ -31,14 +32,16 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/scalars-p1` | `rolebook/scalars-p1/v1` byte parser and shared exact-byte fixtures (ROLEBOOK-88) | nothing | modern JavaScript with `Object.hasOwn`, `BigInt`, and 64-bit `DataView` operations; tested on the pinned Node/Bun matrix |
 | `@rolebook/decision-service` | Authenticated authority-loader single/batch checks (`.`), the HTTP/TLS sidecar and container entry point (`./server`), JWKS and mTLS credential verifiers (`./jwks`, `./mtls`), and Sharing authority providers (`./sharing-postgres`, `./sharing-sqlite`) | scalars-p1 and core | Node or Bun with Fetch; deployment adapters require qualification |
 | `@rolebook/offline` | Signed exact-check snapshot issuer/verifier | scalars-p1 and core | Node or Bun; enforcement requires a separately qualified host |
+| `packages/ai-integration` | Tests of the four AI packages together: one engine, session and invocation store behind every adapter, and a second engine copy that is refused | the four AI packages, guardrails, sharing and sharing-postgres, as devDependencies | private workspace package |
 | `skills` | Agent skills bundle | the packages above, as devDependencies | private workspace package |
 | `examples/sharing-hono-sqlite` | Runnable Hono, Better Auth and SQLite reference app with agent runs, tests and a demo | core, sharing, sharing-sqlite, server and better-auth, through their built exports | private workspace package; Bun only |
 | `examples/tanstack-start` | Runnable TanStack Start, Router and Query reference app with Better Auth and SQLite. Pins Start, Router and Query, and the guide's snippets are type-checked against them | client, core, react, server, sharing, sharing-better-auth and sharing-sqlite, through their built exports | private workspace package; Bun runs the scripts, and the app runs on the pinned Node 24 |
 | `examples/nextjs-app-router` | Runnable Next.js App Router starter with one protected route, one fixed fictional person and no storage. Pins Next.js and React | core, through its built exports | private workspace package; Bun runs the scripts, and Next.js runs on the pinned Node 24 |
 | `docs/site/` | Public documentation MDX served at `rolebook.dev/docs` | checked by `scripts/docs/` against built package declarations | not an npm workspace |
 
-The `skills` workspace package, `examples/sharing-hono-sqlite`, `examples/tanstack-start` and
-`examples/nextjs-app-router` are `private: true` and are not npm releases; the examples are not in `.github/ci/release-inventory.json`.
+The `skills` workspace package, `packages/ai-integration`, `examples/sharing-hono-sqlite`,
+`examples/tanstack-start` and `examples/nextjs-app-router` are `private: true` and are not npm releases;
+`packages/ai-integration` and the examples are not in `.github/ci/release-inventory.json`.
 The `verify` script of `examples/sharing-hono-sqlite` type-checks it, runs its smoke test and runs its
 demo with a one-off random secret. The `verify` script of `examples/tanstack-start` type-checks it,
 builds it, fails if the build changed the committed `src/routeTree.gen.ts`, and tests the built app over
@@ -147,6 +150,11 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   `packages/better-auth/drizzle1-cell/preload.ts`, works like the Hono one, and `hoistPattern` keeps
   this alias out of Bun's fallback directory too. `tests/orm/drizzle-release.ts` holds what the two
   releases spell differently. `verify:packages` checks that npm installs both releases and refuses `1.0.0-rc.5`.
+- `packages/vercel-ai-sdk` develops against AI SDK 7 and `@ai-sdk/mcp` 2. Its tests also run on AI SDK 6 and
+  `@ai-sdk/mcp` 1, installed under the aliases `ai-v6` and `@ai-sdk/mcp-v1`, which `hoistPattern` keeps out of
+  the fallback directory too. Tests that need two adapters belong in `packages/ai-integration`, so that no
+  adapter depends on another. `verify:packages` installs each AI package alone and all of them together with
+  npm's normal peer resolution, and checks that `ai` 6.0.201 and `@tanstack/ai` 1.15.0 are refused.
 - `bun run test:coverage` refuses any Bun other than 1.4.3, because another Bun counts lines
   differently.
 - PostgreSQL contract tests skip unless `ROLEBOOK_POSTGRES_TEST_URL` is set. CI sets it, and sets

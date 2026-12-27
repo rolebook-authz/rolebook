@@ -1,9 +1,13 @@
 # @rolebook/ai
 
-Guards the tool calls of an AI agent with [Rolebook](../../README.md). It works with the Vercel AI
-SDK 6 (6.0.202 or later) and 7 (7.0.82 or later), with tools from an `@ai-sdk/mcp` client, with
-[TanStack AI](#tanstack-ai) 1.16 or later, and with the handlers of your own MCP server.
-Pair `@ai-sdk/mcp` 2.x with AI SDK 7, and `@ai-sdk/mcp` 1.x (npm tag `ai-v6`) with AI SDK 6.
+The engine behind the [Rolebook](../../README.md) packages that guard the tool calls of an AI agent.
+Install it with the package for your framework:
+
+| Your code | Package |
+| --- | --- |
+| Vercel AI SDK 6 or 7, and tools from an `@ai-sdk/mcp` client | [`@rolebook/vercel-ai-sdk`](../vercel-ai-sdk/README.md) |
+| TanStack AI | [`@rolebook/tanstack-ai`](../tanstack-ai/README.md) |
+| Your own MCP server | [`@rolebook/mcp`](../mcp/README.md) |
 
 For every tool call it:
 
@@ -12,71 +16,31 @@ For every tool call it:
 - **commits edits only while access still holds**, through an agent run that checks again inside the
   PostgreSQL transaction.
 
-It uses the AI SDK's own approval prompt and adds no permissions of its own.
+It adds no permissions of its own, and it depends on no AI framework.
 
-## Example
-
-```ts
-import { createToolSession, guardedToolApproval, guardTools } from "@rolebook/ai";
-import { trustedResource } from "@rolebook/core";
-import { streamText } from "ai";
-
-const tools = guardTools(
-	{ readCustomer },
-	{
-		authorizer,
-		// Facts your server authenticated. Never build a session from tool input or messages.
-		session: async () => createToolSession({ ...user, assignments: await loadAssignments(user) }),
-		bindings: {
-			readCustomer: {
-				permission: "customer:read",
-				resource: async ({ id }, session) =>
-					(await findCustomer(session.tenantId, id)) &&
-					trustedResource({ type: "customer", id }, []),
-				// A denied field is removed. So is any field that is not listed.
-				output: { permission: "customer:read", fields: ["id", "name", "iban"] },
-			},
-		},
-	},
-);
-
-streamText({ model, messages, tools, toolApproval: guardedToolApproval(tools) });
-```
-
-On AI SDK 6, leave `toolApproval` out. The guarded tools carry the same check in `needsApproval`.
-
-To redact the tool results of earlier messages again with current access, convert the messages with
-`convertToModelMessages(messages, { tools })`. Stored model messages that you pass on directly keep
-the results they were saved with.
-
-An unknown tool, a missing session, an approval for another call, or a failed access check stops the
-call. The model sees a fixed sentence, and `onInternalError` receives the original error.
-
-## TanStack AI
+## What you import from it
 
 ```ts
-import { guardTanStackTools } from "@rolebook/ai/tanstack";
-import { chat } from "@tanstack/ai";
+import { createToolSession, ToolGuardError } from "@rolebook/ai";
 
-const guarded = guardTanStackTools([readCustomer], { authorizer, session, bindings });
-
-chat({
-	adapter,
-	threadId,
-	messages,
-	tools: guarded.tools,
-	middleware: [guarded.middleware],
-});
+// Facts your server authenticated. Never build a session from tool input or messages.
+const session = async () =>
+	createToolSession({ ...user, assignments: await loadAssignments(user) });
 ```
 
-The bindings are the same, and tool results in earlier messages are redacted again before each model
-call. Approvals are not supported: a call that a guardrail holds is always refused, and `approvals`,
-`confirm` and `needsApproval` throw `TypeError`. A TanStack interrupt of your own does not count as an
-approval. Put `guarded.middleware` after your other middleware.
+- `createToolSession()` marks the authenticated user, tenant, roles and agent run of a request.
+- `ToolGuardError` is the only error that a guarded tool throws. The model sees its fixed sentence, and
+  `onInternalError` receives the original error.
+- `createMemoryInvocationStore()` stores edits for tests. Use a durable table in production.
+- `mcpStructuredContent` takes the record out of an MCP result.
+- The types of bindings, options and results.
+
+Every Rolebook AI package in one application must use the same installed copy of `@rolebook/ai`. A
+session from a second copy is refused.
 
 ## Edits
 
-An edit tool has no `execute`. Its binding builds the exact change, which is saved, shown to the
+An edit tool has no function of its own. Its binding builds the exact change, which is saved, shown to the
 approver and committed through [`@rolebook/sharing/agent-runs`](https://rolebook.dev/docs/sharing/agent-runs):
 
 - Access that was revoked while an approval was pending, or after it was given, stops the commit.
@@ -86,11 +50,16 @@ approver and committed through [`@rolebook/sharing/agent-runs`](https://rolebook
 Guardrails and their approvals are checked right before the transaction, not inside it. The user's
 access and the run are checked inside it.
 
+## Other frameworks
+
+`@rolebook/ai/adapter` is for authors of an adapter for another framework. An adapter is trusted server
+code: it supplies the session, the tool names and the call IDs, and Rolebook cannot detect a wrong one.
+Read [Write your own adapter](https://rolebook.dev/docs/ai-tools#write-your-own-adapter) first.
+
 ## Peers
 
-`@rolebook/core`, `@rolebook/guardrails` and `@rolebook/sharing` 2.1.0 or later. Also install `ai`
-`^6.0.202 || ^7.0.82` for `@rolebook/ai`, or `@tanstack/ai` `^1.16.0` for `@rolebook/ai/tanstack`. Both are
-optional peers. The declarations refer to these packages. Only `@rolebook/core` is loaded at run time.
+`@rolebook/core`, `@rolebook/guardrails` and `@rolebook/sharing` 2.1.0 or later. The declarations refer to
+all three. Only `@rolebook/core` is loaded at run time.
 
-The [guide](https://rolebook.dev/docs/ai-tools) covers setup, approvals, lists, TanStack AI, MCP, the invocation
-table for PostgreSQL, error codes and the full API.
+The [guide](https://rolebook.dev/docs/ai-tools) covers setup, approvals, lists, the invocation table for
+PostgreSQL, error codes and the full API.

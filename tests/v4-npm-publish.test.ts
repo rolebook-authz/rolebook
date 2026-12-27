@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,8 +13,11 @@ import {
 	parseCliArgs,
 	parseSemver,
 	publishRelease,
+	runNpmCommand,
+	satisfiesCaret,
 	sha256Hex,
 	sriSha512,
+	VERIFICATION_BUDGET_MS,
 	verifyReleaseArtifacts,
 } from "../.github/scripts/npm-publish.js";
 
@@ -732,5 +735,416 @@ describe("npm-publish verifier and runner", () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("AI package publication", () => {
+	const dirs: string[] = [];
+	afterEach(() => {
+		for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+	});
+
+	type Fixture = Parameters<typeof makeFixtureRelease>[0][number];
+	const pkg = (
+		name: string,
+		version: string,
+		peerDependencies: Record<string, string> = {},
+		more: Record<string, unknown> = {},
+	): Fixture => ({
+		name: `@rolebook/${name}`,
+		version,
+		manifestOverrides: { peerDependencies, ...more },
+	});
+	const adapter = (name: string, version = "1.0.0", engine = "^1.0.0") =>
+		pkg(name, version, { "@rolebook/ai": engine, ai: "^6.0.202 || ^7.0.82" });
+	const core = pkg("core", "1.3.1");
+	const guardrails = pkg("guardrails", "1.1.0", { "@rolebook/core": "^1.0.0" });
+	const sharing = pkg("sharing", "2.1.1", { "@rolebook/core": "^1.0.0" });
+	const engine = pkg("ai", "1.0.0", {
+		"@rolebook/core": "^1.0.0",
+		"@rolebook/guardrails": "^1.0.0",
+		"@rolebook/sharing": "^2.1.0",
+	});
+	const [mcp, tanstack, vercel] = [
+		adapter("mcp"),
+		adapter("tanstack-ai"),
+		adapter("vercel-ai-sdk"),
+	] as const;
+	const adapters = [mcp, tanstack, vercel];
+	const cli = pkg("cli", "1.4.0");
+	const full = [core, guardrails, sharing, engine, ...adapters, cli];
+
+	/**
+	 * A registry where an upload is visible only after `visibleAfter` milliseconds, on a clock that
+	 * only waits and registry reads move. `latest` holds the versions that are released already. A
+	 * read that needs more than its time limit is stopped, unless `overrun` lets it succeed late.
+	 */
+	function registry(
+		packages: readonly Fixture[],
+		options: {
+			latest?: Record<string, string>;
+			visibleAfter?: (name: string) => number;
+			viewMs?: number;
+			uploadMs?: number;
+			overrun?: boolean;
+		} = {},
+	) {
+		const { dir, integrities } = makeFixtureRelease(packages);
+		dirs.push(dir);
+		const clock = { ms: 0 };
+		const latest = new Map(Object.entries(options.latest ?? {}));
+		const uploaded = new Map<string, number>();
+		const events: string[] = [];
+		const answer: { change?: (args: readonly string[]) => CommandResult | undefined } = {};
+		const ok = (stdout: string) => ({ status: 0, stdout, stderr: "" });
+		const absent = { status: 1, stdout: "", stderr: "npm error code E404" };
+		const limits = { reads: [] as (number | undefined)[], uploads: [] as (number | undefined)[] };
+		const runCommand = (
+			_command: string,
+			args: readonly string[],
+			_env: NodeJS.ProcessEnv,
+			timeoutMs?: number,
+		): CommandResult => {
+			limits[args[0] === "publish" ? "uploads" : "reads"].push(timeoutMs);
+			if (args[0] === "--version") return ok("11.17.0");
+			const changed = answer.change?.(args);
+			if (changed) return changed;
+			if (args[0] === "publish") {
+				const found = packages.find(({ name, version }) =>
+					args[1]?.endsWith(`/${name.slice(1).replace("/", "-")}-${version}.tgz`),
+				);
+				if (!found) throw new Error(`unexpected tarball ${args[1]}`);
+				events.push(`publish ${found.name}`);
+				clock.ms += options.uploadMs ?? 0;
+				if (!args.includes("--dry-run")) uploaded.set(found.name, clock.ms);
+				return ok("");
+			}
+			const viewMs = options.viewMs ?? 0;
+			if (!options.overrun && timeoutMs !== undefined && viewMs > timeoutMs) {
+				clock.ms += timeoutMs;
+				throw new Error("npm-publish failed to run npm: spawnSync npm ETIMEDOUT");
+			}
+			clock.ms += viewMs;
+			const [, spec = "", field] = args;
+			const name = spec.replace(/(?!^)@.*$/, "");
+			if (args.includes("--prefer-online")) events.push(`${field} ${name}`);
+			const time = uploaded.get(name);
+			const seen = time !== undefined && clock.ms >= time + (options.visibleAfter?.(name) ?? 0);
+			const version = packages.find((entry) => entry.name === name)?.version;
+			if (field === "dist.integrity")
+				return seen ? ok(JSON.stringify(integrities.get(spec))) : absent;
+			const tag = seen ? version : latest.get(name);
+			return tag === undefined ? absent : ok(JSON.stringify(tag));
+		};
+		const waits: number[] = [];
+		const publish = (dryRun = false) =>
+			publishRelease({
+				releaseDir: dir,
+				expectedSha: COMMIT,
+				dryRun,
+				env: {},
+				nodeVersion: "24.0.0",
+				log: () => {},
+				now: () => clock.ms,
+				wait: async (ms) => {
+					waits.push(ms);
+					clock.ms += ms;
+				},
+				runCommand,
+			});
+		const uploads = () =>
+			events.filter((event) => event.startsWith("publish ")).map((event) => event.slice(8));
+		return { publish, uploads, events, waits, clock, answer, uploaded, limits };
+	}
+	const names = (packages: readonly Fixture[]) => packages.map(({ name }) => name);
+
+	test("the engine waits for its guards, and each adapter for the engine", async () => {
+		const host = registry(full, {
+			visibleAfter: (name) => (/guardrails|\/ai$/.test(name) ? 12_000 : 0),
+		});
+		await host.publish();
+		expect(host.uploads()).toEqual(names(full));
+		const at = (event: string) => host.events.indexOf(event);
+		for (const { name } of [core, guardrails, sharing])
+			expect(at(`dist-tags.latest ${name}`)).toBeLessThan(at("publish @rolebook/ai"));
+		expect(at("publish @rolebook/ai")).toBeLessThan(at("dist-tags.latest @rolebook/ai"));
+		expect(at("dist-tags.latest @rolebook/ai")).toBeLessThan(at("publish @rolebook/mcp"));
+		// One wait for guardrails and one for the engine. The other adapters and the CLI reuse them.
+		expect(host.waits).toEqual([5_000, 10_000, 5_000, 10_000]);
+		// The final check reads every package again.
+		const last = host.events.slice(at("publish @rolebook/cli") + 1);
+		for (const name of names(full)) expect(last).toContain(`dist.integrity ${name}`);
+	});
+
+	test("nothing that depends on an invisible or changed engine is uploaded", async () => {
+		const beforeAdapters = names([core, guardrails, sharing, engine]);
+		const hidden = registry(full, {
+			visibleAfter: (name) => (name === "@rolebook/ai" ? Infinity : 0),
+		});
+		await expect(hidden.publish()).rejects.toThrow(
+			/timed out after 11 checks: @rolebook\/ai@1\.0\.0 is not visible yet/,
+		);
+		expect(hidden.uploads()).toEqual(beforeAdapters);
+
+		for (const [field, stdout, error] of [
+			["dist.integrity", '"sha512-WRONG=="', /@rolebook\/ai@1\.0\.0 integrity mismatch/],
+			[
+				"dist-tags.latest",
+				'"0.0.0-bootstrap.0"',
+				/@rolebook\/ai latest tag is 0\.0\.0-bootstrap\.0/,
+			],
+		] as const) {
+			const host = registry(full);
+			host.answer.change = (args) =>
+				args[2] === field && args.includes("--prefer-online") && args[1]?.startsWith("@rolebook/ai")
+					? { status: 0, stdout, stderr: "" }
+					: undefined;
+			await expect(host.publish()).rejects.toThrow(error);
+			expect(host.uploads()).toEqual(beforeAdapters);
+		}
+
+		const guard = registry(full, {
+			visibleAfter: (name) => (name === "@rolebook/sharing" ? Infinity : 0),
+		});
+		await expect(guard.publish()).rejects.toThrow(/@rolebook\/sharing@2\.1\.1 is not visible yet/);
+		expect(guard.uploads()).toEqual(names([core, guardrails, sharing]));
+	});
+
+	test("a resumed run checks the engine again before it uploads the next adapter", async () => {
+		const host = registry(full);
+		let failures = 1;
+		host.answer.change = (args) =>
+			args[0] === "publish" && args[1]?.includes("tanstack-ai") && failures-- > 0
+				? { status: 1, stdout: "", stderr: "E500" }
+				: undefined;
+		await expect(host.publish()).rejects.toThrow(/npm-publish failed for @rolebook\/tanstack-ai/);
+		expect(host.uploads()).toEqual(names([core, guardrails, sharing, engine, mcp]));
+
+		// The uploads are on npm, but the engine's tag has moved in the meantime.
+		host.events.length = 0;
+		const unchanged = host.answer.change;
+		host.answer.change = (args) =>
+			args[1] === "@rolebook/ai" ? { status: 0, stdout: '"0.9.0"', stderr: "" } : undefined;
+		await expect(host.publish()).rejects.toThrow(/latest tag is 0\.9\.0, expected 1\.0\.0/);
+		expect(host.uploads()).toEqual([]);
+
+		host.events.length = 0;
+		host.answer.change = unchanged;
+		const outcome = await host.publish();
+		expect(outcome.skipped).toHaveLength(5);
+		expect(host.uploads()).toEqual(names([tanstack, vercel, cli]));
+		const before = host.events.slice(0, host.events.indexOf("publish @rolebook/tanstack-ai"));
+		for (const name of names([core, guardrails, sharing, engine]))
+			expect(before).toContain(`dist.integrity ${name}`);
+	});
+
+	test("a missing, misplaced or incompatible engine stops the run before any upload", async () => {
+		const released = {
+			"@rolebook/core": "1.3.0",
+			"@rolebook/guardrails": "1.0.1",
+			"@rolebook/sharing": "2.1.0",
+		};
+		const needs = (found: string) =>
+			`needs @rolebook/ai ^1.0.0, but the release has none and npm has ${found}`;
+		const stub = { ...released, "@rolebook/ai": "0.0.0-bootstrap.0" };
+		for (const [packages, latest, error] of [
+			[[core, adapter("mcp")], released, needs("no release")],
+			[[core, adapter("mcp")], stub, needs("0.0.0-bootstrap.0")],
+			[[core, adapter("mcp")], { ...released, "@rolebook/ai": "1.0.0-rc.1" }, needs("1.0.0-rc.1")],
+			[[core, adapter("mcp")], { ...released, "@rolebook/ai": "2.0.0" }, needs("2.0.0")],
+			[
+				[core, adapter("mcp", "1.1.0", "^1.2.0")],
+				{ ...released, "@rolebook/ai": "1.1.9" },
+				"needs @rolebook/ai ^1.2.0",
+			],
+			[[core, mcp, engine], released, "@rolebook/mcp is ordered before @rolebook/ai"],
+			[
+				[core, engine, sharing, guardrails],
+				released,
+				"@rolebook/ai is ordered before @rolebook/sharing",
+			],
+			// Through the engine, an adapter also needs what the engine needs.
+			[[engine, mcp, core], released, "@rolebook/ai is ordered before @rolebook/core"],
+			[
+				[core, engine],
+				{ ...released, "@rolebook/sharing": "2.0.3" },
+				"@rolebook/ai needs @rolebook/sharing ^2.1.0",
+			],
+			[[core, pkg("mcp", "1.0.0")], stub, "@rolebook/mcp does not require @rolebook/ai"],
+			[
+				[engine, pkg("mcp", "1.0.0", { "@rolebook/ai": "workspace:*" })],
+				released,
+				'unsupported range "workspace:*"',
+			],
+		] as const)
+			for (const dryRun of [true, false]) {
+				const host = registry(packages, { latest });
+				await expect(host.publish(dryRun)).rejects.toThrow(error);
+				expect(host.uploads()).toEqual([]);
+			}
+
+		// An unreadable registry is not a missing engine.
+		const host = registry([core, adapter("mcp")]);
+		host.answer.change = (args) =>
+			args[1] === "@rolebook/ai" ? { status: 1, stdout: "", stderr: "E503" } : undefined;
+		await expect(host.publish()).rejects.toThrow(/could not read dist-tags\.latest/);
+		expect(host.uploads()).toEqual([]);
+	});
+
+	test("an incompatible engine in the same release is not reported as missing on npm", async () => {
+		const host = registry([core, guardrails, sharing, engine, adapter("mcp", "1.1.0", "^1.2.0")], {
+			latest: { "@rolebook/ai": "1.4.0" },
+		});
+		await expect(host.publish()).rejects.toThrow(
+			"@rolebook/mcp needs @rolebook/ai ^1.2.0, but this release has 1.0.0",
+		);
+		expect(host.uploads()).toEqual([]);
+	});
+
+	test("a later release of one adapter uses the engine that is on npm", async () => {
+		const host = registry([adapter("mcp", "1.0.1")], { latest: { "@rolebook/ai": "1.4.2" } });
+		expect((await host.publish()).published).toEqual(["@rolebook/mcp@1.0.1"]);
+		expect(host.waits).toEqual([]);
+	});
+
+	test("a dry run checks the order and uploads nothing", async () => {
+		const host = registry(full);
+		expect((await host.publish(true)).published).toHaveLength(full.length);
+		expect(host.uploaded.size).toBe(0);
+		expect(host.waits).toEqual([]);
+		// The release holds everything the AI packages need, so npm is not asked.
+		expect(host.events.filter((event) => !event.startsWith("publish"))).toEqual([]);
+	});
+
+	test("all the waits of one run together stay well inside the publish job's timeout", async () => {
+		const workflow = readFileSync(
+			join(import.meta.dir, "../.github/workflows/npm-publish.yml"),
+			"utf8",
+		);
+		const job = workflow.slice(workflow.indexOf("\n  publish:"));
+		const timeout = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job)?.[1]) * 60_000;
+		expect(VERIFICATION_BUDGET_MS).toBeLessThanOrEqual(timeout / 2);
+
+		// Every check needs almost its whole schedule: the engine's, the adapters', then the CLI's.
+		const slow = registry(full, { visibleAfter: () => 430_000, viewMs: 100 });
+		await expect(slow.publish()).rejects.toThrow(/verification timed out after \d+ checks/);
+		expect(slow.uploads()).toEqual(names([core, guardrails, sharing, engine, ...adapters]));
+		expect(slow.waits.reduce((total, ms) => total + ms, 0)).toBeLessThanOrEqual(
+			VERIFICATION_BUDGET_MS,
+		);
+		expect(slow.clock.ms).toBeLessThan(VERIFICATION_BUDGET_MS + 60_000);
+		// What was uploaded is visible by the next run, which has its own budget.
+		slow.clock.ms += 430_000;
+		await expect(slow.publish()).resolves.toMatchObject({
+			published: ["@rolebook/cli@1.4.0"],
+		});
+	});
+
+	test("slow reads use the same budget, and nothing is uploaded once it is used up", async () => {
+		// A minute for every read would add up to more than an hour for the whole release.
+		for (const overrun of [false, true]) {
+			const slow = registry(full, { viewMs: 60_000, overrun });
+			for (let run = 0; run < 2; run++) {
+				const started = slow.clock.ms;
+				slow.limits.reads.length = 0;
+				await expect(slow.publish()).rejects.toThrow(/verification timed out/);
+				expect(slow.clock.ms - started).toBeLessThanOrEqual(VERIFICATION_BUDGET_MS);
+				// Each read may take only what the reads and waits before it have left.
+				for (const [index, limit] of slow.limits.reads.entries())
+					if (index > 0) expect(limit).toBe(VERIFICATION_BUDGET_MS - (index - 1) * 60_000);
+				// The resumed run spends its own budget on reads of what is on npm already.
+				expect(slow.uploads()).toEqual(names([core, guardrails, sharing, engine, mcp, tanstack]));
+			}
+			expect(slow.limits.uploads.every((limit) => limit === undefined)).toBe(true);
+		}
+
+		const control = registry(full, { viewMs: 1, uploadMs: 10 * 60_000 });
+		expect((await control.publish()).published).toHaveLength(full.length);
+		// The uploads took much longer than the budget. They neither count nor have a limit.
+		expect(control.limits.uploads).toEqual(full.map(() => undefined));
+		for (const limit of control.limits.reads) {
+			expect(limit).toBeGreaterThan(VERIFICATION_BUDGET_MS - 1_000);
+			expect(limit).toBeLessThanOrEqual(VERIFICATION_BUDGET_MS);
+		}
+	});
+
+	test("a read that ends after the budget does not count, also when it succeeds", async () => {
+		for (const viewMs of [VERIFICATION_BUDGET_MS, VERIFICATION_BUDGET_MS + 1])
+			for (const dryRun of [true, false]) {
+				const host = registry([core], { viewMs, overrun: true });
+				await expect(host.publish(dryRun)).rejects.toThrow(/verification timed out/);
+				expect(host.uploads()).toEqual([]);
+			}
+	});
+
+	test("the reads before the first upload share the budget too", async () => {
+		const latest = {
+			"@rolebook/core": "1.3.0",
+			"@rolebook/guardrails": "1.0.1",
+			"@rolebook/sharing": "2.1.0",
+		};
+		const host = registry([engine, mcp], { latest, viewMs: 299_999 });
+		await expect(host.publish()).rejects.toThrow(/verification timed out/);
+		expect(host.limits.reads.slice(1)).toEqual([900_000, 600_001, 300_002, 3]);
+		expect(host.uploads()).toEqual([]);
+	});
+
+	test("a resumed run that only skips still stops when its reads take too long", async () => {
+		const host = registry(full);
+		await host.publish();
+		host.events.length = 0;
+		const slow = host.clock.ms;
+		host.answer.change = (args) => {
+			if (args[0] === "view") host.clock.ms += 60_000;
+			return undefined;
+		};
+		await expect(host.publish()).rejects.toThrow(/verification timed out/);
+		expect(host.uploads()).toEqual([]);
+		expect(host.clock.ms - slow).toBeLessThanOrEqual(VERIFICATION_BUDGET_MS);
+	});
+
+	test("the real runner stops a read that ignores SIGTERM, and fails", () => {
+		const node = (script: string, timeoutMs?: number) =>
+			runNpmCommand("node", ["-e", script], process.env, timeoutMs);
+		const started = performance.now();
+		expect(() =>
+			node("process.on('SIGTERM', () => {}); setTimeout(() => process.exit(0), 20_000)", 1_000),
+		).toThrow(/failed to run node: .*ETIMEDOUT/);
+		expect(performance.now() - started).toBeLessThan(10_000);
+		for (const timeoutMs of [undefined, 20_000])
+			expect(node("console.log('ok'); process.exit(3)", timeoutMs)).toEqual({
+				status: 3,
+				stdout: "ok\n",
+				stderr: "",
+			});
+	});
+
+	test("understands only caret ranges", () => {
+		for (const [version, range, expected] of [
+			["1.0.0", "^1.0.0", true],
+			["1.9.0", "^1.2.3", true],
+			["1.2.2", "^1.2.3", false],
+			["2.0.0", "^1.0.0", false],
+			["2.1.0", "^1.0.0 || ^2.1.0", true],
+			["1.1.0-rc.1", "^1.0.0", false],
+			["0.0.0-bootstrap.0", "^1.0.0", false],
+		] as const)
+			expect(satisfiesCaret(version, range)).toBe(expected);
+		for (const range of ["", "*", "1.0.0", ">=1.0.0", "^0.1.0", "workspace:^", "^1.0.0 ^2.0.0"])
+			expect(() => satisfiesCaret("1.0.0", range)).toThrow(/unsupported range/);
+	});
+
+	test("the packed AI manifests declare what the publisher checks", () => {
+		const manifest = (name: string) =>
+			JSON.parse(readFileSync(join(import.meta.dir, `../packages/${name}/package.json`), "utf8"));
+		const { peerDependencies } = manifest("ai");
+		expect(Object.keys(peerDependencies)).toEqual(names([core, guardrails, sharing]));
+		const ranges = Object.values(peerDependencies);
+		for (const { name } of adapters) {
+			const range = manifest(name.slice("@rolebook/".length)).peerDependencies["@rolebook/ai"];
+			expect(satisfiesCaret(manifest("ai").version, range)).toBe(true);
+			ranges.push(range);
+		}
+		for (const range of ranges) expect(() => satisfiesCaret("1.0.0", String(range))).not.toThrow();
 	});
 });

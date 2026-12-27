@@ -90,10 +90,14 @@ export const SHARING_2_FLOORS: Readonly<Record<string, string>> = Object.freeze(
 
 /**
  * `@rolebook/*` packages whose every release needs Sharing 2.x, with the `@rolebook/sharing` range
- * they need. Whatever version a project declares, it never accepts Sharing 1.x.
+ * they need themselves or, as the AI adapters, through `@rolebook/ai`. Whatever version a project
+ * declares, it never accepts Sharing 1.x.
  */
 export const SHARING_2_ONLY_PEERS: Readonly<Record<string, string>> = Object.freeze({
 	"@rolebook/ai": "^2.1.0",
+	"@rolebook/mcp": "^2.1.0",
+	"@rolebook/tanstack-ai": "^2.1.0",
+	"@rolebook/vercel-ai-sdk": "^2.1.0",
 });
 
 /**

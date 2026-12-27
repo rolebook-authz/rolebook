@@ -1,16 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { setImmediate } from "node:timers/promises";
+import {
+	createMemoryInvocationStore,
+	type ToolGuardOptions,
+	type ToolInvocationStore,
+} from "@rolebook/ai";
 import { createApprovals, createGuardrails, createMemoryApprovalStore } from "@rolebook/guardrails";
 import type { RunUpdateResult } from "@rolebook/sharing/agent-runs";
 import { tool } from "ai";
 import { z } from "zod";
-import {
-	createMemoryInvocationStore,
-	guardedToolApproval,
-	guardTools,
-	type ToolGuardOptions,
-	type ToolInvocationStore,
-} from "../src/index.js";
+import { guardedToolApproval, guardTools } from "../src/index.js";
 import { answer, ask, sdks } from "./sdk.js";
 import {
 	authorizer,

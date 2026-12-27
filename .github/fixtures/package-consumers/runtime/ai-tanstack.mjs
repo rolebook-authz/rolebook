@@ -1,51 +1,18 @@
 import assert from "node:assert/strict";
-import { createToolSession, guardTanStackTools } from "@rolebook/ai/tanstack";
-import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
+import { guardTanStackTools } from "@rolebook/tanstack-ai";
 import { chat, toolDefinition } from "@tanstack/ai";
 import { fakeText } from "@tanstack/ai/testing";
+import { load, options } from "./ai-shared.mjs";
 
-// The packed TanStack AI entry on Node with a real `chat()` run and a scripted model: denied fields
-// are removed, another record is refused, and approval settings are rejected. `ai` is not installed.
+// The packed TanStack AI package on Node with a real `chat()` run and a scripted model: denied
+// fields are removed, another record is refused, and approval settings are rejected.
 await assert.rejects(import("ai"), { code: "ERR_MODULE_NOT_FOUND" });
-const policy = definePolicy({
-	version: "runtime-1",
-	resources: { customer: { actions: ["read"] } },
-	roles: {
-		support: {
-			scope: "customer",
-			rules: [
-				{ effect: "allow", permission: "customer:read" },
-				{ effect: "deny", permission: "customer:read", fields: ["iban"] },
-			],
-		},
-	},
-});
-const subject = { type: "user", id: "alice" };
-const assignments = [
-	{
-		subject,
-		role: "support",
-		scope: { resource: { type: "customer", id: "c1" }, appliesTo: "self" },
-	},
-];
 const readCustomer = toolDefinition({
 	name: "readCustomer",
 	description: "Read one customer",
 	inputSchema: { type: "object", properties: { id: { type: "string" } } },
-}).server(async ({ id }) => ({ id, name: "Ada", iban: "DE00" }));
-const guard = (over = {}) =>
-	guardTanStackTools([readCustomer], {
-		authorizer: createAuthorizer(policy),
-		session: () => createToolSession({ tenantId: "acme", subject, assignments }),
-		bindings: {
-			readCustomer: {
-				permission: "customer:read",
-				resource: ({ id }) => trustedResource({ type: "customer", id }, []),
-				output: { permission: "customer:read", fields: ["id", "name", "iban"] },
-			},
-		},
-		...over,
-	});
+}).server(load);
+const guard = (over = {}) => guardTanStackTools([readCustomer], { ...options, ...over });
 
 const { tools, middleware } = guard();
 const adapter = fakeText();

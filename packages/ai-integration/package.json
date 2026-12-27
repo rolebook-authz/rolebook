@@ -1,0 +1,29 @@
+{
+	"name": "@rolebook/ai-integration",
+	"version": "0.0.0",
+	"private": true,
+	"description": "Tests of the Rolebook AI packages together: one engine, one session and one invocation store behind every adapter. Never published.",
+	"license": "Apache-2.0",
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "packages/ai-integration"
+	},
+	"type": "module",
+	"scripts": {
+		"build": "bun run typecheck",
+		"typecheck": "tsc -p tsconfig.json",
+		"test": "bun test tests --timeout 30000",
+		"verify": "bun run typecheck && bun run test"
+	},
+	"devDependencies": {
+		"@rolebook/ai": "workspace:*",
+		"@rolebook/guardrails": "workspace:*",
+		"@rolebook/mcp": "workspace:*",
+		"@rolebook/sharing": "workspace:*",
+		"@rolebook/sharing-postgres": "workspace:*",
+		"@rolebook/tanstack-ai": "workspace:*",
+		"@rolebook/vercel-ai-sdk": "workspace:*"
+	}
+}

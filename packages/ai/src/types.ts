@@ -39,7 +39,7 @@ export interface ToolBindingBase<Input = any> {
 		input: Input,
 		session: ToolSession,
 	) => MaybePromise<TrustedResource | undefined>;
-	/** Ask the signed-in user to confirm each call through the AI SDK's own approval prompt. */
+	/** Ask the signed-in user to confirm each call. Only the Vercel AI SDK has a prompt for it. */
 	readonly confirm?: boolean;
 	/** One line shown to an approver before the exact input or change. */
 	readonly describe?: (input: Input) => string;
@@ -111,7 +111,7 @@ export interface ToolEditResult<Receipt = unknown> {
 	readonly receipt: Receipt;
 }
 
-/** What `toolApproval` of AI SDK 7 accepts. */
+/** What to tell the framework before a call runs. AI SDK 7 accepts it from `toolApproval`. */
 export type ToolGuardApproval =
 	| { readonly type: "not-applicable" }
 	| { readonly type: "denied" | "user-approval"; readonly reason?: string };

@@ -5,12 +5,6 @@ export {
 	type ToolInvocationKey,
 	type ToolInvocationStore,
 } from "./invocations.js";
-export {
-	guardMcpHandlers,
-	type GuardMcpHandlersOptions,
-	type McpToolHandler,
-	type McpToolResult,
-} from "./mcp.js";
 export { mcpStructuredContent } from "./project.js";
 export {
 	createToolSession,
@@ -18,13 +12,6 @@ export {
 	type ToolSessionInput,
 	type ToolSessionRun,
 } from "./session.js";
-export {
-	guardedToolApproval,
-	guardTools,
-	type GuardedTools,
-	type GuardToolsOptions,
-	type ToolBindings,
-} from "./tools.js";
 export type {
 	RedactedOutput,
 	RedactedRecord,

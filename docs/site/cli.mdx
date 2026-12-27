@@ -243,8 +243,8 @@ For SQLite without a PostgreSQL adapter, if a package may require Sharing 1.x,
 `@rolebook/sharing` to `^2.0.0` for audience-bound delegation grant writes.
 An existing Sharing declaration is always preserved.
 
-`@rolebook/ai` has no release for Sharing 1.x. If the project declares it at any version,
-`init` in Sharing mode adds `@rolebook/sharing` at `^2.1.0`, also with `--accounts individual`.
+`@rolebook/ai`, `@rolebook/vercel-ai-sdk`, `@rolebook/tanstack-ai` and `@rolebook/mcp` have no
+release for Sharing 1.x. If the project declares any of them at any version, `init` in Sharing mode adds `@rolebook/sharing` at `^2.1.0`, also with `--accounts individual`.
 With SQLite or PostgreSQL, it exits with status 2 and names the packages to update if the declared
 Sharing may not match `^2.1.0` (2.1.0 or later within 2.x), or if another package may require
 Sharing 1.x. A declared `^2.0.0` is accepted when 2.1.0 or a later 2.x release is installed.

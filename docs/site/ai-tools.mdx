@@ -1,40 +1,63 @@
 ---
 title: Guard AI tools
-description: "@rolebook/ai: check, approve and redact the tool calls of an AI agent, with the Vercel AI SDK, TanStack AI or MCP."
+description: Check, approve and redact the tool calls of an AI agent, with a package for the Vercel AI SDK, TanStack AI or MCP.
 ---
 
-`@rolebook/ai` puts Rolebook between a model and your tools. For every tool call it:
+The Rolebook AI packages stand between a model and your tools. For every tool call they:
 
-- **checks access** for the signed-in user, once when the model asks for the call and again right
+- **check access** for the signed-in user, once when the model asks for the call and again right
   before it runs;
-- **removes denied fields** from the result before the model sees it;
-- **commits edits only while access still holds**, through an
+- **remove denied fields** from the result before the model sees it;
+- **commit edits only while access still holds**, through an
   [agent run](/docs/sharing/agent-runs) that checks again inside the database transaction.
 
-It works with tools of the Vercel AI SDK 6 (6.0.202 or later) and 7 (7.0.82 or later), with tools from an `@ai-sdk/mcp` client,
-with [TanStack AI](#tanstack-ai) 1.16 or later, and with the handlers of your own MCP server. It keeps the AI
-SDK's own approval prompt. With TanStack AI, a call that needs an approval is always refused. It adds no
-permissions: it only applies the policy, [guardrails](/docs/guardrails) and runs that you configure.
+They add no permissions. They only apply the policy, [guardrails](/docs/guardrails) and runs that you
+configure.
+
+## Install
+
+Choose the package for your framework. Each one uses the same engine, `@rolebook/ai`, for sessions, bindings,
+errors and stored edits.
+
+| Your code | Package | Its peer |
+| --- | --- | --- |
+| [Vercel AI SDK](#guard-your-first-tool) 6 or 7, and [tools from an `@ai-sdk/mcp` client](#tools-from-an-mcp-client) | `@rolebook/vercel-ai-sdk` | `ai` `^6.0.202 \|\| ^7.0.82` |
+| [TanStack AI](#tanstack-ai) | `@rolebook/tanstack-ai` | `@tanstack/ai` `^1.16.0` |
+| [Your own MCP server](#your-own-mcp-server) | `@rolebook/mcp` | None |
+
+Install that package with the engine and the engine's own peers:
+
+```sh
+# Vercel AI SDK 7. For version 6, install ai@6.
+npm install @rolebook/vercel-ai-sdk @rolebook/ai @rolebook/core @rolebook/guardrails @rolebook/sharing ai zod
+# TanStack AI
+npm install @rolebook/tanstack-ai @rolebook/ai @rolebook/core @rolebook/guardrails @rolebook/sharing @tanstack/ai zod
+# Your own MCP server
+npm install @rolebook/mcp @rolebook/ai @rolebook/core @rolebook/guardrails @rolebook/sharing
+```
 
 <InstallNote>
-  `@rolebook/ai` belongs to the `@rolebook` scope. See [Installation](/docs/installation#packages-and-entry-points) for its current version. The npm package named `rolebook` is an unrelated project, so do not install it.
+  All of these packages belong to the `@rolebook` scope. See [Installation](/docs/installation#packages-and-entry-points) for their current versions. The npm package named `rolebook` is an unrelated project, so do not install it.
 </InstallNote>
 
-Use the [package guide](/docs/packages#guard-ai-tools) to match your framework or MCP integration to an import.
+- **`@rolebook/sharing` must be 2.1.0 or later.** The engine's declarations refer to it and to
+  `@rolebook/guardrails`, so both are required. When your program runs, the engine loads only `@rolebook/core`.
+- **No package brings in a framework that you do not use.** An application with TanStack AI does not need `ai`, and
+  an MCP server needs neither. The Vercel AI SDK package does not need Vercel hosting.
+- **The examples use `zod` for input schemas.** Another schema library that your framework accepts works too.
+- **With `ai` and `skipLibCheck: false`,** also install `@types/json-schema`, which the declarations of the AI SDK need.
+- **For [edits](#edits-that-commit-only-with-current-access),** also install `@rolebook/sharing-postgres`.
 
-The peers of `@rolebook/ai` are `@rolebook/core`, `@rolebook/guardrails` and `@rolebook/sharing` 2.1.0 or later. Add the
-framework of the entry point that you import: `ai` `^6.0.202 || ^7.0.82` for `@rolebook/ai`, or
-`@tanstack/ai` `^1.16.0` for `@rolebook/ai/tanstack`. Both are optional peers, so an application with TanStack
-AI does not need `ai`. The declarations refer to these packages. Only `@rolebook/core` is loaded when your program runs.
-If you import `@rolebook/ai` and compile with `skipLibCheck: false`, also install `@types/json-schema`, which the declarations
-of the AI SDK need.
+You can use several of these packages in one application. They must then share one installed copy of
+`@rolebook/ai`. A session from a second copy is refused with `INVALID_CONTEXT`, and `instanceof ToolGuardError`
+fails for its errors. If that happens, look for the second copy with `npm ls @rolebook/ai`.
 
 ## Guard your first tool
 
-Give `guardTools()` your tools and one binding for each of them:
+This example uses the Vercel AI SDK. Give `guardTools()` your tools and one binding for each of them:
 
 ```ts title="tools.ts"
-import { createToolSession, guardedToolApproval, guardTools } from "@rolebook/ai";
+import { createToolSession } from "@rolebook/ai";
 import {
   createAuthorizer,
   definePolicy,
@@ -42,6 +65,7 @@ import {
   type BindInput,
   type Subject,
 } from "@rolebook/core";
+import { guardedToolApproval, guardTools } from "@rolebook/vercel-ai-sdk";
 import {
   convertToModelMessages,
   streamText,
@@ -122,7 +146,7 @@ model provider runs, because your server cannot stop it.
 
 `createToolSession()` marks facts that your server has authenticated: the tenant, the user, their
 roles and, for edits, the agent run. A value that it did not make is refused with
-`INVALID_CONTEXT`. Never build a session from tool input, chat messages, or the AI SDK's tool
+`INVALID_CONTEXT`. Never build a session from tool input, chat messages, or a framework's tool
 context.
 
 Pass a function as `session`. It runs for each check, so a role that you revoke in the middle of a
@@ -133,11 +157,14 @@ When you omit one, a guardrail that needs it treats it as unknown and applies.
 
 ## Approvals
 
-There are two kinds, and you can use both.
+This section is about the Vercel AI SDK. TanStack AI [refuses calls that need an approval](#calls-that-need-an-approval-are-always-refused),
+and an MCP server [has no prompt](#your-own-mcp-server). There are two kinds, and you can use both.
 
 **The signed-in user confirms.** Set `confirm: true` on a binding, or keep `needsApproval` on the
 tool. The AI SDK shows its approval prompt, and the call runs only after a yes for the same tool, call ID
-and input.
+and input. Use a boolean for `confirm`. For `needsApproval`, use a boolean or a function that returns
+a boolean, synchronously or asynchronously. The SDK treats `null` on `needsApproval` as absent.
+A string such as `"true"` on either setting makes `guardTools()` throw `TypeError` at registration.
 
 **Someone else approves.** Add [guardrails](/docs/guardrails) and an approval queue. A call that a
 guardrail holds opens a request for the approvers you named:
@@ -158,7 +185,7 @@ export const approvalOptions: Pick<ToolGuardOptions, "guardrails" | "approvals">
 
 The request's `reason` shows the approver the exact input or change. Use `describe` to put a plain
 sentence above it. The approval counts for that one call only. A changed title, another call or another user needs a
-new one. `@rolebook/ai` enforces that limit itself. If your own code passes the same stored grants to
+new one. The AI packages enforce that limit themselves. If your own code passes the same stored grants to
 `guardrails.decide()`, they allow the matching operation until `grantTtlSeconds` expires, as long as
 the user still has access and no other policy stops it. When the request has been approved, answer the AI SDK's prompt with `approved: true` and
 run the model again. That answer alone opens nothing: without the approver's grant, the call fails
@@ -169,7 +196,7 @@ own `execute` can run again for the same call. Use an [edit binding](#edits-that
 for writes: it commits at most once for each call. If the approval expires while a tool runs, the fields that
 needed it are removed from the result.
 
-A guardrail that only notifies does not hold a call. The tool runs, and `@rolebook/ai` does not call you
+A guardrail that only notifies does not hold a call. The tool runs, and the AI packages do not call you
 to send the notification. If you need one, send it from your own code.
 
 Two calls for the same operation cannot wait at once. The second one is denied until the first
@@ -219,6 +246,9 @@ a denied field is removed, and so is any field that you did not list.
 | A record inside a wrapper | Also `from`, which takes the record out. |
 | No record data | `output: "unrestricted"`. The result is passed on unchanged. |
 
+The list below describes the Vercel AI SDK, except where it names the binding. See also
+[what TanStack AI changes](#what-changes-on-a-guarded-tool) and [your own MCP server](#your-own-mcp-server).
+
 - **`toModelOutput` is replaced.** Your own version could still hold the raw record. The model gets
   the redacted record as JSON.
 - **Old results are redacted again only if you convert them with the guarded tools.** Call
@@ -254,10 +284,11 @@ An edit tool has no `execute`. Its binding describes the change, and Rolebook co
 the same transaction as the write.
 
 ```ts
-import { createToolSession, guardTools, type ToolInvocationStore } from "@rolebook/ai";
+import { createToolSession, type ToolInvocationStore } from "@rolebook/ai";
 import { trustedResource, type Authorizer, type BindInput, type Subject } from "@rolebook/core";
 import type { AgentRuns } from "@rolebook/sharing/agent-runs";
 import type { MutationReceipt } from "@rolebook/sharing-postgres";
+import { guardTools } from "@rolebook/vercel-ai-sdk";
 import { tool } from "ai";
 import { z } from "zod";
 
@@ -329,7 +360,7 @@ const actions = { read: "document:read", rename: "document:edit" };
 ```
 
 Guardrails and approvals judge the `permission` of the binding. The commit checks the mapped permission on
-its own and does not run the guardrails of `@rolebook/ai`. If the two differ, a guardrail on the
+its own and does not run the guardrails of the AI packages. If the two differ, a guardrail on the
 mapped permission never sees the edit. Rolebook does not detect this. Set `action` in your server
 code, and never take it from the model's input.
 
@@ -435,14 +466,18 @@ Use a pool here, not the transaction of the edit. Each write must be saved on it
 crash. The handle can settle an attempt, so protect this table like other server-side credentials.
 Keep each row for as long as the tool call can be retried.
 
+Every AI package can use the same store. A retry settles the first attempt, also through another of these
+packages, when the tenant, the run, the call ID, the tool, the input and the user are the same.
+
 ## TanStack AI
 
-Import `guardTanStackTools()` from `@rolebook/ai/tanstack`. It takes the array of tools that you would give
+Import `guardTanStackTools()` from `@rolebook/tanstack-ai`. It takes the array of tools that you would give
 to `chat()`, and one binding for each tool name. Pass both values that it returns to `chat()`:
 
 ```ts title="chat.ts"
-import { createToolSession, guardTanStackTools } from "@rolebook/ai/tanstack";
+import { createToolSession } from "@rolebook/ai";
 import { trustedResource, type Authorizer, type BindInput, type Subject } from "@rolebook/core";
+import { guardTanStackTools } from "@rolebook/tanstack-ai";
 import { chat, toolDefinition, type AnyTextAdapter, type ModelMessage } from "@tanstack/ai";
 import { z } from "zod";
 
@@ -490,14 +525,14 @@ For an edit, pass the `toolDefinition()` itself, without `.server()`.
 
 ### Calls that need an approval are always refused
 
-This entry point has no approvals. TanStack AI has no stable public way to pause a call and resume it that would keep
+`@rolebook/tanstack-ai` has no approvals. TanStack AI has no stable public way to pause a call and resume it that would keep
 Rolebook's checks, so a call that needs an approval cannot continue:
 
 - **A call that a [guardrail](/docs/guardrails) holds is refused.** The tool does not run, no edit is saved and no approval
   request is opened. The model reads "This tool call is not allowed." `onInternalError` receives an
   error that names the tool and says that a guardrail required an approval.
-- **`approvals`, `confirm` and `needsApproval` throw `TypeError`** when you call `guardTanStackTools()`. A
-  `needsApproval` function throws too, whatever it would answer.
+- **`guardTanStackTools()` throws `TypeError`** if you supply `approvals`, set `confirm: true` or
+  `needsApproval: true`, or pass a `needsApproval` function, whatever it would answer.
 - **Your own TanStack interrupts do not count as an approval.** You can pause a run with an interrupt, but
   the answer changes nothing for Rolebook. The guardrail still refuses the call.
 
@@ -535,6 +570,8 @@ Keep these points in mind:
 
 ### What changes on a guarded tool
 
+- **A pending check ends with its run.** If the run finishes, is aborted or fails while a check is waiting,
+  Rolebook refuses the call. A tool that has already started can still finish.
 - **Client tools and provider tools throw `TypeError`,** because your server does not run them.
 - **A redacted tool loses `outputSchema`, `resultMetadataSchema` and `metadata.mcp`.** The last one can link an MCP
   UI resource that would show the raw record. An `"unrestricted"` tool keeps all three.
@@ -547,6 +584,7 @@ Keep these points in mind:
 
 ### Tools from an MCP client
 
+These tools go through `@rolebook/vercel-ai-sdk`. You do not need `@rolebook/mcp`, which is for a server that you write.
 Use the `@ai-sdk/mcp` version made for your AI SDK:
 
 | AI SDK | `@ai-sdk/mcp` |
@@ -560,12 +598,14 @@ structured one:
 
 ```ts
 import { createMCPClient } from "@ai-sdk/mcp";
-import { guardTools, mcpStructuredContent, type ToolGuardOptions } from "@rolebook/ai";
+import { mcpStructuredContent, type ToolGuardOptions } from "@rolebook/ai";
 import { trustedResource } from "@rolebook/core";
+import { guardTools } from "@rolebook/vercel-ai-sdk";
 import { z } from "zod";
 
-declare const options: ToolGuardOptions;
+declare const options: ToolGuardOptions; // its session is for the signed-in user
 declare const client: Awaited<ReturnType<typeof createMCPClient>>;
+declare function findCustomer(tenantId: string, id: string): Promise<object | undefined>;
 
 const remote = await client.tools({
   schemas: { read_customer: { inputSchema: z.object({ id: z.string() }) } },
@@ -575,7 +615,9 @@ export const tools = guardTools(remote, {
   bindings: {
     read_customer: {
       permission: "customer:read",
-      resource: ({ id }) => trustedResource({ type: "customer", id }, []),
+      resource: async ({ id }, session) =>
+        (await findCustomer(session.tenantId, id)) &&
+        trustedResource({ type: "customer", id }, []),
       output: {
         permission: "customer:read",
         fields: ["id", "name", "plan"],
@@ -586,52 +628,82 @@ export const tools = guardTools(remote, {
 });
 ```
 
-Leave `from` out if you give the client an `outputSchema`. It then returns the structured content
-itself. Name the tools you want with `schemas`: a tool that the remote server adds later has no
-binding, and `guardTools()` throws.
+The guard checks the call against your own records, but the remote server chooses the record that it
+returns. Connect the client with credentials for the signed-in user's tenant, so that server cannot answer from another one.
+
+If you give the client an `outputSchema`, omit `mcpStructuredContent`. The client extracts the record on success
+but returns the MCP result unchanged on `isError: true`. With the fields above, an error can look like an empty
+record. If you need a failed call to raise `TOOL_FAILED`, use the example above without `outputSchema`.
+
+**Name the tools you want with `schemas`.** The client then leaves out every other tool, so a tool that the remote
+server adds later never reaches the model. Without `schemas`, the client returns every tool that the server lists. A new
+one then has no binding, and `guardTools()` throws until you add one.
 
 ### Your own MCP server
 
-`guardMcpHandlers()` wraps the handlers of a server that you write. Register the returned functions
+`guardMcpHandlers()` from `@rolebook/mcp` wraps the handlers of a server that you write. Register the returned functions
 in place of the originals:
 
 ```ts
-import { guardMcpHandlers, type ToolGuardOptions } from "@rolebook/ai";
-import { trustedResource } from "@rolebook/core";
+import { createToolSession } from "@rolebook/ai";
+import { trustedResource, type Authorizer, type BindInput, type Subject } from "@rolebook/core";
+import { guardMcpHandlers } from "@rolebook/mcp";
 
-declare const options: ToolGuardOptions; // a session for the authenticated MCP request
-declare function findCustomer(id: string): Promise<Record<string, unknown>>;
+declare const authorizer: Authorizer;
+declare function loadAssignments(user: object): Promise<BindInput["assignments"]>;
+declare function findCustomer(
+  tenantId: string,
+  id: string,
+): Promise<Record<string, unknown> | undefined>;
 
-export const handlers = guardMcpHandlers(
-  {
-    read_customer: async ({ id }: { id: string }) => ({
-      content: [],
-      structuredContent: await findCustomer(id),
-    }),
-  },
-  {
-    ...options,
-    bindings: {
-      read_customer: {
-        permission: "customer:read",
-        resource: ({ id }) => trustedResource({ type: "customer", id }, []),
-        output: { permission: "customer:read", fields: ["id", "name", "plan"] },
+// Call this for each authenticated MCP request, with the user that your server verified.
+export function handlersFor(user: { tenantId: string; subject: Subject }) {
+  return guardMcpHandlers(
+    {
+      read_customer: async ({ id }: { id: string }) => ({
+        content: [],
+        structuredContent: await findCustomer(user.tenantId, id),
+      }),
+    },
+    {
+      authorizer,
+      session: async () =>
+        createToolSession({ ...user, assignments: await loadAssignments(user) }),
+      bindings: {
+        read_customer: {
+          permission: "customer:read",
+          resource: async ({ id }, session) =>
+            (await findCustomer(session.tenantId, id)) &&
+            trustedResource({ type: "customer", id }, []),
+          output: { permission: "customer:read", fields: ["id", "name", "plan"] },
+        },
       },
     },
-  },
-);
+  );
+}
 ```
+
+Load the record for the user's tenant in both places. `resource` decides whether the call may run, and the handler
+reads the data. If the handler looks up an ID without the tenant, it can return a record of another tenant that has
+the same ID.
+
+A redacted tool reads the `structuredContent` of your handler's result. Set `output.from` to take the record from somewhere else.
+
+**The guard cannot change the `outputSchema` that you register.** The other packages drop it from a redacted tool. Here
+your server registers the tool, so this is up to you. MCP requires a result to match a declared
+[output schema](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#output-schema), and a redacted
+record, a list in `items` or the status of an edit may not match the schema of your original result.
 
 If you register the handlers with `@modelcontextprotocol/sdk`:
 
 - **Give a tool without parameters `inputSchema: {}`.** Without an input schema, the SDK calls the handler with
   only the request data, which the guard would take for the arguments.
-- **Mark every field that can be removed as optional in `outputSchema`, or leave the schema out.** The SDK
+- **Describe the guarded result in `outputSchema`, with every field that can be removed as optional, or leave the schema out.** The SDK
   checks the redacted result against it. If a required field is missing, the client gets an error result
   (`isError: true`, with `-32602` in its text) in place of the record, not a JSON-RPC error.
 
 A refusal is returned as a result with `isError: true`. A list is returned as `{ items: [...] }`.
-MCP has no approval prompt, so `confirm` throws `TypeError`. A call that a guardrail holds fails with "needs an
+MCP has no approval prompt, so `confirm: true` throws `TypeError`. A call that a guardrail holds fails with "needs an
 approval", and works when the client repeats it after the approval.
 
 MCP gives a call no ID that stays the same when it is repeated. Edits and approvals need one, so return it from
@@ -640,11 +712,12 @@ ID. It is unique only within one connection.
 
 ## Errors
 
-A guarded tool throws only [`ToolGuardError`](#toolguarderror). Its message is safe to show to a model.
+A guarded tool throws only [`ToolGuardError`](#toolguarderror), which `@rolebook/ai` exports. Its message is safe to show to a model.
+A guarded MCP handler does not throw. It returns the message as an error result.
 
 | Code | Meaning |
 | --- | --- |
-| `INVALID_CONTEXT` | The session is missing or was not made by `createToolSession()`, or an edit has no run or no call ID. An empty ID counts as none. |
+| `INVALID_CONTEXT` | The session is missing or was not made by `createToolSession()` of the same installed copy of `@rolebook/ai`, or an edit has no run or no call ID. An empty ID counts as none. |
 | `INVALID_INPUT` | The input is not plain JSON, or the change is malformed. |
 | `REFUSED` | The user, the run or a guardrail does not allow this. |
 | `APPROVAL_REQUIRED` | An approval is needed, and has not been given or has expired. TanStack AI tools throw `REFUSED` instead. |
@@ -658,21 +731,8 @@ A guarded tool throws only [`ToolGuardError`](#toolguarderror). Its message is s
 
 ## API reference
 
-### `guardTools`
-
-```ts api="@rolebook/ai"
-function guardTools<const TOOLS extends ToolSet, const BINDINGS extends ToolBindings<TOOLS>>(tools: TOOLS, options: GuardToolsOptions<TOOLS, BINDINGS>): GuardedTools<TOOLS, BINDINGS>;
-```
-
-Wraps AI SDK tools. Throws `TypeError` for a missing or impossible binding.
-
-### `GuardToolsOptions`
-
-```ts api="@rolebook/ai"
-interface GuardToolsOptions<TOOLS extends ToolSet, BINDINGS extends ToolBindings<TOOLS> = ToolBindings<TOOLS>> extends ToolGuardOptions {
-  readonly bindings: BINDINGS;
-}
-```
+`@rolebook/ai` exports what every integration shares. The other packages export only their own names, so import
+`createToolSession()` and `ToolGuardError` from `@rolebook/ai`.
 
 ### `ToolGuardOptions`
 
@@ -687,27 +747,7 @@ interface ToolGuardOptions {
 }
 ```
 
-Options shared by `guardTools()` and `guardMcpHandlers()`. Without `approvals`, a call that a guardrail holds is refused. If you set `guardrails` and it is `null`, or its function returns nothing, every call fails with `UNAVAILABLE`. `invocations` is required when a binding has `edit`.
-
-### `GuardedTools`
-
-```ts api="@rolebook/ai"
-type GuardedTools<TOOLS extends ToolSet, BINDINGS> = {
-  [NAME in keyof TOOLS]: PreserveContext<Tool<InputOf<TOOLS[NAME]>, GuardedOutput<TOOLS[NAME], BindingOf<NAME, BINDINGS>>>, TOOLS[NAME]>;
-};
-```
-
-The same tools, input types and, in AI SDK 7, context types. A redacted tool returns `RedactedOutput`, an `"unrestricted"` tool keeps its own output type, and an edit returns `ToolEditResult`. If the tool names are not known at compile time, as with `client.tools()` without `schemas`, each output is a union over all bindings. Narrow it before you use it, or keep one kind of output per tool set.
-
-### `ToolBindings`
-
-```ts api="@rolebook/ai"
-type ToolBindings<TOOLS extends ToolSet> = {
-  readonly [NAME in keyof TOOLS]: ToolBinding<InputOf<TOOLS[NAME]>>;
-};
-```
-
-One binding for each tool, typed by the input of that tool.
+The options that every integration shares. TanStack AI takes [all of them except `approvals`](#tanstacktoolguardoptions). Without `approvals`, a call that a guardrail holds is refused. If you set `guardrails` and it is `null`, or its function returns nothing, every call fails with `UNAVAILABLE`. `invocations` is required when a binding has `edit`.
 
 ### `ToolBinding`
 
@@ -790,14 +830,6 @@ interface ToolEditResult<Receipt = unknown> {
 
 See [When the answer is lost](#when-the-answer-is-lost).
 
-### `guardedToolApproval`
-
-```ts api="@rolebook/ai"
-function guardedToolApproval(tools: object): (options: ApprovalCall) => Promise<ToolGuardApproval>;
-```
-
-The `toolApproval` function for [AI SDK 7](#ai-sdk-7).
-
 ### `ToolGuardApproval`
 
 ```ts api="@rolebook/ai"
@@ -808,6 +840,8 @@ type ToolGuardApproval = {
   readonly reason?: string;
 };
 ```
+
+What a framework is told before a call runs. AI SDK 7 accepts it from `toolApproval`.
 
 ### `createToolSession`
 
@@ -911,49 +945,6 @@ function createMemoryInvocationStore(): ToolInvocationStore;
 
 An in-process store for tests and demos.
 
-### `guardMcpHandlers`
-
-```ts api="@rolebook/ai"
-function guardMcpHandlers<Extra = any>(handlers: Readonly<Record<string, McpToolHandler<Extra>>>, options: GuardMcpHandlersOptions<Extra>): Record<string, (args: unknown, extra: Extra) => Promise<any>>;
-```
-
-Wraps the handlers of [your own MCP server](#your-own-mcp-server).
-
-### `GuardMcpHandlersOptions`
-
-```ts api="@rolebook/ai"
-interface GuardMcpHandlersOptions<Extra = any> extends ToolGuardOptions {
-  readonly bindings: Readonly<Record<string, ToolBinding>>;
-  readonly callId?: (toolName: string, args: unknown, extra: Extra) => string | undefined;
-}
-```
-
-`callId` is required when a binding has `edit`, and for guardrail approvals.
-
-### `McpToolHandler`
-
-```ts api="@rolebook/ai"
-type McpToolHandler<Extra = any> = (args: any, extra: Extra) => unknown;
-```
-
-A handler that takes the parsed arguments, then the data of the request.
-
-### `McpToolResult`
-
-```ts api="@rolebook/ai"
-interface McpToolResult {
-  [key: string]: unknown;
-  content: {
-    type: "text";
-    text: string;
-  }[];
-  structuredContent?: Record<string, unknown>;
-  isError?: boolean;
-}
-```
-
-The result of a guarded handler, unless its output is `"unrestricted"`.
-
 ### `mcpStructuredContent`
 
 ```ts api="@rolebook/ai"
@@ -981,19 +972,65 @@ type ToolGuardErrorCode = "INVALID_CONTEXT" | "INVALID_INPUT" | "REFUSED" | "APP
 
 See [Errors](#errors).
 
+## Vercel AI SDK API
+
+### `guardTools`
+
+```ts api="@rolebook/vercel-ai-sdk"
+function guardTools<const TOOLS extends ToolSet, const BINDINGS extends ToolBindings<TOOLS>>(tools: TOOLS, options: GuardToolsOptions<TOOLS, BINDINGS>): GuardedTools<TOOLS, BINDINGS>;
+```
+
+Wraps AI SDK tools. Throws `TypeError` for a missing or impossible binding.
+
+### `GuardToolsOptions`
+
+```ts api="@rolebook/vercel-ai-sdk"
+interface GuardToolsOptions<TOOLS extends ToolSet, BINDINGS extends ToolBindings<TOOLS> = ToolBindings<TOOLS>> extends ToolGuardOptions {
+  readonly bindings: BINDINGS;
+}
+```
+
+### `GuardedTools`
+
+```ts api="@rolebook/vercel-ai-sdk"
+type GuardedTools<TOOLS extends ToolSet, BINDINGS> = {
+  [NAME in keyof TOOLS]: PreserveContext<Tool<InputOf<TOOLS[NAME]>, GuardedOutput<TOOLS[NAME], BindingOf<NAME, BINDINGS>>>, TOOLS[NAME]>;
+};
+```
+
+The same tools, input types and, in AI SDK 7, context types. A redacted tool returns `RedactedOutput`, an `"unrestricted"` tool keeps its own output type, and an edit returns `ToolEditResult`. If the tool names are not known at compile time, as with `client.tools()` without `schemas`, each output is a union over all bindings. Narrow it before you use it, or keep one kind of output per tool set.
+
+### `ToolBindings`
+
+```ts api="@rolebook/vercel-ai-sdk"
+type ToolBindings<TOOLS extends ToolSet> = {
+  readonly [NAME in keyof TOOLS]: ToolBinding<InputOf<TOOLS[NAME]>>;
+};
+```
+
+One binding for each tool, typed by the input of that tool.
+
+### `guardedToolApproval`
+
+```ts api="@rolebook/vercel-ai-sdk"
+function guardedToolApproval(tools: object): (options: ApprovalCall) => Promise<ToolGuardApproval>;
+```
+
+The `toolApproval` function for [AI SDK 7](#ai-sdk-7). Pass the object that `guardTools()` returned.
+
+## TanStack AI API
+
 ### `guardTanStackTools`
 
-```ts api="@rolebook/ai/tanstack"
+```ts api="@rolebook/tanstack-ai"
 function guardTanStackTools<const TOOLS extends readonly AnyTool[]>(tools: TOOLS, options: GuardTanStackToolsOptions<TOOLS>): GuardedTanStackTools;
 ```
 
 Wraps the tools of one [TanStack AI](#tanstack-ai) `chat()` call. Throws `TypeError` for a missing or impossible binding, two tools with one name, a client or provider tool, and every approval setting.
 
-`@rolebook/ai/tanstack` also exports these names from `@rolebook/ai`: `createToolSession`, `createMemoryInvocationStore`, `mcpStructuredContent`, `ToolGuardError`, and the types `ToolGuardErrorCode`, `ToolSession`, `ToolSessionInput`, `ToolSessionRun`, `ToolInvocation`, `ToolInvocationKey`, `ToolInvocationStore`, `ToolCallRef`, `RedactedOutput`, `RedactedRecord`, `ToolEditResult` and `ToolOutputRule`.
-
 ### `GuardTanStackToolsOptions`
 
-```ts api="@rolebook/ai/tanstack"
+```ts api="@rolebook/tanstack-ai"
 interface GuardTanStackToolsOptions<TOOLS extends readonly AnyTool[]> extends TanStackToolGuardOptions {
   readonly bindings: {
     readonly [NAME in TOOLS[number]["name"]]: TanStackToolBinding<InputOf<Extract<TOOLS[number], { readonly name: NAME }>>>;
@@ -1005,7 +1042,7 @@ One binding for each tool, by tool name.
 
 ### `GuardedTanStackTools`
 
-```ts api="@rolebook/ai/tanstack"
+```ts api="@rolebook/tanstack-ai"
 interface GuardedTanStackTools {
   readonly tools: readonly ServerTool<any, any, string, any>[];
   readonly middleware: ChatMiddleware;
@@ -1016,7 +1053,7 @@ Frozen. Pass both to the same `chat()` call, with `middleware` after every other
 
 ### `TanStackToolGuardOptions`
 
-```ts api="@rolebook/ai/tanstack"
+```ts api="@rolebook/tanstack-ai"
 type TanStackToolGuardOptions = Omit<ToolGuardOptions, "approvals">;
 ```
 
@@ -1024,13 +1061,13 @@ type TanStackToolGuardOptions = Omit<ToolGuardOptions, "approvals">;
 
 ### `TanStackToolBinding`
 
-```ts api="@rolebook/ai/tanstack"
+```ts api="@rolebook/tanstack-ai"
 type TanStackToolBinding<Input = any> = TanStackToolCallBinding<Input> | TanStackToolEditBinding<Input>;
 ```
 
 ### `TanStackToolBindingBase`
 
-```ts api="@rolebook/ai/tanstack"
+```ts api="@rolebook/tanstack-ai"
 type TanStackToolBindingBase<Input = any> = Omit<ToolBindingBase<Input>, "confirm">;
 ```
 
@@ -1038,7 +1075,7 @@ type TanStackToolBindingBase<Input = any> = Omit<ToolBindingBase<Input>, "confir
 
 ### `TanStackToolCallBinding`
 
-```ts api="@rolebook/ai/tanstack"
+```ts api="@rolebook/tanstack-ai"
 interface TanStackToolCallBinding<Input = any> extends TanStackToolBindingBase<Input> {
   readonly output: ToolCallBinding<Input>["output"];
   readonly edit?: never;
@@ -1049,7 +1086,7 @@ For a tool with its own server `execute`.
 
 ### `TanStackToolEditBinding`
 
-```ts api="@rolebook/ai/tanstack"
+```ts api="@rolebook/tanstack-ai"
 interface TanStackToolEditBinding<Input = any> extends TanStackToolBindingBase<Input> {
   readonly edit: ToolEditBinding<Input>["edit"];
   readonly output?: never;
@@ -1057,3 +1094,189 @@ interface TanStackToolEditBinding<Input = any> extends TanStackToolBindingBase<I
 ```
 
 For a `toolDefinition()` without `execute` that Rolebook [commits](#edits-that-commit-only-with-current-access).
+
+## MCP server API
+
+### `guardMcpHandlers`
+
+```ts api="@rolebook/mcp"
+function guardMcpHandlers<Extra = any>(handlers: Readonly<Record<string, McpToolHandler<Extra>>>, options: GuardMcpHandlersOptions<Extra>): Record<string, (args: unknown, extra: Extra) => Promise<any>>;
+```
+
+Wraps the handlers of [your own MCP server](#your-own-mcp-server).
+
+### `GuardMcpHandlersOptions`
+
+```ts api="@rolebook/mcp"
+interface GuardMcpHandlersOptions<Extra = any> extends ToolGuardOptions {
+  readonly bindings: Readonly<Record<string, ToolBinding>>;
+  readonly callId?: (toolName: string, args: unknown, extra: Extra) => string | undefined;
+}
+```
+
+`callId` is required when a binding has `edit`, and for guardrail approvals.
+
+### `McpToolHandler`
+
+```ts api="@rolebook/mcp"
+type McpToolHandler<Extra = any> = (args: any, extra: Extra) => unknown;
+```
+
+A handler that takes the parsed arguments, then the data of the request.
+
+### `McpToolResult`
+
+```ts api="@rolebook/mcp"
+interface McpToolResult {
+  [key: string]: unknown;
+  content: {
+    type: "text";
+    text: string;
+  }[];
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+}
+```
+
+The result of a guarded handler, unless its output is `"unrestricted"`.
+
+## Write your own adapter
+
+Use `@rolebook/ai/adapter` to guard a framework that has no Rolebook package. Applications do not need it.
+
+**An adapter is trusted server code.** It passes the session, the tool names, the call IDs and the input to Rolebook,
+and Rolebook cannot detect a wrong one. Whoever writes an adapter can let any call through, so review it like the
+code that authenticates your users.
+
+```ts
+import type { ToolBinding, ToolEditResult, ToolGuardOptions } from "@rolebook/ai";
+import { createToolEngine } from "@rolebook/ai/adapter";
+
+type Execute = (input: unknown) => unknown;
+
+/** For a framework that calls `run(name, callId, input)` for each tool call. */
+export function guard(
+  tools: Readonly<Record<string, Execute | undefined>>, // undefined for an edit tool
+  bindings: Readonly<Record<string, ToolBinding>>,
+  options: ToolGuardOptions,
+) {
+  const handlers = new Map(Object.entries(tools));
+  const engine = createToolEngine([...handlers.keys()], bindings, options);
+  return async (toolName: string, toolCallId: string, input: unknown) => {
+    const execute = handlers.get(toolName);
+    const output = await engine.execute({ toolName, toolCallId }, input, execute ? { execute } : {});
+    // An edit also returns its receipt, which is for your code. The framework gets only the status.
+    return engine.bindings[toolName]?.edit
+      ? { status: (output as ToolEditResult).status }
+      : output;
+  };
+}
+```
+
+- **Run every tool through `execute()`.** Only `execute()` authorizes a call, runs it, and commits or settles an
+  edit. Never call the tool yourself, whatever `check()` or `approval()` answered.
+- **`check()` is never a permission.** It resolves for an edit that was attempted before, also after the user has
+  lost access, so that `execute()` can settle it.
+- **Pass every tool that the framework can call as a name.** A tool without a binding, or a binding without a tool,
+  throws `TypeError`. Refuse a tool that the model provider runs, because your server cannot stop it.
+- **Use a call ID that stays the same when the call is repeated.** Never use the position of the call or a new random value.
+- **Leave `messages` out** unless the framework uses the message format of the Vercel AI SDK. Rolebook reads
+  confirmations from it.
+- **Read `engine.bindings`, not the bindings that you were given.** They are a frozen copy that later changes cannot affect.
+- **Keep unredacted values away from the model.** The output of a tool is redacted, but the receipt of an edit, and
+  the events, logs and metadata of the framework, are not.
+- **Read each option once.** `createToolEngine()` does. If your adapter also uses the options itself, call
+  [`captureOptions()`](#captureoptions) first and use only its result.
+- **Make `@rolebook/ai` a peer dependency,** so that your adapter shares the application's copy.
+
+### `createToolEngine`
+
+```ts api="@rolebook/ai/adapter"
+function createToolEngine(names: readonly string[], bindings: Readonly<Record<string, ToolBinding>>, options: ToolGuardOptions): Engine;
+```
+
+Checks the bindings and returns the operations for the named tools. Throws `TypeError` for a configuration that could leave a tool without a check. There is no way to get an engine without this check.
+
+### `Engine`
+
+```ts api="@rolebook/ai/adapter"
+interface Engine {
+  readonly bindings: ToolRegistration;
+  approval(call: Call, input: unknown, target: Target): Promise<ToolGuardApproval>;
+  check(call: Call, input: unknown): Promise<void>;
+  execute(call: Call, input: unknown, target: Target): Promise<unknown>;
+  redactForModel(call: Call, input: unknown, output: unknown): Promise<RedactedOutput>;
+  report(error: unknown): void;
+}
+```
+
+| Operation | What it does |
+| --- | --- |
+| `approval` | Says what to tell the framework before a call. It never rejects. It can save an edit and open approval requests, but it does not let the call run. |
+| `check` | Decides a call early, for a framework without an approval prompt. It saves nothing and opens no request. |
+| `execute` | Checks the call, runs it and redacts the result, or commits an edit. It rejects only with `ToolGuardError`. |
+| `redactForModel` | Redacts an earlier result again, with the access that the user has now. |
+| `report` | Passes an error to `onInternalError`. It never throws. |
+
+Later 1.x releases can add operations.
+
+### `Call`
+
+```ts api="@rolebook/ai/adapter"
+interface Call {
+  readonly toolName: string;
+  readonly toolCallId?: string;
+  readonly messages?: unknown;
+  readonly abortSignal?: AbortSignal;
+}
+```
+
+One call as the framework reports it. Edits and approvals need `toolCallId`. The engine reads these four fields
+once per operation, including getters on a class. If a getter throws, `approval()` returns a denial. The engine
+checks `abortSignal` just before it commits an edit. Cancellation at that point stops the new attempt,
+but it cannot undo an earlier one.
+
+### `Target`
+
+```ts api="@rolebook/ai/adapter"
+interface Target {
+  readonly execute?: (input: unknown) => unknown;
+  readonly needsApproval?: (input: unknown) => boolean | PromiseLike<boolean>;
+}
+```
+
+The tool's own function. Leave `execute` out for an edit. `needsApproval` says whether the tool itself asks the user to confirm.
+
+### `validateBindings`
+
+```ts api="@rolebook/ai/adapter"
+function validateBindings(names: readonly string[], bindings: Readonly<Record<string, ToolBinding>>, options: Pick<ToolGuardOptions, "invocations">, { editsAreTools }?: {
+  readonly editsAreTools?: boolean;
+}): ToolRegistration;
+```
+
+The check that `createToolEngine()` does, for an adapter that has to change the bindings first. Pass the changed bindings to `createToolEngine()`, which checks them again. Set `editsAreTools` when an edit binding makes a tool by itself, so its name does not have to be in `names`.
+
+### `captureOptions`
+
+```ts api="@rolebook/ai/adapter"
+function captureOptions(options: ToolGuardOptions): ToolGuardOptions;
+```
+
+Reads each engine option once and returns a frozen copy, so every later step uses the same values. Functions, also inherited ones, still run as methods of `options`. The authorizer, stores and other objects stay the same objects. Use it when your adapter passes the options to `validateBindings()` and `createToolEngine()`, or reads one itself. It leaves out options that are not the engine's, so read your own from `options`, also once.
+
+### `ToolRegistration`
+
+```ts api="@rolebook/ai/adapter"
+type ToolRegistration = Readonly<Record<string, ToolBinding>>;
+```
+
+The checked bindings by tool name, as a frozen copy.
+
+### `RESULT_WITHHELD`
+
+```ts api="@rolebook/ai/adapter"
+const RESULT_WITHHELD = "The tool ran, but its result cannot be shown.";
+```
+
+The text that the model reads in place of a result that it may no longer see.

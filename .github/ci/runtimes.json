@@ -63,6 +63,9 @@
 		"@rolebook/migrate",
 		"@rolebook/guardrails",
 		"@rolebook/ai",
+		"@rolebook/vercel-ai-sdk",
+		"@rolebook/tanstack-ai",
+		"@rolebook/mcp",
 		"@rolebook/scalars-p1",
 		"@rolebook/decision-service",
 		"@rolebook/offline",
@@ -70,7 +73,8 @@
 		"@rolebook/better-auth"
 	],
 	"externalDependencies": {
-		"@rolebook/ai": { "@tanstack/ai": "1.16.0", "ai": "7.1.20", "zod": "4.6.7" },
+		"@rolebook/vercel-ai-sdk": { "@ai-sdk/mcp": "2.0.122", "ai": "7.1.20", "zod": "4.6.7" },
+		"@rolebook/tanstack-ai": { "@tanstack/ai": "1.16.0" },
 		"@rolebook/query-postgres": { "pg": "8.23.1" },
 		"@rolebook/sharing-postgres": { "pg": "8.23.1" },
 		"@rolebook/sharing-better-auth": { "better-auth": "1.7.29" },
@@ -83,5 +87,8 @@
 			"react": "19.3.1",
 			"react-dom": "19.3.1"
 		}
+	},
+	"externalVariants": {
+		"@rolebook/vercel-ai-sdk": { "@ai-sdk/mcp": "1.0.110", "ai": "6.0.353" }
 	}
 }

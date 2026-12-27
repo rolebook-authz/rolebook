@@ -10,6 +10,7 @@ import type { RunUpdate } from "@rolebook/sharing/agent-runs";
 import { ToolGuardError, type ToolGuardErrorCode } from "./errors.js";
 import type { ToolInvocation, ToolInvocationKey } from "./invocations.js";
 import { redactOutput, type Check } from "./project.js";
+import type { ToolRegistration } from "./registration.js";
 import { isToolSession, sameRef, text, type ToolSession } from "./session.js";
 import type {
 	RedactedOutput,
@@ -24,7 +25,12 @@ import type {
 /** One tool call as the framework reports it. Only its identity is used, never its context. */
 export interface Call {
 	readonly toolName: string;
+	/** Stable for one intended call, also when it is repeated. Edits and approvals need one. */
 	readonly toolCallId?: string;
+	/**
+	 * The history in the message format of the Vercel AI SDK, where a yes to an approval prompt
+	 * confirms this call. Leave it out for every other framework.
+	 */
 	readonly messages?: unknown;
 	readonly abortSignal?: AbortSignal;
 }
@@ -54,12 +60,14 @@ const fail = (code: ToolGuardErrorCode): never => {
 	throw new ToolGuardError(code);
 };
 
-const own = <T>(record: Readonly<Record<string, T>>, key: string): T | undefined =>
-	Object.hasOwn(record, key) ? record[key] : undefined;
-
-/** An empty call ID identifies nothing, so it counts as a missing one. */
-function identified({ toolCallId, ...call }: Call): Call {
-	return text(toolCallId) ? { ...call, toolCallId } : call;
+/** Capture the framework's fields once, including getters on a class. An empty ID identifies nothing. */
+function identified({ toolName, toolCallId, messages, abortSignal }: Call): Call {
+	return {
+		toolName,
+		...(text(toolCallId) ? { toolCallId } : {}),
+		...(messages === undefined ? {} : { messages }),
+		...(abortSignal === undefined ? {} : { abortSignal }),
+	};
 }
 
 async function sha256(value: string): Promise<string> {
@@ -145,12 +153,34 @@ function registeredLoad(queue: object): LoadMatching | undefined {
 	return version === 1 && typeof load === "function" ? (load as LoadMatching) : undefined;
 }
 
-export type Engine = ReturnType<typeof createEngine>;
+/** The operations of one set of guarded tools. */
+export interface Engine {
+	/** The bindings that every operation uses. Read them here, never from the caller's options. */
+	readonly bindings: ToolRegistration;
+	/**
+	 * What to tell the framework before it runs a call. Never rejects. It can save an edit and open
+	 * approval requests, but it never lets a call run: `execute` checks the call again.
+	 */
+	approval(call: Call, input: unknown, target: Target): Promise<ToolGuardApproval>;
+	/**
+	 * Decides a call before it runs, for a framework without an approval prompt. It saves nothing
+	 * and opens no request. It resolves for an edit that was attempted before, also without current
+	 * access. So it is never a permission to run a tool, or to commit or settle an edit, yourself.
+	 */
+	check(call: Call, input: unknown): Promise<void>;
+	/**
+	 * The only operation that authorizes and runs a call, and that commits or settles an edit. It
+	 * rejects only with `ToolGuardError`.
+	 */
+	execute(call: Call, input: unknown, target: Target): Promise<unknown>;
+	/** Redacts an earlier result again, with current access. */
+	redactForModel(call: Call, input: unknown, output: unknown): Promise<RedactedOutput>;
+	/** Passes an error to `onInternalError`. Never throws, whatever that function does. */
+	report(error: unknown): void;
+}
 
-export function createEngine(
-	options: ToolGuardOptions,
-	bindings: Readonly<Record<string, ToolBinding>>,
-) {
+/** Unchecked. `createToolEngine()` is the only way for another package to get an engine. */
+export function createEngine(options: ToolGuardOptions, bindings: ToolRegistration): Engine {
 	const { authorizer, approvals, invocations, guardrails, onInternalError } = options;
 	const load = options.session;
 
@@ -172,7 +202,7 @@ export function createEngine(
 			return fail(code);
 		}
 	};
-	const bindingOf = (toolName: string): ToolBinding => own(bindings, toolName) ?? fail("REFUSED");
+	const bindingOf = (toolName: string): ToolBinding => bindings[toolName] ?? fail("REFUSED");
 
 	const loadSession = async ({ toolName, toolCallId }: Call): Promise<ToolSession> => {
 		const session =
@@ -392,15 +422,14 @@ export function createEngine(
 		if (requests.some((request) => request.reason !== reason)) fail("APPROVAL_CONFLICT");
 	};
 
-	/** What to tell the framework before it runs the call. Never throws. */
 	const approval = async (
 		given: Call,
 		value: unknown,
 		target: Target,
 	): Promise<ToolGuardApproval> => {
-		const call = identified(given);
 		try {
 			return await shield("UNAVAILABLE", async (): Promise<ToolGuardApproval> => {
+				const call = identified(given);
 				const binding = bindingOf(call.toolName);
 				const input = captureInput(value);
 				const session = await loadSession(call);
@@ -429,10 +458,6 @@ export function createEngine(
 		}
 	};
 
-	/**
-	 * Decides a call before it runs, for a framework without an approval prompt. It saves nothing
-	 * and opens no request. `execute` checks the call again.
-	 */
 	const check = (given: Call, value: unknown): Promise<void> =>
 		shield("UNAVAILABLE", async () => {
 			const call = identified(given);
@@ -521,7 +546,6 @@ export function createEngine(
 		return commit(session, key, invocation);
 	};
 
-	/** Checks a call again and runs it. Throws only `ToolGuardError`. */
 	const execute = async (given: Call, value: unknown, target: Target): Promise<unknown> =>
 		shield("UNAVAILABLE", async () => {
 			const call = identified(given);
@@ -548,7 +572,6 @@ export function createEngine(
 			});
 		});
 
-	/** Redacts a result again, with current access, before it enters the model's context. */
 	const redactForModel = async (
 		given: Call,
 		value: unknown,
@@ -564,24 +587,5 @@ export function createEngine(
 			return (await redact(binding, session, judged, output)) as RedactedOutput;
 		});
 
-	return Object.freeze({ approval, check, execute, redactForModel, report });
-}
-
-/** Rejects a configuration that could leave a tool without a check. */
-export function assertBindings(
-	names: readonly string[],
-	bindings: Readonly<Record<string, ToolBinding>>,
-	options: ToolGuardOptions,
-): void {
-	for (const name of names)
-		if (!own(bindings, name)) throw new TypeError(`Tool "${name}" has no Rolebook binding`);
-	for (const [name, binding] of Object.entries(bindings)) {
-		if (!names.includes(name)) throw new TypeError(`Binding "${name}" names no tool`);
-		if (typeof binding.permission !== "string" || typeof binding.resource !== "function")
-			throw new TypeError(`Binding "${name}" needs a permission and a resource`);
-		if ((binding.edit === undefined) === (binding.output === undefined))
-			throw new TypeError(`Binding "${name}" needs either an output rule or an edit`);
-		if (binding.edit && !options.invocations)
-			throw new TypeError(`Binding "${name}" edits a record, so it needs an invocation store`);
-	}
+	return Object.freeze({ bindings, approval, check, execute, redactForModel, report });
 }

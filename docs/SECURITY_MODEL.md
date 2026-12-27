@@ -476,6 +476,32 @@ grant ([agent runs guide](https://rolebook.dev/docs/sharing/agent-runs)):
   receipt. If a removed owner is added back before the run expires, the run works again, so stop
   their runs when you remove them.
 
+AI tool guards (`@rolebook/ai`, and `@rolebook/vercel-ai-sdk`, `@rolebook/tanstack-ai` and
+`@rolebook/mcp` over it; [guide](https://rolebook.dev/docs/ai-tools)) check the tool calls of a model:
+
+- **The application authenticates the session.** `createToolSession()` marks facts that the server
+  verified. A tool input, a chat message or a framework's tool context is never one. The mark belongs to one
+  installed copy of `@rolebook/ai`, so a session from a second copy is refused.
+- **An adapter is trusted server code.** The author of an adapter over `@rolebook/ai/adapter`, like the
+  application, supplies the session, the complete list of tool names, the call IDs and the input. Rolebook
+  cannot detect a wrong one, or a tool that the framework runs without the engine. `createToolEngine()`
+  validates the bindings and keeps its own frozen copy, and there is no exported way to skip that.
+- **Only `execute()` authorizes.** `Engine.execute()` checks a call with the current session, and is the only
+  operation that runs it and that commits or settles an edit. `check()` and `approval()` are advice for the
+  framework. `check()` also resolves for an edit that was attempted before, when access is gone, so it must
+  never be used as a permission to run a tool or to settle an edit elsewhere.
+- **Confirmations come from messages of the Vercel AI SDK only.** A user can write those messages, so a
+  confirmation protects the user from the model and not the application from the user. An adapter for another
+  framework must not pass messages to the engine.
+- **Bindings and handlers load by tenant.** `resource` must look a record up for `session.tenantId`, and a
+  tool's own function must do the same when it reads the data. Rolebook does not compare the record that the function
+  returns with the one that `resource` checked.
+- **Edits need stable IDs and durable storage.** A stored edit belongs to one tenant, run and call ID. Every
+  process and every adapter that can retry the call must use the same store. The commit is an agent run, as
+  described above. Guardrails and approvals are checked before its transaction, not inside it.
+- **The guard redacts results, not everything a tool does.** Logs, events, caches and an `"unrestricted"`
+  result are outside it.
+
 What holds for each delegated operation over HTTP (`createDelegatedDispatch()` on
 `createSharingHandler()` or `@rolebook/server/core`; the SQL adapters' `delegatedDispatchOptions()`):
 

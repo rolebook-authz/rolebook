@@ -234,6 +234,39 @@ export function unscopedCoreSourceFailures(
 		);
 }
 
+/**
+ * What the packed AI packages may import, in declarations and in modules. The engine and the MCP
+ * package work without any AI framework, and each framework package knows only its own.
+ */
+const AI_PACKAGE_IMPORTS: Readonly<Record<string, readonly string[]>> = {
+	"@rolebook/ai": ["@rolebook/core", "@rolebook/guardrails", "@rolebook/sharing"],
+	"@rolebook/mcp": ["@rolebook/ai"],
+	"@rolebook/tanstack-ai": ["@rolebook/ai", "@tanstack/ai"],
+	"@rolebook/vercel-ai-sdk": ["@rolebook/ai", "ai"],
+};
+const IMPORT_SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(["'])([^"'\s]+)\1/g;
+
+/** Imports of a packed AI package beyond the packages it may load or name in a type. */
+export function aiPackageImportFailures(
+	label: string,
+	files: readonly { readonly path: string; readonly text: string }[],
+): string[] {
+	const allowed = AI_PACKAGE_IMPORTS[label];
+	if (!allowed) return [];
+	return files
+		.filter((file) => /\.(?:[cm]?js|d\.[cm]?ts)$/.test(file.path))
+		.flatMap((file) =>
+			[...file.text.matchAll(IMPORT_SPECIFIER)]
+				.map((match) => match[2] ?? "")
+				.filter(
+					(specifier) =>
+						!specifier.startsWith("./") &&
+						!allowed.some((name) => specifier === name || specifier.startsWith(`${name}/`)),
+				)
+				.map((specifier) => `${label}: ${file.path} imports ${specifier}`),
+		);
+}
+
 function packedFiles(directory: string): { path: string; text: string }[] {
 	return readdirSync(directory, { recursive: true, withFileTypes: true })
 		.filter((entry) => entry.isFile())
@@ -248,7 +281,7 @@ function exportKeys(value: unknown): string[] {
 	return keys.length > 0 ? keys : ["."];
 }
 
-function workspacePackages(root: string): PackageInfo[] {
+export function workspacePackages(root: string): PackageInfo[] {
 	const rootManifest = readJson<Manifest>(join(root, "package.json"));
 	const directories = ["."];
 	for (const pattern of rootManifest.workspaces ?? []) {
@@ -591,15 +624,17 @@ type EntryRef = readonly [name: string, subpath: string];
 
 export type NormalPeerRecipe = {
 	readonly label: string;
-	/** The recipe runs when this package is selected. */
-	readonly trigger: string;
+	/** The recipe runs when all of these packages are selected. */
+	readonly triggers: readonly string[];
 	/** The application's direct dependencies from this checkout, as the docs advertise them. */
 	readonly packages: readonly string[];
 	/**
 	 * Registry packages the application installs beside them, at their pin (`externalPeers`). The
-	 * recipe runs again for each of their variants (`externalPeerVariants`).
+	 * recipe runs again for each of their variants (`externalPeerVariants`), unless `pinsOnly`.
 	 */
 	readonly externals: readonly string[];
+	/** Set when a variant of one external does not go with the pin of another. */
+	readonly pinsOnly?: boolean;
 	/** Matrix entry fixtures that must typecheck. */
 	readonly entries: readonly EntryRef[];
 	/** Hand-written fixtures in the fixture root that must typecheck. */
@@ -638,7 +673,7 @@ const sharingNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		{
 			// `@rolebook/guardrails` is an optional peer: the root entries must not need it.
 			label: `recipe-sharing-${dialect}`,
-			trigger: adapter,
+			triggers: [adapter],
 			packages: sharing,
 			externals: [],
 			entries: roots,
@@ -651,7 +686,7 @@ const sharingNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		},
 		{
 			label: `recipe-sharing-${dialect}-guardrails`,
-			trigger: adapter,
+			triggers: [adapter],
 			packages: [...sharing, "@rolebook/guardrails"],
 			externals: [],
 			entries: [...roots, [adapter, "./guardrails"]],
@@ -660,7 +695,7 @@ const sharingNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		},
 		{
 			label: `recipe-better-auth-${dialect}`,
-			trigger: "@rolebook/better-auth",
+			triggers: ["@rolebook/better-auth"],
 			packages: [...sharing, "@rolebook/better-auth"],
 			// Better Auth 1.7.14's own declarations import `bun:sqlite` types.
 			externals: ["better-auth", "bun-types"],
@@ -672,11 +707,106 @@ const sharingNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 	];
 });
 
+const AI_ENGINE = ["@rolebook/core", "@rolebook/guardrails", "@rolebook/sharing", "@rolebook/ai"];
+/** AI packages, frameworks and other packages that an AI recipe must not receive unless it lists them. */
+const AI_UNUSED = [
+	"@rolebook/mcp",
+	"@rolebook/tanstack-ai",
+	"@rolebook/vercel-ai-sdk",
+	"@ai-sdk/mcp",
+	"@tanstack/ai",
+	"ai",
+	"@rolebook/sharing-postgres",
+	"@rolebook/sharing-sqlite",
+	"@rolebook/teams",
+	...UI_PACKAGES,
+];
+
+/** One recipe for each AI package alone, and recipes for the combinations that must share one engine. */
+const aiNormalPeerRecipes: readonly NormalPeerRecipe[] = (
+	[
+		{
+			label: "recipe-ai",
+			triggers: ["@rolebook/ai"],
+			externals: [],
+			entries: [
+				["@rolebook/ai", "."],
+				["@rolebook/ai", "./adapter"],
+			],
+			fixtures: ["ai-adapter.ts"],
+		},
+		{
+			label: "recipe-mcp",
+			triggers: ["@rolebook/mcp"],
+			adapters: ["@rolebook/mcp"],
+			externals: [],
+			entries: [["@rolebook/mcp", "."]],
+			fixtures: [],
+		},
+		{
+			label: "recipe-vercel-ai-sdk",
+			triggers: ["@rolebook/vercel-ai-sdk"],
+			adapters: ["@rolebook/vercel-ai-sdk"],
+			// The SDK's own declarations import `json-schema` types.
+			externals: ["ai", "@types/json-schema", "zod"],
+			entries: [["@rolebook/vercel-ai-sdk", "."]],
+			fixtures: [],
+			// AI SDK 6 is supported from 6.0.202.
+			refused: { peer: "ai", version: "6.0.201" },
+		},
+		{
+			label: "recipe-vercel-ai-sdk-mcp-client",
+			triggers: ["@rolebook/vercel-ai-sdk"],
+			adapters: ["@rolebook/vercel-ai-sdk"],
+			// `@ai-sdk/mcp` 2 goes with AI SDK 7 only.
+			externals: ["ai", "@ai-sdk/mcp", "@types/json-schema", "zod"],
+			pinsOnly: true,
+			entries: [],
+			fixtures: ["ai-mcp-client.ts"],
+		},
+		{
+			label: "recipe-tanstack-ai",
+			triggers: ["@rolebook/tanstack-ai"],
+			adapters: ["@rolebook/tanstack-ai"],
+			externals: ["@tanstack/ai"],
+			entries: [["@rolebook/tanstack-ai", "."]],
+			fixtures: [],
+			refused: { peer: "@tanstack/ai", version: "1.15.0" },
+		},
+		{
+			label: "recipe-ai-adapters",
+			// The engine alone selects no adapter, and an adapter alone does not select the others.
+			triggers: [
+				"@rolebook/ai",
+				"@rolebook/mcp",
+				"@rolebook/tanstack-ai",
+				"@rolebook/vercel-ai-sdk",
+			],
+			adapters: ["@rolebook/mcp", "@rolebook/tanstack-ai", "@rolebook/vercel-ai-sdk"],
+			externals: ["ai", "@tanstack/ai", "@types/json-schema", "zod"],
+			entries: [],
+			fixtures: ["ai-adapters.ts"],
+		},
+	] as const satisfies readonly (Omit<NormalPeerRecipe, "packages" | "absent"> & {
+		readonly adapters?: readonly string[];
+	})[]
+).map((recipe): NormalPeerRecipe => {
+	const {
+		adapters = [],
+		...rest
+	}: { readonly adapters?: readonly string[] } & Omit<NormalPeerRecipe, "packages" | "absent"> =
+		recipe;
+	const packages = [...AI_ENGINE, ...adapters];
+	const installed = new Set([...packages, ...rest.externals]);
+	return { ...rest, packages, absent: AI_UNUSED.filter((name) => !installed.has(name)) };
+});
+
 export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	...sharingNormalPeerRecipes,
+	...aiNormalPeerRecipes,
 	{
 		label: "recipe-core-query-analysis",
-		trigger: "@rolebook/core",
+		triggers: ["@rolebook/core"],
 		packages: ["@rolebook/core"],
 		externals: [],
 		entries: [
@@ -695,7 +825,7 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	{
 		// npm never installs an optional peer by itself, so the application lists hono directly.
 		label: "recipe-core-hono",
-		trigger: "@rolebook/core",
+		triggers: ["@rolebook/core"],
 		packages: ["@rolebook/core"],
 		externals: ["hono"],
 		entries: [["@rolebook/core", "./middleware/hono"]],
@@ -712,7 +842,7 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	},
 	{
 		label: "recipe-server-hono",
-		trigger: "@rolebook/server",
+		triggers: ["@rolebook/server"],
 		packages: ["@rolebook/core", "@rolebook/sharing", "@rolebook/server"],
 		externals: ["hono"],
 		entries: [["@rolebook/server", "./hono"]],
@@ -721,7 +851,7 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	},
 	{
 		label: "recipe-better-auth-drizzle",
-		trigger: "@rolebook/better-auth",
+		triggers: ["@rolebook/better-auth"],
 		packages: [
 			"@rolebook/core",
 			"@rolebook/sharing",
@@ -745,7 +875,7 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	},
 	{
 		label: "recipe-query-postgres",
-		trigger: "@rolebook/query-postgres",
+		triggers: ["@rolebook/query-postgres"],
 		packages: ["@rolebook/core", "@rolebook/query-postgres"],
 		externals: ["pg"],
 		entries: [["@rolebook/query-postgres", "."]],
@@ -767,6 +897,10 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 		],
 	},
 ];
+
+/** The recipes for a selection. Each package they list must then have been packed. */
+export const applicableRecipes = (selected: ReadonlySet<string>): readonly NormalPeerRecipe[] =>
+	NORMAL_PEER_RECIPES.filter(({ triggers }) => triggers.every((name) => selected.has(name)));
 
 async function typecheck(
 	tsc: string,
@@ -910,9 +1044,9 @@ export async function verifyPackageConsumers(options: {
 			const unpacked = join(directory, "unpacked", pkg.directory);
 			mkdirSync(unpacked, { recursive: true });
 			await readArchive(runTar, pkg.name, "extraction", ["-xzf", tarball, "-C", unpacked], root);
-			failures.push(
-				...unscopedCoreSourceFailures(pkg.name, packedFiles(join(unpacked, "package"))),
-			);
+			const sources = packedFiles(join(unpacked, "package"));
+			failures.push(...unscopedCoreSourceFailures(pkg.name, sources));
+			failures.push(...aiPackageImportFailures(pkg.name, sources));
 			const archiveFiles = (
 				await readArchive(runTar, pkg.name, "file listing", ["-tzf", tarball], root)
 			)
@@ -1201,8 +1335,7 @@ export async function verifyPackageConsumers(options: {
 					fixtureRoot,
 				);
 			});
-		for (const recipe of NORMAL_PEER_RECIPES) {
-			if (!selected.some((pkg) => pkg.name === recipe.trigger)) continue;
+		for (const recipe of applicableRecipes(names)) {
 			const unpacked = recipe.packages.filter((name) => !tarballOf.has(name));
 			if (unpacked.length > 0) {
 				failures.push(`${recipe.label}: ${unpacked.join(", ")} was not packed`);
@@ -1214,7 +1347,8 @@ export async function verifyPackageConsumers(options: {
 					.filter((pkg) => !direct.has(pkg.name))
 					.map((pkg) => [pkg.name, `file:${pkg.tarball}`]),
 			);
-			for (const { suffix, versions } of peerVersionSets(recipe.externals, matrix)) {
+			const sets = peerVersionSets(recipe.externals, matrix);
+			for (const { suffix, versions } of recipe.pinsOnly ? sets.slice(0, 1) : sets) {
 				jobs.push(async (report) => {
 					const label = `${recipe.label}${suffix}`;
 					const { consumer, output } = await install(

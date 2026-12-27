@@ -20,6 +20,7 @@
 		"nanostores": "1.5.5",
 		"postgres": "3.4.9",
 		"ai": "7.1.20",
+		"@ai-sdk/mcp": "2.0.122",
 		"@tanstack/ai": "1.16.0",
 		"@types/json-schema": "7.0.15",
 		"zod": "4.6.7"
@@ -374,15 +375,35 @@
 		"@rolebook/ai": {
 			".": {
 				"profile": "server",
-				"value": "guardTools",
-				"type": "ToolGuardOptions",
-				"peers": ["ai", "@types/json-schema", "zod"]
+				"value": "createToolSession",
+				"type": "ToolGuardOptions"
 			},
-			"./tanstack": {
+			"./adapter": {
+				"profile": "server",
+				"value": "createToolEngine",
+				"type": "Engine"
+			}
+		},
+		"@rolebook/vercel-ai-sdk": {
+			".": {
+				"profile": "server",
+				"value": "guardTools",
+				"peers": ["ai", "@types/json-schema", "zod"]
+			}
+		},
+		"@rolebook/tanstack-ai": {
+			".": {
 				"profile": "server",
 				"value": "guardTanStackTools",
 				"type": "TanStackToolGuardOptions",
 				"peers": ["@tanstack/ai", "zod"]
+			}
+		},
+		"@rolebook/mcp": {
+			".": {
+				"profile": "server",
+				"value": "guardMcpHandlers",
+				"type": "GuardMcpHandlersOptions"
 			}
 		},
 		"@rolebook/query-postgres": {

@@ -556,13 +556,17 @@ test("code owners cover the release scripts, root manifests and trust-boundary p
 		"/scripts/release/",
 		"/package.json",
 		"/bun.lock",
+		"/packages/ai/",
 		"/packages/better-auth/",
 		"/packages/cli/",
 		"/packages/client/",
+		"/packages/mcp/",
 		"/packages/migrate/",
 		"/packages/query-postgres/",
 		"/packages/scalars-p1/",
+		"/packages/tanstack-ai/",
 		"/packages/teams/",
+		"/packages/vercel-ai-sdk/",
 		"/skills/",
 	])
 		assert.ok(owned.includes(path), path);
@@ -673,6 +677,34 @@ test("the scalar boundary selects both consumers and their documentation", () =>
 		assert.equal(scope.docs, true);
 		assert.equal(scope.g15, true);
 	}
+});
+
+test("an AI package change selects its adapters, the mixed tests, the CLI and PostgreSQL", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const adapters = ["packages/mcp", "packages/tanstack-ai", "packages/vercel-ai-sdk"];
+	const shared = ["packages/ai-integration", "packages/cli", "scripts/docs"];
+	const ai = [...adapters, "packages/ai", ...shared];
+	const selected = (path) => {
+		const scope = select([path], policy, manifests);
+		assert.equal(scope.postgres, true, path);
+		assert.equal(scope.g15, true, path);
+		return scope.selected.filter((folder) => ai.includes(folder)).sort();
+	};
+	// The engine, and each package whose behaviour the guards depend on.
+	for (const folder of ["ai", "guardrails", "sharing", "sharing-postgres"])
+		assert.deepEqual(selected(`packages/${folder}/src/index.ts`), [...ai].sort(), folder);
+	// An adapter does not select another adapter.
+	for (const adapter of adapters)
+		assert.deepEqual(selected(`${adapter}/src/index.ts`), [adapter, ...shared].sort(), adapter);
+	assert.deepEqual(selected("packages/ai-integration/tests/adapters.test.ts"), [
+		"packages/ai-integration",
+	]);
+	// The private tests load built packages, so even their type check waits for those builds.
+	const tasks = JSON.parse(readFileSync(new URL("./workspace-tasks.json", import.meta.url)));
+	assert.ok(tasks.devBuild.includes("@rolebook/ai-integration"));
 });
 
 test("spec edits stay docs-only while sharing-testkit tests select sharing-testkit", () => {

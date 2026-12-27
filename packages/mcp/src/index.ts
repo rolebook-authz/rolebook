@@ -1,8 +1,13 @@
 /* oxlint-disable typescript/no-explicit-any -- a handler has any argument and request type */
-import { assertBindings, createEngine } from "./engine.js";
-import { ToolGuardError } from "./errors.js";
-import { mcpStructuredContent } from "./project.js";
-import type { RedactedOutput, ToolBinding, ToolEditResult, ToolGuardOptions } from "./types.js";
+import {
+	mcpStructuredContent,
+	ToolGuardError,
+	type RedactedOutput,
+	type ToolBinding,
+	type ToolEditResult,
+	type ToolGuardOptions,
+} from "@rolebook/ai";
+import { captureOptions, createToolEngine, validateBindings } from "@rolebook/ai/adapter";
 
 /** A tool callback of an MCP server: the parsed arguments, then the request's extra data. */
 export type McpToolHandler<Extra = any> = (args: any, extra: Extra) => unknown;
@@ -46,34 +51,43 @@ export function guardMcpHandlers<Extra = any>(
 	handlers: Readonly<Record<string, McpToolHandler<Extra>>>,
 	options: GuardMcpHandlersOptions<Extra>,
 ): Record<string, (args: unknown, extra: Extra) => Promise<any>> {
+	// Each option is read once and called on the options, like a method.
+	const { callId, bindings } = options;
+	const captured = captureOptions(options);
+	const checked = validateBindings(Object.keys(handlers), bindings, captured, {
+		editsAreTools: true,
+	});
 	// Without a prototype, a tool may have any name, such as "__proto__".
-	const bindings: Record<string, ToolBinding> = Object.assign(
-		Object.create(null),
-		options.bindings,
-	);
-	const edits = Object.keys(bindings).filter((name) => bindings[name]?.edit !== undefined);
-	assertBindings([...new Set([...Object.keys(handlers), ...edits])], bindings, options);
-	const engine = createEngine(options, bindings);
+	const normalized: Record<string, ToolBinding> = Object.create(null);
+	const executes: Record<string, McpToolHandler<Extra> | undefined> = Object.create(null);
+	for (const [toolName, binding] of Object.entries(checked)) {
+		const handler = Object.hasOwn(handlers, toolName) ? handlers[toolName] : undefined;
+		if (binding.edit && handler)
+			throw new TypeError(`Tool "${toolName}" has an edit binding, so it must not have a handler`);
+		if (binding.edit && !callId)
+			throw new TypeError(`Tool "${toolName}" edits a record, so it needs callId`);
+		if (binding.confirm)
+			throw new TypeError(`Tool "${toolName}" cannot use confirm: MCP has no approval prompt`);
+		executes[toolName] = handler;
+		normalized[toolName] =
+			binding.output && binding.output !== "unrestricted"
+				? // An explicit `from` stays, also when it is undefined.
+					{ ...binding, output: { from: mcpStructuredContent, ...binding.output } }
+				: binding;
+	}
+	const engine = createToolEngine(Object.keys(normalized), normalized, captured);
 	const guarded: Record<string, (args: unknown, extra: Extra) => Promise<any>> =
 		Object.create(null);
-	for (const [toolName, source] of Object.entries(bindings)) {
-		const handler = Object.hasOwn(handlers, toolName) ? handlers[toolName] : undefined;
-		if (source.edit && handler)
-			throw new TypeError(`Tool "${toolName}" has an edit binding, so it must not have a handler`);
-		if (source.edit && !options.callId)
-			throw new TypeError(`Tool "${toolName}" edits a record, so it needs callId`);
-		if (source.confirm)
-			throw new TypeError(`Tool "${toolName}" cannot use confirm: MCP has no approval prompt`);
-		if (source.output && source.output !== "unrestricted")
-			bindings[toolName] = { ...source, output: { from: mcpStructuredContent, ...source.output } };
+	for (const [toolName, binding] of Object.entries(engine.bindings)) {
+		const handler = executes[toolName];
 		guarded[toolName] = async (args, extra) => {
 			try {
 				let toolCallId: string | undefined;
 				try {
-					toolCallId = options.callId?.(toolName, args, extra);
+					toolCallId = callId?.call(options, toolName, args, extra);
 				} catch (error) {
 					// Observed but not awaited, so a rejected reporter cannot end the process.
-					void Promise.resolve(options.onInternalError?.(error)).catch(() => {});
+					void Promise.resolve(captured.onInternalError?.(error)).catch(() => {});
 					throw new ToolGuardError("INVALID_CONTEXT");
 				}
 				const call = { toolName, ...(toolCallId === undefined ? {} : { toolCallId }) };
@@ -83,8 +97,8 @@ export function guardMcpHandlers<Extra = any>(
 				if (approval.type === "denied")
 					return failure(approval.reason ?? new ToolGuardError("REFUSED").message);
 				const output = await engine.execute(call, args, target);
-				if (source.edit) return success({ status: (output as ToolEditResult).status });
-				if (source.output === "unrestricted") return output;
+				if (binding.edit) return success({ status: (output as ToolEditResult).status });
+				if (binding.output === "unrestricted") return output;
 				const redacted = output as RedactedOutput;
 				return success(
 					redacted === null || Array.isArray(redacted)

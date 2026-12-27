@@ -60,7 +60,14 @@ const plan = {
 	patchSha256: sha,
 	releases: [{ name, directory: ".", type: "minor", oldVersion: "1.0.0", newVersion: "1.1.0" }],
 };
-const artifact = { name, version: "1.1.0", integrity: "sha512-AQ==", sha256: "", tarballPath: "" };
+const artifact = {
+	name,
+	version: "1.1.0",
+	integrity: "sha512-AQ==",
+	sha256: "",
+	tarballPath: "",
+	requires: {},
+};
 
 test("refuse unexpected or incomplete run identity, including dry runs", () => {
 	checkRun(run, sha, "10");
@@ -236,6 +243,59 @@ test("a CLI release also moves the MCP listing and the install commands to the n
 		expect(readFileSync(join(dir, installPath), "utf8")).toBe(
 			"npm install @rolebook/cli@2 @rolebook/cli-extra@1 @rolebook/core@1\n`@rolebook/cli@1.2`\n| `@rolebook/cli` | 2.0.0 | `rolebook` |\n",
 		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+test("the first AI release fills in each unpublished row of the installation guide", () => {
+	const dir = mkdtempSync(join(tmpdir(), "record-ai-"));
+	const names = ["ai", "mcp", "tanstack-ai", "vercel-ai-sdk"].map((short) => `@rolebook/${short}`);
+	try {
+		mkdirSync(join(dir, "docs/site"), { recursive: true });
+		mkdirSync(join(dir, ".github/ci"), { recursive: true });
+		// The real files, put back to the state before the first release.
+		const inventory = JSON.parse(readFileSync(inventoryPath, "utf8"));
+		const rows = inventory.packages.filter((row: { name: string }) => names.includes(row.name));
+		let before = readFileSync(installPath, "utf8");
+		for (const row of rows) {
+			row.latestPublished = null;
+			before = before.replace(
+				new RegExp(`^(\\| \`${row.name}\` \\| )[^|]+ \\|`, "m"),
+				"$1unpublished |",
+			);
+			mkdirSync(join(dir, row.directory), { recursive: true });
+			writeFileSync(
+				join(dir, row.directory, "package.json"),
+				JSON.stringify({ name: row.name, version: "1.0.0" }),
+			);
+		}
+		writeFileSync(join(dir, inventoryPath), JSON.stringify(inventory));
+		const releases = rows.map((row: { name: string; directory: string }) => ({
+			name: row.name,
+			directory: row.directory,
+			type: "none",
+			oldVersion: "1.0.0",
+			newVersion: "1.0.0",
+			initial: true,
+		}));
+		expect(releases).toHaveLength(names.length);
+		const record = () => recordRelease(dir, { ...plan, releases }, "2026-02-01");
+
+		const [engine] = names;
+		const row = before.split("\n").find((line) => line.startsWith(`| \`${engine}\` |`));
+		writeFileSync(join(dir, installPath), before.replace(`${row}`, `${row}\n${row}`));
+		expect(record).toThrow(/Expected one reviewed installation row for @rolebook\/ai /);
+
+		writeFileSync(join(dir, installPath), before);
+		record();
+		const expected = names.reduce(
+			(text, name) => text.replace(`| \`${name}\` | unpublished |`, `| \`${name}\` | 1.0.0 |`),
+			before,
+		);
+		expect(readFileSync(join(dir, installPath), "utf8")).toBe(expected);
+		expect(
+			expected.match(/^\| `@rolebook\/(ai|mcp|tanstack-ai|vercel-ai-sdk)` \| 1\.0\.0 \|/gm),
+		).toHaveLength(4);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
