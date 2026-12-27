@@ -25,7 +25,7 @@ The demo starts a loopback server and signs both users in. It creates its own te
 | After Alice grants the viewer role | 200 with the document title |
 | After Alice revokes the role | 404 |
 
-The route hides the existence of inaccessible documents. After revocation the demo also checks that the authorization result is denied. A successful run ends with `demo passed`.
+The route hides the existence of inaccessible documents. After revocation the demo also checks that the authorization result is denied. The demo then starts an [agent run](/docs/sharing/agent-runs) for Alice: an agent renames a page in one folder through its tool, Alice stops the run, and the agent's next edit is refused. A successful run ends with `demo passed`.
 
 ## Give a coding assistant a task
 

@@ -8,20 +8,24 @@
  * | `GET /api/documents/:id` | Read a document the caller may `read` |
  * | `POST /api/sharing/v1/<operation>` | The Rolebook Sharing HTTP API for the selected organization |
  *
+ * The routes of agent runs are in `agent-runs/routes.ts`.
+ *
  * Every request must address the configured origin (`Host` included), and a browser request from
  * any other origin is refused before a session is read.
  */
 import type { Database } from "bun:sqlite";
 import { createSharingHonoHandler } from "@rolebook/server/hono";
 import type { TenantContext } from "@rolebook/sharing";
-import { type Context, Hono } from "hono";
+import { type Context, Hono, type Next } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
+import { createAgentRoutes } from "./agent-runs/routes.js";
+import type { AgentStack } from "./agent-runs/stack.js";
 import { AUTH_BASE_PATH, type Auth } from "./auth.js";
 import { readDocument } from "./database.js";
 import type { Directory } from "./directory.js";
 import { createDocument, DocumentNotCreatedError, parseDocumentInput } from "./documents.js";
-import { apiSharing, type KitResources, type SharingKit } from "./sharing.js";
+import { type KitResources, type SharingKit, withoutInvitations } from "./sharing.js";
 
 export const SHARING_BASE_PATH = "/api/sharing";
 const MAX_JSON_BYTES = 16 * 1024;
@@ -46,9 +50,10 @@ export function createApp(options: {
 	readonly kit: SharingKit;
 	readonly database: Database;
 	readonly directory: Directory;
+	readonly agentStack: () => Promise<AgentStack>;
 	readonly origin: string;
 }) {
-	const { auth, kit, database, directory, origin } = options;
+	const { auth, kit, database, directory, agentStack, origin } = options;
 	const app = new Hono<AppEnv>();
 
 	app.use("*", async (c, next) => {
@@ -67,14 +72,14 @@ export function createApp(options: {
 	// Documents: the session's user in the organization named by `x-organization-id`.
 	app.use("/api/documents", admit);
 	app.use("/api/documents/*", admit);
-	async function admit(c: Context<AppEnv>, next: () => Promise<void>) {
+	async function admit(c: Context<AppEnv>, next: Next) {
 		const admission = await directory.admit(c.req.raw.headers);
 		if (admission.status === "unauthenticated")
 			return failure(c, 401, "UNAUTHENTICATED", "Sign in first");
 		if (admission.status === "not_a_member")
 			return failure(c, 403, "NOT_A_MEMBER", "Not a member of the selected organization");
 		c.set("tenant", admission.context);
-		await next();
+		return next();
 	}
 
 	const limit = bodyLimit({
@@ -137,7 +142,7 @@ export function createApp(options: {
 		`${SHARING_BASE_PATH}/*`,
 		createSharingHonoHandler<KitResources, AppEnv>({
 			basePath: SHARING_BASE_PATH,
-			sharing: apiSharing(kit),
+			sharing: withoutInvitations<KitResources>(kit.sharing),
 			allowedOrigins: [origin],
 			async getContext(c) {
 				const admission = await directory.admit(c.req.raw.headers);
@@ -148,6 +153,8 @@ export function createApp(options: {
 			},
 		}),
 	);
+
+	app.route("/", createAgentRoutes({ stack: agentStack, admit, limit }));
 
 	app.notFound((c) => failure(c, 404, "NOT_FOUND", "Not found"));
 	app.onError((error, c) => {

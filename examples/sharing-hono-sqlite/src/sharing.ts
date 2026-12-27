@@ -10,7 +10,7 @@
 import type { Database } from "bun:sqlite";
 import { createSqliteBetterAuthSharing } from "@rolebook/better-auth/sqlite";
 import { createHmacInvitationTokens } from "@rolebook/sharing";
-import type { ResourceSharing } from "@rolebook/sharing";
+import type { ResourceSharing, SharingResourceConfigurations } from "@rolebook/sharing";
 import type { ExampleKeys } from "./config.js";
 import { documentDescriptor, policy, resources } from "./document.js";
 
@@ -29,12 +29,13 @@ export type SharingKit = Awaited<ReturnType<typeof createSharingKit>>;
 export type KitResources = SharingKit["sharing"] extends ResourceSharing<infer R> ? R : never;
 
 /**
- * The Sharing the HTTP API serves: every operation of the kit's Sharing, except `issueInvitation`,
+ * The Sharing an HTTP API serves: every operation of the given Sharing, except `issueInvitation`,
  * which would answer the invitation token to the caller. Invitations belong on a server route that
  * hands the token to the application's delivery; this example has none.
  */
-export function apiSharing(kit: SharingKit): ResourceSharing<KitResources> {
-	const sharing: ResourceSharing<KitResources> = kit.sharing;
+export function withoutInvitations<R extends SharingResourceConfigurations>(
+	sharing: ResourceSharing<R>,
+): ResourceSharing<R> {
 	return {
 		forTenant(context) {
 			const tenant = sharing.forTenant(context);

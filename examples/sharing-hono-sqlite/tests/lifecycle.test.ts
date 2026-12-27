@@ -5,20 +5,25 @@
  */
 import { Database } from "bun:sqlite";
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as betterAuthModule from "@rolebook/better-auth";
+import * as storageModule from "@rolebook/sharing-sqlite";
+import * as queryModule from "@rolebook/sharing-sqlite/bun-query";
+import * as stackModule from "../src/agent-runs/stack.js";
 import * as appModule from "../src/app.js";
 import * as authModule from "../src/auth.js";
 import { deriveKeys, loopbackOrigin } from "../src/config.js";
 import { CONNECTION_POLICY, openAuthDatabase } from "../src/database.js";
 import * as directoryModule from "../src/directory.js";
-import { openExample } from "../src/example.js";
+import { type Example, openExample } from "../src/example.js";
+import { migrate } from "../src/migrate.js";
 import { serveExample } from "../src/server.js";
 import * as sharingModule from "../src/sharing.js";
 
-const keys = deriveKeys("lifecycle-test-secret-0123456789-abcdefghij");
+const keys = deriveKeys(randomBytes(48).toString("base64"));
 const directory = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-hono-lifecycle-")));
 
 const DATABASE_CLOSE = "database.close(false)";
@@ -241,6 +246,74 @@ describe("example.close()", () => {
 		expectCombined(await rejection(example.close()), [kitFailure, databaseFailure]);
 	});
 
+	test("a used agent stack closes first, and its failure never skips the others", async () => {
+		const failure = new Error("agent stack close failed");
+		replace(stackModule, "createAgentStack", async () => ({
+			close() {
+				events.push("agents.close");
+				return Promise.reject(failure);
+			},
+		}));
+		recordDatabaseClose();
+		const example = await open();
+		await example.agentStack();
+		expect(await rejection(example.close())).toBe(failure);
+		expect(events).toEqual(["agents.close", "kit.close", DATABASE_CLOSE]);
+	});
+
+	/** An agent stack whose start the test settles, and the example that is waiting for it. */
+	async function startingAgents() {
+		const gate = Promise.withResolvers<undefined>();
+		const create = async () => {
+			events.push("agents.create");
+			await gate.promise;
+			return {
+				async close() {
+					events.push("agents.close");
+				},
+			};
+		};
+		replace(stackModule, "createAgentStack", create);
+		recordDatabaseClose();
+		return { gate, example: await open() };
+	}
+
+	test("no agent stack starts once the example is closing or closed", async () => {
+		const { example } = await startingAgents();
+		const gate = Promise.withResolvers<undefined>();
+		closeKit = () => gate.promise;
+		const closed = example.close();
+		expect(await rejection(example.agentStack())).toEqual(new Error("The example is closed"));
+		gate.resolve(undefined);
+		await closed;
+		expect(await rejection(example.agentStack())).toEqual(new Error("The example is closed"));
+		expect(events).toEqual(["kit.close", DATABASE_CLOSE]);
+	});
+
+	test("an agent stack that is still starting is closed once it has started", async () => {
+		const { gate, example } = await startingAgents();
+		const starting = example.agentStack();
+		const closed = example.close();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(events).toEqual(["agents.create"]);
+		expect(await rejection(example.agentStack())).toEqual(new Error("The example is closed"));
+		gate.resolve(undefined);
+		await starting;
+		await closed;
+		expect(events).toEqual(["agents.create", "agents.close", "kit.close", DATABASE_CLOSE]);
+	});
+
+	test("an agent stack that fails to start fails its caller, not the close", async () => {
+		const { gate, example } = await startingAgents();
+		const failure = new Error("agent stack failed");
+		const starting = rejection(example.agentStack());
+		const closed = example.close();
+		gate.reject(failure);
+		expect(await starting).toBe(failure);
+		await closed;
+		expect(events).toEqual(["agents.create", "kit.close", DATABASE_CLOSE]);
+	});
+
 	for (const failure of [undefined, new Error("kit close failed")])
 		test(`concurrent callers wait for the same ${failure ? "failure" : "completion"}`, async () => {
 			const gate = Promise.withResolvers<undefined>();
@@ -265,6 +338,48 @@ describe("example.close()", () => {
 			expect(await results).toEqual([expected, expected] as PromiseSettledResult<void>[]);
 			expect(events).toEqual(["kit.close", DATABASE_CLOSE]);
 		});
+});
+
+describe("Rolebook's own connections", () => {
+	for (const closeFailure of [undefined, new Error("executor close failed")]) {
+		const closes = closeFailure ? "a failing close is reported after it" : "they are closed";
+		const failure = new Error("setup failed");
+		const failsWith = async (work: () => Promise<unknown>) => {
+			replace(queryModule, "createBunSqliteQueryExecutor", () => ({
+				async close() {
+					events.push("executor.close");
+					if (closeFailure) throw closeFailure;
+				},
+			}));
+			const error = await rejection(work());
+			if (closeFailure) expectCombined(error, [failure, closeFailure]);
+			else expect(error).toBe(failure);
+			expect(events).toEqual(["executor.close"]);
+		};
+
+		test(`when the agent stack fails to start, ${closes}`, async () => {
+			replace(storageModule, "createSqliteLocalIdentityProjection", throws(failure));
+			await failsWith(() =>
+				stackModule.createAgentStack({
+					databaseFile: databaseFile(),
+					origin: loopbackOrigin(8787),
+					keys,
+					getContext: async () => undefined,
+				}),
+			);
+		});
+
+		test(`when a migration fails, ${closes}`, async () => {
+			replace(betterAuthModule, "getRolebookMigrations", () => ({ async apply() {} }));
+			replace(storageModule, "applyResourceSharingMigrations", throws(failure));
+			const example = {
+				auth: { $context: Promise.resolve({ async runMigrations() {} }) },
+				database: { exec() {} },
+				databaseFile: databaseFile(),
+			};
+			await failsWith(() => migrate(example as unknown as Example));
+		});
+	}
 });
 
 describe("serveExample().stop()", () => {
