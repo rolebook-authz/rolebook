@@ -60,6 +60,13 @@ The automatic `GITHUB_TOKEN` provides publication access; no repository secrets 
 Organization rules must permit that token to create release tags and releases. No package is
 uploaded to PyPI or crates.io, and the workflow does not change repository visibility.
 
+## Rehearse the check before a release
+
+Run the **Docker verification** workflow on `main` with the mode `sdk-rehearsal`. It builds the five
+assets from that commit and runs the containers of the check below on them. It does not check a
+published release. See
+[Run a Docker check on GitHub](../docs/MAINTAINING.md#run-a-docker-check-on-github).
+
 ## Check the published release
 
 After the release is visible, run this from an unmodified checkout on a disposable Linux machine with
