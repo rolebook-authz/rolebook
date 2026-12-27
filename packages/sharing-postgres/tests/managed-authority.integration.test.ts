@@ -803,10 +803,12 @@ visibility text NOT NULL, flag boolean, rank bigint, rolebook_sharing_revision b
 		await executor.query(
 			"UPDATE identity_projection SET revision=revision+1, assignments='[]' WHERE id='actor'",
 		);
-		for (let i = 0; i < input.updates.length; i++)
+		const first = present(input.updates[0]).resource.id;
+		for (const { resource } of input.updates)
 			await executor.query(
-				`INSERT INTO ${tables.member}(tenant_id,resource_id,subject_type,subject_id,role,created_at,created_by_type,created_by_id,expires_at) VALUES ('tenant',$1,'user','actor','editor',now(),'user','owner',$2)`,
-				[present(input.updates[i]).resource.id, i === 0 ? new Date(Date.now() + 150) : null],
+				`INSERT INTO ${tables.member}(tenant_id,resource_id,subject_type,subject_id,role,created_at,created_by_type,created_by_id,expires_at)
+VALUES ('tenant',$1,'user','actor','editor',now(),'user','owner',CASE WHEN $1 = $2 THEN clock_timestamp() + interval '2 seconds' END)`,
+				[resource.id, first],
 			);
 		let resolves = 0;
 		const delayed = createPostgresProtectedWriteAdapter({
@@ -815,7 +817,16 @@ visibility text NOT NULL, flag boolean, rank bigint, rolebook_sharing_revision b
 			identity: {
 				async resolvePrincipalInTransaction(value) {
 					resolves++;
-					if (resolves === 2) await new Promise((resolve) => setTimeout(resolve, 250));
+					if (resolves === 2) {
+						// Require a live grant on entry and cross its actual database expiry here.
+						const waited = await value.executor.query(
+							`SELECT pg_sleep_until(expires_at + interval '1 millisecond') FROM ${tables.member}
+WHERE tenant_id='tenant' AND resource_id=$1 AND subject_type='user' AND subject_id='actor'
+AND expires_at > clock_timestamp()`,
+							[first],
+						);
+						expect(waited.rows).toHaveLength(1);
+					}
 					return projection.identity.resolvePrincipalInTransaction(value);
 				},
 			},
@@ -872,6 +883,8 @@ visibility text NOT NULL, flag boolean, rank bigint, rolebook_sharing_revision b
 
 	test("managed batch has one lifetime budget rather than one budget per item", async () => {
 		const input = await batchFixture();
+		// Each delay fits on its own. Leave room for the first item's SQL before the second starts.
+		const maxLifetimeMs = 3_000;
 		let resolves = 0;
 		const bounded = createPostgresProtectedWriteAdapter({
 			adapter,
@@ -879,7 +892,7 @@ visibility text NOT NULL, flag boolean, rank bigint, rolebook_sharing_revision b
 			identity: {
 				async resolvePrincipalInTransaction(value) {
 					resolves++;
-					await new Promise((resolve) => setTimeout(resolve, 600));
+					await new Promise((resolve) => setTimeout(resolve, maxLifetimeMs * 0.6));
 					return projection.identity.resolvePrincipalInTransaction(value);
 				},
 			},
@@ -887,7 +900,7 @@ visibility text NOT NULL, flag boolean, rank bigint, rolebook_sharing_revision b
 			authorityEpoch: "managed-epoch",
 			journalPrefix: "managed",
 			managed: managed,
-			maxLifetimeMs: 1000,
+			maxLifetimeMs,
 		});
 		await expect(bounded.forScope(batchScope).withManagedUpdates(input)).rejects.toMatchObject({
 			code: "PROTECTED_WRITE_TIMEOUT",
