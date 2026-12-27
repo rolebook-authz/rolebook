@@ -571,53 +571,57 @@ interface Decision {
 	readonly role: string | undefined;
 }
 
+type Checker = (request: Plain, resource: TrustedResource, id: string) => Decision;
+
 /**
- * One Core check through the public API. Any internal fault Core reports, any throw, and any
- * answer that is not a well-formed decision ends the run: a suite cannot expect its way past one.
+ * Core checks through the public API, for one case. The first check creates and binds the
+ * authorizer, and the case's later checks reuse it; a checker is never shared between cases. Any
+ * internal fault Core reports, any throw, and any answer that is not a well-formed decision ends
+ * the run: a suite cannot expect its way past one.
  */
-function decide(
-	core: Core,
-	policy: RolebookPolicy,
-	binding: BindInput,
-	request: Plain,
-	resource: TrustedResource,
-	id: string,
-): Decision {
+function checkerFor(core: Core, policy: RolebookPolicy, binding: BindInput): Checker {
+	// Never reset: a fault reported while creating, binding or checking fails that check.
 	let fault = false;
-	let raw: unknown;
-	try {
-		const authorizer = core.createAuthorizer(policy, {
-			onInternalError: () => {
-				fault = true;
-			},
-		});
-		const full: Plain = {};
-		for (const [key, value] of [...Object.entries(request), ["resource", resource] as const]) {
-			Object.defineProperty(full, key, {
-				value,
-				writable: true,
-				enumerable: true,
-				configurable: true,
-			});
+	let bound: { check(request: CheckRequest): unknown } | undefined;
+	return (request, resource, id) => {
+		let raw: unknown;
+		try {
+			if (bound === undefined) {
+				const authorizer = core.createAuthorizer(policy, {
+					onInternalError: () => {
+						fault = true;
+					},
+				});
+				if (!fault) bound = authorizer.bind(binding);
+			}
+			const full: Plain = {};
+			for (const [key, value] of [...Object.entries(request), ["resource", resource] as const]) {
+				Object.defineProperty(full, key, {
+					value,
+					writable: true,
+					enumerable: true,
+					configurable: true,
+				});
+			}
+			if (!fault) raw = bound?.check(full as unknown as CheckRequest);
+		} catch {
+			fault = true;
 		}
-		raw = authorizer.bind(binding).check(full as unknown as CheckRequest);
-	} catch {
-		fault = true;
-	}
-	const decision = raw as
-		| { allowed?: unknown; code?: unknown; matched?: { role?: unknown } }
-		| undefined;
-	if (fault || decision === undefined || !isDecisionPair(decision.allowed, decision.code)) {
-		throw new CliError(
-			"CORE_INTERNAL",
-			`${id}: Core reported an internal error; no result is trusted`,
-		);
-	}
-	const role = decision.matched?.role;
-	return {
-		allowed: decision.allowed as boolean,
-		code: decision.code,
-		role: typeof role === "string" ? role : undefined,
+		const decision = raw as
+			| { allowed?: unknown; code?: unknown; matched?: { role?: unknown } }
+			| undefined;
+		if (fault || decision === undefined || !isDecisionPair(decision.allowed, decision.code)) {
+			throw new CliError(
+				"CORE_INTERNAL",
+				`${id}: Core reported an internal error; no result is trusted`,
+			);
+		}
+		const role = decision.matched?.role;
+		return {
+			allowed: decision.allowed as boolean,
+			code: decision.code,
+			role: typeof role === "string" ? role : undefined,
+		};
 	};
 }
 
@@ -630,14 +634,8 @@ function structural(code: DecisionCode, id: string): CliError {
 
 function runDecision(core: Core, suite: PreparedSuite, testCase: DecisionCase): CaseResult {
 	const policy = suite.policies.get(testCase.policyId) as RolebookPolicy;
-	const actual = decide(
-		core,
-		policy,
-		testCase.binding,
-		testCase.request,
-		testCase.resource,
-		testCase.id,
-	);
+	const check = checkerFor(core, policy, testCase.binding);
+	const actual = check(testCase.request, testCase.resource, testCase.id);
 	const expect = testCase.expect;
 	if (
 		testCase.structuralIsError &&
@@ -669,10 +667,11 @@ function runList(core: Core, suite: PreparedSuite, testCase: ListCase): CaseResu
 		permission: testCase.permission,
 		...(Object.hasOwn(testCase, "field") ? { field: testCase.field } : {}),
 	};
+	const check = checkerFor(core, policy, testCase.binding);
 	const allowedIds: string[] = [];
 	for (const candidate of testCase.candidates) {
 		const id = `${testCase.id}/${candidate.id}`;
-		const decision = decide(core, policy, testCase.binding, request, candidate.resource, id);
+		const decision = check(request, candidate.resource, id);
 		if (STRUCTURAL_CODES.has(decision.code)) throw structural(decision.code, id);
 		if (decision.allowed) allowedIds.push(candidate.id);
 	}
