@@ -1,6 +1,6 @@
 /**
  * Runtime configuration. Everything secret comes from one environment variable; nothing has a
- * default secret, and a missing or short value stops the process before anything opens.
+ * default secret, and a missing value or a passphrase stops the process before anything opens.
  */
 import { hkdfSync } from "node:crypto";
 
@@ -8,13 +8,12 @@ import { hkdfSync } from "node:crypto";
 export const LOOPBACK_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 8787;
 export const SECRET_ENV = "ROLEBOOK_EXAMPLE_SECRET";
-export const MIN_SECRET_LENGTH = 32;
 
 export class ConfigurationError extends Error {
 	override readonly name = "ConfigurationError";
 }
 
-/** The three keys the example needs, each derived from the one local secret under its own label. */
+/** The keys the example needs, each derived from the one local secret under its own label. */
 export interface ExampleKeys {
 	/** Better Auth's signing and encryption secret. */
 	readonly authSecret: string;
@@ -22,6 +21,8 @@ export interface ExampleKeys {
 	readonly invitationKey: Uint8Array;
 	/** Seals Rolebook listing and audit cursors. */
 	readonly listingCursorKey: Uint8Array;
+	/** Seals the attempt handles of agent edits. */
+	readonly attemptKey: Uint8Array;
 	/** The password of the seeded local users, so no password is written into the repository. */
 	readonly seedPassword: string;
 }
@@ -32,7 +33,14 @@ function derive(secret: string, label: string): Uint8Array {
 	);
 }
 
-/** Fails closed: a missing, short or whitespace-padded secret is refused. */
+/** The output of `openssl rand -base64 48`: 48 bytes as 64 characters, in either base64 alphabet. Format alone cannot prove randomness. */
+const GENERATED_SECRET = /^(?:[A-Za-z0-9+/]{64}|[A-Za-z0-9_-]{64})$/;
+const MIN_DISTINCT_BYTES = 8;
+
+/**
+ * Fails closed: a missing or whitespace-padded secret, or one that is not in the generated form, is
+ * refused. Format alone cannot prove randomness, so generate the secret.
+ */
 export function deriveKeys(secret: string | undefined): ExampleKeys {
 	if (secret === undefined || secret.length === 0)
 		throw new ConfigurationError(
@@ -40,12 +48,18 @@ export function deriveKeys(secret: string | undefined): ExampleKeys {
 		);
 	if (secret.trim() !== secret)
 		throw new ConfigurationError(`${SECRET_ENV} must not start or end with whitespace`);
-	if (secret.length < MIN_SECRET_LENGTH)
-		throw new ConfigurationError(`${SECRET_ENV} must be at least ${MIN_SECRET_LENGTH} characters`);
+	const bytes = GENERATED_SECRET.test(secret)
+		? Buffer.from(secret, /[-_]/.test(secret) ? "base64url" : "base64")
+		: undefined;
+	if (bytes === undefined || bytes.length !== 48 || new Set(bytes).size < MIN_DISTINCT_BYTES)
+		throw new ConfigurationError(
+			`${SECRET_ENV} must be a generated secret, not a passphrase. Generate one with: openssl rand -base64 48`,
+		);
 	return Object.freeze({
 		authSecret: Buffer.from(derive(secret, "better-auth-secret")).toString("base64url"),
 		invitationKey: derive(secret, "rolebook-invitation-key"),
 		listingCursorKey: derive(secret, "rolebook-listing-cursor-key"),
+		attemptKey: derive(secret, "rolebook-attempt-key"),
 		seedPassword: Buffer.from(derive(secret, "seed-user-password")).toString("base64url"),
 	});
 }
