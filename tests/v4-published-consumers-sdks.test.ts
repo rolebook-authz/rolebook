@@ -1240,6 +1240,77 @@ print(json.dumps(results))`,
 		}
 	}, 20_000);
 
+	test("drains accepted and queued connections before reporting the client requests", async () => {
+		const results = await python(
+			String.raw`
+from http.client import HTTPConnection
+from threading import Event
+contract = json.loads(sys.argv[2])
+def exercise(mode):
+    entered, release = Event(), Event()
+    parse = stage.Handler.parse_request
+    def delayed(handler):
+        if handler.raw_requestline.startswith(b"TRACE"):
+            entered.set()
+            if mode == "error":
+                raise OSError("private handler error")
+            assert release.wait(5)
+        return parse(handler)
+    close = stage.Stub.server_close
+    def closing(stub):
+        close(stub)
+        if mode == "accepted":
+            release.set()
+    def client(commands, url):
+        address = ("127.0.0.1", int(url.split(":")[-1]))
+        connection = HTTPConnection(*address, timeout=5)
+        for case in contract["cases"]:
+            req = case["request"]
+            connection.request("POST", req["path"], json.dumps(req["body"]), contract["headers"])
+            connection.getresponse().read()
+        connection.close()
+        if mode in ("queued", "unused"):
+            # Freeze the accept loop while the listening socket can still receive a connection.
+            stub.shutdown()
+            release.set()
+        extra.connect(address)
+        if mode != "unused":
+            extra.sendall(b"TRACE /extra HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        extra.shutdown(socket.SHUT_WR)
+        if mode in ("accepted", "stalled", "error"):
+            assert entered.wait(5)
+        return {}
+    stub = stage.Stub(contract["responses"])
+    if mode == "stalled":
+        stub.drain_seconds = 0.1
+    with socket.socket() as extra, patch.object(stage, "Stub", return_value=stub), \
+            patch.object(stage, "run_commands", client), patch.object(stage.Handler, "parse_request", delayed), \
+            patch.object(stub, "server_close", lambda: closing(stub)):
+        extra.settimeout(5)
+        try:
+            return stage.main(sys.argv[1])
+        finally:
+            release.set()
+            if entered.is_set() and mode != "error":
+                with extra.makefile("rb") as response:
+                    response.read()
+print(json.dumps([exercise(mode) for mode in ("accepted", "queued", "unused", "stalled", "error")]))`,
+			[request([]), JSON.stringify(contract)],
+		);
+		const [accepted, queued, unused, stalled, failed] = results;
+		const commands = { client: succeeded(goodOutput()) };
+		checkContract(contract, { commands, requests: unused.value.requests });
+		for (const { value } of [accepted, queued]) {
+			expect(value.requests).toHaveLength(4);
+			expect(value.requests[3]).toEqual({ error: 501 });
+			expect(() => checkContract(contract, { commands, requests: value.requests })).toThrow(
+				"SDK_CONTRACT_FAILED",
+			);
+		}
+		expect(stalled).toEqual({ ok: false, reason: "STAGE_TIMEOUT" });
+		expect(failed).toEqual({ ok: false, reason: "STAGE_CRASHED" });
+	}, 20_000);
+
 	test("a short body cannot match even when the bytes received form valid JSON", async () => {
 		const requests = await python(String.raw`
 with stage.Stub([]) as stub:

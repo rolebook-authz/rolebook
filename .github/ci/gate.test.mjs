@@ -87,6 +87,8 @@ const FIXTURES = {
 			"experiment-184",
 			"authoring-operators",
 			"sdk-python",
+			"sdk-go",
+			"sdk-rust",
 		],
 		docs: { lint: "skipped", verify: "skipped" },
 	},

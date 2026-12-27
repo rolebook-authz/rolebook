@@ -164,12 +164,16 @@ class Stub(ThreadingHTTPServer):
     """Answers each request on loopback with the next recorded response and keeps what was sent."""
 
     daemon_threads = True
+    drain_seconds = 3
 
     def __init__(self, responses):
         super().__init__(("127.0.0.1", 0), Handler)
         self.responses = responses
         self.requests = []
         self.lock = threading.Lock()
+        self.pending = set()
+        self.drained = threading.Condition()
+        self.failed = threading.Event()
 
     def server_bind(self):
         # HTTPServer would look up the name of the address, which needs a resolver.
@@ -184,9 +188,49 @@ class Stub(ThreadingHTTPServer):
         threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
         return self
 
+    def process_request(self, request, client_address):
+        # Register synchronously, before the worker can start or be delayed.
+        with self.drained:
+            self.pending.add(request)
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request):
+        try:
+            super().shutdown_request(request)
+        finally:
+            with self.drained:
+                self.pending.discard(request)
+                if not self.pending:
+                    self.drained.notify_all()
+
+    def handle_error(self, request, client_address):
+        # Never accept incomplete evidence or print arbitrary client details.
+        self.failed.set()
+
     def __exit__(self, *_):
         self.shutdown()
-        self.server_close()
+        deadline = time.monotonic() + self.drain_seconds
+        try:
+            # The client has exited, but the accept loop may have stopped with connections queued.
+            self.socket.setblocking(False)
+            while True:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                try:
+                    request, address = self.get_request()
+                except BlockingIOError:
+                    break
+                try:
+                    self.process_request(request, address)
+                except Exception:
+                    self.shutdown_request(request)
+                    raise
+        finally:
+            self.server_close()
+        # server_close does not join daemon handlers. Bound the wait across all of them.
+        with self.drained:
+            if not self.drained.wait_for(lambda: not self.pending, deadline - time.monotonic()):
+                raise TimeoutError
 
 
 def request_body(raw):
@@ -270,8 +314,13 @@ def main(path="/inputs/request.json"):
         found = inspect_surroundings(["/", *isolation["readOnly"]])
         if isolation_faults(found, isolation["mounts"]):
             return {"ok": False, "reason": "ISOLATION_UNPROVEN"}
-    with Stub(request.get("responses", [])) as stub:
-        commands = run_commands(request["commands"], stub.url)
+    try:
+        with Stub(request.get("responses", [])) as stub:
+            commands = run_commands(request["commands"], stub.url)
+    except TimeoutError:
+        return {"ok": False, "reason": "STAGE_TIMEOUT"}
+    if stub.failed.is_set():
+        return {"ok": False, "reason": "STAGE_CRASHED"}
     with stub.lock:
         requests = list(stub.requests)
     return {"ok": True, "value": {"commands": commands, "requests": requests}}

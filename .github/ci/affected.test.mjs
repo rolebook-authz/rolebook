@@ -1182,16 +1182,18 @@ test("release tooling, its tests, docs and changesets run only the core and docs
 	assert.equal(scope.docs, true);
 });
 
-test("the SDK stage program keeps core coverage and selects Python lint", () => {
+test("the shared stage program keeps core coverage and runs all SDK consumers", () => {
 	const stage = "scripts/release/published/container/stage.py";
+	assert.ok(existsSync(new URL(`../../${stage}`, import.meta.url)), stage);
 	const { scope, jobs, steps } = planned([stage]);
 	assert.equal(scope.core, true);
 	assert.equal(scope.experiment_184, true);
 	assert.equal(jobs["verify-core"], true);
 	assert.ok(steps.has("Run core tests and enforce coverage thresholds"));
 	assert.equal(jobs["sdk-python"], true);
-	assert.deepEqual(scope.selected, ["sdks/python"]);
-	assert.equal(planned([stage, "sdks/go/client.go"]).jobs["sdk-go"], true);
+	assert.equal(jobs["sdk-go"], true);
+	assert.equal(jobs["sdk-rust"], true);
+	assert.deepEqual(scope.selected, ["sdks/go", "sdks/python", "sdks/rust"]);
 	assertCoreOnly(["scripts/release/published/container/process.ts"], ["scripts/release"]);
 });
 
