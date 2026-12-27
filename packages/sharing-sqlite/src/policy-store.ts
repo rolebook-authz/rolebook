@@ -25,6 +25,7 @@ import {
 	type StoredCustomRole,
 	type StoredPolicyVersion,
 	type TenantCustomRoles,
+	type TenantRoleSetWrite,
 	type UndecodableCustomRole,
 	validAuditEventId,
 	validOpaqueId,
@@ -62,6 +63,21 @@ const AUDIT_ACTIONS = new Set<PolicyAuditEvent["action"]>([
 	"custom_role.defined",
 	"custom_role.deleted",
 ]);
+const LONE_SURROGATE =
+	/(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]|[\uD800-\uDBFF](?:[^\uDC00-\uDFFF]|$)/;
+
+/**
+ * Whether a resource type may read back as other text than it was written: UTF-8 has no spelling for
+ * a lone surrogate, and SQLite takes a leading byte order mark of a UTF-16 binding, in either byte
+ * order, as the encoding of the rest.
+ */
+function mayReadBackChanged(resourceType: string): boolean {
+	return (
+		LONE_SURROGATE.test(resourceType) ||
+		resourceType.startsWith("\ufeff") ||
+		resourceType.startsWith("\ufffe")
+	);
+}
 
 export interface PolicyStoreTableNames {
 	readonly version: string;
@@ -452,8 +468,12 @@ WHERE tenant_id = ? AND resource_type = ? AND name = ?`,
 	 */
 	const readRoleStates = async (
 		tx: ParameterizedSqliteExecutor,
-		tenantId: string,
+		{ tenantId, define, remove }: TenantRoleSetWrite,
 	): Promise<StoredRoleStates> => {
+		// Such a type may not match the text of its own row, so let the database compare the keys.
+		if ([...define, ...remove].some((role) => mayReadBackChanged(role.resourceType))) {
+			return countRoleStates(tx, tenantId);
+		}
 		const { rows } = await tx.query<SqlRow>(
 			`SELECT resource_type, name, deleted_at FROM ${tenantRole}
 WHERE tenant_id = ? LIMIT ${MAX_CUSTOM_ROLE_RECORDS_PER_TENANT + 1}`,
@@ -465,9 +485,12 @@ WHERE tenant_id = ? LIMIT ${MAX_CUSTOM_ROLE_RECORDS_PER_TENANT + 1}`,
 		const states = new Map<string, Map<string, StoredRoleState>>();
 		let live = 0;
 		for (const row of rows) {
-			const resourceType = asString(row.resource_type);
-			const name = asString(row.name);
-			if (!resourceType || !name) throw new PolicyStoreRowError(tables.tenantRole, "name");
+			// An empty type is valid stored text, unlike an empty name.
+			const resourceType = typeof row.resource_type === "string" ? row.resource_type : undefined;
+			const name = typeof row.name === "string" && row.name.length > 0 ? row.name : undefined;
+			if (resourceType === undefined || name === undefined) {
+				throw new PolicyStoreRowError(tables.tenantRole, "name");
+			}
 			const names = states.get(resourceType) ?? new Map<string, StoredRoleState>();
 			if (names.has(name)) throw new PolicyStoreRowError(tables.tenantRole, "duplicate role");
 			const state = roleState(row);
@@ -792,7 +815,7 @@ WHERE tenant_id = ? AND resource_type = ? AND name = ? AND deleted_at IS NULL`,
 				if (!sameCounter(current, input.expectedRevision)) return { status: "conflict" as const };
 				if ((parseCounter(current) ?? 0n) >= MAX_POLICY_COUNTER)
 					return { status: "exhausted" as const };
-				const stored = await readRoleStates(tx, input.tenantId);
+				const stored = await readRoleStates(tx, input);
 				let { live, total } = stored;
 				for (const role of input.define) {
 					const state = await stored.stateOf(role.resourceType, role.name);

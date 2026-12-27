@@ -241,6 +241,49 @@ describe("PostgreSQL writeTenantRoleSet role lookup", () => {
 		});
 	}, 30_000);
 
+	test("an empty resource type is a key like any other", async () => {
+		const { roleQueries, set, stored } = await openStore();
+		const empty: Ref[] = [["", "custom:a"]];
+		expect(await set({ define: empty, revision: "0" })).toEqual({
+			status: "applied",
+			revision: "1",
+		});
+		const other = await roleQueries({ define: project("custom:a"), revision: "1" });
+		expect(other.result).toEqual({ status: "applied", revision: "2" });
+		expect(other.queries).toHaveLength(1);
+		const removed = await roleQueries({ remove: empty, revision: "2" });
+		expect(removed.result).toEqual({ status: "applied", revision: "3" });
+		expect(removed.queries).toHaveLength(1);
+		const before = await stored();
+		expect(await set({ define: empty, revision: "3" })).toEqual({ status: "retired" });
+		expect(await stored()).toEqual(before);
+	}, 30_000);
+
+	for (const resourceType of ["a\ud800", "\ufeffa"]) {
+		test(`a removed role of type ${JSON.stringify(resourceType)} stays retired`, async () => {
+			const { roleQueries, set, stored } = await openStore();
+			const role: Ref[] = [[resourceType, "custom:a"]];
+			expect(await set({ define: role, revision: "0" })).toEqual({
+				status: "applied",
+				revision: "1",
+			});
+			expect(await set({ remove: role, revision: "1" })).toEqual({
+				status: "applied",
+				revision: "2",
+			});
+			const before = await stored();
+			// The count, then the lookup by key.
+			const again = await roleQueries({ define: role, revision: "2" });
+			expect(again.result).toEqual({ status: "retired" });
+			expect(again.queries).toHaveLength(2);
+			expect(await set({ remove: role, revision: "2" })).toEqual({ status: "not_found" });
+			expect(await stored()).toEqual(before);
+			const normal = await roleQueries({ define: project("custom:a"), revision: "2" });
+			expect(normal.result).toEqual({ status: "applied", revision: "3" });
+			expect(normal.queries).toHaveLength(1);
+		}, 30_000);
+	}
+
 	test("refusals keep their order and write nothing", async () => {
 		const { store, set, setRevision, insertRoles, stored } = await openStore();
 		await insertRoles(range("live", LIVE), false);
@@ -380,8 +423,11 @@ describe("PostgreSQL writeTenantRoleSet failures", () => {
 		["an empty name", (row) => [{ ...row, name: "" }]],
 		["a name that is not text", (row) => [{ ...row, name: true }]],
 		["no resource type", ({ resource_type: _, ...row }) => [row]],
-		["an empty resource type", (row) => [{ ...row, resource_type: "" }]],
 		["a null resource type", (row) => [{ ...row, resource_type: null }]],
+		["a numeric resource type", (row) => [{ ...row, resource_type: 42 }]],
+		["a bigint resource type", (row) => [{ ...row, resource_type: 42n }]],
+		["a numeric name", (row) => [{ ...row, name: 42 }]],
+		["a bigint name", (row) => [{ ...row, name: 42n }]],
 		["the same role twice", (row) => [row, { ...row, deleted_at: null }]],
 	];
 	test("a returned role row that does not decode rejects the set, which writes nothing", async () => {
