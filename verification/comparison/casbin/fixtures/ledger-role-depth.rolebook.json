@@ -1,0 +1,69 @@
+{
+	"version": "casbin-parity-ledger-role-depth",
+	"resources": {
+		"doc": {
+			"actions": ["read", "edit"]
+		}
+	},
+	"roles": {
+		"level_11": {
+			"scope": "doc",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "doc:edit"
+				}
+			]
+		},
+		"level_10": {
+			"scope": "doc",
+			"inherits": ["level_11"],
+			"rules": []
+		},
+		"level_9": {
+			"scope": "doc",
+			"inherits": ["level_10"],
+			"rules": []
+		},
+		"level_8": {
+			"scope": "doc",
+			"inherits": ["level_9"],
+			"rules": []
+		},
+		"level_7": {
+			"scope": "doc",
+			"inherits": ["level_8"],
+			"rules": []
+		},
+		"level_6": {
+			"scope": "doc",
+			"inherits": ["level_7"],
+			"rules": []
+		},
+		"level_5": {
+			"scope": "doc",
+			"inherits": ["level_6"],
+			"rules": []
+		},
+		"level_4": {
+			"scope": "doc",
+			"inherits": ["level_5"],
+			"rules": []
+		},
+		"level_3": {
+			"scope": "doc",
+			"inherits": ["level_4"],
+			"rules": []
+		},
+		"level_2": {
+			"scope": "doc",
+			"inherits": ["level_3"],
+			"rules": []
+		},
+		"level_1": {
+			"scope": "doc",
+			"inherits": ["level_2"],
+			"rules": []
+		}
+	}
+}

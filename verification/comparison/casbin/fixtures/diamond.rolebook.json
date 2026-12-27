@@ -1,0 +1,53 @@
+{
+	"version": "casbin-parity-diamond",
+	"resources": {
+		"tenant": {
+			"actions": ["read"]
+		},
+		"report": {
+			"parent": "tenant",
+			"actions": ["read", "edit", "audit", "publish"]
+		}
+	},
+	"roles": {
+		"base": {
+			"scope": "report",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "report:read"
+				}
+			]
+		},
+		"writer": {
+			"scope": "report",
+			"inherits": ["base"],
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "report:edit"
+				}
+			]
+		},
+		"auditor": {
+			"scope": "report",
+			"inherits": ["base"],
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "report:audit"
+				}
+			]
+		},
+		"lead": {
+			"scope": "report",
+			"inherits": ["writer", "auditor"],
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "report:publish"
+				}
+			]
+		}
+	}
+}
