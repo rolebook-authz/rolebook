@@ -9,10 +9,10 @@
  * report, in UTF-8, UTF-16LE and UTF-16BE databases.
  */
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { applyResourceSharingMigrations } from "@rolebook/sharing-sqlite";
 import { RolebookConfigurationError } from "../src/errors.js";
-import { captureBinding } from "../src/membership-binding-config.js";
+import { type CapturedBinding, captureBinding } from "../src/membership-binding-config.js";
 import { structureSpecs } from "../src/membership-structure-specs.js";
 import { resolveTables } from "../src/tables.js";
 import { onRolebookConnection, temporaryDatabasePath } from "./sqlite-second-connection.js";
@@ -51,7 +51,7 @@ function descriptor(type: string, postgres: boolean) {
 	};
 }
 
-function specsFor(
+function capturedFor(
 	dialect: "postgres" | "sqlite",
 	count: number,
 	reverse = false,
@@ -69,12 +69,42 @@ function specsFor(
 			...(postgres ? { sharingSchema: "shr" } : {}),
 		},
 	};
-	return structureSpecs(
-		captureBinding(options, {
-			tables: resolveTables(postgres ? { schema: "app" } : undefined),
-			dialect,
-		}),
-	);
+	return captureBinding(options, {
+		tables: resolveTables(postgres ? { schema: "app" } : undefined),
+		dialect,
+	});
+}
+
+const specsFor = (...args: Parameters<typeof capturedFor>) => structureSpecs(capturedFor(...args));
+
+/** `captured` with one of its catalog lists replaced by a frozen one. */
+const withList = (
+	captured: CapturedBinding,
+	list: "relations" | "indexes" | "triggers",
+	entries: readonly unknown[],
+) =>
+	({
+		...captured,
+		catalog: { ...captured.catalog, [list]: Object.freeze([...entries]) },
+	}) as CapturedBinding;
+
+/** Run `run` and return the length of every array it sorted in default string order. */
+function defaultSorts(run: () => void): number[] {
+	const lengths: number[] = [];
+	const sort = Array.prototype.sort;
+	const spy = spyOn(Array.prototype, "sort").mockImplementation(function (
+		this: unknown[],
+		compare?: (left: unknown, right: unknown) => number,
+	) {
+		if (compare === undefined) lengths.push(this.length);
+		return sort.call(this, compare);
+	});
+	try {
+		run();
+	} finally {
+		spy.mockRestore();
+	}
+	return lengths;
 }
 
 const CONTROLS = (postgres: boolean) => [
@@ -203,6 +233,54 @@ describe.each(["postgres", "sqlite"] as const)("%s", (dialect) => {
 	test("configuration errors stay configuration errors", () => {
 		expect(() => specsFor(dialect, 65)).toThrow(RolebookConfigurationError);
 		expect(() => specsFor(dialect, 0)).toThrow(RolebookConfigurationError);
+	});
+
+	test.each([1, 16, 64])("%i families: coverage sorts each list once", (count) => {
+		const captured = capturedFor(dialect, count);
+		const { indexes, triggers } = captured.catalog;
+		const sorts = defaultSorts(() => structureSpecs(captured));
+		// Two sorts for each of the three comparisons: the specified list and the planned one.
+		expect(sorts).toEqual(
+			[9 * count + 18, indexes.length, triggers.length].flatMap((length) => [length, length]),
+		);
+	});
+
+	describe.each(["relations", "indexes", "triggers"] as const)("coverage of %s", (list) => {
+		const captured = capturedFor(dialect, 2);
+		const entries: readonly { readonly schema: string; readonly name: string }[] =
+			captured.catalog[list];
+		const last = entries.length - 1;
+		const final = entries[last] as (typeof entries)[number];
+		const refuses = (changed: readonly unknown[]) =>
+			expect(() => structureSpecs(withList(captured, list, changed))).toThrow(
+				new RolebookConfigurationError(
+					"INVALID_OPTIONS",
+					`the structure specification does not cover the planned ${list} exactly`,
+				),
+			);
+
+		const replaceLast = (entry: typeof final) => [...entries.slice(0, last), entry];
+
+		test("accepts any order and leaves the frozen input as it was", () => {
+			const reversed = [...entries].reverse();
+			const input = withList(captured, list, reversed);
+			expect(structureSpecs(input)).toHaveLength(9 * 2 + 18);
+			expect(input.catalog[list] as readonly unknown[]).toEqual(reversed);
+		});
+
+		test("refuses a missing or an extra entry", () => {
+			refuses(entries.slice(0, last));
+			refuses([...entries, final]);
+		});
+
+		test("refuses another name or schema in a list of the same length", () => {
+			refuses(replaceLast({ ...final, name: `${final.name}_other` }));
+			refuses(replaceLast({ ...final, schema: `${final.schema}_other` }));
+		});
+
+		test("refuses a duplicate in place of a missing entry", () => {
+			refuses(replaceLast(entries[last - 1] as typeof final));
+		});
 	});
 });
 
