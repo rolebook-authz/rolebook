@@ -367,6 +367,13 @@ describe("published install", () => {
 		);
 	});
 
+	test("refuses the unrelated unscoped rolebook package at every depth", () => {
+		for (const path of ["node_modules/rolebook", "node_modules/pg/node_modules/rolebook"]) {
+			const text = lock({ [path]: locked("rolebook", "1.0.0") });
+			expect(() => checkLock(text, dependencies, [core])).toThrow("LOCK_INVALID");
+		}
+	});
+
 	test("refuses a locked release that differs from the registry's", () => {
 		for (const change of [{ integrity: integrityOf("other") }, { version: "1.2.0" }])
 			expect(() => checkLock(lock(), dependencies, [{ ...core, ...change }])).toThrow(
@@ -483,6 +490,25 @@ describe("first decision", () => {
 		]);
 		checkQuickstart(quickstart);
 		checkDecisions(decisions);
+	});
+
+	test("detects wrong booleans for direct project grants even when both codes are correct", async () => {
+		const source = `export const definePolicy = (policy) => policy;
+		export const trustedResource = (resource) => resource;
+		export const createAuthorizer = () => ({
+			bind: ({ assignments: [{ scope }] }) => ({
+				check({ permission }) {
+					const read = permission === "project:read";
+					const direct = scope.resource.type === "project" && scope.appliesTo === "self";
+					return { allowed: direct ? !read : read, code: read ? "ALLOWED" : "NOT_GRANTED" };
+				},
+			}),
+		});`;
+		const prepare = install("@rolebook/core", source);
+		checkQuickstart(await consume("quickstart.mts", prepare));
+		const result = await consume("decisions.mjs", prepare);
+		expect(result.status).toBe(0);
+		expect(() => checkDecisions(result)).toThrow("DECISION_FAILED");
 	});
 
 	test("a Core that always allows, always denies or does not load fails both checks", async () => {

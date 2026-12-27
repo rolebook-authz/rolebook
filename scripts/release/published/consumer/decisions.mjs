@@ -4,27 +4,24 @@ import { fileURLToPath } from "node:url";
 import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
 
 const subject = { type: "user", id: "alice" };
-const workspace = { type: "workspace", id: "design" };
+const atlas = { type: "project", id: "atlas" };
 const authorization = createAuthorizer(
 	definePolicy({
 		resources: {
-			workspace: { actions: ["read"] },
-			project: { parent: "workspace", actions: ["read", "update"] },
+			project: { actions: ["read", "update"] },
 		},
 		roles: {
 			viewer: {
-				scope: "workspace",
+				scope: "project",
 				rules: [{ effect: "allow", permission: "project:read" }],
 			},
 		},
 	}),
 ).bind({
 	subject,
-	assignments: [
-		{ subject, role: "viewer", scope: { resource: workspace, appliesTo: "descendants" } },
-	],
+	assignments: [{ subject, role: "viewer", scope: { resource: atlas, appliesTo: "self" } }],
 });
-const resource = trustedResource({ type: "project", id: "atlas" }, [workspace]);
+const resource = trustedResource(atlas);
 const decide = (permission) => {
 	const { allowed, code } = authorization.check({ permission, resource });
 	return { allowed, code };

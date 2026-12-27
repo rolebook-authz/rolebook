@@ -219,6 +219,7 @@ export function checkLock(
 		const name = segments.at(-1) ?? "";
 		if (
 			segments[0] !== "" ||
+			segments.includes("rolebook") ||
 			!segments.slice(1).every((segment) => PACKAGE_NAME.test(segment)) ||
 			entry.link !== undefined ||
 			entry.inBundle !== undefined ||
