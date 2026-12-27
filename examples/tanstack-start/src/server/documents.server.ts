@@ -1,10 +1,8 @@
 /** Reading and creating documents. */
 import type { DatabaseSync } from "node:sqlite";
 import type { TenantContext } from "@rolebook/sharing";
-import type { DocumentView } from "../shared/document.ts";
+import { type DocumentView, isDocumentId } from "../shared/document.ts";
 import type { createDocumentAdapter, DocumentSharing } from "./sharing.server.ts";
-
-const DOCUMENT_ID = /^[a-z0-9-]{1,64}$/;
 
 /**
  * Authorizes first, then reads the row by organization and ID together. `undefined` covers a
@@ -16,7 +14,7 @@ export async function readDocument(
 	tenant: TenantContext,
 	id: unknown,
 ): Promise<DocumentView | undefined> {
-	if (typeof id !== "string" || !DOCUMENT_ID.test(id)) return undefined;
+	if (!isDocumentId(id)) return undefined;
 	const resource = { type: "document", id } as const;
 	const access = sharing.forTenant(tenant);
 	if (!(await access.authorize({ resource, action: "read" })).allowed) return undefined;

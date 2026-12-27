@@ -6,24 +6,28 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { basename, join } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { EXAMPLE_ROOT } from "../../scripts/example-root.ts";
 import { CORS_ORIGIN_ENV, SECRET_ENV } from "../../src/server/config.server.ts";
-import { DATA_DIRECTORY_ENV } from "../../src/server/paths.server.ts";
+import { DATA_DIRECTORY_ENV, resolveDatabaseFile } from "../../src/server/paths.server.ts";
 import type { Seeded } from "../../src/server/seed.server.ts";
+import { SEEDED_DOCUMENT_ID } from "../../src/shared/document.ts";
 import { PEOPLE, type Person } from "../../src/shared/people.ts";
+import type { ExpectedScope } from "../../src/shared/scope.ts";
+
+type Send = (url: URL, init: RequestInit) => Response | Promise<Response>;
 
 /** Taken now, because a test that opens a page replaces the global one. */
-const send = globalThis.fetch;
+const overHttp: Send = globalThis.fetch;
 
 // Imported by `call`, after the store above exists.
 const clientRpc = () => import("@tanstack/react-start/client-rpc");
 
-const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const run = promisify(execFile);
 
 export type ServerFunction =
@@ -34,8 +38,8 @@ export type ServerFunction =
 	| "signOut";
 
 /** A server function's URL is a hash of its source position. The build's manifest names it. */
-function serverFunctionId(name: ServerFunction): string {
-	const built = readFileSync(join(ROOT, "dist/server/server.js"), "utf8");
+export function serverFunctionId(name: ServerFunction): string {
+	const built = readFileSync(join(EXAMPLE_ROOT, "dist/server/server.js"), "utf8");
 	const id = new RegExp(`"([0-9a-f]{64})": \\{\\s*functionName: "${name}_`).exec(built)?.[1];
 	if (id === undefined) throw new Error(`${name} is not in the built server. Run build:app first.`);
 	return id;
@@ -53,20 +57,26 @@ export interface CallOptions {
 	readonly data?: unknown;
 	/** What a client middleware would pass as `sendContext`. */
 	readonly context?: Record<string, unknown>;
-	readonly headers?: Record<string, string>;
+	/** Added to a same-origin browser's headers. `undefined` leaves one out. */
+	readonly headers?: Record<string, string | undefined>;
 }
 
 export class Browser {
 	readonly #origin: string;
+	readonly #send: Send;
 	readonly #cookies = new Map<string, string>();
 
-	constructor(origin: string) {
+	constructor(origin: string, send = overHttp) {
 		this.#origin = origin;
+		this.#send = send;
 	}
 
-	/** Another browser holding the same cookies, for example a second tab before a change. */
-	copy(): Browser {
-		const copy = new Browser(this.#origin);
+	/**
+	 * Another browser holding the same cookies, for example a second tab before a change. `send`
+	 * takes its requests somewhere else than to the server at the origin.
+	 */
+	copy(send = this.#send): Browser {
+		const copy = new Browser(this.#origin, send);
 		for (const [name, value] of this.#cookies) copy.#cookies.set(name, value);
 		return copy;
 	}
@@ -84,7 +94,7 @@ export class Browser {
 			);
 		if (!headers.has("origin") && init.method !== undefined && init.method !== "GET")
 			headers.set("origin", this.#origin);
-		const response = await send(new URL(path, this.#origin), {
+		const response = await this.#send(new URL(path, this.#origin), {
 			redirect: "manual",
 			...init,
 			headers,
@@ -120,7 +130,11 @@ export class Browser {
 		const request = {
 			...options,
 			method,
-			headers: { "sec-fetch-site": "same-origin", ...options.headers },
+			headers: Object.fromEntries(
+				Object.entries({ "sec-fetch-site": "same-origin", ...options.headers }).filter(
+					(header): header is [string, string] => header[1] !== undefined,
+				),
+			),
 			fetch: async (url: string, init: RequestInit) => {
 				response = await this.fetch(url, init);
 				return response.clone();
@@ -136,14 +150,27 @@ export interface TestApp {
 	readonly origin: string;
 	readonly seeded: Seeded;
 	readonly password: string;
+	/** The environment the server was started with. */
+	readonly env: Readonly<Record<string, string | undefined>>;
 	/** A second connection to the app's database, for looking at state and changing it. */
 	readonly database: DatabaseSync;
 	readonly stderr: () => string;
 	browser(): Browser;
 	signIn(person: Person): Promise<Browser>;
+	/** The data of a document read, as the page of that person in that organization sends it. */
+	view(
+		person: Person,
+		organization: keyof Seeded["organizations"],
+		id?: unknown,
+	): { readonly id: unknown; readonly expected: ExpectedScope };
 	/** Every document role that is stored now, whoever holds it. */
 	roles(): unknown[];
 	stop(): Promise<void>;
+}
+
+/** A new directory for one database, below `data/`. Refuses a linked `data/` before writing to it. */
+export function createDataDirectory(exampleRoot: string): string {
+	return mkdtempSync(join(dirname(resolveDatabaseFile({}, exampleRoot)), "test-"));
 }
 
 export async function startApp(
@@ -154,8 +181,9 @@ export async function startApp(
 	} = {},
 ): Promise<TestApp> {
 	const { node = process.execPath } = options;
-	mkdirSync(join(ROOT, "data"), { recursive: true });
-	const directory = mkdtempSync(join(ROOT, "data/test-"));
+	const directory = createDataDirectory(EXAMPLE_ROOT);
+	// Somewhere else on purpose: the scripts have to find the example themselves.
+	const cwd = tmpdir();
 	const env = {
 		PATH: process.env.PATH,
 		PORT: "0",
@@ -165,13 +193,13 @@ export async function startApp(
 	};
 	let child: ChildProcess | undefined;
 	try {
-		const seeding = await run(node, ["scripts/seed.ts"], { cwd: ROOT, env });
+		const seeding = await run(node, [join(EXAMPLE_ROOT, "scripts/seed.ts")], { cwd, env });
 		const [firstLine = ""] = seeding.stdout.split("\n");
 		const seeded: Seeded = JSON.parse(firstLine);
 		const password = /^Password: (.+)$/m.exec(seeding.stdout)?.[1] ?? "";
 
-		child = spawn(node, ["scripts/serve.ts"], {
-			cwd: ROOT,
+		child = spawn(node, [join(EXAMPLE_ROOT, "scripts/serve.ts")], {
+			cwd,
 			env,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
@@ -194,6 +222,7 @@ export async function startApp(
 			origin,
 			seeded,
 			password,
+			env,
 			database,
 			stderr: () => stderr,
 			browser: () => new Browser(origin),
@@ -208,6 +237,13 @@ export async function startApp(
 				await response.arrayBuffer();
 				return browser;
 			},
+			view: (person, organization, id = SEEDED_DOCUMENT_ID) => ({
+				id,
+				expected: {
+					actor: seeded.people[person],
+					tenant: seeded.organizations[organization],
+				},
+			}),
 			roles: () =>
 				database.prepare("SELECT * FROM document_rolebook_member ORDER BY 1, 2, 3, 4").all(),
 			async stop() {

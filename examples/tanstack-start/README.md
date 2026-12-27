@@ -38,7 +38,8 @@ bun run verify           # what CI runs: type-check, check the route tree, build
 
 Better Auth's secret, the invitation token key and the seeded users' password are derived from
 `ROLEBOOK_EXAMPLE_SECRET`. It must be the output of `openssl rand -base64 48`. Without it, `seed` and
-`start` stop before they open anything. Keep the same secret for one database.
+`start` stop before they open anything. Keep the same secret for one database. `start` checks all its settings
+before it opens the port.
 
 Keep `data/`, its subdirectories and SQLite files free of symlinks. The example also refuses hard-linked SQLite files.
 Stop the server before a reset. Seeding a database that already has people is refused, so reset first.
@@ -86,14 +87,16 @@ People and organizations are fixed after the seed. Nobody can sign up, or add or
 5. **Writes check membership again.** Rolebook's SQLite membership fence reads the `member` table inside each
    write transaction.
 6. **Nothing else is read.** Route parameters, bodies, `sendContext` and custom headers never name the actor
-   or the tenant. The browser sends the scope its page was made for in two headers. They can only turn an
-   accepted request into a refused one, when a page is older than the current session.
+   or the tenant. A page names the scope it was made for: in the data of a document read, and in two headers
+   of a Sharing request. That can only turn an accepted request into a refused one, when the session has
+   changed since the page read it.
 7. **Invitations are off.** The Sharing API refuses `issueInvitation`, which would hand the token to the
    caller.
 
 Removing a member stops their access at once, but this example does not delete their document roles. If the
 same person is added again, those roles work again. A real app must revoke them first. The `rolebook(kit)`
-plugin does that when a member is removed, but its SQLite support needs Bun.
+plugin tries to do that after Better Auth's own removal endpoints, within the limits that
+[Member removal](https://rolebook.dev/docs/better-auth#member-removal) describes. Its SQLite support needs Bun.
 
 ## Files
 
@@ -116,7 +119,8 @@ plugin does that when a member is removed, but its SQLite support needs Bun.
 | `scripts/` | The `bun run` entry points |
 
 All connections to the SQLite file use `journal_mode = WAL`, `foreign_keys = ON`, `synchronous = FULL` and
-`busy_timeout = 0`. The scripts only touch `data/`, which git ignores, or a directory inside it.
+`busy_timeout = 0`. The scripts only touch this example's `data/`, which git ignores, or a directory inside it,
+whatever directory you start them from.
 
 ## What the tests prove
 
@@ -127,13 +131,16 @@ All connections to the SQLite file use `journal_mode = WAL`, `foreign_keys = ON`
 - a direct call to a server function is refused without a session, across sites, or with a forged context;
 - granting and revoking a role works, and revoking it, removing the member or revoking the session stops
   the next request;
-- a request from an outdated page is refused;
+- a request from an outdated page is refused, and so is the read of a page whose session switches organization
+  while it renders;
+- a wrong setting stops the server before it listens, and a reset leaves other directories alone;
 - forty pages rendered at the same time each contain only their own user's data.
 
 `tests/client` runs the built browser code in happy-dom against the same server:
 
-- signing out or switching organization hides the old page and empties the cache, and a late answer does
-  not bring it back;
+- signing out or switching organization hides the old page, and leaves nothing of it in the title, the Query
+  cache or the router. A late answer does not bring it back, and a late change is refused;
+- a sign-out or a switch that fails says so, and never leaves the old page open;
 - a role is granted and revoked through the page;
 - no server code is in the browser bundle.
 

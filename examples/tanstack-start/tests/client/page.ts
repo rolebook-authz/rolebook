@@ -9,6 +9,23 @@ import type { QueryClient } from "@tanstack/react-query";
 import { installPinnedNode, readMatrix } from "../../../../.github/scripts/runtime-check.ts";
 import { Browser, startApp } from "../server/harness.ts";
 
+interface Match {
+	readonly id: string;
+	readonly status: string;
+	readonly loaderData?: unknown;
+	readonly error?: unknown;
+	readonly meta?: unknown;
+	readonly context: Record<string, unknown>;
+}
+/** The parts of the page's router that the tests look into, some of them private to it. */
+interface PageRouter {
+	readonly options: { readonly context: { readonly queryClient: QueryClient } };
+	readonly state: { readonly matches: readonly Match[] };
+	readonly _committed: readonly Match[];
+	readonly _cache: ReadonlyMap<string, Match>;
+}
+const pageRouter = () => (globalThis as unknown as { __TSR_ROUTER__: PageRouter }).__TSR_ROUTER__;
+
 /** A request stopped on its way out or back, until the test lets it continue. */
 export interface Held {
 	/** Resolves when a matching request has been stopped. */
@@ -48,6 +65,7 @@ export async function openPage(path: string) {
 	Object.assign(globalThis, native);
 
 	let rule: Rule | undefined;
+	const lost: Rule["match"][] = [];
 	globalThis.fetch = Object.assign(
 		async (input: string | URL | Request, init?: RequestInit) => {
 			const request = new Request(
@@ -55,6 +73,11 @@ export async function openPage(path: string) {
 				init,
 			);
 			const url = new URL(request.url);
+			const failure = lost.findIndex((match) => match(url));
+			if (failure >= 0) {
+				lost.splice(failure, 1);
+				throw new TypeError("Failed to fetch");
+			}
 			const held = rule?.match(url) ? rule : undefined;
 			if (held) rule = undefined;
 			const send = async () =>
@@ -154,13 +177,28 @@ export async function openPage(path: string) {
 				answered: answered.promise,
 			};
 		},
+		/** For each of `matches`, loses the next request it fits, before the server gets it. */
+		lose(...matches: Rule["match"][]) {
+			lost.push(...matches);
+		},
+		/** The page's title, and the message above the page if there is one. */
+		title: () => document.title,
+		alert: () => document.querySelector('.frame > [role="alert"]')?.textContent ?? "",
+		/** Everything the page's router holds: what it shows, what it committed and what it cached. */
+		routed(): string {
+			const { state, _committed, _cache } = pageRouter();
+			return JSON.stringify(
+				[...state.matches, ..._committed, ..._cache.values()].map(
+					({ id, status, loaderData, error, meta, context }) => {
+						const { queryClient: _, session: __, ...own } = context;
+						return { id, status, loaderData, error, meta, own };
+					},
+				),
+			);
+		},
 		/** Everything the page's query cache holds, as text. */
 		cached(): string {
-			const { queryClient } = (
-				globalThis as unknown as {
-					__TSR_ROUTER__: { options: { context: { queryClient: QueryClient } } };
-				}
-			).__TSR_ROUTER__.options.context;
+			const { queryClient } = pageRouter().options.context;
 			return JSON.stringify(
 				queryClient
 					.getQueryCache()

@@ -3,7 +3,7 @@
  * `document` table and Rolebook's tables. Three connections open it, and none is ever shared:
  *
  * - Better Auth's, which only Better Auth uses;
- * - the application's, for the short reads in this file and in `admission.server.ts`;
+ * - the application's, for the short reads in `directory.server.ts` and `documents.server.ts`;
  * - Rolebook's, opened inside the executor factory and never handed out.
  */
 import { DatabaseSync } from "node:sqlite";

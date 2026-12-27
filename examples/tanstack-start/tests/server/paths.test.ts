@@ -1,23 +1,28 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
 	existsSync,
 	linkSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { it, type TestContext } from "node:test";
+import { EXAMPLE_ROOT } from "../../scripts/example-root.ts";
 import { ConfigurationError } from "../../src/server/config.server.ts";
 import {
 	DATA_DIRECTORY_ENV,
 	deleteDatabase,
 	resolveDatabaseFile,
 } from "../../src/server/paths.server.ts";
+import { createDataDirectory } from "./harness.ts";
 
 function fixture(t: TestContext) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-start-")));
@@ -33,6 +38,14 @@ it("refuses a linked data root before resolving a database for reset", (t) => {
 	const { example, outside, data } = fixture(t);
 	symlinkSync(outside, data, "junction");
 	assert.throws(() => resolveDatabaseFile({}, example), ConfigurationError);
+	// The tests' own directories are made below the same root.
+	assert.throws(() => createDataDirectory(example), ConfigurationError);
+	assert.deepEqual(readdirSync(outside), []);
+});
+
+it("needs the example's absolute path, and never uses the working directory instead", () => {
+	for (const root of [undefined, "", "."])
+		assert.throws(() => resolveDatabaseFile({}, root), ConfigurationError);
 });
 
 it("refuses traversal and linked directories before creating any subdirectories", (t) => {
@@ -78,4 +91,26 @@ it("resets only the selected database and its SQLite files", (t) => {
 	assert.deepEqual(deleteDatabase(file), files);
 	assert.equal(existsSync(other), true);
 	assert.deepEqual(deleteDatabase(file), []);
+});
+
+it("resets the example's database from any directory, and leaves that directory alone", (t) => {
+	const { outside } = fixture(t);
+	mkdirSync(join(outside, "data"));
+	const bystander = join(outside, "data", "app.db");
+	writeFileSync(bystander, "keep");
+	const directory = createDataDirectory(EXAMPLE_ROOT);
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const database = join(directory, "app.db");
+	writeFileSync(database, "");
+
+	const reset = (...args: string[]) =>
+		spawnSync(process.execPath, [join(EXAMPLE_ROOT, "scripts/reset.ts"), ...args], {
+			cwd: outside,
+			env: { [DATA_DIRECTORY_ENV]: basename(directory) },
+		}).status;
+	assert.equal(reset(), 1);
+	assert.equal(existsSync(database), true, "nothing is deleted without --yes");
+	assert.equal(reset("--yes"), 0);
+	assert.equal(existsSync(database), false);
+	assert.equal(readFileSync(bystander, "utf8"), "keep");
 });

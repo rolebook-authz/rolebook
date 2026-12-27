@@ -7,8 +7,6 @@ import { after, before, describe, it } from "node:test";
 import { SEEDED_DOCUMENT_ID } from "../../src/shared/document.ts";
 import { type Browser, startApp, type TestApp } from "./harness.ts";
 
-const input = { id: SEEDED_DOCUMENT_ID };
-
 describe("direct calls", () => {
 	let app: TestApp;
 	let alice: Browser;
@@ -25,27 +23,36 @@ describe("direct calls", () => {
 	after(() => app.stop());
 
 	it("reads a document for its owner, from the owner's organization", async () => {
-		const mine = await alice.call("getDocument", { data: input });
+		const mine = await alice.call("getDocument", { data: app.view("alice", "acme") });
 		assert.equal(mine.result.document.title, "Acme launch plan");
 		assert.equal(mine.response.headers.get("cache-control"), "no-store");
-		const other = await oscar.call("getDocument", { data: input });
+		const other = await oscar.call("getDocument", { data: app.view("oscar", "globex") });
 		assert.equal(other.result.document.title, "Globex launch plan");
 	});
 
 	it("answers a member without a role as if the document did not exist", async () => {
-		for (const id of [SEEDED_DOCUMENT_ID, "no-such-plan", "", 7, null]) {
-			const { result, response } = await bob.call("getDocument", { data: { id } });
+		const ids = [SEEDED_DOCUMENT_ID, "no-such-plan", "", 7, null, "a".repeat(129), "Launch_Plan"];
+		for (const id of ids) {
+			const { result, response } = await bob.call("getDocument", {
+				data: app.view("bob", "acme", id),
+			});
 			assert.deepEqual(result, { status: "not_found" });
 			assert.doesNotMatch(await response.text(), /Acme|Lisbon/);
 		}
-		assert.deepEqual((await bob.call("getPeople", { data: input })).result, {
-			status: "not_found",
-		});
+		for (const id of ids) {
+			const { result } = await bob.call("getPeople", { data: app.view("bob", "acme", id) });
+			assert.deepEqual(result, { status: "not_found" });
+		}
+		// Alice may share her own document, and gets the same answer for an ID that none can have.
+		const data = app.view("alice", "acme", "a".repeat(129));
+		assert.deepEqual((await alice.call("getPeople", { data })).result, { status: "not_found" });
 	});
 
 	it("refuses a caller without a session", async () => {
 		const refused = { status: "refused", reason: "unauthenticated" };
 		const stranger = app.browser();
+		// Naming someone else's scope does not help.
+		const input = app.view("alice", "acme");
 		assert.deepEqual((await stranger.call("getDocument", { data: input })).result, refused);
 		assert.deepEqual((await stranger.call("getPeople", { data: input })).result, refused);
 		assert.equal((await stranger.call("getViewer")).result, null);
@@ -54,7 +61,7 @@ describe("direct calls", () => {
 	});
 
 	it("lists people only for someone who may share the document", async () => {
-		const { result } = await alice.call("getPeople", { data: input });
+		const { result } = await alice.call("getPeople", { data: app.view("alice", "acme") });
 		assert.deepEqual(
 			result.people.map(({ name }: { name: string }) => name),
 			["Alice", "Bob"],
@@ -69,10 +76,15 @@ describe("direct calls", () => {
 			tenant,
 			session: { user: tenant.actor },
 		};
-		const forged = (browser: Browser) => browser.call("getDocument", { data: input, context });
-		assert.deepEqual((await forged(bob)).result, { status: "not_found" });
-		assert.equal((await forged(app.browser())).result.reason, "unauthenticated");
-		assert.equal((await forged(oscar)).result.document.title, "Globex launch plan");
+		const forged = (browser: Browser, data: unknown) =>
+			browser.call("getDocument", { data, context });
+		const input = app.view("bob", "acme");
+		assert.deepEqual((await forged(bob, input)).result, { status: "not_found" });
+		assert.equal((await forged(app.browser(), input)).result.reason, "unauthenticated");
+		assert.equal(
+			(await forged(oscar, app.view("oscar", "globex"))).result.document.title,
+			"Globex launch plan",
+		);
 		// Extra input keys change nothing either.
 		const data = { ...input, tenantId: organizations.acme, actor: tenant.actor };
 		assert.deepEqual((await bob.call("getDocument", { data })).result, { status: "not_found" });
@@ -82,19 +94,48 @@ describe("direct calls", () => {
 		for (const headers of [
 			{ "sec-fetch-site": "cross-site" },
 			{ "sec-fetch-site": "same-site" },
-			{ "sec-fetch-site": "", origin: "https://evil.example" },
+			// From a browser that does not send it, Origin decides.
+			{ "sec-fetch-site": undefined, origin: "https://evil.example" },
+			{ "sec-fetch-site": undefined, origin: "null" },
 		])
 			for (const name of ["getDocument", "signOut"] as const) {
 				const browser = alice.copy();
-				await assert.rejects(browser.call(name, { data: input, headers }), /Forbidden/);
+				const data = app.view("alice", "acme");
+				await assert.rejects(browser.call(name, { data, headers }), /Forbidden/);
 			}
 		assert.equal((await alice.call("getViewer")).result.name, "Alice", "Alice is still signed in");
+		// A GET has no Origin either. Then Referer decides, and a request without any is rejected.
+		const viewer = (headers: Record<string, string>) =>
+			alice.call("getViewer", { headers: { "sec-fetch-site": undefined, ...headers } });
+		assert.equal((await viewer({ origin: app.origin })).result.name, "Alice");
+		assert.equal((await viewer({ referer: `${app.origin}/login` })).result.name, "Alice");
+		await assert.rejects(viewer({ referer: "https://evil.example/page" }), /Forbidden/);
+		await assert.rejects(viewer({}), /Forbidden/);
 	});
 
-	it("refuses a view made for another scope", async () => {
-		const headers = { "x-rolebook-tenant": app.seeded.organizations.globex };
-		const { result } = await alice.call("getDocument", { data: input, headers });
-		assert.deepEqual(result, { status: "refused", reason: "stale_scope" });
+	it("refuses a read that expects another scope, or does not say which it expects", async () => {
+		const stale = { status: "refused", reason: "stale_scope" };
+		const { id, expected } = app.view("alice", "acme");
+		const { people, organizations } = app.seeded;
+		for (const name of ["getDocument", "getPeople"] as const) {
+			for (const data of [
+				{ id, expected: { ...expected, tenant: organizations.globex } },
+				{ id, expected: { ...expected, actor: people.bob } },
+				{ id, expected: { ...expected, tenant: [expected.tenant] } },
+				{ id, expected: { actor: expected.actor } },
+				{ id, expected: null },
+				{ id },
+			]) {
+				const { result, response } = await alice.call(name, { data });
+				assert.deepEqual(result, stale, JSON.stringify(data));
+				assert.doesNotMatch(await response.text(), /Lisbon|solar kiln|Bob|Oscar/);
+			}
+			// Expecting Alice's scope makes nobody Alice.
+			assert.deepEqual((await bob.call(name, { data: { id, expected } })).result, stale);
+		}
+		const headers = { "x-rolebook-tenant": organizations.globex };
+		const { result } = await alice.call("getDocument", { data: { id, expected }, headers });
+		assert.deepEqual(result, stale, "a header can still refuse as well");
 	});
 
 	it("serves the HTTP route with a thrown Response for every refusal", async () => {
@@ -122,16 +163,18 @@ describe("direct calls", () => {
 		const browser = await app.signIn("alice");
 		const select = (organizationId: string, headers = {}) =>
 			browser.call("selectOrganization", { data: { organizationId }, headers });
-		const title = async () =>
-			(await browser.call("getDocument", { data: input })).result.document.title;
+		const title = async (organization: "acme" | "globex") =>
+			(await browser.call("getDocument", { data: app.view("alice", organization) })).result.document
+				?.title;
 
 		assert.equal(
 			(await select(organizations.globex, { "x-rolebook-actor": people.bob })).result,
 			false,
 		);
-		assert.equal(await title(), "Acme launch plan");
+		assert.equal(await title("acme"), "Acme launch plan");
 		assert.equal((await select(organizations.globex)).result, true);
-		assert.equal(await title(), "Globex launch plan");
+		assert.equal(await title("globex"), "Globex launch plan");
+		assert.equal(await title("acme"), undefined, "the page from before the switch is refused");
 		assert.equal(
 			(await bob.call("selectOrganization", { data: { organizationId: organizations.globex } }))
 				.result,

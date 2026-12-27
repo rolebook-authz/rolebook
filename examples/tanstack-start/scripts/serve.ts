@@ -5,19 +5,38 @@
 import { fileURLToPath } from "node:url";
 import { serve } from "srvx/node";
 import { staticMiddleware } from "srvx/static";
-import { LOOPBACK_HOST, ORIGIN_ENV, parsePort } from "../src/server/config.server.ts";
+import {
+	CORS_ORIGIN_ENV,
+	deriveKeys,
+	LOOPBACK_HOST,
+	ORIGIN_ENV,
+	parseOrigin,
+	parsePort,
+	ROOT_ENV,
+	SECRET_ENV,
+} from "../src/server/config.server.ts";
+import { resolveDatabaseFile } from "../src/server/paths.server.ts";
+import { EXAMPLE_ROOT } from "./example-root.ts";
 
 type StartServer = {
 	fetch(request: Request): Response | Promise<Response>;
 	close(): Promise<void>;
 };
 
+// A wrong setting stops the process here, before the port opens. The app reads the same settings
+// again when it loads. The data directory comes last, because this creates it if it is missing.
+const port = parsePort(process.env.PORT);
+deriveKeys(process.env[SECRET_ENV]);
+const corsOrigin = process.env[CORS_ORIGIN_ENV];
+if (corsOrigin !== undefined) parseOrigin(CORS_ORIGIN_ENV, corsOrigin);
+resolveDatabaseFile(process.env, EXAMPLE_ROOT);
+
 let origin: string | undefined;
 let app: StartServer | undefined;
 
 const server = serve({
 	hostname: LOOPBACK_HOST,
-	port: parsePort(process.env.PORT),
+	port,
 	silent: true,
 	gracefulShutdown: false,
 	maxRequestBodySize: 1_048_576,
@@ -49,13 +68,19 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
 		);
 	});
 
-await server.ready();
-const address = server.node?.server?.address();
-if (typeof address !== "object" || address === null) throw new Error("The server has no address");
-const bound = `http://${LOOPBACK_HOST}:${address.port}`;
-// The app reads its origin when it loads, so it is imported only once the port is known.
-process.env[ORIGIN_ENV] = bound;
-const entry: { default: StartServer } = await import("../dist/server/server.js" as string);
-app = entry.default;
-origin = bound;
-console.log(`Listening on ${bound} (Node ${process.versions.node})`);
+try {
+	await server.ready();
+	const address = server.node?.server?.address();
+	if (typeof address !== "object" || address === null) throw new Error("The server has no address");
+	const bound = `http://${LOOPBACK_HOST}:${address.port}`;
+	// The app reads these when it loads, so it is imported only once the port is known.
+	process.env[ORIGIN_ENV] = bound;
+	process.env[ROOT_ENV] = EXAMPLE_ROOT;
+	const entry: { default: StartServer } = await import("../dist/server/server.js" as string);
+	app = entry.default;
+	origin = bound;
+	console.log(`Listening on ${bound} (Node ${process.versions.node})`);
+} catch (error) {
+	await stop();
+	throw error;
+}

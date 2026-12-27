@@ -6,10 +6,14 @@
  * - The tenant is that session's active organization, accepted only while Better Auth's `member`
  *   table has a row for exactly that organization and user.
  * - Nothing else is read: no route parameter, body, `sendContext` or custom header can name either.
- *   The expected-scope headers can only turn an admitted request into a refused one.
+ *   The scope a view expects can only turn an admitted request into a refused one.
  */
 import type { TenantContext } from "@rolebook/sharing";
-import { EXPECTED_ACTOR_HEADER, EXPECTED_TENANT_HEADER } from "../shared/scope.ts";
+import {
+	type ExpectedScope,
+	EXPECTED_ACTOR_HEADER,
+	EXPECTED_TENANT_HEADER,
+} from "../shared/scope.ts";
 import type { Auth } from "./auth.server.ts";
 import type { Directory } from "./directory.server.ts";
 
@@ -52,4 +56,21 @@ export async function admit(
 		admitted: true,
 		tenant: { tenantId: organizationId, actor: { type: "user", id: userId } },
 	};
+}
+
+/**
+ * Admission for a read whose data names the scope of its view. That scope is required: leaving it
+ * out is refused like a wrong one.
+ */
+export async function admitExpected(
+	runtime: { readonly auth: Auth; readonly directory: Directory },
+	headers: Headers,
+	expected: ExpectedScope,
+): Promise<Admission> {
+	const admission = await admit(runtime, headers);
+	if (!admission.admitted) return admission;
+	const { actor, tenantId } = admission.tenant;
+	return expected.actor === actor.id && expected.tenant === tenantId
+		? admission
+		: { admitted: false, reason: "stale_scope" };
 }

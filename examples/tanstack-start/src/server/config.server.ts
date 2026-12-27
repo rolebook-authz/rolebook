@@ -10,6 +10,8 @@ export const DEFAULT_PORT = 8788;
 export const SECRET_ENV = "ROLEBOOK_EXAMPLE_SECRET";
 /** Set by the Node host once its port is bound: the one origin the app serves and trusts. */
 export const ORIGIN_ENV = "ROLEBOOK_EXAMPLE_ORIGIN";
+/** Set by the Node host and the scripts: the example's directory, whatever the working directory is. */
+export const ROOT_ENV = "ROLEBOOK_EXAMPLE_ROOT";
 /** Optional: one other origin that may call the Sharing API. Unset, no other origin may. */
 export const CORS_ORIGIN_ENV = "ROLEBOOK_EXAMPLE_CORS_ORIGIN";
 

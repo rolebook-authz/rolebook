@@ -53,8 +53,9 @@ export function createDocumentSharing(options: {
 export type DocumentSharing = ReturnType<typeof createDocumentSharing>;
 
 /**
- * The Sharing the HTTP API serves: every operation except `issueInvitation`, which would answer the
- * invitation token to the browser. This example has no invitation delivery, so it issues none.
+ * The Sharing the HTTP API serves. It refuses `issueInvitation`, which would answer the invitation
+ * token to the browser: this example has no way to deliver one. It passes on every method that a
+ * tenant always has and leaves the optional ones out, so the API does not offer those.
  */
 export function withoutInvitations<R extends SharingResourceConfigurations>(
 	sharing: ResourceSharing<R>,

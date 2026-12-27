@@ -12,6 +12,7 @@ export interface Organization {
 }
 
 export interface Viewer {
+	readonly id: string;
 	readonly name: string;
 	/** The organizations the viewer belongs to now. */
 	readonly organizations: readonly Organization[];

@@ -18,6 +18,7 @@ export const getViewer = createServerFn({ method: "GET" }).handler(
 		if (session === undefined) return null;
 		const admission = await admit(runtime, headers);
 		return {
+			id: session.user.id,
 			name: session.user.name,
 			organizations: runtime.directory.organizationsOf(session.user.id),
 			...(admission.admitted

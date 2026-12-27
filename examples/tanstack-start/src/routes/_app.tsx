@@ -16,15 +16,17 @@ export const Route = createFileRoute("/_app")({
 
 function Layout() {
 	const { session, viewer } = Route.useRouteContext();
-	const headers = viewer.scope && { [EXPECTED_ACTOR_HEADER]: viewer.scope.actor };
+	// From the viewer, not the scope: someone without an active organization can choose one too.
+	const headers = { [EXPECTED_ACTOR_HEADER]: viewer.id };
 	return (
 		<AppFrame
 			viewer={viewer}
 			session={session}
 			onSelectOrganization={(organizationId) =>
-				session.change(() =>
-					selectOrganization({ data: { organizationId }, ...(headers && { headers }) }),
-				)
+				session.change(async () => {
+					const input = { data: { organizationId }, headers };
+					if (!(await selectOrganization(input))) throw new Error("The switch was refused");
+				})
 			}
 			onSignOut={() => session.change(() => signOut())}
 		>

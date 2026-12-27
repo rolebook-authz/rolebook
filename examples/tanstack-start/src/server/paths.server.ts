@@ -1,7 +1,7 @@
 /** The server, seed and reset scripts share one local SQLite file below the example's data/ directory. */
 import { lstatSync, mkdirSync, realpathSync, unlinkSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { ConfigurationError, type Env } from "./config.server.ts";
+import { ConfigurationError, type Env, ROOT_ENV } from "./config.server.ts";
 
 export const DATA_DIRECTORY_ENV = "ROLEBOOK_EXAMPLE_DATA_DIR";
 const DATABASE_FILENAME = "app.db";
@@ -15,8 +15,14 @@ function inside(root: string, candidate: string): boolean {
 	return path === "" || (!path.startsWith("..") && !isAbsolute(path));
 }
 
-/** Resolves and creates the data directory, refusing existing links before descending into them. */
-export function resolveDatabaseFile(env: Env, exampleRoot = process.cwd()): string {
+/**
+ * Resolves and creates the data directory, refusing existing links before descending into them. The
+ * root is never guessed from the working directory: a build cannot tell where the example is, so
+ * the host names it.
+ */
+export function resolveDatabaseFile(env: Env, exampleRoot: string | undefined): string {
+	if (exampleRoot === undefined || !isAbsolute(exampleRoot))
+		throw new ConfigurationError(`${ROOT_ENV} must be the example's absolute path`);
 	const root = realpathSync(exampleRoot);
 	const dataRoot = join(root, "data");
 	const target = resolve(dataRoot, env[DATA_DIRECTORY_ENV] ?? ".");

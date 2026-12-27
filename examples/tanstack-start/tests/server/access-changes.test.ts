@@ -25,9 +25,10 @@ describe("access that ends", () => {
 		assert.equal(result.ok, true, JSON.stringify(result));
 	};
 	/** Every way to read the document. All must agree. */
-	const canRead = async (browser: Browser): Promise<boolean> => {
+	const canRead = async (person: "alice" | "bob"): Promise<boolean> => {
+		const browser = person === "alice" ? alice : bob;
 		const [direct, http, html, sharing] = await Promise.all([
-			browser.call("getDocument", { data: { id: SEEDED_DOCUMENT_ID } }),
+			browser.call("getDocument", { data: app.view(person, "acme") }),
 			browser.fetch(`/api/documents/${SEEDED_DOCUMENT_ID}`),
 			browser.fetch(page).then((response) => response.text()),
 			browser
@@ -40,11 +41,11 @@ describe("access that ends", () => {
 	};
 
 	it("follows a share and its removal", async () => {
-		assert.equal(await canRead(bob), false);
+		assert.equal(await canRead("bob"), false);
 		await change("grantRole", "share-with-bob-1");
-		assert.equal(await canRead(bob), true);
+		assert.equal(await canRead("bob"), true);
 
-		const { result } = await bob.call("getDocument", { data: { id: SEEDED_DOCUMENT_ID } });
+		const { result } = await bob.call("getDocument", { data: app.view("bob", "acme") });
 		assert.equal(result.document.canManage, false);
 		const { alice: aliceId } = app.seeded.people;
 		const command = { kind: "revokeMember", resource, subject: { type: "user", id: aliceId } };
@@ -52,21 +53,23 @@ describe("access that ends", () => {
 		assert.equal((await attempt.json()).ok, false);
 
 		await change("revokeMember", "unshare-with-bob");
-		assert.equal(await canRead(bob), false);
+		assert.equal(await canRead("bob"), false);
 	});
 
 	it("ends with organization membership, while the document role is still stored", async () => {
 		await change("grantRole", "share-with-bob-2");
-		assert.equal(await canRead(bob), true);
+		assert.equal(await canRead("bob"), true);
 		const roles = app.roles();
 		app.database
 			.prepare('DELETE FROM "member" WHERE "userId" = ? AND "organizationId" = ?')
 			.run(app.seeded.people.bob, app.seeded.organizations.acme);
-		assert.equal(await canRead(bob), false);
+		assert.equal(await canRead("bob"), false);
 		assert.deepEqual(app.roles(), roles, "only the membership was removed");
 		// Bob is still signed in, with nowhere to go.
 		const viewer = (await bob.call("getViewer")).result;
 		assert.equal(viewer.name, "Bob");
+		assert.equal(viewer.id, app.seeded.people.bob, "a page without a scope still knows its actor");
+		assert.equal(viewer.scope, undefined);
 		assert.deepEqual(viewer.organizations, []);
 		assert.equal((await bob.fetch(page)).status, 404);
 	});
@@ -74,7 +77,7 @@ describe("access that ends", () => {
 	it("ends with the session, for the next read and the next write", async () => {
 		const roles = app.roles();
 		app.database.prepare('DELETE FROM "session" WHERE "userId" = ?').run(app.seeded.people.alice);
-		assert.equal(await canRead(alice), false);
+		assert.equal(await canRead("alice"), false);
 		const command = { kind: "revokeMember", resource, idempotencyKey: "after-sign-out" };
 		const subject = { type: "user", id: app.seeded.people.bob };
 		assert.equal((await alice.execute({ ...command, subject })).status, 401);

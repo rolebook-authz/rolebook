@@ -7,7 +7,7 @@ import type { QueryClient } from "@tanstack/react-query";
 /** The two router methods used here. */
 export interface RouterCache {
 	clearCache(): void;
-	invalidate(): Promise<void>;
+	invalidate(options: { readonly forcePending: true }): Promise<void>;
 }
 
 export interface ScopeSession {
@@ -15,8 +15,9 @@ export interface ScopeSession {
 	readonly isChanging: () => boolean;
 	readonly subscribe: (listener: () => void) => () => void;
 	/**
-	 * Hides the page, drops everything cached, runs `action`, and loads the page again. A change
-	 * asked for while another is running is ignored.
+	 * Hides the page, drops everything cached, runs `action`, and loads the page again, also when
+	 * `action` fails: the server then says who is signed in. The failure is thrown after that. A
+	 * change asked for while another is running is ignored.
 	 */
 	readonly change: (action?: () => Promise<unknown>) => Promise<void>;
 }
@@ -51,7 +52,9 @@ export function createScopeSession(queryClient: QueryClient, router: RouterCache
 				// Again, for anything that was read or written while the action ran.
 				await drop();
 				try {
-					await router.invalidate();
+					// `forcePending` waits for the new load. Without it the router first shows its old
+					// matches again, and keeps them cached if the load ends in a redirect.
+					await router.invalidate({ forcePending: true });
 				} finally {
 					set(false);
 				}

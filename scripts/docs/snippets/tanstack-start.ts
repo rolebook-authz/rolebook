@@ -47,6 +47,7 @@ type __Route<Path extends string> = {
 declare module "@tanstack/react-router" {
 	interface FileRoutesByPath {
 		"/_app": __Route<"/_app">;
+		"/_app/documents/$documentId": __Route<"/_app/documents/$documentId">;
 		"/api/documents/$documentId": __Route<"/api/documents/$documentId">;
 		"/api/sharing/$": __Route<"/api/sharing/$">;
 	}

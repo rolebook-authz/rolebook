@@ -10,7 +10,7 @@ export function getRouter() {
 	const queryClient = createQueryClient();
 	const session: ScopeSession = createScopeSession(queryClient, {
 		clearCache: () => router.clearCache(),
-		invalidate: () => router.invalidate(),
+		invalidate: (options) => router.invalidate(options),
 	});
 	const router = createRouter({
 		routeTree,

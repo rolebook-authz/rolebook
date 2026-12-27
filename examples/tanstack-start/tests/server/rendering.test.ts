@@ -27,7 +27,8 @@ describe("server rendering", () => {
 		assert.equal(response.headers.get("cache-control"), "no-store");
 		const html = await response.text();
 		assert.match(html, /<h1[^>]*>Acme launch plan<\/h1>/);
-		assert.match(html, /<title>Acme launch plan/);
+		// The router keeps a page's title and loader data after access ends, so neither names it.
+		assert.match(html, /<title>Document · Shared documents<\/title>/);
 	});
 
 	it("redirects instead of failing when nobody is signed in", async () => {
@@ -51,7 +52,8 @@ describe("server rendering", () => {
 		};
 		const forbidden = await read(page);
 		assert.match(forbidden ?? "", /isn’t available to you/);
-		assert.equal(await read("/documents/no-such-plan"), forbidden);
+		for (const id of ["no-such-plan", "Launch_Plan", "a".repeat(65), "a".repeat(129)])
+			assert.equal(await read(`/documents/${id}`), forbidden, id);
 	});
 
 	it("keeps concurrent renders of two organizations apart", async () => {
