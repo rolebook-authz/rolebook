@@ -92,6 +92,15 @@ async function resolveAnchor(
 	return typeof incarnationId === "string" ? { incarnationId } : undefined;
 }
 
+export const onInternalError = (error: unknown) => console.error("agent run internal error", error);
+
+/** No agent stack starts for a closing example. This is not a storage failure to try again after. */
+export class ExampleClosedError extends Error {
+	constructor() {
+		super("The example is closed");
+	}
+}
+
 export async function createAgentStack(options: {
 	readonly databaseFile: string;
 	readonly origin: string;
@@ -100,7 +109,6 @@ export async function createAgentStack(options: {
 	readonly getContext: (request: Request) => Promise<TenantContext | undefined>;
 }) {
 	const { keys, origin } = options;
-	const onInternalError = (error: unknown) => console.error("agent run internal error", error);
 	const executor = createBunSqliteQueryExecutor({ filename: options.databaseFile });
 	try {
 		const projection = createSqliteLocalIdentityProjection({ table: IDENTITY_VIEW });

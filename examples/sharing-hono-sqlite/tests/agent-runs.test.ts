@@ -2,17 +2,23 @@
  * Agent runs through the real app: jobs started over the owner's session, edits through the
  * `rename_page` tool handler, and the generic Sharing API that must refuse another run's evidence.
  */
-import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type MutationReceipt, sharingTables } from "@rolebook/sharing-sqlite";
+import * as queryModule from "@rolebook/sharing-sqlite/bun-query";
 import type { RunUpdateResult } from "@rolebook/sharing/agent-runs";
-import { secretDigest } from "../src/agent-runs/jobs.js";
+import * as jobsModule from "../src/agent-runs/jobs.js";
 import { pageDescriptor } from "../src/agent-runs/pages.js";
 import { createFolder, createPage, setAgentEnabled } from "../src/agent-runs/seed.js";
-import { API_AUDIENCE, type AgentStack, RUN_AUDIENCE } from "../src/agent-runs/stack.js";
+import {
+	API_AUDIENCE,
+	type AgentStack,
+	createAgentStack,
+	RUN_AUDIENCE,
+} from "../src/agent-runs/stack.js";
 import { createPageTools } from "../src/agent-runs/tools.js";
 import { Agent } from "../src/agent.js";
 import { deriveKeys, loopbackOrigin } from "../src/config.js";
@@ -102,6 +108,29 @@ async function whileFailing<T>(event: string, work: () => Promise<T>): Promise<T
 		return await work();
 	} finally {
 		example.database.exec("DROP TRIGGER fail_write");
+	}
+}
+/** Runs `work` with every helper on a second example over the same file, whose stack is not started. */
+async function onColdExample(work: () => Promise<void>): Promise<void> {
+	const warm = example;
+	example = await openExample({ databaseFile: warm.databaseFile, origin: ORIGIN, keys });
+	try {
+		await work();
+	} finally {
+		await example.close();
+		example = warm;
+	}
+}
+/** What `work` reported as internal errors of agent runs. */
+async function reportedDuring(work: () => Promise<void>): Promise<unknown[]> {
+	const log = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await work();
+		return log.mock.calls
+			.filter(([message]) => message === "agent run internal error")
+			.map(([, error]) => error);
+	} finally {
+		log.mockRestore();
 	}
 }
 type Update = () => Promise<RunUpdateResult<MutationReceipt>>;
@@ -359,6 +388,95 @@ test("a failure of the application's own storage answers UNAVAILABLE, and the ca
 	expect((await stop(alice, jobId)).body).toEqual({ ok: true, code: "APPLIED" });
 });
 
+test("a stack that cannot start answers UNAVAILABLE, and starts once storage recovers", async () => {
+	const { jobId, credential } = await start(alice);
+	const nextJobId = randomUUID();
+	const edit = { toolCallId: "call-1", pageId, title: "final" };
+	const failure = new Error("unable to open database file");
+	await onColdExample(async () => {
+		const reported = await reportedDuring(async () => {
+			const failing = spyOn(queryModule, "createBunSqliteQueryExecutor").mockImplementation(() => {
+				throw failure;
+			});
+			try {
+				const unavailable = { ok: false, code: "UNAVAILABLE" } as never;
+				expect(await startJob(alice, nextJobId)).toEqual({ status: 409, body: unavailable });
+				expect(await stop(alice, jobId)).toEqual({ status: 409, body: unavailable });
+				expect(await asAgent("/api/agent/tools/rename_page", credential, edit)).toEqual({
+					status: 200,
+					body: unavailable,
+				});
+				expect(
+					await asAgent("/api/agent/tools/settle", credential, { toolCallId: "call-1" }),
+				).toEqual({ status: 200, body: { status: "unavailable" } });
+				// Refused before the stack is needed, so it reports nothing.
+				expect((await stop(alice, "not.an.id")).status).toBe(404);
+			} finally {
+				failing.mockRestore();
+			}
+		});
+		// Once for each of the four calls: every one tried to start the stack again.
+		expect(reported).toHaveLength(4);
+		for (const error of reported) expect(error).toBe(failure);
+		expect(pageNow()).toEqual({ title: "draft", version: "1" });
+
+		await start(alice, nextJobId);
+		expect(await rename(credential, "call-1", "final")).toEqual({ ok: true, status: "committed" });
+		expect(await settle(credential, "call-1")).toEqual({ status: "receipt" });
+		expect((await stop(alice, jobId)).body).toEqual({ ok: true, code: "APPLIED" });
+	});
+});
+
+test("a closed example is not reported as unavailable storage", async () => {
+	const { credential } = await start(alice);
+	await onColdExample(async () => {
+		await example.close();
+		const reported = await reportedDuring(async () => {
+			for (const [tool, body] of [
+				["rename_page", { toolCallId: "call-1", pageId, title: "final" }],
+				["settle", { toolCallId: "call-1" }],
+			] as const)
+				expect(await asAgent(`/api/agent/tools/${tool}`, credential, body)).toEqual({
+					status: 500,
+					body: { error: { code: "INTERNAL", message: "Internal error" } },
+				});
+		});
+		expect(reported).toEqual([]);
+	});
+});
+
+test("an update that does not name its run is rolled back", async () => {
+	const { credential } = await start(alice);
+	// The real stack, except that nothing names the run of an update for `assertJobActive`.
+	const unfenced = spyOn(jobsModule, "fenceCancellation").mockImplementation(
+		(authority) => authority,
+	);
+	let broken: AgentStack;
+	try {
+		broken = await createAgentStack({
+			databaseFile: example.databaseFile,
+			origin: ORIGIN,
+			keys,
+			getContext: async () => undefined,
+		});
+	} finally {
+		unfenced.mockRestore();
+	}
+	try {
+		const reported = await reportedDuring(async () => {
+			expect(
+				await broken.tools.renamePage(credential, { toolCallId: "call-1", pageId, title: "final" }),
+			).toEqual({ ok: false, code: "UNAVAILABLE" });
+		});
+		expect(reported.map(String)).toContain("Error: The update does not name its run");
+	} finally {
+		await broken.close();
+	}
+	expect(pageNow()).toEqual({ title: "draft", version: "1" });
+	// The same saved call commits once the run is named, so nothing else refused it.
+	expect(await rename(credential, "call-1", "final")).toEqual({ ok: true, status: "committed" });
+});
+
 test("a malformed job ID is refused, and each kind of credential has its own digest", async () => {
 	for (const jobId of ["not.an.id", "a".repeat(129)])
 		expect(await stop(alice, jobId)).toEqual({
@@ -366,8 +484,8 @@ test("a malformed job ID is refused, and each kind of credential has its own dig
 			body: { error: { code: "NOT_FOUND_OR_DENIED", message: "Not found or denied" } } as never,
 		});
 	const secret = randomBytes(32).toString("base64url");
-	expect(secretDigest("agent-api-key-digest", secret)).not.toBe(
-		secretDigest("run-credential-digest", secret),
+	expect(jobsModule.secretDigest("agent-api-key-digest", secret)).not.toBe(
+		jobsModule.secretDigest("run-credential-digest", secret),
 	);
 });
 

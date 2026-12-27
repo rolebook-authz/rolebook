@@ -242,7 +242,8 @@ For agent runs it also proves that:
 - stopping one run leaves another run of the same agent and owner usable, and disabling the agent
   refuses both;
 - once a job is cancelled, neither the next retry nor an edit already in progress changes the page;
-- when the application's own storage fails, every call answers `UNAVAILABLE` and can be repeated;
+- when the application's own storage fails, even while the agent stack first starts, every call answers
+  `UNAVAILABLE` (`unavailable` for `settle`) and can be repeated;
 - the run is refused after its owner loses the role on the page, or their membership;
 - with the same page, invocation ID and update in two runs, neither the facade nor the generic HTTP
   routes accept the other run's ID or attempt handle.

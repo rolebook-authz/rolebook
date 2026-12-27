@@ -4,7 +4,7 @@
  * a failed start, and a failure to close one never skips the others.
  */
 import { callerOf } from "./agent-runs/caller.js";
-import { type AgentStack, createAgentStack } from "./agent-runs/stack.js";
+import { type AgentStack, createAgentStack, ExampleClosedError } from "./agent-runs/stack.js";
 import { createApp } from "./app.js";
 import { createAuth } from "./auth.js";
 import { attemptAll, closeAll, combineFailures } from "./cleanup.js";
@@ -45,7 +45,7 @@ export async function openExample(options: {
 		// Built on first use: it loads the active policy, whose table the migration creates. Never once
 		// the example is closing, because nothing would close its connections.
 		const agentStack = (): Promise<AgentStack> => {
-			if (closing) return Promise.reject(new Error("The example is closed"));
+			if (closing) return Promise.reject(new ExampleClosedError());
 			agents ??= createAgentStack({
 				databaseFile: options.databaseFile,
 				origin: options.origin,
