@@ -134,13 +134,14 @@ export function checkContract(contract: Contract, result: StageResult | null): v
 			throw new CheckError("SDK_CONTRACT_FAILED", name);
 	}
 	const { stdout, stderr } = requireSuccess(result?.commands, "client", "SDK_CONTRACT_FAILED");
+	// A healthy client can report a transport error when the stub fails to reply.
+	if (result?.stubError !== undefined)
+		throw new CheckError(result.stubError === "STAGE_TIMEOUT" ? "STAGE_TIMEOUT" : "STAGE_CRASHED");
 	const lines = stdout.split("\n");
 	for (const [index, { name, line }] of contract.cases.entries())
 		if (lines[index] !== line) throw new CheckError("SDK_CONTRACT_FAILED", name);
 	if (lines.length !== contract.cases.length + 1 || lines.at(-1) !== "" || stderr !== "")
 		throw new CheckError("SDK_CONTRACT_FAILED");
-	if (result?.stubError !== undefined)
-		throw new CheckError(result.stubError === "STAGE_TIMEOUT" ? "STAGE_TIMEOUT" : "STAGE_CRASHED");
 	if (
 		requests.length !== contract.cases.length ||
 		requests.includes(null) ||

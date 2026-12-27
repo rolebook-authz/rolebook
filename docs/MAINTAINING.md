@@ -450,9 +450,11 @@ run on a new machine yet, so record `diskUsedBytes` and the phase durations from
    JSON member names after decoding escapes. Requests rejected by the HTTP server still count.
    After the client exits, the stub drains queued connections and waits for active handlers.
    A handler error or a drain longer than three seconds makes the result inconclusive unless
-   the recorded requests or client result already prove a failure. The client must send exactly
-   those requests, return the right typed result, let only the allow through its enforcement
-   call and report the last one as a protocol error.
+   a recorded request violates the contract, the client exits with a nonzero status or its output
+   exceeds the limit. A missing reply can change what a healthy client prints, so the verifier
+   checks the output only when the stub finishes cleanly. The client must send exactly those
+   requests, return the right typed result, let only the allow through its enforcement call and
+   report the last one as a protocol error.
 
 The report adds the release commit, the asset digests, the Go sums, the Rust dependencies and
 `results`, with the exit code of each part that ran. One client's failure does not stop the others.

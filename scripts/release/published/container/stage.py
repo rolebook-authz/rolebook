@@ -272,13 +272,17 @@ class Handler(BaseHTTPRequestHandler):
         length = self.headers.get("Content-Length", "0")
         size = int(length) if re.fullmatch("[0-9]{1,6}", length) else MAX_BODY + 1
         body = self.rfile.read(size) if size <= MAX_BODY else b""
+        if size <= MAX_BODY and len(body) != size:
+            # The harness may have killed the client mid-write. Keep the incomplete slot.
+            self.close_connection = True
+            return
         with self.server.lock:
             self.server.requests[index] = {
                 "method": self.command,
                 # BaseHTTPRequestHandler collapses leading slashes in self.path.
                 "path": self.requestline.split()[1],
                 "headers": [[name.lower(), value] for name, value in self.headers.items()],
-                "body": request_body(body) if len(body) == size else None,
+                "body": request_body(body),
             }
         recorded = self.server.responses
         # A request too many gets no usable answer. The driver refuses the run because of it.

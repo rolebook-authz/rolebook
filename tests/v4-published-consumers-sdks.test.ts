@@ -658,6 +658,19 @@ describe("SDK contract checks", () => {
 		}
 	});
 
+	test("a dropped stub reply can change the output of a successful client", () => {
+		for (const index of [0, 1, 2]) {
+			const lines = contract.cases.map(({ line }) => line);
+			lines[index] = "unavailable other refuse";
+			const commands = { client: succeeded(`${lines.join("\n")}\n`) };
+			const result = { ...good(), commands };
+			expect(reasonOf(() => checkContract(contract, result))).toBe("SDK_CONTRACT_FAILED");
+			for (const stubError of ["STAGE_CRASHED", "STAGE_TIMEOUT"] as const) {
+				expect(reasonOf(() => checkContract(contract, { ...result, stubError }))).toBe(stubError);
+			}
+		}
+	});
+
 	test("separates a client that failed from one that proved nothing", () => {
 		const cases: [Partial<CommandResult> | undefined, Reason][] = [
 			[{ status: 1 }, "SDK_CONTRACT_FAILED"],
@@ -1119,7 +1132,10 @@ print(json.dumps([
 		expect(existsSync(marker)).toBe(false);
 	}, 20_000);
 
-	const request = (commands: { id: string; argv: string[] }[], isolation: unknown = false) => {
+	const request = (
+		commands: { id: string; argv: string[]; env?: Record<string, string> }[],
+		isolation: unknown = false,
+	) => {
 		const path = join(directory(), "request.json");
 		const env = { PATH: process.env.PATH ?? "" };
 		writeFileSync(
@@ -1360,6 +1376,35 @@ print(json.dumps([exercise(mode) for mode in ("accepted", "queued", "unused", "s
 		}
 	}, 20_000);
 
+	test("a broken stub reply is inconclusive with the real Python client", async () => {
+		const path = request([
+			{
+				id: "client",
+				argv: [
+					"python3",
+					"-B",
+					join(root, "scripts/release/published/consumer/python/main.py"),
+					"{stub}",
+					...contract.args,
+				],
+				env: { PATH: process.env.PATH ?? "", PYTHONPATH: join(root, "sdks/python/src") },
+			},
+		]);
+		const { value } = await python(
+			`
+with patch.object(stage.Handler, "end_headers", side_effect=ConnectionResetError):
+    print(json.dumps(stage.main(sys.argv[1])))`,
+			[path],
+		);
+		expect(value.requests).toHaveLength(3);
+		expect(value.commands.client).toMatchObject({
+			status: 0,
+			stdout: "unavailable other refuse\n".repeat(3),
+		});
+		expect(value.stubError).toBe("STAGE_CRASHED");
+		expect(reasonOf(() => checkContract(contract, value))).toBe("STAGE_CRASHED");
+	}, 20_000);
+
 	test("keeps a failed or output-limited client result when the reply resets", async () => {
 		const client = String.raw`
 import json, sys
@@ -1408,8 +1453,15 @@ with stage.Stub([]) as stub:
         with conn.makefile("rb") as response:
             response.read()
     print(json.dumps(stub.requests))`);
-		expect(requests).toHaveLength(1);
-		expect(requests[0]).toMatchObject({ method: "POST", path: "/", body: null });
+		expect(requests).toEqual([null]);
+		const commands = { client: succeeded(goodOutput()) };
+		expect(reasonOf(() => checkContract(contract, { commands, requests }))).toBe(
+			"SDK_CONTRACT_FAILED",
+		);
+		const killed = { client: succeeded("", { timedOut: true, status: null }) };
+		expect(reasonOf(() => checkContract(contract, { commands: killed, requests }))).toBe(
+			"STAGE_TIMEOUT",
+		);
 	}, 20_000);
 
 	test("runs the Python program against this checkout's client", async () => {
