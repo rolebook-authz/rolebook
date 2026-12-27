@@ -32,13 +32,15 @@ import { assetNames } from "../scripts/release/published/github";
 import { parseInventory } from "../scripts/release/published/plan";
 import { type Reason, REASONS } from "../scripts/release/published/reasons";
 import { NPM } from "../scripts/release/published/registry";
+import { TOKIO_VERSION } from "../scripts/release/published/sdk-checks";
 import { emptyEvidence, RUNTIMES } from "../scripts/release/published/sdks";
 
 const root = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
 const GIB = 1024 ** 3;
 const COMMIT = "a".repeat(40);
-const VERSION = "0.1.0";
+const VERSION = sdkVersion(read("sdks/python/pyproject.toml"), read("sdks/rust/Cargo.toml"));
+const TOKIO = `tokio@${TOKIO_VERSION} sha256:${"e".repeat(64)}`;
 const MARKER = "do-not-copy-this";
 
 const temporary: string[] = [];
@@ -294,7 +296,7 @@ function passing(mode: Mode): Json {
 			go: { sum: `h1:${"A".repeat(43)}=`, goModSum: `h1:${"B".repeat(43)}=` },
 			rust: {
 				lockSha256: "d".repeat(64),
-				dependencies: [`tokio@1.54.1 sha256:${"e".repeat(64)}`],
+				dependencies: [TOKIO],
 			},
 		},
 	};
@@ -325,7 +327,9 @@ describe("the driver's report", () => {
 		type Edit = readonly [string, unknown];
 		const { phases, packages } = passing("npm");
 		const { images } = passing("sdk-rehearsal").sdk;
+		const otherTokio = TOKIO.replace(TOKIO_VERSION, "0.0.0");
 		const shared: Edit[] = [
+			["results", { npm: 1 }],
 			["exitCode", 1],
 			["exitCode", undefined],
 			["sourceCommit", "b".repeat(40)],
@@ -343,6 +347,9 @@ describe("the driver's report", () => {
 		];
 		const own: Record<Mode, Edit[]> = {
 			npm: [
+				["kind", "local-rehearsal"],
+				["publishedRelease", false],
+				["sdk", {}],
 				["schemaVersion", 2],
 				["ecosystem", "all"],
 				["phases", phases.slice(1)],
@@ -358,6 +365,9 @@ describe("the driver's report", () => {
 				["packages.0.sourceCommit", MARKER],
 			],
 			"sdk-rehearsal": [
+				["schemaVersion", 1],
+				["ecosystem", "npm"],
+				["packages", packages],
 				["kind", "published"],
 				["publishedRelease", true],
 				["publishedRelease", undefined],
@@ -365,7 +375,8 @@ describe("the driver's report", () => {
 				["sdk", undefined],
 				["sdk.go", undefined],
 				["sdk.rust", undefined],
-				["sdk.version", "0.2.0"],
+				["sdk.commit", "b".repeat(40)],
+				["sdk.version", VERSION === "0.2.0" ? "0.1.0" : "0.2.0"],
 				["sdk.images", { ...images, go: "golang:latest" }],
 				["sdk.assets", { ...assets, "release.json": "f".repeat(64) }],
 				["sdk.assets", { ...assets, extra: "f".repeat(64) }],
@@ -373,6 +384,10 @@ describe("the driver's report", () => {
 				["sdk.go.goModSum", ""],
 				["sdk.rust.lockSha256", MARKER],
 				["sdk.rust.dependencies", []],
+				["sdk.rust.dependencies", [TOKIO.replace("tokio@", "tokio-macros@")]],
+				["sdk.rust.dependencies", [otherTokio]],
+				["sdk.rust.dependencies", [TOKIO, TOKIO]],
+				["sdk.rust.dependencies", [TOKIO, otherTokio]],
 				["sdk.rust.dependencies", "tokio"],
 				["sdk.rust.dependencies", [MARKER]],
 			],
@@ -511,21 +526,17 @@ describe("the driver process", () => {
 	});
 
 	// The inner shell stands for the driver behind `bun run`.
-	const driver = (trap: string) => [
-		"-c",
-		`sh -c 'trap "${trap}" INT; echo ready; while :; do sleep 0.05; done'; exit $?`,
-	];
-
 	test("lets the driver clean up after an interrupt", async () => {
 		const stop = new AbortController();
-		const path = directory();
+		const path = join(directory(), "runner temp");
+		mkdirSync(path);
 		const running = runDriver(
 			"sh",
 			[
 				"-c",
-				`trap : INT; ${driver(`echo cleaned; exit 2`)[1]?.replace("echo ready", `touch ${path}/ready`)}`,
+				`trap : INT; sh -c 'trap "echo cleaned; exit 2" INT; touch ready; while :; do sleep 0.05; done'; exit $?`,
 			],
-			options({ signal: stop.signal }),
+			options({ cwd: path, signal: stop.signal }),
 		);
 		while (!existsSync(join(path, "ready"))) await Bun.sleep(5);
 		stop.abort();
@@ -533,7 +544,11 @@ describe("the driver process", () => {
 	});
 
 	test("kills a driver that ignores the interrupt after a timeout", async () => {
-		const result = await runDriver("sh", driver(""), options({ timeoutMs: 300, graceMs: 100 }));
+		const result = await runDriver(
+			"sh",
+			["-c", `sh -c 'trap "" INT; while :; do sleep 0.05; done'; exit $?`],
+			options({ timeoutMs: 300, graceMs: 100 }),
+		);
 		expect(result).toMatchObject({ status: null, timedOut: true });
 	});
 });
@@ -626,6 +641,7 @@ describe("a run", () => {
 				};
 				return result;
 			},
+			remove: currentMachine(checkout).remove,
 			disk: () => ({ device: 1, freeBytes: 12 * GIB }),
 			sampleMs: 1000,
 			log: (line) => void logs.push(line),
@@ -790,6 +806,8 @@ describe("a run", () => {
 							: answer;
 		const cases: [string, Options][] = [
 			["DOCKER_UNAVAILABLE", { execute: docker(new Error("spawn docker")) }],
+			["DOCKER_UNAVAILABLE", { execute: docker(done("linux/amd64 28.0.4", { truncated: true })) }],
+			["DOCKER_UNAVAILABLE", { execute: docker(done("linux/amd64 28.0.4", { timedOut: true })) }],
 			["DOCKER_UNAVAILABLE", { execute: docker(done("", { status: 1 })) }],
 			["DOCKER_UNAVAILABLE", { execute: docker(done("linux/arm64 28.0.4\n")) }],
 			["DOCKER_UNAVAILABLE", { execute: docker(done(`linux/amd64 28.0.4 ${MARKER}\n`)) }],
@@ -835,7 +853,12 @@ describe("a run", () => {
 	});
 
 	test("a failed build names its step, keeps its log private and cleans up", async () => {
-		for (const answer of [done("", { status: 101, stderr: MARKER }), new Error("spawn cargo")]) {
+		for (const answer of [
+			done("", { status: 101, stderr: MARKER }),
+			done("", { timedOut: true, stderr: MARKER }),
+			done("", { truncated: true, stderr: MARKER }),
+			new Error("spawn cargo"),
+		]) {
 			const { code, summary, logs, left, checkout, driven } = await verify({
 				mode: "sdk-rehearsal",
 				env: { LD_LIBRARY_PATH: undefined, ImageVersion: MARKER },
@@ -851,6 +874,70 @@ describe("a run", () => {
 			expect(left).toEqual([]);
 			expect(existsSync(join(checkout, "sdks/python/dist"))).toBe(false);
 		}
+	});
+
+	test("scratch removal cannot hide a failure or leave a pass", async () => {
+		const machine = {
+			remove: () => {
+				throw new Error("cleanup");
+			},
+		};
+		const pass = await verify({ machine });
+		expect(pass.code).toBe(2);
+		expect(pass.summary).toContain("Stopped: `CLEANUP_FAILED`");
+		expect(pass.summary).not.toContain("built from");
+		const fail = await verify({
+			machine,
+			driver: () => ({ status: 1, stdout: JSON.stringify(failing("npm", "INTEGRITY_MISMATCH")) }),
+		});
+		expect(fail.code).toBe(1);
+		expect(fail.summary).toContain("INTEGRITY_MISMATCH");
+		expect(fail.summary).not.toContain("CLEANUP_FAILED");
+		for (const result of [pass, fail]) expect(result.logs).toContain("could not be removed");
+	});
+
+	test("a cleanup error leaves the build failure intact and still tries every output", async () => {
+		for (const failed of [false, true]) {
+			const paths: string[] = [];
+			const result = await verify({
+				mode: "sdk-rehearsal",
+				execute: (name, args) =>
+					failed && name === "cargo" && args[0] === "package"
+						? done("", { status: 101 })
+						: undefined,
+				machine: {
+					remove: (path) => {
+						paths.push(path);
+						if (paths.length === 1) throw new Error("cleanup");
+						rmSync(path, { recursive: true, force: true });
+					},
+				},
+			});
+			expect(result.code).toBe(2);
+			expect(result.driven).toBeUndefined();
+			expect(result.summary).toContain(
+				failed
+					? "Stopped: `PACKAGING_FAILED` (package the Rust crate)"
+					: "Stopped: `CLEANUP_FAILED`",
+			);
+			expect(result.logs).toContain("could not be removed");
+			expect(paths.slice(1, -1)).toEqual(
+				["dist", "build", "src/rolebook.egg-info"].map((name) =>
+					join(result.checkout, "sdks/python", name),
+				),
+			);
+			expect(existsSync(join(result.checkout, "sdks/python/dist"))).toBe(false);
+			expect(result.left).toEqual([]);
+		}
+	});
+
+	test("the driver reports an invalid npm inventory before the independent comparison", async () => {
+		const result = await verify({
+			before: (path) => writeFileSync(join(path, ".github/ci/release-inventory.json"), "{}"),
+			driver: () => ({ status: 1, stdout: JSON.stringify(failing("npm", "INVENTORY_INVALID")) }),
+		});
+		expect(result.code).toBe(1);
+		expect(result.summary).toContain("INVENTORY_INVALID");
 	});
 
 	test("a pass without a summary is not a pass, and a failure keeps its code", async () => {

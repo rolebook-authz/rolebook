@@ -536,10 +536,11 @@ as evidence. The dispatched commit, the workflow's commit, the checkout and the 
 **Re-run jobs** uses the commit of the first run. After `main` changes, start a new run instead. A
 second run of a mode waits for the first, and GitHub keeps only the newest waiting run.
 
-The job fails with the exit code of the check, and the summary names the outcome: `failed`,
-`inconclusive` or `unpublished`, as in the tables above. The job also fails, as `inconclusive`, when the
-check exits with 0 but its report is missing, cut off, incomplete or contradicts the checkout. A stop
-before the check, such as a failed package build, names its reason and step. Only a green run is a pass.
+The job preserves a nonzero exit code from the check. With a valid report, the summary names the
+outcome as `failed`, `inconclusive` or `unpublished`. If the report is missing, cut off, incomplete or
+contradictory, the summary says `inconclusive` even when the check failed. A zero exit with invalid
+evidence or a cleanup failure becomes exit 2. A stop before the check, such as a failed package
+build, names its reason and step. Only a green run is a pass.
 
 The summary has only fields that `.github/scripts/docker-verification.ts` validated: the versions and
 source commits or asset digests, the reason codes, the duration of each phase, the runner image, the
@@ -549,8 +550,9 @@ That also works when GitHub Actions is unavailable.
 
 Know the limits of this evidence:
 
-- Free space is sampled once per second on the filesystems of the checkout, the temporary files and
-  Docker's data directory. The lowest sample can miss a shorter dip.
+- Each filesystem used by the checkout, temporary files or Docker's data directory needs at least
+  3 GiB free for npm or 8 GiB for the SDK rehearsal at startup. The job samples free space once per
+  second. The lowest sample can miss a shorter dip.
 - The disk and time limits are estimates until the first runs. Whether the read-only npm cache and the
   2 GB container limit hold on this machine is also open. Do not weaken the isolation to make a run pass.
 - A timeout or a cancelled run first asks the check to remove its containers. GitHub kills the step

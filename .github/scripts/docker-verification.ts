@@ -29,6 +29,7 @@ import {
 	type Reason,
 } from "../../scripts/release/published/reasons";
 import { NPM } from "../../scripts/release/published/registry";
+import { TOKIO_VERSION } from "../../scripts/release/published/sdk-checks";
 import { emptyEvidence, RUNTIMES } from "../../scripts/release/published/sdks";
 
 const GIB = 1024 ** 3;
@@ -199,6 +200,7 @@ export type Machine = {
 	env: Record<string, string | undefined>;
 	execute: typeof runChild;
 	drive: typeof runDriver;
+	remove: (path: string) => void;
 	disk: (path: string) => { device: number; freeBytes: number };
 	sampleMs: number;
 	log: (text: string) => void;
@@ -211,6 +213,7 @@ export function currentMachine(root: string): Machine {
 		env: process.env,
 		execute: runChild,
 		drive: runDriver,
+		remove: (path) => rmSync(path, { recursive: true, force: true }),
 		disk: (path) => {
 			const { bavail, bsize } = statfsSync(path);
 			return { device: statSync(path).dev, freeBytes: bavail * bsize };
@@ -420,6 +423,7 @@ function readSdkEvidence(
 	const { sum, goModSum } = sdk.go;
 	const { lockSha256, dependencies } = sdk.rust;
 	if (
+		sdk.commit !== undefined ||
 		sdk.version !== version ||
 		!Bun.deepEquals(sdk.images, emptyEvidence(version).images) ||
 		!Bun.deepEquals(sdk.assets, assets) ||
@@ -427,10 +431,11 @@ function readSdkEvidence(
 		!matches(goModSum, GO_SUM) ||
 		!matches(lockSha256, SHA256) ||
 		!Array.isArray(dependencies) ||
-		dependencies.length === 0 ||
 		!dependencies.every((entry) => matches(entry, /^[\w-]+@[\w.+-]+ sha256:[0-9a-f]{64}$/))
 	)
 		return undefined;
+	const tokio = dependencies.filter((entry: string) => entry.startsWith("tokio@"));
+	if (tokio.length !== 1 || !tokio[0]?.startsWith(`tokio@${TOKIO_VERSION} `)) return undefined;
 	return [
 		["SDK version in this checkout", version],
 		...Object.entries(assets),
@@ -458,9 +463,21 @@ export function readReport(text: string, status: number, expected: Expected): Re
 		!isRecord(report) ||
 		report.exitCode !== status ||
 		(report.sourceCommit !== commit && (status === 0 || report.sourceCommit !== undefined)) ||
+		report.results !== undefined ||
 		(mode === "npm"
-			? report.schemaVersion !== 1 || report.ecosystem !== "npm"
-			: report.kind !== "local-rehearsal" || report.publishedRelease !== false) ||
+			? report.schemaVersion !== 1 ||
+				report.ecosystem !== "npm" ||
+				report.kind !== undefined ||
+				report.publishedRelease !== undefined ||
+				report.sdk !== undefined
+			: report.kind !== "local-rehearsal" ||
+				report.publishedRelease !== false ||
+				report.schemaVersion !== undefined ||
+				report.ecosystem !== undefined ||
+				report.node !== undefined ||
+				report.npm !== undefined ||
+				report.packages !== undefined ||
+				report.excluded !== undefined) ||
 		!Array.isArray(report.failures) ||
 		!Array.isArray(report.phases)
 	)
@@ -605,7 +622,8 @@ async function preflight({ machine, run, signal, env, scratch }: Session): Promi
 			.execute("docker", args, { env, timeoutMs: 15 * SECOND, maxOutputBytes: 64 * 1024, signal })
 			.catch(() => undefined);
 		signal.throwIfAborted();
-		if (result?.status !== 0) throw new Stop("DOCKER_UNAVAILABLE");
+		if (result?.status !== 0 || result.timedOut || result.truncated)
+			throw new Stop("DOCKER_UNAVAILABLE");
 		return result.stdout.trim();
 	};
 	const server = await docker(
@@ -644,6 +662,19 @@ async function measure<T>(
 	} finally {
 		run.stages.push({ stage, result, durationMs: performance.now() - started, disks: stop() });
 	}
+}
+
+function removeOwned(machine: Machine, paths: readonly string[]): boolean {
+	let clean = true;
+	for (const path of paths) {
+		try {
+			machine.remove(path);
+		} catch {
+			clean = false;
+		}
+	}
+	if (!clean) machine.log("Some files of this run could not be removed.");
+	return clean;
 }
 
 /** Builds the five assets the way `sdk-release.yml` does and removes only its own build files. */
@@ -686,9 +717,11 @@ async function packageSdks(
 			.catch(() => undefined);
 		signal.throwIfAborted();
 		if (result) machine.log(`${step}\n${result.stdout}${result.stderr}`);
-		if (result?.status !== 0) throw new Stop("PACKAGING_FAILED", step);
+		if (result?.status !== 0 || result.timedOut || result.truncated)
+			throw new Stop("PACKAGING_FAILED", step);
 		return result.stdout;
 	};
+	let clean: boolean;
 	try {
 		for (const [tool, expected] of [
 			["python", `Python ${RUNTIMES.python.version}\n`],
@@ -719,8 +752,10 @@ async function packageSdks(
 				() => "passed",
 			);
 	} finally {
-		for (const path of [build, ...outputs]) rmSync(path, { recursive: true, force: true });
+		// Attempt every path without replacing an earlier packaging error.
+		clean = removeOwned(machine, [build, ...outputs]);
 	}
+	if (!clean) throw new Stop("CLEANUP_FAILED");
 	const assets = Object.fromEntries(
 		Object.values(assetNames(version)).map((name) => [
 			name,
@@ -740,8 +775,14 @@ async function check(session: Session): Promise<number> {
 	const [name, ...args] = command;
 	let expected: Expected;
 	if (run.mode === "npm") {
-		const inventory = parseInventory(readFileSync(join(machine.root, inventoryPath), "utf8"));
-		expected = { mode: "npm", commit, inventory };
+		expected = {
+			mode: "npm",
+			commit,
+			// Let the driver classify invalid inputs. Only a pass needs an independent comparison.
+			get inventory() {
+				return parseInventory(readFileSync(join(machine.root, inventoryPath), "utf8"));
+			},
+		};
 	} else {
 		const packaged = await packageSdks(session, filesystems);
 		expected = packaged.expected;
@@ -801,10 +842,7 @@ export async function runVerification(argv: readonly string[], machine: Machine)
 		if (!(error instanceof Stop)) machine.log(String(error));
 		run.stop = error instanceof Stop ? error : new Stop("INTERNAL_ERROR");
 	}
-	try {
-		if (scratch) rmSync(scratch, { recursive: true, force: true });
-	} catch {
-		machine.log("The files of this run could not be removed.");
+	if (scratch && !removeOwned(machine, [scratch])) {
 		if (code === 0) run.stop = new Stop("CLEANUP_FAILED");
 		code ||= 2;
 	}
