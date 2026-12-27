@@ -276,8 +276,8 @@ request. Pass `getMember` for strict store reads.
 The default reads are trusted only when nothing else can answer them. Construction throws
 `BetterAuthCoreConfigurationError` for cookie-only sessions (`STATELESS_SESSIONS_UNSUPPORTED`), a
 missing or duplicated organization plugin, and any plugin or hook that could rewrite the session or
-the member: `customSession`, another plugin's `getSession` or `getActiveMember`, or a request hook
-(`CUSTOM_SESSION_UNSUPPORTED`). The same check runs once more on the effective options of
+the member: `customSession`, another plugin's `getSession` or `getActiveMember`, a request hook, or a
+plugin's auth-completion hook (`CUSTOM_SESSION_UNSUPPORTED`). The same check runs once more on the effective options of
 `auth.$context` before the first request, since a plugin's `init()` can add hooks or plugins.
 
 The error message names each plugin or hook that caused the refusal. To resolve it, do one of these:
@@ -287,6 +287,13 @@ The error message names each plugin or hook that caused the refusal. To resolve 
   A plugin that only replaces `getSession` needs `resolveSession`, and one that only replaces
   `getActiveMember` needs `getMember`.
 - Bind a separate server `auth` instance that uses the same options (including database, `secret`, cookie, session, `secondaryStorage`, and `organization()` settings), without the refused plugins or request hooks.
+
+An auth-completion hook is one a plugin registers with Better Auth outside its `hooks` option. Better
+Auth 1.8 prereleases, since `1.8.0-beta.5`, run it after every ordinary `after` hook, and it can replace
+the answer as they can. The binding therefore treats it as a request hook and refuses both default
+reads, even when the plugin has no `hooks`. The error names it as `plugin "<id>" auth-completion hook`.
+The binding refuses the registration on every Better Auth version, including 1.7, which never runs it.
+This check does not add 1.8 to the [supported range](#entry-points-and-database-support).
 
 No plugin is exempt by its `id`, version or hook shape, because any plugin can claim them. Two common
 plugins are therefore refused with the default reads:

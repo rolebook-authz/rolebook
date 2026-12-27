@@ -411,8 +411,9 @@ export interface CreateBetterAuthCoreBindingOptions<TRole extends string = strin
 	/**
 	 * The Better Auth instance. Required unless both `resolveSession` and `getMember` are supplied.
 	 * Its default session and member reads are used only when nothing else in its configuration
-	 * (another plugin's `getSession` or `getActiveMember`, `customSession`, a request hook, or a
-	 * stateless cookie-only session) could choose the session or the member.
+	 * (another plugin's `getSession` or `getActiveMember`, `customSession`, a request hook, a
+	 * plugin's auth-completion hook, or a stateless cookie-only session) could choose the session or
+	 * the member.
 	 */
 	readonly auth?: BetterAuthCoreAuthLike | undefined;
 	readonly roleMap: BetterAuthRoleMap<TRole>;
@@ -422,8 +423,8 @@ export interface CreateBetterAuthCoreBindingOptions<TRole extends string = strin
 	readonly unknownRole?: "ignore" | "reject" | undefined;
 	/**
 	 * A trusted, authoritative session read. Required when the instance overrides `getSession`
-	 * (`customSession` included), runs request hooks (then `getMember` is required too), or keeps
-	 * sessions only in the cookie.
+	 * (`customSession` included), runs request hooks or a plugin's auth-completion hook (then
+	 * `getMember` is required too), or keeps sessions only in the cookie.
 	 */
 	readonly resolveSession?:
 		| ((headers: Headers) => Promise<BetterAuthCoreSession | null | undefined>)
@@ -484,6 +485,31 @@ interface PluginView {
 	readonly id: unknown;
 	readonly endpoints: readonly (readonly [string, unknown])[];
 	readonly hooks: unknown;
+	/** Whether the plugin registers an auth-completion hook, whatever it registered. */
+	readonly completion: boolean;
+}
+
+/**
+ * The key a Better Auth plugin registers an auth-completion hook under, outside `hooks`. A release
+ * that dispatches it runs the hook after every ordinary after-hook, with the same power to replace
+ * an endpoint's answer.
+ */
+const AUTH_COMPLETION = Symbol.for("better-auth.internal.auth-completion");
+
+/**
+ * Whether a plugin registers an auth-completion hook. Presence alone counts, enumerable or not and
+ * whatever the value is, on every Better Auth release: judging the value would have to repeat how a
+ * release validates it. An accessor or an inherited registration is refused as in `own`.
+ */
+function registersCompletion(plugin: object, where: string): boolean {
+	const descriptor = Object.getOwnPropertyDescriptor(plugin, AUTH_COMPLETION);
+	if (descriptor === undefined) {
+		if (AUTH_COMPLETION in plugin)
+			invalid(`${where} auth-completion hook must be an own data property`);
+		return false;
+	}
+	if (!("value" in descriptor)) invalid(`${where} auth-completion hook must be a data property`);
+	return true;
 }
 
 /** Endpoint names the provenance check must see even when they are non-enumerable own keys. */
@@ -505,7 +531,12 @@ function pluginView(plugin: unknown, where: string): PluginView {
 			endpoints.push([key, isObject(endpoint) ? own(endpoint, "path", key) : undefined]);
 		}
 	}
-	return { id: own(plugin, "id", where), endpoints, hooks: own(plugin, "hooks", where) };
+	return {
+		id: own(plugin, "id", where),
+		endpoints,
+		hooks: own(plugin, "hooks", where),
+		completion: registersCompletion(plugin, where),
+	};
 }
 
 function nonEmptyHookList(value: unknown): boolean {
@@ -521,8 +552,8 @@ function pluginLabel(plugin: PluginView, index: number): string {
 }
 
 /**
- * Every request hook (the instance's own or a plugin's) that can rewrite an endpoint's answer, named
- * for the refusal. A plugin's `id`, version or hook shape never exempts it: any plugin can claim them.
+ * Every request hook (the instance's own, a plugin's, or a plugin's auth-completion hook) that can
+ * rewrite an endpoint's answer, named for the refusal. A plugin's `id`, version or hook shape never exempts it: any plugin can claim them.
  */
 function authHookSources(hooks: unknown, plugins: readonly PluginView[]): readonly string[] {
 	const sources: string[] = [];
@@ -534,13 +565,15 @@ function authHookSources(hooks: unknown, plugins: readonly PluginView[]): readon
 	}
 	plugins.forEach((plugin, index) => {
 		const pluginHooks = plugin.hooks;
-		if (pluginHooks === undefined || pluginHooks === null) return;
 		const label = pluginLabel(plugin, index);
-		if (!isPlainObject(pluginHooks)) sources.push(`${label} hooks`);
-		else
-			for (const phase of ["before", "after"])
-				if (nonEmptyHookList(own(pluginHooks, phase, "plugin.hooks")))
-					sources.push(`${label} hooks.${phase}`);
+		if (pluginHooks !== undefined && pluginHooks !== null) {
+			if (!isPlainObject(pluginHooks)) sources.push(`${label} hooks`);
+			else
+				for (const phase of ["before", "after"])
+					if (nonEmptyHookList(own(pluginHooks, phase, "plugin.hooks")))
+						sources.push(`${label} hooks.${phase}`);
+		}
+		if (plugin.completion) sources.push(`${label} auth-completion hook`);
 	});
 	return sources;
 }
@@ -694,8 +727,9 @@ function field(value: unknown, key: string): unknown {
  * The configuration is verified twice before Better Auth's own reads are trusted: synchronously at
  * construction against `auth.options`, and once more, before the first request, against the
  * effective options of `await auth.$context`, which plugin `init()` may have extended with hooks
- * or plugins. A refused configuration throws `BetterAuthCoreConfigurationError`; the second check
- * is retried on the next request until it passes.
+ * or plugins. A plugin that registers an auth-completion hook counts as one with request hooks. A
+ * refused configuration throws `BetterAuthCoreConfigurationError`; the second check is retried on
+ * the next request until it passes.
  */
 export function createBetterAuthCoreBinding<TRole extends string>(
 	options: CreateBetterAuthCoreBindingOptions<TRole>,

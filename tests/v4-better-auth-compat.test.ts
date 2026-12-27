@@ -336,6 +336,81 @@ describe("version resolution", () => {
 	});
 });
 
+describe("an exact prerelease and the move of latest to the next minor", () => {
+	const published = ["1.7.14", "1.7.29", "1.7.32", "1.8.0-beta.12", "1.8.0-beta.13", "1.8.0"];
+	const context = { peerRange: ">=1.7.14 <1.8", pinned: "1.7.29" };
+	/** The registry with these tags; `1.8.0` is published only once `latest` names it. */
+	const registry = (tags: Readonly<Record<string, string>>): Packument => ({
+		"dist-tags": tags,
+		versions: Object.fromEntries(
+			published
+				.filter((version) => version !== "1.8.0" || tags.latest === version)
+				.map((version) => [
+					version,
+					{ dist: { integrity: `sha512-${version}`, tarball: tarballUrl(version) } },
+				]),
+		),
+	});
+	const today = registry({ latest: "1.7.32", beta: "1.8.0-beta.13" });
+	const moved = registry({ latest: "1.8.0", beta: "1.8.0-beta.13" });
+	const label = (spec: string, packument: Packument) =>
+		resolveLanes(
+			parseLanes([spec], { prerelease: spec.startsWith("next=") ? ["next"] : [] }),
+			packument,
+			context,
+		)[0]?.label;
+
+	test("an exact prerelease is itself, whatever the beta tag names", () => {
+		const elsewhere = registry({ latest: "1.7.32", beta: "1.8.0-beta.12" });
+		for (const packument of [today, elsewhere, moved])
+			expect(resolveSpec("1.8.0-beta.13", packument, context)).toMatchObject({
+				version: "1.8.0-beta.13",
+				source: "exact",
+				integrity: "sha512-1.8.0-beta.13",
+				prerelease: true,
+				// A prerelease of the excluded minor is outside the range, not below its bound.
+				inPeerRange: false,
+				belowFloor: false,
+			});
+		// The tag alone is not evidence for a candidate: it can name another one.
+		expect(resolveSpec("beta", elsewhere, context).version).toBe("1.8.0-beta.12");
+	});
+
+	test("a candidate that is not published is refused, never replaced by a published one", () => {
+		for (const absent of ["1.8.0-beta.14", "1.8.0-rc.1", "1.8.0"])
+			expect(() => resolveSpec(absent, today, context)).toThrow(
+				`better-auth@${absent} (from "${absent}") is not published`,
+			);
+		expect(() => resolveSpec("rc", today, context)).toThrow(/dist-tag "rc" does not exist/);
+		expect(label("next=1.8.0-rc.1", today)).toBe("next (1.8.0-rc.1) → unresolved");
+	});
+
+	test("when latest moves to 1.8.0, floor and pinned stay on 1.7 and the beta becomes stale", () => {
+		for (const packument of [today, moved]) {
+			expect(resolveSpec("floor", packument, context).version).toBe("1.7.14");
+			expect(resolveSpec("pinned", packument, context).version).toBe("1.7.29");
+		}
+		expect(label("latest", today)).toBe("latest → 1.7.32");
+		expect(label("latest", moved)).toBe("latest → 1.8.0; outside peer range >=1.7.14 <1.8");
+		expect(label("next=beta", today)).toBe(
+			"next (beta) → 1.8.0-beta.13; outside peer range >=1.7.14 <1.8",
+		);
+		expect(label("next=beta", moved)).toBe(
+			"next (beta) → 1.8.0-beta.13; outside peer range >=1.7.14 <1.8; stale prerelease, older than latest 1.8.0",
+		);
+	});
+
+	test("the newest 1.7 release is still run by its exact version after latest moves", () => {
+		for (const packument of [today, moved])
+			expect(resolveSpec("1.7.32", packument, context)).toMatchObject({
+				version: "1.7.32",
+				source: "exact",
+				inPeerRange: true,
+				prerelease: false,
+			});
+	});
+});
+
 describe("matrix lanes", () => {
 	test("parses lanes and their flags", () => {
 		expect(
