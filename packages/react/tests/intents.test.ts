@@ -11,7 +11,11 @@ import {
 	retryBlock,
 	serializeIntentRecord,
 } from "../src/core/intents.js";
-import { createSharingMutationRunner, type RetryCommandStore } from "../src/core/mutations.js";
+import {
+	createSharingMutationRunner,
+	type RetryCommandStore,
+	type SharingMutationRunnerOptions,
+} from "../src/core/mutations.js";
 import type { ProjectedCommand } from "../src/core/projection.js";
 import {
 	ALREADY,
@@ -367,13 +371,14 @@ describe("abandon applies only to the intent it was asked about", () => {
 			retryWindow: { serverRetentionMs: 86_400_000 },
 		});
 		/** Another page over the same storage, holding no command yet. */
-		const openTab = () =>
+		const openTab = (extra: Partial<SharingMutationRunnerOptions> = {}) =>
 			createSharingMutationRunner({
 				client,
 				registry,
 				now,
 				acknowledgeDuplicateRisk: () => true,
 				...(retryCommands === undefined ? {} : { retryCommands }),
+				...extra,
 			});
 		const runner = openTab();
 		expect(await runner.submit(scope, grant)).toMatchObject({ status: "unknown" });
@@ -386,6 +391,10 @@ describe("abandon applies only to the intent it was asked about", () => {
 			registry,
 			runner,
 			values,
+			/** Race the next update, whichever call makes it. */
+			raceNext(next: Interleaving) {
+				race = next;
+			},
 			abandonDuring(next: Interleaving) {
 				race = next;
 				return runner.abandon(scope, project, original.intentId);
@@ -774,6 +783,216 @@ describe("abandon applies only to the intent it was asked about", () => {
 			expect(client.sent).toHaveLength(2);
 		});
 	}
+
+	/** A peer settles `key` directly in storage and admits the command again; returns its record. */
+	async function readmitFromPeer(
+		registry: ReturnType<typeof createIntentRegistry>,
+		{ intentId, idempotencyKey }: IntentRecord,
+	) {
+		const settled = await registry.transition(intentId, idempotencyKey, () => null);
+		expect(settled.changed).toBe(true);
+		const peer = await registry.begin({ scope, command: grant });
+		expect(peer.admitted).toBe(true);
+		return peer.record;
+	}
+
+	for (const stored of [false, true]) {
+		const where = stored ? "with a retry store" : "in page only";
+
+		test(`a delayed release of a replacement keeps the restored original, ${where}`, async () => {
+			const { store } = retryStore();
+			const intent = await unresolvedIntent([ALREADY], stored ? store : undefined);
+			const { client, original, registry, runner } = intent;
+			const { intentId } = original;
+			// The page holds the original; a peer settles it, then admits and abandons a replacement.
+			const second = await readmitFromPeer(registry, original);
+			const abandoned = await registry.transition(intentId, second.idempotencyKey, (current) => ({
+				...current,
+				status: "abandoned",
+			}));
+			expect(abandoned.changed).toBe(true);
+			const release = await intent.holdAnswer(() => runner.release(scope, project, intentId));
+			// The release is committed but not yet answered: another tab's timeout restores the
+			// original, and a submission that sees it is not answered yet either.
+			expect(await registry.preserve(original, original.updatedAt)).toMatchObject({
+				fence: "restored",
+			});
+			const submission = await intent.holdAnswer();
+			expect(await release.resume()).toMatchObject({ status: "released" });
+			expect(await submission.resume()).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+			expect(await runner.retry(scope, project, intentId)).toMatchObject({
+				status: "applied",
+				code: "ALREADY_APPLIED",
+			});
+			expect(client.sent).toHaveLength(2);
+			expect(client.sent[1]).toMatchObject({ idempotencyKey: original.idempotencyKey });
+		});
+	}
+
+	test("a release answered with the restored record keeps its command", async () => {
+		const { entries, store } = retryStore();
+		const intent = await unresolvedIntent([ALREADY], store);
+		const { client, original, registry, runner } = intent;
+		const { intentId } = original;
+		expect(await runner.abandon(scope, project, intentId)).toMatchObject({ status: "abandoned" });
+		intent.raceNext({
+			committed: async () => {
+				await registry.preserve(original, original.updatedAt);
+				expect(await runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+			},
+			readBack: true,
+		});
+		expect(await runner.release(scope, project, intentId)).toMatchObject({ status: "released" });
+		expect(entries.has(intentId)).toBe(true);
+		// Without the stored copy, only the command held in the page is left to send.
+		entries.clear();
+		expect(await runner.retry(scope, project, intentId)).toMatchObject({ status: "applied" });
+		expect(client.sent[1]).toMatchObject({ idempotencyKey: original.idempotencyKey });
+	});
+
+	for (const ending of ["settlement", "release"] as const) {
+		for (const heldHere of [true, false]) {
+			const holder = heldHere ? "held here" : "only a peer held";
+
+			test(`a submission older than a ${ending} and answered before it drops a key ${holder}`, async () => {
+				const { entries, store } = retryStore();
+				const answer = deferred<typeof ALREADY>();
+				const intent = await unresolvedIntent([answer.promise], store);
+				const { client, original, registry } = intent;
+				const { intentId } = original;
+				const tab = heldHere ? intent.runner : intent.openTab();
+				const delayed = await intent.holdAnswer(() => tab.submit(scope, grant));
+				const second = await readmitFromPeer(registry, original);
+				let call: () => ReturnType<typeof tab.release>;
+				if (ending === "settlement") {
+					const late = tab.retry(scope, project, intentId, { command: grant });
+					while (client.sent.length < 2) await Bun.sleep(0);
+					call = () => {
+						answer.resolve(ALREADY);
+						return late;
+					};
+				} else {
+					await registry.transition(intentId, second.idempotencyKey, (current) => ({
+						...current,
+						status: "abandoned",
+					}));
+					call = () => tab.release(scope, project, intentId);
+				}
+				const ended = await intent.holdAnswer(call);
+				expect(await delayed.resume()).toMatchObject({
+					reason: ending === "settlement" ? "IN_FLIGHT" : "UNRESOLVED_INTENT",
+				});
+				expect(await ended.resume()).toMatchObject({
+					status: ending === "settlement" ? "applied" : "released",
+				});
+				expect(entries.has(intentId)).toBe(false);
+				expect((await registry.begin({ scope, command: grant })).admitted).toBe(true);
+				expect(await tab.retry(scope, project, intentId)).toMatchObject({
+					status: "blocked",
+					reason: "RETRY_COMMAND_UNAVAILABLE",
+				});
+			});
+		}
+	}
+
+	test("a key admitted here while an older settlement is answered keeps its command", async () => {
+		const { entries, store } = retryStore();
+		const answer = deferred<typeof ALREADY>();
+		const intent = await unresolvedIntent([answer.promise, httpError(0, "TIMEOUT")], store);
+		const { client, original, registry, runner } = intent;
+		const { intentId } = original;
+		const second = await readmitFromPeer(registry, original);
+		const late = runner.retry(scope, project, intentId);
+		while (client.sent.length < 2) await Bun.sleep(0);
+		expect(client.sent[1]).toMatchObject({ idempotencyKey: second.idempotencyKey });
+		// The submission starts before the settlement, and is admitted before that is answered.
+		const submission = await intent.holdAnswer(undefined, "arrived");
+		const settlement = await intent.holdAnswer(() => {
+			answer.resolve(ALREADY);
+			return late;
+		});
+		expect(await submission.resume()).toMatchObject({ status: "unknown" });
+		expect(await settlement.resume()).toMatchObject({ status: "applied" });
+		expect(entries.has(intentId)).toBe(true);
+		// Without the stored copy, only the command held in the page is left to send.
+		entries.clear();
+		expect(await runner.retry(scope, project, intentId)).toMatchObject({ status: "applied" });
+		expect(client.sent).toHaveLength(4);
+		const { idempotencyKey } = client.sent[2] as { idempotencyKey: string };
+		expect([original.idempotencyKey, second.idempotencyKey]).not.toContain(idempotencyKey);
+		expect(client.sent[3]).toMatchObject({ idempotencyKey });
+	});
+
+	for (const heldHere of [true, false]) {
+		const what = heldHere
+			? "drops a key held here"
+			: "suppresses a delayed submission that saw a key only a peer held";
+
+		test(`a settlement that finds the record already deleted ${what}`, async () => {
+			const { entries, store } = retryStore();
+			const answer = deferred<typeof ALREADY>();
+			const intent = await unresolvedIntent([answer.promise], store);
+			const { client, original, registry } = intent;
+			const { intentId } = original;
+			const tab = heldHere ? intent.runner : intent.openTab();
+			const delayed = heldHere
+				? undefined
+				: await intent.holdAnswer(() => tab.submit(scope, grant));
+			const second = await readmitFromPeer(registry, original);
+			const late = tab.retry(scope, project, intentId, { command: grant });
+			while (client.sent.length < 2) await Bun.sleep(0);
+			// A peer settles the replacement first, so the settlement here changes nothing.
+			const settled = await registry.transition(intentId, second.idempotencyKey, () => null);
+			expect(settled.changed).toBe(true);
+			answer.resolve(ALREADY);
+			expect(await late).toMatchObject({ status: "applied", code: "ALREADY_APPLIED" });
+			expect(entries.has(intentId)).toBe(false);
+			if (delayed !== undefined) {
+				expect(await delayed.resume()).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+			}
+			expect((await registry.begin({ scope, command: grant })).admitted).toBe(true);
+			expect(await tab.retry(scope, project, intentId)).toMatchObject({
+				status: "blocked",
+				reason: "RETRY_COMMAND_UNAVAILABLE",
+			});
+			expect(client.sent).toHaveLength(2);
+		});
+	}
+
+	test("a faulted intent resolved with nothing stored suppresses an older submission", async () => {
+		const { entries, store } = retryStore();
+		const answer = deferred<never>();
+		const intent = await unresolvedIntent([answer.promise], store);
+		const { client, original, registry } = intent;
+		const { intentId } = original;
+		const tab = intent.openTab({ resolveOutcome: () => "applied" });
+		const unavailable = () => {
+			throw new Error("storage unavailable");
+		};
+		const delayed = await intent.holdAnswer(() => tab.submit(scope, grant));
+		await registry.transition(intentId, original.idempotencyKey, () => null);
+		// The replacement is admitted here, times out, and cannot be preserved.
+		const submission = tab.submit(scope, grant);
+		while (client.sent.length < 2) await Bun.sleep(0);
+		intent.raceNext({ before: unavailable });
+		answer.reject(httpError(0, "TIMEOUT"));
+		expect(await submission).toMatchObject({ status: "storage_fault" });
+		const { idempotencyKey } = client.sent[1] as { idempotencyKey: string };
+		expect((await registry.transition(intentId, idempotencyKey, () => null)).changed).toBe(true);
+		// Restoring it fails once more, so the resolver answers about the faulted record.
+		intent.raceNext({ before: unavailable });
+		const outcome = await tab.reconcile(scope, project, intentId);
+		expect(outcome).toMatchObject({ status: "applied", code: "RESOLVED_APPLIED" });
+		expect(outcome).not.toHaveProperty("recordRetained");
+		expect(entries.has(intentId)).toBe(false);
+		expect(await delayed.resume()).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+		expect((await registry.begin({ scope, command: grant })).admitted).toBe(true);
+		expect(await tab.retry(scope, project, intentId)).toMatchObject({
+			status: "blocked",
+			reason: "RETRY_COMMAND_UNAVAILABLE",
+		});
+		expect(client.sent).toHaveLength(2);
+	});
 
 	test("a submission admitted after a settlement that started later keeps its command", async () => {
 		const intent = await unresolvedIntent([ALREADY, httpError(0, "TIMEOUT")]);
