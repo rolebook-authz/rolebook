@@ -1,0 +1,21 @@
+{
+	"extends": "../../tsconfig.json",
+	"compilerOptions": {
+		"noEmit": true,
+		"allowImportingTsExtensions": true,
+		"erasableSyntaxOnly": true,
+		"jsx": "react-jsx",
+		"lib": ["ES2024", "DOM", "DOM.Iterable"],
+		"types": ["node", "bun-types"]
+	},
+	"include": [
+		"next-env.d.ts",
+		"next.config.ts",
+		"app/**/*.ts",
+		"app/**/*.tsx",
+		"lib/**/*.ts",
+		"scripts/**/*.ts",
+		"tests/**/*.ts"
+	],
+	"exclude": ["node_modules", ".next"]
+}

@@ -94,6 +94,9 @@
 		"examples/tanstack-start": {
 			"manifest": "examples/tanstack-start/package.json"
 		},
+		"examples/nextjs-app-router": {
+			"manifest": "examples/nextjs-app-router/package.json"
+		},
 		"packages/query-postgres": {
 			"manifest": "packages/query-postgres/package.json"
 		},
@@ -206,7 +209,8 @@
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
-			"examples/tanstack-start"
+			"examples/tanstack-start",
+			"examples/nextjs-app-router"
 		],
 		"bun.lock": [
 			"scripts/docs",
@@ -238,7 +242,8 @@
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
-			"examples/tanstack-start"
+			"examples/tanstack-start",
+			"examples/nextjs-app-router"
 		],
 		"bun.lockb": [
 			"scripts/docs",
@@ -270,7 +275,8 @@
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
-			"examples/tanstack-start"
+			"examples/tanstack-start",
+			"examples/nextjs-app-router"
 		],
 		"package-lock.json": [
 			"scripts/docs",
@@ -302,7 +308,8 @@
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
-			"examples/tanstack-start"
+			"examples/tanstack-start",
+			"examples/nextjs-app-router"
 		],
 		"turbo.json": [
 			"scripts/docs",
@@ -334,7 +341,8 @@
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
-			"examples/tanstack-start"
+			"examples/tanstack-start",
+			"examples/nextjs-app-router"
 		],
 		"tsconfig.json": [
 			"scripts/docs",
@@ -366,7 +374,8 @@
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
-			"examples/tanstack-start"
+			"examples/tanstack-start",
+			"examples/nextjs-app-router"
 		],
 		".oxlintrc.json": [
 			"scripts/docs",
@@ -398,7 +407,8 @@
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
-			"examples/tanstack-start"
+			"examples/tanstack-start",
+			"examples/nextjs-app-router"
 		],
 		".oxfmtrc.json": [
 			"scripts/docs",
@@ -430,7 +440,8 @@
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
-			"examples/tanstack-start"
+			"examples/tanstack-start",
+			"examples/nextjs-app-router"
 		],
 		"packages/sharing-testkit": ["packages/sharing-testkit", "experiments"],
 		"packages/teams/tests/lineage-hops.integration.test.ts": [
@@ -515,7 +526,8 @@
 				"packages/better-auth",
 				"examples/sharing-hono-sqlite",
 				"examples/delegated-agent-sqlite",
-				"examples/tanstack-start"
+				"examples/tanstack-start",
+				"examples/nextjs-app-router"
 			],
 			"root": true
 		},
@@ -596,7 +608,8 @@
 				"packages/better-auth",
 				"examples/sharing-hono-sqlite",
 				"examples/delegated-agent-sqlite",
-				"examples/tanstack-start"
+				"examples/tanstack-start",
+				"examples/nextjs-app-router"
 			],
 			"dependencies": true
 		},
@@ -685,6 +698,7 @@
 		"packages/better-auth",
 		"examples/sharing-hono-sqlite",
 		"examples/delegated-agent-sqlite",
-		"examples/tanstack-start"
+		"examples/tanstack-start",
+		"examples/nextjs-app-router"
 	]
 }

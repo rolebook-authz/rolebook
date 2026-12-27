@@ -970,6 +970,7 @@ test("the Hono Workers example runs in workerd for example, Core and full change
 		"packages/query-postgres/src/index.ts",
 		"examples/sharing-hono-sqlite/src/app.ts",
 		"examples/tanstack-start/src/server.ts",
+		"examples/nextjs-app-router/lib/documents.ts",
 		"examples/http/python/main.py",
 		"sdks/go/client.go",
 		"tests/v4-a.test.ts",
@@ -1288,6 +1289,10 @@ test("examples with their own component or SDK input are not core-only", () => {
 	assert.deepEqual([...start.scope.selected].sort(), ["examples/tanstack-start", "scripts/docs"]);
 	assert.equal(start.scope.core, false);
 	assert.equal(start.jobs["verify-consumers"], true);
+	const next = planned(["examples/nextjs-app-router/lib/documents.ts"]);
+	assert.deepEqual(next.scope.selected, ["examples/nextjs-app-router"]);
+	assert.equal(next.scope.core, false);
+	assert.equal(next.jobs["verify-consumers"], true);
 	for (const language of ["python", "go", "rust"]) {
 		const { scope, jobs } = planned([`examples/http/${language}/main.source`]);
 		assert.equal(scope.core, false, language);

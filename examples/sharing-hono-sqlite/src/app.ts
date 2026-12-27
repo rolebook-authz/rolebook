@@ -5,7 +5,7 @@
  * | --- | --- |
  * | `/api/auth/*` | Better Auth: sign-up, sign-in, sign-out, organizations, members |
  * | `POST /api/documents` | Create a document in the selected organization, owned by the caller |
- * | `GET /api/documents/:id` | Read a document the caller may `read` |
+ * | `GET /api/documents/:id` | Open a document, if the caller may `OPEN_DOCUMENT_ACTION` it |
  * | `POST /api/sharing/v1/<operation>` | The Rolebook Sharing HTTP API for the selected organization |
  *
  * The routes of agent runs are in `agent-runs/routes.ts`.
@@ -24,6 +24,7 @@ import type { AgentStack } from "./agent-runs/stack.js";
 import { AUTH_BASE_PATH, type Auth } from "./auth.js";
 import { readDocument } from "./database.js";
 import type { Directory } from "./directory.js";
+import { type DocumentAction, OPEN_DOCUMENT_ACTION } from "./document.js";
 import { createDocument, DocumentNotCreatedError, parseDocumentInput } from "./documents.js";
 import { type KitResources, type SharingKit, withoutInvitations } from "./sharing.js";
 
@@ -52,8 +53,10 @@ export function createApp(options: {
 	readonly directory: Directory;
 	readonly agentStack: () => Promise<AgentStack>;
 	readonly origin: string;
+	readonly openDocumentAction?: DocumentAction | undefined;
 }) {
 	const { auth, kit, database, directory, agentStack, origin } = options;
+	const openDocumentAction = options.openDocumentAction ?? OPEN_DOCUMENT_ACTION;
 	const app = new Hono<AppEnv>();
 
 	app.use("*", async (c, next) => {
@@ -120,7 +123,7 @@ export function createApp(options: {
 		if (!DOCUMENT_ID.test(id)) return denied();
 		const decision = await kit.sharing
 			.forTenant(tenant)
-			.authorize({ resource: { type: "document", id }, action: "read" });
+			.authorize({ resource: { type: "document", id }, action: openDocumentAction });
 		if (!decision.allowed) return denied();
 		const row = readDocument(database, tenant.tenantId, id);
 		if (row === undefined) return denied();

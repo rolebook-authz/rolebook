@@ -1,0 +1,2 @@
+# Never auto-load .env files: the demo is switched on by the package scripts only.
+env = false

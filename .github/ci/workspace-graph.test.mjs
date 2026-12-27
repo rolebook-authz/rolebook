@@ -170,6 +170,7 @@ test("unknown packages and duplicate names fail before execution", () => {
 	);
 });
 
+const nextStarter = "examples/nextjs-app-router";
 test("representative selections still include the package that changed", () => {
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url), "utf8"));
 	const manifests = {};
@@ -185,6 +186,7 @@ test("representative selections still include the package that changed", () => {
 		"examples/delegated-agent-sqlite/src/demo.ts": "examples/delegated-agent-sqlite",
 		"examples/delegated-agent-sqlite/tests/demo.test.ts": "examples/delegated-agent-sqlite",
 		"examples/tanstack-start/src/router.tsx": "examples/tanstack-start",
+		"examples/nextjs-app-router/app/page.tsx": "examples/nextjs-app-router",
 		// The reference app builds against these, so a change to any of them reruns its smoke test.
 		"packages/better-auth/src/plugin.ts": "examples/sharing-hono-sqlite",
 		"packages/server/src/hono.ts": "examples/sharing-hono-sqlite",
@@ -212,6 +214,15 @@ test("representative selections still include the package that changed", () => {
 	assert.equal(start.full, false);
 	assert.equal(start.g0, true);
 	assert.equal(start.g15, true);
+	// It needs Core alone, so a Core change selects it and a Sharing change does not.
+	assert.ok(select(["src/index.ts"], policy, manifests).selected.includes(nextStarter));
+	const sharing = select(["packages/sharing/src/index.ts"], policy, manifests);
+	assert.equal(sharing.selected.includes(nextStarter), false);
+	const next = select([`${nextStarter}/app/page.tsx`], policy, manifests);
+	assert.deepEqual(next.selected, [nextStarter]);
+	assert.equal(next.full, false);
+	assert.equal(next.g0, true);
+	assert.equal(next.g15, true);
 	const docs = select(["docs/SECURITY_MODEL.md"], policy, manifests);
 	assert.ok(docs.selected.includes("scripts/docs"));
 	assert.ok(!docs.selected.includes("packages/sharing-sqlite"));

@@ -19,6 +19,23 @@ npm install @rolebook/core
 `getBinding` hook that denies every check until you read the user from your session. See
 [the rolebook command](/docs/cli#set-up-a-project).
 
+## Run the starter
+
+[`examples/nextjs-app-router`](https://github.com/rolebook-authz/rolebook/tree/main/examples/nextjs-app-router)
+is a small app with one protected route handler. It uses one fixed person and records in memory, so you can see
+an allow, a denial and a lost role without setting up sign-in. From a checkout:
+
+```sh
+bun ci
+bun run build
+cd examples/nextjs-app-router
+bun run dev   # http://127.0.0.1:3000
+```
+
+Its tests call a production build of Next.js 16.5.3 on Node.js 24. [Starter apps](/docs/starter-apps#nextjs) has
+the expected answers and a first change to make. The rest of this page adds the parts that a real app needs:
+sessions, stored roles and writes.
+
 ## Create the authorizer once
 
 Define the policy at module level and create one authorizer for it. Both are reused across requests.
