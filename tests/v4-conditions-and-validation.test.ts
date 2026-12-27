@@ -195,6 +195,106 @@ describe("v4 policy conditions", () => {
 		).toBe(true);
 	});
 
+	test("structural equality stops on cycles and still compares shared values in full", () => {
+		const equals = (actual: unknown, expected: unknown) =>
+			evaluateCondition(
+				{ fact: "context.actual", operator: "equals", value: { fact: "context.expected" } },
+				{ subject, assignments: [], context: { actual, expected } },
+				document(),
+			);
+		const cyclicArray = () => {
+			const value: unknown[] = [];
+			value.push(value);
+			return value;
+		};
+		const cyclicObject = () => {
+			const value: Record<string, unknown> = { name: "same" };
+			value.self = value;
+			return value;
+		};
+		const mutual = () => {
+			const left: Record<string, unknown> = {};
+			left.items = [{ parent: left }];
+			return left;
+		};
+		// A cycle is equal only to itself: two separate ones stop at the first repeated pair.
+		for (const cyclic of [cyclicArray, cyclicObject, mutual]) {
+			const value = cyclic();
+			expect(equals(value, value)).toBe(true);
+			expect(equals(value, cyclic())).toBe(false);
+			expect(equals([1, value], [1, cyclic()])).toBe(false);
+		}
+
+		// A pair is tracked only while it is open, so repeating it beside itself is not a cycle.
+		const left = { nested: ["same"] };
+		const right = { nested: ["same"] };
+		expect(equals([left, left], [right, right])).toBe(true);
+		expect(equals({ a: left, b: left }, { b: right, a: right })).toBe(true);
+		expect(equals([left, left], [right, { nested: ["other"] }])).toBe(false);
+
+		// 17 nested arrays are compared, and an 18th is past the depth limit.
+		const nested = (levels: number) => {
+			let value: unknown = "leaf";
+			for (let level = 0; level < levels; level++) value = [value];
+			return value;
+		};
+		expect(equals(nested(17), nested(17))).toBe(true);
+		expect(equals(nested(18), nested(18))).toBe(false);
+	});
+
+	test("scalar comparisons keep strict equality and allocate no cycle tracking", () => {
+		const candidates = Array.from({ length: 128 }, (_, index) => `value-${index}`);
+		const evaluate = (
+			operator: "equals" | "notEquals" | "oneOf" | "noneOf" | "contains",
+			actual: unknown,
+			expected: unknown,
+		) =>
+			evaluateCondition(
+				{ fact: "context.actual", operator, value: { fact: "context.expected" } },
+				{ subject, assignments: [], context: { actual, expected } },
+				document(),
+			);
+		const NativeMap = globalThis.Map;
+		let maps = 0;
+		globalThis.Map = class<K, V> extends NativeMap<K, V> {
+			constructor(entries?: Iterable<readonly [K, V]> | null) {
+				super(entries);
+				maps++;
+			}
+		} as MapConstructor;
+		const results: unknown[] = [];
+		let structural: unknown;
+		let scalarMaps: number;
+		try {
+			results.push(
+				evaluate("oneOf", "missing", candidates),
+				evaluate("oneOf", "value-127", candidates),
+				evaluate("noneOf", "missing", candidates),
+				evaluate("noneOf", "value-0", candidates),
+				evaluate("contains", candidates, "missing"),
+				evaluate("equals", "value-1", "value-1"),
+				evaluate("notEquals", "value-1", "value-2"),
+			);
+			scalarMaps = maps;
+			structural = evaluate("oneOf", ["a"], [["b"], ["a"]]);
+		} finally {
+			globalThis.Map = NativeMap;
+		}
+		expect(results).toEqual([false, true, true, false, false, true, true]);
+		expect(scalarMaps).toBe(0);
+		// The counter does see structural comparisons.
+		expect(structural).toBe(true);
+		expect(maps).toBe(2);
+
+		const mixed = [1, "1", true, null, 0, "", [], {}];
+		for (const [index, actual] of mixed.entries())
+			for (const [other, expected] of mixed.entries()) {
+				expect(evaluate("equals", actual, expected)).toBe(index === other);
+				expect(evaluate("oneOf", actual, [expected])).toBe(index === other);
+				expect(evaluate("noneOf", actual, [expected])).toBe(index !== other);
+			}
+	});
+
 	test("direct containsAll evaluation does not retain mutable operand results", () => {
 		const condition: PolicyCondition = {
 			fact: "context.actual",

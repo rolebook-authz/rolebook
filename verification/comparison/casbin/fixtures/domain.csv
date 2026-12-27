@@ -1,0 +1,10 @@
+p, role:reader, north, report-7, read, allow
+p, role:editor, north, report-7, edit, allow
+p, role:hold, north, report-7, edit, deny
+p, role:editor, south, report-7, edit, allow
+
+g, role:editor, role:reader, north
+g, user:ana, role:editor, north
+g, user:ana, role:editor, south
+g, user:ben, role:editor, north
+g, user:ben, role:hold, north

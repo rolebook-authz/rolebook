@@ -46,7 +46,7 @@ interface ValueOperatorDefinition {
 function equalValues(
 	left: unknown,
 	right: unknown,
-	seen = new Map<object, Set<object>>(),
+	tracked?: Map<object, Set<object>>,
 	depth = 0,
 ): boolean {
 	if (left === right) return true;
@@ -59,6 +59,8 @@ function equalValues(
 		Array.isArray(left) !== Array.isArray(right)
 	)
 		return false;
+	// Only objects and arrays can form a cycle, so comparing scalars allocates nothing.
+	const seen = tracked ?? new Map<object, Set<object>>();
 	let paired = seen.get(left);
 	if (paired?.has(right)) return false;
 	if (!paired) {
