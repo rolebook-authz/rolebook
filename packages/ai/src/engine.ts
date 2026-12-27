@@ -60,9 +60,14 @@ const fail = (code: ToolGuardErrorCode): never => {
 	throw new ToolGuardError(code);
 };
 
-/** An empty call ID identifies nothing, so it counts as a missing one. */
-function identified({ toolCallId, ...call }: Call): Call {
-	return text(toolCallId) ? { ...call, toolCallId } : call;
+/** Capture the framework's fields once, including getters on a class. An empty ID identifies nothing. */
+function identified({ toolName, toolCallId, messages, abortSignal }: Call): Call {
+	return {
+		toolName,
+		...(text(toolCallId) ? { toolCallId } : {}),
+		...(messages === undefined ? {} : { messages }),
+		...(abortSignal === undefined ? {} : { abortSignal }),
+	};
 }
 
 async function sha256(value: string): Promise<string> {
@@ -422,9 +427,9 @@ export function createEngine(options: ToolGuardOptions, bindings: ToolRegistrati
 		value: unknown,
 		target: Target,
 	): Promise<ToolGuardApproval> => {
-		const call = identified(given);
 		try {
 			return await shield("UNAVAILABLE", async (): Promise<ToolGuardApproval> => {
+				const call = identified(given);
 				const binding = bindingOf(call.toolName);
 				const input = captureInput(value);
 				const session = await loadSession(call);

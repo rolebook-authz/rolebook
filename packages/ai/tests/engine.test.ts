@@ -279,6 +279,26 @@ describe("errors", () => {
 		expect((ran[0] as typeof given).nested).not.toBe(given.nested);
 	});
 
+	test("approval reports a failing call getter and returns a fixed denial", async () => {
+		for (const field of ["toolName", "toolCallId", "messages", "abortSignal"]) {
+			const failure = new Error("private call details");
+			const given = Object.defineProperty({ ...call }, field, {
+				enumerable: true,
+				get() {
+					throw failure;
+				},
+			});
+			const { engine, target, errors, ran } = reading();
+			expect(await engine.approval(given, input, target)).toEqual({
+				type: "denied",
+				reason: "Access or edit status could not be checked.",
+			});
+			expect(errors).toHaveLength(1);
+			expect(errors[0]).toBe(failure);
+			expect(ran).toEqual([]);
+		}
+	});
+
 	test("an authority that fails stops the call, and a reporter that throws changes nothing", async () => {
 		const down = new Error("RAW database down");
 		const session = () => {
@@ -327,6 +347,19 @@ describe("errors", () => {
 });
 
 describe("confirmation", () => {
+	test("reads only the four call fields, once each, including inherited history", async () => {
+		const reads: PropertyKey[] = [];
+		const given = new Proxy(Object.create({ ...call, messages: answered(call, input) }), {
+			get(object, key) {
+				reads.push(key);
+				return Reflect.get(object, key);
+			},
+		});
+		const { run } = reading({ binding: { confirm: true } });
+		expect(await run(given)).toEqual(plan);
+		expect(reads.sort()).toEqual(["abortSignal", "messages", "toolCallId", "toolName"]);
+	});
+
 	test("needs a yes in the history for exactly this call", async () => {
 		const { engine, target, ran } = reading({ binding: { confirm: true } });
 		expect(await engine.approval(call, input, target)).toEqual({ type: "user-approval" });
@@ -673,6 +706,26 @@ describe("edits", () => {
 			const { run, updates } = editing({ binding: { edit: () => ({ ...base, ...over }) } });
 			await expect(run()).rejects.toEqual(code("REFUSED"));
 			expect(updates).toEqual([]);
+		}
+	});
+
+	test("an inherited or non-enumerable abort signal stops an edit before its first attempt", async () => {
+		const signal = AbortSignal.abort();
+		class AbortedCall {
+			readonly toolName = "rename";
+			readonly toolCallId = "c1";
+			get abortSignal() {
+				return signal;
+			}
+		}
+		for (const given of [
+			new AbortedCall(),
+			Object.defineProperty({ ...rename }, "abortSignal", { value: signal }),
+		]) {
+			const { engine, change, updates, store } = editing();
+			await expect(engine.execute(given, change, {})).rejects.toEqual(code("UNAVAILABLE"));
+			expect(updates).toEqual([]);
+			expect((await store.load(key))?.attempted).not.toBe(true);
 		}
 	});
 

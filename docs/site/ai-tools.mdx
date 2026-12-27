@@ -162,7 +162,8 @@ and an MCP server [has no prompt](#your-own-mcp-server). There are two kinds, an
 
 **The signed-in user confirms.** Set `confirm: true` on a binding, or keep `needsApproval` on the
 tool. The AI SDK shows its approval prompt, and the call runs only after a yes for the same tool, call ID
-and input.
+and input. Use a boolean for `confirm`. A value such as the string `"true"` throws `TypeError` when you register
+the tools.
 
 **Someone else approves.** Add [guardrails](/docs/guardrails) and an approval queue. A call that a
 guardrail holds opens a request for the approvers you named:
@@ -568,8 +569,8 @@ Keep these points in mind:
 
 ### What changes on a guarded tool
 
-- **A call cannot outlive its run.** When the run finishes, is aborted or fails, a check that is still waiting
-  refuses its call, and the tool does not run.
+- **A pending check ends with its run.** If the run finishes, is aborted or fails while a check is waiting,
+  Rolebook refuses the call. A tool that has already started can still finish.
 - **Client tools and provider tools throw `TypeError`,** because your server does not run them.
 - **A redacted tool loses `outputSchema`, `resultMetadataSchema` and `metadata.mcp`.** The last one can link an MCP
   UI resource that would show the raw record. An `"unrestricted"` tool keeps all three.
@@ -629,8 +630,9 @@ export const tools = guardTools(remote, {
 The guard checks the call against your own records, but the remote server chooses the record that it
 returns. Connect the client with credentials for the signed-in user's tenant, so that server cannot answer from another one.
 
-Leave `from` out if you give the client an `outputSchema` for the tool. The client then returns the structured
-content itself.
+If you give the client an `outputSchema`, omit `mcpStructuredContent`. The client extracts the record on success
+but returns the MCP result unchanged on `isError: true`. With the fields above, an error can look like an empty
+record. If you need a failed call to raise `TOOL_FAILED`, use the example above without `outputSchema`.
 
 **Name the tools you want with `schemas`.** The client then leaves out every other tool, so a tool that the remote
 server adds later never reaches the model. Without `schemas`, the client returns every tool that the server lists. A new
@@ -1228,7 +1230,10 @@ interface Call {
 }
 ```
 
-One call as the framework reports it. Edits and approvals need `toolCallId`.
+One call as the framework reports it. Edits and approvals need `toolCallId`. The engine reads these four fields
+once per operation, including getters on a class. If a getter throws, `approval()` returns a denial. The engine
+checks `abortSignal` just before it commits an edit. Cancellation at that point stops the new attempt,
+but it cannot undo an earlier one.
 
 ### `Target`
 

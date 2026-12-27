@@ -52,8 +52,11 @@ call. The model sees a fixed sentence, and `onInternalError` receives the origin
 ## Tools from an MCP client
 
 Pass the tools of an `@ai-sdk/mcp` client to `guardTools()`, and set `output.from` to `mcpStructuredContent`
-from `@rolebook/ai`. Leave `from` out for a tool that has an `outputSchema` in the client's `schemas`, because the client
-then returns the structured content itself. Tools that are not in `schemas` are left out. Without `schemas`, a tool that the
+from `@rolebook/ai`. If you supply an `outputSchema`, omit `mcpStructuredContent`. The client extracts the record on
+success but returns the MCP result unchanged on `isError: true`. To turn those errors into `TOOL_FAILED`, use
+`mcpStructuredContent` without `outputSchema`.
+
+Tools that are not in `schemas` are left out. Without `schemas`, a tool that the
 server adds later has no binding, and `guardTools()` throws. Pair `@ai-sdk/mcp` 2.x with AI SDK 7, and 1.x (npm tag `ai-v6`) with AI SDK 6. To guard
 the handlers of an MCP server that you write, use [`@rolebook/mcp`](../mcp/README.md).
 

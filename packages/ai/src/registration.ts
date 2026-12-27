@@ -43,6 +43,8 @@ function snapshotOutput(name: string, output: unknown): ToolOutputRule | "unrest
 
 function snapshotBinding(name: string, source: ToolBinding, fields: Fields): ToolBinding {
 	const { permission, resource, confirm, describe, edit, output } = fields;
+	if (confirm !== undefined && typeof confirm !== "boolean")
+		throw new TypeError(`Binding "${name}" needs a boolean for confirm`);
 	const base = {
 		permission,
 		resource: on(source, resource),

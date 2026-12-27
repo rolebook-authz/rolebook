@@ -93,7 +93,7 @@ Create the tool session from facts your server verified.
 | --- | --- | --- |
 | Vercel AI SDK | `guardTools` from `@rolebook/vercel-ai-sdk` | Wrap the tools you pass to the model. The SDK can prompt for confirmation. |
 | TanStack AI | `guardTanStackTools` from `@rolebook/tanstack-ai` | Pass the returned tools and middleware to `chat()`. |
-| Tools from an MCP client | `guardTools` from `@rolebook/vercel-ai-sdk` | Wrap the tools returned by `@ai-sdk/mcp`. Set `output.from` to `mcpStructuredContent` from `@rolebook/ai` to extract the record, then declare which fields Rolebook may return. |
+| Tools from an MCP client | `guardTools` from `@rolebook/vercel-ai-sdk` | Wrap the tools returned by `@ai-sdk/mcp`. Declare the fields Rolebook may return. Unless you supply an `outputSchema`, set `output.from` to `mcpStructuredContent` from `@rolebook/ai` to extract the record. |
 | Your own MCP server | `guardMcpHandlers` from `@rolebook/mcp` | Register the wrapped handlers on your server. |
 
 Want a coding assistant to inspect Rolebook permissions? Run the [local MCP server](/docs/agents/mcp)

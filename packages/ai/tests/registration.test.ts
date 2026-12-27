@@ -57,6 +57,17 @@ describe("registration", () => {
 			expect(() => register([...names], bindings, over)).toThrow(new RegExp(message));
 	});
 
+	test("refuses a mistyped confirmation setting before a tool can run", () => {
+		for (const binding of [read, edit]) {
+			for (const confirm of ["true", "false", 1, null])
+				expect(() => register(["a"], { a: { ...binding, confirm } })).toThrow(
+					new TypeError('Binding "a" needs a boolean for confirm'),
+				);
+			for (const confirm of [true, false, undefined])
+				expect(register(["a"], { a: { ...binding, confirm } }).a.confirm).toBe(confirm);
+		}
+	});
+
 	test("refuses a malformed output rule or edit", () => {
 		for (const rule of [
 			null,
