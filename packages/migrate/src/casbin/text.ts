@@ -3,7 +3,7 @@ import { CASBIN_LIMITS, type CasbinSource, type Findings } from "./report.js";
 
 const encoder = new TextEncoder();
 
-/** Thrown when an analysis runs out of steps, and caught by `analyzeCasbin`. */
+/** Thrown when an analysis or a plan runs out of steps, and caught by the function that began it. */
 export class StepLimit extends Error {
 	constructor() {
 		super("The analysis is out of steps");
@@ -11,12 +11,12 @@ export class StepLimit extends Error {
 	}
 }
 
-/** The steps one analysis may take. */
+/** The steps one analysis or plan may take. */
 export class Steps {
 	#left: number;
 
-	constructor() {
-		this.#left = CASBIN_LIMITS.steps;
+	constructor(limit: number = CASBIN_LIMITS.steps) {
+		this.#left = limit;
 	}
 
 	spend(): void {

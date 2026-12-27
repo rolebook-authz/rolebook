@@ -31,7 +31,7 @@ export function collectRows(lines: readonly string[]): Row[] {
  * The fields of one row, or undefined when its quotes are misplaced. A field is either bare, with
  * no quote in it, or wholly quoted with inner quotes doubled.
  */
-function splitRow(text: string, steps: Steps): string[] | undefined {
+export function splitRow(text: string, steps: Steps): string[] | undefined {
 	const fields: string[] = [];
 	let index = 0;
 	const skipSpaces = () => {

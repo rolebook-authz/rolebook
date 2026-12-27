@@ -153,6 +153,43 @@ that limit, so it does not identify the file. **A report never authorizes a cuto
 [migration page](https://rolebook.dev/docs/migrate#check-casbin-files) lists the exact profile and
 every finding code. The `rolebook migrate casbin` command runs the same check on files.
 
+## Planning a Casbin import
+
+`planCasbinImport({ model, policy, importId, resourceType, domainType? })` plans files that `analyzeCasbin`
+recognizes, and refuses everything else. It resolves the role links inside each Casbin domain, never across
+domains, and returns one Rolebook policy with an `ImportPlan` for each domain.
+
+```ts
+import { diffImportPlans } from "@rolebook/migrate";
+import { planCasbinImport } from "@rolebook/migrate/casbin";
+
+const result = planCasbinImport({
+  model: modelText,
+  policy: policyText,
+  importId: "reports-1",
+  resourceType: "report",
+});
+if (!result.ok) console.log(result.issues); // [{ code, severity, source, line, guidance }]
+else
+  for (const { domain, plan } of result.plan.tenants)
+    applyToTenant(domain, diffImportPlans(appliedPlanOf(domain), plan));
+```
+
+- Each distinct effect and action is one role, such as `allow_read` or `deny_edit`. Each user gets a `self`
+  assignment for every permission their roles reach in a domain, denies included.
+- The subject is `{ type: "user", id: "user:ana" }`, the resource ID is `JSON.stringify([domain, object])`, and the
+  parent is `{ type: domainType, id: domain }`. `domainType` defaults to `tenant`.
+- Bind a user with one tenant's assignments only, and store each tenant's records under that tenant. A domain
+  without assignments still has a plan. Roll back a domain that is no longer in the files with its earlier plan.
+- It is all or nothing. Past 128 UTF-16 code units in an ID, 128 actions, 128 roles, 256 assignments for one user in
+  one domain, 100,000 assignments or 1,000,000 steps, the whole import is refused. Nothing is truncated or dropped.
+- A refusal has the report and redacted issues, and no part of a plan. `CASBIN_PLAN_ISSUE_GUIDANCE` explains each
+  code, and `CASBIN_PLAN_LIMITS` holds the limits. A wrong argument throws `TypeError`.
+
+**A plan never authorizes a cutover.** Review it and compare decisions in shadow first. The
+[migration page](https://rolebook.dev/docs/migrate#plan-a-casbin-import) has the full mapping and every code. The
+`rolebook migrate casbin --emit-plan` command runs the same planner on files.
+
 ## Runtime
 
 Hashing uses the synchronous `createHash` from `node:crypto`, as the other hashing packages in this

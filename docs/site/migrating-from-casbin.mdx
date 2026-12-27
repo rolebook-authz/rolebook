@@ -167,6 +167,10 @@ hierarchy, recompute affected assignments whenever a role link or permission cha
 The north editor already includes reader. Ben keeps a separate hold so removing it restores his
 edit access. These rows are the reviewed projection of this model's links and permissions.
 
+[`planCasbinImport`](/docs/migrate#plan-a-casbin-import) makes an equivalent projection from the two
+files, with the same resource IDs. It names one role for each effect and action, such as `allow_read`
+and `deny_edit`, in place of the roles you design here.
+
 **A `self` assignment matches the resource's type and ID.** Both tenants call their report
 `report-7`. Encode the pair unambiguously and preflight **every serialized ID before import**.
 Core [limits each ID](/docs/limits#bindings-and-requests) to 128 UTF-16 code units. Count the
@@ -274,8 +278,11 @@ rejects a tenant mismatch before either check.
    the corresponding Rolebook policy build and the revision of the projected assignments.
    Reconcile additions and removals. **Activate the matching policy and assignment revisions
    together.** A new role definition with old assignments can restore revoked access.
-   [`@rolebook/migrate`](/docs/migrate) can plan self-only role rows after you resolve the model
-   into assignments. The matcher and effect still need your review.
+   For files with exactly this model, [`planCasbinImport`](/docs/migrate#plan-a-casbin-import) or
+   [`rolebook migrate casbin --emit-plan`](/docs/cli#plan-a-casbin-import) plans the policy and each
+   tenant's assignments. It refuses anything else. For another model,
+   [`@rolebook/migrate`](/docs/migrate) can plan self-only role rows after you resolve it into
+   assignments. The matcher and effect then need your review.
 2. Keep Casbin enforcing. Compare each real request with Rolebook at the same revision and time.
    Investigate additional grants first. Separate stale inputs and errors from genuine disagreements.
    For each disagreement, run [`explain()`](/docs/authorization-decisions#explain) on the server with
