@@ -32,9 +32,17 @@ import {
 } from "@rolebook/sharing-sqlite";
 import { createBunSqliteQueryExecutor } from "@rolebook/sharing-sqlite/bun-query";
 import { createAgentRuns } from "@rolebook/sharing/agent-runs";
+import { attemptAll, combineFailures } from "../cleanup.js";
 import type { ExampleKeys } from "../config.js";
 import { withoutInvitations } from "../sharing.js";
-import { createJobs, MAX_RUN_MS, recordBinding, verifyRun } from "./jobs.js";
+import {
+	assertJobActive,
+	createJobs,
+	fenceCancellation,
+	MAX_RUN_MS,
+	recordBinding,
+	verifyRun,
+} from "./jobs.js";
 import {
 	IDENTITY_VIEW,
 	JOURNAL_PREFIX,
@@ -68,7 +76,11 @@ const restoreEpochs: RestoreEpochAuthority = {
 };
 
 /** The live incarnation of a page or folder, so a replaced one never inherits a run. */
-async function resolveAnchor(tx: ImmediateSqliteTransaction, tenantId: string, ref: ResourceRef) {
+async function resolveAnchor(
+	tx: ImmediateSqliteTransaction,
+	tenantId: string,
+	ref: ResourceRef,
+): Promise<{ readonly incarnationId: string } | undefined> {
 	if (ref.type !== "folder" && ref.type !== "page") return undefined;
 	const { rows } = await tx.query(
 		ref.type === "folder"
@@ -121,7 +133,7 @@ export async function createAgentStack(options: {
 			],
 		});
 		const registry = createDelegationFactRegistry({ version: "pages-1", entries: [] });
-		const protectedWrites = (receivingAudience: string) =>
+		const protectedWrites = (receivingAudience: string, anchors = resolveAnchor) =>
 			createSqliteProtectedWriteAdapter({
 				adapter,
 				sharing,
@@ -132,7 +144,7 @@ export async function createAgentStack(options: {
 				managed: managedPage,
 				delegatedWriteAuthority: {
 					service: createDelegationGrantService({ model, registry, receivingAudience }),
-					resolveAnchor,
+					resolveAnchor: anchors,
 				},
 				delegatedAttempts: {
 					source: restoreEpochs,
@@ -143,8 +155,18 @@ export async function createAgentStack(options: {
 				},
 			});
 
+		// Rolebook resolves the anchors of every update in the update's own transaction, before it
+		// writes the page, so that is where a cancelled job is refused.
+		const runWrites = protectedWrites(RUN_AUDIENCE, async (tx, tenantId, ref) => {
+			await assertJobActive(tx);
+			return resolveAnchor(tx, tenantId, ref);
+		});
 		const runs = createAgentRuns({
-			authority: protectedWrites(RUN_AUDIENCE).agentRunAuthority(),
+			authority: {
+				...fenceCancellation(runWrites.agentRunAuthority()),
+				// Starting, checking and stopping a run are not updates, so they are not fenced.
+				dispatch: protectedWrites(RUN_AUDIENCE).delegatedDispatchOptions(),
+			},
 			verifyRun: (credential: string) => verifyRun(executor, credential),
 			maxRunTtlMs: MAX_RUN_MS,
 			recordBinding,
@@ -155,8 +177,8 @@ export async function createAgentStack(options: {
 			adapter,
 			sharing,
 			runs,
-			jobs: createJobs(executor, runs),
-			tools: createPageTools(executor, runs),
+			jobs: createJobs(executor, runs, onInternalError),
+			tools: createPageTools(executor, runs, onInternalError),
 			/** The generic Sharing API for pages, delegated operations included. */
 			handler: createSharingHandler({
 				basePath: PAGE_SHARING_BASE_PATH,
@@ -171,8 +193,7 @@ export async function createAgentStack(options: {
 			close: () => executor.close(),
 		};
 	} catch (error) {
-		await executor.close();
-		throw error;
+		throw combineFailures(error, ...(await attemptAll([() => executor.close()])));
 	}
 }
 

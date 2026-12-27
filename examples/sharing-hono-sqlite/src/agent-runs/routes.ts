@@ -54,6 +54,7 @@ export function createAgentRoutes(options: {
 	const { stack, admit, limit } = options;
 	const routes = new Hono<Env>();
 	const invalid = (c: Context) => failure(c, 400, "INVALID_REQUEST", "Invalid JSON body");
+	const denied = (c: Context) => failure(c, 404, "NOT_FOUND_OR_DENIED", "Not found or denied");
 
 	routes.post("/api/agent-runs", admit, limit, async (c) => {
 		const input = await fields(c, ["jobId", "agentId", "folderId"]);
@@ -62,25 +63,26 @@ export function createAgentRoutes(options: {
 		return c.json(result, result.ok ? 201 : 409);
 	});
 	routes.post("/api/agent-runs/:jobId/stop", admit, async (c) => {
-		const result = await (await stack()).jobs.stopRun(c.get("tenant"), c.req.param("jobId"));
+		const jobId = c.req.param("jobId");
+		if (!ID.test(jobId)) return denied(c);
+		const result = await (await stack()).jobs.stopRun(c.get("tenant"), jobId);
 		return c.json(result, result.ok ? 200 : 409);
 	});
 
 	routes.get("/api/pages/:id", admit, async (c) => {
+		const id = c.req.param("id");
+		if (!ID.test(id)) return denied(c);
 		const { sharing, executor } = await stack();
 		const { tenantId, actor } = c.get("tenant");
-		const id = c.req.param("id");
-		const denied = () => failure(c, 404, "NOT_FOUND_OR_DENIED", "Not found or denied");
-		if (!ID.test(id)) return denied();
 		const decision = await sharing
 			.forTenant({ tenantId, actor })
 			.authorize({ resource: { type: "page", id }, action: "read" });
-		if (!decision.allowed) return denied();
+		if (!decision.allowed) return denied(c);
 		const { rows } = await executor.query(
 			"SELECT id, title, version FROM page WHERE organization_id = ? AND id = ?",
 			[tenantId, id],
 		);
-		return rows[0] === undefined ? denied() : c.json({ page: rows[0] });
+		return rows[0] === undefined ? denied(c) : c.json({ page: rows[0] });
 	});
 
 	routes.post("/api/agent/tools/rename_page", limit, async (c) => {

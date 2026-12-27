@@ -60,7 +60,7 @@ export async function createAgent(
 	await withImmediateRetry(stack.executor, (tx) =>
 		tx.query(
 			"INSERT INTO agent (organization_id, id, enabled, revision, key_digest) VALUES (?, ?, 1, 1, ?)",
-			[organizationId, id, secretDigest(apiKey)],
+			[organizationId, id, secretDigest("agent-api-key-digest", apiKey)],
 		),
 	);
 	return apiKey;

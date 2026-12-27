@@ -28,7 +28,7 @@ export async function callerOf(
 					.query<{ organization_id: string; id: string }, [string]>(
 						"SELECT organization_id, id FROM agent WHERE key_digest = ? AND enabled = 1",
 					)
-					.get(secretDigest(key));
+					.get(secretDigest("agent-api-key-digest", key));
 	return agent === null
 		? undefined
 		: { tenantId: agent.organization_id, actor: { type: "agent", id: agent.id } };

@@ -19,6 +19,7 @@ import type {
 	RunRecovery,
 	RunUpdate,
 } from "@rolebook/sharing/agent-runs";
+import { isJobActive, orUnavailable } from "./jobs.js";
 import { pageDescriptor } from "./pages.js";
 
 type Run = BoundRun<MutationReceipt>;
@@ -58,6 +59,7 @@ const ATTEMPTS = 5;
 export function createPageTools(
 	executor: ParameterizedSqliteExecutor,
 	runs: AgentRuns<string, MutationReceipt>,
+	onInternalError: (error: unknown) => void,
 ) {
 	const key = ({ run }: Run, toolCallId: string) => [run.tenantId, run.runId, toolCallId] as const;
 
@@ -105,23 +107,15 @@ export function createPageTools(
 		return loadInvocation(run, input.toolCallId);
 	}
 
-	return {
+	const tools = {
 		/** `rename_page`: change the title of one page in the run's folder. */
 		async renamePage(credential: string, input: RenamePage): Promise<ToolResult> {
 			const bound = await runs.bind(credential);
 			if (!bound.ok) return bound;
 			const { run } = bound;
-			// `stopRun` cancels the job before it stops the run, so a cancelled job may still have a live run.
-			try {
-				const { rows } = await executor.query(
-					"SELECT cancelled_at FROM agent_job WHERE organization_id = ? AND run_id = ?",
-					[run.run.tenantId, run.run.runId],
-				);
-				const [job] = rows;
-				if (job === undefined || job.cancelled_at !== null) return { ok: false, code: "REFUSED" };
-			} catch {
-				return { ok: false, code: "UNAVAILABLE" };
-			}
+			// `stopRun` cancels the job before it stops the run, so a cancelled job may still have a live
+			// run. Checked here so that even a committed call is refused; `update` checks again as it writes.
+			if (!(await isJobActive(executor, run.run))) return { ok: false, code: "REFUSED" };
 			let invocation = await loadInvocation(run, input.toolCallId);
 			if (invocation === undefined) {
 				const resource = { type: "page", id: input.pageId };
@@ -151,6 +145,7 @@ export function createPageTools(
 				if (result.code !== "UNAVAILABLE" || attempt === ATTEMPTS)
 					return { ok: false, code: result.code };
 				await Bun.sleep(attempt * 20 * (1 + Math.random()));
+				if (!(await isJobActive(executor, run.run))) return { ok: false, code: "REFUSED" };
 			}
 		},
 
@@ -165,5 +160,13 @@ export function createPageTools(
 			if (saved?.attemptHandle === undefined) return { status: "unavailable" };
 			return bound.run.recover(saved.invocationId, saved.update, saved.attemptHandle);
 		},
+	};
+	return {
+		renamePage: orUnavailable(
+			tools.renamePage,
+			{ ok: false, code: "UNAVAILABLE" },
+			onInternalError,
+		),
+		settle: orUnavailable(tools.settle, { status: "unavailable" }, onInternalError),
 	};
 }

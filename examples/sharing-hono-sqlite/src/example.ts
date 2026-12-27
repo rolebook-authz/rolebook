@@ -29,12 +29,23 @@ export async function openExample(options: {
 		throw combineFailures(error, ...(await attemptAll([closeDatabase])));
 	}
 	let agents: Promise<AgentStack> | undefined;
-	const closeSteps = [async () => (await agents)?.close(), () => kit.close(), closeDatabase];
+	let closing = false;
+	const closeSteps = [
+		async () => {
+			// A stack that failed to start closed its own connections, and told its caller why.
+			const stack = await agents?.catch(() => undefined);
+			await stack?.close();
+		},
+		() => kit.close(),
+		closeDatabase,
+	];
 	try {
 		const auth = createAuth({ database, kit, keys: options.keys, origin: options.origin });
 		const directory = createDirectory(auth, database);
-		// Built on first use: it loads the active policy, whose table the migration creates.
-		const agentStack = () => {
+		// Built on first use: it loads the active policy, whose table the migration creates. Never once
+		// the example is closing, because nothing would close its connections.
+		const agentStack = (): Promise<AgentStack> => {
+			if (closing) return Promise.reject(new Error("The example is closed"));
 			agents ??= createAgentStack({
 				databaseFile: options.databaseFile,
 				origin: options.origin,
@@ -60,6 +71,7 @@ export async function openExample(options: {
 			keys: options.keys,
 			/** Closes once. Every caller gets the same completion or the same failure. */
 			close(): Promise<void> {
+				closing = true;
 				closePromise ??= closeAll(closeSteps);
 				return closePromise;
 			},

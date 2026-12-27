@@ -7,10 +7,13 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sharingTables } from "@rolebook/sharing-sqlite";
+import { type MutationReceipt, sharingTables } from "@rolebook/sharing-sqlite";
+import type { RunUpdateResult } from "@rolebook/sharing/agent-runs";
+import { secretDigest } from "../src/agent-runs/jobs.js";
 import { pageDescriptor } from "../src/agent-runs/pages.js";
 import { createFolder, createPage, setAgentEnabled } from "../src/agent-runs/seed.js";
 import { API_AUDIENCE, type AgentStack, RUN_AUDIENCE } from "../src/agent-runs/stack.js";
+import { createPageTools } from "../src/agent-runs/tools.js";
 import { Agent } from "../src/agent.js";
 import { deriveKeys, loopbackOrigin } from "../src/config.js";
 import { openExample, type Example } from "../src/example.js";
@@ -72,6 +75,56 @@ const pageNow = (id = pageId) =>
 		.get(id);
 const newPage = (title: string, owner = seeded.users.alice.id, folder = folderId) =>
 	createPage(stack, { organizationId: acme, folderId: folder, ownerId: owner, title });
+
+/** Commits a cancellation as `stopRun` does first, while the run in Rolebook is not stopped yet. */
+const cancelOnly = (jobId: string) => {
+	const cancelled = example.database.run(
+		"UPDATE agent_job SET cancelled_at = ? WHERE organization_id = ? AND id = ?",
+		[new Date().toISOString(), acme, jobId],
+	);
+	expect(cancelled.changes).toBe(1);
+};
+/** Runs `work` while another connection holds SQLite's write lock. */
+async function whileBusy<T>(work: () => Promise<T>): Promise<T> {
+	example.database.exec("BEGIN IMMEDIATE");
+	try {
+		return await work();
+	} finally {
+		example.database.exec("ROLLBACK");
+	}
+}
+/** Runs `work` while SQLite fails every write that `event` names, for example `INSERT ON page`. */
+async function whileFailing<T>(event: string, work: () => Promise<T>): Promise<T> {
+	example.database.exec(
+		`CREATE TRIGGER fail_write BEFORE ${event} BEGIN SELECT RAISE(ABORT, 'injected failure'); END`,
+	);
+	try {
+		return await work();
+	} finally {
+		example.database.exec("DROP TRIGGER fail_write");
+	}
+}
+type Update = () => Promise<RunUpdateResult<MutationReceipt>>;
+/** The real tools over the real runs, with a test's own step around each `run.update()`. */
+const toolsAround = (around: (update: Update) => ReturnType<Update>) =>
+	createPageTools(
+		stack.executor,
+		{
+			...stack.runs,
+			async bind(credential) {
+				const bound = await stack.runs.bind(credential);
+				if (!bound.ok) return bound;
+				const { run } = bound;
+				return {
+					ok: true,
+					run: { ...run, update: (id, input) => around(() => run.update(id, input)) },
+				};
+			},
+		},
+		(error) => {
+			throw error;
+		},
+	);
 
 beforeAll(async () => {
 	example = await openExample({ databaseFile: join(directory, "app.db"), origin: ORIGIN, keys });
@@ -198,16 +251,124 @@ test("a partly completed stop refuses new edits, settles earlier ones and can be
 	const { jobId, credential } = await start(alice);
 	expect(await rename(credential, "call-1", "one")).toEqual({ ok: true, status: "committed" });
 	// As if `stopRun` had cancelled the job, and then failed before Rolebook stopped the run.
-	const cancelled = example.database.run(
-		"UPDATE agent_job SET cancelled_at = ? WHERE organization_id = ? AND id = ?",
-		[new Date().toISOString(), acme, jobId],
-	);
-	expect(cancelled.changes).toBe(1);
+	cancelOnly(jobId);
 	expect(await rename(credential, "call-1", "one")).toEqual({ ok: false, code: "REFUSED" });
 	expect(await rename(credential, "call-2", "two")).toEqual({ ok: false, code: "REFUSED" });
 	expect(pageNow()).toEqual({ title: "one", version: "2" });
 	expect(await settle(credential, "call-1")).toEqual({ status: "receipt" });
 	expect((await stop(alice, jobId)).body).toEqual({ ok: true, code: "APPLIED" });
+});
+
+test("a cancellation between two attempts of one call ends its retries", async () => {
+	const { jobId, credential } = await start(alice);
+	let attempts = 0;
+	const tools = toolsAround(async (update) => {
+		attempts += 1;
+		const result = await whileBusy(update);
+		expect(result).toMatchObject({ ok: false, code: "UNAVAILABLE" });
+		cancelOnly(jobId);
+		return result;
+	});
+	const input = { toolCallId: "call-1", pageId, title: "late" };
+	expect(await tools.renamePage(credential, input)).toEqual({ ok: false, code: "REFUSED" });
+	expect(attempts).toBe(1);
+	expect(pageNow()).toEqual({ title: "draft", version: "1" });
+	expect(await settle(credential, "call-1")).toEqual({ status: "void" });
+	expect((await stop(alice, jobId)).body).toEqual({ ok: true, code: "APPLIED" });
+});
+
+test("a cancellation after the last check is refused by the transaction that writes", async () => {
+	const { jobId, credential } = await start(alice);
+	const other = await start(alice);
+	const results: Awaited<ReturnType<Update>>[] = [];
+	const tools = toolsAround(async (update) => {
+		// The tool has read the job as active, and Rolebook still has a live run.
+		cancelOnly(jobId);
+		const result = await update();
+		results.push(result);
+		return result;
+	});
+	const input = { toolCallId: "call-1", pageId, title: "late" };
+	expect(await tools.renamePage(credential, input)).toEqual({ ok: false, code: "REFUSED" });
+	expect(results).toEqual([
+		{ ok: false, code: "REFUSED", attemptHandle: expect.any(String) as never },
+	]);
+	expect(pageNow()).toEqual({ title: "draft", version: "1" });
+	expect(await settle(credential, "call-1")).toEqual({ status: "void" });
+	// Another run is fenced by its own job only.
+	expect(await rename(other.credential, "call-1", "other")).toMatchObject({ ok: true });
+});
+
+test("a committed edit whose attempt handle is not saved answers UNAVAILABLE, then replays", async () => {
+	const { credential } = await start(alice);
+	const saved = () =>
+		example.database
+			.query<{ invocation_id: string; attempt_handle: string | null }, [string]>(
+				"SELECT invocation_id, attempt_handle FROM agent_invocation WHERE page_update LIKE ?",
+			)
+			.all(`%${pageId}%`);
+	expect(
+		await whileFailing("UPDATE OF attempt_handle ON agent_invocation", () =>
+			rename(credential, "call-1", "final"),
+		),
+	).toEqual({ ok: false, code: "UNAVAILABLE" });
+	expect(pageNow()).toEqual({ title: "final", version: "2" });
+	const [invocation, ...others] = saved();
+	expect(others).toEqual([]);
+	expect(invocation?.attempt_handle).toBeNull();
+	expect(await settle(credential, "call-1")).toEqual({ status: "unavailable" });
+
+	expect(await rename(credential, "call-1", "final")).toEqual({ ok: true, status: "replayed" });
+	expect(saved()).toEqual([
+		{ invocation_id: String(invocation?.invocation_id), attempt_handle: expect.any(String) },
+	]);
+	expect(pageNow()).toEqual({ title: "final", version: "2" });
+	expect(await settle(credential, "call-1")).toEqual({ status: "receipt" });
+});
+
+test("a failure of the application's own storage answers UNAVAILABLE, and the call can be repeated", async () => {
+	const unavailable = { ok: false, code: "UNAVAILABLE" };
+	const jobId = randomUUID();
+	const failedStarts = [
+		await whileBusy(() => startJob(alice, jobId)),
+		await whileFailing("INSERT ON agent_job", () => startJob(alice, jobId)),
+		await whileFailing("UPDATE OF credential_digest ON agent_job", () => startJob(alice, jobId)),
+	];
+	for (const failed of failedStarts)
+		expect(failed).toEqual({ status: 409, body: unavailable as never });
+	const { credential } = await start(alice, jobId);
+
+	expect(
+		await whileFailing("INSERT ON agent_invocation", () => rename(credential, "call-1", "final")),
+	).toEqual(unavailable as never);
+	example.database.exec("ALTER TABLE agent_invocation RENAME TO agent_invocation_away");
+	try {
+		expect(await rename(credential, "call-1", "final")).toEqual(unavailable as never);
+		expect(await settle(credential, "call-1")).toEqual({ status: "unavailable" });
+	} finally {
+		example.database.exec("ALTER TABLE agent_invocation_away RENAME TO agent_invocation");
+	}
+	expect(pageNow()).toEqual({ title: "draft", version: "1" });
+	expect(await rename(credential, "call-1", "final")).toMatchObject({ status: "committed" });
+
+	for (const failed of [
+		await whileBusy(() => stop(alice, jobId)),
+		await whileFailing("UPDATE OF cancelled_at ON agent_job", () => stop(alice, jobId)),
+	])
+		expect(failed).toEqual({ status: 409, body: unavailable as never });
+	expect((await stop(alice, jobId)).body).toEqual({ ok: true, code: "APPLIED" });
+});
+
+test("a malformed job ID is refused, and each kind of credential has its own digest", async () => {
+	for (const jobId of ["not.an.id", "a".repeat(129)])
+		expect(await stop(alice, jobId)).toEqual({
+			status: 404,
+			body: { error: { code: "NOT_FOUND_OR_DENIED", message: "Not found or denied" } } as never,
+		});
+	const secret = randomBytes(32).toString("base64url");
+	expect(secretDigest("agent-api-key-digest", secret)).not.toBe(
+		secretDigest("run-credential-digest", secret),
+	);
 });
 
 test("disabling the agent refuses new edits in every run", async () => {

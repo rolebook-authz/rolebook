@@ -11,6 +11,7 @@ import {
 } from "@rolebook/sharing-sqlite";
 import { createBunSqliteQueryExecutor } from "@rolebook/sharing-sqlite/bun-query";
 import { AGENT_TABLES_SQL, JOURNAL_PREFIX, pageDescriptor } from "./agent-runs/pages.js";
+import { attemptAll, combineFailures } from "./cleanup.js";
 import { DOCUMENT_TABLE_SQL } from "./database.js";
 import type { Example } from "./example.js";
 
@@ -25,9 +26,10 @@ export async function migrate(example: Example): Promise<void> {
 		await applyResourceSharingMigrations(executor, pageDescriptor);
 		await applyPolicyStoreMigrations(executor);
 		await applyProtectedWriteMigrations(executor, { tablePrefix: JOURNAL_PREFIX });
-	} finally {
-		await executor.close();
+	} catch (error) {
+		throw combineFailures(error, ...(await attemptAll([() => executor.close()])));
 	}
+	await executor.close();
 }
 
 /** A stable description of the schema, for checking that a rerun changed nothing. */

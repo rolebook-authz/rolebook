@@ -6,8 +6,9 @@
  * presented credential back into that stored run. Nothing the agent sends besides the credential
  * decides which run, agent, owner or organization it acts for.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { hkdfSync, randomBytes } from "node:crypto";
-import type { TenantContext } from "@rolebook/sharing";
+import { DelegatedWriteError, type TenantContext } from "@rolebook/sharing";
 import {
 	type ImmediateSqliteTransaction,
 	type MutationReceipt,
@@ -15,6 +16,7 @@ import {
 	withImmediateRetry,
 } from "@rolebook/sharing-sqlite";
 import {
+	type AgentRunAuthority,
 	type AgentRunBinding,
 	AgentRunBindingConflictError,
 	type AgentRunRef,
@@ -27,14 +29,37 @@ const RUN_MS = 20 * 60_000;
 export const MAX_RUN_MS = 30 * 60_000;
 
 /**
- * The one-way digest a credential is stored and looked up by. HKDF is fast, which suits a random
+ * The one-way digest a credential is stored and looked up by. Each kind of credential has its own
+ * `purpose`, so the digest of one kind never matches the other. HKDF is fast, which suits a random
  * 256-bit credential (`randomBytes(32)`) that nobody can guess. Never use it for a password a person
  * chose: that needs a slow, salted password hash.
  */
-export const secretDigest = (secret: string) =>
+export const secretDigest = (
+	purpose: "agent-api-key-digest" | "run-credential-digest",
+	secret: string,
+) =>
 	Buffer.from(
-		hkdfSync("sha256", secret, "rolebook-example-sharing-hono-sqlite", "credential-digest", 32),
+		hkdfSync("sha256", secret, "rolebook-example-sharing-hono-sqlite", purpose, 32),
 	).toString("hex");
+
+/**
+ * Answers `unavailable` when `work` throws, which here means that the application's own storage
+ * failed or stayed busy. What was saved stays saved, so the caller repeats the same call.
+ */
+export const orUnavailable =
+	<A extends readonly unknown[], T>(
+		work: (...args: A) => Promise<T>,
+		unavailable: NoInfer<T>,
+		onInternalError: (error: unknown) => void,
+	) =>
+	async (...args: A): Promise<T> => {
+		try {
+			return await work(...args);
+		} catch (error) {
+			onInternalError(error);
+			return unavailable;
+		}
+	};
 
 const JOB = `SELECT owner_id, mandate, cancelled_at, run_id, audience, restore_epoch
 	FROM agent_job WHERE organization_id = ? AND id = ?`;
@@ -64,6 +89,50 @@ export async function recordBinding(
 	);
 }
 
+type RunKey = Pick<AgentRunRef, "tenantId" | "runId">;
+
+/** Whether the run's job exists and has not been cancelled. */
+export async function isJobActive(
+	executor: Pick<ParameterizedSqliteExecutor, "query">,
+	{ tenantId, runId }: RunKey,
+): Promise<boolean> {
+	const { rows } = await executor.query(
+		"SELECT id FROM agent_job WHERE organization_id = ? AND run_id = ? AND cancelled_at IS NULL",
+		[tenantId, runId],
+	);
+	return rows.length === 1;
+}
+
+/** The run whose update is in progress. Only `fenceCancellation` sets it. */
+const updating = new AsyncLocalStorage<RunKey>();
+
+/** Names the run of each update for `assertJobActive`, which Rolebook calls without it. */
+export function fenceCancellation<Tx, Receipt>(
+	authority: AgentRunAuthority<Tx, Receipt>,
+): AgentRunAuthority<Tx, Receipt> {
+	return {
+		...authority,
+		writer(scope, onInternalError) {
+			const writer = authority.writer(scope, onInternalError);
+			return {
+				...writer,
+				withManagedUpdate: (update) => updating.run(scope, () => writer.withManagedUpdate(update)),
+			};
+		},
+	};
+}
+
+/**
+ * Refuses the update of a cancelled job, inside the `BEGIN IMMEDIATE` transaction that would write
+ * it. SQLite has one writer, so a cancellation commits either before that transaction, which then
+ * sees it here, or after the update committed. It fails closed when the run is not known.
+ */
+export async function assertJobActive(tx: ImmediateSqliteTransaction): Promise<void> {
+	const run = updating.getStore();
+	if (run === undefined) throw new Error("The update does not name its run");
+	if (!(await isJobActive(tx, run))) throw new DelegatedWriteError("REFUSED");
+}
+
 /** The run a credential was issued for, exactly as stored, or `undefined`. */
 export async function verifyRun(
 	executor: ParameterizedSqliteExecutor,
@@ -71,7 +140,7 @@ export async function verifyRun(
 ): Promise<VerifiedRun | undefined> {
 	const { rows } = await executor.query(
 		"SELECT organization_id, mandate, run_id, audience, restore_epoch FROM agent_job WHERE credential_digest = ?",
-		[secretDigest(credential)],
+		[secretDigest("run-credential-digest", credential)],
 	);
 	const [job] = rows;
 	if (job === undefined) return undefined;
@@ -95,8 +164,9 @@ export type StartJobResult =
 export function createJobs(
 	executor: ParameterizedSqliteExecutor,
 	runs: AgentRuns<string, MutationReceipt>,
+	onInternalError: (error: unknown) => void,
 ) {
-	return {
+	const jobs = {
 		/**
 		 * Starts the job's run and issues its credential. Repeating it with the same `jobId` finds the
 		 * same run and issues a new credential in place of the earlier one, whose response was lost.
@@ -159,7 +229,12 @@ export function createJobs(
 			const published = await withImmediateRetry(executor, (tx) =>
 				tx.query(
 					"UPDATE agent_job SET credential_digest = ? WHERE organization_id = ? AND id = ? AND run_id = ? AND cancelled_at IS NULL RETURNING id",
-					[secretDigest(credential), tenantId, input.jobId, started.run.runId],
+					[
+						secretDigest("run-credential-digest", credential),
+						tenantId,
+						input.jobId,
+						started.run.runId,
+					],
 				),
 			);
 			if (published.rows.length !== 1) return { ok: false, code: "CONFLICT" };
@@ -192,5 +267,10 @@ export function createJobs(
 				restoreEpoch: String(job.restore_epoch),
 			});
 		},
+	};
+	const unavailable = { ok: false, code: "UNAVAILABLE" } as const;
+	return {
+		startRun: orUnavailable(jobs.startRun, unavailable, onInternalError),
+		stopRun: orUnavailable(jobs.stopRun, unavailable, onInternalError),
 	};
 }
