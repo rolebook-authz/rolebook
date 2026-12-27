@@ -1781,7 +1781,11 @@ async function boundProfile(
 	}
 }
 
-/** The R6 read session on SQLite (see the PostgreSQL twin); every name `main`-qualified. */
+/**
+ * The R6 read session on SQLite (see the PostgreSQL twin); every name `main`-qualified. Its only
+ * state is the decoded family registry, so one session may serve every target of one batch attempt.
+ * Never keep it beyond that attempt.
+ */
 export function sqliteInheritedReadSession(
 	transaction: ParameterizedSqliteExecutor,
 	tables: HierarchyControlTableNames,
@@ -1799,10 +1803,11 @@ export function sqliteInheritedReadSession(
 ): InheritedReadSession {
 	const base = sqliteHierarchySession(transaction, tables);
 	const link = main(tables.link);
-	let families: Map<string, string | "ambiguous"> | undefined;
+	let families: ReadonlyMap<string, string | "ambiguous"> | undefined;
 	const family = async (type: string) => {
 		if (!families) {
-			families = new Map();
+			// Published only when complete: a failed query or a corrupt row leaves nothing cached.
+			const decoded = new Map<string, string | "ambiguous">();
 			const rows = await transaction.query<SqlRow>(
 				`SELECT sharing_table_prefix, resource_type FROM ${main(tables.descriptorProfile)} WHERE profile_id = ?`,
 				[tables.profileId],
@@ -1811,8 +1816,9 @@ export function sqliteInheritedReadSession(
 				const resourceType = text(row.resource_type);
 				const prefix = text(row.sharing_table_prefix);
 				if (!resourceType || !prefix) throw new HierarchyUnavailableError("corrupt");
-				families.set(resourceType, families.has(resourceType) ? "ambiguous" : prefix);
+				decoded.set(resourceType, decoded.has(resourceType) ? "ambiguous" : prefix);
 			}
+			families = decoded;
 		}
 		const found = families.get(type);
 		return found === undefined || found === "ambiguous" ? undefined : found;

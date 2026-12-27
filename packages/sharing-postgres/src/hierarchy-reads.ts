@@ -488,6 +488,12 @@ export async function postgresInheritedTargetRead(
 	targetExists: (() => Promise<boolean>) | undefined,
 	/** `describeAccess` only: every subject's chain memberships (bounded). */
 	memberSelection?: "all",
+	/**
+	 * Called once the profile, issuer and tenant key are accepted. A batch supplies its own to serve
+	 * every target of one attempt from one session.
+	 */
+	openSession: (tables: HierarchyControlTableNames) => InheritedReadSession = (tables) =>
+		postgresInheritedReadSession(transaction, tables, context.tenantSqlType),
 ): Promise<InheritedRead | InheritedTargetMissing> {
 	const tables = context.writerBarrier;
 	if (tables === undefined) throw new HierarchyUnavailableError("profile_unbound");
@@ -499,7 +505,7 @@ export async function postgresInheritedTargetRead(
 	// enrolled alias first); identity/policy below therefore use the same key as the control rows.
 	if (canonicalPostgresId(tenantId, context.tenantSqlType) !== tenantId)
 		throw noncanonicalTenantKey();
-	const session = postgresInheritedReadSession(transaction, tables, context.tenantSqlType);
+	const session = openSession(tables);
 	const provider = postgresQualifiedPolicyProvider(
 		transaction,
 		tables,

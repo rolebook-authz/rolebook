@@ -37,6 +37,7 @@ import {
 	type HierarchyReadRuntime,
 	HierarchyUnavailableError,
 	type InheritedRead,
+	type InheritedReadSession,
 	isInheritedTargetMissing,
 	type GraphSnapshotDecision,
 	markUnqualifiedGraphSnapshot,
@@ -64,7 +65,7 @@ import {
 	sqliteTenantEnrolled,
 	validateSqliteQueryAdmission,
 } from "./hierarchy-reads.js";
-import { flatReadProbe } from "./hierarchy-store.js";
+import { flatReadProbe, sqliteInheritedReadSession } from "./hierarchy-store.js";
 import { storageInheriting } from "./inherited-flat-refusal.js";
 import {
 	assertBoundFlatGraph,
@@ -1354,8 +1355,42 @@ export async function readQueryAccessBatchInTransaction(
 	// from the hierarchy at the page's own instant, every requested resource or nothing.
 	const mode = await sqliteReadMode(context, transaction, input.tenantId, input.hierarchy);
 	if (mode.kind !== "flat") refuseUnsupportedBoundRoute(context, "inherited");
+	const idsParameter = jsonArray(ids);
+	const wanted = new Set(ids);
 	const inherited = new Map<string, InheritedRead>();
-	if (mode.kind === "inherited")
+	if (mode.kind === "inherited") {
+		// Both live for this one attempt: a retry or another page opens its own.
+		let session: InheritedReadSession | undefined;
+		let presentIds: ReadonlySet<string> | undefined;
+		// Read on the first target that reaches its existence check, so a tenant-level refusal still
+		// comes first and issues no application-table statement.
+		const readPresentIds = async (): Promise<ReadonlySet<string>> => {
+			const rows = await transaction.query<SqlRow>(
+				`SELECT ${tenantColumn} AS tenant_id, ${idColumn} AS resource_id FROM ${resourceTable} WHERE ${tenantColumn} COLLATE BINARY = ? AND ${idColumn} COLLATE BINARY IN (SELECT value FROM json_each(?))`,
+				values(input.tenantId, idsParameter),
+			);
+			const decoded = new Set<string>();
+			for (const { tenant_id: tenant, resource_id: id } of rows.rows) {
+				if (
+					tenant !== input.tenantId ||
+					typeof id !== "string" ||
+					!wanted.has(id) ||
+					decoded.has(id)
+				)
+					return unavailable();
+				decoded.add(id);
+			}
+			return decoded;
+		};
+		const openSession = () => {
+			session ??= sqliteInheritedReadSession(
+				transaction,
+				context.writerBarrier,
+				input.evaluatedAt,
+				input.readPointLabel ?? mode.readPointLabel,
+			);
+			return session;
+		};
 		for (const id of ids) {
 			// B2: physical existence first — an absent id gets the page's ordinary (flat) absent-row
 			// handling below; an extant id with no link row is `corrupt`.
@@ -1367,18 +1402,17 @@ export async function readQueryAccessBatchInTransaction(
 				id,
 				input.evaluatedAt,
 				inheritedActor(input.principals.slice(0, 1)),
-				async () =>
-					(
-						await transaction.query<SqlRow>(
-							`SELECT 1 AS present FROM ${resourceTable} WHERE ${tenantColumn} COLLATE BINARY = ? AND ${idColumn} COLLATE BINARY = ?`,
-							values(input.tenantId, id),
-						)
-					).rows.length > 0,
+				async () => {
+					presentIds ??= await readPresentIds();
+					return presentIds.has(id);
+				},
 				input.readPointLabel,
+				undefined,
+				openSession,
 			);
 			if (!isInheritedTargetMissing(read)) inherited.set(id, read);
 		}
-	const idsParameter = jsonArray(ids);
+	}
 	const selection = await resourceSelectList(context, transaction);
 	const resourceRows = await transaction.query<ResourceRow>(
 		`SELECT ${selection} FROM ${resourceTable} WHERE ${tenantColumn} COLLATE BINARY = ? AND ${idColumn} COLLATE BINARY IN (SELECT value FROM json_each(?))`,
@@ -1397,7 +1431,6 @@ export async function readQueryAccessBatchInTransaction(
 		`SELECT ${sharingColumnList("member")}, typeof(membership.expires_at) AS rolebook_expiry_type FROM ${memberTable} AS membership WHERE membership.tenant_id COLLATE BINARY = ? AND membership.resource_id COLLATE BINARY IN (SELECT value FROM json_each(?)) AND ${LIVE_MEMBERSHIP} AND ${projection.sql} ORDER BY membership.resource_id, membership.subject_type, membership.subject_id`,
 		values(input.tenantId, idsParameter, at, ...projection.values),
 	);
-	const wanted = new Set(ids);
 	const resources = new Map<string, ResourceRow>();
 	for (const row of resourceRows.rows) {
 		const id = row[descriptor.idColumn];
