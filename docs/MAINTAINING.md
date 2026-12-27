@@ -337,6 +337,49 @@ no shard or in two. Correct the seconds when one shard becomes much slower than 
   `ValueOperator`, update the handwritten lists in the script and in
   `tests/v4-authoring-introspector.test.ts`.
 
+### Published package check
+
+`bun run verify:published -- --only npm` installs the npm releases recorded in
+`.github/ci/release-inventory.json` into clean consumers and runs their first decision. Run it from
+an unmodified checkout after the pull request that records a release merges.
+
+Use a disposable Linux machine with Docker, at least 3 GB of free disk space and no other work on
+it. The command runs published code, so do not use a personal computer. It stops on any system
+other than Linux. It needs no npm or GitHub credentials and publishes nothing. Remove the machine
+afterwards. The command removes its own containers and files but keeps the Node image.
+
+Each consumer goes through separate containers. All of them run without root, capabilities, the
+Docker socket or the checkout:
+
+1. **Acquire, with a network.** A pinned npm installs exact versions with strict peers and no
+   lifecycle scripts, then checks registry signatures. For every Rolebook package, Sigstore's
+   library must also verify a SLSA provenance statement that this repository's `npm-publish.yml`
+   signed on `main`, for the exact package, version and bytes. Releases can come from different
+   commits, so the report lists the source commit of each package. No package code runs.
+2. **Install, without a network.** npm installs the verified lock again from the downloaded cache.
+   The installed files must be exactly the locked packages, without links.
+3. **Execute, without a network.** The container first proves its own isolation. The Core-only
+   consumer runs the README quick start unchanged and a separate program that checks both decisions
+   as values. The other consumer imports the root of every published package with the peers pinned
+   in `.github/ci/package-consumers.json` and `.github/ci/runtimes.json`.
+
+The command prints a JSON report with the tested commit, package versions, phase durations and a
+reason code for each failure. It contains no package output or local paths.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Every recorded release passed. |
+| 1 | A check failed, or the command or checkout is invalid. Repeating the run gives the same result. |
+| 2 | The run proved nothing. Docker, the registry, the trust data or the isolation was unavailable, or the run was interrupted. Correct that and run it again. |
+
+A package without a recorded release is listed under `excluded`. The check covers package roots, not
+subpaths, the CLI or other package managers. Pull requests run only its offline tests,
+`tests/v4-published-consumers*.test.ts`, which never contact a registry or Docker.
+
+The npm version, its integrity and the Node image digest are pinned in `scripts/release/published/`.
+The `@sigstore/*` development dependencies match the versions inside that npm release, so the tests
+use the same verifier. Update them together.
+
 ### Decision algebra proof
 
 [`verification/decision`](../verification/decision/README.md) proves the logic Core uses to combine
