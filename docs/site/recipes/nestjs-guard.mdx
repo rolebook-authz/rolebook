@@ -1,0 +1,264 @@
+---
+title: NestJS guard
+description: Deny every NestJS route by default, and check a trusted resource with Rolebook Core before a handler runs.
+---
+
+NestJS needs no adapter: a global guard reads the permission a handler declares, loads the binding
+and the target from your store, and calls `check()` from `@rolebook/core`. The guard in this recipe
+denies a route nobody annotated, so a forgotten decorator closes the route instead of opening it.
+
+```sh
+npm install @rolebook/core
+```
+
+`@rolebook/core` has [no CommonJS build](/docs/installation). Compile the application to ES modules, with
+`"type": "module"` in `package.json` and `"module": "nodenext"` in `tsconfig.json`. In an application
+compiled to CommonJS, loading the package fails at startup with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
+
+| Request | Answer |
+| --- | --- |
+| The handler has no `@RequirePermission(...)` and no `@PublicRoute()` | 403 |
+| No verified session | 401 |
+| The resource is missing, is in another tenant, or the check denies | 404, always the same body |
+| A loader throws | 500 |
+| The check allows, or the handler has only `@PublicRoute()` | The handler runs |
+
+Every row except the last stops before the handler.
+
+## NestJS names used here
+
+The examples are type-checked without a NestJS dependency, so this block declares the few NestJS names
+they use. In your application, delete it and use the two imports in its comment:
+
+```ts group=nest-guard
+// import { Bind, Controller, Get, Injectable, Module, NotFoundException, Param, Post, Req,
+//   SetMetadata, UnauthorizedException, type CanActivate, type ExecutionContext } from "@nestjs/common";
+// import { APP_GUARD, Reflector } from "@nestjs/core";
+interface ExecutionContext {
+  getType(): string;
+  getHandler(): Function;
+  switchToHttp(): { getRequest<T>(): T };
+}
+interface CanActivate {
+  canActivate(context: ExecutionContext): boolean | Promise<boolean>;
+}
+declare class Reflector {
+  get<T>(key: string, target: Function): T;
+}
+type Decorator = (...target: any[]) => void;
+declare function SetMetadata(key: string, value: unknown): Decorator;
+declare function Injectable(): Decorator;
+declare function Controller(path: string): Decorator;
+declare function Module(options: { controllers: unknown[]; providers: unknown[] }): Decorator;
+declare function Get(path?: string): Decorator;
+declare function Post(path?: string): Decorator;
+declare function Bind(...parameters: unknown[]): Decorator;
+declare function Param(name: string): unknown;
+declare function Req(): unknown;
+declare class UnauthorizedException extends Error {}
+declare class NotFoundException extends Error {}
+declare const APP_GUARD: string;
+```
+
+## Declare what a handler needs
+
+`@RequirePermission(permission, idParam)` names a permission and the route parameter that holds the
+project ID. `@PublicRoute()` is the only way to opt out:
+
+```ts title="authz/decorators.ts" group=nest-guard
+export type Permission = "project:read" | "project:update";
+
+export interface Requirement {
+  readonly permission: Permission;
+  readonly idParam: string;
+}
+
+export const REQUIREMENT = "rolebook:requirement";
+export const PUBLIC_ROUTE = "rolebook:public-route";
+
+export const RequirePermission = (permission: Permission, idParam: string) =>
+  SetMetadata(REQUIREMENT, { permission, idParam } satisfies Requirement);
+
+export const PublicRoute = () => SetMetadata(PUBLIC_ROUTE, true);
+```
+
+Put both on handlers. The guard ignores them on a controller class, so one decorator on a class can
+never open or loosen all of its routes.
+
+## Load the session, the binding, and the resource
+
+```ts title="authz/loaders.ts" group=nest-guard
+import { trustedResource, type BoundAuthorizer, type TrustedResource } from "@rolebook/core";
+
+export interface Session {
+  readonly tenantId: string;
+  readonly userId: string;
+}
+
+// Verifies the session cookie or access token with your authentication library, and returns the
+// tenant and user it proves, or undefined. It never takes either from the body, the query, or a
+// plain header.
+declare function verifiedSession(request: unknown): Promise<Session | undefined>;
+
+// Selects this user's assignments in this tenant and returns authorizer.bind(...).
+declare function bindingFor(tenantId: string, userId: string): Promise<BoundAuthorizer<Permission>>;
+
+interface ProjectRow {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly title: string;
+}
+declare const projects: {
+  // WHERE tenant_id = $1 AND id = $2
+  find(tenantId: string, id: string): Promise<ProjectRow | undefined>;
+  // Same WHERE clause. False when no row matched.
+  archive(tenantId: string, id: string): Promise<boolean>;
+};
+
+export async function loadProject(tenantId: string, id: string): Promise<TrustedResource | undefined> {
+  const row = await projects.find(tenantId, id);
+  if (row === undefined) return undefined;
+  return trustedResource({ type: "project", id: row.id }, [
+    { type: "workspace", id: row.workspaceId },
+    { type: "organization", id: tenantId },
+  ]);
+}
+```
+
+[Load a tenant-scoped Core binding](/docs/recipes/orm-coexistence#load-a-tenant-scoped-core-binding)
+has the complete `bindingFor` for Drizzle, Prisma, and Kysely, with the policy it uses. If an earlier
+authentication guard already verified the session and stored it on the request, `verifiedSession` can
+return that value.
+
+## Write the guard
+
+```ts title="authz/permission.guard.ts" group=nest-guard
+export interface GuardedRequest {
+  readonly params: Readonly<Record<string, unknown>>;
+  /** Set by PermissionGuard after an allow. */
+  authorizedSession?: Session;
+}
+
+@Injectable()
+export class PermissionGuard implements CanActivate {
+  constructor(private readonly reflector: Reflector) {}
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    // This guard understands HTTP requests only. Any other transport is denied.
+    if (context.getType() !== "http") return false;
+
+    const handler = context.getHandler();
+    const requirement = this.reflector.get<Requirement | undefined>(REQUIREMENT, handler);
+    // Without a requirement, only an explicit @PublicRoute() passes. With both, the check runs.
+    if (requirement === undefined)
+      return this.reflector.get<true | undefined>(PUBLIC_ROUTE, handler) === true;
+
+    const request = context.switchToHttp().getRequest<GuardedRequest>();
+    const session = await verifiedSession(request);
+    if (session === undefined) throw new UnauthorizedException();
+
+    const id = request.params[requirement.idParam];
+    if (typeof id !== "string") throw new NotFoundException();
+
+    const [authorization, project] = await Promise.all([
+      bindingFor(session.tenantId, session.userId),
+      loadProject(session.tenantId, id),
+    ]);
+    // A missing project, another tenant's project, and a denied one answer the same 404.
+    if (
+      project === undefined ||
+      !authorization.check({ permission: requirement.permission, resource: project }).allowed
+    )
+      throw new NotFoundException();
+
+    request.authorizedSession = session;
+    return true;
+  }
+}
+```
+
+- **Returning `false` answers 403.** NestJS turns it into a `ForbiddenException`.
+- **The route parameter only selects a row.** The tenant in the query comes from the session, so
+  another tenant's project ID finds nothing.
+- **`check()` does not throw for malformed input.** It returns a denial. An error from the session, the
+  binding, or the resource loader leaves the guard as an exception, and the handler does not run.
+
+## Register it for every route
+
+```ts title="projects.controller.ts" group=nest-guard
+@Controller("projects")
+export class ProjectsController {
+  @Get(":id")
+  @RequirePermission("project:read", "id")
+  @Bind(Param("id"), Req())
+  async read(id: string, request: GuardedRequest) {
+    const project = await projects.find(sessionOf(request).tenantId, id);
+    if (project === undefined) throw new NotFoundException();
+    return { id: project.id, title: project.title };
+  }
+
+  @Post(":id/archive")
+  @RequirePermission("project:update", "id")
+  @Bind(Param("id"), Req())
+  async archive(id: string, request: GuardedRequest) {
+    if (!(await projects.archive(sessionOf(request).tenantId, id))) throw new NotFoundException();
+    return { ok: true };
+  }
+}
+
+@Controller("health")
+export class HealthController {
+  @Get()
+  @PublicRoute()
+  health() {
+    return { ok: true };
+  }
+}
+
+function sessionOf(request: GuardedRequest): Session {
+  if (request.authorizedSession === undefined) throw new UnauthorizedException();
+  return request.authorizedSession;
+}
+```
+
+Register the guard as a global guard from any module:
+
+```ts title="app.module.ts" group=nest-guard
+@Module({
+  controllers: [ProjectsController, HealthController],
+  providers: [{ provide: APP_GUARD, useClass: PermissionGuard }],
+})
+export class AppModule {}
+```
+
+- **Use `APP_GUARD`, not `@UseGuards()` per controller.** A controller that forgets `@UseGuards()` never
+  runs the guard, so the default denial would not cover it.
+- **`@Bind(Param("id"), Req())` is the method form of parameter decorators.**
+  `read(@Param("id") id: string, @Req() request: GuardedRequest)` does the same.
+- **Keep the tenant in every handler query.** The guard's check and the handler's query are separate
+  statements, so the handler filters by the session's tenant again and treats zero rows as a 404.
+- **Global guards cover controllers, not everything.** Express or Fastify middleware and static assets
+  run outside NestJS guards. Protect them separately.
+
+## Test the denials
+
+Cover these cases with requests against the running application, because each one is a way to open a
+route by accident:
+
+1. A handler with neither decorator answers 403.
+2. A request without a session answers 401, even with a `tenantId` or `userId` in the body, the query,
+   or a header.
+3. A project of another tenant and a project ID that does not exist answer the same 404 body.
+4. A user with no assignment for the project answers 404, and the handler does not run.
+
+<Cards>
+  <Card title="Tenant-scoped bindings" href="/docs/recipes/orm-coexistence#load-a-tenant-scoped-core-binding">
+    The complete `bindingFor` with Drizzle, Prisma, and Kysely.
+  </Card>
+  <Card title="Trusted resources" href="/docs/trusted-resources">
+    What a snapshot proves, and what your loader must guarantee.
+  </Card>
+  <Card title="Multi-tenant setup" href="/docs/multi-tenant">
+    Model the tenant as the root of the hierarchy.
+  </Card>
+</Cards>
