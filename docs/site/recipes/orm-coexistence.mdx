@@ -1,7 +1,246 @@
 ---
-title: Use Drizzle or Prisma with sharing
-description: Read application rows, map trusted facts, and compile writes for Rolebook-owned PostgreSQL and SQLite transactions.
+title: Use Drizzle, Prisma, or Kysely with Rolebook
+description: Load a tenant-scoped Core binding with your ORM, map trusted facts, and compile writes for Rolebook-owned PostgreSQL and SQLite transactions.
 ---
+
+With `@rolebook/core` alone, your ORM loads the signed-in user's role assignments and Rolebook decides:
+start with [Load a tenant-scoped Core binding](#load-a-tenant-scoped-core-binding). The sections
+after it cover Rolebook Sharing, which owns its own tables and transactions.
+
+## Load a tenant-scoped Core binding
+
+`bindingFor(tenantId, userId)` reads one user's assignments in one tenant and returns a bound
+authorizer. Call it once per request. Both arguments come from the session your server verified,
+never from the request body, the query string, a route parameter, or a header the client sets.
+
+Store one row per assignment, with every column `NOT NULL`:
+
+```sql
+CREATE TABLE role_assignments (
+  tenant_id text NOT NULL,
+  user_id text NOT NULL,
+  role text NOT NULL,
+  scope_type text NOT NULL,
+  scope_id text NOT NULL,
+  applies_to text NOT NULL CHECK (applies_to IN ('self', 'descendants')),
+  PRIMARY KEY (tenant_id, user_id, role, scope_type, scope_id)
+);
+```
+
+`applies_to` has no default: whoever grants the role decides how far it reaches.
+
+### Map rows to assignments
+
+The mapping is the same for every ORM. In this policy the organization is the tenant:
+
+```ts title="lib/authz/assignments.ts" group=orm-binding
+import { createAuthorizer, definePolicy, type RoleAssignment } from "@rolebook/core";
+
+export const policy = definePolicy({
+  version: "2026-12-01",
+  resources: {
+    organization: { actions: ["read"] },
+    workspace: { parent: "organization", actions: ["read"] },
+    project: { parent: "workspace", actions: ["read", "update"] },
+  },
+  roles: {
+    workspace_editor: {
+      scope: "workspace",
+      rules: [
+        { effect: "allow", permission: "project:read" },
+        { effect: "allow", permission: "project:update" },
+      ],
+    },
+    project_viewer: {
+      scope: "project",
+      rules: [{ effect: "allow", permission: "project:read" }],
+    },
+  },
+});
+export const authorizer = createAuthorizer(policy);
+
+type Role = keyof typeof policy.roles;
+const isRole = (value: string): value is Role => Object.hasOwn(policy.roles, value);
+
+export interface AssignmentRow {
+  readonly role: string;
+  readonly scopeType: string;
+  readonly scopeId: string;
+  readonly appliesTo: string;
+}
+
+export function toAssignment(userId: string, row: AssignmentRow): RoleAssignment<Role> {
+  const { role, scopeType, scopeId, appliesTo } = row;
+  if (!isRole(role)) throw new Error("Stored assignment has an unknown role");
+  if (appliesTo !== "self" && appliesTo !== "descendants")
+    throw new Error("Stored assignment has an invalid applies_to");
+  return {
+    subject: { type: "user", id: userId },
+    role,
+    scope: { resource: { type: scopeType, id: scopeId }, appliesTo },
+  };
+}
+```
+
+An unknown `role` or an invalid `applies_to` throws, so the request fails before any handler runs. A
+`scope_type` that does not match the role, or an invalid `scope_id`, does not throw here: Core validates
+the assignments at the check and denies every request on that binding with
+[`INVALID_ASSIGNMENT`](/docs/subjects-and-assignments#the-whole-collection-is-validated).
+
+Do not skip an invalid row or fill in a missing `appliesTo`: a skipped row can be the one that denies,
+and a guessed `"descendants"` grants more than was stored. For the same reason, do not add a `LIMIT` to
+the queries below. A binding with more than 256 assignments is denied, not truncated.
+
+### Query with Drizzle
+
+This query builder code is the same on Drizzle ORM 1.0 (from `1.0.0-rc.6`) and 0.45:
+
+```ts title="lib/authz/drizzle.ts" group=orm-binding
+import { and, eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { pgTable, primaryKey, text } from "drizzle-orm/pg-core";
+import { Pool } from "pg";
+
+const roleAssignments = pgTable(
+  "role_assignments",
+  {
+    tenantId: text("tenant_id").notNull(),
+    userId: text("user_id").notNull(),
+    role: text("role").notNull(),
+    scopeType: text("scope_type").notNull(),
+    scopeId: text("scope_id").notNull(),
+    appliesTo: text("applies_to").notNull(),
+  },
+  (table) => [
+    primaryKey({
+      columns: [table.tenantId, table.userId, table.role, table.scopeType, table.scopeId],
+    }),
+  ],
+);
+
+const db = drizzle({ client: new Pool({ connectionString: process.env.DATABASE_URL }) });
+
+export function drizzleAssignmentRows(tenantId: string, userId: string): Promise<AssignmentRow[]> {
+  return db
+    .select({
+      role: roleAssignments.role,
+      scopeType: roleAssignments.scopeType,
+      scopeId: roleAssignments.scopeId,
+      appliesTo: roleAssignments.appliesTo,
+    })
+    .from(roleAssignments)
+    .where(and(eq(roleAssignments.tenantId, tenantId), eq(roleAssignments.userId, userId)))
+    .execute();
+}
+```
+
+Put both conditions in one `and(...)`.
+
+### Query with Prisma
+
+Map the same table in `schema.prisma`:
+
+```prisma
+model RoleAssignment {
+  tenantId  String @map("tenant_id")
+  userId    String @map("user_id")
+  role      String
+  scopeType String @map("scope_type")
+  scopeId   String @map("scope_id")
+  appliesTo String @map("applies_to")
+
+  @@id([tenantId, userId, role, scopeType, scopeId])
+  @@map("role_assignments")
+}
+```
+
+```ts title="lib/authz/prisma.ts" group=orm-binding
+// The part of your generated PrismaClient this query uses. Import your own client instead.
+declare const prisma: {
+  readonly roleAssignment: {
+    findMany(args: {
+      where: { tenantId: string; userId: string };
+      select: { role: true; scopeType: true; scopeId: true; appliesTo: true };
+    }): Promise<AssignmentRow[]>;
+  };
+};
+
+export async function prismaAssignmentRows(tenantId: string, userId: string): Promise<AssignmentRow[]> {
+  // Prisma drops an undefined filter, so check here too, whoever calls this function.
+  for (const id of [tenantId, userId])
+    if (typeof id !== "string" || id === "") throw new Error("Missing authenticated tenant or user");
+
+  return prisma.roleAssignment.findMany({
+    where: { tenantId, userId },
+    select: { role: true, scopeType: true, scopeId: true, appliesTo: true },
+  });
+}
+```
+
+By default Prisma drops a `where` field whose value is `undefined`, so a missing `tenantId` would read
+that user's rows in every tenant. The loader refuses a missing ID itself, and `bindingFor` below checks
+again before it calls any loader.
+
+### Query with Kysely
+
+```ts title="lib/authz/kysely.ts" group=orm-binding
+// The part of Kysely this query uses. Use your own `new Kysely<Database>({ dialect })` instead.
+type AssignmentColumn =
+  | "role"
+  | "scope_type as scopeType"
+  | "scope_id as scopeId"
+  | "applies_to as appliesTo";
+interface AssignmentQuery {
+  select(columns: readonly AssignmentColumn[]): AssignmentQuery;
+  where(column: "tenant_id" | "user_id", operator: "=", value: string): AssignmentQuery;
+  execute(): Promise<AssignmentRow[]>;
+}
+declare const kysely: { selectFrom(table: "role_assignments"): AssignmentQuery };
+
+export function kyselyAssignmentRows(tenantId: string, userId: string): Promise<AssignmentRow[]> {
+  return kysely
+    .selectFrom("role_assignments")
+    .select(["role", "scope_type as scopeType", "scope_id as scopeId", "applies_to as appliesTo"])
+    .where("tenant_id", "=", tenantId)
+    .where("user_id", "=", userId)
+    .execute();
+}
+```
+
+Kysely joins chained `where` calls with `AND`.
+
+### Return the bound authorizer
+
+Call the loader for the ORM you use:
+
+```ts title="lib/authz/binding-for.ts" group=orm-binding
+export async function bindingFor(tenantId: string, userId: string) {
+  // Types are gone at run time. Never let a missing or non-string ID reach a filter.
+  for (const id of [tenantId, userId])
+    if (typeof id !== "string" || id === "") throw new Error("Missing authenticated tenant or user");
+
+  const rows = await drizzleAssignmentRows(tenantId, userId); // or the Prisma or Kysely loader
+  const assignments = rows.map((row) => toAssignment(userId, row));
+  return authorizer.bind({ subject: { type: "user", id: userId }, assignments });
+}
+```
+
+- **No rows means no access.** A user without assignments in the tenant gets a binding that denies
+  every check.
+- **Tenant membership is a separate fact.** The session must prove that the user is a current member of
+  this tenant, or check membership here as the [multi-tenant guide](/docs/multi-tenant) does.
+- **This loads direct assignments only.** If groups can hold roles, load the user's groups and the groups'
+  role assignments with the same tenant filter. Pass the group references in
+  [`principals`](/docs/subjects-and-assignments#group-principals) and add the groups' assignments to
+  `assignments`, each with its group as the `subject`, not the user. Do not leave the group assignments
+  out: one of them can hold the deny.
+- **Load the resource with the same tenant.** Filter by `tenantId` and the resource ID, then build
+  the [trusted resource](/docs/trusted-resources) from the stored parent links.
+
+The [Next.js guide](/docs/nextjs) and the [NestJS guard](/docs/recipes/nestjs-guard) call
+`bindingFor` from a reusable guard.
+
+## Use an ORM with Rolebook Sharing
 
 Drizzle and Prisma can query your application tables normally. To change a shared resource on
 behalf of a subject, pass the intent to the Rolebook writer for that authenticated tenant and

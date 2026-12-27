@@ -234,7 +234,9 @@ a denied field is removed, and so is any field that you did not list.
   Other held fields, and other held records of a list, are left out. They open no approval request.
 - **Only the last part of a streamed tool result is returned.**
 - **Errors are replaced.** The AI SDK sends error messages to the model, and yours could quote a
-  record. The model sees a fixed sentence. `onInternalError` receives the original error.
+  record. The model sees a fixed sentence. `onInternalError` receives the original error. It is
+  diagnostics only: Rolebook does not wait for it, and a reporter that throws or rejects does not
+  let a call run or undo an edit.
 
 When `permission` is also the output permission, a user who may read only some of the listed fields
 can still call the tool. Any other call, and an `"unrestricted"` one, needs the permission for the
