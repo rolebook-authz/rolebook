@@ -135,6 +135,9 @@
 		"tsconfig.tests.json",
 		"typecheck"
 	],
+	"coreConsumers": {
+		"scripts/release/published/container/stage.py": ["sdks/python"]
+	},
 	"coreOnlyExclude": [
 		"examples/http",
 		"tests/hono4-cell/preload.ts",

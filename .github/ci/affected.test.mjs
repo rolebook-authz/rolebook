@@ -1182,6 +1182,19 @@ test("release tooling, its tests, docs and changesets run only the core and docs
 	assert.equal(scope.docs, true);
 });
 
+test("the SDK stage program keeps core coverage and selects Python lint", () => {
+	const stage = "scripts/release/published/container/stage.py";
+	const { scope, jobs, steps } = planned([stage]);
+	assert.equal(scope.core, true);
+	assert.equal(scope.experiment_184, true);
+	assert.equal(jobs["verify-core"], true);
+	assert.ok(steps.has("Run core tests and enforce coverage thresholds"));
+	assert.equal(jobs["sdk-python"], true);
+	assert.deepEqual(scope.selected, ["sdks/python"]);
+	assert.equal(planned([stage, "sdks/go/client.go"]).jobs["sdk-go"], true);
+	assertCoreOnly(["scripts/release/published/container/process.ts"], ["scripts/release"]);
+});
+
 test("each core-only path runs the core checks and lints itself", () => {
 	for (const [path, lintPath] of [
 		["scripts/release/install-audit.sh", "scripts/release"],

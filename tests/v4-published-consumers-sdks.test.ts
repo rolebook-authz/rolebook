@@ -947,7 +947,16 @@ describe("the installed Python contract", () => {
 			timeoutMs: 20_000,
 			maxOutputBytes: 1024 * 1024,
 		});
-		return exit === 0 ? JSON.parse(stdout).contract : "failed";
+		if (exit !== 0) return "failed";
+		const report = JSON.parse(stdout);
+		expect(report).toMatchObject({
+			python: expect.stringMatching(/^3\.\d+\.\d+$/),
+			distributions: expect.arrayContaining([`rolebook==${VERSION}`]),
+			module: join(site, "rolebook/__init__.py"),
+			origin: null,
+			typed: true,
+		});
+		return report.contract;
 	};
 	const withResult = (schema: unknown) => (text: string) =>
 		JSON.stringify({ ...JSON.parse(text), AuthorizeResult: schema });
@@ -1199,9 +1208,53 @@ with stage.Stub([]) as stub:
 			expect(() => check(index)).toThrow("SDK_CONTRACT_FAILED");
 	}, 20_000);
 
+	test("counts a fourth request even when the HTTP server rejects it before dispatch", async () => {
+		const results = await python(
+			String.raw`
+from http.client import HTTPConnection
+contract = json.loads(sys.argv[1])
+results = []
+for line in [b"TRACE /extra HTTP/1.1", b"POST /extra bad HTTP/1.1"]:
+    with stage.Stub(contract["responses"]) as stub:
+        client = HTTPConnection("127.0.0.1", stub.server_port, timeout=5)
+        for case in contract["cases"]:
+            request = case["request"]
+            client.request("POST", request["path"], json.dumps(request["body"]), contract["headers"])
+            client.getresponse().read()
+        client.close()
+        with socket.create_connection(stub.server_address, timeout=5) as conn:
+            conn.sendall(line + b"\r\nHost: localhost\r\n\r\n")
+            with conn.makefile("rb") as response:
+                status = int(response.readline().split()[1])
+                response.read()
+        results.append([status, stub.requests])
+print(json.dumps(results))`,
+			[JSON.stringify(contract)],
+		);
+		expect(results.map(([status]: [number]) => status)).toEqual([501, 400]);
+		const commands = { client: succeeded(goodOutput()) };
+		for (const [, requests] of results) {
+			checkContract(contract, { commands, requests: requests.slice(0, 3) });
+			expect(requests).toHaveLength(4);
+			expect(() => checkContract(contract, { commands, requests })).toThrow("SDK_CONTRACT_FAILED");
+		}
+	}, 20_000);
+
+	test("a short body cannot match even when the bytes received form valid JSON", async () => {
+		const requests = await python(String.raw`
+with stage.Stub([]) as stub:
+    with socket.create_connection(stub.server_address, timeout=5) as conn:
+        conn.sendall(b"POST / HTTP/1.1\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{}")
+        conn.shutdown(socket.SHUT_WR)
+        with conn.makefile("rb") as response:
+            response.read()
+    print(json.dumps(stub.requests))`);
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).toMatchObject({ method: "POST", path: "/", body: null });
+	}, 20_000);
+
 	test("runs the Python program against this checkout's client", async () => {
-		// The SDK jobs do this for all three languages. Here it covers the driver and stage.py, whose
-		// changes do not select those jobs.
+		// Exercise the real client in core even when only the driver changes.
 		const result = await runChild(
 			process.execPath,
 			[join(root, "sdks/tests/published-consumer.ts"), "python"],

@@ -211,21 +211,28 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30
 
+    def send_error(self, code, message=None, explain=None):
+        # Malformed requests and unsupported methods bypass answer(). They still count.
+        with self.server.lock:
+            self.server.requests.append({"error": code})
+        super().send_error(code, message, explain)
+
     def answer(self):
+        # Reserve the slot before reading a body that might stall or never arrive.
+        with self.server.lock:
+            index = len(self.server.requests)
+            self.server.requests.append(None)
         length = self.headers.get("Content-Length", "0")
         size = int(length) if re.fullmatch("[0-9]{1,6}", length) else MAX_BODY + 1
         body = self.rfile.read(size) if size <= MAX_BODY else b""
         with self.server.lock:
-            index = len(self.server.requests)
-            self.server.requests.append(
-                {
-                    "method": self.command,
-                    # BaseHTTPRequestHandler collapses leading slashes in self.path.
-                    "path": self.requestline.split()[1],
-                    "headers": [[name.lower(), value] for name, value in self.headers.items()],
-                    "body": request_body(body),
-                }
-            )
+            self.server.requests[index] = {
+                "method": self.command,
+                # BaseHTTPRequestHandler collapses leading slashes in self.path.
+                "path": self.requestline.split()[1],
+                "headers": [[name.lower(), value] for name, value in self.headers.items()],
+                "body": request_body(body) if len(body) == size else None,
+            }
         recorded = self.server.responses
         # A request too many gets no usable answer. The driver refuses the run because of it.
         response = recorded[index] if index < len(recorded) else {"status": 500}
@@ -265,7 +272,9 @@ def main(path="/inputs/request.json"):
             return {"ok": False, "reason": "ISOLATION_UNPROVEN"}
     with Stub(request.get("responses", [])) as stub:
         commands = run_commands(request["commands"], stub.url)
-        return {"ok": True, "value": {"commands": commands, "requests": stub.requests}}
+    with stub.lock:
+        requests = list(stub.requests)
+    return {"ok": True, "value": {"commands": commands, "requests": requests}}
 
 
 if __name__ == "__main__":
