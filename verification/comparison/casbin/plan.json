@@ -1,0 +1,99 @@
+{
+	"frozenBefore": "any recorded session",
+	"matchers": ["guide-order", "equality-first"],
+	"variants": {
+		"single": [
+			"rolebook/check",
+			"rolebook/bound",
+			"rolebook/explain",
+			"casbin/guide-order/enforceSync",
+			"casbin/guide-order/enforce",
+			"casbin/equality-first/enforceSync",
+			"casbin/equality-first/enforce"
+		],
+		"list": [
+			"rolebook/bound-list",
+			"casbin/guide-order/enforceSync-list",
+			"casbin/guide-order/enforce-list",
+			"casbin/guide-order/batchEnforce",
+			"casbin/equality-first/enforceSync-list",
+			"casbin/equality-first/enforce-list",
+			"casbin/equality-first/batchEnforce"
+		]
+	},
+	"pairs": {
+		"single": [
+			["rolebook/check", "casbin/guide-order/enforceSync"],
+			["rolebook/check", "casbin/guide-order/enforce"],
+			["rolebook/check", "casbin/equality-first/enforceSync"],
+			["rolebook/check", "casbin/equality-first/enforce"],
+			["rolebook/bound", "casbin/guide-order/enforceSync"],
+			["rolebook/bound", "casbin/guide-order/enforce"],
+			["rolebook/bound", "casbin/equality-first/enforceSync"],
+			["rolebook/bound", "casbin/equality-first/enforce"],
+			["rolebook/explain", "casbin/guide-order/enforceSync"],
+			["rolebook/explain", "casbin/guide-order/enforce"],
+			["rolebook/explain", "casbin/equality-first/enforceSync"],
+			["rolebook/explain", "casbin/equality-first/enforce"]
+		],
+		"list": [
+			["rolebook/bound-list", "casbin/guide-order/enforceSync-list"],
+			["rolebook/bound-list", "casbin/guide-order/enforce-list"],
+			["rolebook/bound-list", "casbin/guide-order/batchEnforce"],
+			["rolebook/bound-list", "casbin/equality-first/enforceSync-list"],
+			["rolebook/bound-list", "casbin/equality-first/enforce-list"],
+			["rolebook/bound-list", "casbin/equality-first/batchEnforce"]
+		]
+	},
+	"workloads": {
+		"matched": ["acl", "rbac", "domain", "diamond", "effects", "abac"],
+		"lists": ["items-1", "items-8", "items-32", "items-100", "permissions-20"],
+		"scaling": [
+			"dense-same-action/4",
+			"sparse-same-type-multi-action/4",
+			"sparse-multi-type/4",
+			"dense-same-action/16",
+			"sparse-same-type-multi-action/16",
+			"sparse-multi-type/16",
+			"dense-same-action/100",
+			"sparse-same-type-multi-action/100",
+			"sparse-multi-type/100",
+			"dense-same-action/1000",
+			"sparse-same-type-multi-action/1000",
+			"sparse-multi-type/1000",
+			"inherited-closure/1000"
+		]
+	},
+	"roundsPerRun": { "matched": 20, "lists": 20, "scaling": 12 },
+	"caseWeights": "equal within every workload",
+	"cold": {
+		"domain": "ana-north-report-7-read",
+		"dense-same-action/1000": "late-allow"
+	},
+	"warmupsPerVariant": 10,
+	"sessionPairs": 21,
+	"confirmationPairs": 101,
+	"sessions": ["s1", "s2"],
+	"confirmation": "confirm",
+	"smoke": { "pairs": 2, "warmups": 1 },
+	"noiseCeiling": 0.1,
+	"leadMargin": 0.1,
+	"idleHost": {
+		"minimumIdleCpu": 0.8,
+		"maximumLoadPerCpu": 0.5,
+		"checked": "before and after every session"
+	},
+	"runtimes": ["node 24.22.2", "bun 1.4.3"],
+	"rules": [
+		"Percentiles use nearest rank: observations 11 and 20 of 21, or 51 and 96 of 101. Operation and case percentiles use every timed operation of an arm.",
+		"Noise is the absolute difference between the two unchanged arms of a variant divided by their mean. The larger noise of the two compared variants applies.",
+		"The statistics of a workload are p50 and p95 of the run, of all operations and of every case. A cold start has p50 and p95 of its startup total.",
+		"A session is accepted when the host was idle before and after it, the host check was not waived, the planned pairs and warmups ran and the Rolebook source had no local change.",
+		"A session counts for a pair on a workload when it is accepted and every statistic of both variants has noise below the ceiling.",
+		"A pair leads in a session when its median run, or its median cold start, is at least 10% lower and every statistic improves by more than its noise.",
+		"A pair leads when both sessions count and lead. If one or both do not count, one confirmation of 101 pairs decides, and a lead still needs one session that counts and agrees.",
+		"A method leads on a workload only when all its pairs there lead, so a Rolebook method must lead over both matchers and a Casbin method must lead with both.",
+		"An engine leads only when all its pairs lead on every workload. Warm and cold sessions are judged apart, and so is each runtime.",
+		"Everything else is no lead or inconclusive. No third session, noise subtraction or discarded sample. Missing, rejected or inconsistent evidence is inconclusive."
+	]
+}

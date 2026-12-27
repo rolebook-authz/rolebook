@@ -37,8 +37,12 @@ export const buildDigest = () =>
 export const pinnedFiles = () => [
 	...filesBelow(ROOT, "fixtures"),
 	...filesBelow(ROOT, "lib"),
+	"cold.mjs",
+	"measure.mjs",
 	"parity.mjs",
 	"pin.mjs",
+	"plan.json",
+	"report.mjs",
 ];
 
 /** `bun.lock` is JSON with trailing commas. */
@@ -133,16 +137,30 @@ function packageProblems(pins) {
 	return problems;
 }
 
-/** Fails closed when a frozen input, a judging module or an installed Casbin file has changed. */
+/** Compares the frozen inputs and the harness code with their pins. */
+function fileProblems(pins) {
+	const found = Object.fromEntries(pinnedFiles().map((name) => [name, sha256(`${ROOT}${name}`)]));
+	return [...new Set([...Object.keys(pins.files), ...Object.keys(found)])]
+		.filter((name) => found[name] !== pins.files[name])
+		.map((name) => `${name}: expected ${pins.files[name]}, found ${found[name]}`);
+}
+
+function refuseChanges(pins, problems) {
+	if (problems.length > 0) throw new Error(`Pinned inputs changed:\n${problems.join("\n")}`);
+	return pins;
+}
+
+/** Fails closed when a frozen input, a harness module or an installed Casbin file has changed. */
 export function verifyPins() {
 	const pins = readJson(`${ROOT}pins.json`);
-	const found = Object.fromEntries(pinnedFiles().map((name) => [name, sha256(`${ROOT}${name}`)]));
 	const problems = inventoryProblems(pins);
 	// Nothing below may rely on an incomplete list of pins.
 	if (problems.length === 0) problems.push(...packageProblems(pins));
-	for (const name of new Set([...Object.keys(pins.files), ...Object.keys(found)]))
-		if (found[name] !== pins.files[name])
-			problems.push(`${name}: expected ${pins.files[name]}, found ${found[name]}`);
-	if (problems.length > 0) throw new Error(`Pinned inputs changed:\n${problems.join("\n")}`);
-	return pins;
+	return refuseChanges(pins, [...problems, ...fileProblems(pins)]);
+}
+
+/** The same for a reader of recorded sessions, which needs no installed package. */
+export function verifyMethod() {
+	const pins = readJson(`${ROOT}pins.json`);
+	return refuseChanges(pins, [...inventoryProblems(pins), ...fileProblems(pins)]);
 }
