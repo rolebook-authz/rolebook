@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { requiredPublicationFiles } from "../.github/scripts/publication-files";
 import { queryCoreVersion, stageCorePeer } from "../.github/scripts/query-consumer";
 import { readmePinProblems } from "../.github/scripts/readme-packages";
@@ -72,7 +73,10 @@ function writeFixture(mutate: (root: string) => void): string {
 	// a release with no dependency updates exercises only the empty case.
 	writeFileSync(
 		join(root, ".changeset/config.json"),
-		JSON.stringify({ ...JSON.parse(config), changelog: join(repo, ".changeset/changelog.ts") }),
+		JSON.stringify({
+			...JSON.parse(config),
+			changelog: pathToFileURL(join(repo, ".changeset/changelog.ts")).href,
+		}),
 	);
 	writeFileSync(join(root, ".changeset/README.md"), "# Changesets\n");
 	for (const relativePath of fixtureScripts) {
