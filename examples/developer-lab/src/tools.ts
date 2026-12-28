@@ -68,7 +68,7 @@ function vercelTools(host: ToolHost) {
 
 /**
  * The message history after a person confirmed exactly this call, in the format of the AI SDK. The
- * lab writes both approval parts. In an application the SDK writes them.
+ * lab writes both parts. Normally the SDK emits the request and the application adds the answer.
  */
 export function approvalHistory({ toolName, toolCallId, input }: ToolCall) {
 	const approvalId = `approval-${toolCallId}`;

@@ -1,5 +1,4 @@
 import { personName } from "../fixture";
-import { effectOf } from "../graph";
 import { html, json, type Markup } from "../html";
 import { describe, type LabState } from "../lab";
 import { type Check, checkById, documentFields } from "../policy";
@@ -30,12 +29,12 @@ const REFUSED_BY: Readonly<Record<Refusal["by"], string>> = {
 
 /** The headline, its explanation and its colour. */
 function summary({ scenario, outcome }: LabState): readonly [string, string, "yes" | "no" | ""] {
-	if (scenario.proposal && (outcome === undefined || outcome.type === "proposed"))
-		return [
-			"Ready for review",
-			`Rename to “${scenario.proposal.call.input.title}”. Revoke access first to see the call refused.`,
-			"",
-		];
+	if (scenario.proposal && (outcome === undefined || outcome.type === "proposed")) {
+		const hint = scenario.canRename(scenario.selection)
+			? "Revoke access first to see the call refused."
+			: "Access has ended. Run the call to see it refused.";
+		return ["Ready for review", `Rename to “${scenario.proposal.call.input.title}”. ${hint}`, ""];
+	}
 	switch (outcome?.type) {
 		case "read": {
 			const removed = documentFields.filter((field) => !returnedFields(outcome)?.includes(field));
@@ -71,6 +70,7 @@ function response({ scenario, outcome }: LabState): string {
 	if (outcome?.type === "refused")
 		return outcome.message ?? "Nothing. The application made no call.";
 	if (outcome?.type === "failed") return outcome.message;
+	if (outcome?.type === "stale") return "No result. The call is no longer current.";
 	return scenario.proposal ? "The tool has not run." : "No call yet.";
 }
 
@@ -85,7 +85,8 @@ function decided({ scenario, outcome }: LabState): Check | undefined {
 			return checkById(`read-${field}`);
 		}
 		case "renamed":
-			return checkById("rename");
+			// Access can end after the write but before the guard replies.
+			return scenario.canRename(scenario.selection) ? checkById("rename") : undefined;
 		case "refused":
 			return checkById(outcome.operation === "read" ? `read-${documentFields[0]}` : "rename");
 		default:
@@ -116,18 +117,11 @@ function review(state: LabState): Markup | false {
 
 function controls(state: LabState): Markup {
 	const { scenario, draft } = state;
-	const { person, document } = scenario.selection;
 	if (scenario.proposal) {
-		const canRevoke = scenario
-			.grantsOf(person, document)
-			.some(
-				(grant) =>
-					scenario.isActive(grant) && effectOf(grant.role, checkById("rename")) === "allow",
-			);
 		return html`<div class="actions">${
-			canRevoke
+			scenario.canRename(scenario.selection)
 				? button("revoke-rename", "", "Revoke rename access", { kind: "danger" })
-				: badge("Rename access revoked", "no")
+				: badge("Rename access ended", "no")
 		}</div>`;
 	}
 	return html`<div class="actions">${button("read", "", "Read document", { kind: "primary" })}</div>

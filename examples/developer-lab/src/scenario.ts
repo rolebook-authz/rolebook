@@ -139,6 +139,9 @@ export function createScenario({ onToolStart }: ScenarioOptions = {}) {
 			...(field === undefined ? {} : { field }),
 		});
 
+	const canRename = ({ person, document }: Selection) =>
+		explain(person, document, checkById("rename")).allowed;
+
 	/** A refusal, with the reason a person needs: no such access, or access that has ended. */
 	const refuse = (
 		{ person, document }: Selection,
@@ -194,7 +197,7 @@ export function createScenario({ onToolStart }: ScenarioOptions = {}) {
 						title !== approved.call.input.title
 					)
 						throw new Error("The input is not the one that was approved.");
-					if (!explain(person, document, checkById("rename")).allowed) {
+					if (!canRename(approved.selection)) {
 						progress.accessLost = true;
 						throw new Error("Access ended before the write.");
 					}
@@ -224,6 +227,9 @@ export function createScenario({ onToolStart }: ScenarioOptions = {}) {
 		if (reply.ok)
 			return { type: operation === "read" ? "read" : "renamed", output: reply.output, handler };
 		const { refused, message } = reply;
+		// The debugger uses live grants. Don't offer an old refusal after access has returned.
+		if (operation === "rename" && access !== before && (accessLost || refused) && canRename(used))
+			return { type: "stale" };
 		if (accessLost) return refuse(used, operation, "tool", message, handler);
 		if (refused) return refuse(used, operation, "guard", message, handler);
 		return { type: "failed", operation, message, handler };
@@ -247,6 +253,7 @@ export function createScenario({ onToolStart }: ScenarioOptions = {}) {
 		get proposal() {
 			return proposal;
 		},
+		canRename,
 		grantsOf,
 		isActive,
 		isExpired,
@@ -301,12 +308,10 @@ export function createScenario({ onToolStart }: ScenarioOptions = {}) {
 				input: Object.freeze({ id: used.document, title }),
 			});
 			const { host, isCurrent } = hostFor(used);
+			const before = access;
 			const answer = await (used.adapter === "vercel" ? askToConfirm(host, call) : undefined);
-			// The other guards have no prompt. An application asks a person by itself, and can check
-			// access before that without calling the tool. The call still goes through its guard later.
-			const mayRename = explain(used.person, used.document, checkById("rename")).allowed;
-			// Another proposal can have finished first.
-			if (!isCurrent() || proposal) return { type: "stale" };
+			// A grant change or another proposal can overtake the check before review begins.
+			if (!isCurrent() || proposal || access !== before) return { type: "stale" };
 			if (answer?.ok === false)
 				return answer.refused
 					? refuse(used, "rename", "guard", answer.message, "not started")
@@ -316,7 +321,9 @@ export function createScenario({ onToolStart }: ScenarioOptions = {}) {
 							message: answer.message,
 							handler: "not started",
 						};
-			if (!mayRename) return refuse(used, "rename", "application", undefined, "not started");
+			// TanStack and MCP have no prompt. Only those adapters need application preflight.
+			if (used.adapter !== "vercel" && !canRename(used))
+				return refuse(used, "rename", "application", undefined, "not started");
 			proposal = Object.freeze({ call, selection: used });
 			return { type: "proposed", proposal };
 		},

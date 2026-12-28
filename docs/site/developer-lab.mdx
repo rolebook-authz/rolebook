@@ -30,8 +30,10 @@ This builds the packages the lab uses, builds the page and runs its tests. Then 
 4. Select **Inspect the decision** to see that no remaining grant allows a rename. After a read, select **Why?**
    next to a field to see why it was returned or removed.
 
-Select **Reset** to start again, and choose another adapter to compare them. Each result names who refused the
-call:
+Select **Reset** to start again, and choose another adapter to compare them. If grants or the clock change
+while the lab checks a proposal, start a new proposal. Once a rename is waiting for review, you can still
+run it to see the guard check current access. The lab discards an outdated refusal if access returns before
+the result arrives. Each refusal names who stopped the call.
 
 | Refused by | What happened |
 | --- | --- |
@@ -55,8 +57,9 @@ The tools share one set of people, grants and documents, so a grant that you rev
 
 - **No AI runtime.** The page calls each guard directly. No model, SDK runtime, chat middleware or MCP transport
   runs. See [AI tool calls](/docs/ai-tools) for how to connect them.
-- **No real approval.** With the Vercel AI SDK, the lab writes the approval messages that the SDK would write. For
-  TanStack AI and MCP, the lab checks access and holds the call itself, as your application would.
+- **No real approval.** The lab simulates both sides of a manual approval. In an app, the Vercel AI SDK
+  emits the request and your application adds the person's answer to the messages. For TanStack AI and MCP,
+  the lab checks access and holds the call itself, as your application would.
 - **No stored data.** The clock, grants and documents live in the page's memory.
 
 <Callout type="warn" title="Keep authorization on your server">

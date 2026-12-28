@@ -50,7 +50,8 @@ describe.each(adapters.map(({ id }) => id))("%s controls", (adapter) => {
 		expect(page(lab)).not.toContain("<title>");
 
 		await lab.act("revoke-rename");
-		expect(page(lab)).toContain("Rename access revoked");
+		expect(page(lab)).toContain("Rename access ended");
+		expect(page(lab)).not.toContain("Revoke access first");
 		await lab.act("confirm", id);
 		expect(page(lab)).toContain("Access ended");
 		expect(page(lab)).toContain("The guard refused the call, so the tool did not run.");
@@ -136,7 +137,11 @@ describe.each(adapters.map(({ id }) => id))("%s explanations", (adapter) => {
 	test("says that access ended when a grant expired or the tool stopped at the write", async () => {
 		const expired = await startAs("maya");
 		await expired.act("propose");
+		expect(page(expired)).toContain("Revoke access first");
 		await expired.act("advance");
+		expect(page(expired)).toContain("Rename access ended");
+		expect(page(expired)).not.toContain("Rename access revoked");
+		expect(page(expired)).not.toContain("Revoke access first");
 		await expired.act("confirm", waitingCall(expired));
 		expect(page(expired)).toContain("Access ended");
 		expect(page(expired)).toContain("The guard refused the call");
@@ -152,6 +157,38 @@ describe.each(adapters.map(({ id }) => id))("%s explanations", (adapter) => {
 		expect(page(lab)).not.toContain("The guard refused");
 		expect(lab.state.activity[0]?.detail).toContain("The tool checked again");
 		expect(await inspect(lab)).toBe("Denied: Rename");
+	});
+
+	test("a saved rename never links to a later denial", async () => {
+		const lab: ReturnType<typeof start> = createLab(releases, () => {}, {
+			// Run after the synchronous check and write, before the guard returns.
+			onToolStart: () => queueMicrotask(() => lab.state.scenario.advance()),
+		});
+		await lab.act("adapter", adapter);
+		await lab.act("draft", "New title");
+		await lab.act("propose");
+		await lab.act("confirm", waitingCall(lab));
+		expect(lab.state.scenario.documents.atlas.title).toBe("New title");
+		expect(page(lab)).toContain("Rename saved");
+		expect(await inspect(lab)).toBeUndefined();
+	});
+
+	test("a refusal overtaken by a restore has no current decision to inspect", async () => {
+		const lab = await startAs("maya");
+		await lab.act("propose");
+		const id = waitingCall(lab);
+		await lab.act("revoke-rename");
+		const running = lab.act("confirm", id);
+		await lab.act("restore", "maya-editor");
+		await running;
+		expect(lab.state.outcome).toEqual({ type: "stale" });
+		expect(page(lab)).toContain("Call stopped");
+		expect(page(lab)).not.toContain("No call yet.");
+		expect(await inspect(lab)).toBeUndefined();
+		expect(lab.state.scenario.documents.atlas.title).toBe("Atlas launch plan");
+		expect(lab.state.scenario.proposal).toBeUndefined();
+		await lab.act("propose");
+		expect(await inspect(lab)).toBe("Allowed: Rename");
 	});
 });
 

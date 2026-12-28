@@ -37,8 +37,9 @@ test("the same source builds the same page", async () => {
 });
 
 test("a checkout with other line endings builds the same page", async () => {
-	for (const ending of ["\r\n", "\r"]) {
-		const read: typeof readText = async (path) => (await readText(path)).replaceAll("\n", ending);
+	for (const ending of ["\n", "\r\n", "\r"]) {
+		const read: typeof readText = async (path) =>
+			(await readText(path)).replace(/\r\n|\r|\n/g, ending);
 		expect((await buildPage(read)) === page).toBe(true);
 	}
 });

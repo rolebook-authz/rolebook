@@ -124,6 +124,40 @@ describe.each(adapterIds)("%s guard", (adapter) => {
 		expect(scenario.documents.atlas.title).toBe("Atlas launch plan");
 	});
 
+	test("a change during a proposal leaves no decision or waiting rename", async () => {
+		for (const change of ["revoke", "expire", "restore"]) {
+			const scenario = start("maya", adapter);
+			if (change === "restore") scenario.setRevoked("maya-editor", true);
+			const proposing = scenario.propose("New title");
+			if (change === "expire") scenario.advance();
+			else scenario.setRevoked("maya-editor", change === "revoke");
+			expect(await proposing).toEqual({ type: "stale" });
+			expect(scenario.proposal).toBeUndefined();
+			expect(scenario.documents.atlas.title).toBe("Atlas launch plan");
+			const fresh = await scenario.propose("New title");
+			if (change === "restore") expect(fresh.type).toBe("proposed");
+			else
+				expect(fresh).toMatchObject({
+					type: "refused",
+					by: adapter === "vercel" ? "guard" : "application",
+					accessEnded: true,
+				});
+		}
+	});
+
+	test("reports a refusal if access ends during confirmation and stays lost", async () => {
+		const scenario = start("maya", adapter);
+		const id = await propose(scenario);
+		const running = scenario.confirm(id);
+		scenario.setRevoked("maya-editor", true);
+		expect(await running).toMatchObject({
+			type: "refused",
+			by: adapter === "mcp" ? "guard" : "tool",
+			accessEnded: true,
+		});
+		expect(scenario.documents.atlas.title).toBe("Atlas launch plan");
+	});
+
 	test("checks again at the write, after the guard has allowed the call", async () => {
 		const ends: readonly ((scenario: Scenario) => void)[] = [
 			(scenario) => scenario.setRevoked("maya-editor", true),
