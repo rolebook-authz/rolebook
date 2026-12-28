@@ -4,9 +4,11 @@ A durable workflow can check access, wait for days, and then write. It can also 
 the write has committed. This experiment runs Rolebook's [agent runs](../../docs/site/sharing/agent-runs.mdx)
 inside Vercel's [Workflow SDK](https://workflow-sdk.dev) and changes access at those moments.
 
-**Result: the existing API is enough.** Every edit that lost its authority during a pause was refused, and
-every retry of a committed edit returned its original receipt without a second effect. Nothing here is
-published, and no Rolebook package depends on Workflow.
+**The existing API handled the tested cases.** A resumed edit failed when the caller lost access during
+the pause. Retrying a committed edit never wrote twice. With an active run, the retry returned the
+original receipt. With a stopped run, the retry was refused and `settle` confirmed the earlier commit.
+
+This experiment is unpublished. No Rolebook package depends on Workflow.
 
 ## Run it
 
@@ -67,8 +69,8 @@ lost role that were run failed.
    the step that writes.
 2. **Use `stepId` as the tool call ID.** It is the same in every attempt of a step, and the example saves
    the exact update under it before it writes. That is what makes a retry a replay.
-3. **Throw on `UNAVAILABLE`, and return the other refusals.** A thrown error makes Workflow retry the same
-   invocation. Retrying `REFUSED` only repeats it.
+3. **Throw a `RetryableError` on `UNAVAILABLE`.** Workflow retries the same invocation within its retry
+   budget. Return a definite refusal to the caller.
 4. **Settle a refused retry.** The example refuses even a committed call after its job is stopped, so
    `REFUSED` in a second attempt does not mean that nothing was written. `settle` tells `receipt` from `void`.
    It answers `unknown` while the agent is disabled.
