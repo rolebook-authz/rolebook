@@ -20,8 +20,15 @@ or database. This is a file you copy and own, not a published GitHub Action that
 npm install --save-dev @rolebook/cli @rolebook/core @rolebook/sharing
 ```
 
-Keep `@rolebook/core` in `dependencies` if your application already has it there. Commit the lockfile:
-the workflow installs from it. The CLI needs Node 24 or later.
+This is for a project that has none of the three yet. Leave out `@rolebook/core` and `@rolebook/sharing` if they are
+already in your `dependencies`: naming them with `--save-dev` moves them to `devDependencies`, and a production install
+would then skip them. If both are, install only the CLI:
+
+```sh
+npm install --save-dev @rolebook/cli
+```
+
+Commit the lockfile: the workflow installs from it. The CLI needs Node 24 or later.
 
 ## Write the sample checks
 
@@ -193,8 +200,9 @@ holds this pull request's changes and nothing else that landed on the base branc
 `.rolebook-base` inside the checkout so that a base policy module finds `@rolebook/core` in the same
 `node_modules`. Both policies are therefore decided by the Core version the pull request installs.
 
-The summary shows the first 200 changed checks and the first 200 lines of the policy diff. The job log has
-both in full.
+The summary shows the first 200 changed checks and the first 200 lines of the policy diff. It also cuts long diff
+lines. `cut -c` can count bytes instead of characters, so a cut line can end in a broken non-ASCII character. The job log has the
+CLI's output for both commands in full.
 
 ## Read the result
 
@@ -202,6 +210,8 @@ Suppose a pull request lets viewers update projects and stops editors deleting t
 summary holds:
 
 ```text
+Access changes
+
 2 sample checks: 1 gained, 1 lost, 0 still denied for another reason.
 
     gained  user:sample-viewer  project:update  project:p1  viewer updates a project
@@ -301,9 +311,18 @@ taking:
 - **Do not add a secret** or an environment that has one, not even for a private registry in this job.
 - **Use a GitHub-hosted runner.** A self-hosted runner can keep what one pull request's code leaves behind for the next job.
 
-**Pull requests from forks work the same way.** GitHub gives them a read-only token and no secrets, and this job needs neither. On a
-public repository, a maintainer may have to approve the run for a first-time contributor. A private repository runs workflows
-for forks only if you allow it in its Actions settings. Dependabot's pull requests are treated like those from a fork.
+**Pull requests from forks work the same way.** By default, GitHub gives them a read-only `GITHUB_TOKEN` and none of your
+secrets. That is enough: the checkout and Node setup steps read that token, and the job needs no secret from you and no
+write permission. On a public repository, a maintainer may have to approve the run for a first-time contributor.
+
+A private repository runs workflows for forks only if you allow it in its
+[Actions settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#enabling-workflows-for-forks-of-private-repositories).
+Keep **Send write tokens to workflows from pull requests** and **Send secrets to workflows from pull requests** turned
+off there. They lift these defaults, and a fork can edit the workflow in its own pull request.
+
+Dependabot's pull requests are treated like those from a fork: a read-only token by default, and no GitHub Actions secrets.
+[Dependabot secrets](https://docs.github.com/en/code-security/reference/supply-chain-security/troubleshoot-dependabot/dependabot-on-actions)
+are a separate store that its workflows can read. Do not use them in this job either.
 
 The pull request can also change the checks, the workflow or the CLI version, and with them the summary. Treat the summary as help
 for the reviewer, not as an approval. Require a review from an owner for the policy, the checks and the workflow, for example
@@ -311,12 +330,16 @@ with a `CODEOWNERS` file and a branch rule.
 
 ## What it does not do
 
-- It does not find everyone affected. It decides only the checks you wrote, so `0 gained` means none of those gained access. The
-  policy diff in the job log is the complete list of changed rules.
-- It does not print rule conditions. The policy diff shortens them to `where …`, so read a changed condition in the pull request itself.
+- It does not find everyone affected. It decides only the checks you wrote, so `0 gained` means none of those gained access. Read
+  the policy diff as well.
+- It does not replace the source diff. The job log has the full output of `policy diff`, but that output names an added or removed
+  role or resource without its definition (`+ role auditor`) and shortens every condition to `where …`. Read added and removed definitions and changed
+  conditions in the pull request's own diff.
 - It does not read your database, so role assignments, groups and custom roles stored there are not compared. With
   [versioned Sharing policies](/docs/sharing/versioned), `previewImpact` on your own server decides chosen subjects and resources
   from the stored assignments.
 - It does not test the policy. Use [`rolebook test`](/docs/cli#test-a-policy) for the decisions that must always hold.
 - It does not run while the pull request has a merge conflict, because GitHub then starts no `pull_request` workflow.
+- It does not run again when someone changes the pull request's base branch. GitHub reports that as `edited`, which
+  `on: pull_request` leaves out by default, so the summary still compares with the old base until the next push.
 - It does not comment on the pull request, approve it or merge it.

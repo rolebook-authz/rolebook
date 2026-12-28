@@ -48,7 +48,7 @@ declare const adapter: PostgresSharingAdapter;
 export const reader = createPostgresAuthorizedKeyReader({ sharing, adapter });
 
 // ORMs type their compiled parameters as unknown. Refuse what the handle does not take.
-function sqlValues(params: readonly unknown[]): SqlValue[] {
+export function sqlValues(params: readonly unknown[]): SqlValue[] {
   return params.map((value) => {
     if (value === null || value instanceof Date) return value;
     if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
@@ -56,10 +56,18 @@ function sqlValues(params: readonly unknown[]): SqlValue[] {
     throw new TypeError("Unsupported SQL parameter");
   });
 }
+
+// Call this before the read. A negative size can remove the limit or reverse the page.
+export function checkPageSize(size: number): void {
+  if (!Number.isInteger(size) || size < 1 || size > 200)
+    throw new RangeError("size must be an integer from 1 to 200");
+}
 ```
 
 Every function below takes the `TenantContext` your server built from the verified session, never from
-the request body, the query string or a client header.
+the request body, the query string or a client header. A page size or offset may come from the client, so each function
+checks it before it opens the reader. Drizzle ORM 0.45 leaves a negative `LIMIT` out of the query, and Prisma reads a
+negative `take` from the end of the list.
 
 ## Drizzle
 
@@ -106,6 +114,7 @@ function compilePosts(
 type PostRow = { id: string; project_id: string; title: string; created_at: Date; position: string };
 
 export async function newestPosts(context: TenantContext, size: number, after?: Position) {
+  checkPageSize(size);
   const rows = await reader.read({ context, type: "project", action: "read" }, async (tx) => {
     const query = compilePosts(tx.context.tenantId, tx.resourceIds, size + 1, after);
     return (await tx.query<PostRow>(query.sql, sqlValues(query.params))).rows;
@@ -166,7 +175,9 @@ declare const prisma: {
 };
 
 export async function newestPostsWithPrisma(context: TenantContext, size: number, skip: number) {
-  if (size > 200) throw new RangeError("A page holds at most 200 posts");
+  checkPageSize(size); // Also keeps the second read within its limit of 200 IDs.
+  if (!Number.isSafeInteger(skip) || skip < 0)
+    throw new RangeError("skip must be a non-negative integer");
   const target = { context, type: "project", action: "read" } as const;
   const { tenantId, projectIds } = await reader.read(target, async (tx) => ({
     tenantId: tx.context.tenantId, projectIds: [...tx.resourceIds],
@@ -216,10 +227,11 @@ When the rows have to come from the snapshot that decided access, write that one
 text and values through the handle. `$queryRaw` is not a substitute: it runs on Prisma's connection.
 
 ```ts title="lib/posts/prisma-sql.ts" group=orm-lists
-// The SQL tag exposed as Prisma.sql by a generated Prisma client.
+// In your app use Prisma.sql from your generated client; this import is the same tag.
 import { sql as prismaSql } from "@prisma/client-runtime-utils";
 
 export async function newestPostsInSnapshot(context: TenantContext, size: number) {
+  checkPageSize(size);
   return reader.read({ context, type: "project", action: "read" }, async (tx) => {
     const query = prismaSql`SELECT id, project_id AS "projectId", title, created_at AS "createdAt"
       FROM posts
@@ -253,7 +265,10 @@ interface DocumentRecord { id: string; title: string | null }
 declare const documents: PointExecutor; // From registerQuerySource, here with a text or UUID key.
 declare const documentClient: {
   readonly document: {
-    findMany(args: { where: { tenantId: string; id: { in: string[] } } }): Promise<DocumentRecord[]>;
+    findMany(args: {
+      where: { tenantId: string; id: { in: string[] } };
+      select: { id: true; title: true };
+    }): Promise<DocumentRecord[]>;
   };
 };
 
@@ -263,6 +278,7 @@ export async function documentPage(context: ListContext, after?: string) {
   });
   const records = await documentClient.document.findMany({
     where: { tenantId: context.tenant, id: { in: [...page.keys] } },
+    select: { id: true, title: true }, // Without select, Prisma returns every scalar field.
   });
   // An IN list has no order. Follow the keys, and leave out a record deleted in between.
   const byId = new Map(records.map((record) => [record.id, record]));
