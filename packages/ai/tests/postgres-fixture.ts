@@ -316,6 +316,8 @@ export async function createFixture() {
 		(await executor.query("SELECT version, title, secret FROM document WHERE id=$1", [id])).rows[0];
 	return {
 		executor,
+		schema,
+		authority: protectedWrites.agentRunAuthority(),
 		errors,
 		runs,
 		invocations,

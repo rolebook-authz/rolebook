@@ -665,6 +665,15 @@ export function agentRunRootIssuer(
 	return agentRunRootIssuers.get(service);
 }
 
+const factRegistries = new WeakMap<DelegationGrantService, DelegationFactRegistry>();
+
+/** Internal seam of mandate requests: the fact registry this service gates every policy with. */
+export function grantFactRegistry(
+	service: DelegationGrantService,
+): DelegationFactRegistry | undefined {
+	return factRegistries.get(service);
+}
+
 /** Internal lookup used by `checkDelegated()`; returns `undefined` for forged service objects. */
 export function getInternalDelegationResolver(
 	service: DelegationGrantService,
@@ -1398,6 +1407,7 @@ function buildDelegationGrantService(
 		internalResolvers.set(publicService, resolver);
 		tenantWideRevokers.set(publicService, (input) => revokeWithin(input, true));
 		agentRunRootIssuers.set(publicService, issueAgentRunRoot);
+		factRegistries.set(publicService, registry);
 		return publicService as InternalDelegationGrantService;
 	}
 

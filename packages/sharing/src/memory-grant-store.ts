@@ -7,6 +7,15 @@ import type {
 } from "./delegated-grant-service.js";
 import type { DelegationGrantRow } from "./delegated-grants.js";
 
+const commitHooks = new WeakMap<DelegationGrantSession, (() => void)[]>();
+
+/** Publishes state that belongs to one open memory transaction exactly when it commits. */
+export function onMemoryGrantCommit(session: DelegationGrantSession, publish: () => void): void {
+	const hooks = commitHooks.get(session);
+	if (!hooks) throw new TypeError("Not an open transaction of createMemoryDelegationGrantStore()");
+	hooks.push(publish);
+}
+
 /**
  * Process-local, in-memory grant store for tests and local development.
  * Writers serialize and publish their complete snapshot on commit.
@@ -92,8 +101,16 @@ export function createMemoryDelegationGrantStore(clock: () => number = Date.now)
 				bindGrantRollback(session, (error) => {
 					failed = { error };
 				});
-				const answer = await work(session);
+				const hooks: (() => void)[] = [];
+				commitHooks.set(session, hooks);
+				let answer: T;
+				try {
+					answer = await work(session);
+				} finally {
+					commitHooks.delete(session);
+				}
 				if (failed) throw failed.error;
+				for (const publish of hooks) publish();
 				// Detach committed state from any retained transaction methods.
 				rows = new Map(grants);
 				receipts = new Map(writes);

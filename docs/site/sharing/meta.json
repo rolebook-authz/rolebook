@@ -6,6 +6,7 @@
 		"delegation",
 		"delegated-authority",
 		"agent-runs",
+		"mandate-requests",
 		"inheritance",
 		"reads",
 		"inspection",

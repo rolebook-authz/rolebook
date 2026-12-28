@@ -72,7 +72,7 @@ export interface PostgresDelegationStore
  * Strict integer decode. node-postgres returns int8 as text; anything that is not an exact safe
  * integer becomes NaN so the shared decoder refuses the row. SQL NULL stays null.
  */
-function integer(value: unknown): number | null {
+export function integer(value: unknown): number | null {
 	if (value === null) return null;
 	if (typeof value === "number") return Number.isSafeInteger(value) ? value : Number.NaN;
 	if (typeof value === "bigint")
@@ -194,7 +194,7 @@ interface AdmittedRelations {
  * unavailable. A complete shadow family in another schema earlier on `search_path` is therefore
  * irrelevant: it is never consulted.
  */
-async function admitRelationNames(
+export async function admitRelationNames(
 	tx: SerializablePostgresTransaction,
 	schema: string,
 	names: readonly string[],

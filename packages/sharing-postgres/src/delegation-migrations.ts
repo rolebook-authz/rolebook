@@ -62,7 +62,7 @@ export function postgresDelegationTables(tablePrefix: string): PostgresDelegatio
 }
 
 /** Literals are embedded in `DO $$` blocks; a `$` could end the block, so it is refused outright. */
-function literal(value: string): string {
+export function literal(value: string): string {
 	if (typeof value !== "string" || value.includes("$"))
 		throw new Error("Generated SQL literals must be strings without '$'");
 	return `'${value.replaceAll("'", "''")}'`;
@@ -118,7 +118,7 @@ function auditChecks(): readonly (readonly [string, string])[] {
 	];
 }
 
-function columnsSql(
+export function columnsSql(
 	columns: readonly (readonly [string, string, boolean])[],
 	checks: readonly (readonly [string, string])[],
 	tail: readonly string[],
@@ -135,7 +135,7 @@ function columnsSql(
  * columns, exactly the named CHECK constraints (each compared with a server-rendered NOT VALID
  * probe of the expected expression), and exactly the expected foreign keys.
  */
-function constraintValidationSql(
+export function constraintValidationSql(
 	schema: string,
 	table: string,
 	columnCount: number,
@@ -333,7 +333,7 @@ const AUDIT_COLUMNS: readonly (readonly [string, string, boolean])[] = [
 	["occurred_at", "bigint", true],
 ];
 
-function admitTableShapes(schema: string, relations: readonly string[]) {
+export function admitTableShapes(schema: string, relations: readonly string[]) {
 	return `DO $$
 DECLARE relation_name text;
 DECLARE relation_oid regclass;

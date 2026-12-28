@@ -12,6 +12,10 @@ operations, on one resource or its descendants, until a fixed time. `createAgent
 adapter. See the
 [agent runs reference](https://rolebook.dev/docs/sharing/agent-runs).
 
+`@rolebook/sharing/mandate-requests` lets an agent whose action was refused ask that owner for a new
+mandate, without learning why it was refused. See the
+[mandate requests reference](https://rolebook.dev/docs/sharing/mandate-requests).
+
 ## Optional consistency checkpoints
 
 `@rolebook/sharing/checkpoints` provides server-side checkpoint capture, comparable-floor

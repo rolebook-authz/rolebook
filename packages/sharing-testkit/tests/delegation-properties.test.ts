@@ -317,7 +317,7 @@ describe("isolation and packaging (A7, A9)", () => {
 	test("the prototype is outside every published file list and build input of the testkit", () => {
 		const manifest = JSON.parse(readFileSync(join(testkit, "package.json"), "utf8"));
 		expect(manifest.files).toEqual(["dist", "README.md", "LICENSE", "NOTICE"]);
-		expect(Object.keys(manifest.exports)).toEqual(["."]);
+		expect(Object.keys(manifest.exports)).toEqual([".", "./mandate-requests"]);
 		const build = JSON.parse(readFileSync(join(testkit, "tsconfig.json"), "utf8"));
 		expect(build.include).toEqual(["src/**/*.ts"]);
 		for (const file of readdirSync(join(testkit, "src"), { recursive: true }))

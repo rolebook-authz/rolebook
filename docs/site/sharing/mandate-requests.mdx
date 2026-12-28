@@ -1,0 +1,846 @@
+---
+title: "@rolebook/sharing/mandate-requests"
+description: Let an agent whose action was refused ask the owner of its run for a new mandate, and let the owner decide, on PostgreSQL or SQLite.
+---
+
+`import { ... } from "@rolebook/sharing/mandate-requests"`. An [agent run](/docs/sharing/agent-runs)
+holds one fixed mandate. When the agent needs more than that, its action answers `REFUSED`. With
+mandate requests the agent can ask the owner of the run for another mandate. The owner sees exactly
+what is asked for and approves or rejects it. An approval starts a **new run**. The first run never
+changes.
+
+The agent learns nothing about your policy from this. The advice to file a request and the
+acknowledgement of one are the same for a target that exists, does not exist, belongs to someone
+else or is explicitly denied.
+
+Mandate requests are optional, run on your server only, and have no HTTP routes. They need
+`@rolebook/sharing` 2.3.0 or later, with `@rolebook/sharing-postgres` 1.5.0 or later or
+`@rolebook/sharing-sqlite` 2.2.0 or later, and one [new table](#create-the-table).
+
+## A complete example
+
+This file runs as it is with Bun: `bun add @rolebook/core @rolebook/sharing @rolebook/sharing-sqlite`,
+then `bun mandate-requests.ts`. It uses SQLite in memory. The `source` and `verifyRun` below are
+placeholders: read [restore epochs](/docs/sharing/delegated-authority) and
+[Verify the run credential](/docs/sharing/agent-runs#verify-the-run-credential) before you deploy.
+
+```ts title="mandate-requests.ts"
+import { definePolicy, trustedResource, type ResourceRef } from "@rolebook/core";
+import {
+  createDelegationFactRegistry,
+  createDelegationGrantModel,
+  createDelegationGrantService,
+  createHmacInvitationTokens,
+  createVersionedSharing,
+  defineSharing,
+  generateListingCursorKey,
+} from "@rolebook/sharing";
+import {
+  applyPolicyStoreMigrations,
+  applyProtectedWriteMigrations,
+  applyResourceSharingMigrations,
+  createSqliteLocalIdentityProjection,
+  createSqlitePolicyFence,
+  createSqlitePolicyStore,
+  createSqliteProtectedWriteAdapter,
+  createSqliteSharingAdapter,
+  sharingTables,
+} from "@rolebook/sharing-sqlite";
+import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
+import {
+  applySqliteMandateRequestMigrations,
+  createSqliteMandateRequestStore,
+} from "@rolebook/sharing-sqlite/mandate-requests";
+import { createAgentRuns, type VerifiedRun } from "@rolebook/sharing/agent-runs";
+import { createMandateRequests } from "@rolebook/sharing/mandate-requests";
+
+const executor = createBunSqliteExecutor(":memory:");
+const alice: ResourceRef = { type: "user", id: "alice" };
+const writer: ResourceRef = { type: "agent", id: "writer" };
+const page: ResourceRef = { type: "document", id: "plan" };
+const owner = { tenantId: "acme", actor: alice };
+
+// 1. The application's tables and Rolebook's, with the table of mandate requests.
+const resource = {
+  resourceType: "document",
+  table: "document",
+  tenantColumn: "tenant_id",
+  idColumn: "id",
+  resourceVersionColumn: "version",
+  sharingTablePrefix: "document",
+  delegation: { tablePrefix: "runs" },
+  resourceFromRow: (row: Readonly<Record<string, unknown>>) =>
+    trustedResource({ type: "document", id: String(row.id) }, []),
+};
+for (const sql of [
+  "CREATE TABLE document (tenant_id TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, title TEXT NOT NULL, PRIMARY KEY (tenant_id, id))",
+  "CREATE TABLE identity (tenant_id TEXT NOT NULL, subject_type TEXT NOT NULL, id TEXT NOT NULL, eligible INTEGER NOT NULL, revision INTEGER NOT NULL, assignments TEXT NOT NULL, groups TEXT NOT NULL, attributes TEXT NOT NULL, expires_at INTEGER, PRIMARY KEY (tenant_id, subject_type, id))",
+  "INSERT INTO identity VALUES ('acme', 'user', 'alice', 1, 1, '[]', '[]', '{}', NULL), ('acme', 'agent', 'writer', 1, 1, '[]', '[]', '{}', NULL)",
+])
+  await executor.query(sql);
+await applyResourceSharingMigrations(executor, resource);
+await applyPolicyStoreMigrations(executor);
+await applyProtectedWriteMigrations(executor, { tablePrefix: "page" });
+await applySqliteMandateRequestMigrations(executor);
+
+// 2. Sharing and protected writes, as for agent runs.
+const identity = createSqliteLocalIdentityProjection({ table: "identity" });
+const adapter = createSqliteSharingAdapter({
+  executor,
+  resource,
+  fencePolicy: createSqlitePolicyFence(),
+  lockEligibleSubjects: identity.lockEligibleSubjects,
+  revalidateAuthorizationFacts: identity.revalidateAuthorizationFacts,
+});
+const sharing = await createVersionedSharing({
+  definition: defineSharing({
+    policy: definePolicy({
+      version: "1",
+      resources: { document: { actions: ["read", "edit"] } },
+      roles: {
+        owner: { scope: "document", rules: [{ effect: "allow", permission: "document:*" }] },
+        viewer: { scope: "document", rules: [{ effect: "allow", permission: "document:read" }] },
+      },
+    }),
+    resources: {
+      document: {
+        adapter,
+        ownershipRole: "owner",
+        memberRoles: { viewer: "viewer" },
+        actions: { read: "document:read", edit: "document:edit" },
+        management: {
+          members: "document:edit",
+          invitations: "document:edit",
+          ownership: "document:edit",
+        },
+      },
+    },
+  }),
+  policyStore: createSqlitePolicyStore({ executor }),
+  identity: {
+    resolvePrincipal: async ({ tenantId, subject }) =>
+      (await identity.identity.resolvePrincipalInTransaction({ executor, tenantId, subject }))
+        .principal,
+    matchesInvitationRecipient: async () => false,
+  },
+  invitationTokens: createHmacInvitationTokens(generateListingCursorKey()),
+});
+const incarnationOf = async (
+  { query }: Pick<typeof executor, "query">,
+  tenantId: string,
+  id: string,
+) => {
+  const { rows } = await query(
+    `SELECT incarnation_id FROM ${sharingTables(resource).owner} WHERE tenant_id = ? AND resource_id = ?`,
+    [tenantId, id],
+  );
+  return rows[0] && { incarnationId: String(rows[0].incarnation_id) };
+};
+const authority = createSqliteProtectedWriteAdapter({
+  adapter,
+  sharing,
+  identity: identity.identity,
+  environmentId: "example",
+  authorityEpoch: "epoch-1",
+  journalPrefix: "page",
+  managed: {
+    target: {
+      schema: "main",
+      table: "document",
+      userColumns: ["tenant_id", "id", "version", "title", "rolebook_sharing_revision"],
+    },
+    fields: [{ field: "title", column: "title", codec: "text" }],
+  },
+  delegatedWriteAuthority: {
+    service: createDelegationGrantService({
+      model: createDelegationGrantModel({
+        delegableOperations: [
+          { profile: "check", permission: "document:read" },
+          { profile: "managed.update", permission: "document:edit" },
+        ],
+      }),
+      registry: createDelegationFactRegistry({ version: "1", entries: [] }),
+      receivingAudience: "document-agents",
+    }),
+    resolveAnchor: (tx, tenantId, ref) => incarnationOf(tx, tenantId, ref.id),
+  },
+  delegatedAttempts: {
+    source: {
+      admitLease: async (request) => ({
+        authority: request.authority,
+        epochSequence: "1",
+        generation: "1",
+        restoreEpoch: "epoch-1",
+        observedAtMs: 0,
+        expiresAtMs: 253_402_300_799_999,
+      }),
+    },
+    key: generateListingCursorKey(),
+    application: "example",
+    authoritySet: "documents",
+    now: Date.now,
+  },
+}).agentRunAuthority();
+
+// 3. Agent runs, and what an agent may ask for: to change the title of one document.
+const agentRuns = createAgentRuns({
+  authority,
+  verifyRun: (run: VerifiedRun) => run,
+  maxRunTtlMs: 3_600_000,
+});
+const mandateRequests = createMandateRequests({
+  authority,
+  store: createSqliteMandateRequestStore(),
+  catalog: {
+    operations: [
+      {
+        profile: "managed.update",
+        permission: "document:edit",
+        fields: { resourceWide: false, exact: ["title"] },
+      },
+    ],
+    anchors: ["self"],
+    maxRunTtlMs: 3_600_000,
+  },
+  requestTtlMs: 900_000,
+  maxPendingPerRun: 3,
+  onInternalError: console.error,
+});
+
+// 4. Alice has a document, and gives the agent a run that may only read it.
+await executor.query("INSERT INTO document VALUES ('acme', 'plan', '1', 'Draft', 0)");
+await adapter.initializeResource({
+  tenantId: "acme",
+  resourceId: "plan",
+  actor: alice,
+  owner: alice,
+  occurredAt: new Date(),
+});
+const live = await incarnationOf(executor, "acme", "plan");
+if (!live) throw new Error("The document has no owner");
+const started = await agentRuns.start(owner, {
+  agent: writer,
+  anchor: { resource: page, ...live, appliesTo: "self" },
+  operations: [{ profile: "check", permission: "document:read", fields: { resourceWide: true } }],
+  expiresAt: Date.now() + 1_800_000,
+  idempotencyKey: "job-1",
+});
+if (!started.ok) throw new Error(started.code);
+const run: VerifiedRun = { ...started.run, agent: writer };
+const rename = async (credential: VerifiedRun, invocationId: string) => {
+  const bound = await agentRuns.bind(credential);
+  if (!bound.ok) return bound;
+  return bound.run.update(invocationId, {
+    resource: page,
+    action: "edit",
+    ...live,
+    expectedVersion: "1",
+    postVersion: "2",
+    patch: { title: "Quarterly plan" },
+  });
+};
+
+// 5. The agent tries to edit, is refused, and asks for a mandate.
+const refused = await rename(run, "call-1");
+if (refused.ok) throw new Error("The run may only read");
+const next = mandateRequests.nextAction(run, {
+  code: refused.code,
+  profile: "managed.update",
+  permission: "document:edit",
+  fields: ["title"],
+  attempt: 1,
+});
+console.log(refused.code, next); // REFUSED request_mandate
+const ack = await mandateRequests.submit(
+  run,
+  {
+    anchor: { resource: page, appliesTo: "self" },
+    operations: [
+      {
+        profile: "managed.update",
+        permission: "document:edit",
+        fields: { resourceWide: false, exact: ["title"] },
+      },
+    ],
+    expiresAt: Date.now() + 1_200_000,
+  },
+  "call-1",
+);
+if (!ack.ok) throw new Error(ack.code);
+
+// 6. Alice, signed in, reviews the request and approves it.
+const review = await mandateRequests.review(owner, ack.requestId);
+if (!review.ok) throw new Error(review.code);
+console.log(review.request.mandate.anchor.resource.id); // plan
+const decision = await mandateRequests.decide(owner, ack.requestId, "issue");
+if (!decision.ok || decision.decision !== "issue") throw new Error("Not issued");
+
+// 7. The new run commits the edit. The first run is still refused.
+const approved = await rename({ ...decision.run, agent: decision.agent }, "call-1");
+console.log(approved.ok && "status" in approved && approved.status); // committed
+console.log((await rename(run, "call-2")).ok); // false
+await executor.close();
+```
+
+## Set up
+
+Create the table, then build the facade once at startup, beside `createAgentRuns()` and from the
+same `agentRunAuthority()`.
+
+### Create the table
+
+The table and its two indexes are the only objects the migration adds. It changes nothing that
+exists, so processes on an earlier version keep working before and after it. Run it again at any
+time: it checks the installed table and throws if it differs.
+
+```ts
+import { applyPostgresMigrations, type ParameterizedSqlExecutor } from "@rolebook/sharing-postgres";
+import {
+  createPostgresMandateRequestMigrations,
+  createPostgresMandateRequestStore,
+} from "@rolebook/sharing-postgres/mandate-requests";
+import { applySqliteMandateRequestMigrations } from "@rolebook/sharing-sqlite/mandate-requests";
+import type { ParameterizedSqliteExecutor } from "@rolebook/sharing-sqlite";
+
+declare const postgres: Parameters<typeof applyPostgresMigrations>[0] & ParameterizedSqlExecutor;
+declare const sqlite: ParameterizedSqliteExecutor;
+
+// PostgreSQL 13 or later, with the role that owns your schema:
+await applyPostgresMigrations(postgres, createPostgresMandateRequestMigrations({ schema: "app" }));
+export const store = createPostgresMandateRequestStore({ schema: "app" });
+
+// Or SQLite 3.37 or later:
+await applySqliteMandateRequestMigrations(sqlite);
+```
+
+The table is `rolebook_mandate_request_v1`. Pass the same `tablePrefix` to the migration and to the
+store to change `rolebook`. On PostgreSQL the application's role needs `SELECT`, `INSERT` and
+`UPDATE` on it. The table must be in the database of the run authority, because a decision and its
+grant commit in one transaction.
+
+Rows are kept, as a record of who asked for what. Delete rows of ended runs yourself when you no
+longer need them. A deleted request can no longer be reviewed or decided, and its key can be used
+again.
+
+### Options
+
+| Option | Meaning |
+| --- | --- |
+| `authority` | The `agentRunAuthority()` that `createAgentRuns()` uses. |
+| `store` | The PostgreSQL or SQLite store. |
+| `catalog.operations` | Everything an agent may ask for, with the most fields each operation can name. Each must also be delegable in the [grant model](/docs/sharing/delegated-authority). |
+| `catalog.anchors` | `["self"]` allows requests for one named resource. Add `"descendants"` to allow everything below it too. |
+| `catalog.maxRunTtlMs` | The longest lifetime of a run that a request can start. |
+| `requestTtlMs` | How long the owner can decide. A request also lapses when the mandate it asks for would end. |
+| `maxPendingPerRun` | The most undecided requests one run can have. |
+| `maxRetries` | How often `nextAction()` answers `retry_later` for one action. 3 by default. |
+| `recordBinding` | Saves your record of the new run [in the approval's transaction](#record-the-new-run). |
+| `onInternalError` | Receives the failures that a result reports only as `UNAVAILABLE`. |
+
+A wrong configuration throws `TypeError` at startup. After that, expected failures are returned as
+codes and never thrown.
+
+## Tell the agent what to do next
+
+`nextAction()` turns a failed action into one of three words. It reads no data and does not take a
+target, so its answer cannot depend on one:
+
+| Failed action | Answer |
+| --- | --- |
+| `REFUSED`, and the catalog lists the operation and all its fields | `request_mandate` |
+| `UNAVAILABLE`, up to `maxRetries` attempts | `retry_later` |
+| Anything else | `stop` |
+
+`request_mandate` does not mean that a request would be approved, or that the run is still active.
+`retry_later` is no permission to repeat an edit under a new invocation ID:
+[settle an uncertain update](/docs/sharing/agent-runs#settling-an-uncertain-update) first. Count the
+attempts in your server, not in the model. Rolebook never retries, sends a request or notifies a
+person by itself.
+
+## Submit a request
+
+`submit(run, proposal, idempotencyKey)` takes the run that your application verified, never one that
+the agent named. The tenant, the owner, the agent and the audience come from that run and its stored
+grant. The proposal has the target, the operations and the end of the new run. It has no free text,
+and any extra key makes it an `INVALID_REQUEST`.
+
+Repeating a key with the same proposal answers `ALREADY_APPLIED` with the same request, also after it
+was decided. The same key with another proposal answers `CONFLICT`. To change a request, submit the
+new terms under a new key, and `cancel()` the old one if it should no longer be approved.
+
+| Code | Meaning |
+| --- | --- |
+| `APPLIED`, `ALREADY_APPLIED` | The request is stored. This says nothing about the target. |
+| `INVALID_REQUEST` | The input is malformed. Nothing was read or written. |
+| `REFUSED` | The catalog does not allow it, the run is not active, or the run has `maxPendingPerRun` undecided requests. |
+| `CONFLICT` | The run already used this key for another proposal. |
+| `UNAVAILABLE` | The answer could not be established. Repeat the same call. |
+
+The acknowledgement is the only thing the agent gets. No method tells it whether a request was
+approved or rejected. Give the agent the credential of the new run when your application has it, or
+nothing. `cancel(run, requestId)` withdraws a pending request of the same run, also when that run has
+ended. For a request that is decided, lapsed, unknown or from another run it answers `REFUSED`.
+
+If the incarnation of an [ancestor](/docs/sharing/agent-runs#what-a-check-discloses) of the target is
+missing, `submit()` answers `UNAVAILABLE`, as `check()` does. Treat the report to `onInternalError`
+as a fault to repair. The time an answer takes is not equalized either. If the agent can measure it,
+call `submit()` from a queue and give the agent its answer without waiting for the result.
+
+## Review and decide
+
+`owner` must be the directly authenticated person, from trusted server context. Only the owner of the
+run that asked can see or decide a request. No administrator, approver of a guardrail or other member
+can.
+
+- `list(owner)` returns the pending requests, 50 at a time and at most 100 with `limit`. An entry
+  names the agent and the run, but not the target.
+- `review(owner, requestId)` returns the exact mandate: agent, target, operations, fields and end. It
+  answers `REFUSED` unless the owner could approve the request now, so it never shows a resource that
+  the owner may not access.
+- `decide(owner, requestId, "issue")` starts the new run. `decide(owner, requestId, "reject")` closes
+  the request.
+
+Show the owner what `review()` returned, and build the text around it yourself. The target's ID and
+the fields were chosen by an agent.
+
+An approval checks everything again, in the transaction that issues the grant:
+
+- The request is still pending, by the database clock, and from the current restore epoch.
+- The run that asked is still active, and it is this owner's run.
+- The owner and the agent are eligible in the tenant.
+- The policy now allows the owner every requested operation on every requested field.
+- The target is the same resource as when the agent asked, and not one that was created again, or
+  created later, under the same ID.
+- The current catalog still allows the request.
+
+| Code | Meaning |
+| --- | --- |
+| `APPLIED` | The decision is stored. For `issue`, `run` names the new run. |
+| `ALREADY_APPLIED` | The same decision was made before. For `issue`, it returns the same run, which may have ended since. |
+| `CONFLICT` | The request can no longer be decided this way: it was decided the other way, cancelled, or lapsed. `recordBinding` can also cause it. Nothing was issued. |
+| `REFUSED` | An unknown request, another person's request, or one that fails a check above. These are not told apart. A request that fails a check stays pending. |
+| `INVALID_REQUEST` | The input is malformed. |
+| `UNAVAILABLE` | The answer could not be established. Repeat the same decision: it applies once. |
+
+`expiresAt` is a fixed time that the agent asked for. A late approval gives a shorter run, not a
+later end.
+
+### What an approval is not
+
+The new run is an ordinary agent run. Verify its credential, `bind()` it, and expect every check and
+update to be decided again. If the owner loses access after the approval, or a rule denies the agent,
+the next edit is refused. A [guardrail](/docs/guardrails) that holds an edit still holds it: the
+owner's approval of a mandate does not answer the guardrail, and a guardrail approval does not issue
+a mandate.
+
+### Record the new run
+
+`recordBinding` works as it does for [`start()`](/docs/sharing/agent-runs#recording-the-run-with-your-job):
+it runs inside the approval's transaction, for new and repeated approvals, and can run more than
+once. If it throws, the grant, the decision and its own writes are all rolled back, and the request
+stays pending. `AgentRunBindingConflictError` gives `CONFLICT`, any other error `UNAVAILABLE`.
+
+### Concurrent decisions
+
+| Race | Result |
+| --- | --- |
+| `issue` and `issue` | One new run. One caller sees `APPLIED`, the other `ALREADY_APPLIED`. |
+| `issue` and `reject` | The first to commit wins. The other answers `CONFLICT`. |
+| `issue` and `cancel()` | The first to commit wins. A losing `issue` answers `CONFLICT`, a losing `cancel()` `REFUSED`. |
+| `issue` and the end of the request's time | The clock is read after the locks are taken, so an approval that waited too long answers `CONFLICT`. |
+| `issue` and `stop()` of the first run | If the stop commits first, the approval answers `REFUSED`. Otherwise the new run exists and is stopped on its own. |
+
+On PostgreSQL a transaction that loses a race is retried up to three times in all, on SQLite a call
+that finds the file locked up to ten times. After that the answer is `UNAVAILABLE`, and you can
+repeat the call.
+
+### A stored state that is not known
+
+A row with an unknown state, or one whose parts do not fit together, is never decided. Every call for
+it answers `UNAVAILABLE` and reports the row to `onInternalError`. `list()` fails as a whole if such a
+row is among its results.
+
+After a database restore, requests from the earlier restore epoch cannot be issued. The agent has to
+ask again from a run of the new epoch.
+
+## Exports
+
+### `createMandateRequests`
+
+```ts api="@rolebook/sharing/mandate-requests"
+function createMandateRequests<Tx, Receipt>(options: MandateRequestsOptions<Tx, Receipt>): MandateRequests;
+```
+
+Builds the facade from trusted configuration. Throws `TypeError` when it is misconfigured.
+
+### `MandateRequests`
+
+```ts api="@rolebook/sharing/mandate-requests"
+interface MandateRequests {
+  nextAction(run: VerifiedRun, failed: FailedAction): AgentNextAction;
+  submit(run: VerifiedRun, proposal: ProposedMandate, idempotencyKey: string): Promise<RequestAck>;
+  cancel(run: VerifiedRun, requestId: string): Promise<CancelRequestResult>;
+  list(owner: TenantContext, page?: {
+    readonly after?: string;
+    readonly limit?: number;
+  }): Promise<ListRequestsResult>;
+  review(owner: TenantContext, requestId: string): Promise<ReviewResult>;
+  decide(owner: TenantContext, requestId: string, decision: "issue" | "reject"): Promise<RequestDecision>;
+}
+```
+
+`run` is a run your application verified. `owner` is the directly authenticated owner from trusted server context.
+
+### `MandateRequestsOptions`
+
+```ts api="@rolebook/sharing/mandate-requests"
+interface MandateRequestsOptions<Tx, Receipt> {
+  readonly authority: AgentRunAuthority<Tx, Receipt>;
+  readonly store: MandateRequestStore<Tx>;
+  readonly catalog: MandateRequestCatalog;
+  readonly requestTtlMs: number;
+  readonly maxPendingPerRun: number;
+  readonly maxRetries?: number;
+  readonly recordBinding?: (tx: Tx, binding: MandateRequestBinding) => Promise<void>;
+  readonly onInternalError?: (error: unknown) => void;
+}
+```
+
+See [Options](#options).
+
+### `MandateRequestCatalog`
+
+```ts api="@rolebook/sharing/mandate-requests"
+interface MandateRequestCatalog {
+  readonly operations: readonly AgentRunOperation[];
+  readonly anchors: readonly DelegationAnchor["appliesTo"][];
+  readonly maxRunTtlMs: number;
+}
+```
+
+The fixed set of mandates agents may ask for. Everything else is refused.
+
+### `AgentNextAction`
+
+```ts api="@rolebook/sharing/mandate-requests"
+type AgentNextAction = "stop" | "request_mandate" | "retry_later";
+```
+
+See [Tell the agent what to do next](#tell-the-agent-what-to-do-next).
+
+### `FailedAction`
+
+```ts api="@rolebook/sharing/mandate-requests"
+interface FailedAction {
+  readonly code: AgentRunFailureCode | "OUTCOME_VOID";
+  readonly profile: AgentRunOperation["profile"];
+  readonly permission: string;
+  readonly fields?: readonly string[];
+  readonly attempt: number;
+}
+```
+
+The failed action as your server knows it. Omit `fields` for an action on the whole resource. `attempt` starts at 1.
+
+### `ProposedMandate`
+
+```ts api="@rolebook/sharing/mandate-requests"
+interface ProposedMandate {
+  readonly anchor: Pick<DelegationAnchor, "resource" | "appliesTo">;
+  readonly operations: readonly AgentRunOperation[];
+  readonly expiresAt: number;
+}
+```
+
+What the agent asks for. `expiresAt` is the end of the new run, in epoch milliseconds.
+
+### `RequestAck`
+
+```ts api="@rolebook/sharing/mandate-requests"
+type RequestAck = {
+  readonly ok: true;
+  readonly code: "APPLIED" | "ALREADY_APPLIED";
+  readonly requestId: string;
+  readonly expiresAt: number;
+} | {
+  readonly ok: false;
+  readonly code: AgentRunFailureCode;
+};
+```
+
+`expiresAt` is when the request lapses if the owner has not decided it.
+
+### `CancelRequestResult`
+
+```ts api="@rolebook/sharing/mandate-requests"
+type CancelRequestResult = {
+  readonly ok: true;
+  readonly code: "APPLIED" | "ALREADY_APPLIED";
+} | {
+  readonly ok: false;
+  readonly code: "INVALID_REQUEST" | "REFUSED" | "UNAVAILABLE";
+};
+```
+
+### `PendingMandateRequest`
+
+```ts api="@rolebook/sharing/mandate-requests"
+interface PendingMandateRequest {
+  readonly requestId: string;
+  readonly agent: ResourceRef;
+  readonly originRunId: string;
+  readonly requestedAt: number;
+  readonly expiresAt: number;
+}
+```
+
+One entry of the owner's queue. It does not name the target.
+
+### `ListRequestsResult`
+
+```ts api="@rolebook/sharing/mandate-requests"
+type ListRequestsResult = {
+  readonly ok: true;
+  readonly requests: readonly PendingMandateRequest[];
+  readonly nextAfter?: string;
+} | {
+  readonly ok: false;
+  readonly code: "INVALID_REQUEST" | "REFUSED" | "UNAVAILABLE";
+};
+```
+
+Ordered by request ID. Pass `nextAfter` as `after` to read the next page.
+
+### `MandateReview`
+
+```ts api="@rolebook/sharing/mandate-requests"
+interface MandateReview extends PendingMandateRequest {
+  readonly mandate: {
+    readonly agent: ResourceRef;
+    readonly anchor: DelegationAnchor;
+    readonly operations: readonly AgentRunOperation[];
+    readonly expiresAt: number;
+  };
+}
+```
+
+Exactly the mandate that an approval would issue. `mandate.expiresAt` is the end of the new run.
+
+### `ReviewResult`
+
+```ts api="@rolebook/sharing/mandate-requests"
+type ReviewResult = {
+  readonly ok: true;
+  readonly request: MandateReview;
+} | {
+  readonly ok: false;
+  readonly code: AgentRunFailureCode;
+};
+```
+
+### `RequestDecision`
+
+```ts api="@rolebook/sharing/mandate-requests"
+type RequestDecision = {
+  readonly ok: true;
+  readonly decision: "issue";
+  readonly code: "APPLIED" | "ALREADY_APPLIED";
+  readonly run: AgentRunRef;
+  readonly agent: ResourceRef;
+} | {
+  readonly ok: true;
+  readonly decision: "reject";
+  readonly code: "APPLIED" | "ALREADY_APPLIED";
+} | {
+  readonly ok: false;
+  readonly code: AgentRunFailureCode;
+};
+```
+
+See [Review and decide](#review-and-decide).
+
+### `MandateRequestBinding`
+
+```ts api="@rolebook/sharing/mandate-requests"
+interface MandateRequestBinding {
+  readonly owner: TenantContext;
+  readonly requestId: string;
+  readonly originRunId: string;
+  readonly agent: ResourceRef;
+  readonly run: AgentRunRef;
+}
+```
+
+What `recordBinding` receives. `originRunId` is the run that asked.
+
+### `createMemoryMandateRequestStore`
+
+```ts api="@rolebook/sharing/mandate-requests"
+function createMemoryMandateRequestStore(): MandateRequestStore<DelegationGrantSession>;
+```
+
+A store for tests. It works inside the transactions of `createMemoryDelegationGrantStore()` only.
+
+### `MandateRequestStore`
+
+```ts api="@rolebook/sharing/mandate-requests"
+interface MandateRequestStore<Tx> {
+  session(tx: Tx): Promise<MandateRequestSession>;
+}
+```
+
+The storage port. Your own implementation must pass the [store contract](/docs/sharing-testkit#mandate-request-store-contract). `session()` must join the transaction it is given.
+
+### `MandateRequestSession`
+
+```ts api="@rolebook/sharing/mandate-requests"
+interface MandateRequestSession {
+  read(tenantId: string, requestId: string): Promise<MandateRequestRow | undefined>;
+  lock(tenantId: string, requestId: string): Promise<MandateRequestRow | undefined>;
+  findByKey(scope: MandateRequestRunScope, idempotencyKey: string): Promise<MandateRequestRow | undefined>;
+  countPending(scope: MandateRequestRunScope, now: number): Promise<number>;
+  insert(row: MandateRequestRow): Promise<boolean>;
+  settle(change: {
+    readonly tenantId: string;
+    readonly requestId: string;
+    readonly state: Exclude<MandateRequestState, "pending">;
+    readonly grantId: string | null;
+    readonly decidedAt: number;
+  }): Promise<boolean>;
+  listPending(query: MandateRequestPageQuery): Promise<readonly MandateRequestRow[]>;
+}
+```
+
+Every method reads and writes one tenant. `lock()` reads the current row and keeps it from changing until the transaction ends. `insert()` answers `false` when the request ID or the run's key is taken, and `settle()` when the request is not pending.
+
+### `MandateRequestRow`
+
+```ts api="@rolebook/sharing/mandate-requests"
+interface MandateRequestRow {
+  readonly tenantId: string;
+  readonly requestId: string;
+  readonly audience: string;
+  readonly restoreEpoch: string;
+  readonly resourceType: string;
+  readonly originRunId: string;
+  readonly ownerType: string;
+  readonly ownerId: string;
+  readonly agentType: string;
+  readonly agentId: string;
+  readonly idempotencyKey: string;
+  readonly proposal: string;
+  readonly proposalDigest: string;
+  readonly anchorIncarnation: string | null;
+  readonly state: MandateRequestState;
+  readonly grantId: string | null;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly decidedAt: number | null;
+}
+```
+
+One stored request. The facade checks each row it reads, so a store returns values as they are.
+
+### `MandateRequestState`
+
+```ts api="@rolebook/sharing/mandate-requests"
+type MandateRequestState = "pending" | "issued" | "rejected" | "cancelled";
+```
+
+### `MandateRequestRunScope`
+
+```ts api="@rolebook/sharing/mandate-requests"
+interface MandateRequestRunScope {
+  readonly tenantId: string;
+  readonly audience: string;
+  readonly originRunId: string;
+}
+```
+
+### `MandateRequestPageQuery`
+
+```ts api="@rolebook/sharing/mandate-requests"
+interface MandateRequestPageQuery {
+  readonly tenantId: string;
+  readonly audience: string;
+  readonly restoreEpoch: string;
+  readonly resourceType: string;
+  readonly owner: ResourceRef;
+  readonly now: number;
+  readonly after: string;
+  readonly take: number;
+}
+```
+
+`listPending()` returns at most `take` pending requests that end after `now`, with IDs after `after`, in ascending code-unit order.
+
+## @rolebook/sharing-postgres/mandate-requests
+
+`import { ... } from "@rolebook/sharing-postgres/mandate-requests"`. The package root does not
+reference this entry, so an application without mandate requests can keep an older
+`@rolebook/sharing`.
+
+### `createPostgresMandateRequestMigrations`
+
+```ts api="@rolebook/sharing-postgres/mandate-requests"
+function createPostgresMandateRequestMigrations(options: PostgresMandateRequestOptions): readonly ResourceSharingMigration[];
+```
+
+The migration for `applyPostgresMigrations()`. See [Create the table](#create-the-table).
+
+### `createPostgresMandateRequestStore`
+
+```ts api="@rolebook/sharing-postgres/mandate-requests"
+function createPostgresMandateRequestStore(options: PostgresMandateRequestOptions): MandateRequestStore<SerializablePostgresTransaction>;
+```
+
+The store. A missing table, a view, a table with triggers or row-level security, or a temporary table of the same name makes every call `UNAVAILABLE`.
+
+### `PostgresMandateRequestOptions`
+
+```ts api="@rolebook/sharing-postgres/mandate-requests"
+interface PostgresMandateRequestOptions {
+  readonly schema: string;
+  readonly tablePrefix?: string;
+}
+```
+
+`tablePrefix` is `rolebook` when omitted.
+
+## @rolebook/sharing-sqlite/mandate-requests
+
+`import { ... } from "@rolebook/sharing-sqlite/mandate-requests"`.
+
+### `applySqliteMandateRequestMigrations`
+
+```ts api="@rolebook/sharing-sqlite/mandate-requests"
+function applySqliteMandateRequestMigrations(executor: ParameterizedSqliteExecutor, options?: SqliteMandateRequestOptions): Promise<void>;
+```
+
+Creates the table in one `BEGIN IMMEDIATE` transaction, or checks an installed one.
+
+### `createSqliteMandateRequestMigrations`
+
+```ts api="@rolebook/sharing-sqlite/mandate-requests"
+function createSqliteMandateRequestMigrations(options?: SqliteMandateRequestOptions): readonly ResourceSharingMigration[];
+```
+
+The same statements, for a migration runner you own. They create new objects, so run them once.
+
+### `createSqliteMandateRequestStore`
+
+```ts api="@rolebook/sharing-sqlite/mandate-requests"
+function createSqliteMandateRequestStore(options?: SqliteMandateRequestOptions): MandateRequestStore<ImmediateSqliteTransaction>;
+```
+
+The store. A missing or different table makes every call `UNAVAILABLE`.
+
+### `SqliteMandateRequestOptions`
+
+```ts api="@rolebook/sharing-sqlite/mandate-requests"
+interface SqliteMandateRequestOptions {
+  readonly tablePrefix?: string;
+}
+```
+
+`tablePrefix` is `rolebook` when omitted. It can have lowercase letters, digits and `_`.

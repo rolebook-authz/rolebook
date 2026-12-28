@@ -27,6 +27,7 @@ Evidence below is what that command actually runs for the default selection.
 | `@rolebook/sharing` `.` | Executed on Node with the memory adapter: the versioned policy authorizes, then grant, authorize, revoke, and deny; `lookupExecution` reads the grant's committed outcome and answers `not_found` for an unused key; `customRoles.set` writes a role set, then answers `UNCHANGED` for the same set. |
 | `@rolebook/sharing` `./agent-runs` | Loaded on Node in the same fixture: `createAgentRuns` rejects a zero lifetime with `TypeError`. Runs themselves need PostgreSQL or SQLite and are covered by the integration tests of both adapters. |
 | `@rolebook/sharing` `./checkpoints` | Executed on Node in the same fixture: a codec issues a token, the waiter admits it after one probe, and after the signing key is revoked the waiter answers `invalid_checkpoint` without probing. |
+| `@rolebook/sharing` `./mandate-requests` | Loaded on Node in the same fixture: `createMandateRequests` rejects an empty catalog with `TypeError`. Requests themselves need PostgreSQL or SQLite and are covered by the integration tests of both adapters. |
 | `@rolebook/sharing` `./internal/transaction-runtime` | Not executed. Internal plumbing for the SQL adapters, not application API. |
 | `@rolebook/http` `.` | Executed through the in-process client and server. `./openapi.json` is a document, not a runtime. |
 | `@rolebook/http` `./webhooks` | Browser bundle of the packed entry, which must not contain `@rolebook/sharing` at runtime. It needs only Web Crypto. |

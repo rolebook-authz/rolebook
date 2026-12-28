@@ -139,6 +139,11 @@
 				"value": "createCheckpointCodec",
 				"type": "CheckpointPayload"
 			},
+			"./mandate-requests": {
+				"profile": "server",
+				"value": "createMandateRequests",
+				"type": "RequestDecision"
+			},
 			"./internal/transaction-runtime": {
 				"profile": "server",
 				"value": "getVersionedTransactionRuntime",
@@ -180,6 +185,11 @@
 				"profile": "server",
 				"value": "createSqliteApprovalStore",
 				"type": "SqliteApprovalStoreOptions"
+			},
+			"./mandate-requests": {
+				"profile": "server",
+				"value": "createSqliteMandateRequestStore",
+				"type": "SqliteMandateRequestOptions"
 			}
 		},
 		"@rolebook/sharing-postgres": {
@@ -192,6 +202,11 @@
 				"profile": "server",
 				"value": "createPostgresApprovalStore",
 				"type": "PostgresApprovalStoreOptions"
+			},
+			"./mandate-requests": {
+				"profile": "server",
+				"value": "createPostgresMandateRequestStore",
+				"type": "PostgresMandateRequestOptions"
 			},
 			"./postgres-js": {
 				"profile": "server",
@@ -314,6 +329,11 @@
 				"profile": "server",
 				"value": "sharingAdapterContract",
 				"type": "SharingAdapterContractFixture"
+			},
+			"./mandate-requests": {
+				"profile": "server",
+				"value": "mandateRequestStoreContract",
+				"type": "MandateRequestStoreFixture"
 			}
 		},
 		"@rolebook/scalars-p1": {

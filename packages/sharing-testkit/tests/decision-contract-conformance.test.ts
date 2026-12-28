@@ -387,7 +387,7 @@ describe("ROLEBOOK-72 decision contract v1: real-Core self-conformance", () => {
 			exports: Record<string, unknown>;
 			files: string[];
 		};
-		expect(Object.keys(packageJson.exports)).toEqual(["."]);
+		expect(Object.keys(packageJson.exports)).toEqual([".", "./mandate-requests"]);
 		expect(
 			packageJson.files.some((entry) => entry.includes("prototypes") || entry.includes("fixtures")),
 		).toBe(false);

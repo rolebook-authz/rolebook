@@ -33,6 +33,16 @@ export function startKey(input: {
 	return derive({ v: "rolebook/agent-run-start/v1", audience, restoreEpoch, key });
 }
 
+/** The grant receipt key of one approved mandate request; `start()` cannot derive it. */
+export function mandateRequestKey(input: {
+	readonly audience: string;
+	readonly restoreEpoch: string;
+	readonly requestId: string;
+}): string {
+	const { audience, restoreEpoch, requestId } = input;
+	return derive({ v: "rolebook/mandate-request-issue/v1", audience, restoreEpoch, requestId });
+}
+
 /** The write journal key of one invocation of one run. */
 export function invokeKey(input: {
 	readonly tenantId: string;

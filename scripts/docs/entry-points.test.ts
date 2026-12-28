@@ -18,6 +18,7 @@ test("every package export has an API page or a recorded reason", () => {
 		"@rolebook/core/middleware/fastify",
 		"@rolebook/sharing/agent-runs",
 		"@rolebook/sharing/checkpoints",
+		"@rolebook/sharing/mandate-requests",
 	])
 		expect(modules).toContain(module);
 });

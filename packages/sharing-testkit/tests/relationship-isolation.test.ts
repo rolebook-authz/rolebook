@@ -27,8 +27,10 @@ describe("the relationship prototypes are unreachable from every package entry p
 		const targets = JSON.stringify(manifest.exports);
 		expect(targets).not.toMatch(PROTOTYPE);
 		expect(manifest.files).toEqual(["dist", "README.md", "LICENSE", "NOTICE"]);
-		for (const target of targets.match(/"\.\/[^"]+"/g) ?? [])
-			expect(target).toMatch(/^"\.\/dist\//);
+		// Every condition of every entry, not the entries' own names.
+		const files = Object.values(manifest.exports as Record<string, object>).flatMap(Object.values);
+		expect(files.length).toBeGreaterThan(0);
+		for (const file of files) expect(file).toMatch(/^\.\/dist\//);
 	});
 
 	test("the testkit's built dist contains no prototype module", () => {

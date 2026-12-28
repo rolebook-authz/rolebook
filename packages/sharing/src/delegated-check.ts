@@ -122,7 +122,8 @@ const unavailable = (): DelegatedDecision =>
 const sameParty = (left: ResourceRef, right: ResourceRef) =>
 	left.type === right.type && left.id === right.id;
 
-function captureFrozenResource(raw: unknown): TrustedResource | undefined {
+/** A trusted resource captured once and frozen, or `undefined`. */
+export function captureFrozenResource(raw: unknown): TrustedResource | undefined {
 	const captured = captureUntrusted(raw, { maxNodes: DELEGATION_RESOURCE_CAPTURE_NODES });
 	if (
 		captured === undefined ||
@@ -175,7 +176,7 @@ const DELEGATION_PARTY_BINDING_CAPTURE_NODES = 4_096;
  * and returning an immutable snapshot whose `subject` is verified to match `party` so Core
  * evaluates the exact identity validated here.
  */
-function capturePartyBinding(
+export function capturePartyBinding(
 	raw: unknown,
 	party: ResourceRef,
 ): DelegatedCheckPartyBinding | undefined {

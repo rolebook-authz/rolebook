@@ -18,6 +18,10 @@
 		".": {
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
+		},
+		"./mandate-requests": {
+			"types": "./dist/mandate-requests.d.ts",
+			"import": "./dist/mandate-requests.js"
 		}
 	},
 	"scripts": {
