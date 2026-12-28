@@ -401,7 +401,7 @@ To give one agent one task that its owner can stop, use [agent runs](/docs/shari
 below uses grants directly.
 
 The repository's [`examples/delegated-agent-sqlite`](https://github.com/rolebook-authz/rolebook/tree/main/examples/delegated-agent-sqlite)
-example runs a deterministic seven-step delegated agent workflow on an in-process SQLite file
+example runs a deterministic ten-step delegated agent workflow on an in-process SQLite file
 (`bun:sqlite`) with no LLM key or external service:
 
 1. Alice issues a 10-minute delegated grant to `agent_editor` for `document:update` on `doc_roadmap`'s `title` field only.
@@ -411,6 +411,26 @@ example runs a deterministic seven-step delegated agent workflow on an in-proces
 5. The document owner revokes Alice's `editor` role while the agent's 10-minute grant is still live; the agent's next write is refused because Rolebook re-checks Alice's live application access inside the write transaction.
 6. Alice regains her `editor` role and explicitly revokes the grant; new agent writes are refused.
 7. Retrying the originally committed edit with its sealed `attemptHandle` after revocation recovers the original receipt (`status = "replayed"`) with no duplicate mutation.
+8. Alice grants the agent 10 minutes on `doc_notes`. Its edit at minute 9 commits. At minute 10 the grant is `expired` and the next edit is refused.
+9. The owner grants the agent the deletion of `doc_notes`. The application still answers `APPROVAL_REQUIRED`, and the agent cannot approve its own request.
+10. The reviewer approves that request, and the same call deletes the document (`status = "committed"`).
+
+After each refused edit or deletion, the demo reads the document again and stops with an error if it changed.
+
+```txt
+8. ok - agent edit at minute 9 committed; at minute 10 the grant is expired and the next edit is refused (code=REFUSED)
+9. ok - agent deletion of doc_notes refused before approval (code=APPROVAL_REQUIRED); the agent cannot approve it (code=SELF_APPROVAL)
+10. ok - the reviewer approved, and the same agent deletion ran (code=APPROVED, status=committed)
+```
+
+**Expiry uses the database clock.** Rolebook compares the grant's `expiresAt` with the clock of the database that
+runs the write, so an agent cannot extend a grant with its own clock. The demo does not wait 10 minutes: its
+connection adds the skipped time to SQLite's clock. That connection is for demos and tests only.
+
+**The approval is your application's check.** A delegation grant has no approval step of its own. The demo's delete
+function asks [`@rolebook/guardrails`](/docs/guardrails) first, and calls `withManagedDelete()` only when the
+decision is allowed. The agent has no other way to delete, whatever the model asks for. The approval is read just
+before the write transaction. The grant and the owner's access are checked again inside it.
 
 Run it from a checkout:
 
