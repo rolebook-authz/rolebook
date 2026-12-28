@@ -70,6 +70,37 @@ on npm's `latest` tag, a prerelease (the `beta` tag unless the maintainers choos
 for information only, the `canary` tag. A result from that run, passing or failing, does not change
 the supported range above.
 
+### Better Auth 1.8 prereleases
+
+The supported range excludes Better Auth 1.8, which had only been published as a prerelease when
+this was checked in December 2026. The one tested, `1.8.0-beta.13`, passes the same test suites as
+1.7. That result covers that exact version, not a later beta, a release candidate or 1.8.0. Stay on
+Better Auth 1.7 in production.
+
+npm refuses a 1.8 prerelease with `ERESOLVE`, for this package and for
+`@rolebook/sharing-better-auth`: npm matches a prerelease only when a range names one for that same
+version, so `>=1.7.7 <2` does not cover it. To try it in a test project, pin the exact version and
+override both peers in `package.json`:
+
+```json
+{
+  "dependencies": {
+    "better-auth": "1.8.0-beta.13",
+    "@rolebook/better-auth": "^1.6.0",
+    "@rolebook/core": "^1.0.0"
+  },
+  "overrides": {
+    "@rolebook/better-auth": { "better-auth": "$better-auth" },
+    "@rolebook/sharing-better-auth": { "better-auth": "$better-auth" }
+  }
+}
+```
+
+`1.8.0-beta.13` was published before Better Auth 1.7.31 and lacks its
+[session cookie fixes](https://github.com/better-auth/better-auth/pull/13182). Without them, a
+request authenticated by an API key (`enableSessionForAPIKeys`) can receive session cookies that keep
+working after the key is deleted.
+
 What each Better Auth database layer supports:
 
 | Better Auth database layer | Core binding (`/core`) | Sharing | Teams | Delegated operations |
@@ -294,7 +325,8 @@ Auth 1.8 prereleases, since `1.8.0-beta.5`, run it after every ordinary `after` 
 the answer as they can. The binding therefore treats it as a request hook and refuses both default
 reads, even when the plugin has no `hooks`. The error names it as `plugin "<id>" auth-completion hook`.
 The binding refuses the registration on every Better Auth version, including 1.7, which never runs it.
-This check does not add 1.8 to the [supported range](#entry-points-and-database-support).
+This check does not add 1.8 to the supported range: see
+[Better Auth 1.8 prereleases](#better-auth-18-prereleases).
 
 No plugin is exempt by its `id`, version or hook shape, because any plugin can claim them. Two common
 plugins are therefore refused with the default reads:

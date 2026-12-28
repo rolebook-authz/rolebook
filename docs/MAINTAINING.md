@@ -802,6 +802,55 @@ Also run the newest stable 1.7 release by its exact version, `run 1.7.32` for ex
 is a 1.7 release, that lane covers it. Once `latest` moves to 1.8, no lane does: `floor` and `pinned`
 stay on the lower bound of the peer range and the `bun.lock` version.
 
+#### Better Auth 1.8 status
+
+Checked on 2026-12-28. npm's `latest` was 1.7.32 and `beta` was 1.8.0-beta.13. No 1.8 release
+candidate or stable release existed. These runs used Bun 1.4.3 and PostgreSQL 18.7 on macOS arm64:
+
+| Better Auth | Lane | Result | `packages/better-auth` tests | `packages/sharing-better-auth` tests |
+| --- | --- | --- | --- | --- |
+| 1.7.14 | `floor` | pass | 4201 passed, 23 skipped | 24 passed |
+| 1.7.29 | `pinned` | pass | 4201 passed, 23 skipped | 24 passed |
+| 1.7.32 | exact, npm `latest` | pass | 4201 passed, 23 skipped | 24 passed |
+| 1.8.0-beta.13 | exact, npm `beta` | pass, outside the peer range | 4201 passed, 23 skipped | 24 passed |
+
+Both packages also type-check, sources and tests, on each version. The same number of tests is skipped
+on every version, and no skip condition in the suites reads the Better Auth version.
+
+The runs cover the Core binding and its request-hook guard, the organization plugin, the member and
+user readers on Kysely, Drizzle 0.45 and 1.0, and Prisma, the Sharing plugin, and the standalone
+`@rolebook/sharing-better-auth` bridge (`packages/better-auth/tests/sharing-bridge.test.ts`). They do
+not cover:
+
+- another 1.8 version, including the unpublished `next` branch;
+- Node.js, or the example apps, on 1.8. The runtime and example checks use the `bun.lock` version;
+- Better Auth packages the suites do not install, such as `@better-auth/api-key`;
+- upgrading a database that already holds 1.7 data.
+
+The peer range stays `>=1.7.14 <1.8` because:
+
+- No range describes what was tested except the exact version. By npm's rules `<1.9` and `<2` admit
+  an untested 1.8.0 and still refuse every beta, so `npm install` fails with `ERESOLVE` on
+  `@rolebook/better-auth` and on `@rolebook/sharing-better-auth` alike.
+- 1.8.0-beta.13 is older than 1.7.31 and lacks its session cookie fixes
+  ([better-auth#13182](https://github.com/better-auth/better-auth/pull/13182)): `isSessionOutsideStore`
+  and `verifyCompactCookieCache` are in `dist/cookies/index.mjs` of 1.7.32 and not of the beta. They
+  are on Better Auth's `next` branch.
+
+To widen the range once 1.8.0 is stable:
+
+1. Read the release notes since 1.8.0-beta.13, and compare `dist/api/dispatch.mjs`,
+   `dist/api/routes/session.mjs` and `dist/plugins/organization` with that version. A new way for a
+   plugin to answer `getSession` or `getActiveMember` needs a check in `packages/better-auth/src/core.ts`.
+2. Confirm that the release contains the fixes named above.
+3. Run `floor`, the newest 1.7 release and `1.8.0`, each by exact version. All must pass.
+4. Change the peer range to `>=1.7.14 <1.9` in `packages/better-auth/package.json`, with a minor
+   changeset, and refresh `bun.lock`, which records it. Update the range in
+   `packages/better-auth/README.md`, `docs/site/better-auth.mdx`, `docs/site/installation.mdx`, the
+   two skills that name it, `tests/v4-better-auth-compat.test.ts`, and `packages/cli/src/recipes.ts`
+   if new projects should start on 1.8.
+   `@rolebook/sharing-better-auth` needs no change: `>=1.7.7 <2` already admits a stable 1.8.0.
+
 Some tests expect different behavior from Better Auth 1.7 and 1.8. `dispatchesCompletion` in
 `packages/better-auth/tests/auth-completion.ts` says whether a release runs the auth-completion hook a
 plugin registers outside `hooks`. It decides from the installed version, never from whether the hook ran,
