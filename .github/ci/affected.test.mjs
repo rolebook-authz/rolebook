@@ -815,10 +815,10 @@ test("spec edits stay docs-only while sharing-testkit tests select sharing-testk
 	assert.equal(testkit.g8, true);
 });
 
-test("Sharing PostgreSQL selections run in the sharded workspace jobs", () => {
-	// A selected-workspace run verifies its workspaces one after another in one job; with
-	// sharing-postgres selected that always includes Better Auth, and the pair outgrew the job's
-	// timeout. g6 sends such selections to the sharded workspace jobs instead.
+test("Sharing PostgreSQL and Better Auth selections run in the sharded workspace jobs", () => {
+	// A selected-workspace run verifies its workspaces one after another in one job. Better Auth alone
+	// took up to 40 minutes there, and a sharing-postgres change selects both. g6 sends such
+	// selections to the sharded workspace jobs instead.
 	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
 	const manifests = {};
 	for (const [folder, config] of Object.entries(policy.components))
@@ -1228,8 +1228,10 @@ test("decision-service image, probe and conformance corpus changes select the co
 
 const ciWorkflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
 
-function projectScope(paths) {
-	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+const projectPolicy = () =>
+	JSON.parse(readFileSync(new URL("./affected.json", import.meta.url), "utf8"));
+
+function projectScope(paths, policy = projectPolicy()) {
 	const manifests = {};
 	for (const [folder, config] of Object.entries(policy.components))
 		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
@@ -1272,8 +1274,8 @@ function holds(expression, scope) {
 }
 
 /** The gated jobs and the verify-core steps that ci.yml runs for a selection. */
-function planned(paths) {
-	const scope = projectScope(paths);
+function planned(paths, policy) {
+	const scope = projectScope(paths, policy);
 	const jobs = {};
 	for (const id of [
 		"verify-core",
@@ -1643,6 +1645,111 @@ test("sharded selections keep the root core checks and leave workspaces to the s
 		assert.equal(postgresService, false, path);
 		assert.equal(jobs["verify-workspaces"], true, path);
 		assert.equal(jobs["verify-workspaces-postgres"], true, path);
+	}
+});
+
+/** Everything a plan checks, whichever job does it. */
+function checksOf({ scope, jobs, steps, postgresService }, policy) {
+	const shards = ["verify-workspaces-postgres", "verify-workspaces"];
+	const postgres = new Set(policy.groups.postgres.components);
+	const browserTests = {
+		"packages/react": "Browser-test the @rolebook/react sharing demo",
+		"examples/developer-lab": "Browser-test the developer lab",
+	};
+	// The shard jobs do this work too, so it is compared by workspace below.
+	const shared = [
+		"Set isolated PostgreSQL URLs",
+		"Provision restricted PostgreSQL contract roles",
+		"Verify selected workspaces",
+		"Install Playwright Chromium for @rolebook/react",
+		"Install Playwright Chromium for the developer lab",
+		...Object.values(browserTests),
+	];
+	const checks = new Set();
+	for (const [id, runs] of Object.entries(jobs))
+		if (runs && !shards.includes(id)) checks.add(`job ${id}`);
+	for (const step of steps) if (!shared.includes(step)) checks.add(`step ${step}`);
+	for (const folder of policy.workspaces) {
+		if (folder === ".") continue;
+		// The shard presets take every workspace, not only the selected ones.
+		const sharded = jobs[postgres.has(folder) ? shards[0] : shards[1]];
+		const direct = steps.has("Verify selected workspaces") && scope.selected.includes(folder);
+		if (sharded || direct) checks.add(`verify ${folder}`);
+		if (postgres.has(folder) && (sharded || (direct && postgresService)))
+			checks.add(`verify ${folder} on PostgreSQL`);
+		if (browserTests[folder] && (sharded || steps.has(browserTests[folder])))
+			checks.add(`browser ${folder}`);
+	}
+	return checks;
+}
+
+test("sending Better Auth to the shards drops no check that one job ran before", () => {
+	const policy = projectPolicy();
+	const before = projectPolicy();
+	before.groups.g6.components = before.groups.g6.components.filter(
+		(folder) => folder !== "packages/better-auth",
+	);
+	assert.notDeepEqual(before, policy);
+	const folders = Object.keys(policy.components);
+	const inputs = [
+		...folders.map((folder) => (folder === "." ? "src/a.ts" : `${folder}/src/a.ts`)),
+		...folders.map((folder) => (folder === "." ? "package.json" : `${folder}/package.json`)),
+		...Object.keys(policy.inputs),
+		...policy.coreOnly.flatMap((path) => [path, `${path}/a.ts`]),
+		...policy.coreOnlyExclude,
+		...policy.governance,
+		".changeset/a.md",
+		".github/workflows/ci.yml",
+		"AGENTS.md",
+		"docs/MAINTAINING.md",
+		"internal/package.json",
+		"patches/a.patch",
+		"unknown.config.ts",
+	];
+	const moved = new Set();
+	const compare = (paths) => {
+		const label = paths?.join(" ") ?? "full run";
+		const [old, now] = [planned(paths, before), planned(paths, policy)];
+		// Only the job that runs the workspaces may change.
+		assert.deepEqual({ ...now.scope, g6: old.scope.g6 }, old.scope, label);
+		const checks = checksOf(now, policy);
+		for (const check of checksOf(old, before)) assert.ok(checks.has(check), `${label}: ${check}`);
+		const betterAuth = now.scope.selected.includes("packages/better-auth");
+		if (betterAuth) {
+			assert.equal(now.scope.g6, true, `${label}: Better Auth runs in the shards`);
+			assert.ok(!now.steps.has("Verify selected workspaces"), label);
+			assert.equal(now.postgresService, false, label);
+		} else assert.equal(now.scope.g6, old.scope.g6, label);
+		return now.scope.g6 !== old.scope.g6;
+	};
+	compare(null);
+	compare([]);
+	for (const path of inputs) {
+		if (compare([path])) moved.add(path.split("/").slice(0, 2).join("/"));
+		// Another change beside it must not lose checks either.
+		for (const other of ["packages/better-auth/src/a.ts", "tests/v4-a.test.ts"])
+			compare([path, other]);
+	}
+	assert.deepEqual([...moved].sort(), [
+		"packages/better-auth",
+		"packages/react",
+		"packages/sharing-better-auth",
+		"packages/teams",
+	]);
+});
+
+test("a Better Auth change runs the shards without the root core checks", () => {
+	for (const folder of ["better-auth", "react", "sharing-better-auth", "teams"]) {
+		const { scope, jobs, steps } = planned([`packages/${folder}/src/index.ts`]);
+		assert.equal(scope.full, false, folder);
+		assert.equal(scope.core, false, folder);
+		for (const id of ["verify-core", "verify-consumers", "runtimes"])
+			assert.equal(jobs[id], true, `${folder}: ${id}`);
+		assert.equal(jobs["verify-workspaces-postgres"], true, folder);
+		assert.equal(jobs["verify-workspaces"], true, folder);
+		assert.ok(steps.has(affectedLint), folder);
+		for (const step of [...rootCoreSteps, "Verify selected workspaces"])
+			assert.ok(!steps.has(step), `${folder}: ${step}`);
 	}
 });
 

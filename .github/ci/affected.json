@@ -642,7 +642,7 @@
 			"core": true
 		},
 		"g6": {
-			"components": [".", "packages/sharing-postgres"]
+			"components": [".", "packages/sharing-postgres", "packages/better-auth"]
 		},
 		"g7": {
 			"components": ["packages/sharing"]

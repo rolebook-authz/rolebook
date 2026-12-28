@@ -573,10 +573,9 @@ test("committed CI workflow shards partition every discovered non-root workspace
 	const sharingShard = nonPgShards.findIndex((shard) => shard.includes("@rolebook/sharing"));
 	const sqliteShard = nonPgShards.findIndex((shard) => shard.includes("@rolebook/sharing-sqlite"));
 	assert.notEqual(sharingShard, sqliteShard, "sharing and sharing-sqlite run in parallel shards");
-	assert.match(
-		workflowJob(workflowText, "verify-core"),
-		/timeout-minutes: .*'packages\/better-auth'\) && 90 \|\| 45/,
-		"package-only runs must also allow time for Better Auth",
+	assert.ok(
+		policy.groups.g6.components.includes("packages/better-auth"),
+		"Better Auth must run in the shards: one job cannot hold it within the verify-core timeout",
 	);
 });
 
@@ -624,11 +623,21 @@ test("committed Verify package aggregator script fails closed on missing, incons
 		CONTAINER_RESULT: "skipped",
 	};
 	const mixedRun = { ...coreOnlyRun, G15: "true", CONSUMERS_RESULT: "success" };
+	// Better Auth uses the workspace shards without the root core checks.
+	const betterAuthRun = {
+		...mixedRun,
+		CORE: "false",
+		G6: "true",
+		SELECTED: '["packages/better-auth","packages/cli"]',
+		POSTGRES_RESULT: "success",
+		WORKSPACES_RESULT: "success",
+	};
 
 	// Legitimate passing cases: full run, non-root package run, core-only run, docs-only skip
 	for (const [label, env] of [
 		["core-only run", coreOnlyRun],
 		["core and package run", mixedRun],
+		["Better Auth run in the shards", betterAuthRun],
 		[
 			"full run",
 			{
@@ -705,15 +714,25 @@ test("committed Verify package aggregator script fails closed on missing, incons
 		["core and package run without consumers", { ...mixedRun, CONSUMERS_RESULT: "skipped" }],
 		["core ran although nothing selected it", { ...coreOnlyRun, CORE: "false" }],
 		[
-			"g6 without core",
-			{
-				...mixedRun,
-				CORE: "false",
-				G6: "true",
-				POSTGRES_RESULT: "success",
-				WORKSPACES_RESULT: "success",
-			},
+			"g6 without core or Better Auth",
+			{ ...betterAuthRun, SELECTED: '["packages/sharing-better-auth"]' },
 		],
+		["g6 without core or a selection", { ...betterAuthRun, SELECTED: "" }],
+		[
+			"Better Auth run without g15",
+			{ ...betterAuthRun, G15: "false", CONSUMERS_RESULT: "skipped" },
+		],
+		...["skipped", "failure", "cancelled"].flatMap((result) => [
+			[
+				`Better Auth run, PostgreSQL shards ${result}`,
+				{ ...betterAuthRun, POSTGRES_RESULT: result },
+			],
+			[
+				`Better Auth run, workspace shards ${result}`,
+				{ ...betterAuthRun, WORKSPACES_RESULT: result },
+			],
+			[`Better Auth run, core job ${result}`, { ...betterAuthRun, CORE_RESULT: result }],
+		]),
 		...["CORE", "G1", "G6", "DOCS", "POSTGRES", "SDK_PYTHON", "SDK_GO", "SDK_RUST"].flatMap(
 			(flag) => [
 				[`missing ${flag} output`, { ...mixedRun, [flag]: "" }],
