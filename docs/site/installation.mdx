@@ -154,8 +154,9 @@ you build over the driver you already use (`pg`, `postgres.js`, `bun:sqlite`, `b
 
 ## Runtime
 
-`@rolebook/core` declares Node.js 24 or later in its `engines` field. The core imports no Node.js built-in
-module, so it also runs on other runtimes that load ES modules. The sharing packages import
+Rolebook supports Node.js 24 or later and [Bun 1.4 or later](#why-bun-14). `@rolebook/core` declares the
+Node.js version in its `engines` field. The core imports no Node.js built-in module, so it also runs on
+other runtimes that load ES modules. The sharing packages import
 `node:crypto` (invitation tokens, sealed cursors, policy digests), so they need Node.js, Bun, or a
 runtime with Node.js compatibility. `@rolebook/migrate` hashes with `node:crypto` too, so it needs
 Node.js or Bun. The SQLite `/bun` executor also uses `node:async_hooks` and expects
@@ -163,7 +164,9 @@ a `bun:sqlite` database.
 
 `@rolebook/offline` imports `node:crypto` for SHA-256 and runs on Node.js 24 or later or on Bun; a
 browser is not a supported runtime for it. Ed25519 signing and verification come from the adapter you
-inject. `@rolebook/decision-service` is a web-standard `fetch` handler: mount it in a host that provides
+inject.
+
+`@rolebook/decision-service` is a web-standard `fetch` handler: mount it in a host that provides
 `Request` and `Response`, such as `Bun.serve`, a Node.js adapter, or a framework route.
 
 <Callout title="TypeScript">
@@ -172,6 +175,24 @@ inject. `@rolebook/decision-service` is a web-standard `fetch` handler: mount it
   built and tested with `exactOptionalPropertyTypes` and `noUncheckedIndexedAccess` on, and the code
   samples in these docs are type-checked with the same settings.
 </Callout>
+
+### Why Bun 1.4
+
+Do not run Rolebook on Bun 1.3. These parts are known to fail there and work on Bun 1.4:
+
+- **SQLite executors.** With `@rolebook/sharing-sqlite/bun` and `/bun-query`, values can come back under the
+  wrong column names. When another connection, such as a migration, rebuilds a table with its columns in a
+  different order, the first `SELECT *` afterwards labels the values with the old order. Queries that name
+  their columns are not affected.
+- **Decision service listener.** `@rolebook/decision-service/server` passes each connection to a `node:http`
+  server with `server.emit("connection", socket)`. Bun 1.3 ignores that socket, so the listener accepts
+  connections but never answers a request, including `/healthz`.
+- **SQLite inspection.** [`rolebook doctor --db`](/docs/cli#inspect-a-database) opens SQLite files with
+  `node:sqlite`, which Bun 1.3 does not have. It reports "Database inspection failed" for every database.
+  Your own `node:sqlite` code needs Bun 1.4 too.
+
+Rolebook is not tested on Bun 1.3, so other packages are not supported there either. If your app is pinned
+to 1.3, upgrade Bun first or run Rolebook on Node.js 24 or later.
 
 ## Development of Rolebook itself
 

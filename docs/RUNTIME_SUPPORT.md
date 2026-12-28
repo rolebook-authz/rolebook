@@ -1,7 +1,7 @@
 # Runtime support
 
 `engines.node` is `>=24`. The checked floor is Node 24.0.0. Manual full CI also runs Node
-24.22.2. Bun checks use the pinned Bun 1.4.3. Deno and deployed Cloudflare Workers are not claimed;
+24.22.2. The Bun floor is [1.4](#why-bun-14), and Bun checks use the pinned Bun 1.4.3. Deno and deployed Cloudflare Workers are not claimed;
 [local `workerd`](#local-workerd) has one tested example.
 
 `bun run verify:runtimes -- --node-bin <absolute-node> --channel floor|current` packs the selected
@@ -57,6 +57,27 @@ Evidence below is what that command actually runs for the default selection.
 | `@rolebook/better-auth` `.`, `./postgres`, `./sqlite`, `./client`, `./react` | Executed on Node from the packed tarballs (`better-auth.mjs`) with exactly pinned `better-auth` 1.7.29, `nanostores` 1.5.5 and `react`/`react-dom` 19.3.1 (`externalDependencies`); the application-supplied peers `@rolebook/sharing`, `@rolebook/sharing-postgres`, `@rolebook/client` and `@rolebook/react` are installed as tarballs. The fixture builds a PostgreSQL kit through `createPostgresBetterAuthSharing()` (`./postgres`) over a pool that fails on contact, checks that `createSqliteBetterAuthSharing()` (`./sqlite`) refuses PostgreSQL storage, registers `rolebook(kit)` in a real Better Auth with the organization plugin, initializes it, refuses a foreign kit, compiles the migration plan, answers unauthenticated `GET /rolebook/scope` and `POST /rolebook/v1/sharing.authorize` with 401, refuses `getRolebook(auth).forRequest` without a session, reads the scope through `rolebookClient()` and Better Auth's configured fetch (`signed_out`), runs `createScopeController` to its terminal state, and server-renders `RolebookSharingProvider` as its fallback with zero scope reads — all with zero database contacts. The five resolved entries must be inside the consumer's `node_modules`. Browser bundles of `./client` and `./react` must carry no `node:`/`bun:` import, no Sharing, server, plugin-endpoint or Better Auth code; they are bundled from a byte-identical copy of the installed `dist` in a neutral directory because the bundler writes module paths, which contain this package's name, as comments. SQLite (`bun:sqlite`, the `bun-query` worker) and real PostgreSQL are not executed here; the package's own tests cover them on Bun. |
 
 A browser bundle is not a claim that the package runs in Deno or Workers.
+
+## Why Bun 1.4
+
+Three failures set the floor. Each was reproduced on Bun 1.3.14, the latest 1.3 release, and does not
+happen on Bun 1.4.3:
+
+| Entry point | On Bun 1.3.14 | Cause |
+| --- | --- | --- |
+| `@rolebook/sharing-sqlite` `./bun` and `./bun-query` | Values can come back under the wrong column names. After another connection rebuilds a table with its columns in a different order, the first `SELECT *` through the executor returns, for example, `{ secret: "public", visibility: "S3CRET" }`. Queries that name their columns are not affected | `bun:sqlite` labels the rows with the column names from before the change, even for a statement prepared after it |
+| `@rolebook/decision-service/server` | The listener accepts connections and never answers, `/healthz` included. Clients time out or see the connection closed | A `node:http` server ignores a socket passed to it with `server.emit("connection", socket)`. The listener passes every plain and TLS connection that way |
+| `rolebook doctor --db` in `@rolebook/cli`, for SQLite | Reports `db.catalog: Database inspection failed` whatever the database holds | `node:sqlite` does not exist: `No such built-in module: node:sqlite` |
+
+An application's own `node:sqlite` code, such as the executor in `examples/tanstack-start`, needs Bun 1.4 on
+Bun too. The [Bun 1.4 release notes](https://bun.com/blog/bun-v1.4) list Node's `'connection'` lifecycle for
+`node:http` servers and the new `node:sqlite`. The column names are covered by the "keys rows by the current
+columns after the table changes" test in `packages/sharing-sqlite/tests/executor-contract.ts`, which the
+`/bun` and `/bun-query` suites run.
+
+These were found on 2026-12-28 on macOS arm64. The other `verify:runtimes` fixtures passed once on Bun
+1.3.14, but they are smoke tests and did not show the column problem. CI does not test Bun 1.3, so it is not
+supported for any package. The agent skills state the same floor.
 
 ## Local workerd
 
