@@ -1,0 +1,4 @@
+p, role:editor, doc-1, edit, allow
+p, role:hold, doc-1, edit, deny
+g, user:ana, role:editor
+g, user:ana, role:hold

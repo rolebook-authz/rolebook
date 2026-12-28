@@ -142,10 +142,12 @@ describe("pinned actionlint", () => {
 		expect(existsSync(join(root, ".github/actionlint.yaml"))).toBe(false);
 		const expected = "$" + "{{ fromJSON(vars.CI_RUNNER || '\"ubuntu-24.04\"') }}";
 		// Keep OIDC publishing on hosted runners. The MCP publisher also pins a Linux x64
-		// binary. The compatibility matrix needs a disposable self-hosted runner per job.
+		// binary. The compatibility matrix needs a disposable self-hosted runner per job. The Docker
+		// verification runs published code, so it needs a hosted machine that is then discarded.
 		const overrides = new Map([
 			[".github/workflows/npm-publish.yml", "ubuntu-24.04"],
 			[".github/workflows/mcp-publish.yml", "ubuntu-24.04"],
+			[".github/workflows/docker-verification.yml", "ubuntu-24.04"],
 			[
 				".github/workflows/better-auth-compat.yml",
 				'[self-hosted, linux, "$' + '{{ vars.BETTER_AUTH_COMPAT_RUNNER_LABEL }}"]',

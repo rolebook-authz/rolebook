@@ -38,20 +38,25 @@ import { createBunSqliteQueryExecutor } from "../src/bun-query.js";
 import { createBunSqliteExecutor } from "../src/bun.js";
 import { createSqliteBootstrapIntegrity } from "../src/hierarchy-bootstrap.js";
 import { configureSqliteAdapterHierarchyReads } from "../src/hierarchy-reads.js";
-import { createSqliteHierarchyStore, hierarchyControlTables } from "../src/hierarchy-store.js";
+import {
+	createSqliteHierarchyStore,
+	hierarchyControlTables,
+	sqliteInheritedReadSession,
+} from "../src/hierarchy-store.js";
 import {
 	applyPolicyStoreMigrations,
 	createResourceSharingMigrations,
 	createSqlitePolicyStore,
 	createSqliteSharingAdapter,
 	type ParameterizedSqliteExecutor,
+	type SqlRow,
 	withImmediateRetry,
 } from "../src/index.js";
 import { createLibsqlExecutor } from "../src/libsql.js";
 import { createSqliteLocalIdentityProjection } from "../src/local-identity-projection.js";
 import { applyPolicyCatalogRegistration } from "../src/policy-catalog.js";
 import { createSqlitePolicyFence, getSqlitePolicyAuthority } from "../src/policy-store.js";
-import { readAccessInTransaction } from "../src/reads.js";
+import { readAccessInTransaction, readQueryAccessBatchInTransaction } from "../src/reads.js";
 import { APPLICATION_SCHEMA, hierarchyFamily } from "./support.js";
 
 /**
@@ -495,6 +500,80 @@ VALUES (?, 'user', 'owner', 1, 1, '[]', '[]', '{}', NULL)`,
 		} as never),
 	).toBe("applied");
 	return { resource: { type: "folder" as const, id: "p1" }, action: "read" as const };
+}
+
+const UNAVAILABLE = { code: "CONSISTENCY_UNAVAILABLE", reason: "dependency_unavailable" };
+const CORRUPT = { code: "HIERARCHY_UNAVAILABLE", reason: "corrupt" };
+const UNBOUND = { code: "HIERARCHY_UNAVAILABLE", reason: "profile_unbound" };
+
+type Rows = readonly SqlRow[];
+
+/**
+ * Strict inherited hydration in one checked transaction. `attempt` may run more than once on it;
+ * `change` replaces the rows of the presence or the registry statement on their way back.
+ */
+async function strictHydration(
+	ctx: Awaited<ReturnType<typeof setup>> & { readonly executor: ParameterizedSqliteExecutor },
+) {
+	const context = getSqliteAdapterAuthority(ctx.adapters.document);
+	if (!context) throw new Error("context");
+	const bridge = getVersionedTransactionRuntime(ctx.sharing);
+	const authority = getSqlitePolicyAuthority(ctx.store);
+	if (!authority) throw new Error("authority");
+	const evaluatedAt = new Date().toISOString();
+	const built = await withImmediateRetry(ctx.executor, async (tx) =>
+		bridge.buildFromStoredState({
+			...(await authority.readInTransaction(tx, TENANT)),
+			tenantId: TENANT,
+			evaluatedAt,
+		}),
+	);
+	const hierarchy = hierarchyReadRuntime(built.runtime.access);
+	if (!hierarchy) throw new Error("runtime");
+	const counts = { application: 0, registry: 0 };
+	const attempt = (
+		tx: ParameterizedSqliteExecutor,
+		resourceIds: readonly string[],
+		change: (statement: "presence" | "registry", rows: Rows) => Rows = (_statement, rows) => rows,
+	) => {
+		counts.application = 0;
+		counts.registry = 0;
+		const recorded: ParameterizedSqliteExecutor = {
+			...tx,
+			async query<TRow extends SqlRow = SqlRow>(
+				sql: string,
+				values?: Parameters<ParameterizedSqliteExecutor["query"]>[1],
+			) {
+				const result = await tx.query<TRow>(sql, values);
+				const changed = (statement: "presence" | "registry") => ({
+					...result,
+					rows: change(statement, result.rows) as readonly TRow[],
+				});
+				if (sql.includes(` FROM ${context.resourceTable} `)) {
+					counts.application += 1;
+					return counts.application === 1 ? changed("presence") : result;
+				}
+				if (/^SELECT sharing_table_prefix, resource_type\b.* WHERE profile_id = \S+$/.test(sql)) {
+					counts.registry += 1;
+					return changed("registry");
+				}
+				return result;
+			},
+		};
+		return readQueryAccessBatchInTransaction(context, recorded, {
+			tenantId: TENANT,
+			resourceIds,
+			principals: [user("alice")],
+			evaluatedAt,
+			hierarchy,
+		});
+	};
+	return {
+		counts,
+		attempt,
+		read: (ids: readonly string[], change?: Parameters<typeof attempt>[2]) =>
+			withImmediateRetry(ctx.executor, (tx) => attempt(tx, ids, change)),
+	};
 }
 
 describe.each(["bun", "libsql", "worker"] as const)(
@@ -1041,6 +1120,162 @@ VALUES (?, 'f0', 'user', 'gina', 'viewer', 0, 'user', 'owner')`,
 			30_000,
 		);
 		test(
+			"an inherited batch reads all principal generations of a target in one statement",
+			() =>
+				withDatabase(async ({ admin, executor, store, sharing, projection }) => {
+					if (driver === "worker") return; // ordinary adapter transactions only
+					const bridge = getVersionedTransactionRuntime(sharing);
+					const authority = getSqlitePolicyAuthority(store);
+					if (!authority) throw new Error("authority");
+					const built = await withImmediateRetry(executor, async (tx) =>
+						bridge.buildFromStoredState({
+							...(await authority.readInTransaction(tx, TENANT)),
+							tenantId: TENANT,
+							evaluatedAt: new Date().toISOString(),
+						}),
+					);
+					const runtime = hierarchyReadRuntime(built.runtime.access);
+					if (!runtime) throw new Error("runtime");
+					let selects = 0;
+					const counting = (inner: ParameterizedSqliteExecutor): ParameterizedSqliteExecutor => ({
+						query(sql, values) {
+							if (sql.includes(tables.principalGeneration)) selects += 1;
+							return inner.query(sql, values);
+						},
+						transaction: (options, operation) =>
+							inner.transaction(options, (tx) => operation(counting(tx))),
+					});
+					const adapter = createSqliteSharingAdapter({
+						executor: counting(executor),
+						resource: hierarchyFamily("document").descriptor,
+						lockEligibleSubjects: projection.lockEligibleSubjects,
+					});
+					configureSqliteAdapterHierarchyReads(adapter, {
+						bootstrap: BOOTSTRAP,
+						authorityEpoch: "epoch-1",
+						configurationGeneration: "config-1",
+						identity: projection.identity,
+					});
+					// 200 documents under f0, stored exactly as d1 is.
+					const targets = Array.from({ length: 200 }, (_, index) => `bulk${index}`);
+					const copy = (table: string, column: string, where: string) => {
+						const columns = (
+							admin.query(`PRAGMA table_info("${table}")`).all() as { name: string }[]
+						).map(({ name }) => name);
+						const selected = columns.map((name) =>
+							name === column
+								? "?"
+								: name === "incarnation_id"
+									? "lower(hex(randomblob(16)))"
+									: `"${name}"`,
+						);
+						return admin.prepare(
+							`INSERT INTO "${table}" (${columns.map((name) => `"${name}"`).join(", ")}) SELECT ${selected.join(", ")} FROM "${table}" WHERE ${where} AND "${column}" = 'd1'`,
+						);
+					};
+					const copies = [
+						copy("document", "id", `workspace_id = '${TENANT}'`),
+						copy("document_rolebook_owner", "resource_id", `tenant_id = '${TENANT}'`),
+						copy(
+							tables.link,
+							"resource_id",
+							`tenant_id = '${TENANT}' AND resource_type = 'document'`,
+						),
+					];
+					admin.transaction(() => {
+						for (const id of targets) for (const statement of copies) statement.run(id);
+					})();
+					// Only the last group holds a grant, on the shared folder.
+					const groups = Array.from({ length: 64 }, (_, index) => ({
+						type: "team",
+						id: `g${index}`,
+					}));
+					for (const [id, list] of [
+						["solo", []],
+						["grouped", groups],
+					] as const)
+						admin.run(
+							`INSERT INTO identity_projection (tenant_id, subject_type, id, eligible, revision, assignments, groups, attributes, expires_at)
+VALUES (?, 'user', ?, 1, 1, '[]', ?, '{}', NULL)`,
+							[TENANT, id, JSON.stringify(list)],
+						);
+					admin.run(
+						`INSERT INTO folder_rolebook_member (tenant_id, resource_id, subject_type, subject_id, role, created_at, created_by_type, created_by_id)
+VALUES (?, 'f0', 'team', 'g63', 'viewer', 0, 'user', 'owner')`,
+						[TENANT],
+					);
+					const generation = admin.prepare(
+						`INSERT INTO main."${tables.principalGeneration}" (tenant_id, subject_type, subject_id, generation) VALUES (?, ?, ?, ?)`,
+					);
+					generation.run(TENANT, "user", "solo", 2);
+					generation.run(TENANT, "user", "grouped", 3);
+					// Same ID, another subject type: never the actor's generation.
+					generation.run(TENANT, "team", "grouped", 99);
+					// Even groups only; an odd group has no row.
+					for (let index = 0; index < 64; index += 2)
+						generation.run(TENANT, "team", `g${index}`, index + 10);
+					const expected = {
+						solo: [{ type: "user", id: "solo", generation: "2" }],
+						grouped: [
+							{ type: "user", id: "grouped", generation: "3" },
+							...groups.map((group, index) => ({
+								...group,
+								generation: index % 2 === 0 ? String(index + 10) : "0",
+							})),
+						],
+					};
+					const counts: Record<string, number> = {};
+					for (const actor of ["solo", "grouped"] as const)
+						for (const size of [1, 200]) {
+							const requested = targets.slice(0, size);
+							selects = 0;
+							const batch = await adapter.readAccessBatch({
+								tenantId: TENANT,
+								resourceIds: requested,
+								requiredEligibleSubjects: [user(actor)],
+								hierarchy: runtime,
+							});
+							counts[`${actor}:${size}`] = selects;
+							expect(batch.map((snapshot) => snapshot.resourceId).sort()).toEqual(
+								requested.toSorted(),
+							);
+							for (const snapshot of batch) {
+								expect(
+									inheritedEvidence(snapshot)?.metadata.hierarchy.principalGenerations,
+								).toEqual(expected[actor]);
+							}
+						}
+					for (const id of [targets[0], targets[199]] as string[]) {
+						const as = (actor: string) =>
+							sharing.forTenant({ tenantId: TENANT, actor: user(actor) }).authorize(read(id));
+						expect(await as("solo")).toMatchObject({ allowed: false });
+						expect(await as("grouped")).toMatchObject({ allowed: true });
+					}
+					// An ineligible actor has no principals, so nothing is looked up.
+					admin.run(
+						"UPDATE identity_projection SET eligible = 0, revision = 2 WHERE tenant_id = ? AND id = 'solo'",
+						[TENANT],
+					);
+					selects = 0;
+					expect(
+						await adapter.readAccessBatch({
+							tenantId: TENANT,
+							resourceIds: targets,
+							requiredEligibleSubjects: [user("solo")],
+							hierarchy: runtime,
+						}),
+					).toEqual([]);
+					expect(selects).toBe(0);
+					expect(counts).toEqual({
+						"solo:1": 1,
+						"solo:200": 200,
+						"grouped:1": 1,
+						"grouped:200": 200,
+					});
+				}),
+			60_000,
+		);
+		test(
 			"enrolled tenant on an adapter without the internal read configuration: unavailable before generic identity",
 			() =>
 				withDatabase(async ({ store, resources, adapterFor }) => {
@@ -1373,8 +1608,208 @@ VALUES (?, 'f0', 'user', 'gina', 'viewer', 0, 'user', 'owner')`,
 				}),
 			30_000,
 		);
+		test(
+			"strict inherited hydration reads physical existence and the family registry once for 200 targets",
+			() =>
+				withDatabase(async (context) => {
+					if (driver === "worker") return; // ordinary adapter transactions only
+					const { admin } = context;
+					const ids = Array.from(
+						{ length: 200 },
+						(_, index) => `k${String(199 - index).padStart(3, "0")}`,
+					);
+					for (const [index, id] of ids.entries()) {
+						admin.run(
+							"INSERT INTO document (workspace_id, id, version, visibility) VALUES (?, ?, 'v1', 'private')",
+							[TENANT, id],
+						);
+						admin.run(
+							"INSERT INTO document_rolebook_owner (tenant_id, resource_id, subject_type, subject_id, created_at, created_by_type, created_by_id) VALUES (?, ?, 'user', 'owner', 0, 'user', 'owner')",
+							[TENANT, id],
+						);
+						admin.run(
+							`INSERT INTO ${tables.link} (tenant_id, resource_type, resource_id, parent_type, parent_id, subtree_height, link_revision) VALUES (?, 'document', ?, 'folder', ?, 0, 1)`,
+							[TENANT, id, index % 2 === 0 ? "f0" : "f9"],
+						);
+					}
+					const { counts, read: hydrate } = await strictHydration(context);
+					const states = await hydrate(ids);
+					// The presence read and the final hydration; one read per target would make 201 and 200.
+					expect(counts).toEqual({ application: 2, registry: 1 });
+					expect(states.map((state) => state.resourceId)).toEqual(ids);
+					// Reuse carries nothing from one target to the next: chains, owners and scopes stay per target.
+					for (const [index, state] of states.entries()) {
+						const folder = index % 2 === 0 ? "f0" : "f9";
+						const evidence = inheritedEvidence(state);
+						expect(state.resource.ancestors).toEqual([{ type: "folder", id: folder }]);
+						expect(state.ownership.subject).toEqual(user("owner"));
+						expect(evidence?.metadata.hierarchy.links.map((link) => link.id)).toEqual([
+							state.resourceId,
+							folder,
+						]);
+						expect(evidence?.snapshot.memberships.map((item) => item.scope.id)).toEqual(
+							folder === "f0" ? ["f0"] : [],
+						);
+					}
+					await hydrate(["d1"]);
+					expect(counts).toEqual({ application: 2, registry: 1 });
+				}),
+			30_000,
+		);
+		test(
+			"strict inherited hydration keeps absent, orphan and foreign-tenant outcomes with one presence read",
+			() =>
+				withDatabase(async (context) => {
+					if (driver === "worker") return; // ordinary adapter transactions only
+					const { admin } = context;
+					const { counts, read: hydrate } = await strictHydration(context);
+					expect((await hydrate(["d2", "d9", "d1"])).map((state) => state.resourceId)).toEqual([
+						"d2",
+						"d9",
+						"d1",
+					]);
+					expect(counts).toEqual({ application: 2, registry: 1 });
+					// Absent on both sides is an ordinary miss, so the final hydration refuses the page. The same
+					// ID in another tenant does not make it present.
+					admin.run(
+						"INSERT INTO document (workspace_id, id, version, visibility) VALUES ('t2', 'never', 'v1', 'private')",
+					);
+					for (const ids of [
+						["d1", "never", "d2"],
+						["never", "also-never"],
+					]) {
+						expect(await refusal(hydrate(ids))).toMatchObject(UNAVAILABLE);
+						expect(counts.application).toBe(2);
+					}
+					// Physical row without a link, and a link without its physical row.
+					admin.run(
+						"INSERT INTO document (workspace_id, id, version, visibility) VALUES (?, 'd-unlinked', 'v1', 'private')",
+						[TENANT],
+					);
+					admin.run("DELETE FROM document WHERE workspace_id = ? AND id = 'd2'", [TENANT]);
+					for (const orphan of ["d-unlinked", "d2"])
+						for (const ids of [[orphan], ["d1", "never", orphan, "d9"]]) {
+							expect(await refusal(hydrate(ids))).toMatchObject(CORRUPT);
+							expect(counts.application).toBe(1);
+						}
+				}),
+			30_000,
+		);
+		test(
+			"strict inherited hydration fails closed on presence evidence it did not ask for",
+			() =>
+				withDatabase(async (context) => {
+					if (driver === "worker") return; // ordinary adapter transactions only
+
+					const { counts, read: hydrate } = await strictHydration(context);
+					const faults: Record<string, (rows: Rows) => Rows> = {
+						duplicate: (rows) => [...rows, { ...rows[0] }],
+						"foreign tenant": (rows) => rows.map((row) => ({ ...row, tenant_id: "T1" })),
+						"unrequested ID": (rows) => [...rows, { ...rows[0], resource_id: "d9" }],
+						"case-folded ID": (rows) => rows.map((row) => ({ ...row, resource_id: "D1" })),
+						"non-string ID": (rows) => [...rows, { ...rows[0], resource_id: 1 }],
+					};
+					for (const fault of Object.values(faults)) {
+						const outcome = await refusal(
+							hydrate(["d1", "d2"], (statement, rows) =>
+								statement === "presence" ? fault(rows) : rows,
+							),
+						);
+						expect(outcome).toMatchObject(UNAVAILABLE);
+						// Refused at the presence read, before the final hydration.
+						expect(counts.application).toBe(1);
+					}
+					// A presence answer that omits a linked target is the orphan-link corruption.
+					expect(
+						await refusal(
+							hydrate(["d1", "d2"], (statement, rows) =>
+								statement === "presence" ? rows.filter((row) => row.resource_id !== "d2") : rows,
+							),
+						),
+					).toMatchObject(CORRUPT);
+					expect(await hydrate(["d1", "d2"])).toHaveLength(2);
+				}),
+			30_000,
+		);
+		test(
+			"a strict inherited attempt never reuses the family registry of an earlier attempt",
+			() =>
+				withDatabase(async (context) => {
+					if (driver === "worker") return; // ordinary adapter transactions only
+					const { admin, executor } = context;
+					const { counts, attempt } = await strictHydration(context);
+					// A second folder family: the same owner, and no membership for alice.
+					for (const table of ["member", "owner"])
+						admin.run(
+							`CREATE TABLE moved_rolebook_${table} AS SELECT * FROM folder_rolebook_${table}`,
+						);
+					admin.run("DELETE FROM moved_rolebook_member");
+					await withImmediateRetry(executor, async (tx) => {
+						const registry = (change: (rows: Rows) => Rows) =>
+							attempt(tx, ["d1", "d2"], (statement, rows) =>
+								statement === "registry" ? change(rows) : rows,
+							);
+						const scopes = async (states: ReturnType<typeof attempt>) =>
+							(await states).map((state) =>
+								inheritedEvidence(state)?.snapshot.memberships.map((item) => item.scope.id),
+							);
+						const folder = (rows: Rows) => rows.filter((row) => row.resource_type === "folder");
+						const rest = (rows: Rows) => rows.filter((row) => row.resource_type !== "folder");
+						// All on one transaction: ambiguous, then corrupt after a good row, then healthy.
+						expect(await refusal(registry((rows) => [...rows, ...folder(rows)]))).toMatchObject(
+							UNBOUND,
+						);
+						expect(
+							await refusal(
+								registry((rows) => [
+									...folder(rows),
+									...rest(rows).map((row) => ({ ...row, sharing_table_prefix: null })),
+								]),
+							),
+						).toMatchObject(CORRUPT);
+						expect(await scopes(registry((rows) => rows))).toEqual([["f0"], ["f0"]]);
+						// The registry now names the other family, and the next attempt reads it.
+						expect(
+							await scopes(
+								registry((rows) => [
+									...rest(rows),
+									...folder(rows).map((row) => ({ ...row, sharing_table_prefix: "moved" })),
+								]),
+							),
+						).toEqual([[], []]);
+						expect(counts).toEqual({ application: 2, registry: 1 });
+					});
+				}),
+			30_000,
+		);
 	},
 );
+
+test("an inherited read session publishes the family registry only after every row decodes", async () => {
+	const good = { sharing_table_prefix: "folder", resource_type: "folder" };
+	const answers: (() => readonly SqlRow[])[] = [
+		() => {
+			throw new Error("disk I/O error");
+		},
+		() => [good, { sharing_table_prefix: null, resource_type: "document" }],
+		() => [good],
+	];
+	let registryReads = 0;
+	const executor = {
+		async query(sql: string) {
+			if (!sql.startsWith("SELECT sharing_table_prefix")) return { rows: [] };
+			registryReads += 1;
+			return { rows: answers.shift()?.() ?? [] };
+		},
+	} as unknown as ParameterizedSqliteExecutor;
+	const session = sqliteInheritedReadSession(executor, tables);
+	const owner = () => session.readOwner(TENANT, { type: "folder", id: "f0" });
+	expect(await refusal(owner())).toMatchObject({ message: "disk I/O error" });
+	expect(await refusal(owner())).toMatchObject(CORRUPT);
+	expect(await owner()).toBeUndefined();
+	expect(await owner()).toBeUndefined();
+	expect(registryReads).toBe(3);
+});
 
 describe.each(["bun", "libsql", "worker"] as const)(
 	"W3 mutation sentinel on SQLite (%s)",

@@ -1,5 +1,6 @@
 import type { ResourceRef } from "@rolebook/core";
 import { validAuditEventId, validOpaqueId } from "./commands.js";
+import { validEpochMs } from "./epoch.js";
 import { PolicyAdministrationError } from "./errors.js";
 import { MAX_POLICY_CURSOR_LENGTH } from "./policy-cursor.js";
 import type {
@@ -279,8 +280,12 @@ export function createMemoryPolicyStore(): MemoryPolicyStore {
 		return cursor;
 	}
 
-	function decodeCursor(kind: string, cursor: string): unknown {
-		if (cursor.length === 0 || cursor.length > MAX_POLICY_CURSOR_LENGTH) {
+	function decodeCursor(kind: string, cursor: unknown): unknown {
+		if (
+			typeof cursor !== "string" ||
+			cursor.length === 0 ||
+			cursor.length > MAX_POLICY_CURSOR_LENGTH
+		) {
 			throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
 		}
 		try {
@@ -300,19 +305,38 @@ export function createMemoryPolicyStore(): MemoryPolicyStore {
 		}
 	}
 
-	function slicePage<T>(
+	/**
+	 * The position a cursor names, or `undefined` for the first page. Every list method reads it
+	 * before the rows, so a refusal does not depend on them.
+	 */
+	function cursorPosition<TPosition>(
+		input: { readonly limit: number; readonly cursor?: string },
+		kind: string,
+		read: (payload: Readonly<Record<string, unknown>>) => TPosition | undefined,
+	): TPosition | undefined {
+		pageLimit(input.limit);
+		if (input.cursor === undefined) return undefined;
+		const payload = decodeCursor(kind, input.cursor);
+		const position =
+			payload && typeof payload === "object"
+				? read(payload as Readonly<Record<string, unknown>>)
+				: undefined;
+		if (position === undefined) {
+			throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
+		}
+		return position;
+	}
+
+	function slicePage<T, TPosition>(
 		items: readonly T[],
 		limit: number,
 		kind: string,
-		cursor: string | undefined,
+		position: TPosition | undefined,
 		encode: (item: T) => unknown,
-		isAfter: (item: T, payload: unknown) => boolean,
+		isAfter: (item: T, position: TPosition) => boolean,
 	): { readonly items: readonly T[]; readonly nextCursor?: string } {
-		pageLimit(limit);
 		const filtered =
-			cursor === undefined
-				? items
-				: items.filter((item) => isAfter(item, decodeCursor(kind, cursor)));
+			position === undefined ? items : items.filter((item) => isAfter(item, position));
 		const page = filtered.slice(0, limit);
 		const last = page[page.length - 1];
 		const nextCursor =
@@ -355,6 +379,16 @@ export function createMemoryPolicyStore(): MemoryPolicyStore {
 
 		async listVersions(input) {
 			assertAvailable();
+			const position = cursorPosition(input, "versions", ({ createdAt, digest }) => {
+				if (typeof createdAt !== "string" || typeof digest !== "string") return undefined;
+				const instant = new Date(createdAt);
+				const time = instant.getTime();
+				return !Number.isNaN(time) &&
+					instant.toISOString() === createdAt &&
+					POLICY_DIGEST.test(digest)
+					? { time, digest }
+					: undefined;
+			});
 			const ordered = [...versions.values()].sort(
 				(left, right) =>
 					right.createdAt.getTime() - left.createdAt.getTime() ||
@@ -367,21 +401,11 @@ export function createMemoryPolicyStore(): MemoryPolicyStore {
 				ordered,
 				input.limit,
 				"versions",
-				input.cursor,
+				position,
 				(version) => ({ createdAt: version.createdAt.toISOString(), digest: version.digest }),
-				(version, payload) => {
-					const cursor = payload as { createdAt?: unknown; digest?: unknown };
-					const createdAt =
-						typeof cursor?.createdAt === "string" ? Date.parse(cursor.createdAt) : Number.NaN;
-					if (
-						!Number.isFinite(createdAt) ||
-						typeof cursor.digest !== "string" ||
-						!POLICY_DIGEST.test(cursor.digest)
-					) {
-						throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
-					}
+				(version, after) => {
 					const time = version.createdAt.getTime();
-					return time < createdAt || (time === createdAt && version.digest > cursor.digest);
+					return time < after.time || (time === after.time && version.digest > after.digest);
 				},
 			);
 			return Object.freeze({
@@ -392,6 +416,9 @@ export function createMemoryPolicyStore(): MemoryPolicyStore {
 
 		async listActivations(input) {
 			assertAvailable();
+			const position = cursorPosition(input, "activations", (payload) =>
+				parseCounter(payload.generation),
+			);
 			const ordered = activations
 				.slice()
 				.sort((left, right) => (BigInt(right.generation) > BigInt(left.generation) ? 1 : -1));
@@ -399,16 +426,9 @@ export function createMemoryPolicyStore(): MemoryPolicyStore {
 				ordered,
 				input.limit,
 				"activations",
-				input.cursor,
+				position,
 				(activation) => ({ generation: activation.generation }),
-				(activation, payload) => {
-					const cursor = payload as { generation?: unknown };
-					const position = parseCounter(cursor?.generation);
-					if (position === undefined) {
-						throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
-					}
-					return BigInt(activation.generation) < position;
-				},
+				(activation, after) => BigInt(activation.generation) < after,
 			);
 			return Object.freeze({
 				activations: Object.freeze(
@@ -625,6 +645,9 @@ export function createMemoryPolicyStore(): MemoryPolicyStore {
 
 		async listAudit(input) {
 			assertAvailable();
+			const position = cursorPosition(input, "audit", ({ occurredAt, id }) =>
+				validEpochMs(occurredAt) && validAuditEventId(id) ? { time: occurredAt, id } : undefined,
+			);
 			const ordered = audits
 				.filter((event) => input.tenantId === undefined || event.tenantId === input.tenantId)
 				.slice()
@@ -642,15 +665,11 @@ export function createMemoryPolicyStore(): MemoryPolicyStore {
 				ordered,
 				input.limit,
 				"audit",
-				input.cursor,
+				position,
 				(event) => ({ occurredAt: event.occurredAt.getTime(), id: event.id }),
-				(event, payload) => {
-					const cursor = payload as { occurredAt?: unknown; id?: unknown };
-					if (typeof cursor?.occurredAt !== "number" || !validAuditEventId(cursor.id)) {
-						throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
-					}
+				(event, after) => {
 					const time = event.occurredAt.getTime();
-					return time < cursor.occurredAt || (time === cursor.occurredAt && event.id < cursor.id);
+					return time < after.time || (time === after.time && event.id < after.id);
 				},
 			);
 			return Object.freeze({
@@ -661,6 +680,9 @@ export function createMemoryPolicyStore(): MemoryPolicyStore {
 
 		async listTenantsWithCustomRoles(input) {
 			assertAvailable();
+			const position = cursorPosition(input, "tenants", ({ tenantId }) =>
+				validOpaqueId(tenantId) ? tenantId : undefined,
+			);
 			const ordered = [...tenants]
 				.filter(([, rows]) => rows.roles.size > 0)
 				.map(([tenantId]) => tenantId)
@@ -672,16 +694,9 @@ export function createMemoryPolicyStore(): MemoryPolicyStore {
 				ordered,
 				input.limit,
 				"tenants",
-				input.cursor,
+				position,
 				(tenantId) => ({ tenantId }),
-				(tenantId, payload) => {
-					const cursor = payload as { tenantId?: unknown };
-					const position = cursor?.tenantId;
-					if (!validOpaqueId(position)) {
-						throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
-					}
-					return tenantId > position;
-				},
+				(tenantId, after) => tenantId > after,
 			);
 			return Object.freeze({
 				tenantIds: page.items,

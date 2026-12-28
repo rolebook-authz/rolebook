@@ -336,6 +336,81 @@ describe("version resolution", () => {
 	});
 });
 
+describe("an exact prerelease and the move of latest to the next minor", () => {
+	const published = ["1.7.14", "1.7.29", "1.7.32", "1.8.0-beta.12", "1.8.0-beta.13", "1.8.0"];
+	const context = { peerRange: ">=1.7.14 <1.8", pinned: "1.7.29" };
+	/** The registry with these tags; `1.8.0` is published only once `latest` names it. */
+	const registry = (tags: Readonly<Record<string, string>>): Packument => ({
+		"dist-tags": tags,
+		versions: Object.fromEntries(
+			published
+				.filter((version) => version !== "1.8.0" || tags.latest === version)
+				.map((version) => [
+					version,
+					{ dist: { integrity: `sha512-${version}`, tarball: tarballUrl(version) } },
+				]),
+		),
+	});
+	const today = registry({ latest: "1.7.32", beta: "1.8.0-beta.13" });
+	const moved = registry({ latest: "1.8.0", beta: "1.8.0-beta.13" });
+	const label = (spec: string, packument: Packument) =>
+		resolveLanes(
+			parseLanes([spec], { prerelease: spec.startsWith("next=") ? ["next"] : [] }),
+			packument,
+			context,
+		)[0]?.label;
+
+	test("an exact prerelease is itself, whatever the beta tag names", () => {
+		const elsewhere = registry({ latest: "1.7.32", beta: "1.8.0-beta.12" });
+		for (const packument of [today, elsewhere, moved])
+			expect(resolveSpec("1.8.0-beta.13", packument, context)).toMatchObject({
+				version: "1.8.0-beta.13",
+				source: "exact",
+				integrity: "sha512-1.8.0-beta.13",
+				prerelease: true,
+				// A prerelease of the excluded minor is outside the range, not below its bound.
+				inPeerRange: false,
+				belowFloor: false,
+			});
+		// The tag alone is not evidence for a candidate: it can name another one.
+		expect(resolveSpec("beta", elsewhere, context).version).toBe("1.8.0-beta.12");
+	});
+
+	test("a candidate that is not published is refused, never replaced by a published one", () => {
+		for (const absent of ["1.8.0-beta.14", "1.8.0-rc.1", "1.8.0"])
+			expect(() => resolveSpec(absent, today, context)).toThrow(
+				`better-auth@${absent} (from "${absent}") is not published`,
+			);
+		expect(() => resolveSpec("rc", today, context)).toThrow(/dist-tag "rc" does not exist/);
+		expect(label("next=1.8.0-rc.1", today)).toBe("next (1.8.0-rc.1) → unresolved");
+	});
+
+	test("when latest moves to 1.8.0, floor and pinned stay on 1.7 and the beta becomes stale", () => {
+		for (const packument of [today, moved]) {
+			expect(resolveSpec("floor", packument, context).version).toBe("1.7.14");
+			expect(resolveSpec("pinned", packument, context).version).toBe("1.7.29");
+		}
+		expect(label("latest", today)).toBe("latest → 1.7.32");
+		expect(label("latest", moved)).toBe("latest → 1.8.0; outside peer range >=1.7.14 <1.8");
+		expect(label("next=beta", today)).toBe(
+			"next (beta) → 1.8.0-beta.13; outside peer range >=1.7.14 <1.8",
+		);
+		expect(label("next=beta", moved)).toBe(
+			"next (beta) → 1.8.0-beta.13; outside peer range >=1.7.14 <1.8; stale prerelease, older than latest 1.8.0",
+		);
+	});
+
+	test("the newest 1.7 release is still run by its exact version after latest moves", () => {
+		for (const packument of [today, moved])
+			expect(resolveSpec("1.7.32", packument, context)).toMatchObject({
+				version: "1.7.32",
+				source: "exact",
+				inPeerRange: true,
+				prerelease: false,
+			});
+	});
+});
+
 describe("matrix lanes", () => {
 	test("parses lanes and their flags", () => {
 		expect(
@@ -678,6 +753,88 @@ describe("installed tarball verification", () => {
 		await expect(
 			verifyInstalledTarball(incomplete, resolution, scratch(), fetchOk),
 		).rejects.toThrow(/missing index.js/);
+	});
+
+	/** Publishes `files` as a release, installs `installed`, and returns the check of that install. */
+	function published(files: Record<string, string>, installed: Record<string, string>) {
+		const directory = tempDir("rolebook-ba-tree-");
+		for (const [path, content] of Object.entries(files))
+			write(join(directory, "source", "package", path), content);
+		const root = join(directory, "installed");
+		for (const [path, content] of Object.entries(installed)) write(join(root, path), content);
+		const archive = join(directory, "published.tgz");
+		const packed = spawnSync("tar", ["-czf", archive, "-C", join(directory, "source"), "package"], {
+			env: { ...process.env, COPYFILE_DISABLE: "1" },
+		});
+		expect(packed.status).toBe(0);
+		const bytes = new Uint8Array(readFileSync(archive));
+		const serve = (async () => new Response(bytes)) as unknown as typeof fetch;
+		return () =>
+			verifyInstalledTarball(
+				root,
+				{ ...resolution, integrity: sha512Integrity(bytes) },
+				scratch(),
+				serve,
+			);
+	}
+	const differences = async (check: () => Promise<void>) =>
+		(await rejection(check())).message.split("differs from its published tarball: ")[1];
+
+	test("lists missing, extra and changed files in that order, each sorted by path", async () => {
+		const files = { "a.js": "a", "dir/b.js": "bb", "m.js": "m", "y.js": "y", "z.js": "z" };
+		await published(files, files)();
+		// The first and last published files are missing; a changed file keeps its size.
+		expect(
+			await differences(
+				published(files, { "0.js": "", "dir/b.js": "bB", "m.js": "m", "y.js": "y", "zz.js": "" }),
+			),
+		).toBe("missing a.js, missing z.js, extra 0.js, extra zz.js, changed dir/b.js");
+		// The first and last published files are changed.
+		expect(await differences(published(files, { ...files, "a.js": "A", "z.js": "z\n" }))).toBe(
+			"changed a.js, changed z.js",
+		);
+	});
+
+	test("names only the first five differences, missing files before extra and changed ones", async () => {
+		const files = { "a.js": "a", "b.js": "b", "c.js": "c", "d.js": "d", "e.js": "e" };
+		expect(
+			await differences(
+				published(files, { "0.js": "", "1.js": "", "a.js": "A", "b.js": "B", "c.js": "C" }),
+			),
+		).toBe("missing d.js, missing e.js, extra 0.js, extra 1.js, changed a.js");
+		expect(await differences(published(files, { "0.js": "" }))).toBe(
+			"missing a.js, missing b.js, missing c.js, missing d.js, missing e.js",
+		);
+	});
+
+	test("looks each file up without scanning the file lists", async () => {
+		const count = 400;
+		const files = Object.fromEntries(
+			Array.from({ length: count }, (_, index) => [`f${index}.js`, String(index)]),
+		);
+		const check = published(files, files);
+		const { includes } = Array.prototype;
+		const { has } = Set.prototype;
+		let scans = 0;
+		let lookups = 0;
+		// Only collections as large as the file lists count, not those of the runtime itself.
+		Array.prototype.includes = function (...args) {
+			if (this.length >= count) scans++;
+			return includes.apply(this, args);
+		};
+		Set.prototype.has = function (value) {
+			if (this.size >= count) lookups++;
+			return has.call(this, value);
+		};
+		try {
+			await check();
+		} finally {
+			Array.prototype.includes = includes;
+			Set.prototype.has = has;
+		}
+		expect(scans).toBe(0);
+		// One lookup per file for each of the missing, extra and changed lists.
+		expect(lookups).toBe(3 * count);
 	});
 
 	test("refuses an installed entry that is a symlink, even to identical content", async () => {

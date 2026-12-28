@@ -143,8 +143,13 @@ function enumeratePackages(root: string): DiscoveredPackage[] {
 	const rootManifest = readManifest(root);
 	const packages = [toDiscovered(root, root, rootManifest)];
 	for (const pattern of rootManifest.workspaces ?? []) {
-		const base = pattern.endsWith("/*") ? pattern.slice(0, -2) : pattern;
-		const directory = join(root, base);
+		// An explicit path names the workspace itself. Its build output can have manifests too.
+		if (!pattern.endsWith("/*")) {
+			const directory = join(root, pattern);
+			packages.push(toDiscovered(root, directory, readManifest(directory)));
+			continue;
+		}
+		const directory = join(root, pattern.slice(0, -2));
 		if (!existsSync(directory)) continue;
 		for (const entry of readdirSync(directory)) {
 			const packageDir = join(directory, entry);

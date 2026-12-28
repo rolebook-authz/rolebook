@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { APIError, createAuthEndpoint, createAuthMiddleware, isAPIError } from "better-auth/api";
+import { getCookieCache } from "better-auth/cookies";
 import { getSchema } from "better-auth/db";
 import { getMigrations } from "better-auth/db/migration";
 import { customSession, organization } from "better-auth/plugins";
@@ -1536,6 +1537,180 @@ describe("admission", () => {
 			action: "read",
 		});
 		expect(revoked.status).toBe(401);
+	});
+
+	test("a warm cookie-cache cookie from before an organization switch follows the stored session, never its cached tenant", async () => {
+		const w = await world({ session: { cookieCache: { enabled: true, maxAge: 300 } } });
+		const grant = (role: string, subject: { readonly id: string }, idempotencyKey: string) => ({
+			command: {
+				kind: "grantRole",
+				resource: PROJECT,
+				subject: { type: "user", id: subject.id },
+				role,
+				idempotencyKey,
+			},
+		});
+		// Carol, an Acme member, is the user none of Bob's changes may affect.
+		const carol = new Agent(w.auth.handler);
+		const carolUser = await signUp(carol, "Carol", "carol@example.test");
+		await inviteAndAccept(w.alice, carol, w.acme.id, "carol@example.test");
+		await setActive(carol, w.acme.id);
+		await setActive(w.alice, w.acme.id);
+		for (const [role, user] of [
+			["manager", w.bobUser],
+			["viewer", carolUser],
+		] as const)
+			expect(
+				(await w.alice.sharing("sharing.execute", grant(role, user, `acme-${role}`))).body,
+			).toMatchObject({ ok: true });
+		// Beta has a project with the same id, which Bob may only read.
+		const beta = await createOrganization(w.alice, "Beta", "beta");
+		await inviteAndAccept(w.alice, w.bob, beta.id, "bob@example.test");
+		w.database.run("INSERT INTO project (workspace_id, id, version) VALUES (?, ?, '1')", [
+			beta.id,
+			PROJECT.id,
+		]);
+		const owner = { type: "user", id: w.aliceUser.id };
+		await w.kit.adapters.project.initializeResource({
+			tenantId: beta.id,
+			resourceId: PROJECT.id,
+			owner,
+			actor: owner,
+			occurredAt: new Date(),
+		});
+		await setActive(w.alice, beta.id);
+		expect(
+			(await w.alice.sharing("sharing.execute", grant("viewer", w.bobUser, "beta-viewer"))).body,
+		).toMatchObject({ ok: true });
+
+		// Every read below sends a saved string through a new agent, so no response cookie refreshes it.
+		const replaying = (cookie: string) => {
+			const agent = new Agent(w.auth.handler);
+			for (const pair of cookie.split("; ")) {
+				const index = pair.indexOf("=");
+				agent.cookies.set(pair.slice(0, index), pair.slice(index + 1));
+			}
+			expect(agent.cookieHeader()).toBe(cookie);
+			return agent;
+		};
+		const cachedTenant = async (cookie: string) => {
+			const cache = await getCookieCache(new Headers({ cookie }), {
+				secret: SECRET,
+				isSecure: false,
+			});
+			return (cache?.session as { activeOrganizationId?: string } | undefined)
+				?.activeOrganizationId;
+		};
+		// What Better Auth itself answers from the still-valid cache: the control that it is warm.
+		const cachedRead = async (cookie: string) => {
+			const session = await w.auth.api.getSession({ headers: new Headers({ cookie }) });
+			return (session?.session as { activeOrganizationId?: string } | undefined)
+				?.activeOrganizationId;
+		};
+		const access = async (cookie: string) => {
+			const scope = await getRolebook(w.auth).forRequest(new Headers({ cookie }));
+			const http = async (action: string) => {
+				const answer = await replaying(cookie).sharing("sharing.authorize", {
+					resource: PROJECT,
+					action,
+				});
+				expect(answer.status).toBe(200);
+				return answer.body.allowed as boolean;
+			};
+			const named = (await replaying(cookie).json("/rolebook/scope")).body.scope;
+			expect([scope.actor, scope.tenant]).toEqual([named.actor, named.tenant]);
+			const allowed = [await scope.can(PROJECT, "read"), await scope.can(PROJECT, "update")];
+			expect([await http("read"), await http("update")]).toEqual(allowed);
+			return { actor: scope.actor, tenant: scope.tenant, read: allowed[0], update: allowed[1] };
+		};
+		const signedOut = async (cookie: string) => {
+			expect(
+				await rejection(getRolebook(w.auth).forRequest(new Headers({ cookie }))),
+			).toBeInstanceOf(RolebookUnauthenticatedError);
+			const operation = { resource: PROJECT, action: "read" };
+			expect((await replaying(cookie).sharing("sharing.authorize", operation)).status).toBe(401);
+			expect((await replaying(cookie).json("/rolebook/scope")).status).toBe(401);
+		};
+		const bob = w.bobUser.id;
+		const inAcme = { actor: bob, tenant: w.acme.id, read: true, update: true };
+		const inBeta = { actor: bob, tenant: beta.id, read: true, update: false };
+		const carolCookie = carol.cookieHeader();
+		const carolAccess = { actor: carolUser.id, tenant: w.acme.id, read: true, update: false };
+
+		// Bob's cookies before and after he switches, each caching the organization of its time.
+		await setActive(w.bob, w.acme.id);
+		const before = w.bob.cookieHeader();
+		expect(await cachedTenant(before)).toBe(w.acme.id);
+		expect(await access(before)).toEqual(inAcme);
+		await setActive(w.bob, beta.id);
+		const after = w.bob.cookieHeader();
+		expect(await cachedTenant(after)).toBe(beta.id);
+		expect(after).not.toBe(before);
+
+		// Better Auth's cached read still names Acme; Rolebook answers with Beta and Beta's grants.
+		expect(await cachedRead(before)).toBe(w.acme.id);
+		expect(await access(before)).toEqual(inBeta);
+		expect(await access(after)).toEqual(inBeta);
+
+		// A page still showing Acme is refused before a write; naming Beta, a viewer cannot grant.
+		const stored = () =>
+			w.database
+				.query(
+					"SELECT (SELECT count(*) FROM project_rolebook_member) AS members, (SELECT count(*) FROM project_rolebook_audit) AS audit, (SELECT count(*) FROM project_rolebook_idempotency) AS keys",
+				)
+				.get();
+		const untouched = stored();
+		for (const cookie of [before, after]) {
+			const stale = await replaying(cookie).sharing(
+				"sharing.execute",
+				grant("editor", carolUser, "stale-scope"),
+				{ "x-rolebook-actor": bob, "x-rolebook-tenant": w.acme.id },
+			);
+			expect([stale.status, stale.body]).toEqual([
+				401,
+				{ error: { code: "UNAUTHENTICATED", message: "Session scope changed" } },
+			]);
+			expect(stored()).toEqual(untouched);
+		}
+		const members = () =>
+			w.database.query("SELECT * FROM project_rolebook_member ORDER BY 1, 2, 3, 4").all();
+		const membersBefore = members();
+		const current = await replaying(before).sharing(
+			"sharing.execute",
+			grant("editor", carolUser, "current-scope"),
+			{ "x-rolebook-actor": bob, "x-rolebook-tenant": beta.id },
+		);
+		expect(current.body).toMatchObject({ ok: false });
+		expect(members()).toEqual(membersBefore);
+		expect(await access(carolCookie)).toEqual(carolAccess);
+
+		// Removed from Beta: the old cookie does not fall back to the Acme membership it caches.
+		const removed = await w.alice.json("/organization/remove-member", {
+			body: { memberIdOrEmail: "bob@example.test", organizationId: beta.id },
+		});
+		expect(removed.status).toBe(200);
+		expect(await cachedRead(before)).toBe(w.acme.id);
+		for (const cookie of [before, after])
+			expect(await access(cookie)).toEqual({ ...inBeta, read: false });
+
+		// A second session of Bob's, back in Acme, is revoked while its cookie is still warm.
+		const device = new Agent(w.auth.handler);
+		const signIn = { email: "bob@example.test", password: "correct-horse-battery-staple" };
+		expect((await device.json("/sign-in/email", { body: signIn })).status).toBe(200);
+		await setActive(device, w.acme.id);
+		const second = device.cookieHeader();
+		expect(await access(second)).toEqual(inAcme);
+		const { token } = (await device.json("/get-session")).body.session;
+		expect((await w.bob.json("/revoke-session", { body: { token } })).status).toBe(200);
+		expect(await cachedRead(second)).toBe(w.acme.id);
+		await signedOut(second);
+
+		// Signing out over HTTP ends the first session for both of its saved cookies.
+		expect((await w.bob.json("/sign-out", { body: {} })).status).toBe(200);
+		expect(await cachedRead(before)).toBe(w.acme.id);
+		expect(await cachedRead(after)).toBe(beta.id);
+		for (const cookie of [before, after]) await signedOut(cookie);
+		expect(await access(carolCookie)).toEqual(carolAccess);
 	});
 
 	test("a member removed while the session still names the organization loses access at once", async () => {

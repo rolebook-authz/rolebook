@@ -23,7 +23,24 @@ export interface GrantRecord {
 	readonly boundSubject: Ref | undefined;
 }
 
-/** One compiled deployment. A fresh object for every successful registry publication. */
+/**
+ * What one policy document compiles to. It depends on the document bytes alone, so scopes and
+ * successive registries with identical bytes share one: Core freezes the policy deeply, and the
+ * vocabulary is only ever read, inside this package.
+ */
+interface CompiledPolicy {
+	readonly policy: RolebookPolicy;
+	/** Lowercase hex SHA-256 of the document bytes. */
+	readonly raw: string;
+	/** Lowercase hex SHA-256 of the UTF-8 `canonicalPolicyJson` of the compiled policy. */
+	readonly digest: string;
+	readonly vocabulary: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+/**
+ * One compiled deployment. A fresh object for every successful registry publication, although its
+ * `policy`, `digest` and `vocabulary` may be shared with other records.
+ */
 export interface DeploymentRecord {
 	readonly scopeId: string;
 	readonly generation: string;
@@ -52,11 +69,15 @@ export function grantKey(credentialId: string, actorId: string, scopeId: string)
  * Generation and policy-generation histories for one running service instance. They only grow,
  * so an earlier (scopeId, generation) or (scopeId, policyGeneration) can never be re-registered
  * with different content, and a retired policy can never be resurrected under its old name.
+ *
+ * The compiled policies are the exception: they are those of the last committed registry only, by
+ * the SHA-256 of their bytes, and each commit replaces them.
  */
 export class RegistryHistory {
 	readonly #generations: Map<string, string>;
 	readonly #policies: Map<string, string>;
 	readonly #providerIds: WeakMap<object, number>;
+	#compiled: ReadonlyMap<string, CompiledPolicy>;
 	#nextProviderId: number;
 
 	// An explicit constructor rather than field initializers: Bun 1.4.2 coverage reports a class's
@@ -65,6 +86,7 @@ export class RegistryHistory {
 		this.#generations = new Map();
 		this.#policies = new Map();
 		this.#providerIds = new WeakMap();
+		this.#compiled = new Map();
 		this.#nextProviderId = 1;
 	}
 
@@ -84,9 +106,18 @@ export class RegistryHistory {
 		return this.#policies.get(key);
 	}
 
-	commit(generations: ReadonlyMap<string, string>, policies: ReadonlyMap<string, string>): void {
+	compiled(raw: string): CompiledPolicy | undefined {
+		return this.#compiled.get(raw);
+	}
+
+	commit(
+		generations: ReadonlyMap<string, string>,
+		policies: ReadonlyMap<string, string>,
+		compiled: ReadonlyMap<string, CompiledPolicy>,
+	): void {
 		for (const [key, value] of generations) this.#generations.set(key, value);
 		for (const [key, value] of policies) this.#policies.set(key, value);
+		this.#compiled = compiled;
 	}
 }
 
@@ -182,10 +213,26 @@ interface CompiledScope {
 	readonly policyFingerprint: string;
 }
 
-function compilePolicyBytes(value: unknown, path: string): { policy: RolebookPolicy; raw: string } {
+/**
+ * Compiles one policy document, or reuses the result for identical bytes from this registry
+ * (`compiled`, which it adds to) or the last committed one. Only a success is ever kept, and the
+ * bytes are copied, size-checked and hashed on every call.
+ */
+function compilePolicyBytes(
+	value: unknown,
+	path: string,
+	history: RegistryHistory,
+	compiled: Map<string, CompiledPolicy>,
+): CompiledPolicy {
 	const bytes = copyBytes(value, DOCUMENT_BYTES);
 	if (bytes === undefined) fail(`${path} must be a Uint8Array`);
 	if (bytes === "too_large") fail(`${path} exceeds ${DOCUMENT_BYTES} bytes`);
+	const raw = sha256Hex(bytes);
+	const known = compiled.get(raw) ?? history.compiled(raw);
+	if (known !== undefined) {
+		compiled.set(raw, known);
+		return known;
+	}
 	const parsed = parseP1(bytes, DOCUMENT_LIMITS);
 	if (!parsed.ok) fail(`${path} is not a P1 document (${parsed.error.code})`);
 	let policy: RolebookPolicy;
@@ -195,10 +242,21 @@ function compilePolicyBytes(value: unknown, path: string): { policy: RolebookPol
 		const code = (error as { code?: unknown }).code;
 		fail(`${path} is not a valid Rolebook policy (${typeof code === "string" ? code : "error"})`);
 	}
-	return { policy, raw: sha256Hex(bytes) };
+	const digest = sha256Hex(canonicalPolicyJson(policy));
+	const vocabulary = new Map<string, ReadonlySet<string>>();
+	for (const [type, definition] of Object.entries(policy.resources))
+		vocabulary.set(type, Object.freeze(new Set(definition.actions)));
+	const result: CompiledPolicy = Object.freeze({ policy, raw, digest, vocabulary });
+	compiled.set(raw, result);
+	return result;
 }
 
-function compileScope(value: unknown, path: string, history: RegistryHistory): CompiledScope {
+function compileScope(
+	value: unknown,
+	path: string,
+	history: RegistryHistory,
+	compiledPolicies: Map<string, CompiledPolicy>,
+): CompiledScope {
 	const record = closedRecord(value, path, [
 		"scopeId",
 		"generation",
@@ -234,11 +292,12 @@ function compileScope(value: unknown, path: string, history: RegistryHistory): C
 		fail(`${path}.provider.load could not be read`);
 	}
 	if (typeof load !== "function") fail(`${path}.provider.load must be a function`);
-	const { policy, raw } = compilePolicyBytes(record["policyP1"], `${path}.policyP1`);
-	const digest = sha256Hex(canonicalPolicyJson(policy));
-	const vocabulary = new Map<string, ReadonlySet<string>>();
-	for (const [type, definition] of Object.entries(policy.resources))
-		vocabulary.set(type, Object.freeze(new Set(definition.actions)));
+	const { policy, raw, digest, vocabulary } = compilePolicyBytes(
+		record["policyP1"],
+		`${path}.policyP1`,
+		history,
+		compiledPolicies,
+	);
 	const providerObject = provider as object;
 	const bound = load as (input: AuthorityLoadInput) => unknown;
 	const deployment: DeploymentRecord = Object.freeze({
@@ -280,9 +339,11 @@ export function compileRegistry(value: unknown, history: RegistryHistory): Regis
 	const deployments = new Map<string, DeploymentRecord>();
 	const generations = new Map<string, string>();
 	const policies = new Map<string, string>();
+	// Local until the commit: a provider's `load` getter may itself replace the registry.
+	const compiledPolicies = new Map<string, CompiledPolicy>();
 	for (const [index, entry] of scopes.entries()) {
 		const path = `registry.scopes[${index}]`;
-		const compiled = compileScope(entry, path, history);
+		const compiled = compileScope(entry, path, history, compiledPolicies);
 		const { scopeId } = compiled.record;
 		if (deployments.has(scopeId)) fail(`${path}.scopeId repeats another scope`);
 		const generationKey = `${scopeId}\u0000${compiled.record.generation}`;
@@ -306,6 +367,6 @@ export function compileRegistry(value: unknown, history: RegistryHistory): Regis
 		if (grantRecords.has(key)) fail(`${path} repeats another grant's credential, actor and scope`);
 		grantRecords.set(key, grant);
 	}
-	history.commit(generations, policies);
+	history.commit(generations, policies, compiledPolicies);
 	return Object.freeze({ grants: grantRecords, deployments });
 }

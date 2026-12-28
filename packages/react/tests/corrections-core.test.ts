@@ -462,6 +462,35 @@ describe("U1: original A ends unknown after B's same-key retry settled ALREADY_A
 	}
 });
 
+describe("a restored key can be retried by the tab that settled it", () => {
+	test("submitting the command again after the restoration is enough for a retry", async () => {
+		const original = deferred<WireMutationResult>();
+		const { sent, a, b } = sharedTabs([original.promise, ALREADY, ALREADY]);
+		const first = a.submit(scope, grant);
+		await until(() => sent.length === 1);
+		const { intentId } = await listedIntent(b);
+		// Tab B settles the shared key, then tab A's timeout restores that same key as unknown.
+		expect(await b.retry(scope, project, intentId, { command: grant })).toMatchObject({
+			status: "applied",
+			code: "ALREADY_APPLIED",
+		});
+		original.reject(httpError(0, "TIMEOUT"));
+		expect(await first).toMatchObject({ status: "unknown", concurrentAttempt: true });
+		expect(await b.submit(scope, grant)).toMatchObject({
+			status: "blocked",
+			reason: "UNRESOLVED_INTENT",
+		});
+		// No command is supplied: tab B must hold the one it just submitted.
+		expect(await b.retry(scope, project, intentId)).toMatchObject({
+			status: "applied",
+			code: "ALREADY_APPLIED",
+		});
+		expect(await b.unresolved(scope, project)).toEqual([]);
+		expect(sent).toHaveLength(3);
+		expect(new Set(sent.map(keyOf)).size).toBe(1);
+	});
+});
+
 describe("U2: B's same-key retry ends unknown after original A applied and settled", () => {
 	for (const [name, ending] of [
 		["a timeout", httpError(0, "TIMEOUT")],

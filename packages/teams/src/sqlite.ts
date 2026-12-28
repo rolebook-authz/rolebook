@@ -2,6 +2,7 @@ import type { ResourceRef } from "@rolebook/core";
 import { HierarchyUnavailableError, validOpaqueId } from "@rolebook/sharing";
 import type { ParameterizedSqliteExecutor, QualifiedIdentifier } from "@rolebook/sharing-sqlite";
 import { quoteIdentifier } from "@rolebook/sharing-sqlite";
+import { foundExactly } from "./exact-row.js";
 import {
 	MAX_TEAMS_PER_SUBJECT,
 	TEAM_SUBJECT_TYPE,
@@ -241,12 +242,15 @@ export function createSqliteTeamDirectory(
 		readonly tenantId: string;
 		readonly team: { readonly type: string; readonly id: string };
 	}): Promise<boolean> {
-		if (input.team.type !== teamType) return false;
+		// Read once, before the await: the caller may change its input while the query runs.
+		const { tenantId, team } = input;
+		const { type, id: teamId } = team;
+		if (type !== teamType) return false;
 		const result = await executor.query<{ readonly team_id?: unknown }>(existsQuery, [
-			input.tenantId,
-			input.team.id,
+			tenantId,
+			teamId,
 		]);
-		return result.rows.some((row) => row.team_id === input.team.id);
+		return foundExactly(result.rows, teamId);
 	}
 
 	async function membersOf(input: {

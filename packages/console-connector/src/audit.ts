@@ -243,6 +243,11 @@ export class AuditStream {
 		settled?.();
 	}
 
+	/** Release the batch in flight only if it is still `batchId`: a sender may have replaced it. */
+	private releaseBatch(batchId: string, decision: OutboxDeliveryDecision) {
+		if (this.inFlight?.batchId === batchId) this.release(decision);
+	}
+
 	private tick() {
 		if (this.running || !this.sender) return;
 		// The poll never cuts a backoff short.
@@ -426,13 +431,17 @@ export class AuditStream {
 				this.settled = resolve;
 			});
 			this.inFlight = { batchId, waiters };
-			if (
-				!send(
+			try {
+				const sent = send(
 					batchId,
 					waiters.map((waiter) => waiter.event),
-				)
-			)
-				this.release({ status: "unresolved" });
+				);
+				if (!sent) this.releaseBatch(batchId, { status: "unresolved" });
+			} catch (error) {
+				// Whether it went out is unknown: the lease replays it, and a late ack is ignored.
+				this.releaseBatch(batchId, { status: "unresolved" });
+				throw error;
+			}
 			await settled;
 		}
 	}

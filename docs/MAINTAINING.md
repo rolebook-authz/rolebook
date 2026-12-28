@@ -14,30 +14,75 @@ Development entry point for the repository. Public product docs stay on
 | `@rolebook/sharing-better-auth` | Identity adapter | sharing and core, plus `better-auth` | the provider's server SDK |
 | `@rolebook/sharing-clerk`, `@rolebook/sharing-workos` | Identity adapters (`.`) and local identity projection kits (`./postgres`, `./sqlite`) | sharing and core, plus that provider's SDK. `@rolebook/sharing-postgres` and `@rolebook/sharing-sqlite` are optional peers, each for its kit | the provider's server SDK |
 | `@rolebook/http` | Wire types, the tenant-admin operation table, `./webhooks` signing and verification, and `./openapi.json` | sharing types | browser or server |
-| `@rolebook/server` | Request enforcement, the tenant-admin handler, `./webhooks` delivery, and `./hono` and `./next` adapters. `./core` is the handler's response core for hosts that own admission (session, routing, CORS, CSRF) themselves | http, sharing, and optional `hono` for `./hono` | server |
+| `@rolebook/server` | Request enforcement, the tenant-admin handler, `./webhooks` delivery, and `./hono`, `./next`, and `./tanstack-start` adapters. `./core` is the handler's response core for hosts that own admission (session, routing, CORS, CSRF) themselves | http, sharing, and optional `hono` for `./hono` | server |
 | `@rolebook/client` | Typed fetch client | http. `@rolebook/sharing` is a required peer because the declarations import it | browser |
-| `@rolebook/cli` | The `rolebook` bin: setup, checks (`doctor`, with `--db` storage inspection), access reads and previewed changes over the Sharing HTTP API, `test` and `test matrix`, `what-if`, `schema`, `migrate plan`, `sharing add`, and a stdio MCP server. `.` exports `runCli`, `EXIT` and `VERSION` | `@rolebook/client`, `@rolebook/http` and `pg`. `@rolebook/core` and `@rolebook/sharing` are peers; `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite`, `@rolebook/guardrails` and `@rolebook/migrate` are optional peers, each for the commands that use it | Node 24 or later, or Bun. Contacts only the configured server, and the database only for `doctor --db` |
+| `@rolebook/cli` | The `rolebook` bin: setup, checks (`doctor`, with `--db` storage inspection), access reads and previewed changes over the Sharing HTTP API, `test` and `test matrix`, `what-if`, `schema`, `migrate plan`, `migrate casbin`, `sharing add`, and a stdio MCP server. `.` exports `runCli`, `EXIT` and `VERSION` | `@rolebook/client`, `@rolebook/http` and `pg`. `@rolebook/core` and `@rolebook/sharing` are peers; `@rolebook/sharing-postgres`, `@rolebook/sharing-sqlite`, `@rolebook/guardrails` and `@rolebook/migrate` are optional peers, each for the commands that use it | Node 24 or later, or Bun. Contacts only the configured server, and the database only for `doctor --db` |
 | `@rolebook/react` | Headless sharing state (`./core`), React components over `@rolebook/client` (`.`), and administration components over injected transports (`./admin`) | nothing at runtime. `react`, `@rolebook/client` and `@rolebook/sharing` are peers; the declarations import the last two | browser; `./core` also server and worker |
 | `@rolebook/better-auth` | Better Auth plugin: session-bound Sharing operations and scope endpoint (`.`), a Sharing-free Core binding (`./core`), dialect-bound kit factories with each backend's adapter type (`./postgres`, `./sqlite`), client plugin and scope controller (`./client`), React bindings (`./react`) | `@rolebook/server` (`./core`), `@rolebook/http` and `@rolebook/sharing-better-auth`. `better-auth` and `@rolebook/core` are peers; `@rolebook/sharing`, the SQL adapters, teams, `@rolebook/client`, `@rolebook/react`, `nanostores` and `react` are optional peers. `./core` loads no `@rolebook/*` module at runtime | `.`, `./core`, `./postgres` and `./sqlite` server; `./client` and `./react` browser |
 | `@rolebook/sharing-testkit` | Contract fixtures | sharing and `@rolebook/core` | tests |
 | `@rolebook/query-postgres` | Checked and database-mode tenant lists and point decisions on application tables, with operation-owned authority and sealed keyset pagination | `@rolebook/core` ^1.1.0 and `pg` peers, `@types/pg` for declarations, query-testkit in tests | Node 24 or Bun, PostgreSQL 13–18 |
 | `@rolebook/query-testkit` | Differential comparison of an application's authorized list with independent point decisions (`compareAuthorizedList`), and nine broken example lists shipped as TypeScript under `fixtures/broken` (no export) | `@rolebook/core` | tests; Node or Bun |
 | `@rolebook/guardrails` | Guardrails that block, hold for approval, or notify on an allowed check, with monitor mode, simulation and the `ApprovalStore` contract | `@rolebook/core` | Node or Bun |
+| `@rolebook/ai` | Engine of the AI tool-call guards: sessions, bindings, redaction, approvals and stored edits (`.`), and the checked entry for trusted adapters (`./adapter`). It must not import a framework, also not in its declarations | `@rolebook/core`, plus types from guardrails and sharing. All three are required peers | Node or Bun |
+| `@rolebook/vercel-ai-sdk`, `@rolebook/tanstack-ai`, `@rolebook/mcp` | Tool-call guards for the Vercel AI SDK 6 and 7 and `@ai-sdk/mcp` clients, for TanStack AI, and for the handlers of your own MCP server | `@rolebook/ai` as a required peer, through `.` and `./adapter` only. `ai` and `@tanstack/ai` are the peers of their own package. None depends on another | Node or Bun |
 | `@rolebook/console-connector` | Outbound Rolebook Console connector that applies signed commands through the application's own Sharing instance, with opt-in inspection and preview commands | `@rolebook/console-protocol` and `zod`. `@rolebook/core` and `@rolebook/sharing` are peers | server |
 | `@rolebook/console-protocol` | Connector wire protocol: frames, commands, canonical signing (`.`) and a conformance suite (`./testing`) | `zod`. `@rolebook/core` and `@rolebook/http` are peers | server and tests |
 | `@rolebook/teams` | Team principals. Flat `withTeams` stays the default. `./sqlite` is the optional nested-lineage directory and does not load from the package root | sharing, `@rolebook/core`, `@rolebook/sharing-postgres` for `./sql` and `./better-auth`, and optional `@rolebook/sharing-sqlite` for `./sqlite` | server |
-| `@rolebook/migrate` | Role-table import planning, plan diffs, shadow comparison. Pure, no I/O | `@rolebook/core` | Node or Bun. The built package imports `node:crypto` |
+| `@rolebook/migrate` | Role-table import planning, plan diffs and shadow comparison (`.`), and a check and import planner for Casbin model and policy text (`./casbin`). Pure, no I/O. `verification/comparison/casbin-projection/verify.mjs` compares its plans with the pinned Casbin | `@rolebook/core` | Node or Bun. The built package imports `node:crypto` |
 | `@rolebook/scalars-p1` | `rolebook/scalars-p1/v1` byte parser and shared exact-byte fixtures (ROLEBOOK-88) | nothing | modern JavaScript with `Object.hasOwn`, `BigInt`, and 64-bit `DataView` operations; tested on the pinned Node/Bun matrix |
 | `@rolebook/decision-service` | Authenticated authority-loader single/batch checks (`.`), the HTTP/TLS sidecar and container entry point (`./server`), JWKS and mTLS credential verifiers (`./jwks`, `./mtls`), and Sharing authority providers (`./sharing-postgres`, `./sharing-sqlite`) | scalars-p1 and core | Node or Bun with Fetch; deployment adapters require qualification |
 | `@rolebook/offline` | Signed exact-check snapshot issuer/verifier | scalars-p1 and core | Node or Bun; enforcement requires a separately qualified host |
+| `packages/ai-integration` | Tests of the four AI packages together: one engine, session and invocation store behind every adapter, and a second engine copy that is refused | the four AI packages, guardrails, sharing and sharing-postgres, as devDependencies | private workspace package |
 | `skills` | Agent skills bundle | the packages above, as devDependencies | private workspace package |
-| `examples/sharing-hono-sqlite` | Runnable Hono, Better Auth and SQLite reference app, with a smoke test and a demo | core, sharing, sharing-sqlite, server and better-auth, through their built exports | private workspace package; Bun only |
+| `examples/sharing-hono-sqlite` | Runnable Hono, Better Auth and SQLite reference app with agent runs, tests and a demo | core, sharing, sharing-sqlite, server and better-auth, through their built exports | private workspace package; Bun only |
+| `examples/tanstack-start` | Runnable TanStack Start, Router and Query reference app with Better Auth and SQLite. Pins Start, Router and Query, and the guide's snippets are type-checked against them | client, core, react, server, sharing, sharing-better-auth and sharing-sqlite, through their built exports | private workspace package; Bun runs the scripts, and the app runs on the pinned Node 24 |
+| `examples/nextjs-app-router` | Runnable Next.js App Router starter with one protected route, one fixed fictional person and no storage. Pins Next.js and React | core, through its built exports | private workspace package; Bun runs the scripts, and Next.js runs on the pinned Node 24 |
+| `examples/ai-agent` | Runnable offline agent with one guarded Vercel AI SDK tool, a scripted model and an approval from a second person. Pins `ai` and `zod` | ai, core, guardrails, sharing (a peer of ai) and vercel-ai-sdk, through their built exports | private workspace package; Bun only |
+| `examples/developer-lab` | Offline developer lab: one HTML file with an AI playground, permission debugger, access review, policy graph and package picker, over fictional data | ai, core, mcp, tanstack-ai and vercel-ai-sdk, through their built exports | private workspace package; Bun builds and tests it, and Playwright opens the built file |
 | `docs/site/` | Public documentation MDX served at `rolebook.dev/docs` | checked by `scripts/docs/` against built package declarations | not an npm workspace |
 
-The `skills` workspace package and `examples/sharing-hono-sqlite` are `private: true` and are not
-npm releases; the example is not in `.github/ci/release-inventory.json`. Its `verify` script
-type-checks it, runs its smoke test and runs its demo with a one-off random secret.
+The `skills` workspace, `packages/ai-integration` and the example workspaces are private.
+They are excluded from npm releases. The examples and `packages/ai-integration` are absent from
+`.github/ci/release-inventory.json`.
+The `verify` script of `examples/sharing-hono-sqlite` type-checks it, runs its smoke test and runs its
+demo with a one-off random secret. The `verify` script of `examples/tanstack-start` type-checks it,
+builds it, fails if the build changed the committed `src/routeTree.gen.ts`, and tests the built app over
+HTTP on the pinned Node 24. A change to it also runs the docs checks, because the TanStack Start guide
+compiles against its dependencies. The `verify` script of `examples/nextjs-app-router` generates the route
+types, type-checks the app, tests its access rules, makes a production build with `next build`, and tests that
+build over HTTP, all on the pinned Node 24 with Next.js telemetry off. It has no database or secret. Next.js
+writes `.next/` and `next-env.d.ts`; git, oxlint and oxfmt ignore both. The `verify` script of `examples/ai-agent`
+type-checks it, runs its tests and runs its demo. It uses no LLM, key, database or network. A change to
+`@rolebook/ai`, `@rolebook/vercel-ai-sdk` or `@rolebook/guardrails` also runs it.
 `skills/scripts/publish.ts` copies the built bundle into a clone of `rolebook-authz/rolebook-skills`.
+
+[Starter apps](./site/starter-apps.mdx) lists the runnable starters. The README of each web starter and of the
+AI agent has a "Make your first change" section, and a test in the starter checks the allowed and refused
+requests it promises: `tests/documents.test.ts` for Next.js, `tests/first-change.test.ts` for Better Auth and
+Hono and for the AI agent, and `tests/server/first-change.test.ts` for TanStack Start. When you change one of
+them, update the README, the test and the page together. To run one starter's checks and the builds they need, use the workspace runner:
+
+```bash
+bun run workspaces -- verify --package @rolebook/example-nextjs-app-router
+bun run workspaces -- verify --package @rolebook/example-ai-agent
+```
+
+[Developer lab](./site/developer-lab.mdx) describes `examples/developer-lab` for its users. Its `verify` script
+type-checks it, writes `dist/rolebook-developer-lab.html` and runs the unit tests. The browser tests open that
+file from disk with the network off, on a desktop and a phone screen, and check that it requests nothing else:
+
+```bash
+bun run workspaces -- verify --package @rolebook/example-developer-lab
+cd examples/developer-lab
+bunx --no-install playwright install chromium
+bun run test:e2e
+```
+
+The build reads the package picker's versions, entry points and peers from `.github/ci/release-inventory.json`
+and the table in `docs/site/installation.mdx`, and fails when they disagree. The choices, starting code and
+third-party version lines are in `src/packages.ts`. Its tests check them against the package sources and the
+documented peer ranges. `bun run check:docs` also checks that every guide
+the picker links to exists, because a change to those guides does not select the lab. Do not commit `dist/`.
 
 The application supplies the subject, the assignments, and the resource. Rolebook does not
 check that those facts are true. A membership or role fact used inside a write has to be read
@@ -121,6 +166,17 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   `bunfig.toml` keeps `hono-v4` out of Bun's fallback directory, `node_modules/.bun/node_modules`.
   Without it Bun links either major there as `hono`, the installed copy of Core can pick up Hono 4's
   types, and the `packages/better-auth` type check fails intermittently.
+- `packages/better-auth` develops and tests against `drizzle-orm` 0.45. Its `test:drizzle1`, which its
+  `verify` runs, repeats the Drizzle PostgreSQL suite and the Core adapter suite on Drizzle 1.0,
+  installed under the alias `drizzle-orm-v1`, and adds the refusals only 1.0 needs. The preload,
+  `packages/better-auth/drizzle1-cell/preload.ts`, works like the Hono one, and `hoistPattern` keeps
+  this alias out of Bun's fallback directory too. `tests/orm/drizzle-release.ts` holds what the two
+  releases spell differently. `verify:packages` checks that npm installs both releases and refuses `1.0.0-rc.5`.
+- `packages/vercel-ai-sdk` develops against AI SDK 7 and `@ai-sdk/mcp` 2. Its tests also run on AI SDK 6 and
+  `@ai-sdk/mcp` 1, installed under the aliases `ai-v6` and `@ai-sdk/mcp-v1`, which `hoistPattern` keeps out of
+  the fallback directory too. Tests that need two adapters belong in `packages/ai-integration`, so that no
+  adapter depends on another. `verify:packages` installs each AI package alone and all of them together with
+  npm's normal peer resolution, and checks that `ai` 6.0.201 and `@tanstack/ai` 1.15.0 are refused.
 - `bun run test:coverage` refuses any Bun other than 1.4.3, because another Bun counts lines
   differently.
 - PostgreSQL contract tests skip unless `ROLEBOOK_POSTGRES_TEST_URL` is set. CI sets it, and sets
@@ -167,6 +223,7 @@ they name have to exist, and the README must not pin a package version that the 
 ```bash
 bun test tests/v4-http-recipe.test.ts
 bun test tests/v4-release-plan.test.ts -t "repository README"
+bun test tests/v4-sdk-packaging.test.ts
 ```
 
 Pull requests and merge groups run a subset that `.github/ci/affected.mjs` selects from the changed
@@ -177,17 +234,20 @@ paths with `.github/ci/affected.json`:
 | Anything under `.github/` not listed below, known or not | everything |
 | `src/**`, root manifests, lockfiles, `tsconfig.json`, `tsconfig.build.json`, lint and format configuration, and any path no rule names | the root core checks, every JavaScript workspace, docs and the native SDKs |
 | A workspace, such as `packages/offline/**` | that workspace, its dependents, packed exports and installed runtimes. `@rolebook/sharing-postgres` also runs the root core checks and the sharded workspace jobs |
-| `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside `examples/sharing-hono-sqlite`, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
+| `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, `.changeset/changelog.ts`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside the example workspaces, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
 | `governance` in `affected.json`: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/secret_scanning.yml` | no code checks |
-| `docs/**` and `README.md` | the docs checks, which include the tests in `tests/` that read these pages. `docs/site/cli.mdx` also selects `packages/cli`, and `docs/site/recipes/independent-groups.mdx` also selects `packages/sharing-postgres`, because tests in those packages read them |
+| `docs/**` and `README.md` | the docs checks, which include the tests in `tests/` that read these pages. `docs/site/cli.mdx` also selects `packages/cli`, and `docs/site/recipes/independent-groups.mdx` also selects `packages/sharing-postgres`, because tests in those packages read them. `docs/site/installation.mdx` also selects `examples/developer-lab`, which builds its package picker from it |
+| `scripts/release/published/consumer/{python,go,rust}/**` | that native SDK, whose job runs the consumer program. The Python job also tests the installed contract verifier |
+| `scripts/release/published/{container/stage.py,contract.ts,sdk-checks.ts}` | the root core checks and related jobs above, plus all three SDK jobs to exercise the shared verification code and run Ruff in the Python job |
 | `.changeset/*.md` | no code checks. `Check changesets` runs on every pull request and merge group and validates planned releases against `package.json` peers, `skills/manifest.json`, `packages/cli` init recipes, and `query-postgres` Core peer requirements |
 
 The root core checks are the `core` output: in `Verify core and packages` they lint the changed
 paths, type-check and build Core, type-check the examples and tests, and run
 `bun run test:coverage` and `bun run test:hono4`. The `g6` output runs the sharded workspace jobs. A pull request that changes
-both a core-only path and a workspace gets both sets of checks. Add a path to `coreOnly` only when
-the core checks catch every break in it (no workspace, SDK or docs check may be the only one that
-reads it), and to `governance` only when no test reads it.
+both a core-only path and a workspace gets both sets of checks. Use `coreOnly` for paths covered by
+the root checks. If an individual file also needs a native check, name that exact file and its SDK
+in `coreConsumers`. An `inputs` entry instead replaces the core checks. Use `governance` only when
+no test reads a path.
 
 `tests/rolebook-baseline/` is core-only too. Pull requests lint it and type-check its TypeScript,
 but `test:coverage` runs only `tests/v4-*.test.ts`; the baseline suites and `matrix.test.ts` run in
@@ -204,12 +264,12 @@ building, the Rust job cleans cached first-party crate artifacts with `cargo cle
 source and fixture edits always recompile without relying on timestamps, and trims
 `$CARGO_TARGET_DIR/{doc,package}` before saving the cache.
 
-The selection, the task graph, the CI Gate and the [release hold](#release-hold) have their own
-tests, which CI runs before it selects anything:
+The selection, the task graph, the CI Gate, the [release hold](#release-hold) and the Cedar evidence
+check have their own tests, which CI runs before it selects anything:
 
 ```bash
 node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs \
-  .github/ci/queue-hold.test.mjs
+  .github/ci/queue-hold.test.mjs .github/ci/cedar-evidence.test.mjs
 ```
 
 The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits for has exactly the result
@@ -223,7 +283,8 @@ The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits fo
 | `verify-consumers` | `g15` |
 | `verify-workspaces-postgres`, `verify-workspaces` | `g6` and `g15` |
 | `authoring-operators` | `core` |
-| `decision-service-container`, `experiment-184`, `experiment-206`, `experiment-230`, `sdk-python`, `sdk-go`, `sdk-rust` | its own flag |
+| `decision-service-container`, `experiment-184`, `experiment-206`, `experiment-230`, `experiment-workflow`, `sdk-python`, `sdk-go`, `sdk-rust` | its own flag |
+| `cedar-evidence` | `cedar_evidence`, on a pull request or a merge group |
 | `runtimes` | `g15`, unless `experiments` is the only selected component |
 
 Otherwise the job must be skipped, so a selected job that did not run fails the gate, and so does an
@@ -261,15 +322,41 @@ and include the first failed task. Root verification delegated to another step i
 - `bun run verify:workspaces` is `workspaces verify --preset workspaces`: every workspace except
   the root.
 - `bun run build:packages` is `workspaces build --preset publishable`.
+- `workspaces build` starts a package as soon as the packages it depends on are built, up to four at a
+  time. Each package's output is printed in one piece when its build ends. After a failure no further
+  build starts, and the failed build's output is printed last. A package that needs another one at
+  build time must therefore declare it. `devBuild` in `.github/ci/workspace-tasks.json` lists the
+  packages whose development dependencies count too.
 - `bun run verify:skills` is `workspaces verify --package @rolebook/skills-bundle`.
 
 The root task inside the runner is `verify:core`, never `verify`, so the runner cannot call itself.
+
+With `--shard <index>/<total>` the runner takes one share of the selection, as the
+`verify-workspaces-postgres` and `verify-workspaces` jobs do. `.github/ci/test-parts.json` balances
+the shards: `seconds` is the measured CI time of a package's verify task. A package that is not listed
+counts one second for each test file. Each `apart` entry groups test files into one shard item
+with its own measured time. With `--build-only`, the runner balances only the selected packages
+and skips all tests.
+
+A package's coverage run leaves its `apart` files out. Every source file still has to meet the
+package's threshold in one run by itself: in the test part that lists it in `owns`, or else in the
+coverage run. When a part needs tests from the package coverage run to cover its sources, list
+them in `coverageTests`. Those files still run in the package coverage run, so they cannot appear in
+any part's `files`, and the part must own at least one source file. If a sharded run reports a line or
+function that a full `bun run verify` covers, move the test file that covers it into the run that owns
+the source file, or change the owner. Bun reports only the source
+files a run loads, so each package with an `apart` list has a `tests/sources-loaded.test.ts` that loads
+all of them. Without `--shard`, every file runs in one coverage run, as in `bun run verify`.
+`workspace-graph.test.mjs` fails when a listed file is missing or when a workspace or test part is in
+no shard or in two. Correct the seconds when one shard becomes much slower than the others:
+**Workspace timings** shows the current ones.
 
 ### Package and runtime checks
 
 - `bun run verify:packages -- --all`, `--package <name>`, or `--selection-file <path>`, with
   optional `--keep` and `--result <file>`, packs the packages and type-checks consumers of every
-  export in `.github/ci/package-consumers.json`.
+  export in `.github/ci/package-consumers.json`. It builds and packs one package at a time,
+  then checks the tarballs and up to four consumers at once, each in its own temporary directory.
 - `bun run verify:runtimes -- --node-bin <absolute-node> --channel floor|current`, optionally with
   `--selection-file`, installs the packed tarballs and runs the runtime fixtures. See
   [RUNTIME_SUPPORT.md](./RUNTIME_SUPPORT.md).
@@ -303,6 +390,222 @@ The root task inside the runner is `verify:core`, never `verify`, so the runner 
   `ValueOperator`, update the handwritten lists in the script and in
   `tests/v4-authoring-introspector.test.ts`.
 
+### Published package check
+
+`bun run verify:published -- --only npm` installs the npm releases recorded in
+`.github/ci/release-inventory.json` into clean consumers and runs their first decision. Run it from
+an unmodified checkout after the pull request that records a release merges.
+
+Use a disposable Linux machine with Docker, at least 3 GB of free disk space and no other work on
+it. Install Bun 1.4.3, the version in `packageManager`, and run `bun ci` in the checkout first; the
+command stops with `TOOL_VERSION_MISMATCH` on another Bun version. The command runs published code,
+so do not use a personal computer. It stops on any system other than Linux. It needs no npm or
+GitHub credentials and publishes nothing. Remove the machine afterwards. The command removes its own
+containers and files but keeps the Node image. You can also
+[run it on a GitHub-hosted machine](#run-a-docker-check-on-github).
+
+Each consumer goes through separate containers. All of them run without root, capabilities, the
+Docker socket or the checkout:
+
+1. **Acquire, with a network.** A pinned npm installs exact versions with strict peers and no
+   lifecycle scripts. `npm audit signatures` must then pass for the installed packages. Because it
+   checks what the registry serves now and never reads the lock, npm's own `pacote` library also
+   verifies the registry signature of every locked name and version, and the signed SHA-512 must
+   equal the one in the lock. This covers third-party, nested and optional packages, including those
+   for other platforms. `pacote` also returns records that it did not verify, so each record must
+   have its own SHA-512 and signatures, and the result must match them. For every Rolebook package,
+   Sigstore's library must also verify a SLSA provenance statement that this repository's
+   `npm-publish.yml` signed on `main`, for the exact package, version and bytes. Releases can come
+   from different commits, so the report lists the source commit of each package. npm hides a
+   failure to read or unpack an optional package, so the installed locations must equal npm's own
+   plan for the lock. That plan leaves out only optional packages for another platform or runtime,
+   and what only those need. No package code runs.
+2. **Install, without a network.** The driver compares the lock with the signed digests outside the
+   container and hands on that same text, read-only. npm installs it again from the downloaded cache
+   and checks every tarball against its locked SHA-512. The result must have exactly the locations
+   from the first install, optional packages included, with the locked names and versions and no
+   links. The driver checks the locations of both installs against the lock before anything runs.
+3. **Execute, without a network.** The container first proves its own isolation. The Core-only
+   consumer runs the README quick start unchanged and a separate program that checks both decisions
+   as values. The other consumer imports the root of every published package with the peers pinned
+   in `.github/ci/package-consumers.json` and `.github/ci/runtimes.json`.
+
+The command prints a JSON report with the tested commit, package versions, phase durations and a
+reason code for each failure. It contains no package output or local paths.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Every recorded release passed. |
+| 1 | A check failed, or the command or checkout is invalid. Repeating the run gives the same result. |
+| 2 | The run proved nothing. Docker, the registry, the trust data or the isolation was unavailable, or the run was interrupted. Correct that and run it again. |
+
+A registry signature proves that npm published those bytes under that name and version. It does not
+prove who built them. Only the Rolebook packages need provenance, so the check says nothing about
+the source of a third-party package.
+
+A locked digest that differs from the signed one fails with `INTEGRITY_MISMATCH`, an absent
+signature with `SIGNATURE_MISSING` and a wrong one with `SIGNATURE_INVALID`. An unknown or expired
+key, a record for another package, or a record that is incomplete or contradicts itself fails with
+`SIGNATURE_CHECK_FAILED`.
+
+`INSTALL_INCOMPLETE` means that the first install lacks a package that belongs on this platform. npm
+does not say why, so the run is inconclusive; run it again. A missing, extra or repeated location
+after that fails with `INSTALL_TREE_INVALID`.
+
+A package without a recorded release is listed under `excluded`. The check covers package roots, not
+subpaths, the CLI or other package managers. Pull requests run only its offline tests,
+`tests/v4-published-consumers*.test.ts`, which never contact a registry or Docker.
+
+The npm version, its integrity and the Node image digest are pinned in `scripts/release/published/`.
+The `@sigstore/*` development dependencies match the versions inside that npm release, so the tests
+use the same verifier. Update them together. The tests that run npm's own `pacote` against a local
+server and its Arborist on a sample lock need that exact npm on `PATH` and are skipped otherwise.
+A container gets only the scripts named in `CONTAINER_SCRIPTS`; add a new one there.
+
+#### Check an SDK release
+
+```bash
+bun run verify:published -- --only sdks --sdk-version 0.1.0
+bun run verify:published -- --only all --sdk-version 0.1.0
+```
+
+`--only sdks` installs one SDK release from GitHub into a clean Python, Go and Rust consumer. `--only
+all` also runs the npm check. Replace `0.1.0` with the released version: there is no default, and
+the command never looks up the newest one. It uses the same kind of disposable Linux machine and
+needs no credentials. It stops with `DISK_LOW` below 6 GB of free space for `sdks` and 9 GB for
+`all`. Those limits, and the overall limit of 20 minutes, are estimates. Nobody has measured a first
+run on a new machine yet, so record `diskUsedBytes` and the phase durations from the first report.
+
+1. **Read the release.** The driver reads GitHub's public API without credentials and refuses
+   redirects. `sdk/v<version>` must be a published, stable release with exactly its five assets, and
+   it and the three `sdks/<language>/v<version>` tags must point at one commit. It downloads each
+   asset by ID, only from GitHub's two storage hosts, and checks its size and digest.
+2. **Verify the assets, without a network.** `sdks/release/release.py verify` from the checkout runs
+   on a directory with only the five assets.
+3. **Acquire, with a network.** Go reads the module directly from the repository (`GOPROXY=direct`)
+   and checks it with `sum.golang.org`. No exception to either is possible. Go's own record must
+   name the repository, the `sdks/go` directory, the tag and the release commit. Cargo reads the
+   crate from its Git tag and the other crates from crates.io, and the lock must have the release
+   commit and a checksum for each of the others. No client code runs. Python has nothing to acquire.
+4. **Install, without a network.** pip installs the verified wheel into a new environment. Go and
+   Cargo build a small program from the downloads, with the checked sums and lock.
+5. **Execute, without a network.** The contract bundled in the installed wheel must accept a right
+   answer and refuse a contradictory one. Then each program sends three checks from
+   `sdks/conformance/decision-service-v1.json` to a stub in its own container: an allow, a denial and
+   an answer that contradicts itself. The stub preserves the raw request target and rejects duplicate
+   JSON member names after decoding escapes. Requests rejected by the HTTP server still count.
+   After the client exits, the stub drains queued connections and waits for active handlers.
+   A handler error, including a socket timeout, or a drain longer than three seconds makes the
+   result inconclusive unless a recorded request violates the contract, the client exits with a
+   nonzero status or its output exceeds the limit. A missing reply can change what a healthy
+   client prints, so the verifier checks the output only when the stub finishes cleanly. The client
+   must send exactly those requests, return the right typed result, let only the allow through its
+   enforcement call and report the last one as a protocol error.
+
+The report adds the release commit, the asset digests, the Go sums, the Rust dependencies and
+`results`, with the exit code of each part that ran. One client's failure does not stop the others.
+If an interrupt or the overall deadline stops `--only all` during npm verification, the SDK check
+never starts and `results.sdks` is absent.
+
+The exit codes above apply, with one more:
+
+| Exit code | Meaning |
+| --- | --- |
+| 3 | GitHub has no release and none of the four tags for this version (`SDK_UNPUBLISHED`). This is not a pass. |
+
+The most serious code wins, in the order 1, 2, 3, 0. A tag without a visible release, which a failed
+publish can leave behind, is `SDK_RELEASE_INCOMPLETE` with exit code 1. An answer that GitHub limits
+or refuses is `GITHUB_UNAVAILABLE` with exit code 2, never proof that a release is absent. The driver
+waits for all four tags and all five downloads, so such an answer never hides a definite failure.
+`GO_ORIGIN_MISSING` and `GO_CHECKSUM_UNPROVEN` mean that Go did not record where the module came from
+or what the checksum database said. Those runs are inconclusive, and the command has no fallback.
+
+The check shows that the three clients of a release install and honor these three answers. It does
+not cover the Sharing clients, other runtimes or platforms, the source distribution, or the archived
+`.crate`, beyond their digests. SDK releases have no signed provenance, so the digests prove only
+that the files are the ones that GitHub serves for the release.
+
+The images in `scripts/release/published/sdks.ts` are pinned by digest and match the versions in
+`sdk-release.yml`. Tokio matches `sdks/rust/Cargo.lock`. Tests compare both, so update them together.
+Pull requests that change an SDK also run its consumer program against the checkout with
+`bun sdks/tests/published-consumer.ts <python|go|rust>`.
+
+#### Rehearse the SDK check
+
+Before a release exists, you can run the same containers on artifacts from your checkout. This is
+**not** a check of a published release. The report says `"kind": "local-rehearsal"` and
+`"publishedRelease": false`, and `verify:published` has no option that uses local files.
+
+Use the same kind of disposable Linux machine, with Python 3.13, Rust 1.96 and an unmodified
+checkout. Build the assets the way `sdk-release.yml` does:
+
+```bash
+version=0.1.0
+python3 -m venv /tmp/sdk-build
+/tmp/sdk-build/bin/pip install -r sdks/python/requirements-dev.txt
+/tmp/sdk-build/bin/python -m build --no-isolation sdks/python
+cargo package --locked --manifest-path sdks/rust/Cargo.toml
+/tmp/sdk-build/bin/python sdks/release/release.py prepare \
+  --version "$version" --commit "$(git rev-parse HEAD)" --output /tmp/sdk-assets
+bun tests/published-consumers/rehearse-sdks.ts /tmp/sdk-assets
+```
+
+`version` must equal the one in `pyproject.toml` and `Cargo.toml`. The rehearsal commits the
+checkout's Go module and the packaged crate to a temporary Git repository with the release tags, and
+sends Go and Cargo there instead of GitHub. The public checksum database cannot know that module, so
+the rehearsal turns it off. It therefore tests neither GitHub, the release record, the downloads nor
+the checksum database.
+
+#### Run a Docker check on GitHub
+
+The **Docker verification** workflow (`.github/workflows/docker-verification.yml`) runs the npm check
+or the SDK rehearsal on a new GitHub-hosted machine. It starts only by hand, never as part of a pull
+request, a release or a schedule. It has a read-only token, uses no secret, shared cache or artifact,
+and publishes nothing.
+
+1. Choose **Actions → Docker verification → Run workflow** on `main`.
+2. Choose a mode. One run does one mode.
+
+| Mode | What it runs |
+| --- | --- |
+| `npm` | `bun run verify:published -- --only npm` on the inventory in `main`. Start it after the pull request that records a release merges. |
+| `sdk-rehearsal` | The [SDK rehearsal](#rehearse-the-sdk-check) on assets that it builds from the same commit as `sdk-release.yml` does. It is not a check of a published release, and its summary says `publishedRelease` `false`. |
+
+There is no mode for a published SDK release. Use the command in
+[Check an SDK release](#check-an-sdk-release).
+
+The first step refuses every repository, ref, event, runner and mode except these. That prevents
+mistakes, but another branch could change its own copy of the workflow, so accept only a run of `main`
+as evidence. The dispatched commit, the workflow's commit, the checkout and the report must agree.
+**Re-run jobs** uses the commit of the first run. After `main` changes, start a new run instead. A
+second run of a mode waits for the first, and GitHub keeps only the newest waiting run.
+
+The job preserves a nonzero exit code from the check. With a valid report, the summary names the
+outcome as `failed`, `inconclusive` or `unpublished`. If the report is missing, cut off, incomplete or
+contradictory, the summary says `inconclusive` even when the check failed. A zero exit with invalid
+evidence or a cleanup failure becomes exit 2. A stop before the check, such as a failed package
+build, names its reason and step. Only a green run is a pass.
+
+The summary has only fields that `.github/scripts/docker-verification.ts` validated: the versions and
+source commits or asset digests, the reason codes, the duration of each phase, the runner image, the
+Docker version and free disk space. It leaves out the `subject` of a failure, and the raw report is not
+in the log. For the subject, run the same command on a disposable Linux machine as described above.
+That also works when GitHub Actions is unavailable.
+
+Know the limits of this evidence:
+
+- Each filesystem used by the checkout, temporary files or Docker's data directory needs at least
+  3 GiB free for npm or 8 GiB for the SDK rehearsal at startup. The job samples free space once per
+  second. The lowest sample can miss a shorter dip.
+- The disk and time limits are estimates until the first runs. Whether the read-only npm cache and the
+  2 GB container limit hold on this machine is also open. Do not weaken the isolation to make a run pass.
+- A timeout or a cancelled run first asks the check to remove its containers. GitHub kills the step
+  after ten seconds, so a cancelled run can leave containers behind until GitHub discards the machine.
+  A cancelled run proves nothing.
+
+When the phases or the fields of a report change, update that script. The driver's own tests fail until
+it accepts a complete report again.
+
 ### Decision algebra proof
 
 [`verification/decision`](../verification/decision/README.md) proves the logic Core uses to combine
@@ -324,7 +627,9 @@ proof needs a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails u
 ### Unpublished experiments
 
 Experimental code without a production caller does not ship in a package. It lives under
-`experiments/` as a patch with a reproducer that applies it to a temporary copy of the checkout.
+`experiments/`. One that changes a package is a patch with a reproducer that applies it to a temporary
+copy of the checkout. One that only uses packages is ordinary code with its own lockfile, outside the
+workspaces.
 
 - `bun experiments/rolebook-184/reproduce.ts` checks the ROLEBOOK-184 derived fact experiment, and that
   no published pack contains it. CI runs it in its own job when Core, the shared testkit or the
@@ -344,6 +649,12 @@ Experimental code without a production caller does not ship in a package. It liv
   adds: `catalog-prepared-checkpoint.ts` and `catalog-prepared-harness.ts`. It first checks the committed profile and
   comparison against their fixed rules and digests. `bun experiments/rolebook-230/evidence.ts` runs only
   that check, without a database.
+- [`experiments/workflow-authorization`](../experiments/workflow-authorization/README.md) runs the agent
+  runs of `examples/sharing-hono-sqlite` inside Vercel's Workflow SDK, on local storage and without an
+  account, and changes access while a workflow is paused or retried. Its README has the commands. CI runs
+  it in its own job when that example, a package it builds on, or `experiments/` changes.
+  The root `bunfig.toml` excludes it from test discovery and `tsconfig.tests.json` excludes it from
+  root type checks. Run both checks inside the experiment with its own dependencies.
 
 ### Better Auth compatibility matrix
 
@@ -486,6 +797,85 @@ points below the floor its label says "below floor …, expected incompatible"; 
 `continue-on-error`, so it reports its result without failing the run, and a red `canary` job with a
 green run is that advisory result. A passing lane does not change the peer range; widening it is a
 separate, reviewed change.
+
+To check one prerelease, name it exactly. `beta` and the `next` lane test whatever the tag names at that
+moment, so neither is evidence for a particular candidate:
+
+```bash
+npm view better-auth dist-tags
+bun run compat:better-auth -- run 1.8.0-beta.13
+```
+
+Also run the newest stable 1.7 release by its exact version, `run 1.7.32` for example. While `latest`
+is a 1.7 release, that lane covers it. Once `latest` moves to 1.8, no lane does: `floor` and `pinned`
+stay on the lower bound of the peer range and the `bun.lock` version.
+
+#### Better Auth 1.8 status
+
+Checked on 2026-12-28. npm's `latest` was 1.7.32 and `beta` was 1.8.0-beta.13. No 1.8 release
+candidate or stable release existed. These runs used Bun 1.4.3 and PostgreSQL 18.7 on macOS arm64.
+The plugin totals count passes across four test scripts. Some tests run in more than one script.
+
+| Better Auth | Lane | Result | `packages/better-auth` tests | `packages/sharing-better-auth` tests |
+| --- | --- | --- | --- | --- |
+| 1.7.14 | `floor` | pass | 4201 passed, 23 skipped | 24 passed |
+| 1.7.29 | `pinned` | pass | 4201 passed, 23 skipped | 24 passed |
+| 1.7.32 | exact, npm `latest` | pass | 4201 passed, 23 skipped | 24 passed |
+| 1.8.0-beta.13 | exact, npm `beta` | pass, outside the peer range | 4201 passed, 23 skipped | 24 passed |
+
+Both packages also type-check, sources and tests, on each version. The same number of tests is skipped
+on every version, and no skip condition in the suites reads the Better Auth version.
+
+The runs cover the Core binding and its request-hook guard, the organization plugin, the member and
+user readers on Kysely, Drizzle 0.45 and 1.0, and Prisma, the Sharing plugin, and the standalone
+`@rolebook/sharing-better-auth` bridge (`packages/better-auth/tests/sharing-bridge.test.ts`).
+After the matrix run, the bridge tests gained assertions for the same user in two organizations
+and the exact membership fact. Both tests passed on all four versions with the published
+`@rolebook/better-auth` 1.6.0 and `@rolebook/sharing-better-auth` 1.1.0.
+
+The following cases remain unverified.
+
+- Other 1.8 versions, including the unpublished `next` branch
+- Node.js and the example apps on 1.8. The runtime and example checks use the `bun.lock` version.
+- Better Auth packages the suites do not install, such as `@better-auth/api-key`
+- Upgrading a database that already holds 1.7 data
+
+Keep `@rolebook/better-auth` on `>=1.7.14 <1.8` until a stable 1.8 release has been verified.
+
+- Raising the upper bound to `<1.9` would admit an untested stable 1.8.0. Under
+  [npm's prerelease rules](https://github.com/npm/node-semver#prerelease-tags), it would still
+  exclude the beta. With npm 10.9.9, installing the beta alongside either Rolebook package
+  without overrides failed with `ERESOLVE`.
+- The beta and 1.7 releases before 1.7.31 lack the
+  [session cookie fixes](https://github.com/better-auth/better-auth/releases/tag/v1.7.31).
+  The published `dist/cookies/index.mjs` contains `isSessionOutsideStore` and
+  `verifyCompactCookieCache` in 1.7.31 and 1.7.32. Both are absent from 1.7.14, 1.7.29, 1.7.30
+  and 1.8.0-beta.13. The range minimum and lockfile pin are compatibility controls. Applications
+  using `enableSessionForAPIKeys` need at least 1.7.31 on the 1.7 line.
+
+Before widening the range for a stable 1.8.0, complete these checks.
+
+1. Read the release notes since 1.8.0-beta.13, and compare `dist/api/dispatch.mjs`,
+   `dist/api/routes/session.mjs` and `dist/plugins/organization` with that version. A new way for a
+   plugin to answer `getSession` or `getActiveMember` needs a check in `packages/better-auth/src/core.ts`.
+2. Check the security fixes through the newest stable 1.7 release, including the cookie fixes above,
+   against the published 1.8 package.
+3. Run `floor`, the newest 1.7 release and `1.8.0`, each by exact version. All must pass.
+4. Change the peer range to `>=1.7.14 <1.9` in `packages/better-auth/package.json`, with a minor
+   changeset, and refresh `bun.lock`, which records it. Update the range in
+   this matrix, `packages/better-auth/README.md`, `docs/site/better-auth.mdx`, `docs/site/installation.mdx`, the
+   two skills that name it, `tests/v4-better-auth-compat.test.ts`, and `packages/cli/src/recipes.ts`
+   if new projects should start on 1.8.
+
+The standalone bridge's existing `>=1.7.7 <2` range will admit stable 1.8.0 automatically.
+Verify the bridge on that release too. This matrix does not test its separate 1.7.7 minimum.
+
+Some tests expect different behavior from Better Auth 1.7 and 1.8. `dispatchesCompletion` in
+`packages/better-auth/tests/auth-completion.ts` says whether a release runs the auth-completion hook a
+plugin registers outside `hooks`. It decides from the installed version, never from whether the hook ran,
+and throws for a version nobody has checked. When it throws, or when a test that uses it fails, read
+`dist/api/dispatch.mjs` in that `better-auth` release before you change it. The Core binding's guard in
+`packages/better-auth/src/core.ts` has no version check: it refuses the registration on every release.
 
 ### Releases
 

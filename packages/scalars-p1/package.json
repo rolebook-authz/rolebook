@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/scalars-p1",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"description": "Parse strict UTF-8 JSON with the Rolebook P1 scalar profile. Reject duplicate keys and validate numeric values before conversion.",
 	"keywords": [
 		"rolebook",

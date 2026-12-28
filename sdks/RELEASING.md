@@ -28,6 +28,11 @@ merged before the first dispatch. The implementation and its tests live with the
    The build job has read-only repository access; the publication job alone gets `contents: write`.
    Both execute on GitHub-hosted `ubuntu-24.04` runners by default (or `vars.CI_RUNNER` if configured).
 
+If only the publish job fails, **Re-run failed jobs** publishes the assets that the package job
+already uploaded, so the artifact keeps the attempt number of the package job. If the failed publish
+left a draft release, first delete that draft as described below. **Re-run all jobs** builds and
+uploads the assets again under the new attempt number. The artifact is kept for 14 days.
+
 The release is `sdk/v0.1.0`, with additional source tags `sdks/python/v0.1.0`, `sdks/go/v0.1.0` and
 `sdks/rust/v0.1.0`, all pointing to the same commit. Substitute the chosen version throughout.
 The Go directory-prefixed tag is required for its nested module. There are no push-triggered CI
@@ -55,7 +60,32 @@ The automatic `GITHUB_TOKEN` provides publication access; no repository secrets 
 Organization rules must permit that token to create release tags and releases. No package is
 uploaded to PyPI or crates.io, and the workflow does not change repository visibility.
 
+## Rehearse the check before a release
+
+Run the **Docker verification** workflow on `main` with the mode `sdk-rehearsal`. It builds the five
+assets from that commit and runs the containers of the check below on them. It does not check a
+published release. See
+[Run a Docker check on GitHub](../docs/MAINTAINING.md#run-a-docker-check-on-github).
+
+## Check the published release
+
+After the release is visible, run this from an unmodified checkout on a disposable Linux machine with
+Docker, with the version you released:
+
+```sh
+bun run verify:published -- --only sdks --sdk-version 0.1.0
+```
+
+It downloads the five assets without credentials, runs `release.py verify` on them, installs each
+client the way the sections below describe and runs three contract checks. Exit code 1 means that a
+check failed, 2 that the run was inconclusive and 3 that the version is not published. Only 0 is a
+pass. See [Check an SDK release](../docs/MAINTAINING.md#check-an-sdk-release).
+
 ## Install Python
+
+`0.1.0` is an example in the sections below. Use a version from the
+[SDK releases](https://github.com/rolebook-authz/rolebook/releases?q=sdk%2F). If the list is empty, no
+SDK version is published yet.
 
 After a release exists, download the wheel and checksums into a new directory, verify the checksum,
 and install the wheel:

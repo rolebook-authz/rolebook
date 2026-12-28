@@ -5446,7 +5446,8 @@ describe("refreshScope", () => {
 				{ method: "POST", body: { organizationId: bobco.data.id } },
 				"ready",
 			],
-			["/sign-out/", { method: "POST" }, "signed_out"],
+			// Send JSON so the 1.7.14 handler accepts the request and we exercise the trailing slash.
+			["/sign-out/", { method: "POST", body: {} }, "signed_out"],
 		] as const;
 		for (const [path, options, settled] of steps) {
 			const reads = browser.count("/rolebook/scope");

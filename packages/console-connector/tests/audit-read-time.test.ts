@@ -3,6 +3,7 @@
  * waiting, and by elapsed time, where the tests really wait.
  */
 import { describe, expect, spyOn, test } from "bun:test";
+import { DEDUP_WINDOW_MS } from "@rolebook/console-protocol";
 import { unsupportedAuditStore } from "@rolebook/sharing/internal/transaction-runtime";
 import { CallTimedOut } from "../src/bound.js";
 import type { ConsoleConnectorEvent } from "../src/index.js";
@@ -866,6 +867,147 @@ describe("delivery", () => {
 			});
 			expect(seen).toEqual([]);
 		}),
+	);
+
+	const signedAt = (ms: number, windowMs: number) => ({
+		issuedAt: new Date(ms).toISOString(),
+		expiresAt: new Date(ms + windowMs).toISOString(),
+	});
+	const page = { tenantId: TENANT, type: "project", limit: 10 };
+	/** The next `command.ack` throws; every later frame goes out. */
+	const throwNextAck = (s: AuditScenario) => {
+		const state = { thrown: 0 };
+		s.socket.send = (frame) => {
+			if (frame.type !== "command.ack" || state.thrown > 0) return;
+			state.thrown += 1;
+			throw new Error("socket");
+		};
+		return state;
+	};
+	/** Counts the calls of an ordinary read and of an ordered change. */
+	const counting = () => {
+		const handled: string[] = [];
+		const overrides = {
+			directory: {
+				listResources: async () => {
+					handled.push("directory.listResources");
+					return { items: [], nextCursor: null };
+				},
+			},
+			sharing: {
+				forTenant: () => ({
+					execute: async () => {
+						handled.push("sharing.execute");
+						return { ok: true, code: "APPLIED", sharingRevision: "r1" };
+					},
+				}),
+			},
+		} as never;
+		return { handled, options: { auditRead: null, overrides } };
+	};
+
+	test.each(["directory.listResources", "sharing.execute"] as const)(
+		"of %s that throws runs nothing, and a redelivery runs it once",
+		(name) => {
+			const { handled, options } = counting();
+			return withAudit(options, async (s) => {
+				const seen = await unhandled(async () => {
+					const ack = throwNextAck(s);
+					const { id } =
+						name === "sharing.execute"
+							? await s.cloud.signAndSend(
+									name,
+									{
+										tenantId: TENANT,
+										change: {
+											kind: "grantRole",
+											resource: { type: "project", id: "prj_1" },
+											subject: { type: "user", id: "usr_dana" },
+											role: "viewer",
+										},
+									},
+									signedAt(T0, 60_000),
+								)
+							: await s.cloud.signAndSend(name, page, signedAt(T0, 15_000));
+					await s.until(() => (ack.thrown === 1 ? true : undefined));
+					await s.settle();
+					expect([handled, s.log]).toEqual([[], []]);
+					expect((await s.resend(id)).ok).toBe(true);
+					expect(handled).toEqual([name]);
+					expect(s.connector.maxConcurrentMutations).toBe(name === "sharing.execute" ? 1 : 0);
+				});
+				expect(seen).toEqual([]);
+			});
+		},
+	);
+
+	test("of a repeated read that throws keeps what was remembered of the first delivery", () => {
+		const { handled, options } = counting();
+		return withAudit(options, async (s) => {
+			const { id } = await s.cloud.signAndSend(
+				"directory.listResources",
+				page,
+				signedAt(T0, 15_000),
+			);
+			expect((await s.result(id)).ok).toBe(true);
+			const ack = throwNextAck(s);
+			s.cloud.resend(id);
+			await s.until(() => (ack.thrown === 1 ? true : undefined));
+			await s.settle();
+			expect(handled).toHaveLength(1);
+			// The same bytes run again; other bytes under the ID are still a mismatch.
+			expect((await s.resend(id)).ok).toBe(true);
+			expect(handled).toHaveLength(2);
+			// Signing again replaces what `resend` sends, so the first bytes are signed anew below.
+			const change = async (at: number) => {
+				const before = s.results(id).length;
+				await s.cloud.signAndSend(
+					"directory.listResources",
+					{ ...page, limit: 11 },
+					{ id, ...signedAt(at, 15_000) },
+				);
+				return s.result(id, before + 1);
+			};
+			expect(refusalOf(await change(T0))).toMatchObject({ code: "DUPLICATE_MISMATCH" });
+			// After another throw the entry still expires with its last completion.
+			const again = throwNextAck(s);
+			await s.cloud.signAndSend("directory.listResources", page, { id, ...signedAt(T0, 15_000) });
+			await s.until(() => (again.thrown === 1 ? true : undefined));
+			await s.settle();
+			expect(refusalOf(await change(T0))).toMatchObject({ code: "DUPLICATE_MISMATCH" });
+			s.clock.ms = T0 + DEDUP_WINDOW_MS + 1;
+			expect((await change(s.clock.ms)).ok).toBe(true);
+			expect(handled).toHaveLength(3);
+		});
+	});
+
+	test.each(["throw", "closing"] as const)(
+		"of a repeated audit read that fails (%s) keeps what was remembered of the first delivery",
+		(how) =>
+			withAudit({ rows: many(2) }, async (s) => {
+				const id = await s.send();
+				expect((await s.result(id)).ok).toBe(true);
+				const attempts = s.world.tap.attempts;
+				let reached = 0;
+				if (how === "throw")
+					s.socket.send = (frame) => {
+						if (frame.type !== "command.ack") return;
+						reached = 4;
+						throw new Error("socket");
+					};
+				else s.socket.readyState = (actual) => (++reached >= 4 ? WebSocket.CLOSING : actual);
+				s.cloud.resend(id);
+				await s.until(() => (reached >= 4 ? true : undefined));
+				await s.settle();
+				s.socket.send = () => undefined;
+				s.socket.readyState = undefined;
+				expect(s.world.tap.attempts).toBe(attempts);
+				expect(refusalOf(await s.list({ limit: 1 }, { id }))).toMatchObject({
+					code: "DUPLICATE_MISMATCH",
+				});
+				// The first bytes, signed again, still run.
+				expect((await s.list({}, { id })).ok).toBe(true);
+			}),
 	);
 });
 

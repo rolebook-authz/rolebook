@@ -17,11 +17,18 @@ import type { ResourceRef, RolebookPolicy } from "@rolebook/core";
 import type { ListGrantsRequest } from "@rolebook/sharing";
 import { bounded } from "./bound.js";
 import type { ResolvedOptions } from "./options.js";
+import { completeRoleSet, roleKey } from "./role-set.js";
 
 /** The refusal a read command answers with; `commands.ts` maps it to a `CommandFailure`. */
 export class ReadRefusal extends Error {
 	constructor(
-		readonly code: "NOT_FOUND" | "INVALID_PARAMS" | "UNSUPPORTED_COMMAND" | "INTERNAL",
+		readonly code:
+			| "NOT_FOUND"
+			| "INVALID_PARAMS"
+			| "POLICY_INVALID"
+			| "UNSUPPORTED_COMMAND"
+			| "BUSY"
+			| "INTERNAL",
 		readonly details?: { readonly code: string },
 	) {
 		super(code);
@@ -419,20 +426,32 @@ export async function tenantRolesPreviewCommand(
 	const customRoles = options.sharing.customRoles;
 	const previewSet = customRoles?.preview;
 	const countUsage = customRoles?.usage;
-	if (typeof previewSet !== "function" || typeof countUsage !== "function")
+	if (!customRoles || typeof previewSet !== "function" || typeof countUsage !== "function")
 		throw new ReadRefusal("UNSUPPORTED_COMMAND");
+	if (new Set(params.roles.map(roleKey)).size !== params.roles.length)
+		throw new ReadRefusal("POLICY_INVALID", { code: "DUPLICATE_ROLE" });
+	const listed = await call(options, () => customRoles.list({ tenantId: params.tenantId }));
+	if (!listed.ok) throw new ReadRefusal("NOT_FOUND");
 	const preview = await call(options, () =>
 		previewSet.call(customRoles, {
 			tenantId: params.tenantId,
-			roles: params.roles.map((role) => ({
-				resourceType: role.resourceType,
-				name: role.label as `custom:${string}`,
-				template: role.template,
-				rules: role.rules as never,
-			})),
+			roles: completeRoleSet(listed.roles, params.roles),
+			expectedRevision: listed.revision,
+			expectedGeneration: listed.generation,
 		}),
 	);
-	if (!preview.ok) throw new ReadRefusal("INVALID_PARAMS", { code: preview.code });
+	// `list` may answer from a short-lived cache while `preview` reads the store, so the set may be
+	// built from roles that have changed. The conflict drops that cache, and a retry lists the stored
+	// roles.
+	if (!preview.ok) {
+		if (preview.code === "GENERATION_CONFLICT" || preview.code === "REVISION_CONFLICT")
+			throw new ReadRefusal("BUSY");
+		throw new ReadRefusal("INVALID_PARAMS", { code: preview.code });
+	}
+	// An older `@rolebook/sharing` ignores the two expected values and previews the stale set: a role
+	// defined in between is missing from it and would be reported as removed.
+	if (preview.revision !== listed.revision || preview.generation !== listed.generation)
+		throw new ReadRefusal("BUSY");
 	// Every role whose holders gain or lose a permission, including one that stays available with
 	// changed rules; a status change that grants and withdraws nothing is not an impact.
 	const changed: RoleChange[] = preview.changes
@@ -542,6 +561,8 @@ export async function policyPreviewCommand(
 	// Custom roles whose availability or permissions the candidate changes, in every tenant that
 	// has custom roles: their holders gain or lose what the role granted.
 	const roles: RoleChange[] = [];
+	// The same changes by tenant, in the order each tenant was first seen.
+	const rolesByTenant = new Map<string, RoleChange[]>();
 	let rolesTruncated = false;
 	if (typeof policies.previewCustomRoles === "function") {
 		let cursor: string | undefined;
@@ -560,30 +581,28 @@ export async function policyPreviewCommand(
 			if (!listed.ok) throw new ReadRefusal("INVALID_PARAMS", { code: listed.code });
 			for (const tenant of listed.tenants) {
 				if (!(await enabled(options, tenant.tenantId))) continue;
-				for (const role of tenant.roles)
-					if (role.permissions.gained.length > 0 || role.permissions.lost.length > 0)
-						roles.push({
-							tenantId: tenant.tenantId,
-							resourceType: role.resourceType,
-							label: role.name,
-							gained: role.permissions.gained,
-							lost: role.permissions.lost,
-						});
+				for (const role of tenant.roles) {
+					if (role.permissions.gained.length === 0 && role.permissions.lost.length === 0) continue;
+					const change: RoleChange = {
+						tenantId: tenant.tenantId,
+						resourceType: role.resourceType,
+						label: role.name,
+						gained: role.permissions.gained,
+						lost: role.permissions.lost,
+					};
+					roles.push(change);
+					const tenantRoles = rolesByTenant.get(change.tenantId);
+					if (tenantRoles) tenantRoles.push(change);
+					else rolesByTenant.set(change.tenantId, [change]);
+				}
 			}
 			cursor = listed.nextCursor;
 			if (cursor === undefined) break;
 		}
 	}
 	const counted = new Map<string, Map<string, number>>();
-	for (const tenantId of new Set(roles.map((role) => role.tenantId)))
-		counted.set(
-			tenantId,
-			await roleMemberships(
-				options,
-				tenantId,
-				roles.filter((role) => role.tenantId === tenantId),
-			),
-		);
+	for (const [tenantId, tenantRoles] of rolesByTenant)
+		counted.set(tenantId, await roleMemberships(options, tenantId, tenantRoles));
 	// Asked again just before release: a tenant disabled during the preview is not disclosed.
 	const released = new Set<string>();
 	for (const tenantId of new Set([...scans, ...roles].map((entry) => entry.tenantId)))

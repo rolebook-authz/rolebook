@@ -1,0 +1,115 @@
+{
+	"version": "casbin-parity-permissions",
+	"resources": {
+		"doc": {
+			"actions": [
+				"view",
+				"list",
+				"search",
+				"download",
+				"preview",
+				"edit",
+				"rename",
+				"move",
+				"tag",
+				"comment",
+				"share",
+				"publish",
+				"archive",
+				"restore",
+				"export",
+				"print",
+				"lock",
+				"unlock",
+				"delete",
+				"transfer"
+			]
+		}
+	},
+	"roles": {
+		"viewer": {
+			"scope": "doc",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "doc:view"
+				},
+				{
+					"effect": "allow",
+					"permission": "doc:list"
+				},
+				{
+					"effect": "allow",
+					"permission": "doc:search"
+				},
+				{
+					"effect": "allow",
+					"permission": "doc:preview"
+				}
+			]
+		},
+		"manager": {
+			"scope": "doc",
+			"inherits": ["viewer"],
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "doc:edit"
+				},
+				{
+					"effect": "allow",
+					"permission": "doc:rename"
+				},
+				{
+					"effect": "allow",
+					"permission": "doc:move"
+				},
+				{
+					"effect": "allow",
+					"permission": "doc:tag"
+				},
+				{
+					"effect": "allow",
+					"permission": "doc:comment"
+				},
+				{
+					"effect": "allow",
+					"permission": "doc:publish"
+				},
+				{
+					"effect": "allow",
+					"permission": "doc:archive"
+				},
+				{
+					"effect": "allow",
+					"permission": "doc:lock"
+				},
+				{
+					"effect": "allow",
+					"permission": "doc:delete"
+				},
+				{
+					"effect": "allow",
+					"permission": "doc:transfer"
+				}
+			]
+		},
+		"restricted": {
+			"scope": "doc",
+			"rules": [
+				{
+					"effect": "deny",
+					"permission": "doc:archive"
+				},
+				{
+					"effect": "deny",
+					"permission": "doc:delete"
+				},
+				{
+					"effect": "deny",
+					"permission": "doc:transfer"
+				}
+			]
+		}
+	}
+}

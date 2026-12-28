@@ -304,8 +304,9 @@ export ROLEBOOK_EXAMPLE_SECRET="$(openssl rand -base64 48)"
 bun run demo   # the whole flow over loopback HTTP, on a throwaway database
 ```
 
-Its README walks through `migrate`, `seed`, and `start`, and the routes to try with `curl`. It is a
-reference to read and run, not a production deployment.
+Its README walks through `migrate`, `seed`, and `start`, the routes to try with `curl`, and a
+[first change to make](/docs/starter-apps#better-auth-and-hono). It is a reference to read and run, not a
+production deployment.
 
 For the Workers runtime, the [Hono on Workers recipe](/docs/recipes/hono-workers) runs this middleware
 in local `workerd` through Wrangler, with workspace-scoped lookups and no Cloudflare account.

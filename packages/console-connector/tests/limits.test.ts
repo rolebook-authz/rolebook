@@ -4,7 +4,11 @@
  * disabled, and the tenants `hello` reports.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { generateSigningKeyPair, type SigningKeyPair } from "@rolebook/console-protocol";
+import {
+	DEDUP_WINDOW_MS,
+	generateSigningKeyPair,
+	type SigningKeyPair,
+} from "@rolebook/console-protocol";
 import { FakeCloud } from "@rolebook/console-protocol/testing";
 import {
 	type ConsoleConnector,
@@ -184,6 +188,76 @@ describe("dedup cache", () => {
 			},
 		);
 		expect(await s.result()).toMatchObject({ ok: false, error: { code: "DUPLICATE_MISMATCH" } });
+	}, 60_000);
+
+	test("a read running again is neither evicted nor expired, and expires once it finished", async () => {
+		const base = Date.now();
+		let at = base;
+		const signed = () => ({
+			issuedAt: new Date(at).toISOString(),
+			expiresAt: new Date(at + 15_000).toISOString(),
+		});
+		let release: () => void = () => undefined;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let blockedCalls = 0;
+		const real = createMemoryConnectorStateStore({ environmentId: ENVIRONMENT });
+		const s = await start({
+			clock: () => new Date(at),
+			state: {
+				...real,
+				readReceipt: async (commandId) => {
+					if (commandId === "c_0" && ++blockedCalls === 2) await gate;
+					return real.readReceipt(commandId);
+				},
+			},
+		});
+		const read = async (id: string, commandId: string) => {
+			await s.cloud.signAndSend(
+				"command.lookup",
+				{ ...lookup(commandId), executeExpiresAt: new Date(base + 60_000).toISOString() },
+				{ id, ...signed() },
+			);
+			return s.result();
+		};
+		const mismatch = { ok: false, error: { code: "DUPLICATE_MISMATCH" } };
+		try {
+			for (let i = 0; i < MAX_DEDUP_ENTRIES; i++)
+				expect(await read(`rcmd_read_${i}`, `c_${i}`)).toMatchObject({ ok: true });
+			s.cloud.resend("rcmd_read_0");
+			await until(() => blockedCalls === 2);
+
+			// The cache is full: a new ID takes the place of the oldest read that is not running.
+			expect(await read("rcmd_fresh", "c_fresh")).toMatchObject({ ok: true });
+			s.cloud.resend("rcmd_read_0");
+			expect(await s.result()).toMatchObject({
+				envelopeId: "rcmd_read_0",
+				ok: false,
+				error: { code: "BUSY", retryable: true },
+			});
+			expect(blockedCalls).toBe(2);
+			expect(await read("rcmd_read_2", "c_other")).toMatchObject(mismatch);
+			expect(await read("rcmd_read_1", "c_other")).toMatchObject({ ok: true });
+
+			// Past the window of its first completion it is still remembered, because it still runs.
+			at = base + DEDUP_WINDOW_MS + 1;
+			expect(await read("rcmd_read_0", "c_other")).toMatchObject(mismatch);
+			// Pruning the expired reads leaves it too.
+			expect(await read("rcmd_later", "c_later")).toMatchObject({ ok: true });
+			expect(await read("rcmd_read_0", "c_other")).toMatchObject(mismatch);
+
+			release();
+			expect(await s.result()).toMatchObject({ envelopeId: "rcmd_read_0", ok: true });
+			// Its window counts from the end of the second run.
+			at += DEDUP_WINDOW_MS;
+			expect(await read("rcmd_read_0", "c_other")).toMatchObject(mismatch);
+			at += 1;
+			expect(await read("rcmd_read_0", "c_other")).toMatchObject({ ok: true });
+			expect(blockedCalls).toBe(2);
+		} finally {
+			release();
+		}
 	}, 60_000);
 
 	test("a cached read is not answered once its tenant is disabled", async () => {

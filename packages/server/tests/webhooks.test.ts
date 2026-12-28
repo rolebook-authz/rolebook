@@ -795,4 +795,284 @@ describe("diagnostics", () => {
 		expect(report.endpoints[0]?.errors).toBeUndefined();
 		expect(report.endpoints[0]?.deadLettered).toEqual(["evt_00000000000000000000000000000009"]);
 	});
+
+	const sentinel = "diagnostic-sentinel-93be";
+
+	/** Two endpoints with a store each; the first one's claim-time diagnostic throws in pass one. */
+	function brokenDiagnostic(
+		claimError?: Error,
+		diagnostic: () => readonly string[] = () => {
+			throw new Error(sentinel);
+		},
+	) {
+		const memories = {
+			first: memoryStore([change(1)]),
+			second: memoryStore([change(2, { tenantId: "tenant-b" })]),
+		};
+		const memoryOf = (id: string) => memories[id as keyof typeof memories];
+		const pruned: string[] = [];
+		const sent: string[] = [];
+		/** The pass number of every `takeDeadLettered` call. */
+		const diagnosticPasses: number[] = [];
+		let pass = 1;
+		const store: AccessChangeDeliveryStore = {
+			...memories.first.store,
+			drain: (input) => memoryOf(input.subscriptionId).store.drain(input),
+			pruneDelivered(input) {
+				pruned.push(`${input.subscriptionId}:${input.tenantId}`);
+				return memoryOf(input.subscriptionId).store.pruneDelivered(input);
+			},
+			outbox(input) {
+				const inner = memoryOf(input.subscriptionId).store.outbox(input);
+				if (input.subscriptionId !== "first") return inner;
+				return {
+					...inner,
+					claim: (claimInput) =>
+						claimError && pass === 1 ? Promise.reject(claimError) : inner.claim(claimInput),
+					takeDeadLettered() {
+						diagnosticPasses.push(pass);
+						if (pass === 1) return diagnostic();
+						return ["evt_00000000000000000000000000000009"];
+					},
+				};
+			},
+		};
+		const delivery = createWebhookDelivery({
+			store,
+			endpoints: [
+				{ ...endpoint, id: "first" },
+				{ ...endpoint, id: "second", tenantId: "tenant-b" },
+			],
+			deliveredRetentionMs: 0,
+			fetch: (async (_url: string, init: RequestInit) => {
+				sent.push(JSON.parse(String(init.body)).event.tenantId);
+				return new Response(null, { status: 200 });
+			}) as unknown as Fetch,
+		});
+		return {
+			memories,
+			pruned,
+			sent,
+			diagnosticPasses,
+			runOnce() {
+				return delivery.runOnce();
+			},
+			nextPass() {
+				pass += 1;
+				return delivery.runOnce();
+			},
+		};
+	}
+
+	const acknowledged = expect.objectContaining({ status: "acknowledged" });
+
+	test("a diagnostic that throws after a delivery keeps its outcomes and the rest of the pass", async () => {
+		const run = brokenDiagnostic();
+		const report = await run.runOnce();
+		expect(report.endpoints).toEqual([
+			{
+				endpointId: "first",
+				enqueued: 1,
+				outcomes: [acknowledged],
+				pruned: 1,
+				failed: ["delivery"],
+				errors: [{ stage: "delivery", code: "unexpected" }],
+			},
+			{ endpointId: "second", enqueued: 1, outcomes: [acknowledged], pruned: 1 },
+		]);
+		expect(JSON.stringify(report)).not.toContain(sentinel);
+		expect(run.pruned).toEqual(["first:tenant-a", "second:tenant-b"]);
+
+		run.memories.second.add(change(3, { tenantId: "tenant-b" }));
+		const next = await run.nextPass();
+		expect(next.endpoints).toEqual([
+			{
+				endpointId: "first",
+				enqueued: 0,
+				outcomes: [],
+				pruned: 0,
+				deadLettered: ["evt_00000000000000000000000000000009"],
+			},
+			{ endpointId: "second", enqueued: 1, outcomes: [acknowledged], pruned: 1 },
+		]);
+		// Nothing was delivered twice.
+		expect(run.sent).toEqual(["tenant-a", "tenant-b", "tenant-b"]);
+	});
+
+	test("a diagnostic that throws after a claim error leaves the claim error as the only one", async () => {
+		const claimSentinel = "claim-sentinel-20fd";
+		const refusal = Object.assign(new Error("bound elsewhere"), {
+			name: "AccessChangeDeliveryError",
+			code: "tenant-bound",
+		});
+		for (const [claimError, expected] of [
+			[refusal, { stage: "delivery", code: "tenant-bound", message: "bound elsewhere" }],
+			[new Error(claimSentinel), { stage: "delivery", code: "unexpected" }],
+		] as const) {
+			const run = brokenDiagnostic(claimError);
+			run.memories.first.failures.drain = new Error("drain down");
+			run.memories.first.failures.prune = true;
+			const report = await run.runOnce();
+			expect(run.diagnosticPasses).toEqual([1]);
+			expect(report.endpoints).toEqual([
+				{
+					endpointId: "first",
+					enqueued: 0,
+					outcomes: [],
+					pruned: 0,
+					failed: ["drain", "delivery", "prune"],
+					errors: [
+						{ stage: "drain", code: "unexpected" },
+						expected,
+						{ stage: "prune", code: "unexpected" },
+					],
+				},
+				{ endpointId: "second", enqueued: 1, outcomes: [acknowledged], pruned: 1 },
+			]);
+			expect(JSON.stringify(report)).not.toContain(sentinel);
+			expect(JSON.stringify(report)).not.toContain(claimSentinel);
+			expect(run.pruned).toEqual(["first:tenant-a", "second:tenant-b"]);
+
+			run.memories.first.failures.drain = false;
+			run.memories.first.failures.prune = false;
+			const next = await run.nextPass();
+			expect(run.diagnosticPasses).toEqual([1, 2]);
+			expect(next.endpoints[0]).toEqual({
+				endpointId: "first",
+				enqueued: 1,
+				outcomes: [acknowledged],
+				pruned: 1,
+				deadLettered: ["evt_00000000000000000000000000000009"],
+			});
+			expect(run.sent).toEqual(["tenant-b", "tenant-a"]);
+		}
+	});
+
+	/** Errors that throw when they are classified: on a property read, or on `instanceof`. */
+	const unreadableErrors: readonly (readonly [string, () => Error])[] = [
+		[
+			"name getter",
+			() =>
+				Object.defineProperty(new Error(sentinel), "name", {
+					get() {
+						throw new Error(sentinel);
+					},
+				}),
+		],
+		[
+			"message getter",
+			() =>
+				Object.defineProperty(
+					Object.assign(new Error(sentinel), {
+						name: "AccessChangeDeliveryError",
+						code: "tenant-bound",
+					}),
+					"message",
+					{
+						get() {
+							throw new Error(sentinel);
+						},
+					},
+				),
+		],
+		[
+			"prototype trap",
+			() =>
+				new Proxy(new Error(sentinel), {
+					getPrototypeOf() {
+						throw new Error(sentinel);
+					},
+				}),
+		],
+	];
+
+	/** The first endpoint delivered, its diagnostic failed, and nothing after it was skipped. */
+	async function expectOnlyTheDiagnosticLost(run: ReturnType<typeof brokenDiagnostic>) {
+		const report = await run.runOnce();
+		expect(report.endpoints).toEqual([
+			{
+				endpointId: "first",
+				enqueued: 1,
+				outcomes: [acknowledged],
+				pruned: 1,
+				failed: ["delivery"],
+				errors: [{ stage: "delivery", code: "unexpected" }],
+			},
+			{ endpointId: "second", enqueued: 1, outcomes: [acknowledged], pruned: 1 },
+		]);
+		expect(JSON.stringify(report)).not.toContain(sentinel);
+		expect(run.pruned).toEqual(["first:tenant-a", "second:tenant-b"]);
+
+		const next = await run.nextPass();
+		expect(next.endpoints).toEqual([
+			{
+				endpointId: "first",
+				enqueued: 0,
+				outcomes: [],
+				pruned: 0,
+				deadLettered: ["evt_00000000000000000000000000000009"],
+			},
+			{ endpointId: "second", enqueued: 0, outcomes: [], pruned: 0 },
+		]);
+		expect(run.diagnosticPasses).toEqual([1, 2]);
+		expect(run.sent).toEqual(["tenant-a", "tenant-b"]);
+	}
+
+	test.each(unreadableErrors)(
+		"a diagnostic error that cannot be read (%s) is reported as unexpected",
+		async (_kind, unreadable) => {
+			await expectOnlyTheDiagnosticLost(
+				brokenDiagnostic(undefined, () => {
+					throw unreadable();
+				}),
+			);
+		},
+	);
+
+	test.each(unreadableErrors)(
+		"a claim error that cannot be read (%s) is reported as unexpected",
+		async (_kind, unreadable) => {
+			const run = brokenDiagnostic(unreadable());
+			const report = await run.runOnce();
+			expect(report.endpoints).toEqual([
+				{
+					endpointId: "first",
+					enqueued: 1,
+					outcomes: [],
+					pruned: 0,
+					failed: ["delivery"],
+					errors: [{ stage: "delivery", code: "unexpected" }],
+				},
+				{ endpointId: "second", enqueued: 1, outcomes: [acknowledged], pruned: 1 },
+			]);
+			expect(JSON.stringify(report)).not.toContain(sentinel);
+			expect(run.pruned).toEqual(["first:tenant-a", "second:tenant-b"]);
+
+			const next = await run.nextPass();
+			expect(next.endpoints[0]).toEqual({
+				endpointId: "first",
+				enqueued: 0,
+				outcomes: [acknowledged],
+				pruned: 1,
+				deadLettered: ["evt_00000000000000000000000000000009"],
+			});
+			expect(run.diagnosticPasses).toEqual([1, 2]);
+			expect(run.sent).toEqual(["tenant-b", "tenant-a"]);
+		},
+	);
+
+	test("a diagnostic list that throws while it is copied is omitted whole", async () => {
+		let copied = 0;
+		const list = {
+			*[Symbol.iterator]() {
+				copied += 1;
+				yield "evt_00000000000000000000000000000008";
+				throw new Error(sentinel);
+			},
+		};
+		await expectOnlyTheDiagnosticLost(
+			brokenDiagnostic(undefined, () => list as unknown as readonly string[]),
+		);
+		expect(copied).toBe(1);
+	});
 });

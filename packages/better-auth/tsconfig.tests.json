@@ -13,7 +13,8 @@
 		"journey/**/*.ts",
 		"react18-cell/**/*.ts",
 		"react18-cell/**/*.tsx",
-		"hono4-cell/**/*.ts"
+		"hono4-cell/**/*.ts",
+		"drizzle1-cell/**/*.ts"
 	],
 	"exclude": ["dist", "tests/orm/prisma/variants"]
 }

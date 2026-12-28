@@ -849,6 +849,100 @@ describe("audit batches respect the real lease and current approvals", () => {
 		stream.stop();
 		expect(settled).toEqual([]);
 	});
+
+	/** A stream over an outbox that offers one event of `offered` per claim, in order. */
+	function streamOf(...offered: string[]) {
+		const acknowledged: string[] = [];
+		const outbox = {
+			claim: async () => offered.splice(0, 1).map((id) => claimOf(id, TENANT)),
+			acknowledge: async (token: { eventId: string }) => {
+				acknowledged.push(token.eventId);
+				return true;
+			},
+			retry: async () => true,
+			quarantine: async () => undefined,
+		};
+		const stream = new AuditStream(
+			{ outbox: outbox as never, toEvent: toEvent as never },
+			{ batchSize: 32, leaseMs: 5_000, pollMs: 20 },
+			() => undefined,
+			() => true,
+			ENVIRONMENT,
+		);
+		return { stream, acknowledged, offered };
+	}
+
+	test("a batch whose send throws does not block the next one, and its late ack is ignored", async () => {
+		const { stream, acknowledged } = streamOf("evt_1", "evt_2");
+		const sent: { batchId: string; ids: string[] }[] = [];
+		stream.resume((batchId, events) => {
+			sent.push({ batchId, ids: events.map((event) => event.id) });
+			if (sent.length === 1) throw new Error("socket gone");
+			return true;
+		});
+		try {
+			await until(() => sent.length === 2, 1_000);
+			expect(sent.map((batch) => batch.ids)).toEqual([["evt_1"], ["evt_2"]]);
+			stream.acknowledge(sent[0]?.batchId as string);
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			expect(acknowledged).toEqual([]);
+			stream.acknowledge(sent[1]?.batchId as string);
+			await until(() => acknowledged.length > 0, 1_000);
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			expect(acknowledged).toEqual(["evt_2"]);
+		} finally {
+			stream.stop();
+		}
+	});
+
+	test.each([
+		["pause", "false"],
+		["pause", "throw"],
+		["ack", "false"],
+		["ack", "throw"],
+	] as const)(
+		"a send that calls %s and then fails (%s) releases no newer batch",
+		async (reentry, failure) => {
+			const { stream, acknowledged, offered } = streamOf("evt_1");
+			// The newer batch is put in flight directly: `send` is synchronous, so no claim can finish
+			// inside it.
+			const internals = stream as unknown as {
+				inFlight: { batchId: string; waiters: unknown[] } | undefined;
+			};
+			const decisions: unknown[] = [];
+			const sent: string[] = [];
+			const sender = (batchId: string) => {
+				sent.push(batchId);
+				if (sent.length > 1) return true;
+				if (reentry === "pause") {
+					stream.pause();
+					stream.resume(sender);
+				} else stream.acknowledge(batchId);
+				internals.inFlight = {
+					batchId: "batch_newer",
+					waiters: [{ resolve: (decision: unknown) => decisions.push(decision) }],
+				};
+				if (failure === "throw") throw new Error("socket gone");
+				return false;
+			};
+			stream.resume(sender);
+			try {
+				await until(() => sent.length === 1, 1_000);
+				expect(internals.inFlight?.batchId).toBe("batch_newer");
+				expect(decisions).toEqual([]);
+				stream.acknowledge("batch_newer");
+				expect(decisions).toEqual([{ status: "delivered" }]);
+				// The stream carries on: the next claimed batch is sent and acknowledged.
+				offered.push("evt_2");
+				await until(() => sent.length === 2, 1_000);
+				stream.acknowledge(sent[1] as string);
+				await until(() => acknowledged.includes("evt_2"), 1_000);
+				expect(acknowledged).toEqual(reentry === "ack" ? ["evt_1", "evt_2"] : ["evt_2"]);
+			} finally {
+				stream.stop();
+			}
+		},
+	);
 });
 
 describe("audit passes", () => {

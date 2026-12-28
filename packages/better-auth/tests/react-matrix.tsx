@@ -138,12 +138,16 @@ interface Observed {
 	scope?: ScopeState;
 	hints: string[];
 	activations: number;
+	/** Every permission read the control started, settled or not. */
+	reads: Promise<unknown>[];
+	/** Every mutation the control submitted, settled or not. */
+	submissions: Promise<unknown>[];
 	mounts: number;
 	unmounts: number;
 }
 
 function observer(): Observed {
-	return { hints: [], activations: 0, mounts: 0, unmounts: 0 };
+	return { hints: [], activations: 0, reads: [], submissions: [], mounts: 0, unmounts: 0 };
 }
 
 function Probe({ seen, audit = false }: { readonly seen: Observed; readonly audit?: boolean }) {
@@ -197,15 +201,17 @@ function OperationControl({ seen }: { readonly seen: Observed }) {
 	const mutations = useSharingMutations(PROJECT);
 	const operate = () => {
 		seen.activations += 1;
-		void ctx.client.permissions({ resource: PROJECT }).catch(() => undefined);
-		void mutations
-			.submit({
-				kind: "grantRole",
-				resource: PROJECT,
-				subject: { type: "user", id: "operation-control-target" },
-				role: "viewer",
-			})
-			.catch(() => undefined);
+		seen.reads.push(ctx.client.permissions({ resource: PROJECT }).catch(() => undefined));
+		seen.submissions.push(
+			mutations
+				.submit({
+					kind: "grantRole",
+					resource: PROJECT,
+					subject: { type: "user", id: "operation-control-target" },
+					role: "viewer",
+				})
+				.catch(() => undefined),
+		);
 	};
 	return (
 		<button
@@ -308,6 +314,112 @@ function describeObserved(world: World, seen: Observed): string {
 		scopeReads: world.browser.count("/rolebook/scope"),
 		sharingRequests: operations,
 	});
+}
+
+/** One `IntentStore.update` call: the stored text of the intent before and after it. */
+interface IntentWrite {
+	readonly id: string;
+	readonly before: string | null;
+	readonly after: string | null;
+}
+
+/**
+ * A mounted, settled view whose intent writes are recorded, with barriers instead of delays: the
+ * test decides when a held `sharing.execute` response and a held scope read continue.
+ */
+async function controlledView() {
+	const world = await reactWorld();
+	const bus = channelBus();
+	const seen = observer();
+	const writes: IntentWrite[] = [];
+	const store = createMemoryIntentStore();
+	const intentStore: IntentStore = {
+		durability: store.durability,
+		update: (id, change) =>
+			store.update(id, (before) => {
+				const next = change(before);
+				writes.push({ id, before, after: next === undefined ? before : next });
+				return next;
+			}),
+		read: (id) => store.read(id),
+		entries: () => store.entries(),
+	};
+	const view = await mount(world, seen, { env: environment(bus).env, intentStore });
+	const sender = new bus.BroadcastChannel("rolebook.scope.v1");
+	const wrapper = () => view.container.querySelector("[data-rolebook-scope]");
+	const status = () => wrapper()?.getAttribute("data-rolebook-scope");
+	const until = (condition: () => boolean, label: string) =>
+		settleUntil(
+			condition,
+			() => `${status()} ${JSON.stringify(writes)} ${describeObserved(world, seen)}`,
+			label,
+		);
+	const readsSettled = () => seen.access?.status === "fresh" && seen.can?.status === "ready";
+	await until(readsSettled, "the first reads settle");
+	const execute = deferred<undefined>();
+	const scope = deferred<undefined>();
+	world.browser.before(async (request) => {
+		if (request.url.includes("sharing.execute")) await execute.promise;
+		if (request.url.includes("/rolebook/scope")) await scope.promise;
+	});
+	const control = () => view.container.querySelector('[data-testid="operate"]') as HTMLElement;
+	const executes = () => sharingRequests(world, "sharing.execute").length;
+	return {
+		world,
+		seen,
+		writes,
+		wrapper,
+		status,
+		control,
+		entries: () => store.entries(),
+		executes,
+		/** Click the ready control once and stop where its command waits for the held response. */
+		async submitHeld() {
+			await act(async () => control().click());
+			await until(() => executes() === 1, "the first command is sent");
+		},
+		releaseExecute: () => execute.resolve(undefined),
+		/** Every read and command the control started has settled, and so have the view's own reads. */
+		async operationsSettled() {
+			await act(async () => {
+				await Promise.all([...seen.reads, ...seen.submissions]);
+			});
+			await until(readsSettled, "the reads after the operation settle");
+		},
+		/** Another page announces a scope change; the scope read it causes is held. */
+		async verify() {
+			await act(async () => sender.postMessage({ v: 1, type: "scope-changed" }));
+			await until(() => status() === "verifying", "the view verifies");
+		},
+		async releaseScope() {
+			await act(async () => scope.resolve(undefined));
+			await until(
+				() => status() === "ready" && seen.can?.status === "ready",
+				"the view is ready again",
+			);
+		},
+		/** Click (element and dispatched mouse event), then Enter and Space, on the control. */
+		async activate() {
+			const earlier = seen.submissions.length;
+			await act(async () => {
+				const target = control();
+				target.click();
+				target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+				for (const key of ["Enter", " "])
+					for (const type of ["keydown", "keyup"])
+						target.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true }));
+			});
+			// Handlers run during dispatch, so whatever they started is listed by now. Had one got past
+			// the fence, its writes and requests would be complete before the caller counts them.
+			await act(async () => {
+				await Promise.all([...seen.reads, ...seen.submissions.slice(earlier)]);
+			});
+		},
+		async close() {
+			sender.close();
+			await view.unmount();
+		},
+	};
 }
 
 function viewClosed(error: unknown): boolean {
@@ -771,80 +883,87 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 		});
 
 		test("(a) while verifying, old controls cannot start an operation by click or keyboard; the ready view can", async () => {
-			const world = await reactWorld();
-			const bus = channelBus();
-			const page = environment(bus);
-			const seen = observer();
-			let intentWrites = 0;
-			const base = createMemoryIntentStore();
-			const intentStore: IntentStore = {
-				durability: base.durability,
-				update: (id, change) => {
-					intentWrites += 1;
-					return base.update(id, change);
-				},
-				read: (id) => base.read(id),
-				entries: () => base.entries(),
-			};
-			const view = await mount(world, seen, { env: page.env, intentStore });
-			const control = () =>
-				view.container.querySelector('[data-testid="operate"]') as HTMLButtonElement;
-			// The control works while ready: one activation sends a read and records an intent.
-			const requestsBefore = sharingRequests(world).length;
-			await act(async () => control().click());
-			await settle();
+			const view = await controlledView();
+			const { world, seen, writes } = view;
+			// The control works while ready: one activation sends a read and a command, and records an intent.
+			const permissions = sharingRequests(world, "sharing.permissions").length;
+			await view.submitHeld();
 			expect(seen.activations).toBe(1);
-			expect(sharingRequests(world).length).toBeGreaterThan(requestsBefore);
-			expect(intentWrites).toBeGreaterThan(0);
-			// Hold the next scope read and make the view verify.
-			const release = deferred<undefined>();
-			world.browser.before(async (request) => {
-				if (request.url.includes("/rolebook/scope")) await release.promise;
-			});
-			const sender = new bus.BroadcastChannel("rolebook.scope.v1");
-			sender.postMessage({ v: 1, type: "scope-changed" });
-			await wait(10);
-			const wrapper = view.container.querySelector("[data-rolebook-scope]");
-			expect(wrapper?.getAttribute("data-rolebook-scope")).toBe("verifying");
-			expect(wrapper?.hasAttribute("hidden")).toBe(true);
-			expect(wrapper?.getAttribute("aria-busy")).toBe("true");
-			expect(wrapper?.contains(control())).toBe(true);
-			const activations = seen.activations;
+			expect(sharingRequests(world, "sharing.permissions").length).toBeGreaterThan(permissions);
+			expect(writes.length).toBe(1);
+			// A command writes its intent twice: once when it starts and once, to remove it, when it
+			// settles. Let both happen before the counts below are taken (see the next test).
+			view.releaseExecute();
+			await view.operationsSettled();
+			expect(writes.length).toBe(2);
+			expect(await view.entries()).toEqual([]);
+			await view.verify();
+			expect(view.wrapper()?.hasAttribute("hidden")).toBe(true);
+			expect(view.wrapper()?.getAttribute("aria-busy")).toBe("true");
+			expect(view.wrapper()?.contains(view.control())).toBe(true);
 			const requests = sharingRequests(world).length;
-			const writes = intentWrites;
-			const entries = JSON.stringify(await base.entries());
-			// Click (element and dispatched mouse event) and Enter/Space keyboard activation.
-			await act(async () => {
-				const old = control();
-				old.click();
-				old.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-				for (const key of ["Enter", " "]) {
-					old.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
-					old.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true }));
-				}
-			});
-			await wait(20);
-			expect(seen.activations).toBe(activations);
+			await view.activate();
+			expect(view.status()).toBe("verifying");
+			expect(seen.activations).toBe(1);
+			expect(seen.submissions.length).toBe(1);
 			expect(sharingRequests(world).length).toBe(requests);
-			expect(intentWrites).toBe(writes);
-			expect(JSON.stringify(await base.entries())).toBe(entries);
+			expect(writes.length).toBe(2);
+			expect(await view.entries()).toEqual([]);
 			// Release: the replacement ready view's control works normally again.
-			release.resolve(undefined);
-			world.browser.before(undefined);
-			await settle();
-			const ready = view.container.querySelector("[data-rolebook-scope]");
-			expect(ready?.getAttribute("data-rolebook-scope")).toBe("ready");
-			expect(ready?.hasAttribute("hidden")).toBe(false);
+			await view.releaseScope();
+			expect(view.wrapper()?.hasAttribute("hidden")).toBe(false);
 			await act(async () => {
-				control().dispatchEvent(
-					new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
-				);
+				view
+					.control()
+					.dispatchEvent(
+						new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+					);
 			});
-			await settle();
-			expect(seen.activations).toBe(activations + 1);
-			expect(sharingRequests(world).length).toBeGreaterThan(requests);
-			sender.close();
-			await view.unmount();
+			await view.operationsSettled();
+			expect(seen.activations).toBe(2);
+			expect(view.executes()).toBe(2);
+			// Only the two permitted commands ever wrote: each recorded its intent and removed it.
+			expect(writes.map((write) => write.after === null)).toEqual([false, true, false, true]);
+			expect(await view.entries()).toEqual([]);
+			await view.close();
+		});
+
+		test("(a) a command sent before verification still removes its own intent while verifying; the old controls write nothing", async () => {
+			const view = await controlledView();
+			const { world, seen, writes } = view;
+			// Enter `verifying` with the first command still waiting for its response. A write count taken
+			// here is 1, and it grows to 2 without any activation: a test that expects an unchanged count
+			// must first wait for the command to settle.
+			await view.submitHeld();
+			await act(async () => {
+				await Promise.all(seen.reads);
+			});
+			await view.verify();
+			const requests = sharingRequests(world).length;
+			const pending = writes[0]?.after as string;
+			expect(writes).toEqual([{ id: expect.any(String), before: null, after: pending }]);
+			expect(JSON.parse(pending).status).toBe("pending");
+			// With the response held, the only possible writer is the verifying view. It writes nothing.
+			await view.activate();
+			expect(seen.activations).toBe(1);
+			expect(writes.length).toBe(1);
+			expect(await view.entries()).toEqual([[writes[0]?.id as string, pending]]);
+			// The response alone causes the second write, which removes exactly that pending record.
+			view.releaseExecute();
+			await act(async () => {
+				await Promise.all(seen.submissions);
+			});
+			expect(view.status()).toBe("verifying");
+			expect(writes.slice(1)).toEqual([
+				{ id: writes[0]?.id as string, before: pending, after: null },
+			]);
+			expect(await view.entries()).toEqual([]);
+			expect(seen.activations).toBe(1);
+			expect(seen.submissions.length).toBe(1);
+			expect(sharingRequests(world).length).toBe(requests);
+			await view.releaseScope();
+			expect(writes.length).toBe(2);
+			await view.close();
 		});
 
 		test("(b, c, d) no channel: focus and visibility re-read; a stale-header 401 re-reads; sign-out is terminal", async () => {

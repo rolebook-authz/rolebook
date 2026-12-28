@@ -48,6 +48,13 @@ export function sameFile(
 	return true;
 }
 
+/** Refuses a path that cannot name a file: an empty one, one with a NUL, or one ending in a slash. */
+export function assertFilePath(path: string, code: string): void {
+	if (path.length === 0 || path.includes("\0") || path.endsWith("/") || path.endsWith("\\")) {
+		throw new CliError(code, `${JSON.stringify(path)} is not a file path`);
+	}
+}
+
 /**
  * Reads one regular file, at most 4 MiB, without following a symbolic link at its last component
  * and without blocking on a FIFO or device. The path is first checked with `lstat` and refused
@@ -63,9 +70,7 @@ export function readBoundedFile(
 	labels: ReadLabels,
 	flags: number = openFlags(),
 ): Uint8Array {
-	if (path.length === 0 || path.includes("\0") || path.endsWith("/") || path.endsWith("\\")) {
-		throw new CliError(labels.invalid, `${JSON.stringify(path)} is not a file path`);
-	}
+	assertFilePath(path, labels.invalid);
 	const absolute = resolve(cwd, path);
 	let before: Stats;
 	try {

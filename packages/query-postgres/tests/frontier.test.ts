@@ -1,6 +1,7 @@
 import { expect } from "bun:test";
-import { registerChecked } from "../src/checked.js";
-import type { Frontier } from "../src/request.js";
+import { type CheckedPage, page as checkedPage, registerChecked } from "../src/checked.js";
+import { registerSnapshot, type Snapshot } from "../src/lease.js";
+import { captureRequest, type Frontier } from "../src/request.js";
 import { col, options, simple } from "./fixtures.js";
 import { authority, context, instrument } from "./lease-fixtures.js";
 import { postgres } from "./postgres.js";
@@ -189,5 +190,153 @@ postgres(
 			total: 0n,
 		});
 		expect((await run.checkKey(context, "1"))?.code).toBe("NOT_GRANTED");
+	},
+);
+
+// Unbounded text facts leave the source uncertified, so a page proves every row.
+const uncertified = (schema: string) => ({
+	...simple(schema),
+	key: col("doc", "int8"),
+	facts: [{ fact: "notes", value: col("notes") }],
+	observable: [{ name: "rank", column: col("rank", "int4") }],
+	orders: [
+		{
+			name: "ranked",
+			parts: [{ column: "rank", direction: "asc" as const, nulls: "last" as const }],
+		},
+	],
+});
+const uncertifiedTable =
+	"create table documents(tenant text,doc bigint,notes text,rank int,primary key(tenant,doc))";
+
+postgres(
+	"first page: one walk proves and decides, other uncertified pages still walk twice",
+	async ({ schema, pool, admin }) => {
+		await admin.query(`${uncertifiedTable};
+ insert into documents select 'a',i from generate_series(1,1024) i`);
+		const source = uncertified(schema);
+		let reads = 0,
+			checks = 0;
+		const driver = instrument(pool, async (sql, _client, send) => {
+			if (sql.startsWith("SELECT ") && sql.includes(" AS r WHERE ")) reads++;
+			return send();
+		});
+		const run = await registerSnapshot({
+			...options(source),
+			pool: driver.pool,
+			resolve: async () => authority(),
+		});
+		async function work(input: { after?: Frontier; order?: string }, certified = false) {
+			const { request } = captureRequest(source, run.major, { ...first, ...input }, true);
+			reads = 0;
+			checks = 0;
+			const page = await run(context, async (snapshot) => {
+				expect(snapshot.certified).toBe(false);
+				const check: Snapshot["bound"]["check"] = (input) => {
+					checks++;
+					return snapshot.bound.check(input);
+				};
+				const bound = { ...snapshot.bound, check };
+				return checkedPage({ ...snapshot, bound, certified }, request, run.scanBudget);
+			});
+			expect(page).toEqual(end());
+			return { reads, checks };
+		}
+		expect(await work({})).toEqual({ reads: 9, checks: 1024 });
+		expect(await work({}, true)).toEqual({ reads: 8, checks: 1024 });
+		expect(await work({ after: at("512") })).toEqual({ reads: 13, checks: 1536 });
+		expect(await work({ order: "ranked" })).toEqual({ reads: 17, checks: 2048 });
+	},
+);
+
+postgres(
+	"first page: the proven walk returns what a separate decision walk returns",
+	async ({ schema, pool, admin }) => {
+		await admin.query(uncertifiedTable);
+		const source = uncertified(schema);
+		let grants: string[] = [];
+		const run = await registerSnapshot({
+			...options(source),
+			pool,
+			resolve: async () => authority(grants),
+		});
+		// A certified snapshot skips the proof and runs only the ordinary decision walk.
+		const both = (cases: [size: number, budget: number][]) =>
+			run(context, async (snapshot) => {
+				expect(snapshot.certified).toBe(false);
+				const pages: CheckedPage[] = [];
+				for (const [size, budget] of cases) {
+					const query = { ...first, size };
+					const { request } = captureRequest(source, run.major, query, true);
+					const proven = await checkedPage(snapshot, request, budget);
+					const plain = await checkedPage({ ...snapshot, certified: true }, request, budget);
+					expect(proven, `size ${size}, budget ${budget}`).toEqual(plain);
+					for (const item of [proven, proven.keys, proven.cursor])
+						expect(Object.isFrozen(item)).toBe(true);
+					pages.push(proven);
+				}
+				return pages;
+			});
+		expect(await both([[1, 1]])).toEqual([end()]);
+		let rows = 0;
+		for (const count of [1, 127, 128, 129, 256, 257]) {
+			await admin.query(
+				"insert into documents select 'a',i from generate_series($1::int,$2::int) i",
+				[rows + 1, count],
+			);
+			rows = count;
+			const last = String(count);
+			for (const ids of [[], ["1"], [last], ["1", "64", last], ["127", "128", "129"]]) {
+				grants = ids;
+				await both(
+					[1, 2, 100].flatMap((size) =>
+						[1, 127, 128, 129, count - 1, count, count + 1, 10_000]
+							.filter((budget) => budget > 0)
+							.map((budget): [number, number] => [size, budget]),
+					),
+				);
+			}
+			grants = [last];
+			// The last row fills the page or spends the budget with nothing after it.
+			expect(
+				await both([
+					[1, 10_000],
+					[2, count],
+				]),
+			).toEqual([end(last), end(last)]);
+			if (count === 1) continue;
+			expect(await both([[1, count - 1]])).toEqual([
+				{ keys: [], state: "incomplete", cursor: at(String(count - 1)) },
+			]);
+			grants = ["1"];
+			expect(await both([[1, 10_000]])).toEqual([{ keys: ["1"], state: "more", cursor: at("1") }]);
+		}
+	},
+);
+
+postgres(
+	"first page: a malformed last row refuses a page that was already full",
+	async ({ schema, pool, admin }) => {
+		await admin.query(`${uncertifiedTable};
+ insert into documents select 'a',i from generate_series(1,300) i`);
+		const driver = instrument(pool);
+		const config = {
+			...options(uncertified(schema)),
+			pool: driver.pool,
+			resolve: async () => authority(["1", "2"]),
+		};
+		const full = await registerChecked(config),
+			limited = await registerChecked({ ...config, scanBudget: 1 });
+		const page = { keys: ["1"], state: "more" as const, cursor: at("1") };
+		for (const run of [full, limited]) {
+			expect(await run.page(first)).toEqual(page);
+			for (const doc of [2, 128, 129, 300]) {
+				await admin.query("update documents set notes=repeat('x',513) where doc=$1", [doc]);
+				await expect(run.page(first)).rejects.toThrow("RESOURCE_INVALID");
+				expect(driver.log.at(-1)).toBe("ROLLBACK");
+				await admin.query("update documents set notes=null where doc=$1", [doc]);
+			}
+			expect(await run.page(first)).toEqual(page);
+		}
 	},
 );

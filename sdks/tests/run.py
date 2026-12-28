@@ -44,7 +44,13 @@ def main():
         else:
             command = ["cargo", "test", "--locked"]
             cwd = root / ("examples/http/rust" if args.recipes else "sdks/rust")
-        return subprocess.run(command, cwd=cwd, env=environment, timeout=180).returncode
+        status = subprocess.run(command, cwd=cwd, env=environment, timeout=180).returncode
+        if status or args.recipes:
+            return status
+        # The program that the published SDK check runs has to work with this client.
+        consumer = ["bun", str(root / "sdks/tests/published-consumer.ts"), args.language]
+        environment = dict(os.environ, PYTHON=sys.executable)
+        return subprocess.run(consumer, cwd=root, env=environment, timeout=300).returncode
     finally:
         server.terminate()
         try:

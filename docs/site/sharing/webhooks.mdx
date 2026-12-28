@@ -287,7 +287,8 @@ names another tenant, resource or delivery ID) is dead-lettered on its own with 
 the rest of the batch is delivered. The pass report lists those delivery IDs in `deadLettered`.
 Its listing has no `kind` when that is what failed to decode. `inspectDeadLetters`, `requeue` and
 `discardDeadLetter` are scoped to the subscription's tenant, and touch only an entry that is not
-leased.
+leased. If the store fails to hand over `deadLettered`, the report omits it and lists `"delivery"`
+in `failed`; the outcomes of the deliveries already made stay in the report, and the pass continues.
 
 Each pass reports, per endpoint, the stages that threw (`failed`) and why (`errors`). A store
 refusal keeps its code (`foreign-cluster`, `missing-origin`, `tenant-bound`, `tenant-spelling`,

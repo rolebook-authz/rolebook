@@ -76,6 +76,7 @@ import {
 import type { ResourceSharingMigration, ResourceSharingRollbackMigration } from "./schema.js";
 import { quoteIdentifier } from "./schema.js";
 import {
+	errorChainMessage,
 	type ImmediateRetryOptions,
 	type ImmediateSqliteTransaction,
 	isImmediateTransactionRegistered,
@@ -178,18 +179,11 @@ export async function ensureSqliteProtectedBatchReceiptFloor(
  * relation or descriptor column). Only that exact relation/column, so runtime bugs are not masked.
  */
 export function missingSqliteRelation(error: unknown, name: string): boolean {
-	let current: unknown = error;
-	for (let depth = 0; depth < 8 && current && typeof current === "object"; depth += 1) {
-		const message = (current as { readonly message?: unknown }).message;
-		if (
-			typeof message === "string" &&
-			/no such (table|column)/i.test(message) &&
-			message.toLowerCase().includes(name.toLowerCase())
-		)
-			return true;
-		current = (current as { readonly cause?: unknown }).cause;
-	}
-	return false;
+	return errorChainMessage(
+		error,
+		(message) =>
+			/no such (table|column)/i.test(message) && message.toLowerCase().includes(name.toLowerCase()),
+	);
 }
 
 function receiptSql(table: string, admission: string) {
@@ -619,6 +613,14 @@ function text(value: unknown): string | undefined {
 function counter(value: unknown): string | undefined {
 	const result = text(value);
 	return result !== undefined && COUNTER.test(result) ? result : undefined;
+}
+
+/** Whether a canonical unsigned decimal fits a signed 64-bit integer; equal lengths compare as text. */
+function withinCounterLimit(value: string): boolean {
+	return (
+		value.length < COUNTER_LIMIT.length ||
+		(value.length === COUNTER_LIMIT.length && value <= COUNTER_LIMIT)
+	);
 }
 
 function decodeAdmission(row: SqlRow): HierarchyAdmissionRow | "malformed" {
@@ -1687,18 +1689,10 @@ async function withSqliteHierarchyRefusal(
 /** "no such table" for one of the control tables, in a bounded cause chain (every driver). */
 function missingTable(error: unknown, tables: HierarchyControlTableNames): boolean {
 	const names = Object.values(tables);
-	let current: unknown = error;
-	for (let depth = 0; depth < 8 && current && typeof current === "object"; depth += 1) {
-		const message = (current as { readonly message?: unknown }).message;
-		if (
-			typeof message === "string" &&
-			message.includes("no such table") &&
-			names.some((name) => message.includes(name))
-		)
-			return true;
-		current = (current as { readonly cause?: unknown }).cause;
-	}
-	return false;
+	return errorChainMessage(
+		error,
+		(message) => message.includes("no such table") && names.some((name) => message.includes(name)),
+	);
 }
 
 /**
@@ -1787,7 +1781,11 @@ async function boundProfile(
 	}
 }
 
-/** The R6 read session on SQLite (see the PostgreSQL twin); every name `main`-qualified. */
+/**
+ * The R6 read session on SQLite (see the PostgreSQL twin); every name `main`-qualified. Its only
+ * state is the decoded family registry, so one session may serve every target of one batch attempt.
+ * Never keep it beyond that attempt.
+ */
 export function sqliteInheritedReadSession(
 	transaction: ParameterizedSqliteExecutor,
 	tables: HierarchyControlTableNames,
@@ -1805,10 +1803,11 @@ export function sqliteInheritedReadSession(
 ): InheritedReadSession {
 	const base = sqliteHierarchySession(transaction, tables);
 	const link = main(tables.link);
-	let families: Map<string, string | "ambiguous"> | undefined;
+	let families: ReadonlyMap<string, string | "ambiguous"> | undefined;
 	const family = async (type: string) => {
 		if (!families) {
-			families = new Map();
+			// Published only when complete: a failed query or a corrupt row leaves nothing cached.
+			const decoded = new Map<string, string | "ambiguous">();
 			const rows = await transaction.query<SqlRow>(
 				`SELECT sharing_table_prefix, resource_type FROM ${main(tables.descriptorProfile)} WHERE profile_id = ?`,
 				[tables.profileId],
@@ -1817,8 +1816,9 @@ export function sqliteInheritedReadSession(
 				const resourceType = text(row.resource_type);
 				const prefix = text(row.sharing_table_prefix);
 				if (!resourceType || !prefix) throw new HierarchyUnavailableError("corrupt");
-				families.set(resourceType, families.has(resourceType) ? "ambiguous" : prefix);
+				decoded.set(resourceType, decoded.has(resourceType) ? "ambiguous" : prefix);
 			}
+			families = decoded;
 		}
 		const found = families.get(type);
 		return found === undefined || found === "ambiguous" ? undefined : found;
@@ -1931,19 +1931,32 @@ ORDER BY resource_id, subject_type, subject_id LIMIT ?`,
 			return readPointLabel;
 		},
 		async readPrincipalGenerations(tenantId: string, principals: readonly ResourceRef[]) {
+			if (principals.length === 0) return Object.freeze([]);
+			// Exact (subject_type, subject_id) pairs, each bound once: never a cross product.
+			const wanted = new Map(
+				principals.map(({ type, id }) => [JSON.stringify([type, id]), [type, id]] as const),
+			);
+			const rows = await transaction.query<SqlRow>(
+				`SELECT subject_type, subject_id, CAST(generation AS TEXT) AS generation FROM ${main(tables.principalGeneration)}
+WHERE tenant_id = ? AND (subject_type, subject_id) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))`,
+				[tenantId, JSON.stringify([...wanted.values()])],
+			);
 			const found = new Map<string, string>();
-			for (const principal of principals) {
-				const rows = await transaction.query<SqlRow>(
-					`SELECT CAST(generation AS TEXT) AS generation FROM ${main(tables.principalGeneration)} WHERE tenant_id = ? AND subject_type = ? AND subject_id = ?`,
-					[tenantId, principal.type, principal.id],
-				);
-				if (rows.rows.length > 1) throw new HierarchyUnavailableError("corrupt");
-				const row = rows.rows[0];
-				if (row) {
-					const generation = counter(row.generation);
-					if (generation === undefined) throw new HierarchyUnavailableError("corrupt");
-					found.set(JSON.stringify([principal.type, principal.id]), generation);
-				}
+			for (const row of rows.rows) {
+				const { subject_type: type, subject_id: id } = row;
+				const generation = counter(row.generation);
+				// Not `text()`: it turns a number into its decimal text, which could match a requested pair.
+				if (typeof type !== "string" || typeof id !== "string" || !type || !id)
+					throw new HierarchyUnavailableError("corrupt");
+				const key = JSON.stringify([type, id]);
+				if (
+					generation === undefined ||
+					!withinCounterLimit(generation) ||
+					!wanted.has(key) ||
+					found.has(key)
+				)
+					throw new HierarchyUnavailableError("corrupt");
+				found.set(key, generation);
 			}
 			return Object.freeze(
 				principals.map((principal) =>

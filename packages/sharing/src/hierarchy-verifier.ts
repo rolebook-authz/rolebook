@@ -14,7 +14,8 @@
  *      (missing link / cycle / depth > 16), (4) the indexed child-height aggregate and range equality
  *      with the stored subtree height. Reads per row: the scanned start row + ≤ 16 ancestors (direct
  *      parent first; a 16th ancestor that still has a parent is corrupt without another read) + one
- *      aggregate = ≤ 18 (HW-7 ≤ 19);
+ *      aggregate = ≤ 18 (HW-7 ≤ 19). A `verify` batch reads a shared ancestor from the store once
+ *      and follows its checked parent afterwards; every row still walks and counts its full chain;
  *   4. advances cursor/pass. `repair` updates ONLY the cached subtree height; `verify` never writes a
  *      link. An unchanged finding-free completed pass is clean. A structural finding, a changed
  *      pass 17, a stale CAS or exhausted budget is unavailable (the transaction rolls back).
@@ -52,6 +53,9 @@ export type VerifierBatchResult =
 
 const COUNTER = /^(0|[1-9][0-9]*)$/;
 
+/** Checked parents of the ancestors one `verify` batch has read, by canonical `[type, id]` key. */
+type AncestorParents = Map<string, HierarchyRef | null>;
+
 const corrupt = (): never => {
 	throw new HierarchyUnavailableError("corrupt");
 };
@@ -85,6 +89,7 @@ async function checkRow(
 	admission: HierarchyAdmissionRow,
 	row: HierarchyLinkRow,
 	mode: VerifierMode,
+	parents: AncestorParents | undefined,
 	onRead?: (reads: number) => void,
 ): Promise<number | undefined> {
 	// Per-row read accounting (defensive budget): the scanned start row counts as the first read.
@@ -110,14 +115,20 @@ async function checkRow(
 		let next: HierarchyRef | null = row.parent;
 		for (let depth = 1; next !== null; depth += 1) {
 			if (depth > HIERARCHY_MAX_ANCESTORS) corrupt(); // a 16th ancestor still has a parent
-			const key = JSON.stringify([next.type, next.id]);
+			const key: string = JSON.stringify([next.type, next.id]);
 			if (seen.has(key)) corrupt(); // cycle
 			seen.add(key);
 			take();
-			const ancestor: HierarchyLinkRow | undefined = await session.readLink(tenantId, next);
-			if (ancestor === undefined || !canonicalRow(ancestor) || !sameHierarchyRef(ancestor, next))
-				corrupt(); // missing link (direct parent first) or undecodable ancestor
-			next = (ancestor as HierarchyLinkRow).parent;
+			let parent: HierarchyRef | null | undefined = parents?.get(key);
+			if (parent === undefined) {
+				const ancestor: HierarchyLinkRow | undefined = await session.readLink(tenantId, next);
+				if (ancestor === undefined || !canonicalRow(ancestor) || !sameHierarchyRef(ancestor, next))
+					return corrupt(); // missing link (direct parent first) or undecodable ancestor
+				// Copied, so a session that reuses its row objects cannot change what was checked.
+				parent = ancestor.parent && { type: ancestor.parent.type, id: ancestor.parent.id };
+				parents?.set(key, parent);
+			}
+			next = parent;
 		}
 	}
 	// (4) indexed child-height aggregate and range.
@@ -185,8 +196,20 @@ export async function runVerifierBatch(
 	let changed = saved?.changedInPass ?? false;
 	const page = await session.scanLinks(tenantId, saved?.cursor ?? null, batchSize);
 	if (page.length > batchSize) throw new HierarchyUnavailableError("budget_exhausted");
+	// Links cannot change under this batch: it holds H X, and `verify` never writes one. The map is
+	// local to the batch, so no other tenant, transaction or revision can see it. `repair` reads
+	// every ancestor again.
+	const parents: AncestorParents | undefined = mode === "verify" ? new Map() : undefined;
 	for (const row of page) {
-		const repaired = await checkRow(session, graph, admission, row, mode, input.onRowReads);
+		const repaired = await checkRow(
+			session,
+			graph,
+			admission,
+			row,
+			mode,
+			parents,
+			input.onRowReads,
+		);
 		if (repaired === undefined) continue;
 		// A height-cache finding: repair rewrites only the cache; verify-only never mutates.
 		if (mode === "verify") corrupt();

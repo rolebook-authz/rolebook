@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { link, lstat, mkdir, open, realpath, rm } from "node:fs/promises";
+import { link, lstat, mkdir, open, readdir, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join, posix, relative, resolve } from "node:path";
 import { booleanFlag, noPositionals, parseArgs, stringFlag, usage } from "../args.js";
 import { CliError, type CliIo, EXIT } from "../io.js";
@@ -25,8 +25,11 @@ import {
 	recipePackages,
 	SHARING_1_RANGE,
 	SHARING_2_FLOORS,
+	SHARING_2_ONLY_PEERS,
 	SQLITE_2_FLOORS,
 	SQLITE_PACKAGE_RANGES,
+	START_RANGE,
+	START_SERVER_RANGE,
 } from "../recipes.js";
 import { safeText } from "../safe.js";
 import {
@@ -58,15 +61,17 @@ First choice, --mode:
   sharing   Resource sharing over your database and sign-in provider
 
 Writes, under src/authz/ (or lib/authz/ when there is no src/ directory):
-  core      policy.ts, and middleware.ts (Hono, Express, Fastify) or authorizer.ts (Next.js, Node)
+  core      policy.ts, and middleware.ts (Hono, Express, Fastify), authorizer.ts (Next.js, Node)
+            or both (TanStack Start)
   sharing   policy.ts, resources.ts, the server-only storage, identity and Sharing wiring,
-            migrate.ts, and for Next.js the route handlers under app/api/
+            migrate.ts, and the route handlers under app/api/ for Next.js, or under
+            src/routes/api/ (or app/routes/api/) for TanStack Start
 
 Options:
   --dir <path>              The project directory. Default: the current directory
   --mode <mode>             core or sharing. Default: sharing when a sharing option is given,
                             a question at a terminal, otherwise core
-  --framework <name>        next, hono, express, fastify or node. Default: detected
+  --framework <name>        next, tanstack-start, hono, express, fastify or node. Default: detected
   --db <name>               postgres or sqlite (sharing). Default: detected from the driver
   --auth <name>             better-auth, clerk, workos or custom (sharing). Default: detected
   --accounts individual     Use individual accounts with PostgreSQL and Clerk or Better Auth
@@ -421,6 +426,16 @@ async function decide(
 		notes.push(
 			'React: rolebook-provider.tsx is a "use client" component. It imports no database driver, server SDK or secret; keep it that way.',
 		);
+	if (framework.value === "tanstack-start") {
+		if (react.value)
+			notes.push(
+				"React: rolebook-provider.tsx is browser code. It imports no database driver, server SDK or secret; keep it that way.",
+			);
+		if (db.value === "sqlite" && (packageManager.value === "bun" || auth.value === "better-auth"))
+			notes.push(
+				"TanStack Start with bun:sqlite: run both the development server and the built app on Bun (for example bun --bun vite dev). The vite command otherwise starts on Node, which has no bun:sqlite.",
+			);
+	}
 	return {
 		mode,
 		framework,
@@ -469,26 +484,38 @@ async function planPackages(
 
 async function versionCandidates(root: string, name: string, ranges: readonly string[]) {
 	const installed = (await installedManifest(root, name))?.manifest.version;
-	const lowest = (range: string) => /^[\^~=]?v?(\d+\.\d+\.\d+)$/.exec(range.trim())?.[1];
-	// Declared once: the installed version when there is one, else the range's lowest version.
-	// Declared in several sections: the installed version and every range's lowest version.
+	const { default: semver } = await import("semver");
+	const lowest = (range: string) => {
+		const match = /^[\^~=]?v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(
+			range.trim(),
+		)?.[1];
+		return match === undefined ? undefined : (semver.valid(match) ?? undefined);
+	};
+	// A stale installation must not override a declared pin that excludes it: the next install
+	// replaces it. The installed version is always checked. The lowest version of each range is
+	// checked too, unless a single declaration admits the installed version or cannot be compared
+	// with it (a workspace, file or tag reference).
+	let installedDecides = false;
+	if (installed !== undefined && ranges.length === 1) {
+		const range = packageSelector(semver, ranges[0] as string);
+		installedDecides =
+			range === undefined || (range !== null && semver.satisfies(installed, range));
+	}
 	const candidates: readonly (readonly [label: string, version: string | undefined])[] = [
 		...(installed === undefined ? [] : [[installed, installed] as const]),
-		...(installed === undefined || ranges.length > 1
-			? ranges.map((range) => [range, lowest(range)] as const)
-			: []),
+		...(installedDecides ? [] : ranges.map((range) => [range, lowest(range)] as const)),
 	];
 	return candidates;
 }
 
 /**
  * Every `@rolebook/*` package the project declares, in any dependency section and whatever the
- * recipe, that has a Sharing peer (`SHARING_2_FLOORS`) and may be a release before its first one
- * whose Sharing peer accepts Sharing 2: the installed version when there is one, else the lowest
- * version the declared range allows. A package declared in more than one section is held to every
- * declaration (a package manager may resolve any of them: npm lets `optionalDependencies` override
- * `dependencies`): the installed version and the lowest version of each range must all accept
- * Sharing 2. A range this cannot read (`*`, a union, a tag)
+ * recipe, that once had a Sharing 1.x peer (`SHARING_2_FLOORS`) and may be a release before its first one
+ * whose Sharing peer accepts Sharing 2. The installed version decides when the declared range admits
+ * it. Otherwise the lowest version that range allows is checked too. A package declared in more than
+ * one section is held to every declaration (a package manager may resolve any of them: npm lets
+ * `optionalDependencies` override `dependencies`): the installed version and the lowest version of
+ * each range must all accept Sharing 2. A range this cannot read (`*`, a union, a tag)
  * counts as such a release. Each is named as `name@version-or-range` (the first that may not
  * accept Sharing 2), in name order.
  */
@@ -509,6 +536,36 @@ async function sharing1Pins(root: string, manifest: Manifest): Promise<readonly 
 	return pins;
 }
 
+/**
+ * Refuses a plan in which a declared package that only works with Sharing 2.x (`companions`) would
+ * meet an older Sharing: one the project declares, or one that another package holds back.
+ */
+async function checkSharing2Companions(
+	root: string,
+	manifest: Manifest,
+	companions: readonly string[],
+	pins: readonly string[],
+	required: string,
+) {
+	const sharing = "@rolebook/sharing";
+	const needs = `${companions.join(", ")} in package.json ${companions.length === 1 ? "requires" : "require"} ${sharing} ${required}.`;
+	const ranges = everyDeclaredRange(manifest)[sharing] ?? [];
+	const candidates = ranges.length > 0 ? await versionCandidates(root, sharing, ranges) : [];
+	const incompatible = candidates.find(
+		([, version]) => version === undefined || satisfiesCaret(version, required) !== true,
+	);
+	if (incompatible)
+		throw new CliError(
+			"INCOMPATIBLE_SHARING_PEERS",
+			`${needs} Update ${sharing}@${incompatible[0]} to a version matching ${required} before running init.`,
+		);
+	if (pins.length > 0)
+		throw new CliError(
+			"INCOMPATIBLE_SHARING_PEERS",
+			`${needs} Update ${pins.join(", ")} to support Sharing 2 before running init.`,
+		);
+}
+
 // The PostgreSQL adapter's Sharing 1.x floor is above the last 1.x release in the
 // release plan. Never invent a 1.2.x install to work around an older companion.
 async function checkPostgresPeers(
@@ -516,13 +573,12 @@ async function checkPostgresPeers(
 	manifest: Manifest,
 	pins: readonly string[],
 	adapterRange: string,
-	individual: boolean,
+	peer: string,
 ) {
 	const postgres = "@rolebook/sharing-postgres";
 	const sharing = "@rolebook/sharing";
 	const declared = everyDeclaredRange(manifest);
 
-	const peer = individual ? "^2.0.1" : "^1.2.0 || ^2.0.0";
 	let requiresSharing2 = !declared[sharing];
 	for (const [name, required] of [
 		[postgres, adapterRange],
@@ -552,6 +608,87 @@ async function checkPostgresPeers(
 	}
 }
 
+/**
+ * Refuses a project whose `name` is too old for the generated TanStack Start files: a declared range
+ * that allows no release in `required`, or an older installed copy. Returns a note when neither shows
+ * which release will load.
+ */
+async function checkStartPackage(
+	directories: readonly string[],
+	manifest: Manifest,
+	name: string,
+	required: string,
+	needs: string,
+): Promise<string | undefined> {
+	const { default: semver } = await import("semver");
+	const refuse = (found: string) =>
+		new CliError(
+			"INCOMPATIBLE_TANSTACK_START",
+			`The TanStack Start files need ${name} ${required}, ${needs}, but found ${found}. Update it, install it and run init again.`,
+		);
+	const ranges: string[] = [];
+	for (const section of [
+		"dependencies",
+		"devDependencies",
+		"optionalDependencies",
+		"peerDependencies",
+	] as const) {
+		const entries = manifest[section];
+		if (entries === undefined) continue;
+		if (!entries || typeof entries !== "object" || Array.isArray(entries))
+			throw refuse(`invalid ${section} in package.json`);
+		if (!Object.hasOwn(entries, name)) continue;
+		const spec = entries[name];
+		if (typeof spec !== "string") throw refuse(`invalid declaration in ${section}`);
+		ranges.push(spec);
+	}
+	let certain = true;
+	for (const spec of ranges) {
+		const range = packageSelector(semver, spec);
+		if (range === null || (range !== undefined && !allowsStable(semver, range, required)))
+			throw refuse(`${name}@${spec}`);
+		if (range === undefined || !semver.subset(range, required)) certain = false;
+	}
+	// A broken nearer package must not be hidden by a valid hoisted version.
+	let installed = false;
+	for (const from of directories) {
+		for (let dir = from; ; dir = dirname(dir)) {
+			const folder = join(dir, "node_modules", name);
+			try {
+				await lstat(folder);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+					throw refuse(`unreadable installation at ${folder}`);
+				if (dirname(dir) === dir) break;
+				continue;
+			}
+			const version = (await readManifest(join(folder, "package.json")))?.version;
+			if (typeof version !== "string" || !semver.valid(version))
+				throw refuse(`invalid installation at ${folder}`);
+			if (!semver.satisfies(version, required, { includePrerelease: true }))
+				throw refuse(`${name}@${version} (installed at ${folder})`);
+			installed = true;
+			break;
+		}
+	}
+	if (installed) return undefined;
+	if (!ranges.length && name === "@tanstack/react-start")
+		return `This recipe assumes a TanStack Start app. Install ${name} ${required} before building.`;
+	return certain
+		? undefined
+		: `Check that ${name} resolves to ${required} when it is installed: the declared ${ranges.join(", ")} does not guarantee it.`;
+}
+
+/**
+ * What the TanStack Start files need from an authz file that already exists, for example one written
+ * when the project was set up as Hono: [file, a text that must be in it, only if it has this text].
+ */
+const START_NEEDS = [
+	["middleware.ts", "requireBinding", ""],
+	["sharing-route.ts", "sharingHandlers", ""],
+	["auth.ts", "tanstackStartCookies", "betterAuth("],
+] as const;
+
 const SQLITE_ADAPTER = "@rolebook/sharing-sqlite";
 const LIBSQL_CLIENT = "@libsql/client";
 
@@ -559,7 +696,7 @@ type Semver = typeof import("semver");
 
 // A normalized registry range, undefined for a source needing an installed
 // version, or null for a malformed selector. npm: aliases have registry targets.
-function sqliteSelector(semver: Semver, spec: string): string | undefined | null {
+function packageSelector(semver: Semver, spec: string): string | undefined | null {
 	let target = spec.trim();
 	if (/^npm:/i.test(target)) {
 		const alias = /^npm:(?:@[\w.-]+\/)?[\w.-]+(?:@(.*))?$/i.exec(target);
@@ -576,6 +713,8 @@ function sqliteSelector(semver: Semver, spec: string): string | undefined | null
 	}
 	const range = semver.validRange(target);
 	if (range !== null) return range;
+	// npm parses versions and ranges loosely, so leading-zero forms like 02.0.1 are malformed ranges, not tags.
+	if (semver.validRange(target, true) !== null) return null;
 	// npm registry tags must survive encodeURIComponent unchanged.
 	return /^[a-z0-9_.!~*'()-]+$/i.test(target) ? undefined : null;
 }
@@ -597,7 +736,7 @@ function allowsStable(semver: Semver, range: string, constraint: string) {
 async function usesExistingWorker(from: string, manifest: Manifest): Promise<boolean> {
 	const declared = everyDeclaredRange(manifest);
 	const { default: semver } = await import("semver");
-	const ranges = (declared[SQLITE_ADAPTER] ?? []).map((spec) => sqliteSelector(semver, spec));
+	const ranges = (declared[SQLITE_ADAPTER] ?? []).map((spec) => packageSelector(semver, spec));
 	// A stale installation must not override a declared upgrade to 2.x.
 	for (const range of ranges) {
 		if (range === null || (range !== undefined && !allowsStable(semver, range, "^1.2.0")))
@@ -662,7 +801,7 @@ async function checkSqlitePackage(
 		declared = true;
 		const spec = entries[name];
 		if (typeof spec !== "string") throw invalid(`${section} must specify ${name} as a string.`);
-		const range = sqliteSelector(semver, spec);
+		const range = packageSelector(semver, spec);
 		if (range === null) throw invalid(`Invalid version range for ${name} in ${section} (${spec}).`);
 		if (range === undefined) {
 			unread.push(spec);
@@ -777,6 +916,7 @@ function sharingSteps(
 	authz: string,
 	files: readonly { readonly path: string; readonly contents: string }[],
 	moduleType: boolean,
+	startRoutes: string | undefined,
 ): string[] {
 	const steps: string[] = [];
 	const at = (name: string) => posix.join(authz, name);
@@ -787,9 +927,10 @@ function sharingSteps(
 			),
 		),
 	];
-	steps.push(`Set these server secrets: ${secrets.join(", ")}`);
+	steps.push(`Set these server ${startRoutes ? "settings" : "secrets"}: ${secrets.join(", ")}`);
 	const auth = choices.auth?.value;
-	const next = choices.framework.value === "next";
+	// Next.js and TanStack Start recipes write the route files; the others say how to mount them.
+	const routed = choices.framework.value === "next" || startRoutes !== undefined;
 	if (choices.accounts) {
 		steps.push(
 			"Choose a stable ROLEBOOK_ACCOUNT_NAMESPACE for this sign-in deployment. Create public.rolebook_account and public.project with tenant_id set to accounts.tenantId. Provision and revoke users through accounts.lifecycle in trusted application code.",
@@ -805,24 +946,28 @@ function sharingSteps(
 	} else if (auth === "clerk" || auth === "workos") {
 		const name = auth === "clerk" ? "Clerk" : "WorkOS";
 		steps.push(
-			next
+			routed
 				? `Point the ${name} webhook for user and organization membership events at /api/webhooks/${auth}`
 				: `Serve handleIdentityWebhook from ${at("identity.ts")} on a webhook route for ${name} user and organization membership events`,
 		);
 	}
 	if (auth === "custom")
 		steps.push(
-			`Fill in getContext in ${at("context.ts")} and identitySource in ${at("sharing-options.ts")} from your sign-in system`,
+			`Fill in ${startRoutes ? "verifiedSession (after migrating any kept context file)" : "getContext"} in ${at("context.ts")} and identitySource in ${at("sharing-options.ts")} from your sign-in system`,
 		);
-	if (auth === "better-auth" && !next)
+	if (auth === "better-auth" && !routed)
 		steps.push(
 			'Mount Better Auth at /api/auth/*: with Hono, app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw)); with Express or Fastify, toNodeHandler(auth) from better-auth/node',
 		);
-	if ((choices.accounts || auth !== "better-auth") && !next)
+	if ((choices.accounts || auth !== "better-auth") && !routed)
 		steps.push(
 			choices.framework.value === "hono"
 				? `Mount sharingRoute from ${at("sharing-route.ts")}: app.all("/api/sharing/*", sharingRoute)`
 				: `Mount serveSharing from ${at("sharing-route.ts")} at /api/sharing, as its comment shows`,
+		);
+	if (startRoutes !== undefined)
+		steps.push(
+			`Start the development server or run a build once: TanStack Router adds the files in ${startRoutes}/api to its route tree, and they type-check only after that`,
 		);
 	if (choices.react?.value === true)
 		steps.push(
@@ -838,6 +983,46 @@ function sharingSteps(
 			"Scaffold a storage adapter contract test: npx --no rolebook sharing add <resource>",
 		);
 	return steps;
+}
+
+/**
+ * Match the default Start route conventions without loading the project's router config. Follow
+ * only directories that can contain this URL, never symlinks. A route group or pathless layout
+ * adds no URL segment, and a trailing underscore changes nesting only.
+ */
+async function existingStartRoute(
+	directory: string,
+	target: string,
+	parents: readonly string[] = [],
+): Promise<string | undefined> {
+	for (const entry of await readdir(directory, { withFileTypes: true })) {
+		const { name } = entry;
+		if (name.startsWith("-") || name.startsWith(".")) continue;
+		const folder = entry.isDirectory();
+		if (!folder && !/\.[jt]sx?$/.test(name)) continue;
+		// Tokens can span directories, as in api/sharing/$/index/route.ts.
+		const stem = folder ? name : name.slice(0, name.lastIndexOf("."));
+		const segments = [...parents, ...stem.split(".")];
+		if (!folder && segments.at(-1) === "route") segments.pop();
+		if (!folder && segments.at(-1) === "index") segments.pop();
+		const path = segments
+			.filter((part) => !part.startsWith("_") && !/^\(.+\)$/.test(part))
+			.map((part) => part.replace(/_$/, "").replace(/\[([a-zA-Z0-9]+)\]/g, "$1"))
+			.join("/")
+			.toLowerCase();
+		if (!folder) {
+			if (path === target) return name;
+		} else if (
+			!path ||
+			path === target ||
+			target.startsWith(`${path}/`) ||
+			path === `${target}/index`
+		) {
+			const match = await existingStartRoute(join(directory, name), target, segments);
+			if (match) return `${name}/${match}`;
+		}
+	}
+	return undefined;
 }
 
 export async function runInit(argv: readonly string[], io: CliIo): Promise<number> {
@@ -891,14 +1076,26 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		adapterTests: choices.adapterTests,
 	};
 
-	const authzParts = existsSync(join(root, "src")) ? ["src", "authz"] : ["lib", "authz"];
+	const start = recipe.framework === "tanstack-start";
+	// Start's default source directory is src/, so its routes go there unless only app/routes exists.
+	const sourceRoutes = start ? await containedDirectory(root, ["src", "routes"], false) : undefined;
+	const appRoutes =
+		start && !sourceRoutes ? await containedDirectory(root, ["app", "routes"], false) : undefined;
+	const routes = appRoutes ? "app/routes" : "src/routes";
+	// Writing src/routes creates src/, and a second run must still find the first run's files.
+	const authzParts =
+		existsSync(join(root, "src")) || (start && routes === "src/routes")
+			? ["src", "authz"]
+			: ["lib", "authz"];
 	const authz = authzParts.join("/");
-	const app = existsSync(join(root, "src", "app"))
-		? "src/app"
-		: existsSync(join(root, "app")) || authzParts[0] === "lib"
-			? "app"
-			: "src/app";
-	const scaffold = recipeFiles(recipe, { authz, app });
+	const app =
+		recipe.framework === "next" && existsSync(join(root, "src", "app"))
+			? "src/app"
+			: recipe.framework !== "next" || existsSync(join(root, "app")) || authzParts[0] === "lib"
+				? "app"
+				: "src/app";
+	const scaffold = recipeFiles(recipe, { authz, app, routes });
+	const routesRoot = sourceRoutes ?? appRoutes;
 
 	// Every directory on the way must be a real directory of the project, even in a dry run.
 	const files: { path: string; status: FileStatus }[] = [];
@@ -911,6 +1108,14 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 				() => true,
 				() => false,
 			));
+		// An existing route can be spelled differently. Report it as a conflict, never as a write target.
+		if (routesRoot && file.path.startsWith(`${routes}/`)) {
+			const existing = await existingStartRoute(routesRoot, file.path.slice(routes.length + 1, -3));
+			if (existing) {
+				files.push({ path: `${routes}/${existing}`, status: "exists" });
+				continue;
+			}
+		}
 		files.push({ path: file.path, status: present ? "exists" : "would-create" });
 	}
 	if (recipe.mode === "sharing") {
@@ -959,7 +1164,12 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	const from = join(root, ...authzParts);
 	const existingWorker =
 		sqlite && recipe.auth === "better-auth" && (await usesExistingWorker(from, manifest));
-	const ranges = recipe.accounts
+	const declaredNames = everyDeclaredDependency(manifest);
+	const companions =
+		recipe.mode === "sharing"
+			? Object.keys(SHARING_2_ONLY_PEERS).filter((name) => Object.hasOwn(declaredNames, name))
+			: [];
+	const recipeRanges: Readonly<Record<string, string>> = recipe.accounts
 		? {
 				...PACKAGE_RANGES,
 				"@rolebook/sharing": "^2.0.1",
@@ -971,6 +1181,18 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 			: sqlite
 				? SQLITE_PACKAGE_RANGES
 				: PACKAGE_RANGES;
+	// The highest Sharing floor among the recipe and the packages that need Sharing 2.x.
+	const sharingRange = companions
+		.map((name) => SHARING_2_ONLY_PEERS[name] as string)
+		.reduce(
+			(highest, range) => (satisfiesCaret(range.slice(1), highest) ? range : highest),
+			recipeRanges["@rolebook/sharing"] as string,
+		);
+	const ranges = {
+		...recipeRanges,
+		"@rolebook/sharing": sharingRange,
+		...(start ? { "@rolebook/server": START_SERVER_RANGE } : {}),
+	};
 	let dependencies = await planPackages(root, manifest, packages.dependencies, ranges);
 	const devDependencies = await planPackages(root, manifest, packages.devDependencies, ranges);
 	const notes = [...choices.notes];
@@ -978,6 +1200,27 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		notes.push(
 			'Add "type": "module" to package.json before you run the migration step. tsx otherwise compiles migrate.ts as CommonJS, which cannot load it or the Rolebook packages. The field also applies to your own .js files: rename the CommonJS ones to .cjs.',
 		);
+	if (start) {
+		const checks = [
+			await checkStartPackage(
+				[from, join(root, posix.dirname(routes)), root],
+				manifest,
+				"@tanstack/react-start",
+				START_RANGE,
+				"the first with createCsrfMiddleware and its default CSRF check",
+			),
+			packages.dependencies.includes("@rolebook/server")
+				? await checkStartPackage(
+						[from],
+						manifest,
+						"@rolebook/server",
+						START_SERVER_RANGE,
+						"the first with @rolebook/server/tanstack-start",
+					)
+				: undefined,
+		];
+		notes.push(...checks.filter((note) => note !== undefined));
+	}
 	const sharing = dependencies.find((pkg) => pkg.name === "@rolebook/sharing");
 	const postgres =
 		sharing !== undefined &&
@@ -1022,14 +1265,19 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		}
 		if (upgrades.length > 0) throw new CliError("INCOMPATIBLE_SHARING_SQLITE", upgrades.join(" "));
 	}
-	const pins = postgres || sharing?.status === "add" ? await sharing1Pins(root, manifest) : [];
+	const pins =
+		postgres || sharing?.status === "add" || companions.length > 0
+			? await sharing1Pins(root, manifest)
+			: [];
+	if (companions.length > 0)
+		await checkSharing2Companions(root, manifest, companions, pins, sharingRange);
 	if (postgres) {
 		await checkPostgresPeers(
 			root,
 			manifest,
 			pins,
-			ranges["@rolebook/sharing-postgres"] as string,
-			!!recipe.accounts,
+			recipeRanges["@rolebook/sharing-postgres"] as string,
+			recipe.accounts || companions.length > 0 ? sharingRange : "^1.2.0 || ^2.0.0",
 		);
 	} else if (pins.length > 0) {
 		dependencies = dependencies.map((pkg) =>
@@ -1129,6 +1377,12 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		const wiring = files.find((file) => file.path !== policyPath);
 		if (wiring !== undefined)
 			nextSteps.push(`Fill in getBinding in ${wiring.path} from your session`);
+		if (start)
+			nextSteps.push(
+				`Set binding.context.tenantId in getBinding from the verified session. Use that same tenant for assignments and resource queries`,
+				`Add requireBinding from ${posix.join(authz, "middleware.ts")} to protected HTTP routes (server: { middleware: [requireBinding] }) and directly called server functions (.middleware([requireBinding])). Check the resource with authorizer.bind(context.binding)`,
+				"For functions called by loaders, return a refusal as data. See https://rolebook.dev/docs/tanstack-start#guard-a-server-function",
+			);
 	} else
 		nextSteps.push(
 			`Rename the resources and roles in ${policyPath} and ${posix.join(authz, "resources.ts")} to your model`,
@@ -1138,7 +1392,68 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 			`Install the packages: ${commands.map(displayCommand).join(" && ")} (or run init again with --install)`,
 		);
 	if (choices.mode.value === "sharing")
-		nextSteps.push(...sharingSteps(choices, authz, scaffold, needsModuleType(choices, manifest)));
+		nextSteps.push(
+			...sharingSteps(
+				choices,
+				authz,
+				scaffold,
+				needsModuleType(choices, manifest),
+				start ? routes : undefined,
+			),
+		);
+	if (start) {
+		const marker = "@tanstack/react-start/server-only";
+		for (const { path, contents } of scaffold) {
+			if (!conflicts.includes(path)) continue;
+			if (!(await lstat(join(root, path))).isFile()) {
+				nextSteps.push(
+					`${path} could not be verified. Check the linked or non-regular file against the generated setup before using it, including server-only imports and session checks`,
+				);
+				continue;
+			}
+			const source = readFileSync(join(root, path), "utf8");
+			if (
+				contents.includes(marker) &&
+				!/^\s*import\s*["']@tanstack\/react-start\/server-only["']/m.test(source)
+			)
+				nextSteps.push(
+					`${path} needs ${marker} to prevent browser imports. Add import "${marker}" to the kept file`,
+				);
+			for (const [name, needed, when] of START_NEEDS) {
+				if (path === posix.join(authz, name) && source.includes(when) && !source.includes(needed))
+					nextSteps.push(
+						`${path} already existed without ${needed}, which the TanStack Start setup needs. Add it, or move the file away and run init again`,
+					);
+			}
+			// Compare only the features this recipe actually generates. Better Auth's organization
+			// provider, for example, supplies its own session transport.
+			const required =
+				basename(path) === "rolebook-provider.tsx"
+					? ["scopeHeaders", "x-rolebook-actor", "x-rolebook-tenant"]
+					: basename(path) === "context.ts"
+						? [
+								"verifiedSession",
+								"matchesExpectedScope",
+								"x-rolebook-actor",
+								"x-rolebook-tenant",
+								"VITE_CLERK_PUBLISHABLE_KEY",
+							]
+						: [];
+			const missing = required.filter((text) => contents.includes(text) && !source.includes(text));
+			if (missing.length)
+				nextSteps.push(
+					`${path} needs ${missing.join(", ")}. Before serving requests, back up and move the file, rerun init and port your changes while keeping the session scope checks`,
+				);
+		}
+		const kept = conflicts.filter((path) => path.startsWith(`${routes}/`));
+		if (kept.length > 0)
+			nextSteps.push(
+				`${kept.join(", ")} already existed and ${kept.length === 1 ? "was" : "were"} left unchanged: check that ${kept.length === 1 ? "it serves" : "they serve"} the handlers in ${authz}`,
+			);
+		nextSteps.push(
+			`Keep the CSRF check of your server functions. ${posix.join(posix.dirname(routes), "start.ts")} replaces TanStack Start's default, so if you have that file, or add it, add createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" }) to the requestMiddleware array in createStart() and keep your other middleware`,
+		);
+	}
 	nextSteps.push(`Check the setup: npx --no rolebook doctor --policy ${policyPath}`);
 
 	const choice = <T>(value: Choice<T> | undefined) =>

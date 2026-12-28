@@ -1,0 +1,76 @@
+---
+title: Developer lab
+description: Build one offline HTML page to try guarded AI tools, debug a decision, review grants, explore a policy graph and pick packages.
+---
+
+The developer lab is one HTML file that runs the real Rolebook Core and AI tool guards on fictional data. Open
+it from disk. It needs no server, account or model key, and it sends and saves nothing.
+
+## Build and open it
+
+You need Git and [Bun](https://bun.sh) 1.4.3. The lab is part of the Rolebook repository and is not on npm.
+
+```bash
+git clone https://github.com/rolebook-authz/rolebook.git
+cd rolebook
+bun ci
+bun run workspaces -- verify --package @rolebook/example-developer-lab
+```
+
+This builds the packages the lab uses, builds the page and runs its tests. Then open
+`examples/developer-lab/dist/rolebook-developer-lab.html` in your browser. You can copy that file anywhere.
+The page is tested in Chromium only.
+
+## Refuse a rename after access ends
+
+1. In **AI playground**, select **Read document**. Maya's response has the title and status. The budget is
+   removed, because her roles deny that field.
+2. Select **Propose rename**. The title does not change yet.
+3. Select **Revoke rename access**, then **Confirm and run**. The guard refuses the call and the title stays
+   the same.
+4. Select **Inspect the decision** to see that no remaining grant allows a rename. After a read, select **Why?**
+   next to a field to see why it was returned or removed.
+
+Select **Reset** to start again, and choose another adapter to compare them. If grants or the clock change
+before the lab displays a read or a proposal, start it again. Once a rename is waiting for review, you can
+still run it to see the guard check current access. The lab discards an outdated refusal if access returns
+before the result appears. A rename that already succeeded stays saved. Each refusal names who stopped the call.
+
+| Refused by | What happened |
+| --- | --- |
+| Application | TanStack AI and MCP only. The page checked access before asking for a review and made no call, so the model gets nothing |
+| Guard | The guard refused the call, so the tool did not run |
+| Tool | The guard allowed the call, but access ended before the write. The tool checked again and changed nothing. The lab's tests cover this case, because it is too brief to reach by hand |
+
+## The five tools
+
+| Tool | What you can do |
+| --- | --- |
+| AI playground | Send a call through the guard for the Vercel AI SDK, TanStack AI or an MCP server. Compare the source document with what the model gets |
+| Debugger | Check one person, document, action and field. See the decision code, the rule that decided and the full trace from [`explain()`](/docs/authorization-decisions) |
+| Access review | Revoke or restore one grant, or move the clock past an expiry. See what each person can still do through their other grants |
+| Policy graph | Follow a role's own and inherited rules to each action and field, and check any of them live |
+| Packages | Choose a task and get the install command, peers and imports. Rolebook versions come from the repository's release inventory. It says when something is not on npm yet |
+
+The tools share one set of people, grants and documents, so a grant that you revoke in one is revoked in all.
+
+## What the lab does not show
+
+- **No AI runtime.** The page calls each guard directly. No model, SDK runtime, chat middleware or MCP transport
+  runs. See [AI tool calls](/docs/ai-tools) for how to connect them.
+- **No real approval.** The lab simulates both sides of a manual approval. In an app, the Vercel AI SDK
+  emits the request and your application adds the person's answer to the messages. For TanStack AI and MCP,
+  the lab checks access and holds the call itself, as your application would.
+- **No stored data.** The clock, grants and documents live in the page's memory.
+
+<Callout type="warn" title="Keep authorization on your server">
+The lab runs the guards in a browser only because all of its data is made up. In your application, take the user
+from a verified session on the server, load their grants there, and check access in the same transaction as the
+write. See the [security model](/docs/security-model).
+</Callout>
+
+## Next steps
+
+- Run a complete app with [Starter apps](/docs/starter-apps).
+- Guard your own tools with [AI tool calls](/docs/ai-tools).
+- Compare all packages in the [Package guide](/docs/packages).

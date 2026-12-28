@@ -129,7 +129,7 @@ describe("rolebook test grammar", () => {
 			});
 		}
 		expect((await run(["--help"])).stdout).toContain(
-			"  test          Run authorization test cases",
+			"  test            Run authorization test cases",
 		);
 	});
 

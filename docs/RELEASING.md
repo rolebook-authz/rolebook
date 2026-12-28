@@ -337,6 +337,21 @@ It sends a local notification on failure or recovery. Inspect `audit-status.json
 `audit.log` in the state directory. Use `bash scripts/release/install-audit.sh --remove`
 to stop it. No scheduled job publishes or repairs anything.
 
+### Check the published packages
+
+After the release record merges, run `bun run verify:published -- --only npm` on a disposable Linux
+machine with Docker. It verifies the signed provenance of every recorded release and the registry
+signature of every locked dependency, then runs the README quick start against the package that npm
+serves. Exit code 1 means that a published package failed a check. Exit code 2 means that the run was
+inconclusive, so it is not a pass. See [Published package check](./MAINTAINING.md#published-package-check).
+
+Without such a machine, run the **Docker verification** workflow on `main` with the mode `npm`. Start a
+new run after each release record merges, because a re-run keeps the old commit. See
+[Run a Docker check on GitHub](./MAINTAINING.md#run-a-docker-check-on-github).
+
+SDK releases have their own version and are checked with `--only sdks --sdk-version <version>`, as
+[SDK releases](../sdks/RELEASING.md#check-the-published-release) explains.
+
 ### Pull request coverage
 
 The existing PR changeset check also checks runtime source changes for documentation and
@@ -396,7 +411,12 @@ bun run release:prepare -- --out release-prep
 
 `release:status` prints the intended releases. `release:prepare` versions an isolated copy,
 checks `bun.lock` with `check-manifest-lock.ts`, builds, packs, and writes `release.patch`,
-`release-plan.json`, and tarball digests under `--out`. It builds Core and every workspace the
+`release-plan.json`, and tarball digests under `--out`. It clears `--out` first, so it refuses
+any non-empty folder that contains anything other than the generated artifacts of a valid earlier
+release plan: `release-plan.json`, and the `release.patch` and `tarballs/*.tgz` files whose digests
+it records. It checks the folder again after `verify:docs` and removes only those files. Remove a
+folder left by a failed run yourself.
+`--out` also refuses a symbolic link, a file, and `.git` or anything inside it. It builds Core and every workspace the
 released packages depend on, released or not, in dependency order inside the copy, using the same
 task graph as `bun run workspaces`. For a SQLite major release, the artifact list moves the
 adapter behind consecutive companions that widen their SQLite peer range and still accept
@@ -408,7 +428,9 @@ of the preceding packages through npm, including those skipped on resume. A fail
 verification stops the upload. Wait for verification of the full set before announcements, deprecations, skills
 promotion or site updates. Workspace packages resolve to the copy, so no build reads the
 checkout's own `dist`. Third-party modules come from the checkout's install, so run `bun ci`
-first. It does not commit, tag, push, or
+first. Each new changelog section names its updated dependencies once, under one heading written by
+[`.changeset/changelog.ts`](../.changeset/changelog.ts). Earlier sections stay as they were
+published. The command does not commit, tag, push, or
 publish. Discard that directory to roll back before publication. A version that has been
 published cannot be overwritten. Ship a corrective release instead.
 
@@ -427,6 +449,13 @@ Dependabot pull requests that do not touch published package files pass without 
   least that bump in the same change, and an `initial:` note needs its first publication. Both count
   only with the new version recorded as published in the release inventory.
   An empty changeset, or one with only `none` entries, can be deleted with any release.
+
+The job also adds **Pending package releases** to its summary on the workflow run page. The table
+comes from the release planner and combines every pending changeset, so a version can include bumps
+that are already on `main`. For each package it shows the old and new version, the bump, whether the
+release is initial, explicit or derived from a dependency, and the dependency and peer ranges that
+change. It also lists `defer:` notes, which block release preparation. The table is only advice for
+reviewers: the check passes or fails without it.
 
 ## Publication
 
@@ -481,14 +510,21 @@ procedure. Never mix manual dispatches with an active coordinated release.
 3. Dispatch `.github/workflows/npm-publish.yml` with `dry_run: false` and approve the `Release`
    environment gate. `.github/scripts/npm-publish.ts` verifies `sourceCommit`, `patchSha256`, every
    tarball SHA-256, and every packed manifest before publishing each `.tgz` in `artifacts`
-   dependency order with `--access public --provenance --ignore-scripts`.
+   dependency order with `--access public --provenance --ignore-scripts`. It also applies the
+   [checks for the AI packages](#ai-packages).
 4. Confirm each package’s `dist-tags.latest` matches its planned version. Verify the original
    tarball’s SHA-256 against `release-plan.json`, then compute its SHA-512 SRI and compare it with
    `npm view <name>@<version> dist.integrity`. If a version is still missing or its `latest` tag has not updated,
    the verifier repeats registry reads for pending packages only. It makes up to 11 checks with
    increasing delays capped at one minute (up to 7 minutes 15 seconds of scheduled waiting
-   per verification phase, before the CLI upload and after the batch). A visible version with a different integrity hash fails immediately. After a visibility
-   timeout, rerun the failed job to verify the original artifacts. The job skips versions already
+   per verification phase: before each AI package and the CLI, and after the batch). All registry
+   reads and waits up to the last upload share a budget of 15 minutes, because the job stops after 30 minutes and also
+   has to upload. The budget includes the checks before the first upload and the reads for versions that a rerun skips.
+   Each read is stopped when the budget ends, and nothing more is uploaded. The final check of all packages gets another
+   8 minutes, plus what is left of the 15, so slow earlier checks cannot take its time. The log names each phase, its
+   packages, the checks made and the time spent and left. An upload does not count and is never cut off. A package that was verified
+   before one upload is not checked again until the final phase, which checks all of them. A visible version with a different integrity hash fails immediately. After a visibility
+   timeout, wait until npm shows the uploaded versions, then rerun the failed job to verify the original artifacts. The job skips versions already
    published with matching integrity.
 5. Create an annotated tag on the reviewed commit only after those versions match. Tags are not
    created by `release:prepare` or `npm-publish.yml`. Name the tag
@@ -502,6 +538,24 @@ procedure. Never mix manual dispatches with an active coordinated release.
 
 `.github/workflows/release-prepare.yml` runs `release:prepare` alone on demand and uploads the
 patch, the plan, and the digests without publishing.
+
+#### AI packages
+
+`@rolebook/vercel-ai-sdk`, `@rolebook/tanstack-ai` and `@rolebook/mcp` need `@rolebook/ai`, which needs
+Core, Guardrails and Sharing. The publisher refuses to make one available before the packages it needs:
+
+- **Before the first upload, also in a dry run.** Each Rolebook package that an AI package requires must be
+  earlier in the same release, or already on npm with a `latest` version in the required range. A name that
+  has only a prerelease placeholder does not count. So the first release needs `@rolebook/ai` ahead of
+  the three others, and a later release can hold one of them alone.
+- **Before each AI upload.** The packages it needs from the same release must be visible on npm with the
+  prepared integrity and as `latest`, also when a resumed run skipped their upload.
+
+If the check fails before the first upload, nothing was published. If a run stops later, rerun the failed job.
+
+To take the packages back before publication, revert the source change, but keep its changesets.
+Empty the ones it added, and restore the text of the ones it edited. The changeset check refuses a deletion.
+After publication, ship a corrective release.
 
 ## Support, compatibility, and deprecation
 

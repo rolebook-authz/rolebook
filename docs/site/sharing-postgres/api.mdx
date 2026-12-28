@@ -1076,7 +1076,8 @@ function createPostgresApprovalStore(options: PostgresApprovalStoreOptions): App
 ```
 
 A guardrails `ApprovalStore` backed by PostgreSQL: approval requests and their decisions persist in
-the configured schema and survive restarts. Apply the approval-store migrations first.
+the configured schema and survive restarts. Apply the approval-store migrations first. Needs
+PostgreSQL 16 or later.
 
 ### `PostgresApprovalStoreOptions`
 
@@ -1336,10 +1337,17 @@ function createPostgresPolicyStore(options: CreatePostgresPolicyStoreOptions): P
 
 A `PolicyStore` over the policy-store tables, with serializable retries.
 
-Pass a page's `nextCursor` back unchanged. On every driver, `listVersions` and `listAudit` refuse a
-cursor whose timestamp field is not in the exact form the store issues, with
+Pass a page's `nextCursor` back unchanged. On every driver, each list method refuses a cursor that
+does not decode, or that has a field not in the exact form the store issues, with
 [`PolicyAdministrationError`](/docs/sharing/api-errors#policyadministrationerror) and code
-`INVALID_CURSOR`. Cursors the store issued earlier keep working.
+`INVALID_CURSOR`, before it queries the database.
+
+`listVersions` and `listAudit` return every row once, also when other SQL wrote rows less than a
+millisecond apart. The store itself writes whole milliseconds. Paging covers the years `0001` to
+`9999`: a page that would have to continue after a row outside them throws
+[`PolicyStoreRowError`](#policystorerowerror). Cursors that earlier versions issued keep working. One
+that stopped at a row with a microsecond part can still leave out rows of that millisecond; to list
+them, start again from the first page.
 
 ### `CreatePostgresPolicyStoreOptions`
 
@@ -1738,7 +1746,7 @@ Reports an unacknowledged commit outcome. The connection is discarded without an
 function createPgExecutor(pool: PgPoolSource, options?: CreatePgExecutorOptions): ParameterizedSqlExecutor;
 ```
 
-Adapts a pool to the parameterized SQL executor. Each transaction uses one checked-out client; nested and detached transaction use is rejected. Accepted queries are drained before rollback and release, and there is no automatic callback replay. This is an executor, not an authorization guard: application SQL is trusted and must not issue `COMMIT`, `ROLLBACK` or isolation changes itself.
+Adapts a pool to the parameterized SQL executor. Each transaction uses one checked-out client; nested and detached transaction use is rejected. Accepted queries are drained before rollback and release, and there is no automatic callback replay. A query that rejects inside a transaction, or whose parameters cannot be read, rolls the whole transaction back, even if the callback catches the error. If the callback then returns normally with no unawaited queries, the transaction rejects with the first such error, unchanged. An error the callback throws itself, or the error for a query it did not await, takes precedence. A read-page transaction (strict listing and named queries) also rolls back in both cases, and the page cannot be committed. The one exception is a query refused because another statement of the page is still running: that refusal leaves the page usable. The SQL of a query whose parameters cannot be read is never sent. This is an executor, not an authorization guard: application SQL is trusted and must not issue `COMMIT`, `ROLLBACK` or isolation changes itself.
 
 With `options.tenantRlsContext`, every transaction the executor opens, including strict listing and named-query page transactions, sets the application's tenant setting with `SET LOCAL` before any Rolebook or application SQL runs in it. Use this when application resource tables have tenant-only row-level security; see [tenant row-level security](/docs/sharing-postgres/tenant-rls). Standalone `executor.query()` never issues `SET`: it neither sets nor clears the tenant setting, so a pooled connection keeps whatever session-level or role default it already had. Run queries that rely on the tenant RLS fence inside an executor-opened transaction, from `executor.transaction()` or a read-page lease. The executor returned with a tenant context is the same checked executor every listing, named-query, stack, protected-write and hierarchy entry point accepts.
 
@@ -2745,7 +2753,7 @@ fixed and it carries no cause.
 
 ## Governance attachment
 
-Create a PostgreSQL governance attachment once for a sharing resource configuration. Give its `adapterOptions` to the PostgreSQL sharing adapter and its `attachment` to the sharing configuration. The governing-rule resolver receives both tenant and resource identifiers, preserving tenant isolation when resource IDs overlap.
+Create a PostgreSQL governance attachment once for a sharing resource configuration. Give its `adapterOptions` to the PostgreSQL sharing adapter and its `attachment` to the sharing configuration. The governing-rule resolver receives both tenant and resource identifiers, preserving tenant isolation when resource IDs overlap. Governance needs PostgreSQL 16 or later, and its `tablePrefix` is a lowercase identifier of at most 30 characters.
 
 ### `createPostgresGovernanceAttachment`
 

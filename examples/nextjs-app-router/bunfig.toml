@@ -1,0 +1,2 @@
+# Disable Bun’s .env loading. Next.js reads its own .env files when it runs on Node.
+env = false

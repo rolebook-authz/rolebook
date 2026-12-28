@@ -1,5 +1,13 @@
 import { spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import {
+	cpSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -136,6 +144,7 @@ try {
 	// from this install. --version and init must work; a command that reads a policy says what is
 	// missing.
 	const bare = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-cli-bare-")));
+	process.once("exit", () => rmSync(bare, { recursive: true, force: true }));
 	for (const name of ["cli", "client", "http"]) {
 		cpSync(
 			join(process.cwd(), "node_modules/@rolebook", name),

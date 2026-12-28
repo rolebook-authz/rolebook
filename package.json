@@ -45,7 +45,11 @@
 		"packages/*",
 		"skills",
 		"examples/sharing-hono-sqlite",
-		"examples/delegated-agent-sqlite"
+		"examples/delegated-agent-sqlite",
+		"examples/tanstack-start",
+		"examples/nextjs-app-router",
+		"examples/ai-agent",
+		"examples/developer-lab"
 	],
 	"peerDependenciesMeta": {
 		"hono": {
@@ -76,7 +80,7 @@
 		"build:packages": "bun .github/scripts/workspaces.ts build --preset publishable",
 		"docs:generate": "bun scripts/docs/generate-skill-pages.ts",
 		"verify:release-content": "bun run --cwd skills build && bun scripts/docs/release-content.ts --live",
-		"check:docs": "bun run docs:generate && bun test scripts/docs/release-content.test.ts && bun scripts/docs/check-mdx.ts && bun scripts/docs/check-snippets.ts",
+		"check:docs": "bun run docs:generate && bun test scripts/docs/release-content.test.ts scripts/docs/developer-lab.test.ts && bun scripts/docs/check-mdx.ts && bun scripts/docs/check-snippets.ts",
 		"verify:docs": "bun run build && bun run build:packages && bun run check:docs && bun test scripts/docs/entry-points.test.ts",
 		"verify": "bun .github/scripts/check-bun-version.ts && bun run verify:core && bun run verify:workspaces",
 		"pack:check": "bun .github/scripts/pack-check.ts",
@@ -88,12 +92,13 @@
 		"changeset:check": "bun .github/scripts/changeset-check-cli.ts",
 		"release:orchestrate": "bun scripts/release/promote.ts",
 		"release:audit": "bun scripts/release/audit.ts",
+		"verify:published": "bun scripts/release/verify-published.ts",
 		"release:status": "bun .github/scripts/release-plan-cli.ts status",
 		"release:prepare": "bun .github/scripts/release-plan-cli.ts prepare"
 	},
 	"name": "@rolebook/core",
 	"sideEffects": false,
-	"version": "1.3.0",
+	"version": "1.3.1",
 	"devDependencies": {
 		"@arethetypeswrong/cli": "0.18.5",
 		"@changesets/apply-release-plan": "8.2.0",
@@ -103,6 +108,10 @@
 		"@changesets/read": "1.1.0",
 		"@changesets/types": "7.1.0",
 		"@manypkg/get-packages": "3.1.0",
+		"@sigstore/bundle": "4.0.0",
+		"@sigstore/core": "3.2.1",
+		"@sigstore/protobuf-specs": "0.5.1",
+		"@sigstore/verify": "3.1.1",
 		"@types/bun": "^1.4.3",
 		"@types/node": "^26.6.11",
 		"@types/semver": "7.8.0",

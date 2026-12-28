@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/migrate",
-	"version": "1.0.0",
+	"version": "1.1.0",
 	"description": "Plan a migration from role tables to Rolebook. Compare access decisions before switching policies and review rollback plans.",
 	"keywords": [
 		"rolebook",
@@ -19,6 +19,10 @@
 		".": {
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
+		},
+		"./casbin": {
+			"types": "./dist/casbin/index.d.ts",
+			"import": "./dist/casbin/index.js"
 		}
 	},
 	"scripts": {

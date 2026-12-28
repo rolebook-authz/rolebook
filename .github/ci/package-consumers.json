@@ -18,10 +18,17 @@
 		"react": "19.3.1",
 		"@types/react": "19.3.3",
 		"nanostores": "1.5.5",
-		"postgres": "3.4.9"
+		"postgres": "3.4.9",
+		"ai": "7.1.20",
+		"@ai-sdk/mcp": "2.0.122",
+		"@tanstack/ai": "1.16.0",
+		"@types/json-schema": "7.0.15",
+		"zod": "4.6.7"
 	},
 	"externalPeerVariants": {
-		"hono": ["4.12.34", "5.0.3"]
+		"ai": ["6.0.202", "6.0.353", "7.0.82"],
+		"hono": ["4.12.34", "5.0.3"],
+		"drizzle-orm": ["1.0.0-rc.6"]
 	},
 	"exports": {
 		"@rolebook/core": {
@@ -73,7 +80,8 @@
 			}
 		},
 		"@rolebook/migrate": {
-			".": { "profile": "server", "value": "planRoleTableImport", "type": "ImportPlan" }
+			".": { "profile": "server", "value": "planRoleTableImport", "type": "ImportPlan" },
+			"./casbin": { "profile": "server", "value": "analyzeCasbin", "type": "CasbinReport" }
 		},
 		"@rolebook/http": {
 			".": { "profile": "browser", "value": "SHARING_OPERATIONS", "type": "WireError" },
@@ -96,6 +104,7 @@
 				"optionalPeers": ["hono"]
 			},
 			"./next": { "profile": "server", "value": "createSharingRouteHandlers" },
+			"./tanstack-start": { "profile": "server", "value": "createSharingRouteHandlers" },
 			"./core": { "profile": "server", "value": "createSharingCore", "type": "SharingCoreOptions" },
 			"./webhooks": {
 				"profile": "server",
@@ -361,6 +370,40 @@
 				"profile": "server",
 				"value": "createGuardrails",
 				"type": "GuardrailSet"
+			}
+		},
+		"@rolebook/ai": {
+			".": {
+				"profile": "server",
+				"value": "createToolSession",
+				"type": "ToolGuardOptions"
+			},
+			"./adapter": {
+				"profile": "server",
+				"value": "createToolEngine",
+				"type": "Engine"
+			}
+		},
+		"@rolebook/vercel-ai-sdk": {
+			".": {
+				"profile": "server",
+				"value": "guardTools",
+				"peers": ["ai", "@types/json-schema", "zod"]
+			}
+		},
+		"@rolebook/tanstack-ai": {
+			".": {
+				"profile": "server",
+				"value": "guardTanStackTools",
+				"type": "TanStackToolGuardOptions",
+				"peers": ["@tanstack/ai", "zod"]
+			}
+		},
+		"@rolebook/mcp": {
+			".": {
+				"profile": "server",
+				"value": "guardMcpHandlers",
+				"type": "GuardMcpHandlersOptions"
 			}
 		},
 		"@rolebook/query-postgres": {

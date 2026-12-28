@@ -1,5 +1,5 @@
 {
-	"devBuild": ["@rolebook/skills-bundle"],
+	"devBuild": ["@rolebook/skills-bundle", "@rolebook/ai-integration"],
 	"exampleBuilds": {
 		"@rolebook/cli": [
 			"@rolebook/better-auth",

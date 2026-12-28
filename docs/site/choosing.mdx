@@ -8,6 +8,9 @@ question to it. This page explains the five ways in the table below, what each o
 and how they fit together, and then how [access guardrails](#layering-access-guardrails) layer on top of
 any of them. They are not alternatives to pick once; most products combine two or three.
 
+Still deciding between libraries? Read [Rolebook vs Casbin](/docs/rolebook-vs-casbin), which starts with
+when Casbin is the better choice.
+
 ## At a glance
 
 | You have | Use | Where the engine runs | Who supplies the facts | Start here |
@@ -18,7 +21,7 @@ any of them. They are not alternatives to pick once; most products combine two o
 | Other services that need a plain check on a subject, an action, and a resource | The [decision service](#the-decision-service) (`@rolebook/decision-service`) | On your server, mounted or as a sidecar | An authority provider you write, or one that reads Sharing's tables | [Decision service](/docs/decision-service) · [Deployment](/docs/decision-service-deployment) · [SDKs](/docs/sdks) |
 | A device or edge process that must decide without a connection | [Signed offline snapshots](#signed-offline-snapshots) (`@rolebook/offline`) | On the device | An issuer you run, which signs them | [Offline snapshots](/docs/offline) |
 
-Every row ends in the same call: a policy, a binding, and a trusted resource go to
+Every option in this table ends in the same call: a policy, a binding, and a trusted resource go to
 `createAuthorizer(policy).bind(binding).check(request)`. No package contains a second evaluator, a
 compiled-to-SQL policy, or an engine in another language.
 
@@ -31,11 +34,27 @@ authentication-provider, framework, or UI dependency, and nothing in its request
 Use it when the code that asks runs on your server in TypeScript or JavaScript. It is the shortest path:
 a check adds no network hop and does not depend on another service being available. Route checks for [Hono](/docs/hono),
 [Express 5](/docs/express), and [Fastify 5](/docs/fastify) are thin middleware over it, and
-[Next.js](/docs/nextjs) calls it directly.
+[Next.js](/docs/nextjs) and [TanStack Start](/docs/tanstack-start) call it directly.
 
 Your application owns the inputs: the authenticated subject, assignments from an authoritative store,
 and a resource loaded through a tenant-scoped query with its complete ancestry. Start with the
 [quick start](/docs/getting-started) and the [multi-tenant guide](/docs/multi-tenant).
+
+### One resource or a list
+
+A check answers for one resource. Usually that resource is one row of a table your application owns,
+which your code loads and passes to `trustedResource()`.
+
+To page through many rows of your own PostgreSQL table, use
+[`@rolebook/query-postgres`](/docs/authorized-lists). It has two modes. In both, Core makes the access
+decision and the page returns only what the person may access:
+
+| Mode | What Core decides | What PostgreSQL does |
+| --- | --- | --- |
+| Checked | Each candidate row | Supplies the candidate rows in order |
+| [Database](/docs/authorized-lists#choose-database-mode) | Each class of equivalent rows, once per class | Selects the rows that belong to the allowed classes |
+
+In this section a row is a row of your application's table, not an assignment or a line of policy.
 
 ## The Sharing module
 
@@ -48,10 +67,16 @@ Use it when access to an item depends on who it was shared with. It also answers
 ask: every action a person may take on one item, who the item is shared with,
 [the items a person can reach](/docs/sharing/listing), and
 [your own tables filtered to what a person may open](/docs/sharing/authorized-queries). On PostgreSQL and
-SQLite, you can also turn on [inherited folder access](/docs/sharing/inheritance), run
-[protected writes](/docs/sharing-postgres/protected-updates) that decide an application update inside
-the transaction that performs it, and deliver signed [access-change webhooks](/docs/sharing/webhooks)
-when memberships change.
+SQLite, you can also turn on [inherited folder access](/docs/sharing/inheritance), run protected writes
+that decide an application update inside the transaction that performs it, and deliver signed
+[access-change webhooks](/docs/sharing/webhooks) when memberships change.
+
+Protected writes work on both databases, each with its own transaction:
+
+| Database | Transaction | Guide |
+| --- | --- | --- |
+| PostgreSQL | One `SERIALIZABLE` transaction | [PostgreSQL protected updates](/docs/sharing-postgres/protected-updates) |
+| SQLite, local database | One `BEGIN IMMEDIATE` transaction, which takes the write lock before it reads any authority | [SQLite protected updates](/docs/sharing-sqlite/protected-updates) |
 
 If your app already uses Better Auth, [`@rolebook/better-auth`](/docs/better-auth) wires up the
 Sharing server endpoints, client, and React bindings as a single plugin on Better Auth's built-in
@@ -230,8 +255,9 @@ use P1.
   (your request handler, a Sharing adapter, an authority provider, or an issuer) is trusted to supply
   complete and authoritative ones. No component can detect a deny assignment that its source left out.
 - **Point-in-time answers.** A decision describes the facts when it was made. Only Sharing commands and
-  [protected writes](/docs/sharing-postgres/protected-updates) bind a decision to a write in one
-  transaction. A response from the decision service or a verified snapshot does not fence a later write.
+  protected writes, on [PostgreSQL](/docs/sharing-postgres/protected-updates) or
+  [SQLite](/docs/sharing-sqlite/protected-updates), bind a decision to a write in one transaction.
+  A response from the decision service or a verified snapshot does not fence a later write.
 - **The model's shape.** Roles are scoped to a declared resource hierarchy, each resource has one
   ancestry chain, and core group principals are flat. Sharing and Teams offer opt-in, bounded folder
   inheritance and nested team lineage on PostgreSQL and SQLite, but none of these packages traverses

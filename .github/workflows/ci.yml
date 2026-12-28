@@ -40,6 +40,8 @@ jobs:
       experiment_184: ${{ steps.scope.outputs.experiment_184 }}
       experiment_206: ${{ steps.scope.outputs.experiment_206 }}
       experiment_230: ${{ steps.scope.outputs.experiment_230 }}
+      experiment_workflow: ${{ steps.scope.outputs.experiment_workflow }}
+      cedar_evidence: ${{ steps.scope.outputs.cedar_evidence }}
       postgres: ${{ steps.scope.outputs.postgres }}
       full: ${{ steps.scope.outputs.full }}
       paths: ${{ steps.scope.outputs.paths }}
@@ -68,6 +70,7 @@ jobs:
           execFileSync(process.execPath, ['--test', '.github/ci/workspace-graph.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['--test', '.github/ci/gate.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['--test', '.github/ci/queue-hold.test.mjs'], {stdio: 'inherit'});
+          execFileSync(process.execPath, ['--test', '.github/ci/cedar-evidence.test.mjs'], {stdio: 'inherit'});
           execFileSync(process.execPath, ['.github/ci/affected.mjs'], {stdio: 'inherit'});
   verify-core:
     name: Verify core and packages
@@ -223,6 +226,21 @@ jobs:
       env:
         CI: "true"
       if: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'packages/react') }}
+    # Opens the built page of the developer lab from disk, offline, on a desktop and a phone screen.
+    - name: Install Playwright Chromium for the developer lab
+      working-directory: examples/developer-lab
+      run: |
+        if ! bunx --no-install playwright install --with-deps chromium; then
+          echo "::warning::apt could not install Chromium's system packages; installing the browser only."
+          bunx --no-install playwright install chromium
+        fi
+      if: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'examples/developer-lab') }}
+    - name: Browser-test the developer lab
+      working-directory: examples/developer-lab
+      run: bun run test:e2e
+      env:
+        CI: "true"
+      if: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'examples/developer-lab') }}
   verify-consumers:
     name: Verify packed package exports
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -265,17 +283,18 @@ jobs:
       run: bun run pack:check
       if: ${{ needs.affected.outputs.full == 'true' }}
   verify-workspaces-postgres:
-    name: Verify PostgreSQL workspaces (${{ matrix.shard }}/3)
+    # .github/ci/test-parts.json holds the measured times that balance these shards, and the slow test
+    # files that run in a shard of their own, apart from their package's coverage run.
+    name: Verify PostgreSQL workspaces (${{ matrix.shard }}/7)
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
-    # Two runs hit 40 minutes while still verifying Better Auth. Keep its coverage run intact.
-    timeout-minutes: ${{ matrix.shard == 2 && 90 || 40 }}
+    timeout-minutes: 40
     needs:
     - affected
     if: ${{ needs.affected.outputs.g6 == 'true' && needs.affected.outputs.g15 == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     services:
       postgres:
         # 18-alpine pinned by digest (2026-10-26), like the actions above.
@@ -287,8 +306,27 @@ jobs:
         options: --tmpfs /var/lib/postgresql:rw,size=2g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
         ports:
         - 5432
+      # Sharing PostgreSQL runs four workers, each with a server of its own.
       postgres2:
-        image: ${{ matrix.shard == 1 && 'postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5' || '' }}
+        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        env:
+          POSTGRES_DB: rolebook
+          POSTGRES_USER: rolebook_bootstrap
+          POSTGRES_PASSWORD: rolebook-bootstrap
+        options: --tmpfs /var/lib/postgresql:rw,size=1g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
+        ports:
+        - 5432
+      postgres3:
+        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        env:
+          POSTGRES_DB: rolebook
+          POSTGRES_USER: rolebook_bootstrap
+          POSTGRES_PASSWORD: rolebook-bootstrap
+        options: --tmpfs /var/lib/postgresql:rw,size=1g --health-cmd "pg_isready -h 127.0.0.1 -U rolebook_bootstrap -d rolebook" --health-start-period 120s --health-interval 5s --health-timeout 5s --health-retries 24
+        ports:
+        - 5432
+      postgres4:
+        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
         env:
           POSTGRES_DB: rolebook
           POSTGRES_USER: rolebook_bootstrap
@@ -312,30 +350,28 @@ jobs:
       run: bun ci
     - name: Set isolated PostgreSQL URLs
       env:
-        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
-        POSTGRES_PORT_2: ${{ job.services.postgres2.ports['5432'] }}
+        POSTGRES_PORTS: ${{ job.services.postgres.ports['5432'] }} ${{ job.services.postgres2.ports['5432'] }} ${{ job.services.postgres3.ports['5432'] }} ${{ job.services.postgres4.ports['5432'] }}
       run: |
+        # One URL of a role for each server, separated by commas.
+        urls() { for port in $POSTGRES_PORTS; do printf ',postgresql://%s@127.0.0.1:%s/rolebook' "$1" "$port"; done | cut -c 2-; }
+        contract=$(urls rolebook_contract:rolebook-contract)
+        legacy=$(urls rolebook_legacy_writer:rolebook-legacy-contract)
+        reader=$(urls rolebook_query_reader:rolebook-query-reader)
+        setup=$(urls rolebook_fixture_setup:rolebook-fixture-setup)
         {
-          echo "ROLEBOOK_POSTGRES_TEST_URL=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
-          echo "ROLEBOOK_QUERY_READER_URL=postgresql://rolebook_query_reader:rolebook-query-reader@127.0.0.1:${POSTGRES_PORT}/rolebook"
-          echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URL=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook"
-          echo "ROLEBOOK_POSTGRES_SETUP_URL=postgresql://rolebook_fixture_setup:rolebook-fixture-setup@127.0.0.1:${POSTGRES_PORT}/rolebook"
-          if [ -n "$POSTGRES_PORT_2" ]; then
-            echo "ROLEBOOK_POSTGRES_TEST_URLS=postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_contract:rolebook-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
-            echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URLS=postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT}/rolebook,postgresql://rolebook_legacy_writer:rolebook-legacy-contract@127.0.0.1:${POSTGRES_PORT_2}/rolebook"
-            echo "ROLEBOOK_POSTGRES_TEST_PARALLEL=2"
-          fi
+          echo "ROLEBOOK_POSTGRES_TEST_URL=${contract%%,*}"
+          echo "ROLEBOOK_QUERY_READER_URL=${reader%%,*}"
+          echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URL=${legacy%%,*}"
+          echo "ROLEBOOK_POSTGRES_SETUP_URL=${setup%%,*}"
+          echo "ROLEBOOK_POSTGRES_TEST_URLS=${contract}"
+          echo "ROLEBOOK_POSTGRES_LEGACY_ROLE_URLS=${legacy}"
+          echo "ROLEBOOK_POSTGRES_TEST_PARALLEL=4"
         } >> "$GITHUB_ENV"
     - name: Provision restricted PostgreSQL contract roles
       env:
-        POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
-        POSTGRES_PORT_2: ${{ job.services.postgres2.ports['5432'] }}
-      run: |
-        if [ -n "$POSTGRES_PORT_2" ]; then
-          sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT" "$POSTGRES_PORT_2"
-        else
-          sh .github/scripts/provision-postgres.sh "$POSTGRES_PORT"
-        fi
+        POSTGRES_PORTS: ${{ job.services.postgres.ports['5432'] }} ${{ job.services.postgres2.ports['5432'] }} ${{ job.services.postgres3.ports['5432'] }} ${{ job.services.postgres4.ports['5432'] }}
+      # Each port is an argument of its own.
+      run: sh .github/scripts/provision-postgres.sh $POSTGRES_PORTS
     - name: Verify PostgreSQL workspaces
       env:
         JOB_INDEX: ${{ strategy.job-index }}
@@ -374,8 +410,8 @@ jobs:
         JOB_INDEX: ${{ strategy.job-index }}
         JOB_TOTAL: ${{ strategy.job-total }}
       run: |
-        has_react=$(bun run workspaces -- plan --preset workspaces-non-postgres --shard "$((JOB_INDEX + 1))/${JOB_TOTAL}" | node -e 'const plan = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log(plan.selected.includes("@rolebook/react") ? "true" : "false");')
-        echo "has_react=${has_react}" >> "$GITHUB_OUTPUT"
+        plan=$(bun run workspaces -- plan --preset workspaces-non-postgres --shard "$((JOB_INDEX + 1))/${JOB_TOTAL}")
+        printf '%s' "$plan" | node -e 'const plan = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log("has_react=" + plan.selected.includes("@rolebook/react")); console.log("has_lab=" + plan.selected.includes("@rolebook/example-developer-lab"));' >> "$GITHUB_OUTPUT"
     - name: Verify workspaces
       env:
         JOB_INDEX: ${{ strategy.job-index }}
@@ -395,6 +431,21 @@ jobs:
     - name: Browser-test the @rolebook/react sharing demo
       working-directory: packages/react
       if: ${{ steps.plan.outputs.has_react == 'true' }}
+      run: bun run test:e2e
+      env:
+        CI: "true"
+    # Opens the built page of the developer lab from disk, offline, on a desktop and a phone screen.
+    - name: Install Playwright Chromium for the developer lab
+      working-directory: examples/developer-lab
+      if: ${{ steps.plan.outputs.has_lab == 'true' }}
+      run: |
+        if ! bunx --no-install playwright install --with-deps chromium; then
+          echo "::warning::apt could not install Chromium's system packages; installing the browser only."
+          bunx --no-install playwright install chromium
+        fi
+    - name: Browser-test the developer lab
+      working-directory: examples/developer-lab
+      if: ${{ steps.plan.outputs.has_lab == 'true' }}
       run: bun run test:e2e
       env:
         CI: "true"
@@ -562,6 +613,34 @@ jobs:
         } >> "$GITHUB_ENV"
     - name: Reproduce the experiment
       run: bun experiments/rolebook-230/reproduce.ts
+  # Runs the unpublished Workflow experiment on local storage. Its dependencies have their own lockfile,
+  # outside the workspaces. Selected by experiments, examples/sharing-hono-sqlite and what it builds on.
+  experiment-workflow:
+    name: Reproduce Workflow authorization experiment
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 15
+    needs:
+    - affected
+    if: ${{ needs.affected.outputs.experiment_workflow == 'true' }}
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Build what the example needs
+      run: bun .github/scripts/workspaces.ts build --package @rolebook/example-sharing-hono-sqlite
+    - name: Install the experiment's locked dependencies
+      working-directory: experiments/workflow-authorization
+      run: bun ci
+    - name: Reproduce the experiment
+      working-directory: experiments/workflow-authorization
+      run: bun run verify
   verify:
     name: Verify package
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -576,6 +655,7 @@ jobs:
     - experiment-184
     - experiment-206
     - experiment-230
+    - experiment-workflow
     if: ${{ always() }}
     steps:
     - name: Verify package results
@@ -603,14 +683,16 @@ jobs:
         EXPERIMENT_206_RESULT: ${{ needs.experiment-206.result }}
         EXPERIMENT_230: ${{ needs.affected.outputs.experiment_230 }}
         EXPERIMENT_230_RESULT: ${{ needs.experiment-230.result }}
+        EXPERIMENT_WORKFLOW: ${{ needs.affected.outputs.experiment_workflow }}
+        EXPERIMENT_WORKFLOW_RESULT: ${{ needs.experiment-workflow.result }}
       run: |
         set -eu
         test "$AFFECTED_RESULT" = success
-        for flag in "$FULL" "$CORE" "$G1" "$G6" "$G15" "$DECISION_SERVICE" "$DOCS" "$POSTGRES" "$SDK_PYTHON" "$SDK_GO" "$SDK_RUST" "$EXPERIMENT_184" "$EXPERIMENT_206" "$EXPERIMENT_230"; do
+        for flag in "$FULL" "$CORE" "$G1" "$G6" "$G15" "$DECISION_SERVICE" "$DOCS" "$POSTGRES" "$SDK_PYTHON" "$SDK_GO" "$SDK_RUST" "$EXPERIMENT_184" "$EXPERIMENT_206" "$EXPERIMENT_230" "$EXPERIMENT_WORKFLOW"; do
           case "$flag" in
             true|false) ;;
             *)
-              echo "Invalid affected boolean output: full='$FULL' core='$CORE' g1='$G1' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE' docs='$DOCS' postgres='$POSTGRES' sdk_python='$SDK_PYTHON' sdk_go='$SDK_GO' sdk_rust='$SDK_RUST' experiment_184='$EXPERIMENT_184' experiment_206='$EXPERIMENT_206' experiment_230='$EXPERIMENT_230'" >&2
+              echo "Invalid affected boolean output: full='$FULL' core='$CORE' g1='$G1' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE' docs='$DOCS' postgres='$POSTGRES' sdk_python='$SDK_PYTHON' sdk_go='$SDK_GO' sdk_rust='$SDK_RUST' experiment_184='$EXPERIMENT_184' experiment_206='$EXPERIMENT_206' experiment_230='$EXPERIMENT_230' experiment_workflow='$EXPERIMENT_WORKFLOW'" >&2
               exit 1
               ;;
           esac
@@ -621,6 +703,7 @@ jobs:
           test "$EXPERIMENT_184" = true
           test "$EXPERIMENT_206" = true
           test "$EXPERIMENT_230" = true
+          test "$EXPERIMENT_WORKFLOW" = true
         fi
         if [ "$EXPERIMENT_184" = true ]; then
           test "$EXPERIMENT_RESULT" = success
@@ -636,6 +719,11 @@ jobs:
           test "$EXPERIMENT_230_RESULT" = success
         else
           test "$EXPERIMENT_230_RESULT" = skipped
+        fi
+        if [ "$EXPERIMENT_WORKFLOW" = true ]; then
+          test "$EXPERIMENT_WORKFLOW_RESULT" = success
+        else
+          test "$EXPERIMENT_WORKFLOW_RESULT" = skipped
         fi
         if [ "$DECISION_SERVICE" = true ]; then
           test "$G15" = true
@@ -697,6 +785,8 @@ jobs:
         bun run build
         bun run --cwd packages/sharing build
         bun run --cwd packages/http build
+    - name: Test the installed Python contract verifier
+      run: bun test tests/v4-published-consumers-sdks.test.ts -t 'the installed Python contract'
     - name: Check SDK against the HTTP handler
       run: python sdks/tests/run.py --language python
     - name: Lint and format-check FastAPI recipe
@@ -745,7 +835,7 @@ jobs:
       with:
         bun-version: 1.4.3
     - name: Check formatting
-      run: test -z "$(gofmt -l sdks/go examples/http/go)"
+      run: test -z "$(gofmt -l sdks/go examples/http/go scripts/release/published/consumer/go)"
     # -count=1: Go does not track the wire fixtures these tests read from outside the module, so a
     # restored cache could otherwise replay a pass from before a fixture changed.
     - name: Vet, test and build SDK and example
@@ -819,6 +909,7 @@ jobs:
       run: |
         rustc --version
         cargo fmt --check
+        rustfmt --check --edition 2024 ../../scripts/release/published/consumer/rust/main.rs
         cargo clippy --locked --all-targets -- -D warnings
         cargo test --locked
         cargo doc --locked --no-deps
@@ -891,6 +982,7 @@ jobs:
         bun run check:docs
         bun test scripts/docs/entry-points.test.ts tests/v4-http-recipe.test.ts
         bun test tests/v4-release-plan.test.ts -t "repository README"
+        bun test tests/v4-sdk-packaging.test.ts
       if: ${{ needs.affected.outputs.docs == 'true' }}
     needs:
     - affected
@@ -976,6 +1068,26 @@ jobs:
       env:
         BASE_SHA: ${{ needs.affected.outputs.base }}
       run: bun run changeset:check -- --base "$BASE_SHA"
+  # Published Cedar comparison evidence may only grow. Its README explains the rules.
+  cedar-evidence:
+    name: Check Cedar evidence
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    needs:
+    - affected
+    if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.affected.outputs.cedar_evidence == 'true' }}
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Verify that published evidence is unchanged and summaries are current
+      env:
+        BASE_SHA: ${{ needs.affected.outputs.base }}
+      run: node .github/ci/cedar-evidence.mjs
   # Decision baselines (tests/rolebook-baseline and the suites the manifest in
   # .github/scripts/rolebook-baseline.ts names) run only on the manual full path that full-ci.yml
   # calls, never on pull requests or merge groups, and stay outside the CI Gate. Each suite job writes
@@ -1215,6 +1327,8 @@ jobs:
     - experiment-184
     - experiment-206
     - experiment-230
+    - experiment-workflow
+    - cedar-evidence
     - verify
     - sdk-python
     - sdk-go
