@@ -45,7 +45,7 @@ for a hook, then tries to rename the page. A separate step settles uncertain out
 
 ## Results
 
-Recorded on 2026-12-28 with Bun 1.4.3 on macOS (Apple silicon): 21 tests passed.
+Recorded on 2026-12-28 with Bun 1.4.3 on macOS (Apple silicon): 23 tests passed.
 
 | Access changes | What happens | Workflow result | Edits |
 | --- | --- | --- | --- |
@@ -59,7 +59,9 @@ Recorded on 2026-12-28 with Bun 1.4.3 on macOS (Apple silicon): 21 tests passed.
 | after the commit: the owner loses the role | the same retry, then a second workflow resumes from its pause | `replayed`, same receipt, then `REFUSED` | 1 |
 | after the commit: the owner loses the role | the process is killed before Workflow records the answer, and a new process recovers | `replayed`, same receipt | 1 |
 | after the commit: the run is stopped | the answer is lost, and Workflow retries | `REFUSED`, settled as `receipt` | 1 |
-| after the commit: the run stops inside the first step attempt | the database acknowledgement is lost | `REFUSED`, settled with the original receipt | 1 |
+| after the commit, the run stops inside the first step attempt | the handler receives `UNAVAILABLE` with the attempt handle | `REFUSED`, settled with the original receipt | 1 |
+| after the same commit and stop | the handler receives `UNAVAILABLE` without the handle | `REFUSED`, settlement `unavailable` | 1 |
+| before the first tool call, the run stops | the interrupted step retries without a saved invocation | `REFUSED`, settlement `unavailable` | 0 |
 | after the commit: the agent is disabled | Workflow retries | `replayed`, same receipt | 1 |
 | after the commit: the run stops | the first receipt lookup fails | settlement retries and recovers the original receipt | 1 |
 | after the commit: the run stops | all four receipt lookups fail | `REFUSED`, settlement `unavailable` | 1 |
@@ -87,7 +89,8 @@ lost role that were run failed.
    A separate step calls `settle` with the original tool call ID. It retries only the lookup when storage
    is unavailable. A receipt proves the edit committed. A void prevents it from ever committing.
    A missing attempt handle, persistent unavailability, `unknown` or `conflict` leaves the outcome
-   unresolved. Keep the invocation for investigation before issuing another edit.
+   unresolved. Without a handle, settlement cannot distinguish a committed edit from an interruption
+   before the invocation was saved. Investigate the original call before issuing another edit.
 5. **Keep the run credential out of the workflow.** Workflow stores every step argument and result. The
    input here is a reference, and the step reads the credential from the application's own storage.
    Authenticate the starter and select that reference server-side for the authorized tenant and job.
@@ -123,10 +126,11 @@ lost role that were run failed.
 
 ## Is more integration justified?
 
-Not a package. The adapter would be the few lines in `renamePage`, and it could not own the parts that need
-care: where the credential is stored, how a refusal is settled, and who may resume the hook. A short recipe
-in the public documentation could be worth it if users ask for Workflow. Before that, repeat these tests on
-Node.js with the default engine and PostgreSQL, and on a hosted project.
+We recommend keeping this integration in the application. The example's handler hides the receipt
+and can retry an update internally. This experiment wraps `bind()` and `update()` to observe both
+the receipt and uncertain writes. The application still controls credential storage, settlement
+and who may resume the hook. If users ask for a recipe, first repeat the tests on Node.js with the
+default engine and PostgreSQL, and on a hosted project.
 
 ## Sources
 

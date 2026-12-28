@@ -174,7 +174,6 @@ export type RenameResult = Awaited<ReturnType<typeof renameAfterApproval>>;
 
 /** Opens the Local World in `dataDir`, which also continues the runs an earlier process left. */
 export async function openWorkflows(dataDir: string, host: StepHost) {
-	Object.assign(globalThis, { rolebookStepHost: host });
 	const bundle = (await import(pathToFileURL(BUNDLE).href)) as {
 		POST(request: Request): Promise<Response>;
 	};
@@ -185,11 +184,22 @@ export async function openWorkflows(dataDir: string, host: StepHost) {
 		recoverActiveRuns: true,
 		baseUrl: "http://127.0.0.1:0",
 	});
-	// Queue triggers end in a wildcard. Direct handlers take just the prefix.
-	const { topic } = createWorkflowQueueTrigger();
-	world.registerHandler(topic.slice(0, -1), (request) => bundle.POST(request));
-	setWorld(world);
-	await world.start?.();
+	async function close(): Promise<void> {
+		setWorld(undefined);
+		delete (globalThis as { rolebookStepHost?: StepHost }).rolebookStepHost;
+		await world.close?.();
+	}
+	try {
+		// Queue triggers end in a wildcard. Direct handlers take just the prefix.
+		const { topic } = createWorkflowQueueTrigger();
+		world.registerHandler(topic.slice(0, -1), (request) => bundle.POST(request));
+		Object.assign(globalThis, { rolebookStepHost: host });
+		setWorld(world);
+		await world.start?.();
+	} catch (error) {
+		await close();
+		throw error;
+	}
 
 	/** The token of the hook the run waits for, once it waits. */
 	async function pausedAt(runId: string): Promise<string> {
@@ -225,11 +235,7 @@ export async function openWorkflows(dataDir: string, host: StepHost) {
 			});
 			return data.map((event) => hydrateResourceIO(event, observabilityRevivers));
 		},
-		async close(): Promise<void> {
-			setWorld(undefined);
-			delete (globalThis as { rolebookStepHost?: StepHost }).rolebookStepHost;
-			await world.close?.();
-		},
+		close,
 	};
 }
 

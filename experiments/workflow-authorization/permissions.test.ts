@@ -23,7 +23,7 @@ let calls: (StepCall & { readonly outcome: EditOutcome })[] = [];
 let stage: ((edit: () => Promise<EditOutcome>, call: StepCall) => Promise<EditOutcome>) | undefined;
 /** Whether another connection holds SQLite's write lock during each Rolebook update. */
 let busy = false;
-let loseCommit: (() => Promise<void>) | undefined;
+let loseCommit: { stop: () => Promise<void>; keepHandle: boolean } | undefined;
 let unavailableLookups = 0;
 
 beforeAll(async () => {
@@ -44,8 +44,12 @@ beforeAll(async () => {
 			if (loseCommit) {
 				const result = await update();
 				if (!result.ok || !result.attemptHandle) throw new Error("Expected a recoverable commit");
-				await loseCommit();
-				return { ok: false, code: "UNAVAILABLE", attemptHandle: result.attemptHandle };
+				await loseCommit.stop();
+				return {
+					ok: false,
+					code: "UNAVAILABLE",
+					...(loseCommit.keepHandle && { attemptHandle: result.attemptHandle }),
+				};
 			}
 			if (!busy) return update();
 			fixture.example.database.exec("BEGIN IMMEDIATE");
@@ -234,7 +238,7 @@ test("retried after a commit and a stopped run: refused, but settled as committe
 test("a lost commit acknowledgement and a stop inside the first step attempt still recover the receipt", async () => {
 	const task = await fixture.bobsTask();
 	const run = await workflows.startPaused(edit(task, task.pageId));
-	loseCommit = task.stop;
+	loseCommit = { stop: task.stop, keepHandle: true };
 	await workflows.resume(run.token);
 	const { outcome } = await workflows.result(run.runId);
 	expect(calls.map((call) => call.attempt)).toEqual([1]);
@@ -245,6 +249,38 @@ test("a lost commit acknowledgement and a stop inside the first step attempt sti
 	});
 	expect(fixture.receipts(task.pageId)).toEqual([outcome?.receiptId as string]);
 	expect(fixture.page(task.pageId)).toEqual(FINAL);
+});
+
+test("a stopped run without the commit handle leaves one edit unresolved", async () => {
+	const task = await fixture.bobsTask();
+	const run = await workflows.startPaused(edit(task, task.pageId));
+	loseCommit = { stop: task.stop, keepHandle: false };
+	await workflows.resume(run.token);
+	const { outcome } = await workflows.result(run.runId);
+	expect(calls.map((call) => call.attempt)).toEqual([1]);
+	expect(outcome).toMatchObject({ code: "REFUSED", settled: "unavailable" });
+	expect(outcome?.receiptId).toBeUndefined();
+	expect(fixture.receipts(task.pageId)).toHaveLength(1);
+	expect(fixture.page(task.pageId)).toEqual(FINAL);
+});
+
+test("a stop before the invocation is saved also leaves settlement unavailable", async () => {
+	const task = await fixture.bobsTask();
+	const run = await workflows.startPaused(edit(task, task.pageId));
+	stage = async (attemptEdit, { attempt }) => {
+		if (attempt === 1) {
+			await task.stop();
+			throw new Error("Interrupted before calling the tool");
+		}
+		return attemptEdit();
+	};
+	await workflows.resume(run.token);
+	const { outcome } = await workflows.result(run.runId);
+	expect(calls.map((call) => call.attempt)).toEqual([2]);
+	expect(outcome).toMatchObject({ code: "REFUSED", settled: "unavailable" });
+	expect(outcome?.receiptId).toBeUndefined();
+	expect(fixture.receipts(task.pageId)).toEqual([]);
+	expect(fixture.page(task.pageId)).toEqual(DRAFT);
 });
 
 for (const missing of [1, 4]) {

@@ -653,7 +653,8 @@ workspaces.
   runs of `examples/sharing-hono-sqlite` inside Vercel's Workflow SDK, on local storage and without an
   account, and changes access while a workflow is paused or retried. Its README has the commands. CI runs
   it in its own job when that example, a package it builds on, or `experiments/` changes.
-  `tsconfig.tests.json` leaves it out, because it is type-checked with its own dependencies.
+  The root `bunfig.toml` excludes it from test discovery and `tsconfig.tests.json` excludes it from
+  root type checks. Run both checks inside the experiment with its own dependencies.
 
 ### Better Auth compatibility matrix
 
