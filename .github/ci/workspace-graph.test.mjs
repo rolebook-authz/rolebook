@@ -588,7 +588,8 @@ test("committed Verify package aggregator script fails closed on missing, incons
 		spawnSync("sh", ["-c", script], {
 			env: {
 				PATH: process.env.PATH ?? "/usr/bin:/bin",
-				// A case that does not name core expects it to follow g6, as affected.json defines it.
+				// A case that does not name core gets the value of g6. They differ for a Better Auth or
+				// a core-only selection, so those cases name both.
 				CORE: env.G6,
 				G1: "false",
 				DOCS: "false",
@@ -632,27 +633,25 @@ test("committed Verify package aggregator script fails closed on missing, incons
 		POSTGRES_RESULT: "success",
 		WORKSPACES_RESULT: "success",
 	};
+	const fullRun = {
+		AFFECTED_RESULT: "success",
+		FULL: "true",
+		G6: "true",
+		G15: "true",
+		CORE_RESULT: "success",
+		CONSUMERS_RESULT: "success",
+		POSTGRES_RESULT: "success",
+		WORKSPACES_RESULT: "success",
+		DECISION_SERVICE: "true",
+		CONTAINER_RESULT: "success",
+	};
 
 	// Legitimate passing cases: full run, non-root package run, core-only run, docs-only skip
 	for (const [label, env] of [
 		["core-only run", coreOnlyRun],
 		["core and package run", mixedRun],
 		["Better Auth run in the shards", betterAuthRun],
-		[
-			"full run",
-			{
-				AFFECTED_RESULT: "success",
-				FULL: "true",
-				G6: "true",
-				G15: "true",
-				CORE_RESULT: "success",
-				CONSUMERS_RESULT: "success",
-				POSTGRES_RESULT: "success",
-				WORKSPACES_RESULT: "success",
-				DECISION_SERVICE: "true",
-				CONTAINER_RESULT: "success",
-			},
-		],
+		["full run", fullRun],
 		[
 			"non-root package run",
 			{
@@ -718,6 +717,32 @@ test("committed Verify package aggregator script fails closed on missing, incons
 			{ ...betterAuthRun, SELECTED: '["packages/sharing-better-auth"]' },
 		],
 		["g6 without core or a selection", { ...betterAuthRun, SELECTED: "" }],
+		["full run without core", { ...fullRun, CORE: "false" }],
+		[
+			"full run without core that selects only Better Auth",
+			{ ...fullRun, CORE: "false", SELECTED: betterAuthRun.SELECTED },
+		],
+		[
+			"g6 without core for the root package",
+			{ ...betterAuthRun, SELECTED: '[".","packages/better-auth"]' },
+		],
+		[
+			"g6 without core for Sharing PostgreSQL",
+			{ ...betterAuthRun, SELECTED: '["packages/better-auth","packages/sharing-postgres"]' },
+		],
+		...[
+			'["packages/better-auth"',
+			'["packages/better-auth",]',
+			'["packages/better-auth"] trailing',
+			'["packages/better-auth"]["packages/better-auth"]',
+			'"packages/better-auth"',
+			'{"selected":["packages/better-auth"]}',
+			'[["packages/better-auth"]]',
+			'["packages/better-auth",1]',
+		].map((SELECTED) => [
+			`g6 without core and the malformed selection ${SELECTED}`,
+			{ ...betterAuthRun, SELECTED },
+		]),
 		[
 			"Better Auth run without g15",
 			{ ...betterAuthRun, G15: "false", CONSUMERS_RESULT: "skipped" },
@@ -995,18 +1020,6 @@ test("committed Verify package aggregator script fails closed on missing, incons
 		WORKSPACES_RESULT: "skipped",
 		DECISION_SERVICE: "false",
 		CONTAINER_RESULT: "skipped",
-	};
-	const fullRun = {
-		AFFECTED_RESULT: "success",
-		FULL: "true",
-		G6: "true",
-		G15: "true",
-		CORE_RESULT: "success",
-		CONSUMERS_RESULT: "success",
-		POSTGRES_RESULT: "success",
-		WORKSPACES_RESULT: "success",
-		DECISION_SERVICE: "true",
-		CONTAINER_RESULT: "success",
 	};
 	for (const [base, selected, result, passes] of [
 		[experimentOnly, "true", "success", true],

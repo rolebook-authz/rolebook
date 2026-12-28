@@ -71,9 +71,12 @@ happen on Bun 1.4.3:
 
 An application's own `node:sqlite` code, such as the executor in `examples/tanstack-start`, needs Bun 1.4 on
 Bun too. The [Bun 1.4 release notes](https://bun.com/blog/bun-v1.4) list Node's `'connection'` lifecycle for
-`node:http` servers and the new `node:sqlite`. The column names are covered by the "keys rows by the current
-columns after the table changes" test in `packages/sharing-sqlite/tests/executor-contract.ts`, which the
-`/bun` and `/bun-query` suites run.
+`node:http` servers and `node:sqlite` passing all of Node's tests for it.
+[Bun 1.4.3](https://bun.com/blog/bun-v1.4.3) also fixes servers that receive their sockets through
+`server.emit("connection", socket)`: they threw `ERR_HTTP_SOCKET_ASSIGNED` on pipelined or fast keep-alive
+requests. The column names are covered by the test
+"keys rows by the current columns after the table changes, inside and outside transactions" in
+`packages/sharing-sqlite/tests/executor-contract.ts`, which the `/bun` and `/bun-query` suites run.
 
 These were found on 2026-12-28 on macOS arm64. The other `verify:runtimes` fixtures passed once on Bun
 1.3.14, but they are smoke tests and did not show the column problem. CI does not test Bun 1.3, so it is not

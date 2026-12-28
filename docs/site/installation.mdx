@@ -178,7 +178,8 @@ inject.
 
 ### Why Bun 1.4
 
-Do not run Rolebook on Bun 1.3. These parts are known to fail there and work on Bun 1.4:
+Do not run Rolebook on Bun 1.3. These parts fail there and work on Bun 1.4.3, the version Rolebook is tested
+on:
 
 - **SQLite executors.** With `@rolebook/sharing-sqlite/bun` and `/bun-query`, values can come back under the
   wrong column names. When another connection, such as a migration, rebuilds a table with its columns in a

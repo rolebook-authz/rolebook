@@ -699,6 +699,7 @@ jobs:
           esac
         done
         if [ "$FULL" = true ]; then
+          test "$CORE" = true
           test "$G6" = true
           test "$DECISION_SERVICE" = true
           test "$EXPERIMENT_184" = true
@@ -734,12 +735,14 @@ jobs:
         fi
         if [ "$G6" = true ]; then
           test "$G15" = true
-          # Only Better Auth uses the workspace shards without the root core checks.
+          # Only Better Auth uses the workspace shards without the root core checks. The root package
+          # and Sharing PostgreSQL always need them.
           if [ "$CORE" != true ]; then
-            case "$SELECTED" in
-              *'"packages/better-auth"'*) ;;
-              *) exit 1 ;;
-            esac
+            printf '%s' "$SELECTED" | jq -e -s '
+              length == 1 and (.[0] |
+                type == "array" and all(type == "string") and
+                all(. != "." and . != "packages/sharing-postgres") and
+                any(. == "packages/better-auth"))' > /dev/null
           fi
         fi
         if [ "$CORE" = true ] || [ "$G15" = true ]; then

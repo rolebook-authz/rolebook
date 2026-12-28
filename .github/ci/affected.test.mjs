@@ -573,7 +573,9 @@ test("every input of the developer lab runs its checks and browser tests", () =>
 		assert.ok(scope.selected.includes(lab), path);
 		assert.equal(scope.g15, true, path);
 	}
+});
 
+test("both workspace routes run the browser tests of React and the developer lab", () => {
 	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
 	const jobText = (name, next) =>
 		workflow.slice(workflow.indexOf(`\n  ${name}:\n`), workflow.indexOf(`\n  ${next}:\n`));
@@ -582,33 +584,58 @@ test("every input of the developer lab runs its checks and browser tests", () =>
 		assert.notEqual(start, -1, name);
 		return job.slice(start).split("\n    - name: ")[0];
 	};
-	// Full runs and g6 use the workspace shards. Other selections run in verify-core.
-	const selected =
-		"needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'examples/developer-lab')";
-	for (const [job, verify, condition] of [
-		[jobText("verify-core", "verify-consumers"), "Verify selected workspaces", selected],
-		[
-			jobText("verify-workspaces", "decision-service-container"),
-			"Verify workspaces",
-			"steps.plan.outputs.has_lab == 'true'",
-		],
+	const core = jobText("verify-core", "verify-consumers");
+	const shards = jobText("verify-workspaces", "decision-service-container");
+	for (const { directory, workspace, output, browser, tests } of [
+		{
+			directory: "packages/react",
+			workspace: "@rolebook/react",
+			output: "has_react",
+			browser: "Install Playwright Chromium for @rolebook/react",
+			tests: "Browser-test the @rolebook/react sharing demo",
+		},
+		{
+			directory: "examples/developer-lab",
+			workspace: "@rolebook/example-developer-lab",
+			output: "has_lab",
+			browser: "Install Playwright Chromium for the developer lab",
+			tests: "Browser-test the developer lab",
+		},
 	]) {
-		const browser = "Install Playwright Chromium for the developer lab";
-		const tests = "Browser-test the developer lab";
-		for (const name of [browser, tests]) {
-			const step = stepOf(job, name);
-			assert.ok(step.includes(`if: \${{ ${condition} }}`), name);
-			assert.ok(step.includes("working-directory: examples/developer-lab\n"), name);
+		// Full runs and g6 use the workspace shards. Other selections run in verify-core.
+		const selected = `needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), '${directory}')`;
+		for (const [job, verify, condition] of [
+			[core, "Verify selected workspaces", selected],
+			[shards, "Verify workspaces", `steps.plan.outputs.${output} == 'true'`],
+		]) {
+			for (const name of [browser, tests]) {
+				const step = stepOf(job, name);
+				assert.ok(step.includes(`if: \${{ ${condition} }}`), name);
+				assert.ok(step.includes(`working-directory: ${directory}\n`), name);
+			}
+			assert.ok(
+				stepOf(job, browser).includes("bunx --no-install playwright install --with-deps chromium"),
+				browser,
+			);
+			assert.match(stepOf(job, tests), /\n {6}run: bun run test:e2e\n/, tests);
+			// The workspace step builds what the browser opens.
+			const order = [verify, browser, tests].map((name) => job.indexOf(`- name: ${name}\n`));
+			assert.deepEqual(
+				order,
+				[...order].sort((a, b) => a - b),
+			);
 		}
-		assert.match(stepOf(job, tests), /\n {6}run: bun run test:e2e\n/);
-		// The workspace step builds the page that the browser opens.
-		const order = [verify, browser, tests].map((name) => job.indexOf(`- name: ${name}\n`));
-		assert.deepEqual(
-			order,
-			[...order].sort((a, b) => a - b),
+		assert.ok(
+			stepOf(shards, "Plan workspace shard").includes(
+				`"${output}=" + plan.selected.includes("${workspace}")`,
+			),
+			output,
 		);
+		const { scripts } = JSON.parse(
+			readFileSync(new URL(`../../${directory}/package.json`, import.meta.url), "utf8"),
+		);
+		assert.match(scripts["test:e2e"], /\bplaywright test\b/, directory);
 	}
-	assert.ok(workflow.includes('plan.selected.includes("@rolebook/example-developer-lab")'));
 });
 
 test("only the Teams test files that the testkit's acceptance test requires select the testkit", () => {
