@@ -110,6 +110,15 @@ export interface ConsoleConnector {
 	readonly events: ConsoleConnectorEvents;
 	/** Highest number of state-changing commands that ran at once; always 1 when serialized. */
 	readonly maxConcurrentMutations: number;
+	/**
+	 * Send one tenant's decision events to the console. Needs `enableDecisionEvents: true` and the
+	 * primary connection. Resolves once the console acknowledged every batch.
+	 *
+	 * @deprecated It copies decision data out of your application, and those events do not include
+	 * what guardrails decided. Keep decision events in your own database with
+	 * `createPostgresDecisionEventStore` from `@rolebook/sharing-postgres` or
+	 * `createSqliteDecisionEventStore` from `@rolebook/sharing-sqlite`.
+	 */
 	sendDecisionEvents(
 		tenantId: string,
 		events: readonly import("@rolebook/core").DecisionEvent[],
