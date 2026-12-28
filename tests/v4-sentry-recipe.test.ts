@@ -12,9 +12,19 @@ interface SentEvent {
 		readonly values: readonly {
 			readonly type: string;
 			readonly value: string;
-			readonly stacktrace: { readonly frames: readonly Record<string, unknown>[] };
+			readonly stacktrace?: { readonly frames: readonly Record<string, unknown>[] };
 		}[];
 	};
+}
+
+/** The item types in one envelope: a header line, then a header and a payload line per item. */
+function itemTypes(envelope: string): string[] {
+	return envelope
+		.split("\n")
+		.slice(1)
+		.filter((_, index) => index % 2 === 0)
+		.filter((line) => line !== "")
+		.map((line) => (JSON.parse(line) as { type: string }).type);
 }
 
 /** Runs one scenario in its own process: the Sentry SDK patches process globals. */
@@ -50,6 +60,9 @@ describe("Sentry recipe", () => {
 		]);
 		// Whole envelopes: headers, attachments and the event itself.
 		expect(envelopes.join("\n")).not.toContain("secret");
+		expect(envelopes.join("\n")).not.toContain("203.0.113.7");
+		// No session, client report or attachment travels with the events.
+		expect(envelopes.flatMap(itemTypes)).toEqual(["event", "event", "event", "event"]);
 		for (const event of events) {
 			expect(Object.keys(event).sort()).toEqual([
 				"environment",
@@ -57,33 +70,61 @@ describe("Sentry recipe", () => {
 				"exception",
 				"level",
 				"platform",
+				"release",
 				"sdk",
 				"tags",
 				"timestamp",
 			]);
-			expect(event.exception.values).toHaveLength(1);
-			expect(event.exception.values[0]).toMatchObject({
-				type: "RolebookFault",
-				value: "Rolebook could not evaluate a check",
-			});
+			expect(event.exception.values).toEqual([
+				{ type: "RolebookFault", value: "Rolebook could not evaluate a check" },
+			]);
 		}
-		// The call sites of the original error are still there to debug with.
-		const original = events.find(({ tags }) => tags?.["rolebook.error"] === "TypeError");
-		const frames = original?.exception.values[0]?.stacktrace.frames ?? [];
-		expect(frames.some(({ filename }) => String(filename).endsWith("child.ts"))).toBe(true);
+	}, 30_000);
+
+	test("nothing from the original stack is sent, such as a path, URL or function name", async () => {
+		const { envelopes, events, result } = await run("stack");
+		expect(result?.codes).toEqual(["INVALID_REQUEST"]);
+		expect(events).toHaveLength(1);
+		expect(events[0]?.exception.values[0]?.stacktrace).toBeUndefined();
+		const sent = envelopes.join("\n");
+		for (const text of [
+			"/srv/",
+			"alice.secret",
+			"tenant_acme",
+			"doc_99",
+			"loadTenantSecret",
+			"app.invalid",
+			"child.ts",
+		])
+			expect(sent).not.toContain(text);
+	}, 30_000);
+
+	test("an error name that changes between reads cannot reach a tag", async () => {
+		const { envelopes, events } = await run("changing-name");
+		expect(events.map(({ tags }) => tags?.["rolebook.error"])).toEqual(["TypeError"]);
+		expect(envelopes.join("\n")).not.toContain("secret");
+	}, 30_000);
+
+	test("different faults from one call site are not dropped as duplicates", async () => {
+		const { events } = await run("same-call-site");
+		expect(events.map(({ tags }) => tags?.["rolebook.permission"]).sort()).toEqual([
+			"document:read",
+			"document:update",
+		]);
 	}, 30_000);
 
 	test("ordinary denials send nothing, thrown or returned", async () => {
-		const { events, result } = await run("denials");
+		const { envelopes, result } = await run("denials");
 		expect(result?.codes).toEqual(["NOT_GRANTED", "NOT_GRANTED", "INVALID_REQUEST", "thrown"]);
-		expect(events).toEqual([]);
+		// No event, and no client report that counts the dropped one.
+		expect(envelopes).toEqual([]);
 	}, 30_000);
 
 	test("the application's other errors keep their own data, so the checks above are not vacuous", async () => {
 		const { events } = await run("application-error");
 		expect(events).toHaveLength(1);
 		expect(events[0]?.user?.id).toBe("secret-subject");
-		const [frame] = events[0]?.exception.values[0]?.stacktrace.frames ?? [];
+		const [frame] = events[0]?.exception.values[0]?.stacktrace?.frames ?? [];
 		expect(frame?.vars).toEqual({ salary: "secret-fact" });
 	}, 30_000);
 

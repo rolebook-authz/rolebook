@@ -35,23 +35,21 @@ const ERROR_NAMES: ReadonlySet<string> = new Set([
 	"TypeError",
 ]);
 
-/** Stands in for the original error, whose message can quote a fact or an ID. */
+/** Stands in for the original error, whose message, name and stack can all quote a fact or an ID. */
 class RolebookFault extends Error {
 	override readonly name = "RolebookFault";
 	readonly tags: { readonly "rolebook.permission": string; readonly "rolebook.error": string };
 
 	constructor(error: unknown, permission: string) {
 		super("Rolebook could not evaluate a check");
-		const original = error instanceof Error ? error : undefined;
+		// Read once: an accessor could answer the check with one name and the event with another.
+		const errorName: unknown = error instanceof Error ? error.name : undefined;
 		this.tags = {
 			// A permission name comes from the request until the policy recognizes it.
 			"rolebook.permission": PERMISSIONS.has(permission) ? permission : "unknown",
-			"rolebook.error": original && ERROR_NAMES.has(original.name) ? original.name : "unknown",
+			"rolebook.error":
+				typeof errorName === "string" && ERROR_NAMES.has(errorName) ? errorName : "unknown",
 		};
-		// Keep the original call sites, without the message that starts the stack.
-		const header = original && `${original.name}: ${original.message}\n`;
-		if (header && original.stack?.startsWith(header))
-			this.stack = `${this.name}: ${this.message}\n${original.stack.slice(header.length)}`;
 	}
 }
 
@@ -60,7 +58,9 @@ export function reportInternalError(
 	error: unknown,
 	{ permission }: { readonly permission: string },
 ): void {
-	Sentry.captureException(new RolebookFault(error, permission));
+	const fault = new RolebookFault(error, permission);
+	// Sentry drops an event that looks like the previous one, and it does not compare tags.
+	Sentry.captureException(fault, { fingerprint: Object.values(fault.tags) });
 }
 
 function pick<T extends object, K extends keyof T>(source: T, keys: readonly K[]): Pick<T, K> {
@@ -84,31 +84,33 @@ export function beforeSend(
 	if (!(error instanceof RolebookFault)) return event;
 
 	hint.attachments = [];
-	const frames = event.exception?.values?.at(-1)?.stacktrace?.frames ?? [];
 	return {
 		...pick(event, ["event_id", "timestamp", "platform", "level", "release", "environment"]),
 		type: undefined,
 		tags: { ...error.tags },
-		exception: {
-			values: [
-				{
-					type: error.name,
-					value: error.message,
-					stacktrace: {
-						frames: frames.map((frame) =>
-							pick(frame, ["filename", "function", "module", "lineno", "colno", "in_app"]),
-						),
-					},
-				},
-			],
-		},
+		// No stack trace: paths, URLs and function names in it can carry an ID.
+		exception: { values: [{ type: error.name, value: error.message }] },
 	};
 }
 
+type SentryOptions = Omit<Sentry.NodeOptions, "dsn" | "beforeSend" | "sendClientReports">;
+
 /** Opt-in: without a DSN, Sentry never starts and `captureException` does nothing. */
-export function startSentry(dsn: string | undefined, options: Sentry.NodeOptions = {}): boolean {
+export function startSentry(dsn: string | undefined, options: SentryOptions = {}): boolean {
 	if (!dsn) return false;
-	Sentry.init({ ...options, dsn, beforeSend });
+	const { integrations: own = [] } = options;
+	Sentry.init({
+		...options,
+		dsn,
+		beforeSend,
+		// Client reports count the events that `beforeSend` dropped, so they would count denials.
+		sendClientReports: false,
+		// A process session carries the `Sentry.setUser` ID and does not pass through `beforeSend`.
+		integrations: (defaults) =>
+			(typeof own === "function" ? own(defaults) : [...defaults, ...own]).filter(
+				({ name }) => name !== "ProcessSession",
+			),
+	});
 	return true;
 }
 

@@ -12,6 +12,10 @@ const envelopes: unknown[] = [];
 const scenario = process.argv[2];
 const started = startSentry(scenario === "off" ? undefined : "https://key@sentry.invalid/1", {
 	environment: "test",
+	// Sentry sends sessions only when it knows the release.
+	release: "test",
+	// `startSentry` leaves this one out even when the application asks for it.
+	integrations: [Sentry.processSessionIntegration()],
 	transport: (options) =>
 		Sentry.createTransport(options, async ({ body }) => {
 			envelopes.push(typeof body === "string" ? body : new TextDecoder().decode(body));
@@ -49,7 +53,11 @@ function faulty(error: unknown) {
 
 Sentry.withIsolationScope((scope) => {
 	// What an application and Sentry's own integrations commonly put on the scope.
-	scope.setUser({ id: "secret-subject", email: "secret-subject@example.com" });
+	scope.setUser({
+		id: "secret-subject",
+		email: "secret-subject@example.com",
+		ip_address: "203.0.113.7",
+	});
 	scope.setTag("tenant", "secret-tenant");
 	scope.setExtra("resource", "secret-resource");
 	scope.setContext("facts", { salary: "secret-fact" });
@@ -85,6 +93,24 @@ Sentry.withIsolationScope((scope) => {
 		}
 	} else if (scenario === "application-error") {
 		Sentry.captureException(new Error("secret-fact"));
+	} else if (scenario === "stack") {
+		const error = Object.assign(new TypeError("broken"), {
+			stack: [
+				"TypeError: broken",
+				"    at loadTenantSecret (/srv/alice.secret/tenant_acme/doc_99.ts:1:1)",
+				"    at eval (eval at run (https://app.invalid/tenant_acme?doc=doc_99:1:1), <anonymous>:1:1)",
+			].join("\n"),
+		});
+		codes.push(faulty(error).check(request).code);
+	} else if (scenario === "changing-name") {
+		let reads = 0;
+		const error = Object.defineProperty(new Error("broken"), "name", {
+			get: () => (reads++ === 0 ? "TypeError" : "secret-tenant"),
+		});
+		reportInternalError(error, request);
+	} else if (scenario === "same-call-site") {
+		for (const permission of ["document:read", "document:update"])
+			reportInternalError(new Error("broken"), { permission });
 	} else {
 		const error = new TypeError("secret-fact of secret-resource\n    at secret-tenant (a.js:1:1)", {
 			cause: new Error("secret-subject"),

@@ -496,6 +496,13 @@ export async function runDelegatedAgentDemo(options?: {
 					`Expected DelegatedWriteError(REFUSED) for out-of-scope edit, got ${String(outOfScopeError)}`,
 				);
 			}
+			const secretsAfterRefusal = await readDoc(DOC_SECRETS.id);
+			if (
+				secretsAfterRefusal.title !== "Board Compensation" ||
+				secretsAfterRefusal.version !== "1"
+			) {
+				throw new Error(`Out-of-scope edit mutated DB: ${JSON.stringify(secretsAfterRefusal)}`);
+			}
 			log(
 				`3. ok - agent_editor edit on out-of-scope doc_secrets refused (code=${outOfScopeError.code})`,
 			);
@@ -854,6 +861,8 @@ export async function runDelegatedAgentDemo(options?: {
 			const stillWaiting = await deleteNotesForAgent();
 			if (stillWaiting.decision.code !== "APPROVAL_REQUIRED" || stillWaiting.write)
 				throw new Error(`Expected APPROVAL_REQUIRED, got ${stillWaiting.decision.code}`);
+			if (!isDeepStrictEqual(await findNotes(), notesAfterExpiry))
+				throw new Error("Refused deletion after a self-approval attempt changed doc_notes");
 			log(
 				`9. ok - agent deletion of doc_notes refused before approval (code=${beforeApproval.decision.code}); the agent cannot approve it (code=${selfApprovalError.code})`,
 			);
