@@ -1,5 +1,72 @@
 # @rolebook/cli
 
+## 1.4.0
+
+### Minor Changes
+
+- `rolebook migrate casbin --emit-plan --json --import-id <id> --resource-type <type>` plans the import of a recognized Casbin model and policy. It prints the plan, or creates a new private file with `--out <path>` and never replaces an existing one. The file appears there only once it is complete. A refused plan exits 1 with redacted JSON and writes nothing. It needs `@rolebook/migrate` 1.1.0 or later. The check without `--emit-plan` and `rolebook migrate plan` are unchanged.
+
+  Skills unchanged: no skill describes the migrate commands.
+- `rolebook migrate casbin --model <path> --policy <path>` checks a Casbin model and its policy CSV with `@rolebook/migrate/casbin` and prints a report, or JSON with `--json`. It exits 0 when the files are recognized, 1 when they need review or are refused, and 2 when the command could not run. It needs `@rolebook/migrate` 1.1.0 or later. `rolebook migrate plan` is unchanged.
+
+  Skills unchanged: no skill describes the migrate commands.
+
+### Patch Changes
+
+- `rolebook what-if --decisions` accepts denials recorded for requests that exceed Core's limits, such as an empty subject ID or more than 64 principals. One such record no longer stops the whole report. `what-if` also refuses contradictory records whose decision `code` disagrees with `coreAllowed` (other than `GUARDRAIL_ERROR`) or that list enforced or monitored guardrails when `coreAllowed` is `false`.
+
+  Docs unchanged: the CLI page already says --decisions accepts records as `recordFrom` writes them.
+
+  Skills unchanged: no skill covers the guardrail replay.
+- Plan a compatible `@rolebook/sharing` when a project declares `@rolebook/ai`, `@rolebook/vercel-ai-sdk`, `@rolebook/tanstack-ai` or `@rolebook/mcp`, which need `@rolebook/sharing` `^2.1.0` (2.1.0 or later within 2.x). In Sharing mode, `rolebook init` now adds `@rolebook/sharing` at `^2.1.0`, also with `--accounts individual`. On SQLite and PostgreSQL, it exits with status 2 and names the packages to update if the project declares an older `@rolebook/sharing`, or another package that may only accept Sharing 1.x. On SQLite, an outdated SQLite adapter or a companion covered by the SQLite checks is reported first, with the version to install. An installed version no longer hides a declared range that excludes it, such as `@rolebook/sharing@2.0.1` with 2.1.0 installed. Core mode is unchanged.
+- When the MCP `apply_change` tool retries a change whose first attempt got no clear answer, and the server refuses the retry as `STALE_PREVIEW`, the message no longer says that the earlier attempt was not applied. The server can lose its record of a change that did apply, for example when the item was deleted and created again, so the message now says that this retry changed nothing, that the earlier attempt's outcome is still unknown, and to check the current access with `describe_access`. The code, and the message for a first attempt, are the same as before.
+
+  `rolebook test matrix --snapshot` checks a snapshot with many roles or permissions in time proportional to its number of cells. `rolebook test` creates and binds one authorizer for each list case instead of one for each candidate. What either command accepts, refuses and reports is unchanged.
+
+  Skills unchanged: no skill describes the retry message, snapshot checks or how list cases run.
+- The MCP server reads a large message that arrives in many small fragments much faster. It no longer searches and measures all the text received so far again for each fragment. The 1 MiB limit per message, the errors and the order of the answers are unchanged.
+
+  Docs unchanged: the MCP page already states the message format and the 1 MiB limit, and both still apply.
+
+  Skills unchanged: no skill describes how the MCP server reads its input.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/sharing-postgres@1.4.1
+  - @rolebook/guardrails@1.0.2
+  - @rolebook/sharing-sqlite@2.1.0
+  - @rolebook/migrate@1.1.0
+  - @rolebook/sharing@2.2.0
+  - @rolebook/core@1.3.1
+  - @rolebook/client@1.2.2
+  - @rolebook/http@1.2.2
+
 ## 1.3.2
 
 ### Patch Changes

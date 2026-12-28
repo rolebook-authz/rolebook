@@ -1,5 +1,74 @@
 # @rolebook/sharing-sqlite
 
+## 2.1.0
+
+### Minor Changes
+
+- Add `agentRunAuthority()` to the protected write adapter, the SQLite storage for `@rolebook/sharing/agent-runs`. It behaves as on PostgreSQL, under one `BEGIN IMMEDIATE` transaction per call. It requires `@rolebook/sharing` 2.1.0 or later. No migration is needed.
+
+  Skills unchanged: the installed skills target published packages, and their existing Sharing setup steps still apply.
+
+### Patch Changes
+
+- `writeTenantRoleSet`, the write behind `customRoles.set`, now counts the tenant's roles and looks up every role the set names in one SQL query. Before, it ran one query to count them and one more for each role the set defines or removes, so replacing 32 roles with 32 others took 65 queries and now takes one. A set that names more than 256 roles takes one query for each 256. The database still compares the resource types and names, so the answers, their order, the locks and what is written are unchanged. Direct `PolicyStore` callers receive `PolicyStoreRowError` if a lookup row does not decode: a count that is not a non-negative integer or differs between rows, a role that is missing or returned twice, or an unknown state.
+
+  Docs unchanged: the `writeTenantRoleSet` section of the policy API reference describes the refusals, their order and the locks, which are the same, and does not describe its queries.
+
+  Skills unchanged: no skill describes how a policy store reads roles during a role set.
+- Strict pages of tenants with inherited access read physical existence and the resource type registry once per batch instead of once per resource
+
+  Docs unchanged: page contents, order, limits and refusals stay as documented, only the number of statements changes
+  Skills unchanged: no setup, configuration or troubleshooting step changes
+- Refuse a mutation date that is not a valid `Date`. This affects only code that calls an adapter's `applyMutation` or lifecycle methods directly. Commands sent through `createSharing()` were already checked.
+
+  A caller without type checks could pass text, a number or an empty value for `changeRole.expiresAt` and the other dates of a mutation, and each store read it in its own way. PostgreSQL stored text with or without its microseconds, depending on the driver. SQLite and the memory store took an empty string or `0` as "never expires", which made the membership permanent. All three stores now reject with `RangeError: Expected a valid Date` before they read anything. `occurredAt` of `initializeResource`, `resourceDeleted` and the methods that run in a lifecycle transaction follows the same rule.
+
+  Each date of a mutation is now read once and copied before the store reads anything, so changing a `Date` after calling `applyMutation` no longer changes what is stored. A valid `Date` of another realm, such as one made in a `node:vm` context, is accepted.
+
+  The stores read every field of a mutation request by name, so an expiry or an authorization fence behind an inherited or non-enumerable getter counts too. A request, audit event, mutation or invitation that is not an object is refused with a `TypeError`, and so is a mutation of an unknown `kind`, which used to record its audit event without changing anything.
+
+  `undefined` keeps its meaning, and `null` still clears the expiry in `changeRole`. `null` is now refused for `grantRole.expiresAt`; leave the property out for a permanent membership.
+
+  Skills unchanged: the skills pass `Date` values.
+- A read no longer replaces the driver's rejection with an error of its own. The check for a busy database read the rejection's `code` and `cause`, and an error on which that throws, such as one with a throwing getter or a proxy, reached the caller as the check's error. Such a rejection now counts as not busy: it is not retried, and the caller receives the same value. The checks for a missing Sharing table, for an enrolled tenant and for an unknown commit outcome follow the same rule.
+
+  The libSQL executor (`createLibsqlExecutor`) does the same with what the client rejects: a refused `BEGIN`, a failed statement and a failed `COMMIT` that left the transaction open pass it on unchanged. A failed `COMMIT` that ended the transaction still throws `SqliteCommitOutcomeUnknownError`.
+
+  A busy error is still retried as before.
+
+  Skills unchanged: no skill describes how the store passes a driver's error on.
+- Refuse a policy store cursor that does not decode, or has a field not in the exact form the store issues. `listVersions`, `listActivations`, `listAudit` and `listTenantsWithCustomRoles` now check the limit and the cursor before they read anything, and answer `PolicyAdministrationError` with the code `INVALID_CURSOR`.
+
+  - `@rolebook/sharing`: the memory store checked a cursor only against the rows it had, so an empty store accepted any text as a cursor.
+  - `@rolebook/sharing-postgres` and `@rolebook/sharing-sqlite`: `listActivations` sent any text as the generation. PostgreSQL answered with a database error, and SQLite could answer with an empty page. A cursor that is not a string is refused instead of throwing a `TypeError`.
+  - `@rolebook/sharing-sqlite` and the memory store accept a timestamp only in the form they issue, as the PostgreSQL store already did.
+  - `@rolebook/sharing-testkit`: `policyStoreContract` has one new case per list method, on an empty and a populated store. Every store must refuse an empty cursor, one longer than `MAX_POLICY_CURSOR_LENGTH`, a number and `null`. A store that issues the version 1 cursors of the first-party stores must also refuse text that does not decode, a truncated cursor and issued cursors with one part changed. A store with its own cursor format is not given those. A custom policy store that passes the contract today can fail after this update, if one of its list methods accepts such a cursor. Make each list method refuse it with `INVALID_CURSOR`, on an empty store too.
+
+  Cursors issued by earlier versions keep working.
+
+  Skills unchanged: no skill describes how a policy store judges a cursor.
+- An inherited read on SQLite now looks up the generations of the actor and all their groups in one statement for each resource. Before, it ran one statement for each principal, so a batch of 200 resources for an actor in 64 groups ran 13,000 of them and now runs 200. Decisions and their metadata are unchanged. If a driver returns a row that was not requested, a duplicate row or a value that is not readable, the read fails with `HIERARCHY_UNAVAILABLE` and the reason `corrupt`.
+
+  Docs unchanged: the documented results, errors and configuration of inherited reads stay the same.
+  Skills unchanged: no skill describes how inherited reads look up generations.
+- The internal audit reader now refuses a page with its fixed error when an executor answers with a result, a row or a column that throws while it is read, or with a value that throws while its `then` property is read. Before, the error that was thrown inside that value could reach the caller. A rejection from a callable `then()`, or an error it throws when it is called, still reaches the caller unchanged. If a `then()` settles more than once, only the first settlement counts, as with `await`.
+
+  Skills unchanged: no skill describes the internal audit reader.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/guardrails@1.0.2
+  - @rolebook/sharing@2.2.0
+  - @rolebook/core@1.3.1
+
 ## 2.0.3
 
 ### Patch Changes
