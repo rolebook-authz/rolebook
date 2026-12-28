@@ -20,7 +20,8 @@ function code(text: string, max = 100): string {
 }
 
 function row(cells: readonly string[]): string {
-	return `| ${cells.map((cell) => cell.replaceAll("|", "\\|")).join(" | ")} |`;
+	// Escape backslashes first so each literal pipe follows an odd number of backslashes.
+	return `| ${cells.map((cell) => cell.replaceAll("\\", "\\\\").replaceAll("|", "\\|")).join(" | ")} |`;
 }
 
 /** The published dependency ranges that this release changes, from the planner's own versions. */
@@ -40,10 +41,11 @@ function rangeChanges(
 			let to = field === "peerDependencies" ? release.peerUpdates[name] : undefined;
 			const target = releases.get(name);
 			// Packing replaces these ranges with the version of the workspace package.
-			const workspace = /^workspace:([*^~])$/.exec(range)?.[1]?.replace("*", "");
-			if (workspace !== undefined && target) {
-				from = workspace + target.oldVersion;
-				to = workspace + target.newVersion;
+			const operator = /^workspace:([*^~])$/.exec(range)?.[1];
+			if (operator !== undefined && target) {
+				const prefix = operator === "*" ? "" : operator;
+				from = prefix + target.oldVersion;
+				to = prefix + target.newVersion;
 			}
 			if (to !== undefined && to !== from)
 				changes.push(

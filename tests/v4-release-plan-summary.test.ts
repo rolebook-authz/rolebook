@@ -62,6 +62,25 @@ describe("release plan summary", () => {
 		expect(summary).not.toContain("Deferred");
 	});
 
+	test("expands only the three workspace shorthand ranges", () => {
+		const summary = releasePlanSummary(
+			{ releases: ["app", "exact", "minor", "patch", "other"].map((name) => release(name)) },
+			[
+				pkg("app", {
+					dependencies: {
+						exact: "workspace:*",
+						minor: "workspace:^",
+						patch: "workspace:~",
+						other: "workspace:**",
+					},
+				}),
+			],
+		);
+		expect(rows(summary)[0]).toBe(
+			"| `app` | `1.0.0` | `1.0.1` | patch | explicit, 1 changeset | dependency `exact` `1.0.0` → `1.0.1`<br>dependency `minor` `^1.0.0` → `^1.0.1`<br>dependency `patch` `~1.0.0` → `~1.0.1` |",
+		);
+	});
+
 	test("says when nothing is pending and when preparation is deferred", () => {
 		expect(releasePlanSummary({ releases: [] }, [])).toEndWith(
 			"\nNo package release is pending.\n",
@@ -76,7 +95,7 @@ describe("release plan summary", () => {
 
 	test("shows text from a pull request as plain text", () => {
 		const hostile =
-			"x` | <img src=x> **b** [l](https://example.com) @octocat\n\n# Heading\u202e\u200b\u001b[31m\\|";
+			"x` | <img src=x> **b** [l](https://example.com) @octocat\n\n# Heading\u202e\u200b\u001b[31m\\|[link](https://example.com)";
 		const summary = releasePlanSummary(
 			{ releases: [release(hostile, { newVersion: hostile })], refused: hostile },
 			[pkg(hostile, { peerDependencies: { [hostile]: "`" } })],
@@ -90,7 +109,7 @@ describe("release plan summary", () => {
 			"| CODE | CODE | CODE | patch | explicit, 1 changeset | none |",
 		);
 		// Every pipe inside a cell is escaped, so the row keeps its six cells.
-		expect(table.split(/(?<!\\)\|/)).toHaveLength(8);
+		expect(table.replaceAll("\\\\", "").split(/(?<!\\)\|/)).toHaveLength(8);
 		expect(lines.filter((line) => line.startsWith("- "))[0]).toMatch(/^- `[^`]+`$/);
 	});
 

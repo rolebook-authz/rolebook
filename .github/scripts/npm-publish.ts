@@ -481,7 +481,7 @@ function verificationBudget(now: () => number) {
 		assertLeft,
 		/** Adds the reserve to what the earlier checks left. Call it once, after the last upload. */
 		startFinalCheck(): void {
-			limitMs += FINAL_VERIFICATION_RESERVE_MS;
+			limitMs = VERIFICATION_BUDGET_MS + FINAL_VERIFICATION_RESERVE_MS;
 			phase = "of this run, including the final check,";
 		},
 		/** Runs one read with the time that is left. A read that ends too late does not count. */

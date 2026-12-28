@@ -639,6 +639,8 @@ test("code owners cover the release scripts, root manifests and trust-boundary p
 		.map((line) => line.split(" ")[0]);
 	for (const path of [
 		"/scripts/release/",
+		"/.changeset/config.json",
+		"/.changeset/changelog.ts",
 		"/package.json",
 		"/bun.lock",
 		"/packages/ai/",

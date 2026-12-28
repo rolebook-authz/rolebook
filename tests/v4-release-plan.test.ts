@@ -68,8 +68,12 @@ function writeFixture(mutate: (root: string) => void): string {
 	mkdirSync(join(root, ".changeset"), { recursive: true });
 	mkdirSync(join(root, ".github/scripts"), { recursive: true });
 	mkdirSync(join(root, ".github/ci"), { recursive: true });
-	writeFileSync(join(root, ".changeset/config.json"), config);
-	copyFileSync(join(repo, ".changeset/changelog.ts"), join(root, ".changeset/changelog.ts"));
+	// Share one formatter across fixtures. Bun measures each staged copy separately, and
+	// a release with no dependency updates exercises only the empty case.
+	writeFileSync(
+		join(root, ".changeset/config.json"),
+		JSON.stringify({ ...JSON.parse(config), changelog: join(repo, ".changeset/changelog.ts") }),
+	);
 	writeFileSync(join(root, ".changeset/README.md"), "# Changesets\n");
 	for (const relativePath of fixtureScripts) {
 		writeFileSync(join(root, relativePath), readFileSync(join(repo, relativePath), "utf8"));
@@ -959,6 +963,12 @@ describe("Changesets release plan", () => {
 			["three", "patch", "- Updated dependencies"],
 		] as const;
 		const root = writeFixture((directory) => {
+			// Exercise the real relative import from a staged copy, with and without updates.
+			writeFileSync(join(directory, ".changeset/config.json"), config);
+			copyFileSync(
+				join(repo, ".changeset/changelog.ts"),
+				join(directory, ".changeset/changelog.ts"),
+			);
 			put(directory, ".", rootManifest);
 			for (const [path, body] of packages) put(directory, path, body);
 			writeFileSync(join(directory, "bun.lock"), lockFor(rootManifest, packages));
