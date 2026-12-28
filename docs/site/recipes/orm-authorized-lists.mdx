@@ -1,0 +1,292 @@
+---
+title: List authorized rows with Drizzle or Prisma
+description: Build a list query with your ORM, limit it to what the signed-in person may read, order it by your own column, and know which snapshot each row came from.
+---
+
+To show the newest posts a person may read, the access filter has to run **before** the order and the
+page limit. [`createPostgresAuthorizedKeyReader`](/docs/sharing-postgres/authorized-keys) gives your
+callback every allowed project ID and a query handle on the PostgreSQL snapshot that decided them. This
+recipe puts an ORM query on top of it:
+
+| You use | How the rows are read | What you can rely on |
+| --- | --- | --- |
+| [Drizzle](#drizzle) | Drizzle compiles the SQL and Rolebook's handle runs it | Access and rows come from one snapshot |
+| [`Prisma.sql`](#read-inside-the-snapshot-with-prismasql) | The same, with SQL you write | Access and rows come from one snapshot |
+| [Prisma `findMany`](#prisma) | A second query on Prisma's own connection | Access was allowed just before and just after the rows were read |
+
+The reader refuses a type with more than
+[2,000 candidates](/docs/sharing-postgres/authorized-keys#what-counts-toward-the-limit). See
+[Large lists](#large-lists) for the alternative.
+
+## Set up
+
+Create the reader from the `sharing` instance and the exact project adapter your application already
+uses. The adapter needs the [strict page configuration](/docs/sharing/listing#what-a-consistent-page-requires).
+In the examples, permission to read a project covers all of its posts.
+
+```sql
+CREATE TABLE posts (
+  tenant_id text NOT NULL,
+  id text NOT NULL,
+  project_id text NOT NULL,
+  title text NOT NULL,
+  created_at timestamptz NOT NULL,
+  PRIMARY KEY (tenant_id, id)
+);
+CREATE INDEX posts_newest ON posts (tenant_id, created_at DESC, id DESC);
+```
+
+```ts title="lib/posts/reader.ts" group=orm-lists
+import type { ResourceSharing, SharingResourceConfigurations, TenantContext } from "@rolebook/sharing";
+import {
+  createPostgresAuthorizedKeyReader, type PostgresSharingAdapter, type SqlValue,
+} from "@rolebook/sharing-postgres";
+
+declare const sharing: ResourceSharing<SharingResourceConfigurations>;
+declare const adapter: PostgresSharingAdapter;
+
+export const reader = createPostgresAuthorizedKeyReader({ sharing, adapter });
+
+// ORMs type their compiled parameters as unknown. Refuse what the handle does not take.
+function sqlValues(params: readonly unknown[]): SqlValue[] {
+  return params.map((value) => {
+    if (value === null || value instanceof Date) return value;
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
+    if (Array.isArray(value) && value.every((item) => typeof item === "string")) return value;
+    throw new TypeError("Unsupported SQL parameter");
+  });
+}
+```
+
+Every function below takes the `TenantContext` your server built from the verified session, never from
+the request body, the query string or a client header.
+
+## Drizzle
+
+Build the query with `QueryBuilder`, which has no database connection, so it can only be compiled.
+`.toSQL()` returns the SQL text and its bound parameters, and `tx.query` runs them inside Rolebook's
+snapshot. This code is the same on Drizzle ORM 1.0 (from `1.0.0-rc.6`) and 0.45.
+
+```ts title="lib/posts/drizzle.ts" group=orm-lists
+import { and, desc, eq, sql } from "drizzle-orm";
+import { pgTable, primaryKey, QueryBuilder, text, timestamp } from "drizzle-orm/pg-core";
+
+const posts = pgTable("posts", {
+  tenantId: text("tenant_id").notNull(),
+  id: text("id").notNull(),
+  projectId: text("project_id").notNull(),
+  title: text("title").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+}, (table) => [primaryKey({ columns: [table.tenantId, table.id] })]);
+
+export interface Position { readonly createdAt: string; readonly id: string }
+
+function compilePosts(
+  tenantId: string, projectIds: readonly string[], limit: number, after?: Position,
+) {
+  return new QueryBuilder()
+    .select({
+      id: posts.id, projectId: posts.projectId, title: posts.title, createdAt: posts.createdAt,
+      position: sql<string>`${posts.createdAt}::text`.as("position"),
+    })
+    .from(posts)
+    .where(and(
+      eq(posts.tenantId, tenantId),
+      sql`${posts.projectId} = ANY(${sql.param([...projectIds])}::text[])`,
+      after === undefined
+        ? undefined
+        : sql`(${posts.createdAt}, ${posts.id}) < (${after.createdAt}::timestamptz, ${after.id})`,
+    ))
+    .orderBy(desc(posts.createdAt), desc(posts.id))
+    .limit(limit)
+    .toSQL();
+}
+
+// The handle returns the driver's rows, keyed by database column name or alias.
+type PostRow = { id: string; project_id: string; title: string; created_at: Date; position: string };
+
+export async function newestPosts(context: TenantContext, size: number, after?: Position) {
+  const rows = await reader.read({ context, type: "project", action: "read" }, async (tx) => {
+    const query = compilePosts(tx.context.tenantId, tx.resourceIds, size + 1, after);
+    return (await tx.query<PostRow>(query.sql, sqlValues(query.params))).rows;
+  });
+  // The read has resolved: access, rows and expiry are confirmed. Only now use the rows.
+  const page = rows.slice(0, size);
+  const last = page.at(-1);
+  return {
+    posts: page.map((row) => ({
+      id: row.id, projectId: row.project_id, title: row.title, createdAt: row.created_at,
+    })),
+    next: rows.length > size && last ? { createdAt: last.position, id: last.id } : null,
+  };
+}
+```
+
+- **Tenant.** Take the tenant from `tx.context` and keep it in the same `and(...)` as the project IDs. In a
+  join, match the tenant column of both tables as well. The handle cannot add either condition for you.
+- **No allowed projects.** `tx.resourceIds` is then an empty array, `ANY` of an empty array matches
+  nothing, and the page is empty. Never drop the condition when the array is empty: `and(...)`
+  ignores an `undefined` condition, so the query would return every post in the tenant.
+- **One array parameter.** `sql.param` binds the IDs as one array. Without it, Drizzle expands an array in
+  a `sql` template into one parameter for each item.
+- **Order.** Newest first, with the ID as the tie-breaker, so that two posts with the same time keep
+  one order.
+- **Paging.** The extra row shows whether there is another page. `position` is the timestamp as text
+  because PostgreSQL stores microseconds and a JavaScript `Date` holds milliseconds. A cursor made from a
+  `Date` skips or repeats posts. Validate a cursor that comes back from the client. It can only move
+  the starting point, because each page applies the tenant and the project IDs again.
+- **Each page is a new read.** It decides access again on a new snapshot. A post created or moved between
+  two pages can be missed or shown twice.
+- **Do not execute with Drizzle.** Awaiting a query on your `db` object uses another connection and another
+  snapshot, even inside the callback.
+- **Rows are not mapped.** Drizzle does not see the result, so its column decoding does not apply. Give joined
+  columns that share a name an alias, or one overwrites the other.
+
+## Prisma
+
+Prisma Client runs a query on its own connection. The reader accepts no outside transaction and does not lend
+its connection, so `findMany` cannot join the snapshot. A Prisma `$transaction` does not change that: it opens
+another snapshot. Read the keys first, query with Prisma, then check the projects on the page again before you
+return anything:
+
+```ts title="lib/posts/prisma.ts" group=orm-lists
+type Post = { id: string; projectId: string; title: string; createdAt: Date };
+
+// The part of your generated PrismaClient this query uses. Import your own client instead.
+declare const prisma: {
+  readonly post: {
+    findMany(args: {
+      where: { tenantId: string; projectId: { in: string[] } };
+      orderBy: ({ createdAt: "desc" } | { id: "desc" })[];
+      select: { id: true; projectId: true; title: true; createdAt: true };
+      take: number;
+      skip: number;
+    }): Promise<Post[]>;
+  };
+};
+
+export async function newestPostsWithPrisma(context: TenantContext, size: number, skip: number) {
+  if (size > 200) throw new RangeError("A page holds at most 200 posts");
+  const target = { context, type: "project", action: "read" } as const;
+  const { tenantId, projectIds } = await reader.read(target, async (tx) => ({
+    tenantId: tx.context.tenantId, projectIds: [...tx.resourceIds],
+  }));
+  // Prisma drops an undefined filter, so never let one reach it.
+  if (typeof tenantId !== "string" || tenantId === "") throw new Error("Missing authenticated tenant");
+
+  const rows = await prisma.post.findMany({
+    where: { tenantId, projectId: { in: projectIds } },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    select: { id: true, projectId: true, title: true, createdAt: true },
+    take: size,
+    skip,
+  });
+
+  // Keep the rows private until this read resolves.
+  const onPage = [...new Set(rows.map((row) => row.projectId))];
+  const allowed = await reader.read({ ...target, resourceIds: onPage }, async (tx) => tx.resourceIds);
+  if (allowed.length !== onPage.length) throw new Error("Access changed during the read. Try again.");
+  return rows;
+}
+```
+
+**This is a weaker guarantee than the Drizzle version.** Three separate snapshots are involved, and
+between them anything can commit:
+
+- **Access can be revoked or expire** after the first read. The second read catches that and the page fails. It does
+  not catch access that was removed and given back in between.
+- **Access can be granted.** The new project is missing from this page.
+- **Posts can change.** Prisma returns the text, project and order as they are when it runs, not when access was
+  decided. A post moved to a project outside the list is not returned.
+
+If you leave the second read out, a person can receive posts written after they lost access. The time between the two
+queries sets how long that is possible, so never cache the key list or reuse it for another request or page.
+
+By default Prisma leaves a `where` field out when its value is `undefined`. With `tenantId: undefined` the query
+covers every tenant, and with `projectId: undefined` or `{ in: undefined }` it covers every project. So:
+
+- Declare the tenant as a required `string`. Never write `tenantId?: string` or `where: { tenantId: session?.tenantId }`.
+- Keep the run-time check, because types are gone at run time. Prisma's `strictUndefinedChecks` preview feature throws on
+  `undefined` instead, as a second safeguard.
+- Pass an empty project list as `{ in: [] }`, which matches nothing. Do not replace it with `undefined`.
+
+### Read inside the snapshot with `Prisma.sql`
+
+When the rows have to come from the snapshot that decided access, write that one query with `Prisma.sql` and run its
+text and values through the handle. `$queryRaw` is not a substitute: it runs on Prisma's connection.
+
+```ts title="lib/posts/prisma-sql.ts" group=orm-lists
+// The SQL tag exposed as Prisma.sql by a generated Prisma client.
+import { sql as prismaSql } from "@prisma/client-runtime-utils";
+
+export async function newestPostsInSnapshot(context: TenantContext, size: number) {
+  return reader.read({ context, type: "project", action: "read" }, async (tx) => {
+    const query = prismaSql`SELECT id, project_id AS "projectId", title, created_at AS "createdAt"
+      FROM posts
+      WHERE tenant_id = ${tx.context.tenantId} AND project_id = ANY(${[...tx.resourceIds]}::text[])
+      ORDER BY created_at DESC, id DESC
+      LIMIT ${size}`;
+    return (await tx.query<Post>(query.text, sqlValues(query.values))).rows;
+  });
+}
+```
+
+## Large lists
+
+`AuthorizedKeyLimitError` means the person's candidates passed 2,000. Do not catch it and run the query without
+the project filter. If a list is about a known set, such as pinned or joined projects,
+[narrow the candidates](/docs/sharing-postgres/authorized-keys#list-projects-the-actor-joined) first.
+
+For a large table of your own, [`@rolebook/query-postgres`](/docs/authorized-lists) pages through the rows
+themselves, in an order you register, without a list of every allowed ID. It is a separate setup: you register the
+table and a resolver that loads the policy and assignments from your own tables. It does not read Rolebook
+Sharing's grants for you.
+
+If the columns you need can be registered, use [`projectPage` or `select`](/docs/authorized-lists#return-named-fields):
+they return the fields from the snapshot that decided access, and no ORM query is needed. To load ORM records, take one
+page of keys and look those keys up:
+
+```ts title="lib/documents/page.ts" group=orm-lists
+import type { ListContext, PointExecutor } from "@rolebook/query-postgres";
+
+interface DocumentRecord { id: string; title: string | null }
+declare const documents: PointExecutor; // From registerQuerySource, here with a text or UUID key.
+declare const documentClient: {
+  readonly document: {
+    findMany(args: { where: { tenantId: string; id: { in: string[] } } }): Promise<DocumentRecord[]>;
+  };
+};
+
+export async function documentPage(context: ListContext, after?: string) {
+  const page = await documents.page({
+    context, size: 25, order: "newest", ...(after === undefined ? {} : { after }),
+  });
+  const records = await documentClient.document.findMany({
+    where: { tenantId: context.tenant, id: { in: [...page.keys] } },
+  });
+  // An IN list has no order. Follow the keys, and leave out a record deleted in between.
+  const byId = new Map(records.map((record) => [record.id, record]));
+  const found: DocumentRecord[] = [];
+  for (const key of page.keys) {
+    const record = byId.get(key);
+    // Keep the records private until every key has been checked again.
+    if (record && (await documents.checkKey(context, key))?.allowed) found.push(record);
+  }
+  return { documents: found, next: page.cursor };
+}
+```
+
+This lookup runs after the page's snapshot has closed, with Drizzle as well as with Prisma, so it has the same gap as
+the Prisma version above. `checkKey` decides each key again before anything is returned. A page can be empty and still
+have a `next` cursor: continue until it is `null`.
+
+## Why there is no ORM adapter
+
+Rolebook does not turn a policy into a Drizzle or Prisma `where` condition, and this recipe adds no helper package.
+A translated condition would be a second implementation of the policy, which could disagree with Core about a deny, a
+condition or an expiry. The compiled SQL of your own query already fits the reader's handle.
+
+## Related
+
+- [Query content with authorized keys](/docs/sharing-postgres/authorized-keys): the reader's options, limits and errors.
+- [Use Drizzle, Prisma, or Kysely with Rolebook](/docs/recipes/orm-coexistence): assignments, migrations and protected writes.
