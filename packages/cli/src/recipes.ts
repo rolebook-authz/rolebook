@@ -803,7 +803,7 @@ ${
 }
 
 const START_COOKIES_IMPORT = `import { tanstackStartCookies } from "better-auth/tanstack-start";\n`;
-const START_COOKIES_NOTE = `	// Keep tanstackStartCookies() last: it copies the cookies that the plugins before it set.\n`;
+const START_COOKIES_NOTE = `// Keep tanstackStartCookies() last: it copies the cookies that the plugins before it set.\n`;
 
 function authTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
 	const database = choices.db === "sqlite" ? "database" : "pool";
@@ -824,7 +824,7 @@ import { kit } from "${imp("sharing")}";
 export const auth = betterAuth({
 	database: ${database},
 	emailAndPassword: { enabled: true },
-${start ? START_COOKIES_NOTE : ""}	plugins: [organization(), rolebook(kit)${start ? ", tanstackStartCookies()" : ""}],
+${start ? `\t${START_COOKIES_NOTE}` : ""}	plugins: [organization(), rolebook(kit)${start ? ", tanstackStartCookies()" : ""}],
 });
 `;
 }
@@ -1260,7 +1260,7 @@ import { accountSession } from "${imp("account-session")}";
 export const auth = betterAuth({
     database: pool,
     emailAndPassword: { enabled: true },
-${start ? START_COOKIES_NOTE.replace("\t", "    ") : ""}    plugins: [accountSession${start ? ", tanstackStartCookies()" : ""}],
+${start ? `    ${START_COOKIES_NOTE}` : ""}    plugins: [accountSession${start ? ", tanstackStartCookies()" : ""}],
 });
 `,
 			);
