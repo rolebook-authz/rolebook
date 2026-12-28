@@ -40,6 +40,7 @@ jobs:
       experiment_184: ${{ steps.scope.outputs.experiment_184 }}
       experiment_206: ${{ steps.scope.outputs.experiment_206 }}
       experiment_230: ${{ steps.scope.outputs.experiment_230 }}
+      experiment_workflow: ${{ steps.scope.outputs.experiment_workflow }}
       cedar_evidence: ${{ steps.scope.outputs.cedar_evidence }}
       postgres: ${{ steps.scope.outputs.postgres }}
       full: ${{ steps.scope.outputs.full }}
@@ -612,6 +613,34 @@ jobs:
         } >> "$GITHUB_ENV"
     - name: Reproduce the experiment
       run: bun experiments/rolebook-230/reproduce.ts
+  # Runs the unpublished Workflow experiment on local storage. Its dependencies have their own lockfile,
+  # outside the workspaces. Selected by experiments, examples/sharing-hono-sqlite and what it builds on.
+  experiment-workflow:
+    name: Reproduce Workflow authorization experiment
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 15
+    needs:
+    - affected
+    if: ${{ needs.affected.outputs.experiment_workflow == 'true' }}
+    steps:
+    - name: Check out source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: 1.4.3
+    - name: Install locked dependencies
+      run: bun ci
+    - name: Build what the example needs
+      run: bun .github/scripts/workspaces.ts build --package @rolebook/example-sharing-hono-sqlite
+    - name: Install the experiment's locked dependencies
+      working-directory: experiments/workflow-authorization
+      run: bun ci
+    - name: Reproduce the experiment
+      working-directory: experiments/workflow-authorization
+      run: bun run verify
   verify:
     name: Verify package
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -626,6 +655,7 @@ jobs:
     - experiment-184
     - experiment-206
     - experiment-230
+    - experiment-workflow
     if: ${{ always() }}
     steps:
     - name: Verify package results
@@ -653,14 +683,16 @@ jobs:
         EXPERIMENT_206_RESULT: ${{ needs.experiment-206.result }}
         EXPERIMENT_230: ${{ needs.affected.outputs.experiment_230 }}
         EXPERIMENT_230_RESULT: ${{ needs.experiment-230.result }}
+        EXPERIMENT_WORKFLOW: ${{ needs.affected.outputs.experiment_workflow }}
+        EXPERIMENT_WORKFLOW_RESULT: ${{ needs.experiment-workflow.result }}
       run: |
         set -eu
         test "$AFFECTED_RESULT" = success
-        for flag in "$FULL" "$CORE" "$G1" "$G6" "$G15" "$DECISION_SERVICE" "$DOCS" "$POSTGRES" "$SDK_PYTHON" "$SDK_GO" "$SDK_RUST" "$EXPERIMENT_184" "$EXPERIMENT_206" "$EXPERIMENT_230"; do
+        for flag in "$FULL" "$CORE" "$G1" "$G6" "$G15" "$DECISION_SERVICE" "$DOCS" "$POSTGRES" "$SDK_PYTHON" "$SDK_GO" "$SDK_RUST" "$EXPERIMENT_184" "$EXPERIMENT_206" "$EXPERIMENT_230" "$EXPERIMENT_WORKFLOW"; do
           case "$flag" in
             true|false) ;;
             *)
-              echo "Invalid affected boolean output: full='$FULL' core='$CORE' g1='$G1' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE' docs='$DOCS' postgres='$POSTGRES' sdk_python='$SDK_PYTHON' sdk_go='$SDK_GO' sdk_rust='$SDK_RUST' experiment_184='$EXPERIMENT_184' experiment_206='$EXPERIMENT_206' experiment_230='$EXPERIMENT_230'" >&2
+              echo "Invalid affected boolean output: full='$FULL' core='$CORE' g1='$G1' g6='$G6' g15='$G15' decision_service='$DECISION_SERVICE' docs='$DOCS' postgres='$POSTGRES' sdk_python='$SDK_PYTHON' sdk_go='$SDK_GO' sdk_rust='$SDK_RUST' experiment_184='$EXPERIMENT_184' experiment_206='$EXPERIMENT_206' experiment_230='$EXPERIMENT_230' experiment_workflow='$EXPERIMENT_WORKFLOW'" >&2
               exit 1
               ;;
           esac
@@ -671,6 +703,7 @@ jobs:
           test "$EXPERIMENT_184" = true
           test "$EXPERIMENT_206" = true
           test "$EXPERIMENT_230" = true
+          test "$EXPERIMENT_WORKFLOW" = true
         fi
         if [ "$EXPERIMENT_184" = true ]; then
           test "$EXPERIMENT_RESULT" = success
@@ -686,6 +719,11 @@ jobs:
           test "$EXPERIMENT_230_RESULT" = success
         else
           test "$EXPERIMENT_230_RESULT" = skipped
+        fi
+        if [ "$EXPERIMENT_WORKFLOW" = true ]; then
+          test "$EXPERIMENT_WORKFLOW_RESULT" = success
+        else
+          test "$EXPERIMENT_WORKFLOW_RESULT" = skipped
         fi
         if [ "$DECISION_SERVICE" = true ]; then
           test "$G15" = true
@@ -1289,6 +1327,7 @@ jobs:
     - experiment-184
     - experiment-206
     - experiment-230
+    - experiment-workflow
     - cedar-evidence
     - verify
     - sdk-python

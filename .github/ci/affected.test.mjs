@@ -920,12 +920,17 @@ test("the ROLEBOOK-184 experiment runs for every file it depends on, and not for
 	assert.equal(select(null, policy, manifests).experiment_184, true);
 
 	// Its own job lints, type-checks and reproduces it. An experiments-only change needs no other
-	// job than the three experiments.
+	// job than the four experiments.
 	const only = select([`${directory}/reproduce.ts`], policy, manifests);
 	assert.deepEqual(only.selected, ["experiments"]);
 	assert.equal(only.paths, "experiments");
 	const selectedGroups = Object.keys(policy.groups).filter((group) => only[group]);
-	assert.deepEqual(selectedGroups, ["experiment_184", "experiment_206", "experiment_230"]);
+	assert.deepEqual(selectedGroups, [
+		"experiment_184",
+		"experiment_206",
+		"experiment_230",
+		"experiment_workflow",
+	]);
 
 	// Every Sharing change selects sharing-testkit as a dependent. Only its own files count here.
 	for (const path of [
@@ -1043,7 +1048,7 @@ test("the ROLEBOOK-230 experiment runs on PostgreSQL for every file its patch to
 	);
 	const job = workflow.slice(
 		workflow.indexOf("\n  experiment-230:\n"),
-		workflow.indexOf("\n  verify:\n"),
+		workflow.indexOf("\n  # Runs the unpublished Workflow experiment"),
 	);
 	assert.match(job, /\n {4}if: \$\{\{ needs\.affected\.outputs\.experiment_230 == 'true' \}\}\n/);
 	assert.match(job, /\n {8}image: postgres:18-alpine@sha256:/);
@@ -1051,6 +1056,50 @@ test("the ROLEBOOK-230 experiment runs on PostgreSQL for every file its patch to
 	assert.match(job, /ROLEBOOK_POSTGRES_MAINTENANCE_URL=postgresql:\/\/rolebook_bootstrap:/);
 	const gate = workflow.slice(workflow.indexOf("\n  ci-ok:\n"));
 	assert.match(gate, /\n {4}- experiment-230\n/);
+});
+
+test("the Workflow experiment runs for the example it uses, and stays outside the workspaces", () => {
+	const policy = JSON.parse(readFileSync(new URL("./affected.json", import.meta.url)));
+	const manifests = {};
+	for (const [folder, config] of Object.entries(policy.components))
+		if (config.manifest) manifests[folder] = JSON.parse(readFileSync(config.manifest, "utf8"));
+	const directory = "experiments/workflow-authorization";
+	for (const path of [
+		`${directory}/package.json`,
+		`${directory}/bun.lock`,
+		`${directory}/workflows/rename-page.ts`,
+		"examples/sharing-hono-sqlite/src/agent-runs/tools.ts",
+		"packages/sharing/src/agent-runs.ts",
+		"packages/sharing-sqlite/src/protected-authority.ts",
+		"src/index.ts",
+	])
+		assert.equal(select([path], policy, manifests).experiment_workflow, true, path);
+	assert.equal(select(null, policy, manifests).experiment_workflow, true);
+	for (const path of ["packages/query-postgres/src/index.ts", "docs/MAINTAINING.md"])
+		assert.equal(select([path], policy, manifests).experiment_workflow, false, path);
+	const { workspaces } = JSON.parse(readFileSync("package.json", "utf8"));
+	assert.ok(workspaces.every((pattern) => !pattern.startsWith("experiments")));
+	assert.doesNotMatch(readFileSync("bun.lock", "utf8"), /"@workflow\/core"/);
+
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	assert.match(
+		workflow,
+		/\n {6}experiment_workflow: \$\{\{ steps\.scope\.outputs\.experiment_workflow \}\}\n/,
+	);
+	const job = workflow.slice(
+		workflow.indexOf("\n  experiment-workflow:\n"),
+		workflow.indexOf("\n  verify:\n"),
+	);
+	assert.match(
+		job,
+		/\n {4}if: \$\{\{ needs\.affected\.outputs\.experiment_workflow == 'true' \}\}\n/,
+	);
+	assert.match(
+		job,
+		/working-directory: experiments\/workflow-authorization\n {6}run: bun run verify$/,
+	);
+	const gate = workflow.slice(workflow.indexOf("\n  ci-ok:\n"));
+	assert.match(gate, /\n {4}- experiment-workflow\n/);
 });
 
 test("the Hono Workers example runs in workerd for example, Core and full changes only", () => {

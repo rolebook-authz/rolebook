@@ -37,6 +37,7 @@ export const JOBS = {
 	"experiment-184": flag("experiment_184"),
 	"experiment-206": flag("experiment_206"),
 	"experiment-230": flag("experiment_230"),
+	"experiment-workflow": flag("experiment_workflow"),
 	// A manual run has no base to compare the evidence with.
 	"cedar-evidence": {
 		selected: ({ event, flags }) =>
@@ -72,6 +73,7 @@ export const GROUPS = [
 	"experiment_184",
 	"experiment_206",
 	"experiment_230",
+	"experiment_workflow",
 	"cedar_evidence",
 	"postgres",
 ];

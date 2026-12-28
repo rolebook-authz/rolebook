@@ -38,7 +38,7 @@ const outputsFor = (paths) =>
 	);
 
 const ALWAYS = ["affected", "verify", "docs", "verify-decision"];
-const EXPERIMENTS = ["experiment-184", "experiment-206", "experiment-230"];
+const EXPERIMENTS = ["experiment-184", "experiment-206", "experiment-230", "experiment-workflow"];
 const PACKAGES = ["verify-core", "verify-consumers", "runtimes"];
 const BASE = "0123456789abcdef0123456789abcdef01234567";
 // Written out by hand, so a wrong rule in gate.mjs cannot agree with itself.
@@ -124,7 +124,8 @@ const FIXTURES = {
 		// The core job already runs, so the same selection with a dependency change is valid too.
 		independent: "g1",
 		paths: ["packages/react/src/index.ts"],
-		succeed: [...ALWAYS, "changeset-check", ...PACKAGES],
+		// The example that the Workflow experiment uses builds on React through Better Auth.
+		succeed: [...ALWAYS, "changeset-check", ...PACKAGES, "experiment-workflow"],
 		docs: { lint: "success", verify: "success" },
 	},
 };
