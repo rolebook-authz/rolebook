@@ -54,15 +54,21 @@ function link(nodeModules: string, name: string, target: string): void {
 	if (!existsSync(path)) symlinkSync(target, path, "dir");
 }
 
-export function linkBuiltPackages(dir: string): void {
-	const nodeModules = join(dir, "node_modules");
-	link(nodeModules, "@rolebook/core", REPO);
+/** Every @rolebook/* package in this repository, with its directory. */
+function rolebookPackages(): Map<string, string> {
+	const packages = new Map([["@rolebook/core", REPO]]);
 	for (const entry of readdirSync(join(REPO, "packages"))) {
 		const path = join(REPO, "packages", entry, "package.json");
 		if (!existsSync(path)) continue;
 		const { name } = JSON.parse(readFileSync(path, "utf8")) as { name: string };
-		if (name.startsWith("@rolebook/")) link(nodeModules, name, join(REPO, "packages", entry));
+		if (name.startsWith("@rolebook/")) packages.set(name, join(REPO, "packages", entry));
 	}
+	return packages;
+}
+
+export function linkBuiltPackages(dir: string): void {
+	const nodeModules = join(dir, "node_modules");
+	for (const [name, path] of rolebookPackages()) link(nodeModules, name, path);
 	for (const name of THIRD_PARTY) link(nodeModules, name, installedPath(name));
 }
 
@@ -72,6 +78,82 @@ export function writeFiles(dir: string, files: readonly { path: string; contents
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, file.contents);
 	}
+}
+
+/** The versions the TanStack Start example pins, so a generated app runs on the documented ones. */
+const START_MODULES = join(REPO, "examples/tanstack-start/node_modules");
+const START_PACKAGES = [
+	"@tanstack/react-router",
+	"@tanstack/react-start",
+	"@vitejs/plugin-react",
+	"react",
+	"react-dom",
+	"vite",
+];
+
+/** Puts a minimal TanStack Start app around the generated files, with `source` as its source directory. */
+export function startApp(dir: string, source = "src"): void {
+	for (const name of START_PACKAGES)
+		link(join(dir, "node_modules"), name, join(START_MODULES, name));
+	writeFiles(dir, [
+		{
+			path: "vite.config.mjs",
+			contents: `import { tanstackStart } from "@tanstack/react-start/plugin/vite";
+import viteReact from "@vitejs/plugin-react";
+export default {
+	envDir: false,
+	logLevel: "warn",
+	plugins: [tanstackStart({ srcDirectory: ${JSON.stringify(source)} }), viteReact()],
+	// The packages are links into this repository. Load them at run time, as installed ones would be.
+	environments: { ssr: { resolve: { external: ${JSON.stringify([...rolebookPackages().keys()])} } } },
+};
+`,
+		},
+		{
+			path: `${source}/router.tsx`,
+			contents: `import { createRouter } from "@tanstack/react-router";
+import { routeTree } from "./routeTree.gen";
+export const getRouter = () => createRouter({ routeTree });
+declare module "@tanstack/react-router" {
+	interface Register {
+		router: ReturnType<typeof getRouter>;
+	}
+}
+`,
+		},
+		{
+			path: `${source}/routes/__root.tsx`,
+			contents: `import { createRootRoute, Outlet, Scripts } from "@tanstack/react-router";
+export const Route = createRootRoute({
+	component: () => (
+		<html lang="en">
+			<body>
+				<Outlet />
+				<Scripts />
+			</body>
+		</html>
+	),
+});
+`,
+		},
+	]);
+}
+
+/** Writes routeTree.gen.ts with the router's own generator, which a build would run. */
+export async function generateRouteTree(dir: string, source = "src"): Promise<void> {
+	const path = join(installedPath("@tanstack/router-generator"), "dist/esm/index.js");
+	const { Generator, getConfig } = await import(path);
+	const config = getConfig(
+		{
+			routesDirectory: join(dir, source, "routes"),
+			generatedRouteTree: join(dir, source, "routeTree.gen.ts"),
+			disableLogging: true,
+			// Start's plugin ends the file with a declaration for this module, which adds its route types.
+			routeTreeFileFooter: ["import type {} from '@tanstack/react-start'"],
+		},
+		dir,
+	);
+	await new Generator({ config, root: dir }).run();
 }
 
 /** tsc's output over the project's .ts and .tsx files: "" when they compile. */
@@ -95,7 +177,7 @@ export function typecheck(dir: string, options: { readonly bun?: boolean } = {})
 				types: options.bun === true ? ["bun"] : ["node"],
 			},
 			include: ["**/*.ts", "**/*.tsx"],
-			exclude: ["node_modules"],
+			exclude: ["node_modules", "dist"],
 		}),
 	);
 	const checked = Bun.spawnSync([join(REPO, "node_modules/.bin/tsc"), "-p", "tsconfig.json"], {

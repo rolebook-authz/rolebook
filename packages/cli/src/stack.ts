@@ -9,7 +9,14 @@ export type AuthProvider = "better-auth" | "clerk" | "workos" | "custom";
 export const PACKAGE_MANAGERS: readonly PackageManager[] = ["bun", "pnpm", "npm", "yarn"];
 export const DATABASES: readonly Database[] = ["postgres", "sqlite"];
 export const AUTH_PROVIDERS: readonly AuthProvider[] = ["better-auth", "clerk", "workos", "custom"];
-export const FRAMEWORKS: readonly Framework[] = ["next", "hono", "express", "fastify", "node"];
+export const FRAMEWORKS: readonly Framework[] = [
+	"next",
+	"tanstack-start",
+	"hono",
+	"express",
+	"fastify",
+	"node",
+];
 
 /** Where a choice came from, so the plan can say which values were detected and which were given. */
 export type Source = "flag" | "detected" | "prompt" | "default";
@@ -120,7 +127,8 @@ const AUTH_PACKAGES: Readonly<Record<Exclude<AuthProvider, "custom">, (name: str
 	{
 		"better-auth": (name) => name === "better-auth",
 		clerk: (name) => name.startsWith("@clerk/"),
-		workos: (name) => name.startsWith("@workos-inc/"),
+		workos: (name) =>
+			name.startsWith("@workos-inc/") || name === "@workos/authkit-tanstack-react-start",
 	};
 
 /** The sign-in provider the dependencies name. "custom" is never detected: it is a choice. */
