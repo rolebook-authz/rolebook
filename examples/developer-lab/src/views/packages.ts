@@ -1,6 +1,6 @@
 import { html, type Markup } from "../html";
 import type { LabState } from "../lab";
-import { managers, planInstall, tasks } from "../packages";
+import { managers, planInstall, siteGuides, tasks } from "../packages";
 import { badge, button, DOCS, intro, row, select } from "./parts";
 
 const link = (path: string, label: string): Markup =>
@@ -32,7 +32,7 @@ export function packagesView({ releases, task, stack, manager }: LabState): Mark
 			<p class="note">${
 				fromSource
 					? "This builds the packages in a Rolebook checkout. Published versions of the other packages may not match it."
-					: "Each version line is the newest one on npm. Check it against the versions your application already has."
+					: "Rolebook versions come from the release data below. The other versions are lines that these packages support, not always the newest. Check all of them against what your application already has."
 			}</p>
 		</section>
 		<div class="grid">
@@ -57,9 +57,9 @@ export function packagesView({ releases, task, stack, manager }: LabState): Mark
 					${button("copy", "code", "Copy code", { kind: "link" })}
 				</div>
 				<pre id="code">${stack.code}</pre>
-				<p>${link(stack.guide, "Open the guide")} or start from a ${link("starter-apps", "starter app")}.</p>
+				<p>${link(stack.guide, "Open the guide")} or start from a ${link(siteGuides.starters, "starter app")}.</p>
 			</section>
 		</div>
-		<p class="note">Release data from the Rolebook repository, compared with npm on ${releases.checkedOn}. See ${link("installation", "Installation")} for every package.</p>
+		<p class="note">Release data from the Rolebook repository, compared with npm on ${releases.checkedOn}. See ${link(siteGuides.installation, "Installation")} for every package.</p>
 	</div>`;
 }

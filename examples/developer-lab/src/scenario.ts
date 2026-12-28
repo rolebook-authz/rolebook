@@ -14,14 +14,14 @@ import {
 	people,
 	teamsOf,
 } from "./fixture";
-import { authorizer, type Check, checkById } from "./policy";
+import { effectOf } from "./graph";
+import { authorizer, type Check, checkById, checks } from "./policy";
 import {
 	type AdapterId,
 	adapters,
 	approvalHistory,
+	askToConfirm,
 	callTool,
-	needsConfirmation,
-	REFUSED,
 	type ToolCall,
 	type ToolHost,
 } from "./tools";
@@ -43,16 +43,37 @@ export interface Proposal {
 
 /** How far the tool's own code got. A refusal by the guard comes before it starts. */
 export type HandlerState = "not started" | "stopped" | "completed";
+export type Operation = "read" | "rename";
+
+export interface Refusal {
+	readonly type: "refused";
+	readonly operation: Operation;
+	/**
+	 * Who refused: the application before it made a call, the real guard, or the tool's own check
+	 * right before the write.
+	 */
+	readonly by: "application" | "guard" | "tool";
+	/** Whether a revoked or expired grant would have allowed it. */
+	readonly accessEnded: boolean;
+	/** What the guard answered. An application that makes no call gets no answer. */
+	readonly message: string | undefined;
+	readonly handler: HandlerState;
+}
 
 export type Outcome =
 	| { readonly type: "read"; readonly output: unknown; readonly handler: HandlerState }
 	| { readonly type: "proposed"; readonly proposal: Proposal }
 	| { readonly type: "renamed"; readonly output: unknown; readonly handler: HandlerState }
-	| { readonly type: "refused"; readonly message: string; readonly handler: HandlerState }
-	| { readonly type: "failed"; readonly message: string; readonly handler: HandlerState }
+	| Refusal
+	| {
+			readonly type: "failed";
+			readonly operation: Operation;
+			readonly message: string;
+			readonly handler: HandlerState;
+	  }
 	/** The title is empty or too long. */
 	| { readonly type: "invalid" }
-	/** The call was already used, cancelled, or made before the scenario changed. */
+	/** The call was already used, or was cancelled or overtaken before it had an effect. */
 	| { readonly type: "stale" };
 
 const initialSelection: Selection = {
@@ -64,7 +85,15 @@ const initialSelection: Selection = {
 const refOf = (id: DocumentId) => ({ type: "document", id });
 const userRef = (id: PersonId) => ({ type: "user", id });
 
-export function createScenario() {
+export interface ScenarioOptions {
+	/**
+	 * Runs when a tool's own code starts, after the guard allowed the call. Other work can change
+	 * access at that moment in an application. The tool makes all of its checks after this.
+	 */
+	readonly onToolStart?: () => void;
+}
+
+export function createScenario({ onToolStart }: ScenarioOptions = {}) {
 	let documents = createDocuments();
 	let revoked = new Set<string>();
 	let minutes = 0;
@@ -110,6 +139,22 @@ export function createScenario() {
 			...(field === undefined ? {} : { field }),
 		});
 
+	/** A refusal, with the reason a person needs: no such access, or access that has ended. */
+	const refuse = (
+		{ person, document }: Selection,
+		operation: Operation,
+		by: Refusal["by"],
+		message: string | undefined,
+		handler: HandlerState,
+	): Refusal => {
+		const wanted = checks.filter(({ permission }) => permission === `document:${operation}`);
+		const accessEnded = grantsOf(person, document).some(
+			(grant) =>
+				!isActive(grant) && wanted.some((check) => effectOf(grant.role, check) === "allow"),
+		);
+		return { type: "refused", operation, by, accessEnded, message, handler };
+	};
+
 	const invalidate = () => {
 		epoch += 1;
 		proposal = undefined;
@@ -118,10 +163,15 @@ export function createScenario() {
 	/** The host of one call. Its tools refuse to work once the scenario has moved on. */
 	const hostFor = ({ person, document }: Selection, approved?: Proposal) => {
 		const started = epoch;
+		const data = documents;
 		const isCurrent = () => epoch === started;
+		/** Whether the title was written. A later cancel or selection cannot undo that. A reset does. */
+		const isCommitted = () =>
+			approved !== undefined && progress.handler === "completed" && documents === data;
 		const progress = { handler: "not started" as HandlerState, accessLost: false };
 		const enter = (id: string) => {
 			progress.handler = "stopped";
+			onToolStart?.();
 			if (!isCurrent() || id !== document) throw new Error("The call is no longer current.");
 		};
 		const host: ToolHost = {
@@ -154,25 +204,29 @@ export function createScenario() {
 				},
 			},
 		};
-		return { host, isCurrent, progress };
+		return { host, isCurrent, isCommitted, progress };
 	};
 
 	const send = async (
-		type: "read" | "renamed",
+		operation: Operation,
 		used: Selection,
 		call: ToolCall,
 		approved?: Proposal,
 	): Promise<Outcome> => {
-		const { host, isCurrent, progress } = hostFor(used, approved);
+		const { host, isCurrent, isCommitted, progress } = hostFor(used, approved);
 		const before = access;
 		const messages = approved && used.adapter === "vercel" ? approvalHistory(call) : [];
 		const reply = await callTool(used.adapter, host, call, messages);
 		// A read from before a grant or clock change may show fields that are now hidden.
-		if (!isCurrent() || (type === "read" && access !== before)) return { type: "stale" };
+		const isLate = operation === "read" && access !== before;
+		if ((!isCurrent() && !isCommitted()) || isLate) return { type: "stale" };
 		const { handler, accessLost } = progress;
-		if (reply.ok) return { type, output: reply.output, handler };
+		if (reply.ok)
+			return { type: operation === "read" ? "read" : "renamed", output: reply.output, handler };
 		const { refused, message } = reply;
-		return { type: refused || accessLost ? "refused" : "failed", message, handler };
+		if (accessLost) return refuse(used, operation, "tool", message, handler);
+		if (refused) return refuse(used, operation, "guard", message, handler);
+		return { type: "failed", operation, message, handler };
 	};
 
 	const nextCallId = () => {
@@ -247,17 +301,22 @@ export function createScenario() {
 				input: Object.freeze({ id: used.document, title }),
 			});
 			const { host, isCurrent } = hostFor(used);
-			const mayRename = () => explain(used.person, used.document, checkById("rename")).allowed;
-			// MCP and TanStack AI have no prompt. There the application checks access and asks by itself.
-			const asked = await (used.adapter === "vercel" ? needsConfirmation(host, call) : mayRename());
+			const answer = await (used.adapter === "vercel" ? askToConfirm(host, call) : undefined);
+			// The other guards have no prompt. An application asks a person by itself, and can check
+			// access before that without calling the tool. The call still goes through its guard later.
+			const mayRename = explain(used.person, used.document, checkById("rename")).allowed;
 			// Another proposal can have finished first.
 			if (!isCurrent() || proposal) return { type: "stale" };
-			if (!asked || !mayRename())
-				return {
-					type: "refused",
-					message: REFUSED,
-					handler: "not started",
-				};
+			if (answer?.ok === false)
+				return answer.refused
+					? refuse(used, "rename", "guard", answer.message, "not started")
+					: {
+							type: "failed",
+							operation: "rename",
+							message: answer.message,
+							handler: "not started",
+						};
+			if (!mayRename) return refuse(used, "rename", "application", undefined, "not started");
 			proposal = Object.freeze({ call, selection: used });
 			return { type: "proposed", proposal };
 		},
@@ -267,7 +326,7 @@ export function createScenario() {
 			const approved = proposal;
 			if (!approved || approved.call.toolCallId !== toolCallId) return { type: "stale" };
 			proposal = undefined;
-			return send("renamed", approved.selection, approved.call, approved);
+			return send("rename", approved.selection, approved.call, approved);
 		},
 	};
 }

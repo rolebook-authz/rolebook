@@ -530,6 +530,20 @@ test("a docs page selects the tests that read it", () => {
 	assert.equal(installation.core, false);
 });
 
+test("a guide that the developer lab links to is checked by the docs job alone", () => {
+	const { scope } = planned(["docs/site/hono.mdx"]);
+	assert.deepEqual(scope.selected, ["scripts/docs"]);
+	assert.equal(scope.docs, true);
+	const { scripts } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url)));
+	assert.match(scripts["check:docs"], /bun test [^&]*scripts\/docs\/developer-lab\.test\.ts/);
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	const docsJob = workflow.slice(
+		workflow.indexOf("\n  docs:\n"),
+		workflow.indexOf("\n  runtimes:\n"),
+	);
+	assert.match(docsJob, /\n {8}bun run check:docs\n/);
+});
+
 test("every input of the developer lab runs its checks and browser tests", () => {
 	const lab = "examples/developer-lab";
 	for (const path of [

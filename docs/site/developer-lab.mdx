@@ -18,7 +18,7 @@ bun run workspaces -- verify --package @rolebook/example-developer-lab
 ```
 
 This builds the packages the lab uses, builds the page and runs its tests. Then open
-`examples/developer-lab/dist/rolebook-developer-lab.html` in your browser. You can copy that file anywhere.
+`examples/developer-lab/dist/rolebook-developer-lab.html` in your browser. You can copy that file anywhere. The page is tested in Chromium only.
 
 ## Refuse a rename after access ends
 
@@ -27,9 +27,17 @@ This builds the packages the lab uses, builds the page and runs its tests. Then 
 2. Select **Propose rename**. The title does not change yet.
 3. Select **Revoke rename access**, then **Confirm and run**. The guard refuses the call and the title stays
    the same.
-4. Select **Inspect the decision** to see that no remaining grant allows a rename.
+4. Select **Inspect the decision** to see that no remaining grant allows a rename. After a read, select **Why?**
+   next to a field to see why it was returned or removed.
 
-Select **Reset** to start again, and choose another adapter to compare them.
+Select **Reset** to start again, and choose another adapter to compare them. Each result names who refused the
+call:
+
+| Refused by | What happened |
+| --- | --- |
+| Application | TanStack AI and MCP only. The page checked access before asking for a review and made no call, so the model gets nothing |
+| Guard | The guard refused the call, so the tool did not run |
+| Tool | The guard allowed the call, but access ended before the write. The tool checked again and changed nothing. The lab's tests cover this case, because it is too brief to reach by hand |
 
 ## The five tools
 
@@ -39,7 +47,7 @@ Select **Reset** to start again, and choose another adapter to compare them.
 | Debugger | Check one person, document, action and field. See the decision code, the rule that decided and the full trace from [`explain()`](/docs/authorization-decisions) |
 | Access review | Revoke or restore one grant, or move the clock past an expiry. See what each person can still do through their other grants |
 | Policy graph | Follow a role's own and inherited rules to each action and field, and check any of them live |
-| Packages | Choose a task and get the install command, peers and imports. It says when something is not on npm yet |
+| Packages | Choose a task and get the install command, peers and imports. Rolebook versions come from the repository's release inventory. It says when something is not on npm yet |
 
 The tools share one set of people, grants and documents, so a grant that you revoke in one is revoked in all.
 
@@ -48,7 +56,7 @@ The tools share one set of people, grants and documents, so a grant that you rev
 - **No AI runtime.** The page calls each guard directly. No model, SDK runtime, chat middleware or MCP transport
   runs. See [AI tool calls](/docs/ai-tools) for how to connect them.
 - **No real approval.** With the Vercel AI SDK, the lab writes the approval messages that the SDK would write. For
-  TanStack AI and MCP, the lab holds the call itself, as your application would.
+  TanStack AI and MCP, the lab checks access and holds the call itself, as your application would.
 - **No stored data.** The clock, grants and documents live in the page's memory.
 
 <Callout type="warn" title="Keep authorization on your server">

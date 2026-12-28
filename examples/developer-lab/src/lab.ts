@@ -21,7 +21,14 @@ import {
 	tasks,
 } from "./packages";
 import { type Check, checkById, checks, type RoleId, roleIds } from "./policy";
-import { createScenario, type Outcome, type Scenario, STEP_MINUTES } from "./scenario";
+import {
+	createScenario,
+	type Outcome,
+	type Refusal,
+	type Scenario,
+	type ScenarioOptions,
+	STEP_MINUTES,
+} from "./scenario";
 import { adapters } from "./tools";
 
 export const tools = [
@@ -69,6 +76,12 @@ const pickDocument = (id: string): DocumentId => {
 	return found;
 };
 
+const REFUSED_BY: Readonly<Record<Refusal["by"], string>> = {
+	application: "The application refused it and made no call",
+	guard: "The guard refused it before the tool ran",
+	tool: "The tool checked again and refused the write",
+};
+
 /** One line for the activity list and for screen readers. */
 export function describe(outcome: Outcome): string {
 	switch (outcome.type) {
@@ -82,11 +95,11 @@ export function describe(outcome: Outcome): string {
 		case "renamed":
 			return "Title changed";
 		case "refused":
-			return outcome.handler === "not started"
-				? "Refused before the tool ran. Nothing changed"
-				: "Refused at the write. Nothing changed";
+			return `${outcome.accessEnded ? "Access ended. " : ""}${REFUSED_BY[outcome.by]}. Nothing changed`;
 		case "failed":
-			return "The call failed. Nothing changed";
+			return outcome.operation === "rename" && outcome.handler === "completed"
+				? "The title changed, but the call failed after that"
+				: "The call failed. Nothing changed";
 		case "invalid":
 			return "The title is empty or too long";
 		case "stale":
@@ -94,8 +107,16 @@ export function describe(outcome: Outcome): string {
 	}
 }
 
-export function createLab(releases: ReleaseData, onChange: () => void) {
-	const scenario = createScenario();
+/** The actions that make a call. Only one runs at a time. */
+const CALLS: readonly string[] = ["read", "propose", "confirm"];
+
+/** `onChange` runs after each change of the state that the page must show. */
+export function createLab(
+	releases: ReleaseData,
+	onChange: () => void,
+	options: ScenarioOptions = {},
+) {
+	const scenario = createScenario(options);
 	const suggestTitle = () => `${scenario.documents[scenario.selection.document].title} (final)`;
 	const [firstTask] = tasks;
 	const [firstStack] = firstTask?.stacks ?? [];
@@ -144,7 +165,6 @@ export function createLab(releases: ReleaseData, onChange: () => void) {
 	};
 
 	const run = async (title: string, call: () => Promise<Outcome>) => {
-		if (state.busy) return;
 		state.busy = true;
 		ticket += 1;
 		const mine = ticket;
@@ -155,7 +175,11 @@ export function createLab(releases: ReleaseData, onChange: () => void) {
 			if (outcome.type === "renamed") state.draft = "";
 			log(title, describe(outcome));
 		} finally {
-			if (mine === ticket) state.busy = false;
+			// A newer selection or a reset has already been drawn, and this call is not part of it.
+			if (mine === ticket) {
+				state.busy = false;
+				onChange();
+			}
 		}
 	};
 
@@ -262,14 +286,14 @@ export function createLab(releases: ReleaseData, onChange: () => void) {
 		/** Starts the action of a control. It throws for a name or value that no control has. */
 		async act(name: string, value = ""): Promise<void> {
 			if (!Object.hasOwn(actions, name)) throw new Error(`Unknown action ${name}`);
+			// A second click must not remove the first one's notice or draw the page again.
+			if (state.busy && CALLS.includes(name)) return;
 			state.notice = "";
 			const running = actions[name as keyof typeof actions](value);
 			// Typing must not redraw the field that has the focus.
 			if (name === "draft") return;
 			onChange();
-			if (running) {
-				await running.finally(onChange);
-			}
+			await running;
 		},
 	};
 }

@@ -7,6 +7,7 @@ import { readReleases } from "../scripts/releases";
 import {
 	externalPins,
 	isAtLeast,
+	linkedGuides,
 	managers,
 	planInstall,
 	type Release,
@@ -94,6 +95,10 @@ test("refuses release data that disagrees or cannot be read", () => {
 	const core = { "@rolebook/core": "1.3.0" };
 	expect(() => readReleases(inventory({ "@rolebook/core": "1.4.0" }), guide(row))).toThrow("1.4.0");
 	expect(() => readReleases(inventory({ "@rolebook/core": null }), guide(row))).toThrow("null");
+	// Other line endings are read the same way, and a wrong version is still refused.
+	const windows = guide(row).replaceAll("\n", "\r\n");
+	expect(readReleases(inventory(core), windows)).toEqual(readReleases(inventory(core), guide(row)));
+	expect(() => readReleases(inventory({ "@rolebook/core": "1.4.0" }), windows)).toThrow("1.4.0");
 	expect(() => readReleases(inventory({}), guide(row))).toThrow("not in the release inventory");
 	expect(() => readReleases(inventory({ ...core, "@rolebook/x": null }), guide(row))).toThrow(
 		"no row for @rolebook/x",
@@ -179,7 +184,8 @@ test("the four AI packages are used through their own imports", () => {
 	]);
 });
 
-test("the newest release of each version line is inside every documented peer range", () => {
+// A line such as "8" installs its newest release, so a very high version stands in for that one.
+test("each third-party version line stays inside every documented peer range", () => {
 	for (const [name, pin] of Object.entries(externalPins)) {
 		const newest = [...pin.split("."), "999", "999"].slice(0, 3).join(".");
 		const ranges = releases.releases
@@ -262,7 +268,8 @@ test("every import in the starting code exists and is accounted for", async () =
 });
 
 test("every guide exists", () => {
-	for (const { guide: page } of [...stacks, { guide: "starter-apps" }, { guide: "installation" }]) {
+	expect(linkedGuides).toEqual(expect.arrayContaining(stacks.map(({ guide: page }) => page)));
+	for (const page of linkedGuides) {
 		const file = join(repository, "docs/site", page);
 		expect([page, existsSync(`${file}.mdx`) || existsSync(join(file, "index.mdx"))]).toEqual([
 			page,

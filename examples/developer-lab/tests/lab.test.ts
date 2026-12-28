@@ -21,6 +21,15 @@ const views: Record<ToolId, (state: LabState) => { text: string }> = {
 	packages: packagesView,
 };
 const page = ({ state }: ReturnType<typeof start>) => views[state.tool](state).text;
+/** Follows "Inspect the decision" to the debugger and returns its headline, such as `Denied: Rename`. */
+async function inspect(lab: ReturnType<typeof start>) {
+	const value = /data-value="([^"]+)"[^>]*>Inspect the decision/.exec(page(lab))?.[1];
+	if (value === undefined) return undefined;
+	await lab.act("inspect", value);
+	const headline = /<h2>((?:Allowed|Denied): [^<]+)<\/h2>/.exec(page(lab))?.[1];
+	await lab.act("open", "playground");
+	return headline;
+}
 const waitingCall = ({ state }: ReturnType<typeof start>) =>
 	state.scenario.proposal?.call.toolCallId ?? "none";
 
@@ -43,7 +52,8 @@ describe.each(adapters.map(({ id }) => id))("%s controls", (adapter) => {
 		await lab.act("revoke-rename");
 		expect(page(lab)).toContain("Rename access revoked");
 		await lab.act("confirm", id);
-		expect(page(lab)).toContain("Access denied");
+		expect(page(lab)).toContain("Access ended");
+		expect(page(lab)).toContain("The guard refused the call, so the tool did not run.");
 		expect(lab.state.scenario.documents.atlas.title).toBe("Atlas launch plan");
 		// An old button cannot run it again, even with access back.
 		await lab.act("restore", "maya-editor");
@@ -62,6 +72,120 @@ describe.each(adapters.map(({ id }) => id))("%s controls", (adapter) => {
 		expect(lab.state.outcome?.type).toBe("renamed");
 		expect(lab.state.busy).toBe(false);
 	});
+});
+
+describe.each(adapters.map(({ id }) => id))("%s explanations", (adapter) => {
+	const startAs = async (person: string, document = "atlas") => {
+		const lab = start();
+		await lab.act("adapter", adapter);
+		await lab.act("person", person);
+		await lab.act("document", document);
+		return lab;
+	};
+
+	test("inspects the decision behind each result, and nothing before one", async () => {
+		const maya = await startAs("maya");
+		expect(await inspect(maya)).toBeUndefined();
+		await maya.act("draft", " ");
+		await maya.act("propose");
+		expect(maya.state.outcome).toEqual({ type: "invalid" });
+		expect(await inspect(maya)).toBeUndefined();
+
+		await maya.act("read");
+		expect(await inspect(maya)).toBe("Denied: Read budget");
+		for (const field of ["title", "status", "budget"])
+			expect(page(maya)).toContain(`data-value="maya/atlas/read-${field}"`);
+
+		await maya.act("draft", "New title");
+		await maya.act("propose");
+		expect(await inspect(maya)).toBe("Allowed: Rename");
+		await maya.act("confirm", waitingCall(maya));
+		expect(maya.state.outcome?.type).toBe("renamed");
+		expect(await inspect(maya)).toBe("Allowed: Rename");
+
+		const ari = await startAs("ari");
+		await ari.act("read");
+		expect(await inspect(ari)).toBe("Allowed: Read title");
+		const stranger = await startAs("ari", "interviews");
+		await stranger.act("read");
+		expect(page(stranger)).toContain("Access denied");
+		expect(await inspect(stranger)).toBe("Denied: Read title");
+	});
+
+	test("says who refused a proposal, and shows an answer only if there was a call", async () => {
+		const lab = await startAs("jon");
+		await lab.act("propose");
+		const text = page(lab);
+		expect(text).toContain("Access denied");
+		if (adapter === "vercel") {
+			expect(text).toContain("The guard refused the call");
+			expect(text).toContain("This tool call is not allowed.");
+		} else {
+			expect(text).toContain("The application checked access");
+			expect(text).toContain("The application made no call.");
+			expect(text).toContain("<code>No call</code>");
+			expect(text).not.toContain("This tool call is not allowed.");
+			expect(text).not.toContain("The guard refused");
+		}
+		expect(lab.state.activity[0]?.detail).toContain(
+			adapter === "vercel" ? "The guard refused it" : "The application refused it",
+		);
+		expect(await inspect(lab)).toBe("Denied: Rename");
+	});
+
+	test("says that access ended when a grant expired or the tool stopped at the write", async () => {
+		const expired = await startAs("maya");
+		await expired.act("propose");
+		await expired.act("advance");
+		await expired.act("confirm", waitingCall(expired));
+		expect(page(expired)).toContain("Access ended");
+		expect(page(expired)).toContain("The guard refused the call");
+
+		const lab: ReturnType<typeof start> = createLab(releases, () => {}, {
+			onToolStart: () => lab.state.scenario.setRevoked("maya-editor", true),
+		});
+		await lab.act("adapter", adapter);
+		await lab.act("propose");
+		await lab.act("confirm", waitingCall(lab));
+		expect(page(lab)).toContain("Access ended");
+		expect(page(lab)).toContain("The guard allowed the call.");
+		expect(page(lab)).not.toContain("The guard refused");
+		expect(lab.state.activity[0]?.detail).toContain("The tool checked again");
+		expect(await inspect(lab)).toBe("Denied: Rename");
+	});
+});
+
+test("draws once for each change, and never for an ignored or outdated call", async () => {
+	let draws = 0;
+	const lab = createLab(releases, () => {
+		draws += 1;
+	});
+	const first = lab.act("read");
+	expect(draws).toBe(1);
+	const second = lab.act("read");
+	expect(draws).toBe(1);
+	const other = lab.act("person", "jon");
+	expect(draws).toBe(2);
+	await Promise.all([first, second, other]);
+	expect(draws).toBe(2);
+	expect(lab.state.outcome).toBeUndefined();
+
+	await lab.act("read");
+	expect(draws).toBe(4);
+});
+
+test("a second click keeps the notice", async () => {
+	const lab = start();
+	await lab.act("propose");
+	const running = lab.act("confirm", waitingCall(lab));
+	await lab.act("revoke", "maya-notes");
+	expect(lab.state.busy).toBe(true);
+	const { notice } = lab.state;
+	expect(notice).toContain("Grant revoked");
+	const ignored = lab.act("read");
+	expect(lab.state.notice).toBe(notice);
+	await Promise.all([running, ignored]);
+	expect(lab.state.outcome?.type).toBe("renamed");
 });
 
 test("a result disappears when the caller, a grant, the clock or the scenario changes", async () => {

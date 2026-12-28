@@ -84,14 +84,18 @@ export function approvalHistory({ toolName, toolCallId, input }: ToolCall) {
 	];
 }
 
-/** Asks the AI SDK guard whether a person must confirm the call. Only this adapter has a prompt. */
-export async function needsConfirmation(host: ToolHost, call: ToolCall): Promise<boolean> {
-	const approval = guardedToolApproval(vercelTools(host));
-	return (await approval({ toolCall: call, messages: [] })).type === "user-approval";
+/** The fixed text that every guard gives the model for a refused call. */
+const REFUSED = new ToolGuardError("REFUSED").message;
+
+/** Asks the AI SDK guard for a person's confirmation. `ok` means that the guard wants one. */
+export async function askToConfirm(host: ToolHost, call: ToolCall): Promise<ToolReply> {
+	const approval = await guardedToolApproval(vercelTools(host))({ toolCall: call, messages: [] });
+	if (approval.type === "user-approval") return { ok: true, output: approval.type };
+	if (approval.type !== "denied") throw new Error("The rename must always need a confirmation");
+	const message = approval.reason ?? REFUSED;
+	return { ok: false, refused: message === REFUSED, message };
 }
 
-/** The fixed text that every guard gives the model for a refused call. */
-export const REFUSED = new ToolGuardError("REFUSED").message;
 type Invoke = (input: unknown, options: object) => unknown;
 
 /** Sends one call through the real guard of an adapter and returns what the model would get. */

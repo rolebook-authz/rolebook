@@ -30,7 +30,7 @@ export interface ReleaseData {
 	readonly releases: readonly Release[];
 }
 
-/** The version line to install of each third-party package. Tests check them against the guide. */
+/** A supported version line of each third-party package. Tests check them against the guide. */
 export const externalPins = {
 	"@tanstack/ai": "1",
 	ai: "7",
@@ -301,6 +301,16 @@ import { analyzeCasbin, planCasbinImport } from "@rolebook/migrate/casbin";`,
 			},
 		],
 	},
+];
+
+/** The guides that the picker always links to. */
+export const siteGuides = { installation: "installation", starters: "starter-apps" } as const;
+/** Every guide that the picker can link to, as a path under docs/site. The docs checks read this. */
+export const linkedGuides: readonly string[] = [
+	...new Set([
+		...Object.values(siteGuides),
+		...tasks.flatMap(({ stacks }) => stacks.map(({ guide }) => guide)),
+	]),
 ];
 
 export const managers = [

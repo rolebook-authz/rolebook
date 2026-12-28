@@ -332,7 +332,8 @@ label {
 	display: block;
 }
 .row > button,
-.row > .badge {
+.row > .badge,
+.row > .flex {
 	flex-shrink: 0;
 }
 .badge {
@@ -344,6 +345,9 @@ label {
 	font-weight: 600;
 	color: var(--violet);
 	background: var(--wash);
+}
+.row > .flex > .badge {
+	max-width: none;
 }
 .yes {
 	color: var(--ok);

@@ -5,9 +5,9 @@ import { type DocumentId, grants, type PersonId, people } from "../src/fixture";
 import { checkById, checks } from "../src/policy";
 import {
 	createScenario,
-	type HandlerState,
 	MAX_TITLE,
 	type Outcome,
+	type Refusal,
 	type Scenario,
 } from "../src/scenario";
 import { adapters, approvalHistory, callTool, type ToolHost } from "../src/tools";
@@ -29,11 +29,30 @@ async function propose(scenario: Scenario, title = "New title") {
 	if (outcome.type !== "proposed") throw new Error(`Expected a proposal, got ${outcome.type}`);
 	return outcome.proposal.call.toolCallId;
 }
-const refused = (handler: HandlerState): Outcome => ({
+const refused = (refusal: Partial<Refusal>): Outcome => ({
 	type: "refused",
-	handler,
+	operation: "rename",
+	by: "guard",
+	accessEnded: false,
 	message: expect.any(String),
+	handler: "not started",
+	...refusal,
 });
+/** Runs `action` at the exact moment that the title has been written, before the guard replies. */
+function atWrite(scenario: Scenario, action: () => void) {
+	let title = scenario.documents.atlas.title;
+	let writes = 0;
+	Object.defineProperty(scenario.documents.atlas, "title", {
+		enumerable: true,
+		get: () => title,
+		set: (value: string) => {
+			title = value;
+			writes += 1;
+			action();
+		},
+	});
+	return () => writes;
+}
 
 describe.each(adapterIds)("%s guard", (adapter) => {
 	test("returns every field, some fields or nothing, as the caller's grants say", async () => {
@@ -48,7 +67,9 @@ describe.each(adapterIds)("%s guard", (adapter) => {
 			handler: "completed",
 			output: { title: "Atlas launch plan", status: "In review" },
 		});
-		expect(await start("ari", adapter, "interviews").read()).toEqual(refused("not started"));
+		expect(await start("ari", adapter, "interviews").read()).toEqual(
+			refused({ operation: "read" }),
+		);
 	});
 
 	test("runs a reviewed rename once", async () => {
@@ -77,7 +98,10 @@ describe.each(adapterIds)("%s guard", (adapter) => {
 
 	test("refuses a rename for a caller who can only read", async () => {
 		const scenario = start("jon", adapter);
-		expect(await scenario.propose("New title")).toEqual(refused("not started"));
+		// Only the AI SDK guard is asked at this point. The others would see the call later.
+		expect(await scenario.propose("New title")).toEqual(
+			refused(adapter === "vercel" ? {} : { by: "application", message: undefined }),
+		);
 		expect(scenario.proposal).toBeUndefined();
 	});
 
@@ -85,7 +109,7 @@ describe.each(adapterIds)("%s guard", (adapter) => {
 		const scenario = start("maya", adapter);
 		const id = await propose(scenario);
 		scenario.setRevoked("maya-editor", true);
-		expect(await scenario.confirm(id)).toEqual(refused("not started"));
+		expect(await scenario.confirm(id)).toEqual(refused({ accessEnded: true }));
 		expect(scenario.documents.atlas.title).toBe("Atlas launch plan");
 		// Restoring access does not bring the used proposal back.
 		scenario.setRevoked("maya-editor", false);
@@ -96,16 +120,75 @@ describe.each(adapterIds)("%s guard", (adapter) => {
 		const scenario = start("maya", adapter);
 		const id = await propose(scenario);
 		scenario.advance();
-		expect(await scenario.confirm(id)).toEqual(refused("not started"));
+		expect(await scenario.confirm(id)).toEqual(refused({ accessEnded: true }));
 		expect(scenario.documents.atlas.title).toBe("Atlas launch plan");
 	});
 
 	test("checks again at the write, after the guard has allowed the call", async () => {
+		const ends: readonly ((scenario: Scenario) => void)[] = [
+			(scenario) => scenario.setRevoked("maya-editor", true),
+			(scenario) => scenario.advance(),
+		];
+		for (const end of ends) {
+			let started = 0;
+			const scenario: Scenario = createScenario({
+				onToolStart: () => {
+					started += 1;
+					end(scenario);
+				},
+			});
+			scenario.select({ adapter });
+			const id = await propose(scenario);
+			const writes = atWrite(scenario, () => {});
+			expect(await scenario.confirm(id)).toEqual(
+				refused({ by: "tool", accessEnded: true, handler: "stopped" }),
+			);
+			expect(started).toBe(1);
+			expect(writes()).toBe(0);
+		}
+	});
+
+	test("does not write after a cancel, a new caller or a reset between guard and write", async () => {
+		for (const stop of [
+			(scenario: Scenario) => scenario.cancel(),
+			(scenario: Scenario) => scenario.select({ person: "ari" }),
+			(scenario: Scenario) => scenario.reset(),
+		]) {
+			const scenario: Scenario = createScenario({ onToolStart: () => stop(scenario) });
+			scenario.select({ adapter });
+			const id = await propose(scenario);
+			const writes = atWrite(scenario, () => {});
+			expect(await scenario.confirm(id)).toEqual({ type: "stale" });
+			expect(writes()).toBe(0);
+			expect(scenario.documents.atlas.title).toBe("Atlas launch plan");
+		}
+	});
+
+	test("reports a written title as renamed, also when a cancel or new caller follows it", async () => {
+		for (const follow of [
+			(scenario: Scenario) => scenario.cancel(),
+			(scenario: Scenario) => scenario.select({ person: "ari" }),
+			(scenario: Scenario) => scenario.setRevoked("maya-editor", true),
+		]) {
+			const scenario = start("maya", adapter);
+			const id = await propose(scenario);
+			const writes = atWrite(scenario, () => follow(scenario));
+			expect(await scenario.confirm(id)).toEqual({
+				type: "renamed",
+				handler: "completed",
+				output: { status: "renamed" },
+			});
+			expect(writes()).toBe(1);
+			expect(scenario.documents.atlas.title).toBe("New title");
+		}
+	});
+
+	test("a reset after the write leaves neither the title nor its result", async () => {
 		const scenario = start("maya", adapter);
 		const id = await propose(scenario);
-		const running = scenario.confirm(id);
-		scenario.setRevoked("maya-editor", true);
-		expect((await running).type).toBe("refused");
+		const writes = atWrite(scenario, () => scenario.reset());
+		expect(await scenario.confirm(id)).toEqual({ type: "stale" });
+		expect(writes()).toBe(1);
 		expect(scenario.documents.atlas.title).toBe("Atlas launch plan");
 	});
 
@@ -279,7 +362,7 @@ describe("grants", () => {
 				for (const check of checks)
 					expect(scenario.explain(id, document, check).allowed).toBe(false);
 		const outcome: Outcome = await scenario.read();
-		expect(outcome).toEqual(refused("not started"));
+		expect(outcome).toEqual(refused({ operation: "read", accessEnded: true }));
 	});
 
 	test("an unknown grant is an error", () => {

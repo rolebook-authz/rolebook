@@ -18,7 +18,7 @@ bun run workspaces -- verify --package @rolebook/example-developer-lab
 
 Open `examples/developer-lab/dist/rolebook-developer-lab.html` in a browser. Git ignores `dist/`.
 
-After that, `bun run build` in this folder rebuilds only the page. To run the browser tests:
+After that, `bun run build` in this folder rebuilds only the page. To run the browser tests, which use Chromium only:
 
 ```bash
 bunx --no-install playwright install chromium

@@ -74,9 +74,9 @@ Workers platform, D1 or any other binding, another compatibility date, or any ot
 
 [`examples/developer-lab`](../examples/developer-lab/README.md) is separate from `verify:runtimes`. It bundles
 the repository's built `@rolebook/core`, `@rolebook/ai` and the three AI adapters into one page, and Playwright
-opens that page in Chromium. It is a simulation: the page writes the people, grants, documents and tool calls
+opens that page in the Chromium that the pinned Playwright 1.63.0 installs. No other browser is tested. It is a simulation: the page writes the people, grants, documents and tool calls
 itself, and no server, model, SDK runtime or MCP transport is involved.
 
 This is not a browser support claim for the AI packages. They are server code and hold the caller's roles, so
-do not bundle them into an application's page. The lab covers `createToolSession()` and one direct call at a
-time through each adapter, and nothing else.
+do not bundle them into an application's page. The lab covers `createToolSession()`, `guardedToolApproval()` and
+one direct call at a time through each adapter, and nothing else.

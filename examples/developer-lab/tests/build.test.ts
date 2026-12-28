@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { buildPage } from "../scripts/build";
+import { buildPage, inline } from "../scripts/build";
+import { readText } from "../scripts/text";
 
 const page = await buildPage();
 
@@ -33,4 +34,22 @@ test("the page has no local path and carries its licence", () => {
 
 test("the same source builds the same page", async () => {
 	expect((await buildPage()) === page).toBe(true);
+});
+
+test("a checkout with other line endings builds the same page", async () => {
+	for (const ending of ["\r\n", "\r"]) {
+		const read: typeof readText = async (path) => (await readText(path)).replaceAll("\n", ending);
+		expect((await buildPage(read)) === page).toBe(true);
+	}
+});
+
+test("a script or style is hashed with the line endings that a browser sees", () => {
+	for (const name of ["script", "style"] as const) {
+		const unix = inline(name, "a\nb\n");
+		expect(inline(name, "a\r\nb\r\n")).toEqual(unix);
+		expect(inline(name, "a\rb\r")).toEqual(unix);
+		expect(unix.element).toBe(`<${name}>a\nb\n</${name}>`);
+		expect(() => inline(name, `</${name}>`)).toThrow("cannot be put inside a page");
+	}
+	expect(() => inline("script", "<!--")).toThrow("cannot be put inside a page");
 });

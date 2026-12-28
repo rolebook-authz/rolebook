@@ -34,7 +34,7 @@ function draw() {
 	const active = document.activeElement;
 	const fromNav = nav.contains(active);
 	const key = active instanceof Element ? active.getAttribute("data-key") : null;
-	const open = [...main.querySelectorAll("details[open]")].map((item) =>
+	const open = [...main.querySelectorAll("details[open] > summary")].map((item) =>
 		item.getAttribute("data-key"),
 	);
 	const moved = drawn !== undefined && drawn !== state.tool;
@@ -48,8 +48,10 @@ function draw() {
 	notice.textContent = state.notice;
 
 	for (const item of main.querySelectorAll("details"))
-		item.open = !moved && open.includes(item.getAttribute("data-key"));
+		item.open =
+			!moved && open.includes(item.querySelector("summary")?.getAttribute("data-key") ?? null);
 	// A control that is gone passes the focus to the result, or to the heading of a newly opened tool.
+	// Those have a key too, so they keep the focus when the finished call draws the page again.
 	if (moved && !fromNav) {
 		main.querySelector<HTMLElement>("h1")?.focus();
 		window.scrollTo(0, 0);
@@ -57,18 +59,33 @@ function draw() {
 		const same = [...document.querySelectorAll<HTMLElement | SVGElement>("[data-key]")].find(
 			(item) => item.getAttribute("data-key") === key,
 		);
-		(same ?? main.querySelector<HTMLElement>("[data-result], h1"))?.focus({ preventScroll: true });
+		(
+			same ??
+			main.querySelector<HTMLElement>("[data-result]") ??
+			main.querySelector<HTMLElement>("h1")
+		)?.focus({ preventScroll: true });
 	}
 }
 
+/** Changes with each copy, so that only the last one reports back. */
+let copies = 0;
 async function copy(id: string) {
 	const target = byId(id);
+	copies += 1;
+	const mine = copies;
+	notice.textContent = "";
+	const copied = await writeClipboard(target.textContent ?? "");
+	// The browser can take a while, for example to ask for permission. By then the text may be gone.
+	if (mine !== copies || !target.isConnected) return;
+	if (!copied) window.getSelection()?.selectAllChildren(target);
+	notice.textContent = copied ? "Copied." : "Selected. Copy it with your keyboard.";
+}
+async function writeClipboard(text: string): Promise<boolean> {
 	try {
-		await navigator.clipboard.writeText(target.textContent ?? "");
-		notice.textContent = "Copied.";
+		await navigator.clipboard.writeText(text);
+		return true;
 	} catch {
-		window.getSelection()?.selectAllChildren(target);
-		notice.textContent = "Selected. Copy it with your keyboard.";
+		return false;
 	}
 }
 

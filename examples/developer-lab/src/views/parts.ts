@@ -51,10 +51,10 @@ export const row = (left: Markup, right?: Markup): Markup =>
 	html`<li class="row"><div>${left}</div>${right}</li>`;
 
 export const intro = (title: string, body: string): Markup =>
-	html`<div class="intro"><h1 tabindex="-1">${title}</h1><p>${body}</p></div>`;
+	html`<div class="intro"><h1 tabindex="-1" data-key="heading">${title}</h1><p>${body}</p></div>`;
 
 export const more = (label: string, body: Markup): Markup =>
-	html`<details data-key="${label}"><summary>${label}</summary>${body}</details>`;
+	html`<details><summary data-key="${label}">${label}</summary>${body}</details>`;
 
 /** The active grants of the selected person on the selected document. */
 export function activeGrants({ scenario }: LabState): Markup {

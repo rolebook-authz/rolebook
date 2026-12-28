@@ -77,8 +77,8 @@ bun run test:e2e
 The build reads the package picker's versions, entry points and peers from `.github/ci/release-inventory.json`
 and the table in `docs/site/installation.mdx`, and fails when they disagree. The choices, starting code and
 third-party version lines are in `src/packages.ts`. Its tests check them against the package sources and the
-documented peer ranges. After you rename or remove a guide that the picker links to, run the lab's `verify`:
-a change to other guides does not select it in CI. Do not commit `dist/`.
+documented peer ranges. `bun run check:docs` also checks that every guide
+the picker links to exists, because a change to those guides does not select the lab. Do not commit `dist/`.
 
 The application supplies the subject, the assignments, and the resource. Rolebook does not
 check that those facts are true. A membership or role fact used inside a write has to be read

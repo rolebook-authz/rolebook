@@ -2,6 +2,7 @@
 // the table in docs/site/installation.mdx. It throws when they disagree or when a row cannot be read
 // with certainty, so the picker never shows a guess.
 import type { EntryPoint, Peer, Release, ReleaseData } from "../src/packages";
+import { normalizeLines } from "./text";
 
 interface Inventory {
 	readonly checkedOn: string;
@@ -51,7 +52,9 @@ export function readReleases(inventory: Inventory, installation: string): Releas
 	const versions = new Map(
 		inventory.packages.map(({ name, latestPublished }) => [name, latestPublished]),
 	);
-	const section = installation.split("\n## Packages and entry points\n")[1]?.split("\n## ")[0];
+	const section = normalizeLines(installation)
+		.split("\n## Packages and entry points\n")[1]
+		?.split("\n## ")[0];
 	const rows = (section ?? "")
 		.split("\n")
 		.filter((line) => line.startsWith(`| \`${SCOPE}`))
