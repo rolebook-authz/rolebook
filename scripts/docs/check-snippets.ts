@@ -91,6 +91,7 @@ const MODULES: Record<string, string> = {
 	"@tanstack/react-router-ssr-query":
 		"examples/tanstack-start/node_modules/@tanstack/react-router-ssr-query",
 	"@tanstack/react-start": "examples/tanstack-start/node_modules/@tanstack/react-start",
+	"@sentry/node": "node_modules/@sentry/node",
 	"@types/node": "node_modules/@types/node",
 	"@types/bun": "node_modules/@types/bun",
 };

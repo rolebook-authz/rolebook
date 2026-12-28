@@ -1,0 +1,198 @@
+---
+title: Report internal errors to Sentry
+description: Send faults inside Rolebook to your own Sentry project, without access data and without reporting denials as errors.
+---
+
+Rolebook has no telemetry. When a check fails because evaluation itself broke, it answers `INVALID_REQUEST`
+and calls the [`onInternalError`](/docs/authorization-decisions#faults-fail-closed-and-can-be-reported) function
+that your application passed to `createAuthorizer`. This recipe forwards that call to your own Sentry project.
+
+It keeps two rules, and the code enforces both:
+
+- **No access data leaves your server.** The event has no subject, resource, tenant or fact value.
+- **A denial is not an error.** An ordinary refusal is an answer, so it never becomes a Sentry issue.
+
+```sh
+npm install @rolebook/core @sentry/node
+```
+
+The code is type-checked and tested with `@sentry/node` 11.29.0. The complete file is
+[`examples/sentry.ts`](https://github.com/rolebook-authz/rolebook/blob/main/examples/sentry.ts).
+
+## Start with your policy
+
+```ts title="authorization.ts" group=sentry
+import { AuthorizationError, createAuthorizer, definePolicy } from "@rolebook/core";
+import * as Sentry from "@sentry/node";
+
+export const policy = definePolicy({
+  version: "sentry-recipe",
+  resources: {
+    document: { actions: ["read", "update"] },
+  },
+  roles: {
+    reader: {
+      scope: "document",
+      rules: [{ effect: "allow", permission: "document:read" }],
+    },
+  },
+});
+```
+
+## Replace the original error
+
+An error message can quote the value that caused it, such as a fact or an ID. The reporter therefore sends a
+new error with a fixed message. It keeps the original call sites, so you can still find the broken line.
+
+```ts title="authorization.ts" group=sentry
+const PERMISSIONS: ReadonlySet<string> = new Set(
+  Object.entries(policy.resources).flatMap(([type, { actions }]) =>
+    actions.map((action) => `${type}:${action}`),
+  ),
+);
+/** An application error can carry any name, so only standard names are sent. */
+const ERROR_NAMES: ReadonlySet<string> = new Set([
+  "Error",
+  "RangeError",
+  "ReferenceError",
+  "SyntaxError",
+  "TypeError",
+]);
+
+/** Stands in for the original error, whose message can quote a fact or an ID. */
+class RolebookFault extends Error {
+  override readonly name = "RolebookFault";
+  readonly tags: { readonly "rolebook.permission": string; readonly "rolebook.error": string };
+
+  constructor(error: unknown, permission: string) {
+    super("Rolebook could not evaluate a check");
+    const original = error instanceof Error ? error : undefined;
+    this.tags = {
+      // A permission name comes from the request until the policy recognizes it.
+      "rolebook.permission": PERMISSIONS.has(permission) ? permission : "unknown",
+      "rolebook.error": original && ERROR_NAMES.has(original.name) ? original.name : "unknown",
+    };
+    // Keep the original call sites, without the message that starts the stack.
+    const header = original && `${original.name}: ${original.message}\n`;
+    if (header && original.stack?.startsWith(header))
+      this.stack = `${this.name}: ${this.message}\n${original.stack.slice(header.length)}`;
+  }
+}
+
+/** Pass this as `onInternalError`. Rolebook calls it for a fault, never for a denial. */
+export function reportInternalError(
+  error: unknown,
+  { permission }: { readonly permission: string },
+): void {
+  Sentry.captureException(new RolebookFault(error, permission));
+}
+```
+
+The event has two tags. `rolebook.permission` is a name from your policy, such as `document:read`.
+`rolebook.error` is the kind of error, such as `TypeError`. Any other permission or error name becomes
+`unknown`, because it can contain text from a request.
+
+## Filter every event
+
+Before Sentry calls `beforeSend`, it adds data that your application and its integrations collected: the user,
+the request, breadcrumbs, tags, local variables and attachments. For a Rolebook fault, `beforeSend` builds a new
+event from a short list of fields. Data that a later Sentry version adds is then left out too.
+
+```ts title="authorization.ts" group=sentry
+function pick<T extends object, K extends keyof T>(source: T, keys: readonly K[]): Pick<T, K> {
+  return Object.fromEntries(
+    keys.filter((key) => source[key] !== undefined).map((key) => [key, source[key]]),
+  ) as Pick<T, K>;
+}
+
+/**
+ * Sentry adds the user, request, breadcrumbs and more to every event before it calls `beforeSend`.
+ * A Rolebook event is therefore rebuilt from a short list of fields, and everything else is left out.
+ */
+export function beforeSend(
+  event: Sentry.ErrorEvent,
+  hint: Sentry.EventHint,
+): Sentry.ErrorEvent | null {
+  const error = hint.originalException;
+  // `enforce()` throws this for an ordinary denial. A denial is an answer, not an error.
+  if (error instanceof AuthorizationError) return null;
+  // Your application's own errors. Apply your own rules here.
+  if (!(error instanceof RolebookFault)) return event;
+
+  hint.attachments = [];
+  const frames = event.exception?.values?.at(-1)?.stacktrace?.frames ?? [];
+  return {
+    ...pick(event, ["event_id", "timestamp", "platform", "level", "release", "environment"]),
+    type: undefined,
+    tags: { ...error.tags },
+    exception: {
+      values: [
+        {
+          type: error.name,
+          value: error.message,
+          stacktrace: {
+            frames: frames.map((frame) =>
+              pick(frame, ["filename", "function", "module", "lineno", "colno", "in_app"]),
+            ),
+          },
+        },
+      ],
+    },
+  };
+}
+```
+
+`enforce()` throws `AuthorizationError` for a denial. If one reaches Sentry's error handler for your web
+framework, `beforeSend` returns `null` and Sentry drops the event. Still map that error to a 403 or 404 response
+yourself, as described in [`enforce`](/docs/authorization-decisions#enforce).
+
+## Turn it on
+
+```ts title="authorization.ts" group=sentry
+/** Opt-in: without a DSN, Sentry never starts and `captureException` does nothing. */
+export function startSentry(dsn: string | undefined, options: Sentry.NodeOptions = {}): boolean {
+  if (!dsn) return false;
+  Sentry.init({ ...options, dsn, beforeSend });
+  return true;
+}
+
+export const authorizer = createAuthorizer(policy, { onInternalError: reportInternalError });
+```
+
+Call `startSentry(process.env.SENTRY_DSN)` once, when your server starts. If your application already calls
+`Sentry.init`, add this `beforeSend` to it instead. Sentry accepts one `beforeSend`, so call your existing filter
+where the function returns `event`.
+
+<Callout type="warn" title="Your other events keep their own data">
+  This filter rebuilds Rolebook faults only. Sentry collects user and request data for your application's other
+  errors by default. Set
+  [`dataCollection`](https://docs.sentry.io/platforms/javascript/guides/node/configuration/options/#dataCollection)
+  and extend `beforeSend` to match your own privacy rules. Traces, logs and metrics do not pass through
+  `beforeSend`.
+</Callout>
+
+## What reaches Sentry
+
+| What happens | Sentry gets |
+| --- | --- |
+| `check()` returns a denial, such as `NOT_GRANTED` | Nothing |
+| `enforce()` throws `AuthorizationError`, and a handler captures it | Nothing |
+| The request is malformed, and the check answers `INVALID_REQUEST` | Nothing |
+| Evaluation throws | One `RolebookFault` event with the two tags and the call sites |
+| `SENTRY_DSN` is not set | Nothing |
+
+Stack frames contain file paths and function names from your server. They contain no variables or source lines.
+
+In a checkout of the repository, run the test after `bun ci` and `bun run build`. It uses the real SDK with an
+in-memory transport, puts access data on the Sentry scope and in the error, and checks that none of it would be sent:
+
+```sh
+bun test tests/v4-sentry-recipe.test.ts
+```
+
+## Related
+
+- [Faults fail closed, and can be reported](/docs/authorization-decisions#faults-fail-closed-and-can-be-reported)
+- [Security model](/docs/security-model)
+- Sentry's guides to [filtering](https://docs.sentry.io/platforms/javascript/guides/node/configuration/filtering/)
+  and [sensitive data](https://docs.sentry.io/platforms/javascript/guides/node/data-management/sensitive-data/)

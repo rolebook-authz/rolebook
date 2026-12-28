@@ -108,6 +108,7 @@
 		"@changesets/read": "1.1.0",
 		"@changesets/types": "7.1.0",
 		"@manypkg/get-packages": "3.1.0",
+		"@sentry/node": "11.29.0",
 		"@sigstore/bundle": "4.0.0",
 		"@sigstore/core": "3.2.1",
 		"@sigstore/protobuf-specs": "0.5.1",

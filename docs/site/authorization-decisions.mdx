@@ -155,6 +155,9 @@ malformed input, runs synchronously on the decision path (hand the error off rat
 inline), and is ignored if it throws or returns a rejected promise. An authorizer created with a
 reporter is not the shared per-policy authorizer, though compilation is still reused.
 
+An error message can contain a fact or an ID. [Report internal errors to Sentry](/docs/recipes/sentry) shows
+a reporter that sends neither.
+
 ## Decisions from the decision service and offline snapshots
 
 The [decision service](/docs/decision-service) and the [offline verifier](/docs/offline) run this same
