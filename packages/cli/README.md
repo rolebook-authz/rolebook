@@ -53,7 +53,8 @@ separate step (`migrate.ts`, below).
 The first choice is `--mode`:
 
 - `core`: `@rolebook/core` alone, with `policy.ts` and `middleware.ts` (Hono, Express, Fastify, from
-  `@rolebook/core/middleware/<framework>`) or `authorizer.ts` (Next.js, plain Node). The default
+  `@rolebook/core/middleware/<framework>`), `authorizer.ts` (Next.js, plain Node), or both (TanStack
+  Start, with a request middleware that answers 401 without a binding). The default
   without a terminal, so existing scripts keep their behaviour.
 - `sharing`: resource sharing. Any of `--db`, `--auth`, `--accounts individual`, `--react`, `--no-react` or `--adapter-tests`
   implies it.
@@ -63,7 +64,7 @@ What it detects, and the flag that overrides it:
 | Choice | Detected from | Flag |
 | --- | --- | --- |
 | Package manager | `packageManager` in `package.json`, then the owning lockfile (`bun.lock`, `bun.lockb`, `pnpm-lock.yaml`, `yarn.lock`, `package-lock.json`) in the project or a parent | `--package-manager bun\|pnpm\|npm\|yarn` |
-| Framework | `next`, `hono`, `express`, `fastify`, else plain Node | `--framework` |
+| Framework | The first of `next`, `@tanstack/react-start`, `hono`, `express`, `fastify`, else plain Node | `--framework next\|tanstack-start\|hono\|express\|fastify\|node` |
 | Database | A driver: `pg`, `postgres`, `@neondatabase/serverless`, `@vercel/postgres`; `better-sqlite3`, `@libsql/client`, `sqlite3`. Prisma, Drizzle and other ORMs never decide it | `--db postgres\|sqlite` |
 | Sign-in | `better-auth`, `@clerk/*`, `@workos-inc/*`. `custom` is never detected | `--auth better-auth\|clerk\|workos\|custom` |
 | React | `react` | `--react` / `--no-react` |
@@ -118,7 +119,12 @@ recipe:
   `@rolebook/server/next` (Better Auth with organizations uses `app/api/auth/[...all]/route.ts`).
   Clerk and WorkOS organization recipes add a webhook route. Hono gets `sharing-route.ts` over `@rolebook/server/hono`; Express, Fastify and Node a
   bounded Node adapter over the web-standard handler.
-- `--react`: `rolebook-provider.tsx`, a `"use client"` component that imports only browser packages,
+- TanStack Start: the route `src/routes/api/sharing/$.ts` over `@rolebook/server/tanstack-start` (1.4.0 or
+  later), or `src/routes/api/auth/$.ts` for Better Auth, whose `auth.ts` ends its plugins with
+  `tanstackStartCookies()`. Clerk and WorkOS organization recipes add a webhook route. Routes go in
+  `app/routes` when only that directory exists. The files need `@tanstack/react-start` 1.168.0 or later. See
+  [TanStack Start](https://rolebook.dev/docs/cli#tanstack-start).
+- `--react`: `rolebook-provider.tsx`, a `"use client"` component (without the directive in TanStack Start) that imports only browser packages,
   so SQL drivers, server SDKs and secrets stay out of client components.
 
 ## Your server and your identity

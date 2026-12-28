@@ -89,6 +89,34 @@ ${indent(BINDING_NOTE)}
 `;
 }
 
+/**
+ * TanStack Start's marker for a server-only module: its import protection fails a production build in
+ * which browser code reaches the file. At run time it is an empty module, in Vite or outside it.
+ */
+export const START_SERVER_ONLY = `import "@tanstack/react-start/server-only";\n`;
+
+const START_MIDDLEWARE = `import { createMiddleware } from "@tanstack/react-start";
+import { getBinding } from "./authorizer";
+
+// Request middleware for server routes (server: { middleware: [requireBinding] }) and server functions
+// (createServerFn().middleware([requireBinding])). Each one is a public endpoint: beforeLoad protects
+// neither. The handler still checks the resource: authorizer.bind(context.binding).check(...).
+export const requireBinding = createMiddleware().server(async ({ next, request }) => {
+	// Only the verified request names the caller. The incoming context can hold a sendContext value
+	// that the browser chose, so it is never read here.
+	const binding = await getBinding(request);
+	if (binding === undefined)
+		throw new Response("Unauthorized", { status: 401, headers: { "cache-control": "no-store" } });
+	// Always set the key, so that a value the caller sent under the same name is replaced.
+	return next({ context: { binding } });
+});
+`;
+
+/** Bundled frameworks resolve extensionless imports; Node ESM and tsc's nodenext need the .js suffix. */
+export function importSuffix(framework: Framework): "" | ".js" {
+	return framework === "next" || framework === "tanstack-start" ? "" : ".js";
+}
+
 export interface TemplateFile {
 	readonly name: string;
 	readonly contents: string;
@@ -96,8 +124,14 @@ export interface TemplateFile {
 
 /** The files init writes into the authz directory for a framework. */
 export function templatesFor(framework: Framework): readonly TemplateFile[] {
-	// Next.js resolves extensionless imports; Node ESM and tsc's nodenext need the .js suffix.
-	const policyImport = framework === "next" ? "./policy" : "./policy.js";
+	const policyImport = `./policy${importSuffix(framework)}`;
+	if (framework === "tanstack-start")
+		return [
+			{ name: "policy.ts", contents: START_SERVER_ONLY + POLICY_TEMPLATE },
+			{ name: "authorizer.ts", contents: START_SERVER_ONLY + authorizerTemplate(policyImport) },
+			// Browser code can reach this one: Start removes server() and its imports from that copy.
+			{ name: "middleware.ts", contents: START_MIDDLEWARE },
+		];
 	const files: TemplateFile[] = [{ name: "policy.ts", contents: POLICY_TEMPLATE }];
 	if (framework === "hono" || framework === "express" || framework === "fastify") {
 		files.push({ name: "middleware.ts", contents: middlewareTemplate(framework, policyImport) });

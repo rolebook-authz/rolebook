@@ -1,7 +1,7 @@
 import { posix } from "node:path";
 import type { Framework } from "./project.js";
 import type { AuthProvider, Database, PackageManager } from "./stack.js";
-import { policyTemplate, templatesFor } from "./templates.js";
+import { importSuffix, policyTemplate, START_SERVER_ONLY, templatesFor } from "./templates.js";
 
 /**
  * Installer recipes over the existing @rolebook/* packages. A recipe is data: the packages to add
@@ -49,6 +49,16 @@ export const PACKAGE_RANGES: Readonly<Record<string, string>> = {
 	"@libsql/client": "^0.17.0",
 	nanostores: "^1.3.0",
 };
+
+/** The first @rolebook/server with the /tanstack-start entry that the generated Sharing route imports. */
+export const START_SERVER_RANGE = "^1.4.0";
+
+/**
+ * The TanStack Start releases the generated files work with. 1.168.0 is the first that exports
+ * createCsrfMiddleware and checks the origin of server function requests by default. The server-only
+ * marker is older (1.161.0).
+ */
+export const START_RANGE = ">=1.168.0";
 
 /** First releases whose optional SQLite peer accepts the 2.x adapter. */
 export const SQLITE_2_FLOORS: Readonly<Record<string, string>> = Object.freeze({
@@ -157,13 +167,32 @@ export interface Layout {
 	readonly authz: string;
 	/** The Next.js app directory, for example "src/app". */
 	readonly app: string;
+	/** The TanStack Start routes directory, for example "src/routes". */
+	readonly routes: string;
 }
 
-/** Next.js resolves extensionless imports; Node ESM and tsc's nodenext need the .js suffix. */
+/**
+ * Every file name TanStack Router's file-based routing accepts for one generated route: "/" and "." both
+ * separate path segments, so "api/auth/$.ts" and "api.auth.$.tsx" are the same route. Two files for
+ * one route fail the build, so an existing spelling counts as the file itself.
+ */
+export function startRouteSpellings(path: string, routes: string): string[] {
+	const [first = "", ...rest] = path
+		.slice(routes.length + 1)
+		.replace(/\.ts$/, "")
+		.split("/");
+	let names = [first];
+	for (const segment of rest)
+		names = names.flatMap((name) => [`${name}/${segment}`, `${name}.${segment}`]);
+	return names.flatMap((name) =>
+		["ts", "tsx", "js", "jsx"].map((extension) => `${routes}/${name}.${extension}`),
+	);
+}
+
 function importPath(framework: Framework, from: string, to: string): string {
 	let path = posix.relative(posix.dirname(from), to);
 	if (!path.startsWith(".")) path = `./${path}`;
-	return framework === "next" ? path : `${path}.js`;
+	return path + importSuffix(framework);
 }
 
 const ENV_TEMPLATE = `/**
@@ -775,13 +804,17 @@ ${
 `;
 }
 
+const START_COOKIES_IMPORT = `import { tanstackStartCookies } from "better-auth/tanstack-start";\n`;
+const START_COOKIES_NOTE = `	// Keep tanstackStartCookies() last: it copies the cookies that the plugins before it set.\n`;
+
 function authTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
 	const database = choices.db === "sqlite" ? "database" : "pool";
+	const start = choices.framework === "tanstack-start";
 	return `${SERVER_ONLY}
 import { rolebook } from "@rolebook/better-auth";
 import { betterAuth } from "better-auth";
 import { organization } from "better-auth/plugins";
-import { ${database} } from "${imp("database")}";
+${start ? START_COOKIES_IMPORT : ""}import { ${database} } from "${imp("database")}";
 import { kit } from "${imp("sharing")}";
 
 /**
@@ -793,7 +826,7 @@ import { kit } from "${imp("sharing")}";
 export const auth = betterAuth({
 	database: ${database},
 	emailAndPassword: { enabled: true },
-	plugins: [organization(), rolebook(kit)],
+${start ? START_COOKIES_NOTE : ""}	plugins: [organization(), rolebook(kit)${start ? ", tanstackStartCookies()" : ""}],
 });
 `;
 }
@@ -809,9 +842,13 @@ export const authClient = createAuthClient({
 });
 `;
 
-const CLIENT_BOUNDARY = `// A client component. It imports only browser packages (@rolebook/client, @rolebook/react) and
+/** Only a framework with React Server Components has the directive; Vite warns about it elsewhere. */
+function clientBoundary(framework: Framework): string {
+	const start = framework === "tanstack-start";
+	return `${start ? "" : '"use client";\n\n'}// ${start ? "Browser code, also rendered on the server." : "A client component."} It imports only browser packages (@rolebook/client, @rolebook/react) and
 // types; database drivers, server SDKs and secrets stay in the server files beside it. The server
 // still authorizes every call: what this renders is a hint, never a permission.`;
+}
 
 const ACTIONS = `{
 	members: "manage_members",
@@ -821,9 +858,7 @@ const ACTIONS = `{
 
 function providerTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
 	if (!choices.accounts && choices.auth === "better-auth") {
-		return `"use client";
-
-${CLIENT_BOUNDARY}
+		return `${clientBoundary(choices.framework)}
 import { RolebookSharingProvider } from "@rolebook/better-auth/react";
 import type { ReactNode } from "react";
 import { authClient } from "${imp("auth-client")}";
@@ -838,9 +873,7 @@ export function RolebookProvider({ children }: { readonly children: ReactNode })
 }
 `;
 	}
-	return `"use client";
-
-${CLIENT_BOUNDARY}
+	return `${clientBoundary(choices.framework)}
 import { createSharingClient } from "@rolebook/client";
 import { SharingProvider } from "@rolebook/react";
 ${
@@ -852,7 +885,11 @@ const client = createSharingClient({ baseUrl: "/api/sharing" });`
 }
 
 /**
- * Labels for the signed-in session, passed down from a server component that read the same
+ * Labels for the signed-in session, ${
+		choices.framework === "tanstack-start"
+			? "returned by a server function"
+			: "passed down from a server component"
+ } that read the same
  * verified session as getContext. Keep them equal to the session the client sends: they key the
  * caches${choices.accounts ? ". Actor and tenant are sent only to confirm the session scope." : ", they are never sent."}
  */
@@ -1032,6 +1069,65 @@ export const { GET, POST } = toNextJsHandler(auth);
 `;
 }
 
+function startSharingHandlers(imp: (to: string) => string): string {
+	return `${SERVER_ONLY}
+import { createSharingRouteHandlers } from "@rolebook/server/tanstack-start";
+import { getContext } from "${imp("context")}";
+import { sharing } from "${imp("sharing")}";
+
+// { ANY }: the route passes on every method, because Start answers one it leaves out with a page.
+export const sharingHandlers = createSharingRouteHandlers({
+	basePath: "/api/sharing",
+	sharing,
+	getContext,
+});
+`;
+}
+
+function startSharingRoute(imp: (to: string) => string): string {
+	return `import { createFileRoute } from "@tanstack/react-router";
+import { sharingHandlers } from "${imp("sharing-route")}";
+
+// The Sharing HTTP API at /api/sharing/v1/<operation>. Start removes server from the browser's copy.
+export const Route = createFileRoute("/api/sharing/$")({
+	server: { handlers: sharingHandlers },
+});
+`;
+}
+
+function startWebhookRoute(provider: "clerk" | "workos", imp: (to: string) => string): string {
+	return `import { createFileRoute } from "@tanstack/react-router";
+import { handleIdentityWebhook } from "${imp("identity")}";
+
+// Point the ${PROVIDER_NAMES[provider]} webhook for users and organization memberships at this route. ANY: a request
+// that is not a signed delivery, whatever its method, is refused instead of rendering a page.
+export const Route = createFileRoute("/api/webhooks/${provider}")({
+	server: { handlers: { ANY: ({ request }) => handleIdentityWebhook(request) } },
+});
+`;
+}
+
+function startAuthRoute(imp: (to: string) => string, individual = false): string {
+	return `import { createFileRoute } from "@tanstack/react-router";
+import { auth } from "${imp("auth")}";
+
+${individual ? "// Sharing is served separately at /api/sharing." : "// Better Auth, with the Rolebook endpoints under /api/auth/rolebook/."}
+export const Route = createFileRoute("/api/auth/$")({
+	server: { handlers: { ANY: ({ request }) => auth.handler(request) } },
+});
+`;
+}
+
+/** The authz files that browser code may import, or that run on their own: they carry no marker. */
+const UNMARKED = new Set(["resources.ts", "auth-client.ts", "migrate.ts"]);
+
+/** Adds TanStack Start's server-only marker below the comment that explains it, if there is one. */
+function markServerOnly(contents: string): string {
+	return contents.startsWith(SERVER_ONLY)
+		? `${SERVER_ONLY}\n${START_SERVER_ONLY}${contents.slice(SERVER_ONLY.length + 1)}`
+		: START_SERVER_ONLY + contents;
+}
+
 export function individualMarker(auth?: AuthProvider): string {
 	return `// Rolebook individual accounts (${auth})`;
 }
@@ -1045,13 +1141,20 @@ export function recipeFiles(choices: RecipeChoices, layout: Layout): ScaffoldFil
 		}));
 	}
 	const files: ScaffoldFile[] = [];
+	const start = choices.framework === "tanstack-start";
 	const add = (path: string, build: (imp: (to: string) => string) => string) => {
 		const imp = (to: string) => importPath(choices.framework, path, posix.join(layout.authz, to));
 		const marker =
 			choices.accounts && path.startsWith(`${layout.authz}/`) && path.endsWith(".ts")
 				? `${individualMarker(choices.auth)}\n`
 				: "";
-		files.push({ path, contents: marker + build(imp) });
+		const contents = build(imp);
+		const serverOnly =
+			start &&
+			posix.dirname(path) === layout.authz &&
+			path.endsWith(".ts") &&
+			!UNMARKED.has(posix.basename(path));
+		files.push({ path, contents: marker + (serverOnly ? markServerOnly(contents) : contents) });
 	};
 	const inAuthz = (name: string) => posix.join(layout.authz, name);
 	const auth = choices.auth ?? "custom";
@@ -1137,7 +1240,7 @@ export const accountSession = {
 				inAuthz("auth.ts"),
 				(imp) => `${SERVER_ONLY}
 import { betterAuth } from "better-auth";
-import { pool } from "${imp("database")}";
+${start ? START_COOKIES_IMPORT : ""}import { pool } from "${imp("database")}";
 import { accountSession } from "${imp("account-session")}";
 
 // Already have Better Auth? Add accountSession to that instance's plugins,
@@ -1145,7 +1248,7 @@ import { accountSession } from "${imp("account-session")}";
 export const auth = betterAuth({
     database: pool,
     emailAndPassword: { enabled: true },
-    plugins: [accountSession],
+${start ? START_COOKIES_NOTE.replace("\t", "    ") : ""}    plugins: [accountSession${start ? ", tanstackStartCookies()" : ""}],
 });
 `,
 			);
@@ -1153,6 +1256,8 @@ export const auth = betterAuth({
 				add(posix.join(layout.app, "api/auth/[...all]/route.ts"), (imp) =>
 					nextAuthRoute(imp, true),
 				);
+			if (start)
+				add(posix.join(layout.routes, "api/auth/$.ts"), (imp) => startAuthRoute(imp, true));
 		}
 	} else if (auth === "clerk" || auth === "workos")
 		add(inAuthz("identity.ts"), (imp) => identityTemplate(auth, db, imp));
@@ -1166,6 +1271,7 @@ export const auth = betterAuth({
 		}
 		if (choices.framework === "next")
 			add(posix.join(layout.app, "api/auth/[...all]/route.ts"), nextAuthRoute);
+		if (start) add(posix.join(layout.routes, "api/auth/$.ts"), startAuthRoute);
 		return files;
 	}
 	// The options live apart from the stack, so migrate.ts can plan without building it.
@@ -1174,6 +1280,7 @@ export const auth = betterAuth({
 	add(inAuthz("context.ts"), (imp) => contextTemplate(choices, imp));
 	add(inAuthz("migrate.ts"), (imp) => migrateTemplate(choices, imp));
 	if (choices.framework === "hono") add(inAuthz("sharing-route.ts"), honoRouteTemplate);
+	else if (start) add(inAuthz("sharing-route.ts"), startSharingHandlers);
 	else if (choices.framework !== "next")
 		add(inAuthz("sharing-route.ts"), (imp) => nodeRouteTemplate(choices, imp));
 	if (choices.react === true)
@@ -1183,6 +1290,13 @@ export const auth = betterAuth({
 		if (!choices.accounts && (auth === "clerk" || auth === "workos"))
 			add(posix.join(layout.app, `api/webhooks/${auth}/route.ts`), (imp) =>
 				nextWebhookRoute(auth, imp),
+			);
+	}
+	if (start) {
+		add(posix.join(layout.routes, "api/sharing/$.ts"), startSharingRoute);
+		if (!choices.accounts && (auth === "clerk" || auth === "workos"))
+			add(posix.join(layout.routes, `api/webhooks/${auth}.ts`), (imp) =>
+				startWebhookRoute(auth, imp),
 			);
 	}
 	return files;

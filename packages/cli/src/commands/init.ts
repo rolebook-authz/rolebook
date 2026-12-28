@@ -28,6 +28,9 @@ import {
 	SHARING_2_ONLY_PEERS,
 	SQLITE_2_FLOORS,
 	SQLITE_PACKAGE_RANGES,
+	START_RANGE,
+	START_SERVER_RANGE,
+	startRouteSpellings,
 } from "../recipes.js";
 import { safeText } from "../safe.js";
 import {
@@ -59,15 +62,17 @@ First choice, --mode:
   sharing   Resource sharing over your database and sign-in provider
 
 Writes, under src/authz/ (or lib/authz/ when there is no src/ directory):
-  core      policy.ts, and middleware.ts (Hono, Express, Fastify) or authorizer.ts (Next.js, Node)
+  core      policy.ts, and middleware.ts (Hono, Express, Fastify), authorizer.ts (Next.js, Node)
+            or both (TanStack Start)
   sharing   policy.ts, resources.ts, the server-only storage, identity and Sharing wiring,
-            migrate.ts, and for Next.js the route handlers under app/api/
+            migrate.ts, and the route handlers under app/api/ for Next.js, or under
+            src/routes/api/ (or app/routes/api/) for TanStack Start
 
 Options:
   --dir <path>              The project directory. Default: the current directory
   --mode <mode>             core or sharing. Default: sharing when a sharing option is given,
                             a question at a terminal, otherwise core
-  --framework <name>        next, hono, express, fastify or node. Default: detected
+  --framework <name>        next, tanstack-start, hono, express, fastify or node. Default: detected
   --db <name>               postgres or sqlite (sharing). Default: detected from the driver
   --auth <name>             better-auth, clerk, workos or custom (sharing). Default: detected
   --accounts individual     Use individual accounts with PostgreSQL and Clerk or Better Auth
@@ -422,6 +427,16 @@ async function decide(
 		notes.push(
 			'React: rolebook-provider.tsx is a "use client" component. It imports no database driver, server SDK or secret; keep it that way.',
 		);
+	if (framework.value === "tanstack-start") {
+		if (react.value)
+			notes.push(
+				"React: rolebook-provider.tsx is browser code. It imports no database driver, server SDK or secret; keep it that way.",
+			);
+		if (db.value === "sqlite" && (packageManager.value === "bun" || auth.value === "better-auth"))
+			notes.push(
+				"TanStack Start with bun:sqlite: run both the development server and the built app on Bun (for example bun --bun vite dev). The vite command otherwise starts on Node, which has no bun:sqlite.",
+			);
+	}
 	return {
 		mode,
 		framework,
@@ -593,6 +608,56 @@ async function checkPostgresPeers(
 		);
 	}
 }
+
+/**
+ * Refuses a project whose `name` is too old for the generated TanStack Start files: a declared range
+ * that allows no release in `required`, or an older installed copy. Returns a note when neither shows
+ * which release will load.
+ */
+async function checkStartPackage(
+	root: string,
+	manifest: Manifest,
+	name: string,
+	required: string,
+	needs: string,
+): Promise<string | undefined> {
+	const { default: semver } = await import("semver");
+	const refuse = (found: string) =>
+		new CliError(
+			"INCOMPATIBLE_TANSTACK_START",
+			`The TanStack Start files need ${name} ${required}, ${needs}, but found ${name}@${found}. Update it, install it and run init again.`,
+		);
+	const ranges = everyDeclaredRange(manifest)[name] ?? [];
+	let certain = true;
+	for (const spec of ranges) {
+		const range = packageSelector(semver, spec);
+		if (range === null || (range !== undefined && !allowsStable(semver, range, required)))
+			throw refuse(spec);
+		if (range === undefined || !semver.subset(range, required)) certain = false;
+	}
+	const installed = (await installedManifest(root, name))?.manifest.version;
+	if (installed !== undefined) {
+		if (
+			!semver.valid(installed) ||
+			!semver.satisfies(installed, required, { includePrerelease: true })
+		)
+			throw refuse(`${installed} (installed)`);
+		return undefined;
+	}
+	return certain
+		? undefined
+		: `Check that ${name} resolves to ${required} when it is installed: the declared ${ranges.join(", ")} does not guarantee it.`;
+}
+
+/**
+ * What the TanStack Start files need from an authz file that already exists, for example one written
+ * when the project was set up as Hono: [file, a text that must be in it, only if it has this text].
+ */
+const START_NEEDS = [
+	["middleware.ts", "requireBinding", ""],
+	["sharing-route.ts", "sharingHandlers", ""],
+	["auth.ts", "tanstackStartCookies", "betterAuth("],
+] as const;
 
 const SQLITE_ADAPTER = "@rolebook/sharing-sqlite";
 const LIBSQL_CLIENT = "@libsql/client";
@@ -821,6 +886,7 @@ function sharingSteps(
 	authz: string,
 	files: readonly { readonly path: string; readonly contents: string }[],
 	moduleType: boolean,
+	startRoutes: string | undefined,
 ): string[] {
 	const steps: string[] = [];
 	const at = (name: string) => posix.join(authz, name);
@@ -833,7 +899,8 @@ function sharingSteps(
 	];
 	steps.push(`Set these server secrets: ${secrets.join(", ")}`);
 	const auth = choices.auth?.value;
-	const next = choices.framework.value === "next";
+	// Next.js and TanStack Start recipes write the route files; the others say how to mount them.
+	const routed = choices.framework.value === "next" || startRoutes !== undefined;
 	if (choices.accounts) {
 		steps.push(
 			"Choose a stable ROLEBOOK_ACCOUNT_NAMESPACE for this sign-in deployment. Create public.rolebook_account and public.project with tenant_id set to accounts.tenantId. Provision and revoke users through accounts.lifecycle in trusted application code.",
@@ -849,7 +916,7 @@ function sharingSteps(
 	} else if (auth === "clerk" || auth === "workos") {
 		const name = auth === "clerk" ? "Clerk" : "WorkOS";
 		steps.push(
-			next
+			routed
 				? `Point the ${name} webhook for user and organization membership events at /api/webhooks/${auth}`
 				: `Serve handleIdentityWebhook from ${at("identity.ts")} on a webhook route for ${name} user and organization membership events`,
 		);
@@ -858,15 +925,19 @@ function sharingSteps(
 		steps.push(
 			`Fill in getContext in ${at("context.ts")} and identitySource in ${at("sharing-options.ts")} from your sign-in system`,
 		);
-	if (auth === "better-auth" && !next)
+	if (auth === "better-auth" && !routed)
 		steps.push(
 			'Mount Better Auth at /api/auth/*: with Hono, app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw)); with Express or Fastify, toNodeHandler(auth) from better-auth/node',
 		);
-	if ((choices.accounts || auth !== "better-auth") && !next)
+	if ((choices.accounts || auth !== "better-auth") && !routed)
 		steps.push(
 			choices.framework.value === "hono"
 				? `Mount sharingRoute from ${at("sharing-route.ts")}: app.all("/api/sharing/*", sharingRoute)`
 				: `Mount serveSharing from ${at("sharing-route.ts")} at /api/sharing, as its comment shows`,
+		);
+	if (startRoutes !== undefined)
+		steps.push(
+			`Start the development server or run a build once: TanStack Router adds the files in ${startRoutes}/api to its route tree, and they type-check only after that`,
 		);
 	if (choices.react?.value === true)
 		steps.push(
@@ -935,14 +1006,30 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		adapterTests: choices.adapterTests,
 	};
 
-	const authzParts = existsSync(join(root, "src")) ? ["src", "authz"] : ["lib", "authz"];
+	const start = recipe.framework === "tanstack-start";
+	// Start's default source directory is src/, so its routes go there unless only app/routes exists.
+	const routes =
+		!existsSync(join(root, "src", "routes")) && existsSync(join(root, "app", "routes"))
+			? "app/routes"
+			: "src/routes";
+	// Writing src/routes creates src/, and a second run must still find the first run's files.
+	const authzParts =
+		existsSync(join(root, "src")) || (start && routes === "src/routes")
+			? ["src", "authz"]
+			: ["lib", "authz"];
 	const authz = authzParts.join("/");
 	const app = existsSync(join(root, "src", "app"))
 		? "src/app"
 		: existsSync(join(root, "app")) || authzParts[0] === "lib"
 			? "app"
 			: "src/app";
-	const scaffold = recipeFiles(recipe, { authz, app });
+	const scaffold = recipeFiles(recipe, { authz, app, routes }).map((file) => {
+		if (!start || !file.path.startsWith(`${routes}/`)) return file;
+		const spelling = startRouteSpellings(file.path, routes).find((path) =>
+			existsSync(join(root, path)),
+		);
+		return spelling === undefined ? file : { ...file, path: spelling };
+	});
 
 	// Every directory on the way must be a real directory of the project, even in a dry run.
 	const files: { path: string; status: FileStatus }[] = [];
@@ -1027,7 +1114,11 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 			(highest, range) => (satisfiesCaret(range.slice(1), highest) ? range : highest),
 			recipeRanges["@rolebook/sharing"] as string,
 		);
-	const ranges = { ...recipeRanges, "@rolebook/sharing": sharingRange };
+	const ranges = {
+		...recipeRanges,
+		"@rolebook/sharing": sharingRange,
+		...(start ? { "@rolebook/server": START_SERVER_RANGE } : {}),
+	};
 	let dependencies = await planPackages(root, manifest, packages.dependencies, ranges);
 	const devDependencies = await planPackages(root, manifest, packages.devDependencies, ranges);
 	const notes = [...choices.notes];
@@ -1035,6 +1126,27 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		notes.push(
 			'Add "type": "module" to package.json before you run the migration step. tsx otherwise compiles migrate.ts as CommonJS, which cannot load it or the Rolebook packages. The field also applies to your own .js files: rename the CommonJS ones to .cjs.',
 		);
+	if (start) {
+		const checks = [
+			await checkStartPackage(
+				root,
+				manifest,
+				"@tanstack/react-start",
+				START_RANGE,
+				"the first with createCsrfMiddleware and its default CSRF check",
+			),
+			packages.dependencies.includes("@rolebook/server")
+				? await checkStartPackage(
+						root,
+						manifest,
+						"@rolebook/server",
+						START_SERVER_RANGE,
+						"the first with @rolebook/server/tanstack-start",
+					)
+				: undefined,
+		];
+		notes.push(...checks.filter((note) => note !== undefined));
+	}
 	const sharing = dependencies.find((pkg) => pkg.name === "@rolebook/sharing");
 	const postgres =
 		sharing !== undefined &&
@@ -1191,6 +1303,10 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		const wiring = files.find((file) => file.path !== policyPath);
 		if (wiring !== undefined)
 			nextSteps.push(`Fill in getBinding in ${wiring.path} from your session`);
+		if (start)
+			nextSteps.push(
+				`Add requireBinding from ${posix.join(authz, "middleware.ts")} to each server route (server: { middleware: [requireBinding] }) and server function (.middleware([requireBinding])), then check the resource with authorizer.bind(context.binding)`,
+			);
 	} else
 		nextSteps.push(
 			`Rename the resources and roles in ${policyPath} and ${posix.join(authz, "resources.ts")} to your model`,
@@ -1200,7 +1316,35 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 			`Install the packages: ${commands.map(displayCommand).join(" && ")} (or run init again with --install)`,
 		);
 	if (choices.mode.value === "sharing")
-		nextSteps.push(...sharingSteps(choices, authz, scaffold, needsModuleType(choices, manifest)));
+		nextSteps.push(
+			...sharingSteps(
+				choices,
+				authz,
+				scaffold,
+				needsModuleType(choices, manifest),
+				start ? routes : undefined,
+			),
+		);
+	if (start) {
+		for (const [name, needed, when] of START_NEEDS) {
+			const path = posix.join(authz, name);
+			if (!conflicts.includes(path)) continue;
+			if (!(await lstat(join(root, path))).isFile()) continue;
+			const source = readFileSync(join(root, path), "utf8");
+			if (source.includes(when) && !source.includes(needed))
+				nextSteps.push(
+					`${path} already existed without ${needed}, which the TanStack Start setup needs. Add it, or move the file away and run init again`,
+				);
+		}
+		const kept = conflicts.filter((path) => path.startsWith(`${routes}/`));
+		if (kept.length > 0)
+			nextSteps.push(
+				`${kept.join(", ")} already existed and ${kept.length === 1 ? "was" : "were"} left unchanged: check that ${kept.length === 1 ? "it serves" : "they serve"} the handlers in ${authz}`,
+			);
+		nextSteps.push(
+			`Keep the CSRF check of your server functions. ${posix.join(posix.dirname(routes), "start.ts")} replaces TanStack Start's default, so if you have that file, or add it, pass createStart() requestMiddleware: [createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" })]`,
+		);
+	}
 	nextSteps.push(`Check the setup: npx --no rolebook doctor --policy ${policyPath}`);
 
 	const choice = <T>(value: Choice<T> | undefined) =>
