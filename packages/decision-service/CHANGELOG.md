@@ -1,5 +1,19 @@
 # @rolebook/decision-service
 
+## 1.0.3
+
+### Patch Changes
+
+- `replaceRegistry` no longer recompiles a policy whose bytes are identical to one in the current registry or to another scope's in the same call, so adding a grant or a scope blocks the event loop far less. The bytes are still copied, size-checked and hashed on every call, and every grant, generation and history check is unchanged. Compiled policies are kept only while the current registry uses them.
+
+  Skills unchanged: no installed skill gives advice about the cost of replacing a registry.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/core@1.3.1
+  - @rolebook/scalars-p1@1.0.1
+
 ## 1.0.2
 
 ### Patch Changes

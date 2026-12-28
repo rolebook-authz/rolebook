@@ -1,5 +1,24 @@
 # @rolebook/guardrails
 
+## 1.0.2
+
+### Patch Changes
+
+- `createApprovals()` lets `@rolebook/ai` load the approvals of one tool call with a single read of the approval store. The queue it returns has the same methods and properties, and `grantsFor()` returns the same grants as before.
+
+  Docs unchanged: the methods of the approval queue and the grants that `grantsFor()` returns are the same.
+
+  Skills unchanged: no skill describes how approval grants are loaded.
+- `createApprovals().request()` now reads the optional `reason` once, before it opens the first request. Before, a caller that changed its input object while the store was waiting could give the requests of one decision different reasons. An empty reason is still stored as no reason, and a pending request that is reused keeps its own.
+
+  Docs unchanged: the guardrails page already shows one reason for a request and says that an empty one is stored as no reason.
+
+  Skills unchanged: no skill describes how the reason of an approval request is read.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/core@1.3.1
+
 ## 1.0.1
 
 ### Patch Changes

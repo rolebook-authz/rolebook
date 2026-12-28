@@ -1,5 +1,39 @@
 # @rolebook/teams
 
+## 1.3.1
+
+### Patch Changes
+
+- `teamExists()` of the SQL and SQLite team directories now answers for the tenant and team it was called with. Before, changing the input object while the query ran could compare the returned row with a different team ID, so an existing team was reported missing, or a row for another team was accepted.
+
+  Docs unchanged: the API reference already says that `teamExists()` confirms a team under its exact ID in the tenant.
+  Skills unchanged: no skill describes changing a lookup's input while it runs.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/sharing-postgres@1.4.1
+  - @rolebook/sharing-sqlite@2.1.0
+  - @rolebook/sharing@2.2.0
+  - @rolebook/core@1.3.1
+
 ## 1.3.0
 
 ### Minor Changes
