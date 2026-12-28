@@ -45,7 +45,8 @@ describe("release plan summary", () => {
 				pkg("@rolebook/http"),
 				pkg("@rolebook/server", {
 					dependencies: { "@rolebook/http": "workspace:*", hono: "^4.0.0" },
-					peerDependencies: { "@rolebook/core": "^1.0.0" },
+					// An external peer can share a name with an inherited property of peerUpdates.
+					peerDependencies: { "@rolebook/core": "^1.0.0", constructor: "^1.0.0" },
 					devDependencies: { "@rolebook/client": "workspace:*" },
 				}),
 				pkg("@rolebook/client", { dependencies: { "@rolebook/http": "workspace:^" } }),

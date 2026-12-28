@@ -38,7 +38,10 @@ function rangeChanges(
 	] as const)
 		for (const [name, range] of Object.entries(manifest?.[field] ?? {})) {
 			let from = range;
-			let to = field === "peerDependencies" ? release.peerUpdates[name] : undefined;
+			let to =
+				field === "peerDependencies" && Object.hasOwn(release.peerUpdates, name)
+					? release.peerUpdates[name]
+					: undefined;
 			const target = releases.get(name);
 			// Packing replaces these ranges with the version of the workspace package.
 			const operator = /^workspace:([*^~])$/.exec(range)?.[1];

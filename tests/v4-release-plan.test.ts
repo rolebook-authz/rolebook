@@ -993,9 +993,16 @@ describe("Changesets release plan", () => {
 			execFileSync("git", ["apply", join(out, "release.patch")], { cwd: root });
 			const changelog = (name: string) =>
 				readFileSync(join(root, "packages", name, "CHANGELOG.md"), "utf8");
-			expect(changelog("client")).toBe(
-				"# @rolebook/client\n\n## 1.1.1\n\n### Patch Changes\n\n- Updated dependencies\n  - @rolebook/http@1.3.0\n  - @rolebook/server@1.3.1\n",
-			);
+			// Changesets lists dependencies in changeset discovery order, which varies by filesystem.
+			const clientLog = changelog("client");
+			const header =
+				"# @rolebook/client\n\n## 1.1.1\n\n### Patch Changes\n\n- Updated dependencies\n";
+			expect(clientLog).toStartWith(header);
+			expect(clientLog).toEndWith("\n");
+			expect(clientLog.slice(header.length, -1).split("\n").sort()).toEqual([
+				"  - @rolebook/http@1.3.0",
+				"  - @rolebook/server@1.3.1",
+			]);
 			const [current = "", older] = changelog("server").split(/(?=## 1\.3\.0\n)/);
 			expect(older).toBe(history);
 			expect(current.match(/^- Updated dependencies$/gm)).toHaveLength(1);
