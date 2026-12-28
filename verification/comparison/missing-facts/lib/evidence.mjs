@@ -91,8 +91,12 @@ export function compare(recorded, observed) {
 	expect("libraries", observed.libraries, recorded.libraries);
 	expect("cedarValidator", observed.cedarValidator, recorded.cedarValidator);
 	expect("forms", Object.keys(observed.answers).sort(), Object.keys(recorded.answers).sort());
-	for (const [id, byCase] of Object.entries(recorded.answers))
-		for (const [name, answer] of Object.entries(byCase))
-			expect(`${id}/${name}`, observed.answers[id]?.[name], answer);
+	const keysOfBoth = (a, b) => new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})]);
+	// An answer that only one side has is a difference too.
+	for (const id of keysOfBoth(recorded.answers, observed.answers)) {
+		const [expected, actual] = [recorded.answers[id], observed.answers[id]];
+		for (const name of keysOfBoth(expected, actual))
+			expect(`${id}/${name}`, actual?.[name], expected?.[name]);
+	}
 	return { checks, failures };
 }

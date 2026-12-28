@@ -45,6 +45,12 @@ presence first, and denies unless `hold` is present and `false`.
 | CASL 7.1.4 | `*.casl.mjs` | `$exists`, `$ne` | [Documented operators](https://github.com/stalniy/casl/blob/@casl/ability@7.1.4/docs-src/src/content/pages/guide/conditions-in-depth/en.md). The page recommends no guard for this |
 | Cerbos 0.58.0 | `cerbos/*.yaml`, `cerbos/_schemas/` | `has()` | [Strict evaluation](https://github.com/cerbos/cerbos/blob/v0.58.0/docs/modules/configuration/pages/engine.adoc) and [schemas](https://github.com/cerbos/cerbos/blob/v0.58.0/docs/modules/policies/pages/schemas.adoc) are its documented protections |
 
+The guards on `amount` are not the same test. Casbin's `!= null` rejects both an absent fact and `null`. The others
+ask only whether the fact is there, so a present `null` passes the guard: `exists` in Rolebook, `has()` in Cerbos and
+`$exists: true` in CASL. What happens then depends on the comparison after the guard. The guarded `null` column
+therefore compares different guards, and the difference between Casbin and CASL there comes from the guard. CASL's
+`$ne: null` would be closer to Casbin's guard. No recorded form uses it. Cedar refuses `null` before any policy runs.
+
 Cedar also runs with the schema on every request. Cerbos also runs with `engine.strictEvaluation: true`, and with
 `schema.enforcement: reject`. Rolebook assigns a role on a resource, so its invoice has a parent workspace. No
 rule reads it. Casbin answers through its four `enforce` methods and Rolebook with both of its resource forms.
@@ -59,9 +65,14 @@ These statements describe the recorded answers and nothing beyond them.
 - **Rolebook's fixed behavior.** An unknown condition never satisfies an allow and always satisfies a deny, so
   the unguarded deny holds when the fact is absent. A `null` or `"yes"` is a known value that is not `true`, so
   the unguarded deny does not match and the invoice is approved.
-- **JavaScript values.** Casbin's matcher and CASL's operators order values as JavaScript does. `null` and
-  `"90"` therefore pass the limit in both unguarded forms, and an absent amount passes in CASL. The presence
-  guard does not stop `"90"` in either library, and CASL's `$exists` accepts a present `null`.
+- **Comparison in Casbin.** The matcher uses the `<=` of JavaScript, which converts types. `null <= 100` and
+  `"90" <= 100` are true, so both pass the limit in the unguarded form. `undefined <= 100` is false, so an absent
+  amount does not. The `!= null` guard stops `null` and not `"90"`.
+- **Comparison in CASL.** The operators come from `@ucast/js` 4.0.1. Its
+  [comparator](https://github.com/stalniy/ucast/blob/@ucast/js@4.0.1/packages/js/src/interpreter.ts) returns `0` when `a === b`, `1` when `a > b` and
+  `-1` in every other case, and `$lte` accepts `0` and `-1`. An absent amount is neither equal to 100 nor greater, so
+  the comparator returns `-1` and the limit is met. The same holds for `null` and `"90"`. The `$exists: true` guard
+  stops the absent amount and neither of the other two.
 - **Skipped rules.** Cedar and, by default, Cerbos skip a rule whose condition fails to evaluate. That is safe for an
   allow and not for a deny. Cedar's validator rejects the unguarded policy before any request.
 - **Configuration of Cerbos.** Strict evaluation turns the absent `hold` from an approval into a denial. It does
@@ -97,17 +108,26 @@ package](https://github.com/cerbos/cerbos/blob/v0.58.0/docs/modules/ROOT/pages/i
 `bun.lock` pins it and no container is needed. It starts one server for each configuration and stops it again. A
 server listens on Unix sockets in a private temporary directory, so it takes no port, and its telemetry is off.
 After the installation nothing needs a network. The answers of run 1 were reproduced in a Linux container without
-one. Evaluation errors come from the server's decision log, because the response leaves them out.
+one. Evaluation errors come from the server's decision log, because the response leaves them out. The log must hold
+exactly one entry for each answered request. A missing or repeated entry, a server that stops by itself, and a request,
+start or stop that takes longer than 30 seconds each end the command with an error.
 
 No CI job runs `parity.mjs`, as for the other comparisons here. Run it before trusting the table on a later revision.
 
 ## Pins
 
-`parity.mjs` and `record.mjs` check `pins.json` before they load a library, and stop on any difference: the version,
-the integrity in `bun.lock` and the installed files of CASL, its four `@ucast` packages and Cerbos, the Cerbos binary
-of this platform, and every file in `fixtures/`, `lib/` and the commands. They also check the pins of the Casbin and
-Cedar comparisons, whose installations they use and do not change. `report.mjs` checks only the files of this
-directory. The Rolebook commit and the digest of `dist/` are recorded and not pinned.
+Every command checks `pins.json` and stops on any difference:
+
+- `package.json` and `bun.lock`, and in `bun.lock` the version and integrity of CASL, its four `@ucast` packages,
+  Cerbos and its four platform packages.
+- Every file in `fixtures/` and `lib/`, and the commands.
+
+`lib/pins.mjs` states which install files, packages and package files must be pinned. A pin that is missing from
+`pins.json`, or that is not on that list, stops the run too. `report.mjs` checks all of this offline.
+
+`parity.mjs` and `record.mjs` also check the installed files before they load a library, and the binary that the `cerbos`
+package resolves to. They check the pins of the Casbin and Cedar comparisons too, whose installations they use and do
+not change. The Rolebook commit and the digest of `dist/` are recorded and not pinned.
 
 ## Recorded runs only grow
 

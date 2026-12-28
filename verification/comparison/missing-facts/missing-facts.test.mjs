@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { evaluationErrorsOf } from "./lib/decision-log.mjs";
 import {
 	answerProblems,
 	compare,
@@ -10,7 +11,16 @@ import {
 	RESULTS,
 	runProblems,
 } from "./lib/evidence.mjs";
-import { fileProblems, fixtureJson, frozenFiles, ROOT, sha256, verifyMethod } from "./lib/pins.mjs";
+import {
+	fileProblems,
+	fixtureJson,
+	frozenFiles,
+	inventoryProblems,
+	readJson,
+	ROOT,
+	sha256,
+	verifyMethod,
+} from "./lib/pins.mjs";
 import { renderSummary } from "./lib/render.mjs";
 
 const cases = fixtureJson("cases.json");
@@ -98,4 +108,80 @@ test("a changed, added or removed frozen file is a problem", () => {
 	assert.equal(fileProblems(found, rest).length, 1);
 	assert.equal(fileProblems(rest, found).length, 1);
 	assert.equal(fileProblems(found, { ...found, "parity.mjs": "0" }).length, 1);
+});
+
+test("an answer that only one side has is a difference, and an incomplete run is refused", () => {
+	const incomplete = edited(({ answers }) => delete answers["casl/guarded"]["hold-null"]);
+	assert.match(
+		compare(incomplete, latest).failures.join(),
+		/^casl\/guarded\/hold-null: recorded undefined/,
+	);
+	assert.match(compare(latest, incomplete).failures.join(), /hold-null: .*got undefined$/);
+	const formless = edited(({ answers }) => delete answers["casl/guarded"]);
+	assert.equal(compare(formless, latest).failures.length, 1 + 9);
+	// parity.mjs refuses such a run before it asks any library.
+	assert.match(
+		runProblems([...runs.slice(0, -1), incomplete], cases, latest.pins).join(),
+		/casl\/guarded: the answers do not cover exactly the cases/,
+	);
+});
+
+test("a removed, empty or unknown pin is a problem", () => {
+	const pins = readJson(`${ROOT}pins.json`);
+	assert.deepEqual(inventoryProblems(pins), []);
+	const binary = "@cerbos/cerbos-linux-x64";
+	for (const [change, message] of [
+		[({ install }) => delete install["bun.lock"], "install: missing bun.lock"],
+		[(copy) => delete copy.install, "install: missing package.json"],
+		[({ packages }) => delete packages["@ucast/js"].integrity, "@ucast/js: missing integrity"],
+		[
+			({ packages }) => {
+				packages.cerbos.version = "";
+			},
+			"cerbos: missing version",
+		],
+		[({ packages }) => delete packages[binary], `${binary}: missing version`],
+		[
+			({ packages }) => delete packages[binary].files["package.json"],
+			`${binary} files: missing package.json`,
+		],
+		[
+			({ packages }) => {
+				packages.other = {};
+			},
+			"packages: unexpected other",
+		],
+		[
+			({ install }) => {
+				install["README.md"] = "0";
+			},
+			"install: unexpected README.md",
+		],
+	]) {
+		const copy = structuredClone(pins);
+		change(copy);
+		assert.equal(inventoryProblems(copy)[0], `pins.json ${message}`);
+	}
+});
+
+test("the decision log must hold exactly one entry for each expected request", () => {
+	const entry = (requestId, evaluationErrors) => ({
+		checkResources: { outputs: [{ requestId, evaluationErrors }] },
+	});
+	const error = { celError: { expression: "a", message: "b" } };
+	const expected = new Set(["one", "two"]);
+	assert.deepEqual(
+		[...evaluationErrorsOf([entry("one"), entry("two", [error])], expected)],
+		[
+			["one", []],
+			["two", ["a: b"]],
+		],
+	);
+	for (const [log, message] of [
+		[[], /no decision log entry for one, two/],
+		[[entry("one")], /no decision log entry for two/],
+		[[entry("one"), entry("two"), entry("one")], /duplicate decision log entry one/],
+		[[entry("one"), entry("two"), entry("three")], /unexpected decision log entry three/],
+	])
+		assert.throws(() => evaluationErrorsOf(log, expected), message);
 });

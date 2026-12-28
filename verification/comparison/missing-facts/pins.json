@@ -17,6 +17,7 @@
 			"version": "0.58.0",
 			"integrity": "sha512-pBR7tG6B6JZN+lgahdnfex2TtHw4wciRneOEpfCG0I96viE0lMipsZrwWg/ALu9r7UQRphNSFPbfURQgOpX0eg==",
 			"files": {
+				"package.json": "daa66b690853142b256cd615aa197d8243786ab372ad50ce8bf906fc530f4383",
 				"cerbos-darwin-arm64": "927ee4a8a11d16b5bfa3db335b18d7a32b64c435198841e8f703f989c3dab713"
 			}
 		},
@@ -24,6 +25,7 @@
 			"version": "0.58.0",
 			"integrity": "sha512-2OvJxDbx7yObSE392H3Blkij4ywXeli0Ns2iyEcXyQL6+Umi5UxsxcxM+05oENMJcGnZrU4ID0++lxOGG+Y+DA==",
 			"files": {
+				"package.json": "39c770d60c780156d0b8191ad1cb42c2028e5e5772ca9454c7c5312e8b946b8c",
 				"cerbos-darwin-x64": "5d596228f32ab5e5a16552e0b9db6c8a958a6df7e9ef333c08644c3fffe650be"
 			}
 		},
@@ -31,6 +33,7 @@
 			"version": "0.58.0",
 			"integrity": "sha512-SVGxYTblBcamP9TSQRORzZHjc/zPVS8IDDjHyjxW92xuMOEyIPof+zlHwRHsNyr1tzkyBv4/lfcmURv4l5/J9g==",
 			"files": {
+				"package.json": "8f8e1b69047cb8932e1e2417b3bb04022c17977eb8e652ac1caa14a034b38491",
 				"cerbos-linux-arm64": "fe4167864b2509c65cd33df1282f10420443609776cc77e95d45b108a391d39b"
 			}
 		},
@@ -38,6 +41,7 @@
 			"version": "0.58.0",
 			"integrity": "sha512-IK5RPetyekULe4dON2C/2ZqiVpHl0gj950beI2xXImnpIlPAfBKIYk5GSOuNMlSIFrM7Wzi5uySQoO3Rho4k5g==",
 			"files": {
+				"package.json": "f1c5e5201dba0f05c7980ad627cdaeef53fb1c1e7cb2d590549c22c48fa1c24c",
 				"cerbos-linux-x64": "439f60734d6e419e08decaa3ba547677bd667f57fee16a5c9d59f32ddeac93f4"
 			}
 		},
@@ -101,14 +105,15 @@
 		"lib/casbin.mjs": "8e152a4f0118f11a6030717389c3bd27b1113d8f1e9bb8d56e47462977d3e4af",
 		"lib/casl.mjs": "1dd97a12f0db5f1dab4363fdd0bcad1a066e3b23bf8896c725c3ce360d1020e7",
 		"lib/cedar.mjs": "2943a023bb6fa81b813bcc44327d279a4b538eb872bdbacb0f5f64b2704b96ac",
-		"lib/cerbos.mjs": "1be48b43b0e11d1d3f9a4a731d586ea833ed59704542ff7a58cb61463d506bac",
-		"lib/evidence.mjs": "7fff4ecdb426c9460810225974fdb5514c6e5bf945e46d084559c2f4fb9240c6",
+		"lib/cerbos.mjs": "fb43a44c47ae858b4705e88b703fb7f61a60bedcfd6a84eae0371020ecc7811d",
+		"lib/decision-log.mjs": "867c37f911fa05f666bd31540fbfda5218ecc376ae3c5e04eee18b14f4dea5c5",
+		"lib/evidence.mjs": "561f3e0edade651be7a5da560babf4ed4943646b459fca2a7b9f7f6e759da233",
 		"lib/observe.mjs": "c707aad11c4c5a7c70f67c41fa210f3496700666b2b3e65d88272af463a765cc",
-		"lib/pins.mjs": "e1f742002f8ebd097693fbde547c7d96387a5611b9ff71c796a85e8fb1a8b5ec",
-		"lib/render.mjs": "2a682eff192f3849d83a686dc58836e2a8bab92f798e15a37c6cc828ed465109",
+		"lib/pins.mjs": "32b71b8a11a170fba94e90f53ed78b92630e98b57c8aafa2e5d5e101d5c7b6a9",
+		"lib/render.mjs": "c5c783d9dac1cdd8d5431c192d951da3ce2e05e48d2a17219a504a4fddc2b602",
 		"lib/rolebook.mjs": "8bd510340cde5fdc7dd7f631f5c884d04fa148d427c4fd142d12bc1c345f79fc",
 		"lib/variants.mjs": "bd787d597bad3c85956204fa4c55cb3a8e8ebc3e290fe20918414dfa34253126",
-		"parity.mjs": "8dbc21179ef3d9e180b6bd7fae8d5585e2f22d19510853ddc3f880eee8b0dabd",
+		"parity.mjs": "c29ca9017747321d55e51041fba223398135aefb19e7eee93598a8bcf9bcbcb3",
 		"pin.mjs": "985490732c394427e30a75e90a8d05427c23f80e3b2139523119c1da2b8babba",
 		"record.mjs": "9c2efb4a25f7627e290dfa5f5b4e9f9007839db418b4ef83a7d9192cdafe03ed",
 		"report.mjs": "d889ab2037788b6dbea8c0b552c35a920a01a8bff7e27a4f9295befdb734c444"

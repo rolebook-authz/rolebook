@@ -78,6 +78,9 @@ ${factTable(answers, [
 - One pinned version of each library, and only the Node.js build of Casbin and the WebAssembly build of Cedar.
 - "Guarded" means a presence test in the policy. It is not a type check. CASL and Casbin can add one with
   custom operators or functions, and an application can validate its data first. Neither was tested.
+- The guards are not the same test. For \`amount\`, Casbin's \`!= null\` rejects \`null\`, while \`exists\`,
+  \`has()\` and CASL's \`$exists: true\` accept a \`null\` that is present. The guarded \`null\` column therefore
+  compares the guards as well as the libraries.
 - Both schemas declare \`hold\` and \`amount\` as optional, so that an absent fact reaches the policy. A schema
   that requires them was not tested.
 - It says nothing about speed and recommends no library.

@@ -561,3 +561,36 @@ test("a missing facts summary must be current, and results/ holds nothing else",
 	unrecorded.commit();
 	fails(unrecorded, /missing-facts\/report\.mjs failed: exit code 1/, unrecorded.base);
 });
+
+test("a missing facts manifest or lockfile that is not pinned fails, without any installed package", () => {
+	const pins = `${FACTS}/pins.json`;
+	for (const [change, message] of [
+		[
+			({ read, write }) =>
+				write(`${FACTS}/package.json`, read(`${FACTS}/package.json`).replace("7.1.4", "7.1.3")),
+			/package\.json: expected [0-9a-f]{64}, found/,
+		],
+		[
+			({ read, write }) =>
+				write(
+					`${FACTS}/bun.lock`,
+					read(`${FACTS}/bun.lock`).replace("cerbos@0.58.0", "cerbos@0.57.0"),
+				),
+			/bun\.lock cerbos: expected cerbos@0\.58\.0, found cerbos@0\.57\.0/,
+		],
+		[
+			({ read, write }) => {
+				const { install, ...rest } = JSON.parse(read(pins));
+				delete install["bun.lock"];
+				write(pins, JSON.stringify({ install, ...rest }));
+			},
+			/pins\.json install: missing bun\.lock/,
+		],
+	]) {
+		const changed = facts();
+		change(changed);
+		changed.commit();
+		const errors = fails(changed, message, changed.base);
+		assert.match(errors, /missing-facts\/report\.mjs failed: exit code 1/);
+	}
+});

@@ -1,12 +1,12 @@
 /* global process */
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { evaluationErrorsOf } from "./decision-log.mjs";
 import { ROOT } from "./pins.mjs";
 
 const { binaryPath } = createRequire(import.meta.url)("cerbos");
@@ -18,9 +18,24 @@ export const CONFIGURATIONS = {
 	schema: { schema: { enforcement: "reject" } },
 };
 
+/** Generous, so that a busy host does not fail, and bounded, so that nothing waits forever. */
+const TIMEOUT = 30_000;
+
+function withTimeout(promise, label, milliseconds = TIMEOUT) {
+	let timer;
+	const late = new Promise((_, reject) => {
+		timer = setTimeout(
+			() => reject(new Error(`${label} took longer than ${milliseconds} ms`)),
+			milliseconds,
+		);
+	});
+	return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 function call(socketPath, method, path, body) {
-	return new Promise((resolve, reject) => {
-		const sent = request({ socketPath, method, path }, (response) => {
+	let sent;
+	const answer = new Promise((resolve, reject) => {
+		sent = request({ socketPath, method, path }, (response) => {
 			const chunks = [];
 			response.on("data", (chunk) => chunks.push(chunk));
 			response.on("error", reject);
@@ -31,17 +46,16 @@ function call(socketPath, method, path, body) {
 		sent.on("error", reject);
 		sent.end(body === undefined ? undefined : JSON.stringify(body));
 	});
+	return withTimeout(answer, `${method} ${path}`).finally(() => sent.destroy());
 }
 
+/** Ends when the server answers or has stopped. */
 async function untilServing(socketPath, server) {
-	const deadline = Date.now() + 30_000;
-	while (Date.now() < deadline) {
-		if (server.exitCode !== null) throw new Error(`Cerbos stopped with ${server.exitCode}`);
+	while (server.exitCode === null && server.signalCode === null) {
 		const answer = await call(socketPath, "GET", "/_cerbos/health").catch(() => undefined);
 		if (answer?.status === 200) return;
 		await sleep(50);
 	}
-	throw new Error("Cerbos did not start within 30 seconds");
 }
 
 /**
@@ -75,16 +89,26 @@ async function withServer(configuration, use) {
 		stream.on("data", (chunk) => {
 			log += chunk;
 		});
-	const failed = once(server, "error").then(([error]) => Promise.reject(error));
-	const exited = new Promise((resolve) => server.once("exit", resolve));
+	const exited = new Promise((resolve, reject) => {
+		server.once("error", reject);
+		server.once("exit", (code, signal) => resolve(signal ?? code));
+	});
+	const stoppedEarly = exited.then((status) => {
+		throw new Error(`the server stopped by itself with ${status}`);
+	});
 	const kill = () => server.kill("SIGKILL");
 	process.once("exit", kill);
 	try {
-		await Promise.race([failed, untilServing(socketPath, server).then(() => use(socketPath))]);
+		await Promise.race([stoppedEarly, withTimeout(untilServing(socketPath, server), "starting")]);
+		await Promise.race([stoppedEarly, use(socketPath)]);
 		// The decision log is complete once the server has stopped.
 		server.kill("SIGTERM");
-		await exited;
-		return readFileSync(decisionLog, "utf8").trim().split("\n").map(JSON.parse);
+		const status = await withTimeout(exited, "stopping");
+		if (status !== 0) throw new Error(`the server stopped with ${status}`);
+		return readFileSync(decisionLog, "utf8")
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line));
 	} catch (error) {
 		throw new Error(`Cerbos (${configuration}) failed: ${error.message}\n${log}`, { cause: error });
 	} finally {
@@ -99,11 +123,13 @@ const DECISIONS = { EFFECT_ALLOW: "allow", EFFECT_DENY: "deny" };
 /** Every policy on one server configuration. The policies are two versions of one resource policy. */
 export async function cerbosVariants(configuration, policies, { subject, cases }) {
 	const answers = Object.fromEntries(policies.map((policy) => [policy, {}]));
+	const decided = new Set();
 	const log = await withServer(configuration, async (socketPath) => {
 		for (const policy of policies)
 			for (const [id, attr] of Object.entries(cases)) {
+				const requestId = `${policy}/${id}`;
 				const { status, text } = await call(socketPath, "POST", "/api/check/resources", {
-					requestId: `${policy}/${id}`,
+					requestId,
 					includeMeta: true,
 					principal: {
 						id: subject.id,
@@ -121,6 +147,7 @@ export async function cerbosVariants(configuration, policies, { subject, cases }
 					answers[policy][id] = { decision: null, reported: null, errors: [`HTTP ${status}`] };
 					continue;
 				}
+				decided.add(requestId);
 				const [result] = JSON.parse(text).results;
 				const decision = DECISIONS[result.actions.approve];
 				if (!decision) throw new Error(`unexpected effect ${result.actions.approve}`);
@@ -134,11 +161,9 @@ export async function cerbosVariants(configuration, policies, { subject, cases }
 			}
 	});
 	// The response does not mention evaluation errors. The decision log does.
-	for (const { checkResources } of log)
-		for (const { requestId, evaluationErrors = [] } of checkResources.outputs) {
-			const [policy, id] = requestId.split("/");
-			for (const { celError } of evaluationErrors)
-				answers[policy][id].errors.push(`${celError.expression}: ${celError.message}`);
-		}
+	for (const [requestId, errors] of evaluationErrorsOf(log, decided)) {
+		const [policy, id] = requestId.split("/");
+		answers[policy][id].errors.push(...errors);
+	}
 	return answers;
 }
