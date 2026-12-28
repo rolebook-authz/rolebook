@@ -13,6 +13,8 @@ env = false
 hoistPattern = ["*", "!hono-v4", "!drizzle-orm-v1", "!ai-v6", "!@ai-sdk/mcp-v1"]
 
 [test]
+# The private Workflow experiment installs its SDK separately and runs in its own CI job.
+pathIgnorePatterns = ["experiments/workflow-authorization/**"]
 # The core evaluator is fully covered today; this keeps it that way. Thresholds are enforced per
 # file, so a new uncovered branch in any one source file fails `bun run test:coverage` rather than
 # quietly lowering the average. Bun accepts a `statements` key but does not enforce it.
