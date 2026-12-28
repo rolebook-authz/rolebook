@@ -333,7 +333,7 @@
 			"./mandate-requests": {
 				"profile": "server",
 				"value": "mandateRequestStoreContract",
-				"type": "MandateRequestStoreFixture"
+				"type": "MandateRequestStoreContractCase"
 			}
 		},
 		"@rolebook/scalars-p1": {
