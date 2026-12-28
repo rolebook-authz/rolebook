@@ -52,6 +52,21 @@ You can use several of these packages in one application. They must then share o
 `@rolebook/ai`. A session from a second copy is refused with `INVALID_CONTEXT`, and `instanceof ToolGuardError`
 fails for its errors. If that happens, look for the second copy with `npm ls @rolebook/ai`.
 
+## Run the starter
+
+[`examples/ai-agent`](https://github.com/rolebook-authz/rolebook/tree/main/examples/ai-agent) is a small agent with one
+guarded tool and an approval from a second person. A scripted model replaces the LLM, so it needs no API key or network.
+From a checkout:
+
+```sh
+bun ci
+bun run workspaces -- build --package @rolebook/example-ai-agent
+cd examples/ai-agent
+bun run demo
+```
+
+[Starter apps](/docs/starter-apps#ai-agent) has the expected answers and a first change to make.
+
 ## Guard your first tool
 
 This example uses the Vercel AI SDK. Give `guardTools()` your tools and one binding for each of them:
@@ -192,7 +207,8 @@ run the model again. That answer alone opens nothing: without the approver's gra
 with `APPROVAL_REQUIRED`.
 
 The approval stays valid until it expires, after the guardrail's `grantTtlSeconds`. Until then, a tool with its
-own `execute` can run again for the same call. Use an [edit binding](#edits-that-commit-only-with-current-access)
+own `execute` can run again for the same call. [The starter](#run-the-starter) shows this, and saves only once because
+its own code remembers the call ID. Use an [edit binding](#edits-that-commit-only-with-current-access)
 for writes: it commits at most once for each call. If the approval expires while a tool runs, the fields that
 needed it are removed from the result.
 
