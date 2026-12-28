@@ -101,15 +101,25 @@ export function everyDeclaredRange(manifest: Manifest): Record<string, readonly 
 	return declared;
 }
 
-export type Framework = "next" | "hono" | "express" | "fastify" | "node";
+export type Framework = "next" | "tanstack-start" | "hono" | "express" | "fastify" | "node";
+
+/**
+ * The package that names each framework, in the order they are checked. A full-stack framework comes
+ * before the servers an application can also run inside it. TanStack Router and Query are libraries
+ * that many frameworks use, so neither names one.
+ */
+const FRAMEWORK_PACKAGES: readonly (readonly [Exclude<Framework, "node">, string])[] = [
+	["next", "next"],
+	["tanstack-start", "@tanstack/react-start"],
+	["hono", "hono"],
+	["express", "express"],
+	["fastify", "fastify"],
+];
 
 /** The first framework the project depends on, in this order. */
 export function detectFramework(manifest: Manifest): Framework {
 	const deps = declaredDependencies(manifest);
-	for (const framework of ["next", "hono", "express", "fastify"] as const) {
-		if (Object.hasOwn(deps, framework)) return framework;
-	}
-	return "node";
+	return FRAMEWORK_PACKAGES.find(([, name]) => Object.hasOwn(deps, name))?.[0] ?? "node";
 }
 
 /**

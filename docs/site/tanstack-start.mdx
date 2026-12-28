@@ -14,6 +14,11 @@ Sharing HTTP API, Better Auth, TanStack Router and TanStack Query.
   `@rolebook/server/tanstack-start` needs `@rolebook/server` 1.4.0 or later. If npm does not have that version yet, run the example from a checkout, or [mount the handler yourself](#mount-it-with-rolebookserver-13) with 1.3.
 </InstallNote>
 
+`npx @rolebook/cli init --framework tanstack-start` writes a policy, a server-only `authorizer.ts` with a
+`getBinding` hook, and a request middleware that answers 401 until you read the user from your session.
+With `--mode sharing`, it writes the Sharing or Better Auth route as well. See
+[the rolebook command](/docs/cli#tanstack-start).
+
 ## Run the example
 
 [`examples/tanstack-start`](https://github.com/rolebook-authz/rolebook/tree/main/examples/tanstack-start)
