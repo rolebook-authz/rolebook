@@ -40,9 +40,9 @@ These parts need a decision from you:
 | [`user:*`](https://openfga.dev/docs/modeling/public-access) | No wildcard subject. With Core, your server can add one fixed group principal to every binding and assign the role to it. |
 | [ListUsers](https://openfga.dev/docs/interacting/relationship-queries#listusers) | No call returns everyone with access. [`describeAccess()`](/docs/sharing/reads#describeaccess) lists the owner and members stored on a resource, and does not expand groups. |
 
-A chain has at most 16 ancestors, and an ID at most 128 characters. OpenFGA accepts an object of
-[up to 256 characters](https://github.com/openfga/api/blob/main/openfga/v1/openfga.proto), type included. See
-[all limits](/docs/limits).
+A chain has at most 16 ancestors, and an ID at most 128 characters. OpenFGA 1.23.1 accepts
+[an `object` of up to 256 characters and a `user` of up to 512 bytes](https://github.com/openfga/api/blob/f153694bfc20f7be303e33cabe72b668596c5a06/openfga/v1/openfga.proto),
+type included, so check your longest IDs. See [all limits](/docs/limits).
 
 If a relation is still unclear, stop here. Computing it in your application and passing a boolean to a condition
 leaves you to keep that answer correct, current and inside its tenant.
@@ -165,8 +165,8 @@ fga model test --tests store.fga.yaml
 
 ## Write the same model as a policy
 
-Install the tested versions, then copy the TypeScript blocks in order into `documents.ts`, up to
-[Compare live requests](#compare-live-requests).
+Install the tested versions, then copy the TypeScript blocks in order into `documents.ts`, up to the end of
+[Replay the decisions](#replay-the-decisions).
 
 <InstallNote>
   Install `@rolebook/core` and `@rolebook/migrate`. The npm package named `rolebook` is an unrelated project, so
@@ -220,16 +220,24 @@ documents, because [`inherits`](/docs/roles-and-scopes#inheritance) joins roles 
 
 ## Move the tuples
 
-Export the stored tuples. [Read](https://openfga.dev/docs/interacting/relationship-queries#read) returns what is
-stored and does not apply the model, which is what an import needs.
+**To run the example, skip this export and keep the `tuples.json` you saved.** The command replaces that file.
+
+For your own store, export the stored tuples.
+[Read](https://openfga.dev/docs/interacting/relationship-queries#read) returns what is stored and does not apply the
+model, which is what an import needs. Set `FGA_API_URL`, and name the store with
+`--store-id` or `FGA_STORE_ID`. Higher consistency reads the primary database, not a replica that may be behind.
 
 ```bash
-fga tuple read --output-format=simple-json --max-pages 0 > tuples.json
+fga tuple read --store-id "$FGA_STORE_ID" --consistency HIGHER_CONSISTENCY \
+  --output-format=simple-json --max-pages 0 > tuples.json
 ```
 
 Stop writes to OpenFGA during the export, or replay later changes with
 [Read Changes](https://openfga.dev/docs/interacting/read-tuple-changes). Then sort each tuple into parents, team
-members or roles. **Refuse everything else**, so a condition, a second parent or `user:*` stops the import.
+members or roles. `accepts` repeats the types that each relation allows in `model.fga`. **Refuse everything else**, so a
+condition, a second parent, `user:*` or a team as a document's owner stops the import. A store can also hold tuples
+from an older model. OpenFGA [ignores those that are no longer valid](https://openfga.dev/docs/modeling/migrating/migrating-models)
+when it decides, so importing one could add access.
 
 ```ts group=openfga
 type Tuple = { user: string; relation: string; object: string; condition?: unknown };
@@ -242,7 +250,21 @@ function ref(value: string): ResourceRef {
 }
 const keyOf = ({ type, id }: ResourceRef) => `${type}:${id}`;
 
+// The types each relation allows, copied from model.fga. Change both together.
+const holders = ["user", "team#member"];
+const accepts = new Map<string, readonly string[]>([
+  ["workspace#organization", ["organization"]],
+  ["folder#parent", ["workspace", "folder"]],
+  ["document#parent", ["folder"]],
+  ["team#member", ["user"]],
+  ["organization#admin", ["user"]],
+  ["workspace#editor", holders], ["workspace#viewer", holders],
+  ["folder#editor", holders], ["folder#viewer", holders],
+  ["document#owner", ["user"]],
+  ["document#editor", holders], ["document#viewer", holders],
+]);
 const links = ["workspace#organization", "folder#parent", "document#parent"];
+
 const parents = new Map<string, ResourceRef>();
 const members: { user: ResourceRef; team: ResourceRef }[] = [];
 const rows: { subject: ResourceRef; role: string; resource: ResourceRef }[] = [];
@@ -251,15 +273,21 @@ for (const { user, relation, object, condition } of tuples) {
   if (condition) throw new Error(`${object} has a conditional tuple`);
   const resource = ref(object);
   const relationName = `${resource.type}#${relation}`;
+  // "team:studio#member" is the reference team:studio and the kind team#member.
+  const [, name = "", userset = ""] = /^([^#]+)(#.+)?$/.exec(user) ?? [];
+  const subject = ref(name);
+  const kind = subject.type + userset;
+  if (!accepts.get(relationName)?.includes(kind)) {
+    throw new Error(`${relationName} does not accept ${kind}`);
+  }
+
   const role = `${resource.type}_${relation}`;
   if (links.includes(relationName)) {
     if (parents.has(object)) throw new Error(`${object} has more than one parent`);
-    parents.set(object, ref(user));
+    parents.set(object, subject);
   } else if (relationName === "team#member") {
-    members.push({ user: ref(user), team: resource });
+    members.push({ user: subject, team: resource });
   } else if (Object.hasOwn(policy.roles, role)) {
-    // Only "user:<id>" and "team:<id>#member" can hold a role. ref("") refuses the rest.
-    const subject = ref(/^(user:.+)$|^(team:[^#]+)#member$/.exec(user)?.slice(1).find(Boolean) ?? "");
     rows.push({ subject, role, resource });
   } else throw new Error(`No role for ${relationName}`);
 }
@@ -281,8 +309,11 @@ yourself.
 const direct = rows.filter((row) => row.resource.type === "document");
 const wider = rows.filter((row) => row.resource.type !== "document");
 
-const refused = planRoleTableImport({ policy, importId: "openfga-wider", rows: wider });
-assert.ok(!refused.ok && refused.issues.every(({ code }) => code === "ROW_NOT_SELF_ONLY"));
+// For the example only: show why these rows are not in the plan. Leave this out of a real import.
+if (wider.length > 0) {
+  const refused = planRoleTableImport({ policy, importId: "openfga-wider", rows: wider });
+  assert.ok(!refused.ok && refused.issues.every(({ code }) => code === "ROW_NOT_SELF_ONLY"));
+}
 
 const result = planRoleTableImport({ policy, importId: "openfga-documents", rows: direct });
 if (!result.ok) throw new Error(result.issues.map(({ code }) => code).join(", "));
@@ -296,49 +327,17 @@ const assignments: RoleAssignment[] = [
 const authorizer = createAuthorizer(result.plan.policy);
 ```
 
+The planner returns at most 128 issues and sets `truncated` when it found more. **The `every()` above therefore says
+nothing about the rows after that**, and is not a check of your wider rows. The `accepts` table is what checks them.
+
 The planner writes nothing. Store the policy version and both sets of assignments in one transaction of your own
-database, with the tenant on every row. To import again, plan with the same `importId` and apply
+database, with the tenant on every row. Take the tenant from your own tables, because a tuple does not name one. To import again, plan with the same `importId` and apply
 [`diffImportPlans`](/docs/migrate#applying-rolling-back-and-cutting-over). It covers the planned rows only, so diff
 the wider ones yourself.
 
 A plan holds at most 100,000 rows and 256 assignments for each subject. If a user has more, plan each workspace under
 its own `importId`. One binding also takes at most 256. At check time, load every row for the user and their teams on
 the document **and all of its ancestors**, and leave out the rest.
-
-### Or store the grants in Sharing
-
-Choose [Sharing](/docs/sharing) if people share folders and documents in your product. It stores owners, members,
-invitations and an audit trail in your PostgreSQL or SQLite database. An OpenFGA grant becomes a
-[`grantRole`](/docs/sharing/commands#grant-and-change-a-role) command:
-
-```ts
-import type { SharingResourceConfigurations, VersionedResourceSharing } from "@rolebook/sharing";
-
-declare const sharing: VersionedResourceSharing<SharingResourceConfigurations>;
-
-// user: team:studio#member, relation: editor, object: folder:logos
-const granted = await sharing
-  .forTenant({ tenantId: "acme", actor: { type: "user", id: "ana" } })
-  .execute({
-    kind: "grantRole",
-    resource: { type: "folder", id: "logos" },
-    subject: { type: "team", id: "studio" },
-    role: "editor",
-    idempotencyKey: "openfga-folder-logos-team-studio",
-  });
-if (!granted.ok) throw new Error(granted.code);
-```
-
-- **Folder trees need [inherited access](/docs/sharing/inheritance).** Each tenant is enrolled, its existing resources
-  are [placed in the hierarchy](/docs/sharing/inheritance#adopting-existing-resources), and the tenant is activated.
-  Grant on folders after activation, because activation refuses a stored grant that already reaches further.
-- **Each resource has exactly one owner**, who cannot be a team. OpenFGA lets several `owner` tuples exist. Choose one
-  and give the others a member role.
-- **Ownership does not flow down.** A folder's owner gets nothing on its documents.
-- **The actor needs permission to manage members**, and cannot grant a role to themselves.
-- **Team grants need the [teams package](/docs/teams)**, which supplies each user's current teams.
-- **For types without inheritance**, [`planSharingImport`](/docs/migrate#importing-into-the-sharing-schema) plans owners
-  and members in bulk. It refuses inheriting types with `USE_HIERARCHY_ADOPTION`.
 
 ## Replay the decisions
 
@@ -347,8 +346,10 @@ Bind each user with their teams and assignments, and take the ancestry from the 
 ```ts group=openfga
 function requestFor(user: string, action: "read" | "edit" | "delete", document: string) {
   const subject = { type: "user", id: user };
-  const principals = members.filter((row) => row.user.id === user).map((row) => row.team);
-  const holders = new Set([subject, ...principals].map(keyOf));
+  const principals = members
+    .filter((row) => row.user.type === "user" && row.user.id === user)
+    .map((row) => row.team);
+  const bound = new Set([subject, ...principals].map(keyOf));
 
   const ancestors: ResourceRef[] = [];
   let parent = parents.get(`document:${document}`);
@@ -360,7 +361,7 @@ function requestFor(user: string, action: "read" | "edit" | "delete", document: 
   return {
     subject,
     principals,
-    assignments: assignments.filter((row) => holders.has(keyOf(row.subject))),
+    assignments: assignments.filter((row) => bound.has(keyOf(row.subject))),
     permission: `document:${action}` as const,
     resource: trustedResource({ type: "document", id: document }, ancestors),
   };
@@ -416,22 +417,85 @@ run `npm pkg set type=module`, and use `node documents.ts` in place of `bun docu
 Ben edits `logo-guide` through his team, and gets nothing on `handbook`, one folder up. Add cases from your own model:
 a moved folder, a removed team member, a revoked grant and a user from another tenant.
 
+## Or store the grants in Sharing
+
+This section is optional, and its code is not part of `documents.ts`.
+
+Choose [Sharing](/docs/sharing) if people share folders and documents in your product. It stores owners, members,
+invitations and an audit trail in your PostgreSQL or SQLite database. An OpenFGA grant becomes a
+[`grantRole`](/docs/sharing/commands#grant-and-change-a-role) command:
+
+```ts
+import type { SharingResourceConfigurations, VersionedResourceSharing } from "@rolebook/sharing";
+
+declare const sharing: VersionedResourceSharing<SharingResourceConfigurations>;
+
+// user: team:studio#member, relation: editor, object: folder:logos
+const granted = await sharing
+  .forTenant({ tenantId: "acme", actor: { type: "user", id: "ana" } })
+  .execute({
+    kind: "grantRole",
+    resource: { type: "folder", id: "logos" },
+    subject: { type: "team", id: "studio" },
+    role: "editor",
+    idempotencyKey: "openfga-folder-logos-team-studio",
+  });
+if (!granted.ok) throw new Error(granted.code);
+```
+
+- **Folder trees need [inherited access](/docs/sharing/inheritance).** Each tenant is enrolled, its existing resources
+  are [placed in the hierarchy](/docs/sharing/inheritance#adopting-existing-resources), and the tenant is activated.
+  Grant on folders after activation, because activation refuses a stored grant that already reaches further.
+- **Each resource has exactly one owner**, who cannot be a team. OpenFGA lets several `owner` tuples exist. Choose one
+  and give the others a member role.
+- **Ownership does not flow down.** A folder's owner gets nothing on its documents.
+- **The actor needs permission to manage members**, and cannot grant a role to themselves.
+- **Team grants need the [teams package](/docs/teams)**, which supplies each user's current teams.
+- **For types without inheritance**, [`planSharingImport`](/docs/migrate#importing-into-the-sharing-schema) plans owners
+  and members in bulk. It refuses inheriting types with `USE_HIERARCHY_ADOPTION`, and types under
+  [governance](/docs/sharing/commands#governance) with `GOVERNED_TYPE`.
+
 ## Compare live requests
 
-Keep OpenFGA enforcing and evaluate the same request with Rolebook. Pin the
-[model ID](https://openfga.dev/docs/getting-started/immutable-models) and ask for
-[`HIGHER_CONSISTENCY`](https://openfga.dev/docs/interacting/consistency), which skips OpenFGA's cache.
+Keep OpenFGA enforcing and evaluate the same request with Rolebook. This needs four things in place, in this order.
 
-```js title="openfga.js"
+### Check the tenant first
+
+**OpenFGA decides from IDs and does not know which tenant the request is for.** Before you call it:
+
+- Take the tenant from the verified session, and check in your database that the user is a member of it.
+- Check that the document's row belongs to that tenant.
+- Make IDs unique across all tenants, such as UUIDs, or give each tenant its own
+  [store](https://openfga.dev/docs/concepts#what-is-a-store). With readable IDs in one store, `document:handbook`
+  in two tenants is one object, and a grant in one opens the other.
+
+### Pin the OpenFGA model
+
+```bash
+bun add --exact @openfga/sdk@0.9.8
+```
+
+Set `FGA_API_URL`, `FGA_STORE_ID` and `FGA_MODEL_ID`. Without a model ID, OpenFGA uses
+[the latest model in the store](https://openfga.dev/docs/getting-started/immutable-models), so a model written later could
+change what you enforce. This client refuses to start instead. Add the SDK's `credentials` if your server needs them.
+[`HIGHER_CONSISTENCY`](https://openfga.dev/docs/interacting/consistency) skips OpenFGA's cache.
+
+```ts title="openfga.ts" no-check
 import { ConsistencyPreference, OpenFgaClient } from "@openfga/sdk";
 
+function required(name: string): string {
+  const value = process.env[name];
+  if (!value) throw new Error(`${name} is not set`);
+  return value;
+}
+
 const fga = new OpenFgaClient({
-  apiUrl: process.env.FGA_API_URL,
-  storeId: process.env.FGA_STORE_ID,
-  authorizationModelId: process.env.FGA_MODEL_ID,
+  apiUrl: required("FGA_API_URL"),
+  storeId: required("FGA_STORE_ID"),
+  authorizationModelId: required("FGA_MODEL_ID"),
 });
 
-export async function openfgaAllows(user, relation, object) {
+export async function openfgaAllows(user: string, relation: string, object: string): Promise<boolean> {
   const { allowed } = await fga.check(
     { user, relation, object },
     { consistency: ConsistencyPreference.HigherConsistency },
@@ -440,25 +504,81 @@ export async function openfgaAllows(user, relation, object) {
 }
 ```
 
+### Keep both systems on known revisions
+
 **A comparison is only evidence when both systems saw the same facts.** Your database and OpenFGA do not share a
-transaction, so keep two revisions for each tenant. Increase `app` in the transaction that changes a role, a team or a
-parent. Set `openfga` to that revision after OpenFGA confirms the matching write. Compare only when both are equal and
-neither changed during the request.
+transaction, so keep two revisions for each tenant: `app` for your database, and `openfga` for what OpenFGA has
+confirmed. Two equal numbers prove nothing by themselves. If changes 7 and 8 are sent together and 8 finishes first,
+setting `openfga` to 8 hides that 7 is missing. Follow all four rules:
 
-```ts
-import type { AuthorizationRequest } from "@rolebook/core";
-import type { ShadowComparison } from "@rolebook/migrate";
+1. **Record each change with its revision.** In the transaction that changes a role, a team or a parent, lock the
+   tenant's row, increase `app`, and store the OpenFGA write in an outbox under that revision.
+2. **Apply them in order.** For each tenant, send one revision at a time, and start the next only after OpenFGA
+   confirms the last.
+3. **Acknowledge without gaps.** Set `openfga` to a revision only when that write and every earlier one are confirmed.
+4. **Reconcile failures before going on.** After an error or a timeout, the write may or may not have been applied. Stop
+   that tenant's queue, read the affected tuples with `HIGHER_CONSISTENCY`, and correct them. Never skip a revision.
 
-declare const shadow: ShadowComparison;
-declare function revisions(tenant: string): Promise<{ app: string; openfga: string }>;
+Start both numbers from the revision that your import was taken at.
+
+### Compare without changing the answer
+
+Your application supplies every `declare` below, except `openfgaAllows`, which is the function above.
+
+```ts title="can-edit.ts"
+import { trustedResource, type AuthorizationRequest, type RolebookPolicy } from "@rolebook/core";
+import { createShadowComparison } from "@rolebook/migrate";
+// import { openfgaAllows } from "./openfga.ts";
 declare function openfgaAllows(user: string, relation: string, object: string): Promise<boolean>;
+
+// The policy you stored with the import.
+declare const policy: RolebookPolicy;
+// Both read your database. Return false when the row is missing.
+declare function isTenantMember(tenant: string, user: string): Promise<boolean>;
+declare function documentInTenant(tenant: string, document: string): Promise<boolean>;
+// The two revisions, and requestFor() rebuilt from your tables for one tenant.
+declare function revisions(tenant: string): Promise<{ app: string; openfga: string }>;
 declare function loadRequest(tenant: string, user: string, document: string): Promise<AuthorizationRequest>;
+// Your logger. It must not throw.
 declare function logShadowFailure(error: unknown): void;
 
+// A new comparison for each process. Never reuse a run ID.
+const shadow = createShadowComparison({
+  policy, runId: `openfga-live-${crypto.randomUUID()}`, maxSamples: 1_000,
+});
+
+// Stands in for a request that could not be loaded. It is counted and never evaluated.
+const notLoaded: AuthorizationRequest = {
+  subject: { type: "user", id: "not-loaded" },
+  assignments: [],
+  permission: "document:edit",
+  resource: trustedResource({ type: "document", id: "not-loaded" }),
+};
+function shadowFailed(error: unknown): void {
+  shadow.compare({
+    request: notLoaded,
+    legacy: "unknown",
+    comparability: { kind: "noncomparable", reason: "missing_input" },
+  });
+  logShadowFailure(error);
+}
+
 export async function canEdit(tenant: string, user: string, document: string): Promise<boolean> {
-  const before = await revisions(tenant);
-  // If OpenFGA fails, this throws and the request is refused.
+  // The tenant boundary comes first. If a lookup fails, this throws and the request is refused.
+  if (!(await isTenantMember(tenant, user))) return false;
+  if (!(await documentInTenant(tenant, document))) return false;
+
+  let before: { app: string; openfga: string } | undefined;
+  try {
+    before = await revisions(tenant);
+  } catch (error) {
+    shadowFailed(error);
+  }
+
+  // OpenFGA still enforces. If it fails, this throws and the request is refused.
   const allowed = await openfgaAllows(`user:${user}`, "can_edit", `document:${document}`);
+  if (!before) return allowed;
+
   try {
     const request = await loadRequest(tenant, user, document);
     const after = await revisions(tenant);
@@ -477,26 +597,35 @@ export async function canEdit(tenant: string, user: string, document: string): P
         : { kind: "noncomparable", reason: "stale_snapshot" },
     });
   } catch (error) {
-    logShadowFailure(error);
+    shadowFailed(error);
   }
   return allowed;
 }
 ```
 
+A failed revision or fact lookup never changes the answer. Give those reads a short timeout, because the request still
+waits for them.
+
 [`createShadowComparison`](/docs/migrate#applying-rolling-back-and-cutting-over) trusts what you attest and cannot check
-it. It keeps counts and a limited number of mismatches in memory, so save each report before the process ends. Look at
-every `false_allow` first: it is access that OpenFGA refused and Rolebook would give.
+it. It keeps counts and a limited number of mismatches in memory, so save each process's report before it ends, and
+assess each one. Look at every `false_allow` first: it is access that OpenFGA refused and Rolebook would give.
+
+**Failures count against the cutover.** `shadowFailed` adds them to `noncomparable` as `missing_input`, beside
+`stale_snapshot`. [`assessCutover`](/docs/migrate#assesscutover) reports `noncomparable_disposition_missing` until you
+pass a written reason in `dispositions.noncomparable`. Use the logged errors to write it, and fix the cause if
+failures are frequent, because those requests were never compared.
 
 ## Cut over one tenant at a time
 
-1. **Fix the boundaries.** Load documents, teams and assignments by verified tenant. See
-   [multi-tenant setup](/docs/multi-tenant).
+1. **Keep the tenant check in front.** It stays after OpenFGA is gone. Load documents, teams and assignments by
+   verified tenant too. See [multi-tenant setup](/docs/multi-tenant).
 2. **Compare until [`assessCutover`](/docs/migrate#assesscutover) is ready** and the traffic you compared covers every
    permission. Include a revocation, a folder move and a team change.
-3. **Switch one tenant to Rolebook.** Keep writing every change to OpenFGA. Never retry a denial or an error through the
+3. **Switch one tenant to Rolebook.** Keep sending every change to OpenFGA in order. Never retry a denial or an error through the
    other system.
-4. **Before switching back**, confirm that `openfga` has reached `app` for that tenant, and replay recent revocations. If
-   it has not, block the affected operations until it does.
+4. **Before switching back**, pause that tenant's changes. Confirm that its queue is empty, every failed write is
+   reconciled, and `openfga` has reached `app` without gaps. Then replay recent revocations. Until all of that holds,
+   block the affected operations.
 5. **Move the lists.** Replace [ListObjects](https://openfga.dev/docs/interacting/relationship-queries#listobjects)
    separately, and compare the visible IDs. Use [authorized lists](/docs/authorized-lists) for your own PostgreSQL
    tables or [`listAccessible()`](/docs/sharing/listing) for Sharing.
@@ -508,7 +637,7 @@ every `false_allow` first: it is access that OpenFGA refused and Rolebook would 
 | --- | --- | --- |
 | Where a check runs | A server you deploy, or a [Go library](https://openfga.dev/docs/getting-started/setup-openfga/configure-openfga). | A function call in your TypeScript process. Another service can call a [decision service](/docs/decision-service) that you host. |
 | Where data lives | Its own [PostgreSQL, MySQL or SQLite store](https://openfga.dev/docs/getting-started/setup-openfga/configure-openfga#configuring-data-storage). The production guide recommends a database [used only for OpenFGA](https://openfga.dev/docs/best-practices/running-in-production#database-recommendations). | Your application's database. Core stores nothing, and Sharing adds its tables there. |
-| Consistency | Strong while the cache is off, which is [the default](https://openfga.dev/docs/interacting/consistency#cache-expiration). With the cache on, a check can miss a recent write unless it asks for higher consistency. | Core is as current as the rows you load. Read them in one snapshot. Sharing reads its state for each decision and does not cache an allow. |
+| Consistency | Strong while the cache is off, which is [the default](https://openfga.dev/docs/interacting/consistency#cache-expiration), and every read uses the primary database. With the cache on, or with an asynchronous [PostgreSQL read replica](https://openfga.dev/docs/getting-started/setup-openfga/configure-openfga#postgresql-read-replicas-configuration), a check can miss a recent write unless it asks for higher consistency. | Core is as current as the rows you load. Read them in one snapshot. Sharing reads its state for each decision and does not cache an allow. |
 | Keeping data in step | Data that also lives in your application is [synchronized to the store or sent with the request](https://openfga.dev/docs/best-practices/adoption-patterns#provide-request-level-data). | A grant and the row it protects can commit in one transaction. |
 | Model changes | Each write creates an [immutable model](https://openfga.dev/docs/getting-started/immutable-models) with an ID. | The policy is code you review and deploy. Sharing can also [version it](/docs/sharing/versioned). |
 
