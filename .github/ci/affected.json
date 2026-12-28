@@ -144,6 +144,7 @@
 		".github/secret_scanning.yml"
 	],
 	"coreOnly": [
+		".changeset/changelog.ts",
 		".changeset/config.json",
 		".github/ISSUE_TEMPLATE/bug_report.yml",
 		".github/ISSUE_TEMPLATE/config.yml",

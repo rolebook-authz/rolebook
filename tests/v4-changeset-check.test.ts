@@ -795,12 +795,12 @@ describe("changeset check on merge groups", () => {
 				return commit();
 			},
 			/** Runs the command on the commit the queue makes for `head` behind `behind`. */
-			check(behind: string, head: string, base = behind) {
+			check(behind: string, head: string, base = behind, summary = "") {
 				git(["checkout", "--quiet", "--detach", behind]);
 				git(["merge", "--quiet", "--no-ff", "-m", "group", head]);
 				const { exitCode, stdout, stderr } = Bun.spawnSync(
 					[process.execPath, ".github/scripts/changeset-check-cli.ts", "--base", base],
-					{ cwd: dir },
+					{ cwd: dir, env: { ...process.env, GITHUB_STEP_SUMMARY: summary } },
 				);
 				return {
 					group: git(["rev-parse", "HEAD"]),
@@ -839,6 +839,43 @@ describe("changeset check on merge groups", () => {
 			expect(withoutRationale.exitCode).toBe(1);
 			expect(withoutRationale.stderr).toContain("Update Docs or explain in the changeset");
 			expect(check(group, bare, main)).toMatchObject({ exitCode: 0, reason: "changeset-present" });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("the command adds the cumulative plan to the step summary without affecting its result", () => {
+		const { dir, main, branch, check } = initQueue();
+		const file = join(dir, ".git/summary.md");
+		try {
+			writeFileSync(file, "Earlier text\n");
+			const ahead = branch(main, {
+				".changeset/ahead.md": changeset("minor", `Add sharing.\n\n${RATIONALE}`),
+			});
+			const { group } = check(main, ahead);
+			const next = branch(main, {
+				[SOURCE]: first,
+				".changeset/next.md": changeset("patch", `Fix sharing.\n\n${RATIONALE}`),
+			});
+			expect(check(group, next, group, file)).toMatchObject({ exitCode: 0, stderr: "" });
+			const written = readFileSync(file, "utf8");
+			expect(written).toStartWith("Earlier text\n## Pending package releases\n");
+			expect(written).toContain(
+				"| `@rolebook/sharing` | `1.0.0` | `1.1.0` | minor | explicit, 2 changesets | none |",
+			);
+
+			// A refused change still shows its plan, and still fails.
+			writeFileSync(file, "");
+			const none = branch(main, { [SOURCE]: last });
+			const refused = check(group, none, group, file);
+			expect(refused.exitCode).toBe(1);
+			expect(refused.stderr).toContain("published package changes require a changeset");
+			expect(readFileSync(file, "utf8")).toContain("| `1.1.0` | minor |");
+
+			// The folder cannot be written as a file.
+			const unwritable = check(group, next, group, dir);
+			expect(unwritable).toMatchObject({ exitCode: 0, reason: "changeset-present" });
+			expect(unwritable.stderr).toContain("The release plan summary was not written:");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

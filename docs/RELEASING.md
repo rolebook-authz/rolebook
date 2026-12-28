@@ -428,7 +428,9 @@ of the preceding packages through npm, including those skipped on resume. A fail
 verification stops the upload. Wait for verification of the full set before announcements, deprecations, skills
 promotion or site updates. Workspace packages resolve to the copy, so no build reads the
 checkout's own `dist`. Third-party modules come from the checkout's install, so run `bun ci`
-first. It does not commit, tag, push, or
+first. Each new changelog section names its updated dependencies once, under one heading written by
+[`.changeset/changelog.ts`](../.changeset/changelog.ts). Earlier sections stay as they were
+published. The command does not commit, tag, push, or
 publish. Discard that directory to roll back before publication. A version that has been
 published cannot be overwritten. Ship a corrective release instead.
 
@@ -447,6 +449,13 @@ Dependabot pull requests that do not touch published package files pass without 
   least that bump in the same change, and an `initial:` note needs its first publication. Both count
   only with the new version recorded as published in the release inventory.
   An empty changeset, or one with only `none` entries, can be deleted with any release.
+
+The job also adds **Pending package releases** to its summary on the workflow run page. The table
+comes from the release planner and combines every pending changeset, so a version can include bumps
+that are already on `main`. For each package it shows the old and new version, the bump, whether the
+release is initial, explicit or derived from a dependency, and the dependency and peer ranges that
+change. It also lists `defer:` notes, which block release preparation. The table is only advice for
+reviewers: the check passes or fails without it.
 
 ## Publication
 
@@ -509,11 +518,13 @@ procedure. Never mix manual dispatches with an active coordinated release.
    the verifier repeats registry reads for pending packages only. It makes up to 11 checks with
    increasing delays capped at one minute (up to 7 minutes 15 seconds of scheduled waiting
    per verification phase: before each AI package and the CLI, and after the batch). All registry
-   reads and waits of one run share a budget of 15 minutes, because the job stops after 30 minutes and also has to
-   upload. The budget includes the checks before the first upload and the reads for versions that a rerun skips. Each
-   read is stopped when the budget ends, and nothing more is uploaded. An upload does not count and is never cut off. A package that was verified
+   reads and waits up to the last upload share a budget of 15 minutes, because the job stops after 30 minutes and also
+   has to upload. The budget includes the checks before the first upload and the reads for versions that a rerun skips.
+   Each read is stopped when the budget ends, and nothing more is uploaded. The final check of all packages gets another
+   8 minutes, plus what is left of the 15, so slow earlier checks cannot take its time. The log names each phase, its
+   packages, the checks made and the time spent and left. An upload does not count and is never cut off. A package that was verified
    before one upload is not checked again until the final phase, which checks all of them. A visible version with a different integrity hash fails immediately. After a visibility
-   timeout, rerun the failed job to verify the original artifacts. The job skips versions already
+   timeout, wait until npm shows the uploaded versions, then rerun the failed job to verify the original artifacts. The job skips versions already
    published with matching integrity.
 5. Create an annotated tag on the reviewed commit only after those versions match. Tags are not
    created by `release:prepare` or `npm-publish.yml`. Name the tag

@@ -15,10 +15,12 @@ import { readChangesets } from "@changesets/read";
 import type { NewChangeset } from "@changesets/types";
 import { gt, gte, inc, minVersion } from "semver";
 import {
+	type DiscoveredPackage,
 	discoverReleasePackages,
 	loadReleasePlan,
 	type PlannedRelease,
 	rangeCovers,
+	type ReleaseDocument,
 } from "./release-plan";
 
 const SHA_RE = /^[a-f0-9]{40}$/;
@@ -40,6 +42,8 @@ export type ChangesetCheckOptions = {
 	changedFiles?: readonly string[];
 	addedOrModifiedChangesets?: readonly string[];
 	deletedChangesets?: readonly string[];
+	/** Receives the plan before it is checked, so reviewers also see one that a check refuses. */
+	onPlan?: (document: ReleaseDocument, packages: readonly DiscoveredPackage[]) => void;
 };
 
 export function parseChangesetCheckArgs(argv: readonly string[]): { baseSha: string } {
@@ -249,6 +253,8 @@ export async function checkChangesets(
 	const loaded = await loadReleasePlan(options.repoRoot);
 	const plannedReleases = loaded.document.releases.map((release) => release.name);
 	rmSync(loaded.staging, { recursive: true, force: true });
+	const { packages } = await discoverReleasePackages(options.repoRoot);
+	options.onPlan?.(loaded.document, packages);
 
 	validatePlannedReleaseCompatibility(options.repoRoot, loaded.document.releases);
 
@@ -262,7 +268,6 @@ export async function checkChangesets(
 		gitChangedPaths(options.repoRoot, options.baseSha, ["--diff-filter=D"])
 	).filter(isChangesetMarkdown);
 
-	const { packages } = await discoverReleasePackages(options.repoRoot);
 	const released =
 		deletedChangesets.length > 0
 			? await consumedReleases(options.repoRoot, options.baseSha, deletedChangesets, packages)
