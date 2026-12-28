@@ -37,10 +37,11 @@ Development entry point for the repository. Public product docs stay on
 | `examples/sharing-hono-sqlite` | Runnable Hono, Better Auth and SQLite reference app with agent runs, tests and a demo | core, sharing, sharing-sqlite, server and better-auth, through their built exports | private workspace package; Bun only |
 | `examples/tanstack-start` | Runnable TanStack Start, Router and Query reference app with Better Auth and SQLite. Pins Start, Router and Query, and the guide's snippets are type-checked against them | client, core, react, server, sharing, sharing-better-auth and sharing-sqlite, through their built exports | private workspace package; Bun runs the scripts, and the app runs on the pinned Node 24 |
 | `examples/nextjs-app-router` | Runnable Next.js App Router starter with one protected route, one fixed fictional person and no storage. Pins Next.js and React | core, through its built exports | private workspace package; Bun runs the scripts, and Next.js runs on the pinned Node 24 |
+| `examples/developer-lab` | Offline developer lab: one HTML file with an AI playground, permission debugger, access review, policy graph and package picker, over fictional data | ai, core, mcp, tanstack-ai and vercel-ai-sdk, through their built exports | private workspace package; Bun builds and tests it, and Playwright opens the built file |
 | `docs/site/` | Public documentation MDX served at `rolebook.dev/docs` | checked by `scripts/docs/` against built package declarations | not an npm workspace |
 
 The `skills` workspace package, `packages/ai-integration`, `examples/sharing-hono-sqlite`,
-`examples/tanstack-start` and `examples/nextjs-app-router` are `private: true` and are not npm releases;
+`examples/tanstack-start`, `examples/nextjs-app-router` and `examples/developer-lab` are `private: true` and are not npm releases;
 `packages/ai-integration` and the examples are not in `.github/ci/release-inventory.json`.
 The `verify` script of `examples/sharing-hono-sqlite` type-checks it, runs its smoke test and runs its
 demo with a one-off random secret. The `verify` script of `examples/tanstack-start` type-checks it,
@@ -61,6 +62,23 @@ and the page together. To run one starter's checks and the builds they need, use
 ```bash
 bun run workspaces -- verify --package @rolebook/example-nextjs-app-router
 ```
+
+[Developer lab](./site/developer-lab.mdx) describes `examples/developer-lab` for its users. Its `verify` script
+type-checks it, writes `dist/rolebook-developer-lab.html` and runs the unit tests. The browser tests open that
+file from disk with the network off, on a desktop and a phone screen, and check that it requests nothing else:
+
+```bash
+bun run workspaces -- verify --package @rolebook/example-developer-lab
+cd examples/developer-lab
+bunx --no-install playwright install chromium
+bun run test:e2e
+```
+
+The build reads the package picker's versions, entry points and peers from `.github/ci/release-inventory.json`
+and the table in `docs/site/installation.mdx`, and fails when they disagree. The choices, starting code and
+third-party version lines are in `src/packages.ts`. Its tests check them against the package sources and the
+documented peer ranges. After you rename or remove a guide that the picker links to, run the lab's `verify`:
+a change to other guides does not select it in CI. Do not commit `dist/`.
 
 The application supplies the subject, the assignments, and the resource. Rolebook does not
 check that those facts are true. A membership or role fact used inside a write has to be read
@@ -214,7 +232,7 @@ paths with `.github/ci/affected.json`:
 | A workspace, such as `packages/offline/**` | that workspace, its dependents, packed exports and installed runtimes. `@rolebook/sharing-postgres` also runs the root core checks and the sharded workspace jobs |
 | `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside the example workspaces, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
 | `governance` in `affected.json`: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/secret_scanning.yml` | no code checks |
-| `docs/**` and `README.md` | the docs checks, which include the tests in `tests/` that read these pages. `docs/site/cli.mdx` also selects `packages/cli`, and `docs/site/recipes/independent-groups.mdx` also selects `packages/sharing-postgres`, because tests in those packages read them |
+| `docs/**` and `README.md` | the docs checks, which include the tests in `tests/` that read these pages. `docs/site/cli.mdx` also selects `packages/cli`, and `docs/site/recipes/independent-groups.mdx` also selects `packages/sharing-postgres`, because tests in those packages read them. `docs/site/installation.mdx` also selects `examples/developer-lab`, which builds its package picker from it |
 | `scripts/release/published/consumer/{python,go,rust}/**` | that native SDK, whose job runs the consumer program. The Python job also tests the installed contract verifier |
 | `scripts/release/published/{container/stage.py,contract.ts,sdk-checks.ts}` | the root core checks and related jobs above, plus all three SDK jobs to exercise the shared verification code and run Ruff in the Python job |
 | `.changeset/*.md` | no code checks. `Check changesets` runs on every pull request and merge group and validates planned releases against `package.json` peers, `skills/manifest.json`, `packages/cli` init recipes, and `query-postgres` Core peer requirements |

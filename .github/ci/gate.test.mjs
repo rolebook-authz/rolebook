@@ -232,7 +232,8 @@ test("the fixtures select what they are named after", () => {
 	assert.equal(scopes["core only"].experiment_184, true);
 	assert.deepEqual(scopes["experiments only"].selected, ["experiments"]);
 	assert.deepEqual(scopes["Go SDK only"].selected, ["sdks/go"]);
-	assert.equal(scopes["React source"].selected.length, 7);
+	assert.equal(scopes["React source"].selected.length, 8);
+	assert.ok(scopes["React source"].selected.includes("examples/developer-lab"));
 	assert.equal(scopes["docs only"].g15, false);
 	assert.equal(scopes["React source"].postgres, true);
 });

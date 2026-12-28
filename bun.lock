@@ -58,6 +58,25 @@
         "typescript": "7.0.2",
       },
     },
+    "examples/developer-lab": {
+      "name": "@rolebook/example-developer-lab",
+      "version": "0.0.0",
+      "dependencies": {
+        "@rolebook/ai": "workspace:*",
+        "@rolebook/core": "workspace:*",
+        "@rolebook/mcp": "workspace:*",
+        "@rolebook/tanstack-ai": "workspace:*",
+        "@rolebook/vercel-ai-sdk": "workspace:*",
+      },
+      "devDependencies": {
+        "@axe-core/playwright": "4.14.0",
+        "@playwright/test": "1.63.0",
+        "@rolebook/guardrails": "workspace:*",
+        "@rolebook/sharing": "workspace:*",
+        "bun-types": "1.4.3",
+        "typescript": "7.0.2",
+      },
+    },
     "examples/nextjs-app-router": {
       "name": "@rolebook/example-nextjs-app-router",
       "version": "0.0.0",
@@ -1186,6 +1205,8 @@
     "@rolebook/decision-service": ["@rolebook/decision-service@workspace:packages/decision-service"],
 
     "@rolebook/example-delegated-agent-sqlite": ["@rolebook/example-delegated-agent-sqlite@workspace:examples/delegated-agent-sqlite"],
+
+    "@rolebook/example-developer-lab": ["@rolebook/example-developer-lab@workspace:examples/developer-lab"],
 
     "@rolebook/example-nextjs-app-router": ["@rolebook/example-nextjs-app-router@workspace:examples/nextjs-app-router"],
 
