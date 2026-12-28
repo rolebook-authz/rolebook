@@ -461,20 +461,47 @@ interface ApplicableRole {
 	readonly via: ResourceRef | undefined;
 }
 
+/** An assignment held by the bound subject, or by the group principal `via`. */
+interface SubjectMatch {
+	readonly assignment: RoleAssignment;
+	readonly via: ResourceRef | undefined;
+}
+
+/**
+ * Visit every assignment of the bound subject, then every assignment of one of its group principals,
+ * each in assignment order. The visits depend on nothing but the binding.
+ */
+function visitSubjectMatches(
+	input: Readonly<BindInput>,
+	visit: (assignment: RoleAssignment, via: ResourceRef | undefined) => void,
+): void {
+	for (const assignment of input.assignments) {
+		if (sameRef(assignment.subject, input.subject)) visit(assignment, undefined);
+	}
+	const principals = input.principals ?? [];
+	if (principals.length > 0) {
+		for (const assignment of input.assignments) {
+			const via = principals.find((principal) => sameRef(assignment.subject, principal));
+			if (via) visit(assignment, via);
+		}
+	}
+}
+
 /**
  * Collect the role of every assignment whose subject is the bound subject or one of its flat
  * group principals and whose scope covers the resource. Assignments to the subject itself are
  * collected first, so a rule both the subject and a group contribute is attributed to the subject.
  * Deny precedence does not depend on this order: every applicable deny is evaluated before any
  * allow, whichever principal contributed it. A role is kept once per check, for the first
- * assignment that applies: walking its closure again could only repeat the same rules.
+ * assignment that applies: walking its closure again could only repeat the same rules. `matches`,
+ * when supplied, is what `visitSubjectMatches` visits for `input`, so only the scopes are compared.
  */
 function collectApplicableRoles(
 	input: Readonly<BindInput>,
 	resource: TrustedResource,
+	matches?: readonly SubjectMatch[],
 ): ApplicableRole[] {
 	const applicable: ApplicableRole[] = [];
-	const principals = input.principals ?? [];
 	// Most checks apply one role, so the set exists only once a second distinct role applies.
 	let firstRole: string | undefined;
 	let expandedRoles: Set<string> | undefined;
@@ -494,15 +521,8 @@ function collectApplicableRoles(
 		}
 		applicable.push({ role, via });
 	};
-	for (const assignment of input.assignments) {
-		if (sameRef(assignment.subject, input.subject)) collect(assignment, undefined);
-	}
-	if (principals.length > 0) {
-		for (const assignment of input.assignments) {
-			const via = principals.find((principal) => sameRef(assignment.subject, principal));
-			if (via) collect(assignment, via);
-		}
-	}
+	if (matches) for (const { assignment, via } of matches) collect(assignment, via);
+	else visitSubjectMatches(input, collect);
 	return applicable;
 }
 
@@ -597,10 +617,17 @@ function assignmentError(
 	return undefined;
 }
 
-/** A successful binding's input, paired with the assignment validity settled for exactly it. */
+/** Smaller bindings search their principals on every check, which costs little and keeps nothing. */
+const MATCH_REUSE = { assignments: 16, principals: 8 } as const;
+
+/** A successful binding's input, paired with what is settled for exactly it. */
 interface SettledBinding {
 	readonly input: Readonly<BindInput>;
 	readonly assignmentError: () => AssignmentError | undefined;
+	/** The assignments the subject and its principals hold, once this binding keeps them. */
+	readonly subjectMatches: () => readonly SubjectMatch[] | undefined;
+	/** Drop the kept matches, so the next check starts as the first one did. */
+	readonly forgetMatches: () => void;
 }
 
 /**
@@ -610,14 +637,43 @@ interface SettledBinding {
  * evaluation first reaches it, so it keeps its place after the request, permission, and resource
  * checks. A fault raised while settling it is not memoized: it fails that check closed inside the
  * evaluation boundary, and the next check settles it again.
+ *
+ * A large binding also keeps which assignments its subject and principals hold, from its second
+ * check on: many bindings answer only one. That list too depends only on the frozen snapshot. It is
+ * in this closure alone, so no other binding, of any tenant, can read it, and a changed membership
+ * or assignment needs a new binding, which starts without one. It says nothing about a resource:
+ * every check still compares every scope in it.
  */
 function settleBinding(compiled: CompiledPolicy, input: Readonly<BindInput>): SettledBinding {
 	let settled: { readonly error: AssignmentError | undefined } | undefined;
+	let searched = false;
+	let matches: readonly SubjectMatch[] | undefined;
 	return {
 		input,
 		assignmentError: () => {
 			settled ??= { error: assignmentError(compiled, input.assignments) };
 			return settled.error;
+		},
+		subjectMatches: () => {
+			if (
+				input.assignments.length < MATCH_REUSE.assignments ||
+				(input.principals?.length ?? 0) < MATCH_REUSE.principals
+			)
+				return undefined;
+			if (!searched) {
+				searched = true;
+				return undefined;
+			}
+			if (!matches) {
+				const found: SubjectMatch[] = [];
+				visitSubjectMatches(input, (assignment, via) => found.push({ assignment, via }));
+				matches = found;
+			}
+			return matches;
+		},
+		forgetMatches: () => {
+			searched = false;
+			matches = undefined;
 		},
 	};
 }
@@ -984,15 +1040,14 @@ interface WaitingAllows {
  */
 function findDecidingRule(
 	compiled: CompiledPolicy,
-	input: Readonly<BindInput>,
+	{ input, subjectMatches }: SettledBinding,
 	resource: TrustedResource,
 	target: RuleTarget,
 	conditions: ConditionEvaluator,
 	shared: SharedFieldWork | undefined,
 ): ApplicableRule | undefined {
-	const applicable = shared
-		? (shared.roles ??= collectApplicableRoles(input, resource))
-		: collectApplicableRoles(input, resource);
+	const applicable = shared?.roles ?? collectApplicableRoles(input, resource, subjectMatches());
+	if (shared) shared.roles = applicable;
 	const search = new RuleSearch(target, conditions, applicable.length);
 	const waiting: WaitingAllows[] = [];
 	for (const { role, via } of applicable) {
@@ -1111,12 +1166,13 @@ function resolveRequestTarget(
 /** Decide a fully validated request: any matching deny first, then any matching allow. */
 function decideByRules(
 	compiled: CompiledPolicy,
-	input: Readonly<BindInput>,
+	binding: SettledBinding,
 	target: RequestTarget,
 	request: PreparedRequest,
 	collector: TraceCollector | undefined,
 	shared: SharedFieldWork | undefined,
 ): AuthorizationDecision {
+	const { input } = binding;
 	const { requiredType, requiredAction, resource } = target;
 	const ruleTarget: RuleTarget = {
 		requiredType,
@@ -1129,7 +1185,7 @@ function decideByRules(
 		: new ConditionEvaluator(input, resource);
 	const found = collector
 		? findTracedRule(compiled, input, resource, ruleTarget, conditions, collector)
-		: findDecidingRule(compiled, input, resource, ruleTarget, conditions, shared);
+		: findDecidingRule(compiled, binding, resource, ruleTarget, conditions, shared);
 	if (!found)
 		return decision(
 			false,
@@ -1229,7 +1285,7 @@ function evaluatePreparedRequest(
 		})
 	)
 		return undefined;
-	return decideByRules(compiled, binding.input, target, request, collector, shared);
+	return decideByRules(compiled, binding, target, request, collector, shared);
 }
 
 function reportEvaluationFault(
@@ -1641,6 +1697,7 @@ function createBoundAuthorizer(
 			);
 		} catch (error) {
 			collector?.discard();
+			binding?.forgetMatches();
 			// Report before building the decision, and never let a reporter change the outcome or
 			// escape, including via a rejected promise. Do not await diagnostic delivery: the
 			// decision below is the same one a malformed request would receive.
