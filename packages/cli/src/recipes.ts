@@ -426,6 +426,12 @@ const CONTEXT_DOC = `/**
  */`;
 
 function contextTemplate(choices: RecipeChoices, imp: (to: string) => string): string {
+	const publishable =
+		choices.framework === "next"
+			? "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY"
+			: choices.framework === "tanstack-start"
+				? "VITE_CLERK_PUBLISHABLE_KEY"
+				: "CLERK_PUBLISHABLE_KEY";
 	if (choices.accounts) {
 		const clerk = choices.auth === "clerk";
 		return `${SERVER_ONLY}
@@ -444,7 +450,7 @@ const authorizedParties = requiredEnv("CLERK_AUTHORIZED_PARTIES").split(",").map
 });
 const clerk = createClerkClient({
 	secretKey: requiredEnv("CLERK_SECRET_KEY"),
-	publishableKey: requiredEnv("${choices.framework === "next" ? "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY" : "CLERK_PUBLISHABLE_KEY"}"),
+	publishableKey: requiredEnv("${publishable}"),
 });`
 		: `import { auth } from "${imp("auth")}";
 import { readAccountSession, type AccountEndpoint } from "${imp("account-session")}";
@@ -476,8 +482,6 @@ ${
 ${EXPECTED_SCOPE}`;
 	}
 	if (choices.auth === "clerk") {
-		const publishable =
-			choices.framework === "next" ? "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY" : "CLERK_PUBLISHABLE_KEY";
 		return `${SERVER_ONLY}
 import { createClerkClient } from "@clerk/backend";
 import type { TenantContext } from "@rolebook/sharing";

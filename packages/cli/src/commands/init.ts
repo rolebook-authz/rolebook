@@ -643,6 +643,8 @@ async function checkStartPackage(
 			throw refuse(`${installed} (installed)`);
 		return undefined;
 	}
+	if (!ranges.length && name === "@tanstack/react-start")
+		return `This recipe assumes a TanStack Start app. Install ${name} ${required} before building.`;
 	return certain
 		? undefined
 		: `Check that ${name} resolves to ${required} when it is installed: the declared ${ranges.join(", ")} does not guarantee it.`;
@@ -896,7 +898,7 @@ function sharingSteps(
 			),
 		),
 	];
-	steps.push(`Set these server secrets: ${secrets.join(", ")}`);
+	steps.push(`Set these server ${startRoutes ? "settings" : "secrets"}: ${secrets.join(", ")}`);
 	const auth = choices.auth?.value;
 	// Next.js and TanStack Start recipes write the route files; the others say how to mount them.
 	const routed = choices.framework.value === "next" || startRoutes !== undefined;
@@ -1339,7 +1341,8 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		if (start)
 			nextSteps.push(
 				`Set binding.context.tenantId in getBinding from the verified session. Use that same tenant for assignments and resource queries`,
-				`Add requireBinding from ${posix.join(authz, "middleware.ts")} to each server route (server: { middleware: [requireBinding] }) and server function (.middleware([requireBinding])), then check the resource with authorizer.bind(context.binding)`,
+				`Add requireBinding from ${posix.join(authz, "middleware.ts")} to protected HTTP routes (server: { middleware: [requireBinding] }) and directly called server functions (.middleware([requireBinding])). Check the resource with authorizer.bind(context.binding)`,
+				"For functions called by loaders, return a refusal as data. See https://rolebook.dev/docs/tanstack-start#guard-a-server-function",
 			);
 	} else
 		nextSteps.push(
@@ -1389,7 +1392,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 				`${kept.join(", ")} already existed and ${kept.length === 1 ? "was" : "were"} left unchanged: check that ${kept.length === 1 ? "it serves" : "they serve"} the handlers in ${authz}`,
 			);
 		nextSteps.push(
-			`Keep the CSRF check of your server functions. ${posix.join(posix.dirname(routes), "start.ts")} replaces TanStack Start's default, so if you have that file, or add it, pass createStart() requestMiddleware: [createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" })]`,
+			`Keep the CSRF check of your server functions. ${posix.join(posix.dirname(routes), "start.ts")} replaces TanStack Start's default, so if you have that file, or add it, add createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" }) to the requestMiddleware array in createStart() and keep your other middleware`,
 		);
 	}
 	nextSteps.push(`Check the setup: npx --no rolebook doctor --policy ${policyPath}`);

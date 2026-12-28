@@ -82,12 +82,29 @@ describe("TanStack Start detection", () => {
 		);
 	});
 
+	test("Start detects AuthKit and uses Clerk's Vite key for both account models", async () => {
+		const workos = app({ ...START, "@workos/authkit-tanstack-react-start": "*" });
+		const result = await workos.plan("--mode", "sharing", "--db", "postgres");
+		expect(result.choices.auth).toMatchObject({ value: "workos", source: "detected" });
+		expect(paths(result)).toContain("src/routes/api/webhooks/workos.ts");
+		for (const accounts of [[], ["--accounts", "individual"]]) {
+			const clerk = app({ ...START, "@clerk/tanstack-react-start": "*" });
+			const plan = await clerk.plan("--mode", "sharing", "--db", "postgres", ...accounts);
+			expect(plan.nextSteps.join(" ")).toContain("VITE_CLERK_PUBLISHABLE_KEY");
+			expect(clerk.read("src/authz/context.ts")).toContain(
+				'requiredEnv("VITE_CLERK_PUBLISHABLE_KEY")',
+			);
+		}
+	});
+
 	test("the plan is the same whether Start is detected or named, also beside Hono", async () => {
 		const detected = await app({ ...START, hono: "^5.0.0" }).plan("--dry-run");
 		const named = await app({ hono: "^5.0.0" }).plan("--dry-run", "--framework", "tanstack-start");
 		expect(detected.choices.framework).toEqual({ value: "tanstack-start", source: "detected" });
 		expect(named.choices.framework).toEqual({ value: "tanstack-start", source: "flag" });
 		expect(named.files).toEqual(detected.files);
+		expect(named.notes.join(" ")).toContain("Install @tanstack/react-start >=1.168.0");
+		expect(named.nextSteps.join(" ")).toContain("return a refusal as data");
 		expect(paths(detected)).toEqual([
 			"src/authz/policy.ts",
 			"src/authz/authorizer.ts",
@@ -135,7 +152,7 @@ describe("TanStack Start plans", () => {
 		expect(existsSync(join(cwd, "src/authz"))).toBe(false);
 		expect(readdirSync(join(cwd, "src/routes"))).toEqual([".keep"]);
 		expect(json.nextSteps.join("\n")).toContain(
-			'requestMiddleware: [createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" })]',
+			'add createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" }) to the requestMiddleware array',
 		);
 		expect(json.nextSteps.join("\n")).toContain("at /api/webhooks/workos");
 	});
@@ -567,7 +584,7 @@ const ENV = {
 	ROLEBOOK_INVITATION_KEY: generateInvitationTokenKey(),
 	ROLEBOOK_LISTING_CURSOR_KEY: generateListingCursorKey(),
 	CLERK_SECRET_KEY: "sk_test_none",
-	CLERK_PUBLISHABLE_KEY: `pk_test_${Buffer.from("none.clerk.accounts.dev$").toString("base64")}`,
+	VITE_CLERK_PUBLISHABLE_KEY: `pk_test_${Buffer.from("none.clerk.accounts.dev$").toString("base64")}`,
 	CLERK_AUTHORIZED_PARTIES: "https://app.example.com",
 	CLERK_WEBHOOK_SECRET: "whsec_dGVzdA==",
 	BETTER_AUTH_SECRET: generateInvitationTokenKey(),

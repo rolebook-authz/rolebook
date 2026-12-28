@@ -127,7 +127,8 @@ const AUTH_PACKAGES: Readonly<Record<Exclude<AuthProvider, "custom">, (name: str
 	{
 		"better-auth": (name) => name === "better-auth",
 		clerk: (name) => name.startsWith("@clerk/"),
-		workos: (name) => name.startsWith("@workos-inc/"),
+		workos: (name) =>
+			name.startsWith("@workos-inc/") || name === "@workos/authkit-tanstack-react-start",
 	};
 
 /** The sign-in provider the dependencies name. "custom" is never detected: it is a choice. */

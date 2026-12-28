@@ -104,6 +104,8 @@ import { getBinding } from "./authorizer";
 // Request middleware for server routes (server: { middleware: [requireBinding] }) and server functions
 // (createServerFn().middleware([requireBinding])). Each one is a public endpoint: beforeLoad protects
 // neither. The handler still checks the resource: authorizer.bind(context.binding).check(...).
+// For a function called by a loader, return a refusal as data instead of throwing a Response.
+// See https://rolebook.dev/docs/tanstack-start#guard-a-server-function
 export const requireBinding = createMiddleware().server(async ({ next, request }) => {
 	// Only the verified request names the caller. The incoming context can hold a sendContext value
 	// that the browser chose, so it is never read here.

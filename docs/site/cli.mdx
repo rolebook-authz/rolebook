@@ -104,7 +104,7 @@ or providers are refused before writing files.
 | Package manager | The `packageManager` field, then the owning lockfile (`bun.lock`, `bun.lockb`, `pnpm-lock.yaml`, `yarn.lock`, `package-lock.json`) in the project or a parent directory | `--package-manager` |
 | Framework | The first of `next`, `@tanstack/react-start`, `hono`, `express` and `fastify`, otherwise plain Node | `--framework next`, `tanstack-start`, `hono`, `express`, `fastify` or `node` |
 | Database | A driver such as `pg` or `better-sqlite3`. Prisma, Drizzle and other ORMs work with both, so they never decide it | `--db postgres` or `--db sqlite` |
-| Sign-in | `better-auth`, `@clerk/*` or `@workos-inc/*`. `custom` is never detected | `--auth better-auth`, `clerk`, `workos` or `custom` |
+| Sign-in | `better-auth`, `@clerk/*`, `@workos-inc/*` or `@workos/authkit-tanstack-react-start`. `custom` is never detected | `--auth better-auth`, `clerk`, `workos` or `custom` |
 | React | `react` | `--react` or `--no-react` |
 
 A choice it cannot detect, such as a database behind Prisma alone, is asked at a terminal, and is
@@ -177,7 +177,9 @@ each one that lacks what TanStack Start needs, so that you can add it, or move t
 there is no verified tenant and a generic `500` if session lookup throws. Fill in `getBinding`
 so the assignments and `binding.context.tenantId` come from the same verified tenant. A user
 can belong to multiple tenants with the same project ID. Query by both tenant and ID.
-Add the middleware to every server route and server function, and check the resource in the handler.
+Apply `requireBinding` to protected HTTP routes and directly called server functions.
+For a [server function called by a loader](/docs/tanstack-start#guard-a-server-function),
+return a refusal as data so the loader can redirect or show a 404. Check the resource in the handler.
 
 ```ts title="src/routes/api/project.$projectId.ts" prelude=tanstack-start-init
 import { trustedResource } from "@rolebook/core";
@@ -211,6 +213,8 @@ export const Route = createFileRoute("/api/project/$projectId")({
 });
 ```
 
+- **Clerk.** Set `VITE_CLERK_PUBLISHABLE_KEY` in the server environment too. Only the publishable
+  key belongs in a public Vite variable. Keep the secret key and webhook secret server-only.
 - **Keep the displayed scope current.** With the generated Sharing provider for Clerk, WorkOS or
   custom sign-in, derive the actor and tenant from the verified session. Refresh them after a
   session switch, including one in another tab. The handler rejects requests whose expected

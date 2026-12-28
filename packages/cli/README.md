@@ -66,7 +66,7 @@ What it detects, and the flag that overrides it:
 | Package manager | `packageManager` in `package.json`, then the owning lockfile (`bun.lock`, `bun.lockb`, `pnpm-lock.yaml`, `yarn.lock`, `package-lock.json`) in the project or a parent | `--package-manager bun\|pnpm\|npm\|yarn` |
 | Framework | The first of `next`, `@tanstack/react-start`, `hono`, `express`, `fastify`, else plain Node | `--framework next\|tanstack-start\|hono\|express\|fastify\|node` |
 | Database | A driver: `pg`, `postgres`, `@neondatabase/serverless`, `@vercel/postgres`; `better-sqlite3`, `@libsql/client`, `sqlite3`. Prisma, Drizzle and other ORMs never decide it | `--db postgres\|sqlite` |
-| Sign-in | `better-auth`, `@clerk/*`, `@workos-inc/*`. `custom` is never detected | `--auth better-auth\|clerk\|workos\|custom` |
+| Sign-in | `better-auth`, `@clerk/*`, `@workos-inc/*` or `@workos/authkit-tanstack-react-start`. `custom` is never detected | `--auth better-auth\|clerk\|workos\|custom` |
 | React | `react` | `--react` / `--no-react` |
 
 A choice that cannot be detected (no driver, only an ORM, two drivers, two providers) is asked at a
