@@ -6,7 +6,8 @@ inside Vercel's [Workflow SDK](https://workflow-sdk.dev) and changes access at t
 
 **The existing API handled the tested cases.** A resumed edit failed when the caller lost access during
 the pause. Retrying a committed edit never wrote twice. With an active run, the retry returned the
-original receipt. With a stopped run, the retry was refused and `settle` confirmed the earlier commit.
+original receipt. After a stop, a separate step recovered the receipt when storage was available.
+When all recovery attempts failed, the workflow reported that the outcome was still unresolved.
 
 This experiment is unpublished. No Rolebook package depends on Workflow.
 
@@ -33,16 +34,16 @@ The run logs one failed workflow. That is the test of a missing credential.
 | Rolebook | The stack of [`examples/sharing-hono-sqlite`](../../examples/sharing-hono-sqlite/README.md): its jobs, run credentials, `rename_page` handler, policy and SQLite adapter |
 | Access changes | The example's own operations: stop a run, revoke a role and remove a member over HTTP handlers, disable an agent |
 | Data | Two synthetic organizations and random secrets in a temporary directory, removed at the end |
-| Staged | The failures: an answer that is thrown away, a database that is locked, a process that is killed |
+| Staged | The failures: an answer that is thrown away, a database lock, a competing page update, failed receipt lookups and a process kill |
 
 The workflow in [`workflows/rename-page.ts`](./workflows/rename-page.ts) checks a page in one step, waits
-for a hook, and renames the page in a second step. [`host.ts`](./host.ts) connects the steps to Rolebook.
+for a hook, then tries to rename the page. A separate step settles uncertain outcomes. [`host.ts`](./host.ts) connects the steps to Rolebook.
 
 ## Results
 
-Recorded on 2026-12-28 with Bun 1.4.3 on macOS (Apple silicon): 15 tests passed.
+Recorded on 2026-12-28 with Bun 1.4.3 on macOS (Apple silicon): 20 tests passed.
 
-| Access changes | What happens | The write step answers | Edits |
+| Access changes | What happens | Workflow result | Edits |
 | --- | --- | --- | --- |
 | not at all | the workflow resumes | `committed` | 1 |
 | while paused: the run is stopped, the owner loses the role on the page or leaves the organization, or the agent is disabled | the workflow resumes | `REFUSED` | 0 |
@@ -54,6 +55,11 @@ Recorded on 2026-12-28 with Bun 1.4.3 on macOS (Apple silicon): 15 tests passed.
 | after the commit: the owner loses the role | the same retry, then a new workflow | `replayed`, same receipt, then `REFUSED` | 1 |
 | after the commit: the owner loses the role | the process is killed before Workflow records the answer, and a new process recovers | `replayed`, same receipt | 1 |
 | after the commit: the run is stopped | the answer is lost, and Workflow retries | `REFUSED`, settled as `receipt` | 1 |
+| after the commit: the run stops inside the first step attempt | the database acknowledgement is lost | `REFUSED`, settled with the original receipt | 1 |
+| after the commit: the agent is disabled | Workflow retries | `replayed`, same receipt | 1 |
+| after the commit: the run stops | the first receipt lookup fails | settlement retries and recovers the original receipt | 1 |
+| after the commit: the run stops | all four receipt lookups fail | `REFUSED`, settlement `unavailable` | 1 |
+| not at all | another writer advances the saved page version while the database is busy | write retries exhausted, settled as `void` | 0 by the workflow |
 
 A run that names another organization's page is refused too. A step whose credential is gone fails the
 workflow without an edit.
@@ -69,13 +75,18 @@ lost role that were run failed.
    the step that writes.
 2. **Use `stepId` as the tool call ID.** It is the same in every attempt of a step, and the example saves
    the exact update under it before it writes. That is what makes a retry a replay.
-3. **Throw a `RetryableError` on `UNAVAILABLE`.** Workflow retries the same invocation within its retry
-   budget. Return a definite refusal to the caller.
-4. **Settle a refused retry.** The example refuses even a committed call after its job is stopped, so
-   `REFUSED` in a second attempt does not mean that nothing was written. `settle` tells `receipt` from `void`.
-   It answers `unknown` while the agent is disabled.
+3. **Retry an uncertain write under the same ID.** On `UNAVAILABLE`, throw a `RetryableError` while
+   `attempt < maxAttempts`. When the last attempt remains unavailable, settle the invocation.
+4. **Settle a refusal after an uncertain update.** Even the first Workflow attempt can include several
+   calls to `update()`. A job can stop after an edit commits and before the handler receives an answer.
+   A separate step calls `settle` with the original tool call ID. It retries only the lookup when storage
+   is unavailable. A receipt proves the edit committed. A void prevents it from ever committing.
+   A missing attempt handle, persistent unavailability, `unknown` or `conflict` leaves the outcome
+   unresolved. Keep the invocation for investigation before issuing another edit.
 5. **Keep the run credential out of the workflow.** Workflow stores every step argument and result. The
    input here is a reference, and the step reads the credential from the application's own storage.
+   Authenticate the starter and select that reference server-side for the authorized tenant and job.
+   Protect access to the event history, which contains page titles and identifiers.
 6. **Give the run enough time.** An agent run has a fixed end. The example allows 20 minutes, so a workflow
    that waits longer is refused, and somebody has to delegate a new run.
 
@@ -121,5 +132,5 @@ Read for `workflow` 5.13.2, from the documentation inside the npm package:
 ## Remove it
 
 Delete this directory, the `experiment-workflow` job with its output and gate lines in
-`.github/workflows/ci.yml`, the `experiment_workflow` entries and tests in `.github/ci/`, its exclusion in
-`tsconfig.tests.json`, and its lines in `docs/MAINTAINING.md`.
+`.github/workflows/ci.yml`, the `experiment_workflow` entries and tests in `.github/ci/`, its exclusions in
+`bunfig.toml` and `tsconfig.tests.json`, and its lines in `docs/MAINTAINING.md`.

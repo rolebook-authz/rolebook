@@ -23,43 +23,63 @@ let calls: (StepCall & { readonly outcome: EditOutcome })[] = [];
 let stage: ((edit: () => Promise<EditOutcome>, call: StepCall) => Promise<EditOutcome>) | undefined;
 /** Whether another connection holds SQLite's write lock during each Rolebook update. */
 let busy = false;
+let loseCommit: (() => Promise<void>) | undefined;
+let unavailableLookups = 0;
 
 beforeAll(async () => {
 	await buildWorkflows();
 	fixture = await createFixture();
-	workflows = await openWorkflows(
-		join(fixture.directory, "workflow"),
-		createStepHost({
-			stack: fixture.stack,
-			credential: (ref) => fixture.credentials.get(ref),
-			async around(edit, call) {
-				const recorded = async () => {
-					const outcome = await edit();
-					calls.push({ ...call, outcome });
-					return outcome;
-				};
-				return stage === undefined ? recorded() : stage(recorded, call);
-			},
-			async aroundUpdate(update) {
-				if (!busy) return update();
-				fixture.example.database.exec("BEGIN IMMEDIATE");
-				try {
-					return await update();
-				} finally {
-					fixture.example.database.exec("ROLLBACK");
-				}
-			},
-		}),
-	);
+	const host = createStepHost({
+		stack: fixture.stack,
+		credential: (ref) => fixture.credentials.get(ref),
+		async around(edit, call) {
+			const recorded = async () => {
+				const outcome = await edit();
+				calls.push({ ...call, outcome });
+				return outcome;
+			};
+			return stage === undefined ? recorded() : stage(recorded, call);
+		},
+		async aroundUpdate(update) {
+			if (loseCommit) {
+				const result = await update();
+				if (!result.ok || !result.attemptHandle) throw new Error("Expected a recoverable commit");
+				await loseCommit();
+				return { ok: false, code: "UNAVAILABLE", attemptHandle: result.attemptHandle };
+			}
+			if (!busy) return update();
+			fixture.example.database.exec("BEGIN IMMEDIATE");
+			try {
+				return await update();
+			} finally {
+				fixture.example.database.exec("ROLLBACK");
+			}
+		},
+	});
+	workflows = await openWorkflows(join(fixture.directory, "workflow"), {
+		...host,
+		async settle(edit, outcome) {
+			if (unavailableLookups > 0) {
+				unavailableLookups--;
+				return { code: outcome.code, toolCallId: outcome.toolCallId, settled: "unavailable" };
+			}
+			return host.settle(edit, outcome);
+		},
+	});
 });
 afterEach(() => {
 	calls = [];
 	stage = undefined;
+	loseCommit = undefined;
+	unavailableLookups = 0;
 	busy = false;
 });
 afterAll(async () => {
-	await workflows?.close();
-	await fixture?.close();
+	try {
+		await workflows?.close();
+	} finally {
+		await fixture?.close();
+	}
 });
 
 const DRAFT = { title: "draft", version: "1" };
@@ -205,9 +225,86 @@ test("retried after a commit and a stopped run: refused, but settled as committe
 	expect((await workflows.result(run.runId)).outcome).toMatchObject({
 		code: "REFUSED",
 		settled: "receipt",
+		receiptId: calls[0]?.outcome.receiptId,
 	});
 	expect(fixture.page(task.pageId)).toEqual(FINAL);
 	expect(fixture.receipts(task.pageId)).toEqual([calls[0]?.outcome.receiptId as string]);
+});
+
+test("a lost commit acknowledgement and a stop inside the first step attempt still recover the receipt", async () => {
+	const task = await fixture.bobsTask();
+	const run = await workflows.startPaused(edit(task, task.pageId));
+	loseCommit = task.stop;
+	await workflows.resume(run.token);
+	const { outcome } = await workflows.result(run.runId);
+	expect(calls.map((call) => call.attempt)).toEqual([1]);
+	expect(outcome).toMatchObject({
+		code: "REFUSED",
+		settled: "receipt",
+		receiptId: expect.any(String),
+	});
+	expect(fixture.receipts(task.pageId)).toEqual([outcome?.receiptId as string]);
+	expect(fixture.page(task.pageId)).toEqual(FINAL);
+});
+
+for (const missing of [1, 4]) {
+	test(`after a refusal only settlement retries, with unavailable lookups (${missing})`, async () => {
+		const task = await fixture.bobsTask();
+		const run = await workflows.startPaused(edit(task, task.pageId));
+		stage = loseFirstAnswer(task.stop);
+		unavailableLookups = missing;
+		await workflows.resume(run.token);
+		const { outcome } = await workflows.result(run.runId);
+		expect(unavailableLookups).toBe(0);
+		expect(calls.map((call) => call.outcome.code)).toEqual(["committed", "REFUSED"]);
+		expect(outcome?.settled).toBe(missing === 1 ? "receipt" : "unavailable");
+		expect(outcome?.receiptId).toBe(missing === 1 ? calls[0]?.outcome.receiptId : undefined);
+		expect(fixture.receipts(task.pageId)).toEqual([calls[0]?.outcome.receiptId as string]);
+		expect(fixture.page(task.pageId)).toEqual(FINAL);
+	});
+}
+test("disablement after commit still permits replay of the same receipt", async () => {
+	const task = await fixture.bobsTask();
+	const run = await workflows.startPaused(edit(task, task.pageId));
+	stage = loseFirstAnswer(() => fixture.enableAgent(false));
+	try {
+		await workflows.resume(run.token);
+		const { outcome } = await workflows.result(run.runId);
+		expect(outcome).toMatchObject({ code: "replayed", receiptId: calls[0]?.outcome.receiptId });
+		expect(fixture.receipts(task.pageId)).toEqual([outcome?.receiptId as string]);
+		expect(fixture.page(task.pageId)).toEqual(FINAL);
+	} finally {
+		await fixture.enableAgent(true);
+	}
+});
+
+test("a saved update made stale after a busy writer is settled when retries run out", async () => {
+	const task = await fixture.bobsTask();
+	const run = await workflows.startPaused(edit(task, task.pageId));
+	stage = async (attemptEdit, { attempt }) => {
+		busy = attempt === 1;
+		const outcome = await attemptEdit();
+		if (attempt === 1)
+			fixture.example.database.run(
+				"UPDATE page SET title = 'another edit', version = '2' WHERE organization_id = ? AND id = ?",
+				[task.tenantId, task.pageId],
+			);
+		return outcome;
+	};
+	const log = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await workflows.resume(run.token);
+		expect((await workflows.result(run.runId)).outcome).toMatchObject({
+			code: "UNAVAILABLE",
+			settled: "void",
+		});
+	} finally {
+		log.mockRestore();
+	}
+	expect(calls.map((call) => call.attempt)).toEqual([1, 2, 3, 4]);
+	expect(new Set(calls.map((call) => call.toolCallId)).size).toBe(1);
+	expect(fixture.page(task.pageId)).toEqual({ title: "another edit", version: "2" });
+	expect(fixture.receipts(task.pageId)).toEqual([]);
 });
 
 test("retried after a failed write and a lost role: refused, and nothing was written", async () => {
@@ -334,6 +431,7 @@ test("the process dies after the commit, and a new process replays the original 
 	await fixture.unshare(task.pageId);
 	const last = await worker("died-committed", { kind: "continue", runId }).finished();
 	expect(last.code).toBe(0);
+	expect(last.messages[0]).toMatchObject({ attempt: 2 });
 	const { receiptId, toolCallId } = committed.outcome;
 	expect(last.messages.at(-1).result.outcome).toEqual({ code: "replayed", receiptId, toolCallId });
 	expect(fixture.receipts(task.pageId)).toEqual([receiptId]);

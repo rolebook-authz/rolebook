@@ -1048,11 +1048,11 @@ test("the ROLEBOOK-230 experiment runs on PostgreSQL for every file its patch to
 	);
 	const job = workflow.slice(
 		workflow.indexOf("\n  experiment-230:\n"),
-		workflow.indexOf("\n  # Runs the unpublished Workflow experiment"),
+		workflow.indexOf("\n  experiment-workflow:\n"),
 	);
 	assert.match(job, /\n {4}if: \$\{\{ needs\.affected\.outputs\.experiment_230 == 'true' \}\}\n/);
 	assert.match(job, /\n {8}image: postgres:18-alpine@sha256:/);
-	assert.match(job, /run: bun experiments\/rolebook-230\/reproduce\.ts$/);
+	assert.match(job, /run: bun experiments\/rolebook-230\/reproduce\.ts$/m);
 	assert.match(job, /ROLEBOOK_POSTGRES_MAINTENANCE_URL=postgresql:\/\/rolebook_bootstrap:/);
 	const gate = workflow.slice(workflow.indexOf("\n  ci-ok:\n"));
 	assert.match(gate, /\n {4}- experiment-230\n/);

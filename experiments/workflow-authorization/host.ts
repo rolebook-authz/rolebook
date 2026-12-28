@@ -33,15 +33,21 @@ export interface EditOutcome {
 	/** Rolebook's receipt, when this attempt committed or replayed the edit. */
 	readonly receiptId?: string;
 	/**
-	 * A refused retry does not say what an earlier attempt did, so it also settles the invocation:
-	 * `receipt` if the edit had committed, `void` if it never will.
+	 * A refusal can follow a lost reply. Only receipt and void give a definitive answer
+	 * about an earlier effect. The workflow preserves any unresolved status.
 	 */
-	readonly settled?: string;
+	readonly settled?: "receipt" | "void" | "unavailable" | "unknown" | "conflict";
+	/** The example can retry the transaction within one Workflow step attempt. */
+	readonly uncertain?: boolean;
 }
+
+type Run = Extract<Awaited<ReturnType<AgentStack["runs"]["bind"]>>, { ok: true }>["run"];
+type UpdateResult = Awaited<ReturnType<Run["update"]>>;
 
 export interface StepHost {
 	check(edit: PageEdit): Promise<string>;
 	rename(edit: PageEdit, call: StepCall): Promise<EditOutcome>;
+	settle(edit: PageEdit, outcome: EditOutcome): Promise<EditOutcome>;
 }
 
 export function createStepHost(options: {
@@ -51,9 +57,10 @@ export function createStepHost(options: {
 	/** Stands between Rolebook's answer and Workflow, where a test loses the answer. */
 	readonly around?: (edit: () => Promise<EditOutcome>, call: StepCall) => Promise<EditOutcome>;
 	/** Stands around the one Rolebook transaction of an edit, where a test makes storage busy. */
-	readonly aroundUpdate?: <T>(update: () => Promise<T>) => Promise<T>;
+	readonly aroundUpdate?: (update: () => Promise<UpdateResult>) => Promise<UpdateResult>;
 }): StepHost {
 	const { stack, aroundUpdate = (update) => update() } = options;
+	const report = (error: unknown) => console.error("page tool internal error", error);
 	const credentialOf = (edit: PageEdit) => {
 		const credential = options.credential(edit.credentialRef);
 		// Retrying cannot help, but Workflow bounds the retries and the run then fails.
@@ -72,6 +79,7 @@ export function createStepHost(options: {
 			const work = async (): Promise<EditOutcome> => {
 				const credential = credentialOf(edit);
 				let receiptId: string | undefined;
+				let uncertain = false;
 				// The handler answers without the receipt, so read it from the `update()` it calls.
 				const tools = createPageTools(
 					stack.executor,
@@ -84,22 +92,32 @@ export function createStepHost(options: {
 							const update: typeof run.update = async (id, input) => {
 								const result = await aroundUpdate(() => run.update(id, input));
 								if (result.ok) receiptId = result.receipt.receiptId;
+								else if (result.code === "UNAVAILABLE") uncertain = true;
 								return result;
 							};
 							return { ok: true, run: { ...run, update } };
 						},
 					},
-					(error) => console.error("page tool internal error", error),
+					report,
 				);
 				const { pageId, title } = edit;
 				const result = await tools.renamePage(credential, { toolCallId, pageId, title });
 				if (result.ok)
 					return { code: result.status, toolCallId, ...(receiptId !== undefined && { receiptId }) };
-				if (result.code !== "REFUSED" || attempt === 1) return { code: result.code, toolCallId };
-				const { status } = await tools.settle(credential, toolCallId);
-				return { code: result.code, toolCallId, settled: status };
+				const refusedAfterAttempt = result.code === "REFUSED" && (attempt > 1 || uncertain);
+				return { code: result.code, toolCallId, ...(refusedAfterAttempt && { uncertain: true }) };
 			};
 			return options.around === undefined ? work() : options.around(work, call);
+		},
+		async settle(edit, { code, toolCallId }) {
+			const tools = createPageTools(stack.executor, stack.runs, report);
+			const result = await tools.settle(credentialOf(edit), toolCallId);
+			return {
+				code,
+				toolCallId,
+				settled: result.status,
+				...(result.status === "receipt" && { receiptId: result.receipt.receiptId }),
+			};
 		},
 	};
 }
@@ -179,6 +197,7 @@ export async function openWorkflows(dataDir: string, host: StepHost) {
 			const run = await start<[PageEdit], RenameResult>({ workflowId: workflowId() }, [edit], {
 				// Workflow's default engine needs parts of `node:vm` that Bun 1.4.3 does not have.
 				runtime: "quickjs",
+				allowSpeculativeDecisions: false,
 			});
 			return { runId: run.runId, token: await pausedAt(run.runId) };
 		},
@@ -197,6 +216,7 @@ export async function openWorkflows(dataDir: string, host: StepHost) {
 		},
 		async close(): Promise<void> {
 			setWorld(undefined);
+			delete (globalThis as { rolebookStepHost?: StepHost }).rolebookStepHost;
 			await world.close?.();
 		},
 	};

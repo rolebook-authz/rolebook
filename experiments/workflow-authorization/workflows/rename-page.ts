@@ -6,7 +6,7 @@
  * step presents the credential again, and Rolebook decides in the transaction that writes.
  */
 import { createHook, FatalError, getStepMetadata, RetryableError } from "workflow";
-import type { PageEdit, StepHost } from "../host.js";
+import type { EditOutcome, PageEdit, StepHost } from "../host.js";
 
 /** The Rolebook side of the steps. Workflow bundles this file, so the process passes it globally. */
 function stepHost(): StepHost {
@@ -23,11 +23,21 @@ async function checkPage(edit: PageEdit) {
 async function renamePage(edit: PageEdit) {
 	"use step";
 	// The same in every attempt of this step, so every attempt repeats one Rolebook invocation.
-	const { stepId, attempt } = getStepMetadata();
+	const { stepId, attempt, maxAttempts } = getStepMetadata();
 	const outcome = await stepHost().rename(edit, { toolCallId: stepId, attempt });
-	if (outcome.code === "UNAVAILABLE")
+	if (outcome.code === "UNAVAILABLE" && attempt < maxAttempts)
 		throw new RetryableError("The outcome of the edit is not known", { retryAfter: 50 });
 	return outcome;
+}
+
+// Once a refusal ends the edit, retry recovery alone. Never repeat a refused write to learn its outcome.
+async function settleEdit(edit: PageEdit, outcome: EditOutcome) {
+	"use step";
+	const result = await stepHost().settle(edit, outcome);
+	const { attempt, maxAttempts } = getStepMetadata();
+	if (result.settled === "unavailable" && attempt < maxAttempts)
+		throw new RetryableError("The receipt is not available yet", { retryAfter: 50 });
+	return result;
 }
 
 export async function renameAfterApproval(edit: PageEdit) {
@@ -36,5 +46,8 @@ export async function renameAfterApproval(edit: PageEdit) {
 	using approval = createHook<{ readonly approved: boolean }>();
 	const { approved } = await approval;
 	if (!approved) return { checkedBeforePause, outcome: null };
-	return { checkedBeforePause, outcome: await renamePage(edit) };
+	const outcome = await renamePage(edit);
+	if (outcome.uncertain || outcome.code === "UNAVAILABLE")
+		return { checkedBeforePause, outcome: await settleEdit(edit, outcome) };
+	return { checkedBeforePause, outcome };
 }

@@ -27,7 +27,31 @@ export async function createFixture() {
 	const directory = realpathSync(mkdtempSync(join(tmpdir(), "rolebook-workflow-")));
 	const databaseFile = join(directory, "app.db");
 	const secret = randomBytes(48).toString("base64url");
-	const example = await openRolebook(databaseFile, secret);
+	let opened: Awaited<ReturnType<typeof openRolebook>> | undefined;
+	async function close() {
+		try {
+			await opened?.close();
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	}
+	try {
+		const example = await openRolebook(databaseFile, secret);
+		opened = example;
+		return await seedFixture(example, databaseFile, secret, directory, close);
+	} catch (error) {
+		await close();
+		throw error;
+	}
+}
+
+async function seedFixture(
+	example: Awaited<ReturnType<typeof openRolebook>>,
+	databaseFile: string,
+	secret: string,
+	directory: string,
+	close: () => Promise<void>,
+) {
 	await migrate(example);
 	const { organizations, users } = await seed(example);
 	const stack = await example.agentStack();
@@ -86,7 +110,12 @@ export async function createFixture() {
 				createPage(stack, { organizationId: acme, folderId, ownerId, title: "draft" });
 			const [pageId, ownPageId] = [await page(users.alice.id), await page(users.bob.id)];
 			await share("grantRole", pageId);
-			return { pageId, ownPageId, ...(await startJob(acme, users.bob.id, folderId)) };
+			return {
+				tenantId: acme,
+				pageId,
+				ownPageId,
+				...(await startJob(acme, users.bob.id, folderId)),
+			};
 		},
 		/** Oscar's task in Globex, for the agent that has the same ID there. */
 		async oscarsTask() {
@@ -127,10 +156,7 @@ export async function createFixture() {
 				)
 				.all(pageId)
 				.map((row) => row.receipt_id),
-		async close() {
-			await example.close();
-			rmSync(directory, { recursive: true, force: true });
-		},
+		close,
 	};
 }
 
