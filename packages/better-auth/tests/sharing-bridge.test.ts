@@ -72,7 +72,7 @@ async function world() {
 	});
 	await (await auth.$context).runMigrations();
 	const [alice, bob, carol] = [0, 1, 2].map(() => new Agent(auth.handler)) as [Agent, Agent, Agent];
-	const aliceUser = await signUp(alice, "Alice", "alice@example.test");
+	await signUp(alice, "Alice", "alice@example.test");
 	const bobUser = await signUp(bob, "Bob", "bob@example.test");
 	const carolUser = await signUp(carol, "Carol", "carol@example.test");
 	const acme = await createOrganization(alice, "Acme", "acme");
@@ -93,11 +93,11 @@ async function world() {
 	});
 	const resolve = (tenantId: string, id: string) =>
 		identity.resolvePrincipal({ tenantId, subject: user(id) });
-	return { database, removed, alice, bob, aliceUser, bobUser, carolUser, acme, globex, resolve };
+	return { database, removed, alice, bob, carol, bobUser, carolUser, acme, globex, resolve };
 }
 
 describe("the standalone sharing bridge over real Better Auth rows", () => {
-	test("resolves a member only in the named organization, whatever organization is active", async () => {
+	test("an active Acme session does not make Bob a Globex member", async () => {
 		const w = await world();
 		const bob = await w.resolve(w.acme.id, w.bobUser.id);
 		expect(bob).toMatchObject({
@@ -115,9 +115,15 @@ describe("the standalone sharing bridge over real Better Auth rows", () => {
 
 	test("the next read sees a role change and a removal made through Better Auth", async () => {
 		const w = await world();
+		// The same user has two rows. Only the Acme membership changes.
+		await inviteAndAccept(w.carol, w.bob, w.globex.id, "bob@example.test");
+		await setActive(w.bob, w.globex.id);
 		const memberId = w.database
-			.query<{ id: string }, [string]>('SELECT id FROM "member" WHERE "userId" = ?')
-			.get(w.bobUser.id)?.id;
+			.query<{ id: string }, [string, string]>(
+				'SELECT id FROM "member" WHERE "organizationId" = ? AND "userId" = ?',
+			)
+			.get(w.acme.id, w.bobUser.id)?.id;
+		if (!memberId) throw new Error("Missing membership for Bob in Acme");
 		const changed = await w.alice.json("/organization/update-member-role", {
 			body: { memberId, role: ["admin", "member"], organizationId: w.acme.id },
 		});
@@ -131,7 +137,21 @@ describe("the standalone sharing bridge over real Better Auth rows", () => {
 				scope: { resource: { type: "workspace", id: w.acme.id }, appliesTo: "descendants" },
 			},
 		]);
-		expect(JSON.stringify(admin)).toContain(BETTER_AUTH_WORKSPACE_MEMBER_AUTHORIZATION_FACT);
+		expect(admin.authorizationFacts).toEqual([
+			{
+				type: BETTER_AUTH_WORKSPACE_MEMBER_AUTHORIZATION_FACT,
+				tenantId: w.acme.id,
+				subject: user(w.bobUser.id),
+				values: { memberId, role: "admin,member" },
+			},
+		]);
+
+		const other = await w.resolve(w.globex.id, w.bobUser.id);
+		expect(other).toMatchObject({
+			eligible: true,
+			attributes: { workspaceRole: "member" },
+			assignments: [],
+		});
 
 		const removal = await w.alice.json("/organization/remove-member", {
 			body: { memberIdOrEmail: memberId, organizationId: w.acme.id },
@@ -140,5 +160,6 @@ describe("the standalone sharing bridge over real Better Auth rows", () => {
 		expect(w.removed).toEqual([{ organizationId: w.acme.id, userId: w.bobUser.id }]);
 		const gone = await w.resolve(w.acme.id, w.bobUser.id);
 		expect([gone.eligible, gone.assignments]).toEqual([false, []]);
+		expect(await w.resolve(w.globex.id, w.bobUser.id)).toEqual(other);
 	});
 });
