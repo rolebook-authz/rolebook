@@ -501,3 +501,63 @@ test("a missing, malformed, unknown or unrelated base fails", () => {
 	const unrelated = changed.git("commit-tree", "-m", "unrelated", `${BASE}^{tree}`);
 	fails(changed, /git merge-base/, unrelated);
 });
+
+/** A repository whose base also holds the missing facts comparison and its first run. */
+function facts() {
+	const changed = repository();
+	// report.mjs reads shared helpers of the Casbin harness.
+	for (const path of ["missing-facts", "casbin/lib/pins.mjs"]) {
+		const from = join(root, "verification/comparison", path);
+		cpSync(from, join(changed.cwd, "verification/comparison", path), {
+			recursive: true,
+			filter: (file) => !file.includes("node_modules"),
+		});
+	}
+	return { ...changed, base: changed.commit() };
+}
+const FACTS = "verification/comparison/missing-facts";
+const FIRST_RUN = `${FACTS}/results/run-1.jsonl`;
+
+test("the missing facts comparison may be added, and its README and summary may change", () => {
+	const changed = facts();
+	passes(changed);
+	changed.write(`${FACTS}/README.md`, "edited\n");
+	changed.commit();
+	passes(changed, changed.base);
+});
+
+test("a recorded missing facts run cannot be changed, renamed or removed", () => {
+	for (const change of [
+		({ read, write }) => write(FIRST_RUN, read(FIRST_RUN).replace('"deny"', '"allow"')),
+		({ remove }) => remove(FIRST_RUN),
+		({ git }) => git("mv", FIRST_RUN, `${FACTS}/results/run-9.jsonl`),
+		({ remove }) => remove(FACTS),
+	]) {
+		const changed = facts();
+		change(changed);
+		changed.commit();
+		fails(
+			changed,
+			/run-1\.jsonl: published evidence was changed or removed \(git status [MD]\)/,
+			changed.base,
+		);
+	}
+});
+
+test("a missing facts summary must be current, and results/ holds nothing else", () => {
+	const stale = facts();
+	const summary = `${FACTS}/results/summary.md`;
+	stale.write(summary, `${stale.read(summary)}edited\n`);
+	stale.commit();
+	fails(stale, /after report\.mjs: {2}M \S+\/missing-facts\/results\/summary\.md/, stale.base);
+
+	const extra = facts();
+	extra.write(`${FACTS}/results/notes.txt`, "note\n");
+	extra.commit();
+	fails(extra, /notes\.txt: not a run or the summary/, extra.base);
+
+	const unrecorded = facts();
+	unrecorded.write(`${FACTS}/fixtures/policy.csv`, "p, other, on-hold, approve, deny\n");
+	unrecorded.commit();
+	fails(unrecorded, /missing-facts\/report\.mjs failed: exit code 1/, unrecorded.base);
+});

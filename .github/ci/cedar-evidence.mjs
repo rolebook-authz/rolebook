@@ -1,7 +1,8 @@
 /* global console, process */
 // Published Cedar comparison evidence is append-only: a change may add a replication, but never
 // alter or remove what its base has, and the committed summaries must be the ones report.mjs writes.
-// verification/comparison/cedar/README.md explains the rules.
+// verification/comparison/cedar/README.md explains the rules. The recorded runs of the missing facts
+// comparison only grow too, as its README explains.
 import { execFileSync, spawnSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 
@@ -11,6 +12,10 @@ const REGISTRY = `${RESULTS}/replications.json`;
 const SESSION_FILE = /^(s1|s2|confirm)-(bun|node|native)\.jsonl$/;
 /** What `results/` itself holds besides the session files of the first experiment. */
 const FIRST_FILES = new Set(["originals.json", "replications.json", "summary.md"]);
+
+const FACTS = "verification/comparison/missing-facts";
+const FACTS_RESULTS = `${FACTS}/results`;
+const FACTS_RUN = /^run-[1-9]\d*\.jsonl$/;
 
 /** The summary of the first experiment or of a replication, which report.mjs writes. */
 const isSummary = (path) =>
@@ -23,18 +28,18 @@ const git = (...args) =>
 const fields = (output) => output.split("\0").filter(Boolean);
 
 /** Every path that differs from the base, with its status. A rename is a deletion and an addition. */
-function changesSince(base) {
+function changesSince(base, directory) {
 	const args = ["diff", "--no-renames", "--ignore-submodules=none", "--name-status", "-z"];
-	const output = fields(git(...args, base, "HEAD", "--", CEDAR));
+	const output = fields(git(...args, base, "HEAD", "--", directory));
 	const changes = [];
 	for (let index = 0; index < output.length; index += 2)
 		changes.push({ status: output[index], path: output[index + 1] });
 	return changes;
 }
 
-/** Every committed entry at or below `results/`, including links and submodules. */
-const committed = (revision) =>
-	fields(git("ls-tree", "-r", "-z", revision, "--", RESULTS)).map((line) => {
+/** Every committed entry at or below a directory, including links and submodules. */
+const committed = (revision, directory) =>
+	fields(git("ls-tree", "-r", "-z", revision, "--", directory)).map((line) => {
 		const tab = line.indexOf("\t");
 		return { mode: line.slice(0, line.indexOf(" ")), path: line.slice(tab + 1) };
 	});
@@ -113,21 +118,39 @@ function layoutProblems(entries, registry) {
 	return problems;
 }
 
-function reportProblems() {
-	const { status, signal, error } = spawnSync(process.execPath, [`${CEDAR}/report.mjs`], {
+function reportProblems(directory) {
+	const { status, signal, error } = spawnSync(process.execPath, [`${directory}/report.mjs`], {
 		stdio: "inherit",
 	});
 	if (status !== 0)
-		return [`${CEDAR}/report.mjs failed: ${error?.message ?? signal ?? `exit code ${status}`}`];
+		return [`${directory}/report.mjs failed: ${error?.message ?? signal ?? `exit code ${status}`}`];
 	const options = ["status", "--porcelain", "--untracked-files=all"];
 	// Results that an ignore rule hides are not committed either.
 	const lines = [
-		...git(...options, "--", CEDAR).split("\n"),
-		...git(...options, "--ignored", "--", RESULTS).split("\n"),
+		...git(...options, "--", directory).split("\n"),
+		...git(...options, "--ignored", "--", `${directory}/results`).split("\n"),
 	];
 	return [...new Set(lines.filter(Boolean))].map(
 		(line) => `The working tree differs from the commit after report.mjs: ${line}`,
 	);
+}
+
+/** A run is added once and never changes. Only the summary, which report.mjs writes, may. */
+function factsProblems(base) {
+	const summary = `${FACTS_RESULTS}/summary.md`;
+	const problems = changesSince(base, FACTS_RESULTS)
+		.filter(({ status, path }) => status !== "A" && !(status === "M" && path === summary))
+		.map(
+			({ status, path }) =>
+				`${path}: published evidence was changed or removed (git status ${status})`,
+		);
+	const entries = committed("HEAD", FACTS_RESULTS);
+	for (const { mode, path } of entries) {
+		if (mode !== "100644") problems.push(`${path}: git mode ${mode}, expected 100644`);
+		if (path !== summary && !FACTS_RUN.test(path.slice(FACTS_RESULTS.length + 1)))
+			problems.push(`${path}: not a run or the summary`);
+	}
+	return entries.length === 0 ? problems : [...problems, ...reportProblems(FACTS)];
 }
 
 function check(baseSha) {
@@ -135,14 +158,15 @@ function check(baseSha) {
 		throw new Error(`BASE_SHA must be a full commit SHA, not ${JSON.stringify(baseSha)}`);
 	process.chdir(git("rev-parse", "--show-toplevel").trimEnd());
 	const base = git("merge-base", baseSha, "HEAD").trim();
-	const before = registryAt(base, committed(base));
-	const entries = committed("HEAD");
+	const before = registryAt(base, committed(base, RESULTS));
+	const entries = committed("HEAD", RESULTS);
 	const registry = registryAt("HEAD", entries);
 	return [
-		...changeProblems(changesSince(base), before),
+		...changeProblems(changesSince(base, CEDAR), before),
 		...registryProblems(before, registry),
 		...layoutProblems(entries, registry),
-		...reportProblems(),
+		...reportProblems(CEDAR),
+		...factsProblems(base),
 	];
 }
 
@@ -154,4 +178,7 @@ try {
 }
 for (const problem of problems) console.error(`::error::${problem.replaceAll("\n", "%0A")}`);
 if (problems.length > 0) process.exitCode = 1;
-else console.log("The Cedar evidence only grew, and its summaries are current.");
+else
+	console.log(
+		"The Cedar evidence only grew, and its summaries are current. So did the missing facts runs.",
+	);

@@ -1,0 +1,12 @@
+entity Group;
+entity User in [Group] {
+  approvalLimit: Long,
+};
+entity Invoice {
+  amount?: Long,
+  hold?: Bool,
+};
+action approve appliesTo {
+  principal: [User],
+  resource: [Invoice],
+};

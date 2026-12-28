@@ -121,6 +121,9 @@
 		"experiments": {},
 		"verification/comparison/cedar": {
 			"ownChangesOnly": true
+		},
+		"verification/comparison/missing-facts": {
+			"ownChangesOnly": true
 		}
 	},
 	"rootPaths": [
@@ -769,7 +772,7 @@
 			"components": ["examples/sharing-hono-sqlite", "experiments"]
 		},
 		"cedar_evidence": {
-			"components": ["verification/comparison/cedar"]
+			"components": ["verification/comparison/cedar", "verification/comparison/missing-facts"]
 		}
 	},
 	"workspaces": [
