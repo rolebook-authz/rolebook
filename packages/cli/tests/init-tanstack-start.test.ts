@@ -199,6 +199,7 @@ describe("TanStack Start plans", () => {
 			"src/routes/api/webhooks/clerk/index.ts",
 			"src/routes/api.webhooks.clerk.index.tsx",
 			"src/routes/api.webhooks.clerk.index.route.ts",
+			"src/routes/api/webhooks/clerk/index/route.ts",
 		]) {
 			const { plan } = app(START, { [path]: "// mine" });
 			expect((await plan(...sharing, "--auth", "clerk")).conflicts).toEqual([path]);
@@ -238,6 +239,10 @@ describe("TanStack Start plans", () => {
 			"src/routes/api.auth.$.ts",
 			"src/routes/api/auth.$.tsx",
 			"src/routes/api.auth.$.route.ts",
+			"src/routes/api.Auth.$.ts",
+			"src/routes/API/Auth/$.tsx",
+			"src/routes/api.auth.$.index.ts",
+			"src/routes/api/auth/$/index/route.tsx",
 			"src/routes/api.[auth].$.route.ts",
 			"src/routes/api.a[u]th.$.ts",
 			"src/routes/api/auth/$/route.tsx",
@@ -247,7 +252,9 @@ describe("TanStack Start plans", () => {
 			"src/routes/api_/auth/$.tsx",
 		]) {
 			const { plan, read } = app(START, { [existing]: "// mine\n" });
-			const result = await plan(...sharing, "--auth", "better-auth");
+			const args = [...sharing, "--auth", "better-auth"];
+			expect((await plan(...args, "--dry-run")).conflicts).toEqual([existing]);
+			const result = await plan(...args);
 			expect(result.conflicts).toEqual([existing]);
 			expect(paths(result).filter((path) => path.includes("routes/"))).toEqual([existing]);
 			expect(read(existing)).toBe("// mine\n");
@@ -260,7 +267,7 @@ describe("TanStack Start plans", () => {
 		const { plan, read } = app(START, {
 			[existing]: "// mine\n",
 			"src/routes/-draft/api/sharing/$.ts": "// ignored\n",
-			"src/routes/api/sharing/$/index.ts": "// index\n",
+			"src/routes/api/sharing/$/details.ts": "// different URL\n",
 		});
 		const result = await plan(...sharing, "--auth", "clerk");
 		expect(result.conflicts).toEqual([existing]);
@@ -533,6 +540,37 @@ const ORIGIN = "https://app.example.com";
 const call = (path, init = {}) =>
 	server.fetch(new Request(ORIGIN + path, { ...init, headers: { origin: ORIGIN, ...init.headers } }));
 `;
+
+test("a built app keeps its existing Sharing splat index handler", async () => {
+	const existing = "src/routes/api/sharing/$/index.ts";
+	const { cwd, plan, write } = app(START, {
+		[existing]: `import { createFileRoute } from "@tanstack/react-router";
+export const Route = createFileRoute("/api/sharing/$/")({
+	server: { handlers: { POST: () => new Response("existing handler") } },
+});
+`,
+	});
+	const args = ["--mode", "sharing", "--db", "postgres", "--auth", "custom"];
+	const preview = await plan(...args, "--dry-run");
+	const result = await plan(...args);
+	startApp(cwd);
+	linkBuiltPackages(cwd);
+	check(build(cwd));
+	write(
+		"ask.mjs",
+		`${CALL}
+const response = await call("/api/sharing/v1/sharing.authorize", { method: "POST" });
+assert.equal(await response.text(), "existing handler");
+process.exit(0);
+`,
+	);
+	check(spawn(cwd, [NODE, "ask.mjs"], ENV));
+	for (const report of [preview, result]) {
+		expect(report.conflicts).toEqual([existing]);
+		expect(report.nextSteps.join("\n")).toContain(`${existing} already existed`);
+	}
+	expect(existsSync(join(cwd, "src/routes/api/sharing/$.ts"))).toBe(false);
+}, 60_000);
 
 for (const source of ["src", "app"])
 	test(`a built Core app in ${source}/ denies by default, and only the session grants`, async () => {

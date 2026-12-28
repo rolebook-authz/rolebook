@@ -168,7 +168,9 @@ Routes go in `src/routes`, or in `app/routes` if only that directory exists. If 
 `srcDirectory` or `routesDirectory`, move them there. With the default naming conventions, `init`
 recognizes existing routes such as `api.auth.$.ts`, `api/auth/$/route.tsx` and
 `(backend)/api/auth/$.ts`. It keeps the file and asks you to check that it serves the generated
-handlers. An existing webhook index such as `api/webhooks/clerk/index.ts` also counts.
+handlers. Start matches URLs case-insensitively by default, so `api.Auth.$.ts` also counts.
+An index route such as `api/sharing/$/index.ts` or `api/webhooks/clerk/index/route.ts` can
+handle requests to the same URL. `init` reports it and skips creating a competing route.
 A symbolic link or a file in place of a selected route directory stops setup, even in Core mode.
 Fix invalid dependency declarations or broken local installations of the required Start and Server
 packages before running `init`. It checks nested installations alongside the generated authorization files.
@@ -229,7 +231,9 @@ export const Route = createFileRoute("/api/project/$projectId")({
   actor or tenant differs from the session. For custom sign-in, fill in `verifiedSession` in
   `context.ts` and keep the scope check in `getContext`. Use actor and tenant IDs that HTTP headers
   can carry unchanged. The generated provider refuses to create a client when header normalization
-  would change an ID, for example by trimming a trailing space.
+  would change an ID, for example by trimming a trailing space. Better Auth with organizations
+  uses its own provider. If you customize its user or organization IDs, enforce the same constraint
+  when you create them.
 - **Server files are marked.** They import `@tanstack/react-start/server-only`, so a production build fails
   if browser code imports one of them. `middleware.ts` has no marker, because Start removes its
   server part from the browser's copy.
@@ -237,6 +241,8 @@ export const Route = createFileRoute("/api/project/$projectId")({
   `src/start.ts`. In that file, add `createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" })`
   to `requestMiddleware`. `init` does not write the file. See
   [the TanStack Start guide](/docs/tanstack-start#keep-the-csrf-check-for-server-functions).
+  This filter covers server functions only. For custom HTTP routes that change data using a
+  session cookie, check the request origin separately. `requireBinding` alone does not check it.
 - **Build once, or start the development server,** before you type-check. TanStack Router then adds the new
   routes to its route tree.
 - **SQLite on Bun needs Bun for Vite too,** for example `bun --bun vite dev`. The `vite` command

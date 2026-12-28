@@ -993,25 +993,32 @@ function sharingSteps(
 async function existingStartRoute(
 	directory: string,
 	target: string,
-	webhook = target.startsWith("api/webhooks/"),
+	parents: readonly string[] = [],
 ): Promise<string | undefined> {
 	for (const entry of await readdir(directory, { withFileTypes: true })) {
 		const { name } = entry;
 		if (name.startsWith("-") || name.startsWith(".")) continue;
 		const folder = entry.isDirectory();
 		if (!folder && !/\.[jt]sx?$/.test(name)) continue;
-		const segments = (folder ? name : name.slice(0, name.lastIndexOf("."))).split(".");
+		// Tokens can span directories, as in api/sharing/$/index/route.ts.
+		const stem = folder ? name : name.slice(0, name.lastIndexOf("."));
+		const segments = [...parents, ...stem.split(".")];
 		if (!folder && segments.at(-1) === "route") segments.pop();
-		if (!folder && webhook && segments.at(-1) === "index") segments.pop();
+		if (!folder && segments.at(-1) === "index") segments.pop();
 		const path = segments
 			.filter((part) => !part.startsWith("_") && !/^\(.+\)$/.test(part))
 			.map((part) => part.replace(/_$/, "").replace(/\[([a-zA-Z0-9]+)\]/g, "$1"))
-			.join("/");
+			.join("/")
+			.toLowerCase();
 		if (!folder) {
 			if (path === target) return name;
-		} else if (!path || path === target || target.startsWith(`${path}/`)) {
-			const rest = path ? target.slice(path.length + 1) : target;
-			const match = await existingStartRoute(join(directory, name), rest, webhook);
+		} else if (
+			!path ||
+			path === target ||
+			target.startsWith(`${path}/`) ||
+			path === `${target}/index`
+		) {
+			const match = await existingStartRoute(join(directory, name), target, segments);
 			if (match) return `${name}/${match}`;
 		}
 	}
@@ -1102,7 +1109,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 				() => false,
 			));
 		// An existing route can be spelled differently. Report it as a conflict, never as a write target.
-		if (!present && routesRoot && file.path.startsWith(`${routes}/`)) {
+		if (routesRoot && file.path.startsWith(`${routes}/`)) {
 			const existing = await existingStartRoute(routesRoot, file.path.slice(routes.length + 1, -3));
 			if (existing) {
 				files.push({ path: `${routes}/${existing}`, status: "exists" });
