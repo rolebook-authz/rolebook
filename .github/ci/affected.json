@@ -109,6 +109,9 @@
 		"examples/nextjs-app-router": {
 			"manifest": "examples/nextjs-app-router/package.json"
 		},
+		"examples/ai-agent": {
+			"manifest": "examples/ai-agent/package.json"
+		},
 		"examples/developer-lab": {
 			"manifest": "examples/developer-lab/package.json"
 		},
@@ -244,6 +247,7 @@
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
 			"examples/nextjs-app-router",
+			"examples/ai-agent",
 			"examples/developer-lab"
 		],
 		"bun.lock": [
@@ -282,6 +286,7 @@
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
 			"examples/nextjs-app-router",
+			"examples/ai-agent",
 			"examples/developer-lab"
 		],
 		"bun.lockb": [
@@ -320,6 +325,7 @@
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
 			"examples/nextjs-app-router",
+			"examples/ai-agent",
 			"examples/developer-lab"
 		],
 		"package-lock.json": [
@@ -358,6 +364,7 @@
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
 			"examples/nextjs-app-router",
+			"examples/ai-agent",
 			"examples/developer-lab"
 		],
 		"turbo.json": [
@@ -396,6 +403,7 @@
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
 			"examples/nextjs-app-router",
+			"examples/ai-agent",
 			"examples/developer-lab"
 		],
 		"tsconfig.json": [
@@ -434,6 +442,7 @@
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
 			"examples/nextjs-app-router",
+			"examples/ai-agent",
 			"examples/developer-lab"
 		],
 		".oxlintrc.json": [
@@ -472,6 +481,7 @@
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
 			"examples/nextjs-app-router",
+			"examples/ai-agent",
 			"examples/developer-lab"
 		],
 		".oxfmtrc.json": [
@@ -510,6 +520,7 @@
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
 			"examples/nextjs-app-router",
+			"examples/ai-agent",
 			"examples/developer-lab"
 		],
 		"packages/sharing-testkit": ["packages/sharing-testkit", "experiments"],
@@ -604,6 +615,7 @@
 				"examples/delegated-agent-sqlite",
 				"examples/tanstack-start",
 				"examples/nextjs-app-router",
+				"examples/ai-agent",
 				"examples/developer-lab"
 			],
 			"root": true
@@ -691,6 +703,7 @@
 				"examples/delegated-agent-sqlite",
 				"examples/tanstack-start",
 				"examples/nextjs-app-router",
+				"examples/ai-agent",
 				"examples/developer-lab"
 			],
 			"dependencies": true
@@ -790,6 +803,7 @@
 		"examples/delegated-agent-sqlite",
 		"examples/tanstack-start",
 		"examples/nextjs-app-router",
+		"examples/ai-agent",
 		"examples/developer-lab"
 	]
 }

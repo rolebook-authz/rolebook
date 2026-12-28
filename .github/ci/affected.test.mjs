@@ -582,7 +582,7 @@ test("every input of the developer lab runs its checks and browser tests", () =>
 		assert.notEqual(start, -1, name);
 		return job.slice(start).split("\n    - name: ")[0];
 	};
-	// A selection runs in verify-core. A full run, or one that selects PostgreSQL, runs in the shards.
+	// Full runs and g6 use the workspace shards. Other selections run in verify-core.
 	const selected =
 		"needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'examples/developer-lab')";
 	for (const [job, verify, condition] of [
@@ -1092,6 +1092,7 @@ test("the Hono Workers example runs in workerd for example, Core and full change
 		"examples/sharing-hono-sqlite/src/app.ts",
 		"examples/tanstack-start/src/server.ts",
 		"examples/nextjs-app-router/lib/documents.ts",
+		"examples/ai-agent/src/agent.ts",
 		"examples/developer-lab/src/app.ts",
 		"examples/http/python/main.py",
 		"sdks/go/client.go",
@@ -1415,6 +1416,10 @@ test("examples with their own component or SDK input are not core-only", () => {
 	assert.deepEqual(next.scope.selected, ["examples/nextjs-app-router"]);
 	assert.equal(next.scope.core, false);
 	assert.equal(next.jobs["verify-consumers"], true);
+	const agent = planned(["examples/ai-agent/src/agent.ts"]);
+	assert.deepEqual(agent.scope.selected, ["examples/ai-agent"]);
+	assert.equal(agent.scope.core, false);
+	assert.equal(agent.jobs["verify-consumers"], true);
 	const lab = planned(["examples/developer-lab/src/app.ts"]);
 	assert.deepEqual(lab.scope.selected, ["examples/developer-lab"]);
 	assert.equal(lab.scope.core, false);

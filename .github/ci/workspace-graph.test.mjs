@@ -187,6 +187,7 @@ test("representative selections still include the package that changed", () => {
 		"examples/delegated-agent-sqlite/tests/demo.test.ts": "examples/delegated-agent-sqlite",
 		"examples/tanstack-start/src/router.tsx": "examples/tanstack-start",
 		"examples/nextjs-app-router/app/page.tsx": "examples/nextjs-app-router",
+		"examples/ai-agent/src/agent.ts": "examples/ai-agent",
 		"examples/developer-lab/src/app.ts": "examples/developer-lab",
 		// The reference app builds against these, so a change to any of them reruns its smoke test.
 		"packages/better-auth/src/plugin.ts": "examples/sharing-hono-sqlite",
@@ -194,6 +195,10 @@ test("representative selections still include the package that changed", () => {
 		"packages/sharing-sqlite/src/protected-authority.ts": "examples/delegated-agent-sqlite",
 		"packages/server/src/tanstack-start.ts": "examples/tanstack-start",
 		"packages/react/src/react/context.tsx": "examples/tanstack-start",
+		// The agent starter runs the engine, its Vercel AI SDK adapter and the approval queue.
+		"packages/ai/src/engine.ts": "examples/ai-agent",
+		"packages/vercel-ai-sdk/src/index.ts": "examples/ai-agent",
+		"packages/guardrails/src/approvals.ts": "examples/ai-agent",
 	};
 	for (const [path, folder] of Object.entries(expectSelected)) {
 		const scope = select([path], policy, manifests);
@@ -224,6 +229,13 @@ test("representative selections still include the package that changed", () => {
 	assert.equal(next.full, false);
 	assert.equal(next.g0, true);
 	assert.equal(next.g15, true);
+	// It has no database, so its own change starts no other workspace.
+	const agent = select(["examples/ai-agent/src/agent.ts"], policy, manifests);
+	assert.deepEqual(agent.selected, ["examples/ai-agent"]);
+	assert.equal(agent.full, false);
+	assert.equal(agent.g0, true);
+	assert.equal(agent.g15, true);
+	assert.equal(agent.postgres, false);
 	const docs = select(["docs/SECURITY_MODEL.md"], policy, manifests);
 	assert.ok(docs.selected.includes("scripts/docs"));
 	assert.ok(!docs.selected.includes("packages/sharing-sqlite"));

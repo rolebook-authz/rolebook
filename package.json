@@ -48,6 +48,7 @@
 		"examples/delegated-agent-sqlite",
 		"examples/tanstack-start",
 		"examples/nextjs-app-router",
+		"examples/ai-agent",
 		"examples/developer-lab"
 	],
 	"peerDependenciesMeta": {

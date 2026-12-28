@@ -1,10 +1,10 @@
 ---
 title: Starter apps
-description: Run a small Next.js, Better Auth or TanStack Start app, watch it allow and refuse a request, then make a first change.
+description: Run a small Next.js, Better Auth, TanStack Start or AI agent app, watch it allow and refuse a request, then make a first change.
 ---
 
 Each starter is a working app in the [Rolebook repository](https://github.com/rolebook-authz/rolebook/tree/main/examples).
-It uses fictional people and data, serves `127.0.0.1` only, and needs no account, API key or outside database.
+It uses fictional people and data, and needs no account, API key or outside database. The web apps serve `127.0.0.1` only.
 Run one, see who is refused, then follow its first change.
 
 | Starter | What it shows | Sign-in | Data | Runs on |
@@ -12,10 +12,11 @@ Run one, see who is refused, then follow its first change.
 | [Next.js](#nextjs) | One protected route handler with [Rolebook Core](/docs/getting-started) | None. One fixed person | In memory | Node.js 24 |
 | [Better Auth and Hono](#better-auth-and-hono) | [Sharing](/docs/sharing) one document, and an agent run | Better Auth | One SQLite file | Bun |
 | [TanStack Start](#tanstack-start) | Sharing documents from a React page | Better Auth | One SQLite file | Node.js 24 |
-| [AI agent](#ai-agent) | An agent's edits under [delegated authority](/docs/sharing/delegated-authority) | None. Fixed people and agents | In memory | Bun |
+| [AI agent](#ai-agent) | A [guarded tool](/docs/ai-tools) that waits for a second person's approval | None. Fixed people | In memory | Bun |
+| [Delegated agent](#delegated-agent) | An agent's edits under [delegated authority](/docs/sharing/delegated-authority), each in one transaction | None. Fixed people and agents | Temporary SQLite file | Bun |
 
 Start with Next.js if your app already stores its roles. Start with one of the other two web apps if people
-share items with each other.
+share items with each other. For tools that a model calls, start with the AI agent.
 
 <Callout type="warn" title="For your own machine only">
   The starters show where each check belongs. They are not deployment templates. In particular, the Next.js
@@ -117,11 +118,42 @@ Bob cannot open it, even while he is a viewer of the first one.
 ## AI agent
 
 ```sh
+cd examples/ai-agent
+bun run demo
+```
+
+This is a script, not a web app. It runs the Vercel AI SDK with a scripted model, so it needs no API key or
+network and gives the same result every time. The agent acts for Maya, and Ari approves renames.
+
+| What happens | Result |
+| --- | --- |
+| The agent asks to rename Atlas | Waits for Ari |
+| The chat says yes, but Ari has not approved | Refused |
+| Ari approves, and the agent continues | Saved |
+| The same call is sent again | The first result. The title is not written twice |
+| The same rename comes with a new call ID | Waits for Ari again |
+| Maya loses her role, and the approved call is sent again | Refused |
+
+The approval lets that exact call run again until it expires. Writing once is the application's own work: it remembers
+the result for each call ID.
+
+**First change:** [let the agent rename drafts without a review](https://github.com/rolebook-authz/rolebook/blob/main/examples/ai-agent/README.md#make-your-first-change)
+by adding one condition. The draft is then renamed at once, and the published document still waits.
+
+**Start over:** run it again. Nothing is stored.
+
+**Next:** read [Guard AI tools](/docs/ai-tools). For edits that must commit in the same transaction as the access check,
+run the delegated agent below.
+
+## Delegated agent
+
+```sh
 cd examples/delegated-agent-sqlite
 bun run demo
 ```
 
-This is a script, not a web app. It calls no model, so it gives the same result every time.
+This is also a script without a model. It shows edits in SQLite, where Rolebook checks access inside the transaction
+that writes.
 
 | The agent tries to | Result |
 | --- | --- |
@@ -130,10 +162,9 @@ This is a script, not a web app. It calls no model, so it gives the same result 
 | Pass on more access than it has | Refused |
 | Edit again after Alice loses her own role | Refused |
 
-**Start over:** run it again. Its database is in memory.
+**Start over:** run it again. It deletes its temporary database when it ends.
 
-**Next:** use [agent runs](/docs/sharing/agent-runs) to give an agent one task that its owner can stop, or
-[guard AI tools](/docs/ai-tools) in the framework you use.
+**Next:** use [agent runs](/docs/sharing/agent-runs) to give an agent one task that its owner can stop.
 
 ## Check your change
 
@@ -145,7 +176,7 @@ bun run test
 
 Run the full suite before editing. The Next.js and Hono suites include checks for the original access
 rules. Their READMEs explain which checks need the original rules and how to try the new ones.
-The TanStack Start exercise works with either version of the seed.
+The TanStack Start and AI agent exercises pass before and after the change.
 
 ## Take it into your app
 
