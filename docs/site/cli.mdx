@@ -165,16 +165,19 @@ npx --no rolebook init --framework tanstack-start --mode sharing --auth clerk --
 | Better Auth, with organizations or individual accounts | The route `api/auth/$.ts`, and `auth.ts` with `tanstackStartCookies()` as the last plugin |
 
 Routes go in `src/routes`, or in `app/routes` if only that directory exists. If you set another
-`srcDirectory` or `routesDirectory`, move them there. A route file that you already have is kept, also
-under another name for the same route, such as `api.auth.$.ts`. The next steps then ask you to
-check that it serves the generated handlers.
+`srcDirectory` or `routesDirectory`, move them there. With the default naming conventions, `init`
+recognizes existing routes such as `api.auth.$.ts`, `api/auth/$/route.tsx` and
+`(backend)/api/auth/$.ts`. It keeps the file and asks you to check that it serves the generated
+handlers. For custom route tokens or virtual routes, check the paths with `--dry-run` first.
 
 If `init` set the project up for Hono or plain Node before, those files are kept too. The next steps name
 each one that lacks what TanStack Start needs, so that you can add it, or move the file away and run `init` again.
 
 `requireBinding` in `middleware.ts` calls `getBinding` with the request. It throws a `401` response if
-there is no binding, and otherwise sets `context.binding`. Add it to every server route and server
-function, and check the resource in the handler:
+there is no verified tenant and a generic `500` if session lookup throws. Fill in `getBinding`
+so the assignments and `binding.context.tenantId` come from the same verified tenant. A user
+can belong to multiple tenants with the same project ID. Query by both tenant and ID.
+Add the middleware to every server route and server function, and check the resource in the handler.
 
 ```ts title="src/routes/api/project.$projectId.ts" prelude=tanstack-start-init
 import { trustedResource } from "@rolebook/core";
@@ -188,23 +191,31 @@ export const Route = createFileRoute("/api/project/$projectId")({
     middleware: [requireBinding],
     handlers: {
       GET: async ({ context, params }) => {
-        // Your own query, limited to the workspaces of the signed-in user.
-        const project = await findProject(context.binding, params.projectId);
+        const { binding } = context;
+        const project = await findProject(binding.context.tenantId, params.projectId);
         const allowed =
           project !== undefined &&
-          authorizer.bind(context.binding).check({
+          authorizer.bind(binding).check({
             permission: "project:read",
             resource: trustedResource({ type: "project", id: project.id }, [
               { type: "workspace", id: project.workspaceId },
             ]),
           }).allowed;
-        return allowed ? Response.json(project) : new Response("Not found", { status: 404 });
+        const headers = { "cache-control": "no-store" };
+        return allowed
+          ? Response.json(project, { headers })
+          : new Response("Not found", { status: 404, headers });
       },
     },
   },
 });
 ```
 
+- **Keep the displayed scope current.** With the generated Sharing provider for Clerk, WorkOS or
+  custom sign-in, derive the actor and tenant from the verified session. Refresh them after a
+  session switch, including one in another tab. The handler rejects requests whose expected
+  actor or tenant differs from the session. For custom sign-in, fill in `verifiedSession` in
+  `context.ts` and keep the scope check in `getContext`.
 - **Server files are marked.** They import `@tanstack/react-start/server-only`, so a production build fails
   if browser code imports one of them. `middleware.ts` has no marker, because Start removes its
   server part from the browser's copy.

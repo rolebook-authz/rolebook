@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { link, lstat, mkdir, open, realpath, rm } from "node:fs/promises";
+import { link, lstat, mkdir, open, readdir, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join, posix, relative, resolve } from "node:path";
 import { booleanFlag, noPositionals, parseArgs, stringFlag, usage } from "../args.js";
 import { CliError, type CliIo, EXIT } from "../io.js";
@@ -30,7 +30,6 @@ import {
 	SQLITE_PACKAGE_RANGES,
 	START_RANGE,
 	START_SERVER_RANGE,
-	startRouteSpellings,
 } from "../recipes.js";
 import { safeText } from "../safe.js";
 import {
@@ -923,7 +922,7 @@ function sharingSteps(
 	}
 	if (auth === "custom")
 		steps.push(
-			`Fill in getContext in ${at("context.ts")} and identitySource in ${at("sharing-options.ts")} from your sign-in system`,
+			`Fill in ${startRoutes ? "verifiedSession" : "getContext"} in ${at("context.ts")} and identitySource in ${at("sharing-options.ts")} from your sign-in system`,
 		);
 	if (auth === "better-auth" && !routed)
 		steps.push(
@@ -953,6 +952,34 @@ function sharingSteps(
 			"Scaffold a storage adapter contract test: npx --no rolebook sharing add <resource>",
 		);
 	return steps;
+}
+
+/**
+ * Match the default Start route conventions without loading the project's router config. Follow
+ * only directories that can contain this URL, never symlinks. A route group or pathless layout
+ * adds no URL segment, and a trailing underscore changes nesting only.
+ */
+async function existingStartRoute(directory: string, target: string): Promise<string | undefined> {
+	for (const entry of await readdir(directory, { withFileTypes: true })) {
+		const { name } = entry;
+		if (name.startsWith("-") || name.startsWith(".")) continue;
+		const folder = entry.isDirectory();
+		if (!folder && !/\.[jt]sx?$/.test(name)) continue;
+		const segments = (folder ? name : name.slice(0, name.lastIndexOf("."))).split(".");
+		if (!folder && segments.at(-1) === "route") segments.pop();
+		const path = segments
+			.filter((part) => !part.startsWith("_") && !/^\(.+\)$/.test(part))
+			.map((part) => part.replace(/_$/, ""))
+			.join("/");
+		if (!folder) {
+			if (path === target) return name;
+		} else if (!path || path === target || target.startsWith(`${path}/`)) {
+			const rest = path ? target.slice(path.length + 1) : target;
+			const match = await existingStartRoute(join(directory, name), rest);
+			if (match) return `${name}/${match}`;
+		}
+	}
+	return undefined;
 }
 
 export async function runInit(argv: readonly string[], io: CliIo): Promise<number> {
@@ -1023,13 +1050,11 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 		: existsSync(join(root, "app")) || authzParts[0] === "lib"
 			? "app"
 			: "src/app";
-	const scaffold = recipeFiles(recipe, { authz, app, routes }).map((file) => {
-		if (!start || !file.path.startsWith(`${routes}/`)) return file;
-		const spelling = startRouteSpellings(file.path, routes).find((path) =>
-			existsSync(join(root, path)),
-		);
-		return spelling === undefined ? file : { ...file, path: spelling };
-	});
+	const scaffold = recipeFiles(recipe, { authz, app, routes });
+	const routesRoot =
+		start && recipe.mode === "sharing"
+			? await containedDirectory(root, routes.split("/"), false)
+			: undefined;
 
 	// Every directory on the way must be a real directory of the project, even in a dry run.
 	const files: { path: string; status: FileStatus }[] = [];
@@ -1042,6 +1067,14 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 				() => true,
 				() => false,
 			));
+		// An existing route can be spelled differently. Report it as a conflict, never as a write target.
+		if (!present && routesRoot && file.path.startsWith(`${routes}/`)) {
+			const existing = await existingStartRoute(routesRoot, file.path.slice(routes.length + 1, -3));
+			if (existing) {
+				files.push({ path: `${routes}/${existing}`, status: "exists" });
+				continue;
+			}
+		}
 		files.push({ path: file.path, status: present ? "exists" : "would-create" });
 	}
 	if (recipe.mode === "sharing") {
@@ -1305,6 +1338,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 			nextSteps.push(`Fill in getBinding in ${wiring.path} from your session`);
 		if (start)
 			nextSteps.push(
+				`Set binding.context.tenantId in getBinding from the verified session. Use that same tenant for assignments and resource queries`,
 				`Add requireBinding from ${posix.join(authz, "middleware.ts")} to each server route (server: { middleware: [requireBinding] }) and server function (.middleware([requireBinding])), then check the resource with authorizer.bind(context.binding)`,
 			);
 	} else
@@ -1326,6 +1360,19 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 			),
 		);
 	if (start) {
+		const marker = "@tanstack/react-start/server-only";
+		for (const { path, contents } of scaffold) {
+			if (!conflicts.includes(path) || !contents.includes(marker)) continue;
+			if (!(await lstat(join(root, path))).isFile()) continue;
+			if (
+				!/^\s*import\s*["']@tanstack\/react-start\/server-only["']/m.test(
+					readFileSync(join(root, path), "utf8"),
+				)
+			)
+				nextSteps.push(
+					`${path} needs ${marker} to prevent browser imports. Add import "${marker}" to the kept file`,
+				);
+		}
 		for (const [name, needed, when] of START_NEEDS) {
 			const path = posix.join(authz, name);
 			if (!conflicts.includes(path)) continue;

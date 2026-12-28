@@ -171,24 +171,6 @@ export interface Layout {
 	readonly routes: string;
 }
 
-/**
- * Every file name TanStack Router's file-based routing accepts for one generated route: "/" and "." both
- * separate path segments, so "api/auth/$.ts" and "api.auth.$.tsx" are the same route. Two files for
- * one route fail the build, so an existing spelling counts as the file itself.
- */
-export function startRouteSpellings(path: string, routes: string): string[] {
-	const [first = "", ...rest] = path
-		.slice(routes.length + 1)
-		.replace(/\.ts$/, "")
-		.split("/");
-	let names = [first];
-	for (const segment of rest)
-		names = names.flatMap((name) => [`${name}/${segment}`, `${name}.${segment}`]);
-	return names.flatMap((name) =>
-		["ts", "tsx", "js", "jsx"].map((extension) => `${routes}/${name}.${extension}`),
-	);
-}
-
 function importPath(framework: Framework, from: string, to: string): string {
 	let path = posix.relative(posix.dirname(from), to);
 	if (!path.startsWith(".")) path = `./${path}`;
@@ -574,10 +556,22 @@ function readCookie(header: string | null, name: string): string | undefined {
 
 ${EXPECTED_SCOPE}`;
 	}
+	const start = choices.framework === "tanstack-start";
 	return `import type { TenantContext } from "@rolebook/sharing";
 
 ${CONTEXT_DOC}
-export async function getContext(request: Request): Promise<TenantContext | undefined> {
+${
+	start
+		? `export async function getContext(request: Request): Promise<TenantContext | undefined> {
+	const session = await verifiedSession(request);
+	if (!session) return undefined;
+	return matchesExpectedScope(request, session);
+}
+
+${EXPECTED_SCOPE}
+async function verifiedSession`
+		: "export async function getContext"
+}(request: Request): Promise<TenantContext | undefined> {
 	// Verify the request's session with your sign-in system, then return its user and the tenant
 	// that session acts in, for example:
 	//   return { tenantId: session.organizationId, actor: { type: "user", id: session.userId } };
@@ -873,11 +867,12 @@ export function RolebookProvider({ children }: { readonly children: ReactNode })
 }
 `;
 	}
+	const confirmScope = choices.accounts || choices.framework === "tanstack-start";
 	return `${clientBoundary(choices.framework)}
 import { createSharingClient } from "@rolebook/client";
 import { SharingProvider } from "@rolebook/react";
 ${
-	choices.accounts
+	confirmScope
 		? 'import { useMemo, type ReactNode } from "react";'
 		: `import type { ReactNode } from "react";
 
@@ -891,7 +886,7 @@ const client = createSharingClient({ baseUrl: "/api/sharing" });`
 			: "passed down from a server component"
  } that read the same
  * verified session as getContext. Keep them equal to the session the client sends: they key the
- * caches${choices.accounts ? ". Actor and tenant are sent only to confirm the session scope." : ", they are never sent."}
+ * caches${confirmScope ? ". Actor and tenant are sent only to confirm the session scope." : ", they are never sent."}
  */
 export interface RolebookScope {
 	readonly actor: string;
@@ -908,7 +903,7 @@ export function RolebookProvider({
 	readonly children: ReactNode;
 }) {
 ${
-	choices.accounts
+	confirmScope
 		? `	const { actor, tenant } = scope;
 	const client = useMemo(() => createSharingClient({
 		baseUrl: "/api/sharing",

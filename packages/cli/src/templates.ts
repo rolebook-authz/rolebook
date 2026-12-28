@@ -46,7 +46,10 @@ function indent(text: string): string {
 		.join("\n");
 }
 
-function authorizerTemplate(policyImport: string): string {
+function authorizerTemplate(policyImport: string, start = false): string {
+	const binding = start
+		? "BindInput<Role> & { readonly context: { readonly tenantId: string } }"
+		: "BindInput<Role>";
 	return `import { type BindInput, createAuthorizer } from "@rolebook/core";
 import { policy } from "${policyImport}";
 
@@ -55,8 +58,8 @@ export const authorizer = createAuthorizer(policy);
 export type Role = keyof typeof policy.roles & string;
 
 /** The subject and roles of the signed-in user, or undefined when nobody is signed in. */
-export async function getBinding(request: Request): Promise<BindInput<Role> | undefined> {
-${BINDING_NOTE}
+export async function getBinding(request: Request): Promise<${binding} | undefined> {
+${BINDING_NOTE}${start ? "\n\t// Set context.tenantId to the verified tenant used for both assignments and resource queries." : ""}
 	void request;
 	return undefined;
 }
@@ -104,8 +107,13 @@ import { getBinding } from "./authorizer";
 export const requireBinding = createMiddleware().server(async ({ next, request }) => {
 	// Only the verified request names the caller. The incoming context can hold a sendContext value
 	// that the browser chose, so it is never read here.
-	const binding = await getBinding(request);
-	if (binding === undefined)
+	let binding;
+	try {
+		binding = await getBinding(request);
+	} catch {
+		throw new Response("Session lookup failed", { status: 500, headers: { "cache-control": "no-store" } });
+	}
+	if (!binding?.context?.tenantId)
 		throw new Response("Unauthorized", { status: 401, headers: { "cache-control": "no-store" } });
 	// Always set the key, so that a value the caller sent under the same name is replaced.
 	return next({ context: { binding } });
@@ -128,7 +136,10 @@ export function templatesFor(framework: Framework): readonly TemplateFile[] {
 	if (framework === "tanstack-start")
 		return [
 			{ name: "policy.ts", contents: START_SERVER_ONLY + POLICY_TEMPLATE },
-			{ name: "authorizer.ts", contents: START_SERVER_ONLY + authorizerTemplate(policyImport) },
+			{
+				name: "authorizer.ts",
+				contents: START_SERVER_ONLY + authorizerTemplate(policyImport, true),
+			},
 			// Browser code can reach this one: Start removes server() and its imports from that copy.
 			{ name: "middleware.ts", contents: START_MIDDLEWARE },
 		];

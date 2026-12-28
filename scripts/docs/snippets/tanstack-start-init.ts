@@ -15,15 +15,17 @@ const authorizer = __createAuthorizer(
 		},
 	}),
 );
-type __Binding = import("@rolebook/core").BindInput<"viewer">;
+type __Binding = import("@rolebook/core").BindInput<"viewer"> & {
+	readonly context: { readonly tenantId: string };
+};
 declare const __binding: __Binding;
 const requireBinding = __createMiddleware().server(({ next }) =>
 	next({ context: { binding: __binding } }),
 );
 
-/** Reads a project from the workspaces of the bound user only. */
+/** Looks up the project by tenant and ID together. */
 declare function findProject(
-	binding: __Binding,
+	tenantId: string,
 	id: string,
 ): Promise<{ readonly id: string; readonly workspaceId: string } | undefined>;
 

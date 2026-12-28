@@ -4,7 +4,6 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { dirname, join, resolve } from "node:path";
 import { generateInvitationTokenKey, generateListingCursorKey } from "@rolebook/sharing";
 import { detectFramework } from "../src/project.js";
-import { startRouteSpellings } from "../src/recipes.js";
 import { run } from "./harness.js";
 import { generateRouteTree, linkBuiltPackages, startApp, typecheck } from "./scaffold-check.js";
 import { project } from "./temp.js";
@@ -141,12 +140,17 @@ describe("TanStack Start plans", () => {
 		expect(json.nextSteps.join("\n")).toContain("at /api/webhooks/workos");
 	});
 
-	test("an existing route is kept under any file name the router accepts for it", async () => {
-		expect(startRouteSpellings("src/routes/api/auth/$.ts", "src/routes")).toHaveLength(16);
+	test("existing Start routes are kept across common file and directory conventions", async () => {
 		for (const existing of [
 			"src/routes/api/auth/$.ts",
 			"src/routes/api.auth.$.ts",
 			"src/routes/api/auth.$.tsx",
+			"src/routes/api.auth.$.route.ts",
+			"src/routes/api/auth/$/route.tsx",
+			"src/routes/(backend)/api/auth/$.ts",
+			"src/routes/(backend).api.auth.$.route.jsx",
+			"src/routes/api/_layout/auth/$.js",
+			"src/routes/api_/auth/$.tsx",
 		]) {
 			const { plan, read } = app(START, { [existing]: "// mine\n" });
 			const result = await plan(...sharing, "--auth", "better-auth");
@@ -155,6 +159,19 @@ describe("TanStack Start plans", () => {
 			expect(read(existing)).toBe("// mine\n");
 			expect(result.nextSteps.join("\n")).toContain(`${existing} already existed`);
 		}
+	});
+
+	test("a directory route for an existing webhook is kept without suppressing Sharing", async () => {
+		const existing = "src/routes/api/webhooks/clerk/route.ts";
+		const { plan, read } = app(START, {
+			[existing]: "// mine\n",
+			"src/routes/-draft/api/sharing/$.ts": "// ignored\n",
+			"src/routes/api/sharing/$/index.ts": "// index\n",
+		});
+		const result = await plan(...sharing, "--auth", "clerk");
+		expect(result.conflicts).toEqual([existing]);
+		expect(paths(result)).toContain("src/routes/api/sharing/$.ts");
+		expect(read(existing)).toBe("// mine\n");
 	});
 
 	test("files kept from a Hono setup are named with what they lack, and nothing else is", async () => {
@@ -189,6 +206,19 @@ describe("TanStack Start plans", () => {
 			"src/authz/auth.ts": 'export { auth } from "../auth";\n',
 		});
 		expect(lacking((await own.plan(...sharing, "--auth", "better-auth")).nextSteps)).toEqual([]);
+	});
+
+	test("switching a Node project to Start calls out unmarked server files", async () => {
+		const { plan, read } = app();
+		await plan("--framework", "node");
+		const before = read("src/authz/authorizer.ts");
+		const result = await plan();
+		expect(read("src/authz/authorizer.ts")).toBe(before);
+		for (const name of ["policy", "authorizer"])
+			expect(result.nextSteps.join("\n")).toContain(
+				`src/authz/${name}.ts needs @tanstack/react-start/server-only`,
+			);
+		expect(result.nextSteps.join("\n")).toContain("context.tenantId");
 	});
 
 	test("the Sharing routes need @rolebook/server 1.4; an older one is refused before any write", async () => {
@@ -326,6 +356,45 @@ test("the individual account recipes type-check in a Start app", async () => {
 	}
 }, 60_000);
 
+test("Start providers send the displayed scope and the verified session can only narrow it", async () => {
+	for (const auth of ["clerk", "workos", "custom"]) {
+		const { cwd, plan, read, write } = app();
+		await plan("--auth", auth, "--react", "--db", "postgres");
+		expect(read("src/authz/rolebook-provider.tsx")).toContain(
+			'"x-rolebook-actor": actor, "x-rolebook-tenant": tenant',
+		);
+		const path = "src/authz/context.ts";
+		const context = read(path);
+		expect(context).toContain("return matchesExpectedScope(request,");
+		if (auth !== "custom") continue;
+		startApp(cwd);
+		linkBuiltPackages(cwd);
+		write(
+			path,
+			context.replace(
+				"\tvoid request;\n\treturn undefined;",
+				`\treturn {
+			tenantId: "new", actor: { type: "user", id: "alice" },
+		};`,
+			),
+		);
+		write(
+			"verify.ts",
+			`
+import assert from "node:assert/strict";
+import { getContext } from "./src/authz/context";
+const session = (actor: string, tenant: string) => getContext(new Request("https://app.example.com", {
+	headers: { "x-rolebook-actor": actor, "x-rolebook-tenant": tenant },
+}));
+assert.equal((await session("alice", "new"))?.tenantId, "new");
+assert.equal(await session("bob", "new"), undefined);
+assert.equal(await session("alice", "old"), undefined);
+`,
+		);
+		check(spawn(cwd, [process.execPath, "verify.ts"]));
+	}
+});
+
 /** Asks the built app through its own fetch handler, as a host would. */
 const CALL = `
 import assert from "node:assert/strict";
@@ -439,6 +508,11 @@ for (const headers of [{}, { cookie: "session=mallory" }, { "x-rolebook-actor": 
 }
 assert.equal((await forged()).status, 401);
 if (signedIn) {
+	for (const failed of [await route({ cookie: "session=broken" }), await forged("session=broken")]) {
+		assert.equal(failed.status, 500);
+		assert.equal(failed.headers.get("cache-control"), "no-store");
+		assert.doesNotMatch(await failed.text(), /private database message/);
+	}
 	const response = await route({ cookie: "session=alice" });
 	assert.deepEqual(await response.json(), { read: "ALLOWED", update: "NOT_GRANTED" });
 	const answer = await (await forged("session=alice")).text();
@@ -458,10 +532,12 @@ console.log("asked");
 			`${authz}/authorizer.ts`,
 			read(`${authz}/authorizer.ts`).replace(
 				"\tvoid request;\n\treturn undefined;",
-				`\tif (request.headers.get("cookie") !== "session=alice") return undefined;
+				`\tif (request.headers.get("cookie") === "session=broken") throw new Error("private database message");
+	if (request.headers.get("cookie") !== "session=alice") return undefined;
 	const subject = { type: "user", id: "alice" } as const;
 	return {
 		subject,
+		context: { tenantId: "w1" },
 		assignments: [
 			{ subject, role: "project_viewer", scope: { resource: { type: "project", id: "p1" }, appliesTo: "self" } },
 		],
