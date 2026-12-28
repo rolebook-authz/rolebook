@@ -38,6 +38,9 @@ export interface PackedManifest {
 	readonly name?: string;
 	readonly version?: string;
 	readonly private?: boolean;
+	readonly dependencies?: Readonly<Record<string, string>>;
+	readonly peerDependencies?: Readonly<Record<string, string>>;
+	readonly peerDependenciesMeta?: Readonly<Record<string, { readonly optional?: boolean }>>;
 	readonly publishConfig?: {
 		readonly access?: string;
 		readonly provenance?: boolean;
@@ -53,6 +56,8 @@ export interface VerifiedArtifact {
 	readonly tarballPath: string;
 	readonly sha256: string;
 	readonly integrity: string;
+	/** The Rolebook packages it needs at install time, by name, with their packed ranges. */
+	readonly requires: Readonly<Record<string, string>>;
 }
 
 export interface CommandResult {
@@ -65,6 +70,8 @@ export type CommandRunner = (
 	command: string,
 	args: readonly string[],
 	env: NodeJS.ProcessEnv,
+	/** Set for a read. The runner must throw when the command does not end in this time. */
+	timeoutMs?: number,
 ) => CommandResult;
 
 export interface PublishOptions {
@@ -77,6 +84,7 @@ export interface PublishOptions {
 	readonly runCommand?: CommandRunner;
 	readonly log?: (line: string) => void;
 	readonly wait?: (ms: number) => Promise<void>;
+	readonly now?: () => number;
 }
 
 export interface PublishOutcome {
@@ -84,6 +92,13 @@ export interface PublishOutcome {
 	readonly skipped: string[];
 	readonly dryRun: boolean;
 }
+
+const AI_ENGINE = "@rolebook/ai";
+const AI_ADAPTERS: ReadonlySet<string> = new Set([
+	"@rolebook/mcp",
+	"@rolebook/tanstack-ai",
+	"@rolebook/vercel-ai-sdk",
+]);
 
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
 const PACKAGE_NAME = /^@rolebook\/[a-z0-9][a-z0-9._-]*$/;
@@ -150,15 +165,19 @@ export function normalizeRepositoryUrl(url: string | undefined): string {
 		.replace(/\.git$/, "");
 }
 
-function defaultRunCommand(
+export function runNpmCommand(
 	command: string,
 	args: readonly string[],
 	env: NodeJS.ProcessEnv,
+	timeoutMs?: number,
 ): CommandResult {
 	const result = spawnSync(command, [...args], {
 		env,
 		encoding: "utf8",
+		// A process can ignore SIGTERM and still exit with 0 after the timeout.
+		...(timeoutMs === undefined ? {} : { timeout: timeoutMs, killSignal: "SIGKILL" as const }),
 	});
+	// A timeout sets `error` too, also when there is an exit status.
 	if (result.error) {
 		throw new Error(`npm-publish failed to run ${command}: ${result.error.message}`);
 	}
@@ -174,6 +193,87 @@ function readPackedManifest(tarballPath: string): PackedManifest {
 		encoding: "utf8",
 	});
 	return JSON.parse(stdout) as PackedManifest;
+}
+
+function requiredRolebookPackages(manifest: PackedManifest): Record<string, string> {
+	const required = Object.entries(manifest.peerDependencies ?? {}).filter(
+		([name]) => manifest.peerDependenciesMeta?.[name]?.optional !== true,
+	);
+	return Object.fromEntries(
+		[...required, ...Object.entries(manifest.dependencies ?? {})].filter(([name]) =>
+			name.startsWith("@rolebook/"),
+		),
+	);
+}
+
+/**
+ * Whether a stable version is in a range of `^` parts joined by `||`, the only form the AI packages
+ * use. Any other form is refused: this script runs without the `semver` package.
+ */
+export function satisfiesCaret(version: string, range: string): boolean {
+	const minimums = range.split("||").map((part) => {
+		const text = part.trim();
+		if (!/^\^[1-9]\d*\.\d+\.\d+$/.test(text))
+			throw new Error(`npm-publish refused: unsupported range "${range}"`);
+		return parseSemver(text.slice(1));
+	});
+	if (!/^\d+\.\d+\.\d+$/.test(version)) return false;
+	const actual = parseSemver(version);
+	return minimums.some((minimum) => actual[0] === minimum[0] && versionAtLeast(actual, minimum));
+}
+
+/** Every co-released package that `artifact` needs at install time, directly or through another. */
+function coReleasedPrerequisites(
+	artifact: VerifiedArtifact,
+	artifacts: readonly VerifiedArtifact[],
+): VerifiedArtifact[] {
+	const needed = new Set<string>();
+	const add = ({ requires }: VerifiedArtifact) => {
+		for (const name of Object.keys(requires)) {
+			if (needed.has(name)) continue;
+			needed.add(name);
+			const next = artifacts.find((candidate) => candidate.name === name);
+			if (next) add(next);
+		}
+	};
+	add(artifact);
+	return artifacts.filter(({ name }) => name !== artifact.name && needed.has(name));
+}
+
+/**
+ * Checks, before anything is uploaded, that every AI package in the release can be installed once it
+ * is on npm. A Rolebook package it needs is either earlier in the same release or already released,
+ * as in a later release of one adapter. A name that holds only a prerelease placeholder is not.
+ */
+function assertAiPackagesInstallable(
+	artifacts: readonly VerifiedArtifact[],
+	readLatest: (name: string) => string | undefined,
+): void {
+	const live = new Map<string, string | undefined>();
+	for (const [index, artifact] of artifacts.entries()) {
+		const adapter = AI_ADAPTERS.has(artifact.name);
+		if (artifact.name !== AI_ENGINE && !adapter) continue;
+		if (adapter && !(AI_ENGINE in artifact.requires))
+			throw new Error(`npm-publish refused: ${artifact.name} does not require ${AI_ENGINE}`);
+		for (const { name } of coReleasedPrerequisites(artifact, artifacts))
+			if (artifacts.findIndex((candidate) => candidate.name === name) > index)
+				throw new Error(`npm-publish refused: ${artifact.name} is ordered before ${name}`);
+		for (const [name, range] of Object.entries(artifact.requires)) {
+			const released = artifacts.find((candidate) => candidate.name === name)?.version;
+			if (released !== undefined) {
+				if (satisfiesCaret(released, range)) continue;
+				throw new Error(
+					`npm-publish refused: ${artifact.name} needs ${name} ${range}, but this release has ${released}`,
+				);
+			}
+			if (!live.has(name)) live.set(name, readLatest(name));
+			const version = live.get(name);
+			if (version === undefined || !satisfiesCaret(version, range))
+				throw new Error(
+					`npm-publish refused: ${artifact.name} needs ${name} ${range}, but the release has none and npm has ${version ?? "no release"}`,
+				);
+		}
+	}
 }
 
 export function verifyReleaseArtifacts(
@@ -291,6 +391,7 @@ export function verifyReleaseArtifacts(
 			tarballPath,
 			sha256: actualSha,
 			integrity: sriSha512(bytes),
+			requires: requiredRolebookPackages(manifest),
 		});
 	}
 	return verified;
@@ -344,10 +445,98 @@ export function classifyRegistryIntegrityLookup(
 	);
 }
 
-// Shared across the whole release; a slow registry must not multiply the wait by the package count.
+/**
+ * The most time that the registry reads and the waits between them may take together up to the last
+ * upload. The publish job stops after 30 minutes and also needs time for the uploads, which do not
+ * count and are never cut off.
+ */
+export const VERIFICATION_BUDGET_MS = 15 * 60_000;
+
+/**
+ * Extra time that only the final check of all packages may use, so the checks before it cannot
+ * take it. It covers every delay in `verificationDelaysMs`. No upload follows the final check.
+ */
+export const FINAL_VERIFICATION_RESERVE_MS = 8 * 60_000;
+
+function formatDuration(ms: number): string {
+	const seconds = Math.max(0, Math.round(ms / 1000));
+	return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+function verificationBudget(now: () => number) {
+	let spentMs = 0;
+	let limitMs = VERIFICATION_BUDGET_MS;
+	let phase = "up to the last upload";
+	const left = () => limitMs - spentMs;
+	const exhausted = (cause?: unknown) =>
+		new Error(
+			`npm-publish verification timed out: the registry reads and waits ${phase} used up ${formatDuration(limitMs)}`,
+			{ cause },
+		);
+	const assertLeft = () => {
+		if (left() <= 0) throw exhausted();
+	};
+	return {
+		left,
+		assertLeft,
+		/** Adds the reserve to what the earlier checks left. Call it once, after the last upload. */
+		startFinalCheck(): void {
+			limitMs = VERIFICATION_BUDGET_MS + FINAL_VERIFICATION_RESERVE_MS;
+			phase = "of this run, including the final check,";
+		},
+		/** Runs one read with the time that is left. A read that ends too late does not count. */
+		read(command: (timeoutMs: number) => CommandResult): CommandResult {
+			assertLeft();
+			const started = now();
+			let result: CommandResult;
+			try {
+				// Never 0, which would mean no timeout.
+				result = command(Math.max(1, Math.ceil(left())));
+			} catch (error) {
+				spentMs += now() - started;
+				throw left() <= 0 ? exhausted(error) : error;
+			}
+			spentMs += now() - started;
+			if (left() < 0) throw exhausted();
+			return result;
+		},
+		async wait(sleep: () => Promise<void>): Promise<void> {
+			const started = now();
+			await sleep();
+			spentMs += now() - started;
+		},
+	};
+}
+
+// Shared by the packages of one check; a slow registry must not multiply the wait by their count.
 const verificationDelaysMs = [
 	0, 5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000,
 ];
+
+/** The version that npm's `latest` tag names, or undefined while the registry has none. */
+function readLatestTag(
+	name: string,
+	view: (spec: string, field: string) => CommandResult,
+): string | undefined {
+	const result = view(name, "dist-tags.latest");
+	if (result.status !== 0 && !registryNotFound(result)) {
+		throw new Error(
+			`npm-publish verification failed: could not read dist-tags.latest for ${name}: ${result.stderr.trim() || result.stdout.trim()}`,
+		);
+	}
+	if (result.status !== 0 || !result.stdout.trim()) return undefined;
+	let latest: unknown;
+	try {
+		latest = JSON.parse(result.stdout);
+	} catch {
+		throw new Error(
+			`npm-publish verification failed: invalid JSON for dist-tags.latest on ${name}`,
+		);
+	}
+	if (typeof latest !== "string")
+		throw new Error(`npm-publish verification failed: invalid dist-tags.latest for ${name}`);
+	return latest;
+}
 
 function pendingRegistryCheck(
 	artifact: VerifiedArtifact,
@@ -361,26 +550,8 @@ function pendingRegistryCheck(
 			`npm-publish verification failed: ${spec} integrity mismatch after upload (registry=${lookup.integrity}, expected=${artifact.integrity})`,
 		);
 	}
-	const result = view(artifact.name, "dist-tags.latest");
-	if (result.status !== 0 && !registryNotFound(result)) {
-		throw new Error(
-			`npm-publish verification failed: could not read dist-tags.latest for ${artifact.name}: ${result.stderr.trim() || result.stdout.trim()}`,
-		);
-	}
-	if (result.status !== 0 || !result.stdout.trim())
-		return `${artifact.name} latest tag is not visible yet`;
-	let latest: unknown;
-	try {
-		latest = JSON.parse(result.stdout);
-	} catch {
-		throw new Error(
-			`npm-publish verification failed: invalid JSON for dist-tags.latest on ${artifact.name}`,
-		);
-	}
-	if (typeof latest !== "string")
-		throw new Error(
-			`npm-publish verification failed: invalid dist-tags.latest for ${artifact.name}`,
-		);
+	const latest = readLatestTag(artifact.name, view);
+	if (latest === undefined) return `${artifact.name} latest tag is not visible yet`;
 	if (latest !== artifact.version)
 		return `${artifact.name} latest tag is ${latest}, expected ${artifact.version}`;
 }
@@ -388,12 +559,18 @@ function pendingRegistryCheck(
 export async function publishRelease(options: PublishOptions): Promise<PublishOutcome> {
 	const env = options.env ?? process.env;
 	const npmCommand = options.npmCommand ?? "npm";
-	const run = options.runCommand ?? defaultRunCommand;
+	const run = options.runCommand ?? runNpmCommand;
 	const log = options.log ?? console.log;
 	const nodeVersion = options.nodeVersion ?? process.versions.node;
 
+	const wait = options.wait ?? delay;
+	// Monotonic, so a change of the system clock cannot add time.
+	const budget = verificationBudget(options.now ?? (() => performance.now()));
+	const read = (args: readonly string[]) =>
+		budget.read((timeoutMs) => run(npmCommand, args, env, timeoutMs));
+
 	assertNoAuthTokens(env);
-	const npmVersionResult = run(npmCommand, ["--version"], env);
+	const npmVersionResult = read(["--version"]);
 	if (npmVersionResult.status !== 0) {
 		throw new Error(`npm-publish refused: could not read npm version: ${npmVersionResult.stderr}`);
 	}
@@ -404,31 +581,46 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 		`Verified ${artifacts.length} tarballs against release-plan.json (${options.expectedSha}, dryRun=${String(options.dryRun)}).`,
 	);
 
-	const verifyVisible = async (batch: readonly VerifiedArtifact[]) => {
+	const view = (spec: string, field: string) =>
+		read(["view", spec, field, "--json", "--prefer-online", "--registry", NPM_REGISTRY_URL]);
+	assertAiPackagesInstallable(artifacts, (name) => readLatestTag(name, view));
+
+	const visible = new Set<VerifiedArtifact>();
+	const verifyVisible = async (phase: string, batch: readonly VerifiedArtifact[]) => {
+		if (batch.length === 0) return;
 		const pending = new Set(batch);
-		const wait = options.wait ?? delay;
-		const view = (spec: string, field: string) =>
-			run(
-				npmCommand,
-				["view", spec, field, "--json", "--prefer-online", "--registry", NPM_REGISTRY_URL],
-				env,
-			);
+		const available = budget.left();
+		log(
+			`Registry check ${phase}: ${batch.length} packages, ${formatDuration(available)} available.`,
+		);
 		let reasons: string[] = [];
+		let checks = 0;
 		for (const ms of verificationDelaysMs) {
-			if (ms > 0) await wait(ms);
+			if (ms > 0) {
+				// A wait must leave time to read again.
+				if (ms >= budget.left()) break;
+				await budget.wait(() => wait(ms));
+			}
+			checks += 1;
 			reasons = [];
 			for (const artifact of pending) {
 				const reason = pendingRegistryCheck(artifact, view);
-				if (reason === undefined) pending.delete(artifact);
-				else reasons.push(reason);
+				if (reason === undefined) {
+					pending.delete(artifact);
+					visible.add(artifact);
+				} else reasons.push(reason);
 			}
 			if (pending.size === 0) break;
-			log(`Pending registry verification: ${reasons.join("; ")}`);
+			log(
+				`Pending registry verification (${phase}, check ${checks}, ${formatDuration(budget.left())} left): ${reasons.join("; ")}`,
+			);
 		}
+		const spent = formatDuration(available - budget.left());
 		if (pending.size > 0)
 			throw new Error(
-				`npm-publish verification timed out after ${verificationDelaysMs.length} checks: ${reasons.join("; ")}`,
+				`npm-publish verification timed out after ${checks} checks: ${reasons.join("; ")} (${phase}, ${spent} spent, ${formatDuration(budget.left())} left)`,
 			);
+		log(`Registry check ${phase} passed after ${checks} checks in ${spent}.`);
 	};
 
 	const published: string[] = [];
@@ -437,11 +629,7 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 	for (const [index, artifact] of artifacts.entries()) {
 		const spec = `${artifact.name}@${artifact.version}`;
 		const lookup = classifyRegistryIntegrityLookup(
-			run(
-				npmCommand,
-				["view", spec, "dist.integrity", "--json", "--registry", NPM_REGISTRY_URL],
-				env,
-			),
+			read(["view", spec, "dist.integrity", "--json", "--registry", NPM_REGISTRY_URL]),
 			spec,
 		);
 		if (lookup.kind === "present") {
@@ -454,10 +642,19 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 			skipped.push(spec);
 			continue;
 		}
-		// A successful upload can precede registry visibility. Before exposing the
-		// CLI, verify its co-released recipe packages, including those skipped on resume.
-		if (!options.dryRun && artifact.name === "@rolebook/cli")
-			await verifyVisible(artifacts.slice(0, index));
+		// A successful upload can precede registry visibility. Before exposing the CLI, verify its
+		// co-released recipe packages, and before an AI package, the co-released packages it needs.
+		// Both include packages skipped on resume. Within one run a verified package stays verified.
+		if (!options.dryRun) {
+			let needed: readonly VerifiedArtifact[] = [];
+			if (artifact.name === "@rolebook/cli") needed = artifacts.slice(0, index);
+			else if (artifact.name === AI_ENGINE || AI_ADAPTERS.has(artifact.name))
+				needed = coReleasedPrerequisites(artifact, artifacts);
+			await verifyVisible(
+				`before ${spec}`,
+				needed.filter((entry) => !visible.has(entry)),
+			);
+		}
 		const publishArgs = [
 			"publish",
 			artifact.tarballPath,
@@ -470,6 +667,8 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 			"--ignore-scripts",
 			...(options.dryRun ? ["--dry-run"] : ["--provenance"]),
 		];
+		// The last read can use up the budget. Nothing is uploaded after that.
+		budget.assertLeft();
 		const publishResult = run(npmCommand, publishArgs, env);
 		if (publishResult.status !== 0) {
 			throw new Error(
@@ -481,7 +680,11 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 	}
 
 	if (!options.dryRun) {
-		await verifyVisible(artifacts);
+		log(
+			"All uploads are done. If the final check times out, wait a few minutes and rerun the failed job.",
+		);
+		budget.startFinalCheck();
+		await verifyVisible("after the last upload", artifacts);
 		log(`Verified dist.integrity and dist-tags.latest for all ${artifacts.length} packages.`);
 	}
 

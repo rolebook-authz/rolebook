@@ -24,7 +24,11 @@ import {
 import { createBunSqliteQueryExecutor } from "@rolebook/sharing-sqlite/bun-query";
 import pg from "pg";
 import { captureBinding } from "../src/membership-binding-config.js";
-import type { BindingPgPool } from "../src/membership-binding.js";
+import {
+	createMembershipBindingVerifier,
+	type BindingPgPool,
+	type BindingVerifierOptions,
+} from "../src/membership-binding.js";
 import { planDeploymentAnchor } from "../src/membership-deployment-anchor-plan.js";
 import type { Dialect, Row } from "../src/membership-evidence.js";
 import type { InspectionQuery } from "../src/membership-inspection-sqlite-metadata.js";
@@ -43,7 +47,7 @@ import {
 	type ReconcilerHost,
 } from "../src/membership-reconciliation.js";
 import { resolveTables } from "../src/tables.js";
-import { createScratchDatabase } from "./pg-setup.js";
+import { createScratchCopy } from "./pg-setup.js";
 import { onRolebookConnection } from "./sqlite-second-connection.js";
 
 const ledger = { deployment: "rb_deployment", families: "rb_family", bindings: "rb_binding" };
@@ -67,54 +71,55 @@ export async function dropScratchDatabase(scratch: { drop(): Promise<void> }) {
 	}
 }
 
-export type Fixture = Awaited<ReturnType<typeof fixture>>;
-export async function fixture(
-	dialect: Dialect = "sqlite",
-	options: {
-		single?: boolean;
-		uuidTenant?: string;
-		account?: boolean;
-		families?: number;
-		twoTenants?: boolean;
-		eligible?: () => boolean;
-		/** Awaited inside every adapter mutation transaction, before its eligibility locks. */
-		pause?: (subjects: readonly { type: string; id: string }[]) => Promise<void>;
-		beforeResolve?: (q: InspectionQuery) => Promise<void>;
-		wait?: (delay: number) => Promise<void>;
-		beforeArm?: (q: InspectionQuery) => Promise<void>;
-		armDriver?: (q: InspectionQuery) => InspectionQuery;
-		deploymentId?: string;
-		epoch?: string;
-		otherUser?: string;
-		/** Run planning in Wave 2's own transactions on a host connection, approving every hooks object. */
-		hosted?: boolean;
-		/** Called with each hooks object before execute, when hosted. */
-		approve?: (hooks: ReconcilerHooks) => void;
-		/** Let members leave every family. */
-		allowLeave?: boolean;
-	} = {},
-) {
+export interface FixtureOptions {
+	single?: boolean;
+	uuidTenant?: string;
+	account?: boolean;
+	families?: number;
+	twoTenants?: boolean;
+	eligible?: () => boolean;
+	/** Awaited inside every adapter mutation transaction, before its eligibility locks. */
+	pause?: (subjects: readonly { type: string; id: string }[]) => Promise<void>;
+	beforeResolve?: (q: InspectionQuery) => Promise<void>;
+	wait?: (delay: number) => Promise<void>;
+	beforeArm?: (q: InspectionQuery) => Promise<void>;
+	armDriver?: (q: InspectionQuery) => InspectionQuery;
+	/** Arms in place of the fixture, in the same transaction. */
+	armWith?: (
+		q: InspectionQuery,
+		c: ReturnType<typeof captureBinding>,
+	) => ReturnType<ReturnType<typeof planReconciliation>["arm"]>;
+	/** Called after a failed arming has rolled back, before the database is dropped. */
+	refused?: (q: InspectionQuery) => Promise<void>;
+	deploymentId?: string;
+	epoch?: string;
+	otherUser?: string;
+	/** Run planning in Wave 2's own transactions on a host connection, approving every hooks object. */
+	hosted?: boolean;
+	/** Called with each hooks object before execute, when hosted. */
+	approve?: (hooks: ReconcilerHooks) => void;
+	/** Let members leave every family. */
+	allowLeave?: boolean;
+}
+
+/** The connections and names of one fixture database; `prepare` migrates and enrolls it. */
+function openStore(dialect: Dialect, options: FixtureOptions, url?: string) {
 	const postgres = dialect === "postgres";
 	const keyType = options.uuidTenant ? "uuid" : "text";
 	const defaultTenant = options.uuidTenant ?? "t";
 	const deploymentId = options.deploymentId ?? "dep";
-	const epoch = options.epoch ?? "epoch";
-	const scratch = postgres
-		? await createScratchDatabase(`rbrec_${crypto.randomUUID().replaceAll("-", "")}`)
-		: undefined;
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "rbrec-")));
 	const filename = join(dir, "main.db");
 	const db = postgres ? undefined : new Database(filename);
-	const pool = scratch
+	const pool = url
 		? new pg.Pool({
-				connectionString: scratch.url,
+				connectionString: url,
 				options: "-c search_path=rolebook,pg_catalog",
 				max: 5,
 			})
 		: undefined;
 	const sql = pool ? createPgExecutor(pool) : undefined;
 	const app = postgres ? "app." : "";
-	const rec = postgres ? "rolebook_reconciliation.rblm_rec_" : "main.rblm_rec_";
 	const resource = postgres ? "res." : "";
 	const pgq =
 		(client: pg.Pool | pg.PoolClient): InspectionQuery =>
@@ -155,51 +160,59 @@ export async function fixture(
 		resourceFromRow: (row: Row) => trustedResource({ type, id: String(row.id) }, []),
 	});
 	const descriptors = Object.fromEntries(types.map((type) => [type, descriptor(type)]));
-	const c = captureBinding(
-		{
-			deploymentId,
-			ledger,
-			tenancy: {
-				...(options.single
-					? { mode: "single", tenantId: "t" }
-					: {
-							mode: "membership-table",
-							membership: {
-								table: "member",
-								tenant: "tenant",
-								subject: "uid",
-								tenure: "tenure",
-								eligibility: { column: "status", equals: "on" },
-							},
-						}),
-				...(options.account ? { user: { incarnation: "account" } } : {}),
-			},
-			catalog: {
-				resourceTypes: types,
-				descriptors,
-				...(postgres ? { sharingSchema: "rolebook" } : {}),
-			},
+	const config = {
+		deploymentId,
+		ledger,
+		tenancy: {
+			...(options.single
+				? { mode: "single", tenantId: "t" }
+				: {
+						mode: "membership-table",
+						membership: {
+							table: "member",
+							tenant: "tenant",
+							subject: "uid",
+							tenure: "tenure",
+							eligibility: { column: "status", equals: "on" },
+						},
+					}),
+			...(options.account ? { user: { incarnation: "account" } } : {}),
 		},
-		{ dialect, tables: resolveTables(postgres ? { schema: "app" } : undefined) },
-	);
+		catalog: {
+			resourceTypes: types,
+			descriptors,
+			...(postgres ? { sharingSchema: "rolebook" } : {}),
+		},
+	};
+	const context = { dialect, tables: resolveTables(postgres ? { schema: "app" } : undefined) };
+	const c = captureBinding(config, context);
 	const anchor = planDeploymentAnchor(c).compose;
-	const arm = planReconciliation(c, epoch, { bareUser: false });
 	const tenants = options.twoTenants ? [defaultTenant, "u"] : [defaultTenant];
 	const users = ["alice", "boss", options.otherUser ?? "ben"];
-	let worker: ReturnType<typeof createBunSqliteQueryExecutor> | undefined;
-	let hostDb: Database | undefined;
 	async function close() {
 		try {
-			await worker?.close();
-			hostDb?.close();
 			db?.close();
 			await pool?.end();
-			if (scratch) await dropScratchDatabase(scratch);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}
-	try {
+	const offline = async <T>(operation: (q: InspectionQuery) => Promise<T>) => {
+		const client = await pool?.connect();
+		const q = client ? pgq(client) : raw;
+		try {
+			await q(postgres ? "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE" : "BEGIN IMMEDIATE", []);
+			const value = await operation(q);
+			await q("COMMIT", []);
+			return value;
+		} catch (error) {
+			await q("ROLLBACK", []);
+			throw error;
+		} finally {
+			client?.release();
+		}
+	};
+	const migrate = async () => {
 		if (pool)
 			await pool.query(
 				"CREATE SCHEMA rolebook;CREATE SCHEMA rolebook_membership;CREATE SCHEMA ctl;CREATE SCHEMA app;CREATE SCHEMA res",
@@ -238,62 +251,152 @@ export async function fixture(
 					{ attempts: 1 },
 				);
 		}
-		const offline = async <T>(operation: (q: InspectionQuery) => Promise<T>) => {
-			const client = await pool?.connect();
-			const q = client ? pgq(client) : raw;
-			try {
-				await q(
-					postgres ? "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE" : "BEGIN IMMEDIATE",
-					[],
-				);
-				const value = await operation(q);
-				await q("COMMIT", []);
-				return value;
-			} catch (error) {
-				await q("ROLLBACK", []);
-				throw error;
-			} finally {
-				client?.release();
+	};
+	const enroll = async (q: InspectionQuery) => {
+		const oids: string[] = [];
+		if (postgres)
+			for (const name of names) {
+				await q(`LOCK TABLE ONLY app.${name} IN SHARE ROW EXCLUSIVE MODE`, []);
+				await q(`LOCK TABLE ONLY app.${name} IN ACCESS SHARE MODE`, []);
+				oids.push(String((await q(`SELECT 'app.${name}'::regclass::oid::text AS id`, []))[0]?.id));
 			}
-		};
-		await offline(async (q) => {
-			const oids: string[] = [];
-			if (postgres)
-				for (const name of names) {
-					await q(`LOCK TABLE ONLY app.${name} IN SHARE ROW EXCLUSIVE MODE`, []);
-					await q(`LOCK TABLE ONLY app.${name} IN ACCESS SHARE MODE`, []);
-					oids.push(
-						String((await q(`SELECT 'app.${name}'::regclass::oid::text AS id`, []))[0]?.id),
-					);
-				}
+		await q(
+			`INSERT INTO ${app}rb_deployment VALUES (${postgres ? "$1,'enrolled',$2,$3" : "?,'enrolled',?,?"})`,
+			[deploymentId, c.expectedSource, c.expectedCatalog],
+		);
+		if (postgres) {
+			const ids = oids as [string, string, string];
+			await anchor.bindPostgres(q, ids, ids, ids);
+		} else await anchor.bindSqlite(q, names);
+		for (const f of c.catalog.families)
 			await q(
-				`INSERT INTO ${app}rb_deployment VALUES (${postgres ? "$1,'enrolled',$2,$3" : "?,'enrolled',?,?"})`,
-				[deploymentId, c.expectedSource, c.expectedCatalog],
+				`INSERT INTO ${app}rb_family VALUES (${postgres ? "$1,$2,$3" : "?,?,?"},'enrolled')`,
+				[deploymentId, f.family, f.expectedStorage],
 			);
-			if (postgres) {
-				const ids = oids as [string, string, string];
-				await anchor.bindPostgres(q, ids, ids, ids);
-			} else await anchor.bindSqlite(q, names);
-			for (const f of c.catalog.families)
+		for (const t of tenants)
+			for (const id of users) {
 				await q(
-					`INSERT INTO ${app}rb_family VALUES (${postgres ? "$1,$2,$3" : "?,?,?"},'enrolled')`,
-					[deploymentId, f.family, f.expectedStorage],
+					`INSERT INTO ${app}rb_binding VALUES (${postgres ? "$1,$2,'user',$3,$4,1,'active',NULLIF($5,''),NULLIF($6,'')" : "?,?,'user',?,?,1,'active',NULLIF(?,''),NULLIF(?,'')"})`,
+					[
+						deploymentId,
+						t,
+						id,
+						c.source.mode,
+						options.single ? "" : `m-${id}`,
+						options.account ? `a-${id}` : "",
+					],
 				);
-			for (const t of tenants)
-				for (const id of users) {
-					await q(
-						`INSERT INTO ${app}rb_binding VALUES (${postgres ? "$1,$2,'user',$3,$4,1,'active',NULLIF($5,''),NULLIF($6,'')" : "?,?,'user',?,?,1,'active',NULLIF(?,''),NULLIF(?,'')"})`,
-						[
-							deploymentId,
-							t,
-							id,
-							c.source.mode,
-							options.single ? "" : `m-${id}`,
-							options.account ? `a-${id}` : "",
-						],
-					);
-				}
-		});
+			}
+	};
+	const prepare = async () => {
+		await migrate();
+		await offline(enroll);
+	};
+	return {
+		postgres,
+		defaultTenant,
+		deploymentId,
+		filename,
+		db,
+		pool,
+		sql,
+		app,
+		resource,
+		raw,
+		query,
+		types,
+		descriptors,
+		config,
+		context,
+		c,
+		tenants,
+		users,
+		offline,
+		migrate,
+		prepare,
+		close,
+	};
+}
+
+/**
+ * A copy of the migrated or enrolled PostgreSQL database for these options. The copy keeps every
+ * relation OID that the anchor binds, but is not armed: the seal binds the database it was made in.
+ */
+function copyOf(state: "migrate" | "prepare", options: FixtureOptions) {
+	const { single, uuidTenant, account, families, twoTenants, deploymentId, otherUser } = options;
+	return createScratchCopy(
+		`rbrec_${crypto.randomUUID().replaceAll("-", "")}`,
+		JSON.stringify({
+			state,
+			single,
+			uuidTenant,
+			account,
+			families,
+			twoTenants,
+			deploymentId,
+			otherUser,
+		}),
+		async (url) => {
+			const store = openStore("postgres", options, url);
+			try {
+				await store[state]();
+			} finally {
+				await store.close();
+			}
+		},
+	);
+}
+
+/** A migrated database with source rows and an empty ledger, ready for atomic activation. */
+export async function activationFixture(dialect: Dialect, options: FixtureOptions = {}) {
+	const scratch = dialect === "postgres" ? await copyOf("migrate", options) : undefined;
+	const store = openStore(dialect, options, scratch?.url);
+	const close = async () => {
+		try {
+			await store.close();
+		} finally {
+			if (scratch) await dropScratchDatabase(scratch);
+		}
+	};
+	try {
+		if (!scratch) await store.migrate();
+	} catch (error) {
+		await close();
+		throw error;
+	}
+	const { context } = store;
+	const config = store.config as BindingVerifierOptions;
+	return {
+		...store,
+		config,
+		close,
+		url: scratch?.url,
+		verifier: () => createMembershipBindingVerifier(config, context),
+	};
+}
+
+export type Fixture = Awaited<ReturnType<typeof fixture>>;
+export async function fixture(dialect: Dialect = "sqlite", options: FixtureOptions = {}) {
+	const scratch = dialect === "postgres" ? await copyOf("prepare", options) : undefined;
+	const store = openStore(dialect, options, scratch?.url);
+	const { postgres, defaultTenant, deploymentId, filename, db, pool, sql, app, resource } = store;
+	const { raw, query, types, descriptors, c, tenants, users, offline } = store;
+	const epoch = options.epoch ?? "epoch";
+	const rec = postgres ? "rolebook_reconciliation.rblm_rec_" : "main.rblm_rec_";
+	const arm = planReconciliation(c, epoch, { bareUser: false });
+	let worker: ReturnType<typeof createBunSqliteQueryExecutor> | undefined;
+	let hostDb: Database | undefined;
+	async function close() {
+		try {
+			await worker?.close();
+			hostDb?.close();
+		} finally {
+			await store.close();
+			if (scratch) await dropScratchDatabase(scratch);
+		}
+	}
+	try {
+		if (!scratch) await store.prepare();
 		const pinned = enrollmentWitness(
 			c,
 			tenants.flatMap((tenant_id) =>
@@ -307,7 +410,11 @@ export async function fixture(
 		);
 		const seal = await offline(async (q) => {
 			await options.beforeArm?.(q);
-			return arm.arm(options.armDriver?.(q) ?? q, pinned);
+			const driver = options.armDriver?.(q) ?? q;
+			return options.armWith?.(driver, c) ?? arm.arm(driver, pinned);
+		}).catch(async (error: unknown) => {
+			await options.refused?.(raw);
+			throw error;
 		});
 		if (db) worker = createBunSqliteQueryExecutor({ filename, maxConnections: 1 });
 		const executor = sql ?? worker;

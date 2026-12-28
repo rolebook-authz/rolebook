@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { PACKAGE_RANGES, recipePackages, SQLITE_PACKAGE_RANGES } from "../src/recipes.js";
 import { run } from "./harness.js";
-import { linkBuiltPackages, typecheck } from "./scaffold-check.js";
+import { generateRouteTree, linkBuiltPackages, startApp, typecheck } from "./scaffold-check.js";
 import { project } from "./temp.js";
 
 const REPO = resolve(import.meta.dir, "../../..");
@@ -31,7 +31,13 @@ const EXPORTS = new Map<string, readonly string[]>([
 ]);
 
 /** Packages an application brings with its framework, which init never adds. */
-const FRAMEWORK_PACKAGES = new Set(["react", "next", "hono"]);
+const FRAMEWORK_PACKAGES = new Set([
+	"react",
+	"next",
+	"hono",
+	"@tanstack/react-router",
+	"@tanstack/react-start",
+]);
 
 function filesUnder(dir: string, base = dir): Map<string, string> {
 	const files = new Map<string, string>();
@@ -96,8 +102,11 @@ const BROWSER = new Set([
 ]);
 
 /** Browser code imports browser packages and types only: no driver, SDK, secret or server file. */
-function checkClientBoundary(path: string, contents: string) {
-	if (path.endsWith(".tsx")) expect(contents.startsWith('"use client";\n')).toBe(true);
+function checkClientBoundary(path: string, contents: string, framework: string) {
+	// TanStack Start has no such directive, and Vite would warn about it.
+	if (path.endsWith(".tsx"))
+		expect(contents.startsWith('"use client";\n')).toBe(framework !== "tanstack-start");
+	if (framework === "tanstack-start") expect(contents).not.toContain("use client");
 	expect(contents).not.toContain("process.env");
 	for (const specifier of specifiers(contents)) {
 		const allowed = BROWSER.has(specifier) || /^\.\/auth-client(\.js)?$/.test(specifier);
@@ -108,7 +117,7 @@ function checkClientBoundary(path: string, contents: string) {
 interface Recipe {
 	readonly auth: "better-auth" | "clerk" | "workos" | "custom";
 	readonly db: "postgres" | "sqlite";
-	readonly framework: "next" | "hono" | "express" | "fastify" | "node";
+	readonly framework: "next" | "tanstack-start" | "hono" | "express" | "fastify" | "node";
 	readonly react: boolean;
 	readonly manager: "bun" | "npm";
 }
@@ -116,12 +125,19 @@ interface Recipe {
 const RECIPES: Recipe[] = [];
 for (const auth of ["better-auth", "clerk", "workos", "custom"] as const)
 	for (const db of ["postgres", "sqlite"] as const)
-		for (const framework of ["next", "hono", "express", "fastify", "node"] as const)
+		for (const framework of [
+			"next",
+			"tanstack-start",
+			"hono",
+			"express",
+			"fastify",
+			"node",
+		] as const)
 			RECIPES.push({
 				auth,
 				db,
 				framework,
-				react: framework === "next" || framework === "hono",
+				react: framework === "next" || framework === "tanstack-start" || framework === "hono",
 				// Provider listing on SQLite needs the Bun worker. Custom also supports local libSQL.
 				manager: db === "sqlite" && auth === "custom" ? "npm" : "bun",
 			});
@@ -178,7 +194,7 @@ describe("init recipes", () => {
 			checkImports(files, [...dependencies, ...devDependencies]);
 			for (const [path, contents] of files)
 				if (path.endsWith(".tsx") || path.endsWith("auth-client.ts"))
-					checkClientBoundary(path, contents);
+					checkClientBoundary(path, contents, recipe.framework);
 			expect([...files.keys()].some((path) => path.endsWith("rolebook-provider.tsx"))).toBe(
 				recipe.react,
 			);
@@ -336,6 +352,10 @@ describe("init recipes", () => {
 	test("every recipe's files type-check against the built packages", async () => {
 		for (const recipe of RECIPES) {
 			const { dir } = await scaffold(recipe);
+			if (recipe.framework === "tanstack-start") {
+				startApp(dir);
+				await generateRouteTree(dir);
+			}
 			linkBuiltPackages(dir);
 			expect({ recipe, output: typecheck(dir, { bun: recipe.manager === "bun" }) }).toEqual({
 				recipe,

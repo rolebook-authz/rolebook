@@ -34,6 +34,32 @@ import {
 } from "../.github/scripts/runtime-check";
 
 describe("installed runtimes", () => {
+	test("each AI package installs the engine and only its own framework", () => {
+		const matrix = readMatrix();
+		const engine = [
+			"@rolebook/ai",
+			"@rolebook/core",
+			"@rolebook/guardrails",
+			"@rolebook/sharing",
+		] as const;
+		expect([...closure(["@rolebook/ai"])].sort()).toEqual([...engine]);
+		expect(externalDependenciesFor(["@rolebook/ai", "@rolebook/mcp"], matrix)).toEqual({});
+		for (const [name, frameworks] of [
+			["@rolebook/mcp", []],
+			["@rolebook/tanstack-ai", ["@tanstack/ai"]],
+			["@rolebook/vercel-ai-sdk", ["@ai-sdk/mcp", "ai", "zod"]],
+		] as const) {
+			expect([...closure([name])].sort()).toEqual([...engine, name].sort());
+			expect(Object.keys(externalDependenciesFor([name], matrix)).sort()).toEqual([...frameworks]);
+		}
+		// The second run replaces pins of the first, so it cannot add a package that has none.
+		for (const [name, versions] of Object.entries(matrix.externalVariants ?? {}))
+			expect(Object.keys(matrix.externalDependencies?.[name] ?? {})).toEqual(
+				expect.arrayContaining(Object.keys(versions)),
+			);
+		expect(matrix.externalVariants?.["@rolebook/vercel-ai-sdk"]?.ai).toStartWith("6.");
+	});
+
 	test("@rolebook/react installs its HTTP family and exactly pinned registry peers", () => {
 		expect([...closure(["@rolebook/react"])].sort()).toEqual([
 			"@rolebook/client",
@@ -513,6 +539,12 @@ describe("installed runtimes", () => {
 				"cli",
 				"migrate",
 				"guardrails",
+				"ai",
+				"ai-mcp",
+				"ai-tanstack",
+				"ai-vercel",
+				"ai-vercel-v6",
+				"ai-adapters",
 				"console-protocol",
 				"console-connector",
 				"scalars-p1",

@@ -394,7 +394,8 @@ together with `@rolebook/sharing-postgres` or `@rolebook/sharing-sqlite`
 `@rolebook/client` (or the Python, Go and Rust SDKs), serves seven opt-in operations: it can check
 delegated authority (`sharing.delegated.check`), manage grants (`issueRoot`, `issueChild`, `narrow`,
 `revoke`, `listGrants`) and recover a sealed attempt (`resolveOutcome`). No HTTP operation executes a
-protected or managed resource write; that requires an in-process scoped SQL writer. Core
+protected or managed resource write; that requires an in-process scoped SQL writer, or an agent run
+(described below), which uses one. Core
 (`@rolebook/core`) remains unchanged: a caller-supplied `onBehalfOf` value or bearer token is never
 evidence of authority, and an autonomous workload can always be checked as an ordinary subject with
 its own role assignments. When an application opts in to delegated authority
@@ -457,6 +458,57 @@ its own role assignments. When an application opts in to delegated authority
 - **Diagnostic-only witnesses.** `DelegationWitness` (`rolebook/delegation-witness/v1`) carries
   only chain grant IDs, incarnations, revisions, and expiries (`chainExpiresAt`); it is
   non-authoritative metadata and must never be cached or reused as authorization evidence.
+
+Agent runs (`createAgentRuns()` from `@rolebook/sharing/agent-runs`, over `agentRunAuthority()` of the
+PostgreSQL or SQLite protected write adapter) bind one authenticated run of an agent to one stored root
+grant ([agent runs guide](https://rolebook.dev/docs/sharing/agent-runs)):
+
+- **The application authenticates the run.** It issues the run credential, and its `verifyRun` returns
+  the tenant, audience, run ID, agent and restore epoch recorded when the credential was issued.
+  Rolebook trusts that answer, issues no credential and cannot detect a wrong one. A run ID, an
+  `AgentRunRef` or an attempt handle proves nothing.
+- **The adapter's transaction owns the edit.** `update()` checks the run, the agent and the owner's
+  current access, writes the managed fields, and records the receipt in one transaction of the
+  protected write adapter (`SERIALIZABLE` on PostgreSQL, `BEGIN IMMEDIATE` on SQLite). No application
+  or agent framework transaction encloses it, and `check()` is advice, not a permit.
+- **Runs are isolated from each other.** An attempt is keyed and sealed for one run, invocation and
+  restore epoch. Two runs with the same tenant, agent, owner, resource and invocation ID cannot check,
+  write, recover or void each other's work. The generic writers, receipt lookup and
+  `resolveOutcome` refuse a run's keys and handles.
+- **Use a dedicated audience.** A run's grant is an ordinary stored grant. A generic grant service with
+  the same `receivingAudience` and store would accept its ID from the run's agent, without the checks
+  of `bind()`. Give the grant service behind agent runs an audience nothing else uses, and do not
+  accept a run credential on generic routes.
+- **Ending a run.** Stopping it, disabling the agent, an explicit deny on the agent, or removing the
+  owner's access refuses the next new update. An invocation that already committed still replays its
+  receipt. If a removed owner is added back before the run expires, the run works again, so stop
+  their runs when you remove them.
+
+AI tool guards (`@rolebook/ai`, and `@rolebook/vercel-ai-sdk`, `@rolebook/tanstack-ai` and
+`@rolebook/mcp` over it; [guide](https://rolebook.dev/docs/ai-tools)) check the tool calls of a model:
+
+- **The application authenticates the session.** `createToolSession()` marks facts that the server
+  verified. A tool input, a chat message or a framework's tool context is never one. The mark belongs to one
+  installed copy of `@rolebook/ai`, so a session from a second copy is refused.
+- **An adapter is trusted server code.** The author of an adapter over `@rolebook/ai/adapter`, like the
+  application, supplies the session, the complete list of tool names, the call IDs and the input. Rolebook
+  cannot detect a wrong one, or a tool that the framework runs without the engine. `createToolEngine()`
+  validates the bindings and keeps its own frozen copy, and there is no exported way to skip that.
+- **Only `execute()` authorizes.** `Engine.execute()` checks a call with the current session, and is the only
+  operation that runs it and that commits or settles an edit. `check()` and `approval()` are advice for the
+  framework. `check()` also resolves for an edit that was attempted before, when access is gone, so it must
+  never be used as a permission to run a tool or to settle an edit elsewhere.
+- **Confirmations come from messages of the Vercel AI SDK only.** A user can write those messages, so a
+  confirmation protects the user from the model and not the application from the user. An adapter for another
+  framework must not pass messages to the engine.
+- **Bindings and handlers load by tenant.** `resource` must look a record up for `session.tenantId`, and a
+  tool's own function must do the same when it reads the data. Rolebook does not compare the record that the function
+  returns with the one that `resource` checked.
+- **Edits need stable IDs and durable storage.** A stored edit belongs to one tenant, run and call ID. Every
+  process and every adapter that can retry the call must use the same store. The commit is an agent run, as
+  described above. Guardrails and approvals are checked before its transaction, not inside it.
+- **The guard redacts results, not everything a tool does.** Logs, events, caches and an `"unrestricted"`
+  result are outside it.
 
 What holds for each delegated operation over HTTP (`createDelegatedDispatch()` on
 `createSharingHandler()` or `@rolebook/server/core`; the SQL adapters' `delegatedDispatchOptions()`):
@@ -543,8 +595,8 @@ membership, so the removed user has none either way. What a skipped cleanup lose
 of stored grants (resource memberships, and delegation grants on kits that enable them), which come
 back if the same user is re-added, and the `member.revoked` audit events. Routing rewrites by a
 plugin during Better Auth's initialization are unsupported: the startup check cannot see them.
-Hooks are trusted in the same way for request context: a hook that puts one request's headers,
-cookies or session result into another request makes Better Auth, and therefore Rolebook, treat
+Hooks are trusted in the same way for request context: a hook that puts one request's headers or
+cookies into another request makes Better Auth, and therefore Rolebook, treat
 that request as the other user. Rolebook refuses a session result that belongs to another call, but
 it cannot detect replaced headers, so hooks must not cache or share request context between
 requests; a hook that must cache keys the entry by the session itself, never by path alone.
@@ -853,11 +905,11 @@ The binding snapshots the schema's entries once for both Rolebook and Better Aut
 gives each Better Auth instance its own adapter. Better Auth's native joins
 (`advanced.database.joins`), which read through the schema given to `drizzle()` (`db.query`), are
 refused at `rolebook(kit)` init, so Better Auth reads and deletes sessions through the binding's
-schema only; the binding also refuses a `drizzle()` schema holding another user or member table
+schema only; the binding also refuses a `drizzle()` schema (or Drizzle 1.0 relations) holding another user or member table
 under Better Auth's keys. At init every model Better Auth addresses through the binding (session,
 account, organization, invitation, plugins' models) must be a base `pgTable()` under Better Auth's
 resolved model name: an alias, view or subquery would let Better Auth select through one relation and
-delete through another, so a deleted session could stay readable (`IDENTITY_SCHEMA_MISMATCH`). It refuses a Drizzle database with a query cache, which could answer Better Auth's
+delete through another, so a deleted session could stay readable (`IDENTITY_SCHEMA_MISMATCH`). On Drizzle 1.0 it also refuses a codec that converts a column Rolebook reads, and a database that does not show its column naming, codecs or relations. It refuses a Drizzle database with a query cache, which could answer Better Auth's
 session reads after a revocation, a transaction handle, any driver other than node-postgres, and a
 node-postgres database over a single `pg.Client`, on which Drizzle runs every transaction on the one
 connection so that a concurrent request's write could be rolled back with another's transaction. `rolebook(kit)` accepts only the binding's own adapter object and
@@ -865,8 +917,16 @@ Better Auth model names that match the binding's. These checks are point-in-time
 must keep `db` and the pool pointed at the same primary for the life of the process, with fixed
 routing (no replica routing, no connection-string or pooler-target changes), keep the pool role's
 privileges, and keep Rolebook's tables out of its Drizzle migrations (`drizzle-kit push` would
-otherwise drop them; `tablesFilter: ["!*rolebook*"]` covers every Rolebook table except a policy
-store under a custom `tablePrefix`, which needs its own negated pattern). Drizzle over SQLite or MySQL, replica-routing handles, an application-built
+otherwise drop them). `tablesFilter: ["!*rolebook*"]` covers every Rolebook table except those under a
+custom prefix that does not contain `rolebook`, each of which needs its own `"!<prefix>_*"`:
+`storage.policyStore.tablePrefix`, and each resource descriptor's `governance.tablePrefix`,
+`delegation.tablePrefix` and `hierarchyControl.prefix`. The complete table inventory is the
+`CREATE TABLE` statements in `kit.migrations.steps` and the table entries in `step.relations`
+(governance steps create their tables in code, so their `step.sql` and `kit.migrations.compile()` hold
+only a comment). `drizzle-kit` 1.0 `push` also plans `DROP SCHEMA "<schema>";`, without `CASCADE`, for
+an undeclared schema: PostgreSQL refuses it while excluded tables remain and drops the schema if it is
+empty, so `schemaFilter` must name only the schemas the application manages, for example `["public"]`.
+Drizzle over SQLite or MySQL, replica-routing handles, an application-built
 `drizzleAdapter()` or `prismaAdapter()`, and other adapters are refused for Sharing
 (`ADAPTER_UNSUPPORTED`), as are Better Auth teams on the Drizzle and Prisma bindings
 (`INVALID_OPTIONS`).

@@ -404,7 +404,7 @@ function parseRetryAfterMs(header: string | null): number | null {
 	return ms <= MAX_RETRY_AFTER_MS ? ms : null;
 }
 
-function isTransientFetchError(error: unknown): boolean {
+export function isTransientFetchError(error: unknown): boolean {
 	if (!error || typeof error !== "object") return false;
 	const seen = new Set<unknown>();
 	let current: unknown = error;

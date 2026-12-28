@@ -236,6 +236,24 @@ export interface ApprovalsOptions {
 
 const GRANT_LIMIT = 500;
 
+/** One exact operation and request reason to load grants for. */
+interface GrantMatch {
+	readonly permission: string;
+	readonly resource: ResourceRef;
+	readonly reason: string;
+}
+
+/**
+ * How `@rolebook/ai` loads the grants of one exact call in a single read. The table is keyed by the
+ * frozen object `createApprovals()` returns, so a wrapped, copied or custom queue has no entry and
+ * its own methods are used. It is shared through a registered symbol, like the grant notes, so every
+ * copy of this package in one process registers its queues in the same table.
+ */
+const MATCHING_GRANTS = Symbol.for("@rolebook/guardrails/matching-grants.v1");
+const shared = globalThis as { [MATCHING_GRANTS]?: WeakMap<object, unknown> };
+if (!(shared[MATCHING_GRANTS] instanceof WeakMap)) shared[MATCHING_GRANTS] = new WeakMap();
+const matchingGrants: WeakMap<object, unknown> = shared[MATCHING_GRANTS];
+
 function digest(value: unknown): string {
 	return `sha256:${createHash("sha256").update(canonicalJson(value)).digest("hex")}`;
 }
@@ -420,6 +438,62 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
 		});
 	}
 
+	/** The live grants of a subject, or with `match` only those given for that operation and reason. */
+	async function loadGrants(
+		requested: ResourceRef,
+		match?: GrantMatch,
+	): Promise<readonly ApprovalGrant[]> {
+		const subject = freezeRef(requested);
+		// Taken before the store's time is sampled, so the elapsed time covers the whole lookup.
+		const taken = mark();
+		const now = await storeTime();
+		const at = new Date(now).toISOString();
+		const rows = await store.list({
+			status: "approved",
+			subject,
+			tenant,
+			at,
+			grantLiveAt: at,
+			limit: GRANT_LIMIT,
+		});
+		return Object.freeze(
+			rows.flatMap((row) => {
+				const until = row.resolution?.grantExpiresAt;
+				if (
+					row.tenant !== tenant ||
+					row.status !== "approved" ||
+					!row.resolution ||
+					!after(until, now)
+				)
+					return [];
+				const operation = operationOf(row);
+				if (match !== undefined) {
+					if (
+						operation.permission !== match.permission ||
+						!sameRef(operation.resource, match.resource)
+					)
+						return [];
+					const storedReason = row.reason;
+					if (storedReason !== match.reason) return [];
+				}
+				return [
+					loaded(
+						Object.freeze({
+							requestId: row.id,
+							policyId: row.policyId,
+							...operation,
+							approvedBy: row.resolution.by,
+							expiresAt: until as string,
+							readAt: at,
+						}),
+						now,
+						taken,
+					),
+				];
+			}),
+		);
+	}
+
 	const approvals: Approvals = {
 		canApprove,
 		async request(input) {
@@ -439,6 +513,9 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
 					);
 				return { policy, terms, key: operationKey(tenant, policy.id, terms, operation) };
 			});
+			// Read once, before any wait: every request of this decision records the same reason.
+			// An empty reason, such as an untouched form field, is no reason.
+			const reason = input.reason || undefined;
 			const created: ApprovalRequest[] = [];
 			for (const { policy, terms, key } of planned) {
 				const effect = policy.effect;
@@ -467,8 +544,7 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
 								status: "pending",
 								...operation,
 								approvers: effect.approvers,
-								// An empty reason, such as an untouched form field, is no reason.
-								...(input.reason ? { reason: input.reason } : {}),
+								...(reason === undefined ? {} : { reason }),
 								createdAt: now.toISOString(),
 								expiresAt: new Date(now.getTime() + effect.requestTtlSeconds * 1000).toISOString(),
 								grantTtlSeconds: effect.grantTtlSeconds,
@@ -511,49 +587,18 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
 			const rows = await store.list({ ...filter, tenant, at: new Date(now).toISOString() });
 			return rows.map((row) => view(row, now));
 		},
-		async grantsFor(requested) {
-			const subject = freezeRef(requested);
-			// Taken before the store's time is sampled, so the elapsed time covers the whole lookup.
-			const taken = mark();
-			const now = await storeTime();
-			const at = new Date(now).toISOString();
-			const rows = await store.list({
-				status: "approved",
-				subject,
-				tenant,
-				at,
-				grantLiveAt: at,
-				limit: GRANT_LIMIT,
-			});
-			return Object.freeze(
-				rows.flatMap((row) => {
-					const until = row.resolution?.grantExpiresAt;
-					if (
-						row.tenant !== tenant ||
-						row.status !== "approved" ||
-						!row.resolution ||
-						!after(until, now)
-					)
-						return [];
-					return [
-						loaded(
-							Object.freeze({
-								requestId: row.id,
-								policyId: row.policyId,
-								...operationOf(row),
-								approvedBy: row.resolution.by,
-								expiresAt: until as string,
-								readAt: at,
-							}),
-							now,
-							taken,
-						),
-					];
-				}),
-			);
-		},
+		grantsFor: (requested) => loadGrants(requested),
 	};
-	return Object.freeze(approvals);
+	const frozen = Object.freeze(approvals);
+	matchingGrants.set(
+		frozen,
+		Object.freeze({
+			version: 1,
+			load: (subject: ResourceRef, permission: string, resource: ResourceRef, reason: string) =>
+				loadGrants(subject, { permission, resource: freezeRef(resource), reason }),
+		}),
+	);
+	return frozen;
 }
 
 /** Median seconds from request to approval, over answered requests. Undefined with none. */

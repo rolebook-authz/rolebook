@@ -13,6 +13,11 @@
 /packages/console-connector/ @rodrck
 /packages/console-protocol/ @rodrck
 /packages/guardrails/ @rodrck
+/packages/ai/ @rodrck
+/packages/ai-integration/ @rodrck
+/packages/mcp/ @rodrck
+/packages/tanstack-ai/ @rodrck
+/packages/vercel-ai-sdk/ @rodrck
 /packages/better-auth/ @rodrck
 /packages/teams/ @rodrck
 /packages/client/ @rodrck
@@ -29,6 +34,7 @@
 /bun.lock @rodrck
 /.github/ @rodrck
 /.changeset/config.json @rodrck
+/.changeset/changelog.ts @rodrck
 /SECURITY.md @rodrck
 /LICENSING.md @rodrck
 /LICENSE @rodrck

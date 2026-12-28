@@ -10,6 +10,9 @@
 	},
 	"ignorePatterns": [
 		"**/dist",
+		"examples/tanstack-start/src/routeTree.gen.ts",
+		"examples/nextjs-app-router/.next",
+		"examples/nextjs-app-router/next-env.d.ts",
 		"scripts/docs/.snippets",
 		"skills/.snippets",
 		"skills/.release",

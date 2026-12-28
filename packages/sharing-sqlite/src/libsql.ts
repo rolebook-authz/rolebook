@@ -84,31 +84,47 @@ const transactionContext = new AsyncLocalStorage<ReadonlySet<Client>>();
 /** Clients whose executor found other code ended its transaction, or whose cleanup is unconfirmed. */
 const retired = new WeakMap<object, unknown>();
 
+/**
+ * Whether what the driver rejected with passes `test`. A value that throws when it is read does not,
+ * so looking at a rejection never replaces it.
+ */
+function driverErrorIs(error: unknown, test: (candidate: object) => boolean): boolean {
+	if (typeof error !== "object" || error === null) return false;
+	try {
+		return test(error);
+	} catch {
+		return false;
+	}
+}
+
+function messageMatches(error: unknown, pattern: RegExp): boolean {
+	return driverErrorIs(error, (candidate) => {
+		const { message } = candidate as { readonly message?: unknown };
+		return typeof message === "string" && pattern.test(message);
+	});
+}
+
 /** BEGIN refused because the connection is already in a transaction (SQLite's own message). */
 function isNestedBegin(error: unknown): boolean {
-	return (
-		typeof error === "object" &&
-		error !== null &&
-		"message" in error &&
-		typeof error.message === "string" &&
-		/cannot start a transaction within a transaction/i.test(error.message)
-	);
+	return messageMatches(error, /cannot start a transaction within a transaction/i);
 }
 
 /** ROLLBACK or COMMIT found no transaction: SQLite had already ended it. */
 function isNoTransaction(error: unknown): boolean {
-	return (
-		typeof error === "object" &&
-		error !== null &&
-		"message" in error &&
-		typeof error.message === "string" &&
-		/no transaction is active/i.test(error.message)
-	);
+	return messageMatches(error, /no transaction is active/i);
 }
 
 function isBusy(error: unknown): boolean {
-	return (
-		typeof error === "object" && error !== null && "code" in error && error.code === "SQLITE_BUSY"
+	return driverErrorIs(
+		error,
+		(candidate) => (candidate as { readonly code?: unknown }).code === "SQLITE_BUSY",
+	);
+}
+
+function isStateUnknown(error: unknown): error is SqliteTransactionStateUnknownError {
+	return driverErrorIs(
+		error,
+		(candidate) => candidate instanceof SqliteTransactionStateUnknownError,
 	);
 }
 
@@ -421,12 +437,13 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 		};
 		/**
 		 * Block siblings in the same tick when a statement leaves the transaction gone or its
-		 * state unreadable. They report the same error once the statement's promise settles.
+		 * state unreadable. They report the same error once the statement's promise settles. The
+		 * error is boxed: a promise that resolves to a driver's rejection would read its `then`.
 		 */
-		let dying: Promise<unknown> | undefined;
+		let dying: Promise<{ readonly error: unknown }> | undefined;
 		const own = async <TRow extends SqlRow>(sql: string, values: readonly SqlValue[]) => {
 			if (ended) throw ended.error;
-			if (dying) throw die(await dying);
+			if (dying) throw die((await dying).error);
 			const before = readState();
 			if ("readError" in before)
 				throw end(new SqliteTransactionStateUnknownError(before.readError));
@@ -441,23 +458,23 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 				// in the cleanup failure (6h). Preserve any earlier reason for retirement.
 				const stateError = retire(new SqliteTransactionStateUnknownError(after.readError));
 				dying = executing.then(
-					() => stateError,
+					() => ({ error: stateError }),
 					(error: unknown) => {
 						const cleanup = new SqliteCleanupFailedError(error, undefined, after.readError);
 						if (retired.get(client) === stateError) retired.set(client, cleanup);
-						return cleanup;
+						return { error: cleanup };
 					},
 				);
-				throw die(await dying);
+				throw die((await dying).error);
 			}
 			if (!after.value) {
 				// Only a failing statement can explain SQLite's own rollback (6c). A successful
 				// statement followed by a closed transaction is a loss even if the next read recovers.
 				dying = executing.then(
-					() => end(new SqliteTransactionEndedError()),
-					(error: unknown) => die(error),
+					() => ({ error: end(new SqliteTransactionEndedError()) }),
+					(error: unknown) => ({ error: die(error) }),
 				);
-				throw await dying;
+				throw (await dying).error;
 			}
 			let rows: ResultSet;
 			try {
@@ -527,7 +544,7 @@ function libsqlExecutor(client: Client): OwnedLibsqlExecutor {
 			await Promise.allSettled(pending);
 			// A previously sent statement can reject after a sibling has already stopped SQL.
 			// Once all replies are in, preserve that failure under the cleanup rule (6h).
-			if (ended?.error instanceof SqliteTransactionStateUnknownError && statementFailure) {
+			if (statementFailure && isStateUnknown(ended?.error)) {
 				const cleanup = new SqliteCleanupFailedError(
 					statementFailure.error,
 					undefined,

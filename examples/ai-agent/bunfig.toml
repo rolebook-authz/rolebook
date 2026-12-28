@@ -1,0 +1,2 @@
+# Never auto-load .env files: the starter needs no key or setting.
+env = false

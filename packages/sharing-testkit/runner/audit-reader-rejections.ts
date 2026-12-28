@@ -131,6 +131,110 @@ export function malformedResults(row: object): readonly (readonly [name: string,
 }
 
 /**
+ * What a broken executor could answer a query with, so that waiting for it reads a `then` that throws:
+ * the result itself without a promise, or a thenable fulfilled with it. A native promise is not here:
+ * it rejects with what `then` threw, which nobody can tell from a rejection of the driver.
+ */
+export function unawaitableAnswers(
+	result: object,
+): readonly (readonly [name: string, answer: unknown])[] {
+	const hostile = new Proxy(result, {
+		get(own, key) {
+			if (key === "then") throw new Error("sentinel");
+			return Reflect.get(own, key);
+		},
+	});
+	return [
+		["a result whose then throws", hostile],
+		[
+			"a thenable fulfilled with it",
+			// oxlint-disable-next-line unicorn/no-thenable -- a query object of a driver is one.
+			{ then: (fulfill: (value: unknown) => void) => fulfill(hostile) },
+		],
+	];
+}
+
+/**
+ * Thenables of a broken executor that settle more than once, or throw when `then` is called. Like
+ * `await`, a reader keeps the first settlement: `result`, or a rejection with exactly `error` where
+ * that is given. `ignored()` counts how often the `then` of a later fulfillment was read. That `then`
+ * rejects, so a reader that waits for it also leaves a rejection nobody handles.
+ */
+export function unrulyThenables(result: object): readonly {
+	readonly name: string;
+	readonly answer: unknown;
+	readonly error?: Error;
+	ignored(): number;
+}[] {
+	type Settle = (value: unknown) => void;
+	const unruly = (
+		name: string,
+		run: (fulfill: Settle, reject: Settle, late: object) => void,
+		error?: Error,
+	) => {
+		let reads = 0;
+		// oxlint-disable-next-line unicorn/no-thenable -- reading it is what the test counts.
+		const late = Object.defineProperty({}, "then", {
+			get() {
+				reads += 1;
+				return (_: Settle, reject: Settle) => reject(new Error("the ignored value was awaited"));
+			},
+		});
+		return {
+			name,
+			// oxlint-disable-next-line unicorn/no-thenable -- a query object of a driver is one.
+			answer: { then: (fulfill: Settle, reject: Settle) => run(fulfill, reject, late) },
+			...(error ? { error } : {}),
+			ignored: () => reads,
+		};
+	};
+	const error = new Error("driver");
+	return [
+		unruly("fulfills twice", (fulfill, _, late) => {
+			fulfill(result);
+			fulfill(late);
+		}),
+		unruly(
+			"rejects, then fulfills",
+			(fulfill, reject, late) => {
+				reject(error);
+				fulfill(late);
+			},
+			error,
+		),
+		unruly(
+			"queues a fulfillment, then throws",
+			(fulfill, _, late) => {
+				queueMicrotask(() => fulfill(late));
+				throw error;
+			},
+			error,
+		),
+		unruly(
+			"throws",
+			() => {
+				throw error;
+			},
+			error,
+		),
+	];
+}
+
+/** The rejections that nobody handled while `body` ran. */
+export async function unhandledRejections(body: () => Promise<void>): Promise<readonly unknown[]> {
+	const seen: unknown[] = [];
+	const note = (reason: unknown) => void seen.push(reason);
+	process.on("unhandledRejection", note);
+	try {
+		await body();
+		await new Promise<void>((resolve) => setTimeout(resolve, 5));
+	} finally {
+		process.off("unhandledRejection", note);
+	}
+	return seen;
+}
+
+/**
  * `rows` with each length that no array has. An array proxy may report any of them and still pass
  * `Array.isArray`, and `<` or `==` would turn most of them into 1 or 2. `reads` lists what was read
  * of the array, and `coerced()` counts how often a length was turned into a primitive.

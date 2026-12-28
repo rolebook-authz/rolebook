@@ -1,0 +1,3 @@
+# The Next.js build, and the type file that every Next.js command writes again.
+/.next/
+/next-env.d.ts

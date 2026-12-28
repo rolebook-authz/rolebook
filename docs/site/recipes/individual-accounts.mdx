@@ -45,7 +45,8 @@ query and insert. Changing the namespace or provider selects a separate set of a
 and resources. Never recycle a namespace or a user ID.
 
 - **Clerk** needs `CLERK_SECRET_KEY`, `CLERK_PUBLISHABLE_KEY` (on Next.js use
-  `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`) and `CLERK_AUTHORIZED_PARTIES`. Supply exact
+  `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, on TanStack Start use
+  `VITE_CLERK_PUBLISHABLE_KEY`) and `CLERK_AUTHORIZED_PARTIES`. Supply exact
   comma-separated HTTP(S) origins such as `https://app.example.com,http://localhost:3000`
   without spaces, paths or trailing slashes. The server accepts verified session tokens
   and uses only the signed-in user ID. Organization claims and metadata grant nothing.

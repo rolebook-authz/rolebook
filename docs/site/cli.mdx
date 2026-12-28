@@ -20,7 +20,8 @@ npx --no rolebook --help
 It needs Node 24 or later, or Bun. `@rolebook/core` and `@rolebook/sharing` are its peers.
 `@rolebook/sharing-postgres` or `@rolebook/sharing-sqlite` is needed only by `schema`,
 `migrate plan` and `doctor --db` for the selected dialect, `@rolebook/guardrails` only by a
-`what-if` guardrail simulation, and `@rolebook/migrate` only by a `what-if` shadow comparison.
+`what-if` guardrail simulation, and `@rolebook/migrate` only by a `what-if` shadow comparison and by
+`migrate casbin`, which needs 1.1.0 or later.
 
 Starting with `@rolebook/cli` 1.2.0, `schema`, `migrate plan` and `doctor --db` work with
 either `@rolebook/sharing-sqlite` 1.x or 2.x. New SQLite projects use 2.x. An existing Better
@@ -37,6 +38,7 @@ Auth project can keep a compatible 1.2.x worker setup.
 | `rolebook what-if` | Reports what a policy change would do before you ship it. |
 | `rolebook schema` | Prints Drizzle or Prisma coexistence configuration and fresh-schema SQL. |
 | `rolebook migrate plan` | Prints the sharing storage migrations as SQL. |
+| `rolebook migrate casbin` | Checks a Casbin model and policy, and plans their import with `--emit-plan`. |
 | `rolebook sharing add` | Scaffolds a shareable resource and its adapter contract test. |
 | `rolebook mcp` | Runs the [MCP server](/docs/agents/mcp) for your agent. |
 
@@ -80,8 +82,9 @@ plain `install`. Database migrations are never run by `init`; they stay a separa
 
 The first choice is `--mode`. `core` sets up `@rolebook/core` alone: `policy.ts`, a `definePolicy()`
 starting point, and `middleware.ts` for Hono, Express and Fastify (built on
-`@rolebook/core/middleware/<framework>`) or `authorizer.ts` for Next.js and plain Node. Each wiring
-file has a `getBinding` hook that returns `undefined` until you read the signed-in user from your
+`@rolebook/core/middleware/<framework>`) or `authorizer.ts` for Next.js and plain Node.
+[TanStack Start](#tanstack-start) gets `authorizer.ts` and a request `middleware.ts` that uses it. The
+wiring has a `getBinding` hook that returns `undefined` until you read the signed-in user from your
 session, so every check is denied until you fill it in. Without a terminal, `core` is the default,
 so existing scripts behave as before.
 
@@ -99,9 +102,9 @@ or providers are refused before writing files.
 | Choice | Detected from | Override |
 | --- | --- | --- |
 | Package manager | The `packageManager` field, then the owning lockfile (`bun.lock`, `bun.lockb`, `pnpm-lock.yaml`, `yarn.lock`, `package-lock.json`) in the project or a parent directory | `--package-manager` |
-| Framework | `next`, `hono`, `express` or `fastify`, otherwise plain Node | `--framework` |
+| Framework | The first of `next`, `@tanstack/react-start`, `hono`, `express` and `fastify`, otherwise plain Node | `--framework next`, `tanstack-start`, `hono`, `express`, `fastify` or `node` |
 | Database | A driver such as `pg` or `better-sqlite3`. Prisma, Drizzle and other ORMs work with both, so they never decide it | `--db postgres` or `--db sqlite` |
-| Sign-in | `better-auth`, `@clerk/*` or `@workos-inc/*`. `custom` is never detected | `--auth better-auth`, `clerk`, `workos` or `custom` |
+| Sign-in | `better-auth`, `@clerk/*`, `@workos-inc/*` or `@workos/authkit-tanstack-react-start`. `custom` is never detected | `--auth better-auth`, `clerk`, `workos` or `custom` |
 | React | `react` | `--react` or `--no-react` |
 
 A choice it cannot detect, such as a database behind Prisma alone, is asked at a terminal, and is
@@ -132,7 +135,7 @@ and `@rolebook/react`, and `--adapter-tests` adds `@rolebook/sharing-testkit` as
 
 A new Sharing project gets `@rolebook/sharing` at `^2.0.0`, whose delegation grant writes are
 bound to the receiving audience. The recipe adds `@rolebook/core` at `^1.0.0` and uses
-`^1.2.0` for `@rolebook/server`, `@rolebook/client`, `@rolebook/react` and
+`^1.2.0` for `@rolebook/server` (`^1.4.0` for [TanStack Start](#tanstack-start)), `@rolebook/client`, `@rolebook/react` and
 `@rolebook/sharing-testkit` when selected. The other package ranges depend on the database.
 
 | Package when added | SQLite | PostgreSQL |
@@ -143,6 +146,112 @@ bound to the receiving audience. The recipe adds `@rolebook/core` at `^1.0.0` an
 
 With `--accounts individual`, both the CLI and the PostgreSQL adapter use `^1.3.0` when added.
 This recipe requires `@rolebook/sharing` at `^2.0.1` for invitation previews.
+
+### TanStack Start
+
+`init` detects TanStack Start from `@tanstack/react-start`, also when the project has Hono. TanStack
+Router or Query alone does not count. You can also name it:
+
+```sh
+npx --no rolebook init --framework tanstack-start
+npx --no rolebook init --framework tanstack-start --mode sharing --auth clerk --db postgres --react
+```
+
+| Recipe | Files for TanStack Start |
+| --- | --- |
+| `--mode core` | `policy.ts`, `authorizer.ts` with `getBinding`, and `middleware.ts` |
+| Sharing with Clerk, WorkOS or custom sign-in, and individual accounts | `sharing-route.ts` over `@rolebook/server/tanstack-start`, and the route `api/sharing/$.ts` |
+| Clerk and WorkOS with organizations | Also the webhook route `api/webhooks/clerk.ts` or `api/webhooks/workos.ts` |
+| Better Auth, with organizations or individual accounts | The route `api/auth/$.ts`, and `auth.ts` with `tanstackStartCookies()` as the last plugin |
+
+Routes go in `src/routes`, or in `app/routes` if only that directory exists. If you set another
+`srcDirectory` or `routesDirectory`, move them there. With the default naming conventions, `init`
+recognizes existing routes such as `api.auth.$.ts`, `api/auth/$/route.tsx` and
+`(backend)/api/auth/$.ts`. It keeps the file and asks you to check that it serves the generated
+handlers. Start matches URLs case-insensitively by default, so `api.Auth.$.ts` also counts.
+An index route such as `api/sharing/$/index.ts` or `api/webhooks/clerk/index/route.ts` can
+handle requests to the same URL. `init` reports it and skips creating a competing route.
+A symbolic link or a file in place of a selected route directory stops setup, even in Core mode.
+Fix invalid dependency declarations or broken local installations of the required Start and Server
+packages before running `init`. It checks nested installations alongside the generated authorization files.
+
+For custom route tokens or virtual routes, check the paths with `--dry-run` first.
+
+If `init` set the project up for Hono or plain Node before, those files are kept too. The next steps name
+the missing imports and helpers it can detect. These checks look for text and cannot verify your code.
+Before serving requests, back up and move any incompatible `context.ts` or `rolebook-provider.tsx`,
+rerun `init`, then port your session lookup and other changes. Keep both the provider's expected
+scope headers and the server's checks. Review linked files yourself. The CLI leaves links untouched.
+
+`requireBinding` in `middleware.ts` calls `getBinding` with the request. It throws a `401` response if
+there is no verified tenant and a generic `500` if session lookup throws. Fill in `getBinding`
+so the assignments and `binding.context.tenantId` come from the same verified tenant. A user
+can belong to multiple tenants with the same project ID. Query by both tenant and ID.
+Apply `requireBinding` to protected HTTP routes and directly called server functions.
+For a [server function called by a loader](/docs/tanstack-start#guard-a-server-function),
+return a refusal as data so the loader can redirect or show a 404. Check the resource in the handler.
+
+```ts title="src/routes/api/project.$projectId.ts" prelude=tanstack-start-init
+import { trustedResource } from "@rolebook/core";
+import { createFileRoute } from "@tanstack/react-router";
+// import { authorizer } from "../../authz/authorizer";
+// import { requireBinding } from "../../authz/middleware";
+// import { findProject } from "../../projects.server";
+
+export const Route = createFileRoute("/api/project/$projectId")({
+  server: {
+    middleware: [requireBinding],
+    handlers: {
+      GET: async ({ context, params }) => {
+        const { binding } = context;
+        const project = await findProject(binding.context.tenantId, params.projectId);
+        const allowed =
+          project !== undefined &&
+          authorizer.bind(binding).check({
+            permission: "project:read",
+            resource: trustedResource({ type: "project", id: project.id }, [
+              { type: "workspace", id: project.workspaceId },
+            ]),
+          }).allowed;
+        const headers = { "cache-control": "no-store" };
+        return allowed
+          ? Response.json(project, { headers })
+          : new Response("Not found", { status: 404, headers });
+      },
+    },
+  },
+});
+```
+
+- **Clerk.** Set `VITE_CLERK_PUBLISHABLE_KEY` in the server environment too. Only the publishable
+  key belongs in a public Vite variable. Keep the secret key and webhook secret server-only.
+- **Keep the displayed scope current.** With the generated Sharing provider for Clerk, WorkOS or
+  custom sign-in, derive the actor and tenant from the verified session. Refresh them after a
+  session switch, including one in another tab. The handler rejects requests whose expected
+  actor or tenant differs from the session. For custom sign-in, fill in `verifiedSession` in
+  `context.ts` and keep the scope check in `getContext`. Use actor and tenant IDs that HTTP headers
+  can carry unchanged. The generated provider refuses to create a client when header normalization
+  would change an ID, for example by trimming a trailing space. Better Auth with organizations
+  uses its own provider. If you customize its user or organization IDs, enforce the same constraint
+  when you create them.
+- **Server files are marked.** They import `@tanstack/react-start/server-only`, so a production build fails
+  if browser code imports one of them. `middleware.ts` has no marker, because Start removes its
+  server part from the browser's copy.
+- **Keep the CSRF check.** Start checks the origin of server function requests until you add
+  `src/start.ts`. In that file, add `createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" })`
+  to `requestMiddleware`. `init` does not write the file. See
+  [the TanStack Start guide](/docs/tanstack-start#keep-the-csrf-check-for-server-functions).
+  This filter covers server functions only. For custom HTTP routes that change data using a
+  session cookie, check the request origin separately. `requireBinding` alone does not check it.
+- **Build once, or start the development server,** before you type-check. TanStack Router then adds the new
+  routes to its route tree.
+- **SQLite on Bun needs Bun for Vite too,** for example `bun --bun vite dev`. The `vite` command
+  otherwise starts on Node.js, which has no `bun:sqlite`.
+
+The generated files need `@tanstack/react-start` 1.168.0 or later. The Sharing route needs
+`@rolebook/server` 1.4.0 or later, which `init` adds at `^1.4.0`. If the project declares or has
+installed an older one, `init` exits with status 2 before it writes anything and names the version to
+install. If the declared range could resolve to an older release and no copy is installed, the plan has a note.
 
 ### SQLite runtimes
 
@@ -227,9 +336,12 @@ The Sharing peer check is separate. The first releases that accept Sharing 2 are
 PostgreSQL column above for the four companions, `^1.1.0` for `@rolebook/connector`
 (the former name of `@rolebook/console-connector`), `@rolebook/sharing-better-auth` and
 `@rolebook/teams`, and `^1.2.0` for the other packages with a Sharing peer, including
-`@rolebook/console-connector` and both database adapters. The check uses the installed
-version when available, otherwise the lowest version of a simple declared range. It
-also checks each range when a package appears in several sections. A range it cannot
+`@rolebook/console-connector` and both database adapters. An installed version
+establishes compatibility only if the declared range admits it: with
+`@rolebook/server@1.1.0` declared and 1.2.0 installed, the declared pin still counts.
+`init` accepts the installed version for a `workspace:`, `file:` or tag reference, which it
+cannot compare. Otherwise it also checks the lowest version of a simple declared range,
+and it checks each range when a package appears in several sections. A range it cannot
 verify counts as potentially requiring Sharing 1.x.
 
 For SQLite without a PostgreSQL adapter, if a package may require Sharing 1.x,
@@ -237,6 +349,15 @@ For SQLite without a PostgreSQL adapter, if a package may require Sharing 1.x,
 `@rolebook/server@1.1.0` requires Sharing 1.x. Update those packages and then
 `@rolebook/sharing` to `^2.0.0` for audience-bound delegation grant writes.
 An existing Sharing declaration is always preserved.
+
+`@rolebook/ai`, `@rolebook/vercel-ai-sdk`, `@rolebook/tanstack-ai` and `@rolebook/mcp` have no
+release for Sharing 1.x. If the project declares any of them at any version, `init` in Sharing mode adds `@rolebook/sharing` at `^2.1.0`, also with `--accounts individual`.
+With SQLite or PostgreSQL, it exits with status 2 and names the packages to update if the declared
+Sharing may not match `^2.1.0` (2.1.0 or later within 2.x), or if another package may require
+Sharing 1.x. A declared `^2.0.0` is accepted when 2.1.0 or a later 2.x release is installed.
+A declared `2.0.1` is refused even then, because it excludes that release. With SQLite, an
+outdated SQLite adapter or a companion covered by the SQLite checks above is reported first,
+with the version to install.
 
 When the recipe adds `@rolebook/sharing-postgres` or the project already declares it, the
 adapter must match `^1.2.0` (`^1.3.0` for individual accounts) and Sharing must match `^1.2.0 || ^2.0.0`. The SQLite fallback
@@ -299,8 +420,9 @@ own tables separately.
   `https:` URL such as `https://app.example.com`, so `localhost:3000` without a scheme is refused.
   `init` never overwrites a file, so to update the adapter of an earlier CLI,
   move `sharing-route.ts` away, run `init` again with the same options and restore your own changes.
-- **React.** `rolebook-provider.tsx` is a `"use client"` component that imports only browser
-  packages, so SQL drivers, server SDKs and secrets stay out of client components.
+- **React.** `rolebook-provider.tsx` imports only browser packages, so SQL drivers, server SDKs and
+  secrets stay out of client components. It is a `"use client"` component, except in TanStack Start,
+  which has no such directive.
 
 `init` writes only into real directories of the project: a symbolic link on the way, or a file where
 a directory belongs, is refused. Each file is written to a temporary name, flushed, and then linked to
@@ -668,6 +790,101 @@ The exit status is `0` when no section found impact and `1` when one did: a chec
 differently, a changed decision, an unevaluable pair or a custom role losing availability in the
 impact preview, a guardrail match, a shadow mismatch (a false allow, a false deny or a Rolebook error), or
 a cutover assessment that is not ready. It is `2` when the command could not run.
+
+## Check a Casbin model
+
+```sh
+npx --no rolebook migrate casbin --model model.conf --policy policy.csv
+```
+
+`migrate casbin` reports whether a Casbin model and its policy CSV have the domain role shape that the
+[Casbin guide](/docs/migrating-from-casbin) translates, and lists the parts that need your review. It
+reads both files as text and runs nothing in them. Without [`--emit-plan`](#plan-a-casbin-import) it writes no
+file and plans no import, and its report never authorizes a cutover. It needs `@rolebook/migrate` 1.1.0 or later
+in your project. Without it, the command stops with exit `2` before it reads a file.
+
+```text
+Status: review_required
+Profile: rbac
+Model digest: sha256:…
+Policy digest: sha256:…
+Rows: 6 (3 policy, 3 role links)
+Effects: 3 allow, 0 deny
+Distinct: 2 users, 3 roles, 0 domains, 2 objects, 2 actions
+Longest role chain: 1
+Findings: 1
+  review_required NON_DOMAIN_RBAC (model line 2): The model has roles without domains. Choose the parent resource of each role by hand.
+This report never authorizes a cutover. A recognized model still needs a reviewed policy and assignments, and a shadow comparison, before you switch enforcement.
+```
+
+The output never contains a subject, role, domain, object or other text from the files. `--json` prints
+the [`CasbinReport`](/docs/migrate#casbinreport). The [migration page](/docs/migrate#check-casbin-files)
+lists the profile, the limits and every finding code.
+
+`--model` and `--policy` each name one regular file. A symbolic link, a directory, a pipe or a path
+that ends in a slash is an error.
+The command reads at most one byte past the limits of 64 KiB for the model and 1 MiB for the policy.
+
+| Exit status | When |
+| --- | --- |
+| `0` | The status is `recognized`. |
+| `1` | The status is `review_required` or `refused`. A file over its size limit is `refused`. |
+| `2` | The arguments are wrong, a file cannot be read or is not valid UTF-8, or `@rolebook/migrate` is missing or too old. |
+
+### Plan a Casbin import
+
+```sh
+npx --no rolebook migrate casbin --model model.conf --policy policy.csv \
+  --emit-plan --json --import-id reports-1 --resource-type report --out plan.json
+```
+
+`--emit-plan` plans the import of files that are `recognized`: one Rolebook policy, and the assignments of each
+Casbin domain. The JSON is the [`CasbinPlanResult`](/docs/migrate#casbinplanresult) of
+[`planCasbinImport`](/docs/migrate#plan-a-casbin-import), with the same limits and refusal codes. The command applies
+nothing, and a plan never authorizes a cutover.
+
+| Flag | Meaning |
+| --- | --- |
+| `--json` | Required with `--emit-plan`. |
+| `--import-id <id>` | Required. Names the import, with 1 to 128 of `[A-Za-z0-9._-]`. |
+| `--resource-type <type>` | Required. The Rolebook resource type for the Casbin objects. |
+| `--domain-type <type>` | The parent resource type for the Casbin domains. The default is `tenant`. |
+| `--out <path>` | Writes the plan to a new file, and prints only its path and totals. Without it, the plan goes to standard output. |
+
+**A plan contains the users, domains and objects in your files**, unlike the report. `--out` never replaces a file or
+follows a symbolic link: if anything exists at the path, the command stops with exit `2`. The plan is written to a
+private temporary file in the same directory first, and gets its own name only when it is complete. So a failed write
+leaves nothing at the path.
+
+**Give `--out` a path in a local directory you trust.** These protections depend on where the file goes:
+
+- Only the last part of the path is protected. Symbolic links in its parent directories are followed.
+- The file system must support hard links. Without them, as on exFAT, the command stops with exit `2`.
+- A network file system, such as an old version of NFS, may not enforce that the file is new.
+- The file has mode `0600`, so only you can read it on POSIX file systems. Windows ignores that mode: the access control
+  list of the directory decides who can read the file.
+- If the command is killed, or cannot clean up, a file named `.rolebook-casbin-<random>.tmp` can remain in the directory.
+  It can hold plan data, so delete it.
+
+```json
+{
+  "ok": true,
+  "out": "plan.json",
+  "tenants": 2,
+  "assignments": 6
+}
+```
+
+A refused plan prints `"ok": false` with the report and the issues. It contains no text from your files and no part of
+a plan, and `--out` is not created.
+
+| Exit status | When |
+| --- | --- |
+| `0` | The import was planned and printed, or written to `--out`. |
+| `1` | The files are not `recognized`, or the plan was refused. |
+| `2` | The arguments are wrong, a file cannot be read, `--out` exists or cannot be written, or `@rolebook/migrate` is missing or has no planner. |
+
+`--import-id`, `--resource-type`, `--domain-type` and `--out` are errors without `--emit-plan`.
 
 ## Not in this version
 

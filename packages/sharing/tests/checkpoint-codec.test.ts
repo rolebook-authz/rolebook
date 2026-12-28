@@ -125,22 +125,42 @@ const restored: (() => void)[] = [];
 afterEach(() => {
 	for (const restore of restored.splice(0)) restore();
 });
+/**
+ * Hold every `crypto.subtle[method]` call until `release()`. `entered(count)` resolves once that
+ * many calls are held; `settled()` resolves once every held call has settled and the codec's
+ * continuations, which release its slot, have run.
+ */
 function holdCrypto(method: "sign" | "verify", reject = false) {
+	const calls: Promise<unknown>[] = [];
+	const waiting: { count: number; resolve: () => void }[] = [];
 	let release!: () => void;
 	const gate = new Promise<void>((resolve) => {
 		release = resolve;
 	});
 	const original = crypto.subtle[method].bind(crypto.subtle);
-	const mock = spyOn(crypto.subtle, method).mockImplementation((async (...args: unknown[]) => {
+	const held = async (...args: unknown[]) => {
 		await gate;
 		if (reject) throw new Error("provider secret detail");
 		return (original as (...args: unknown[]) => Promise<unknown>)(...args);
+	};
+	const mock = spyOn(crypto.subtle, method).mockImplementation(((...args: unknown[]) => {
+		const call = held(...args);
+		calls.push(call);
+		for (const { count, resolve } of waiting) if (calls.length >= count) resolve();
+		return call;
 	}) as never);
 	restored.push(() => mock.mockRestore());
-	return { release, mock };
-}
-async function flush() {
-	await new Promise((resolve) => setTimeout(resolve, 5));
+	const entered = (count: number) =>
+		new Promise<void>((resolve) => {
+			if (calls.length >= count) resolve();
+			else waiting.push({ count, resolve });
+		});
+	const settled = async () => {
+		await Promise.allSettled(calls);
+		// Only microtasks follow the crypto call, and all of them run before the next macrotask.
+		await new Promise<void>((resolve) => setImmediate(resolve));
+	};
+	return { release, mock, entered, settled };
 }
 
 describe("checkpoint wire and interoperability", () => {
@@ -585,7 +605,7 @@ describe("key lifecycle, clocks and asynchronous return gate", () => {
 			const hold = holdCrypto(method);
 			const s = setup();
 			const pending = method === "sign" ? s.codec.issue(s.input) : verify(s.codec);
-			await flush();
+			await hold.entered(1);
 			const revoked = trusted();
 			Object.assign(revoked.keyring, { generation: "2", signingKeyId: null, keys: [] });
 			s.codec.replaceTrustedState(revoked);
@@ -677,10 +697,10 @@ describe("bounded async crypto", () => {
 		const pending = verify(s.codec);
 		expect(await verify(s.codec)).toEqual(reason("dependency_unavailable"));
 		expect(await s.codec.issue(s.input)).toEqual(reason("dependency_unavailable"));
-		await flush();
-		expect(hold.mock).toHaveBeenCalledTimes(1);
+		await hold.entered(1);
 		hold.release();
 		expect(value(await pending)).toEqual(payload);
+		expect(hold.mock).toHaveBeenCalledTimes(1);
 		expect(value(await verify(s.codec))).toEqual(payload);
 	});
 	test("default ceiling is 32 across immediate calls", async () => {
@@ -688,20 +708,22 @@ describe("bounded async crypto", () => {
 		const s = setup();
 		const pending = Array.from({ length: 32 }, () => verify(s.codec));
 		expect(await verify(s.codec)).toEqual(reason("dependency_unavailable"));
-		await flush();
-		expect(hold.mock).toHaveBeenCalledTimes(32);
+		await hold.entered(32);
 		hold.release();
 		expect((await Promise.all(pending)).every((r) => r.status === "ok")).toBe(true);
+		expect(hold.mock).toHaveBeenCalledTimes(32);
 	});
 	test("timeout retains quota until late fulfillment or rejection settles", async () => {
 		for (const reject of [false, true]) {
 			const hold = holdCrypto("verify", reject);
-			const s = setup({ maxInFlight: 1, operationTimeoutMs: 10 });
+			const s = setup({ maxInFlight: 1, operationTimeoutMs: 100 });
 			const pending = verify(s.codec);
+			await hold.entered(1);
 			expect(await pending).toEqual(reason("dependency_unavailable"));
 			expect(await verify(s.codec)).toEqual(reason("dependency_unavailable"));
+			expect(hold.mock).toHaveBeenCalledTimes(1);
 			hold.release();
-			await flush();
+			await hold.settled();
 			hold.mock.mockRestore();
 			expect(value(await verify(s.codec))).toEqual(payload);
 		}

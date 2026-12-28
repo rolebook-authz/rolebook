@@ -1,0 +1,5 @@
+p, role:member, north, owner, read, allow
+p, role:member, north, within-limit, approve, allow
+p, role:member, north, not-released, approve, deny
+
+g, user:ana, role:member, north

@@ -45,13 +45,25 @@ All three share one contract and one test corpus:
 - **A remote allow never fences a write.** An answer is an observation at the moment it was made. A
   protected write still needs its own [transactional check](/docs/sharing-postgres/protected-updates).
 
-<Callout title="Keep versions aligned">
-  Install each SDK from the matching Rolebook GitHub Release (`go get github.com/rolebook-authz/rolebook/sdks/go@v0.1.0`,
-  the Python wheel asset, or the tagged Rust source dependency). Use the SDK release built from the
-  same Rolebook version as your server, and upgrade them together.
+## Choose a release
 
-  GitHub's `Latest` badge tracks the npm package releases, not the SDKs. Once published, SDK releases
-  appear in the [filtered release list](https://github.com/rolebook-authz/rolebook/releases?q=sdk%2F).
+All three SDKs are released together on GitHub, and only there. Find the version in the
+[filtered release list](https://github.com/rolebook-authz/rolebook/releases?q=sdk%2F). If the list is
+empty, no SDK version is published yet, and the install commands in these pages cannot work. GitHub's
+`Latest` badge tracks the npm package releases, not the SDKs.
+
+One release has four tags on the same commit. With `0.1.0` as an example version:
+
+| SDK | What to install | Where the version goes |
+| --- | --- | --- |
+| Go | Tag `sdks/go/v0.1.0` | `go get github.com/rolebook-authz/rolebook/sdks/go@v0.1.0` |
+| Python | Asset `rolebook-0.1.0-py3-none-any.whl` of the release `sdk/v0.1.0` | The release tag and the file name |
+| Rust | Tag `sdks/rust/v0.1.0` | `tag = "sdks/rust/v0.1.0"` in `Cargo.toml` |
+
+<Callout title="Keep versions aligned">
+  SDK versions have their own numbers, separate from the npm packages. The `release.json` asset names
+  the commit that a release was built from. Use the SDK release built from the same Rolebook source as
+  your server, and upgrade them together.
 </Callout>
 
 <Cards>

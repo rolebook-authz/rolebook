@@ -1,0 +1,57 @@
+:root {
+	color-scheme: light dark;
+	--ink: light-dark(#201c2b, #efecf7);
+	--page: light-dark(#ffffff, #17141f);
+	--panel: light-dark(#f3f1f8, #231f2e);
+	--accent: light-dark(#5935ae, #c0a9f7);
+	--on-accent: light-dark(#ffffff, #1d1630);
+}
+
+body {
+	margin: 0;
+	background: var(--page);
+	color: var(--ink);
+	font:
+		1rem/1.6 system-ui,
+		sans-serif;
+}
+
+main {
+	max-width: 38rem;
+	margin: 0 auto;
+	padding: 4rem 1.5rem;
+}
+
+h1,
+h2 {
+	line-height: 1.2;
+}
+
+.choices {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.5rem;
+	margin: 1.5rem 0;
+}
+
+button {
+	padding: 0.6rem 1.1rem;
+	border: 0;
+	border-radius: 0.5rem;
+	background: var(--accent);
+	color: var(--on-accent);
+	font: inherit;
+	cursor: pointer;
+}
+
+button:focus-visible {
+	outline: 3px solid var(--ink);
+	outline-offset: 2px;
+}
+
+section {
+	min-height: 7rem;
+	padding: 1rem 1.25rem;
+	border-radius: 0.5rem;
+	background: var(--panel);
+}

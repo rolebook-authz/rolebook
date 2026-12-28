@@ -101,6 +101,54 @@ export interface ListingCandidatePlan {
 	readonly dense: boolean;
 }
 
+/** What a role and everything it inherits may do with one permission. */
+interface RoleSummary {
+	/** `roleMayDeny` */
+	readonly mayDeny: boolean;
+	/** `roleMayGrantResourceWide` */
+	readonly mayGrantResourceWide: boolean;
+	/** `roleGrantsUnconditionally` */
+	readonly grantsUnconditionally: boolean;
+}
+
+/**
+ * Answers the three role questions above for one policy and permission, reading each distinct role
+ * and its `inherits` once. The answers belong to the returned function, so a plan never sees those
+ * of another policy or permission.
+ */
+function roleSummaries(
+	policy: RolebookPolicy,
+	permission: string,
+): (roleName: string) => RoleSummary {
+	const wildcard = `${permission.split(":")[0]}:*`;
+	const summaries = new Map<string, RoleSummary>();
+	return (roleName) => {
+		const known = summaries.get(roleName);
+		if (known) return known;
+		let mayDeny = false;
+		let mayGrantResourceWide = false;
+		let grantsUnconditionally = false;
+		// A set visits names added while it is iterated, each once, so cycles end.
+		const names = new Set([roleName]);
+		for (const name of names) {
+			const role = Object.hasOwn(policy.roles, name) ? policy.roles[name] : undefined;
+			if (!role) continue;
+			for (const rule of role.rules) {
+				if (rule.permission !== permission && rule.permission !== wildcard) continue;
+				if (rule.effect === "deny") mayDeny = true;
+				else if (rule.effect === "allow" && rule.fields === undefined) {
+					mayGrantResourceWide = true;
+					if (rule.where === undefined) grantsUnconditionally = true;
+				}
+			}
+			for (const inherited of role.inherits ?? []) names.add(inherited);
+		}
+		const summary = { mayDeny, mayGrantResourceWide, grantsUnconditionally };
+		summaries.set(roleName, summary);
+		return summary;
+	};
+}
+
 export function listingCandidatePlan(
 	policy: RolebookPolicy,
 	configuration: SharingResourceConfiguration,
@@ -108,6 +156,7 @@ export function listingCandidatePlan(
 	resourceType: string,
 	permission: string,
 ): ListingCandidatePlan {
+	const summarize = roleSummaries(policy, permission);
 	const resourceIds = new Set<string>();
 	const principals = [principal.subject, ...(principal.groups ?? [])];
 	let includeAll = false;
@@ -124,8 +173,9 @@ export function listingCandidatePlan(
 			continue;
 		}
 		if (!principals.some((candidate) => sameRef(assignment.subject, candidate))) continue;
-		if (roleMayDeny(policy, assignment.role, permission)) assignmentMayDeny = true;
-		if (!roleMayGrantResourceWide(policy, assignment.role, permission)) continue;
+		const summary = summarize(assignment.role);
+		if (summary.mayDeny) assignmentMayDeny = true;
+		if (!summary.mayGrantResourceWide) continue;
 		if (assignment.scope.resource.type === resourceType) {
 			if (validOpaqueId(assignment.scope.resource.id))
 				resourceIds.add(assignment.scope.resource.id);
@@ -142,7 +192,7 @@ export function listingCandidatePlan(
 			includeAll = true;
 			if (
 				sameRef(assignment.scope.resource, principal.tenantScope) &&
-				roleGrantsUnconditionally(policy, assignment.role, permission)
+				summary.grantsUnconditionally
 			) {
 				tenantWideUnconditional = true;
 			}
@@ -151,13 +201,13 @@ export function listingCandidatePlan(
 
 	const memberRoleLabels = Object.keys(configuration.memberRoles).filter((label) => {
 		const roleName = configuration.memberRoles[label];
-		return roleName !== undefined && roleMayGrantResourceWide(policy, roleName, permission);
+		return roleName !== undefined && summarize(roleName).mayGrantResourceWide;
 	});
 	const sharingRoleMayDeny =
-		roleMayDeny(policy, configuration.ownershipRole, permission) ||
+		summarize(configuration.ownershipRole).mayDeny ||
 		Object.keys(configuration.memberRoles).some((label) => {
 			const roleName = configuration.memberRoles[label];
-			return roleName !== undefined && roleMayDeny(policy, roleName, permission);
+			return roleName !== undefined && summarize(roleName).mayDeny;
 		});
 
 	return Object.freeze({

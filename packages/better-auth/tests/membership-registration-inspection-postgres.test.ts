@@ -251,7 +251,10 @@ async function copy(count = 2, shape: Copy = {}): Promise<{ names: Names; pool: 
 	return { names: n, pool: poolFor([n.sharing]) };
 }
 
-/** Relations, columns, constraints, triggers and rules of the fixture, its rows and locks. */
+/**
+ * Relations, columns, constraints, triggers and rules of the fixture, its rows and locks. Only
+ * client backends' locks count: autovacuum may lock a fixture table between two snapshots.
+ */
 async function fingerprint(n: Names): Promise<string> {
 	const list = Object.values(n);
 	const { rows } = await admin.query(
@@ -259,7 +262,7 @@ async function fingerprint(n: Names): Promise<string> {
 UNION ALL SELECT 'a:' || c.relname || '.' || a.attname || ':' || a.atttypid::regtype::text || ':' || a.attnotnull::text FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ANY ($1) AND a.attnum > 0 AND NOT a.attisdropped
 UNION ALL SELECT 'c:' || conname || ':' || pg_get_constraintdef(co.oid) FROM pg_constraint co JOIN pg_namespace n ON n.oid = co.connamespace WHERE n.nspname = ANY ($1)
 UNION ALL SELECT 't:' || tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ANY ($1) AND NOT t.tgisinternal
-UNION ALL SELECT 'l:' || l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ANY ($1)
+UNION ALL SELECT 'l:' || l.mode FROM pg_locks l JOIN pg_stat_activity s ON s.pid = l.pid AND s.backend_type = 'client backend' JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ANY ($1)
 ORDER BY 1`,
 		[list],
 	);

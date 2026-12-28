@@ -15,6 +15,11 @@
 		"**/*.yml",
 		"**/*.yaml",
 		"**/*.toml",
+		// Written by the TanStack Start build.
+		"examples/tanstack-start/src/routeTree.gen.ts",
+		// Written by Next.js.
+		"examples/nextjs-app-router/.next",
+		"examples/nextjs-app-router/next-env.d.ts",
 		"packages/http/openapi.json",
 		"packages/server/tests/golden",
 		"packages/server/tests/core-equivalence.baseline.json",

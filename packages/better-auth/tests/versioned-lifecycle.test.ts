@@ -86,10 +86,24 @@ async function rejection(promise: Promise<unknown>): Promise<unknown> {
 	throw new Error("expected a rejection");
 }
 
-function authWith(plugin: unknown, session: unknown) {
+/**
+ * A structural auth whose session endpoint is the plugin's own, so its answer is sealed to the call
+ * as Better Auth's would be. Without a session store Better Auth reads the session the context holds.
+ */
+function authWith(plugin: unknown, session: { actor: string; tenant: string } | null) {
+	const { endpoints } = plugin as {
+		readonly endpoints?: { rolebookSession(input: object): Promise<unknown> };
+	};
+	const held = session && {
+		session: { userId: session.actor, activeOrganizationId: session.tenant },
+		user: { id: session.actor },
+	};
 	return {
 		options: { plugins: [plugin] },
-		api: { rolebookSession: async () => session },
+		api: {
+			rolebookSession: async (input: object) =>
+				endpoints?.rolebookSession({ ...input, context: { options: {}, session: held } }),
+		},
 	};
 }
 

@@ -3,12 +3,12 @@ title: Quick start
 description: Define a policy, bind a subject, check a permission.
 ---
 
-This page walks through one complete permission check in four short steps, after a one-line install:
+Start with one file that checks one resource. Then add the hierarchy most products need, where a
+role on a workspace reaches the projects inside it.
 
-- Define a **policy** with three resource types (organization, workspace, project) and an editor role.
-- **Bind** the signed-in user and the roles your app loaded for them.
-- Pass the target project as a **trusted resource** (with its parent workspace and organization) and call `check()`.
-- Throw on denial with `enforce()`, or inspect which rules ran with `explain()`.
+- [Check one resource](#1-check-one-resource): a policy, a person, a project and two checks in one file.
+- [Add a hierarchy](#2-add-a-hierarchy): an organization, a workspace and a project, with a role that covers everything below the workspace.
+- [Enforce or explain](#3-enforce-or-explain): throw on denial, or see which rules ran.
 
 ## 0. Install
 
@@ -23,7 +23,70 @@ below is type-checked against the built package.
 npm install @rolebook/core
 ```
 
-## 1. Define a policy
+## 1. Check one resource
+
+Alice is a viewer of one project, `atlas`. Her role lets her read it, and nothing lets her edit it.
+Core uses ES modules. With Node.js 24 or later, save this as `quickstart.mts` and run
+`node quickstart.mts`.
+
+```ts title="quickstart.mts"
+import { createAuthorizer, definePolicy, trustedResource } from "@rolebook/core";
+
+const policy = definePolicy({
+  resources: {
+    project: { actions: ["read", "update"] },
+  },
+  roles: {
+    viewer: {
+      scope: "project",
+      rules: [{ effect: "allow", permission: "project:read" }],
+    },
+  },
+});
+
+// Sample data. In your app, load it with queries scoped to the signed-in user's tenant.
+const alice = { type: "user", id: "alice" } as const;
+const atlas = { type: "project", id: "atlas" } as const;
+
+const authorization = createAuthorizer(policy).bind({
+  subject: alice,
+  assignments: [
+    {
+      subject: alice,
+      role: "viewer",
+      scope: { resource: atlas, appliesTo: "self" },
+    },
+  ],
+});
+
+const project = trustedResource(atlas);
+const read = authorization.check({ permission: "project:read", resource: project });
+const edit = authorization.check({ permission: "project:update", resource: project });
+
+console.log(read.code); // ALLOWED
+console.log(edit.code); // NOT_GRANTED
+```
+
+<Callout type="warn" title="Load production data by tenant">
+  Rolebook cannot tell where your data came from. Authenticate the caller, then load their assignments
+  and the project through queries scoped to their tenant. Never build either from IDs in the request
+  alone. `trustedResource()` checks the shape of the facts you supply, not their origin. See
+  [multi-tenant setup](/docs/multi-tenant).
+</Callout>
+
+`appliesTo: "self"` limits the assignment to `atlas`. Every assignment must say how far it reaches, and
+there is no default.
+
+To check several requests for the same person, reuse the binding: `requests.map((r) => authorization.check(r))`
+returns one decision per request, in the same order. A binding is a snapshot, so bind again after you
+reload the assignments.
+
+## 2. Add a hierarchy
+
+Most products grant a role on a workspace and expect it to reach every project inside. Declare a parent
+for each type, assign the role on the workspace and pass the project's ancestry to the check.
+
+### Define the policy
 
 Resources declare their concrete actions and at most one parent type. Roles live at a scope and hold
 allow and deny rules. Define the policy once, at module level, and reuse the returned object:
@@ -55,7 +118,7 @@ export const policy = definePolicy({
 at startup rather than on a request. Permission strings are typed: `"project:archive"` would not compile, because `project`
 does not declare `archive`.
 
-## 2. Bind the request
+### Bind the request
 
 Load the subject's scoped assignments for this request from your own authoritative store, and bind
 them together with the authenticated subject. The subject itself never carries roles.
@@ -80,8 +143,9 @@ const authorization = createAuthorizer(policy).bind({
 ```
 
 `appliesTo: "descendants"` makes the assignment cover the workspace itself and everything below it.
+With `"self"`, this role would not reach any project.
 
-## 3. Check against a trusted resource
+### Check against a trusted resource
 
 Load the resource through your authoritative, tenant-scoped data path, then snapshot it with its
 complete ancestry, from the immediate parent to the root.
@@ -113,7 +177,7 @@ returns `{ allowed: false, code: "NOT_GRANTED" }`: no applicable rule allows it.
   denial code, never an accidental allow.
 </Callout>
 
-## 4. Enforce or explain
+## 3. Enforce or explain
 
 `enforce()` runs the same check and throws `AuthorizationError` on any denial, which suits handlers that
 should stop. `explain()` runs the same evaluation and adds a bounded trace of the rules it evaluated.
@@ -136,6 +200,9 @@ for (const entry of explanation.trace) {
 ## Next
 
 <Cards>
+  <Card title="Starter apps" href="/docs/starter-apps">
+    Run a Next.js, Better Auth or TanStack Start app, and make a first change to it.
+  </Card>
   <Card title="Choose how decisions run" href="/docs/choosing">
     Pick what you need around this engine: Sharing, the HTTP API, the decision service, or offline snapshots.
   </Card>

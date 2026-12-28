@@ -9,13 +9,18 @@ Rust 1.96 or later and a Tokio runtime you own. It is a client: authorization st
 
 ## Install
 
-Add the tagged SDK release from GitHub to your `Cargo.toml` alongside Tokio:
+Choose a version from the [SDK releases](/docs/sdks#choose-a-release) first. Until one is listed there,
+the tag does not exist and Cargo cannot resolve it. Then add its `sdks/rust/v` tag to your `Cargo.toml`
+alongside Tokio. `v0.1.0` is an example:
 
 ```toml
 [dependencies]
 rolebook = { git = "https://github.com/rolebook-authz/rolebook.git", tag = "sdks/rust/v0.1.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
+
+Keep the `git` and `tag` keys. The SDK is released only on GitHub, so a plain version number would ask
+crates.io for a different source.
 
 Keep the SDK version aligned with your Rolebook server version, upgrade them together, and commit
 your `Cargo.lock`.

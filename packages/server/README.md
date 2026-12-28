@@ -46,6 +46,22 @@ export const { POST, OPTIONS } = createSharingRouteHandlers({
 });
 ```
 
+TanStack Start, in a server-only module whose `sharingHandlers` you pass as `server.handlers` of the
+splat route `src/routes/api/sharing/$.ts`:
+
+```ts
+import { createSharingRouteHandlers } from "@rolebook/server/tanstack-start";
+
+export const sharingHandlers = createSharingRouteHandlers({
+	basePath: "/api/sharing",
+	sharing,
+	getContext,
+});
+```
+
+It returns `{ ANY }`, not `{ POST, OPTIONS }`: TanStack Start renders the app for a method the route
+does not handle, and with `ANY` the handler answers it with `405` and `Allow` instead.
+
 ## getContext
 
 Derive the tenant and actor from the trusted session. Do not read them from the request body, and do

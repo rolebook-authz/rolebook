@@ -44,6 +44,7 @@ import {
 	PRISMA_LABELS,
 } from "./orm-binding.js";
 import {
+	bindOrganizationPlugin,
 	bindPlugin,
 	boundClosed,
 	boundInit,
@@ -61,6 +62,7 @@ import {
 	type ResolvedAuthTables,
 	refuseBoundOnlyKeys,
 	report,
+	sealOrganizationSession,
 	type ServerBinding,
 	type TenancyPluginOptions,
 	trustedOrigins,
@@ -318,15 +320,18 @@ function scopeEndpoint(
  * Server-only (never routed over HTTP): the authoritative session's actor and active organization
  * for `getRolebook(auth).forRequest()`. It is this plugin's own endpoint, so no other plugin's
  * replacement of `getSession` (a `customSession` projection) can choose the actor or the tenant.
+ * Its answer is sealed to the `forRequest` call that asked, so a hook cannot replace or replay it.
+ * `owner` seals it: this plugin object's organization owner, or the binding of a bound kit.
  */
-function sessionEndpoint(binding?: ServerBinding) {
+function sessionEndpoint(owner: object, binding?: ServerBinding) {
 	return createAuthEndpoint(
 		"/rolebook/session",
 		{ method: "GET", metadata: { SERVER_ONLY: true, isAction: false } },
 		async (ctx) => {
 			// A bound kit answers a sealed `{ actor }` that only its own helper can open once.
 			if (binding !== undefined) return boundSession(binding, ctx) as Promise<never>;
-			return (await sessionContext(ctx)) ?? null;
+			const session = await sessionContext(ctx);
+			return session === undefined ? null : sealOrganizationSession(owner, ctx, session);
 		},
 	);
 }
@@ -646,7 +651,10 @@ function rolebookPlugin<TKit extends AnyBetterAuthSharingKit>(
 				readiness,
 			);
 	endpoints.rolebookScope = scopeEndpoint(kit, readiness, binding);
-	endpoints.rolebookSession = sessionEndpoint(binding);
+	// An organization kit's owner is this plugin object's own token: another `rolebook()` call on the
+	// same kit has another one, and instances that share this plugin object share it.
+	const organizationOwner = Object.freeze({});
+	endpoints.rolebookSession = sessionEndpoint(binding ?? organizationOwner, binding);
 	const ownModels = new Set(Object.values(kit.schema).map((model) => model.modelName));
 	// Each member-removal path's genuine operation ids, recorded by `init` for the hook.
 	const removalOperations = new Map<string, ReadonlySet<unknown>>();
@@ -804,7 +812,8 @@ function rolebookPlugin<TKit extends AnyBetterAuthSharingKit>(
 			checkModelCollisions(kit.schema, ownModels, ctx.tables as ResolvedAuthTables);
 		},
 	} satisfies BetterAuthPlugin;
-	if (binding !== undefined) bindPlugin(plugin, binding);
+	if (binding === undefined) bindOrganizationPlugin(plugin, organizationOwner);
+	else bindPlugin(plugin, binding);
 	return plugin;
 }
 

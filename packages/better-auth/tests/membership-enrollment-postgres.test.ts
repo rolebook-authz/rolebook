@@ -1,4 +1,4 @@
-import { expect, test, setDefaultTimeout, afterEach } from "bun:test";
+import { afterAll, afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import {
 	applyPostgresMigrations,
 	createPgExecutor,
@@ -25,7 +25,12 @@ import {
 	single,
 	sources,
 } from "./membership-enrollment-fixtures.js";
-import { createScratchDatabase, requireSetupCapabilities, SETUP_CAPS } from "./pg-setup.js";
+import {
+	createScratchCopy,
+	dropScratchTemplates,
+	requireSetupCapabilities,
+	SETUP_CAPS,
+} from "./pg-setup.js";
 
 requireSetupCapabilities("membership enrollment");
 setDefaultTimeout(300_000);
@@ -34,8 +39,45 @@ const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
 	for (const close of cleanup.splice(0).reverse()) await close();
 });
+afterAll(dropScratchTemplates, 60_000);
+const connect = (url: string) =>
+	new pg.Pool({
+		connectionString: url,
+		options: "-c search_path=rolebook,pg_catalog -c statement_timeout=60000",
+		max: 6,
+	});
+async function migrate(
+	url: string,
+	config: ReturnType<typeof options>,
+	memberTable: boolean,
+	uuid: boolean,
+) {
+	const pool = connect(url);
+	try {
+		await pool.query(
+			`CREATE SCHEMA app;CREATE SCHEMA rolebook;CREATE SCHEMA res;CREATE SCHEMA ctl;CREATE SCHEMA rolebook_membership;${sources(true, memberTable, uuid)}`,
+		);
+		for (const d of Object.values(config.catalog.descriptors)) {
+			await pool.query(
+				`CREATE TABLE res.${d.resourceType}s (tenant_id ${uuid ? "uuid" : "text"} NOT NULL,id text NOT NULL,version text NOT NULL,PRIMARY KEY(tenant_id,id))`,
+			);
+			await applyPostgresMigrations(
+				createPgExecutor(pool),
+				createResourceSharingMigrations(d as never),
+				{ attempts: 1 },
+			);
+		}
+	} finally {
+		await pool.end();
+	}
+}
 async function world(tenancy: unknown = membership, count = 1, uuid = false) {
-	const scratch = await createScratchDatabase(`enroll_${crypto.randomUUID().replaceAll("-", "")}`);
+	const config = options(true, tenancy, count, uuid);
+	const scratch = await createScratchCopy(
+		`enroll_${crypto.randomUUID().replaceAll("-", "")}`,
+		JSON.stringify(["enroll", count, tenancy === membership, uuid]),
+		(url) => migrate(url, config, tenancy === membership, uuid),
+	);
 	cleanup.push(async () => {
 		const deadline = performance.now() + 5000;
 		for (;;)
@@ -50,27 +92,9 @@ async function world(tenancy: unknown = membership, count = 1, uuid = false) {
 					throw e;
 			}
 	});
-	const pool = new pg.Pool({
-		connectionString: scratch.url,
-		options: "-c search_path=rolebook,pg_catalog -c statement_timeout=60000",
-		max: 6,
-	});
+	const pool = connect(scratch.url);
 	cleanup.push(() => pool.end());
 	const db = pool as unknown as BindingPgPool;
-	const config = options(true, tenancy, count, uuid);
-	await pool.query(
-		`CREATE SCHEMA app;CREATE SCHEMA rolebook;CREATE SCHEMA res;CREATE SCHEMA ctl;CREATE SCHEMA rolebook_membership;${sources(true, tenancy === membership, uuid)}`,
-	);
-	for (const d of Object.values(config.catalog.descriptors)) {
-		await pool.query(
-			`CREATE TABLE res.${d.resourceType}s (tenant_id ${uuid ? "uuid" : "text"} NOT NULL,id text NOT NULL,version text NOT NULL,PRIMARY KEY(tenant_id,id))`,
-		);
-		await applyPostgresMigrations(
-			createPgExecutor(pool),
-			createResourceSharingMigrations(d as never),
-			{ attempts: 1 },
-		);
-	}
 	const owner = createMembershipEnroller(config, postgres);
 	const migration = createMembershipLedgerMigrator({
 		dialect: "postgres",

@@ -38,7 +38,7 @@ const outputsFor = (paths) =>
 	);
 
 const ALWAYS = ["affected", "verify", "docs", "verify-decision"];
-const EXPERIMENTS = ["experiment-184", "experiment-206", "experiment-230"];
+const EXPERIMENTS = ["experiment-184", "experiment-206", "experiment-230", "experiment-workflow"];
 const PACKAGES = ["verify-core", "verify-consumers", "runtimes"];
 const BASE = "0123456789abcdef0123456789abcdef01234567";
 // Written out by hand, so a wrong rule in gate.mjs cannot agree with itself.
@@ -54,7 +54,9 @@ const FIXTURES = {
 	"manual full run": {
 		event: "workflow_dispatch",
 		paths: null,
-		succeed: Object.keys(JOBS).filter((job) => job !== "changeset-check"),
+		succeed: Object.keys(JOBS).filter(
+			(job) => !["changeset-check", "cedar-evidence"].includes(job),
+		),
 		docs: { lint: "skipped", verify: "success" },
 	},
 	"empty diff": {
@@ -75,6 +77,21 @@ const FIXTURES = {
 		succeed: [...ALWAYS, "changeset-check", "verify-core", "experiment-184", "authoring-operators"],
 		docs: { lint: "skipped", verify: "skipped" },
 	},
+	"SDK stage program only": {
+		event: "pull_request",
+		paths: ["scripts/release/published/container/stage.py"],
+		succeed: [
+			...ALWAYS,
+			"changeset-check",
+			"verify-core",
+			"experiment-184",
+			"authoring-operators",
+			"sdk-python",
+			"sdk-go",
+			"sdk-rust",
+		],
+		docs: { lint: "skipped", verify: "skipped" },
+	},
 	"experiments only": {
 		event: "pull_request",
 		paths: ["experiments/rolebook-184/reproduce.ts"],
@@ -87,12 +104,28 @@ const FIXTURES = {
 		succeed: [...ALWAYS, "changeset-check", "sdk-go"],
 		docs: { lint: "skipped", verify: "skipped" },
 	},
+	"Core source": {
+		event: "pull_request",
+		// A dependency change selects nothing that this change does not.
+		independent: "g1",
+		paths: ["src/authorizer.ts"],
+		succeed: Object.keys(JOBS).filter((job) => job !== "cedar-evidence"),
+		docs: { lint: "success", verify: "success" },
+	},
+	"Cedar evidence": {
+		event: "pull_request",
+		independent: "g1",
+		paths: ["verification/comparison/cedar/results/summary.md"],
+		succeed: Object.keys(JOBS),
+		docs: { lint: "success", verify: "success" },
+	},
 	"React source": {
 		event: "pull_request",
 		// The core job already runs, so the same selection with a dependency change is valid too.
 		independent: "g1",
 		paths: ["packages/react/src/index.ts"],
-		succeed: [...ALWAYS, "changeset-check", ...PACKAGES],
+		// The example that the Workflow experiment uses builds on React through Better Auth.
+		succeed: [...ALWAYS, "changeset-check", ...PACKAGES, "experiment-workflow"],
 		docs: { lint: "success", verify: "success" },
 	},
 };
@@ -200,7 +233,8 @@ test("the fixtures select what they are named after", () => {
 	assert.equal(scopes["core only"].experiment_184, true);
 	assert.deepEqual(scopes["experiments only"].selected, ["experiments"]);
 	assert.deepEqual(scopes["Go SDK only"].selected, ["sdks/go"]);
-	assert.equal(scopes["React source"].selected.length, 6);
+	assert.equal(scopes["React source"].selected.length, 8);
+	assert.ok(scopes["React source"].selected.includes("examples/developer-lab"));
 	assert.equal(scopes["docs only"].g15, false);
 	assert.equal(scopes["React source"].postgres, true);
 });
@@ -484,6 +518,16 @@ test("the changeset check compares with the base the selection used", () => {
 	assert.equal(condition(command, 6), null);
 	assert.ok(command.includes(`\n        BASE_SHA: ${expression("needs.affected.outputs.base")}\n`));
 	assert.match(command, /^ {6}run: bun run changeset:check -- --base "\$BASE_SHA"$/m);
+});
+
+test("the Cedar evidence check compares with the base the selection used", () => {
+	const [checkout, command, ...rest] = steps(bodies["cedar-evidence"]);
+	assert.deepEqual(rest, []);
+	assert.match(checkout, /^ {8}fetch-depth: 0\n {8}persist-credentials: false$/m);
+	assert.equal(condition(checkout, 6), null);
+	assert.equal(condition(command, 6), null);
+	assert.ok(command.includes(`\n        BASE_SHA: ${expression("needs.affected.outputs.base")}\n`));
+	assert.match(command, /^ {6}run: node \.github\/ci\/cedar-evidence\.mjs$/m);
 });
 
 test("the selection job publishes every output the gate reads and runs these tests", () => {

@@ -4157,18 +4157,22 @@ CREATE TABLE app.doc (workspace_id uuid NOT NULL, id uuid NOT NULL, version text
 						idempotencyFingerprint: "key",
 					}),
 				).resolves.toEqual({ status: "missing" });
+				const grant = mutationRequest(
+					tenantId,
+					resourceId,
+					"0",
+					"key",
+					{ kind: "grantRole", subject: alice, role: "editor" },
+					"member.granted",
+				);
+				await expect(adapter.applyMutation(grant)).resolves.toEqual({ status: "not_found" });
+				// An invalid date is refused first, as in the memory and SQLite stores.
 				await expect(
-					adapter.applyMutation(
-						mutationRequest(
-							tenantId,
-							resourceId,
-							"0",
-							"key",
-							{ kind: "grantRole", subject: alice, role: "editor" },
-							"member.granted",
-						),
-					),
-				).resolves.toEqual({ status: "not_found" });
+					adapter.applyMutation({
+						...grant,
+						audit: { ...grant.audit, occurredAt: "2026-01-01T00:00:00Z" as never },
+					}),
+				).rejects.toThrow(new RangeError("Expected a valid Date"));
 				await expect(
 					adapter.initializeResource({ tenantId, resourceId, owner, actor: owner, occurredAt: at }),
 				).resolves.toBe("not_found");
