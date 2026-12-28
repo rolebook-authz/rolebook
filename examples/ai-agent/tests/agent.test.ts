@@ -45,6 +45,13 @@ describe("an approval", () => {
 		expect(server.count).toEqual({ toolRuns: 1, writes: 1 });
 	});
 
+	test("a completed turn cannot start another call through resume", async () => {
+		const { agent, resume, server } = await approved();
+		const done = await resume();
+		await expect(agent.resume(model, done)).rejects.toThrow("Nothing is waiting");
+		expect(server.count).toEqual({ toolRuns: 1, writes: 1 });
+	});
+
 	test("does not come from a yes in the messages", async () => {
 		const { server, agent } = start();
 		const asked = await agent.run(model, ask);
@@ -123,6 +130,28 @@ describe("the role behind the call", () => {
 		expect(server.count.toolRuns).toBe(0);
 	});
 
+	test("a service with Maya's ID cannot use or revoke her roles", async () => {
+		const { server, queue, agentFor, agent } = start();
+		const service = { tenantId: maya.tenantId, subject: { type: "service", id: maya.subject.id } };
+		expect(server.session(service).assignments).toEqual([]);
+		expect((await agentFor(service).run(model, ask)).text).toBe(REFUSED);
+		expect(await queue.list()).toEqual([]);
+		expect(server.count.toolRuns).toBe(0);
+		expect(() => server.rename(service, "rename-1", rename)).toThrow("Access was lost");
+		expect(() => server.revoke(service, "atlas")).toThrow("There is no such role");
+		expect((await agent.run(model, ask)).waiting).toHaveLength(1);
+		expect(server.count.writes).toBe(0);
+	});
+
+	test("restoring a role twice does not leave an extra grant after revocation", async () => {
+		const { server, agent } = start();
+		const restore = server.revoke(maya, "atlas");
+		restore();
+		restore();
+		server.revoke(maya, "atlas");
+		expect((await agent.run(model, ask)).text).toBe(REFUSED);
+	});
+
 	test("is checked again after the approval", async () => {
 		const { server, resume } = await approved();
 		server.revoke(maya, "atlas");
@@ -163,6 +192,30 @@ describe("saving once for each call ID", () => {
 		await agent.resume(model, again);
 		// Two approvals for the same call are still one write.
 		expect(server.count).toEqual({ toolRuns: 2, writes: 1 });
+	});
+
+	test("separates the same call ID across people and organizations", () => {
+		const { server } = start();
+		const calls = [
+			[maya, "Maya at Studio"],
+			[user("studio", "noor"), "Noor at Studio"],
+			[user("harbor", "maya"), "Maya at Harbor"],
+		] as const;
+		for (const [person, title] of [...calls, ...calls]) {
+			const input = { id: "atlas", title };
+			expect(server.rename(person, "same-id", input)).toEqual(input);
+		}
+		expect(server.title("studio", "atlas")).toBe("Noor at Studio");
+		expect(server.title("harbor", "atlas")).toBe("Maya at Harbor");
+		expect(server.count).toEqual({ toolRuns: 6, writes: 3 });
+	});
+
+	test("requires a call ID even for a draft", () => {
+		const { server } = start();
+		for (const id of ["", " "]) {
+			expect(() => server.rename(maya, id, { ...rename, id: "budget" })).toThrow("call ID");
+		}
+		expect(server.count.writes).toBe(0);
 	});
 
 	test("does not undo a newer rename", async () => {

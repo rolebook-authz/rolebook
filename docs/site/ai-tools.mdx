@@ -66,6 +66,9 @@ bun run demo
 ```
 
 [Starter apps](/docs/starter-apps#ai-agent) has the expected answers and a first change to make.
+The demo resumes a pending turn in memory. If you save conversations, check who can access each turn and
+[convert the history with the guarded tools](#hide-fields-from-the-model) on each request. Earlier inputs
+and assistant replies may still contain protected data even when the tool result is withheld.
 
 ## Guard your first tool
 

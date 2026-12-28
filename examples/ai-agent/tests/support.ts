@@ -13,7 +13,8 @@ export const user = (tenantId: string, id: string): Person => ({
 });
 
 export function start(guardrails = activeGuardrails) {
-	let now = Date.parse("2030-01-01T00:00:00Z");
+	// Guardrails checks expiry against both the store and the system clock.
+	let now = Date.now();
 	const server = createServer();
 	const store = createMemoryApprovalStore({ clock: () => new Date(now) });
 	const queueOf = (tenant: string) => createApprovals({ tenant, guardrails, store });

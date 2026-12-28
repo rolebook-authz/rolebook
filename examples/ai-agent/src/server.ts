@@ -46,11 +46,16 @@ export function createServer() {
 	const find = (tenantId: string, id: string) =>
 		documents.find((row) => row.tenantId === tenantId && row.id === id);
 
+	const samePerson = (row: Person, who: Person) =>
+		row.tenantId === who.tenantId &&
+		row.subject.type === who.subject.type &&
+		row.subject.id === who.subject.id;
+
 	/** The roles this person has right now. */
-	const assignmentsOf = ({ tenantId, subject }: Person) =>
+	const assignmentsOf = (who: Person) =>
 		roles
-			.filter((row) => row.tenantId === tenantId && row.subject.id === subject.id)
-			.map(({ documentId }) => ({
+			.filter((row) => samePerson(row, who))
+			.map(({ documentId, subject }) => ({
 				subject,
 				role: "editor" as const,
 				scope: { resource: { type: "document", id: documentId }, appliesTo: "self" as const },
@@ -77,6 +82,7 @@ export function createServer() {
 		 */
 		rename(who: Person, callId: string, { id, title }: Rename): Rename {
 			count.toolRuns += 1;
+			if (!callId.trim()) throw new Error("A tool call ID is required");
 			const row = find(who.tenantId, id);
 			const target = resource(who.tenantId, id);
 			if (!row || !target) throw new Error("The document is gone");
@@ -99,16 +105,14 @@ export function createServer() {
 		},
 
 		/** Takes away the person's role on a document. The returned function gives it back. */
-		revoke({ tenantId, subject }: Person, documentId: string): () => void {
-			const at = roles.findIndex(
-				(row) =>
-					row.tenantId === tenantId &&
-					row.subject.id === subject.id &&
-					row.documentId === documentId,
-			);
+		revoke(who: Person, documentId: string): () => void {
+			const at = roles.findIndex((row) => samePerson(row, who) && row.documentId === documentId);
 			if (at === -1) throw new Error("There is no such role");
 			const removed = roles.splice(at, 1);
-			return () => void roles.push(...removed);
+			return () => {
+				const role = removed.pop();
+				if (role) roles.push(role);
+			};
 		},
 	};
 }

@@ -157,6 +157,41 @@ describe("Changesets release plan", () => {
 		expect(parsed.privatePackages).toEqual({ version: false, tag: false });
 	});
 
+	test("literal workspaces contribute their own manifest and never their build output", async () => {
+		const root = writeFixture((dir) => {
+			put(
+				dir,
+				".",
+				manifest("@rolebook/core", "1.0.0", {
+					workspaces: ["packages/*", "examples/app", "skills"],
+				}),
+			);
+			put(dir, "packages/adapter", manifest("@rolebook/adapter", "1.0.0"));
+			put(dir, "examples/app", manifest("app", "0.0.0", { private: true }));
+			put(dir, "skills", manifest("skills", "0.0.0", { private: true }));
+			put(dir, "examples/app/.next", { type: "commonjs" });
+			put(dir, "skills/dist", manifest("generated", "1.0.0"));
+		});
+		try {
+			const { packages, seesRoot } = await discoverReleasePackages(root);
+			expect(packages.map((pkg) => pkg.directory).sort()).toEqual([
+				".",
+				"examples/app",
+				"packages/adapter",
+				"skills",
+			]);
+			expect(
+				stagingLayout(packages, seesRoot)
+					.map((entry) => entry.name)
+					.sort(),
+			).toEqual(["@rolebook/adapter", "@rolebook/core"]);
+			put(root, "examples/app", { private: true });
+			await expect(discoverReleasePackages(root)).rejects.toThrow(/needs a name and version/);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	test("Changesets omits the root package until staging maps it back", async () => {
 		const discovered = await discoverReleasePackages(repo);
 		expect(discovered.seesRoot).toBe(false);

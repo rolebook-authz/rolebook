@@ -53,8 +53,8 @@ Step 4 shows two separate protections:
 
 - **The approval says who may run what, and until when.** It covers one exact call: the same person, tool, call ID and
   input. Until it expires after five minutes, that call may run again. The approval is not used up.
-- **The application saves once.** `rename()` in `src/server.ts` remembers the result for each call ID. When the call
-  comes back, it returns that result and leaves the title alone, also if someone has renamed the document since.
+- **The application saves once.** `rename()` in `src/server.ts` keys saved results by tenant, subject type, subject ID
+  and call ID. A retry returns the first result and leaves any later title change intact.
 
 Without the second part, a repeated call would write twice with one valid approval. Without the first, a new call ID
 would be enough to write.
@@ -93,16 +93,22 @@ Run `bun run demo` again:
 
 ## Take it into your app
 
-- Replace `scriptedModel()` with your model. The provider then creates the call IDs. Store the messages, so a
-  repeated call keeps its ID.
-- Replace `maya` with the person from your verified session. Take the approver from the session of the person who
-  presses "Approve", never from the request body.
+- Replace `maya` with the person from your verified session. Look up roles by tenant, subject type and subject ID.
+  Take the approver from the session of the person who presses "Approve".
+- Replace `scriptedModel()` with your model. Give each new call a distinct, nonempty ID across conversations and
+  keep that ID on retries. If your provider reuses IDs, scope them to the conversation on the server before the
+  approval check. Use the same scoped ID for the write.
+- The demo resumes a pending turn in memory. For persistent chats, store UI messages by tenant, subject and
+  conversation. Check access before loading history. On each request, use
+  [`convertToModelMessages(messages, { tools })`](https://rolebook.dev/docs/ai-tools#hide-fields-from-the-model)
+  with the guarded tools to check earlier tool results again. Passing stored model messages directly skips this
+  check. Tool inputs and assistant text can still contain an old title, so omit turns the person can no longer see.
 - Keep approvals in your database with the SQL approval store in `@rolebook/sharing-postgres/guardrails` or
   `@rolebook/sharing-sqlite/guardrails`. The memory store is for one process.
 - The memory in `rename()` works only because nothing can run between its check and its write. In a database, put the
   role check, the call ID and the write in one transaction.
 
-For edits where Rolebook does that transaction, use an
+For transactional edits on PostgreSQL, use an
 [edit binding](https://rolebook.dev/docs/ai-tools#edits-that-commit-only-with-current-access).
 [`examples/delegated-agent-sqlite`](../delegated-agent-sqlite/README.md) shows such transactions in SQLite: access is checked
 inside the same transaction as the write, and a repeated edit returns its first receipt.

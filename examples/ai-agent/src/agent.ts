@@ -73,8 +73,9 @@ export function createAgent({ server, person, guardrails, store }: AgentOptions)
 		 * Continues a waiting turn. The "yes" only tells the AI SDK to try the call again. It approves
 		 * nothing: the guarded tool still looks for Ari's approval in the queue.
 		 */
-		resume: (model: LanguageModel, { messages, waiting }: Turn): Promise<Turn> =>
-			run(model, [
+		async resume(model: LanguageModel, { messages, waiting }: Turn): Promise<Turn> {
+			if (waiting.length === 0) throw new Error("Nothing is waiting for approval");
+			return run(model, [
 				...messages,
 				{
 					role: "tool",
@@ -84,6 +85,7 @@ export function createAgent({ server, person, guardrails, store }: AgentOptions)
 						approved: true,
 					})),
 				},
-			]),
+			]);
+		},
 	};
 }
