@@ -6,7 +6,11 @@ import { readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { BaseBuilder, createBaseBuilderConfig } from "@workflow/builders";
+import {
+	BaseBuilder,
+	createBaseBuilderConfig,
+	createWorkflowQueueTrigger,
+} from "@workflow/builders";
 import { createWorld, type LocalWorld } from "@workflow/world-local";
 import { getRun, resumeHook, start } from "workflow/api";
 import { hydrateResourceIO, observabilityRevivers } from "workflow/observability";
@@ -174,9 +178,16 @@ export async function openWorkflows(dataDir: string, host: StepHost) {
 	const bundle = (await import(pathToFileURL(BUNDLE).href)) as {
 		POST(request: Request): Promise<Response>;
 	};
-	const world: LocalWorld = createWorld({ dataDir, recoverActiveRuns: true });
-	// Queue messages go straight to the handler, so nothing listens on a port.
-	world.registerHandler("__wkf_workflow_", (request) => bundle.POST(request));
+	// Match the SDK's queue namespace. Local World falls back to HTTP for an unregistered prefix.
+	// Keep even that fallback off any inherited app URL. Port zero has no listening service.
+	const world: LocalWorld = createWorld({
+		dataDir,
+		recoverActiveRuns: true,
+		baseUrl: "http://127.0.0.1:0",
+	});
+	// Queue triggers end in a wildcard. Direct handlers take just the prefix.
+	const { topic } = createWorkflowQueueTrigger();
+	world.registerHandler(topic.slice(0, -1), (request) => bundle.POST(request));
 	setWorld(world);
 	await world.start?.();
 

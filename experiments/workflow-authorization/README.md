@@ -24,6 +24,10 @@ bun ci
 bun run verify
 ```
 
+Verification first repeats the control with `WORKFLOW_QUEUE_NAMESPACE=demo` and an unreachable
+HTTP destination. Local World delivers the namespaced queue directly to the in-process handler.
+The full suite then runs with the caller's queue namespace or the default.
+
 Two workflows fail intentionally. The tests remove a credential before the write and after the commit.
 
 ## What is real
@@ -52,7 +56,7 @@ Recorded on 2026-12-28 with Bun 1.4.3 on macOS (Apple silicon): 21 tests passed.
 | in one organization | a workflow of another organization resumes, for an agent with the same ID | `committed` | 1 |
 | after an attempt that could not write | Workflow retries the step | `REFUSED`, settled as `void` | 0 |
 | not at all | the answer to a committed edit is lost, and Workflow retries | `replayed`, same receipt | 1 |
-| after the commit: the owner loses the role | the same retry, then a new workflow | `replayed`, same receipt, then `REFUSED` | 1 |
+| after the commit: the owner loses the role | the same retry, then a second workflow resumes from its pause | `replayed`, same receipt, then `REFUSED` | 1 |
 | after the commit: the owner loses the role | the process is killed before Workflow records the answer, and a new process recovers | `replayed`, same receipt | 1 |
 | after the commit: the run is stopped | the answer is lost, and Workflow retries | `REFUSED`, settled as `receipt` | 1 |
 | after the commit: the run stops inside the first step attempt | the database acknowledgement is lost | `REFUSED`, settled with the original receipt | 1 |
@@ -134,7 +138,8 @@ Read for `workflow` 5.13.2, from the documentation inside the npm package:
 - [Hooks](https://workflow-sdk.dev/docs/foundations/hooks) and
   [`resumeHook()`](https://workflow-sdk.dev/docs/api-reference/workflow-api/resume-hook)
 - [Event sourcing](https://workflow-sdk.dev/docs/how-it-works/event-sourcing): replay from recorded results
-- [Local World](https://workflow-sdk.dev/worlds/local): storage, and recovery after a restart
+- [Local World](https://workflow-sdk.dev/worlds/local) for storage and recovery after a restart
+- [Queue namespaces](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_queue_namespace) for matching the build and runtime
 - [QuickJS runtime](https://workflow-sdk.dev/docs/advanced/quickjs-runtime)
 - [Speculative decisions](https://workflow-sdk.dev/docs/advanced/speculative-decisions)
 

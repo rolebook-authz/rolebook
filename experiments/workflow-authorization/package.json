@@ -7,7 +7,8 @@
 	"scripts": {
 		"typecheck": "tsc -p tsconfig.json",
 		"test": "bun test --timeout 60000 ./permissions.test.ts",
-		"verify": "bun run typecheck && bun run test"
+		"test:namespace": "WORKFLOW_QUEUE_NAMESPACE=demo WORKFLOW_LOCAL_BASE_URL=http://127.0.0.1:1 bun run test -t 'control: with unchanged access'",
+		"verify": "bun run typecheck && bun run test:namespace && bun run test"
 	},
 	"dependencies": {
 		"@workflow/builders": "5.4.0",
