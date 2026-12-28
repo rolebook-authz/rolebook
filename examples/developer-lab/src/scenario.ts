@@ -247,6 +247,10 @@ export function createScenario({ onToolStart }: ScenarioOptions = {}) {
 		get minutes() {
 			return minutes;
 		},
+		/** A result can cross another grant or clock change on its way to the page. */
+		get accessVersion() {
+			return access;
+		},
 		get selection() {
 			return selection;
 		},

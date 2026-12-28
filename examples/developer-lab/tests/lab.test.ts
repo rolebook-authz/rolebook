@@ -33,6 +33,21 @@ async function inspect(lab: ReturnType<typeof start>) {
 const waitingCall = ({ state }: ReturnType<typeof start>) =>
 	state.scenario.proposal?.call.toolCallId ?? "none";
 
+// Hold the real result between the scenario's final check and the lab's continuation.
+function beforeDisplay(
+	lab: ReturnType<typeof start>,
+	action: "read" | "propose" | "confirm",
+	change: () => Promise<void>,
+) {
+	const { scenario } = lab.state;
+	const run = scenario[action];
+	scenario[action] = async (value: string = "") => {
+		const result = await run(value);
+		await change();
+		return result;
+	};
+}
+
 describe.each(adapters.map(({ id }) => id))("%s controls", (adapter) => {
 	test("read, propose, revoke, then see the refusal", async () => {
 		const lab = start();
@@ -73,6 +88,33 @@ describe.each(adapters.map(({ id }) => id))("%s controls", (adapter) => {
 		expect(lab.state.outcome?.type).toBe("renamed");
 		expect(lab.state.busy).toBe(false);
 	});
+
+	test("a restore queued just after a proposal cannot leave a denial", async () => {
+		const lab = start();
+		await lab.act("adapter", adapter);
+		await lab.act("revoke", "maya-editor");
+		const running = lab.act("propose");
+		queueMicrotask(() => void lab.act("restore", "maya-editor"));
+		await running;
+		expect(lab.state.outcome?.type).toBe("stale");
+		expect(lab.state.scenario.proposal).toBeUndefined();
+		expect(await inspect(lab)).toBeUndefined();
+	});
+
+	test("a new call hides the previous output and decision while it runs", async () => {
+		const lab = start();
+		await lab.act("adapter", adapter);
+		await lab.act("read");
+		const running = lab.act("propose");
+		expect(page(lab)).toContain("Checking access");
+		expect(page(lab)).not.toContain("Inspect the decision");
+		expect(page(lab)).not.toContain("Removed: budget");
+		await running;
+		const confirming = lab.act("confirm", waitingCall(lab));
+		expect(page(lab)).not.toContain("No call yet");
+		await confirming;
+		expect(page(lab)).toContain("Rename saved");
+	});
 });
 
 describe.each(adapters.map(({ id }) => id))("%s explanations", (adapter) => {
@@ -83,6 +125,68 @@ describe.each(adapters.map(({ id }) => id))("%s explanations", (adapter) => {
 		await lab.act("document", document);
 		return lab;
 	};
+
+	test("a read that lost access before display never reaches the model panel or activity", async () => {
+		const lab = await startAs("ari");
+		beforeDisplay(lab, "read", () => lab.act("revoke", "ari-owner"));
+		await lab.act("read");
+		expect(lab.state.outcome).toEqual({ type: "stale" });
+		expect(page(lab)).not.toContain("Every field returned");
+		expect(lab.state.notice).not.toContain("Returned");
+		expect(lab.state.activity.some(({ detail }) => detail.includes("Returned"))).toBe(false);
+		expect(await inspect(lab)).toBeUndefined();
+		expect(lab.state.busy).toBe(false);
+	});
+
+	test("a restore before display supersedes read, proposal and confirmation refusals", async () => {
+		for (const action of ["read", "propose", "confirm"] as const) {
+			const lab = await startAs(action === "read" ? "ari" : "maya");
+			const grant = action === "read" ? "ari-owner" : "maya-editor";
+			if (action === "confirm") await lab.act("propose");
+			await lab.act("revoke", grant);
+			beforeDisplay(lab, action, () => lab.act("restore", grant));
+			await lab.act(action, waitingCall(lab));
+			expect(lab.state.outcome).toEqual({ type: "stale" });
+			expect(lab.state.activity.some(({ detail }) => detail.includes("refused"))).toBe(false);
+			expect(lab.state.scenario.documents.atlas.title).toBe("Atlas launch plan");
+			expect(lab.state.scenario.proposal).toBeUndefined();
+			expect(await inspect(lab)).toBeUndefined();
+		}
+	});
+
+	test("a cancelled proposal cannot reappear when its result arrives", async () => {
+		const lab = await startAs("maya");
+		beforeDisplay(lab, "propose", () => lab.act("cancel"));
+		await lab.act("propose");
+		expect(lab.state.outcome).toBeUndefined();
+		expect(lab.state.notice).toContain("Cancelled");
+		expect(lab.state.scenario.proposal).toBeUndefined();
+		expect(lab.state.busy).toBe(false);
+	});
+
+	test("a grant change before a proposal is displayed leaves nothing to approve", async () => {
+		const lab = await startAs("maya");
+		beforeDisplay(lab, "propose", () => lab.act("advance"));
+		await lab.act("propose");
+		expect(lab.state.scenario.proposal).toBeUndefined();
+		expect(lab.state.outcome?.type).toBe("stale");
+		expect(page(lab)).not.toContain('data-do="confirm"');
+		expect(await inspect(lab)).toBeUndefined();
+	});
+
+	test("the last check preserves a saved title and a denial that still holds", async () => {
+		const lab = await startAs("maya");
+		await lab.act("propose");
+		beforeDisplay(lab, "confirm", () => lab.act("advance"));
+		await lab.act("confirm", waitingCall(lab));
+		expect(lab.state.outcome?.type).toBe("renamed");
+		expect(lab.state.scenario.documents.atlas.title).toBe("Atlas launch plan (final)");
+		beforeDisplay(lab, "propose", () => lab.act("advance"));
+		await lab.act("draft", "Another title");
+		await lab.act("propose");
+		expect(lab.state.outcome?.type).toBe("refused");
+		expect(await inspect(lab)).toBe("Denied: Rename");
+	});
 
 	test("inspects the decision behind each result, and nothing before one", async () => {
 		const maya = await startAs("maya");
@@ -317,6 +421,9 @@ test("every tool and every choice draws", async () => {
 
 test("an action or value that no control has is an error", async () => {
 	const lab = start();
+	await lab.act("propose");
+	const { selection, proposal } = lab.state.scenario;
+	const { role, notice } = lab.state;
 	for (const [name, value] of [
 		["toString", ""],
 		["person", "mallory"],
@@ -324,6 +431,12 @@ test("an action or value that no control has is an error", async () => {
 		["check", "other"],
 		["revoke", "other"],
 		["locate", "admin/rename"],
+		["locate", "owner/unknown"],
+		["inspect", "ari/atlas/unknown"],
 	] as const)
 		await expect(lab.act(name, value)).rejects.toThrow("Unknown");
+	expect(lab.state.scenario.selection).toBe(selection);
+	expect(lab.state.scenario.proposal).toBe(proposal);
+	expect(lab.state.role).toBe(role);
+	expect(lab.state.notice).toBe(notice);
 });

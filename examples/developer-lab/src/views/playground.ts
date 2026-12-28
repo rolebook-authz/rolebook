@@ -28,7 +28,12 @@ const REFUSED_BY: Readonly<Record<Refusal["by"], string>> = {
 };
 
 /** The headline, its explanation and its colour. */
-function summary({ scenario, outcome }: LabState): readonly [string, string, "yes" | "no" | ""] {
+function summary({
+	scenario,
+	outcome,
+	busy,
+}: LabState): readonly [string, string, "yes" | "no" | ""] {
+	if (busy) return ["Checking access", "Waiting for the result.", ""];
 	if (scenario.proposal && (outcome === undefined || outcome.type === "proposed")) {
 		const hint = scenario.canRename(scenario.selection)
 			? "Revoke access first to see the call refused."
@@ -65,7 +70,8 @@ function summary({ scenario, outcome }: LabState): readonly [string, string, "ye
 	}
 }
 
-function response({ scenario, outcome }: LabState): string {
+function response({ scenario, outcome, busy }: LabState): string {
+	if (busy) return "Waiting for the result.";
 	if (outcome?.type === "read" || outcome?.type === "renamed") return json(outcome.output);
 	if (outcome?.type === "refused")
 		return outcome.message ?? "Nothing. The application made no call.";
@@ -75,7 +81,8 @@ function response({ scenario, outcome }: LabState): string {
 }
 
 /** The check that decided what is on screen. Before a decision there is nothing to inspect. */
-function decided({ scenario, outcome }: LabState): Check | undefined {
+function decided({ scenario, outcome, busy }: LabState): Check | undefined {
+	if (busy) return undefined;
 	if (scenario.proposal) return checkById("rename");
 	switch (outcome?.type) {
 		case "read": {
@@ -96,7 +103,7 @@ function decided({ scenario, outcome }: LabState): Check | undefined {
 
 function review(state: LabState): Markup | false {
 	const { proposal, selection } = state.scenario;
-	if (!proposal) return false;
+	if (!proposal || state.busy) return false;
 	const vercel = selection.adapter === "vercel";
 	return html`<section class="box stack" aria-labelledby="review-title">
 		<div>
@@ -117,7 +124,7 @@ function review(state: LabState): Markup | false {
 
 function controls(state: LabState): Markup {
 	const { scenario, draft } = state;
-	if (scenario.proposal) {
+	if (scenario.proposal && !state.busy) {
 		return html`<div class="actions">${
 			scenario.canRename(scenario.selection)
 				? button("revoke-rename", "", "Revoke rename access", { kind: "danger" })
@@ -149,6 +156,8 @@ export function playground(state: LabState): Markup {
 	const returned = returnedFields(state.outcome);
 	const [title, reason, kind] = summary(state);
 	const inspected = decided(state);
+	const guard = adapters.find(({ id }) => id === adapter)?.guard;
+	const noResult = state.busy || state.outcome?.type === "stale";
 	const byApplication = state.outcome?.type === "refused" && state.outcome.by === "application";
 	return html`${intro("AI authorization playground", "See what a guarded tool returns. Then propose a rename and revoke access before it runs.")}
 	<div class="form">
@@ -184,7 +193,7 @@ export function playground(state: LabState): Markup {
 			${review(state)}
 			<div class="between">
 				<h3>What the model gets</h3>
-				<code>${byApplication ? "No call" : adapters.find(({ id }) => id === adapter)?.guard}</code>
+				${!noResult && html`<code>${byApplication ? "No call" : guard}</code>`}
 			</div>
 			<pre class="out" data-output>${response(state)}</pre>
 			<div class="between">

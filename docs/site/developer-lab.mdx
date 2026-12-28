@@ -18,7 +18,8 @@ bun run workspaces -- verify --package @rolebook/example-developer-lab
 ```
 
 This builds the packages the lab uses, builds the page and runs its tests. Then open
-`examples/developer-lab/dist/rolebook-developer-lab.html` in your browser. You can copy that file anywhere. The page is tested in Chromium only.
+`examples/developer-lab/dist/rolebook-developer-lab.html` in your browser. You can copy that file anywhere.
+The page is tested in Chromium only.
 
 ## Refuse a rename after access ends
 
@@ -31,9 +32,9 @@ This builds the packages the lab uses, builds the page and runs its tests. Then 
    next to a field to see why it was returned or removed.
 
 Select **Reset** to start again, and choose another adapter to compare them. If grants or the clock change
-while the lab checks a proposal, start a new proposal. Once a rename is waiting for review, you can still
-run it to see the guard check current access. The lab discards an outdated refusal if access returns before
-the result arrives. Each refusal names who stopped the call.
+before the lab displays a read or a proposal, start it again. Once a rename is waiting for review, you can
+still run it to see the guard check current access. The lab discards an outdated refusal if access returns
+before the result appears. A rename that already succeeded stays saved. Each refusal names who stopped the call.
 
 | Refused by | What happened |
 | --- | --- |

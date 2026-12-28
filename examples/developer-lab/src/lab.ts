@@ -166,11 +166,29 @@ export function createLab(
 
 	const run = async (title: string, call: () => Promise<Outcome>) => {
 		state.busy = true;
+		state.outcome = undefined;
 		ticket += 1;
 		const mine = ticket;
+		const before = scenario.accessVersion;
 		try {
-			const outcome = await call();
+			let outcome = await call();
 			if (mine !== ticket) return;
+			// Cancellation already logged its own result. Don't announce a review that is gone.
+			if (outcome.type === "proposed" && scenario.proposal !== outcome.proposal) return;
+			// The scenario's promise can settle before another action runs. Check again here,
+			// without yielding between this check and updating the result, notice and activity.
+			if (before !== scenario.accessVersion) {
+				if (outcome.type === "proposed") {
+					scenario.cancel();
+					outcome = { type: "stale" };
+				} else if (
+					outcome.type === "read" ||
+					(outcome.type === "refused" &&
+						(outcome.operation === "read" || scenario.canRename(scenario.selection)))
+				) {
+					outcome = { type: "stale" };
+				}
+			}
 			state.outcome = outcome;
 			if (outcome.type === "renamed") state.draft = "";
 			log(title, describe(outcome));
@@ -227,6 +245,7 @@ export function createLab(
 		},
 		/** Revokes every active grant that lets the waiting caller rename the document. */
 		"revoke-rename": () => {
+			if (!scenario.proposal) return;
 			const { person, document } = scenario.selection;
 			const giving = scenario
 				.grantsOf(person, document)
@@ -256,15 +275,17 @@ export function createLab(
 		/** Opens the debugger for `person/document/check`. */
 		inspect: (value: string) => {
 			const [person = "", document = "", check = ""] = value.split("/");
+			const target = checkById(check);
 			select({ person: pick(people, person).id as PersonId, document: pickDocument(document) });
-			state.check = checkById(check);
+			state.check = target;
 			state.tool = "debugger";
 		},
 		/** Opens the graph for `role/check`. */
 		locate: (value: string) => {
 			const [role = "", check = ""] = value.split("/");
+			const target = checkById(check);
 			actions.role(role);
-			actions.check(check);
+			state.check = target;
 			state.tool = "graph";
 		},
 
@@ -288,8 +309,16 @@ export function createLab(
 			if (!Object.hasOwn(actions, name)) throw new Error(`Unknown action ${name}`);
 			// A second click must not remove the first one's notice or draw the page again.
 			if (state.busy && CALLS.includes(name)) return;
+			const previous = state.notice;
 			state.notice = "";
-			const running = actions[name as keyof typeof actions](value);
+			let running: void | Promise<void>;
+			try {
+				running = actions[name as keyof typeof actions](value);
+			} catch (error) {
+				// Invalid control values are rejected synchronously, before any redraw.
+				state.notice = previous;
+				throw error;
+			}
 			// Typing must not redraw the field that has the focus.
 			if (name === "draft") return;
 			onChange();
