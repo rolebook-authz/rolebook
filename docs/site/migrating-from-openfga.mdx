@@ -523,11 +523,14 @@ Start both numbers from the revision that your import was taken at.
 
 ### Compare without changing the answer
 
-Your application supplies every `declare` below, except `openfgaAllows`, which is the function above.
+Before you use this file, uncomment `import { openfgaAllows } from "./openfga.ts"` and remove
+`declare function openfgaAllows(...)`. That `declare` is only there so the snippet type-checks without `./openfga.ts`.
+Then replace each remaining `declare` line with your application's own value or function.
 
 ```ts title="can-edit.ts"
 import { trustedResource, type AuthorizationRequest, type RolebookPolicy } from "@rolebook/core";
 import { createShadowComparison } from "@rolebook/migrate";
+// Uncomment this import and remove the declare below it, which only stands in for ./openfga.ts.
 // import { openfgaAllows } from "./openfga.ts";
 declare function openfgaAllows(user: string, relation: string, object: string): Promise<boolean>;
 
@@ -637,7 +640,7 @@ failures are frequent, because those requests were never compared.
 | --- | --- | --- |
 | Where a check runs | A server you deploy, or a [Go library](https://openfga.dev/docs/getting-started/setup-openfga/configure-openfga). | A function call in your TypeScript process. Another service can call a [decision service](/docs/decision-service) that you host. |
 | Where data lives | Its own [PostgreSQL, MySQL or SQLite store](https://openfga.dev/docs/getting-started/setup-openfga/configure-openfga#configuring-data-storage). The production guide recommends a database [used only for OpenFGA](https://openfga.dev/docs/best-practices/running-in-production#database-recommendations). | Your application's database. Core stores nothing, and Sharing adds its tables there. |
-| Consistency | Strong while the cache is off, which is [the default](https://openfga.dev/docs/interacting/consistency#cache-expiration), and every read uses the primary database. With the cache on, or with an asynchronous [PostgreSQL read replica](https://openfga.dev/docs/getting-started/setup-openfga/configure-openfga#postgresql-read-replicas-configuration), a check can miss a recent write unless it asks for higher consistency. | Core is as current as the rows you load. Read them in one snapshot. Sharing reads its state for each decision and does not cache an allow. |
+| Consistency | Strong while the cache is off, which is [the default](https://openfga.dev/docs/interacting/consistency#cache-expiration), and, without a read replica, every read uses the primary database. With the cache on, or with an asynchronous [PostgreSQL read replica](https://openfga.dev/docs/getting-started/setup-openfga/configure-openfga#postgresql-read-replicas-configuration), a check can miss a recent write unless it asks for higher consistency. | Core is as current as the rows you load. Read them in one snapshot. Sharing reads its state for each decision and does not cache an allow. |
 | Keeping data in step | Data that also lives in your application is [synchronized to the store or sent with the request](https://openfga.dev/docs/best-practices/adoption-patterns#provide-request-level-data). | A grant and the row it protects can commit in one transaction. |
 | Model changes | Each write creates an [immutable model](https://openfga.dev/docs/getting-started/immutable-models) with an ID. | The policy is code you review and deploy. Sharing can also [version it](/docs/sharing/versioned). |
 
