@@ -198,6 +198,7 @@ describe("TanStack Start plans", () => {
 		for (const path of [
 			"src/routes/api/webhooks/clerk/index.ts",
 			"src/routes/api.webhooks.clerk.index.tsx",
+			"src/routes/api.webhooks.clerk.index.route.ts",
 		]) {
 			const { plan } = app(START, { [path]: "// mine" });
 			expect((await plan(...sharing, "--auth", "clerk")).conflicts).toEqual([path]);
@@ -237,6 +238,8 @@ describe("TanStack Start plans", () => {
 			"src/routes/api.auth.$.ts",
 			"src/routes/api/auth.$.tsx",
 			"src/routes/api.auth.$.route.ts",
+			"src/routes/api.[auth].$.route.ts",
+			"src/routes/api.a[u]th.$.ts",
 			"src/routes/api/auth/$/route.tsx",
 			"src/routes/(backend)/api/auth/$.ts",
 			"src/routes/(backend).api.auth.$.route.jsx",
@@ -297,6 +300,32 @@ describe("TanStack Start plans", () => {
 			"src/authz/auth.ts": 'export { auth } from "../auth";\n',
 		});
 		expect(lacking((await own.plan(...sharing, "--auth", "better-auth")).nextSteps)).toEqual([]);
+	});
+
+	test("Start identifies retained providers and contexts without stale-session protection", async () => {
+		for (const auth of ["clerk", "workos", "custom"]) {
+			const { plan, read } = app();
+			const args = [...sharing, "--auth", auth, "--react"];
+			await plan(...args, "--framework", "hono");
+			const provider = "src/authz/rolebook-provider.tsx";
+			const context = "src/authz/context.ts";
+			const before = [read(provider), read(context)];
+			const steps = (await plan(...args)).nextSteps.join("\n");
+			expect(steps).toContain(`${provider} needs scopeHeaders`);
+			if (auth === "custom") expect(steps).toContain(`${context} needs verifiedSession`);
+			expect([read(provider), read(context)]).toEqual(before);
+			const fresh = app();
+			await fresh.plan(...args);
+			expect((await fresh.plan(...args)).nextSteps.join("\n")).not.toContain("needs scopeHeaders");
+		}
+	});
+
+	test("Start warns about unverified linked modules without following them", async () => {
+		const { cwd, plan } = app(START, { "src/authz/.keep": "" });
+		symlinkSync("absent", join(cwd, "src/authz/authorizer.ts"));
+		expect((await plan()).nextSteps.join("\n")).toContain(
+			"src/authz/authorizer.ts could not be verified",
+		);
 	});
 
 	test("switching a Node project to Start calls out unmarked server files", async () => {
@@ -473,6 +502,15 @@ test("Start providers send the displayed scope and the verified session can only
 			"verify.ts",
 			`
 import assert from "node:assert/strict";
+import { createElement } from "react";
+import { renderToString } from "react-dom/server";
+import { RolebookProvider } from "./src/authz/rolebook-provider";
+const render = (actor: string, tenant: string) => renderToString(createElement(RolebookProvider, {
+	scope: { actor, tenant, policy: "v1" }, children: "verified",
+}));
+assert.match(render("alice", "new"), /verified/);
+for (const [actor, tenant] of [["alice ", "new"], ["alice", "new "], [" alice", "new"], ["alice", " new"]])
+	assert.throws(() => render(actor, tenant), /scope IDs/);
 import { getContext } from "./src/authz/context";
 const session = (actor: string, tenant: string) => getContext(new Request("https://app.example.com", {
 	headers: { "x-rolebook-actor": actor, "x-rolebook-tenant": tenant },

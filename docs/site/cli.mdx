@@ -176,7 +176,10 @@ packages before running `init`. It checks nested installations alongside the gen
 For custom route tokens or virtual routes, check the paths with `--dry-run` first.
 
 If `init` set the project up for Hono or plain Node before, those files are kept too. The next steps name
-each one that lacks what TanStack Start needs, so that you can add it, or move the file away and run `init` again.
+the missing imports and helpers it can detect. These checks look for text and cannot verify your code.
+Before serving requests, back up and move any incompatible `context.ts` or `rolebook-provider.tsx`,
+rerun `init`, then port your session lookup and other changes. Keep both the provider's expected
+scope headers and the server's checks. Review linked files yourself. The CLI leaves links untouched.
 
 `requireBinding` in `middleware.ts` calls `getBinding` with the request. It throws a `401` response if
 there is no verified tenant and a generic `500` if session lookup throws. Fill in `getBinding`
@@ -224,7 +227,9 @@ export const Route = createFileRoute("/api/project/$projectId")({
   custom sign-in, derive the actor and tenant from the verified session. Refresh them after a
   session switch, including one in another tab. The handler rejects requests whose expected
   actor or tenant differs from the session. For custom sign-in, fill in `verifiedSession` in
-  `context.ts` and keep the scope check in `getContext`.
+  `context.ts` and keep the scope check in `getContext`. Use actor and tenant IDs that HTTP headers
+  can carry unchanged. The generated provider refuses to create a client when header normalization
+  would change an ID, for example by trimming a trailing space.
 - **Server files are marked.** They import `@tanstack/react-start/server-only`, so a production build fails
   if browser code imports one of them. `middleware.ts` has no marker, because Start removes its
   server part from the browser's copy.

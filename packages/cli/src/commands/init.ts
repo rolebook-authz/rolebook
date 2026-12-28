@@ -953,7 +953,7 @@ function sharingSteps(
 	}
 	if (auth === "custom")
 		steps.push(
-			`Fill in ${startRoutes ? "verifiedSession" : "getContext"} in ${at("context.ts")} and identitySource in ${at("sharing-options.ts")} from your sign-in system`,
+			`Fill in ${startRoutes ? "verifiedSession (after migrating any kept context file)" : "getContext"} in ${at("context.ts")} and identitySource in ${at("sharing-options.ts")} from your sign-in system`,
 		);
 	if (auth === "better-auth" && !routed)
 		steps.push(
@@ -1001,11 +1001,11 @@ async function existingStartRoute(
 		const folder = entry.isDirectory();
 		if (!folder && !/\.[jt]sx?$/.test(name)) continue;
 		const segments = (folder ? name : name.slice(0, name.lastIndexOf("."))).split(".");
-		if (!folder && (segments.at(-1) === "route" || (webhook && segments.at(-1) === "index")))
-			segments.pop();
+		if (!folder && segments.at(-1) === "route") segments.pop();
+		if (!folder && webhook && segments.at(-1) === "index") segments.pop();
 		const path = segments
 			.filter((part) => !part.startsWith("_") && !/^\(.+\)$/.test(part))
-			.map((part) => part.replace(/_$/, ""))
+			.map((part) => part.replace(/_$/, "").replace(/\[([a-zA-Z0-9]+)\]/g, "$1"))
 			.join("/");
 		if (!folder) {
 			if (path === target) return name;
@@ -1397,25 +1397,45 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	if (start) {
 		const marker = "@tanstack/react-start/server-only";
 		for (const { path, contents } of scaffold) {
-			if (!conflicts.includes(path) || !contents.includes(marker)) continue;
-			if (!(await lstat(join(root, path))).isFile()) continue;
+			if (!conflicts.includes(path)) continue;
+			if (!(await lstat(join(root, path))).isFile()) {
+				nextSteps.push(
+					`${path} could not be verified. Check the linked or non-regular file against the generated setup before using it, including server-only imports and session checks`,
+				);
+				continue;
+			}
+			const source = readFileSync(join(root, path), "utf8");
 			if (
-				!/^\s*import\s*["']@tanstack\/react-start\/server-only["']/m.test(
-					readFileSync(join(root, path), "utf8"),
-				)
+				contents.includes(marker) &&
+				!/^\s*import\s*["']@tanstack\/react-start\/server-only["']/m.test(source)
 			)
 				nextSteps.push(
 					`${path} needs ${marker} to prevent browser imports. Add import "${marker}" to the kept file`,
 				);
-		}
-		for (const [name, needed, when] of START_NEEDS) {
-			const path = posix.join(authz, name);
-			if (!conflicts.includes(path)) continue;
-			if (!(await lstat(join(root, path))).isFile()) continue;
-			const source = readFileSync(join(root, path), "utf8");
-			if (source.includes(when) && !source.includes(needed))
+			for (const [name, needed, when] of START_NEEDS) {
+				if (path === posix.join(authz, name) && source.includes(when) && !source.includes(needed))
+					nextSteps.push(
+						`${path} already existed without ${needed}, which the TanStack Start setup needs. Add it, or move the file away and run init again`,
+					);
+			}
+			// Compare only the features this recipe actually generates. Better Auth's organization
+			// provider, for example, supplies its own session transport.
+			const required =
+				basename(path) === "rolebook-provider.tsx"
+					? ["scopeHeaders", "x-rolebook-actor", "x-rolebook-tenant"]
+					: basename(path) === "context.ts"
+						? [
+								"verifiedSession",
+								"matchesExpectedScope",
+								"x-rolebook-actor",
+								"x-rolebook-tenant",
+								"VITE_CLERK_PUBLISHABLE_KEY",
+							]
+						: [];
+			const missing = required.filter((text) => contents.includes(text) && !source.includes(text));
+			if (missing.length)
 				nextSteps.push(
-					`${path} already existed without ${needed}, which the TanStack Start setup needs. Add it, or move the file away and run init again`,
+					`${path} needs ${missing.join(", ")}. Before serving requests, back up and move the file, rerun init and port your changes while keeping the session scope checks`,
 				);
 		}
 		const kept = conflicts.filter((path) => path.startsWith(`${routes}/`));

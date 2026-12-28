@@ -899,7 +899,20 @@ export interface RolebookScope {
 	readonly policy: string;
 }
 
-export function RolebookProvider({
+${
+	choices.framework === "tanstack-start"
+		? `// Fetch trims leading and trailing whitespace. Never let a different ID travel in its place.
+function scopeHeaders(actor: string, tenant: string) {
+	const headers = { "x-rolebook-actor": actor, "x-rolebook-tenant": tenant };
+	const sent = new Headers(headers);
+	if (sent.get("x-rolebook-actor") !== actor || sent.get("x-rolebook-tenant") !== tenant)
+		throw new TypeError("Rolebook scope IDs must survive HTTP header normalization");
+	return headers;
+}
+
+`
+		: ""
+}export function RolebookProvider({
 	scope,
 	children,
 }: {
@@ -911,7 +924,7 @@ ${
 		? `	const { actor, tenant } = scope;
 	const client = useMemo(() => createSharingClient({
 		baseUrl: "/api/sharing",
-		headers: { "x-rolebook-actor": actor, "x-rolebook-tenant": tenant },
+		headers: ${choices.framework === "tanstack-start" ? "scopeHeaders(actor, tenant)" : '{ "x-rolebook-actor": actor, "x-rolebook-tenant": tenant }'},
 	}), [actor, tenant]);
 `
 		: ""
