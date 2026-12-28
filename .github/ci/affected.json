@@ -765,6 +765,9 @@
 		"experiment_230": {
 			"components": ["packages/query-postgres", "experiments"]
 		},
+		"experiment_workflow": {
+			"components": ["examples/sharing-hono-sqlite", "experiments"]
+		},
 		"cedar_evidence": {
 			"components": ["verification/comparison/cedar"]
 		}

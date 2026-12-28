@@ -82,8 +82,9 @@ plain `install`. Database migrations are never run by `init`; they stay a separa
 
 The first choice is `--mode`. `core` sets up `@rolebook/core` alone: `policy.ts`, a `definePolicy()`
 starting point, and `middleware.ts` for Hono, Express and Fastify (built on
-`@rolebook/core/middleware/<framework>`) or `authorizer.ts` for Next.js and plain Node. Each wiring
-file has a `getBinding` hook that returns `undefined` until you read the signed-in user from your
+`@rolebook/core/middleware/<framework>`) or `authorizer.ts` for Next.js and plain Node.
+[TanStack Start](#tanstack-start) gets `authorizer.ts` and a request `middleware.ts` that uses it. The
+wiring has a `getBinding` hook that returns `undefined` until you read the signed-in user from your
 session, so every check is denied until you fill it in. Without a terminal, `core` is the default,
 so existing scripts behave as before.
 
@@ -101,9 +102,9 @@ or providers are refused before writing files.
 | Choice | Detected from | Override |
 | --- | --- | --- |
 | Package manager | The `packageManager` field, then the owning lockfile (`bun.lock`, `bun.lockb`, `pnpm-lock.yaml`, `yarn.lock`, `package-lock.json`) in the project or a parent directory | `--package-manager` |
-| Framework | `next`, `hono`, `express` or `fastify`, otherwise plain Node | `--framework` |
+| Framework | The first of `next`, `@tanstack/react-start`, `hono`, `express` and `fastify`, otherwise plain Node | `--framework next`, `tanstack-start`, `hono`, `express`, `fastify` or `node` |
 | Database | A driver such as `pg` or `better-sqlite3`. Prisma, Drizzle and other ORMs work with both, so they never decide it | `--db postgres` or `--db sqlite` |
-| Sign-in | `better-auth`, `@clerk/*` or `@workos-inc/*`. `custom` is never detected | `--auth better-auth`, `clerk`, `workos` or `custom` |
+| Sign-in | `better-auth`, `@clerk/*`, `@workos-inc/*` or `@workos/authkit-tanstack-react-start`. `custom` is never detected | `--auth better-auth`, `clerk`, `workos` or `custom` |
 | React | `react` | `--react` or `--no-react` |
 
 A choice it cannot detect, such as a database behind Prisma alone, is asked at a terminal, and is
@@ -134,7 +135,7 @@ and `@rolebook/react`, and `--adapter-tests` adds `@rolebook/sharing-testkit` as
 
 A new Sharing project gets `@rolebook/sharing` at `^2.0.0`, whose delegation grant writes are
 bound to the receiving audience. The recipe adds `@rolebook/core` at `^1.0.0` and uses
-`^1.2.0` for `@rolebook/server`, `@rolebook/client`, `@rolebook/react` and
+`^1.2.0` for `@rolebook/server` (`^1.4.0` for [TanStack Start](#tanstack-start)), `@rolebook/client`, `@rolebook/react` and
 `@rolebook/sharing-testkit` when selected. The other package ranges depend on the database.
 
 | Package when added | SQLite | PostgreSQL |
@@ -145,6 +146,112 @@ bound to the receiving audience. The recipe adds `@rolebook/core` at `^1.0.0` an
 
 With `--accounts individual`, both the CLI and the PostgreSQL adapter use `^1.3.0` when added.
 This recipe requires `@rolebook/sharing` at `^2.0.1` for invitation previews.
+
+### TanStack Start
+
+`init` detects TanStack Start from `@tanstack/react-start`, also when the project has Hono. TanStack
+Router or Query alone does not count. You can also name it:
+
+```sh
+npx --no rolebook init --framework tanstack-start
+npx --no rolebook init --framework tanstack-start --mode sharing --auth clerk --db postgres --react
+```
+
+| Recipe | Files for TanStack Start |
+| --- | --- |
+| `--mode core` | `policy.ts`, `authorizer.ts` with `getBinding`, and `middleware.ts` |
+| Sharing with Clerk, WorkOS or custom sign-in, and individual accounts | `sharing-route.ts` over `@rolebook/server/tanstack-start`, and the route `api/sharing/$.ts` |
+| Clerk and WorkOS with organizations | Also the webhook route `api/webhooks/clerk.ts` or `api/webhooks/workos.ts` |
+| Better Auth, with organizations or individual accounts | The route `api/auth/$.ts`, and `auth.ts` with `tanstackStartCookies()` as the last plugin |
+
+Routes go in `src/routes`, or in `app/routes` if only that directory exists. If you set another
+`srcDirectory` or `routesDirectory`, move them there. With the default naming conventions, `init`
+recognizes existing routes such as `api.auth.$.ts`, `api/auth/$/route.tsx` and
+`(backend)/api/auth/$.ts`. It keeps the file and asks you to check that it serves the generated
+handlers. Start matches URLs case-insensitively by default, so `api.Auth.$.ts` also counts.
+An index route such as `api/sharing/$/index.ts` or `api/webhooks/clerk/index/route.ts` can
+handle requests to the same URL. `init` reports it and skips creating a competing route.
+A symbolic link or a file in place of a selected route directory stops setup, even in Core mode.
+Fix invalid dependency declarations or broken local installations of the required Start and Server
+packages before running `init`. It checks nested installations alongside the generated authorization files.
+
+For custom route tokens or virtual routes, check the paths with `--dry-run` first.
+
+If `init` set the project up for Hono or plain Node before, those files are kept too. The next steps name
+the missing imports and helpers it can detect. These checks look for text and cannot verify your code.
+Before serving requests, back up and move any incompatible `context.ts` or `rolebook-provider.tsx`,
+rerun `init`, then port your session lookup and other changes. Keep both the provider's expected
+scope headers and the server's checks. Review linked files yourself. The CLI leaves links untouched.
+
+`requireBinding` in `middleware.ts` calls `getBinding` with the request. It throws a `401` response if
+there is no verified tenant and a generic `500` if session lookup throws. Fill in `getBinding`
+so the assignments and `binding.context.tenantId` come from the same verified tenant. A user
+can belong to multiple tenants with the same project ID. Query by both tenant and ID.
+Apply `requireBinding` to protected HTTP routes and directly called server functions.
+For a [server function called by a loader](/docs/tanstack-start#guard-a-server-function),
+return a refusal as data so the loader can redirect or show a 404. Check the resource in the handler.
+
+```ts title="src/routes/api/project.$projectId.ts" prelude=tanstack-start-init
+import { trustedResource } from "@rolebook/core";
+import { createFileRoute } from "@tanstack/react-router";
+// import { authorizer } from "../../authz/authorizer";
+// import { requireBinding } from "../../authz/middleware";
+// import { findProject } from "../../projects.server";
+
+export const Route = createFileRoute("/api/project/$projectId")({
+  server: {
+    middleware: [requireBinding],
+    handlers: {
+      GET: async ({ context, params }) => {
+        const { binding } = context;
+        const project = await findProject(binding.context.tenantId, params.projectId);
+        const allowed =
+          project !== undefined &&
+          authorizer.bind(binding).check({
+            permission: "project:read",
+            resource: trustedResource({ type: "project", id: project.id }, [
+              { type: "workspace", id: project.workspaceId },
+            ]),
+          }).allowed;
+        const headers = { "cache-control": "no-store" };
+        return allowed
+          ? Response.json(project, { headers })
+          : new Response("Not found", { status: 404, headers });
+      },
+    },
+  },
+});
+```
+
+- **Clerk.** Set `VITE_CLERK_PUBLISHABLE_KEY` in the server environment too. Only the publishable
+  key belongs in a public Vite variable. Keep the secret key and webhook secret server-only.
+- **Keep the displayed scope current.** With the generated Sharing provider for Clerk, WorkOS or
+  custom sign-in, derive the actor and tenant from the verified session. Refresh them after a
+  session switch, including one in another tab. The handler rejects requests whose expected
+  actor or tenant differs from the session. For custom sign-in, fill in `verifiedSession` in
+  `context.ts` and keep the scope check in `getContext`. Use actor and tenant IDs that HTTP headers
+  can carry unchanged. The generated provider refuses to create a client when header normalization
+  would change an ID, for example by trimming a trailing space. Better Auth with organizations
+  uses its own provider. If you customize its user or organization IDs, enforce the same constraint
+  when you create them.
+- **Server files are marked.** They import `@tanstack/react-start/server-only`, so a production build fails
+  if browser code imports one of them. `middleware.ts` has no marker, because Start removes its
+  server part from the browser's copy.
+- **Keep the CSRF check.** Start checks the origin of server function requests until you add
+  `src/start.ts`. In that file, add `createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" })`
+  to `requestMiddleware`. `init` does not write the file. See
+  [the TanStack Start guide](/docs/tanstack-start#keep-the-csrf-check-for-server-functions).
+  This filter covers server functions only. For custom HTTP routes that change data using a
+  session cookie, check the request origin separately. `requireBinding` alone does not check it.
+- **Build once, or start the development server,** before you type-check. TanStack Router then adds the new
+  routes to its route tree.
+- **SQLite on Bun needs Bun for Vite too,** for example `bun --bun vite dev`. The `vite` command
+  otherwise starts on Node.js, which has no `bun:sqlite`.
+
+The generated files need `@tanstack/react-start` 1.168.0 or later. The Sharing route needs
+`@rolebook/server` 1.4.0 or later, which `init` adds at `^1.4.0`. If the project declares or has
+installed an older one, `init` exits with status 2 before it writes anything and names the version to
+install. If the declared range could resolve to an older release and no copy is installed, the plan has a note.
 
 ### SQLite runtimes
 
@@ -313,8 +420,9 @@ own tables separately.
   `https:` URL such as `https://app.example.com`, so `localhost:3000` without a scheme is refused.
   `init` never overwrites a file, so to update the adapter of an earlier CLI,
   move `sharing-route.ts` away, run `init` again with the same options and restore your own changes.
-- **React.** `rolebook-provider.tsx` is a `"use client"` component that imports only browser
-  packages, so SQL drivers, server SDKs and secrets stay out of client components.
+- **React.** `rolebook-provider.tsx` imports only browser packages, so SQL drivers, server SDKs and
+  secrets stay out of client components. It is a `"use client"` component, except in TanStack Start,
+  which has no such directive.
 
 `init` writes only into real directories of the project: a symbolic link on the way, or a file where
 a directory belongs, is refused. Each file is written to a temporary name, flushed, and then linked to

@@ -283,7 +283,7 @@ The **CI Gate** job (`ci-ok` in `ci.yml`) passes only when every job it waits fo
 | `verify-consumers` | `g15` |
 | `verify-workspaces-postgres`, `verify-workspaces` | `g6` and `g15` |
 | `authoring-operators` | `core` |
-| `decision-service-container`, `experiment-184`, `experiment-206`, `experiment-230`, `sdk-python`, `sdk-go`, `sdk-rust` | its own flag |
+| `decision-service-container`, `experiment-184`, `experiment-206`, `experiment-230`, `experiment-workflow`, `sdk-python`, `sdk-go`, `sdk-rust` | its own flag |
 | `cedar-evidence` | `cedar_evidence`, on a pull request or a merge group |
 | `runtimes` | `g15`, unless `experiments` is the only selected component |
 
@@ -627,7 +627,9 @@ proof needs a Linux x64 runner with glibc 2.39 or later, and the CI Gate fails u
 ### Unpublished experiments
 
 Experimental code without a production caller does not ship in a package. It lives under
-`experiments/` as a patch with a reproducer that applies it to a temporary copy of the checkout.
+`experiments/`. One that changes a package is a patch with a reproducer that applies it to a temporary
+copy of the checkout. One that only uses packages is ordinary code with its own lockfile, outside the
+workspaces.
 
 - `bun experiments/rolebook-184/reproduce.ts` checks the ROLEBOOK-184 derived fact experiment, and that
   no published pack contains it. CI runs it in its own job when Core, the shared testkit or the
@@ -647,6 +649,12 @@ Experimental code without a production caller does not ship in a package. It liv
   adds: `catalog-prepared-checkpoint.ts` and `catalog-prepared-harness.ts`. It first checks the committed profile and
   comparison against their fixed rules and digests. `bun experiments/rolebook-230/evidence.ts` runs only
   that check, without a database.
+- [`experiments/workflow-authorization`](../experiments/workflow-authorization/README.md) runs the agent
+  runs of `examples/sharing-hono-sqlite` inside Vercel's Workflow SDK, on local storage and without an
+  account, and changes access while a workflow is paused or retried. Its README has the commands. CI runs
+  it in its own job when that example, a package it builds on, or `experiments/` changes.
+  The root `bunfig.toml` excludes it from test discovery and `tsconfig.tests.json` excludes it from
+  root type checks. Run both checks inside the experiment with its own dependencies.
 
 ### Better Auth compatibility matrix
 
