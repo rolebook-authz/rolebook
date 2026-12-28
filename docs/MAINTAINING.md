@@ -37,10 +37,11 @@ Development entry point for the repository. Public product docs stay on
 | `examples/sharing-hono-sqlite` | Runnable Hono, Better Auth and SQLite reference app with agent runs, tests and a demo | core, sharing, sharing-sqlite, server and better-auth, through their built exports | private workspace package; Bun only |
 | `examples/tanstack-start` | Runnable TanStack Start, Router and Query reference app with Better Auth and SQLite. Pins Start, Router and Query, and the guide's snippets are type-checked against them | client, core, react, server, sharing, sharing-better-auth and sharing-sqlite, through their built exports | private workspace package; Bun runs the scripts, and the app runs on the pinned Node 24 |
 | `examples/nextjs-app-router` | Runnable Next.js App Router starter with one protected route, one fixed fictional person and no storage. Pins Next.js and React | core, through its built exports | private workspace package; Bun runs the scripts, and Next.js runs on the pinned Node 24 |
+| `examples/ai-agent` | Runnable offline agent with one guarded Vercel AI SDK tool, a scripted model and an approval from a second person. Pins `ai` and `zod` | ai, core, guardrails, sharing (a peer of ai) and vercel-ai-sdk, through their built exports | private workspace package; Bun only |
 | `docs/site/` | Public documentation MDX served at `rolebook.dev/docs` | checked by `scripts/docs/` against built package declarations | not an npm workspace |
 
 The `skills` workspace package, `packages/ai-integration`, `examples/sharing-hono-sqlite`,
-`examples/tanstack-start` and `examples/nextjs-app-router` are `private: true` and are not npm releases;
+`examples/tanstack-start`, `examples/nextjs-app-router` and `examples/ai-agent` are `private: true` and are not npm releases;
 `packages/ai-integration` and the examples are not in `.github/ci/release-inventory.json`.
 The `verify` script of `examples/sharing-hono-sqlite` type-checks it, runs its smoke test and runs its
 demo with a one-off random secret. The `verify` script of `examples/tanstack-start` type-checks it,
@@ -49,17 +50,20 @@ HTTP on the pinned Node 24. A change to it also runs the docs checks, because th
 compiles against its dependencies. The `verify` script of `examples/nextjs-app-router` generates the route
 types, type-checks the app, tests its access rules, makes a production build with `next build`, and tests that
 build over HTTP, all on the pinned Node 24 with Next.js telemetry off. It has no database or secret. Next.js
-writes `.next/` and `next-env.d.ts`; git, oxlint and oxfmt ignore both.
+writes `.next/` and `next-env.d.ts`; git, oxlint and oxfmt ignore both. The `verify` script of `examples/ai-agent`
+type-checks it, runs its tests and runs its demo. It uses no LLM, key, database or network. A change to
+`@rolebook/ai`, `@rolebook/vercel-ai-sdk` or `@rolebook/guardrails` also runs it.
 `skills/scripts/publish.ts` copies the built bundle into a clone of `rolebook-authz/rolebook-skills`.
 
-[Starter apps](./site/starter-apps.mdx) lists the runnable starters. Each web starter's README has a "Make your
-first change" section, and a test in the starter checks the allowed and refused requests it promises:
-`tests/documents.test.ts` for Next.js, `tests/first-change.test.ts` for Better Auth and Hono, and
-`tests/server/first-change.test.ts` for TanStack Start. When you change one of them, update the README, the test
-and the page together. To run one starter's checks and the builds they need, use the workspace runner:
+[Starter apps](./site/starter-apps.mdx) lists the runnable starters. The README of each web starter and of the
+AI agent has a "Make your first change" section, and a test in the starter checks the allowed and refused
+requests it promises: `tests/documents.test.ts` for Next.js, `tests/first-change.test.ts` for Better Auth and
+Hono and for the AI agent, and `tests/server/first-change.test.ts` for TanStack Start. When you change one of
+them, update the README, the test and the page together. To run one starter's checks and the builds they need, use the workspace runner:
 
 ```bash
 bun run workspaces -- verify --package @rolebook/example-nextjs-app-router
+bun run workspaces -- verify --package @rolebook/example-ai-agent
 ```
 
 The application supplies the subject, the assignments, and the resource. Rolebook does not

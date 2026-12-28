@@ -45,6 +45,23 @@
         "hono",
       ],
     },
+    "examples/ai-agent": {
+      "name": "@rolebook/example-ai-agent",
+      "version": "0.0.0",
+      "dependencies": {
+        "@rolebook/ai": "workspace:*",
+        "@rolebook/core": "workspace:*",
+        "@rolebook/guardrails": "workspace:*",
+        "@rolebook/sharing": "workspace:*",
+        "@rolebook/vercel-ai-sdk": "workspace:*",
+        "ai": "7.1.20",
+        "zod": "4.6.7",
+      },
+      "devDependencies": {
+        "bun-types": "1.4.3",
+        "typescript": "7.0.2",
+      },
+    },
     "examples/delegated-agent-sqlite": {
       "name": "@rolebook/example-delegated-agent-sqlite",
       "version": "0.0.0",
@@ -1184,6 +1201,8 @@
     "@rolebook/core": ["@rolebook/core@root:", {}],
 
     "@rolebook/decision-service": ["@rolebook/decision-service@workspace:packages/decision-service"],
+
+    "@rolebook/example-ai-agent": ["@rolebook/example-ai-agent@workspace:examples/ai-agent"],
 
     "@rolebook/example-delegated-agent-sqlite": ["@rolebook/example-delegated-agent-sqlite@workspace:examples/delegated-agent-sqlite"],
 

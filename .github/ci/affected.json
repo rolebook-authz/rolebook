@@ -109,6 +109,9 @@
 		"examples/nextjs-app-router": {
 			"manifest": "examples/nextjs-app-router/package.json"
 		},
+		"examples/ai-agent": {
+			"manifest": "examples/ai-agent/package.json"
+		},
 		"packages/query-postgres": {
 			"manifest": "packages/query-postgres/package.json"
 		},
@@ -229,7 +232,8 @@
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
-			"examples/nextjs-app-router"
+			"examples/nextjs-app-router",
+			"examples/ai-agent"
 		],
 		"bun.lock": [
 			"scripts/docs",
@@ -266,7 +270,8 @@
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
-			"examples/nextjs-app-router"
+			"examples/nextjs-app-router",
+			"examples/ai-agent"
 		],
 		"bun.lockb": [
 			"scripts/docs",
@@ -303,7 +308,8 @@
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
-			"examples/nextjs-app-router"
+			"examples/nextjs-app-router",
+			"examples/ai-agent"
 		],
 		"package-lock.json": [
 			"scripts/docs",
@@ -340,7 +346,8 @@
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
-			"examples/nextjs-app-router"
+			"examples/nextjs-app-router",
+			"examples/ai-agent"
 		],
 		"turbo.json": [
 			"scripts/docs",
@@ -377,7 +384,8 @@
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
-			"examples/nextjs-app-router"
+			"examples/nextjs-app-router",
+			"examples/ai-agent"
 		],
 		"tsconfig.json": [
 			"scripts/docs",
@@ -414,7 +422,8 @@
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
-			"examples/nextjs-app-router"
+			"examples/nextjs-app-router",
+			"examples/ai-agent"
 		],
 		".oxlintrc.json": [
 			"scripts/docs",
@@ -451,7 +460,8 @@
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
-			"examples/nextjs-app-router"
+			"examples/nextjs-app-router",
+			"examples/ai-agent"
 		],
 		".oxfmtrc.json": [
 			"scripts/docs",
@@ -488,7 +498,8 @@
 			"examples/sharing-hono-sqlite",
 			"examples/delegated-agent-sqlite",
 			"examples/tanstack-start",
-			"examples/nextjs-app-router"
+			"examples/nextjs-app-router",
+			"examples/ai-agent"
 		],
 		"packages/sharing-testkit": ["packages/sharing-testkit", "experiments"],
 		"packages/teams/tests/lineage-hops.integration.test.ts": [
@@ -578,7 +589,8 @@
 				"examples/sharing-hono-sqlite",
 				"examples/delegated-agent-sqlite",
 				"examples/tanstack-start",
-				"examples/nextjs-app-router"
+				"examples/nextjs-app-router",
+				"examples/ai-agent"
 			],
 			"root": true
 		},
@@ -664,7 +676,8 @@
 				"examples/sharing-hono-sqlite",
 				"examples/delegated-agent-sqlite",
 				"examples/tanstack-start",
-				"examples/nextjs-app-router"
+				"examples/nextjs-app-router",
+				"examples/ai-agent"
 			],
 			"dependencies": true
 		},
@@ -762,6 +775,7 @@
 		"examples/sharing-hono-sqlite",
 		"examples/delegated-agent-sqlite",
 		"examples/tanstack-start",
-		"examples/nextjs-app-router"
+		"examples/nextjs-app-router",
+		"examples/ai-agent"
 	]
 }
