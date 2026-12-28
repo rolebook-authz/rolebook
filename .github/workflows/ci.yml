@@ -225,6 +225,21 @@ jobs:
       env:
         CI: "true"
       if: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'packages/react') }}
+    # Opens the built page of the developer lab from disk, offline, on a desktop and a phone screen.
+    - name: Install Playwright Chromium for the developer lab
+      working-directory: examples/developer-lab
+      run: |
+        if ! bunx --no-install playwright install --with-deps chromium; then
+          echo "::warning::apt could not install Chromium's system packages; installing the browser only."
+          bunx --no-install playwright install chromium
+        fi
+      if: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'examples/developer-lab') }}
+    - name: Browser-test the developer lab
+      working-directory: examples/developer-lab
+      run: bun run test:e2e
+      env:
+        CI: "true"
+      if: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'examples/developer-lab') }}
   verify-consumers:
     name: Verify packed package exports
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -394,8 +409,8 @@ jobs:
         JOB_INDEX: ${{ strategy.job-index }}
         JOB_TOTAL: ${{ strategy.job-total }}
       run: |
-        has_react=$(bun run workspaces -- plan --preset workspaces-non-postgres --shard "$((JOB_INDEX + 1))/${JOB_TOTAL}" | node -e 'const plan = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log(plan.selected.includes("@rolebook/react") ? "true" : "false");')
-        echo "has_react=${has_react}" >> "$GITHUB_OUTPUT"
+        plan=$(bun run workspaces -- plan --preset workspaces-non-postgres --shard "$((JOB_INDEX + 1))/${JOB_TOTAL}")
+        printf '%s' "$plan" | node -e 'const plan = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log("has_react=" + plan.selected.includes("@rolebook/react")); console.log("has_lab=" + plan.selected.includes("@rolebook/example-developer-lab"));' >> "$GITHUB_OUTPUT"
     - name: Verify workspaces
       env:
         JOB_INDEX: ${{ strategy.job-index }}
@@ -415,6 +430,21 @@ jobs:
     - name: Browser-test the @rolebook/react sharing demo
       working-directory: packages/react
       if: ${{ steps.plan.outputs.has_react == 'true' }}
+      run: bun run test:e2e
+      env:
+        CI: "true"
+    # Opens the built page of the developer lab from disk, offline, on a desktop and a phone screen.
+    - name: Install Playwright Chromium for the developer lab
+      working-directory: examples/developer-lab
+      if: ${{ steps.plan.outputs.has_lab == 'true' }}
+      run: |
+        if ! bunx --no-install playwright install --with-deps chromium; then
+          echo "::warning::apt could not install Chromium's system packages; installing the browser only."
+          bunx --no-install playwright install chromium
+        fi
+    - name: Browser-test the developer lab
+      working-directory: examples/developer-lab
+      if: ${{ steps.plan.outputs.has_lab == 'true' }}
       run: bun run test:e2e
       env:
         CI: "true"

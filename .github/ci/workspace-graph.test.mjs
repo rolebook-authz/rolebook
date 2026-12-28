@@ -188,6 +188,7 @@ test("representative selections still include the package that changed", () => {
 		"examples/tanstack-start/src/router.tsx": "examples/tanstack-start",
 		"examples/nextjs-app-router/app/page.tsx": "examples/nextjs-app-router",
 		"examples/ai-agent/src/agent.ts": "examples/ai-agent",
+		"examples/developer-lab/src/app.ts": "examples/developer-lab",
 		// The reference app builds against these, so a change to any of them reruns its smoke test.
 		"packages/better-auth/src/plugin.ts": "examples/sharing-hono-sqlite",
 		"packages/server/src/hono.ts": "examples/sharing-hono-sqlite",

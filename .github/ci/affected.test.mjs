@@ -516,7 +516,6 @@ test("a docs page selects the tests that read it", () => {
 		"docs/HTTP_API_EXAMPLES.md",
 		"docs/site/fact-schemas.mdx",
 		"docs/site/getting-started.mdx",
-		"docs/site/installation.mdx",
 		"docs/site/recipes/http-authorization.mdx",
 	]) {
 		const scope = select([page], policy, manifests);
@@ -524,6 +523,92 @@ test("a docs page selects the tests that read it", () => {
 		assert.equal(scope.docs, true, page);
 		assert.equal(scope.core, false, page);
 	}
+	// The developer lab builds its package picker from this page.
+	const installation = select(["docs/site/installation.mdx"], policy, manifests);
+	assert.deepEqual([...installation.selected].sort(), ["examples/developer-lab", "scripts/docs"]);
+	assert.equal(installation.docs, true);
+	assert.equal(installation.core, false);
+});
+
+test("a guide that the developer lab links to is checked by the docs job alone", () => {
+	const { scope } = planned(["docs/site/hono.mdx"]);
+	assert.deepEqual(scope.selected, ["scripts/docs"]);
+	assert.equal(scope.docs, true);
+	const { scripts } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url)));
+	assert.match(scripts["check:docs"], /bun test [^&]*scripts\/docs\/developer-lab\.test\.ts/);
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	const docsJob = workflow.slice(
+		workflow.indexOf("\n  docs:\n"),
+		workflow.indexOf("\n  runtimes:\n"),
+	);
+	assert.match(docsJob, /\n {8}bun run check:docs\n/);
+});
+
+test("every input of the developer lab runs its checks and browser tests", () => {
+	const lab = "examples/developer-lab";
+	for (const path of [
+		`${lab}/src/app.ts`,
+		`${lab}/e2e/lab.spec.ts`,
+		"src/authorizer.ts",
+		"packages/ai/src/engine.ts",
+		"packages/mcp/src/index.ts",
+		"packages/tanstack-ai/src/index.ts",
+		"packages/vercel-ai-sdk/src/index.ts",
+		// The package picker checks its imports against the exports of these.
+		"packages/client/src/index.ts",
+		"packages/migrate/src/index.ts",
+		"packages/query-postgres/src/index.ts",
+		"packages/react/src/index.ts",
+		"packages/server/src/index.ts",
+		"packages/sharing-postgres/src/index.ts",
+		"packages/sharing-sqlite/src/index.ts",
+		"packages/better-auth/src/core.ts",
+		".github/ci/release-inventory.json",
+		"docs/site/installation.mdx",
+		"docs/assets/rolebook-mark-on-light.svg",
+		"LICENSE",
+		"NOTICE",
+	]) {
+		const { scope } = planned([path]);
+		assert.ok(scope.selected.includes(lab), path);
+		assert.equal(scope.g15, true, path);
+	}
+
+	const workflow = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+	const jobText = (name, next) =>
+		workflow.slice(workflow.indexOf(`\n  ${name}:\n`), workflow.indexOf(`\n  ${next}:\n`));
+	const stepOf = (job, name) => {
+		const start = job.indexOf(`- name: ${name}\n`);
+		assert.notEqual(start, -1, name);
+		return job.slice(start).split("\n    - name: ")[0];
+	};
+	// Full runs and g6 use the workspace shards. Other selections run in verify-core.
+	const selected =
+		"needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'examples/developer-lab')";
+	for (const [job, verify, condition] of [
+		[jobText("verify-core", "verify-consumers"), "Verify selected workspaces", selected],
+		[
+			jobText("verify-workspaces", "decision-service-container"),
+			"Verify workspaces",
+			"steps.plan.outputs.has_lab == 'true'",
+		],
+	]) {
+		const browser = "Install Playwright Chromium for the developer lab";
+		const tests = "Browser-test the developer lab";
+		for (const name of [browser, tests]) {
+			const step = stepOf(job, name);
+			assert.ok(step.includes(`if: \${{ ${condition} }}`), name);
+			assert.ok(step.includes("working-directory: examples/developer-lab\n"), name);
+		}
+		assert.match(stepOf(job, tests), /\n {6}run: bun run test:e2e\n/);
+		// The workspace step builds the page that the browser opens.
+		const order = [verify, browser, tests].map((name) => job.indexOf(`- name: ${name}\n`));
+		assert.deepEqual(
+			order,
+			[...order].sort((a, b) => a - b),
+		);
+	}
+	assert.ok(workflow.includes('plan.selected.includes("@rolebook/example-developer-lab")'));
 });
 
 test("only the Teams test files that the testkit's acceptance test requires select the testkit", () => {
@@ -751,7 +836,11 @@ test("Sharing PostgreSQL selections run in the sharded workspace jobs", () => {
 	assert.equal(sharing.g15, true);
 	assert.equal(sharing.postgres, true);
 	const query = select(["packages/query-postgres/src/index.ts"], policy, manifests);
-	assert.deepEqual(query.selected, ["packages/query-postgres", "scripts/docs"]);
+	assert.deepEqual(query.selected, [
+		"examples/developer-lab",
+		"packages/query-postgres",
+		"scripts/docs",
+	]);
 	assert.equal(query.full, false);
 	assert.equal(query.g6, false);
 	assert.equal(query.g15, true);
@@ -1004,6 +1093,7 @@ test("the Hono Workers example runs in workerd for example, Core and full change
 		"examples/tanstack-start/src/server.ts",
 		"examples/nextjs-app-router/lib/documents.ts",
 		"examples/ai-agent/src/agent.ts",
+		"examples/developer-lab/src/app.ts",
 		"examples/http/python/main.py",
 		"sdks/go/client.go",
 		"tests/v4-a.test.ts",
@@ -1330,6 +1420,10 @@ test("examples with their own component or SDK input are not core-only", () => {
 	assert.deepEqual(agent.scope.selected, ["examples/ai-agent"]);
 	assert.equal(agent.scope.core, false);
 	assert.equal(agent.jobs["verify-consumers"], true);
+	const lab = planned(["examples/developer-lab/src/app.ts"]);
+	assert.deepEqual(lab.scope.selected, ["examples/developer-lab"]);
+	assert.equal(lab.scope.core, false);
+	assert.equal(lab.jobs["verify-consumers"], true);
 	for (const language of ["python", "go", "rust"]) {
 		const { scope, jobs } = planned([`examples/http/${language}/main.source`]);
 		assert.equal(scope.core, false, language);

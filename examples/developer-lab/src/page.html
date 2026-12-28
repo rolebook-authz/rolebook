@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta http-equiv="Content-Security-Policy" content="{{policy}}" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>Rolebook developer lab</title>
+		{{styles}}
+	</head>
+	<body>
+		<header>
+			<div class="flex brand">
+				<span class="logo" aria-hidden="true">{{logo}}</span><strong>Rolebook</strong
+				><span>Developer lab</span>
+			</div>
+			<div class="flex">
+				<small>Offline · Sample data</small
+				><button type="button" data-do="reset" data-key="reset">Reset</button>
+			</div>
+		</header>
+		<nav id="nav" aria-label="Tools"></nav>
+		<div id="notice" role="status"></div>
+		<main id="main">
+			<noscript>This page needs JavaScript. It runs offline and sends nothing.</noscript>
+		</main>
+		<footer>
+			<p>
+				A simulation in this page only. Nothing is sent or saved, and nothing here grants access to
+				a real system. In your application, authenticate the user and check access on your server.
+			</p>
+			<details>
+				<summary>Rolebook · Apache License 2.0</summary>
+				{{license}}
+			</details>
+		</footer>
+		<script type="application/json" id="releases">
+			{{releases}}
+		</script>
+		{{script}}
+	</body>
+</html>

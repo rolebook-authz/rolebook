@@ -69,3 +69,15 @@ compatibility flags. The bundle uses the repository's built `dist/`, not a packe
 It shows that `@rolebook/core` `.` and `./middleware/hono` load there and that the example's
 allowed, 400, 401, 403 and 404 responses are as documented. It covers nothing else: not the deployed
 Workers platform, D1 or any other binding, another compatibility date, or any other Rolebook package.
+
+## Developer lab
+
+[`examples/developer-lab`](../examples/developer-lab/README.md) is separate from `verify:runtimes`. It bundles
+the repository's built `@rolebook/core`, `@rolebook/ai` and the three AI adapters into one page, and Playwright
+opens that page in the Chromium that the pinned Playwright 1.63.0 installs. No other browser is tested.
+The page simulates people, grants, documents and tool calls. No server, model, SDK runtime or MCP transport
+is involved.
+
+This is not a browser support claim for the AI packages. They are server code and hold the caller's roles, so
+do not bundle them into an application's page. The lab covers `createToolSession()`, `guardedToolApproval()` and
+one direct call at a time through each adapter, and nothing else.
