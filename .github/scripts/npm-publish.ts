@@ -446,18 +446,31 @@ export function classifyRegistryIntegrityLookup(
 }
 
 /**
- * The most time that all the registry reads and the waits between them may take together in one
- * run. The publish job stops after 30 minutes and also needs time for the uploads, which do not
+ * The most time that the registry reads and the waits between them may take together up to the last
+ * upload. The publish job stops after 30 minutes and also needs time for the uploads, which do not
  * count and are never cut off.
  */
 export const VERIFICATION_BUDGET_MS = 15 * 60_000;
 
+/**
+ * Extra time that only the final check of all packages may use, so the checks before it cannot
+ * take it. It covers every delay in `verificationDelaysMs`. No upload follows the final check.
+ */
+export const FINAL_VERIFICATION_RESERVE_MS = 8 * 60_000;
+
+function formatDuration(ms: number): string {
+	const seconds = Math.max(0, Math.round(ms / 1000));
+	return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
 function verificationBudget(now: () => number) {
 	let spentMs = 0;
-	const left = () => VERIFICATION_BUDGET_MS - spentMs;
+	let limitMs = VERIFICATION_BUDGET_MS;
+	let phase = "up to the last upload";
+	const left = () => limitMs - spentMs;
 	const exhausted = (cause?: unknown) =>
 		new Error(
-			`npm-publish verification timed out: the registry reads and waits of this run used up ${VERIFICATION_BUDGET_MS / 60_000} minutes`,
+			`npm-publish verification timed out: the registry reads and waits ${phase} used up ${formatDuration(limitMs)}`,
 			{ cause },
 		);
 	const assertLeft = () => {
@@ -466,6 +479,11 @@ function verificationBudget(now: () => number) {
 	return {
 		left,
 		assertLeft,
+		/** Adds the reserve to what the earlier checks left. Call it once, after the last upload. */
+		startFinalCheck(): void {
+			limitMs = VERIFICATION_BUDGET_MS + FINAL_VERIFICATION_RESERVE_MS;
+			phase = "of this run, including the final check,";
+		},
 		/** Runs one read with the time that is left. A read that ends too late does not count. */
 		read(command: (timeoutMs: number) => CommandResult): CommandResult {
 			assertLeft();
@@ -568,8 +586,13 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 	assertAiPackagesInstallable(artifacts, (name) => readLatestTag(name, view));
 
 	const visible = new Set<VerifiedArtifact>();
-	const verifyVisible = async (batch: readonly VerifiedArtifact[]) => {
+	const verifyVisible = async (phase: string, batch: readonly VerifiedArtifact[]) => {
+		if (batch.length === 0) return;
 		const pending = new Set(batch);
+		const available = budget.left();
+		log(
+			`Registry check ${phase}: ${batch.length} packages, ${formatDuration(available)} available.`,
+		);
 		let reasons: string[] = [];
 		let checks = 0;
 		for (const ms of verificationDelaysMs) {
@@ -588,12 +611,16 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 				} else reasons.push(reason);
 			}
 			if (pending.size === 0) break;
-			log(`Pending registry verification: ${reasons.join("; ")}`);
+			log(
+				`Pending registry verification (${phase}, check ${checks}, ${formatDuration(budget.left())} left): ${reasons.join("; ")}`,
+			);
 		}
+		const spent = formatDuration(available - budget.left());
 		if (pending.size > 0)
 			throw new Error(
-				`npm-publish verification timed out after ${checks} checks: ${reasons.join("; ")}`,
+				`npm-publish verification timed out after ${checks} checks: ${reasons.join("; ")} (${phase}, ${spent} spent, ${formatDuration(budget.left())} left)`,
 			);
+		log(`Registry check ${phase} passed after ${checks} checks in ${spent}.`);
 	};
 
 	const published: string[] = [];
@@ -623,7 +650,10 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 			if (artifact.name === "@rolebook/cli") needed = artifacts.slice(0, index);
 			else if (artifact.name === AI_ENGINE || AI_ADAPTERS.has(artifact.name))
 				needed = coReleasedPrerequisites(artifact, artifacts);
-			await verifyVisible(needed.filter((entry) => !visible.has(entry)));
+			await verifyVisible(
+				`before ${spec}`,
+				needed.filter((entry) => !visible.has(entry)),
+			);
 		}
 		const publishArgs = [
 			"publish",
@@ -637,7 +667,7 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 			"--ignore-scripts",
 			...(options.dryRun ? ["--dry-run"] : ["--provenance"]),
 		];
-		// The last read can use up the budget, and the upload would then have no final check.
+		// The last read can use up the budget. Nothing is uploaded after that.
 		budget.assertLeft();
 		const publishResult = run(npmCommand, publishArgs, env);
 		if (publishResult.status !== 0) {
@@ -650,7 +680,11 @@ export async function publishRelease(options: PublishOptions): Promise<PublishOu
 	}
 
 	if (!options.dryRun) {
-		await verifyVisible(artifacts);
+		log(
+			"All uploads are done. If the final check times out, wait a few minutes and rerun the failed job.",
+		);
+		budget.startFinalCheck();
+		await verifyVisible("after the last upload", artifacts);
 		log(`Verified dist.integrity and dist-tags.latest for all ${artifacts.length} packages.`);
 	}
 

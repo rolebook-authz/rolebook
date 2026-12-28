@@ -639,6 +639,8 @@ test("code owners cover the release scripts, root manifests and trust-boundary p
 		.map((line) => line.split(" ")[0]);
 	for (const path of [
 		"/scripts/release/",
+		"/.changeset/config.json",
+		"/.changeset/changelog.ts",
 		"/package.json",
 		"/bun.lock",
 		"/packages/ai/",
@@ -1340,6 +1342,7 @@ test("each core-only path runs the core checks and lints itself", () => {
 		["typecheck/v4-public-interface.ts", "typecheck"],
 		["tsconfig.examples.json", "tsconfig.examples.json"],
 		["tsconfig.tests.json", "tsconfig.tests.json"],
+		[".changeset/changelog.ts", ".changeset/changelog.ts"],
 		[".changeset/config.json", ".changeset/config.json"],
 		[".github/ISSUE_TEMPLATE/bug_report.yml", ".github/ISSUE_TEMPLATE/bug_report.yml"],
 		[".github/ISSUE_TEMPLATE/config.yml", ".github/ISSUE_TEMPLATE/config.yml"],

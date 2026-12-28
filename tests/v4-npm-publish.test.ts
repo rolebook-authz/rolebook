@@ -9,6 +9,7 @@ import {
 	classifyRegistryIntegrityLookup,
 	type CommandResult,
 	EXPECTED_REPOSITORY_URL,
+	FINAL_VERIFICATION_RESERVE_MS,
 	normalizeRepositoryUrl,
 	parseCliArgs,
 	parseSemver,
@@ -837,6 +838,7 @@ describe("AI package publication", () => {
 			return tag === undefined ? absent : ok(JSON.stringify(tag));
 		};
 		const waits: number[] = [];
+		const logs: string[] = [];
 		const publish = (dryRun = false) =>
 			publishRelease({
 				releaseDir: dir,
@@ -844,7 +846,7 @@ describe("AI package publication", () => {
 				dryRun,
 				env: {},
 				nodeVersion: "24.0.0",
-				log: () => {},
+				log: (line) => logs.push(line),
 				now: () => clock.ms,
 				wait: async (ms) => {
 					waits.push(ms);
@@ -854,7 +856,7 @@ describe("AI package publication", () => {
 			});
 		const uploads = () =>
 			events.filter((event) => event.startsWith("publish ")).map((event) => event.slice(8));
-		return { publish, uploads, events, waits, clock, answer, uploaded, limits };
+		return { publish, uploads, events, waits, logs, clock, answer, uploaded, limits };
 	}
 	const names = (packages: readonly Fixture[]) => packages.map(({ name }) => name);
 
@@ -1023,7 +1025,11 @@ describe("AI package publication", () => {
 		);
 		const job = workflow.slice(workflow.indexOf("\n  publish:"));
 		const timeout = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job)?.[1]) * 60_000;
+		// Uploads keep half of the job. Even after both budgets, minutes remain for setup and uploads.
 		expect(VERIFICATION_BUDGET_MS).toBeLessThanOrEqual(timeout / 2);
+		expect(VERIFICATION_BUDGET_MS + FINAL_VERIFICATION_RESERVE_MS).toBeLessThanOrEqual(
+			timeout - 7 * 60_000,
+		);
 
 		// Every check needs almost its whole schedule: the engine's, the adapters', then the CLI's.
 		const slow = registry(full, { visibleAfter: () => 430_000, viewMs: 100 });
@@ -1062,9 +1068,12 @@ describe("AI package publication", () => {
 		expect((await control.publish()).published).toHaveLength(full.length);
 		// The uploads took much longer than the budget. They neither count nor have a limit.
 		expect(control.limits.uploads).toEqual(full.map(() => undefined));
-		for (const limit of control.limits.reads) {
-			expect(limit).toBeGreaterThan(VERIFICATION_BUDGET_MS - 1_000);
-			expect(limit).toBeLessThanOrEqual(VERIFICATION_BUDGET_MS);
+		// Only the final check, which reads two fields of each package, may use the reserve.
+		const final = control.limits.reads.length - 2 * full.length;
+		for (const [index, limit] of control.limits.reads.entries()) {
+			const budget = VERIFICATION_BUDGET_MS + (index < final ? 0 : FINAL_VERIFICATION_RESERVE_MS);
+			expect(limit).toBeGreaterThan(budget - 1_000);
+			expect(limit).toBeLessThanOrEqual(budget);
 		}
 	});
 
@@ -1100,7 +1109,76 @@ describe("AI package publication", () => {
 		};
 		await expect(host.publish()).rejects.toThrow(/verification timed out/);
 		expect(host.uploads()).toEqual([]);
-		expect(host.clock.ms - slow).toBeLessThanOrEqual(VERIFICATION_BUDGET_MS);
+		expect(host.clock.ms - slow).toBeLessThanOrEqual(
+			VERIFICATION_BUDGET_MS + FINAL_VERIFICATION_RESERVE_MS,
+		);
+	});
+
+	/**
+	 * The checks before the engine, the adapters and the CLI wait 315, 255 and 315 seconds, which
+	 * leaves 15 seconds of their budget. The CLI itself becomes visible `cliAfter` its upload.
+	 */
+	const nearlyExhausted = (cliAfter: number) =>
+		registry(full, {
+			visibleAfter: (name) => {
+				if (name === cli.name) return cliAfter;
+				return name === engine.name ? 250_000 : 310_000;
+			},
+		});
+
+	test("the final check has its own time after the earlier checks used almost all of theirs", async () => {
+		const host = nearlyExhausted(120_000);
+		await expect(host.publish()).resolves.toMatchObject({ skipped: [] });
+		expect(host.uploads()).toEqual(names(full));
+		const beforeCli = host.waits.slice(0, -5);
+		expect(beforeCli.reduce((total, ms) => total + ms, 0)).toBe(VERIFICATION_BUDGET_MS - 15_000);
+		expect(host.waits.slice(-5)).toEqual([5_000, 10_000, 20_000, 40_000, 60_000]);
+	});
+
+	test("an exhausted final check fails within its limit, and a rerun only checks again", async () => {
+		const host = nearlyExhausted(500_000);
+		await expect(host.publish()).rejects.toThrow(
+			/timed out after 11 checks: @rolebook\/cli@1\.4\.0 is not visible yet \(after the last upload, 7m 15s spent, 1m 0s left\)/,
+		);
+		expect(host.uploads()).toEqual(names(full));
+		expect(host.clock.ms).toBeLessThanOrEqual(
+			VERIFICATION_BUDGET_MS + FINAL_VERIFICATION_RESERVE_MS,
+		);
+		expect(host.logs).toContain(
+			"Registry check before @rolebook/cli@1.4.0: 3 packages, 5m 30s available.",
+		);
+		expect(host.logs).toContain(
+			"Registry check before @rolebook/cli@1.4.0 passed after 9 checks in 5m 15s.",
+		);
+		expect(host.logs).toContain(
+			"Registry check after the last upload: 8 packages, 8m 15s available.",
+		);
+		expect(host.logs).toContain(
+			"Pending registry verification (after the last upload, check 2, 8m 10s left): @rolebook/cli@1.4.0 is not visible yet",
+		);
+
+		host.clock.ms += 120_000;
+		host.events.length = 0;
+		await expect(host.publish()).resolves.toMatchObject({
+			published: [],
+			skipped: full.map(({ name, version }) => `${name}@${version}`),
+		});
+		expect(host.uploads()).toEqual([]);
+	});
+
+	test("slow reads cannot extend the final check, which still fails closed", async () => {
+		const host = nearlyExhausted(0);
+		host.answer.change = (args) => {
+			if (host.uploaded.has(cli.name) && args[0] === "view") host.clock.ms += 60_000;
+			return undefined;
+		};
+		await expect(host.publish()).rejects.toThrow(
+			/verification timed out: .* including the final check, used up 23m 0s/,
+		);
+		expect(host.uploads()).toEqual(names(full));
+		expect(host.clock.ms).toBeLessThanOrEqual(
+			VERIFICATION_BUDGET_MS + FINAL_VERIFICATION_RESERVE_MS + 60_000,
+		);
 	});
 
 	test("the real runner stops a read that ignores SIGTERM, and fails", () => {

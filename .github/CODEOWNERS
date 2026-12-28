@@ -34,6 +34,7 @@
 /bun.lock @rodrck
 /.github/ @rodrck
 /.changeset/config.json @rodrck
+/.changeset/changelog.ts @rodrck
 /SECURITY.md @rodrck
 /LICENSING.md @rodrck
 /LICENSE @rodrck

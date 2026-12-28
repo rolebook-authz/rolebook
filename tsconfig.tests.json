@@ -4,6 +4,12 @@
 		"noEmit": true,
 		"allowImportingTsExtensions": true
 	},
-	"include": ["src/**/*.ts", "tests/**/*.ts", "experiments/**/*.ts", "verification/**/*.ts"],
+	"include": [
+		".changeset/*.ts",
+		"src/**/*.ts",
+		"tests/**/*.ts",
+		"experiments/**/*.ts",
+		"verification/**/*.ts"
+	],
 	"exclude": ["node_modules"]
 }

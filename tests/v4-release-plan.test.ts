@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+	copyFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -67,7 +68,12 @@ function writeFixture(mutate: (root: string) => void): string {
 	mkdirSync(join(root, ".changeset"), { recursive: true });
 	mkdirSync(join(root, ".github/scripts"), { recursive: true });
 	mkdirSync(join(root, ".github/ci"), { recursive: true });
-	writeFileSync(join(root, ".changeset/config.json"), config);
+	// Share one formatter across fixtures. Bun measures each staged copy separately, and
+	// a release with no dependency updates exercises only the empty case.
+	writeFileSync(
+		join(root, ".changeset/config.json"),
+		JSON.stringify({ ...JSON.parse(config), changelog: join(repo, ".changeset/changelog.ts") }),
+	);
 	writeFileSync(join(root, ".changeset/README.md"), "# Changesets\n");
 	for (const relativePath of fixtureScripts) {
 		writeFileSync(join(root, relativePath), readFileSync(join(repo, relativePath), "utf8"));
@@ -923,6 +929,92 @@ describe("Changesets release plan", () => {
 				expect(changelog(directory)).toContain("The first change.");
 				expect(changelog(directory)).toContain("The second change.");
 			}
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+			rmSync(out, { recursive: true, force: true });
+		}
+	});
+
+	test("a changelog names updated dependencies once and keeps every note and older section", async () => {
+		const rootManifest = manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] });
+		const http = manifest("@rolebook/http", "1.2.0");
+		const server = manifest("@rolebook/server", "1.3.0", {
+			dependencies: { "@rolebook/http": "workspace:*" },
+		});
+		// Only its dependencies change, so the planner derives its patch release.
+		const client = manifest("@rolebook/client", "1.1.0", {
+			dependencies: { "@rolebook/http": "workspace:*", "@rolebook/server": "workspace:*" },
+		});
+		const packages = [
+			["packages/http", http],
+			["packages/server", server],
+			["packages/client", client],
+		] as [string, Record<string, unknown>][];
+		// An older release wrote this section with the default generator. It has to stay as it is.
+		const history =
+			"## 1.3.0\n\n### Patch Changes\n\n- Updated dependencies\n- Updated dependencies\n- Updated dependencies\n  - @rolebook/http@1.2.0\n";
+		const notes = [
+			[
+				"one",
+				"minor",
+				"Add a header.\n\n  - A nested point.\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```",
+			],
+			["two", "patch", "Fix a header."],
+			["three", "patch", "- Updated dependencies"],
+		] as const;
+		const root = writeFixture((directory) => {
+			// Exercise the real relative import from a staged copy, with and without updates.
+			writeFileSync(join(directory, ".changeset/config.json"), config);
+			copyFileSync(
+				join(repo, ".changeset/changelog.ts"),
+				join(directory, ".changeset/changelog.ts"),
+			);
+			put(directory, ".", rootManifest);
+			for (const [path, body] of packages) put(directory, path, body);
+			writeFileSync(join(directory, "bun.lock"), lockFor(rootManifest, packages));
+			writeFileSync(
+				join(directory, "packages/server/CHANGELOG.md"),
+				`# @rolebook/server\n\n${history}`,
+			);
+			for (const [id, type, summary] of notes)
+				writeFileSync(
+					join(directory, `.changeset/${id}.md`),
+					renderChangeset([{ name: "@rolebook/http", type }], summary),
+				);
+			for (const id of ["four", "five"])
+				writeFileSync(
+					join(directory, `.changeset/${id}.md`),
+					renderChangeset([{ name: "@rolebook/server", type: "patch" }], `Server note ${id}.`),
+				);
+		});
+		const out = mkdtempSync(join(tmpdir(), "rolebook-release-out-"));
+		try {
+			await prepareRelease(root, out);
+			execFileSync("git", ["apply", join(out, "release.patch")], { cwd: root });
+			const changelog = (name: string) =>
+				readFileSync(join(root, "packages", name, "CHANGELOG.md"), "utf8");
+			// Changesets lists dependencies in changeset discovery order, which varies by filesystem.
+			const clientLog = changelog("client");
+			const header =
+				"# @rolebook/client\n\n## 1.1.1\n\n### Patch Changes\n\n- Updated dependencies\n";
+			expect(clientLog).toStartWith(header);
+			expect(clientLog).toEndWith("\n");
+			expect(clientLog.slice(header.length, -1).split("\n").sort()).toEqual([
+				"  - @rolebook/http@1.3.0",
+				"  - @rolebook/server@1.3.1",
+			]);
+			const [current = "", older] = changelog("server").split(/(?=## 1\.3\.0\n)/);
+			expect(older).toBe(history);
+			expect(current.match(/^- Updated dependencies$/gm)).toHaveLength(1);
+			expect(current).toContain("- Updated dependencies\n  - @rolebook/http@1.3.0\n");
+			for (const id of ["four", "five"]) expect(current).toContain(`- Server note ${id}.`);
+			// A note is kept word for word, also one that looks like the generated heading.
+			const own = changelog("http");
+			expect(own).toContain(
+				"- Add a header.\n  \n    - A nested point.\n  \n  ```ts\n  const a = 1;\n  \n  const b = 2;\n  ```",
+			);
+			expect(own).toContain("- Fix a header.");
+			expect(own).toContain("- - Updated dependencies");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 			rmSync(out, { recursive: true, force: true });
