@@ -554,14 +554,23 @@ suite("PostgreSQL mandate requests", () => {
 			}
 		}, 60_000);
 
-		test("a temporary table of the same name stops the store", async () => {
+		test("a table whose rows PostgreSQL could hide or rewrite stops the store", async () => {
 			const store = createPostgresMandateRequestStore({ schema });
-			await expect(
-				withSerializableRetry(executor, async (tx) => {
-					await tx.query(`CREATE TEMP TABLE ${TABLE} (LIKE ${schema}.${TABLE}) ON COMMIT DROP`);
-					await store.session(tx);
-				}),
-			).rejects.toThrow("dependency_unavailable");
+			const requests = `${schema}.${TABLE}`;
+			for (const change of [
+				`ALTER TABLE ${requests} ENABLE ROW LEVEL SECURITY`,
+				`ALTER TABLE ${requests} SET UNLOGGED`,
+				`CREATE RULE keep AS ON DELETE TO ${requests} DO INSTEAD NOTHING`,
+			]) {
+				// The refusal rolls the change back.
+				await expect(
+					withSerializableRetry(executor, async (tx) => {
+						await tx.query(change);
+						await store.session(tx);
+					}),
+				).rejects.toThrow("dependency_unavailable");
+			}
+			await withSerializableRetry(executor, (tx) => store.session(tx));
 		}, 60_000);
 	});
 });
