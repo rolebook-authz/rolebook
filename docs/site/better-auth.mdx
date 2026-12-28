@@ -85,6 +85,42 @@ available, and the Sharing plugin refuses it at startup (`ADAPTER_UNSUPPORTED`);
 [Core binding without Sharing](#core-binding-without-sharing) lists the adapters the Core binding is
 tested on.
 
+### Better Auth 1.8 prereleases
+
+**Use a current 1.7 patch release in production.** On December 28, 2026, the latest stable
+Better Auth release was 1.7.32. Rolebook's compatibility suites passed on `1.8.0-beta.13`,
+but 1.8 remains outside the supported range of `@rolebook/better-auth`.
+
+**If you enable `enableSessionForAPIKeys`, use Better Auth 1.7.31 or a newer 1.7 patch.**
+Earlier 1.7 releases and `1.8.0-beta.13` lack the
+[session cookie fixes in 1.7.31](https://github.com/better-auth/better-auth/releases/tag/v1.7.31).
+Better Auth reports that some API key requests could receive session cookies that continued to
+work after key deletion. Rolebook's compatibility tests do not exercise the API key plugin.
+
+A default npm install of this beta fails with `ERESOLVE`. Neither the plugin's `>=1.7.14 <1.8`
+nor the standalone bridge's `>=1.7.7 <2` accepts this [prerelease](https://github.com/npm/node-semver#prerelease-tags).
+Try the beta only in a disposable project with a fresh test database. We have not tested upgrades
+from a 1.7 database. Put these exact versions and
+[scoped overrides](https://docs.npmjs.com/cli/v10/configuring-npm/package-json#overrides) in the
+root `package.json`. We tested this setup with npm 10.9.9 and 11.17.0. Keep the overrides out of production.
+
+```json
+{
+  "dependencies": {
+    "better-auth": "1.8.0-beta.13",
+    "@rolebook/better-auth": "1.6.0",
+    "@rolebook/core": "1.3.1"
+  },
+  "overrides": {
+    "@rolebook/better-auth": { "better-auth": "$better-auth" },
+    "@rolebook/sharing-better-auth": { "better-auth": "$better-auth" }
+  }
+}
+```
+
+After testing, discard the project or restore the original `package.json` and lockfile together
+and run `npm ci`. Remove both overrides before returning to a supported version.
+
 ## Core binding without Sharing
 
 **Typed RBAC/ABAC with explanations for any Better Auth adapter.** With its default reads, the
@@ -294,7 +330,7 @@ Auth 1.8 prereleases, since `1.8.0-beta.5`, run it after every ordinary `after` 
 the answer as they can. The binding therefore treats it as a request hook and refuses both default
 reads, even when the plugin has no `hooks`. The error names it as `plugin "<id>" auth-completion hook`.
 The binding refuses the registration on every Better Auth version, including 1.7, which never runs it.
-This check does not add 1.8 to the [supported range](#entry-points-and-database-support).
+See [Better Auth 1.8 prereleases](#better-auth-18-prereleases) for the compatibility results and support policy.
 
 No plugin is exempt by its `id`, version or hook shape, because any plugin can claim them. Two common
 plugins are therefore refused with the default reads:

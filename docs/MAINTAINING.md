@@ -810,6 +810,66 @@ Also run the newest stable 1.7 release by its exact version, `run 1.7.32` for ex
 is a 1.7 release, that lane covers it. Once `latest` moves to 1.8, no lane does: `floor` and `pinned`
 stay on the lower bound of the peer range and the `bun.lock` version.
 
+#### Better Auth 1.8 status
+
+Checked on 2026-12-28. npm's `latest` was 1.7.32 and `beta` was 1.8.0-beta.13. No 1.8 release
+candidate or stable release existed. These runs used Bun 1.4.3 and PostgreSQL 18.7 on macOS arm64.
+The plugin totals count passes across four test scripts. Some tests run in more than one script.
+
+| Better Auth | Lane | Result | `packages/better-auth` tests | `packages/sharing-better-auth` tests |
+| --- | --- | --- | --- | --- |
+| 1.7.14 | `floor` | pass | 4201 passed, 23 skipped | 24 passed |
+| 1.7.29 | `pinned` | pass | 4201 passed, 23 skipped | 24 passed |
+| 1.7.32 | exact, npm `latest` | pass | 4201 passed, 23 skipped | 24 passed |
+| 1.8.0-beta.13 | exact, npm `beta` | pass, outside the peer range | 4201 passed, 23 skipped | 24 passed |
+
+Both packages also type-check, sources and tests, on each version. The same number of tests is skipped
+on every version, and no skip condition in the suites reads the Better Auth version.
+
+The runs cover the Core binding and its request-hook guard, the organization plugin, the member and
+user readers on Kysely, Drizzle 0.45 and 1.0, and Prisma, the Sharing plugin, and the standalone
+`@rolebook/sharing-better-auth` bridge (`packages/better-auth/tests/sharing-bridge.test.ts`).
+After the matrix run, the bridge tests gained assertions for the same user in two organizations
+and the exact membership fact. Both tests passed on all four versions with the published
+`@rolebook/better-auth` 1.6.0 and `@rolebook/sharing-better-auth` 1.1.0.
+
+The following cases remain unverified.
+
+- Other 1.8 versions, including the unpublished `next` branch
+- Node.js and the example apps on 1.8. The runtime and example checks use the `bun.lock` version.
+- Better Auth packages the suites do not install, such as `@better-auth/api-key`
+- Upgrading a database that already holds 1.7 data
+
+Keep `@rolebook/better-auth` on `>=1.7.14 <1.8` until a stable 1.8 release has been verified.
+
+- Raising the upper bound to `<1.9` would admit an untested stable 1.8.0. Under
+  [npm's prerelease rules](https://github.com/npm/node-semver#prerelease-tags), it would still
+  exclude the beta. With npm 10.9.9, installing the beta alongside either Rolebook package
+  without overrides failed with `ERESOLVE`.
+- The beta and 1.7 releases before 1.7.31 lack the
+  [session cookie fixes](https://github.com/better-auth/better-auth/releases/tag/v1.7.31).
+  The published `dist/cookies/index.mjs` contains `isSessionOutsideStore` and
+  `verifyCompactCookieCache` in 1.7.31 and 1.7.32. Both are absent from 1.7.14, 1.7.29, 1.7.30
+  and 1.8.0-beta.13. The range minimum and lockfile pin are compatibility controls. Applications
+  using `enableSessionForAPIKeys` need at least 1.7.31 on the 1.7 line.
+
+Before widening the range for a stable 1.8.0, complete these checks.
+
+1. Read the release notes since 1.8.0-beta.13, and compare `dist/api/dispatch.mjs`,
+   `dist/api/routes/session.mjs` and `dist/plugins/organization` with that version. A new way for a
+   plugin to answer `getSession` or `getActiveMember` needs a check in `packages/better-auth/src/core.ts`.
+2. Check the security fixes through the newest stable 1.7 release, including the cookie fixes above,
+   against the published 1.8 package.
+3. Run `floor`, the newest 1.7 release and `1.8.0`, each by exact version. All must pass.
+4. Change the peer range to `>=1.7.14 <1.9` in `packages/better-auth/package.json`, with a minor
+   changeset, and refresh `bun.lock`, which records it. Update the range in
+   this matrix, `packages/better-auth/README.md`, `docs/site/better-auth.mdx`, `docs/site/installation.mdx`, the
+   two skills that name it, `tests/v4-better-auth-compat.test.ts`, and `packages/cli/src/recipes.ts`
+   if new projects should start on 1.8.
+
+The standalone bridge's existing `>=1.7.7 <2` range will admit stable 1.8.0 automatically.
+Verify the bridge on that release too. This matrix does not test its separate 1.7.7 minimum.
+
 Some tests expect different behavior from Better Auth 1.7 and 1.8. `dispatchesCompletion` in
 `packages/better-auth/tests/auth-completion.ts` says whether a release runs the auth-completion hook a
 plugin registers outside `hooks`. It decides from the installed version, never from whether the hook ran,
