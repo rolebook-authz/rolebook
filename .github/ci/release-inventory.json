@@ -87,8 +87,8 @@
 		{
 			"name": "@rolebook/cli",
 			"directory": "packages/cli",
-			"intendedVersion": "1.4.0",
-			"latestPublished": "1.4.0"
+			"intendedVersion": "1.5.0",
+			"latestPublished": "1.5.0"
 		},
 		{
 			"name": "@rolebook/react",
