@@ -614,7 +614,7 @@ async function checkPostgresPeers(
  * which release will load.
  */
 async function checkStartPackage(
-	root: string,
+	directories: readonly string[],
 	manifest: Manifest,
 	name: string,
 	required: string,
@@ -624,25 +624,54 @@ async function checkStartPackage(
 	const refuse = (found: string) =>
 		new CliError(
 			"INCOMPATIBLE_TANSTACK_START",
-			`The TanStack Start files need ${name} ${required}, ${needs}, but found ${name}@${found}. Update it, install it and run init again.`,
+			`The TanStack Start files need ${name} ${required}, ${needs}, but found ${found}. Update it, install it and run init again.`,
 		);
-	const ranges = everyDeclaredRange(manifest)[name] ?? [];
+	const ranges: string[] = [];
+	for (const section of [
+		"dependencies",
+		"devDependencies",
+		"optionalDependencies",
+		"peerDependencies",
+	] as const) {
+		const entries = manifest[section];
+		if (entries === undefined) continue;
+		if (!entries || typeof entries !== "object" || Array.isArray(entries))
+			throw refuse(`invalid ${section} in package.json`);
+		if (!Object.hasOwn(entries, name)) continue;
+		const spec = entries[name];
+		if (typeof spec !== "string") throw refuse(`invalid declaration in ${section}`);
+		ranges.push(spec);
+	}
 	let certain = true;
 	for (const spec of ranges) {
 		const range = packageSelector(semver, spec);
 		if (range === null || (range !== undefined && !allowsStable(semver, range, required)))
-			throw refuse(spec);
+			throw refuse(`${name}@${spec}`);
 		if (range === undefined || !semver.subset(range, required)) certain = false;
 	}
-	const installed = (await installedManifest(root, name))?.manifest.version;
-	if (installed !== undefined) {
-		if (
-			!semver.valid(installed) ||
-			!semver.satisfies(installed, required, { includePrerelease: true })
-		)
-			throw refuse(`${installed} (installed)`);
-		return undefined;
+	// A broken nearer package must not be hidden by a valid hoisted version.
+	let installed = false;
+	for (const from of directories) {
+		for (let dir = from; ; dir = dirname(dir)) {
+			const folder = join(dir, "node_modules", name);
+			try {
+				await lstat(folder);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+					throw refuse(`unreadable installation at ${folder}`);
+				if (dirname(dir) === dir) break;
+				continue;
+			}
+			const version = (await readManifest(join(folder, "package.json")))?.version;
+			if (typeof version !== "string" || !semver.valid(version))
+				throw refuse(`invalid installation at ${folder}`);
+			if (!semver.satisfies(version, required, { includePrerelease: true }))
+				throw refuse(`${name}@${version} (installed at ${folder})`);
+			installed = true;
+			break;
+		}
 	}
+	if (installed) return undefined;
 	if (!ranges.length && name === "@tanstack/react-start")
 		return `This recipe assumes a TanStack Start app. Install ${name} ${required} before building.`;
 	return certain
@@ -961,14 +990,19 @@ function sharingSteps(
  * only directories that can contain this URL, never symlinks. A route group or pathless layout
  * adds no URL segment, and a trailing underscore changes nesting only.
  */
-async function existingStartRoute(directory: string, target: string): Promise<string | undefined> {
+async function existingStartRoute(
+	directory: string,
+	target: string,
+	webhook = target.startsWith("api/webhooks/"),
+): Promise<string | undefined> {
 	for (const entry of await readdir(directory, { withFileTypes: true })) {
 		const { name } = entry;
 		if (name.startsWith("-") || name.startsWith(".")) continue;
 		const folder = entry.isDirectory();
 		if (!folder && !/\.[jt]sx?$/.test(name)) continue;
 		const segments = (folder ? name : name.slice(0, name.lastIndexOf("."))).split(".");
-		if (!folder && segments.at(-1) === "route") segments.pop();
+		if (!folder && (segments.at(-1) === "route" || (webhook && segments.at(-1) === "index")))
+			segments.pop();
 		const path = segments
 			.filter((part) => !part.startsWith("_") && !/^\(.+\)$/.test(part))
 			.map((part) => part.replace(/_$/, ""))
@@ -977,7 +1011,7 @@ async function existingStartRoute(directory: string, target: string): Promise<st
 			if (path === target) return name;
 		} else if (!path || path === target || target.startsWith(`${path}/`)) {
 			const rest = path ? target.slice(path.length + 1) : target;
-			const match = await existingStartRoute(join(directory, name), rest);
+			const match = await existingStartRoute(join(directory, name), rest, webhook);
 			if (match) return `${name}/${match}`;
 		}
 	}
@@ -1037,26 +1071,24 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 
 	const start = recipe.framework === "tanstack-start";
 	// Start's default source directory is src/, so its routes go there unless only app/routes exists.
-	const routes =
-		!existsSync(join(root, "src", "routes")) && existsSync(join(root, "app", "routes"))
-			? "app/routes"
-			: "src/routes";
+	const sourceRoutes = start ? await containedDirectory(root, ["src", "routes"], false) : undefined;
+	const appRoutes =
+		start && !sourceRoutes ? await containedDirectory(root, ["app", "routes"], false) : undefined;
+	const routes = appRoutes ? "app/routes" : "src/routes";
 	// Writing src/routes creates src/, and a second run must still find the first run's files.
 	const authzParts =
 		existsSync(join(root, "src")) || (start && routes === "src/routes")
 			? ["src", "authz"]
 			: ["lib", "authz"];
 	const authz = authzParts.join("/");
-	const app = existsSync(join(root, "src", "app"))
-		? "src/app"
-		: existsSync(join(root, "app")) || authzParts[0] === "lib"
-			? "app"
-			: "src/app";
+	const app =
+		recipe.framework === "next" && existsSync(join(root, "src", "app"))
+			? "src/app"
+			: recipe.framework !== "next" || existsSync(join(root, "app")) || authzParts[0] === "lib"
+				? "app"
+				: "src/app";
 	const scaffold = recipeFiles(recipe, { authz, app, routes });
-	const routesRoot =
-		start && recipe.mode === "sharing"
-			? await containedDirectory(root, routes.split("/"), false)
-			: undefined;
+	const routesRoot = sourceRoutes ?? appRoutes;
 
 	// Every directory on the way must be a real directory of the project, even in a dry run.
 	const files: { path: string; status: FileStatus }[] = [];
@@ -1164,7 +1196,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 	if (start) {
 		const checks = [
 			await checkStartPackage(
-				root,
+				[from, join(root, posix.dirname(routes)), root],
 				manifest,
 				"@tanstack/react-start",
 				START_RANGE,
@@ -1172,7 +1204,7 @@ export async function runInit(argv: readonly string[], io: CliIo): Promise<numbe
 			),
 			packages.dependencies.includes("@rolebook/server")
 				? await checkStartPackage(
-						root,
+						[from],
 						manifest,
 						"@rolebook/server",
 						START_SERVER_RANGE,

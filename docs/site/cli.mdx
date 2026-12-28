@@ -168,7 +168,12 @@ Routes go in `src/routes`, or in `app/routes` if only that directory exists. If 
 `srcDirectory` or `routesDirectory`, move them there. With the default naming conventions, `init`
 recognizes existing routes such as `api.auth.$.ts`, `api/auth/$/route.tsx` and
 `(backend)/api/auth/$.ts`. It keeps the file and asks you to check that it serves the generated
-handlers. For custom route tokens or virtual routes, check the paths with `--dry-run` first.
+handlers. An existing webhook index such as `api/webhooks/clerk/index.ts` also counts.
+A symbolic link or a file in place of a selected route directory stops setup, even in Core mode.
+Fix invalid dependency declarations or broken local installations of the required Start and Server
+packages before running `init`. It checks nested installations alongside the generated authorization files.
+
+For custom route tokens or virtual routes, check the paths with `--dry-run` first.
 
 If `init` set the project up for Hono or plain Node before, those files are kept too. The next steps name
 each one that lacks what TanStack Start needs, so that you can add it, or move the file away and run `init` again.

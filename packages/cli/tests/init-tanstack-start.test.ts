@@ -1,6 +1,14 @@
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { generateInvitationTokenKey, generateListingCursorKey } from "@rolebook/sharing";
 import { detectFramework } from "../src/project.js";
@@ -128,6 +136,72 @@ describe("TanStack Start plans", () => {
 			'from "../../../../lib/authz/sharing-route"',
 		);
 		expect(plan.nextSteps.join("\n")).toContain("app/start.ts replaces");
+	});
+
+	test("Start checks the route layout even when Core writes no routes", async () => {
+		for (const at of ["app/routes", "src/routes", "src/routes/api"]) {
+			const { cwd, init } = app(START, at === "src/routes" ? { "app/routes/.keep": "" } : {});
+			mkdirSync(dirname(join(cwd, at)), { recursive: true });
+			symlinkSync("absent", join(cwd, at));
+			const args = at.endsWith("/api") ? [...sharing, "--auth", "custom"] : [];
+			const result = await init("--json", ...args);
+			expect(result.code).toBe(2);
+			expect(result.stderr).toContain(`${at} is a symbolic link`);
+			for (const path of ["lib/authz", "src/authz"])
+				expect(existsSync(join(cwd, path))).toBe(false);
+		}
+		const file = app(START, { "app/routes": "not a directory" });
+		expect((await file.init("--json")).stderr).toContain(
+			"app/routes exists and is not a directory",
+		);
+	});
+
+	test("a dangling route file still occupies its URL", async () => {
+		const { cwd, plan } = app();
+		const path = "src/routes/api.auth.$.ts";
+		symlinkSync("absent", join(cwd, path));
+		expect((await plan(...sharing, "--auth", "better-auth")).conflicts).toEqual([path]);
+		expect(existsSync(join(cwd, "src/routes/api/auth/$.ts"))).toBe(false);
+	});
+
+	test("Start checks the nearest install and rejects malformed declarations before writing", async () => {
+		for (const [name, version, old] of [
+			["@tanstack/react-start", "1.170.3", "1.160.0"],
+			["@rolebook/server", "1.4.0", "1.3.0"],
+		] as const) {
+			const nested = `src/node_modules/${name}/package.json`;
+			const cases: Record<string, string | object>[] = [
+				{ [nested]: {} },
+				{ [nested]: "{" },
+				{ [nested]: { version: old } },
+				{ "package.json": { dependencies: { ...START, [name]: 123 } } },
+				{ "package.json": { dependencies: START, peerDependencies: [] } },
+			];
+			for (const files of cases) {
+				const { cwd, init } = app(
+					{ ...START, [name]: version },
+					{
+						[`node_modules/${name}/package.json`]: { version },
+						...files,
+					},
+				);
+				const result = await init("--json", ...sharing, "--auth", "custom");
+				expect(result.code).toBe(2);
+				expect(result.stderr).toContain("The TanStack Start files need");
+				expect(existsSync(join(cwd, "src/authz"))).toBe(false);
+				expect(existsSync(join(cwd, "src/routes"))).toBe(false);
+			}
+		}
+	});
+
+	test("an index route already serves the webhook URL", async () => {
+		for (const path of [
+			"src/routes/api/webhooks/clerk/index.ts",
+			"src/routes/api.webhooks.clerk.index.tsx",
+		]) {
+			const { plan } = app(START, { [path]: "// mine" });
+			expect((await plan(...sharing, "--auth", "clerk")).conflicts).toEqual([path]);
+		}
 	});
 
 	test("a second run finds every file of the first, even when the first created src/", async () => {
