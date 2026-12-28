@@ -333,18 +333,34 @@ test("retried after a failed write and a lost role: refused, and nothing was wri
 	expect(fixture.receipts(task.pageId)).toEqual([]);
 });
 
-test("a credential that is gone fails the workflow without an edit", async () => {
-	const task = await fixture.bobsTask();
-	const run = await workflows.startPaused(edit(task, task.pageId));
-	fixture.credentials.delete(task.credentialRef);
-	await workflows.resume(run.token);
-	const failure = await workflows.result(run.runId).then(
-		() => undefined,
-		(error: unknown) => error,
-	);
-	expect(String((failure as Error | undefined)?.cause)).toContain("credential is not available");
-	expect(fixture.page(task.pageId)).toEqual(DRAFT);
-});
+for (const timing of ["before the write", "after the commit"]) {
+	test(`losing the credential ${timing} fails the workflow`, async () => {
+		const task = await fixture.bobsTask();
+		const run = await workflows.startPaused(edit(task, task.pageId));
+		if (timing === "before the write") {
+			fixture.credentials.delete(task.credentialRef);
+		} else {
+			stage = loseFirstAnswer(async () => {
+				fixture.credentials.delete(task.credentialRef);
+			});
+		}
+		await workflows.resume(run.token);
+		const failure = await workflows.result(run.runId).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(String((failure as Error | undefined)?.cause)).toContain("credential is not available");
+		if (timing === "before the write") {
+			expect(fixture.page(task.pageId)).toEqual(DRAFT);
+			expect(fixture.receipts(task.pageId)).toEqual([]);
+		} else {
+			expect(calls.map(({ outcome }) => outcome.code)).toEqual(["committed"]);
+			expect(calls[0]?.outcome.receiptId).toBeString();
+			expect(fixture.receipts(task.pageId)).toEqual([calls[0]?.outcome.receiptId as string]);
+			expect(fixture.page(task.pageId)).toEqual(FINAL);
+		}
+	});
+}
 
 test("Workflow records the input and the outcome of a run, but not its credential", async () => {
 	const task = await fixture.bobsTask();

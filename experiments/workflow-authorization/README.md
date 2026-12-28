@@ -5,9 +5,9 @@ the write has committed. This experiment runs Rolebook's [agent runs](../../docs
 inside Vercel's [Workflow SDK](https://workflow-sdk.dev) and changes access at those moments.
 
 **The existing API handled the tested cases.** A resumed edit failed when the caller lost access during
-the pause. Retrying a committed edit never wrote twice. With an active run, the retry returned the
-original receipt. After a stop, a separate step recovered the receipt when storage was available.
-When all recovery attempts failed, the workflow reported that the outcome was still unresolved.
+the pause. Retrying a committed edit never wrote twice. With an active run and its credential, the
+retry returned the original receipt. After a stop, a separate step recovered the receipt when storage
+was available. Losing the credential after commit left one edit and a failed workflow.
 
 This experiment is unpublished. No Rolebook package depends on Workflow.
 
@@ -24,7 +24,7 @@ bun ci
 bun run verify
 ```
 
-The run logs one failed workflow. That is the test of a missing credential.
+Two workflows fail intentionally. The tests remove a credential before the write and after the commit.
 
 ## What is real
 
@@ -41,7 +41,7 @@ for a hook, then tries to rename the page. A separate step settles uncertain out
 
 ## Results
 
-Recorded on 2026-12-28 with Bun 1.4.3 on macOS (Apple silicon): 20 tests passed.
+Recorded on 2026-12-28 with Bun 1.4.3 on macOS (Apple silicon): 21 tests passed.
 
 | Access changes | What happens | Workflow result | Edits |
 | --- | --- | --- | --- |
@@ -60,9 +60,10 @@ Recorded on 2026-12-28 with Bun 1.4.3 on macOS (Apple silicon): 20 tests passed.
 | after the commit: the run stops | the first receipt lookup fails | settlement retries and recovers the original receipt | 1 |
 | after the commit: the run stops | all four receipt lookups fail | `REFUSED`, settlement `unavailable` | 1 |
 | not at all | another writer advances the saved page version while the database is busy | write retries exhausted, settled as `void` | 0 by the workflow |
+| before the write, the credential disappears | the step cannot bind the run | workflow fails | 0 |
+| after the commit, the credential disappears | the answer is lost and the retry cannot bind the run | workflow fails before settlement | 1 |
 
-A run that names another organization's page is refused too. A step whose credential is gone fails the
-workflow without an edit.
+A run that names another organization's page is refused too.
 
 To confirm that the tests can fail, two temporary changes were made. With a new tool call ID in each
 attempt, the test of the original receipt failed. With a revocation that did nothing, the three tests of a
@@ -76,7 +77,7 @@ lost role that were run failed.
 2. **Use `stepId` as the tool call ID.** It is the same in every attempt of a step, and the example saves
    the exact update under it before it writes. That is what makes a retry a replay.
 3. **Retry an uncertain write under the same ID.** On `UNAVAILABLE`, throw a `RetryableError` while
-   `attempt < maxAttempts`. When the last attempt remains unavailable, settle the invocation.
+   `attempt < maxAttempts`. If the last attempt returns `UNAVAILABLE`, settle the invocation.
 4. **Settle a refusal after an uncertain update.** Even the first Workflow attempt can include several
    calls to `update()`. A job can stop after an edit commits and before the handler receives an answer.
    A separate step calls `settle` with the original tool call ID. It retries only the lookup when storage
@@ -92,6 +93,14 @@ lost role that were run failed.
 
 ## Limits
 
+- **A failed workflow can leave a committed edit.** If the write step throws on its last attempt,
+  the workflow can fail before it reaches settlement. Check the original invocation before issuing
+  another edit. The lost-credential test confirmed the receipt in the database.
+- **Attempt numbers depend on when the runtime records the start.** With
+  [optimistic inline starts](https://workflow-sdk.dev/docs/configuration/runtime-tuning#workflow_optimistic_inline_start),
+  a crash can leave a committed edit without a recorded step start. A retry could then look like
+  attempt one and skip settlement on refusal. Before repeating this experiment on a hosted World,
+  set `WORKFLOW_OPTIMISTIC_INLINE_START=0` or check the saved invocation on refusal.
 - **The Vercel World was not run.** It needs a hosted project. Its queue, encryption, duplicate deliveries
   and version changes during a pause are not covered.
 - **Workflow functions ran on the QuickJS engine.** The default engine failed under Bun 1.4.3 while it
