@@ -1,5 +1,54 @@
 # @rolebook/sharing
 
+## 2.2.0
+
+### Minor Changes
+
+- `customRoles.preview` accepts optional `expectedRevision` and `expectedGeneration`, for example from `customRoles.list`. When the tenant's roles or the active policy have changed since, it answers `REVISION_CONFLICT` or `GENERATION_CONFLICT` before it checks any role, and drops the instance's outdated cached view, so the next `list` reads the stored roles. Without the two values, a preview answers as before. `CustomRoleSetPreviewResult` now includes both codes.
+
+  Skills unchanged: no skill describes `customRoles.preview`.
+
+### Patch Changes
+
+- The README names `@rolebook/sharing-sqlite` as storage for agent runs, beside PostgreSQL.
+
+  Skills unchanged: the installed skills target published packages, and their existing Sharing setup steps still apply.
+- Refuse a mutation date that is not a valid `Date`. This affects only code that calls an adapter's `applyMutation` or lifecycle methods directly. Commands sent through `createSharing()` were already checked.
+
+  A caller without type checks could pass text, a number or an empty value for `changeRole.expiresAt` and the other dates of a mutation, and each store read it in its own way. PostgreSQL stored text with or without its microseconds, depending on the driver. SQLite and the memory store took an empty string or `0` as "never expires", which made the membership permanent. All three stores now reject with `RangeError: Expected a valid Date` before they read anything. `occurredAt` of `initializeResource`, `resourceDeleted` and the methods that run in a lifecycle transaction follows the same rule.
+
+  Each date of a mutation is now read once and copied before the store reads anything, so changing a `Date` after calling `applyMutation` no longer changes what is stored. A valid `Date` of another realm, such as one made in a `node:vm` context, is accepted.
+
+  The stores read every field of a mutation request by name, so an expiry or an authorization fence behind an inherited or non-enumerable getter counts too. A request, audit event, mutation or invitation that is not an object is refused with a `TypeError`, and so is a mutation of an unknown `kind`, which used to record its audit event without changing anything.
+
+  `undefined` keeps its meaning, and `null` still clears the expiry in `changeRole`. `null` is now refused for `grantRole.expiresAt`; leave the property out for a permanent membership.
+
+  Skills unchanged: the skills pass `Date` values.
+- Refuse a policy store cursor that does not decode, or has a field not in the exact form the store issues. `listVersions`, `listActivations`, `listAudit` and `listTenantsWithCustomRoles` now check the limit and the cursor before they read anything, and answer `PolicyAdministrationError` with the code `INVALID_CURSOR`.
+
+  - `@rolebook/sharing`: the memory store checked a cursor only against the rows it had, so an empty store accepted any text as a cursor.
+  - `@rolebook/sharing-postgres` and `@rolebook/sharing-sqlite`: `listActivations` sent any text as the generation. PostgreSQL answered with a database error, and SQLite could answer with an empty page. A cursor that is not a string is refused instead of throwing a `TypeError`.
+  - `@rolebook/sharing-sqlite` and the memory store accept a timestamp only in the form they issue, as the PostgreSQL store already did.
+  - `@rolebook/sharing-testkit`: `policyStoreContract` has one new case per list method, on an empty and a populated store. Every store must refuse an empty cursor, one longer than `MAX_POLICY_CURSOR_LENGTH`, a number and `null`. A store that issues the version 1 cursors of the first-party stores must also refuse text that does not decode, a truncated cursor and issued cursors with one part changed. A store with its own cursor format is not given those. A custom policy store that passes the contract today can fail after this update, if one of its list methods accepts such a cursor. Make each list method refuse it with `INVALID_CURSOR`, on an empty store too.
+
+  Cursors issued by earlier versions keep working.
+
+  Skills unchanged: no skill describes how a policy store judges a cursor.
+- Do less repeated work in three places, with the same results. A grant, role change or revocation by a manager compares the old and new role once instead of at every expiry of the manager's own access, and still checks the manager's authority at each one. Verifying a quarantined hierarchy reads an ancestor that several resources share once per batch. Listing accessible resources reads the rules of each role once per permission, however many assignments and member roles use it.
+
+  Docs unchanged: decisions, errors, limits and listed resources stay as documented.
+
+  Skills unchanged: no skill describes how these checks are computed.
+- `customRoles.preview` now lists a role moved to a template that carries different deny rules, even when its own rules stay the same. Allow and deny rules are now compared with `type:*` wildcards included: a permission counts as granted when it is allowed and not denied by the same name or by its type's `type:*` wildcard. A role that allows `project:*` and denies `project:export` therefore grants `project:*` and lists `project:export` as the exception, and widening a deny to `project:*` lists the `project` permissions the role granted in `lost`. Removing a deny is reported in `gained` instead of `lost` while the role stays available, if no remaining deny overlaps the permission and the allows that overlap it stay the same. Without such an allow, that does not guarantee access: another role must still allow the permission.
+
+  Tenants whose roles load at the same time no longer fail with `STORE_UNREACHABLE` on a healthy store when a small `tenantCacheSize` makes them evict each other. Loading a tenant with custom roles also compiles its combined policy once instead of twice.
+
+  Skills unchanged: no skill describes `customRoles.preview` or how tenant roles are cached.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/core@1.3.1
+
 ## 2.1.0
 
 ### Minor Changes

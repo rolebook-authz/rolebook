@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/server",
-	"version": "1.3.0",
+	"version": "1.4.0",
 	"description": "Serve the Rolebook Sharing HTTP API in your application with a Fetch handler or adapters for Hono, Next.js and TanStack Start.",
 	"keywords": [
 		"rolebook",

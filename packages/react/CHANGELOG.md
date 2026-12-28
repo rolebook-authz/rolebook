@@ -1,5 +1,32 @@
 # @rolebook/react
 
+## 1.2.2
+
+### Patch Changes
+
+- `ApprovalInbox` keeps keyboard focus in the panel after a successful action, where it fell to the page before. When the transport changes while an action runs, for example after a tenant change, the list now reloads through the new transport and no longer shows the previous one's requests.
+
+  Skills unchanged: no skill describes focus or a transport change in the inbox.
+- `abandon` now returns `blocked` with `NOT_FOUND` when the original intent has been replaced before its abandonment commits. It leaves the replacement untouched and preserves any command the page already holds for retry. A late answer to `release` or a settlement also keeps a replacement's command when this page holds it or when the transition reported another record in storage. When this page released an abandoned intent, another tab restored it as unresolved and the command was submitted again here, a late answer to that `release` or to the earlier `abandon` also keeps the command, even when a second `release` was still waiting for `acknowledgeDuplicateRisk`. A delayed submission no longer brings back the command of an intent that has since been settled or replaced, including when another tab had already deleted the record this page was settling or releasing, or when only another tab had held the original and its replacement was abandoned here. If a submission that started before an `abandon`, release or settlement found a replacement another tab admitted, its command may not be kept, and a retry then needs the command supplied again. A command saved in a `retryCommands` store is still used after `abandon`.
+
+  Docs unchanged: the React guide already lists `NOT_FOUND` as a block reason with the message "That change is no longer recorded."
+  Skills unchanged: no skill describes abandoning an unresolved change.
+- The sharing components do less repeated work. An access load that has been replaced by a newer one, by another scope or by `clear` now stops, instead of going on to the older description reads or to a revision retry whose answer would be dropped. A load whose permission read fails first also starts no older description read afterwards. Retaining the same scope again no longer goes through every cached entry. Refreshes of one resource's unresolved changes in the same turn share one listing of the intent store, and a change in another tab lists each resource once per provider instead of once per panel. A listing computes one digest instead of two unless a storage fault was seen on the page.
+
+  A listener that calls `retain` and `load` for another scope while the store is dropping old entries now keeps what it loaded. The interrupted `retain` could drop it before.
+
+  Docs unchanged: the React guide's description of the read fallback, the remembered unknown reads, access states and unresolved changes is still accurate, and no option, type or message differs.
+  Skills unchanged: no skill describes the access cache or how unresolved changes are listed.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/sharing@2.2.0
+  - @rolebook/client@1.2.2
+
 ## 1.2.1
 
 ### Patch Changes

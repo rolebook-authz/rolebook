@@ -1,5 +1,25 @@
 # @rolebook/core
 
+## 1.3.1
+
+### Patch Changes
+
+- Checks do less repeated work. A role held through several assignments is expanded once per check, field patterns are split when the policy is compiled and need a search only when they contain `**`, and comparing scalar condition values no longer allocates cycle tracking. Decisions, reasons, attribution and traces are unchanged.
+
+  Docs unchanged: the evaluation order, field matching and condition semantics they describe are the same.
+
+  Skills unchanged: no policy, API or setup step differs.
+- `check` and `enforce` do less work for each decision. A resource returned by `trustedResource()` is not copied and shape-checked a second time, though its type and ancestry are still checked against the policy. Roles with more than 32 effective rules are read through an index of rule positions, and the state for evaluating conditions is created only when a condition is evaluated. Any other resource object is still copied and checked in full. Decisions, reasons, attribution, traces and limits are unchanged.
+
+  Docs unchanged: the evaluation order, `trustedResource()` contract, limits and explanations they describe are the same.
+
+  Skills unchanged: no policy, API or setup step differs.
+- `diffPolicies` serializes each rule once per comparison, where it did so up to four times before, and no longer compares the order of effective rules, which it never reported. The resulting `PolicyDiff` is unchanged.
+
+  Docs unchanged: the `diffPolicies` reference and the policy versions guide describe the same output and errors.
+
+  Skills unchanged: no policy, API or setup step differs.
+
 ## 1.3.0
 
 ### Minor Changes

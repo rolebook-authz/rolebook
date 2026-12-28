@@ -1,5 +1,90 @@
 # @rolebook/sharing-postgres
 
+## 1.4.1
+
+### Patch Changes
+
+- Return every policy version and policy audit event once when rows are less than a millisecond apart. The cursor of `listVersions` and `listAudit` dropped the microseconds of the last row, so the next page left out the remaining rows of that millisecond. The cursor now carries the exact stored instant.
+
+  The store itself writes whole milliseconds, so only rows that other SQL wrote were affected. Cursors for whole milliseconds are unchanged. Cursors issued by earlier versions keep working, but one that stopped at a row with a microsecond part can still leave out rows of that millisecond. If other SQL writes your policy tables, start such a listing again from the first page.
+
+  Paging covers the years `0001` to `9999`. A page that would have to continue after a row outside them now throws `PolicyStoreRowError`; the cursor it returned before was refused as `INVALID_CURSOR` or named another instant. A page with no next page still returns such a row if the driver can read its date.
+
+  A cursor that holds a NUL character is now refused with `INVALID_CURSOR` before the store queries the database.
+
+  Skills unchanged: no skill pages the policy store.
+- `writeTenantRoleSet`, the write behind `customRoles.set`, now counts the tenant's roles and looks up every role the set names in one SQL query. Before, it ran one query to count them and one more for each role the set defines or removes, so replacing 32 roles with 32 others took 65 queries and now takes one. A set that names more than 256 roles takes one query for each 256. The database still compares the resource types and names, so the answers, their order, the locks and what is written are unchanged. Direct `PolicyStore` callers receive `PolicyStoreRowError` if a lookup row does not decode: a count that is not a non-negative integer or differs between rows, a role that is missing or returned twice, or an unknown state.
+
+  Docs unchanged: the `writeTenantRoleSet` section of the policy API reference describes the refusals, their order and the locks, which are the same, and does not describe its queries.
+
+  Skills unchanged: no skill describes how a policy store reads roles during a role set.
+- Strict pages of tenants with inherited access read physical existence and the resource type registry once per batch instead of once per resource
+
+  Docs unchanged: page contents, order, limits and refusals stay as documented, only the number of statements changes
+  Skills unchanged: no setup, configuration or troubleshooting step changes
+- Refuse a mutation date that is not a valid `Date`. This affects only code that calls an adapter's `applyMutation` or lifecycle methods directly. Commands sent through `createSharing()` were already checked.
+
+  A caller without type checks could pass text, a number or an empty value for `changeRole.expiresAt` and the other dates of a mutation, and each store read it in its own way. PostgreSQL stored text with or without its microseconds, depending on the driver. SQLite and the memory store took an empty string or `0` as "never expires", which made the membership permanent. All three stores now reject with `RangeError: Expected a valid Date` before they read anything. `occurredAt` of `initializeResource`, `resourceDeleted` and the methods that run in a lifecycle transaction follows the same rule.
+
+  Each date of a mutation is now read once and copied before the store reads anything, so changing a `Date` after calling `applyMutation` no longer changes what is stored. A valid `Date` of another realm, such as one made in a `node:vm` context, is accepted.
+
+  The stores read every field of a mutation request by name, so an expiry or an authorization fence behind an inherited or non-enumerable getter counts too. A request, audit event, mutation or invitation that is not an object is refused with a `TypeError`, and so is a mutation of an unknown `kind`, which used to record its audit event without changing anything.
+
+  `undefined` keeps its meaning, and `null` still clears the expiry in `changeRole`. `null` is now refused for `grantRole.expiresAt`; leave the property out for a permanent membership.
+
+  Skills unchanged: the skills pass `Date` values.
+- Refuse a policy store cursor that does not decode, or has a field not in the exact form the store issues. `listVersions`, `listActivations`, `listAudit` and `listTenantsWithCustomRoles` now check the limit and the cursor before they read anything, and answer `PolicyAdministrationError` with the code `INVALID_CURSOR`.
+
+  - `@rolebook/sharing`: the memory store checked a cursor only against the rows it had, so an empty store accepted any text as a cursor.
+  - `@rolebook/sharing-postgres` and `@rolebook/sharing-sqlite`: `listActivations` sent any text as the generation. PostgreSQL answered with a database error, and SQLite could answer with an empty page. A cursor that is not a string is refused instead of throwing a `TypeError`.
+  - `@rolebook/sharing-sqlite` and the memory store accept a timestamp only in the form they issue, as the PostgreSQL store already did.
+  - `@rolebook/sharing-testkit`: `policyStoreContract` has one new case per list method, on an empty and a populated store. Every store must refuse an empty cursor, one longer than `MAX_POLICY_CURSOR_LENGTH`, a number and `null`. A store that issues the version 1 cursors of the first-party stores must also refuse text that does not decode, a truncated cursor and issued cursors with one part changed. A store with its own cursor format is not given those. A custom policy store that passes the contract today can fail after this update, if one of its list methods accepts such a cursor. Make each list method refuse it with `INVALID_CURSOR`, on an empty store too.
+
+  Cursors issued by earlier versions keep working.
+
+  Skills unchanged: no skill describes how a policy store judges a cursor.
+- Strict pages check each returned membership against the requested principals with an index instead of a scan, so dense pages for a subject in many groups hydrate faster
+
+  Docs unchanged: page contents, order, limits and refusals stay as documented
+  Skills unchanged: no setup, configuration or troubleshooting step changes
+- `createPgExecutor`: a transaction now rolls back when a query parameter throws while it is read, for example a `Date` whose `getTime()` throws, even if the callback catches the error. Before, a callback that caught it and returned could still commit its earlier writes. If the callback returns normally with no unawaited queries, the transaction rejects with the first such error. An error the callback throws itself, or the error for an unawaited query, takes precedence.
+
+  Strict listing and named queries: a query parameter that cannot be read now ends the page the same way, with a rollback and a discarded connection. A page also discards its connection when its time budget cannot be read after the connection arrives; before, that connection stayed checked out. If a page is aborted or its connection fails while the budget or a parameter is read, no further query is sent except `ROLLBACK`, and none at all on a failed connection.
+
+  Releasing a connection: the executor now removes its `error` listener before it releases the client. If `removeListener` throws, the client is destroyed instead of reused, and the result or error of the query, transaction or page is kept. A `release` that throws no longer replaces the error of a failed query or transaction, including `PostgresCommitOutcomeUnknownError`.
+
+  Skills unchanged: no skill describes how the executor handles a failed query parameter or releases its connections.
+- The delegated authority migration now runs on PostgreSQL 13 and 14, where it failed because those releases lack a catalog column. A governance `tablePrefix` over 30 characters is now refused with an error that states the limit. A prefix of 31 or 32 characters passed that check before, and the migration then failed on an index name.
+
+  The documentation now says that governance and the guardrails approval store need PostgreSQL 16 or later.
+
+  Skills unchanged: no skill states these versions or the governance prefix length.
+- An access-change drain, and `rebaseline`, now queue changes in batches of up to 64 rows and 256 KiB instead of one statement per change. A drain that reads 1,000 new changes within the byte limit takes 16 inserts and no lookup, where it took 1,000 inserts. If a page holds a change that is already queued, the drain rolls the page back and writes it again, this time looking up the queued changes by primary key in batches, so a replay still queues nothing twice and takes no ordinal. `rebaseline` always looks them up. What is queued, its order and its ordinals are the same as before. If the database answers an insert or a lookup with a row that does not decode or was not asked for, or an insert that follows a lookup with too few rows, the call fails with code `invalid-row` and the page is rolled back.
+
+  Docs unchanged: the webhooks page lists the `invalid-row` code and does not describe how a drain writes its queue.
+
+  Skills unchanged: no skill describes how a drain writes its queue.
+- Keep the exact membership expiry of a consumed invitation on every PostgreSQL driver. With postgres.js or PGlite, a `membershipExpiresAt` in the years 1 to 99 was read back as a year such as 2040 when the invitation was accepted, so a membership that had already expired could grant access. An expiry the store cannot read, such as `infinity`, still refuses the invitation.
+
+  Skills unchanged: no skill sets an expiry in those years.
+- The internal audit reader now refuses a page with its fixed error when an executor answers with a result, a row or a column that throws while it is read, or with a value that throws while its `then` property is read. Before, the error that was thrown inside that value could reach the caller. A rejection from a callable `then()`, or an error it throws when it is called, still reaches the caller unchanged. If a `then()` settles more than once, only the first settlement counts, as with `await`.
+
+  Skills unchanged: no skill describes the internal audit reader.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/guardrails@1.0.2
+  - @rolebook/sharing@2.2.0
+  - @rolebook/core@1.3.1
+
 ## 1.4.0
 
 ### Minor Changes
