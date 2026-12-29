@@ -730,17 +730,14 @@ class ConditionEvaluator {
 	readonly #resource: TrustedResource;
 	#facts: FactReader | undefined;
 	#cache: ConditionEvaluationCache | undefined;
-	/** Results of whole rule conditions, kept only for the checks of one field projection. */
-	readonly #results: Map<PolicyCondition, ConditionResult> | undefined;
+	/** Whether to keep the results of whole rule conditions, as the checks of one projection do. */
+	readonly #keepsResults: boolean;
+	#results: Map<PolicyCondition, ConditionResult> | undefined;
 
-	constructor(
-		input: Readonly<BindInput>,
-		resource: TrustedResource,
-		results?: Map<PolicyCondition, ConditionResult>,
-	) {
+	constructor(input: Readonly<BindInput>, resource: TrustedResource, keepsResults = false) {
 		this.#input = input;
 		this.#resource = resource;
-		this.#results = results;
+		this.#keepsResults = keepsResults;
 	}
 
 	evaluate(where: PolicyCondition): ConditionResult {
@@ -749,7 +746,7 @@ class ConditionEvaluator {
 		this.#facts ??= createFactReader(this.#input, this.#resource);
 		this.#cache ??= createConditionEvaluationCache();
 		const result = evaluateCondition(where, this.#facts, this.#cache);
-		this.#results?.set(where, result);
+		if (this.#keepsResults) (this.#results ??= new Map()).set(where, result);
 		return result;
 	}
 
@@ -1091,13 +1088,14 @@ type ResolvedTarget =
  * What the checks of one field projection share. They have one binding, permission and resource, and
  * none of these parts reads the field: the validated target, the roles that apply to it, and the
  * results of the rule conditions a check has reached. Each part is kept only once it is complete, so
- * a denial or a fault is never kept. Which rules a field reaches, and which of them decides, is
- * worked out again for every field.
+ * a denial or a fault is never kept, and a fault drops the parts kept before it. Which rules a field
+ * reaches, and which of them decides, is worked out again for every field. The object has no
+ * prototype, so an inherited property is never taken for a finished part.
  */
 interface SharedFieldWork {
-	target?: RequestTarget;
-	roles?: readonly ApplicableRole[];
-	conditions?: ConditionEvaluator;
+	target?: RequestTarget | undefined;
+	roles?: readonly ApplicableRole[] | undefined;
+	conditions?: ConditionEvaluator | undefined;
 }
 
 /**
@@ -1181,7 +1179,7 @@ function decideByRules(
 		fieldSegments: undefined,
 	};
 	const conditions = shared
-		? (shared.conditions ??= new ConditionEvaluator(input, resource, new Map()))
+		? (shared.conditions ??= new ConditionEvaluator(input, resource, true))
 		: new ConditionEvaluator(input, resource);
 	const found = collector
 		? findTracedRule(compiled, input, resource, ruleTarget, conditions, collector)
@@ -1698,6 +1696,11 @@ function createBoundAuthorizer(
 		} catch (error) {
 			collector?.discard();
 			binding?.forgetMatches();
+			if (shared) {
+				shared.target = undefined;
+				shared.roles = undefined;
+				shared.conditions = undefined;
+			}
 			// Report before building the decision, and never let a reporter change the outcome or
 			// escape, including via a rejected promise. Do not await diagnostic delivery: the
 			// decision below is the same one a malformed request would receive.
@@ -1742,6 +1745,7 @@ function createBoundAuthorizer(
 					? query
 					: collectAllowedScopes(compiled, query.input, query.target);
 			} catch (error) {
+				binding?.forgetMatches();
 				reportEvaluationFault(onInternalError, error, prepared.permissionName);
 				return MALFORMED_SCOPES;
 			}
@@ -1750,7 +1754,7 @@ function createBoundAuthorizer(
 	// One-shot calls, which carry other request or scope keys, never hand their handle out.
 	if (!observe && requestKeys === REQUEST_KEYS && scopeKeys === SCOPE_KEYS)
 		fieldChecks.set(bound, (permission, resource) => {
-			const shared: SharedFieldWork = {};
+			const shared = Object.create(null) as SharedFieldWork;
 			return (field) => run({ permission, resource, field } as CheckRequest, undefined, shared);
 		});
 	return bound;

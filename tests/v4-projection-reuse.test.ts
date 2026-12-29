@@ -17,7 +17,7 @@ import {
 	trustedResource,
 } from "../src";
 import { type CompiledPolicy, type CompiledRule, compilePolicy } from "../src/internal/policy";
-import { createCompiledAuthorizer } from "../src/internal/runtime";
+import { createCompiledAuthorizer, shareFieldChecks } from "../src/internal/runtime";
 
 type Rule = PolicyRule<string>;
 type Policy = RolebookPolicy<string, string>;
@@ -125,6 +125,32 @@ function agree(
 	return projection;
 }
 
+/** `agree` for targets that both helpers bind themselves: the policy, and an unbound authorizer. */
+function agreeUnbound(
+	policy: Policy,
+	input: BindInput,
+	resource: TrustedResource,
+	fields: readonly string[],
+	record: object = {},
+) {
+	const authorizer = createAuthorizer(policy);
+	const request = { ...input, permission, resource, fields } as never;
+	const projected = { ...input, permission, resource, fields, record } as never;
+	const ordinary = {
+		check: authorizer.check,
+		bind: (value: BindInput) => wrapped(authorizer.bind(value as never) as Bound),
+	} as unknown as typeof authorizer;
+	const expected = projectAllowedFields(ordinary, projected);
+	for (const target of [policy, authorizer]) {
+		same(
+			permittedFieldsOf(target as typeof authorizer, request),
+			permittedFieldsOf(ordinary, request),
+		);
+		same(projectAllowedFields(target as typeof authorizer, projected), expected);
+	}
+	return expected;
+}
+
 /** Count the maps `run` creates. No policy here has a `**` pattern, which would need one itself. */
 function mapsCreated(run: () => void): number {
 	const Original = globalThis.Map;
@@ -196,6 +222,9 @@ describe("work shared by one field projection", () => {
 			expect(reached).toEqual([]);
 			expect(result).toMatchObject({ valid: true, allowed: [], denied: fields });
 			agree(bound, resource, fields);
+			// Without a condition to evaluate there is no result to keep.
+			const request = { permission, resource, fields };
+			expect(mapsCreated(() => permittedFieldsOf(bound, request))).toBe(0);
 		}
 	});
 
@@ -232,6 +261,21 @@ describe("work shared by one field projection", () => {
 			mapsCreated(() => permittedFieldsOf(target, { permission, resource, fields: names(count) }));
 		expect([maps(bound, 1), maps(bound, 2), maps(bound, 64)]).toEqual([0, 1, 1]);
 		expect(maps(wrapped(bound), 64)).toBe(0);
+	});
+
+	test("a policy and an unbound authorizer share the work of the handle they bind", () => {
+		const policy = policyOf({ denies, reader });
+		const fields = names(8);
+		const record = Object.fromEntries(fields.map((field, index) => [field, index]));
+		expect(agreeUnbound(policy, input, resource, fields, record)).toMatchObject({
+			valid: true,
+			allowed: fields,
+			projected: record,
+		});
+		let roots = 0;
+		const authorizer = createCompiledAuthorizer(watching(compilePolicy(policy), () => roots++));
+		permittedFieldsOf(authorizer as never, { ...input, permission, resource, fields } as never);
+		expect(roots).toBe(32);
 	});
 
 	test("the resource is copied once more, not once for each field", () => {
@@ -441,6 +485,107 @@ describe("refusals", () => {
 	});
 });
 
+describe("state that is not a finished part", () => {
+	const where = { fact: "resource.amount", operator: "equals", value: 1 } as const;
+	const policy = policyOf({
+		reader: [
+			read({ effect: "deny", fields: ["b"], where }),
+			read({ effect: "allow", fields: ["a", "b"] }),
+		],
+	});
+	const input = { subject, assignments: [assign("reader")] };
+	const fields = ["a", "b", "c"];
+
+	test("properties inherited from Object.prototype are never taken for shared work", () => {
+		const bound = createAuthorizer(policy).bind(input) as Bound;
+		const stranger = createAuthorizer(policy).bind({ subject, assignments: [] }) as Bound;
+		const inherited = {
+			target: {
+				ok: true,
+				requiredType: "invoice",
+				requiredAction: "read",
+				resource: invoice({ amount: 2 }),
+			},
+			roles: [{ role: "reader", via: undefined }],
+			conditions: { evaluate: () => false },
+		};
+		const resource = invoice({ amount: 1 });
+		const other = trustedResource(workspace);
+		const run = (convert: (handle: Bound) => Bound) => [
+			permittedFieldsOf(convert(bound), { permission, resource, fields }),
+			permittedFieldsOf(convert(stranger), { permission, resource, fields }),
+			// The wrong resource type has to be refused, not replaced by an inherited target.
+			permittedFieldsOf(convert(bound), { permission, resource: other, fields }),
+			projectAllowedFields(convert(bound), {
+				permission,
+				resource,
+				fields,
+				record: { a: 1, b: 2, c: 3 },
+			}),
+		];
+		const expected = run((handle) => handle);
+		expect(expected).toMatchObject([
+			{ valid: true, allowed: ["a"], denied: ["b", "c"] },
+			{ valid: true, allowed: [], denied: fields },
+			{ valid: false },
+			{ valid: true, projected: { a: 1 } },
+		]);
+		for (const [key, value] of Object.entries(inherited)) {
+			const original = Object.getOwnPropertyDescriptor(Object.prototype, key);
+			let results: unknown[];
+			try {
+				Object.defineProperty(Object.prototype, key, { configurable: true, writable: true, value });
+				results = [run((handle) => handle), run(wrapped)];
+			} finally {
+				if (original) Object.defineProperty(Object.prototype, key, original);
+				else Reflect.deleteProperty(Object.prototype, key);
+			}
+			expect({ key, results }).toStrictEqual({ key, results: [expected, expected] });
+			expect(Object.hasOwn(Object.prototype, key)).toBe(original !== undefined);
+		}
+	});
+
+	test("a fault drops what earlier fields left behind", () => {
+		const compiled = compilePolicy(
+			policyOf({
+				reader: [
+					read({ effect: "deny", fields: ["b"], where }),
+					read({ effect: "allow", fields: ["a"], where }),
+				],
+			}),
+		);
+		let broken = false;
+		const roots: string[] = [];
+		const bound = createCompiledAuthorizer(
+			watching(compiled, ({ effect }) => {
+				roots.push(effect);
+				if (broken) throw new Error("injected");
+			}),
+		).bind(input) as Bound;
+		// A copy of a trusted resource is not one itself, so validating it again copies it again.
+		const check = shareFieldChecks(bound, permission, Object.freeze({ ...invoice({ amount: 1 }) }));
+		if (!check) throw new Error("expected shared checks");
+		const original = Object.getOwnPropertyDescriptors;
+		let copies = 0;
+		Object.getOwnPropertyDescriptors = ((value: object) => {
+			if (Object.hasOwn(value, "ancestors")) copies++;
+			return original(value);
+		}) as typeof original;
+		const codes: string[] = [];
+		try {
+			codes.push(check("a").code, check("a").code);
+			broken = true;
+			codes.push(check("b").code);
+			broken = false;
+			codes.push(check("a").code, check("a").code);
+		} finally {
+			Object.getOwnPropertyDescriptors = original;
+		}
+		expect(codes).toEqual(["ALLOWED", "ALLOWED", "INVALID_REQUEST", "ALLOWED", "ALLOWED"]);
+		expect({ roots, copies }).toEqual({ roots: ["allow", "deny", "allow"], copies: 2 });
+	});
+});
+
 describe("handles that share nothing", () => {
 	const where = { fact: "context.ok", operator: "equals", value: true } as const;
 	const policy = policyOf({ reader: [read({ effect: "allow", where })] });
@@ -591,6 +736,7 @@ test("1,000 generated policies answer the same with and without shared work", ()
 		for (let version = 0; version < 2; version++) {
 			const resource = invoice(attributes());
 			const result = agree(bound, resource, fields, record);
+			if (version === 0) same(agreeUnbound(policy, input, resource, fields, record), result);
 			for (const { code } of Object.values(result.decisions)) codes.add(code);
 			const request = { permission, resource, fields };
 			const shared = watched.roots(() => permittedFieldsOf(watched.bound, request));

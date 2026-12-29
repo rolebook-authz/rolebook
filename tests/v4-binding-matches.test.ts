@@ -10,6 +10,7 @@ import {
 	type PolicyCondition,
 	type PolicyRule,
 	permittedFieldsOf,
+	prepareAssignments,
 	type ResourceRef,
 	type RoleAssignment,
 	type RolebookPolicy,
@@ -147,6 +148,20 @@ describe("when a binding keeps its matches", () => {
 		expect(works(bind({ subject, assignments: padding(256) }), 4)).toEqual([0, 0, 0, 0]);
 	});
 
+	test("a list without any match is kept too", () => {
+		const input = {
+			subject,
+			principals: teams(8),
+			assignments: Array.from({ length: 16 }, (_, index) => assign("reader", team(100 + index))),
+		};
+		const bound = bind(input);
+		expect(works(bound, 5)).toEqual([16, 16, 0, 0, 0]);
+		for (const home of ["A", "B"])
+			expect(agree(bound, () => bind(input), { permission, resource: invoice(1, home) }).code).toBe(
+				"NOT_GRANTED",
+			);
+	});
+
 	test("a request refused before the rules, and an explanation, neither count nor keep", () => {
 		const bound = bind({ subject, principals: teams(8), assignments: padding(16) });
 		for (let round = 0; round < 3; round++) {
@@ -201,14 +216,15 @@ describe("when a binding keeps its matches", () => {
 			]),
 		);
 		const reports: unknown[] = [];
-		const bound = createCompiledAuthorizer({ ...compiled, roles }, (error, details) => {
+		const scoped = createCompiledAuthorizer({ ...compiled, roles }, (error, details) => {
 			reports.push([error, details]);
 		}).bind({
 			subject,
 			principals: teams(8),
 			assignments: [...padding(16), assign("reader", team(7))],
 			context: { ok: true },
-		}) as Bound;
+		});
+		const bound = scoped as Bound;
 		expect(works(bound, 3)).toEqual([17, 17, 0]);
 		broken = true;
 		expect(works(bound, 1)).toEqual([0]);
@@ -217,6 +233,15 @@ describe("when a binding keeps its matches", () => {
 			[fault, { permission }],
 			[fault, { permission }],
 		]);
+		broken = false;
+		expect(works(bound, 3)).toEqual([17, 17, 0]);
+		// The scope pre-filter evaluates the same rules, so its fault drops them as well.
+		broken = true;
+		expect(scoped.allowedScopes({ permission, scopeType: "workspace" })).toMatchObject({
+			kind: "invalid",
+			code: "INVALID_REQUEST",
+		});
+		expect(reports).toHaveLength(3);
 		broken = false;
 		expect(works(bound, 3)).toEqual([17, 17, 0]);
 		expect(bound.check(request).matched?.via).toEqual(team(7));
@@ -310,6 +335,34 @@ describe("answers with kept matches", () => {
 				expect(
 					agree(bound, () => bind(input), { permission, resource: invoice(1, "A") }).code,
 				).toBe(code);
+		}
+	});
+
+	test("changing the caller's lists after bind changes no answer", () => {
+		const request = { permission, resource: invoice(1, "A") };
+		for (const prepare of [false, true]) {
+			const own = assign("reader", team(1)) as { role: string; scope: Scope; subject: ResourceRef };
+			const assignments = [own, ...padding(16)];
+			const principals: { type: string; id: string }[] = teams(8);
+			const passed = prepare ? prepareAssignments(assignments) : assignments;
+			if (!passed) throw new Error("expected valid assignments");
+			const bound = bind({ subject, principals, assignments: passed });
+			const cold = bind({ subject, principals, assignments: passed });
+			for (let round = 0; round < 3; round++)
+				expect(bound.check(request)).toMatchObject({ allowed: true, matched: { via: team(1) } });
+			own.role = "blocked";
+			own.subject = team(5);
+			own.scope = across(workspace("B"));
+			assignments.splice(0, assignments.length, assign("blocked", team(1)));
+			(principals[1] as { id: string }).id = "someone-else";
+			principals.length = 0;
+			expect(principalWork(() => bound.check(request)).searches).toBe(0);
+			for (let round = 0; round < 2; round++)
+				expect(agree(bound, () => cold, request)).toMatchObject({
+					allowed: true,
+					matched: { via: team(1) },
+				});
+			expect(bind({ subject, principals, assignments }).check(request).code).toBe("NOT_GRANTED");
 		}
 	});
 
