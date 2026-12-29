@@ -135,13 +135,19 @@ A run is one file, `results/run-<n>.jsonl`. The first line describes the run and
 holds no host name or other identifying value. `record.mjs` never replaces a run, and refuses one that would repeat
 the latest. The summary shows the latest run and lists all of them.
 
-After a reviewed change to a fixture, a version or the harness:
+After a reviewed change to a fixture or the harness, rewrite `pins.files` and record a new run:
 
 ```sh
 node pin.mjs
 node record.mjs
 node report.mjs
 ```
+
+`pin.mjs` updates `pins.files` only. After a reviewed dependency-version change, also update `package.json` and
+`bun.lock`, reinstall with `bun install --frozen-lockfile --ignore-scripts` (in the changed comparison directory, and
+in `casbin` or `cedar` if their pinned versions changed), and update `pins.install` and `pins.packages` (versions,
+integrity values and package file digests, plus `REQUIRED_PACKAGES` in `lib/pins.mjs` if a package's file list changed)
+by hand before running `node pin.mjs`, `node record.mjs` and `node report.mjs`.
 
 The CI job `Check Cedar evidence` also checks this directory, with `.github/ci/cedar-evidence.mjs`. A run that
 `main` has must stay unchanged, `results/` may hold only runs and the summary, the latest run must belong to the
