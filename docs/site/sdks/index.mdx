@@ -64,15 +64,17 @@ Decision clients always make one attempt and have no retry setting.
 How a repeated call is recognized depends on the operation:
 
 - **`sharing.execute` and `sharing.executeIfUnchanged`** replay only while your server keeps the
-  idempotency record. After `pruneSettledRecords()` deletes it, the same key runs as a new command. Keep
-  records longer than your longest retry window. See
-  [what pruning changes](/docs/sharing/retention#what-pruning-changes).
+  idempotency record. On `createSharing()`, retrying `acceptInvitation` also requires keeping the
+  invitation row, or the retry answers `INVITATION_UNAVAILABLE`. After `pruneSettledRecords()` deletes
+  the idempotency record, the same key runs as a new command. Keep those records longer than your longest
+  retry window. See [what pruning changes](/docs/sharing/retention#what-pruning-changes).
 - **`sharing.delegated.issueRoot` and `sharing.delegated.issueChild`** store their issuance receipts in
   the delegation store, which `pruneSettledRecords()` does not prune. See
   [issuance retries](/docs/sharing/delegated-authority#issuance-retries-and-scoped-listing).
 - **`sharing.delegated.revoke` and `sharing.delegated.resolveOutcome`** need no idempotency key. Revoking
-  a revoked grant again leaves it revoked, and resolving an attempt again returns its recorded terminal
-  outcome.
+  an already-revoked grant leaves it revoked. Resolving a settled attempt returns its recorded terminal
+  outcome while the caller remains eligible and recovery succeeds, or `unknown` / `unavailable`
+  otherwise.
 
 ## Choose a release
 
