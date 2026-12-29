@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { verifyAccessChangeWebhook } from "@rolebook/http/webhooks";
 import type {
 	AccessChangeClaim,
@@ -155,6 +155,16 @@ describe("delivery configuration", () => {
 			{ id: "primary", tenantId: "tenant-a", host: "hooks.example.test" },
 		]);
 		expect(JSON.stringify(delivery.describe())).not.toContain(SECRET);
+	});
+
+	test("validates the reporting timeout before starting a pass", async () => {
+		const delivery = createWebhookDelivery({ store: untouchable, endpoints: [endpoint] });
+		const { signal } = new AbortController();
+		expect(WEBHOOK_DEFAULTS.reportTimeoutMs).toBe(5_000);
+		for (const reportTimeoutMs of [9, 60_001, 10.5, Number.NaN, Infinity])
+			await expect(delivery.run({ signal, reportTimeoutMs })).rejects.toThrow(
+				WebhookConfigurationError,
+			);
 	});
 
 	test("rejects an invalid run signal and interval", async () => {
@@ -701,6 +711,108 @@ describe("diagnostics", () => {
 		expect(warnings).toEqual([
 			"rolebook webhooks: endpoint primary: drain failed (foreign-cluster): the stored positions belong to another PostgreSQL cluster: after pg_upgrade or a physical copy call adoptCluster; after a logical restore call rebaseline before the application writes (restored changes then reach only the subscriptions that exist; a change committed on the new cluster before it is not delivered, or is delivered out of order)",
 		]);
+	});
+
+	test("run waits for a timely async report before starting the next interval", async () => {
+		const { store } = memoryStore([]);
+		const controller = new AbortController();
+		let passes = 0;
+		const drain = store.drain;
+		store.drain = (input) => {
+			passes += 1;
+			return drain(input);
+		};
+		const delivery = createWebhookDelivery({ store, endpoints: [endpoint] });
+		await delivery.run({
+			signal: controller.signal,
+			intervalMs: 10,
+			async onReport() {
+				await Bun.sleep(30);
+				controller.abort();
+			},
+		});
+		expect(passes).toBe(1);
+	});
+
+	for (const settlement of ["fulfillment", "rejection"] as const) {
+		test(`delivery skips reports until a timed-out callback settles with a late ${settlement}`, async () => {
+			const { store } = memoryStore([]);
+			const controller = new AbortController();
+			const gate = Promise.withResolvers<undefined>();
+			const reports: number[] = [];
+			let passes = 0;
+			const drain = store.drain;
+			store.drain = (input) => {
+				passes += 1;
+				if (passes === 3) {
+					if (settlement === "fulfillment") gate.resolve(undefined);
+					else gate.reject(new Error("late reporting failure"));
+				}
+				return drain(input);
+			};
+			const delivery = createWebhookDelivery({ store, endpoints: [endpoint] });
+			await delivery.run({
+				signal: controller.signal,
+				intervalMs: 10,
+				reportTimeoutMs: 10,
+				onReport() {
+					reports.push(passes);
+					if (passes === 1) return gate.promise;
+					controller.abort();
+				},
+			});
+			expect(reports).toEqual([1, 3]);
+		});
+	}
+
+	test("abort releases a pending reporter immediately and absorbs a later rejection", async () => {
+		const { store } = memoryStore([]);
+		const controller = new AbortController();
+		const delivery = createWebhookDelivery({ store, endpoints: [endpoint] });
+		const started = Promise.withResolvers<undefined>();
+		const gate = Promise.withResolvers<undefined>();
+		const running = delivery.run({
+			signal: controller.signal,
+			intervalMs: 600_000,
+			reportTimeoutMs: 60_000,
+			onReport() {
+				started.resolve(undefined);
+				return gate.promise;
+			},
+		});
+		await started.promise;
+		controller.abort();
+		await running;
+		gate.reject(new Error("report rejected after shutdown"));
+		await Bun.sleep(0);
+	});
+
+	test("synchronous reporting time counts toward the wait even for a pending promise", async () => {
+		const { store } = memoryStore([]);
+		const controller = new AbortController();
+		const drain = store.drain;
+		let passes = 0;
+		store.drain = (input) => {
+			if (++passes === 2) controller.abort();
+			return drain(input);
+		};
+		const delivery = createWebhookDelivery({ store, endpoints: [endpoint] });
+		let now = 0;
+		const clock = spyOn(performance, "now").mockImplementation(() => now);
+		try {
+			await delivery.run({
+				signal: controller.signal,
+				intervalMs: 10,
+				reportTimeoutMs: 60_000,
+				onReport() {
+					now += 60_001;
+					return new Promise<void>(() => {});
+				},
+			});
+			expect(passes).toBe(2);
+		} finally {
+			clock.mockRestore();
+		}
 	});
 
 	test("an async onReport that rejects does not stop the loop", async () => {
