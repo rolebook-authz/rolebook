@@ -461,20 +461,47 @@ interface ApplicableRole {
 	readonly via: ResourceRef | undefined;
 }
 
+/** An assignment held by the bound subject, or by the group principal `via`. */
+interface SubjectMatch {
+	readonly assignment: RoleAssignment;
+	readonly via: ResourceRef | undefined;
+}
+
+/**
+ * Visit every assignment of the bound subject, then every assignment of one of its group principals,
+ * each in assignment order. The visits depend on nothing but the binding.
+ */
+function visitSubjectMatches(
+	input: Readonly<BindInput>,
+	visit: (assignment: RoleAssignment, via: ResourceRef | undefined) => void,
+): void {
+	for (const assignment of input.assignments) {
+		if (sameRef(assignment.subject, input.subject)) visit(assignment, undefined);
+	}
+	const principals = input.principals ?? [];
+	if (principals.length > 0) {
+		for (const assignment of input.assignments) {
+			const via = principals.find((principal) => sameRef(assignment.subject, principal));
+			if (via) visit(assignment, via);
+		}
+	}
+}
+
 /**
  * Collect the role of every assignment whose subject is the bound subject or one of its flat
  * group principals and whose scope covers the resource. Assignments to the subject itself are
  * collected first, so a rule both the subject and a group contribute is attributed to the subject.
  * Deny precedence does not depend on this order: every applicable deny is evaluated before any
  * allow, whichever principal contributed it. A role is kept once per check, for the first
- * assignment that applies: walking its closure again could only repeat the same rules.
+ * assignment that applies: walking its closure again could only repeat the same rules. `matches`,
+ * when supplied, is what `visitSubjectMatches` visits for `input`, so only the scopes are compared.
  */
 function collectApplicableRoles(
 	input: Readonly<BindInput>,
 	resource: TrustedResource,
+	matches?: readonly SubjectMatch[],
 ): ApplicableRole[] {
 	const applicable: ApplicableRole[] = [];
-	const principals = input.principals ?? [];
 	// Most checks apply one role, so the set exists only once a second distinct role applies.
 	let firstRole: string | undefined;
 	let expandedRoles: Set<string> | undefined;
@@ -494,15 +521,8 @@ function collectApplicableRoles(
 		}
 		applicable.push({ role, via });
 	};
-	for (const assignment of input.assignments) {
-		if (sameRef(assignment.subject, input.subject)) collect(assignment, undefined);
-	}
-	if (principals.length > 0) {
-		for (const assignment of input.assignments) {
-			const via = principals.find((principal) => sameRef(assignment.subject, principal));
-			if (via) collect(assignment, via);
-		}
-	}
+	if (matches) for (const { assignment, via } of matches) collect(assignment, via);
+	else visitSubjectMatches(input, collect);
 	return applicable;
 }
 
@@ -597,10 +617,17 @@ function assignmentError(
 	return undefined;
 }
 
-/** A successful binding's input, paired with the assignment validity settled for exactly it. */
+/** Smaller bindings search their principals on every check, which costs little and keeps nothing. */
+const MATCH_REUSE = { assignments: 16, principals: 8 } as const;
+
+/** A successful binding's input, paired with what is settled for exactly it. */
 interface SettledBinding {
 	readonly input: Readonly<BindInput>;
 	readonly assignmentError: () => AssignmentError | undefined;
+	/** The assignments the subject and its principals hold, once this binding keeps them. */
+	readonly subjectMatches: () => readonly SubjectMatch[] | undefined;
+	/** Drop the kept matches, so the next check starts as the first one did. */
+	readonly forgetMatches: () => void;
 }
 
 /**
@@ -610,14 +637,43 @@ interface SettledBinding {
  * evaluation first reaches it, so it keeps its place after the request, permission, and resource
  * checks. A fault raised while settling it is not memoized: it fails that check closed inside the
  * evaluation boundary, and the next check settles it again.
+ *
+ * A large binding also keeps which assignments its subject and principals hold, from its second
+ * check on: many bindings answer only one. That list too depends only on the frozen snapshot. It is
+ * in this closure alone, so no other binding, of any tenant, can read it, and a changed membership
+ * or assignment needs a new binding, which starts without one. It says nothing about a resource:
+ * every check still compares every scope in it.
  */
 function settleBinding(compiled: CompiledPolicy, input: Readonly<BindInput>): SettledBinding {
 	let settled: { readonly error: AssignmentError | undefined } | undefined;
+	let searched = false;
+	let matches: readonly SubjectMatch[] | undefined;
 	return {
 		input,
 		assignmentError: () => {
 			settled ??= { error: assignmentError(compiled, input.assignments) };
 			return settled.error;
+		},
+		subjectMatches: () => {
+			if (
+				input.assignments.length < MATCH_REUSE.assignments ||
+				(input.principals?.length ?? 0) < MATCH_REUSE.principals
+			)
+				return undefined;
+			if (!searched) {
+				searched = true;
+				return undefined;
+			}
+			if (!matches) {
+				const found: SubjectMatch[] = [];
+				visitSubjectMatches(input, (assignment, via) => found.push({ assignment, via }));
+				matches = found;
+			}
+			return matches;
+		},
+		forgetMatches: () => {
+			searched = false;
+			matches = undefined;
 		},
 	};
 }
@@ -674,16 +730,24 @@ class ConditionEvaluator {
 	readonly #resource: TrustedResource;
 	#facts: FactReader | undefined;
 	#cache: ConditionEvaluationCache | undefined;
+	/** Whether to keep the results of whole rule conditions, as the checks of one projection do. */
+	readonly #keepsResults: boolean;
+	#results: Map<PolicyCondition, ConditionResult> | undefined;
 
-	constructor(input: Readonly<BindInput>, resource: TrustedResource) {
+	constructor(input: Readonly<BindInput>, resource: TrustedResource, keepsResults = false) {
 		this.#input = input;
 		this.#resource = resource;
+		this.#keepsResults = keepsResults;
 	}
 
 	evaluate(where: PolicyCondition): ConditionResult {
+		const known = this.#results?.get(where);
+		if (known !== undefined) return known;
 		this.#facts ??= createFactReader(this.#input, this.#resource);
 		this.#cache ??= createConditionEvaluationCache();
-		return evaluateCondition(where, this.#facts, this.#cache);
+		const result = evaluateCondition(where, this.#facts, this.#cache);
+		if (this.#keepsResults) (this.#results ??= new Map()).set(where, result);
+		return result;
 	}
 
 	/** `evaluate`, also retaining the condition's tree while `budget` allows. */
@@ -973,12 +1037,14 @@ interface WaitingAllows {
  */
 function findDecidingRule(
 	compiled: CompiledPolicy,
-	input: Readonly<BindInput>,
+	{ input, subjectMatches }: SettledBinding,
 	resource: TrustedResource,
 	target: RuleTarget,
 	conditions: ConditionEvaluator,
+	shared: SharedFieldWork | undefined,
 ): ApplicableRule | undefined {
-	const applicable = collectApplicableRoles(input, resource);
+	const applicable = shared?.roles ?? collectApplicableRoles(input, resource, subjectMatches());
+	if (shared) shared.roles = applicable;
 	const search = new RuleSearch(target, conditions, applicable.length);
 	const waiting: WaitingAllows[] = [];
 	for (const { role, via } of applicable) {
@@ -1019,10 +1085,28 @@ type ResolvedTarget =
 	| { readonly ok: false; readonly denial: AuthorizationDecision };
 
 /**
+ * What the checks of one field projection share. They have one binding, permission and resource, and
+ * none of these parts reads the field: the validated target, the roles that apply to it, and the
+ * results of the rule conditions a check has reached. Each part is kept only once it is complete, so
+ * a denial or a fault is never kept, and a fault drops the parts kept before it. Which rules a field
+ * reaches, and which of them decides, is worked out again for every field. The object has no
+ * prototype, so an inherited property is never taken for a finished part.
+ */
+interface SharedFieldWork {
+	target?: RequestTarget | undefined;
+	roles?: readonly ApplicableRole[] | undefined;
+	conditions?: ConditionEvaluator | undefined;
+}
+
+/**
  * Validate the request's own shape, then its permission against the policy, then its resource and
  * ancestry, answering with the first of those that fails.
  */
-function resolveRequestTarget(compiled: CompiledPolicy, request: PreparedRequest): ResolvedTarget {
+function resolveRequestTarget(
+	compiled: CompiledPolicy,
+	request: PreparedRequest,
+	shared: SharedFieldWork | undefined,
+): ResolvedTarget {
 	if (
 		request.source === undefined ||
 		request.permissionParts === undefined ||
@@ -1038,6 +1122,10 @@ function resolveRequestTarget(compiled: CompiledPolicy, request: PreparedRequest
 				compiled.policy,
 			),
 		};
+	if (shared?.target) {
+		request.evidenceRef = shared.target.resource.ref;
+		return shared.target;
+	}
 	const [requiredType, requiredAction] = request.permissionParts;
 	if (!compiled.policy.resources[requiredType]?.actions.includes(requiredAction))
 		return {
@@ -1063,17 +1151,26 @@ function resolveRequestTarget(compiled: CompiledPolicy, request: PreparedRequest
 			),
 		};
 	request.evidenceRef = normalized.resource.ref;
-	return { ok: true, requiredType, requiredAction, resource: normalized.resource };
+	const target: RequestTarget = {
+		ok: true,
+		requiredType,
+		requiredAction,
+		resource: normalized.resource,
+	};
+	if (shared) shared.target = target;
+	return target;
 }
 
 /** Decide a fully validated request: any matching deny first, then any matching allow. */
 function decideByRules(
 	compiled: CompiledPolicy,
-	input: Readonly<BindInput>,
+	binding: SettledBinding,
 	target: RequestTarget,
 	request: PreparedRequest,
 	collector: TraceCollector | undefined,
+	shared: SharedFieldWork | undefined,
 ): AuthorizationDecision {
+	const { input } = binding;
 	const { requiredType, requiredAction, resource } = target;
 	const ruleTarget: RuleTarget = {
 		requiredType,
@@ -1081,10 +1178,12 @@ function decideByRules(
 		field: request.field,
 		fieldSegments: undefined,
 	};
-	const conditions = new ConditionEvaluator(input, resource);
+	const conditions = shared
+		? (shared.conditions ??= new ConditionEvaluator(input, resource, true))
+		: new ConditionEvaluator(input, resource);
 	const found = collector
 		? findTracedRule(compiled, input, resource, ruleTarget, conditions, collector)
-		: findDecidingRule(compiled, input, resource, ruleTarget, conditions);
+		: findDecidingRule(compiled, binding, resource, ruleTarget, conditions, shared);
 	if (!found)
 		return decision(
 			false,
@@ -1127,7 +1226,7 @@ export interface CapturedPointRequest {
  * deciding rule differs: with a `collector`, which only `explain` passes, `findTracedRule` walks
  * every rule and records those it evaluates; without one, `findDecidingRule` finds the same rule and
  * records nothing. `beforeRules`, when supplied, runs right before the rules and returning `false`
- * stops evaluation with `undefined`.
+ * stops evaluation with `undefined`. `shared` is supplied only by the checks of one field projection.
  */
 function evaluatePreparedRequest(
 	compiled: CompiledPolicy,
@@ -1135,6 +1234,8 @@ function evaluatePreparedRequest(
 	binding: SettledBinding | undefined,
 	request: PreparedRequest,
 	collector: TraceCollector | undefined,
+	beforeRules?: undefined,
+	shared?: SharedFieldWork,
 ): AuthorizationDecision;
 function evaluatePreparedRequest(
 	compiled: CompiledPolicy,
@@ -1151,6 +1252,7 @@ function evaluatePreparedRequest(
 	request: PreparedRequest,
 	collector: TraceCollector | undefined,
 	beforeRules?: (candidate: CapturedPointRequest) => boolean,
+	shared?: SharedFieldWork,
 ): AuthorizationDecision | undefined {
 	if (!binding)
 		return decision(
@@ -1160,7 +1262,7 @@ function evaluatePreparedRequest(
 			request.permissionName,
 			compiled.policy,
 		);
-	const target = resolveRequestTarget(compiled, request);
+	const target = resolveRequestTarget(compiled, request, shared);
 	if (!target.ok) return target.denial;
 	const invalidAssignment = binding.assignmentError();
 	if (invalidAssignment)
@@ -1181,7 +1283,7 @@ function evaluatePreparedRequest(
 		})
 	)
 		return undefined;
-	return decideByRules(compiled, binding.input, target, request, collector);
+	return decideByRules(compiled, binding, target, request, collector, shared);
 }
 
 function reportEvaluationFault(
@@ -1534,6 +1636,31 @@ export function analyzeCompiledList(
 	}
 }
 
+type FieldCheck = (field: string) => AuthorizationDecision;
+
+/**
+ * How to check many fields of one resource on a handle `bind` returned. A copy, wrapper or proxy of a
+ * handle is a different object, so it is never found here. A handle that reports its decisions is not
+ * listed. An entry holds no request state: each call starts with nothing shared.
+ */
+const fieldChecks = new WeakMap<
+	object,
+	(permission: unknown, resource: TrustedResource) => FieldCheck
+>();
+
+/**
+ * A check of single fields of one resource, equal to calling `check` on `bound` with each field, or
+ * `undefined` when `bound` is not such a handle. `resource` must be a frozen snapshot.
+ * @internal
+ */
+export function shareFieldChecks(
+	bound: object,
+	permission: unknown,
+	resource: TrustedResource,
+): FieldCheck | undefined {
+	return fieldChecks.get(bound)?.(permission, resource);
+}
+
 function createBoundAuthorizer(
 	compiled: CompiledPolicy,
 	state: BoundState,
@@ -1543,18 +1670,37 @@ function createBoundAuthorizer(
 	scopeKeys: ReadonlySet<string> = SCOPE_KEYS,
 ) {
 	const binding = settledInput(compiled, state);
-	function run(request: CheckRequest): AuthorizationDecision;
+	function run(
+		request: CheckRequest,
+		collector?: undefined,
+		shared?: SharedFieldWork,
+	): AuthorizationDecision;
 	function run(request: CheckRequest, collector: TraceCollector): DecisionExplanation;
 	function run(
 		request: CheckRequest,
 		collector?: TraceCollector,
+		shared?: SharedFieldWork,
 	): AuthorizationDecision | DecisionExplanation {
 		const prepared = prepareRequest(request, requestKeys);
 		let result: AuthorizationDecision;
 		try {
-			result = evaluatePreparedRequest(compiled, state, binding, prepared, collector);
+			result = evaluatePreparedRequest(
+				compiled,
+				state,
+				binding,
+				prepared,
+				collector,
+				undefined,
+				shared,
+			);
 		} catch (error) {
 			collector?.discard();
+			binding?.forgetMatches();
+			if (shared) {
+				shared.target = undefined;
+				shared.roles = undefined;
+				shared.conditions = undefined;
+			}
 			// Report before building the decision, and never let a reporter change the outcome or
 			// escape, including via a rejected promise. Do not await diagnostic delivery: the
 			// decision below is the same one a malformed request would receive.
@@ -1580,7 +1726,7 @@ function createBoundAuthorizer(
 		}
 		return collector ? collector.explanation(result) : result;
 	}
-	return Object.freeze({
+	const bound = Object.freeze({
 		check: (request: CheckRequest) => run(request),
 		enforce: (request: CheckRequest) => {
 			const result = run(request);
@@ -1599,11 +1745,19 @@ function createBoundAuthorizer(
 					? query
 					: collectAllowedScopes(compiled, query.input, query.target);
 			} catch (error) {
+				binding?.forgetMatches();
 				reportEvaluationFault(onInternalError, error, prepared.permissionName);
 				return MALFORMED_SCOPES;
 			}
 		},
 	});
+	// One-shot calls, which carry other request or scope keys, never hand their handle out.
+	if (!observe && requestKeys === REQUEST_KEYS && scopeKeys === SCOPE_KEYS)
+		fieldChecks.set(bound, (permission, resource) => {
+			const shared = Object.create(null) as SharedFieldWork;
+			return (field) => run({ permission, resource, field } as CheckRequest, undefined, shared);
+		});
+	return bound;
 }
 
 export function createCompiledAuthorizer(

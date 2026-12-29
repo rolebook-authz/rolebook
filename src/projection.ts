@@ -7,6 +7,7 @@ import {
 	shallowDataRecord,
 	snapshot,
 } from "./internal/input.js";
+import { shareFieldChecks } from "./internal/runtime.js";
 import type {
 	AuthorizationDecision,
 	Authorizer,
@@ -325,16 +326,18 @@ function evaluate(target: unknown, request: unknown, withRecord: boolean): Evalu
 		}
 		const check = method(bound, "check");
 		// One frozen copy serves every field, so all checks judge the same resource.
-		const resource = snapshot(source.resource);
+		const resource = snapshot(source.resource) as TrustedResource;
+		// The same decisions for each field, without validating the binding, permission and resource
+		// again. Any handle `bind` did not return, such as a wrapper, answers through its own `check`.
+		const sharedCheck =
+			fields.length > 1 ? shareFieldChecks(bound, source.permission, resource) : undefined;
 		const decisions: Record<string, AuthorizationDecision> = Object.create(null);
 		const allowed: string[] = [];
 		const denied: string[] = [];
 		for (const field of fields) {
-			const decision = check.call(bound, {
-				permission: source.permission,
-				resource,
-				field,
-			} as CheckRequest);
+			const decision = sharedCheck
+				? sharedCheck(field)
+				: check.call(bound, { permission: source.permission, resource, field } as CheckRequest);
 			const code = decisionCode(decision);
 			if (STRUCTURAL.has(code)) refuse(`the check for field "${field}" returned ${code}`);
 			if (!POLICY_OUTCOMES.has(code)) refuse("the authorizer returned a malformed decision");
