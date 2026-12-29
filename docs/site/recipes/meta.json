@@ -8,9 +8,10 @@
 		"http-authorization",
 		"hono-workers",
 		"nestjs-guard",
+		"pull-request-access-changes",
 		"orm-coexistence",
+		"orm-authorized-lists",
 		"sentry",
-		"better-t-stack",
-		"better-auth-agent-auth"
+		"better-t-stack"
 	]
 }

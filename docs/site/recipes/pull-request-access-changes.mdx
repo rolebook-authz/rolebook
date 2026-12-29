@@ -1,0 +1,345 @@
+---
+title: Show access changes on a pull request
+description: A GitHub Actions workflow to copy into your repository. It compares the policy on the base branch with the policy in the pull request and writes who gains or loses access to the job summary.
+---
+
+A policy diff shows which rules changed. It does not show that a viewer can now edit a project. This
+workflow puts both on the pull request's job summary, with two commands of the
+[Rolebook CLI](/docs/cli):
+
+- [`rolebook policy diff`](/docs/cli#compare-policies) lists the changed resources, roles and rules.
+- [`rolebook what-if`](/docs/cli#report-what-a-policy-change-would-do) decides your sample checks
+  under both policies and lists each one that is `gained` or `lost`.
+
+Both run inside your own GitHub Actions job. They call no Rolebook service and need no account, token
+or database. This is a file you copy and own, not a published GitHub Action that Rolebook maintains.
+
+## Install the CLI
+
+```sh
+npm install --save-dev @rolebook/cli @rolebook/core @rolebook/sharing
+```
+
+This is for a project that has none of the three yet. Leave out `@rolebook/core` and `@rolebook/sharing` if they are
+already in your `dependencies`: naming them with `--save-dev` moves them to `devDependencies`, and a production install
+would then skip them. If both are, install only the CLI:
+
+```sh
+npm install --save-dev @rolebook/cli
+```
+
+Commit the lockfile: the workflow installs from it. The CLI needs Node 24 or later.
+
+## Write the sample checks
+
+The example policy is a module at `policies/access.ts` that exports `policy`, as `definePolicy()`
+returns it. A `.json` policy works too, and is read as data instead of being run.
+
+```ts title="policies/access.ts"
+import { definePolicy } from "@rolebook/core";
+
+export const policy = definePolicy({
+  version: "1",
+  resources: {
+    workspace: { actions: ["read"] },
+    project: { parent: "workspace", actions: ["read", "update", "delete"] },
+  },
+  roles: {
+    viewer: { scope: "workspace", rules: [{ effect: "allow", permission: "project:read" }] },
+    editor: {
+      scope: "workspace",
+      rules: [
+        { effect: "allow", permission: "project:read" },
+        { effect: "allow", permission: "project:update" },
+        { effect: "allow", permission: "project:delete" },
+      ],
+    },
+  },
+});
+```
+
+Each check is one complete [authorization request](/docs/cli#report-what-a-policy-change-would-do). Write
+one for every role and action you want reviewers to see. Include requests that are denied today, because
+only those can show access being gained. Use invented people and resources. The names and IDs end up in the job
+summary and log, which anyone can read on a public repository.
+
+```json title="policies/access-checks.json"
+{
+  "checks": [
+    {
+      "name": "viewer updates a project",
+      "request": {
+        "subject": { "type": "user", "id": "sample-viewer" },
+        "assignments": [
+          {
+            "subject": { "type": "user", "id": "sample-viewer" },
+            "role": "viewer",
+            "scope": { "resource": { "type": "workspace", "id": "w1" }, "appliesTo": "descendants" }
+          }
+        ],
+        "permission": "project:update",
+        "resource": {
+          "ref": { "type": "project", "id": "p1" },
+          "ancestors": [{ "type": "workspace", "id": "w1" }],
+          "attributes": {}
+        }
+      }
+    },
+    {
+      "name": "editor deletes a project",
+      "request": {
+        "subject": { "type": "user", "id": "sample-editor" },
+        "assignments": [
+          {
+            "subject": { "type": "user", "id": "sample-editor" },
+            "role": "editor",
+            "scope": { "resource": { "type": "workspace", "id": "w1" }, "appliesTo": "descendants" }
+          }
+        ],
+        "permission": "project:delete",
+        "resource": {
+          "ref": { "type": "project", "id": "p1" },
+          "ancestors": [{ "type": "workspace", "id": "w1" }],
+          "attributes": {}
+        }
+      }
+    }
+  ]
+}
+```
+
+Merge the policy and the checks before you add the workflow. It needs a policy on the base branch to
+compare with.
+
+## Add the workflow
+
+Change `POLICY` and `CHECKS` to your own paths, relative to the repository root:
+
+```yaml title=".github/workflows/access-changes.yml"
+name: Access changes
+
+# Never change this to pull_request_target: the job runs code from the pull request.
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  access-changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge commit GitHub made for the pull request, and its two parents.
+          fetch-depth: 2
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - run: npm ci --ignore-scripts
+
+      - name: Check out the base branch
+        run: |
+          git rev-parse --verify --quiet 'HEAD^2' > /dev/null # Fails unless HEAD is a merge commit.
+          git worktree add --detach .rolebook-base 'HEAD^1'
+
+      - name: Compare access
+        shell: bash
+        env:
+          POLICY: policies/access.ts
+          CHECKS: policies/access-checks.json
+        run: |
+          fail() {
+            echo "::error::$1"
+            printf '**Access comparison failed.** %s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          base=".rolebook-base/$POLICY"
+          rules="$RUNNER_TEMP/policy-diff.txt"
+          report="$RUNNER_TEMP/what-if.json"
+
+          status=0
+          npx --no rolebook policy diff "$base" "$POLICY" > "$rules" || status=$?
+          # 0 is identical and 1 is different, and both print a result. Anything else is an error.
+          [[ $status -le 1 && -s $rules ]] || fail "policy diff exited with $status. See the job log."
+          cat "$rules"
+
+          status=0
+          npx --no rolebook what-if --baseline "$base" --candidate "$POLICY" \
+            --checks "$CHECKS" --json > "$report" || status=$?
+          [[ $status -le 1 ]] || fail "what-if exited with $status. See the job log."
+          # npx also exits with 1 when it cannot start the CLI, so require a report that agrees.
+          jq -e --argjson status "$status" '.format == "rolebook.what-if/1"
+            and .policy.status == "ok" and .impact == ($status == 1)' "$report" > /dev/null ||
+            fail "what-if exited with $status but printed no matching report. See the job log."
+          jq . "$report"
+
+          # Indented by four spaces, so that no name in a policy or a check is read as Markdown.
+          {
+            echo '## Access changes'
+            echo
+            jq -r '.policy | "\(.checks) sample checks: \(.gained) gained, \(.lost) lost, "
+              + "\(.codeChanged) still denied for another reason."' "$report"
+            echo
+            jq -r '.policy.changes[:200][] | [.change, "\(.subject.type):\(.subject.id)",
+              .permission, .field, "\(.resource.type):\(.resource.id)", .name]
+              | map(values | tojson | .[1:-1]) | "    " + join("  ")' "$report"
+            echo
+            echo '## Policy changes'
+            echo
+            sed -n '1,200p' "$rules" | cut -c 1-300 | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY"
+```
+
+For a `pull_request` event, GitHub checks out a merge of the pull request into its base branch. The
+first parent of that commit is the base branch the pull request would merge into, so the comparison
+holds this pull request's changes and nothing else that landed on the base branch. The base files sit in
+`.rolebook-base` inside the checkout so that a base policy module finds `@rolebook/core` in the same
+`node_modules`. Both policies are therefore decided by the Core version the pull request installs.
+
+The summary shows the first 200 changed checks and the first 200 lines of the policy diff. It also cuts long diff
+lines. `cut -c` can count bytes instead of characters, so a cut line can end in a broken non-ASCII character. The job log has the
+CLI's output for both commands in full.
+
+## Read the result
+
+Suppose a pull request lets viewers update projects and stops editors deleting them. The job passes and its
+summary holds:
+
+```text
+Access changes
+
+2 sample checks: 1 gained, 1 lost, 0 still denied for another reason.
+
+    gained  user:sample-viewer  project:update  project:p1  viewer updates a project
+    lost  user:sample-editor  project:delete  project:p1  editor deletes a project
+
+Policy changes
+
+    .rolebook-base/policies/access.ts → policies/access.ts
+    Version: 1 → 2
+    ~ role editor
+        - allow project:delete
+        - effective allow project:delete
+    ~ role viewer
+        + allow project:update
+        + effective allow project:update
+```
+
+The report that `what-if --json` prints for it, without the second change and the three skipped sections:
+
+```json
+{
+  "format": "rolebook.what-if/1",
+  "impact": true,
+  "policy": {
+    "status": "ok",
+    "impact": true,
+    "baseline": { "path": ".rolebook-base/policies/access.ts", "version": "1", "digest": "…" },
+    "candidate": { "path": "policies/access.ts", "version": "2", "digest": "…" },
+    "checks": 2,
+    "unchanged": 0,
+    "gained": 1,
+    "lost": 1,
+    "codeChanged": 0,
+    "changes": [
+      {
+        "index": 0,
+        "name": "viewer updates a project",
+        "change": "gained",
+        "subject": { "type": "user", "id": "sample-viewer" },
+        "permission": "project:update",
+        "resource": { "type": "project", "id": "p1" },
+        "before": { "allowed": false, "code": "NOT_GRANTED" },
+        "after": { "allowed": true, "code": "ALLOWED" }
+      }
+    ]
+  }
+}
+```
+
+### Exit codes
+
+| Exit code | `policy diff` | `what-if` | The job |
+| --- | --- | --- | --- |
+| `0` | The policies are identical, version label included | No sample check is decided differently | Passes |
+| `1` | They differ, or only the version label does | At least one check is `gained`, `lost` or `code_changed` | Passes and reports the change |
+| `2` | It could not compare them | It could not decide every check | Fails |
+| Any other, or `1` without a result | The CLI did not run | The CLI did not run | Fails |
+
+A failed job never means "no access changed". These all end with exit code `2`:
+
+| Cause | Message in the job log |
+| --- | --- |
+| A malformed policy module, or one that throws | `Could not load policies/access.ts; run it with Node to see why` |
+| The policy file was moved or deleted | `No policy file at policies/access.ts` |
+| A check uses a role the pull request removes | `check #0 ("viewer updates a project") is refused by the candidate as UNKNOWN_ROLE` |
+| A check uses a role the pull request adds | The same, `refused by the baseline as UNKNOWN_ROLE` |
+| A check uses an action that only one side has | `refused by the baseline as INVALID_REQUEST`, or `by the candidate` |
+| A malformed or empty checks file | `is not valid JSON, or repeats a key`, or `checks is empty` |
+
+`what-if` needs both policies to understand every check. When a pull request removes a role, drop its checks in the
+same pull request: the summary then shows `- role viewer` under the policy changes, not a `lost` line. When it
+adds a role or an action, add the checks for it in the next pull request.
+
+### Fail the job when access changes
+
+The job reports a change and passes, so that reviewers decide. To stop the pull request when a check gains access,
+add this at the end of the `Compare access` script:
+
+```sh
+jq -e '.policy.gained == 0' "$report" > /dev/null || fail "A sample check gained access."
+```
+
+## Why the trigger and permissions matter
+
+A policy module is code, and so are the lockfile, the packages and the workflow file itself. **This job runs code
+that the author of the pull request chose.** The CLI does not pass its environment to a policy module, but it is
+[not a sandbox](/docs/cli#compare-policies). The workflow is safe to run only because the job has nothing worth
+taking:
+
+- **Do not use `pull_request_target`.** It runs in the context of your default branch, with that branch's cache, and can hold
+  your secrets and a token that can write. GitHub's own advice is to
+  [avoid it when you run code from the pull request](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target).
+  The same goes for `workflow_run`.
+- **Do not add a write permission.** `contents: read` is the only permission, and `persist-credentials: false` keeps even that token out
+  of the checkout's Git configuration. This is why the result goes to the job summary: a pull request comment
+  would need a token that can write.
+- **Do not add a secret** or an environment that has one, not even for a private registry in this job.
+- **Use a GitHub-hosted runner.** A self-hosted runner can keep what one pull request's code leaves behind for the next job.
+
+**Pull requests from forks work the same way.** By default, GitHub gives them a read-only `GITHUB_TOKEN` and none of your
+secrets. That is enough: the checkout and Node setup steps read that token, and the job needs no secret from you and no
+write permission. On a public repository, a maintainer may have to approve the run for a first-time contributor.
+
+A private repository runs workflows for forks only if you allow it in its
+[Actions settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#enabling-workflows-for-forks-of-private-repositories).
+Keep **Send write tokens to workflows from pull requests** and **Send secrets to workflows from pull requests** turned
+off there. They lift these defaults, and a fork can edit the workflow in its own pull request.
+
+Dependabot's pull requests are treated like those from a fork: a read-only token by default, and no GitHub Actions secrets.
+[Dependabot secrets](https://docs.github.com/en/code-security/reference/supply-chain-security/troubleshoot-dependabot/dependabot-on-actions)
+are a separate store that its workflows can read. Do not use them in this job either.
+
+The pull request can also change the checks, the workflow or the CLI version, and with them the summary. Treat the summary as help
+for the reviewer, not as an approval. Require a review from an owner for the policy, the checks and the workflow, for example
+with a `CODEOWNERS` file and a branch rule.
+
+## What it does not do
+
+- It does not find everyone affected. It decides only the checks you wrote, so `0 gained` means none of those gained access. Read
+  the policy diff as well.
+- It does not replace the source diff. The job log has the full output of `policy diff`, but that output names an added or removed
+  role or resource without its definition (`+ role auditor`) and shortens every condition to `where …`. Read added and removed definitions and changed
+  conditions in the pull request's own diff.
+- It does not read your database, so role assignments, groups and custom roles stored there are not compared. With
+  [versioned Sharing policies](/docs/sharing/versioned), `previewImpact` on your own server decides chosen subjects and resources
+  from the stored assignments.
+- It does not test the policy. Use [`rolebook test`](/docs/cli#test-a-policy) for the decisions that must always hold.
+- It does not run while the pull request has a merge conflict, because GitHub then starts no `pull_request` workflow.
+- It does not run again when someone changes the pull request's base branch. GitHub reports that as `edited`, which
+  `on: pull_request` leaves out by default, so the summary still compares with the old base until the next push.
+- It does not comment on the pull request, approve it or merge it.

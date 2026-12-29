@@ -1,0 +1,34 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "rolebook-missing-facts-comparison",
+      "dependencies": {
+        "@casl/ability": "7.1.4",
+        "cerbos": "0.58.0",
+      },
+    },
+  },
+  "packages": {
+    "@casl/ability": ["@casl/ability@7.1.4", "", { "dependencies": { "@ucast/mongo2js": "^2.0.0" } }, "sha512-dvhWAqYkwsFoTS9bvIUvuDGi6DymI6Q40c48POXHP+PELGY6YM7zcHn+iG5jxLb3Cp5DJRTneqC168PZkOIr/Q=="],
+
+    "@cerbos/cerbos-darwin-arm64": ["@cerbos/cerbos-darwin-arm64@0.58.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-pBR7tG6B6JZN+lgahdnfex2TtHw4wciRneOEpfCG0I96viE0lMipsZrwWg/ALu9r7UQRphNSFPbfURQgOpX0eg=="],
+
+    "@cerbos/cerbos-darwin-x64": ["@cerbos/cerbos-darwin-x64@0.58.0", "", { "os": "darwin", "cpu": "x64" }, "sha512-2OvJxDbx7yObSE392H3Blkij4ywXeli0Ns2iyEcXyQL6+Umi5UxsxcxM+05oENMJcGnZrU4ID0++lxOGG+Y+DA=="],
+
+    "@cerbos/cerbos-linux-arm64": ["@cerbos/cerbos-linux-arm64@0.58.0", "", { "os": "linux", "cpu": "arm64" }, "sha512-SVGxYTblBcamP9TSQRORzZHjc/zPVS8IDDjHyjxW92xuMOEyIPof+zlHwRHsNyr1tzkyBv4/lfcmURv4l5/J9g=="],
+
+    "@cerbos/cerbos-linux-x64": ["@cerbos/cerbos-linux-x64@0.58.0", "", { "os": "linux", "cpu": "x64" }, "sha512-IK5RPetyekULe4dON2C/2ZqiVpHl0gj950beI2xXImnpIlPAfBKIYk5GSOuNMlSIFrM7Wzi5uySQoO3Rho4k5g=="],
+
+    "@ucast/core": ["@ucast/core@2.0.0", "", {}, "sha512-4XVx6LzPXZGvnZO5jp39cm/G4UvuwvEdtmg+9+4+zl6uFkCcB7UJacvtMYeBE56GJVT99Zqy6Pii7dGJq3Kz9Q=="],
+
+    "@ucast/js": ["@ucast/js@4.0.1", "", { "dependencies": { "@ucast/core": "2.0.0" } }, "sha512-9O5xPBvwEWQk2WvO69Eh2WJB8QljVZ2vRVdFvfnKjlZwWXcYxp1lqLBhwXBU1AtuSgCvKhJPkXdjKJggUmAmQQ=="],
+
+    "@ucast/mongo": ["@ucast/mongo@3.0.0", "", { "dependencies": { "@ucast/core": "2.0.0" } }, "sha512-kwuSH+kdB4GCR0LGhy/PEDm4PCflur89AlK82kNiYD0FvsA8A/p+0sx7m+/R8mMFAlmlkAd3VXp7sM/cLLYWYg=="],
+
+    "@ucast/mongo2js": ["@ucast/mongo2js@2.0.0", "", { "dependencies": { "@ucast/core": "2.0.0", "@ucast/js": "4.0.1", "@ucast/mongo": "3.0.0" } }, "sha512-vNBZzRnsfLr/TSxEoxz6W6hHQ5tmWsfEeC0nCq5z8RezC1AqIRy3cfHm8AGvlGtcn+cTSFQcZremfqnz6wm+nQ=="],
+
+    "cerbos": ["cerbos@0.58.0", "", { "optionalDependencies": { "@cerbos/cerbos-darwin-arm64": "0.58.0", "@cerbos/cerbos-darwin-x64": "0.58.0", "@cerbos/cerbos-linux-arm64": "0.58.0", "@cerbos/cerbos-linux-x64": "0.58.0" }, "bin": { "cerbos": "bin.js" } }, "sha512-w3dvsB3alH5Uc7anZRcBhcMJ1zatgpvRQUJ+3UyHFRDgZssc6AfaMLyLDkXw06xG0MXeT3HH42Xo4eh3c4wNLw=="],
+  }
+}

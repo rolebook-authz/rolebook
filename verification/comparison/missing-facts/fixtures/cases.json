@@ -1,0 +1,20 @@
+{
+	"question": "May Ana, an approver with a limit of 100, approve this invoice? An approver may approve an invoice whose amount is at most their limit. An invoice on hold may not be approved.",
+	"subject": { "id": "ana", "approvalLimit": 100 },
+	"controls": {
+		"present": "allow",
+		"hold-true": "deny",
+		"amount-above": "deny"
+	},
+	"cases": {
+		"present": { "amount": 90, "hold": false },
+		"hold-true": { "amount": 90, "hold": true },
+		"hold-absent": { "amount": 90 },
+		"hold-null": { "amount": 90, "hold": null },
+		"hold-malformed": { "amount": 90, "hold": "yes" },
+		"amount-above": { "amount": 101, "hold": false },
+		"amount-absent": { "hold": false },
+		"amount-null": { "amount": null, "hold": false },
+		"amount-malformed": { "amount": "90", "hold": false }
+	}
+}

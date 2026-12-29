@@ -121,6 +121,9 @@
 		"experiments": {},
 		"verification/comparison/cedar": {
 			"ownChangesOnly": true
+		},
+		"verification/comparison/missing-facts": {
+			"ownChangesOnly": true
 		}
 	},
 	"rootPaths": [
@@ -642,7 +645,7 @@
 			"core": true
 		},
 		"g6": {
-			"components": [".", "packages/sharing-postgres"]
+			"components": [".", "packages/sharing-postgres", "packages/better-auth"]
 		},
 		"g7": {
 			"components": ["packages/sharing"]
@@ -769,7 +772,7 @@
 			"components": ["examples/sharing-hono-sqlite", "experiments"]
 		},
 		"cedar_evidence": {
-			"components": ["verification/comparison/cedar"]
+			"components": ["verification/comparison/cedar", "verification/comparison/missing-facts"]
 		}
 	},
 	"workspaces": [
