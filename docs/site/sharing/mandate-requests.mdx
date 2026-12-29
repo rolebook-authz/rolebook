@@ -421,13 +421,14 @@ transfer on the target either commits first and is seen, or waits for the approv
 On PostgreSQL these are `FOR SHARE` row locks, and they cover:
 
 - The target's row.
-- In a tenant enrolled in a hierarchy, also the root resource's row and the tenant's admission row.
-  Every membership change that the adapter makes in that tenant updates the admission row, so a
+- In a tenant enrolled in a hierarchy, also the tenant's bootstrap authority row and its admission
+  row. Every membership change that the adapter makes in that tenant updates the admission row, so a
   revocation or a deny on an ancestor is held in the same way.
 
-A change that reaches an ancestor's rows in another way, such as your own SQL, takes none of these
-locks. Only `SERIALIZABLE` isolation orders it, so an approval can still succeed as if it had come
-first. Every later check and edit of the new run sees the change.
+No ancestor's own row is locked, not even that of a hierarchy root. A change that reaches one in
+another way, such as your own SQL, takes none of these locks. Only `SERIALIZABLE` isolation orders it,
+so an approval can still succeed as if it had come first. Every later check and edit of the new run
+sees the change.
 
 After `recordBinding` returns, every time limit is compared with the database clock once more. If the
 request has lapsed by then, the answer is `CONFLICT`. If the first run, or the evidence for the
@@ -816,7 +817,7 @@ The migration for `applyPostgresMigrations()`. See [Create the table](#create-th
 function createPostgresMandateRequestStore(options: PostgresMandateRequestOptions): MandateRequestStore<SerializablePostgresTransaction>;
 ```
 
-The store. A missing table, a view, a table with triggers or row-level security, or a temporary table of the same name makes every call `UNAVAILABLE`. So does a table whose columns, collations, primary key, constraints or indexes are no longer the ones the migration created. Each transaction checks this once, in its own snapshot, so a change that commits after the snapshot was taken and before the check may be found only by the next transaction.
+The store. A missing table, a view, a table with triggers or row-level security, or a temporary table of the same name makes every call `UNAVAILABLE`. So does a table whose columns, collations, primary key, constraints or indexes are no longer the ones the migration created. Each transaction checks this once, in its own snapshot, so a change that commits after the snapshot was taken (or a trigger added while the transaction is open) may be found only by the next transaction.
 
 ### `PostgresMandateRequestOptions`
 

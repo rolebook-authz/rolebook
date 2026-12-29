@@ -502,11 +502,11 @@ its run for a new mandate:
   judged again at the instant the transaction is sealed, after the application's binding. The grant, the
   binding and the decision commit together or not at all.
 - **What an approval locks on PostgreSQL.** The fence is a `FOR SHARE` lock on the target's row. In a
-  tenant enrolled in a hierarchy it also covers the root resource's row and the tenant's admission row,
-  which every membership change made through the adapter updates, on an ancestor too. A revocation or
-  deny that reaches an intermediate ancestor's rows in another way, such as the application's own SQL,
-  relies on `SERIALIZABLE` isolation alone: an approval can be ordered before it. Every check and write
-  of the new run still enforces it.
+  tenant enrolled in a hierarchy it also covers the tenant's bootstrap authority row and its admission
+  row, which every membership change made through the adapter updates, on an ancestor too. No ancestor's
+  own row is locked, not even that of a hierarchy root. A revocation or deny that reaches one in another
+  way, such as the application's own SQL, relies on `SERIALIZABLE` isolation alone: an approval can be
+  ordered before it. Every check and write of the new run still enforces it.
 - **One request issues at most one grant.** A decided, cancelled, lapsed or unknown state, a malformed
   row, or a request from an earlier restore epoch issues nothing. The grant's key is derived from the
   request ID and cannot be produced by `start()` or an application key.

@@ -233,9 +233,11 @@ export function createPostgresMandateRequestStore(
 	/**
 	 * Once per transaction, in its SERIALIZABLE snapshot, as `grantWriteShapeChecks` does. This finds
 	 * drift left by an earlier transaction, and an index replaced since the snapshot, because its name
-	 * is resolved in the current catalog. The lock holds off later DDL until the transaction ends. DDL
-	 * in place, or a new trigger, that commits between the snapshot and the lock is not in the
-	 * snapshot: the next transaction finds it.
+	 * is resolved in the current catalog. ACCESS SHARE holds off later DDL that needs ACCESS EXCLUSIVE
+	 * until the transaction ends. Two kinds of change are not in the snapshot, and the next transaction
+	 * finds them: DDL in place that commits between the snapshot and the lock, and DDL under SHARE ROW
+	 * EXCLUSIVE, such as CREATE TRIGGER or ALTER TABLE ... ENABLE/DISABLE TRIGGER, that commits while
+	 * the transaction is open.
 	 */
 	const admit = async (tx: SerializablePostgresTransaction) => {
 		await admitRelationNames(tx, schema, [table]);
