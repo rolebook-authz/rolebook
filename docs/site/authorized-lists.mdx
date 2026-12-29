@@ -323,15 +323,20 @@ a frontier row leaves the seek usable. A change to a sort column can skip or rep
 pages. Scan progress can disclose the density of denials, and repeated filters and ordering can
 reveal values or nullness. Register only disclosures the application permits.
 
-The checked budget counts candidate decisions, including denials. PostgreSQL can still sort or scan
-many rows. Unless catalog evidence and the current policy prove **every** mapped resource
-structurally valid, a page first validates the entire filtered tenant universe in batches of
-128, even before a cursor and beyond the first grant. Unbounded text point facts, arbitrary JSON
-and dynamic ancestry require this pass. Observable-only titles do not. Exact calls combine
-validation with traversal. If a batch exceeds the remaining budget, `count` and `pageWithTotal`
-reject with `BUDGET_EXCEEDED` before validating the resources in that batch. A malformed resource
-detected earlier fails the operation with `RESOURCE_INVALID`. Neither failure returns partial
-results. [Test these failures separately](/docs/query-testkit#failures-are-compared-too).
+The checked budget (`scanBudget`) counts the candidate decisions that move a page forward, including
+denials. PostgreSQL can still sort or scan many rows. Unless catalog evidence and the current policy
+prove **every** mapped resource structurally valid, each page also validates the entire filtered
+tenant universe in batches of 128, even before a cursor and beyond the first grant. That pass runs a
+full Core check on every matching row. `scanBudget` does not count or limit it, and every page request
+repeats it, so its cost grows with the filtered universe, not with the page size or the budget.
+Unbounded text point facts, arbitrary JSON and dynamic ancestry require this pass. Observable-only
+titles do not.
+
+Exact calls combine validation with traversal, so the budget does limit them. If a batch exceeds the
+remaining budget, `count` and `pageWithTotal` reject with `BUDGET_EXCEEDED` before validating the
+resources in that batch. A malformed resource detected earlier fails the operation with
+`RESOURCE_INVALID`. Neither failure returns partial results.
+[Test these failures separately](/docs/query-testkit#failures-are-compared-too).
 
 ## Choose database mode
 

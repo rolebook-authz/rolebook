@@ -290,7 +290,12 @@ export type CustomRoleSetPreviewResult =
 	| CustomRoleSetFailure
 	| {
 			readonly ok: false;
-			readonly code: "INVALID_TENANT" | "INVALID_ROLES" | "TOO_MANY_CUSTOM_ROLES";
+			readonly code:
+				| "INVALID_TENANT"
+				| "INVALID_ROLES"
+				| "TOO_MANY_CUSTOM_ROLES"
+				| "REVISION_CONFLICT"
+				| "GENERATION_CONFLICT";
 	  };
 
 export type CustomRoleUsageResult =
@@ -355,6 +360,10 @@ export interface CustomRoleOperatorTransport {
 	preview(input: {
 		readonly tenantId: string;
 		readonly roles: readonly CustomRoleSetEntry[];
+		/** The revision `roles` was loaded at. Any other stored one is a `REVISION_CONFLICT`. */
+		readonly expectedRevision?: string;
+		/** The generation `roles` was loaded at. Any other active one is a `GENERATION_CONFLICT`. */
+		readonly expectedGeneration?: string;
 	}): Promise<CustomRoleSetPreviewResult>;
 	usage(input: {
 		readonly tenantId: string;

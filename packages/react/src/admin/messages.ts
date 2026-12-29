@@ -170,6 +170,8 @@ export const DEFAULT_ADMIN_MESSAGES = Object.freeze({
 	"roles.blocked.stale": "The draft changed after the preview. Preview again before saving.",
 	"roles.blocked.invalidName": "Enter a valid role name.",
 	"roles.blocked.failed": "The preview was refused ({code}). Fix the draft and preview again.",
+	"roles.blocked.conflict":
+		"The roles or the policy changed after they were loaded ({code}). Reload the roles, then preview again.",
 	"roles.blocked.unreadable": "The preview could not be read. Preview again.",
 	"roles.blocked.usage": "Who holds the roles could not be counted ({code}).",
 	"roles.blocked.change": "{role} would end up {status}. Saving is blocked.",

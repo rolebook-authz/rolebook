@@ -100,14 +100,16 @@ a `reasonCode`, and the condition outcome. A rule with no `where` has `condition
 A `where` that was not reached because the permission or field did not match is `"not_evaluated"`.
 An evaluated condition has its result (`true`, `false`, or `"unknown"`) and, while the budget
 allows, a tree of nodes addressed by JSON Pointer from `/where`. The tree omits runtime values and
-policy literals. The rule that decided the request always keeps its whole tree. The other retained
-rules share a budget of 256 condition nodes in evaluation order, so one explanation holds at most
-512; `conditionTraceTruncated` is `true` only when a retained rule actually dropped an evaluated
-node. Rules past the 64-entry cap are described only by `traceTruncated`. `{}` and
-`{ detail: undefined }` give the rule-only trace. Any other options value, including one that cannot
-be inspected, also gives the rule-only trace and sets `optionsRejected: true` on the explanation; it
-does not report an internal fault. Keep detailed explanations on the server: fact names and rule
-ids are diagnostic metadata.
+policy literals. The rule that decided the request keeps its whole tree when it is among the 64
+retained entries. The other retained rules share a budget of 256 condition nodes in evaluation order,
+so one explanation holds at most 512; `conditionTraceTruncated` is `true` only when a retained rule
+actually dropped an evaluated node. A rule evaluated past the 64-entry cap is left out, even when it
+decided the request, and only `traceTruncated` shows that.
+
+`{}` and `{ detail: undefined }` give the rule-only trace. Any other options value, including one that
+cannot be inspected, also gives the rule-only trace and sets `optionsRejected: true` on the
+explanation; it does not report an internal fault. Keep detailed explanations on the server: fact
+names and rule ids are diagnostic metadata.
 
 ## One-shot forms
 

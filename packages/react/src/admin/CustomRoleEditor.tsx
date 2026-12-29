@@ -30,6 +30,13 @@ export interface CustomRoleEditorProps {
 	 * Saving replaces the whole set, so every other role is sent back unchanged.
 	 */
 	readonly roles: readonly CustomRoleSetEntry[];
+	/**
+	 * The `revision` `customRoles.list` answered together with `roles`. Pass it so that a preview
+	 * of roles someone else changed since then is refused. Without it, saving can undo that change.
+	 */
+	readonly revision?: string;
+	/** The policy `generation` `customRoles.list` answered together with `roles`. */
+	readonly generation?: string;
 	/** The template roles a custom role may be derived from, with the permissions each bounds. */
 	readonly templates: readonly CustomRoleTemplate[];
 	/** The existing role to edit or remove. Omit to create a new role. */
@@ -98,11 +105,13 @@ function representable(
 /**
  * The reasons saving is refused, in display order. Empty means the save may be sent. The rule:
  *
- * 1. A preview must have completed for exactly the current draft: the same tenant and the same
- *    complete role set. Any edit, or a new `roles` or `tenantId`, invalidates it.
+ * 1. A preview must have completed for exactly the current draft: the same tenant, the same
+ *    complete role set and the same loaded `revision` and `generation`. Any edit, or a new value
+ *    of one of those props, invalidates it.
  * 2. That preview must be `ok: true` / `PREVIEWED` for this tenant and well formed, and usage must
  *    be `ok: true` / `COUNTED` for this tenant with a count for every changed role. A refusal, a
- *    transport error or an unreadable answer blocks.
+ *    transport error or an unreadable answer blocks. So does a preview of another revision or
+ *    generation than the supplied one, even when it is `ok: true`.
  * 3. It must change something.
  * 4. Every change must end acceptably: `after` is `available`, or `after` is `retired` for the
  *    one role this draft deliberately removes. Any other end state (`absent`, `invalid`,
@@ -117,7 +126,12 @@ function blockers(
 	if (preview.kind === "none" || preview.kind === "running") return [t("roles.blocked.noPreview")];
 	if (preview.fingerprint !== fingerprint) return [t("roles.blocked.stale")];
 	const outcome = preview.outcome;
-	if (outcome.kind === "refused") return [t("roles.blocked.failed", { code: outcome.code })];
+	if (outcome.kind === "refused") {
+		const conflict = outcome.code === "REVISION_CONFLICT" || outcome.code === "GENERATION_CONFLICT";
+		return [
+			t(conflict ? "roles.blocked.conflict" : "roles.blocked.failed", { code: outcome.code }),
+		];
+	}
 	if (outcome.kind === "usageRefused") return [t("roles.blocked.usage", { code: outcome.code })];
 	if (outcome.kind === "unreadable") return [t("roles.blocked.unreadable")];
 	if (outcome.changes.length === 0) return [t("roles.blocked.nothing")];
@@ -221,6 +235,7 @@ function EditorForm(
 	},
 ): ReactNode {
 	const { t, templates, operatorTransport, tenantId, editingRole } = props;
+	const { revision: loadedRevision, generation: loadedGeneration } = props;
 	const [draft, setDraft] = useState<Draft>(() => initialDraft(editingRole, templates));
 	const [preview, setPreview] = useState<PreviewState>({ kind: "none" });
 	const [saving, setSaving] = useState(false);
@@ -264,7 +279,12 @@ function EditorForm(
 			},
 		];
 	}, [props.roles, originalKey, draftKey, draft, name]);
-	const fingerprint = JSON.stringify([tenantId, desired]);
+	const fingerprint = JSON.stringify([
+		tenantId,
+		desired,
+		loadedRevision ?? null,
+		loadedGeneration ?? null,
+	]);
 	const latestFingerprint = useRef(fingerprint);
 	latestFingerprint.current = fingerprint;
 
@@ -300,7 +320,16 @@ function EditorForm(
 			else announce("alert", blocked.join(" "));
 		};
 		void (async (): Promise<PreviewOutcome> => {
-			const answer = record(await invoke(() => operatorTransport.preview({ tenantId, roles })));
+			const answer = record(
+				await invoke(() =>
+					operatorTransport.preview({
+						tenantId,
+						roles,
+						...(loadedRevision === undefined ? {} : { expectedRevision: loadedRevision }),
+						...(loadedGeneration === undefined ? {} : { expectedGeneration: loadedGeneration }),
+					}),
+				),
+			);
 			if (answer?.ok === false) {
 				const code = text(answer.code);
 				return code === undefined ? { kind: "unreadable" } : { kind: "refused", code };
@@ -317,6 +346,11 @@ function EditorForm(
 				generation === undefined
 			)
 				return { kind: "unreadable" };
+			// A server that ignored the preconditions previewed a set built from stale roles.
+			if (loadedRevision !== undefined && revision !== loadedRevision)
+				return { kind: "refused", code: "REVISION_CONFLICT" };
+			if (loadedGeneration !== undefined && generation !== loadedGeneration)
+				return { kind: "refused", code: "GENERATION_CONFLICT" };
 			if (changes.length === 0) return { kind: "ok", revision, generation, changes, usage: [] };
 			const counted = record(
 				await invoke(() =>

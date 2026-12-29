@@ -27,23 +27,23 @@ const templates: CustomRoleTemplate[] = [
 		resourceType: "project",
 		role: "editor",
 		label: "Editor",
-		permissions: ["read", "write", "comment"],
+		permissions: ["project:read", "project:write", "project:comment"],
 	},
-	{ resourceType: "project", role: "viewer", permissions: ["read", "comment"] },
-	{ resourceType: "folder", role: "viewer", permissions: ["list"] },
+	{ resourceType: "project", role: "viewer", permissions: ["project:read", "project:comment"] },
+	{ resourceType: "folder", role: "viewer", permissions: ["folder:list"] },
 ];
 
 const existing: CustomRoleSetEntry = {
 	resourceType: "project",
 	name: "custom:reviewer",
 	template: "editor",
-	rules: [{ effect: "allow", permission: "read" }],
+	rules: [{ effect: "allow", permission: "project:read" }],
 };
 const other: CustomRoleSetEntry = {
 	resourceType: "folder",
 	name: "custom:lister",
 	template: "viewer",
-	rules: [{ effect: "allow", permission: "list" }],
+	rules: [{ effect: "allow", permission: "folder:list" }],
 };
 
 const previewed = (changes: unknown[], extra: Record<string, unknown> = {}) => ({
@@ -60,7 +60,7 @@ const change = (overrides: Record<string, unknown> = {}) => ({
 	name: "custom:auditor",
 	before: "absent",
 	after: "available",
-	permissions: { gained: ["read"], lost: [] },
+	permissions: { gained: ["project:read"], lost: [] },
 	...overrides,
 });
 const counted = (rows: unknown[], extra: Record<string, unknown> = {}) => ({
@@ -124,7 +124,7 @@ const blockers = (view: HTMLElement) =>
 
 async function newRole(view: HTMLElement, slug = "auditor"): Promise<void> {
 	await setValue(labelled(view, "Role name") as HTMLInputElement, slug);
-	await click(labelled(view, "read"));
+	await click(labelled(view, "project:read"));
 }
 
 describe("CustomRoleEditor", () => {
@@ -148,9 +148,9 @@ describe("CustomRoleEditor", () => {
 		).toEqual(["Editor", "viewer"]);
 		expect(view.querySelector("legend")?.textContent).toBe("Permissions (bounded by the template)");
 		expect([...view.querySelectorAll("fieldset label")].map((node) => node.textContent)).toEqual([
-			"read",
-			"write",
-			"comment",
+			"project:read",
+			"project:write",
+			"project:comment",
 		]);
 		const name = labelled(view, "Role name") as HTMLInputElement;
 		expect(name.getAttribute("aria-describedby")).toBeTruthy();
@@ -176,13 +176,13 @@ describe("CustomRoleEditor", () => {
 		const transport = operator({
 			preview: [
 				previewed([
-					change({ permissions: { gained: ["read"], lost: [] } }),
+					change({ permissions: { gained: ["project:read"], lost: [] } }),
 					change({
 						resourceType: "folder",
 						name: "custom:lister",
 						before: "available",
 						after: "available",
-						permissions: { gained: [], lost: ["list"] },
+						permissions: { gained: [], lost: ["folder:list"] },
 					}),
 				]),
 			],
@@ -211,7 +211,7 @@ describe("CustomRoleEditor", () => {
 				resourceType: "project",
 				name: "custom:auditor",
 				template: "editor",
-				rules: [{ effect: "allow", permission: "read" }],
+				rules: [{ effect: "allow", permission: "project:read" }],
 			},
 		];
 		expect(transport.previews).toEqual([{ tenantId: "t1", roles: desired }]);
@@ -230,8 +230,8 @@ describe("CustomRoleEditor", () => {
 			[...tr.children].map((cell) => cell.textContent),
 		);
 		expect(rows).toEqual([
-			["project custom:auditor", "absent", "available", "read", "—", "3", "1"],
-			["folder custom:lister", "available", "available", "—", "list", "12", "0"],
+			["project custom:auditor", "absent", "available", "project:read", "—", "3", "1"],
+			["folder custom:lister", "available", "available", "—", "folder:list", "12", "0"],
 		]);
 		expect(status(view)).toBe("Ready to save 2 change(s).");
 		expect(blockers(view)).toEqual([]);
@@ -265,7 +265,7 @@ describe("CustomRoleEditor", () => {
 		await newRole(view);
 		await click(button(view, "Preview changes"));
 		expect(blockers(view)).toEqual([]);
-		await click(labelled(view, "write"));
+		await click(labelled(view, "project:write"));
 		expect(blockers(view)).toEqual([
 			"The draft changed after the preview. Preview again before saving.",
 		]);
@@ -274,7 +274,7 @@ describe("CustomRoleEditor", () => {
 		expect(button(view, "Previewing…").getAttribute("aria-disabled")).toBe("true");
 		expect(view.querySelector("form")?.getAttribute("aria-busy")).toBe("true");
 		await click(button(view, "Previewing…"));
-		await click(labelled(view, "comment"));
+		await click(labelled(view, "project:comment"));
 		held.resolve(previewed([change()]));
 		await click(view);
 		expect(blockers(view)).toEqual([
@@ -300,7 +300,7 @@ describe("CustomRoleEditor", () => {
 			<CustomRoleEditor operatorTransport={fresh} tenantId="t1" roles={[]} templates={templates} />,
 		);
 		expect(blockers(page)).toEqual([]);
-		await click(labelled(page, "read"));
+		await click(labelled(page, "project:read"));
 		expect(blockers(page)).toEqual([
 			"The draft changed after the preview. Preview again before saving.",
 		]);
@@ -315,20 +315,20 @@ describe("CustomRoleEditor", () => {
 				templates={templates}
 			/>,
 		);
-		await click(labelled(view, "read"));
-		await click(labelled(view, "write"));
+		await click(labelled(view, "project:read"));
+		await click(labelled(view, "project:write"));
 		await setValue(labelled(view, "Template role") as HTMLSelectElement, "viewer");
 		expect([...view.querySelectorAll("fieldset label")].map((node) => node.textContent)).toEqual([
-			"read",
-			"comment",
+			"project:read",
+			"project:comment",
 		]);
-		expect((labelled(view, "read") as HTMLInputElement).checked).toBe(true);
+		expect((labelled(view, "project:read") as HTMLInputElement).checked).toBe(true);
 		await setValue(labelled(view, "Resource type") as HTMLSelectElement, "folder");
 		expect((labelled(view, "Template role") as HTMLSelectElement).value).toBe("viewer");
 		expect([...view.querySelectorAll("fieldset label")].map((node) => node.textContent)).toEqual([
-			"list",
+			"folder:list",
 		]);
-		expect((labelled(view, "list") as HTMLInputElement).checked).toBe(false);
+		expect((labelled(view, "folder:list") as HTMLInputElement).checked).toBe(false);
 		await setValue(labelled(view, "Resource type") as HTMLSelectElement, "nothing");
 		expect(view.querySelectorAll("fieldset label")).toHaveLength(0);
 	});
@@ -359,7 +359,7 @@ describe("CustomRoleEditor", () => {
 						name: "custom:reviewer",
 						before: "available",
 						after: "available",
-						permissions: { gained: ["write"], lost: [] },
+						permissions: { gained: ["project:write"], lost: [] },
 					}),
 				]),
 				previewed([
@@ -367,7 +367,7 @@ describe("CustomRoleEditor", () => {
 						name: "custom:reviewer",
 						before: "available",
 						after: "retired",
-						permissions: { gained: [], lost: ["read"] },
+						permissions: { gained: [], lost: ["project:read"] },
 					}),
 				]),
 			],
@@ -386,8 +386,8 @@ describe("CustomRoleEditor", () => {
 		expect(name.value).toBe("reviewer");
 		expect(name.readOnly).toBe(true);
 		expect((labelled(view, "Resource type") as HTMLSelectElement).disabled).toBe(true);
-		expect((labelled(view, "read") as HTMLInputElement).checked).toBe(true);
-		await click(labelled(view, "write"));
+		expect((labelled(view, "project:read") as HTMLInputElement).checked).toBe(true);
+		await click(labelled(view, "project:write"));
 		await click(button(view, "Preview changes"));
 		expect(transport.previews).toEqual([
 			{
@@ -397,8 +397,8 @@ describe("CustomRoleEditor", () => {
 					{
 						...existing,
 						rules: [
-							{ effect: "allow", permission: "read" },
-							{ effect: "allow", permission: "write" },
+							{ effect: "allow", permission: "project:read" },
+							{ effect: "allow", permission: "project:write" },
 						],
 					},
 				],
@@ -463,7 +463,7 @@ describe("CustomRoleEditor", () => {
 							ok: false,
 							code: "CEILING_EXCEEDED",
 							role: { resourceType: "project", name: "custom:auditor" },
-							permissions: ["delete"],
+							permissions: ["project:delete"],
 						},
 					],
 				},
@@ -577,6 +577,112 @@ describe("CustomRoleEditor", () => {
 		expect(nothing.usages).toHaveLength(0);
 	});
 
+	test("the loaded revision and generation are sent as preview preconditions, or left out", async () => {
+		const answer = previewed([change()]);
+		for (const [props, sent] of [
+			[{}, {}],
+			[{ revision: "rev_9" }, { expectedRevision: "rev_9" }],
+			[{ generation: "gen_4" }, { expectedGeneration: "gen_4" }],
+			[
+				{ revision: "rev_9", generation: "gen_4" },
+				{ expectedRevision: "rev_9", expectedGeneration: "gen_4" },
+			],
+		] as const) {
+			const transport = operator({ preview: [answer] });
+			const view = await render(
+				<CustomRoleEditor
+					operatorTransport={transport}
+					tenantId="t1"
+					roles={[]}
+					templates={templates}
+					{...props}
+				/>,
+			);
+			await newRole(view);
+			await click(button(view, "Preview changes"));
+			expect(transport.previews).toHaveLength(1);
+			const { tenantId, roles, ...preconditions } = transport.previews[0] as Record<
+				string,
+				unknown
+			>;
+			expect(tenantId).toBe("t1");
+			expect(roles).toHaveLength(1);
+			expect(preconditions).toEqual(sent);
+			// `toEqual` ignores undefined values: an omitted prop must send no key at all.
+			expect(Object.keys(preconditions)).toEqual(Object.keys(sent));
+			expect(blockers(view)).toEqual([]);
+			await click(saveButton(view));
+			expect(transport.saves).toMatchObject([
+				{ expectedRevision: "rev_9", expectedGeneration: "gen_4" },
+			]);
+		}
+	});
+
+	test("a preview conflict, answered or detected, blocks saving until the roles are reloaded", async () => {
+		const refused = (code: string) => ({ ok: false, code });
+		for (const [answer, code] of [
+			[refused("REVISION_CONFLICT"), "REVISION_CONFLICT"],
+			[refused("GENERATION_CONFLICT"), "GENERATION_CONFLICT"],
+			// A server that ignored the preconditions answers for what is stored now.
+			[previewed([change()], { revision: "rev_10" }), "REVISION_CONFLICT"],
+			[previewed([change()], { generation: "gen_5" }), "GENERATION_CONFLICT"],
+			[previewed([], { revision: "rev_10" }), "REVISION_CONFLICT"],
+		] as const) {
+			const transport = operator({ preview: [answer] });
+			const view = await render(
+				<CustomRoleEditor
+					operatorTransport={transport}
+					tenantId="t1"
+					roles={[]}
+					revision="rev_9"
+					generation="gen_4"
+					templates={templates}
+				/>,
+			);
+			await newRole(view);
+			await click(button(view, "Preview changes"));
+			const reason = `The roles or the policy changed after they were loaded (${code}). Reload the roles, then preview again.`;
+			expect(blockers(view)).toEqual([reason]);
+			expect(alertText(view)).toContain(reason);
+			expect(view.querySelector("[data-rolebook-blast-radius]")).toBeNull();
+			expect(transport.usages).toHaveLength(0);
+			expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
+			await click(saveButton(view));
+			expect(transport.saves).toHaveLength(0);
+		}
+	});
+
+	test("a new revision or generation prop invalidates a completed preview", async () => {
+		const transport = operator();
+		const editor = (revision: string, generation: string) => (
+			<CustomRoleEditor
+				operatorTransport={transport}
+				tenantId="t1"
+				roles={[]}
+				revision={revision}
+				generation={generation}
+				templates={templates}
+			/>
+		);
+		const view = await render(editor("rev_9", "gen_4"));
+		await newRole(view);
+		await click(button(view, "Preview changes"));
+		expect(blockers(view)).toEqual([]);
+		for (const [revision, generation] of [
+			["rev_10", "gen_4"],
+			["rev_9", "gen_5"],
+		] as const) {
+			await rerender(editor(revision, generation));
+			expect(blockers(view)).toEqual([
+				"The draft changed after the preview. Preview again before saving.",
+			]);
+			await click(saveButton(view));
+			expect(transport.saves).toHaveLength(0);
+			await rerender(editor("rev_9", "gen_4"));
+			expect(blockers(view)).toEqual([]);
+		}
+	});
+
 	test("save refusals, unreadable and thrown answers are alerts and require a new preview", async () => {
 		for (const [answer, text] of [
 			[
@@ -672,10 +778,10 @@ describe("CustomRoleEditor", () => {
 	test("unrepresentable, missing and template-less roles are not editable", async () => {
 		const transport = operator();
 		for (const rules of [
-			[{ effect: "deny", permission: "read" }],
-			[{ effect: "allow", permission: "read", where: { all: [] } }],
-			[{ effect: "allow", permission: "read", fields: ["title"] }],
-			[{ effect: "allow", permission: "delete" }],
+			[{ effect: "deny", permission: "project:read" }],
+			[{ effect: "allow", permission: "project:read", where: { all: [] } }],
+			[{ effect: "allow", permission: "project:read", fields: ["title"] }],
+			[{ effect: "allow", permission: "project:delete" }],
 		] as const) {
 			const view = await render(
 				<CustomRoleEditor
@@ -808,7 +914,7 @@ describe("CustomRoleEditor", () => {
 		);
 		await newRole(view);
 		await click(button(view, "Preview changes"));
-		await click(labelled(view, "write"));
+		await click(labelled(view, "project:write"));
 		held.resolve(previewed([change()]));
 		await click(view);
 		expect(status(view)).toBe("The draft changed after the preview. Preview again before saving.");
