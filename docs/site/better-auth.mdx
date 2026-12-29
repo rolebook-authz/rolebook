@@ -339,10 +339,6 @@ plugins are therefore refused with the default reads:
 - `rolebook(kit)` registers an `after` hook for its default `memberRemoval: "revoke"`. With
   `memberRemoval: "retain"` it registers none.
 
-Better Auth's Agent Auth plugin installs a request hook, so it triggers this refusal. The
-[Agent Auth recipe](/docs/recipes/better-auth-agent-auth) keeps the default reads on a separate
-instance and checks the represented user's live role before each agent action.
-
 If Better Auth runs on Prisma or Drizzle over SQLite or MySQL, on another Prisma driver adapter, or
 on any other adapter, use this Core path. The Sharing plugin described in the rest of this page
 needs Better Auth's built-in Kysely database,

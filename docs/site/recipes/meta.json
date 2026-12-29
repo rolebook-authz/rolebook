@@ -11,7 +11,6 @@
 		"pull-request-access-changes",
 		"orm-coexistence",
 		"orm-authorized-lists",
-		"better-t-stack",
-		"better-auth-agent-auth"
+		"better-t-stack"
 	]
 }

@@ -28,6 +28,8 @@ This package was published as `@rolebook/connector-protocol` up to 1.1.0.
   [Guardrails](#guardrails).
 - **Audit reads** (`audit.list`, `AuditEvent`, the `audit.read` capability): see
   [Audit reads](#audit-reads).
+- **Decision events, deprecated** (`DecisionEventWire`, `DecisionBatch`, `DecisionAck`, `DecisionNack`,
+  the `decision.events` capability): see [Decision events](#decision-events-deprecated).
 - **Canonical encoding** (`canonicalJson`, `payloadHash`): RFC 8785 JSON over the frame without its
   `sig` field.
 - **Signing** (`generateSigningKeyPair`, `signEnvelope`, `verifyEnvelope`, `keyIdFor`): Ed25519 over
@@ -219,6 +221,20 @@ These additions keep protocol version 1 and add no frame and no `hello` or `hell
   later is refused by a peer that predates it, and an unknown parameter closes the connection rather
   than answering an error. Such an addition is a compatibility event and needs its own capability or
   another way to tell that the peer knows it.
+
+## Decision events (deprecated)
+
+The frames `decision.batch`, `decision.ack` and `decision.nack` send Core decision events from an
+application to a console. They are deprecated, together with the `decision.events` capability and the
+`decisionEvents` field of `hello.ok`. Nothing on the wire replaces them: applications keep decision
+events in their own database.
+
+- The schemas are unchanged, so peers that use these frames still work with each other.
+- `@rolebook/console-connector` advertises `decision.events` only with `enableDecisionEvents: true`.
+- A console need not support them. A connector sends no `decision.batch` unless `hello.ok` has
+  `decisionEvents: true`.
+- TypeScript marks the four exported schemas as deprecated. It cannot mark the capability, which is one
+  value of `Capability`, or the `hello.ok` field.
 
 ## Testing (`@rolebook/console-protocol/testing`)
 
