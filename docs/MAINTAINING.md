@@ -266,7 +266,8 @@ source and fixture edits always recompile without relying on timestamps, and tri
 `$CARGO_TARGET_DIR/{doc,package}` before saving the cache.
 
 The selection, the task graph, the CI Gate, the [release hold](#release-hold) and the Cedar evidence
-check have their own tests, which CI runs before it selects anything:
+check, which also covers the runs in `verification/comparison/missing-facts`, have their own tests. CI
+runs them before it selects anything:
 
 ```bash
 node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs \

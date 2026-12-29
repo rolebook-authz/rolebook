@@ -1606,17 +1606,22 @@ test("Core sources, shared configuration and unknown root files select every Jav
 	}
 });
 
-test("only a change to the Cedar comparison selects its evidence check", () => {
-	const directory = "verification/comparison/cedar";
+test("only a change to a comparison with published evidence selects the evidence check", () => {
 	const { selected: others, ...root } = projectScope(["verification/unknown.ts"]);
 	assert.equal(root.cedar_evidence, false);
-	for (const path of ["README.md", "report.mjs", "results/summary.md", "results/a/s1-node.jsonl"]) {
-		const { selected, ...scope } = projectScope([`${directory}/${path}`]);
-		assert.equal(scope.cedar_evidence, true, path);
-		// Everything an unnamed root file selects still runs.
-		assert.deepEqual(selected, [...others, directory].sort(), path);
-		for (const group of ["root", "core", "g0", "g6", "g15"])
-			assert.equal(scope[group], root[group], `${path}: ${group}`);
+	for (const [directory, paths] of Object.entries({
+		"verification/comparison/cedar": ["results/summary.md", "results/a/s1-node.jsonl"],
+		"verification/comparison/missing-facts": ["results/summary.md", "results/run-1.jsonl"],
+	})) {
+		for (const path of ["README.md", "report.mjs", ...paths]) {
+			const { selected, ...scope } = projectScope([`${directory}/${path}`]);
+			assert.equal(scope.cedar_evidence, true, path);
+			// Everything an unnamed root file selects still runs.
+			assert.deepEqual(selected, [...others, directory].sort(), path);
+			for (const group of ["root", "core", "g0", "g6", "g15"])
+				assert.equal(scope[group], root[group], `${path}: ${group}`);
+		}
+		assert.equal(projectScope([`${directory}-other/a.ts`]).cedar_evidence, false, directory);
 	}
 	for (const path of [
 		"src/authorizer.ts",
@@ -1624,7 +1629,7 @@ test("only a change to the Cedar comparison selects its evidence check", () => {
 		"tests/v4-principals.test.ts",
 		"experiments/reproducer.ts",
 		"verification/decision/run.ts",
-		`${directory}-other/a.ts`,
+		"verification/comparison/casbin/README.md",
 	])
 		assert.equal(projectScope([path]).cedar_evidence, false, path);
 	assert.equal(projectScope([".github/ci/cedar-evidence.mjs"]).cedar_evidence, true);

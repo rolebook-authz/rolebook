@@ -1,0 +1,28 @@
+{
+	"version": "missing-facts-unguarded",
+	"resources": {
+		"workspace": { "actions": ["read"] },
+		"invoice": { "parent": "workspace", "actions": ["approve"] }
+	},
+	"roles": {
+		"approver": {
+			"scope": "workspace",
+			"rules": [
+				{
+					"effect": "deny",
+					"permission": "invoice:approve",
+					"where": { "fact": "resource.hold", "operator": "equals", "value": true }
+				},
+				{
+					"effect": "allow",
+					"permission": "invoice:approve",
+					"where": {
+						"fact": "resource.amount",
+						"operator": "lessThanOrEqual",
+						"value": { "fact": "subject.approvalLimit" }
+					}
+				}
+			]
+		}
+	}
+}

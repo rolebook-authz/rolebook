@@ -159,6 +159,7 @@ describe("packed package consumers", () => {
 			"sdks/python",
 			"sdks/rust",
 			"verification/comparison/cedar",
+			"verification/comparison/missing-facts",
 		]);
 		const root = mkdtempSync(join(tmpdir(), "pkg-consumer-policy-"));
 		const policy = join(root, "affected.json");
