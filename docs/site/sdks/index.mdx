@@ -72,9 +72,10 @@ How a repeated call is recognized depends on the operation:
   the delegation store, which `pruneSettledRecords()` does not prune. See
   [issuance retries](/docs/sharing/delegated-authority#issuance-retries-and-scoped-listing).
 - **`sharing.delegated.revoke` and `sharing.delegated.resolveOutcome`** need no idempotency key. Revoking
-  an already-revoked grant leaves it revoked. Resolving a settled attempt returns its recorded terminal
-  outcome while the caller remains eligible and recovery succeeds, or `unknown` / `unavailable`
-  otherwise.
+  an already-revoked grant leaves it revoked. Resolving a settled attempt with its original intent returns
+  its recorded terminal outcome (`receipt` or `void`) while the caller remains eligible and recovery
+  succeeds, `conflict` for a different intent or conflicting outcome record, and `unknown` or `unavailable`
+  if eligibility fails or recovery cannot complete.
 
 ## Choose a release
 
