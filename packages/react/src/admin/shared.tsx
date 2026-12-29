@@ -52,9 +52,11 @@ interface Announcement {
 /**
  * A polite status region and an assertive, focusable alert region. An alert takes focus so
  * keyboard and screen-reader users land on it. A repeated identical message is announced again.
+ * `clear` empties both regions.
  */
 export function useRegions(): {
 	readonly announce: (tone: "status" | "alert", text: string) => void;
+	readonly clear: () => void;
 	readonly regions: ReactNode;
 } {
 	const [current, setCurrent] = useState<Announcement | undefined>(undefined);
@@ -64,6 +66,7 @@ export function useRegions(): {
 		counter.current += 1;
 		setCurrent({ tone, text, id: counter.current });
 	}, []);
+	const clear = useCallback(() => setCurrent(undefined), []);
 	useEffect(() => {
 		if (current?.tone === "alert") alert.current?.focus();
 	}, [current]);
@@ -77,7 +80,7 @@ export function useRegions(): {
 			</div>
 		</>
 	);
-	return { announce, regions };
+	return { announce, clear, regions };
 }
 
 /** An explicit failure with a retry: rendered instead of data that could not be read. */

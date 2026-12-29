@@ -170,6 +170,8 @@ export const DEFAULT_ADMIN_MESSAGES = Object.freeze({
 	"roles.blocked.stale": "The draft changed after the preview. Preview again before saving.",
 	"roles.blocked.invalidName": "Enter a valid role name.",
 	"roles.blocked.failed": "The preview was refused ({code}). Fix the draft and preview again.",
+	"roles.blocked.conflict":
+		"The roles or the policy changed after they were loaded ({code}). Reload the roles, then preview again.",
 	"roles.blocked.unreadable": "The preview could not be read. Preview again.",
 	"roles.blocked.usage": "Who holds the roles could not be counted ({code}).",
 	"roles.blocked.change": "{role} would end up {status}. Saving is blocked.",
@@ -177,11 +179,20 @@ export const DEFAULT_ADMIN_MESSAGES = Object.freeze({
 	"roles.ready": "Ready to save {count} change(s).",
 	"roles.saved": "Saved. Roles revision {revision}.",
 	"roles.saveFailed": "Not saved ({code}). Preview again before saving.",
+	"roles.saveConflict": "Not saved ({code}). Reload the roles, then preview again.",
 	"roles.saveUnknown": "The save outcome is unknown. Reload the roles before trying again.",
 });
 
 export type AdminMessageKey = keyof typeof DEFAULT_ADMIN_MESSAGES;
-export type AdminMessages = { readonly [K in AdminMessageKey]: string };
+/**
+ * A message catalog. Keys added after the first release are optional, so a complete catalog
+ * written before them still compiles; a missing key uses its text in `DEFAULT_ADMIN_MESSAGES`.
+ */
+export type AdminMessages = {
+	readonly [K in Exclude<AdminMessageKey, "roles.blocked.conflict" | "roles.saveConflict">]: string;
+} & {
+	readonly [K in "roles.blocked.conflict" | "roles.saveConflict"]?: string;
+};
 
 export type AdminFormatter = (
 	key: AdminMessageKey,

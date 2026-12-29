@@ -40,10 +40,42 @@ All three share one contract and one test corpus:
 - **Identity comes from your server.** No SDK sends an actor or a tenant. Your Sharing handler's
   `getContext` reads them from the verified credential, and the decision service matches the caller's
   grant.
-- **Retries are opt-in.** Each client makes one attempt by default. Mutations take an idempotency key you
-  generate and save once per user intent, so a retry or a replay never applies twice.
+- **Retries are opt-in.** Each client makes one attempt by default. Sharing commands and delegated grant
+  issuance take an idempotency key you generate and save once per user intent. See
+  [Retries by operation](#retries-by-operation).
 - **A remote allow never fences a write.** An answer is an observation at the moment it was made. A
   protected write still needs its own [transactional check](/docs/sharing-postgres/protected-updates).
+
+## Retries by operation
+
+The Sharing clients retry transport errors and HTTP 500, 502, 503, and 504 only when you set the
+maximum attempts to 2 to 5. That setting does not apply to every operation:
+
+| Operations | With retries configured | Idempotency key |
+| --- | --- | --- |
+| `sharing.authorize`, `permissions`, `describeAccess`, `describeAccessDetails`, `listAccessible`, `auditHistory`; `sharing.delegated.check`, `listGrants` | Retried. Each attempt reads current state. | No |
+| `sharing.execute`, `executeIfUnchanged`; `sharing.delegated.issueRoot`, `issueChild` | Retried with the same key. | Yes |
+| `sharing.delegated.revoke`, `resolveOutcome` | Retried. | No |
+| `sharing.explain` | **Always one attempt.** A retry could append a second audit event. | No |
+| `sharing.delegated.narrow` | **Always one attempt.** The change may have been applied even if the response was lost. | No |
+
+Decision clients always make one attempt and have no retry setting.
+
+How a repeated call is recognized depends on the operation:
+
+- **`sharing.execute` and `sharing.executeIfUnchanged`** replay only while your server keeps the
+  idempotency record. On `createSharing()`, retrying `acceptInvitation` also requires keeping the
+  invitation row, or the retry answers `INVITATION_UNAVAILABLE`. After `pruneSettledRecords()` deletes
+  the idempotency record, the same key runs as a new command. Keep those records longer than your longest
+  retry window. See [what pruning changes](/docs/sharing/retention#what-pruning-changes).
+- **`sharing.delegated.issueRoot` and `sharing.delegated.issueChild`** store their issuance receipts in
+  the delegation store, which `pruneSettledRecords()` does not prune. See
+  [issuance retries](/docs/sharing/delegated-authority#issuance-retries-and-scoped-listing).
+- **`sharing.delegated.revoke` and `sharing.delegated.resolveOutcome`** need no idempotency key. Revoking
+  an already-revoked grant leaves it revoked. Resolving a settled attempt with its original intent returns
+  its recorded terminal outcome (`receipt` or `void`) while the caller remains eligible and recovery
+  succeeds, `conflict` for a different intent or conflicting outcome record, and `unknown` or `unavailable`
+  if eligibility fails or recovery cannot complete.
 
 ## Choose a release
 
