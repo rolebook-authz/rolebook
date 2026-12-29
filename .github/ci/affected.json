@@ -540,6 +540,7 @@
 		"docs": ["scripts/docs"],
 		"docs/site/recipes/independent-groups.mdx": ["packages/sharing-postgres"],
 		"docs/site/cli.mdx": ["packages/cli"],
+		"docs/site/sharing/mandate-requests.mdx": ["packages/sharing-sqlite"],
 		"docs/site/installation.mdx": ["examples/developer-lab"],
 		"docs/assets/rolebook-mark-on-light.svg": ["examples/developer-lab"],
 		"LICENSE": ["examples/developer-lab"],

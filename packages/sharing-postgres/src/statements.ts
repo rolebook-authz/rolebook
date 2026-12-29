@@ -678,12 +678,14 @@ export async function lockResourceRow(
 	executor: ParameterizedSqlExecutor,
 	tenantId: string,
 	resourceId: string,
+	/** `SHARE` for a transaction that relies on the row and does not write it. */
+	mode: "UPDATE" | "SHARE" = "UPDATE",
 ): Promise<ResourceRow | undefined> {
 	const { resourceSelection, resourceTable, tenantColumn, idColumn } = context;
 	return first(
 		await executor.query<ResourceRow>(
 			`SELECT ${resourceSelection} FROM ${resourceTable}
-WHERE ${tenantColumn} = $1 AND ${idColumn} = $2 FOR UPDATE`,
+WHERE ${tenantColumn} = $1 AND ${idColumn} = $2 FOR ${mode}`,
 			values(tenantId, resourceId),
 		),
 	);

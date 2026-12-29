@@ -476,6 +476,46 @@ grant ([agent runs guide](https://rolebook.dev/docs/sharing/agent-runs)):
   receipt. If a removed owner is added back before the run expires, the run works again, so stop
   their runs when you remove them.
 
+What holds for each mandate request (`createMandateRequests()`;
+[reference](https://rolebook.dev/docs/sharing/mandate-requests)), by which an agent asks the owner of
+its run for a new mandate:
+
+- **A request holds no authority.** It is stored as untrusted data: an operation, anchor, field and
+  lifetime from the application's fixed catalog, and no free text. Tenant, owner, agent and audience
+  come from the verified run and its stored grant.
+- **The agent learns nothing about the target.** The next action depends on the catalog, the public
+  result code and the attempt only. A submission resolves the target for the owner's later decision and
+  stores what it found, but gives one acknowledgement for a target that exists, is missing, belongs to
+  another tenant or is denied. The agent cannot read how a request was decided. It can infer that one is
+  no longer pending, because `cancel()` then refuses and the run can file another request under
+  `maxPendingPerRun`, but approved and rejected look the same. As for a check, a missing
+  incarnation of an ancestor answers `UNAVAILABLE`. Response times are not equalized: loading a target
+  that exists can take longer than finding none.
+- **Only the owner of the run decides.** No administrator or approver can. Another user, run or tenant
+  gets the answer of an unknown request ID. A review needs the same access as an approval, so it cannot
+  show a target that the owner may not access. A queue entry does not name the target.
+- **Approval checks everything at the moment it commits.** In one transaction it fences the resource's
+  sharing state, the policy and the identities, locks the origin run's grant and then the request, and
+  reads the database clock after the last lock. The owner must be allowed every requested operation and
+  field, the origin run must be active, and the target must be the incarnation that the request was
+  filed for. The deadlines of the request, the origin run, the new run and the owner's evidence are
+  judged again at the instant the transaction is sealed, after the application's binding. The grant, the
+  binding and the decision commit together or not at all.
+- **What an approval locks on PostgreSQL.** The fence is a `FOR SHARE` lock on the target's row. In a
+  tenant enrolled in a hierarchy it also covers the tenant's bootstrap authority row and its admission
+  row, which every membership change made through the adapter updates, on an ancestor too. No ancestor's
+  own row is locked, not even that of a hierarchy root. A revocation or deny that reaches one in another
+  way, such as the application's own SQL, relies on `SERIALIZABLE` isolation alone: an approval can be
+  ordered before it. Every check and write of the new run still enforces it.
+- **One request issues at most one grant.** A decided, cancelled, lapsed or unknown state, a malformed
+  row, or a request from an earlier restore epoch issues nothing. The grant's key is derived from the
+  request ID and cannot be produced by `start()` or an application key.
+- **An approval widens nothing.** It issues a new run and leaves the origin run as it was. Every check
+  and update of the new run is decided again, an explicit deny still applies, and guardrails are checked
+  before the update as before. A guardrail approval is never accepted as a decision here.
+- **The application authenticates both sides**, limits how fast an agent can submit beyond the cap on
+  undecided requests, and treats the proposed resource ID and fields as untrusted when it shows them.
+
 AI tool guards (`@rolebook/ai`, and `@rolebook/vercel-ai-sdk`, `@rolebook/tanstack-ai` and
 `@rolebook/mcp` over it; [guide](https://rolebook.dev/docs/ai-tools)) check the tool calls of a model:
 

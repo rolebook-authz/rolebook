@@ -3336,6 +3336,8 @@ RETURNING 1`,
 				(await load(tx, scope)).facts,
 			loadCheck: async (tx: ImmediateSqliteTransaction, scope: TenantContext, ref: ResourceRef) =>
 				(await load(tx, scope)).check(ref),
+			// `BEGIN IMMEDIATE` already excludes every other writer until this transaction ends.
+			lockResource: async () => {},
 		};
 	};
 	return Object.freeze({

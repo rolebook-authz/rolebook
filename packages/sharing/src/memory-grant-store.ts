@@ -7,11 +7,37 @@ import type {
 } from "./delegated-grant-service.js";
 import type { DelegationGrantRow } from "./delegated-grants.js";
 
+interface TransactionHooks {
+	readonly store: object;
+	readonly commit: (() => void)[];
+	readonly close: (() => void)[];
+}
+/** Holds an entry exactly while the transaction's callback runs. */
+const openTransactions = new WeakMap<DelegationGrantSession, TransactionHooks>();
+
+/** Throws unless `session` is a memory transaction whose callback is still running. */
+export function assertOpenMemoryGrantSession(session: DelegationGrantSession): TransactionHooks {
+	const hooks = openTransactions.get(session);
+	if (!hooks) throw new TypeError("Not an open transaction of createMemoryDelegationGrantStore()");
+	return hooks;
+}
+
+/** Publishes state that belongs to one open memory transaction exactly when it commits. */
+export function onMemoryGrantCommit(session: DelegationGrantSession, publish: () => void): void {
+	assertOpenMemoryGrantSession(session).commit.push(publish);
+}
+
+/** Runs `close` when the transaction's callback ends, whether it then commits or rolls back. */
+export function onMemoryGrantClose(session: DelegationGrantSession, close: () => void): void {
+	assertOpenMemoryGrantSession(session).close.push(close);
+}
+
 /**
  * Process-local, in-memory grant store for tests and local development.
  * Writers serialize and publish their complete snapshot on commit.
  */
 export function createMemoryDelegationGrantStore(clock: () => number = Date.now) {
+	const store = {};
 	let rows = new Map<string, DelegationGrantRow>();
 	let receipts = new Map<string, GrantWriteReceipt & { readonly createdAt: number }>();
 	let audit: DelegationAuditEvent[] = [];
@@ -92,8 +118,17 @@ export function createMemoryDelegationGrantStore(clock: () => number = Date.now)
 				bindGrantRollback(session, (error) => {
 					failed = { error };
 				});
-				const answer = await work(session);
+				const hooks: TransactionHooks = { store, commit: [], close: [] };
+				openTransactions.set(session, hooks);
+				let answer: T;
+				try {
+					answer = await work(session);
+				} finally {
+					openTransactions.delete(session);
+					for (const close of hooks.close) close();
+				}
 				if (failed) throw failed.error;
+				for (const publish of hooks.commit) publish();
 				// Detach committed state from any retained transaction methods.
 				rows = new Map(grants);
 				receipts = new Map(writes);

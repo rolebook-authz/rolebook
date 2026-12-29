@@ -998,6 +998,67 @@ const managedWriteDecisionFixtures: readonly [
 ];
 ```
 
+## Mandate request store contract
+
+`import { ... } from "@rolebook/sharing-testkit/mandate-requests"`. The cases for a store of
+[mandate requests](/docs/sharing/mandate-requests). The memory, PostgreSQL and SQLite stores run them.
+They cover tenant isolation, the unique key of a run, one decision per request, the pending count,
+paging, rollback, and concurrent decisions and submissions. They need `@rolebook/sharing` 2.3.0 or
+later. The other entry works with earlier versions.
+
+```ts
+import { test } from "bun:test";
+import {
+  mandateRequestStoreContract,
+  type MandateRequestStoreContractFactory,
+} from "@rolebook/sharing-testkit/mandate-requests";
+
+declare const createStoreFixture: MandateRequestStoreContractFactory<unknown>["create"];
+
+for (const contract of mandateRequestStoreContract({ create: createStoreFixture })) {
+  test(contract.name, contract.run);
+}
+```
+
+### `mandateRequestStoreContract`
+
+```ts api="@rolebook/sharing-testkit/mandate-requests"
+function mandateRequestStoreContract<Tx>(factory: MandateRequestStoreContractFactory<Tx>): readonly MandateRequestStoreContractCase[];
+```
+
+Returns the named cases.
+
+### `MandateRequestStoreContractFactory`
+
+```ts api="@rolebook/sharing-testkit/mandate-requests"
+interface MandateRequestStoreContractFactory<Tx> {
+  create(): Promise<MandateRequestStoreFixture<Tx>>;
+}
+```
+
+`create()` returns an empty table. Every case calls it once.
+
+### `MandateRequestStoreFixture`
+
+```ts api="@rolebook/sharing-testkit/mandate-requests"
+interface MandateRequestStoreFixture<Tx> {
+  readonly store: MandateRequestStore<Tx>;
+  transaction<T>(work: (tx: Tx) => Promise<T>): Promise<T>;
+  cleanup?(): Promise<void>;
+}
+```
+
+`transaction()` must use the retries of your application, because the concurrent cases need them.
+
+### `MandateRequestStoreContractCase`
+
+```ts api="@rolebook/sharing-testkit/mandate-requests"
+interface MandateRequestStoreContractCase {
+  readonly name: string;
+  run(): Promise<void>;
+}
+```
+
 ## Document workload conformance
 
 These exports describe the version 1 local SQL correctness profile.

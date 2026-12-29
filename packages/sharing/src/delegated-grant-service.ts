@@ -665,6 +665,30 @@ export function agentRunRootIssuer(
 	return agentRunRootIssuers.get(service);
 }
 
+type AgentRunRootPreview = (
+	input: IssueInput,
+) => Promise<{ readonly ok: true } | ReturnType<typeof failure>>;
+const agentRunRootPreviews = new WeakMap<DelegationGrantService, AgentRunRootPreview>();
+
+/**
+ * Internal seam of mandate requests: every check `issueRoot` makes before it writes, and nothing
+ * else. It reads through the same transaction, claims no key and stores no grant.
+ */
+export function agentRunRootPreview(
+	service: DelegationGrantService,
+): AgentRunRootPreview | undefined {
+	return agentRunRootPreviews.get(service);
+}
+
+const factRegistries = new WeakMap<DelegationGrantService, DelegationFactRegistry>();
+
+/** Internal seam of mandate requests: the fact registry this service gates every policy with. */
+export function grantFactRegistry(
+	service: DelegationGrantService,
+): DelegationFactRegistry | undefined {
+	return factRegistries.get(service);
+}
+
 /** Internal lookup used by `checkDelegated()`; returns `undefined` for forged service objects. */
 export function getInternalDelegationResolver(
 	service: DelegationGrantService,
@@ -1027,7 +1051,28 @@ function buildDelegationGrantService(
 			admits,
 		);
 		if (claim && typeof claim !== "function") return claim;
-		const { policy, eligible: eligibleFn, resolveAnchor, expiry } = await loadFacts();
+		const authorized = await authorizeRoot(session, tenantId, actor, request, await loadFacts());
+		if (!authorized.ok) return authorized;
+		return persistIssue(session, authorized.grant, actor, authorized.now, claim);
+	}
+	const previewAgentRunRoot: AgentRunRootPreview = async (input) => {
+		const { session, tenantId, trustedActor, dispatch } = input;
+		const actor = directOnly({ tenantId, trustedActor, dispatch });
+		if (isFailure(actor)) return actor;
+		const request = captureUntrusted(input.request);
+		const facts = await issueFacts(input)();
+		const authorized = await authorizeRoot(session, tenantId, actor, request, facts);
+		return authorized.ok ? { ok: true } : authorized;
+	};
+	/** Whether `actor` may issue this root grant now. It changes nothing. */
+	async function authorizeRoot(
+		session: DelegationGrantSession,
+		tenantId: string,
+		actor: ResourceRef,
+		request: ReturnType<typeof captureUntrusted>,
+		facts: Awaited<ReturnType<ReturnType<typeof issueFacts>>>,
+	) {
+		const { policy, eligible: eligibleFn, resolveAnchor, expiry } = facts;
 		if (!policy) return failure("UNAVAILABLE", "invalid_policy");
 		const now = await session.sealInstant();
 		const issued = model.issueRoot({
@@ -1053,9 +1098,10 @@ function buildDelegationGrantService(
 			new Map(),
 		);
 		if (!anchorCheck.ok) return failure(anchorCheck.code, anchorCheck.reason);
-		const expired = expiryFailure(expiry, now);
+		// Eligibility can wait for a lock and adds evidence, so its expiry is judged at a new instant.
+		const expired = expiryFailure(expiry, await session.sealInstant());
 		if (expired) return failure(expired, "eligibility");
-		return persistIssue(session, issued.grant, actor, now, claim);
+		return { ok: true as const, grant: issued.grant, now };
 	}
 
 	function issueChild(
@@ -1398,6 +1444,8 @@ function buildDelegationGrantService(
 		internalResolvers.set(publicService, resolver);
 		tenantWideRevokers.set(publicService, (input) => revokeWithin(input, true));
 		agentRunRootIssuers.set(publicService, issueAgentRunRoot);
+		agentRunRootPreviews.set(publicService, previewAgentRunRoot);
+		factRegistries.set(publicService, registry);
 		return publicService as InternalDelegationGrantService;
 	}
 

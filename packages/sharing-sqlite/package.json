@@ -37,6 +37,10 @@
 		"./guardrails": {
 			"types": "./dist/guardrails.d.ts",
 			"import": "./dist/guardrails.js"
+		},
+		"./mandate-requests": {
+			"types": "./dist/mandate-requests.d.ts",
+			"import": "./dist/mandate-requests.js"
 		}
 	},
 	"scripts": {

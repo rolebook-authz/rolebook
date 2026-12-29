@@ -890,7 +890,7 @@ describe("start", () => {
 		});
 		expect(await runs.start(owner, mandate())).toEqual(unavailable);
 		expect(bindings).toBe(1);
-		expect(h.state.seals).toBe(3);
+		expect(h.state.seals).toBe(4);
 		expect(await h.grants()).toEqual([]);
 		expect(h.state.errors).toEqual([]);
 	});

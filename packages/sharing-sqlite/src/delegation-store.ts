@@ -64,7 +64,7 @@ export interface SqliteDelegationStore
 }
 
 /** Strict integer decode; anything not an exact safe integer becomes NaN so decoders refuse it. */
-function integer(value: unknown): number | null {
+export function integer(value: unknown): number | null {
 	if (value === null) return null;
 	if (typeof value === "number") return Number.isSafeInteger(value) ? value : Number.NaN;
 	if (typeof value === "bigint")

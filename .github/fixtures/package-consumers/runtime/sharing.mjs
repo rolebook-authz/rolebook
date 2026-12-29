@@ -13,6 +13,10 @@ import {
 	createCheckpointObservationRegistry,
 	createCheckpointWaiter,
 } from "@rolebook/sharing/checkpoints";
+import {
+	createMandateRequests,
+	createMemoryMandateRequestStore,
+} from "@rolebook/sharing/mandate-requests";
 
 function principalOf(input) {
 	const id = input.subject.id;
@@ -269,6 +273,21 @@ if (!(refusedRuns instanceof TypeError) || !/maxRunTtlMs/.test(refusedRuns.messa
 	throw new Error(`createAgentRuns accepted a zero lifetime: ${refusedRuns}`);
 if (new AgentRunBindingConflictError().cause !== undefined)
 	throw new Error("AgentRunBindingConflictError carries a cause");
+// So does the mandate-request facade, which refuses an empty catalog.
+let refusedCatalog;
+try {
+	createMandateRequests({
+		authority: { resourceType: "project", authorityEpoch: "epoch-1", dispatch: {} },
+		store: createMemoryMandateRequestStore(),
+		catalog: { operations: [], anchors: ["self"], maxRunTtlMs: 1 },
+		requestTtlMs: 1,
+		maxPendingPerRun: 1,
+	});
+} catch (error) {
+	refusedCatalog = error;
+}
+if (!(refusedCatalog instanceof TypeError) || !/catalog/.test(refusedCatalog.message))
+	throw new Error(`createMandateRequests accepted an empty catalog: ${refusedCatalog}`);
 console.log(
 	JSON.stringify({
 		ok: true,

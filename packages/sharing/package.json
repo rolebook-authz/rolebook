@@ -31,6 +31,10 @@
 			"types": "./dist/checkpoints.d.ts",
 			"import": "./dist/checkpoints.js"
 		},
+		"./mandate-requests": {
+			"types": "./dist/mandate-requests.d.ts",
+			"import": "./dist/mandate-requests.js"
+		},
 		"./internal/transaction-runtime": {
 			"types": "./dist/internal/transaction-runtime.d.ts",
 			"import": "./dist/internal/transaction-runtime.js"

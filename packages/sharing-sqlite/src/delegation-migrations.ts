@@ -260,7 +260,8 @@ async function inspectDelegationSchema(
 		t.writeIdempotency,
 	);
 }
-async function inspectSchema(
+/** `inspectDelegationSchema` for any table family, given its creation steps. */
+export async function inspectSchema(
 	tx: ParameterizedSqliteExecutor,
 	steps: readonly ResourceSharingMigration[],
 	tables: readonly string[],
