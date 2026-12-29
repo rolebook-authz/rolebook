@@ -86,6 +86,34 @@ export interface ClassifiedCustomRoles {
 	readonly retiredRoles: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
+/** The policy compiled while a classification was admitted, with the inputs it was built from. */
+interface AdmittedPolicy {
+	readonly base: RolebookPolicy;
+	readonly version: string;
+	readonly policy: RolebookPolicy;
+}
+
+/**
+ * Keyed by the exact classification object, so the policy never appears on a public view and is
+ * dropped with the classification.
+ */
+const admittedPolicies = new WeakMap<ClassifiedCustomRoles, AdmittedPolicy>();
+
+/**
+ * `base` plus the available roles of `classified`. Reuses the policy compiled during admission when
+ * it was built from this same `base` object and `version`, and compiles it again otherwise.
+ */
+export function classifiedPolicy(
+	base: RolebookPolicy,
+	version: string,
+	classified: ClassifiedCustomRoles,
+): RolebookPolicy {
+	const admitted = admittedPolicies.get(classified);
+	return admitted?.base === base && admitted.version === version
+		? admitted.policy
+		: policyWithCustomRoles(base, version, classified.available);
+}
+
 /** `rolebook.custom.<resourceType>.<name>`, or `undefined` when that name is not a policy name. */
 export function customRoleDerivedName(resourceType: string, name: string): string | undefined {
 	if (!CUSTOM_ROLE_LABEL.test(name)) return undefined;
@@ -492,12 +520,15 @@ export function classifyCustomRoles(
 	}
 	const admitted = admitCandidates(policy, version, candidates, unavailable, views);
 	const availableRoles = unavailableRolesOf(unavailable);
-	return Object.freeze({
+	const classified: ClassifiedCustomRoles = Object.freeze({
 		views: Object.freeze(views),
-		available: Object.freeze(admitted),
+		available: Object.freeze(admitted.roles),
 		unavailableRoles: availableRoles,
 		retiredRoles: unavailableRolesOf(retired),
 	});
+	if (admitted.policy)
+		admittedPolicies.set(classified, { base: policy, version, policy: admitted.policy });
+	return classified;
 }
 
 function unavailableRolesOf(
@@ -514,7 +545,7 @@ function admitCandidates(
 	candidates: Candidate[],
 	unavailable: Map<string, Set<string>>,
 	views: CustomRoleView[],
-): AvailableCustomRole[] {
+): { readonly roles: AvailableCustomRole[]; readonly policy?: RolebookPolicy } {
 	const asRole = (candidate: Candidate): DerivedRoleSource => ({
 		resourceType: candidate.role.resourceType,
 		templateRole: candidate.templateRole,
@@ -535,15 +566,17 @@ function admitCandidates(
 				view: candidate.view,
 			});
 		});
-	if (candidates.length === 0) return [];
+	if (candidates.length === 0) return { roles: [] };
 	try {
-		policyWithCustomRoles(policy, version, candidates.map(asRole));
-		return accept(candidates);
+		const compiled = policyWithCustomRoles(policy, version, candidates.map(asRole));
+		return { roles: accept(candidates), policy: compiled };
 	} catch {
 		const chosen: Candidate[] = [];
+		// Each success compiles every role chosen so far, so the last one is the admitted set.
+		let compiled: RolebookPolicy | undefined;
 		for (const candidate of candidates) {
 			try {
-				policyWithCustomRoles(policy, version, [...chosen, candidate].map(asRole));
+				compiled = policyWithCustomRoles(policy, version, [...chosen, candidate].map(asRole));
 				chosen.push(candidate);
 			} catch {
 				views.push(
@@ -552,20 +585,64 @@ function admitCandidates(
 				rememberUnavailable(unavailable, candidate.role.resourceType, candidate.role.name);
 			}
 		}
-		return accept(chosen);
+		return { roles: accept(chosen), ...(compiled === undefined ? {} : { policy: compiled }) };
 	}
 }
 
 /**
- * Whether a `definePolicy` failure is one of the documented size limits, read from Core's stable
- * `PolicyError.code`. Anything else, including a non-`PolicyError`, is a rule failure.
+ * One canonical string per rule, sorted. Two rule lists give equal arrays when they hold the same
+ * rules the same number of times, in any order.
  */
+function unorderedRules(rules: readonly PolicyRule[]): readonly string[] {
+	return rules.map((rule) => canonicalValueJson(rule)).sort();
+}
+
+/** Whether two rule lists differ in more than the order of their rules. */
+export function ruleSetsDiffer(left: readonly PolicyRule[], right: readonly PolicyRule[]): boolean {
+	return JSON.stringify(unorderedRules(left)) !== JSON.stringify(unorderedRules(right));
+}
+
+/**
+ * Whether `candidate` and any of `permissions` can name the same action: they are equal, or one is
+ * the `type:*` wildcard of the other's type.
+ */
+function overlapsPermission(candidate: string, permissions: ReadonlySet<string>): boolean {
+	if (permissions.has(candidate)) return true;
+	const typePrefix = candidate.slice(0, candidate.indexOf(":") + 1);
+	if (candidate.endsWith(":*"))
+		return [...permissions].some((permission) => permission.startsWith(typePrefix));
+	return permissions.has(`${typePrefix}*`);
+}
+
+/**
+ * Whether `denies` withdraw all of `permission`: they name it, or name the `type:*` wildcard of its
+ * type. A deny on one permission does not cover a wildcard, which still grants the rest of its type.
+ */
+function coveredBy(permission: string, denies: ReadonlySet<string>): boolean {
+	if (denies.has(permission)) return true;
+	const type = permission.slice(0, permission.indexOf(":"));
+	return !permission.endsWith(":*") && denies.has(`${type}:*`);
+}
+
 /**
  * The permissions one custom role grants or withdraws between two views of it, for a preview. A
- * role that is not `available` on a side contributes nothing there. A permission named by an allow
- * on one side only is gained or lost; a permission newly named by a deny is lost (and one no longer
- * denied is gained); a permission whose rules changed in any other way (a condition, a field
- * limit) is reported lost, the direction in which access may narrow. Sorted, without duplicates.
+ * role that is not `available` on a side contributes nothing there. Permissions are reported as the
+ * rules name them, so a `type:*` wildcard is one entry and is not expanded.
+ *
+ * A side grants a permission when it has an allow for it by that name and no deny by the same name
+ * or by its type's `type:*` wildcard. A permission only one side grants is gained or lost. A deny on
+ * one permission is an exception to a wildcard allow: the wildcard is still granted, and the
+ * exception is reported under its own name.
+ *
+ * A permission neither side grants is also gained when its deny is removed, the role is
+ * `available` on both sides, no remaining deny overlaps it, and the allows that overlap it are the
+ * same on both sides, in any order. Two rules overlap when they name the same permission or one is
+ * the `type:*` wildcard of the other's type. With no such allow, only the restriction is gone and
+ * another role must still allow the permission. Any other permission whose rules changed is
+ * reported lost, the direction in which access may narrow: a new deny, a condition, a field limit,
+ * a deny removed while another still overlaps or together with a change to an overlapping allow, an
+ * allow added under a deny that covers it, or a permission not granted by a role that becomes
+ * available or stops being available. Sorted, without duplicates.
  */
 export function customRolePermissionChanges(
 	before: CustomRoleView | undefined,
@@ -576,7 +653,7 @@ export function customRolePermissionChanges(
 		if (view?.status === "available")
 			for (const rule of view.effectiveRules) {
 				const rules = byPermission.get(rule.permission) ?? [];
-				rules.push(JSON.stringify(rule));
+				rules.push(canonicalValueJson(rule));
 				byPermission.set(rule.permission, rules);
 			}
 		const allows = new Set(
@@ -593,17 +670,32 @@ export function customRolePermissionChanges(
 						.map((rule) => rule.permission)
 				: [],
 		);
-		return { byPermission, allows, denies };
+		const allowsOverlapping = (permission: string): readonly PolicyRule[] =>
+			view?.status === "available"
+				? view.effectiveRules.filter(
+						(rule) =>
+							rule.effect === "allow" && overlapsPermission(rule.permission, new Set([permission])),
+					)
+				: [];
+		return { byPermission, allows, denies, allowsOverlapping };
 	};
 	const was = side(before);
 	const will = side(after);
+	const availableThroughout = before?.status === "available" && after?.status === "available";
 	const gained = new Set<string>();
 	const lost = new Set<string>();
 	for (const permission of new Set([...was.byPermission.keys(), ...will.byPermission.keys()])) {
-		const allowedBefore = was.allows.has(permission) && !was.denies.has(permission);
-		const allowedAfter = will.allows.has(permission) && !will.denies.has(permission);
+		const allowedBefore = was.allows.has(permission) && !coveredBy(permission, was.denies);
+		const allowedAfter = will.allows.has(permission) && !coveredBy(permission, will.denies);
 		if (!allowedBefore && allowedAfter) gained.add(permission);
 		else if (allowedBefore && !allowedAfter) lost.add(permission);
+		else if (
+			availableThroughout &&
+			was.denies.has(permission) &&
+			!overlapsPermission(permission, will.denies) &&
+			!ruleSetsDiffer(was.allowsOverlapping(permission), will.allowsOverlapping(permission))
+		)
+			gained.add(permission);
 		else if (
 			JSON.stringify((was.byPermission.get(permission) ?? []).sort()) !==
 			JSON.stringify((will.byPermission.get(permission) ?? []).sort())
@@ -616,6 +708,10 @@ export function customRolePermissionChanges(
 	});
 }
 
+/**
+ * Whether a `definePolicy` failure is one of the documented size limits, read from Core's stable
+ * `PolicyError.code`. Anything else, including a non-`PolicyError`, is a rule failure.
+ */
 export function policyLimitFailure(error: unknown): boolean {
 	return error instanceof PolicyError && POLICY_LIMIT_CODES.has(error.code);
 }

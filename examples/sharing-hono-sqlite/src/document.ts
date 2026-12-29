@@ -67,6 +67,12 @@ export type ExampleResources = typeof resources;
 export type DocumentRole = keyof ExampleResources["document"]["memberRoles"];
 export type DocumentAction = keyof ExampleResources["document"]["actions"];
 
+/**
+ * What a caller must be allowed to do to open a document over `GET /api/documents/:id`. The README's
+ * first change is to this line.
+ */
+export const OPEN_DOCUMENT_ACTION: DocumentAction = "read";
+
 /** Explicit SQLite descriptor: which table, tenant column, id and version the adapter reads. */
 export const documentDescriptor: SqliteResourceDescriptor = {
 	resourceType: "document",

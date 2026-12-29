@@ -1,5 +1,51 @@
 # @rolebook/console-connector
 
+## 1.2.2
+
+### Patch Changes
+
+- `startConsoleConnector` now reads its options as `createConsoleConnector` does: each once, by name. Before, it ignored an option that was inherited or not enumerable. Each property of `audit` and `connector` is also read once at creation. `schema` is validated and copied at creation, and the properties of `connector` are copied. The `audit` settings, `toEvent` and the reference to `outbox` are captured, so replacing one of those properties later no longer changes what the connector uses. `toEvent` still runs with your original `audit` object as `this`, so it sees later changes to that object, and `audit.outbox` remains a live reference to the object you pass.
+
+  Skills unchanged: no skill describes how the connector reads its options.
+- `policy.preview` groups the changed custom roles by tenant in one pass, so a preview over many tenants no longer rescans every changed role for each tenant. `sendDecisionEvents` sends the frame text it already checked against the protocol bounds instead of serializing each frame a second time.
+
+  Docs unchanged: previews report the same counts in the same order, and decision batches carry the same bytes.
+
+  Skills unchanged: no skill describes how the connector groups preview roles or serializes frames.
+- `tenantRoles.preview` now previews the same complete role set that `tenantRoles.set` applies. Before, it reported people with roles the console does not list as losing access, and did not report those with a role listed as unavailable. It refuses a role listed twice with `DUPLICATE_ROLE`, as the set does, and answers a retryable `BUSY` when the roles or the policy changed after they were listed. With the `@rolebook/sharing` release that adds `expectedRevision` and `expectedGeneration` to `customRoles.preview`, a retry succeeds at once. With an older release, retries can answer `BUSY` until Sharing refreshes its cached role list, and a preview whose outdated set is itself invalid answers `INVALID_PARAMS`.
+
+  Skills unchanged: no skill describes this command.
+- A `WebSocket` that throws while the connector sends no longer blocks later work. When sending an audit batch throws, its events stay pending until their lease expires, and the events of later claims are sent on the same connection; before, none were until that connection ended. When sending a command's acknowledgement throws, the command does not run and its next delivery does; before, every redelivery of a command other than `audit.list` answered `BUSY` until the connector restarted. A repeated `audit.list` whose acknowledgement fails keeps its remembered envelope, so other content under that ID is still refused `DUPLICATE_MISMATCH`. A read that runs again for a redelivery is no longer evicted from the duplicate cache or expired while it runs, so another delivery answers `BUSY` instead of starting a second copy.
+
+  Skills unchanged: no skill describes how the connector sends frames or remembers envelopes.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/sharing@2.2.0
+  - @rolebook/core@1.3.1
+  - @rolebook/console-protocol@1.2.0
+
+## 1.2.1
+
+### Patch Changes
+
+- Reconnect promptly when the console goes silent, also on Node, where the connector stayed on the dead connection. A connection that does not open within `idleTimeoutMs` is now given up on and retried, and `stop()` rejects a `start()` that is still waiting. A command result over the protocol's frame limits is answered with a non-retryable `INTERNAL` error (`RESULT_TOO_LARGE`) instead of costing the connection.
+
+  Skills unchanged: no skill describes the connector's connection handling or its result errors.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/core@1.3.0
+  - @rolebook/sharing@2.1.0
+  - @rolebook/console-protocol@1.2.0
+
 ## 1.2.0
 
 ### Minor Changes

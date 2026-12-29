@@ -1,6 +1,6 @@
 {
 	"name": "@rolebook/query-postgres",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"description": "Paginate PostgreSQL rows a user can access and get an exact count from the same database snapshot using Rolebook policies.",
 	"keywords": [
 		"rolebook",

@@ -2,8 +2,12 @@
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
-/** Counts `*.test.ts` files under `<root>/<directory>/tests` (minimum weight 1) for LPT sharding. */
-export function workspaceTestWeight(root, directory) {
+/**
+ * The shard weight of a workspace: its measured seconds, or else its number of `*.test.ts` files
+ * under `<root>/<directory>/tests` (minimum 1), which take about a second each at most.
+ */
+export function workspaceTestWeight(root, directory, seconds) {
+	if (seconds !== undefined) return seconds;
 	const testsDir = join(root, directory, "tests");
 	if (!existsSync(testsDir)) return 1;
 	let count = 0;
@@ -11,6 +15,96 @@ export function workspaceTestWeight(root, directory) {
 		if (String(entry).endsWith(".test.ts")) count += 1;
 	}
 	return Math.max(1, count);
+}
+
+const workspaceKeys = new Set(["seconds", "testArgs", "parallel", "apart"]);
+const partKeys = new Set(["files", "seconds", "owns", "coverageTests"]);
+// Directory names cannot contain dots, so each file has exactly one accepted spelling.
+const testFile = /^(?:[\w-]+\/)*[\w.-]+\.test\.tsx?$/;
+const sourceFile = /^src\/(?:[\w-]+\/)*[\w.-]+\.tsx?$/;
+const coverageTestFile = /^tests\/(?:[\w-]+\/)*[\w.-]+\.test\.tsx?$/;
+
+function rejectUnknownKeys(value, allowed, label) {
+	const unknown = Object.keys(value).filter((key) => !allowed.has(key));
+	if (unknown.length > 0) throw new Error(`${label} has unknown keys: ${unknown.join(", ")}.`);
+}
+
+/** RegExp.test converts its argument to a string, so check the type first. */
+function isPlainPath(value, pattern) {
+	return (
+		typeof value === "string" &&
+		pattern.test(value) &&
+		!value.split("/").some((segment) => segment === "." || segment === "..")
+	);
+}
+
+/**
+ * Test files that run apart from their package's coverage run, one entry per shard item.
+ *
+ * `table` is `.github/ci/test-parts.json`. A package lists the files that leave its coverage run in
+ * `apart`. Every source file has exactly one run in which it must meet the package's threshold: the
+ * part that `owns` it, or else the coverage run. That is stricter than the whole suite, because Bun
+ * applies a threshold to each source file. Bun reports only the files a run loads, so each such
+ * package has a `tests/sources-loaded.test.ts` that loads all of them.
+ * Only `files` leave the package run. A part can repeat specific tests from that run in
+ * `coverageTests` when they exercise other branches of a source it owns.
+ */
+export function testParts(table) {
+	const parts = [];
+	for (const [name, workspace] of Object.entries(table)) {
+		rejectUnknownKeys(workspace, workspaceKeys, name);
+		const { apart = [] } = workspace;
+		const seen = new Set();
+		const owned = new Set();
+		const repeated = new Set();
+		for (const [index, part] of apart.entries()) {
+			rejectUnknownKeys(part, partKeys, `${name} test part ${index + 1}`);
+			const { files, seconds, owns = [], coverageTests = [] } = part;
+			if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0)
+				throw new Error(`${name} test part seconds must be a positive finite number.`);
+			if (!Array.isArray(files) || files.length === 0)
+				throw new Error(`${name} has a test part without files.`);
+			for (const file of files) {
+				if (!isPlainPath(file, testFile))
+					throw new Error(`${name} test part names ${file}, which is not a plain test file path.`);
+				if (seen.has(file)) throw new Error(`${name} lists ${file} in two test parts.`);
+				seen.add(file);
+			}
+			if (!Array.isArray(owns)) throw new Error(`${name} needs a list of owned source files.`);
+			for (const file of owns) {
+				if (!isPlainPath(file, sourceFile))
+					throw new Error(`${name} test part owns ${file}, which is not a plain source path.`);
+				if (owned.has(file)) throw new Error(`${name} has two test parts that own ${file}.`);
+				owned.add(file);
+			}
+			if (!Array.isArray(coverageTests) || new Set(coverageTests).size !== coverageTests.length)
+				throw new Error(`${name} needs a list of distinct coverage tests.`);
+			for (const file of coverageTests) {
+				if (!isPlainPath(file, coverageTestFile) || file === "tests/sources-loaded.test.ts")
+					throw new Error(`${name} has an invalid coverage test: ${file}.`);
+				repeated.add(file);
+			}
+			if (coverageTests.length > 0 && owns.length === 0)
+				throw new Error(`${name} repeats tests in a part that owns no source file.`);
+			parts.push({
+				id: `${name}:tests-${index + 1}`,
+				package: name,
+				files: [...files, ...coverageTests],
+				owns,
+				weight: seconds,
+			});
+		}
+		for (const file of repeated)
+			if (seen.has(file))
+				throw new Error(`${name} repeats ${file} outside the package coverage run.`);
+	}
+	return parts;
+}
+
+/** Exclude only the tests assigned to separate parts from the package coverage run. */
+export function apartPattern(table, name) {
+	const files = (table[name]?.apart ?? []).flatMap((part) => part.files);
+	return files.length > 1 ? `{${files.join(",")}}` : (files[0] ?? "");
 }
 
 /** Every dependency a manifest declares, of any kind, by package name. */
@@ -247,4 +341,58 @@ export function shardPackages(items, index, total) {
 		loads[best] += Math.max(1, item.weight ?? 1);
 	}
 	return buckets[index - 1].sort();
+}
+
+/**
+ * Runs build and fresh tasks as soon as the tasks they depend on have finished, at most `limit` at a
+ * time. A fresh task may reinstall node_modules, so it runs alone. After a failure no task starts,
+ * and once the running tasks have ended every failure message is returned, in the order of `tasks`.
+ *
+ * @template {{id: string, task: string, dependsOn: string[]}} T
+ * @param {readonly T[]} tasks
+ * @param {number} limit
+ * @param {(task: T) => Promise<void>} execute
+ * @returns {Promise<{results: {id: string, status: string, durationMs: number}[], failures: string[]}>}
+ */
+export async function runBuilds(tasks, limit, execute) {
+	const max = Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 1;
+	const results = [];
+	const waiting = new Set(tasks);
+	const finished = new Set();
+	const running = new Map();
+	const failed = new Map();
+	const start = async (task) => {
+		// Let the caller record the task as running first, even if `execute` throws synchronously.
+		await Promise.resolve();
+		const started = performance.now();
+		let status = "ok";
+		try {
+			await execute(task);
+			finished.add(task.id);
+		} catch (error) {
+			status = "failed";
+			failed.set(task.id, error instanceof Error ? error.message : String(error));
+		}
+		results.push({ id: task.id, status, durationMs: Math.round(performance.now() - started) });
+		running.delete(task.id);
+	};
+	while (true) {
+		for (const task of waiting) {
+			if (failed.size > 0 || running.size >= max) break;
+			if (!task.dependsOn.every((id) => finished.has(id))) continue;
+			// Start nothing else before a fresh task that is ready, or it could wait until the end.
+			if (task.task === "fresh" && running.size > 0) break;
+			waiting.delete(task);
+			running.set(task.id, start(task));
+			if (task.task === "fresh") break;
+		}
+		if (running.size === 0) break;
+		await Promise.race(running.values());
+	}
+	if (failed.size === 0 && waiting.size > 0)
+		throw new Error(
+			`Builds wait for tasks that never run: ${[...waiting].map((task) => task.id)}.`,
+		);
+	const failures = tasks.filter(({ id }) => failed.has(id)).map(({ id }) => failed.get(id));
+	return { results, failures };
 }

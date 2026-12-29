@@ -1,0 +1,34 @@
+{
+	"name": "@rolebook/example-ai-agent",
+	"version": "0.0.0",
+	"private": true,
+	"description": "Offline AI agent starter: a guarded Vercel AI SDK tool, an approval from a second person and one saved change. A scripted model replaces the LLM. Never published.",
+	"license": "Apache-2.0",
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "examples/ai-agent"
+	},
+	"type": "module",
+	"scripts": {
+		"build": "bun run typecheck",
+		"typecheck": "tsc -p tsconfig.json",
+		"demo": "bun src/demo.ts",
+		"test": "bun test --timeout 30000 tests",
+		"verify": "bun run typecheck && bun run test && bun run demo"
+	},
+	"dependencies": {
+		"@rolebook/ai": "workspace:*",
+		"@rolebook/core": "workspace:*",
+		"@rolebook/guardrails": "workspace:*",
+		"@rolebook/sharing": "workspace:*",
+		"@rolebook/vercel-ai-sdk": "workspace:*",
+		"ai": "7.1.20",
+		"zod": "4.6.7"
+	},
+	"devDependencies": {
+		"bun-types": "1.4.3",
+		"typescript": "7.0.2"
+	}
+}

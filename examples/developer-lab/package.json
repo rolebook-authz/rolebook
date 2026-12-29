@@ -1,0 +1,36 @@
+{
+	"name": "@rolebook/example-developer-lab",
+	"version": "0.0.0",
+	"private": true,
+	"description": "Offline developer lab: one HTML file that runs Rolebook Core and the AI tool guards on fictional data. For learning only. Never published.",
+	"license": "Apache-2.0",
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "examples/developer-lab"
+	},
+	"type": "module",
+	"scripts": {
+		"build": "bun scripts/build.ts",
+		"typecheck": "tsc -p tsconfig.json",
+		"test": "bun test tests",
+		"test:e2e": "playwright test -c e2e/playwright.config.ts",
+		"verify": "bun run typecheck && bun run build && bun run test"
+	},
+	"dependencies": {
+		"@rolebook/ai": "workspace:*",
+		"@rolebook/core": "workspace:*",
+		"@rolebook/mcp": "workspace:*",
+		"@rolebook/tanstack-ai": "workspace:*",
+		"@rolebook/vercel-ai-sdk": "workspace:*"
+	},
+	"devDependencies": {
+		"@axe-core/playwright": "4.14.0",
+		"@playwright/test": "1.63.0",
+		"@rolebook/guardrails": "workspace:*",
+		"@rolebook/sharing": "workspace:*",
+		"bun-types": "1.4.3",
+		"typescript": "7.0.2"
+	}
+}

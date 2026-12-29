@@ -4,7 +4,9 @@ description: "@rolebook/sharing-better-auth: Better Auth organizations as the so
 ---
 
 `@rolebook/sharing-better-auth` resolves sharing principals from Better Auth's organization plugin: users,
-organizations, organization members, and member roles. It needs `better-auth` `>=1.7.7 <2`.
+organizations, organization members, and member roles. It needs `better-auth` `>=1.7.7 <2`. That range
+excludes [Better Auth 1.8 prereleases](/docs/better-auth#better-auth-18-prereleases), so a default
+npm install with the beta fails with `ERESOLVE`.
 
 ```ts
 import { createBetterAuthIdentityAdapter, type BetterAuthDirectoryReader } from "@rolebook/sharing-better-auth";

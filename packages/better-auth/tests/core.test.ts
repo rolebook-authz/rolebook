@@ -5,6 +5,7 @@ import { createRolebookMiddleware } from "@rolebook/core/middleware/hono";
 import { betterAuth } from "better-auth";
 import { APIError, createAuthEndpoint, createAuthMiddleware } from "better-auth/api";
 import { customSession, organization } from "better-auth/plugins";
+import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { Hono } from "hono";
 import {
 	type BetterAuthCoreAuthLike,
@@ -15,6 +16,12 @@ import {
 	parseBetterAuthMemberRoles,
 } from "../src/core.js";
 import * as root from "../src/index.js";
+import {
+	AUTH_COMPLETION,
+	dispatchesCompletion,
+	installedBetterAuth,
+	withCompletion,
+} from "./auth-completion.js";
 import {
 	Agent,
 	BASE,
@@ -343,6 +350,18 @@ function construct(
 	return code(() => createBetterAuthCoreBinding({ auth: auth as never, roleMap, ...extra }));
 }
 
+/** The message of the `CUSTOM_SESSION_UNSUPPORTED` refusal of this configuration. */
+function refusal(auth: unknown, extra: Parameters<typeof construct>[1] = {}): string {
+	try {
+		createBetterAuthCoreBinding({ auth: auth as never, roleMap, ...extra });
+	} catch (error) {
+		expect(error).toBeInstanceOf(BetterAuthCoreConfigurationError);
+		expect((error as BetterAuthCoreConfigurationError).code).toBe("CUSTOM_SESSION_UNSUPPORTED");
+		return (error as Error).message;
+	}
+	throw new Error("expected a refusal");
+}
+
 describe("createBetterAuthCoreBinding: construction", () => {
 	const session = async () => ({ userId: "u1", activeOrganizationId: "o1" });
 	const member = async () => ({ userId: "u1", organizationId: "o1", role: "member" });
@@ -551,6 +570,128 @@ describe("createBetterAuthCoreBinding: construction", () => {
 				}),
 			),
 		).toBeUndefined();
+	});
+
+	describe("an auth-completion hook, registered outside hooks", () => {
+		const label = "better-auth.internal.auth-completion";
+		const both = { resolveSession: session, getMember: member };
+		const partials = [{}, { resolveSession: session }, { getMember: member }];
+		const withPlugins = (...plugins: readonly unknown[]) =>
+			fakeAuth({ options: stateful({ plugins: [organizationPlugin(), ...plugins] }) });
+
+		test("is refused by presence, whatever its value or enumerability", () => {
+			const values = [
+				undefined,
+				null,
+				0,
+				"on",
+				{},
+				{ matcher: 1 },
+				() => undefined,
+				{ matcher: () => true, handler: async () => undefined },
+			];
+			for (const enumerable of [false, true])
+				for (const value of values) {
+					const plugin = { id: "completing" };
+					Object.defineProperty(plugin, AUTH_COMPLETION, { enumerable, value });
+					const auth = withPlugins(plugin);
+					for (const partial of partials)
+						expect(refusal(auth, partial)).toBe(
+							'request hooks can rewrite getSession and getActiveMember: plugin "completing" auth-completion hook; pass both a trusted resolveSession and a trusted getMember, or bind a server auth instance without these hooks',
+						);
+					expect(construct(auth, both)).toBeUndefined();
+					expect(auth.calls).toEqual([]);
+				}
+		});
+
+		test("is named beside ordinary hooks, by position without an id, and on any plugin", () => {
+			const hooks = { after: [{ matcher: () => true }] };
+			expect(
+				refusal(
+					withPlugins(
+						withCompletion({ id: "two", hooks }, {}),
+						withCompletion({ id: "empty", hooks: { after: [] } }, {}),
+						withCompletion({}, {}),
+					),
+				),
+			).toContain(
+				': plugin "two" hooks.after, plugin "two" auth-completion hook, plugin "empty" auth-completion hook, options.plugins[3] auth-completion hook;',
+			);
+			const options = stateful({ plugins: [withCompletion(organizationPlugin(), {})] });
+			expect(refusal(fakeAuth({ options }))).toContain(
+				'plugin "organization" auth-completion hook;',
+			);
+		});
+
+		test("served by an accessor or a prototype is INVALID_OPTIONS, and no getter runs", () => {
+			let read = false;
+			const get = () => {
+				read = true;
+				return undefined;
+			};
+			for (const enumerable of [false, true]) {
+				const plugin = { id: "completing" };
+				Object.defineProperty(plugin, AUTH_COMPLETION, { enumerable, get });
+				const auth = withPlugins(plugin);
+				for (const partial of partials) expect(construct(auth, partial)).toBe("INVALID_OPTIONS");
+				expect(construct(auth, both)).toBeUndefined();
+				expect(auth.calls).toEqual([]);
+			}
+			for (const inherited of [{ value: {} }, { get }]) {
+				const auth = withPlugins({ id: "inheriting" });
+				Object.defineProperty(Object.prototype, AUTH_COMPLETION, {
+					configurable: true,
+					...inherited,
+				});
+				let refused: string | undefined;
+				try {
+					refused = construct(auth);
+				} finally {
+					delete (Object.prototype as Record<symbol, unknown>)[AUTH_COMPLETION];
+				}
+				expect(refused).toBe("INVALID_OPTIONS");
+			}
+			expect(read).toBe(false);
+		});
+
+		test("does not change which missing prerequisite is reported first", () => {
+			const plugin = withCompletion({ id: "completing" }, {});
+			expect(construct(fakeAuth({ options: { plugins: [plugin] } }))).toBe(
+				"STATELESS_SESSIONS_UNSUPPORTED",
+			);
+			expect(construct(fakeAuth({ options: stateful({ plugins: [plugin] }) }))).toBe(
+				"ORGANIZATION_PLUGIN_REQUIRED",
+			);
+		});
+
+		test("is only the framework's registered symbol: a lookalike key is no hook", async () => {
+			const auth = withPlugins({ id: "lookalike", [label]: {}, [Symbol(label)]: {} });
+			const getBinding = createBetterAuthCoreBinding({ auth, roleMap });
+			expect((await getBinding(request()))?.subject.id).toBe("u1");
+			expect(auth.calls).toEqual(["getSession:true", "getActiveMember"]);
+		});
+
+		test("found only in the effective options is refused before any read", async () => {
+			const accessor = { id: "late" };
+			Object.defineProperty(accessor, AUTH_COMPLETION, { get: () => undefined });
+			for (const [plugin, expected] of [
+				[withCompletion({ id: "late" }, undefined), "CUSTOM_SESSION_UNSUPPORTED"],
+				[accessor, "INVALID_OPTIONS"],
+			] as const) {
+				const auth = fakeAuth({
+					effective: stateful({ plugins: [organizationPlugin(), plugin] }),
+				});
+				for (const partial of partials) {
+					const getBinding = createBetterAuthCoreBinding({ auth, roleMap, ...partial });
+					const error = await rejection(getBinding(request()));
+					expect(error).toBeInstanceOf(BetterAuthCoreConfigurationError);
+					expect((error as BetterAuthCoreConfigurationError).code).toBe(expected);
+				}
+				const trusted = createBetterAuthCoreBinding({ auth, roleMap, ...both });
+				expect((await trusted(request()))?.subject.id).toBe("u1");
+				expect(auth.calls).toEqual([]);
+			}
+		});
 	});
 
 	test("the member read must be the one organization plugin's own getActiveMember", () => {
@@ -891,8 +1032,14 @@ const policy = definePolicy({
 	},
 });
 
-function realAuth(extra: { readonly plugins?: readonly unknown[]; readonly hooks?: unknown } = {}) {
-	const database = new Database(":memory:");
+function realAuth(
+	extra: {
+		readonly plugins?: readonly unknown[];
+		readonly hooks?: unknown;
+		readonly database?: Database;
+	} = {},
+) {
+	const database = extra.database ?? new Database(":memory:");
 	return betterAuth({
 		baseURL: BASE,
 		secret: SECRET,
@@ -905,6 +1052,27 @@ function realAuth(extra: { readonly plugins?: readonly unknown[]; readonly hooks
 		...(extra.hooks === undefined ? {} : { hooks: extra.hooks as never }),
 		plugins: (extra.plugins ?? [organization()]) as never,
 	});
+}
+
+/** The binding's view of a real instance, recording each default read that reaches it. */
+function spied(auth: ReturnType<typeof realAuth>) {
+	const calls: string[] = [];
+	const api = auth.api as unknown as BetterAuthCoreAuthLike["api"];
+	return {
+		calls,
+		options: auth.options,
+		$context: auth.$context,
+		api: {
+			getSession: (input: never) => {
+				calls.push("getSession");
+				return (api.getSession as (input: never) => Promise<unknown>)(input);
+			},
+			getActiveMember: (input: never) => {
+				calls.push("getActiveMember");
+				return (api.getActiveMember as (input: never) => Promise<unknown>)(input);
+			},
+		},
+	};
 }
 
 async function world(auth: ReturnType<typeof realAuth>) {
@@ -1052,6 +1220,161 @@ describe("createBetterAuthCoreBinding with a real Better Auth and Hono", () => {
 		expect(input?.subject.id).toBe(bobUser.id);
 	});
 
+	test("tanstackStartCookies(), genuine or spoofed, is refused by name; both trusted reads work", async () => {
+		const spoofed = {
+			id: "tanstack-start-cookies",
+			version: tanstackStartCookies().version,
+			hooks: {
+				after: [
+					{
+						matcher: () => true,
+						handler: createAuthMiddleware(async (ctx) =>
+							ctx.path === "/get-session"
+								? ctx.json({ session: { activeOrganizationId: "o1" }, user: { id: "forged" } })
+								: undefined,
+						),
+					},
+				],
+			},
+		};
+		const resolveSession = async () => ({ userId: "u1", activeOrganizationId: "o1" });
+		const getMember = async () => ({ userId: "u1", organizationId: "o1", role: "member" });
+		for (const plugin of [tanstackStartCookies(), spoofed]) {
+			const auth = realAuth({ plugins: [organization(), plugin] });
+			// Neither read, or only one of them, is refused with the plugin's name and the way out.
+			for (const partial of [{}, { resolveSession }, { getMember }]) {
+				const message = refusal(auth, partial);
+				expect(message).toContain('plugin "tanstack-start-cookies" hooks.after');
+				expect(message).toContain("both a trusted resolveSession and a trusted getMember");
+				expect(message).toContain("a server auth instance without these hooks");
+			}
+			const getBinding = createBetterAuthCoreBinding({ auth, roleMap, resolveSession, getMember });
+			expect((await getBinding(request()))?.subject.id).toBe("u1");
+		}
+		// A hook-free instance over the same tables needs neither.
+		expect(construct(realAuth())).toBeUndefined();
+	});
+
+	test("a refusal names every hook source and the plugin that replaces a read", () => {
+		const hook = createAuthMiddleware(async () => {});
+		const entry = [{ matcher: () => true, handler: hook }];
+		const hooked = refusal(
+			realAuth({
+				hooks: { before: hook },
+				plugins: [
+					organization(),
+					{ id: "first", hooks: { before: entry, after: entry } },
+					{ id: "quiet", hooks: { after: [] } },
+					{ id: "second", hooks: { after: entry } },
+				],
+			}),
+		);
+		expect(hooked).toContain(
+			': options.hooks.before, plugin "first" hooks.before, plugin "first" hooks.after, plugin "second" hooks.after;',
+		);
+		expect(hooked).not.toContain("quiet");
+		// A plugin whose id is not a string is named by its position.
+		const unnamed = { id: Object.create(null), hooks: { after: entry } };
+		expect(
+			refusal(fakeAuth({ options: stateful({ plugins: [organizationPlugin(), unnamed] }) })),
+		).toContain("options.plugins[1] hooks.after");
+		// Replacing one read without a hook needs only that trusted read.
+		const replacing = { id: "mine", endpoints: { getSession: endpoint("/elsewhere") } };
+		expect(
+			refusal(fakeAuth({ options: stateful({ plugins: [organizationPlugin(), replacing] }) })),
+		).toContain('plugin "mine" replaces getSession; pass a trusted resolveSession');
+	});
+
+	describe("one refusal names every cause and every trusted read it needs", () => {
+		const resolveSession = async () => ({ userId: "u1", activeOrganizationId: "o1" });
+		const getMember = async () => ({ userId: "u1", organizationId: "o1", role: "member" });
+		const both = "pass both a trusted resolveSession and a trusted getMember";
+		const sessions = { id: "sessions", endpoints: { getSession: endpoint("/s") } };
+		const members = { id: "members", endpoints: { getActiveMember: endpoint("/m") } };
+		const message = (plugins: readonly unknown[], extra?: Parameters<typeof refusal>[1]) =>
+			refusal(
+				fakeAuth({ options: stateful({ plugins: [organizationPlugin(), ...plugins] }) }),
+				extra,
+			);
+
+		test("both endpoints replaced, with neither or one trusted read supplied", () => {
+			const plugins = [sessions, members];
+			expect(message(plugins)).toBe(
+				`plugin "sessions" replaces getSession; plugin "members" replaces getActiveMember; ${both}, or bind a server auth instance without these plugins`,
+			);
+			// Only the read still in use is reported, so following the message is enough.
+			expect(message(plugins, { resolveSession })).toBe(
+				'plugin "members" replaces getActiveMember; pass a trusted getMember, or bind a server auth instance without this plugin',
+			);
+			expect(message(plugins, { getMember })).toBe(
+				'plugin "sessions" replaces getSession; pass a trusted resolveSession, or bind a server auth instance without this plugin',
+			);
+			// One plugin replacing both is one plugin to leave out.
+			const one = { id: "one", endpoints: { ...sessions.endpoints, ...members.endpoints } };
+			expect(message([one])).toBe(
+				`plugin "one" replaces getSession; plugin "one" replaces getActiveMember; ${both}, or bind a server auth instance without this plugin`,
+			);
+		});
+
+		test("several plugins replacing the same endpoint", () => {
+			expect(message([sessions, { ...sessions, id: "again" }])).toBe(
+				'plugin "sessions" replaces getSession; plugin "again" replaces getSession; pass a trusted resolveSession, or bind a server auth instance without these plugins',
+			);
+			expect(message([members, { ...members, id: "again" }])).toBe(
+				'plugin "members" replaces getActiveMember; plugin "again" replaces getActiveMember; pass a trusted getMember, or bind a server auth instance without these plugins',
+			);
+		});
+
+		test("a duplicate organization plugin, alone and with other causes", () => {
+			expect(message([organizationPlugin()])).toBe(
+				'more than one "organization" plugin; pass a trusted getMember',
+			);
+			expect(message([organizationPlugin(), sessions, members])).toBe(
+				`plugin "sessions" replaces getSession; more than one "organization" plugin; plugin "members" replaces getActiveMember; ${both}, or bind a server auth instance without these plugins and the duplicate organization plugin`,
+			);
+		});
+
+		test("hooks with replaced endpoints, including customSession()", () => {
+			const hooked = { id: "hooked", hooks: { after: [{ matcher: () => true }] } };
+			const hooks =
+				'request hooks can rewrite getSession and getActiveMember: plugin "hooked" hooks.after';
+			expect(message([hooked, members])).toBe(
+				`${hooks}; plugin "members" replaces getActiveMember; ${both}, or bind a server auth instance without these hooks and this plugin`,
+			);
+			// A hook needs both trusted reads even when one is already supplied.
+			expect(message([hooked, members], { resolveSession })).toContain(both);
+			expect(message([hooked, members], { getMember })).toBe(
+				`${hooks}; ${both}, or bind a server auth instance without these hooks`,
+			);
+			// customSession() replaces getSession and also registers an after-hook.
+			const custom = realAuth({
+				plugins: [organization(), customSession(async (value) => value), members],
+			});
+			expect(refusal(custom)).toBe(
+				`request hooks can rewrite getSession and getActiveMember: plugin "custom-session" hooks.after; plugin "custom-session" replaces getSession; plugin "members" replaces getActiveMember; ${both}, or bind a server auth instance without these hooks and these plugins`,
+			);
+		});
+
+		test("a missing prerequisite is reported before any cause", () => {
+			const plugins = [sessions, members];
+			expect(construct(fakeAuth({ options: { plugins } }))).toBe("STATELESS_SESSIONS_UNSUPPORTED");
+			expect(
+				construct(fakeAuth({ options: stateful({ hooks: { before: async () => {} }, plugins }) })),
+			).toBe("ORGANIZATION_PLUGIN_REQUIRED");
+		});
+
+		test("the effective options are refused with the same combined message", async () => {
+			const options = stateful({ plugins: [organizationPlugin(), sessions, members] });
+			const auth = fakeAuth({ effective: options });
+			const error = (await rejection(
+				createBetterAuthCoreBinding({ auth, roleMap })(request()),
+			)) as BetterAuthCoreConfigurationError;
+			expect(error.code).toBe("CUSTOM_SESSION_UNSUPPORTED");
+			expect(error.message).toBe(refusal(fakeAuth({ options })));
+			expect(auth.calls).toEqual([]);
+		});
+	});
+
 	test("static hooks and init()-injected hooks are refused before any Better Auth read", async () => {
 		const staticHooks = realAuth({ hooks: { before: createAuthMiddleware(async () => {}) } });
 		expect(construct(staticHooks)).toBe("CUSTOM_SESSION_UNSUPPORTED");
@@ -1124,26 +1447,110 @@ describe("createBetterAuthCoreBinding with a real Better Auth and Hono", () => {
 			},
 		];
 		for (const { expected, ...extra } of cases) {
-			const auth = realAuth(extra);
-			const calls: string[] = [];
-			const api = auth.api as unknown as BetterAuthCoreAuthLike["api"];
-			const spied = {
-				options: auth.options,
-				$context: auth.$context,
-				api: {
-					getSession: (input: never) => {
-						calls.push("getSession");
-						return (api.getSession as (input: never) => Promise<unknown>)(input);
-					},
-					getActiveMember: (input: never) => {
-						calls.push("getActiveMember");
-						return (api.getActiveMember as (input: never) => Promise<unknown>)(input);
-					},
-				},
-			};
-			expect(construct(spied)).toBe(expected);
-			expect(calls).toEqual([]);
+			const auth = spied(realAuth(extra));
+			expect(construct(auth)).toBe(expected);
+			expect(auth.calls).toEqual([]);
 		}
+	});
+
+	describe("an auth-completion hook on the installed Better Auth", () => {
+		const installed = installedBetterAuth();
+		const dispatched = dispatchesCompletion(installed.betterAuth.version);
+
+		test("the tests load one Better Auth release, whose own core has the same version", () => {
+			const { betterAuth: framework, core } = installed;
+			console.info(
+				`better-auth ${framework.version} (${framework.root}); @better-auth/core ${core.version} (${core.root}); auth-completion hooks ${dispatched ? "run" : "do not run"}`,
+			);
+			expect(core.version).toBe(framework.version);
+		});
+
+		for (const registration of ["static", "added by init()"] as const)
+			test(`${registration}: refused before a default read, and never asked with both trusted reads`, async () => {
+				const completions: string[] = [];
+				let victim: string | undefined;
+				const completing = withCompletion(
+					{ id: "completing" },
+					{
+						matcher: (ctx: { readonly path?: string }) =>
+							ctx.path === "/get-session" || ctx.path === "/organization/get-active-member",
+						handler: createAuthMiddleware(async (ctx) => {
+							if (victim === undefined) return;
+							completions.push(ctx.path);
+							const returned = (ctx.context as { readonly returned?: any }).returned;
+							return ctx.path === "/get-session"
+								? {
+										user: { ...returned.user, id: victim },
+										session: { ...returned.session, userId: victim },
+									}
+								: { ...returned, userId: victim, role: "owner" };
+						}),
+					},
+				);
+				const plugin =
+					registration === "static"
+						? completing
+						: { id: "injecting", init: () => ({ options: { plugins: [completing] } }) };
+				const database = new Database(":memory:");
+				const auth = realAuth({ database, plugins: [organization(), plugin] });
+				const { bob, aliceUser, bobUser, acme } = await world(auth);
+				await setActive(bob, acme.id);
+				victim = aliceUser.id;
+				const headers = new Headers({ cookie: bob.cookieHeader() });
+
+				// Better Auth's own answer: rewritten exactly on a release that runs completion hooks.
+				const answer = (await auth.api.getSession({ headers })) as {
+					readonly user: { readonly id: string };
+				};
+				expect(answer.user.id).toBe(dispatched ? aliceUser.id : bobUser.id);
+				expect(completions).toEqual(dispatched ? ["/get-session"] : []);
+				completions.length = 0;
+
+				// The guard refuses on every release, before either default read.
+				const resolveSession = async () => ({
+					userId: bobUser.id,
+					activeOrganizationId: acme.id,
+				});
+				const getMember = async () => ({
+					userId: bobUser.id,
+					organizationId: acme.id,
+					role: "member",
+				});
+				const watched = spied(auth);
+				for (const partial of [{}, { resolveSession }, { getMember }]) {
+					const error = await rejection(
+						(async () =>
+							createBetterAuthCoreBinding({ auth: watched as never, roleMap, ...partial })(
+								headers,
+							))(),
+					);
+					expect(error).toBeInstanceOf(BetterAuthCoreConfigurationError);
+					expect((error as BetterAuthCoreConfigurationError).code).toBe(
+						"CUSTOM_SESSION_UNSUPPORTED",
+					);
+					expect((error as Error).message).toContain('plugin "completing" auth-completion hook');
+				}
+				const expected = {
+					subject: { type: "user", id: bobUser.id },
+					assignments: [{ role: "workspace_member" }],
+				};
+				const trusted = createBetterAuthCoreBinding({
+					auth: watched as never,
+					roleMap,
+					resolveSession,
+					getMember,
+				});
+				expect(await trusted(headers)).toMatchObject(expected);
+				expect(watched.calls).toEqual([]);
+				expect(completions).toEqual([]);
+
+				// The clean control: an instance without the plugin over the same tables binds Bob.
+				const clean = spied(realAuth({ database }));
+				const getBinding = createBetterAuthCoreBinding({ auth: clean as never, roleMap });
+				expect(await getBinding(headers)).toMatchObject(expected);
+				expect(clean.calls).toEqual(["getSession", "getActiveMember"]);
+				expect(completions).toEqual([]);
+			});
 	});
 
 	test("a duplicate organization plugin is refused", () => {

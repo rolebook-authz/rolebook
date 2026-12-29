@@ -411,8 +411,9 @@ export interface CreateBetterAuthCoreBindingOptions<TRole extends string = strin
 	/**
 	 * The Better Auth instance. Required unless both `resolveSession` and `getMember` are supplied.
 	 * Its default session and member reads are used only when nothing else in its configuration
-	 * (another plugin's `getSession` or `getActiveMember`, `customSession`, a request hook, or a
-	 * stateless cookie-only session) could choose the session or the member.
+	 * (another plugin's `getSession` or `getActiveMember`, `customSession`, a request hook, a
+	 * plugin's auth-completion hook, or a stateless cookie-only session) could choose the session or
+	 * the member.
 	 */
 	readonly auth?: BetterAuthCoreAuthLike | undefined;
 	readonly roleMap: BetterAuthRoleMap<TRole>;
@@ -422,7 +423,8 @@ export interface CreateBetterAuthCoreBindingOptions<TRole extends string = strin
 	readonly unknownRole?: "ignore" | "reject" | undefined;
 	/**
 	 * A trusted, authoritative session read. Required when the instance overrides `getSession`
-	 * (`customSession` included), runs request hooks, or keeps sessions only in the cookie.
+	 * (`customSession` included), runs request hooks or a plugin's auth-completion hook (then
+	 * `getMember` is required too), or keeps sessions only in the cookie.
 	 */
 	readonly resolveSession?:
 		| ((headers: Headers) => Promise<BetterAuthCoreSession | null | undefined>)
@@ -483,6 +485,31 @@ interface PluginView {
 	readonly id: unknown;
 	readonly endpoints: readonly (readonly [string, unknown])[];
 	readonly hooks: unknown;
+	/** Whether the plugin registers an auth-completion hook, whatever it registered. */
+	readonly completion: boolean;
+}
+
+/**
+ * The key a Better Auth plugin registers an auth-completion hook under, outside `hooks`. A release
+ * that dispatches it runs the hook after every ordinary after-hook, with the same power to replace
+ * an endpoint's answer.
+ */
+const AUTH_COMPLETION = Symbol.for("better-auth.internal.auth-completion");
+
+/**
+ * Whether a plugin registers an auth-completion hook. Presence alone counts, enumerable or not and
+ * whatever the value is, on every Better Auth release: judging the value would have to repeat how a
+ * release validates it. An accessor or an inherited registration is refused as in `own`.
+ */
+function registersCompletion(plugin: object, where: string): boolean {
+	const descriptor = Object.getOwnPropertyDescriptor(plugin, AUTH_COMPLETION);
+	if (descriptor === undefined) {
+		if (AUTH_COMPLETION in plugin)
+			invalid(`${where} auth-completion hook must be an own data property`);
+		return false;
+	}
+	if (!("value" in descriptor)) invalid(`${where} auth-completion hook must be a data property`);
+	return true;
 }
 
 /** Endpoint names the provenance check must see even when they are non-enumerable own keys. */
@@ -504,7 +531,12 @@ function pluginView(plugin: unknown, where: string): PluginView {
 			endpoints.push([key, isObject(endpoint) ? own(endpoint, "path", key) : undefined]);
 		}
 	}
-	return { id: own(plugin, "id", where), endpoints, hooks: own(plugin, "hooks", where) };
+	return {
+		id: own(plugin, "id", where),
+		endpoints,
+		hooks: own(plugin, "hooks", where),
+		completion: registersCompletion(plugin, where),
+	};
 }
 
 function nonEmptyHookList(value: unknown): boolean {
@@ -512,31 +544,116 @@ function nonEmptyHookList(value: unknown): boolean {
 	return !Array.isArray(value) || value.length > 0;
 }
 
-/** Whether any request hook (the instance's own or a plugin's) can rewrite an endpoint's answer. */
-function hasAuthHooks(hooks: unknown, plugins: readonly PluginView[]): boolean {
+/** How an error names a plugin: by its `id`, or by its position when that is not a string. */
+function pluginLabel(plugin: PluginView, index: number): string {
+	return typeof plugin.id === "string"
+		? `plugin ${JSON.stringify(plugin.id)}`
+		: `options.plugins[${index}]`;
+}
+
+/**
+ * Every request hook (the instance's own, a plugin's, or a plugin's auth-completion hook) that can
+ * rewrite an endpoint's answer, named for the refusal. A plugin's `id`, version or hook shape never exempts it: any plugin can claim them.
+ */
+function authHookSources(hooks: unknown, plugins: readonly PluginView[]): readonly string[] {
+	const sources: string[] = [];
 	if (hooks !== undefined && hooks !== null) {
-		if (!isPlainObject(hooks)) return true;
-		if (own(hooks, "before", "options.hooks") || own(hooks, "after", "options.hooks")) return true;
+		if (!isPlainObject(hooks)) sources.push("options.hooks");
+		else
+			for (const phase of ["before", "after"])
+				if (own(hooks, phase, "options.hooks")) sources.push(`options.hooks.${phase}`);
 	}
-	for (const plugin of plugins) {
+	plugins.forEach((plugin, index) => {
 		const pluginHooks = plugin.hooks;
-		if (pluginHooks === undefined || pluginHooks === null) continue;
-		if (!isPlainObject(pluginHooks)) return true;
-		if (
-			nonEmptyHookList(own(pluginHooks, "before", "plugin.hooks")) ||
-			nonEmptyHookList(own(pluginHooks, "after", "plugin.hooks"))
-		)
-			return true;
-	}
-	return false;
+		const label = pluginLabel(plugin, index);
+		if (pluginHooks !== undefined && pluginHooks !== null) {
+			if (!isPlainObject(pluginHooks)) sources.push(`${label} hooks`);
+			else
+				for (const phase of ["before", "after"])
+					if (nonEmptyHookList(own(pluginHooks, phase, "plugin.hooks")))
+						sources.push(`${label} hooks.${phase}`);
+		}
+		if (plugin.completion) sources.push(`${label} auth-completion hook`);
+	});
+	return sources;
 }
 
 function defines(plugin: PluginView, key: string, path: string): boolean {
 	return plugin.endpoints.some(([name, endpointPath]) => name === key || endpointPath === path);
 }
 
-function customSession(message: string): never {
-	throw new BetterAuthCoreConfigurationError("CUSTOM_SESSION_UNSUPPORTED", message);
+/** One reason a default read is not trusted, and what an application can do about it. */
+interface CustomSessionCause {
+	readonly text: string;
+	/** The default reads it can answer, each of which then needs its trusted option. */
+	readonly reads: readonly ("resolveSession" | "getMember")[];
+	/** The hooks or the one plugin a separate instance would leave out. */
+	readonly without?: "hooks" | PluginView;
+}
+
+/** Every reason the default reads in use are not trusted, in a stable order. */
+function customSessionCauses(
+	plugins: readonly PluginView[],
+	hookSources: readonly string[],
+	flags: TrustFlags,
+): readonly CustomSessionCause[] {
+	const causes: CustomSessionCause[] = [];
+	// A hook can rewrite both default reads, so one trusted read is not enough.
+	if (hookSources.length > 0)
+		causes.push({
+			text: `request hooks can rewrite getSession and getActiveMember: ${hookSources.join(", ")}`,
+			reads: ["resolveSession", "getMember"],
+			without: "hooks",
+		});
+	if (flags.useDefaultSession)
+		plugins.forEach((plugin, index) => {
+			if (plugin.id === "custom-session" || defines(plugin, "getSession", GET_SESSION_PATH))
+				causes.push({
+					text: `${pluginLabel(plugin, index)} replaces getSession`,
+					reads: ["resolveSession"],
+					without: plugin,
+				});
+		});
+	if (flags.useDefaultMember) {
+		if (plugins.filter((plugin) => plugin.id === "organization").length > 1)
+			causes.push({ text: 'more than one "organization" plugin', reads: ["getMember"] });
+		plugins.forEach((plugin, index) => {
+			// The organization plugin's own endpoint is the genuine one.
+			if (
+				plugin.id !== "organization" &&
+				defines(plugin, "getActiveMember", GET_ACTIVE_MEMBER_PATH)
+			)
+				causes.push({
+					text: `${pluginLabel(plugin, index)} replaces getActiveMember`,
+					reads: ["getMember"],
+					without: plugin,
+				});
+		});
+	}
+	return causes;
+}
+
+/** Refuse all causes in one error that asks for every trusted read they need together. */
+function refuseCustomSession(causes: readonly CustomSessionCause[]): void {
+	if (causes.length === 0) return;
+	const reads = new Set(causes.flatMap((cause) => cause.reads));
+	const trusted =
+		reads.size > 1
+			? "both a trusted resolveSession and a trusted getMember"
+			: `a trusted ${[...reads][0]}`;
+	const without = new Set(causes.flatMap((cause) => cause.without ?? []));
+	const omitted: string[] = [];
+	if (without.delete("hooks")) omitted.push("these hooks");
+	if (without.size > 0) omitted.push(without.size > 1 ? "these plugins" : "this plugin");
+	// A duplicate organization plugin alone has only the trusted read as its remedy.
+	if (omitted.length > 0 && causes.some((cause) => cause.without === undefined))
+		omitted.push("the duplicate organization plugin");
+	const separate =
+		omitted.length > 0 ? `, or bind a server auth instance without ${omitted.join(" and ")}` : "";
+	throw new BetterAuthCoreConfigurationError(
+		"CUSTOM_SESSION_UNSUPPORTED",
+		`${causes.map((cause) => cause.text).join("; ")}; pass ${trusted}${separate}`,
+	);
 }
 
 /**
@@ -553,44 +670,27 @@ function assertTrustedAuthOptions(authOptions: unknown, flags: TrustFlags): void
 	const plugins = (rawPlugins === undefined ? [] : elements(rawPlugins, "options.plugins")).map(
 		(plugin, index) => pluginView(plugin, `options.plugins[${index}]`),
 	);
-	const hooked = hasAuthHooks(own(authOptions, "hooks", "options"), plugins);
-	if (flags.useDefaultSession) {
-		if (!(
-			own(authOptions, "database", "options") || own(authOptions, "secondaryStorage", "options")
-		))
-			throw new BetterAuthCoreConfigurationError(
-				"STATELESS_SESSIONS_UNSUPPORTED",
-				"sessions must be stored server-side (a database or secondary storage) so revocation is authoritative",
-			);
-		for (const plugin of plugins) {
-			if (plugin.id === "custom-session" || defines(plugin, "getSession", GET_SESSION_PATH))
-				customSession(
-					`plugin "${String(plugin.id)}" replaces getSession; pass a trusted resolveSession`,
-				);
-		}
-		if (hooked)
-			customSession("request hooks can rewrite getSession; pass a trusted resolveSession");
-	}
-	if (flags.useDefaultMember) {
-		if (rawPlugins === undefined)
-			throw new BetterAuthCoreConfigurationError(
-				"ORGANIZATION_PLUGIN_REQUIRED",
-				"the Better Auth organization plugin supplies the member",
-			);
-		const organizations = plugins.flatMap((plugin, index) =>
-			plugin.id === "organization" ? [index] : [],
+	const hookSources = authHookSources(own(authOptions, "hooks", "options"), plugins);
+	// What the default reads need to exist at all comes first; then everything that could replace them.
+	if (
+		flags.useDefaultSession &&
+		!(own(authOptions, "database", "options") || own(authOptions, "secondaryStorage", "options"))
+	)
+		throw new BetterAuthCoreConfigurationError(
+			"STATELESS_SESSIONS_UNSUPPORTED",
+			"sessions must be stored server-side (a database or secondary storage) so revocation is authoritative",
 		);
+	if (flags.useDefaultMember) {
+		const organizations = plugins.filter((plugin) => plugin.id === "organization");
 		if (organizations.length === 0)
 			throw new BetterAuthCoreConfigurationError(
 				"ORGANIZATION_PLUGIN_REQUIRED",
 				"the Better Auth organization plugin supplies the member",
 			);
-		if (organizations.length > 1)
-			customSession('more than one "organization" plugin; pass a trusted getMember');
-		const organizationIndex = organizations[0] as number;
-		const organization = plugins[organizationIndex] as PluginView;
+		// Several organization plugins are refused below, whatever each of them serves.
 		if (
-			!organization.endpoints.some(
+			organizations.length === 1 &&
+			!organizations[0]?.endpoints.some(
 				([name, path]) => name === "getActiveMember" && path === GET_ACTIVE_MEMBER_PATH,
 			)
 		)
@@ -598,15 +698,8 @@ function assertTrustedAuthOptions(authOptions: unknown, flags: TrustFlags): void
 				"ORGANIZATION_PLUGIN_REQUIRED",
 				"the organization plugin does not serve getActiveMember",
 			);
-		plugins.forEach((plugin, index) => {
-			if (index !== organizationIndex && defines(plugin, "getActiveMember", GET_ACTIVE_MEMBER_PATH))
-				customSession(
-					`plugin "${String(plugin.id)}" replaces getActiveMember; pass a trusted getMember`,
-				);
-		});
-		if (hooked)
-			customSession("request hooks can rewrite getActiveMember; pass a trusted getMember");
 	}
+	refuseCustomSession(customSessionCauses(plugins, hookSources, flags));
 }
 
 /** A Better Call `APIError` that means "no member for this session", not a fault. */
@@ -634,8 +727,9 @@ function field(value: unknown, key: string): unknown {
  * The configuration is verified twice before Better Auth's own reads are trusted: synchronously at
  * construction against `auth.options`, and once more, before the first request, against the
  * effective options of `await auth.$context`, which plugin `init()` may have extended with hooks
- * or plugins. A refused configuration throws `BetterAuthCoreConfigurationError`; the second check
- * is retried on the next request until it passes.
+ * or plugins. A plugin that registers an auth-completion hook counts as one with request hooks. A
+ * refused configuration throws `BetterAuthCoreConfigurationError`; the second check is retried on
+ * the next request until it passes.
  */
 export function createBetterAuthCoreBinding<TRole extends string>(
 	options: CreateBetterAuthCoreBindingOptions<TRole>,

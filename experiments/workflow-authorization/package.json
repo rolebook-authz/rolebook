@@ -1,0 +1,18 @@
+{
+	"name": "rolebook-workflow-authorization-experiment",
+	"private": true,
+	"type": "module",
+	"description": "Unpublished experiment. Not a workspace, so no Rolebook package depends on Workflow.",
+	"license": "Apache-2.0",
+	"scripts": {
+		"typecheck": "tsc -p tsconfig.json",
+		"test": "bun test --timeout 60000 ./permissions.test.ts",
+		"test:namespace": "WORKFLOW_QUEUE_NAMESPACE=demo WORKFLOW_LOCAL_BASE_URL=http://127.0.0.1:1 bun run test -t 'control: with unchanged access'",
+		"verify": "bun run typecheck && bun run test:namespace && bun run test"
+	},
+	"dependencies": {
+		"@workflow/builders": "5.4.0",
+		"@workflow/world-local": "5.7.3",
+		"workflow": "5.13.2"
+	}
+}

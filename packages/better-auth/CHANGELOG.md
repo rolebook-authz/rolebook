@@ -1,5 +1,109 @@
 # @rolebook/better-auth
 
+## 1.6.0
+
+### Minor Changes
+
+- `@rolebook/better-auth/drizzle` supports Drizzle ORM 1.0 from `1.0.0-rc.6`, beside 0.45. The `drizzle-orm` peer range is now `^0.45.2 || ~1.0.0-rc.6`. Every refusal of 0.45 applies on 1.0, which also refuses a codec that converts the values of a column Rolebook reads.
+
+  Skills unchanged: the Drizzle steps of the sharing skill name no Drizzle version and are the same on both releases.
+
+### Patch Changes
+
+- `useCan` hooks on the same resource inside the same provider share a permissions request that is still in flight, so three controls on one row send one request instead of three. Answers are not cached, and a request that started before a change made through the same provider, a `reload()` or a scope refresh is not reused after it.
+
+  Skills unchanged: no installed guidance describes how many requests `useCan` sends.
+- PostgreSQL membership activation reads user and membership rows in statements of up to 64 keys. Before, it sent one query for each enrolled member and one for each source row outside the enrollment. SQLite activation, and arming that runs apart from activation, still read one key at a time. The checks on each row, and the errors when one fails, are the same. A batched row that names another key than the one it was read for also stops activation.
+
+  Docs unchanged: activation accepts and refuses the same installations with the same errors.
+
+  Skills unchanged: the activation steps are the same, and no skill describes its queries.
+- `createBetterAuthCoreBinding` now refuses a Better Auth plugin that registers an auth-completion hook, the one a plugin registers outside its `hooks` option, as it already refuses request hooks. The refusal is `CUSTOM_SESSION_UNSUPPORTED` and names the plugin. Pass both a trusted `resolveSession` and a trusted `getMember`, or bind a server auth instance without that plugin. Better Auth 1.7 never runs these hooks, so no supported version returned a wrong session or member. The supported range is still `>=1.7.14 <1.8`.
+
+  Skills unchanged: the setup steps for the Core binding are the same, and no skill describes which hooks it refuses.
+- Plan the membership structure inspection faster for deployments with many resource families. The check that the plan covers every relation, index and trigger now sorts each list once.
+
+  Docs unchanged: the inspection accepts and refuses the same configurations with the same errors.
+
+  Skills unchanged: setup and troubleshooting steps are identical.
+- `getRolebook(auth).forRequest()` on an organization kit now accepts only the session result that the registered `rolebook(kit)` plugin's own endpoint made for that call, as single and membership-table kits already do. If a Better Auth hook replaces, copies or replays that result, the call rejects with `RolebookUnauthenticatedError`. Hooks that rewrite headers, such as `bearer()`, and hooks that leave the result alone, such as `tanstackStartCookies()`, keep working. A test double that returns its own `rolebookSession` value is now refused: use the endpoint of the real plugin.
+
+  The `CUSTOM_SESSION_UNSUPPORTED` error from `@rolebook/better-auth/core` names every plugin and hook it refuses in one message, with every trusted read they need. For a request hook it says to pass both `resolveSession` and `getMember`, or to bind a server auth instance without hooks. Which configurations are refused has not changed.
+
+  Skills unchanged: the setup guidance for the Core binding still applies, and no skill describes the session result or this error message.
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/sharing-postgres@1.4.1
+  - @rolebook/sharing-sqlite@2.1.0
+  - @rolebook/sharing@2.2.0
+  - @rolebook/core@1.3.1
+  - @rolebook/client@1.2.2
+  - @rolebook/react@1.2.2
+  - @rolebook/server@1.4.0
+  - @rolebook/http@1.2.2
+  - @rolebook/teams@1.3.1
+  - @rolebook/sharing-better-auth@1.1.0
+
+## 1.5.0
+
+### Minor Changes
+
+- Fix failures under concurrent writes, stale scopes and misreported errors.
+
+  - `@rolebook/better-auth`: `admitFirst()` and the lifecycle commands retry PostgreSQL serialization conflicts and take turns within a tenant, so one tenant's writers never queue behind another's. When their attempts or time budget end they answer the new result `{ status: "refused", reason: "busy" }` instead of rejecting with the driver's error or answering `unproven`. A PostgreSQL timeout set on the role or database that ends the work with budget left is thrown, not answered as `busy`. A command that never settles gives up its turn 2 seconds after its budget, so it no longer blocks its tenant. Parallel changes to different resources of one tenant no longer fail with `500 INTERNAL`: when the retries end, the route answers `503 HIERARCHY_UNAVAILABLE` with the reason `serialization_conflict`, and the application sends the request again with the same `idempotencyKey`. `GET /rolebook/scope` answers the same 503, and `sharing.explain` keeps its fixed `503 INSPECTION_UNAVAILABLE` or `404 NOT_FOUND_OR_DENIED`.
+  - `@rolebook/better-auth`: the client reads the scope again after a two-factor sign-in, impersonation, an account switch or a revoked device session, a passkey sign-in or registration, a phone or email verification, a Sign-In with Ethereum, magic link, Google One Tap or one-time token sign-in, or the deletion of an anonymous user. `useCan` keeps `freshForMs` between one second and the longest timer, so `0`, `Infinity` and very long values no longer send requests in a loop.
+  - `@rolebook/server`: a serialization conflict that outlasts the storage adapter's retries answers `503 HIERARCHY_UNAVAILABLE` with the reason `serialization_conflict`. In the tenant-admin handler, a `TypeError` from a backend answers a reported `500` instead of `400 INVALID_REQUEST`.
+  - `@rolebook/react`: a `freshForMs` above 24.8 days no longer sends requests in a loop, and one hold with an empty `reason` no longer hides the approval inbox. `@rolebook/guardrails` stores an empty `reason` as absent.
+  - `@rolebook/http` and `@rolebook/server`: the READMEs list every 503 code, say which codes carry a `reason`, and state that undeclared command fields are refused.
+
+  Skills unchanged: the installed skills target published packages, and their setup and lifecycle steps still apply.
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @rolebook/core@1.3.0
+  - @rolebook/server@1.3.0
+  - @rolebook/sharing-postgres@1.4.0
+  - @rolebook/sharing@2.1.0
+  - @rolebook/sharing-sqlite@2.0.3
+  - @rolebook/teams@1.3.0
+  - @rolebook/http@1.2.1
+  - @rolebook/react@1.2.1
+  - @rolebook/client@1.2.1
+  - @rolebook/sharing-better-auth@1.1.0
+
 ## 1.4.0
 
 ### Minor Changes

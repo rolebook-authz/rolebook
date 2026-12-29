@@ -138,7 +138,10 @@ function inspector(
 	);
 }
 
-/** Tables, columns, constraints, indexes, triggers and rules of `schema`, and its row counts. */
+/**
+ * Tables, columns, constraints, indexes, triggers and rules of `schema`, its row counts and locks.
+ * Only client backends' locks count: autovacuum may lock a fixture table between two snapshots.
+ */
 async function fingerprint(schema: string): Promise<string> {
 	const { rows } = await admin.query(
 		`SELECT 'r:' || c.relname || ':' || c.relkind::text AS item FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1
@@ -150,7 +153,7 @@ ORDER BY 1`,
 	);
 	const counts = await admin
 		.query(
-			`SELECT (SELECT count(*) FROM "${schema}"."user")::text || '/' || (SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_class c ON c.oid = l.relation JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1)::text AS n`,
+			`SELECT (SELECT count(*) FROM "${schema}"."user")::text || '/' || (SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity s ON s.pid = l.pid AND s.backend_type = 'client backend' JOIN pg_catalog.pg_class c ON c.oid = l.relation JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1)::text AS n`,
 			[schema],
 		)
 		.catch(() => ({ rows: [{ n: "-" }] }));

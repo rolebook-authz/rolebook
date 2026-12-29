@@ -18,4 +18,8 @@ The blocking `Check changesets` job requires a changeset that names each publish
 request changes. An empty changeset (`bun run changeset -- --empty --summary "Refactor only"`)
 records that the whole change releases nothing. Only a release deletes changesets, together with the
 version bumps that consume them. To withdraw or replace a pending note, edit its file. Emptying it
-covers only the packages it named, so other changed packages still need a changeset.
+covers only the packages it named, so other changed packages still need a changeset. The job's summary
+shows the releases that all pending changesets add up to. It is advice for reviewers and blocks nothing.
+
+`changelog.ts` writes the changelog sections. It is the default Changesets generator, except that it
+writes the "Updated dependencies" heading once per release.

@@ -1,0 +1,4 @@
+# Local SQLite databases, the Vite build and the router generator's scratch files.
+/data/
+/dist/
+/.tanstack/

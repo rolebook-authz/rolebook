@@ -1,0 +1,8 @@
+env = false
+
+[test]
+coverageThreshold = { lines = 1.0, functions = 1.0 }
+coverageSkipTestFiles = true
+# Sibling packages have their own coverage gates. The tests load their builds, and the fixtures of
+# the engine.
+coveragePathIgnorePatterns = ["../../dist/**", "dist/**", "../ai/**", "../guardrails/**", "../sharing/**", "../sharing-postgres/**", "tests/**"]

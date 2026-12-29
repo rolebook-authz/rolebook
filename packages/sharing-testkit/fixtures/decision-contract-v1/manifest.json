@@ -9,9 +9,9 @@
 	},
 	"core": {
 		"package": "@rolebook/core",
-		"version": "1.2.0",
+		"version": "1.3.1",
 		"implementationBase": "52917a2a6a56ea85287ec103eceb054a25f29f54",
-		"sourceDigest": "d58ac147793abada84de88ff162cc6f172aff4babf04a7bd91bb10dfd84b4849",
+		"sourceDigest": "d1e0327a5facfb731287dfa261a8d34aa6c0db9fd5621a7d91b08ef52a14a37d",
 		"sourceFiles": [
 			{
 				"path": "src/authorizer.ts",
@@ -27,7 +27,7 @@
 			},
 			{
 				"path": "src/diff.ts",
-				"sha256": "149bf652955c8026ccb6cb318d035925c2995941c4a7e4ae46e0825455c55afd"
+				"sha256": "924ec9effe2877bff11b614f7ac4e5892cfecfae1c8e7a31a7c17f78034fa843"
 			},
 			{
 				"path": "src/index.ts",
@@ -39,7 +39,7 @@
 			},
 			{
 				"path": "src/internal/conditions.ts",
-				"sha256": "bf84cd3a9575644d605a7f015229591ec274844cb982ee6b40aadfbdf6c72fd8"
+				"sha256": "9adbae9a2917c0c6eb1d3f47d3ec8cc0a31abe410d753d92fc109f6d2147bfdd"
 			},
 			{
 				"path": "src/internal/input.ts",
@@ -47,15 +47,15 @@
 			},
 			{
 				"path": "src/internal/policy.ts",
-				"sha256": "37438c31b4f62929dc470d7c75b4b1c35efe9f25711a656f03636b11cdce2f3a"
+				"sha256": "02dc103b737cb0d0e3591b093c5c31daae461e33a6f91ec6def6197597e3a9cf"
 			},
 			{
 				"path": "src/internal/runtime.ts",
-				"sha256": "279d63c02187d685cb35a5fc5e68a79f92ee97cb14220b002c8e3e027337ddb3"
+				"sha256": "53bb781ac61d55710e95d5023e55f572358610eb1ef3d5d3670841b9a1b5ed4f"
 			},
 			{
 				"path": "src/resource.ts",
-				"sha256": "a78f066740a998da2884a85843036ec8941206a5c4ecbc1aa68137dd4081a157"
+				"sha256": "b286cf8ef725f69a7e87c17a7bdc111726ce4dc4eeed1211cdfe9be6e16a5fb5"
 			},
 			{
 				"path": "src/types.ts",

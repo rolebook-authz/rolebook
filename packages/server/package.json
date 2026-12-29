@@ -1,7 +1,7 @@
 {
 	"name": "@rolebook/server",
-	"version": "1.2.0",
-	"description": "Serve the Rolebook Sharing HTTP API in your application with a Fetch handler or adapters for Hono and Next.js.",
+	"version": "1.4.0",
+	"description": "Serve the Rolebook Sharing HTTP API in your application with a Fetch handler or adapters for Hono, Next.js and TanStack Start.",
 	"keywords": [
 		"rolebook",
 		"authorization",
@@ -10,6 +10,7 @@
 		"http-api",
 		"hono",
 		"nextjs",
+		"tanstack-start",
 		"fetch",
 		"typescript"
 	],
@@ -33,6 +34,10 @@
 		"./next": {
 			"types": "./dist/next.d.ts",
 			"import": "./dist/next.js"
+		},
+		"./tanstack-start": {
+			"types": "./dist/tanstack-start.d.ts",
+			"import": "./dist/tanstack-start.js"
 		},
 		"./core": {
 			"types": "./dist/core.d.ts",

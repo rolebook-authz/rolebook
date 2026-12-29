@@ -25,6 +25,7 @@ import {
 	type StoredCustomRole,
 	type StoredPolicyVersion,
 	type TenantCustomRoles,
+	type TenantRoleSetWrite,
 	type UndecodableCustomRole,
 	validAuditEventId,
 	validOpaqueId,
@@ -62,6 +63,8 @@ const AUDIT_ACTIONS = new Set<PolicyAuditEvent["action"]>([
 	"custom_role.defined",
 	"custom_role.deleted",
 ]);
+/** The most roles one lookup query of `writeTenantRoleSet` names, which bounds its parameters. */
+const MAX_LOOKUP_BATCH = 256;
 
 export interface PolicyStoreTableNames {
 	readonly version: string;
@@ -413,22 +416,87 @@ LIMIT ${MAX_CUSTOM_ROLE_RECORDS_PER_TENANT + 1}`,
 		} satisfies TenantCustomRoles;
 	};
 
+	/**
+	 * The tenant's role counts and the state of each role a set names, for the checks of
+	 * `writeTenantRoleSet`. The database compares the keys, because a driver may change stored text
+	 * as it reads it: each row answers with the position of its role in the query, not with its key.
+	 */
+	const readRoleStates = async (
+		tx: ParameterizedSqliteExecutor,
+		{ tenantId, define, remove }: TenantRoleSetWrite,
+	): Promise<StoredRoleStates> => {
+		const keys = [...define, ...remove];
+		const states = new Array<StoredRoleState | undefined>(keys.length);
+		let live = 0;
+		let total = 0;
+		for (let offset = 0; offset < keys.length; offset += MAX_LOOKUP_BATCH) {
+			const page = keys.slice(offset, offset + MAX_LOOKUP_BATCH);
+			const requested = page.map((_, slot) => `(${slot}, ?, ?)`);
+			const { rows } = await tx.query<SqlRow>(
+				`WITH counts AS (
+  SELECT CAST(count(*) FILTER (WHERE deleted_at IS NULL) AS TEXT) AS live,
+    CAST(count(*) AS TEXT) AS total
+  FROM ${tenantRole}
+  WHERE tenant_id = ?
+),
+requested(slot, resource_type, name) AS (
+  VALUES ${requested.join(", ")}
+)
+SELECT c.live, c.total, r.slot,
+  CASE
+    WHEN t.tenant_id IS NULL THEN 'missing'
+    WHEN t.deleted_at IS NULL THEN 'live'
+    ELSE 'tombstoned'
+  END AS state
+FROM counts c
+CROSS JOIN requested r
+LEFT JOIN ${tenantRole} t
+  ON t.tenant_id = ? AND t.resource_type = r.resource_type AND t.name = r.name`,
+				[tenantId, ...page.flatMap(({ resourceType, name }) => [resourceType, name]), tenantId],
+			);
+			const seen = new Set<number>();
+			for (const row of rows) {
+				const rowLive = nonNegativeInteger(row.live);
+				const rowTotal = nonNegativeInteger(row.total);
+				if (rowLive === undefined || rowTotal === undefined) {
+					throw new PolicyStoreRowError(tables.tenantRole, "count");
+				}
+				if (offset === 0 && seen.size === 0) {
+					live = rowLive;
+					total = rowTotal;
+				} else if (rowLive !== live || rowTotal !== total) {
+					throw new PolicyStoreRowError(tables.tenantRole, "count");
+				}
+				const slot = nonNegativeInteger(row.slot);
+				if (slot === undefined || slot >= page.length) {
+					throw new PolicyStoreRowError(tables.tenantRole, "slot");
+				}
+				if (seen.has(slot)) throw new PolicyStoreRowError(tables.tenantRole, "duplicate role");
+				seen.add(slot);
+				states[offset + slot] = lookupState(row.state, tables.tenantRole);
+			}
+			if (seen.size !== page.length) throw new PolicyStoreRowError(tables.tenantRole, "slot");
+		}
+		return { live, total, states };
+	};
+
 	const store: PolicyStore = {
 		readActivePointer: () => read(async (tx) => readPointer(tx)),
 
 		readVersion: (input) => read((tx) => readVersionInTransaction(tx, input.digest)),
 
-		listVersions: (input) =>
-			read(async (tx) => {
-				const values: SqlValue[] = [];
-				let where = "";
-				if (input.cursor !== undefined) {
-					const cursor = payloadOf("version", input.cursor);
-					const createdAt = epochFromCursor(textField(cursor, "createdAt"));
-					values.push(createdAt, createdAt, admittedDigest(cursor, "digest"));
-					where = `WHERE created_at < ? OR (created_at = ? AND digest > ?)`;
-				}
-				values.push(pageLimit(input.limit) + 1);
+		listVersions: async (input) => {
+			const limit = pageLimit(input.limit);
+			const values: SqlValue[] = [];
+			let where = "";
+			if (input.cursor !== undefined) {
+				const cursor = payloadOf("version", input.cursor);
+				const createdAt = admittedInstant(cursor, "createdAt");
+				values.push(createdAt, createdAt, admittedDigest(cursor, "digest"));
+				where = `WHERE created_at < ? OR (created_at = ? AND digest > ?)`;
+			}
+			values.push(limit + 1);
+			return read(async (tx) => {
 				const result = await tx.query<SqlRow>(
 					`SELECT digest, label, created_at, created_by_type, created_by_id
 FROM ${version} ${where}
@@ -438,7 +506,7 @@ LIMIT ?`,
 				);
 				return page(
 					result.rows.map((row) => versionSummary(row, tables.version)),
-					input.limit,
+					limit,
 					(item) =>
 						encodeCursor("version", {
 							createdAt: item.createdAt.toISOString(),
@@ -446,17 +514,19 @@ LIMIT ?`,
 						}),
 					(items, nextCursor) => ({ versions: items, ...(nextCursor ? { nextCursor } : {}) }),
 				);
-			}),
+			});
+		},
 
-		listActivations: (input) =>
-			read(async (tx) => {
-				const values: SqlValue[] = [];
-				let where = "";
-				if (input.cursor !== undefined) {
-					values.push(textField(payloadOf("activation", input.cursor), "generation"));
-					where = `WHERE generation < CAST(? AS INTEGER)`;
-				}
-				values.push(pageLimit(input.limit) + 1);
+		listActivations: async (input) => {
+			const limit = pageLimit(input.limit);
+			const values: SqlValue[] = [];
+			let where = "";
+			if (input.cursor !== undefined) {
+				values.push(admittedCounter(payloadOf("activation", input.cursor), "generation"));
+				where = `WHERE generation < CAST(? AS INTEGER)`;
+			}
+			values.push(limit + 1);
+			return read(async (tx) => {
 				const result = await tx.query<SqlRow>(
 					`SELECT CAST(generation AS TEXT) AS generation, digest, activated_at, activated_by_type, activated_by_id
 FROM ${activation} ${where}
@@ -466,11 +536,12 @@ LIMIT ?`,
 				);
 				return page(
 					result.rows.map((row) => storedActivation(row, tables.activation)),
-					input.limit,
+					limit,
 					(item) => encodeCursor("activation", { generation: item.generation }),
 					(items, nextCursor) => ({ activations: items, ...(nextCursor ? { nextCursor } : {}) }),
 				);
-			}),
+			});
+		},
 
 		saveVersion: (input) => {
 			assertPolicyDigest(input.version.digest);
@@ -719,40 +790,19 @@ WHERE tenant_id = ? AND resource_type = ? AND name = ? AND deleted_at IS NULL`,
 				if (!sameCounter(current, input.expectedRevision)) return { status: "conflict" as const };
 				if ((parseCounter(current) ?? 0n) >= MAX_POLICY_COUNTER)
 					return { status: "exhausted" as const };
-				const counts = first(
-					await tx.query<SqlRow>(
-						`SELECT CAST(count(*) FILTER (WHERE deleted_at IS NULL) AS TEXT) AS live,
-  CAST(count(*) AS TEXT) AS total
-FROM ${tenantRole} WHERE tenant_id = ?`,
-						[input.tenantId],
-					),
-				);
-				let live = Number(asString(counts?.live) ?? "NaN");
-				let total = Number(asString(counts?.total) ?? "NaN");
-				if (!Number.isInteger(live) || !Number.isInteger(total)) {
-					throw new PolicyStoreRowError(tables.tenantRole, "count");
-				}
-				const rowOf = async (resourceType: string, name: string) =>
-					first(
-						await tx.query<SqlRow>(
-							`SELECT deleted_at FROM ${tenantRole}
-WHERE tenant_id = ? AND resource_type = ? AND name = ?`,
-							[input.tenantId, resourceType, name],
-						),
-					);
-				const tombstoned = (row: SqlRow | undefined) =>
-					row !== undefined && row.deleted_at !== null && row.deleted_at !== undefined;
-				for (const role of input.define) {
-					const existing = await rowOf(role.resourceType, role.name);
-					if (tombstoned(existing)) return { status: "retired" as const };
-					if (!existing) {
+				const stored = await readRoleStates(tx, input);
+				let { live, total } = stored;
+				for (const index of input.define.keys()) {
+					const state = stored.states[index];
+					if (state === "tombstoned") return { status: "retired" as const };
+					if (state === undefined) {
 						live += 1;
 						total += 1;
 					}
 				}
-				for (const role of input.remove) {
-					const existing = await rowOf(role.resourceType, role.name);
-					if (!existing || tombstoned(existing)) return { status: "not_found" as const };
+				for (const index of input.remove.keys()) {
+					const state = stored.states[input.define.length + index];
+					if (state !== "live") return { status: "not_found" as const };
 					live -= 1;
 				}
 				if (live > MAX_CUSTOM_ROLES_PER_TENANT || total > MAX_CUSTOM_ROLE_RECORDS_PER_TENANT) {
@@ -825,22 +875,23 @@ WHERE tenant_id = ? AND resource_type = ? AND name = ? AND deleted_at IS NULL`,
 			});
 		},
 
-		listAudit: (input) =>
-			read(async (tx) => {
-				const values: SqlValue[] = [];
-				const filters: string[] = [];
-				if (input.tenantId !== undefined) {
-					values.push(input.tenantId);
-					filters.push(`tenant_id = ?`);
-				}
-				if (input.cursor !== undefined) {
-					const cursor = payloadOf("audit", input.cursor);
-					const occurredAt = epochFromCursor(textField(cursor, "occurredAt"));
-					values.push(occurredAt, occurredAt, admittedAuditId(cursor, "id"));
-					filters.push(`(occurred_at < ? OR (occurred_at = ? AND event_id < ?))`);
-				}
-				values.push(pageLimit(input.limit) + 1);
-				const where = filters.length === 0 ? "" : `WHERE ${filters.join(" AND ")}`;
+		listAudit: async (input) => {
+			const limit = pageLimit(input.limit);
+			const values: SqlValue[] = [];
+			const filters: string[] = [];
+			if (input.tenantId !== undefined) {
+				values.push(input.tenantId);
+				filters.push(`tenant_id = ?`);
+			}
+			if (input.cursor !== undefined) {
+				const cursor = payloadOf("audit", input.cursor);
+				const occurredAt = admittedInstant(cursor, "occurredAt");
+				values.push(occurredAt, occurredAt, admittedAuditId(cursor, "id"));
+				filters.push(`(occurred_at < ? OR (occurred_at = ? AND event_id < ?))`);
+			}
+			values.push(limit + 1);
+			const where = filters.length === 0 ? "" : `WHERE ${filters.join(" AND ")}`;
+			return read(async (tx) => {
 				const result = await tx.query<SqlRow>(
 					`SELECT event_id, tenant_id, action, digest, CAST(generation AS TEXT) AS generation,
   resource_type, role_name, actor_type, actor_id, occurred_at
@@ -851,22 +902,24 @@ LIMIT ?`,
 				);
 				return page(
 					result.rows.map((row) => storedAudit(row, tables.audit)),
-					input.limit,
+					limit,
 					(item) =>
 						encodeCursor("audit", { occurredAt: item.occurredAt.toISOString(), id: item.id }),
 					(items, nextCursor) => ({ events: items, ...(nextCursor ? { nextCursor } : {}) }),
 				);
-			}),
+			});
+		},
 
-		listTenantsWithCustomRoles: (input) =>
-			read(async (tx) => {
-				const values: SqlValue[] = [];
-				let where = "";
-				if (input.cursor !== undefined) {
-					values.push(admittedOpaqueId(payloadOf("tenant", input.cursor), "tenantId"));
-					where = `WHERE tenant_id > ?`;
-				}
-				values.push(pageLimit(input.limit) + 1);
+		listTenantsWithCustomRoles: async (input) => {
+			const limit = pageLimit(input.limit);
+			const values: SqlValue[] = [];
+			let where = "";
+			if (input.cursor !== undefined) {
+				values.push(admittedOpaqueId(payloadOf("tenant", input.cursor), "tenantId"));
+				where = `WHERE tenant_id > ?`;
+			}
+			values.push(limit + 1);
+			return read(async (tx) => {
 				const result = await tx.query<SqlRow>(
 					`SELECT tenant_id FROM (
   SELECT DISTINCT tenant_id FROM ${tenantRole}
@@ -880,11 +933,12 @@ LIMIT ?`,
 				);
 				return page(
 					tenantIds,
-					input.limit,
+					limit,
 					(tenantId) => encodeCursor("tenant", { tenantId }),
 					(items, nextCursor) => ({ tenantIds: items, ...(nextCursor ? { nextCursor } : {}) }),
 				);
-			}),
+			});
+		},
 	};
 	// SQLite stores are always `main`-qualified: a known issuer `["main", prefix]` (v3 §1).
 	registerQualifiedPolicyIssuer(store, canonicalPairId("main", options.tablePrefix ?? "rolebook"));
@@ -1069,8 +1123,16 @@ function encodeCursor(kind: string, payload: unknown): string {
 	return cursor;
 }
 
-function decodeCursor(kind: string, cursor: string): unknown {
-	if (cursor.length === 0 || cursor.length > MAX_POLICY_CURSOR_LENGTH) {
+/**
+ * The payload of a cursor of this kind. Every list method decodes its cursor before it opens a
+ * transaction, so a refusal does not depend on the rows.
+ */
+function decodeCursor(kind: string, cursor: unknown): unknown {
+	if (
+		typeof cursor !== "string" ||
+		cursor.length === 0 ||
+		cursor.length > MAX_POLICY_CURSOR_LENGTH
+	) {
 		throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
 	}
 	try {
@@ -1087,7 +1149,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === "object";
 }
 
-function payloadOf(kind: string, cursor: string): Record<string, unknown> {
+function payloadOf(kind: string, cursor: unknown): Record<string, unknown> {
 	const payload = decodeCursor(kind, cursor);
 	if (!isRecord(payload)) {
 		throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
@@ -1098,6 +1160,14 @@ function payloadOf(kind: string, cursor: string): Record<string, unknown> {
 function textField(payload: Record<string, unknown>, key: string): string {
 	const value = payload[key];
 	if (typeof value !== "string" || value.length === 0) {
+		throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
+	}
+	return value;
+}
+
+function admittedCounter(payload: Record<string, unknown>, key: string): string {
+	const value = textField(payload, key);
+	if (parseCounter(value) === undefined) {
 		throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
 	}
 	return value;
@@ -1133,12 +1203,14 @@ function requireTenantId(value: unknown, table: string): string {
 	return tenantId;
 }
 
-function epochFromCursor(value: string): number {
-	const parsed = Date.parse(value);
-	if (!Number.isFinite(parsed)) {
+/** The epoch milliseconds of an instant in the exact form the store issues, `toISOString()`. */
+function admittedInstant(payload: Record<string, unknown>, key: string): number {
+	const value = textField(payload, key);
+	const instant = new Date(value);
+	if (Number.isNaN(instant.getTime()) || instant.toISOString() !== value) {
 		throw new PolicyAdministrationError("INVALID_CURSOR", "The cursor does not decode.");
 	}
-	return parsed;
+	return instant.getTime();
 }
 
 function sameCounter(left: string, right: string): boolean {
@@ -1215,6 +1287,29 @@ function storedActivation(row: SqlRow, table: string): PolicyActivation {
 		activatedAt: instant(row.activated_at, table, "activated_at"),
 		activatedBy: ref(row, "activated_by_type", "activated_by_id", table),
 	};
+}
+
+type StoredRoleState = "live" | "tombstoned";
+
+interface StoredRoleStates {
+	readonly live: number;
+	readonly total: number;
+	/** One per role the set names, `define` then `remove`; `undefined` when the role has no row. */
+	readonly states: readonly (StoredRoleState | undefined)[];
+}
+
+function lookupState(value: unknown, table: string): StoredRoleState | undefined {
+	if (value === "missing") return undefined;
+	if (value === "live" || value === "tombstoned") return value;
+	throw new PolicyStoreRowError(table, "state");
+}
+
+/** A safe integer from zero up, returned as a number, a bigint or canonical decimal text. */
+function nonNegativeInteger(value: unknown): number | undefined {
+	const text = asString(value);
+	if (text === undefined || !/^(0|[1-9][0-9]*)$/.test(text)) return undefined;
+	const parsed = Number(text);
+	return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
 function storedRole(row: SqlRow, table: string): StoredCustomRole | UndecodableCustomRole {

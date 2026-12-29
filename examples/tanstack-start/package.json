@@ -1,0 +1,53 @@
+{
+	"name": "@rolebook/example-tanstack-start",
+	"version": "0.0.0",
+	"private": true,
+	"description": "Runnable verification app: TanStack Start, Router and Query with Better Auth and Rolebook Sharing on one local SQLite file, served by Node. Never published.",
+	"license": "Apache-2.0",
+	"author": "Amakinto",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rolebook-authz/rolebook",
+		"directory": "examples/tanstack-start"
+	},
+	"type": "module",
+	"scripts": {
+		"build": "bun run typecheck",
+		"typecheck": "tsc -p tsconfig.json",
+		"build:app": "bun scripts/on-node.ts node_modules/vite/bin/vite.js build",
+		"seed": "bun scripts/on-node.ts scripts/seed.ts",
+		"start": "bun scripts/on-node.ts scripts/serve.ts",
+		"reset": "bun scripts/on-node.ts scripts/reset.ts",
+		"test:client": "bun test tests/client",
+		"test:server": "bun scripts/on-node.ts --test \"tests/server/*.test.ts\"",
+		"test": "bun run build:app && bun run test:client && bun run test:server",
+		"verify": "bun run typecheck && bun scripts/check-route-tree.ts && bun run test:client && bun run test:server"
+	},
+	"dependencies": {
+		"@rolebook/client": "workspace:*",
+		"@rolebook/core": "workspace:*",
+		"@rolebook/react": "workspace:*",
+		"@rolebook/server": "workspace:*",
+		"@rolebook/sharing": "workspace:*",
+		"@rolebook/sharing-better-auth": "workspace:*",
+		"@rolebook/sharing-sqlite": "workspace:*",
+		"@tanstack/react-query": "5.108.11",
+		"@tanstack/react-router": "1.172.1",
+		"@tanstack/react-router-ssr-query": "1.167.4",
+		"@tanstack/react-start": "1.170.3",
+		"better-auth": "1.7.29",
+		"react": "19.3.1",
+		"react-dom": "19.3.1",
+		"srvx": "1.0.11"
+	},
+	"devDependencies": {
+		"@happy-dom/global-registrator": "21.0.4",
+		"@types/node": "26.6.11",
+		"@types/react": "19.3.0",
+		"@types/react-dom": "19.3.0",
+		"@vitejs/plugin-react": "6.4.0",
+		"bun-types": "1.4.3",
+		"typescript": "7.0.2",
+		"vite": "8.4.6"
+	}
+}

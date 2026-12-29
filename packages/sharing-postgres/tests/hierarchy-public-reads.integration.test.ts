@@ -33,16 +33,22 @@ import {
 } from "@rolebook/sharing/internal/transaction-runtime";
 import { getPostgresAdapterAuthority } from "../src/adapter.js";
 import { configurePostgresAdapterHierarchyReads } from "../src/hierarchy-reads.js";
-import { createPostgresHierarchyStore } from "../src/hierarchy-store.js";
+import {
+	createPostgresHierarchyStore,
+	hierarchyControlTables,
+	postgresInheritedReadSession,
+} from "../src/hierarchy-store.js";
 import {
 	createPostgresPolicyFence,
 	createPostgresPolicyStore,
 	createPostgresSharingAdapter,
+	type ParameterizedSqlExecutor,
+	type SqlRow,
 	withSerializableRetry,
 } from "../src/index.js";
 import { createPostgresLocalIdentityProjection } from "../src/local-identity-projection.js";
 import { getPostgresPolicyAuthority } from "../src/policy-store.js";
-import { readAccessInTransaction } from "../src/reads.js";
+import { readAccessInTransaction, readQueryAccessBatchInTransaction } from "../src/reads.js";
 import { type BunSql, createHierarchyFixture, executorFor } from "./hierarchy-pg-harness.js";
 import { postgresTestUrl } from "./postgres-gate.js";
 
@@ -1740,3 +1746,298 @@ VALUES ($1, 'user', $2, true, 1, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, NULL)`,
 	},
 	60_000,
 );
+
+const UNAVAILABLE = { code: "CONSISTENCY_UNAVAILABLE", reason: "dependency_unavailable" };
+const CORRUPT = { code: "HIERARCHY_UNAVAILABLE", reason: "corrupt" };
+const UNBOUND = { code: "HIERARCHY_UNAVAILABLE", reason: "profile_unbound" };
+
+type Rows = readonly SqlRow[];
+
+/**
+ * Strict inherited hydration in one checked transaction. `attempt` may run more than once on it;
+ * `change` replaces the rows of the presence or the registry statement on their way back.
+ */
+async function strictHydration(ctx: Awaited<ReturnType<typeof setup>>) {
+	const context = getPostgresAdapterAuthority(ctx.adapters.document);
+	if (!context) throw new Error("context");
+	const bridge = getVersionedTransactionRuntime(ctx.sharing);
+	const authority = getPostgresPolicyAuthority(ctx.store);
+	if (!authority) throw new Error("authority");
+	const evaluatedAt = new Date().toISOString();
+	const built = await withSerializableRetry(ctx.executor, async (tx) =>
+		bridge.buildFromStoredState({
+			...(await authority.readInTransaction(tx, TENANT)),
+			tenantId: TENANT,
+			evaluatedAt,
+		}),
+	);
+	const hierarchy = hierarchyReadRuntime(built.runtime.access);
+	if (!hierarchy) throw new Error("runtime");
+	const counts = { application: 0, registry: 0 };
+	const attempt = (
+		tx: ParameterizedSqlExecutor,
+		resourceIds: readonly string[],
+		change: (statement: "presence" | "registry", rows: Rows) => Rows = (_statement, rows) => rows,
+	) => {
+		counts.application = 0;
+		counts.registry = 0;
+		const recorded: ParameterizedSqlExecutor = {
+			...tx,
+			async query<TRow extends SqlRow = SqlRow>(
+				sql: string,
+				values?: Parameters<ParameterizedSqlExecutor["query"]>[1],
+			) {
+				const result = await tx.query<TRow>(sql, values);
+				const changed = (statement: "presence" | "registry") => ({
+					...result,
+					rows: change(statement, result.rows) as readonly TRow[],
+				});
+				if (sql.includes(` FROM ${context.resourceTable} `)) {
+					counts.application += 1;
+					return counts.application === 1 ? changed("presence") : result;
+				}
+				if (/^SELECT sharing_table_prefix, resource_type\b.* WHERE profile_id = \S+$/.test(sql)) {
+					counts.registry += 1;
+					return changed("registry");
+				}
+				return result;
+			},
+		};
+		return readQueryAccessBatchInTransaction(context, recorded, {
+			tenantId: TENANT,
+			resourceIds,
+			principals: [user("alice")],
+			evaluatedAt,
+			hierarchy,
+		});
+	};
+	return {
+		counts,
+		attempt,
+		read: (ids: readonly string[], change?: Parameters<typeof attempt>[2]) =>
+			withSerializableRetry(ctx.executor, (tx) => attempt(tx, ids, change)),
+	};
+}
+
+postgresTest(
+	"strict inherited hydration reads physical existence and the family registry once for 200 targets",
+	async () => {
+		const context = await setup();
+		const { fixture, executor } = context;
+		try {
+			const ids = Array.from(
+				{ length: 200 },
+				(_, index) => `k${String(199 - index).padStart(3, "0")}`,
+			);
+			await executor.query(
+				`INSERT INTO project (workspace_id, id, version) SELECT $1, unnest($2::text[]), 'v1'`,
+				[TENANT, ids],
+			);
+			await executor.query(
+				`INSERT INTO "${fixture.resource.sharingTablePrefix}_rolebook_owner"
+			  (tenant_id, resource_id, subject_type, subject_id, created_at, created_by_type, created_by_id)
+			SELECT $1, unnest($2::text[]), 'user', 'owner', now(), 'user', 'owner'`,
+				[TENANT, ids],
+			);
+			await executor.query(
+				`INSERT INTO ${fixture.tables.link}
+			  (tenant_id, resource_type, resource_id, parent_type, parent_id, subtree_height, link_revision)
+			SELECT $1, 'document', id, 'folder', CASE WHEN position % 2 = 1 THEN 'f0' ELSE 'f9' END, 0, 1
+			FROM unnest($2::text[]) WITH ORDINALITY AS item(id, position)`,
+				[TENANT, ids],
+			);
+			const { counts, read: hydrate } = await strictHydration(context);
+			const states = await hydrate(ids);
+			// The presence read and the final hydration; one read per target would make 201 and 200.
+			expect(counts).toEqual({ application: 2, registry: 1 });
+			expect(states.map((state) => state.resourceId)).toEqual(ids);
+			// Reuse carries nothing from one target to the next: chains, owners and scopes stay per target.
+			for (const [index, state] of states.entries()) {
+				const folder = index % 2 === 0 ? "f0" : "f9";
+				const evidence = inheritedEvidence(state);
+				expect(state.resource.ancestors).toEqual([{ type: "folder", id: folder }]);
+				expect(state.ownership.subject).toEqual(user("owner"));
+				expect(evidence?.metadata.hierarchy.links.map((link) => link.id)).toEqual([
+					state.resourceId,
+					folder,
+				]);
+				expect(evidence?.snapshot.memberships.map((item) => item.scope.id)).toEqual(
+					folder === "f0" ? ["f0"] : [],
+				);
+			}
+			await hydrate(["d1"]);
+			expect(counts).toEqual({ application: 2, registry: 1 });
+		} finally {
+			await fixture.close();
+		}
+	},
+	60_000,
+);
+
+postgresTest(
+	"strict inherited hydration keeps absent, orphan and foreign-tenant outcomes with one presence read",
+	async () => {
+		const context = await setup();
+		const { fixture, sql } = context;
+		try {
+			const { counts, read: hydrate } = await strictHydration(context);
+			expect((await hydrate(["d2", "d9", "d1"])).map((state) => state.resourceId)).toEqual([
+				"d2",
+				"d9",
+				"d1",
+			]);
+			expect(counts).toEqual({ application: 2, registry: 1 });
+			// Absent on both sides is an ordinary miss, so the final hydration refuses the page. The same
+			// ID in another tenant does not make it present.
+			await sql.unsafe(
+				"INSERT INTO project (workspace_id, id, version) VALUES ('t2', 'never', 'v1')",
+			);
+			for (const ids of [
+				["d1", "never", "d2"],
+				["never", "also-never"],
+			]) {
+				expect(await refusal(hydrate(ids))).toMatchObject(UNAVAILABLE);
+				expect(counts.application).toBe(2);
+			}
+			// Physical row without a link, and a link without its physical row.
+			await sql.unsafe(
+				"INSERT INTO project (workspace_id, id, version) VALUES ($1, 'd-unlinked', 'v1')",
+				[TENANT],
+			);
+			await sql.unsafe("DELETE FROM project WHERE workspace_id = $1 AND id = 'd2'", [TENANT]);
+			for (const orphan of ["d-unlinked", "d2"])
+				for (const ids of [[orphan], ["d1", "never", orphan, "d9"]]) {
+					expect(await refusal(hydrate(ids))).toMatchObject(CORRUPT);
+					expect(counts.application).toBe(1);
+				}
+		} finally {
+			await fixture.close();
+		}
+	},
+	60_000,
+);
+
+postgresTest(
+	"strict inherited hydration fails closed on presence evidence it did not ask for",
+	async () => {
+		const context = await setup();
+		const { fixture } = context;
+		try {
+			const { counts, read: hydrate } = await strictHydration(context);
+			const faults: Record<string, (rows: Rows) => Rows> = {
+				duplicate: (rows) => [...rows, { ...rows[0] }],
+				"foreign tenant": (rows) => rows.map((row) => ({ ...row, tenant_id: "T1" })),
+				"unrequested ID": (rows) => [...rows, { ...rows[0], resource_id: "d9" }],
+				"case-folded ID": (rows) => rows.map((row) => ({ ...row, resource_id: "D1" })),
+				"non-string ID": (rows) => [...rows, { ...rows[0], resource_id: 1 }],
+			};
+			for (const fault of Object.values(faults)) {
+				const outcome = await refusal(
+					hydrate(["d1", "d2"], (statement, rows) =>
+						statement === "presence" ? fault(rows) : rows,
+					),
+				);
+				expect(outcome).toMatchObject(UNAVAILABLE);
+				// Refused at the presence read, before the final hydration.
+				expect(counts.application).toBe(1);
+			}
+			// A presence answer that omits a linked target is the orphan-link corruption.
+			expect(
+				await refusal(
+					hydrate(["d1", "d2"], (statement, rows) =>
+						statement === "presence" ? rows.filter((row) => row.resource_id !== "d2") : rows,
+					),
+				),
+			).toMatchObject(CORRUPT);
+			expect(await hydrate(["d1", "d2"])).toHaveLength(2);
+		} finally {
+			await fixture.close();
+		}
+	},
+	60_000,
+);
+
+postgresTest(
+	"a strict inherited attempt never reuses the family registry of an earlier attempt",
+	async () => {
+		const context = await setup();
+		const { fixture, sql, executor } = context;
+		try {
+			const { counts, attempt } = await strictHydration(context);
+			// A second folder family: the same owner, and no membership for alice.
+			for (const table of ["member", "owner"])
+				await sql.unsafe(
+					`CREATE TABLE moved_rolebook_${table} AS TABLE "${fixture.folderResource.sharingTablePrefix}_rolebook_${table}"`,
+				);
+			await sql.unsafe("DELETE FROM moved_rolebook_member");
+			await withSerializableRetry(executor, async (tx) => {
+				const registry = (change: (rows: Rows) => Rows) =>
+					attempt(tx, ["d1", "d2"], (statement, rows) =>
+						statement === "registry" ? change(rows) : rows,
+					);
+				const scopes = async (states: ReturnType<typeof attempt>) =>
+					(await states).map((state) =>
+						inheritedEvidence(state)?.snapshot.memberships.map((item) => item.scope.id),
+					);
+				const folder = (rows: Rows) => rows.filter((row) => row.resource_type === "folder");
+				const rest = (rows: Rows) => rows.filter((row) => row.resource_type !== "folder");
+				// All on one transaction: ambiguous, then corrupt after a good row, then healthy.
+				expect(await refusal(registry((rows) => [...rows, ...folder(rows)]))).toMatchObject(
+					UNBOUND,
+				);
+				expect(
+					await refusal(
+						registry((rows) => [
+							...folder(rows),
+							...rest(rows).map((row) => ({ ...row, sharing_table_prefix: null })),
+						]),
+					),
+				).toMatchObject(CORRUPT);
+				expect(await scopes(registry((rows) => rows))).toEqual([["f0"], ["f0"]]);
+				// The registry now names the other family, and the next attempt reads it.
+				expect(
+					await scopes(
+						registry((rows) => [
+							...rest(rows),
+							...folder(rows).map((row) => ({ ...row, sharing_table_prefix: "moved" })),
+						]),
+					),
+				).toEqual([[], []]);
+				expect(counts).toEqual({ application: 2, registry: 1 });
+			});
+		} finally {
+			await fixture.close();
+		}
+	},
+	60_000,
+);
+
+test("an inherited read session publishes the family registry only after every row decodes", async () => {
+	const good = { sharing_table_prefix: "folder", resource_type: "folder", sharing_schema: "app" };
+	const answers: (() => readonly SqlRow[])[] = [
+		() => {
+			throw new Error("connection lost");
+		},
+		() => [good, { ...good, resource_type: "document", sharing_schema: null }],
+		() => [good],
+	];
+	let registryReads = 0;
+	const executor = {
+		async query(sql: string) {
+			if (!sql.startsWith("SELECT sharing_table_prefix")) return { rows: [], rowCount: 0 };
+			registryReads += 1;
+			const rows = answers.shift()?.() ?? [];
+			return { rows, rowCount: rows.length };
+		},
+	} as unknown as ParameterizedSqlExecutor;
+	const session = postgresInheritedReadSession(
+		executor,
+		hierarchyControlTables({ schema: "app", prefix: "rolebook_control" }),
+	);
+	const owner = () => session.readOwner(TENANT, { type: "folder", id: "f0" });
+	expect(await refusal(owner())).toMatchObject({ message: "connection lost" });
+	expect(await refusal(owner())).toMatchObject(CORRUPT);
+	expect(await owner()).toBeUndefined();
+	expect(await owner()).toBeUndefined();
+	expect(registryReads).toBe(3);
+});

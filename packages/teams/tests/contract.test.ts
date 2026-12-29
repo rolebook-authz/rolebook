@@ -1,6 +1,8 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { sharingTeamsContract } from "@rolebook/sharing-testkit";
+import { createSqlTeamDirectory } from "../src/sql.js";
+import { deferredTeamLookupContract } from "./deferred-team-lookup.js";
 import {
 	createTeamSchema,
 	individuals,
@@ -32,6 +34,10 @@ for (const store of ["sql", "better-auth"] as const) {
 		}
 	});
 }
+
+describe("SQL team directory with a deferred executor", () => {
+	deferredTeamLookupContract((executor) => createSqlTeamDirectory({ executor }));
+});
 
 // The PGlite contract runs above list through the TEST-ONLY unfenced stub; the production
 // wiring over PGlite must refuse a strict page, never answer a weaker one.

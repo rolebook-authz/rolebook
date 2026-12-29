@@ -79,6 +79,21 @@
 		"packages/guardrails": {
 			"manifest": "packages/guardrails/package.json"
 		},
+		"packages/ai": {
+			"manifest": "packages/ai/package.json"
+		},
+		"packages/ai-integration": {
+			"manifest": "packages/ai-integration/package.json"
+		},
+		"packages/mcp": {
+			"manifest": "packages/mcp/package.json"
+		},
+		"packages/tanstack-ai": {
+			"manifest": "packages/tanstack-ai/package.json"
+		},
+		"packages/vercel-ai-sdk": {
+			"manifest": "packages/vercel-ai-sdk/package.json"
+		},
 		"packages/query-testkit": {
 			"manifest": "packages/query-testkit/package.json"
 		},
@@ -88,10 +103,25 @@
 		"examples/delegated-agent-sqlite": {
 			"manifest": "examples/delegated-agent-sqlite/package.json"
 		},
+		"examples/tanstack-start": {
+			"manifest": "examples/tanstack-start/package.json"
+		},
+		"examples/nextjs-app-router": {
+			"manifest": "examples/nextjs-app-router/package.json"
+		},
+		"examples/ai-agent": {
+			"manifest": "examples/ai-agent/package.json"
+		},
+		"examples/developer-lab": {
+			"manifest": "examples/developer-lab/package.json"
+		},
 		"packages/query-postgres": {
 			"manifest": "packages/query-postgres/package.json"
 		},
-		"experiments": {}
+		"experiments": {},
+		"verification/comparison/cedar": {
+			"ownChangesOnly": true
+		}
 	},
 	"rootPaths": [
 		".oxfmtrc.json",
@@ -114,6 +144,7 @@
 		".github/secret_scanning.yml"
 	],
 	"coreOnly": [
+		".changeset/changelog.ts",
 		".changeset/config.json",
 		".github/ISSUE_TEMPLATE/bug_report.yml",
 		".github/ISSUE_TEMPLATE/config.yml",
@@ -126,6 +157,11 @@
 		"tsconfig.tests.json",
 		"typecheck"
 	],
+	"coreConsumers": {
+		"scripts/release/published/container/stage.py": ["sdks/python", "sdks/go", "sdks/rust"],
+		"scripts/release/published/contract.ts": ["sdks/python", "sdks/go", "sdks/rust"],
+		"scripts/release/published/sdk-checks.ts": ["sdks/python", "sdks/go", "sdks/rust"]
+	},
 	"coreOnlyExclude": [
 		"examples/http",
 		"tests/hono4-cell/preload.ts",
@@ -134,30 +170,46 @@
 	"excluded": [],
 	"consumers": {
 		"packages/sharing": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
-		"packages/sharing-postgres": ["scripts/docs"],
-		"packages/sharing-sqlite": ["scripts/docs", "packages/sharing-postgres", "packages/migrate"],
+		"packages/sharing-postgres": ["scripts/docs", "examples/developer-lab"],
+		"packages/sharing-sqlite": [
+			"scripts/docs",
+			"packages/sharing-postgres",
+			"packages/migrate",
+			"examples/developer-lab"
+		],
 		"packages/teams": ["scripts/docs"],
 		"packages/sharing-better-auth": ["scripts/docs"],
-		"packages/better-auth": ["scripts/docs", "packages/cli"],
-		"packages/react": ["scripts/docs", "packages/cli"],
+		"packages/better-auth": ["scripts/docs", "packages/cli", "examples/developer-lab"],
+		"packages/react": ["scripts/docs", "packages/cli", "examples/developer-lab"],
 		"packages/sharing-clerk": ["scripts/docs", "packages/cli"],
 		"packages/sharing-workos": ["scripts/docs", "packages/cli"],
 		"packages/sharing-testkit": ["scripts/docs", "packages/cli"],
 		"packages/http": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
-		"packages/server": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
-		"packages/client": ["scripts/docs"],
+		"packages/server": [
+			"scripts/docs",
+			"sdks/python",
+			"sdks/go",
+			"sdks/rust",
+			"examples/developer-lab"
+		],
+		"packages/client": ["scripts/docs", "examples/developer-lab"],
 		"packages/console-protocol": ["scripts/docs"],
 		"packages/console-connector": ["scripts/docs"],
 		"packages/cli": ["scripts/docs"],
-		"packages/migrate": ["scripts/docs"],
+		"packages/migrate": ["scripts/docs", "examples/developer-lab"],
 		"skills": ["scripts/docs"],
+		"examples/tanstack-start": ["scripts/docs"],
 		".": ["scripts/docs", "sdks/python", "sdks/go", "sdks/rust"],
 		"packages/scalars-p1": ["scripts/docs"],
 		"packages/decision-service": ["scripts/docs"],
 		"packages/offline": ["scripts/docs"],
 		"packages/guardrails": ["scripts/docs"],
+		"packages/ai": ["scripts/docs", "packages/cli"],
+		"packages/mcp": ["scripts/docs", "packages/cli"],
+		"packages/tanstack-ai": ["scripts/docs", "packages/cli"],
+		"packages/vercel-ai-sdk": ["scripts/docs", "packages/cli"],
 		"packages/query-testkit": ["scripts/docs"],
-		"packages/query-postgres": ["scripts/docs"]
+		"packages/query-postgres": ["scripts/docs", "examples/developer-lab"]
 	},
 	"inputs": {
 		"package.json": [
@@ -183,12 +235,21 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
+			"packages/ai-integration",
+			"packages/mcp",
+			"packages/tanstack-ai",
+			"packages/vercel-ai-sdk",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start",
+			"examples/nextjs-app-router",
+			"examples/ai-agent",
+			"examples/developer-lab"
 		],
 		"bun.lock": [
 			"scripts/docs",
@@ -213,12 +274,21 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
+			"packages/ai-integration",
+			"packages/mcp",
+			"packages/tanstack-ai",
+			"packages/vercel-ai-sdk",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start",
+			"examples/nextjs-app-router",
+			"examples/ai-agent",
+			"examples/developer-lab"
 		],
 		"bun.lockb": [
 			"scripts/docs",
@@ -243,12 +313,21 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
+			"packages/ai-integration",
+			"packages/mcp",
+			"packages/tanstack-ai",
+			"packages/vercel-ai-sdk",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start",
+			"examples/nextjs-app-router",
+			"examples/ai-agent",
+			"examples/developer-lab"
 		],
 		"package-lock.json": [
 			"scripts/docs",
@@ -273,12 +352,21 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
+			"packages/ai-integration",
+			"packages/mcp",
+			"packages/tanstack-ai",
+			"packages/vercel-ai-sdk",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start",
+			"examples/nextjs-app-router",
+			"examples/ai-agent",
+			"examples/developer-lab"
 		],
 		"turbo.json": [
 			"scripts/docs",
@@ -303,12 +391,21 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
+			"packages/ai-integration",
+			"packages/mcp",
+			"packages/tanstack-ai",
+			"packages/vercel-ai-sdk",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start",
+			"examples/nextjs-app-router",
+			"examples/ai-agent",
+			"examples/developer-lab"
 		],
 		"tsconfig.json": [
 			"scripts/docs",
@@ -333,12 +430,21 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
+			"packages/ai-integration",
+			"packages/mcp",
+			"packages/tanstack-ai",
+			"packages/vercel-ai-sdk",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start",
+			"examples/nextjs-app-router",
+			"examples/ai-agent",
+			"examples/developer-lab"
 		],
 		".oxlintrc.json": [
 			"scripts/docs",
@@ -363,12 +469,21 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
+			"packages/ai-integration",
+			"packages/mcp",
+			"packages/tanstack-ai",
+			"packages/vercel-ai-sdk",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start",
+			"examples/nextjs-app-router",
+			"examples/ai-agent",
+			"examples/developer-lab"
 		],
 		".oxfmtrc.json": [
 			"scripts/docs",
@@ -393,12 +508,21 @@
 			"packages/decision-service",
 			"packages/offline",
 			"packages/guardrails",
+			"packages/ai",
+			"packages/ai-integration",
+			"packages/mcp",
+			"packages/tanstack-ai",
+			"packages/vercel-ai-sdk",
 			"packages/query-testkit",
 			"packages/query-postgres",
 			"packages/react",
 			"packages/better-auth",
 			"examples/sharing-hono-sqlite",
-			"examples/delegated-agent-sqlite"
+			"examples/delegated-agent-sqlite",
+			"examples/tanstack-start",
+			"examples/nextjs-app-router",
+			"examples/ai-agent",
+			"examples/developer-lab"
 		],
 		"packages/sharing-testkit": ["packages/sharing-testkit", "experiments"],
 		"packages/teams/tests/lineage-hops.integration.test.ts": [
@@ -413,6 +537,9 @@
 		"docs": ["scripts/docs"],
 		"docs/site/recipes/independent-groups.mdx": ["packages/sharing-postgres"],
 		"docs/site/cli.mdx": ["packages/cli"],
+		"docs/site/installation.mdx": ["examples/developer-lab"],
+		"docs/assets/rolebook-mark-on-light.svg": ["examples/developer-lab"],
+		"LICENSE": ["examples/developer-lab"],
 		"examples/.cargo": ["sdks/rust"],
 		"examples/Cargo.toml": ["sdks/rust"],
 		"examples/rust-toolchain": ["sdks/rust"],
@@ -447,6 +574,9 @@
 		"examples/http/go": ["sdks/go"],
 		"examples/http/rust": ["sdks/rust"],
 		"sdks/tests": ["sdks/python", "sdks/go", "sdks/rust"],
+		"scripts/release/published/consumer/python": ["sdks/python"],
+		"scripts/release/published/consumer/go": ["sdks/go"],
+		"scripts/release/published/consumer/rust": ["sdks/rust"],
 		"sdks/conformance": ["sdks/python", "sdks/go", "sdks/rust", "packages/decision-service"]
 	},
 	"groups": {
@@ -473,12 +603,21 @@
 				"packages/decision-service",
 				"packages/offline",
 				"packages/guardrails",
+				"packages/ai",
+				"packages/ai-integration",
+				"packages/mcp",
+				"packages/tanstack-ai",
+				"packages/vercel-ai-sdk",
 				"packages/query-testkit",
 				"packages/query-postgres",
 				"packages/react",
 				"packages/better-auth",
 				"examples/sharing-hono-sqlite",
-				"examples/delegated-agent-sqlite"
+				"examples/delegated-agent-sqlite",
+				"examples/tanstack-start",
+				"examples/nextjs-app-router",
+				"examples/ai-agent",
+				"examples/developer-lab"
 			],
 			"root": true
 		},
@@ -552,12 +691,21 @@
 				"packages/decision-service",
 				"packages/offline",
 				"packages/guardrails",
+				"packages/ai",
+				"packages/ai-integration",
+				"packages/mcp",
+				"packages/tanstack-ai",
+				"packages/vercel-ai-sdk",
 				"packages/query-testkit",
 				"packages/query-postgres",
 				"packages/react",
 				"packages/better-auth",
 				"examples/sharing-hono-sqlite",
-				"examples/delegated-agent-sqlite"
+				"examples/delegated-agent-sqlite",
+				"examples/tanstack-start",
+				"examples/nextjs-app-router",
+				"examples/ai-agent",
+				"examples/developer-lab"
 			],
 			"dependencies": true
 		},
@@ -584,7 +732,12 @@
 				"packages/console-connector",
 				"packages/query-testkit",
 				"packages/query-postgres",
-				"packages/decision-service"
+				"packages/decision-service",
+				"packages/ai",
+				"packages/ai-integration",
+				"packages/mcp",
+				"packages/tanstack-ai",
+				"packages/vercel-ai-sdk"
 			]
 		},
 		"g20": {
@@ -611,6 +764,12 @@
 		},
 		"experiment_230": {
 			"components": ["packages/query-postgres", "experiments"]
+		},
+		"experiment_workflow": {
+			"components": ["examples/sharing-hono-sqlite", "experiments"]
+		},
+		"cedar_evidence": {
+			"components": ["verification/comparison/cedar"]
 		}
 	},
 	"workspaces": [
@@ -635,11 +794,20 @@
 		"packages/decision-service",
 		"packages/offline",
 		"packages/guardrails",
+		"packages/ai",
+		"packages/ai-integration",
+		"packages/mcp",
+		"packages/tanstack-ai",
+		"packages/vercel-ai-sdk",
 		"packages/query-testkit",
 		"packages/query-postgres",
 		"packages/react",
 		"packages/better-auth",
 		"examples/sharing-hono-sqlite",
-		"examples/delegated-agent-sqlite"
+		"examples/delegated-agent-sqlite",
+		"examples/tanstack-start",
+		"examples/nextjs-app-router",
+		"examples/ai-agent",
+		"examples/developer-lab"
 	]
 }

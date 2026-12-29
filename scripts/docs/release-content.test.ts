@@ -22,6 +22,13 @@ test("the release inventory, installation docs and generated skill guides agree"
 	expect(sourceProblems()).toEqual([]);
 });
 
+test("the package guide links each package in the inventory exactly once in its tables", () => {
+	const guide = readFileSync(join(import.meta.dir, "../../docs/site/packages.mdx"), "utf8");
+	const rows = guide.matchAll(/^\| \[`(@rolebook\/[\w-]+)`\]\(\/docs\/[^)]+\) \|/gm);
+	const names = Array.from(rows, ([, name]) => name);
+	expect(names.sort()).toEqual(inventory.packages.map(({ name }) => name).sort());
+});
+
 test("reject stale, missing, repeated and unexpected rows without confusing peers for versions", () => {
 	const releases = [{ name: "@rolebook/core", latestPublished: "1.1.0" }];
 	const row = "| `@rolebook/core` | 1.1.0 | `^1.0.0` |";

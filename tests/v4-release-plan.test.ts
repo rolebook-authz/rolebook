@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+	copyFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -12,8 +13,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { requiredPublicationFiles } from "../.github/scripts/publication-files";
 import { queryCoreVersion, stageCorePeer } from "../.github/scripts/query-consumer";
+import { readmePinProblems } from "../.github/scripts/readme-packages";
 import {
 	assertMappedManifest,
 	assertPublishedRanges,
@@ -66,7 +69,15 @@ function writeFixture(mutate: (root: string) => void): string {
 	mkdirSync(join(root, ".changeset"), { recursive: true });
 	mkdirSync(join(root, ".github/scripts"), { recursive: true });
 	mkdirSync(join(root, ".github/ci"), { recursive: true });
-	writeFileSync(join(root, ".changeset/config.json"), config);
+	// Share one formatter across fixtures. Bun measures each staged copy separately, and
+	// a release with no dependency updates exercises only the empty case.
+	writeFileSync(
+		join(root, ".changeset/config.json"),
+		JSON.stringify({
+			...JSON.parse(config),
+			changelog: pathToFileURL(join(repo, ".changeset/changelog.ts")).href,
+		}),
+	);
 	writeFileSync(join(root, ".changeset/README.md"), "# Changesets\n");
 	for (const relativePath of fixtureScripts) {
 		writeFileSync(join(root, relativePath), readFileSync(join(repo, relativePath), "utf8"));
@@ -156,6 +167,41 @@ describe("Changesets release plan", () => {
 		expect(parsed.privatePackages).toEqual({ version: false, tag: false });
 	});
 
+	test("literal workspaces contribute their own manifest and never their build output", async () => {
+		const root = writeFixture((dir) => {
+			put(
+				dir,
+				".",
+				manifest("@rolebook/core", "1.0.0", {
+					workspaces: ["packages/*", "examples/app", "skills"],
+				}),
+			);
+			put(dir, "packages/adapter", manifest("@rolebook/adapter", "1.0.0"));
+			put(dir, "examples/app", manifest("app", "0.0.0", { private: true }));
+			put(dir, "skills", manifest("skills", "0.0.0", { private: true }));
+			put(dir, "examples/app/.next", { type: "commonjs" });
+			put(dir, "skills/dist", manifest("generated", "1.0.0"));
+		});
+		try {
+			const { packages, seesRoot } = await discoverReleasePackages(root);
+			expect(packages.map((pkg) => pkg.directory).sort()).toEqual([
+				".",
+				"examples/app",
+				"packages/adapter",
+				"skills",
+			]);
+			expect(
+				stagingLayout(packages, seesRoot)
+					.map((entry) => entry.name)
+					.sort(),
+			).toEqual(["@rolebook/adapter", "@rolebook/core"]);
+			put(root, "examples/app", { private: true });
+			await expect(discoverReleasePackages(root)).rejects.toThrow(/needs a name and version/);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	test("Changesets omits the root package until staging maps it back", async () => {
 		const discovered = await discoverReleasePackages(repo);
 		expect(discovered.seesRoot).toBe(false);
@@ -227,11 +273,12 @@ describe("Changesets release plan", () => {
 		}
 	});
 
-	for (const [example, expected] of [
-		// The SQLite companion table lists compatibility floors, even after a CLI patch.
-		[null, null],
-		["Use `@rolebook/cli` 1.2.0; run init.", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
-		["Use `@rolebook/cli` 1.2.1; run init.", null],
+	// Versions the checker compares pins with: Core stays on 4.0.0, the CLI is released as 1.2.1.
+	const releasedVersions = new Map([
+		["@rolebook/core", "4.0.0"],
+		["@rolebook/cli", "1.2.1"],
+	]);
+	test.each([
 		["“`@rolebook/cli` 1.2.1-rc.1”", "@rolebook/cli pins 1.2.1-rc.1, expected 1.2.1"],
 		["`@rolebook/cli`\n1.2.0", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["`@rolebook/cli` 1.2.1-rc.1", "@rolebook/cli pins 1.2.1-rc.1, expected 1.2.1"],
@@ -250,6 +297,15 @@ describe("Changesets release plan", () => {
 		["**@rolebook/cli@1.2.0**", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["[@rolebook/cli@1.2.0](#development)", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
 		["@rolebook/core@0.0.1", "@rolebook/core pins 0.0.1, expected 4.0.0"],
+	])("README package pin: %s", (text, problem) => {
+		expect(readmePinProblems(text, releasedVersions)).toEqual(problem === null ? [] : [problem]);
+	});
+
+	for (const [example, expected] of [
+		// The SQLite companion table lists compatibility floors, even after a CLI patch.
+		[null, null],
+		["Use `@rolebook/cli` 1.2.0; run init.", "@rolebook/cli pins 1.2.0, expected 1.2.1"],
+		["Use `@rolebook/cli` 1.2.1; run init.", null],
 	] as const) {
 		test(`check README package argument before packaging: ${example ?? "repository README"}`, async () => {
 			const core = manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] });
@@ -883,6 +939,92 @@ describe("Changesets release plan", () => {
 		}
 	});
 
+	test("a changelog names updated dependencies once and keeps every note and older section", async () => {
+		const rootManifest = manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] });
+		const http = manifest("@rolebook/http", "1.2.0");
+		const server = manifest("@rolebook/server", "1.3.0", {
+			dependencies: { "@rolebook/http": "workspace:*" },
+		});
+		// Only its dependencies change, so the planner derives its patch release.
+		const client = manifest("@rolebook/client", "1.1.0", {
+			dependencies: { "@rolebook/http": "workspace:*", "@rolebook/server": "workspace:*" },
+		});
+		const packages = [
+			["packages/http", http],
+			["packages/server", server],
+			["packages/client", client],
+		] as [string, Record<string, unknown>][];
+		// An older release wrote this section with the default generator. It has to stay as it is.
+		const history =
+			"## 1.3.0\n\n### Patch Changes\n\n- Updated dependencies\n- Updated dependencies\n- Updated dependencies\n  - @rolebook/http@1.2.0\n";
+		const notes = [
+			[
+				"one",
+				"minor",
+				"Add a header.\n\n  - A nested point.\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```",
+			],
+			["two", "patch", "Fix a header."],
+			["three", "patch", "- Updated dependencies"],
+		] as const;
+		const root = writeFixture((directory) => {
+			// Exercise the real relative import from a staged copy, with and without updates.
+			writeFileSync(join(directory, ".changeset/config.json"), config);
+			copyFileSync(
+				join(repo, ".changeset/changelog.ts"),
+				join(directory, ".changeset/changelog.ts"),
+			);
+			put(directory, ".", rootManifest);
+			for (const [path, body] of packages) put(directory, path, body);
+			writeFileSync(join(directory, "bun.lock"), lockFor(rootManifest, packages));
+			writeFileSync(
+				join(directory, "packages/server/CHANGELOG.md"),
+				`# @rolebook/server\n\n${history}`,
+			);
+			for (const [id, type, summary] of notes)
+				writeFileSync(
+					join(directory, `.changeset/${id}.md`),
+					renderChangeset([{ name: "@rolebook/http", type }], summary),
+				);
+			for (const id of ["four", "five"])
+				writeFileSync(
+					join(directory, `.changeset/${id}.md`),
+					renderChangeset([{ name: "@rolebook/server", type: "patch" }], `Server note ${id}.`),
+				);
+		});
+		const out = mkdtempSync(join(tmpdir(), "rolebook-release-out-"));
+		try {
+			await prepareRelease(root, out);
+			execFileSync("git", ["apply", join(out, "release.patch")], { cwd: root });
+			const changelog = (name: string) =>
+				readFileSync(join(root, "packages", name, "CHANGELOG.md"), "utf8");
+			// Changesets lists dependencies in changeset discovery order, which varies by filesystem.
+			const clientLog = changelog("client");
+			const header =
+				"# @rolebook/client\n\n## 1.1.1\n\n### Patch Changes\n\n- Updated dependencies\n";
+			expect(clientLog).toStartWith(header);
+			expect(clientLog).toEndWith("\n");
+			expect(clientLog.slice(header.length, -1).split("\n").sort()).toEqual([
+				"  - @rolebook/http@1.3.0",
+				"  - @rolebook/server@1.3.1",
+			]);
+			const [current = "", older] = changelog("server").split(/(?=## 1\.3\.0\n)/);
+			expect(older).toBe(history);
+			expect(current.match(/^- Updated dependencies$/gm)).toHaveLength(1);
+			expect(current).toContain("- Updated dependencies\n  - @rolebook/http@1.3.0\n");
+			for (const id of ["four", "five"]) expect(current).toContain(`- Server note ${id}.`);
+			// A note is kept word for word, also one that looks like the generated heading.
+			const own = changelog("http");
+			expect(own).toContain(
+				"- Add a header.\n  \n    - A nested point.\n  \n  ```ts\n  const a = 1;\n  \n  const b = 2;\n  ```",
+			);
+			expect(own).toContain("- Fix a header.");
+			expect(own).toContain("- - Updated dependencies");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+			rmSync(out, { recursive: true, force: true });
+		}
+	});
+
 	test("staging copies the changelogs that exist and skips the rest", async () => {
 		const root = writeFixture((directory) => {
 			put(directory, ".", manifest("@rolebook/core", "4.0.0", { workspaces: ["packages/*"] }));
@@ -1344,6 +1486,34 @@ describe("Changesets release plan", () => {
 		expect(next).toContain('"packages/client"');
 		expect(next).toMatch(/"packages\/client": \{[^}]*"version": "0\.1\.0"/s);
 	});
+});
+
+test("the AI engine is packed after its guards, and before every adapter and the CLI", () => {
+	const names = ["cli", "mcp", "vercel-ai-sdk", "ai", "tanstack-ai", "sharing", "guardrails"];
+	const releases = [...names.map((name) => `packages/${name}`), "."].map((directory) => ({
+		name: directory === "." ? "@rolebook/core" : `@rolebook/${directory.split("/")[1]}`,
+		directory,
+		type: "none" as const,
+		oldVersion: "1.0.0",
+		peerUpdates: {},
+	}));
+	const build = releaseBuildOrder(
+		join(import.meta.dir, ".."),
+		releases.map(({ name }) => name),
+	);
+	const order = releasePackOrder(releases, build).map(({ name }) => name);
+	const engine = order.indexOf("@rolebook/ai");
+	expect(order.slice(0, engine).sort()).toEqual([
+		"@rolebook/core",
+		"@rolebook/guardrails",
+		"@rolebook/sharing",
+	]);
+	expect(order.slice(engine + 1, -1).sort()).toEqual([
+		"@rolebook/mcp",
+		"@rolebook/tanstack-ai",
+		"@rolebook/vercel-ai-sdk",
+	]);
+	expect(order.at(-1)).toBe("@rolebook/cli");
 });
 
 test("each publication prefix containing the new CLI includes its recipe releases", () => {

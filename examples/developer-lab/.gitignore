@@ -1,0 +1,4 @@
+# The built page is never committed. Run `bun run build` to make it.
+dist/
+test-results/
+playwright-report/

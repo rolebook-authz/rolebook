@@ -358,10 +358,10 @@ discard what the publish overtook. That is why both stay in one class.
 Impact previews (`versioned-impact-preview.ts`) and custom-role administration
 (`versioned-custom-roles.ts`) live outside the class. They see the session only through a narrow
 access object: refresh the pointer, read the installed generation, pin a fresh tenant entry with
-the generation whose cache holds it, and load a stored version. Custom-role writes can also report
-`invalidateTenant` and `markNotActive`. Neither module writes a field below. Each operation takes
-one generation after its refresh and keeps it across its later awaits. A `customRoles.define`
-checked under generation N therefore fences its write on N, and gets `GENERATION_CONFLICT` if a
+the generation whose cache holds it, and load a stored version. Custom-role writes, and a
+`customRoles.preview` that names an expected revision or generation, can also report
+`invalidateTenant` and `markNotActive`. Neither module writes a field below. Each operation takes one
+generation after its refresh and keeps it across its later awaits. A `customRoles.define` checked under generation N therefore fences its write on N, and gets `GENERATION_CONFLICT` if a
 publish lands in between. A `previewCustomRoles` page compares every tenant with one active
 generation, and `previewImpact` evaluates the entry it pinned. `policies.diff` likewise resolves
 `"active"` once.
@@ -374,16 +374,19 @@ Other state outside the table carries the cache invalidation:
   and the next operation for a tenant loads it again under the new generation.
 - The `stale` flag on `active` makes the next operation read the pointer even inside
   `refreshIntervalMs`. `refresh()`, a `GENERATION_CONFLICT` from `publish`, a generation conflict
-  from `customRoles.define` and an `execute` result `POLICY_GENERATION_CHANGED` set it. A pointer
-  read that confirms the active generation clears it. The `stale` flag on a tenant entry does the
-  same for one tenant: `invalidateTenant` sets it, and a tenant load that confirms or replaces the
+  from `customRoles.define` or `customRoles.set`, a `customRoles.set` or `customRoles.preview` with
+  `expectedGeneration` that finds another generation active in the store, and an `execute` result
+  `POLICY_GENERATION_CHANGED` set it. A pointer read that confirms the active generation clears it.
+  The `stale` flag on a tenant entry does the same for one tenant: `invalidateTenant` sets it, and a tenant load that confirms or replaces the
   entry clears it. While a tenant entry is marked stale it is never served.
 - `supersededBelow` is the lowest generation the store has reported to this instance as possibly
   active: every generation below it is superseded. A `publish` `GENERATION_CONFLICT` raises it to
-  the generation the store named; a generation conflict from `customRoles.define`, or an `execute`
-  result `POLICY_GENERATION_CHANGED`, raises it to one above the generation that write used, when
-  that is still the active one. `supersessions` counts these reports, so a pointer read can tell
-  that it started before one. While `active.generation` is below `supersededBelow`, no operation is
+  the generation the store named; a generation conflict from `customRoles.define` or
+  `customRoles.set`, or an `execute` result `POLICY_GENERATION_CHANGED`, raises it to one above the
+  generation that write used, when that is still the active one. A `customRoles.set` or
+  `customRoles.preview` with `expectedGeneration` that finds another generation active in the store
+  raises it to one above the installed generation in the same way. `supersessions` counts
+  these reports, so a pointer read can tell that it started before one. While `active.generation` is below `supersededBelow`, no operation is
   decided under it (see [Superseded generations](#superseded-generations)).
 
 | Field | Owner and key | Writers | Transitions | Invalidation | In-flight discard | Lifetime |
@@ -391,7 +394,7 @@ Other state outside the table carries the cache invalidation:
 | `sticky` | The session. One value: `undefined` or a `PolicyUnavailableReason`. | `stickyFail`, from `loadPointer` and `installPointer`. `tolerate` also assigns a non-tenant sticky reason, which only `stickyFail` produces and has already assigned. | `undefined` to `POINTER_INVALID`, `POINTER_REGRESSED`, `POINTER_DIGEST_MISMATCH` or `VERSION_INVALID`, once. | Nothing clears it. `ensureFresh`, `refreshPointer`, `loadPointer` and `publish` read it and reject with that reason before any store read; `tolerate` turns any later load failure into it. | The pointer load that sets it rejects every caller sharing it, with the store's error as `cause` when there was one. Later callers get the reason without a cause. | The instance. Recovery is a restart. |
 | `flight` | The session. At most one pointer load. | `refreshPointer` sets it when none is outstanding. The load's `finally` clears it if it still holds the same promise. | `undefined` to a promise to `undefined`. | Never replaced while outstanding. A caller that arrives during the load joins it, including `refresh()` and a caller that marked `active` stale after the read started. | Discards happen inside the load (see below). On failure, each caller applies `tolerate` against the `active.confirmedAtElapsed` it saw when it joined; `STORE_UNREACHABLE` rejects at once while the active generation is superseded. A caller whose load ends with the active generation still superseded refreshes again, at most three times. | One or two pointer reads, plus one version read for a higher pointer. Cleared before any joined caller resumes. |
 | `installEpoch` | The session. An integer from 0. | `assignGeneration`, +1 for each installed generation, from a refresh (`installPointer`) or from `publish`. | 0, 1, 2 and so on; never decreases. | It is the signal that a pointer read may predate a local install. Tenant loads do not read it. | `loadPointer` records it before the read. A lower pointer with a changed epoch is discarded and read once more. | The instance. |
-| `tenantEpochs` | The session. Map from tenant ID to an integer; a missing key means 0. | `invalidateTenant`, +1, after `customRoles.define`, `customRoles.remove` or `customRoles.set` returns `applied`, after a `customRoles.set` revision conflict, and after an `execute` result `TENANT_ROLES_CHANGED`. | Missing to 1 to 2 and so on; never decreases. | It is the tenant invalidation signal. The same call marks that tenant's entry in the current generation's cache stale, and a stale entry is never served. | `readTenant` records it before the revision read. A changed epoch blocks the confirm path, forces one more read, and discards the load when it changes again; `ensureTenant` then loads again (see below). | The instance. A key is never deleted, so it survives cache eviction and a new generation. |
+| `tenantEpochs` | The session. Map from tenant ID to an integer; a missing key means 0. | `invalidateTenant`, +1, after `customRoles.define`, `customRoles.remove` or `customRoles.set` returns `applied`, after a revision conflict from `customRoles.set` or from `customRoles.preview` with `expectedRevision`, and after an `execute` result `TENANT_ROLES_CHANGED`. | Missing to 1 to 2 and so on; never decreases. | It is the tenant invalidation signal. The same call marks that tenant's entry in the current generation's cache stale, and a stale entry is never served. | `readTenant` records it before the revision read. A changed epoch blocks the confirm path, forces one more read, and discards the load when it changes again; `ensureTenant` then loads again (see below). | The instance. A key is never deleted, so it survives cache eviction and a new generation. |
 | `tenantFailures` | The session. Map from tenant ID to a `PolicyUnavailableReason`. | `failTenant`, from `readTenant` only. | Missing to `TENANT_ROLES_INVALID` or `REVISION_REGRESSED`, once. | Nothing clears it: not `invalidateTenant`, not a new generation, not `define` or `remove`, not a later healthy read. Read by `ensureTenant` before and after a load and by `readTenant` at its start. | The tenant load that sets it rejects every caller sharing it, with the store's error as `cause` when there was one. | The instance, for that tenant only. Other tenants keep working, and `sticky` is not set. Recovery is a restart. |
 | `tenantFlights` | The session. Map from tenant ID to one tenant load. | `loadTenant` sets it when the tenant has no load outstanding. The load's `finally` deletes it if it still holds the same promise. | Missing to a promise to missing. | Not removed by `invalidateTenant` or by a new generation. A caller that arrives after an invalidation joins the load already running. | Discards happen inside `readTenant` (see below). On failure, each caller applies `tolerate` against its entry's `confirmedAtElapsed`; with no cached entry, or one marked stale, `STORE_UNREACHABLE` rejects at once. | One tenant load. Deleted before any joined caller resumes. |
 
@@ -439,10 +442,12 @@ the report confirms it or installs a generation that is not superseded:
   a generation it installs that is still below `supersededBelow` only leads to another refresh.
 - A store failure in this state is never tolerated: the pointer load fails with
   `STORE_UNREACHABLE` for every caller sharing it.
-- `runtimeFor` checks the generation of the tenant runtime it obtained. If a report arrived while
-  the tenant was loading and that generation is now superseded, it refreshes and loads again, at
-  most three times, then fails closed with `STALE`. So a tenant runtime derived from a superseded
-  generation is never used, and a tenant load's outage tolerance cannot serve one either.
+- `pinTenant` checks the generation of the tenant entry it obtained. If a report arrived while the
+  tenant was loading and that generation is now superseded, it refreshes and calls `ensureTenant`
+  again, at most three times in all (`POINTER_LOAD_ATTEMPTS`), then fails closed with `STALE`. Each
+  call has its own bound on tenant loads (see "Tenant loads"). `runtimeFor` takes its runtime from
+  `pinTenant`. So a tenant runtime derived from a superseded generation is never used, and a tenant
+  load's outage tolerance cannot serve one either.
 - A `publish` conflict that names the generation the instance already has, a `refresh()` call, and
   a remote publish the instance has not heard of report nothing: they keep the documented
   `refreshIntervalMs` and `maxStalenessMs` windows.
@@ -474,18 +479,33 @@ revision is compared with the entry cached under the current generation:
 
 Because the epoch lives in the session map rather than on the entry, it still counts when the
 entry was evicted, was never cached, or belongs to a replaced generation. `TenantEntry.epoch`
-records the epoch an entry was installed or invalidated at; no code reads it.
+records the epoch an entry was installed or invalidated at. `isCurrentLoad` compares it with the
+session map when a caller consumes a load's result. An invalidation marks only a cached entry
+stale, so this comparison is what rejects an entry that was evicted before the invalidation.
 
-After each load, `ensureTenant` serves the entry the current generation's cache holds only if it
-is not marked stale. One invalidation during a load leads to a second read, which installs or
-confirms current rows. A further invalidation during that second read discards the load and leaves
-the cached entry marked stale: that entry predates an invalidation this instance has already
-returned to its caller, so every caller that shared the load, the one that started it and those
-that joined it, loads again. An operation runs at most three loads (`TENANT_LOAD_ATTEMPTS`), each
-with at most two passes over the store, and then fails closed with `PolicyUnavailableError`
-reason `STALE`, which is not sticky: the next operation loads again. With no cached entry after a load, it fails
-with `STORE_UNREACHABLE`. Writes are fenced as well: the policy fence compares the tenant revision
-inside the mutation transaction and returns `TENANT_ROLES_CHANGED`.
+A successful load returns its own `{ active, entry }` pair, and `ensureTenant` serves that pair
+directly instead of looking the entry up again. Another tenant may therefore evict the entry before
+the caller resumes without failing the operation. `isCurrentLoad` must hold first: `active` is
+still the installed generation and the one the entry was built for, that generation is not
+superseded, the entry is not marked stale, its epoch matches the tenant's, and the tenant has no
+sticky failure. When the active generation is superseded, `ensureTenant` returns to `pinTenant`,
+which refreshes first. Any other load that was discarded or is no longer current is run again.
+
+One invalidation during a load leads to a second read, which installs or confirms current rows. A
+further invalidation during that second read discards the load and leaves the cached entry marked
+stale: that entry predates an invalidation this instance has already returned to its caller, so
+every caller that shared the load, the one that started it and those that joined it, loads again.
+Each `ensureTenant` call runs at most three loads (`TENANT_LOAD_ATTEMPTS`), each with at most two
+passes over the store, and then fails closed with `PolicyUnavailableError` reason `STALE`, which is
+not sticky: the next operation loads again. The bound is per call, not per operation: when the
+generation is superseded, `pinTenant` refreshes and calls `ensureTenant` again, up to three times in
+all (`POINTER_LOAD_ATTEMPTS`).
+
+When a load fails with an outage that `tolerate` accepts, there is no result to serve. Only an entry
+that the current generation's cache still holds and that is not marked stale may stand in for it.
+If the entry is absent or stale, the operation fails with `STORE_UNREACHABLE`. Writes are
+fenced as well: the policy fence compares the tenant revision inside the mutation transaction and
+returns `TENANT_ROLES_CHANGED`.
 
 A local invalidation shortens the staleness window to nothing for that tenant: if the store is
 unreachable while the entry is marked stale, the operation fails with `STORE_UNREACHABLE` instead

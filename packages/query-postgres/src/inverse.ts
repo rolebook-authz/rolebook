@@ -23,6 +23,7 @@ export function inverse(
 			: "";
 	const { column, bind, comparison, value: factValue } = renderer(enums, values, prefix, snapshot);
 	const edges = new Map<string, string>();
+	const required = new Map<string, string>();
 	const allowed = classes.filter((c) => c.decision.allowed);
 	const common = new Map<number, string>();
 	const grants: string[] = [];
@@ -34,9 +35,14 @@ export function inverse(
 				const tag = tuple[i++];
 				if (!snapshot || (tag !== "true" && tag !== "false"))
 					throw new ListError("RESOURCE_INVALID");
+				const position = i - 1;
 				const alias = `b${i}`;
-				if (!edges.has(alias)) edges.set(alias, existence(snapshot, axis.fact, values));
-				tests.push(tag === "true" ? `rb.${alias}` : `NOT rb.${alias}`);
+				// An edge that every allowed class has factors out of the union. As a
+				// plain conjunct, PostgreSQL can start from the relationship table.
+				const factored = allowed.every((a) => a.tuple[position] === "true");
+				const found = factored ? required : edges;
+				if (!found.has(alias)) found.set(alias, existence(snapshot, axis.fact, values));
+				if (!factored) tests.push(tag === "true" ? `rb.${alias}` : `NOT rb.${alias}`);
 				continue;
 			}
 			const c = axis.kind === "scope" ? axis.column : axis.fact.value;
@@ -88,9 +94,11 @@ export function inverse(
 	}
 	const union = `(${grants.join(" OR ") || "FALSE"})`;
 	const result = common.size ? `(${[...common.values()].join(" AND ")} AND ${union})` : union;
-	if (!edges.size) return result;
+	const conjuncts = [...required.values()];
+	if (!edges.size) return [...conjuncts, result].join(" AND ");
 	// Evaluate each correlated EXISTS once per root even for a 256-class
 	// union. Keep the private columns out of the root and disclosure scopes.
 	const fields = [...edges].map(([alias, sql]) => `${sql} AS ${alias}`);
-	return `(SELECT ${result} FROM (SELECT ${fields.join(", ")} OFFSET 0) AS rb)`;
+	conjuncts.push(`(SELECT ${result} FROM (SELECT ${fields.join(", ")} OFFSET 0) AS rb)`);
+	return conjuncts.join(" AND ");
 }

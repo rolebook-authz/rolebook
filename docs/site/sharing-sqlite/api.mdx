@@ -992,6 +992,11 @@ function createSqlitePolicyStore(options: CreateSqlitePolicyStoreOptions): Polic
 
 A `PolicyStore` on SQLite, with busy retries.
 
+Pass a page's `nextCursor` back unchanged. Each list method refuses a cursor that does not decode, or
+that has a field not in the exact form the store issues, with
+[`PolicyAdministrationError`](/docs/sharing/api-errors#policyadministrationerror) and code
+`INVALID_CURSOR`, before it queries the database.
+
 ### `CreateSqlitePolicyStoreOptions`
 
 ```ts api="@rolebook/sharing-sqlite"
@@ -1573,9 +1578,48 @@ function createSqliteProtectedWriteAdapter(options: CreateSqliteProtectedWriteAd
     lookupManagedReceipt(value: ManagedUpdateIntent): Promise<MutationReceipt | undefined>;
     lookupReceipt(value: ProtectedUpdateIntent): Promise<MutationReceipt | undefined>;
   }>;
-  delegatedDispatchOptions(): DelegatedDispatchOptions<ImmediateSqliteTransaction>;
+  delegatedDispatchOptions: () => DelegatedDispatchOptions<ImmediateSqliteTransaction>;
+  agentRunAuthority(): {
+    readonly dispatch: DelegatedDispatchOptions<ImmediateSqliteTransaction>;
+    readonly resourceType: string;
+    readonly authorityEpoch: string;
+    admitRestoreEpoch(tenantId: string): Promise<AdmittedRestoreEpochGate | null>;
+    writer(scope: {
+      readonly tenantId: string;
+      readonly actor: ResourceRef;
+      readonly representedSubject: ResourceRef;
+      readonly audience: string;
+      readonly runId: string;
+      readonly restoreEpoch: string;
+      readonly invocationId: string;
+    }, onInternalError?: (error: unknown) => void): {
+      withManagedUpdate(update: Omit<ManagedUpdateIntent, "idempotencyKey">): Promise<ProtectedWriteResult>;
+      resolveOutcomeForIntent(token: DelegatedAttemptHandle, update: Omit<ManagedUpdateIntent, "idempotencyKey"> | undefined): Promise<ResolvedOutcome>;
+    };
+    sealAttempt(scope: {
+      readonly tenantId: string;
+      readonly actor: ResourceRef;
+      readonly representedSubject: ResourceRef;
+      readonly audience: string;
+      readonly runId: string;
+      readonly restoreEpoch: string;
+      readonly invocationId: string;
+    }, token: DelegatedAttemptHandle): string | undefined;
+    openAttempt(scope: {
+      readonly tenantId: string;
+      readonly actor: ResourceRef;
+      readonly representedSubject: ResourceRef;
+      readonly audience: string;
+      readonly runId: string;
+      readonly restoreEpoch: string;
+      readonly invocationId: string;
+    }, handle: string): DelegatedAttemptHandle | undefined;
+  };
 }>;
 ```
+
+`agentRunAuthority()` (from 2.1.0) is the storage port of [agent runs](/docs/sharing/agent-runs). It throws `TypeError` unless `managed`, `delegatedAttempts`, `delegatedWriteAuthority` and a delegation store are configured and `@rolebook/sharing` is 2.1.0 or later. Its `writer()` passes the original error behind an `UNAVAILABLE` answer to the optional `onInternalError`. An update makes one attempt, so `SQLITE_BUSY` from another writer is reported there too.
+
 ### `ProtectedWriteDeniedError`
 
 ```ts api="@rolebook/sharing-sqlite"

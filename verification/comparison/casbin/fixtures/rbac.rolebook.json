@@ -1,0 +1,32 @@
+{
+	"version": "casbin-parity-rbac",
+	"resources": {
+		"folder": {
+			"actions": ["read"]
+		},
+		"doc": {
+			"parent": "folder",
+			"actions": ["read", "edit"]
+		}
+	},
+	"roles": {
+		"reader": {
+			"scope": "doc",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "doc:read"
+				}
+			]
+		},
+		"editor": {
+			"scope": "doc",
+			"rules": [
+				{
+					"effect": "allow",
+					"permission": "doc:edit"
+				}
+			]
+		}
+	}
+}

@@ -39,6 +39,15 @@ Either transport may be omitted: its tab then says it is not connected, never th
 An action the transport does not provide is not offered. The tabs follow the WAI-ARIA tabs pattern
 (arrow keys, Home and End move between them).
 
+After an action the list reloads. If the action's button had focus, focus moves to the panel. If you
+pass a different transport while an action runs, the list reloads through the new one.
+
+When the user can switch tenants, set `key={tenantId}` on `ApprovalInbox`. The inbox then starts
+fresh for each tenant, and the result of an action still running for the previous tenant is not
+announced. Without the key, the previous tenant's last announcement stays. If an action is still
+running, the new tenant's buttons stay unavailable until it ends. Its result is then announced in the
+new tenant's inbox, and a refusal or error also moves keyboard focus there.
+
 ```tsx
 import { ApprovalInbox } from "@rolebook/react/admin";
 

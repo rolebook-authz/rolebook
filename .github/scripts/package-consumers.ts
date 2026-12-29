@@ -13,7 +13,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { satisfies } from "semver";
@@ -88,17 +88,86 @@ function readJson<T>(path: string): T {
 	return JSON.parse(readFileSync(path, "utf8")) as T;
 }
 
-function spawn(
+async function spawn(
 	command: string,
 	args: readonly string[],
 	cwd: string,
-): { exitCode: number; stdout: string; stderr: string } {
-	const result = Bun.spawnSync([command, ...args], { cwd, stdout: "pipe", stderr: "pipe" });
-	return {
-		exitCode: result.exitCode ?? 1,
-		stdout: result.stdout.toString(),
-		stderr: result.stderr.toString(),
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+	const child = Bun.spawn([command, ...args], {
+		cwd,
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [exitCode, stdout, stderr] = await Promise.all([
+		child.exited,
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+	]);
+	return { exitCode, stdout, stderr };
+}
+
+const TAR_DIAGNOSTIC_LIMIT = 2_000;
+
+type RunTar = (
+	args: readonly string[],
+	cwd: string,
+) => Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }>;
+
+/**
+ * Runs `tar` on a packed archive and returns its stdout. A failed `tar` can still print a valid
+ * manifest or a plausible listing, or leave part of a directory, so any nonzero exit throws.
+ */
+async function readArchive(
+	runTar: RunTar,
+	name: string,
+	operation: "manifest read" | "extraction" | "file listing",
+	args: readonly string[],
+	cwd: string,
+): Promise<string> {
+	const result = await runTar(args, cwd);
+	if (result.exitCode !== 0) {
+		const stderr = result.stderr.trim() || "no diagnostic on stderr";
+		const diagnostic =
+			stderr.length > TAR_DIAGNOSTIC_LIMIT
+				? `${stderr.slice(0, TAR_DIAGNOSTIC_LIMIT)}\n[truncated]`
+				: stderr;
+		throw new Error(
+			`${name}: tar ${operation} failed with exit code ${result.exitCode}\n${diagnostic}`,
+		);
+	}
+	return result.stdout;
+}
+
+/** A check that reports into its own list, so the report order does not depend on timing. */
+type Job = (failures: string[]) => Promise<void>;
+
+/** How many consumers install and type-check at once. Each one works in its own directory. */
+const JOBS = Math.min(4, availableParallelism());
+
+/**
+ * Runs the jobs, at most `limit` at a time, and returns their failures in the order of `jobs`. When
+ * a job throws, no further job starts, and its message is reported once every running job has
+ * ended: the caller then removes the directories they work in.
+ */
+export async function runJobs(jobs: readonly Job[], limit = JOBS): Promise<string[]> {
+	const reports = jobs.map((): string[] => []);
+	let next = 0;
+	let stopped = false;
+	const worker = async () => {
+		while (!stopped && next < jobs.length) {
+			const index = next++;
+			const report = reports[index] ?? [];
+			try {
+				await jobs[index]?.(report);
+			} catch (error) {
+				stopped = true;
+				report.push(error instanceof Error ? error.message : String(error));
+			}
+		}
 	};
+	await Promise.all(Array.from({ length: Math.max(1, limit) }, worker));
+	return reports.flat();
 }
 
 export function unresolvedSpecifiers(manifest: Manifest): string[] {
@@ -165,6 +234,39 @@ export function unscopedCoreSourceFailures(
 		);
 }
 
+/**
+ * What the packed AI packages may import, in declarations and in modules. The engine and the MCP
+ * package work without any AI framework, and each framework package knows only its own.
+ */
+const AI_PACKAGE_IMPORTS: Readonly<Record<string, readonly string[]>> = {
+	"@rolebook/ai": ["@rolebook/core", "@rolebook/guardrails", "@rolebook/sharing"],
+	"@rolebook/mcp": ["@rolebook/ai"],
+	"@rolebook/tanstack-ai": ["@rolebook/ai", "@tanstack/ai"],
+	"@rolebook/vercel-ai-sdk": ["@rolebook/ai", "ai"],
+};
+const IMPORT_SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(["'])([^"'\s]+)\1/g;
+
+/** Imports of a packed AI package beyond the packages it may load or name in a type. */
+export function aiPackageImportFailures(
+	label: string,
+	files: readonly { readonly path: string; readonly text: string }[],
+): string[] {
+	const allowed = AI_PACKAGE_IMPORTS[label];
+	if (!allowed) return [];
+	return files
+		.filter((file) => /\.(?:[cm]?js|d\.[cm]?ts)$/.test(file.path))
+		.flatMap((file) =>
+			[...file.text.matchAll(IMPORT_SPECIFIER)]
+				.map((match) => match[2] ?? "")
+				.filter(
+					(specifier) =>
+						!specifier.startsWith("./") &&
+						!allowed.some((name) => specifier === name || specifier.startsWith(`${name}/`)),
+				)
+				.map((specifier) => `${label}: ${file.path} imports ${specifier}`),
+		);
+}
+
 function packedFiles(directory: string): { path: string; text: string }[] {
 	return readdirSync(directory, { recursive: true, withFileTypes: true })
 		.filter((entry) => entry.isFile())
@@ -179,7 +281,7 @@ function exportKeys(value: unknown): string[] {
 	return keys.length > 0 ? keys : ["."];
 }
 
-function workspacePackages(root: string): PackageInfo[] {
+export function workspacePackages(root: string): PackageInfo[] {
 	const rootManifest = readJson<Manifest>(join(root, "package.json"));
 	const directories = ["."];
 	for (const pattern of rootManifest.workspaces ?? []) {
@@ -241,9 +343,9 @@ function sha256File(path: string): string {
 	return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
-function pack(root: string, pkg: PackageInfo, destination: string): string {
+async function pack(root: string, pkg: PackageInfo, destination: string): Promise<string> {
 	mkdirSync(destination, { recursive: true });
-	const result = spawn(
+	const result = await spawn(
 		process.execPath,
 		["pm", "pack", "--destination", destination, "--ignore-scripts"],
 		join(root, pkg.directory),
@@ -257,8 +359,8 @@ function pack(root: string, pkg: PackageInfo, destination: string): string {
 	return tarball;
 }
 
-function toolVersion(command: string, args: readonly string[]): string {
-	const result = spawn(command, args, process.cwd());
+async function toolVersion(command: string, args: readonly string[]): Promise<string> {
+	const result = await spawn(command, args, process.cwd());
 	return (result.stdout || result.stderr).trim().split("\n")[0] ?? "unknown";
 }
 
@@ -423,7 +525,7 @@ async function npmInstall(
 	npm: string,
 	peerResolution: PeerResolution = "legacy",
 ): Promise<string> {
-	const result = spawn(
+	const result = await spawn(
 		npm,
 		[
 			"install",
@@ -522,15 +624,17 @@ type EntryRef = readonly [name: string, subpath: string];
 
 export type NormalPeerRecipe = {
 	readonly label: string;
-	/** The recipe runs when this package is selected. */
-	readonly trigger: string;
+	/** The recipe runs when all of these packages are selected. */
+	readonly triggers: readonly string[];
 	/** The application's direct dependencies from this checkout, as the docs advertise them. */
 	readonly packages: readonly string[];
 	/**
 	 * Registry packages the application installs beside them, at their pin (`externalPeers`). The
-	 * recipe runs again for each of their variants (`externalPeerVariants`).
+	 * recipe runs again for each of their variants (`externalPeerVariants`), unless `pinsOnly`.
 	 */
 	readonly externals: readonly string[];
+	/** Set when a variant of one external does not go with the pin of another. */
+	readonly pinsOnly?: boolean;
 	/** Matrix entry fixtures that must typecheck. */
 	readonly entries: readonly EntryRef[];
 	/** Hand-written fixtures in the fixture root that must typecheck. */
@@ -569,7 +673,7 @@ const sharingNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		{
 			// `@rolebook/guardrails` is an optional peer: the root entries must not need it.
 			label: `recipe-sharing-${dialect}`,
-			trigger: adapter,
+			triggers: [adapter],
 			packages: sharing,
 			externals: [],
 			entries: roots,
@@ -582,7 +686,7 @@ const sharingNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		},
 		{
 			label: `recipe-sharing-${dialect}-guardrails`,
-			trigger: adapter,
+			triggers: [adapter],
 			packages: [...sharing, "@rolebook/guardrails"],
 			externals: [],
 			entries: [...roots, [adapter, "./guardrails"]],
@@ -591,7 +695,7 @@ const sharingNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 		},
 		{
 			label: `recipe-better-auth-${dialect}`,
-			trigger: "@rolebook/better-auth",
+			triggers: ["@rolebook/better-auth"],
 			packages: [...sharing, "@rolebook/better-auth"],
 			// Better Auth 1.7.14's own declarations import `bun:sqlite` types.
 			externals: ["better-auth", "bun-types"],
@@ -603,11 +707,106 @@ const sharingNormalPeerRecipes: readonly NormalPeerRecipe[] = (
 	];
 });
 
+const AI_ENGINE = ["@rolebook/core", "@rolebook/guardrails", "@rolebook/sharing", "@rolebook/ai"];
+/** AI packages, frameworks and other packages that an AI recipe must not receive unless it lists them. */
+const AI_UNUSED = [
+	"@rolebook/mcp",
+	"@rolebook/tanstack-ai",
+	"@rolebook/vercel-ai-sdk",
+	"@ai-sdk/mcp",
+	"@tanstack/ai",
+	"ai",
+	"@rolebook/sharing-postgres",
+	"@rolebook/sharing-sqlite",
+	"@rolebook/teams",
+	...UI_PACKAGES,
+];
+
+/** One recipe for each AI package alone, and recipes for the combinations that must share one engine. */
+const aiNormalPeerRecipes: readonly NormalPeerRecipe[] = (
+	[
+		{
+			label: "recipe-ai",
+			triggers: ["@rolebook/ai"],
+			externals: [],
+			entries: [
+				["@rolebook/ai", "."],
+				["@rolebook/ai", "./adapter"],
+			],
+			fixtures: ["ai-adapter.ts"],
+		},
+		{
+			label: "recipe-mcp",
+			triggers: ["@rolebook/mcp"],
+			adapters: ["@rolebook/mcp"],
+			externals: [],
+			entries: [["@rolebook/mcp", "."]],
+			fixtures: [],
+		},
+		{
+			label: "recipe-vercel-ai-sdk",
+			triggers: ["@rolebook/vercel-ai-sdk"],
+			adapters: ["@rolebook/vercel-ai-sdk"],
+			// The SDK's own declarations import `json-schema` types.
+			externals: ["ai", "@types/json-schema", "zod"],
+			entries: [["@rolebook/vercel-ai-sdk", "."]],
+			fixtures: [],
+			// AI SDK 6 is supported from 6.0.202.
+			refused: { peer: "ai", version: "6.0.201" },
+		},
+		{
+			label: "recipe-vercel-ai-sdk-mcp-client",
+			triggers: ["@rolebook/vercel-ai-sdk"],
+			adapters: ["@rolebook/vercel-ai-sdk"],
+			// `@ai-sdk/mcp` 2 goes with AI SDK 7 only.
+			externals: ["ai", "@ai-sdk/mcp", "@types/json-schema", "zod"],
+			pinsOnly: true,
+			entries: [],
+			fixtures: ["ai-mcp-client.ts"],
+		},
+		{
+			label: "recipe-tanstack-ai",
+			triggers: ["@rolebook/tanstack-ai"],
+			adapters: ["@rolebook/tanstack-ai"],
+			externals: ["@tanstack/ai"],
+			entries: [["@rolebook/tanstack-ai", "."]],
+			fixtures: [],
+			refused: { peer: "@tanstack/ai", version: "1.15.0" },
+		},
+		{
+			label: "recipe-ai-adapters",
+			// The engine alone selects no adapter, and an adapter alone does not select the others.
+			triggers: [
+				"@rolebook/ai",
+				"@rolebook/mcp",
+				"@rolebook/tanstack-ai",
+				"@rolebook/vercel-ai-sdk",
+			],
+			adapters: ["@rolebook/mcp", "@rolebook/tanstack-ai", "@rolebook/vercel-ai-sdk"],
+			externals: ["ai", "@tanstack/ai", "@types/json-schema", "zod"],
+			entries: [],
+			fixtures: ["ai-adapters.ts"],
+		},
+	] as const satisfies readonly (Omit<NormalPeerRecipe, "packages" | "absent"> & {
+		readonly adapters?: readonly string[];
+	})[]
+).map((recipe): NormalPeerRecipe => {
+	const {
+		adapters = [],
+		...rest
+	}: { readonly adapters?: readonly string[] } & Omit<NormalPeerRecipe, "packages" | "absent"> =
+		recipe;
+	const packages = [...AI_ENGINE, ...adapters];
+	const installed = new Set([...packages, ...rest.externals]);
+	return { ...rest, packages, absent: AI_UNUSED.filter((name) => !installed.has(name)) };
+});
+
 export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	...sharingNormalPeerRecipes,
+	...aiNormalPeerRecipes,
 	{
 		label: "recipe-core-query-analysis",
-		trigger: "@rolebook/core",
+		triggers: ["@rolebook/core"],
 		packages: ["@rolebook/core"],
 		externals: [],
 		entries: [
@@ -626,7 +825,7 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	{
 		// npm never installs an optional peer by itself, so the application lists hono directly.
 		label: "recipe-core-hono",
-		trigger: "@rolebook/core",
+		triggers: ["@rolebook/core"],
 		packages: ["@rolebook/core"],
 		externals: ["hono"],
 		entries: [["@rolebook/core", "./middleware/hono"]],
@@ -643,7 +842,7 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	},
 	{
 		label: "recipe-server-hono",
-		trigger: "@rolebook/server",
+		triggers: ["@rolebook/server"],
 		packages: ["@rolebook/core", "@rolebook/sharing", "@rolebook/server"],
 		externals: ["hono"],
 		entries: [["@rolebook/server", "./hono"]],
@@ -651,8 +850,32 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 		absent: ["@rolebook/query-postgres", "@rolebook/guardrails", "@rolebook/teams", ...UI_PACKAGES],
 	},
 	{
+		label: "recipe-better-auth-drizzle",
+		triggers: ["@rolebook/better-auth"],
+		packages: [
+			"@rolebook/core",
+			"@rolebook/sharing",
+			"@rolebook/sharing-postgres",
+			"@rolebook/better-auth",
+		],
+		// `drizzle-orm/node-postgres` needs `pg`; Better Auth's own declarations need `bun:sqlite`.
+		externals: ["better-auth", "drizzle-orm", "pg", "bun-types"],
+		entries: [["@rolebook/better-auth", "./drizzle"]],
+		fixtures: [],
+		// Drizzle 1.0 is supported from rc.6, the first candidate that exports `PgDatabase`.
+		refused: { peer: "drizzle-orm", version: "1.0.0-rc.5" },
+		compilerOptions: { types: ["node", "bun-types"] },
+		absent: [
+			"@rolebook/sharing-sqlite",
+			"@rolebook/guardrails",
+			"@rolebook/teams",
+			"@libsql/client",
+			...UI_PACKAGES,
+		],
+	},
+	{
 		label: "recipe-query-postgres",
-		trigger: "@rolebook/query-postgres",
+		triggers: ["@rolebook/query-postgres"],
 		packages: ["@rolebook/core", "@rolebook/query-postgres"],
 		externals: ["pg"],
 		entries: [["@rolebook/query-postgres", "."]],
@@ -675,12 +898,16 @@ export const NORMAL_PEER_RECIPES: readonly NormalPeerRecipe[] = [
 	},
 ];
 
-function typecheck(
+/** The recipes for a selection. Each package they list must then have been packed. */
+export const applicableRecipes = (selected: ReadonlySet<string>): readonly NormalPeerRecipe[] =>
+	NORMAL_PEER_RECIPES.filter(({ triggers }) => triggers.every((name) => selected.has(name)));
+
+async function typecheck(
 	tsc: string,
 	consumer: string,
 	config: string,
-): { exitCode: number; output: string } {
-	const result = spawn(tsc, ["-p", config, "--pretty", "false"], consumer);
+): Promise<{ exitCode: number; output: string }> {
+	const result = await spawn(tsc, ["-p", config, "--pretty", "false"], consumer);
 	return { exitCode: result.exitCode, output: `${result.stdout}\n${result.stderr}` };
 }
 
@@ -695,6 +922,10 @@ export async function verifyPackageConsumers(options: {
 	readonly toolsRoot?: string;
 	readonly keep?: boolean;
 	readonly resultPath?: string;
+	/** Test hook: the parent of the work directory. Defaults to the system temporary directory. */
+	readonly tempParent?: string;
+	/** Test hook: runs `tar` for the archive reads. Defaults to the real command. */
+	readonly runTar?: RunTar;
 }): Promise<PackageConsumerResult> {
 	const root = resolve(options.root);
 	const toolsRoot = options.toolsRoot ?? resolve(scriptDirectory, "../..");
@@ -703,10 +934,13 @@ export async function verifyPackageConsumers(options: {
 	const failures: string[] = [];
 	const exitCodes: Record<string, number> = {};
 	const packed: { name: string; version: string; sha256: string; tarball: string }[] = [];
-	const directory = mkdtempSync(join(tmpdir(), "rolebook-package-consumers-"));
+	const runTar = options.runTar ?? ((args, cwd) => spawn("tar", args, cwd));
+	const directory = mkdtempSync(
+		join(options.tempParent ?? tmpdir(), "rolebook-package-consumers-"),
+	);
 	let skipped = false;
 	try {
-		const npmVersion = toolVersion("npm", ["--version"]);
+		const npmVersion = await toolVersion("npm", ["--version"]);
 		if (matrix.npmVersion && npmVersion !== matrix.npmVersion) {
 			throw new Error(`npm ${npmVersion} is not the pinned version ${matrix.npmVersion}.`);
 		}
@@ -763,7 +997,7 @@ export async function verifyPackageConsumers(options: {
 				schemaVersion: 1,
 				ok: true,
 				skipped: true,
-				commit: toolVersion("git", ["rev-parse", "HEAD"]),
+				commit: await toolVersion("git", ["rev-parse", "HEAD"]),
 				tools: { npm: npmVersion },
 				packages: [],
 				matrix: [],
@@ -787,27 +1021,36 @@ export async function verifyPackageConsumers(options: {
 		}
 		if (failures.length > 0) throw new Error(failures.join("\n"));
 		const ordered = buildOrder(packages, names);
+		const lints: Job[] = [];
 		for (const pkg of ordered) {
-			const built = spawn(process.execPath, ["run", "build"], join(root, pkg.directory));
+			const built = await spawn(process.execPath, ["run", "build"], join(root, pkg.directory));
 			exitCodes[`build:${pkg.name}`] = built.exitCode;
 			if (built.exitCode !== 0) {
 				throw new Error(`${pkg.name}: build failed\n${built.stderr || built.stdout}`);
 			}
-			const archive = pack(root, pkg, join(directory, "tarballs"));
+			const archive = await pack(root, pkg, join(directory, "tarballs"));
 			const tarball = candidate && pkg === core ? stageCorePeer(archive, candidate) : archive;
 			const packedManifest = JSON.parse(
-				spawn("tar", ["-xOf", tarball, "package/package.json"], root).stdout,
+				await readArchive(
+					runTar,
+					pkg.name,
+					"manifest read",
+					["-xOf", tarball, "package/package.json"],
+					root,
+				),
 			) as Manifest;
 			failures.push(...unresolvedSpecifiers(packedManifest));
 			failures.push(...unscopedCoreManifestFailures(packedManifest));
 			const unpacked = join(directory, "unpacked", pkg.directory);
 			mkdirSync(unpacked, { recursive: true });
-			spawn("tar", ["-xzf", tarball, "-C", unpacked], root);
-			failures.push(
-				...unscopedCoreSourceFailures(pkg.name, packedFiles(join(unpacked, "package"))),
-			);
-			const archiveFiles = spawn("tar", ["-tzf", tarball], root)
-				.stdout.split("\n")
+			await readArchive(runTar, pkg.name, "extraction", ["-xzf", tarball, "-C", unpacked], root);
+			const sources = packedFiles(join(unpacked, "package"));
+			failures.push(...unscopedCoreSourceFailures(pkg.name, sources));
+			failures.push(...aiPackageImportFailures(pkg.name, sources));
+			const archiveFiles = (
+				await readArchive(runTar, pkg.name, "file listing", ["-tzf", tarball], root)
+			)
+				.split("\n")
 				.map((line) => line.replace(/^package\//, ""))
 				.filter(Boolean);
 			const targets: string[] = [];
@@ -828,21 +1071,24 @@ export async function verifyPackageConsumers(options: {
 				sha256: digest,
 				tarball,
 			});
-			const publint = spawn(
-				join(toolsRoot, "node_modules/.bin/publint"),
-				["run", tarball, "--strict", "--pack", "false"],
-				root,
-			);
-			exitCodes[`publint:${pkg.name}`] = publint.exitCode;
-			if (publint.exitCode !== 0) {
-				failures.push(`${pkg.name}: publint\n${publint.stdout}\n${publint.stderr}`);
-			}
-			const attwArgs = [tarball, "--profile", "esm-only", "--format", "json"];
-			if (pkg.name === "@rolebook/http") attwArgs.push("--exclude-entrypoints", "openapi.json");
-			const attw = spawn(join(toolsRoot, "node_modules/.bin/attw"), attwArgs, root);
-			exitCodes[`attw:${pkg.name}`] = attw.exitCode;
-			if (attw.exitCode !== 0) failures.push(`${pkg.name}: attw\n${attw.stdout}\n${attw.stderr}`);
+			lints.push(async (report) => {
+				const publint = await spawn(
+					join(toolsRoot, "node_modules/.bin/publint"),
+					["run", tarball, "--strict", "--pack", "false"],
+					root,
+				);
+				exitCodes[`publint:${pkg.name}`] = publint.exitCode;
+				if (publint.exitCode !== 0) {
+					report.push(`${pkg.name}: publint\n${publint.stdout}\n${publint.stderr}`);
+				}
+				const attwArgs = [tarball, "--profile", "esm-only", "--format", "json"];
+				if (pkg.name === "@rolebook/http") attwArgs.push("--exclude-entrypoints", "openapi.json");
+				const attw = await spawn(join(toolsRoot, "node_modules/.bin/attw"), attwArgs, root);
+				exitCodes[`attw:${pkg.name}`] = attw.exitCode;
+				if (attw.exitCode !== 0) report.push(`${pkg.name}: attw\n${attw.stdout}\n${attw.stderr}`);
+			});
 		}
+		failures.push(...(await runJobs(lints)));
 		if (failures.length > 0) throw new Error(failures.join("\n"));
 
 		const tarballOf = new Map(packed.map((pkg) => [pkg.name, pkg.tarball]));
@@ -887,7 +1133,8 @@ export async function verifyPackageConsumers(options: {
 			return { consumer, output };
 		};
 
-		const check = (
+		const check = async (
+			report: string[],
 			label: string,
 			consumer: string,
 			files: readonly CheckFile[],
@@ -922,13 +1169,17 @@ export async function verifyPackageConsumers(options: {
 						join(consumer, config),
 						compilerOptions,
 					);
-					const checked = typecheck(join(toolsRoot, "node_modules/.bin/tsc"), consumer, config);
+					const checked = await typecheck(
+						join(toolsRoot, "node_modules/.bin/tsc"),
+						consumer,
+						config,
+					);
 					exitCodes[`${label}:${resolution}:${profile}`] = checked.exitCode;
 					const failed = checked.exitCode !== 0;
 					const wrongFailure =
 						expectFailure && expectedText && !checked.output.includes(expectedText);
 					if (failed !== expectFailure || wrongFailure) {
-						failures.push(
+						report.push(
 							`${label} ${resolution} ${profile} ${expectFailure ? "was expected to fail" : "failed"}${expectedText ? ` with ${expectedText}` : ""}\n${checked.output}`,
 						);
 					}
@@ -937,6 +1188,7 @@ export async function verifyPackageConsumers(options: {
 		};
 
 		const installAndCheck = async (
+			report: string[],
 			label: string,
 			names: readonly string[],
 			extra: Readonly<Record<string, string>>,
@@ -946,18 +1198,22 @@ export async function verifyPackageConsumers(options: {
 			expectedText?: string,
 		) => {
 			const { consumer } = await install(label, names, extra);
-			check(label, consumer, files, expectFailure, compilerOptions, expectedText);
+			await check(report, label, consumer, files, expectFailure, compilerOptions, expectedText);
 		};
 
+		const jobs: Job[] = [];
 		const files = consumerFixtures(selected, matrix, fixtureRoot);
 		const peers: Record<string, string> = { "@types/node": matrix.typesNode };
-		await installAndCheck(
-			"family",
-			closureNames,
-			peers,
-			files.filter((file) => file.peers.length === 0 && file.optionalPeers.length === 0),
-			false,
-		);
+		jobs.push(async (report) => {
+			await installAndCheck(
+				report,
+				"family",
+				closureNames,
+				peers,
+				files.filter((file) => file.peers.length === 0 && file.optionalPeers.length === 0),
+				false,
+			);
+		});
 		const peerGroups = new Map<string, typeof files>();
 		for (const file of files) {
 			const names = [...file.peers, ...file.optionalPeers];
@@ -1003,27 +1259,33 @@ export async function verifyPackageConsumers(options: {
 				});
 			}
 			for (const { suffix, versions } of peerVersionSets(key.split("+"), matrix)) {
-				await installAndCheck(
-					`peers-${key.replaceAll("@", "").replaceAll("/", "-")}${suffix}`,
-					closureNames,
-					{ ...peers, ...versions, ...extra },
-					withTypes,
-					false,
-					Object.keys(compilerOptions).length > 0 ? compilerOptions : undefined,
-				);
+				jobs.push(async (report) => {
+					await installAndCheck(
+						report,
+						`peers-${key.replaceAll("@", "").replaceAll("/", "-")}${suffix}`,
+						closureNames,
+						{ ...peers, ...versions, ...extra },
+						withTypes,
+						false,
+						Object.keys(compilerOptions).length > 0 ? compilerOptions : undefined,
+					);
+				});
 			}
 		}
 		if (selected.some((pkg) => pkg.name === "@rolebook/client")) {
 			const clientOnly = files.filter((file) => file.name.includes("rolebook-client"));
-			await installAndCheck(
-				"client-without-sharing",
-				closureNames.filter((name) => name !== "@rolebook/sharing"),
-				peers,
-				clientOnly,
-				true,
-				undefined,
-				"Cannot find module '@rolebook/sharing'",
-			);
+			jobs.push(async (report) => {
+				await installAndCheck(
+					report,
+					"client-without-sharing",
+					closureNames.filter((name) => name !== "@rolebook/sharing"),
+					peers,
+					clientOnly,
+					true,
+					undefined,
+					"Cannot find module '@rolebook/sharing'",
+				);
+			});
 		}
 		if (selected.some((pkg) => pkg.name === "@rolebook/better-auth")) {
 			// The SQL backends (and teams) are optional peers of @rolebook/better-auth: an application
@@ -1035,28 +1297,31 @@ export async function verifyPackageConsumers(options: {
 				];
 				const label = `better-auth-${dialect}-only`;
 				const names = [`${label}.ts`, `better-auth-${dialect}-entry.ts`];
-				await installAndCheck(
-					label,
-					closureNames.filter((pkg) => !absent.includes(pkg)),
-					{
-						...peers,
-						"better-auth": matrix.externalPeers["better-auth"] ?? "",
-						// Better Auth 1.7.14's own declarations import `bun:sqlite` types, so every Better
-						// Auth consumer needs bun-types, as in the peer groups above.
-						"bun-types": matrix.externalPeers["bun-types"] ?? "",
-					},
-					names.map((name) => ({
-						name,
-						contents: readFileSync(join(fixtureRoot, name), "utf8"),
-						profile: "server" as const,
-						json: false,
-					})),
-					false,
-					{ types: ["node", "bun-types"] },
-				);
-				for (const pkg of absent)
-					if (existsSync(join(directory, label, "node_modules", ...pkg.split("/"))))
-						failures.push(`${label}: ${pkg} was installed; the consumer must not have it`);
+				jobs.push(async (report) => {
+					await installAndCheck(
+						report,
+						label,
+						closureNames.filter((pkg) => !absent.includes(pkg)),
+						{
+							...peers,
+							"better-auth": matrix.externalPeers["better-auth"] ?? "",
+							// Better Auth 1.7.14's own declarations import `bun:sqlite` types, so every Better
+							// Auth consumer needs bun-types, as in the peer groups above.
+							"bun-types": matrix.externalPeers["bun-types"] ?? "",
+						},
+						names.map((name) => ({
+							name,
+							contents: readFileSync(join(fixtureRoot, name), "utf8"),
+							profile: "server" as const,
+							json: false,
+						})),
+						false,
+						{ types: ["node", "bun-types"] },
+					);
+					for (const pkg of absent)
+						if (existsSync(join(directory, label, "node_modules", ...pkg.split("/"))))
+							report.push(`${label}: ${pkg} was installed; the consumer must not have it`);
+				});
 			}
 		}
 		const entryFixtures = (entries: readonly EntryRef[]): CheckFile[] =>
@@ -1070,8 +1335,7 @@ export async function verifyPackageConsumers(options: {
 					fixtureRoot,
 				);
 			});
-		for (const recipe of NORMAL_PEER_RECIPES) {
-			if (!selected.some((pkg) => pkg.name === recipe.trigger)) continue;
+		for (const recipe of applicableRecipes(names)) {
 			const unpacked = recipe.packages.filter((name) => !tarballOf.has(name));
 			if (unpacked.length > 0) {
 				failures.push(`${recipe.label}: ${unpacked.join(", ")} was not packed`);
@@ -1083,84 +1347,92 @@ export async function verifyPackageConsumers(options: {
 					.filter((pkg) => !direct.has(pkg.name))
 					.map((pkg) => [pkg.name, `file:${pkg.tarball}`]),
 			);
-			for (const { suffix, versions } of peerVersionSets(recipe.externals, matrix)) {
-				const label = `${recipe.label}${suffix}`;
-				const { consumer, output } = await install(
-					label,
-					recipe.packages,
-					{ "@types/node": matrix.typesNode, ...versions },
-					"normal",
-					overrides,
-				);
-				failures.push(...peerWarningFailures(label, output));
-				const listed = spawn("npm", ["ls", "--all"], consumer);
-				exitCodes[`${label}:npm-ls`] = listed.exitCode;
-				if (listed.exitCode !== 0)
-					failures.push(`${label}: npm ls --all failed\n${listed.stdout}\n${listed.stderr}`);
-				const hidden = join(consumer, "node_modules/.package-lock.json");
-				if (!existsSync(hidden)) failures.push(`${label}: npm wrote no hidden lockfile`);
-				else {
-					const tree =
-						readJson<{ packages?: Record<string, InstalledNode> }>(hidden).packages ?? {};
-					failures.push(
-						...recipeTreeFailures(label, tree, {
-							required: recipe.packages,
-							absent: recipe.absent,
-							versions,
-						}),
+			const sets = peerVersionSets(recipe.externals, matrix);
+			for (const { suffix, versions } of recipe.pinsOnly ? sets.slice(0, 1) : sets) {
+				jobs.push(async (report) => {
+					const label = `${recipe.label}${suffix}`;
+					const { consumer, output } = await install(
+						label,
+						recipe.packages,
+						{ "@types/node": matrix.typesNode, ...versions },
+						"normal",
+						overrides,
 					);
-				}
-				check(
-					label,
-					consumer,
-					[
-						...entryFixtures(recipe.entries),
-						...recipe.fixtures.map((name) => ({
-							name,
-							contents: readFileSync(join(fixtureRoot, name), "utf8"),
-							profile: "server" as const,
-							json: false,
-						})),
-					],
-					false,
-					recipe.compilerOptions,
-				);
-				if (recipe.control)
-					check(
-						`${label}-control`,
+					report.push(...peerWarningFailures(label, output));
+					const listed = await spawn("npm", ["ls", "--all"], consumer);
+					exitCodes[`${label}:npm-ls`] = listed.exitCode;
+					if (listed.exitCode !== 0)
+						report.push(`${label}: npm ls --all failed\n${listed.stdout}\n${listed.stderr}`);
+					const hidden = join(consumer, "node_modules/.package-lock.json");
+					if (!existsSync(hidden)) report.push(`${label}: npm wrote no hidden lockfile`);
+					else {
+						const tree =
+							readJson<{ packages?: Record<string, InstalledNode> }>(hidden).packages ?? {};
+						report.push(
+							...recipeTreeFailures(label, tree, {
+								required: recipe.packages,
+								absent: recipe.absent,
+								versions,
+							}),
+						);
+					}
+					await check(
+						report,
+						label,
 						consumer,
-						entryFixtures(recipe.control.entries),
-						true,
+						[
+							...entryFixtures(recipe.entries),
+							...recipe.fixtures.map((name) => ({
+								name,
+								contents: readFileSync(join(fixtureRoot, name), "utf8"),
+								profile: "server" as const,
+								json: false,
+							})),
+						],
+						false,
 						recipe.compilerOptions,
-						recipe.control.text,
 					);
+					if (recipe.control)
+						await check(
+							report,
+							`${label}-control`,
+							consumer,
+							entryFixtures(recipe.control.entries),
+							true,
+							recipe.compilerOptions,
+							recipe.control.text,
+						);
+				});
 			}
 			if (recipe.refused) {
 				const { peer, version } = recipe.refused;
 				const label = `${recipe.label}-${version}-refused`;
-				let refusal: string | undefined;
-				try {
-					const dependencies = { "@types/node": matrix.typesNode, [peer]: version };
-					await install(label, recipe.packages, dependencies, "normal", overrides);
-				} catch (error) {
-					refusal = String(error);
-				}
-				exitCodes[`${label}:npm-install`] = refusal === undefined ? 0 : 1;
-				failures.push(...refusedInstallFailures(label, peer, refusal));
+				jobs.push(async (report) => {
+					let refusal: string | undefined;
+					try {
+						const dependencies = { "@types/node": matrix.typesNode, [peer]: version };
+						await install(label, recipe.packages, dependencies, "normal", overrides);
+					} catch (error) {
+						refusal = String(error);
+					}
+					exitCodes[`${label}:npm-install`] = refusal === undefined ? 0 : 1;
+					report.push(...refusedInstallFailures(label, peer, refusal));
+				});
 			}
 		}
+		failures.push(...(await runJobs(jobs)));
 		if (failures.length > 0) throw new Error(failures.join("\n"));
 		const result: PackageConsumerResult = {
 			schemaVersion: 1,
 			ok: true,
 			skipped: false,
-			commit: toolVersion("git", ["-C", root, "rev-parse", "HEAD"]),
+			commit: await toolVersion("git", ["-C", root, "rev-parse", "HEAD"]),
 			tools: {
-				npm: toolVersion("npm", ["--version"]),
-				bun: toolVersion(process.execPath, ["--version"]),
-				tsc: toolVersion(join(toolsRoot, "node_modules/.bin/tsc"), ["--version"]),
-				publint: toolVersion(join(toolsRoot, "node_modules/.bin/publint"), ["--version"]),
-				attw: toolVersion(join(toolsRoot, "node_modules/.bin/attw"), ["--version"]),
+				npm: await toolVersion("npm", ["--version"]),
+				bun: await toolVersion(process.execPath, ["--version"]),
+				tsc: await toolVersion(join(toolsRoot, "node_modules/.bin/tsc"), ["--version"]),
+				publint: await toolVersion(join(toolsRoot, "node_modules/.bin/publint"), ["--version"]),
+				attw: await toolVersion(join(toolsRoot, "node_modules/.bin/attw"), ["--version"]),
 			},
 			packages: packed.map(({ name, version, sha256 }) => ({ name, version, sha256 })),
 			matrix: files.map((file) => file.name),
