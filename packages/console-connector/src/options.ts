@@ -203,6 +203,15 @@ export interface ConsoleConnectorOptions {
 	 * resource type; otherwise construction throws.
 	 */
 	readonly auditRead?: ConsoleAuditReadOptions;
+	/**
+	 * Advertise `decision.events`, so that `sendDecisionEvents` can send decision events to the
+	 * console. Off unless `true`.
+	 *
+	 * @deprecated It copies decision data out of your application, and those events do not include
+	 * what guardrails decided. Leave it unset and keep decision events in your own database with
+	 * `createPostgresDecisionEventStore` from `@rolebook/sharing-postgres` or
+	 * `createSqliteDecisionEventStore` from `@rolebook/sharing-sqlite`.
+	 */
 	readonly enableDecisionEvents?: boolean;
 	/**
 	 * The guardrail set this application runs, from `createConsoleGuardrails()` over the same

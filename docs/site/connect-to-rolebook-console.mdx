@@ -1005,6 +1005,73 @@ await connector.start();
 `ROLEBOOK_ENVIRONMENT_ID` once, give it to `createConsoleGuardrails()`, and return that same
 object from the `state` function.
 
+## Decision events (deprecated)
+
+`enableDecisionEvents` and `sendDecisionEvents()` are deprecated. They send
+[Core decision events](/docs/api#decisionevent) from your application to the console. Do not turn them
+on in a new application.
+
+This route is off unless you set `enableDecisionEvents: true`, and even then the connector collects
+nothing by itself: it sends only the events your code passes to `sendDecisionEvents()`. An application
+that already uses it keeps working as before. No option, method or frame was removed, nothing new is
+logged, and TypeScript marks both names as deprecated.
+
+They are deprecated for these reasons:
+
+- **The events can disagree with guardrails.** Core records its event before
+  [guardrails](/docs/guardrails) decide, so a check that a guardrail then blocks, holds for approval or
+  fails with `GUARDRAIL_ERROR` can be sent as `ALLOWED`. The event format has no code for those outcomes.
+- **Not every process can send them.** Only the connection the console chose as primary can, one call at
+  a time. A call on any other replica, or while another call is still sending, rejects with
+  `Decision delivery unavailable`. Your code has to keep or drop those events.
+- **They copy your data.** An event names the tenant, the actor, the resource and the operation. The
+  console needs none of that to run commands, and your own database can hold it.
+
+### Keep decision events in your database
+
+Give Core's `decisionTelemetry` option an event store as its `sink`. Every replica then writes to your
+database directly, without the connector:
+
+```ts
+import { createAuthorizer, type RolebookPolicy } from "@rolebook/core";
+import {
+  createPostgresDecisionEventStore,
+  type ParameterizedSqlExecutor,
+} from "@rolebook/sharing-postgres";
+
+declare const policy: RolebookPolicy;
+declare const executor: ParameterizedSqlExecutor; // createPgExecutor(pool)
+
+// Run the createPostgresDecisionEventMigrations({ schema, tablePrefix }) step first.
+const decisionEvents = createPostgresDecisionEventStore({
+  executor,
+  schema: "public",
+  tablePrefix: "app",
+});
+
+const authorizer = createAuthorizer(policy, {
+  decisionTelemetry: { tenant: "acme", sink: decisionEvents }, // the tenant from your trusted session
+});
+```
+
+On SQLite, use [`createSqliteDecisionEventStore`](/docs/sharing-sqlite/api#createsqlitedecisioneventstore).
+Both stores read events back one tenant at a time and delete old ones with `pruneDecisionEvents()`.
+Writes are best effort: a failed write never changes a decision and is counted in
+`authorizer.decisionTelemetryMetrics`.
+
+Storing Core's events yourself does not add what guardrails decided. To record the final result of a
+guarded check, use the `onDecision` option of
+[`createGuardedAuthorizer`](/docs/guardrails#check-requests).
+
+### What stays supported
+
+Only sending decision events to the console is deprecated. These are not:
+
+- Core's `decisionTelemetry` option, the `DecisionEvent` type and `createDecisionEvent()`.
+- The PostgreSQL and SQLite decision event stores.
+- The connector's [audit copies](#audit-copies) and [audit reads](#audit-reads). They carry membership
+  changes, not authorization decisions.
+
 ## API
 
 `@rolebook/console-connector`
@@ -1032,7 +1099,8 @@ methods of the objects you gave it.
 ### `ConsoleConnector`
 
 `maxConcurrentMutations` is a diagnostic: the highest number of state-changing commands that ran at
-once, which is always at most 1.
+once, which is always at most 1. `sendDecisionEvents` is deprecated: see
+[Decision events](#decision-events-deprecated).
 
 ```ts api="@rolebook/console-connector"
 interface ConsoleConnector {
@@ -1040,6 +1108,7 @@ interface ConsoleConnector {
   stop(): Promise<void>;
   readonly events: ConsoleConnectorEvents;
   readonly maxConcurrentMutations: number;
+  /** @deprecated Keep decision events in your own database. */
   sendDecisionEvents(tenantId: string, events: readonly import("@rolebook/core").DecisionEvent[], droppedSinceLastBatch?: number): Promise<void>;
 }
 ```
@@ -1070,6 +1139,9 @@ Without `connector`, the connector identifies itself in `hello.connector` as
 `{ name: "@rolebook/console-connector", version: "1.0.0" }`. Pass `connector` to report a custom or
 previous identifier (for example `{ name: "@rolebook/connector", version: "1.0.0" }`).
 
+`enableDecisionEvents` is deprecated and off unless `true`: see
+[Decision events](#decision-events-deprecated).
+
 ```ts api="@rolebook/console-connector"
 interface ConsoleConnectorOptions {
   readonly url: string;
@@ -1085,6 +1157,7 @@ interface ConsoleConnectorOptions {
   readonly inspection?: boolean;
   readonly audit?: ConsoleAuditOptions;
   readonly auditRead?: ConsoleAuditReadOptions;
+  /** @deprecated Keep decision events in your own database. */
   readonly enableDecisionEvents?: boolean;
   readonly guardrails?: ConsoleGuardrails<unknown>;
   readonly authorizeAdministration?: (request: ConsoleAdministrationRequest) => boolean | Promise<boolean>;
