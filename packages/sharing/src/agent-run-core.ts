@@ -197,8 +197,14 @@ export function createRunCore(input: {
 	const { admitRestoreEpoch, issueAgentRunRoot, authorityEpoch, receivingAudience } = input;
 	const { maxRunTtlMs, onInternalError } = input;
 	const report = (error: unknown) => safeReport(onInternalError, error);
+	/** Refuses a new run that ends too late, or has already ended, at `now`. */
+	const requireRunTtl = (expiresAt: number, now: number) => {
+		const ttl = expiresAt - now;
+		if (!(ttl > 0 && ttl <= maxRunTtlMs)) throw new RunRollback("REFUSED");
+	};
 	return {
 		report,
+		requireRunTtl,
 		/** Maps every expected outcome to its result; anything else is reported and unavailable. */
 		async settle<T>(work: () => Promise<T>, failed: (code: AgentRunFailureCode) => T): Promise<T> {
 			try {
@@ -218,10 +224,14 @@ export function createRunCore(input: {
 			if (gate.epoch !== authorityEpoch) throw new RunRollback("UNAVAILABLE");
 			return gate;
 		},
-		/** The last statement of a transaction: the lease still holds on both clocks. */
+		/**
+		 * The last statement of a transaction: the lease still holds on both clocks. Returns the
+		 * database instant it was judged at, for the caller's own deadlines.
+		 */
 		async assertAdmitted(gate: AdmittedRestoreEpochGate, session: DelegationGrantSession) {
 			const sealedAt = await session.sealInstant();
 			if (!(await gate.admitted()) || !gate.validAt(sealedAt)) throw new RunRollback("UNAVAILABLE");
+			return sealedAt;
 		},
 		/** Issues or replays the root grant of one run, then records it in the same transaction. */
 		async issueRun(run: {
@@ -245,11 +255,8 @@ export function createRunCore(input: {
 			});
 			if (!issued.ok) throw new RunRollback(issued.code);
 			const { code, grantId } = issued;
-			if (code === "APPLIED") {
-				// Only a new run is bounded: a replay past its lifetime still names its run.
-				const ttl = mandate.expiresAt - startedAt;
-				if (!(ttl > 0 && ttl <= maxRunTtlMs)) throw new RunRollback("REFUSED");
-			}
+			// Only a new run is bounded: a replay past its lifetime still names its run.
+			if (code === "APPLIED") requireRunTtl(mandate.expiresAt, startedAt);
 			const ref: AgentRunRef = Object.freeze({
 				tenantId: owner.tenantId,
 				audience: receivingAudience,

@@ -486,17 +486,21 @@ its run for a new mandate:
 - **The agent learns nothing about the target.** The next action depends on the catalog, the public
   result code and the attempt only. A submission resolves the target for the owner's later decision and
   stores what it found, but gives one acknowledgement for a target that exists, is missing, belongs to
-  another tenant or is denied. The agent cannot read whether a request was decided. As for a check, a
-  missing incarnation of an ancestor answers `UNAVAILABLE`. Response times are not equalized: loading a
-  target that exists can take longer than finding none.
+  another tenant or is denied. The agent cannot read how a request was decided. It can infer that one is
+  no longer pending, because `cancel()` then refuses and the run can file another request under
+  `maxPendingPerRun`, but approved, rejected and lapsed look the same. As for a check, a missing
+  incarnation of an ancestor answers `UNAVAILABLE`. Response times are not equalized: loading a target
+  that exists can take longer than finding none.
 - **Only the owner of the run decides.** No administrator or approver can. Another user, run or tenant
   gets the answer of an unknown request ID. A review needs the same access as an approval, so it cannot
   show a target that the owner may not access. A queue entry does not name the target.
-- **Approval checks everything at the moment it commits.** In one transaction it fences the policy,
-  the identities and the resource, locks the origin run's grant and then the request, and reads the
-  database clock after the last lock. The owner must be allowed every requested operation and field, the
-  origin run must be active, and the target must be the incarnation that the request was filed for. The
-  grant, the application's binding and the decision commit together or not at all.
+- **Approval checks everything at the moment it commits.** In one transaction it fences the resource's
+  sharing state, the policy and the identities, locks the origin run's grant and then the request, and
+  reads the database clock after the last lock. The owner must be allowed every requested operation and
+  field, the origin run must be active, and the target must be the incarnation that the request was
+  filed for. The deadlines of the request, the origin run, the new run and the owner's evidence are
+  judged again at the instant the transaction is sealed, after the application's binding. The grant, the
+  binding and the decision commit together or not at all.
 - **One request issues at most one grant.** A decided, cancelled, lapsed or unknown state, a malformed
   row, or a request from an earlier restore epoch issues nothing. The grant's key is derived from the
   request ID and cannot be produced by `start()` or an application key.

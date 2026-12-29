@@ -338,7 +338,9 @@ again.
 | `onInternalError` | Receives the failures that a result reports only as `UNAVAILABLE`. |
 
 A wrong configuration throws `TypeError` at startup. After that, expected failures are returned as
-codes and never thrown.
+codes and never thrown. One mistake is not found at startup: a catalog operation that the grant model
+does not delegate. An agent can file a request for it, but `review()` and `decide()` with `"issue"`
+always answer `REFUSED`.
 
 ## Tell the agent what to do next
 
@@ -349,7 +351,7 @@ target, so its answer cannot depend on one:
 | --- | --- |
 | `REFUSED`, and the catalog lists the operation and all its fields | `request_mandate` |
 | `UNAVAILABLE`, up to `maxRetries` attempts | `retry_later` |
-| Anything else | `stop` |
+| Anything else, and malformed input | `stop` |
 
 `request_mandate` does not mean that a request would be approved, or that the run is still active.
 `retry_later` is no permission to repeat an edit under a new invocation ID:
@@ -396,7 +398,7 @@ can.
   names the agent and the run, but not the target.
 - `review(owner, requestId)` returns the exact mandate: agent, target, operations, fields and end. It
   answers `REFUSED` unless the owner could approve the request now, so it never shows a resource that
-  the owner may not access.
+  the owner may not access. It makes the checks of an approval, listed below, and issues nothing.
 - `decide(owner, requestId, "issue")` starts the new run. `decide(owner, requestId, "reject")` closes
   the request.
 
@@ -411,7 +413,13 @@ An approval checks everything again, in the transaction that issues the grant:
 - The policy now allows the owner every requested operation on every requested field.
 - The target is the same resource as when the agent asked, and not one that was created again, or
   created later, under the same ID.
-- The current catalog still allows the request.
+- The current catalog still allows the request, and the grant model delegates its operations.
+
+The approval holds the target's sharing state while it checks, so a revocation, a deny or an ownership
+transfer either commits first and is seen, or waits for the approval. After `recordBinding` returns,
+every time limit is compared with the database clock once more. If the request has lapsed by then, the
+answer is `CONFLICT`. If the first run, or the evidence for the owner's access, has ended, it is
+`REFUSED`. Nothing is issued in either case.
 
 | Code | Meaning |
 | --- | --- |
@@ -447,7 +455,9 @@ stays pending. `AgentRunBindingConflictError` gives `CONFLICT`, any other error 
 | `issue` and `issue` | One new run. One caller sees `APPLIED`, the other `ALREADY_APPLIED`. |
 | `issue` and `reject` | The first to commit wins. The other answers `CONFLICT`. |
 | `issue` and `cancel()` | The first to commit wins. A losing `issue` answers `CONFLICT`, a losing `cancel()` `REFUSED`. |
-| `issue` and the end of the request's time | The clock is read after the locks are taken, so an approval that waited too long answers `CONFLICT`. |
+| `issue` and the end of the request's time | The clock is read after the locks are taken, and again at the end, so an approval that took too long answers `CONFLICT`. |
+| `issue` and a change to who can access the target | If the change commits first, the approval is checked against it. Otherwise the new run exists, and its next check or edit sees the change. |
+| `submit()` twice at once with one key | The request is stored once. One caller sees `APPLIED`, the other `ALREADY_APPLIED`. |
 | `issue` and `stop()` of the first run | If the stop commits first, the approval answers `REFUSED`. Otherwise the new run exists and is stopped on its own. |
 
 On PostgreSQL a transaction that loses a race is retried up to three times in all, on SQLite a call
@@ -457,8 +467,8 @@ repeat the call.
 ### A stored state that is not known
 
 A row with an unknown state, or one whose parts do not fit together, is never decided. Every call for
-it answers `UNAVAILABLE` and reports the row to `onInternalError`. `list()` fails as a whole if such a
-row is among its results.
+it answers `UNAVAILABLE` and reports an `Error` to `onInternalError`. The error does not name the row.
+`list()` fails as a whole if such a row is among its results.
 
 After a database restore, requests from the earlier restore epoch cannot be issued. The agent has to
 ask again from a run of the new epoch.
@@ -679,7 +689,7 @@ What `recordBinding` receives. `originRunId` is the run that asked.
 function createMemoryMandateRequestStore(): MandateRequestStore<DelegationGrantSession>;
 ```
 
-A store for tests. It works inside the transactions of `createMemoryDelegationGrantStore()` only.
+A store for tests. It works inside the transactions of `createMemoryDelegationGrantStore()` only, and a session throws `TypeError` once its transaction has ended.
 
 ### `MandateRequestStore`
 
@@ -772,7 +782,7 @@ interface MandateRequestPageQuery {
 }
 ```
 
-`listPending()` returns at most `take` pending requests that end after `now`, with IDs after `after`, in ascending code-unit order.
+`listPending()` returns at most `take` pending requests that end after `now`, with IDs after `after`, in ascending UTF-8 byte order.
 
 ## @rolebook/sharing-postgres/mandate-requests
 
@@ -794,7 +804,7 @@ The migration for `applyPostgresMigrations()`. See [Create the table](#create-th
 function createPostgresMandateRequestStore(options: PostgresMandateRequestOptions): MandateRequestStore<SerializablePostgresTransaction>;
 ```
 
-The store. A missing table, a view, a table with triggers or row-level security, or a temporary table of the same name makes every call `UNAVAILABLE`.
+The store. A missing table, a view, a table with triggers or row-level security, or a temporary table of the same name makes every call `UNAVAILABLE`. So does a table whose columns, collations, primary key, constraints or indexes are no longer the ones the migration created.
 
 ### `PostgresMandateRequestOptions`
 

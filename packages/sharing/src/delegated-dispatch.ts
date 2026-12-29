@@ -30,6 +30,13 @@ export interface DelegatedDispatchOptions<Tx> {
 	loadCheck(tx: Tx, context: TenantContext, resource: ResourceRef): Promise<CheckFacts | undefined>;
 	loadIssue(tx: Tx, context: TenantContext): Promise<IssueFacts>;
 	loadPolicy(tx: Tx, context: TenantContext): Promise<DelegatedCheckInput["policy"]>;
+	/**
+	 * Keeps the sharing state of one resource from changing until the transaction ends, and starts the
+	 * transaction again when it changed since the transaction began. Call it before `loadIssue()` and
+	 * `loadCheck()`, whose locks come later in the lock order. A missing resource is not an error.
+	 * `createMandateRequests()` requires it.
+	 */
+	lockResource?(tx: Tx, context: TenantContext, resource: ResourceRef): Promise<void>;
 	protectedWriter(context: TenantContext): {
 		resolveOutcomeForIntent(
 			token: DelegatedAttemptHandle,

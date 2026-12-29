@@ -5,11 +5,16 @@ import type {
 	MandateRequestSession,
 	MandateRequestStore,
 } from "./mandate-request-store.js";
-import { onMemoryGrantCommit } from "./memory-grant-store.js";
+import {
+	assertOpenMemoryGrantSession,
+	onMemoryGrantClose,
+	onMemoryGrantCommit,
+} from "./memory-grant-store.js";
 
 /**
  * Process-local, in-memory request store for tests and local development. It joins a transaction of
- * `createMemoryDelegationGrantStore()`: requests and grants are published together or not at all.
+ * `createMemoryDelegationGrantStore()`: requests and grants are published together or not at all. A
+ * session is unusable once that transaction's callback ends.
  */
 export function createMemoryMandateRequestStore(): MandateRequestStore<DelegationGrantSession> {
 	let rows = new Map<string, MandateRequestRow>();
@@ -21,20 +26,27 @@ export function createMemoryMandateRequestStore(): MandateRequestStore<Delegatio
 		row.originRunId === scope.originRunId;
 	return Object.freeze({
 		async session(tx: DelegationGrantSession): Promise<MandateRequestSession> {
+			assertOpenMemoryGrantSession(tx);
 			let draft = drafts.get(tx);
 			if (!draft) {
 				draft = new Map(rows);
-				drafts.set(tx, draft);
 				const committed = draft;
 				onMemoryGrantCommit(tx, () => {
 					rows = new Map(committed);
 				});
+				onMemoryGrantClose(tx, () => drafts.delete(tx));
+				drafts.set(tx, draft);
 			}
-			const open = draft;
+			const own = draft;
+			/** The transaction's rows. A handle kept past the transaction reaches nothing. */
+			const open = () => {
+				assertOpenMemoryGrantSession(tx);
+				return own;
+			};
 			const read = async (tenantId: string, requestId: string) =>
-				open.get(keyOf(tenantId, requestId));
+				open().get(keyOf(tenantId, requestId));
 			const findByKey = async (scope: MandateRequestRunScope, idempotencyKey: string) =>
-				[...open.values()].find(
+				[...open().values()].find(
 					(row) => ofRun(row, scope) && row.idempotencyKey === idempotencyKey,
 				);
 			return Object.freeze({
@@ -43,25 +55,25 @@ export function createMemoryMandateRequestStore(): MandateRequestStore<Delegatio
 				lock: read,
 				findByKey,
 				async countPending(scope, now) {
-					return [...open.values()].filter(
+					return [...open().values()].filter(
 						(row) => ofRun(row, scope) && row.state === "pending" && row.expiresAt > now,
 					).length;
 				},
 				async insert(row) {
 					const key = keyOf(row.tenantId, row.requestId);
-					if (open.has(key) || (await findByKey(row, row.idempotencyKey))) return false;
-					open.set(key, Object.freeze({ ...row }));
+					if (open().has(key) || (await findByKey(row, row.idempotencyKey))) return false;
+					open().set(key, Object.freeze({ ...row }));
 					return true;
 				},
 				async settle({ tenantId, requestId, state, grantId, decidedAt }) {
 					const key = keyOf(tenantId, requestId);
-					const row = open.get(key);
+					const row = open().get(key);
 					if (row?.state !== "pending") return false;
-					open.set(key, Object.freeze({ ...row, state, grantId, decidedAt }));
+					open().set(key, Object.freeze({ ...row, state, grantId, decidedAt }));
 					return true;
 				},
 				async listPending(query) {
-					return [...open.values()]
+					return [...open().values()]
 						.filter(
 							(row) =>
 								row.tenantId === query.tenantId &&

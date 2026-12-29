@@ -1884,3 +1884,43 @@ combined(
 		}
 	},
 );
+
+combined(
+	"locking a dispatch's resource in an enrolled tenant fences its sharing state",
+	async ({ authority, incarnation, project }) => {
+		const { transaction, lockResource, loadCheck } = authority.delegatedDispatchOptions();
+		if (!lockResource) throw new Error("Expected lockResource()");
+		const scope = { tenantId: TENANT, actor: BEA };
+		const ref = { type: "project", id: "project-1" };
+		const other = new Client({ connectionString: postgresTestUrl });
+		await other.connect();
+		const bump = `UPDATE ${project} SET rolebook_sharing_revision = rolebook_sharing_revision + 1 WHERE id = 'project-1'`;
+		try {
+			// A change that commits after the snapshot starts the transaction again.
+			let attempts = 0;
+			await transaction(async (tx) => {
+				attempts += 1;
+				await tx.query("SELECT 1");
+				if (attempts === 1) await other.query(bump);
+				await lockResource(tx, scope, ref);
+			});
+			expect(attempts).toBe(2);
+			// A later one waits for the transaction, which can still load its facts.
+			await other.query("SET lock_timeout = '50ms'");
+			await transaction(async (tx) => {
+				await lockResource(tx, scope, ref);
+				await expect(other.query(bump)).rejects.toThrow("lock timeout");
+				expect(await loadCheck(tx, scope, ref)).toMatchObject({ incarnationId: incarnation });
+			});
+			await other.query(bump);
+			// Neither a missing resource nor one of another type locks a row, and neither is an error.
+			await transaction(async (tx) => {
+				await lockResource(tx, scope, { type: "project", id: "missing" });
+				await lockResource(tx, scope, { type: "workspace", id: "project-1" });
+				await other.query(bump);
+			});
+		} finally {
+			await other.end();
+		}
+	},
+);

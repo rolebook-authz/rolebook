@@ -35,8 +35,10 @@ import {
 import {
 	CONFLICT,
 	createMandateRequestFixture,
+	databaseClock,
 	issued,
 	mandateRequestScenarios,
+	readDatabaseClock,
 	REFUSED,
 	REJECTED,
 	UNUSED_STORAGE,
@@ -82,7 +84,7 @@ function observedConnection(path: string) {
 					get columnNames() {
 						return statement.columnNames;
 					},
-					all: (...values) => statement.all(...values),
+					all: (...values) => [...readDatabaseClock(sql, statement.all(...values))],
 					run(...values) {
 						try {
 							return statement.run(...values);
@@ -266,6 +268,7 @@ describe("SQLite mandate requests", () => {
 	}, 120_000);
 	afterEach(() => {
 		control.onAdmission = undefined;
+		databaseClock.ahead = 0;
 		for (const release of open.splice(0)) release();
 		runs.reset();
 	});
@@ -289,13 +292,17 @@ describe("SQLite mandate requests", () => {
 		for (const item of cases) test(item.name, () => item.run(), 60_000);
 	});
 
-	mandateRequestScenarios(fixture, async (work) => {
-		database.exec("PRAGMA ignore_check_constraints=ON");
-		try {
-			await work();
-		} finally {
-			database.exec("PRAGMA ignore_check_constraints=OFF");
-		}
+	mandateRequestScenarios(fixture, {
+		async withoutChecks(work) {
+			database.exec("PRAGMA ignore_check_constraints=ON");
+			try {
+				await work();
+			} finally {
+				database.exec("PRAGMA ignore_check_constraints=OFF");
+			}
+		},
+		refusal: "Error: Stored mandate request is unreadable",
+		instant: (at) => at,
 	});
 
 	describe("races on separate connections", () => {

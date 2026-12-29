@@ -65,15 +65,17 @@ const COLUMNS: readonly (readonly [string, string, boolean])[] = [
 ];
 const PRIMARY_KEY = ["tenant_id", "request_id"];
 const RUN_KEY = ["tenant_id", "audience", "origin_run_id", "idempotency_key"];
+/** Ends with the request ID, which pages in byte order whatever the database's collation is. */
 const OWNER_PAGE = ["tenant_id", "audience", "owner_type", "owner_id", "request_id"];
+/** Written as PostgreSQL renders them, so an installed constraint is compared without a probe. */
 const CHECKS: readonly (readonly [string, string])[] = [
 	[
 		"mandate_request_state",
-		"state IN ('pending', 'issued', 'rejected', 'cancelled') AND (state = 'issued') = (grant_id IS NOT NULL) AND (state = 'pending') = (decided_at IS NULL)",
+		"(state = ANY (ARRAY['pending'::text, 'issued'::text, 'rejected'::text, 'cancelled'::text])) AND ((state = 'issued'::text) = (grant_id IS NOT NULL)) AND ((state = 'pending'::text) = (decided_at IS NULL))",
 	],
 	[
 		"mandate_request_validity",
-		"created_at >= 0 AND created_at < expires_at AND (decided_at IS NULL OR decided_at >= 0)",
+		"(created_at >= 0) AND (created_at < expires_at) AND ((decided_at IS NULL) OR (decided_at >= 0))",
 	],
 ];
 
@@ -90,10 +92,22 @@ function tableOf(options: PostgresMandateRequestOptions) {
 	return { ...names, schema, tablePrefix, qualified: quoteIdentifier([schema, names.table]) };
 }
 
-/** The run's idempotency key is unique: exactly the named, valid, unconditional btree index. */
-function runKeyValidationSql(relation: string, index: string): string {
+/**
+ * Exactly the named index: a valid, unconditional btree on these columns in ascending order, with the
+ * default operator classes and the columns' own collation, except for a column listed with "C". The
+ * name is also resolved in the current catalog, so an index replaced after this transaction's
+ * snapshot is refused. `indnullsnotdistinct` is read through JSON because PostgreSQL 13 and 14 have
+ * no such column.
+ */
+function indexValidationSql(
+	schema: string,
+	table: string,
+	index: string,
+	columns: readonly (readonly [name: string, collation?: "C"])[],
+	unique: boolean,
+): string {
 	return `DO $$
-DECLARE relation regclass := pg_catalog.to_regclass(${literal(relation)});
+DECLARE relation regclass := pg_catalog.to_regclass(${literal(quoteIdentifier([schema, table]))});
 BEGIN
   IF relation IS NULL THEN RETURN; END IF;
   IF NOT EXISTS (
@@ -101,18 +115,62 @@ BEGIN
     JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
     JOIN pg_catalog.pg_am am ON am.oid = c.relam
     WHERE i.indrelid = relation AND c.relname = ${literal(index)} AND am.amname = 'btree'
-      AND i.indisunique AND i.indimmediate AND i.indisvalid AND i.indisready AND i.indislive
+      AND c.relnamespace = (SELECT relnamespace FROM pg_catalog.pg_class WHERE oid = relation)
+      AND i.indexrelid = pg_catalog.to_regclass(${literal(quoteIdentifier([schema, index]))})
+      AND ${unique ? "" : "NOT "}i.indisunique AND NOT i.indisprimary AND NOT i.indisexclusion
+      AND NOT COALESCE((pg_catalog.to_jsonb(i)->>'indnullsnotdistinct')::boolean, false)
+      AND i.indimmediate AND i.indisvalid AND i.indisready AND i.indislive
       AND i.indpred IS NULL AND i.indexprs IS NULL
-      AND i.indnkeyatts = ${RUN_KEY.length} AND i.indnatts = ${RUN_KEY.length}
-      ${RUN_KEY.map(
-				(column, position) =>
-					`AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = relation AND a.attname = ${literal(column)}
-        AND NOT a.attisdropped AND (i.indkey::smallint[])[${position}] = a.attnum AND (i.indcollation::oid[])[${position}] = a.attcollation)`,
-			).join("\n      ")}
+      AND i.indnkeyatts = ${columns.length} AND i.indnatts = ${columns.length}
+      AND pg_catalog.array_lower(i.indkey::smallint[], 1) = 0
+      AND pg_catalog.array_upper(i.indkey::smallint[], 1) = ${columns.length - 1}
+      ${columns
+				.map(
+					([column, collation], position) =>
+						`AND (i.indoption::smallint[])[${position}] = 0
+      AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_opclass opc ON opc.oid = (i.indclass::oid[])[${position}]
+        WHERE a.attrelid = relation AND a.attname = ${literal(column)} AND NOT a.attisdropped
+          AND (i.indkey::smallint[])[${position}] = a.attnum AND opc.opcdefault AND opc.opcintype = a.atttypid
+          AND (i.indcollation::oid[])[${position}] = ${collation ? `'pg_catalog."C"'::pg_catalog.regcollation` : "a.attcollation"})`,
+				)
+				.join("\n      ")}
   ) THEN
     RAISE EXCEPTION 'rolebook mandate request table % has a missing or incompatible index %', relation, ${literal(index)};
   END IF;
 END $$;`;
+}
+
+/** What the migration and every transaction of the store require of the table. Reads catalogs only. */
+function shapeChecks({ schema, table, runKey, ownerPage, qualified }: ReturnType<typeof tableOf>) {
+	return [
+		existingTableShapeSql([schema, table], COLUMNS, PRIMARY_KEY),
+		constraintValidationSql(schema, table, COLUMNS.length, CHECKS, [], 1, true),
+		`DO $$
+DECLARE relation regclass := pg_catalog.to_regclass(${literal(qualified)});
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+    WHERE a.attrelid = relation AND a.attnum > 0 AND NOT a.attisdropped AND a.attcollation <> t.typcollation
+  ) THEN
+    RAISE EXCEPTION 'rolebook mandate request table % has an incompatible column collation', relation;
+  END IF;
+END $$;`,
+		indexValidationSql(
+			schema,
+			table,
+			runKey,
+			RUN_KEY.map((name) => [name] as const),
+			true,
+		),
+		indexValidationSql(
+			schema,
+			table,
+			ownerPage,
+			OWNER_PAGE.map((name) => (name === "request_id" ? [name, "C"] : [name])),
+			false,
+		),
+	];
 }
 
 /**
@@ -122,25 +180,14 @@ END $$;`;
 export function createPostgresMandateRequestMigrations(
 	options: PostgresMandateRequestOptions,
 ): readonly ResourceSharingMigration[] {
-	const { schema, tablePrefix, table, runKey, ownerPage, qualified } = tableOf(options);
-	const validate = [
-		admitTableShapes(schema, [table]),
-		existingTableShapeSql(
-			[schema, table],
-			COLUMNS,
-			PRIMARY_KEY,
-			[[ownerPage, OWNER_PAGE]],
-			undefined,
-			false,
-		),
-		constraintValidationSql(schema, table, COLUMNS.length, CHECKS, [], 1),
-		runKeyValidationSql(qualified, runKey),
-	];
+	const names = tableOf(options);
+	const { schema, tablePrefix, table, runKey, ownerPage, qualified } = names;
+	const validate = [admitTableShapes(schema, [table]), ...shapeChecks(names)];
 	const create = `CREATE TABLE IF NOT EXISTS ${qualified} (
   ${columnsSql(COLUMNS, CHECKS, [`PRIMARY KEY (${PRIMARY_KEY.join(", ")})`])}
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ${quoteIdentifier(runKey)} ON ${qualified} (${RUN_KEY.join(", ")});
-CREATE INDEX IF NOT EXISTS ${quoteIdentifier(ownerPage)} ON ${qualified} (${OWNER_PAGE.join(", ")});`;
+CREATE INDEX IF NOT EXISTS ${quoteIdentifier(ownerPage)} ON ${qualified} (${OWNER_PAGE.join(", ")} COLLATE pg_catalog."C");`;
 	return Object.freeze([
 		Object.freeze({
 			name: `mandate-requests:${schema}:${tablePrefix}:v1`,
@@ -180,14 +227,22 @@ function requestRow(row: SqlRow): MandateRequestRow {
 export function createPostgresMandateRequestStore(
 	options: PostgresMandateRequestOptions,
 ): MandateRequestStore<SerializablePostgresTransaction> {
-	const { schema, table, qualified } = tableOf(options);
+	const names = tableOf(options);
+	const { schema, table, qualified } = names;
+	const checks = shapeChecks(names);
+	/** Once per transaction: the lock keeps the table and its indexes as they are checked. */
+	const admit = async (tx: SerializablePostgresTransaction) => {
+		await admitRelationNames(tx, schema, [table]);
+		await tx.query(`LOCK TABLE ${qualified} IN ACCESS SHARE MODE`);
+		for (const check of checks) await tx.query(check);
+	};
 	const admissions = new WeakMap<SerializablePostgresTransaction, Promise<void>>();
 	return Object.freeze({
 		async session(tx: SerializablePostgresTransaction): Promise<MandateRequestSession> {
 			assertSerializableTransactionRegistered(tx);
 			let admitted = admissions.get(tx);
 			if (!admitted) {
-				admitted = admitRelationNames(tx, schema, [table]);
+				admitted = admit(tx);
 				admissions.set(tx, admitted);
 			}
 			await admitted;
@@ -196,6 +251,8 @@ export function createPostgresMandateRequestStore(
 					`SELECT ${SELECT} FROM ${qualified} WHERE ${where}`,
 					values,
 				);
+				// Both lookups are by a unique key. A second row means that the key no longer holds.
+				if (rows.length > 1) throw new ConsistencyUnavailableError("dependency_unavailable");
 				return rows[0] && requestRow(rows[0]);
 			};
 			const byId = "tenant_id = $1 AND request_id = $2";

@@ -15,7 +15,7 @@ import {
 	type VerifiedRun,
 } from "../src/agent-runs.js";
 import { generateListingCursorKey } from "../src/cursors.js";
-import type { CheckFacts } from "../src/delegated-dispatch.js";
+import type { CheckFacts, IssueFacts } from "../src/delegated-dispatch.js";
 import {
 	createDelegationGrantService,
 	type DelegationGrantSession,
@@ -134,6 +134,9 @@ function harness() {
 			"t2/foreign": { incarnation: "inc-foreign", roles: { alice: "editor" } },
 		} as Record<string, Doc>,
 		check: {} as Partial<CheckFacts>,
+		issue: {} as Partial<IssueFacts>,
+		/** What the facade asked of the authority, in order. */
+		calls: [] as string[],
 		errors: [] as unknown[],
 		/** Rewrites every row the facade reads. */
 		tamper: undefined as ((row: MandateRequestRow) => unknown) | undefined,
@@ -185,9 +188,16 @@ function harness() {
 			adapter: { checkDelegatedStrict: strictDelegatedCheck(transaction, grantSession) },
 			transaction,
 			grantSession,
-			loadIssue: async (_tx, { tenantId }) => facts(tenantId),
+			async lockResource(_tx, { tenantId }, ref) {
+				state.calls.push(`lock ${tenantId}/${ref.id}`);
+			},
+			async loadIssue(_tx, { tenantId }) {
+				state.calls.push("identity");
+				return { ...facts(tenantId), ...state.issue };
+			},
 			loadPolicy: async () => policy,
 			async loadCheck(_tx, { tenantId, actor }, ref) {
+				state.calls.push(`target ${tenantId}/${ref.id}`);
 				const found = state.docs[`${tenantId}/${ref.id}`];
 				if (!found || state.ineligible.has(actor.id)) return undefined;
 				return {
@@ -291,7 +301,20 @@ function harness() {
 	};
 	const grant = (run: { tenantId: string; runId: string }) =>
 		grantStore.transaction((tx) => tx.readGrant(run.tenantId, run.runId));
-	return { state, build, requests, runs, start, proposal, submit, row, grants, grant, key };
+	return {
+		state,
+		authority,
+		build,
+		requests,
+		runs,
+		start,
+		proposal,
+		submit,
+		row,
+		grants,
+		grant,
+		key,
+	};
 }
 type Harness = ReturnType<typeof harness>;
 const approve = async (h: Harness, requestId: string) => {
@@ -343,6 +366,31 @@ describe("nextAction", () => {
 		// A stopped run is a private refusal reason too: the advice stays the same.
 		await h.runs.stop(owner, { ...run, agent: undefined } as never);
 		expect(h.requests.nextAction(run, failed())).toBe("request_mandate");
+	});
+
+	test("answers stop for malformed input, before it looks at the code or the catalog", async () => {
+		const h = harness();
+		const run = await h.start();
+		const malformed: Record<string, unknown>[] = [
+			{ code: 1 },
+			{ profile: undefined },
+			{ profile: ["managed.update"] },
+			{ profile: "managed.delete" },
+			{ permission: 7 },
+			{ permission: "doc:*" },
+			{ permission: "" },
+			{ permission: { toString: () => "doc:edit" } },
+			{ fields: "title" },
+			{ fields: [1] },
+			{ fields: ["title", null] },
+			{ fields: ["*"] },
+			{ attempt: "1" },
+		];
+		for (const over of malformed)
+			for (const code of ["REFUSED", "UNAVAILABLE"] as const) {
+				const value = { ...failed({ code }), ...over } as FailedAction;
+				expect([over, h.requests.nextAction(run, value)]).toEqual([over, "stop"]);
+			}
 	});
 
 	test("answers stop for a run of another service or epoch, and never retries when told so", async () => {
@@ -469,6 +517,58 @@ describe("submit", () => {
 		expect(await h.requests.submit({ ...run, owner } as never, good, "k")).toEqual(INVALID);
 	});
 
+	test("a run or a request that cannot be filed loads no target", async () => {
+		const h = harness();
+		const run = await h.start();
+		const short = await h.start(owner, { ttl: 10 });
+		const { agent: _agent, ...ref } = await h.start();
+		await h.runs.stop(owner, ref);
+		h.state.now = T0 + 10;
+		h.state.calls.length = 0;
+		const refused: [VerifiedRun, ProposedMandate][] = [
+			[{ ...ref, agent }, h.proposal()],
+			[short, h.proposal()],
+			[run, h.proposal("other", { expiresAt: T0 + 10 })],
+			[run, h.proposal("other", { expiresAt: T0 + 10 + RUN_TTL + 1 })],
+		];
+		for (const [from, value] of refused)
+			expect(await h.requests.submit(from, value, h.key())).toEqual(REFUSED);
+		expect(h.state.calls).toEqual([]);
+		await h.submit(run);
+		expect(h.state.calls).toEqual(["target t1/other"]);
+	});
+
+	test("a submission stored first by a concurrent one is acknowledged, or tried again", async () => {
+		const h = harness();
+		const run = await h.start();
+		const first = await h.requests.submit(run, h.proposal(), "one");
+		if (!first.ok) throw new Error(first.code);
+		const stored = await h.row(first.requestId);
+		/** The key looks free at first. The insert finds it taken, and then `winner` is visible. */
+		const race = (winner: MandateRequestRow | undefined) => {
+			let reads = 0;
+			h.state.session = {
+				findByKey: async () => {
+					reads += 1;
+					return reads === 1 ? undefined : winner;
+				},
+				insert: async () => false,
+			};
+		};
+		race(stored);
+		expect(await h.requests.submit(run, h.proposal(), "one")).toEqual({
+			...first,
+			code: "ALREADY_APPLIED",
+		});
+		race(stored);
+		expect(await h.requests.submit(run, h.proposal("viewed"), "one")).toEqual(CONFLICT);
+		expect(h.state.errors).toEqual([]);
+		race(undefined);
+		expect(await h.requests.submit(run, h.proposal(), "one")).toEqual(UNAVAILABLE);
+		// The code that the PostgreSQL adapter retries in a new snapshot.
+		expect(h.state.errors).toMatchObject([{ code: "40001" }]);
+	});
+
 	test("caps the undecided requests of one run", async () => {
 		const h = harness();
 		const run = await h.start();
@@ -548,6 +648,50 @@ describe("list and review", () => {
 		expect(await h.requests.list(owner)).toEqual({ ok: true, requests: [] });
 		h.state.ineligible.add("alice");
 		expect(await h.requests.list(owner)).toEqual(REFUSED);
+	});
+
+	test("list refuses a page that its store did not answer as asked", async () => {
+		const h = harness();
+		const run = await h.start();
+		for (const _ of [1, 2]) await h.submit(run);
+		const listed = await h.requests.list(owner);
+		if (!listed.ok) throw new Error(listed.code);
+		const [first, second] = await Promise.all(
+			listed.requests.map(async ({ requestId }) => (await h.row(requestId)) as MandateRequestRow),
+		);
+		if (!first || !second) throw new Error("Two requests expected");
+		const named = (requestId: string) => ({ ...first, requestId });
+		const pages: [string, unknown[]][] = [
+			["another tenant", [{ ...first, tenantId: "t2" }]],
+			["another audience", [{ ...first, audience: "other" }]],
+			[
+				"another resource type",
+				[{ ...first, resourceType: "space", proposal: first.proposal.replace('"doc"', '"space"') }],
+			],
+			["another owner", [{ ...first, ownerId: "bob" }]],
+			["another epoch", [{ ...first, restoreEpoch: "epoch-0" }]],
+			["a decided request", [{ ...first, state: "rejected", decidedAt: T0 }]],
+			["a lapsed request", [{ ...first, createdAt: T0 - 2, expiresAt: T0 }]],
+			["an unreadable request", [{ ...first, proposal: "{}" }]],
+			["no row", [undefined]],
+			["descending IDs", [second, first]],
+			["a repeated ID", [first, first]],
+			// U+FF61 sorts before U+1F600 in UTF-8 and after it in UTF-16 code units.
+			["code-unit order", [named("\u{1F600}"), named("\uFF61")]],
+		];
+		for (const [name, rows] of pages) {
+			h.state.session = { listPending: async () => rows as MandateRequestRow[] };
+			h.state.errors.length = 0;
+			expect([name, await h.requests.list(owner)]).toEqual([name, UNAVAILABLE]);
+			expect([name, h.state.errors.length]).toEqual([name, 1]);
+		}
+		h.state.errors.length = 0;
+		h.state.session = { listPending: async () => [first] };
+		expect(await h.requests.list(owner, { after: first.requestId })).toEqual(UNAVAILABLE);
+		h.state.session = { listPending: async () => [named("\uFF61"), named("\u{1F600}")] };
+		expect(await h.requests.list(owner)).toMatchObject({
+			requests: [{ requestId: "\uFF61" }, { requestId: "\u{1F600}" }],
+		});
 	});
 
 	test("review shows exactly the mandate that approval would issue", async () => {
@@ -637,8 +781,41 @@ describe("list and review", () => {
 		const gone = await probe();
 		expect(visible).toEqual([CONFLICT, CONFLICT, CONFLICT, CONFLICT]);
 		expect(hidden).toEqual(visible);
-		// Deciding is settled under the owner's identity alone; only a pending decision loads it.
 		expect(gone).toEqual(visible);
+		// Deciding is settled under the owner's identity alone; only a pending decision loads it.
+		expect(new Set(h.state.calls.slice(-4))).toEqual(new Set(["identity"]));
+	});
+
+	test("review answers what an approval would, for the agent, the catalog and the grant model", async () => {
+		const h = harness();
+		const run = await h.start();
+		const requestId = await h.submit(run);
+		const both = async (requests = h.requests, id = requestId) => [
+			await requests.review(owner, id),
+			await requests.decide(owner, id, "issue"),
+		];
+		h.state.ineligible.add("writer");
+		expect(await both()).toEqual([REFUSED, REFUSED]);
+		h.state.ineligible.clear();
+		const shorter = h.build({
+			catalog: { operations: [READ, edit("title")], anchors: ["self"], maxRunTtlMs: 1_000 },
+		});
+		expect(await both(shorter)).toEqual([REFUSED, REFUSED]);
+		// The catalog may name an operation that the grant model does not delegate.
+		const checked = { ...READ, permission: "doc:edit" };
+		const wider = h.build({
+			catalog: { operations: [checked], anchors: ["self"], maxRunTtlMs: RUN_TTL },
+		});
+		const ack = await wider.submit(run, h.proposal("other", { operations: [checked] }), "wider");
+		if (!ack.ok) throw new Error(ack.code);
+		expect(await both(wider, ack.requestId)).toEqual([REFUSED, REFUSED]);
+		h.state.issue = { eligible: async () => undefined as never };
+		expect(await both()).toEqual([UNAVAILABLE, UNAVAILABLE]);
+		h.state.issue = {};
+		expect(await h.grants()).toBe(1);
+		expect(await h.requests.review(owner, requestId)).toMatchObject({ ok: true });
+		expect(await h.grants()).toBe(1);
+		expect(h.state.errors).toEqual([]);
 	});
 });
 
@@ -683,6 +860,19 @@ describe("decide", () => {
 		expect(bindings).toEqual([binding, binding]);
 		expect(await requests.decide(owner, requestId, "reject")).toEqual(CONFLICT);
 		expect(await h.grants()).toBe(2);
+	});
+
+	test("fences the target before the identities, and only to approve", async () => {
+		const h = harness();
+		const run = await h.start();
+		const [approved, rejected] = [await h.submit(run), await h.submit(run)];
+		h.state.calls.length = 0;
+		await h.requests.review(owner, rejected);
+		await h.requests.decide(owner, rejected, "reject");
+		expect(h.state.calls).toEqual(["identity", "target t1/other", "identity"]);
+		h.state.calls.length = 0;
+		await approve(h, approved);
+		expect(h.state.calls).toEqual(["lock t1/other", "identity", "target t1/other"]);
 	});
 
 	test("a rejected, cancelled or lapsed request never issues a grant", async () => {
@@ -747,6 +937,118 @@ describe("decide", () => {
 		}
 	});
 
+	test("judges every deadline again when the transaction is sealed", async () => {
+		const evidence = (earliest: number) => ({ expiry: { earliest } });
+		const cases: [string, { ttl?: number; by: number }, (h: Harness) => void, RequestDecision][] = [
+			["the request lapsed", { by: REQUEST_TTL }, () => {}, CONFLICT],
+			[
+				"the request and the evidence ended",
+				{ by: REQUEST_TTL },
+				(h) =>
+					Object.assign(h.state, {
+						check: evidence(T0 + REQUEST_TTL),
+						issue: evidence(T0 + REQUEST_TTL),
+					}),
+				CONFLICT,
+			],
+			["the origin run ended", { ttl: 5_000, by: 5_000 }, () => {}, REFUSED],
+			[
+				"the owner's identity ended",
+				{ by: 5 },
+				(h) => Object.assign(h.state, { issue: evidence(T0 + 5) }),
+				REFUSED,
+			],
+			[
+				"the owner's access ended",
+				{ by: 5 },
+				(h) => Object.assign(h.state, { check: evidence(T0 + 5) }),
+				REFUSED,
+			],
+			[
+				"the restore lease ended",
+				{ by: 5 },
+				(h) => Object.assign(h.state, { leaseEnd: T0 + 5 }),
+				UNAVAILABLE,
+			],
+		];
+		for (const [name, { ttl, by }, change, expected] of cases) {
+			for (const early of [1, 0]) {
+				const h = harness();
+				const requestId = await h.submit(await h.start(owner, ttl ? { ttl } : {}));
+				change(h);
+				const requests = h.build({
+					async recordBinding() {
+						h.state.now += by - early;
+					},
+				});
+				const answer = await requests.decide(owner, requestId, "issue");
+				if (early) {
+					expect([name, answer]).toMatchObject([name, { ok: true, code: "APPLIED" }]);
+					continue;
+				}
+				expect([name, answer]).toEqual([name, expected]);
+				expect([name, await h.grants()]).toEqual([name, 1]);
+				expect([name, await h.row(requestId)]).toMatchObject([
+					name,
+					{ state: "pending", grantId: null, decidedAt: null },
+				]);
+			}
+		}
+	});
+
+	test("evidence that becomes unreadable during an approval is unavailable", async () => {
+		const h = harness();
+		const requestId = await h.submit(await h.start());
+		const expiry = { earliest: null as number | null };
+		h.state.issue = { expiry };
+		const requests = h.build({
+			async recordBinding() {
+				expiry.earliest = Number.NaN;
+			},
+		});
+		expect(await requests.decide(owner, requestId, "issue")).toEqual(UNAVAILABLE);
+		expect(await h.grants()).toBe(1);
+	});
+
+	test("an owner whose identity has ended can neither list, review nor reject", async () => {
+		const h = harness();
+		const requestId = await h.submit(await h.start());
+		const every = async () => [
+			await h.requests.list(owner),
+			await h.requests.review(owner, requestId),
+			await h.requests.decide(owner, requestId, "reject"),
+		];
+		h.state.issue = { expiry: { earliest: T0 } };
+		expect(await every()).toEqual([REFUSED, REFUSED, REFUSED]);
+		h.state.issue = { expiry: { earliest: Number.NaN } };
+		expect(await every()).toEqual([UNAVAILABLE, UNAVAILABLE, UNAVAILABLE]);
+		// It ends while the request store works.
+		h.state.issue = { expiry: { earliest: T0 + 5 } };
+		const row = (await h.row(requestId)) as MandateRequestRow;
+		h.state.session = {
+			listPending: async () => {
+				h.state.now = T0 + 5;
+				return [row];
+			},
+			settle: async () => {
+				h.state.now = T0 + 5;
+				return true;
+			},
+		};
+		expect(await h.requests.list(owner)).toEqual(REFUSED);
+		h.state.now = T0;
+		expect(await h.requests.decide(owner, requestId, "reject")).toEqual(REFUSED);
+		h.state.now = T0;
+		h.state.check = {
+			resolveAnchor: async () => {
+				h.state.now = T0 + 5;
+				return { incarnationId: "inc-other" };
+			},
+		};
+		expect(await h.requests.review(owner, requestId)).toEqual(REFUSED);
+		expect(await h.row(requestId)).toMatchObject({ state: "pending" });
+	});
+
 	test("an expired origin run cannot get a new mandate", async () => {
 		const h = harness();
 		const run = await h.start(owner, { ttl: 5_000 });
@@ -775,6 +1077,7 @@ describe("decide", () => {
 		const shorter = h.build({
 			catalog: { operations: [READ, edit("title")], anchors: ["self"], maxRunTtlMs: 1_000 },
 		});
+		expect(await shorter.review(owner, requestId)).toEqual(REFUSED);
 		expect(await shorter.decide(owner, requestId, "issue")).toEqual(REFUSED);
 		expect(await h.grants()).toBe(1);
 	});
@@ -877,7 +1180,7 @@ describe("cancel", () => {
 		expect(await h.requests.cancel(run, requestId)).toEqual({ ok: true, code: "ALREADY_APPLIED" });
 	});
 
-	test("does not tell the agent that a request was decided", async () => {
+	test("does not tell the agent how a request was decided", async () => {
 		const h = harness();
 		const run = await h.start();
 		const issued = await h.submit(run);
@@ -1007,6 +1310,15 @@ describe("configuration", () => {
 			[{ maxPendingPerRun: 1.5 }, /maxPendingPerRun/],
 			[{ maxRetries: -1 }, /maxRetries/],
 			[{ store: {} }, /session\(\)/],
+			[
+				{
+					authority: {
+						...h.authority,
+						dispatch: { ...h.authority.dispatch, lockResource: undefined },
+					},
+				},
+				/lockResource\(\)/,
+			],
 			[{ recordBinding: "later" }, /recordBinding\(\)/],
 		];
 		for (const [over, message] of invalid)

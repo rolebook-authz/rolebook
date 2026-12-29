@@ -896,6 +896,49 @@ export function createPostgresProtectedWriteAdapter(
 			unavailable();
 		return { clock, access, configuration };
 	};
+	/**
+	 * The prefix of a protected write up to rank R, for a transaction that issues authority over a
+	 * resource and does not change it: the writer barrier (with admission and the hierarchy when
+	 * enrolled), the group graph, then the resource row FOR SHARE. Every sharing mutation updates that
+	 * row's revision under these same locks, so it either commits before this one, which then fails
+	 * serialization and is retried on a new snapshot, or waits for it. Ranks P and E come after.
+	 */
+	const lockDispatchResource = async (
+		tx: SerializablePostgresTransaction,
+		tenantId: string,
+		ref: ResourceRef,
+	): Promise<void> => {
+		if (
+			ref.type !== context.descriptor.resourceType ||
+			!validResourceKey(context, tenantId, ref.id)
+		)
+			return;
+		const lockTarget = () => lockResourceRow(context, tx, tenantId, ref.id, "SHARE");
+		if ((await postgresProtectedRoute(context, tx, tenantId)) === "flat") {
+			await protectedWriterBarrier(context, tx, tenantId);
+			await admitPostgresGroupGraph(context, tx, tenantId);
+			await lockTarget();
+			return;
+		}
+		const port = protectedAdmission();
+		if (!port) throw new HierarchyUnavailableError("enrolled");
+		if (port.configuration.authorityEpoch !== authorityEpoch)
+			throw new HierarchyUnavailableError("epoch_mismatch");
+		const proof = await postgresProtectedWritePrefix(port, context, tx, tenantId);
+		const { bootstrap } = proof.admission;
+		const target = refKey({
+			type: ref.type,
+			id: canonicalPostgresId(ref.id, context.resourceSqlType),
+		});
+		if (refKey(bootstrap) === target) throw new HierarchyUnavailableError("corrupt");
+		const lockBootstrap = () =>
+			lockPostgresBootstrapRow(port.configuration.bootstrap, tx, tenantId, bootstrap);
+		// Rank R is one canonical order over both rows.
+		for (const lock of refKey(bootstrap) < target
+			? [lockBootstrap, lockTarget]
+			: [lockTarget, lockBootstrap])
+			await lock();
+	};
 	const scopes = {
 		scoped(value: TenantContext) {
 			const scope = captureJson(value);
@@ -3563,6 +3606,11 @@ RETURNING 1`,
 					(await loadDispatchPolicy(tx, scope.tenantId)).access.policy,
 				loadIssue: async (tx: SerializablePostgresTransaction, scope: TenantContext) =>
 					(await load(tx, scope)).facts,
+				lockResource: (
+					tx: SerializablePostgresTransaction,
+					scope: TenantContext,
+					ref: ResourceRef,
+				) => lockDispatchResource(tx, scope.tenantId, ref),
 				loadCheck: async (
 					tx: SerializablePostgresTransaction,
 					scope: TenantContext,

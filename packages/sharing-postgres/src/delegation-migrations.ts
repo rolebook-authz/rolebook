@@ -152,7 +152,7 @@ export function constraintValidationSql(
 			readOnly
 				? `
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = relation AND conname = ${literal(name)} AND contype = 'c' AND convalidated AND pg_catalog.pg_get_expr(conbin, conrelid) = ${literal(`(${expression})`)}) THEN
-    RAISE EXCEPTION 'incompatible delegation write constraint';
+    RAISE EXCEPTION 'incompatible delegation write constraint on %', relation;
   END IF;`
 				: `
   EXECUTE ${literal(`ALTER TABLE ${qualified} ADD CONSTRAINT rolebook_delegation_probe CHECK (${expression}) NOT VALID`)};

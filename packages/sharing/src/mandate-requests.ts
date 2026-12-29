@@ -35,9 +35,10 @@ import {
 import { captureUntrusted } from "./delegated-capture.js";
 import { captureFrozenResource, capturePartyBinding } from "./delegated-check.js";
 import type { CheckFacts, IssueFacts } from "./delegated-dispatch.js";
-import { expiryFailure } from "./delegated-expiry.js";
+import { expiryFailure, type DelegatedExpiryEvidence } from "./delegated-expiry.js";
 import {
 	agentRunRootIssuer,
+	agentRunRootPreview,
 	grantFactRegistry,
 	type DelegationGrantSession,
 } from "./delegated-grant-service.js";
@@ -256,6 +257,9 @@ function captureCatalog(value: MandateRequestCatalog, resourceType: string) {
 	return { classes, anchors: new Set(anchors), maxRunTtlMs };
 }
 
+/** Judges one deadline at the database instant that a transaction is sealed with. */
+type SealCheck = (sealedAt: number) => void;
+
 const positive = (value: unknown): value is number =>
 	typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
 
@@ -292,9 +296,11 @@ export function createMandateRequests<Tx, Receipt>(
 	const grantSession = bound(dispatch, "grantSession");
 	const loadIssue = bound(dispatch, "loadIssue");
 	const loadCheck = bound(dispatch, "loadCheck");
+	const lockResource = bound(dispatch, "lockResource");
 	const issueAgentRunRoot = agentRunRootIssuer(service);
+	const previewAgentRunRoot = agentRunRootPreview(service);
 	const registry = grantFactRegistry(service);
-	if (!issueAgentRunRoot || !registry)
+	if (!issueAgentRunRoot || !previewAgentRunRoot || !registry)
 		throw new TypeError("Mandate requests require a service from createDelegationGrantService()");
 	const { receivingAudience } = service;
 	const core = createRunCore({
@@ -319,22 +325,46 @@ export function createMandateRequests<Tx, Receipt>(
 		catalog.anchors.has(anchor.appliesTo) &&
 		operations.every(inCatalog);
 
-	/** Admits the tenant's restore epoch, then runs `work` in one authority transaction. */
+	/**
+	 * Admits the tenant's restore epoch, then runs `work` in one authority transaction. Time passes
+	 * between a check and the commit, so `work` adds each deadline it relied on to `seals`: all are
+	 * judged again, in order, at the one instant the transaction is sealed with.
+	 */
 	const inTransaction = async <T>(
 		tenantId: string,
-		work: (tx: Tx, grants: DelegationGrantSession, requests: MandateRequestSession) => Promise<T>,
+		work: (
+			tx: Tx,
+			grants: DelegationGrantSession,
+			requests: MandateRequestSession,
+			seals: SealCheck[],
+		) => Promise<T>,
 	) => {
 		const gate = await core.admit(tenantId);
 		return transaction(async (tx) => {
+			const seals: SealCheck[] = [];
 			const grants = await grantSession(tx);
-			const result = await work(tx, grants, await requestSession(tx));
-			await core.assertAdmitted(gate, grants);
+			const result = await work(tx, grants, await requestSession(tx), seals);
+			const sealedAt = await core.assertAdmitted(gate, grants);
+			for (const check of seals) check(sealedAt);
 			return result;
 		});
 	};
-	const requireEligible = async (facts: IssueFacts, owner: TenantContext) => {
+	const requireFresh = (expiry: DelegatedExpiryEvidence | undefined, now: number) => {
+		const expired = expiryFailure(expiry, now);
+		if (expired) throw new RunRollback(expired);
+	};
+	/** The owner may act in the tenant now, and still may when the transaction is sealed. */
+	const requireEligible = async (
+		tx: Tx,
+		owner: TenantContext,
+		grants: DelegationGrantSession,
+		seals: SealCheck[],
+	) => {
+		const facts = await loadIssue(tx, owner);
 		const eligible: unknown = await facts.eligible([owner.actor]);
 		if (eligible !== true) throw new RunRollback(eligible === false ? "REFUSED" : "UNAVAILABLE");
+		requireFresh(facts.expiry, await grants.sealInstant());
+		seals.push((sealedAt) => requireFresh(facts.expiry, sealedAt));
 	};
 	/** A row of this service, tenant and resource type. Any other row is an unknown request. */
 	const requireRequest = (row: unknown, tenantId: string, requestId: string) => {
@@ -420,13 +450,13 @@ export function createMandateRequests<Tx, Receipt>(
 			const outcome = subjectPartyOutcome(authorizer.check({ ...tuple, resource }).code);
 			if (outcome !== "ALLOWED") throw new RunRollback(outcome);
 		}
-		const expired = expiryFailure(facts.expiry, await now());
-		if (expired) throw new RunRollback(expired);
+		requireFresh(facts.expiry, await now());
 	};
 
 	/**
-	 * Everything besides eligibility that must hold for `owner` to approve a request at this instant.
-	 * Whether the request is still pending comes first, so that its answer says nothing of the target.
+	 * Everything besides eligibility that must hold for `owner` to approve a request at this instant,
+	 * and again when the transaction is sealed. Whether the request is still pending comes first, so
+	 * that its answer says nothing of the target.
 	 */
 	const requireApprovable = async (
 		request: MandateRequestRecord,
@@ -434,6 +464,7 @@ export function createMandateRequests<Tx, Receipt>(
 		facts: CheckFacts | undefined,
 		originGrant: unknown,
 		grants: DelegationGrantSession,
+		seals: SealCheck[],
 	) => {
 		const now = await grants.sealInstant();
 		if (!isPending(request, now)) throw new RunRollback("CONFLICT");
@@ -460,7 +491,13 @@ export function createMandateRequests<Tx, Receipt>(
 		)
 			throw new RunRollback("REFUSED");
 		await requireOwnerAccess(facts, owner.actor, request.proposal, () => grants.sealInstant());
-		return { now, incarnationId };
+		seals.unshift((sealedAt) => {
+			if (!isPending(request, sealedAt)) throw new RunRollback("CONFLICT");
+			requireLive(origin, sealedAt);
+			core.requireRunTtl(request.proposal.expiresAt, sealedAt);
+			requireFresh(facts.expiry, sealedAt);
+		});
+		return { now, incarnationId, facts };
 	};
 
 	const issueFor = (
@@ -486,6 +523,27 @@ export function createMandateRequests<Tx, Receipt>(
 				recordBinding &&
 				((run) => recordBinding(tx, Object.freeze({ owner, requestId, originRunId, agent, run }))),
 		});
+	};
+	/** The answer to a key that its run has already used. */
+	const acknowledge = (
+		row: unknown,
+		run: VerifiedRun,
+		idempotencyKey: string,
+		proposal: CapturedProposal,
+	): RequestAck => {
+		const request = decodeMandateRequestRow(row);
+		if (
+			!request ||
+			request.tenantId !== run.tenantId ||
+			request.audience !== run.audience ||
+			request.originRunId !== run.runId ||
+			request.idempotencyKey !== idempotencyKey ||
+			!sameRef(request.agent, run.agent)
+		)
+			throw new Error("Stored mandate request is unreadable");
+		if (request.proposalDigest !== proposal.digest) throw new RunRollback("CONFLICT");
+		const { requestId, expiresAt } = request;
+		return { ok: true, code: "ALREADY_APPLIED", requestId, expiresAt };
 	};
 	const settleRequest = async (
 		requests: MandateRequestSession,
@@ -518,11 +576,16 @@ export function createMandateRequests<Tx, Receipt>(
 				!positive(failed.attempt)
 			)
 				return "stop";
-			if (failed.code === "UNAVAILABLE")
-				return failed.attempt <= maxRetries ? "retry_later" : "stop";
-			if (failed.code !== "REFUSED") return "stop";
-			const { profile, permission, fields } = failed as unknown as FailedAction;
-			if (fields !== undefined && (!Array.isArray(fields) || fields.length === 0)) return "stop";
+			const { code, profile, permission, fields, attempt } = failed as unknown as FailedAction;
+			if (
+				(profile !== "check" && profile !== "managed.update") ||
+				!concretePermission(permission) ||
+				(fields !== undefined &&
+					(!Array.isArray(fields) || fields.length === 0 || !fields.every(concreteField)))
+			)
+				return "stop";
+			if (code === "UNAVAILABLE") return attempt <= maxRetries ? "retry_later" : "stop";
+			if (code !== "REFUSED") return "stop";
 			return inCatalog({
 				profile,
 				permission,
@@ -549,9 +612,18 @@ export function createMandateRequests<Tx, Receipt>(
 			return core.settle<RequestAck>(
 				() =>
 					inTransaction(tenantId, async (tx, grants, requests) => {
-						const claimed = await grants.readGrant(tenantId, runId);
-						const owner = requireRunGrant(claimed, run, resourceType).rootSubject;
+						const claimed = requireRunGrant(
+							await grants.readGrant(tenantId, runId),
+							run,
+							resourceType,
+						);
+						const owner = claimed.rootSubject;
 						const known = await requests.findByKey(scope, idempotencyKey);
+						// A run that has ended, or a request that cannot be filed, loads no target. Both are
+						// checked again below, once the run's grant is locked.
+						const claimedAt = await grants.sealInstant();
+						requireLive(claimed, claimedAt);
+						if (known === undefined) core.requireRunTtl(proposal.expiresAt, claimedAt);
 						// The target is resolved for the owner's later decision. What is found, or that
 						// nothing is, stays in the row: the answer below is the same.
 						const target =
@@ -561,23 +633,8 @@ export function createMandateRequests<Tx, Receipt>(
 						const [locked] = await grants.lockGrants(tenantId, [runId], "share");
 						const now = await grants.sealInstant();
 						requireLive(requireRunGrant(locked, run, resourceType), now);
-						if (known !== undefined) {
-							const request = decodeMandateRequestRow(known);
-							if (
-								!request ||
-								request.tenantId !== tenantId ||
-								request.audience !== audience ||
-								request.originRunId !== runId ||
-								request.idempotencyKey !== idempotencyKey ||
-								!sameRef(request.agent, agent)
-							)
-								throw new Error("Stored mandate request is unreadable");
-							if (request.proposalDigest !== proposal.digest) throw new RunRollback("CONFLICT");
-							const { requestId, expiresAt } = request;
-							return { ok: true, code: "ALREADY_APPLIED", requestId, expiresAt };
-						}
-						const ttl = proposal.expiresAt - now;
-						if (!(ttl > 0 && ttl <= maxRunTtlMs)) throw new RunRollback("REFUSED");
+						if (known !== undefined) return acknowledge(known, run, idempotencyKey, proposal);
+						core.requireRunTtl(proposal.expiresAt, now);
 						const pending = await requests.countPending(scope, now);
 						if (!(pending < maxPendingPerRun)) throw new RunRollback("REFUSED");
 						const requestId = randomUUID();
@@ -605,7 +662,16 @@ export function createMandateRequests<Tx, Receipt>(
 								decidedAt: null,
 							}),
 						);
-						if (!inserted) throw new Error("Mandate request could not be stored");
+						if (!inserted) {
+							// The same submission arrived twice at once, and the other one was stored first.
+							const winner = await requests.findByKey(scope, idempotencyKey);
+							if (winner !== undefined) return acknowledge(winner, run, idempotencyKey, proposal);
+							// It is outside this transaction's snapshot: start again from a new one.
+							throw Object.assign(
+								new Error("Concurrent mandate request outside transaction snapshot"),
+								{ code: "40001" },
+							);
+						}
 						return { ok: true, code: "APPLIED", requestId, expiresAt };
 					}),
 				(code) => ({ ok: false, code }),
@@ -651,8 +717,8 @@ export function createMandateRequests<Tx, Receipt>(
 			const { tenantId, actor } = owner;
 			return core.settle<ListRequestsResult>(
 				() =>
-					inTransaction(tenantId, async (tx, grants, requests) => {
-						await requireEligible(await loadIssue(tx, owner), owner);
+					inTransaction(tenantId, async (tx, grants, requests, seals) => {
+						await requireEligible(tx, owner, grants, seals);
 						const now = await grants.sealInstant();
 						const rows = await requests.listPending({
 							tenantId,
@@ -664,9 +730,22 @@ export function createMandateRequests<Tx, Receipt>(
 							after: after ?? "",
 							take: limit + 1,
 						});
+						// A store that answers with anything but the page it was asked for is faulty.
+						let previous = Buffer.from(after ?? "");
 						const found = rows.map((row) => {
-							const request = requireOwned(row, owner, row.requestId);
-							if (!isPending(request, now)) throw new Error("Listed request is not pending");
+							const request = decodeMandateRequestRow(row);
+							const position = Buffer.from(request?.requestId ?? "");
+							if (
+								!request ||
+								request.tenantId !== tenantId ||
+								request.audience !== receivingAudience ||
+								request.resourceType !== resourceType ||
+								!sameRef(request.owner, actor) ||
+								!isPending(request, now) ||
+								Buffer.compare(position, previous) <= 0
+							)
+								throw new Error("Listed mandate request does not belong to this page");
+							previous = position;
 							return summary(request);
 						});
 						const shown = found.slice(0, limit);
@@ -687,20 +766,31 @@ export function createMandateRequests<Tx, Receipt>(
 			const { tenantId } = owner;
 			return core.settle<ReviewResult>(
 				() =>
-					inTransaction(tenantId, async (tx, grants, requests) => {
+					inTransaction(tenantId, async (tx, grants, requests, seals) => {
 						const row = await requests.read(tenantId, requestId);
 						const request = requireOwned(row, owner, requestId);
-						await requireEligible(await loadIssue(tx, owner), owner);
+						await requireEligible(tx, owner, grants, seals);
+						if (!isPending(request, await grants.sealInstant())) throw new RunRollback("CONFLICT");
 						const { anchor, operations, expiresAt } = request.proposal;
-						const facts = await loadCheck(tx, owner, anchor.resource);
-						const origin = await grants.readGrant(tenantId, request.originRunId);
-						const { incarnationId } = await requireApprovable(
+						const { now, incarnationId, facts } = await requireApprovable(
 							request,
 							owner,
-							facts,
-							origin,
+							await loadCheck(tx, owner, anchor.resource),
+							await grants.readGrant(tenantId, request.originRunId),
 							grants,
+							seals,
 						);
+						// What issuing the grant would refuse, without issuing it.
+						core.requireRunTtl(expiresAt, now);
+						const issuable = await previewAgentRunRoot({
+							...facts,
+							session: grants,
+							tenantId,
+							trustedActor: owner.actor,
+							dispatch: { mode: "direct" },
+							request: mandateOf(request, incarnationId).request,
+						});
+						if (!issuable.ok) throw new RunRollback(issuable.code);
 						return {
 							ok: true,
 							request: {
@@ -729,15 +819,15 @@ export function createMandateRequests<Tx, Receipt>(
 			const { tenantId } = owner;
 			return core.settle<RequestDecision>(
 				() =>
-					inTransaction(tenantId, async (tx, grants, requests) => {
+					inTransaction(tenantId, async (tx, grants, requests, seals) => {
 						const found = requireOwned(await requests.read(tenantId, requestId), owner, requestId);
-						await requireEligible(await loadIssue(tx, owner), owner);
-						const approves = decision === "issue" && found.state === "pending";
-						// Identity and resource fences come first, then the origin run, then the request:
-						// every operation takes its locks in this order.
-						const checked = approves
-							? await loadCheck(tx, owner, found.proposal.anchor.resource)
-							: undefined;
+						const approves = decision === "issue" && isPending(found, await grants.sealInstant());
+						const target = found.proposal.anchor.resource;
+						// The target's sharing state comes first, then the policy and the identities, then the
+						// origin run, then the request: every writer takes its locks in this order.
+						if (approves) await lockResource(tx, owner, target);
+						await requireEligible(tx, owner, grants, seals);
+						const checked = approves ? await loadCheck(tx, owner, target) : undefined;
 						const [origin] = approves
 							? await grants.lockGrants(tenantId, [found.originRunId], "share")
 							: [];
@@ -750,14 +840,14 @@ export function createMandateRequests<Tx, Receipt>(
 							throw new Error("Mandate request changed inside one transaction");
 
 						if (approves) {
-							const { now, incarnationId } = await requireApprovable(
+							const { now, incarnationId, facts } = await requireApprovable(
 								request,
 								owner,
 								checked,
 								origin,
 								grants,
+								seals,
 							);
-							const facts = checked as CheckFacts;
 							// The new grant is issued under the policy and evidence that were just checked.
 							const { code, run } = await issueFor(
 								tx,

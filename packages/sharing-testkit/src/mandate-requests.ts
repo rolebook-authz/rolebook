@@ -316,8 +316,13 @@ export function mandateRequestStoreContract<Tx>(
 						use(async (s) => {
 							const known = await s.findByKey(runScope, "key_1");
 							if (known) return known.requestId;
-							truthy(await s.insert(row({ requestId })), "insert after an empty lookup");
-							return requestId;
+							if (await s.insert(row({ requestId }))) return requestId;
+							// Taken by the other submission: its row is visible, or a new snapshot has it.
+							const winner = await s.findByKey(runScope, "key_1");
+							if (winner) return winner.requestId;
+							throw Object.assign(new Error("Concurrent submission outside this snapshot"), {
+								code: "40001",
+							});
 						});
 					const [one, two] = await Promise.all([submit("request_1"), submit("request_2")]);
 					equal(one, two, "the request both submissions name");

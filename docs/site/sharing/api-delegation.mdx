@@ -1260,8 +1260,11 @@ interface DelegatedDispatchOptions<Tx> {
   loadCheck(tx: Tx, context: TenantContext, resource: ResourceRef): Promise<CheckFacts | undefined>;
   loadIssue(tx: Tx, context: TenantContext): Promise<IssueFacts>;
   loadPolicy(tx: Tx, context: TenantContext): Promise<DelegatedCheckInput["policy"]>;
+  lockResource?(tx: Tx, context: TenantContext, resource: ResourceRef): Promise<void>;
   protectedWriter(context: TenantContext): {
     resolveOutcomeForIntent(token: DelegatedAttemptHandle, intent: unknown): Promise<ResolvedOutcome>;
   };
 }
 ```
+
+`lockResource()` keeps the sharing state of one resource from changing until the transaction ends. Call it before `loadIssue()` and `loadCheck()`. A missing resource is not an error. The first-party adapters provide it, and [`createMandateRequests()`](/docs/sharing/mandate-requests#createmandaterequests) requires it.

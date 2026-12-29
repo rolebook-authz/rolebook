@@ -38,6 +38,17 @@ const CATALOG = {
 	maxRunTtlMs: 600_000,
 } as const;
 
+/** How far each suite's connections report the database clock ahead. Reset it after each test. */
+export const databaseClock = { ahead: 0 };
+/** Applies `databaseClock` to the answer of the one statement that reads the clock. */
+export function readDatabaseClock<Row>(sql: string, rows: readonly Row[]): readonly Row[] {
+	if (databaseClock.ahead === 0 || !sql.endsWith("AS now_ms")) return rows;
+	return rows.map((row) => ({
+		...row,
+		now_ms: Number((row as { readonly now_ms: unknown }).now_ms) + databaseClock.ahead,
+	}));
+}
+
 /** Parts of `AgentRunStorage` that no mandate request scenario reaches. */
 export const UNUSED_STORAGE = {
 	statements: { count: 0 },
@@ -114,9 +125,16 @@ export const issued = (over: Parameters<typeof state>[0] = {}) =>
 
 export function mandateRequestScenarios<Tx, Receipt extends { readonly receiptId: string }>(
 	fixture: MandateRequestFixture<Tx, Receipt>,
-	/** Runs `work` while the database accepts rows its CHECK constraints refuse. */
-	withoutChecks: (work: () => Promise<unknown>) => Promise<void>,
+	suite: {
+		/** Runs `work` while the database accepts rows its CHECK constraints refuse. */
+		withoutChecks(work: () => Promise<unknown>): Promise<void>;
+		/** What the store then reports. */
+		readonly refusal: string;
+		/** An instant as `identity_projection.expires_at` stores it. */
+		instant(at: number): string | number;
+	},
 ) {
+	const { withoutChecks } = suite;
 	const { table, runs, makeRequests, proposal, readOnly, stopRun, filed, stored, bindRun } =
 		fixture;
 	const { errors, document, addMember, setEligible } = runs;
@@ -376,6 +394,63 @@ export function mandateRequestScenarios<Tx, Receipt extends { readonly receiptId
 		});
 	}, 60_000);
 
+	test("time that runs out while the application records the run issues nothing", async () => {
+		const expiry = (at: number | null) =>
+			at === null
+				? query(
+						"UPDATE identity_projection SET expires_at=NULL WHERE tenant_id='tenant' AND id='alice'",
+					)
+				: query(
+						"UPDATE identity_projection SET expires_at=? WHERE tenant_id='tenant' AND id='alice'",
+						[suite.instant(at)],
+					);
+		const minute = 60_000;
+		for (const [limit, answer] of [
+			["the request", CONFLICT],
+			["the origin run", REFUSED],
+			["the owner's identity", REFUSED],
+		] as const) {
+			const doc = await document();
+			const [check] = doc.mandate().operations;
+			if (!check) throw new Error("Missing operation");
+			const origin = await runs.start(doc, {
+				operations: [check],
+				expiresAt: Date.now() + (limit === "the origin run" ? minute : 5 * minute),
+			});
+			const jobId = crypto.randomUUID();
+			let recorded = 0;
+			const requests = makeRequests({
+				requestTtlMs: limit === "the request" ? minute : 3 * minute,
+				async recordBinding(tx, binding) {
+					recorded += 1;
+					await queryIn(
+						tx,
+						"INSERT INTO agent_job(tenant_id,job_id,owner_type,owner_id,mandate) VALUES (?,?,?,?,?)",
+						["tenant", jobId, "user", binding.owner.actor.id, binding.run.runId],
+					);
+					databaseClock.ahead = minute;
+				},
+			});
+			const ack = await requests.submit({ ...origin, agent }, proposal(doc.id), "edit-title");
+			if (!ack.ok) throw new Error(`${ack.code}: ${errors.join()}`);
+			try {
+				if (limit === "the owner's identity") await expiry(Date.now() + minute);
+				expect([limit, await requests.decide(owner, ack.requestId, "issue")]).toEqual([
+					limit,
+					answer,
+				]);
+			} finally {
+				databaseClock.ahead = 0;
+				await expiry(null);
+			}
+			expect([limit, recorded]).toEqual([limit, 1]);
+			expect(await query("SELECT job_id FROM agent_job WHERE job_id=?", [jobId])).toEqual([]);
+			expect(await stored(ack.requestId)).toMatchObject({ state: "pending", grant_id: null });
+			expect(await doc.counts()).toEqual(state());
+		}
+		expect(errors).toEqual([]);
+	}, 60_000);
+
 	test("a stored state this version does not know issues nothing", async () => {
 		const requests = makeRequests();
 		const { doc, origin, requestId } = await filed(requests);
@@ -396,9 +471,7 @@ export function mandateRequestScenarios<Tx, Receipt extends { readonly receiptId
 			await query(`DELETE FROM ${table} WHERE request_id=?`, [requestId]);
 		});
 		expect(await doc.counts()).toEqual(state());
-		expect(new Set(errors.splice(0).map(String))).toEqual(
-			new Set(["Error: Stored mandate request is unreadable"]),
-		);
+		expect(new Set(errors.splice(0).map(String))).toEqual(new Set([suite.refusal]));
 	}, 60_000);
 
 	test("a restore epoch that moved on stops every operation", async () => {

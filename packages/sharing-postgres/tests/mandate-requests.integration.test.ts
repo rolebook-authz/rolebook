@@ -16,6 +16,7 @@ import { mandateRequestStoreContract } from "@rolebook/sharing-testkit/mandate-r
 import { Pool } from "pg";
 import {
 	alice,
+	bob,
 	createAgentRunFixture,
 	delegatedAttempts,
 	documentSharing,
@@ -30,8 +31,10 @@ import {
 import {
 	CONFLICT,
 	createMandateRequestFixture,
+	databaseClock,
 	issued,
 	mandateRequestScenarios,
+	readDatabaseClock,
 	REFUSED,
 	REJECTED,
 	UNUSED_STORAGE,
@@ -80,6 +83,8 @@ suite("PostgreSQL mandate requests", () => {
 	});
 	/** Runs once, before the next matching statement, with the backend that issues it. */
 	let hooks: { readonly match: RegExp; readonly run: (pid: number) => Promise<void> }[] = [];
+	/** Statements with this text are answered with two rows. */
+	let doubled: string | undefined;
 	/** Every barrier a test opened, so a failing test never leaves a transaction parked. */
 	const barriers: (() => void)[] = [];
 	const executor = createPgExecutor({
@@ -96,7 +101,10 @@ suite("PostgreSQL mandate requests", () => {
 						hooks = hooks.filter((item) => item !== hook);
 						await hook.run(processID);
 					}
-					return client.query(sql, values);
+					const result = await client.query(sql, values);
+					if (doubled && sql.includes(doubled)) return { ...result, rows: [{}, {}] };
+					const rows = readDatabaseClock(sql, result.rows);
+					return rows === result.rows ? result : { ...result, rows: [...rows] };
 				},
 				release: (error) => client.release(error),
 			};
@@ -268,6 +276,7 @@ suite("PostgreSQL mandate requests", () => {
 	}, 120_000);
 	afterEach(() => {
 		hooks = [];
+		databaseClock.ahead = 0;
 		for (const open of barriers.splice(0)) open();
 		runs.reset();
 	});
@@ -293,19 +302,24 @@ suite("PostgreSQL mandate requests", () => {
 		for (const item of cases) test(item.name, () => item.run(), 60_000);
 	});
 
-	mandateRequestScenarios(fixture, async (work) => {
-		const { rows } = await pool.query(
-			"SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid=$1::regclass AND conname='mandate_request_state'",
-			[TABLE],
-		);
-		await pool.query(`ALTER TABLE ${TABLE} DROP CONSTRAINT mandate_request_state`);
-		try {
-			await work();
-		} finally {
-			await pool.query(
-				`ALTER TABLE ${TABLE} ADD CONSTRAINT mandate_request_state ${rows[0].definition}`,
+	mandateRequestScenarios(fixture, {
+		async withoutChecks(work) {
+			const { rows } = await pool.query(
+				"SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid=$1::regclass AND conname='mandate_request_state'",
+				[TABLE],
 			);
-		}
+			await pool.query(`ALTER TABLE ${TABLE} DROP CONSTRAINT mandate_request_state`);
+			try {
+				await work();
+			} finally {
+				await pool.query(
+					`ALTER TABLE ${TABLE} ADD CONSTRAINT mandate_request_state ${rows[0].definition}`,
+				);
+			}
+		},
+		// The store refuses the table before it reads a row.
+		refusal: `error: rolebook delegation table ${TABLE} has unexpected constraints`,
+		instant: (at) => new Date(at).toISOString(),
 	});
 
 	describe("races", () => {
@@ -313,7 +327,158 @@ suite("PostgreSQL mandate requests", () => {
 		const SETTLE = new RegExp(`^UPDATE .*${TABLE}`);
 		const GRANT_SHARE_LOCK = new RegExp(`${delegation.tables.grant}.*FOR SHARE`, "s");
 		const GRANT_UPDATE_LOCK = new RegExp(`${delegation.tables.grant}.*FOR UPDATE`, "s");
+		const RESOURCE_LOCK = new RegExp(`FROM "${schema}"\\."document"\\s.*FOR SHARE`, "s");
+		const RESOURCE_WRITE = new RegExp(`FROM "${schema}"\\."document"\\s.*FOR UPDATE`, "s");
 		const isIssued = { ok: true, decision: "issue", code: "APPLIED" };
+		type Doc = Awaited<ReturnType<typeof runs.document>>;
+		/** One sharing mutation through the adapter's ordinary writer. */
+		const mutate = async (
+			doc: Doc,
+			actor: ResourceRef,
+			mutation: Parameters<typeof adapter.applyMutation>[0]["mutation"],
+		) => {
+			const { rows } = await pool.query(
+				"SELECT version, rolebook_sharing_revision::text AS revision FROM document WHERE id=$1",
+				[doc.id],
+			);
+			const key = crypto.randomUUID();
+			return adapter.applyMutation({
+				tenantId: "tenant",
+				resourceId: doc.id,
+				expectedResourceVersion: rows[0].version,
+				expectedSharingRevision: rows[0].revision,
+				expectedPolicy: { generation: "1", tenantRolesRevision: "0" },
+				actor,
+				requiredEligibleSubjects: [alice, bob],
+				idempotencyKey: key,
+				idempotencyFingerprint: key,
+				mutation,
+				audit: {
+					id: key,
+					tenantId: "tenant",
+					resourceType: "document",
+					resourceId: doc.id,
+					actor,
+					action: "member.granted",
+					occurredAt: new Date(),
+					idempotencyKey: key,
+				},
+			});
+		};
+		/** Bob owns the document. Alice, who owns the run, may edit it as a member. */
+		const editedByMember = async (doc: Doc) => {
+			await pool.query(`UPDATE ${tables.owner} SET subject_id='bob' WHERE resource_id=$1`, [
+				doc.id,
+			]);
+			await runs.addMember(doc, alice, "editor");
+		};
+		const grants = async () =>
+			(await pool.query(`SELECT count(*)::int AS count FROM ${delegation.tables.grant}`)).rows[0]
+				.count;
+		const applied = async (result: Promise<unknown>) =>
+			expect(await result).toMatchObject({ status: "applied" });
+
+		test.each<[string, (doc: Doc) => Promise<unknown>, (doc: Doc) => Promise<unknown>]>([
+			[
+				"an ownership transfer",
+				async () => {},
+				(doc) => applied(mutate(doc, alice, { kind: "transferOwnership", to: bob })),
+			],
+			[
+				"a revoked membership",
+				editedByMember,
+				(doc) => applied(mutate(doc, bob, { kind: "revokeMember", subject: alice })),
+			],
+			[
+				"an explicit deny",
+				editedByMember,
+				(doc) => applied(mutate(doc, bob, { kind: "changeRole", subject: alice, role: "blocked" })),
+			],
+			[
+				"a deletion",
+				async () => {},
+				(doc) => pool.query("DELETE FROM document WHERE id=$1", [doc.id]),
+			],
+			[
+				"a replacement under the same ID",
+				async () => {},
+				async (doc) => {
+					const client = await pool.connect();
+					try {
+						await client.query("BEGIN");
+						await client.query("DELETE FROM document WHERE id=$1", [doc.id]);
+						await client.query(
+							"INSERT INTO document(tenant_id,id,version,parent_id,title) VALUES ('tenant',$1,'1','home','before')",
+							[doc.id],
+						);
+						await client.query(
+							`UPDATE ${tables.owner} SET incarnation_id='replacement' WHERE resource_id=$1`,
+							[doc.id],
+						);
+						await client.query("COMMIT");
+					} finally {
+						client.release();
+					}
+				},
+			],
+		])(
+			"%s that commits before the approval locks its target issues nothing",
+			async (...args) => {
+				const [, prepare, change] = args;
+				const requests = makeRequests();
+				const { doc, requestId } = await filed(requests);
+				await prepare(doc);
+				expect(await requests.review(owner, requestId)).toMatchObject({ ok: true });
+				const before = await grants();
+				// The approval has read the request, so its snapshot is older than the change.
+				const held = holdAt(RESOURCE_LOCK);
+				const deciding = requests.decide(owner, requestId, "issue");
+				await held.reached;
+				await change(doc);
+				held.release();
+				expect(await deciding).toEqual(REFUSED);
+				expect(await stored(requestId)).toMatchObject({ state: "pending", grant_id: null });
+				expect(await grants()).toBe(before);
+				expect(errors).toEqual([]);
+			},
+			60_000,
+		);
+
+		test.each<[string, (doc: Doc) => Promise<unknown>, (doc: Doc) => ReturnType<typeof mutate>]>([
+			[
+				"an ownership transfer",
+				async () => {},
+				(doc) => mutate(doc, alice, { kind: "transferOwnership", to: bob }),
+			],
+			[
+				"a revoked membership",
+				editedByMember,
+				(doc) => mutate(doc, bob, { kind: "revokeMember", subject: alice }),
+			],
+		])(
+			"%s waits for an approval that locked the target, and then ends its access",
+			async (...args) => {
+				const [, prepare, change] = args;
+				const requests = makeRequests();
+				const { doc, requestId } = await filed(requests);
+				await prepare(doc);
+				const held = holdAt(SETTLE);
+				const deciding = requests.decide(owner, requestId, "issue");
+				const holder = await held.reached;
+				const waiting = backendAt(RESOURCE_WRITE);
+				const changing = change(doc);
+				await blockedBy(waiting, holder);
+				held.release();
+				const decided = await deciding;
+				if (!decided.ok || decided.decision !== "issue") throw new Error("Not issued");
+				await applied(changing);
+				const run = await bindRun(decided.run);
+				expect(await run.update("turn-1", doc.update())).toMatchObject(REFUSED);
+				expect(await doc.counts()).toMatchObject({ grants: 2, receipts: 0 });
+				expect(errors).toEqual([]);
+			},
+			60_000,
+		);
 
 		test("issue and issue: the second waits, retries and answers with the same run", async () => {
 			const requests = makeRequests();
@@ -454,6 +619,29 @@ suite("PostgreSQL mandate requests", () => {
 			expect(errors).toEqual([]);
 		}, 60_000);
 
+		test("a duplicate submission that loses the insert race answers with the stored request", async () => {
+			const requests = makeRequests();
+			const doc = await runs.document();
+			const origin = await fixture.readOnly(doc);
+			const proposal = fixture.proposal(doc.id);
+			// Both looked the key up before either stored it.
+			const inserts = [1, 2].map(() => holdAt(new RegExp(`^INSERT INTO .*${TABLE}`)));
+			const acks = [1, 2].map(() => requests.submit(origin, proposal, "same-key"));
+			await Promise.all(inserts.map(({ reached }) => reached));
+			for (const { release } of inserts) release();
+			const [one, two] = await Promise.all(acks);
+			if (!one?.ok || !two?.ok) throw new Error("Both submissions must be acknowledged");
+			expect([one.code, two.code].sort()).toEqual(["ALREADY_APPLIED", "APPLIED"]);
+			expect(two.requestId).toBe(one.requestId);
+			const other = await requests.submit(
+				origin,
+				{ ...proposal, expiresAt: proposal.expiresAt - 1 },
+				"same-key",
+			);
+			expect(other).toEqual(CONFLICT);
+			expect(errors).toEqual([]);
+		}, 60_000);
+
 		test("a request that arrives twice at once is stored once", async () => {
 			const requests = makeRequests();
 			const doc = await runs.document();
@@ -483,6 +671,37 @@ suite("PostgreSQL mandate requests", () => {
 			expect(errors).toEqual([]);
 		}, 60_000);
 	});
+
+	/** Changes that leave the names in place and break what the store relies on. */
+	const drift = (prefix: string) => {
+		const table = `${prefix}_mandate_request_v1`;
+		const [runKey, ownerPage] = [
+			`${prefix}_mandate_request_run_key`,
+			`${prefix}_mandate_request_owner_idx`,
+		];
+		const run = "tenant_id, audience, origin_run_id, idempotency_key";
+		const page = "tenant_id, audience, owner_type, owner_id, request_id";
+		const replace = (index: string, definition: string) =>
+			`DROP INDEX ${index}; CREATE ${definition}`;
+		return [
+			replace(runKey, `UNIQUE INDEX ${runKey} ON ${table} (${run}) WHERE state = 'pending'`),
+			replace(runKey, `INDEX ${runKey} ON ${table} (${run})`),
+			replace(runKey, `UNIQUE INDEX ${runKey} ON ${table} (${run}, request_id)`),
+			replace(runKey, `UNIQUE INDEX ${runKey} ON ${table} (${run}) INCLUDE (state)`),
+			replace(runKey, `UNIQUE INDEX ${runKey} ON ${table} (${run} DESC)`),
+			replace(runKey, `UNIQUE INDEX ${runKey} ON ${table} (${run} text_pattern_ops)`),
+			replace(runKey, `UNIQUE INDEX ${runKey} ON ${table} (${run} COLLATE pg_catalog."C")`),
+			replace(ownerPage, `INDEX ${ownerPage} ON ${table} (${page})`),
+			replace(ownerPage, `INDEX ${ownerPage} ON ${table} (${page} COLLATE pg_catalog."C" DESC)`),
+			replace(ownerPage, `INDEX ${ownerPage} ON ${table} (tenant_id, request_id)`),
+			`DROP INDEX ${ownerPage}`,
+			`CREATE UNIQUE INDEX ${prefix}_extra ON ${table} (tenant_id, idempotency_key)`,
+			`ALTER TABLE ${table} DROP CONSTRAINT ${prefix}_mandate_request_v1_pkey`,
+			`ALTER TABLE ${table} ALTER COLUMN idempotency_key TYPE text COLLATE pg_catalog."C"`,
+			`ALTER TABLE ${table} DROP CONSTRAINT mandate_request_state, ADD CONSTRAINT mandate_request_state CHECK (state <> '')`,
+			`ALTER TABLE ${table} DROP CONSTRAINT mandate_request_validity, ADD CONSTRAINT mandate_request_validity CHECK ((created_at >= 0) AND (created_at < expires_at) AND ((decided_at IS NULL) OR (decided_at >= 0))) NOT VALID`,
+		];
+	};
 
 	describe("migration", () => {
 		let tablePrefix = "";
@@ -525,14 +744,68 @@ suite("PostgreSQL mandate requests", () => {
 				`ALTER TABLE ${table} ALTER COLUMN state DROP NOT NULL`,
 				`ALTER TABLE ${table} DROP CONSTRAINT mandate_request_state`,
 				`DROP INDEX ${tablePrefix}_mandate_request_run_key`,
-				`DROP INDEX ${tablePrefix}_mandate_request_run_key; CREATE UNIQUE INDEX ${tablePrefix}_mandate_request_run_key ON ${table} (tenant_id, audience, origin_run_id, idempotency_key) WHERE state = 'pending'`,
+				...drift(tablePrefix),
 			]) {
 				const [step] = createPostgresMandateRequestMigrations({ schema, tablePrefix });
 				if (!step) throw new Error("Missing migration");
+				const store = createPostgresMandateRequestStore({ schema, tablePrefix });
+				const use = () => withSerializableRetry(executor, (tx) => store.session(tx));
 				await pool.query(step.sql);
+				await use();
 				await pool.query(change);
 				await expect(pool.query(step.sql)).rejects.toThrow(/mandate_request/);
+				// The store of a process that is already running refuses it too.
+				await expect(use()).rejects.toThrow(/mandate_request/);
 				await pool.query(`DROP TABLE ${table}`);
+			}
+		}, 60_000);
+
+		test("a replaced index stops a transaction that still sees the old one", async () => {
+			await migrate({ tablePrefix });
+			const store = createPostgresMandateRequestStore({ schema, tablePrefix });
+			const index = `${tablePrefix}_mandate_request_run_key`;
+			let attempts = 0;
+			await expect(
+				withSerializableRetry(executor, async (tx) => {
+					attempts += 1;
+					await tx.query("SELECT 1");
+					await pool.query(
+						`DROP INDEX ${index}; CREATE INDEX ${index} ON ${table} (tenant_id, audience, origin_run_id, idempotency_key)`,
+					);
+					await store.session(tx);
+				}),
+			).rejects.toThrow(/missing or incompatible index/);
+			expect(attempts).toBe(1);
+		}, 60_000);
+
+		test("the table cannot change while a transaction of the store is open", async () => {
+			await migrate({ tablePrefix });
+			const store = createPostgresMandateRequestStore({ schema, tablePrefix });
+			await withSerializableRetry(executor, async (tx) => {
+				await store.session(tx);
+				const client = await pool.connect();
+				try {
+					await client.query("SET lock_timeout = '50ms'");
+					await expect(
+						client.query(`DROP INDEX ${tablePrefix}_mandate_request_run_key`),
+					).rejects.toThrow("lock timeout");
+				} finally {
+					await client.query("RESET lock_timeout");
+					client.release();
+				}
+			});
+		}, 60_000);
+
+		test("two rows for one key stop the store instead of answering with either", async () => {
+			await migrate({ tablePrefix });
+			const store = createPostgresMandateRequestStore({ schema, tablePrefix });
+			doubled = `"${table}" WHERE tenant_id`;
+			try {
+				await expect(
+					withSerializableRetry(executor, async (tx) => (await store.session(tx)).read("t", "r")),
+				).rejects.toThrow("dependency_unavailable");
+			} finally {
+				doubled = undefined;
 			}
 		}, 60_000);
 
