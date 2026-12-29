@@ -75,12 +75,12 @@ jobs:
   verify-core:
     name: Verify core and packages
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
-    # On a package-only run, Better Auth runs here instead of in the PostgreSQL matrix.
-    timeout-minutes: ${{ needs.affected.outputs.g6 != 'true' && needs.affected.outputs.full != 'true' && contains(fromJSON(needs.affected.outputs.selected), 'packages/better-auth') && 90 || 45 }}
+    timeout-minutes: 45
     needs:
     - affected
     # core runs the root checks here; g15 verifies the selected workspaces here unless g6 sends them
-    # to the sharded workspace jobs. A pull request can need both.
+    # to the sharded workspace jobs, as it does for Better Auth and Sharing PostgreSQL. A pull request
+    # can need both.
     if: ${{ needs.affected.outputs.core == 'true' || needs.affected.outputs.g15 == 'true' }}
     services:
       postgres:
@@ -666,6 +666,7 @@ jobs:
         G1: ${{ needs.affected.outputs.g1 }}
         G6: ${{ needs.affected.outputs.g6 }}
         G15: ${{ needs.affected.outputs.g15 }}
+        SELECTED: ${{ needs.affected.outputs.selected }}
         CORE_RESULT: ${{ needs.verify-core.result }}
         CONSUMERS_RESULT: ${{ needs.verify-consumers.result }}
         POSTGRES_RESULT: ${{ needs.verify-workspaces-postgres.result }}
@@ -698,6 +699,7 @@ jobs:
           esac
         done
         if [ "$FULL" = true ]; then
+          test "$CORE" = true
           test "$G6" = true
           test "$DECISION_SERVICE" = true
           test "$EXPERIMENT_184" = true
@@ -732,8 +734,16 @@ jobs:
           test "$CONTAINER_RESULT" = skipped
         fi
         if [ "$G6" = true ]; then
-          test "$CORE" = true
           test "$G15" = true
+          # Only Better Auth uses the workspace shards without the root core checks. The root package
+          # and Sharing PostgreSQL always need them.
+          if [ "$CORE" != true ]; then
+            printf '%s' "$SELECTED" | jq -e -s '
+              length == 1 and (.[0] |
+                type == "array" and all(type == "string") and
+                all(. != "." and . != "packages/sharing-postgres") and
+                any(. == "packages/better-auth"))' > /dev/null
+          fi
         fi
         if [ "$CORE" = true ] || [ "$G15" = true ]; then
           test "$CORE_RESULT" = success
@@ -980,7 +990,7 @@ jobs:
       id: verify
       run: |
         bun run check:docs
-        bun test scripts/docs/entry-points.test.ts tests/v4-http-recipe.test.ts
+        bun test scripts/docs/entry-points.test.ts tests/v4-http-recipe.test.ts tests/v4-sentry-recipe.test.ts
         bun test tests/v4-release-plan.test.ts -t "repository README"
         bun test tests/v4-sdk-packaging.test.ts
       if: ${{ needs.affected.outputs.docs == 'true' }}

@@ -233,7 +233,7 @@ paths with `.github/ci/affected.json`:
 | --- | --- |
 | Anything under `.github/` not listed below, known or not | everything |
 | `src/**`, root manifests, lockfiles, `tsconfig.json`, `tsconfig.build.json`, lint and format configuration, and any path no rule names | the root core checks, every JavaScript workspace, docs and the native SDKs |
-| A workspace, such as `packages/offline/**` | that workspace, its dependents, packed exports and installed runtimes. `@rolebook/sharing-postgres` also runs the root core checks and the sharded workspace jobs |
+| A workspace, such as `packages/offline/**` | that workspace, its dependents, packed exports and installed runtimes. A selection that includes `@rolebook/better-auth` (a change to it, `packages/react`, `packages/sharing-better-auth` or `packages/teams`) runs in the sharded workspace jobs, which verify every workspace. `@rolebook/sharing-postgres` runs the root core checks and the sharded workspace jobs |
 | `coreOnly` in `affected.json`: `scripts/release/**`, `tests/**`, `typecheck/**`, `tsconfig.examples.json`, `tsconfig.tests.json`, `.changeset/config.json`, `.changeset/changelog.ts`, exact `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `examples/http/FRAMEWORK_RECIPES.md`, and `examples/**` outside the example workspaces, `examples/http/**`, and ancestor native configs | the root core checks, `Verify authoring operators` and the ROLEBOOK-184 experiment, which read some of these paths |
 | `governance` in `affected.json`: `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/secret_scanning.yml` | no code checks |
 | `docs/**` and `README.md` | the docs checks, which include the tests in `tests/` that read these pages. `docs/site/cli.mdx` also selects `packages/cli`, and `docs/site/recipes/independent-groups.mdx` also selects `packages/sharing-postgres`, because tests in those packages read them. `docs/site/installation.mdx` also selects `examples/developer-lab`, which builds its package picker from it |
@@ -243,7 +243,8 @@ paths with `.github/ci/affected.json`:
 
 The root core checks are the `core` output: in `Verify core and packages` they lint the changed
 paths, type-check and build Core, type-check the examples and tests, and run
-`bun run test:coverage` and `bun run test:hono4`. The `g6` output runs the sharded workspace jobs. A pull request that changes
+`bun run test:coverage` and `bun run test:hono4`. The `g6` output runs the sharded workspace jobs instead of verifying the
+selected workspaces one after another in `Verify core and packages`. A pull request that changes
 both a core-only path and a workspace gets both sets of checks. Use `coreOnly` for paths covered by
 the root checks. If an individual file also needs a native check, name that exact file and its SDK
 in `coreConsumers`. An `inputs` entry instead replaces the core checks. Use `governance` only when
@@ -265,7 +266,8 @@ source and fixture edits always recompile without relying on timestamps, and tri
 `$CARGO_TARGET_DIR/{doc,package}` before saving the cache.
 
 The selection, the task graph, the CI Gate, the [release hold](#release-hold) and the Cedar evidence
-check have their own tests, which CI runs before it selects anything:
+check, which also covers the runs in `verification/comparison/missing-facts`, have their own tests. CI
+runs them before it selects anything:
 
 ```bash
 node --test .github/ci/affected.test.mjs .github/ci/workspace-graph.test.mjs .github/ci/gate.test.mjs \

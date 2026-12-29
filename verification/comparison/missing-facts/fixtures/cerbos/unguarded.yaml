@@ -1,0 +1,24 @@
+apiVersion: api.cerbos.dev/v1
+resourcePolicy:
+  resource: invoice
+  version: unguarded
+  schemas:
+    principalSchema:
+      ref: cerbos:///principal.json
+    resourceSchema:
+      ref: cerbos:///invoice.json
+  rules:
+    - name: on-hold
+      actions: ["approve"]
+      effect: EFFECT_DENY
+      roles: ["approver"]
+      condition:
+        match:
+          expr: 'R.attr.hold == true'
+    - name: within-limit
+      actions: ["approve"]
+      effect: EFFECT_ALLOW
+      roles: ["approver"]
+      condition:
+        match:
+          expr: 'R.attr.amount <= P.attr.approvalLimit'

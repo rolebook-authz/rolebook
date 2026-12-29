@@ -5,6 +5,12 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { definePolicy, trustedResource, type ResourceRef } from "@rolebook/core";
 import {
+	createApprovals,
+	createGuardrails,
+	GUARDRAILS_FORMAT,
+	GuardrailsError,
+} from "@rolebook/guardrails";
+import {
 	createDelegationFactRegistry,
 	createDelegationGrantModel,
 	createDelegationGrantService,
@@ -31,6 +37,11 @@ import {
 	type SqliteResourceDescriptor,
 } from "@rolebook/sharing-sqlite";
 import { createBunSqliteExecutor } from "@rolebook/sharing-sqlite/bun";
+import {
+	applySqliteApprovalStoreMigrations,
+	createSqliteApprovalStore,
+} from "@rolebook/sharing-sqlite/guardrails";
+import { createDemoClock, openWithClock } from "./clock.js";
 
 export interface DelegatedAgentDemoResult {
 	readonly grantId: string;
@@ -50,6 +61,24 @@ export interface DelegatedAgentDemoResult {
 	readonly finalRoadmapVersion: string;
 	readonly finalSecretsTitle: string;
 	readonly finalSecretsVersion: string;
+	readonly editBeforeExpiryStatus: string;
+	readonly afterExpiryRefusedCode: string;
+	readonly grantStatusAfterExpiry: string;
+	/** `doc_notes` as stored after the refused edit in step 8. */
+	readonly notesAfterExpiry: StoredDocument | undefined;
+	readonly beforeApprovalCode: string;
+	readonly selfApprovalRefusedCode: string;
+	/** `doc_notes` as stored after the refused deletion in step 9. */
+	readonly notesBeforeApproval: StoredDocument | undefined;
+	readonly afterApprovalCode: string;
+	readonly approvedDeleteStatus: string;
+	/** `undefined` once the approved deletion has committed. */
+	readonly finalNotes: StoredDocument | undefined;
+}
+
+export interface StoredDocument {
+	readonly title: string;
+	readonly version: string;
 }
 
 const TENANT_ID = "acme";
@@ -60,6 +89,9 @@ const AGENT: ResourceRef = { type: "service", id: "agent_editor" };
 const SUB_AGENT: ResourceRef = { type: "service", id: "agent_helper" };
 const DOC_ROADMAP = { type: "document", id: "doc_roadmap" } as const;
 const DOC_SECRETS = { type: "document", id: "doc_secrets" } as const;
+const DOC_NOTES = { type: "document", id: "doc_notes" } as const;
+const REVIEWER: ResourceRef = { type: "user", id: "reviewer" };
+const MINUTE_MS = 60_000;
 
 const policy = definePolicy({
 	version: "delegated-agent-demo-v1",
@@ -81,21 +113,43 @@ const policy = definePolicy({
 	},
 });
 
+/** Deleting a document needs a second person, whatever the agent was granted. */
+const guardrails = createGuardrails({
+	format: GUARDRAILS_FORMAT,
+	policies: [
+		{
+			id: "review-deletions",
+			name: "The reviewer approves every deletion",
+			status: "enforced",
+			when: [{ field: "permission", operator: "isAnyOf", values: ["document:delete"] }],
+			effect: {
+				type: "requireApproval",
+				approvers: [REVIEWER],
+				requestTtlSeconds: 600,
+				grantTtlSeconds: 300,
+			},
+		},
+	],
+});
+
 /**
- * Runs a deterministic 7-step delegated AI agent demo on a throwaway SQLite file.
+ * Runs a deterministic 10-step delegated AI agent demo on a throwaway SQLite file.
  * No LLM key, network call, or external auth service is required.
  */
 export async function runDelegatedAgentDemo(options?: {
 	readonly silent?: boolean;
+	/** Receives each line instead of the console. */
+	readonly print?: (line: string) => void;
 }): Promise<DelegatedAgentDemoResult> {
 	const log = (line: string) => {
-		if (!options?.silent) console.log(line);
+		if (!options?.silent) (options?.print ?? console.log)(line);
 	};
 
 	const directory = mkdtempSync(join(tmpdir(), "rolebook-delegated-agent-"));
 	try {
 		const dbPath = join(directory, "demo.db");
-		const executor = createBunSqliteExecutor(() => new Database(dbPath));
+		const clock = createDemoClock();
+		const executor = createBunSqliteExecutor(() => openWithClock(new Database(dbPath), clock));
 		try {
 			await executor.query("PRAGMA journal_mode = WAL");
 			await executor.query("PRAGMA foreign_keys = ON");
@@ -150,12 +204,15 @@ export async function runDelegatedAgentDemo(options?: {
 			await applyResourceSharingMigrations(executor, descriptor);
 			await applyPolicyStoreMigrations(executor);
 			await applyProtectedWriteMigrations(executor, { tablePrefix: "agent_demo" });
+			await applySqliteApprovalStoreMigrations(executor);
 
+			const sharingClock = { now: () => new Date(clock.now()) };
 			const projection = createSqliteLocalIdentityProjection({ table: "identity_projection" });
 			const adapter = createSqliteSharingAdapter({
 				executor,
 				resource: descriptor,
 				fencePolicy: createSqlitePolicyFence(),
+				clock: sharingClock,
 				lockEligibleSubjects: (input) => projection.lockEligibleSubjects(input),
 				revalidateAuthorizationFacts: (input) => projection.revalidateAuthorizationFacts(input),
 			});
@@ -170,7 +227,11 @@ export async function runDelegatedAgentDemo(options?: {
 							adapter,
 							ownershipRole: "owner",
 							memberRoles: { editor: "editor" },
-							actions: { read: "document:read", update: "document:update" },
+							actions: {
+								read: "document:read",
+								update: "document:update",
+								delete: "document:delete",
+							},
 							management: {
 								members: "document:update",
 								invitations: "document:update",
@@ -180,6 +241,7 @@ export async function runDelegatedAgentDemo(options?: {
 					},
 				}),
 				policyStore,
+				clock: sharingClock,
 				identity: {
 					resolvePrincipal: async ({ tenantId, subject }) =>
 						(
@@ -251,7 +313,7 @@ export async function runDelegatedAgentDemo(options?: {
 					key: generateListingCursorKey(),
 					application: "delegated-agent-demo",
 					authoritySet: "docs",
-					now: Date.now,
+					now: clock.now,
 				},
 				delegatedWriteAuthority: {
 					service,
@@ -270,13 +332,14 @@ export async function runDelegatedAgentDemo(options?: {
 				},
 			});
 
-			// Seed two documents owned by `owner`; grant Alice the `editor` role on both.
+			// Seed three documents owned by `owner`; grant Alice the `editor` role on each.
 			await executor.query(
 				`INSERT INTO main.document (tenant_id, id, version, title) VALUES
 				('acme', 'doc_roadmap', '1', 'Q4 Roadmap (draft)'),
-				('acme', 'doc_secrets', '1', 'Board Compensation')`,
+				('acme', 'doc_secrets', '1', 'Board Compensation'),
+				('acme', 'doc_notes', '1', 'Meeting Notes')`,
 			);
-			for (const docId of [DOC_ROADMAP.id, DOC_SECRETS.id]) {
+			for (const docId of [DOC_ROADMAP.id, DOC_SECRETS.id, DOC_NOTES.id]) {
 				await adapter.initializeResource({
 					tenantId: TENANT_ID,
 					resourceId: docId,
@@ -307,51 +370,59 @@ export async function runDelegatedAgentDemo(options?: {
 			};
 			const roadmapIncarnation = await loadIncarnation(DOC_ROADMAP.id);
 			const secretsIncarnation = await loadIncarnation(DOC_SECRETS.id);
+			const notesIncarnation = await loadIncarnation(DOC_NOTES.id);
 
 			const delegationStore = adapter.delegation;
 			if (!delegationStore) throw new Error("Delegation store was not enabled on the descriptor");
 
-			// 1. Alice issues a 10-minute delegated grant to `agent_editor` for `doc_roadmap` title only.
-			const grantId = await withImmediateRetry(executor, async (tx) => {
-				const session = await delegationStore.grantSession(tx);
-				const now = await session.sealInstant();
-				const issued = await service.issueRoot({
-					session,
-					policy,
-					tenantId: TENANT_ID,
-					trustedActor: ALICE,
-					dispatch: { mode: "direct" },
-					eligible: (subjects) =>
-						projection.lockEligibleSubjects({ executor: tx, tenantId: TENANT_ID, subjects }),
-					resolveAnchor: (ref) => resolveAnchor(tx, TENANT_ID, ref),
-					request: {
-						delegate: AGENT,
-						audience: AUDIENCE,
-						maxOnwardHops: 1,
-						bounds: {
-							operations: [
-								{
-									profile: "managed.update",
-									permission: "document:update",
-									fields: { resourceWide: false, exact: ["title"] },
-								},
-							],
-							modes: ["write"],
-							anchors: [
-								{
-									resource: DOC_ROADMAP,
-									incarnationId: roadmapIncarnation,
-									appliesTo: "self",
-								},
-							],
-							notBefore: now - 1_000,
-							expiresAt: now + 10 * 60_000,
+			/** Issues a 10-minute grant to `agent_editor` for one operation on one document. */
+			const grantAgent = (
+				issuer: ResourceRef,
+				resource: ResourceRef,
+				incarnationId: string,
+				operation: {
+					readonly profile: "managed.update" | "managed.delete";
+					readonly permission: string;
+					readonly fields: { readonly resourceWide: boolean; readonly exact: readonly string[] };
+				},
+				maxOnwardHops: 0 | 1,
+			): Promise<string> =>
+				withImmediateRetry(executor, async (tx) => {
+					const session = await delegationStore.grantSession(tx);
+					const now = await session.sealInstant();
+					const issued = await service.issueRoot({
+						session,
+						policy,
+						tenantId: TENANT_ID,
+						trustedActor: issuer,
+						dispatch: { mode: "direct" },
+						eligible: (subjects) =>
+							projection.lockEligibleSubjects({ executor: tx, tenantId: TENANT_ID, subjects }),
+						resolveAnchor: (ref) => resolveAnchor(tx, TENANT_ID, ref),
+						request: {
+							delegate: AGENT,
+							audience: AUDIENCE,
+							maxOnwardHops,
+							bounds: {
+								operations: [operation],
+								modes: ["write"],
+								anchors: [{ resource, incarnationId, appliesTo: "self" }],
+								notBefore: now - 1_000,
+								expiresAt: now + 10 * MINUTE_MS,
+							},
 						},
-					},
+					});
+					if (!issued.ok) throw new Error(`Root grant refused: ${issued.reason}`);
+					return issued.grant.id;
 				});
-				if (!issued.ok) throw new Error(`Root grant refused: ${issued.reason}`);
-				return issued.grant.id;
-			});
+			const titleEdit = {
+				profile: "managed.update",
+				permission: "document:update",
+				fields: { resourceWide: false, exact: ["title"] },
+			} as const;
+
+			// 1. Alice issues a 10-minute delegated grant to `agent_editor` for `doc_roadmap` title only.
+			const grantId = await grantAgent(ALICE, DOC_ROADMAP, roadmapIncarnation, titleEdit, 1);
 			log(
 				`1. ok - Alice granted agent_editor 10-minute title edit access on doc_roadmap (${grantId})`,
 			);
@@ -424,6 +495,13 @@ export async function runDelegatedAgentDemo(options?: {
 				throw new Error(
 					`Expected DelegatedWriteError(REFUSED) for out-of-scope edit, got ${String(outOfScopeError)}`,
 				);
+			}
+			const secretsAfterRefusal = await readDoc(DOC_SECRETS.id);
+			if (
+				secretsAfterRefusal.title !== "Board Compensation" ||
+				secretsAfterRefusal.version !== "1"
+			) {
+				throw new Error(`Out-of-scope edit mutated DB: ${JSON.stringify(secretsAfterRefusal)}`);
 			}
 			log(
 				`3. ok - agent_editor edit on out-of-scope doc_secrets refused (code=${outOfScopeError.code})`,
@@ -637,8 +715,173 @@ export async function runDelegatedAgentDemo(options?: {
 
 			const roadmap = await readDoc(DOC_ROADMAP.id);
 			const secrets = await readDoc(DOC_SECRETS.id);
+
+			// 8. Alice grants 10 minutes on `doc_notes`. The demo moves its clock instead of waiting:
+			//    the edit at minute 9 commits, and the edit at minute 10 is refused.
+			const findNotes = async (): Promise<StoredDocument | undefined> => {
+				const row = (
+					await executor.query(
+						"SELECT title, version FROM main.document WHERE tenant_id = ? AND id = ?",
+						[TENANT_ID, DOC_NOTES.id],
+					)
+				).rows[0];
+				return row && { title: String(row.title), version: String(row.version) };
+			};
+			const notesGrantId = await grantAgent(ALICE, DOC_NOTES, notesIncarnation, titleEdit, 0);
+			const editNotes = (from: string, to: string, title: string) =>
+				agentWriter.withManagedUpdate(
+					{
+						action: "update",
+						resource: DOC_NOTES,
+						incarnationId: notesIncarnation,
+						idempotencyKey: `agent-edit-notes-${to}`,
+						expectedVersion: from,
+						postVersion: to,
+						patch: { title },
+					},
+					{ dispatch: { ...dispatch, grantId: notesGrantId } },
+				);
+			clock.advance(9 * MINUTE_MS);
+			const editBeforeExpiry = await editNotes("1", "2", "Meeting Notes (edited at minute 9)");
+			if (editBeforeExpiry.status !== "committed")
+				throw new Error(`Expected the edit at minute 9 to commit, got ${editBeforeExpiry.status}`);
+
+			clock.advance(MINUTE_MS);
+			const afterExpiryError = await editNotes("2", "3", "Should not commit after expiry").then(
+				() => {
+					throw new Error("Write should have been refused after the grant expired");
+				},
+				(error: unknown) => error,
+			);
+			if (
+				!(afterExpiryError instanceof DelegatedWriteError) ||
+				afterExpiryError.code !== "REFUSED"
+			) {
+				throw new Error(
+					`Expected DelegatedWriteError(REFUSED) after expiry, got ${String(afterExpiryError)}`,
+				);
+			}
+			const notesAfterExpiry = await findNotes();
+			if (
+				notesAfterExpiry?.version !== "2" ||
+				notesAfterExpiry.title !== "Meeting Notes (edited at minute 9)"
+			)
+				throw new Error("Refused write after expiry mutated doc_notes");
+			const grantStatusAfterExpiry = await withImmediateRetry(executor, async (tx) => {
+				const listed = await service.listGrants({
+					session: await delegationStore.grantSession(tx),
+					tenantId: TENANT_ID,
+					trustedActor: ALICE,
+					dispatch: { mode: "direct" },
+					request: { limit: 25, includeInactive: true },
+				});
+				if (!listed.ok) throw new Error(`listGrants failed: ${listed.reason}`);
+				const status = listed.grants.find((grant) => grant.id === notesGrantId)?.status;
+				// Not revoked: time alone ended this grant.
+				if (status !== "expired") throw new Error(`Expected an expired grant, got ${status}`);
+				return status;
+			});
 			log(
-				`done - doc_roadmap="${roadmap.title}" (v${roadmap.version}), doc_secrets="${secrets.title}" (v${secrets.version})`,
+				`8. ok - agent edit at minute 9 ${editBeforeExpiry.status}; at minute 10 the grant is ${grantStatusAfterExpiry} and the next edit is refused (code=${afterExpiryError.code})`,
+			);
+
+			// 9. The owner delegates the deletion of `doc_notes`. The grant is valid, and the
+			//    application still refuses until the reviewer approves.
+			const approvals = createApprovals({
+				tenant: TENANT_ID,
+				guardrails,
+				store: createSqliteApprovalStore({ executor }),
+			});
+			const deleteGrantId = await grantAgent(
+				OWNER,
+				DOC_NOTES,
+				notesIncarnation,
+				{
+					profile: "managed.delete",
+					permission: "document:delete",
+					fields: { resourceWide: true, exact: [] },
+				},
+				0,
+			);
+			/** The only deletion the application offers the agent. It writes after an approval only. */
+			const deleteNotesForAgent = async () => {
+				const access = await sharing
+					.forTenant({ tenantId: TENANT_ID, actor: OWNER })
+					.authorize({ resource: DOC_NOTES, action: "delete" });
+				if (!access.decision) throw new Error(`Owner access was refused: ${access.code}`);
+				const decision = guardrails.decide({
+					decision: access.decision,
+					// The agent asked, so the approval covers this agent and no other.
+					subject: AGENT,
+					principals: [],
+					resource: trustedResource(DOC_NOTES),
+					context: {},
+					grants: await approvals.grantsFor(AGENT),
+					now: new Date(clock.now()),
+				});
+				if (!decision.allowed) return { decision, write: undefined };
+				// The grant and the owner's access are checked again inside this transaction.
+				const write = await agentWriter.withManagedDelete(
+					{
+						action: "delete",
+						resource: DOC_NOTES,
+						incarnationId: notesIncarnation,
+						idempotencyKey: "agent-delete-notes",
+						expectedVersion: "2",
+					},
+					{ dispatch: { ...dispatch, representedSubject: OWNER, grantId: deleteGrantId } },
+				);
+				return { decision, write };
+			};
+
+			const beforeApproval = await deleteNotesForAgent();
+			if (beforeApproval.decision.code !== "APPROVAL_REQUIRED" || beforeApproval.write)
+				throw new Error(`Expected APPROVAL_REQUIRED, got ${beforeApproval.decision.code}`);
+			const notesBeforeApproval = await findNotes();
+			if (!isDeepStrictEqual(notesBeforeApproval, notesAfterExpiry))
+				throw new Error("Refused deletion changed doc_notes");
+			const [request] = await approvals.request({
+				decision: beforeApproval.decision,
+				reason: "The meeting is over",
+			});
+			if (!request) throw new Error("The refused deletion opened no approval request");
+			const selfApprovalError = await approvals
+				.approve({ requestId: request.id, actor: { subject: AGENT } })
+				.then(
+					() => {
+						throw new Error("The agent should not be able to approve its own request");
+					},
+					(error: unknown) => error,
+				);
+			if (
+				!(selfApprovalError instanceof GuardrailsError) ||
+				selfApprovalError.code !== "SELF_APPROVAL"
+			)
+				throw new Error(`Expected SELF_APPROVAL, got ${String(selfApprovalError)}`);
+			const stillWaiting = await deleteNotesForAgent();
+			if (stillWaiting.decision.code !== "APPROVAL_REQUIRED" || stillWaiting.write)
+				throw new Error(`Expected APPROVAL_REQUIRED, got ${stillWaiting.decision.code}`);
+			if (!isDeepStrictEqual(await findNotes(), notesAfterExpiry))
+				throw new Error("Refused deletion after a self-approval attempt changed doc_notes");
+			log(
+				`9. ok - agent deletion of doc_notes refused before approval (code=${beforeApproval.decision.code}); the agent cannot approve it (code=${selfApprovalError.code})`,
+			);
+
+			// 10. A second person approves that exact request, and the same call deletes the document.
+			await approvals.approve({ requestId: request.id, actor: { subject: REVIEWER } });
+			const approved = await deleteNotesForAgent();
+			if (approved.decision.code !== "APPROVED" || approved.write?.status !== "committed")
+				throw new Error(
+					`Expected an approved, committed deletion, got ${approved.decision.code} and ${approved.write?.status}`,
+				);
+			const finalNotes = await findNotes();
+			if (finalNotes) throw new Error("The approved deletion left doc_notes in place");
+			log(
+				`10. ok - the reviewer approved, and the same agent deletion ran (code=${approved.decision.code}, status=${approved.write.status})`,
+			);
+
+			log(
+				`done - doc_roadmap="${roadmap.title}" (v${roadmap.version}), doc_secrets="${secrets.title}" (v${secrets.version}), doc_notes deleted`,
 			);
 
 			return {
@@ -659,6 +902,16 @@ export async function runDelegatedAgentDemo(options?: {
 				finalRoadmapVersion: roadmap.version,
 				finalSecretsTitle: secrets.title,
 				finalSecretsVersion: secrets.version,
+				editBeforeExpiryStatus: editBeforeExpiry.status,
+				afterExpiryRefusedCode: afterExpiryError.code,
+				grantStatusAfterExpiry,
+				notesAfterExpiry,
+				beforeApprovalCode: beforeApproval.decision.code,
+				selfApprovalRefusedCode: selfApprovalError.code,
+				notesBeforeApproval,
+				afterApprovalCode: approved.decision.code,
+				approvedDeleteStatus: approved.write.status,
+				finalNotes,
 			};
 		} finally {
 			await executor.close();

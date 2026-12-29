@@ -2,7 +2,7 @@
 	"name": "@rolebook/example-delegated-agent-sqlite",
 	"version": "0.0.0",
 	"private": true,
-	"description": "Standalone deterministic delegated AI agent authority demo on in-process SQLite. No LLM key or external service required. Never published.",
+	"description": "Standalone deterministic delegated AI agent authority demo with expiry and approval on in-process SQLite. No LLM key or external service required. Never published.",
 	"license": "Apache-2.0",
 	"author": "Amakinto",
 	"repository": {
@@ -20,6 +20,7 @@
 	},
 	"dependencies": {
 		"@rolebook/core": "workspace:*",
+		"@rolebook/guardrails": "workspace:*",
 		"@rolebook/sharing": "workspace:*",
 		"@rolebook/sharing-sqlite": "workspace:*"
 	},

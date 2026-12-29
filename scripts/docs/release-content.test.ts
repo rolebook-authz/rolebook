@@ -309,10 +309,18 @@ test("README checks rendered references, published Markdown routes and full expo
 	expect(check("[More][guide]\n\n[guide]: ./missing-guide.md")).toEqual([
 		"Broken README link: ./missing-guide.md",
 	]);
-	for (const route of ["sponsors", "docs", "docs.md", "docs/installation.md", "docs/sharing.md"]) {
+	for (const route of [
+		"playground",
+		"sponsors",
+		"docs",
+		"docs.md",
+		"docs/installation.md",
+		"docs/sharing.md",
+	]) {
 		expect(check(`[Guide](https://rolebook.dev/${route})`)).toEqual([]);
 	}
 	for (const route of [
+		"playground/missing",
 		"sponsors/",
 		"sponsors/missing",
 		"sponsors?utm=1",

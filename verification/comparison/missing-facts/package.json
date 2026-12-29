@@ -1,0 +1,10 @@
+{
+	"name": "rolebook-missing-facts-comparison",
+	"private": true,
+	"type": "module",
+	"description": "Private evidence harness. Not a workspace, not published, not part of required CI.",
+	"dependencies": {
+		"@casl/ability": "7.1.4",
+		"cerbos": "0.58.0"
+	}
+}

@@ -40,6 +40,7 @@ const outputsFor = (paths) =>
 const ALWAYS = ["affected", "verify", "docs", "verify-decision"];
 const EXPERIMENTS = ["experiment-184", "experiment-206", "experiment-230", "experiment-workflow"];
 const PACKAGES = ["verify-core", "verify-consumers", "runtimes"];
+const SHARDS = ["verify-workspaces-postgres", "verify-workspaces"];
 const BASE = "0123456789abcdef0123456789abcdef01234567";
 // Written out by hand, so a wrong rule in gate.mjs cannot agree with itself.
 const FIXTURES = {
@@ -125,7 +126,14 @@ const FIXTURES = {
 		independent: "g1",
 		paths: ["packages/react/src/index.ts"],
 		// The example that the Workflow experiment uses builds on React through Better Auth.
-		succeed: [...ALWAYS, "changeset-check", ...PACKAGES, "experiment-workflow"],
+		succeed: [...ALWAYS, "changeset-check", ...PACKAGES, ...SHARDS, "experiment-workflow"],
+		docs: { lint: "success", verify: "success" },
+	},
+	"Better Auth source": {
+		event: "pull_request",
+		independent: "g1",
+		paths: ["packages/better-auth/src/index.ts"],
+		succeed: [...ALWAYS, "changeset-check", ...PACKAGES, ...SHARDS, "experiment-workflow"],
 		docs: { lint: "success", verify: "success" },
 	},
 };
