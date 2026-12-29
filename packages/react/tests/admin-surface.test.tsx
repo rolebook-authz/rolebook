@@ -41,7 +41,7 @@ describe("admin surface", () => {
 					operatorTransport: { preview: count, usage: count, save: count },
 					tenantId: "t1",
 					roles: [],
-					templates: [{ resourceType: "project", role: "viewer", permissions: ["read"] }],
+					templates: [{ resourceType: "project", role: "viewer", permissions: ["project:read"] }],
 				}),
 			),
 		);

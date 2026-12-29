@@ -46,7 +46,7 @@ const html = renderToString(
 			operatorTransport: { preview: never, usage: never, save: never },
 			tenantId: "tenant_a",
 			roles: [],
-			templates: [{ resourceType: "project", role: "viewer", permissions: ["read"] }],
+			templates: [{ resourceType: "project", role: "viewer", permissions: ["project:read"] }],
 		}),
 	),
 );

@@ -40,8 +40,9 @@ All three share one contract and one test corpus:
 - **Identity comes from your server.** No SDK sends an actor or a tenant. Your Sharing handler's
   `getContext` reads them from the verified credential, and the decision service matches the caller's
   grant.
-- **Retries are opt-in.** Each client makes one attempt by default. Mutations take an idempotency key you
-  generate and save once per user intent. See [Retries by operation](#retries-by-operation).
+- **Retries are opt-in.** Each client makes one attempt by default. Sharing commands and delegated grant
+  issuance take an idempotency key you generate and save once per user intent. See
+  [Retries by operation](#retries-by-operation).
 - **A remote allow never fences a write.** An answer is an observation at the moment it was made. A
   protected write still needs its own [transactional check](/docs/sharing-postgres/protected-updates).
 
@@ -60,10 +61,18 @@ maximum attempts to 2 to 5. That setting does not apply to every operation:
 
 Decision clients always make one attempt and have no retry setting.
 
-Idempotent replay applies only to operations that take an idempotency key, and only while your server
-still keeps that idempotency record. After the record is pruned, the same key runs as a new command. Keep
-records longer than your longest retry window. See
-[what pruning changes](/docs/sharing/retention#what-pruning-changes).
+How a repeated call is recognized depends on the operation:
+
+- **`sharing.execute` and `sharing.executeIfUnchanged`** replay only while your server keeps the
+  idempotency record. After `pruneSettledRecords()` deletes it, the same key runs as a new command. Keep
+  records longer than your longest retry window. See
+  [what pruning changes](/docs/sharing/retention#what-pruning-changes).
+- **`sharing.delegated.issueRoot` and `sharing.delegated.issueChild`** store their issuance receipts in
+  the delegation store, which `pruneSettledRecords()` does not prune. See
+  [issuance retries](/docs/sharing/delegated-authority#issuance-retries-and-scoped-listing).
+- **`sharing.delegated.revoke` and `sharing.delegated.resolveOutcome`** need no idempotency key. Revoking
+  a revoked grant again leaves it revoked, and resolving an attempt again returns its recorded terminal
+  outcome.
 
 ## Choose a release
 

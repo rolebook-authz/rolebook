@@ -179,11 +179,20 @@ export const DEFAULT_ADMIN_MESSAGES = Object.freeze({
 	"roles.ready": "Ready to save {count} change(s).",
 	"roles.saved": "Saved. Roles revision {revision}.",
 	"roles.saveFailed": "Not saved ({code}). Preview again before saving.",
+	"roles.saveConflict": "Not saved ({code}). Reload the roles, then preview again.",
 	"roles.saveUnknown": "The save outcome is unknown. Reload the roles before trying again.",
 });
 
 export type AdminMessageKey = keyof typeof DEFAULT_ADMIN_MESSAGES;
-export type AdminMessages = { readonly [K in AdminMessageKey]: string };
+/**
+ * A message catalog. Keys added after the first release are optional, so a complete catalog
+ * written before them still compiles; a missing key uses its text in `DEFAULT_ADMIN_MESSAGES`.
+ */
+export type AdminMessages = {
+	readonly [K in Exclude<AdminMessageKey, "roles.blocked.conflict" | "roles.saveConflict">]: string;
+} & {
+	readonly [K in "roles.blocked.conflict" | "roles.saveConflict"]?: string;
+};
 
 export type AdminFormatter = (
 	key: AdminMessageKey,

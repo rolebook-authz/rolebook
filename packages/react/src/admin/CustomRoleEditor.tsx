@@ -1,4 +1,4 @@
-import { type ReactNode, useId, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { AdminFormatter, AdminMessageKey, AdminMessages } from "./messages.js";
 import { list, type UsageRow, previewChange, record, text, usageRow } from "./parse.js";
 import { AdminButton, invoke, useAdminText, useMounted, useRegions } from "./shared.js";
@@ -80,6 +80,9 @@ type PreviewState =
 			readonly outcome: PreviewOutcome;
 	  };
 
+/** The codes that mean the roles or the policy changed since they were loaded. */
+const isConflict = (code: string) => code === "REVISION_CONFLICT" || code === "GENERATION_CONFLICT";
+
 const keyOf = (resourceType: string, name: string) => JSON.stringify([resourceType, name]);
 
 /** Whether a stored role can be shown by this editor: allow rules inside its template only. */
@@ -127,10 +130,8 @@ function blockers(
 	if (preview.fingerprint !== fingerprint) return [t("roles.blocked.stale")];
 	const outcome = preview.outcome;
 	if (outcome.kind === "refused") {
-		const conflict = outcome.code === "REVISION_CONFLICT" || outcome.code === "GENERATION_CONFLICT";
-		return [
-			t(conflict ? "roles.blocked.conflict" : "roles.blocked.failed", { code: outcome.code }),
-		];
+		const key = isConflict(outcome.code) ? "roles.blocked.conflict" : "roles.blocked.failed";
+		return [t(key, { code: outcome.code })];
 	}
 	if (outcome.kind === "usageRefused") return [t("roles.blocked.usage", { code: outcome.code })];
 	if (outcome.kind === "unreadable") return [t("roles.blocked.unreadable")];
@@ -239,7 +240,7 @@ function EditorForm(
 	const [draft, setDraft] = useState<Draft>(() => initialDraft(editingRole, templates));
 	const [preview, setPreview] = useState<PreviewState>({ kind: "none" });
 	const [saving, setSaving] = useState(false);
-	const { announce, regions } = useRegions();
+	const { announce, clear, regions } = useRegions();
 	const mounted = useMounted();
 	const ids = {
 		type: useId(),
@@ -287,6 +288,21 @@ function EditorForm(
 	]);
 	const latestFingerprint = useRef(fingerprint);
 	latestFingerprint.current = fingerprint;
+
+	// Drop what a completed preview announced ("Ready to save…") once the draft or the loaded props
+	// move away from it. Only that transition clears: a preview that finished already stale and a
+	// save outcome keep their announcement.
+	const previousFingerprint = useRef(fingerprint);
+	useEffect(() => {
+		const previous = previousFingerprint.current;
+		previousFingerprint.current = fingerprint;
+		if (
+			preview.kind === "done" &&
+			preview.fingerprint === previous &&
+			preview.fingerprint !== fingerprint
+		)
+			clear();
+	}, [clear, fingerprint, preview]);
 
 	const update = (change: Partial<Draft>) => setDraft((current) => ({ ...current, ...change }));
 
@@ -415,7 +431,7 @@ function EditorForm(
 					done("status", t("roles.saved", { revision }));
 					props.onSaved?.({ ok: true, code, revision });
 				} else if (fields?.ok === false && code !== undefined)
-					done("alert", t("roles.saveFailed", { code }));
+					done("alert", t(isConflict(code) ? "roles.saveConflict" : "roles.saveFailed", { code }));
 				else done("alert", t("roles.saveUnknown"));
 			},
 			() => done("alert", t("roles.saveUnknown")),

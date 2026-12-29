@@ -138,8 +138,8 @@ change made between loading and previewing is not detected, and saving can undo 
 
 Save sends the previewed set with the preview's `revision` as `expectedRevision` and its
 `generation` as `expectedGeneration`, so a change made by someone else between the preview and the
-save is refused by the server with the same codes rather than overwritten. Whatever the answer, the
-next save needs a new preview.
+save is refused by the server with the same codes rather than overwritten, and the editor again asks
+the operator to reload the roles. Whatever the answer, the next save needs a new preview.
 
 ```tsx
 import { CustomRoleEditor } from "@rolebook/react/admin";
@@ -248,9 +248,14 @@ type AdminMessageKey = keyof typeof DEFAULT_ADMIN_MESSAGES;
 
 ### `AdminMessages`
 
+A complete catalog. Keys added after the first release are optional, so a catalog written before them
+still compiles. A missing key uses its text in `DEFAULT_ADMIN_MESSAGES`.
+
 ```ts api="@rolebook/react/admin"
 type AdminMessages = {
-  readonly [K in AdminMessageKey]: string;
+  readonly [K in Exclude<AdminMessageKey, "roles.blocked.conflict" | "roles.saveConflict">]: string;
+} & {
+  readonly [K in "roles.blocked.conflict" | "roles.saveConflict"]?: string;
 };
 ```
 
