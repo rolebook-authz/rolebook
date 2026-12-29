@@ -9,7 +9,6 @@
 		"hono-workers",
 		"nestjs-guard",
 		"orm-coexistence",
-		"better-t-stack",
-		"better-auth-agent-auth"
+		"better-t-stack"
 	]
 }
