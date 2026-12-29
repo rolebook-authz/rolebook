@@ -282,6 +282,7 @@ function EditorForm(
 	}, [props.roles, originalKey, draftKey, draft, name]);
 	const fingerprint = JSON.stringify([
 		tenantId,
+		props.roles,
 		desired,
 		loadedRevision ?? null,
 		loadedGeneration ?? null,
@@ -289,19 +290,13 @@ function EditorForm(
 	const latestFingerprint = useRef(fingerprint);
 	latestFingerprint.current = fingerprint;
 
-	// Drop what a completed preview announced ("Ready to save…") once the draft or the loaded props
-	// move away from it. Only that transition clears: a preview that finished already stale and a
-	// save outcome keep their announcement.
+	// Drop the preview's announcement whenever the draft or the loaded props change. A save
+	// outcome sets preview to "none", so it survives the reload onSaved triggers.
 	const previousFingerprint = useRef(fingerprint);
 	useEffect(() => {
 		const previous = previousFingerprint.current;
 		previousFingerprint.current = fingerprint;
-		if (
-			preview.kind === "done" &&
-			preview.fingerprint === previous &&
-			preview.fingerprint !== fingerprint
-		)
-			clear();
+		if (preview.kind !== "none" && previous !== fingerprint) clear();
 	}, [clear, fingerprint, preview]);
 
 	const update = (change: Partial<Draft>) => setDraft((current) => ({ ...current, ...change }));
@@ -319,6 +314,7 @@ function EditorForm(
 		if (draftErrors.length > 0 || preview.kind === "running") return;
 		const sentFingerprint = fingerprint;
 		const roles = desired;
+		clear();
 		setPreview({ kind: "running", fingerprint: sentFingerprint });
 		const removing = draft.remove ? originalKey : undefined;
 		const finish = (outcome: PreviewOutcome) => {

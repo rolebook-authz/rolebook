@@ -1109,4 +1109,124 @@ describe("CustomRoleEditor", () => {
 		]);
 		expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
 	});
+
+	test("reloading the edited role without a revision prop invalidates the preview", async () => {
+		const transport = operator({
+			preview: [
+				previewed([
+					change({
+						name: "custom:reviewer",
+						before: "available",
+						after: "available",
+						permissions: { gained: ["project:write"], lost: [] },
+					}),
+				]),
+			],
+			usage: [counted([row({ label: "custom:reviewer" })])],
+		});
+		const editor = (roles: readonly CustomRoleSetEntry[]) => (
+			<CustomRoleEditor
+				operatorTransport={transport}
+				tenantId="t1"
+				roles={roles}
+				editing={{ resourceType: "project", name: "custom:reviewer" }}
+				templates={templates}
+			/>
+		);
+		const view = await render(editor([existing]));
+		await click(labelled(view, "project:write"));
+		await click(button(view, "Preview changes"));
+		expect(blockers(view)).toEqual([]);
+		expect(status(view)).toBe("Ready to save 1 change(s).");
+		expect(view.querySelector("[data-rolebook-blast-radius]")).not.toBeNull();
+		const reloaded: CustomRoleSetEntry = {
+			...existing,
+			rules: [
+				{ effect: "allow", permission: "project:read" },
+				{ effect: "allow", permission: "project:comment" },
+			],
+		};
+		await rerender(editor([reloaded]));
+		expect(blockers(view)).toEqual([
+			"The draft changed after the preview. Preview again before saving.",
+		]);
+		expect(status(view)).toBe("");
+		expect(view.querySelector("[data-rolebook-blast-radius]")).toBeNull();
+		expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
+		await click(saveButton(view));
+		expect(transport.saves).toHaveLength(0);
+	});
+
+	test("reloading a colliding role while creating clears readiness and blocks saving", async () => {
+		const transport = operator();
+		const editor = (roles: readonly CustomRoleSetEntry[]) => (
+			<CustomRoleEditor
+				operatorTransport={transport}
+				tenantId="t1"
+				roles={roles}
+				templates={templates}
+			/>
+		);
+		const view = await render(editor([]));
+		await newRole(view);
+		await click(button(view, "Preview changes"));
+		expect(blockers(view)).toEqual([]);
+		expect(status(view)).toBe("Ready to save 1 change(s).");
+		expect(view.querySelector("[data-rolebook-blast-radius]")).not.toBeNull();
+		const colliding: CustomRoleSetEntry = {
+			resourceType: "project",
+			name: "custom:auditor",
+			template: "editor",
+			rules: [{ effect: "allow", permission: "project:read" }],
+		};
+		await rerender(editor([colliding]));
+		expect(blockers(view)).toEqual([
+			"A role with this name already exists. Edit that role instead.",
+		]);
+		expect(status(view)).toBe("");
+		expect(view.querySelector("[data-rolebook-blast-radius]")).toBeNull();
+		expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
+		await click(saveButton(view));
+		expect(transport.saves).toHaveLength(0);
+	});
+
+	test("re-previewing clears the ready announcement while pending and stays stale after a mid-flight edit", async () => {
+		const held = deferred<unknown>();
+		let call = 0;
+		const base = operator();
+		const transport: CustomRoleOperatorTransport = {
+			...base,
+			preview: (input) => {
+				call += 1;
+				if (call === 1) return base.preview(input);
+				return held.promise as never;
+			},
+		};
+		const view = await render(
+			<CustomRoleEditor
+				operatorTransport={transport}
+				tenantId="t1"
+				roles={[]}
+				templates={templates}
+			/>,
+		);
+		await newRole(view);
+		await click(button(view, "Preview changes"));
+		expect(status(view)).toBe("Ready to save 1 change(s).");
+		await click(button(view, "Preview changes"));
+		expect(button(view, "Previewing…").getAttribute("aria-disabled")).toBe("true");
+		expect(status(view)).toBe("");
+		expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
+		await click(labelled(view, "project:write"));
+		expect(status(view)).toBe("");
+		held.resolve(previewed([change()]));
+		await settle();
+		const stale = "The draft changed after the preview. Preview again before saving.";
+		expect(status(view)).toBe(stale);
+		expect(blockers(view)).toEqual([stale]);
+		expect(view.querySelector("[data-rolebook-blast-radius]")).toBeNull();
+		expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
+		await click(saveButton(view));
+		expect(base.saves).toHaveLength(0);
+	});
 });
