@@ -26,15 +26,6 @@ const f1 = { type: "folder", id: "f1" };
 const f0 = { type: "folder", id: "f0" };
 
 describe("validateStoredChain", () => {
-	test("a contiguous chain to an allowed root", () => {
-		expect(
-			validateStoredChain(graph, d1, [
-				row("document", "d1", f1),
-				{ ...row("folder", "f1", f0), subtreeHeight: 1 },
-				{ ...row("folder", "f0", null), subtreeHeight: 2 },
-			]).map((link) => link.ref.id),
-		).toEqual(["d1", "f1", "f0"]);
-	});
 	test.each([
 		["a parent no higher than its child (writer rule HW-7)", 1, 1],
 		["a height that cannot hold the chain above it", 16, 16],

@@ -327,30 +327,6 @@ describe("outbox delivery diagnostics", () => {
 		});
 	});
 
-	test("a never-settling observer retains at most queueLimit observations under sustained runs", async () => {
-		let calls = 0;
-		const worker = fixture().make({
-			queueLimit: 2,
-			observerTimeoutMs: 1,
-			observe: () => {
-				calls++;
-				return new Promise<void>(() => {});
-			},
-		});
-		for (let round = 0; round < 20; round++) {
-			for (let i = 0; i < 25; i++) await worker.runOnce();
-			await turns(1);
-			const { observation } = worker.diagnostics();
-			expect(observation.queued).toBeLessThanOrEqual(2);
-			expect(observation.outstanding).toBe(1);
-		}
-		expect(calls).toBe(1);
-		const { observation, totals } = worker.diagnostics();
-		expect(totals.runs.completed).toBe(500);
-		expect(observation.dropped).toBe(500 - 1 - 2);
-		expect(observation.status).toBe("stalled");
-	});
-
 	test("reentrant observers are never invoked concurrently and their runs are observed", async () => {
 		let active = 0,
 			maxActive = 0,

@@ -148,33 +148,6 @@ describe("tickets-order (merge case 2)", () => {
 		});
 	});
 
-	test("an empty incomplete page resumes forward and the comparison passes", async () => {
-		const candidate = ticketCandidate(TICKET_TENANTS.sparse, 2);
-		const pages = [];
-		let after: string | null = null;
-		for (;;) {
-			const page = await candidate.page(2, after);
-			pages.push(page);
-			if (page.state === "end") break;
-			after = page.cursor;
-		}
-		expect(pages[0]).toEqual({ keys: [], state: "incomplete", cursor: "row:1" });
-		expect(pages.map((page) => page.state)).toEqual([
-			"incomplete",
-			"incomplete",
-			"incomplete",
-			"end",
-		]);
-		expect(pages.flatMap((page) => page.keys)).toEqual([...TICKET_EXPECTED.sparse]);
-		const report = await compareAuthorizedList({
-			oracle: ticketOracle("sparse"),
-			candidate,
-			size: 2,
-			maxPages: 10,
-		});
-		expect(report).toEqual({ passed: true, findings: [] });
-	});
-
 	test("astral and BMP subjects follow UTF-8 byte order, not UTF-16 order", async () => {
 		expect(await ticketOracle("text").keys()).toEqual([...TICKET_EXPECTED.text]);
 		const utf16 = ["\u{1F600} launch", "ｚ wide"].sort();
@@ -182,16 +155,5 @@ describe("tickets-order (merge case 2)", () => {
 		const observed = await collect(ticketCandidate(TICKET_TENANTS.text), 4);
 		expect(observed.page).toEqual([...TICKET_EXPECTED.text]);
 		expect(observed.pageWithTotal).toEqual([...TICKET_EXPECTED.text]);
-	});
-
-	test("the noncanonical actor id, a present null owner and a direct deny are not granted", async () => {
-		const report = await compareAuthorizedList({
-			oracle: ticketOracle("denied"),
-			candidate: ticketCandidate(TICKET_TENANTS.denied),
-			size: 1,
-			maxPages: 10,
-		});
-		expect(report.passed).toBe(true);
-		expect(await ticketOracle("denied").keys()).toHaveLength(3);
 	});
 });

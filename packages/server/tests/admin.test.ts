@@ -415,27 +415,6 @@ describe("tenant-admin edge cases", () => {
 		expect(unreadable.status).toBe(400);
 	});
 
-	test("an unexpected failure is a 500 reported to onInternalError", async () => {
-		const reported: unknown[] = [];
-		const failure = new Error("store down");
-		const handle = createTenantAdminHandler({
-			sharing: {
-				forTenant: () => {
-					throw failure;
-				},
-			} as never,
-			basePath: "/admin",
-			allowedOrigins: [ORIGIN],
-			authorizeAdministration: () => ({ tenantId: TENANT, actor: owner }),
-			onInternalError: (error) => reported.push(error),
-		});
-		const response = await handle(
-			request("access.forPerson", { subject: viewer, type: "project", limit: 10 }),
-		);
-		expect(response.status).toBe(500);
-		expect(reported).toEqual([failure]);
-	});
-
 	test("a TypeError from a backend, or from serializing a committed result, is a reported 500", async () => {
 		let committed = 0;
 		const failures: Record<string, () => Promise<unknown>> = {

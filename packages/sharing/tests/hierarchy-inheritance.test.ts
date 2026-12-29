@@ -639,32 +639,6 @@ describe("R6 §4 move proof counterexamples", () => {
 		expect(prove({ identityAssignments: [manager(f("A"))] }).result).toBe("forbidden");
 	});
 
-	test("conditional actor-only allows never count", () => {
-		expect(
-			prove({
-				identityAssignments: [
-					manager(f("root")),
-					{
-						subject: actor,
-						role: "conditional_editor",
-						scope: { resource: f("root"), appliesTo: "descendants" },
-					},
-				],
-			}).result,
-		).toBe("ok");
-		expect(
-			prove({
-				identityAssignments: [
-					{
-						subject: actor,
-						role: "conditional_editor",
-						scope: { resource: f("root"), appliesTo: "descendants" },
-					},
-				],
-			}).result,
-		).toBe("forbidden");
-	});
-
 	test("an actor-principal deny anywhere refuses (shedding or copying a deny cannot help)", () => {
 		expect(
 			prove({

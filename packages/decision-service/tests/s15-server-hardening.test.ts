@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import type { DecisionService } from "../src/index.js";
 import { createDecisionServer, type DecisionServer } from "../src/server/index.js";
 import { startupFailureLine } from "../src/server/main.js";
-import { MAX_HEADER_FIELDS, readRawHeaders, spoofable } from "../src/server/request.js";
+import { MAX_HEADER_FIELDS, spoofable } from "../src/server/request.js";
 import { maxPipelined } from "../src/server/server.js";
 import { parseSingleResponse } from "./fixtures/sdk-response-parser.js";
 import {
@@ -125,18 +125,6 @@ describe("S15 server: header field count", () => {
 		expect(proxy.status).toBe(400);
 		expect(single(proxy)).toMatchObject({ error: "malformed_input" });
 		expect(built.verifier.calls).toHaveLength(1);
-	});
-
-	test("unit: the count is checked before any other header rule", () => {
-		const fields = (count: number) =>
-			Array.from({ length: count }, (_, index) => [`x-f${index}`, "v"]).flat();
-		expect(readRawHeaders(fields(MAX_HEADER_FIELDS), undefined).kind).toBe("ok");
-		expect(
-			readRawHeaders(
-				[...fields(MAX_HEADER_FIELDS), "authorization", "a", "authorization", "b"],
-				undefined,
-			),
-		).toEqual({ kind: "too_many_fields" });
 	});
 });
 

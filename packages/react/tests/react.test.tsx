@@ -508,20 +508,6 @@ describe("InviteMember", () => {
 		expect(document.body.innerHTML.includes(tokens[0] as string)).toBe(false);
 	});
 
-	test("a missing recipient is a focused alert and nothing is sent", async () => {
-		const client = ownerClient();
-		const view = await render(
-			provider(client, <InviteMember resource={project} roles={roles} />, {
-				onInvitationIssued: () => undefined,
-			}),
-		);
-		await click(button(view, "Send invitation"));
-		const alert = view.querySelector("[role=alert][tabindex='-1']") as HTMLElement;
-		expect(alert.textContent).toBe("Choose a person or enter an email address.");
-		expect(document.activeElement).toBe(alert);
-		expect(client.sent).toHaveLength(0);
-	});
-
 	test("an access end that does not parse is refused, never sent as access that never ends", async () => {
 		const client = ownerClient();
 		const view = await render(

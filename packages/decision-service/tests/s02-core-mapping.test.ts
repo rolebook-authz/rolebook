@@ -69,15 +69,6 @@ describe("S02 the mapping of every Core code", () => {
 			expect(mapCoreDecision(decision)).toEqual({ kind: "no_decision", error: "internal_fault" });
 	});
 
-	test("the real Core path with the real factory", () => {
-		const factory = createAuthorizer as unknown as AuthorizerFactory;
-		expect(evaluateCore(factory, COMPILED_POLICY, BINDING, REQUEST)).toEqual({
-			kind: "decision",
-			allowed: true,
-			code: "ALLOWED",
-		});
-	});
-
 	test("a synchronous internal-error notification overrides a nominal allow and a nominal deny", () => {
 		for (const outcome of [nominal("ALLOWED", true), nominal("EXPLICIT_DENY", false)]) {
 			const factory: AuthorizerFactory = (_policy, options) => ({

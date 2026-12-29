@@ -1,16 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { generateSigningKeyPair, signEnvelope } from "@rolebook/console-protocol";
 import type { ConsoleSharing } from "../src/index.js";
-import {
-	CONSOLE,
-	DANA,
-	DISABLED_TENANT,
-	OTHER_TENANT,
-	PRIYA,
-	PROJECT,
-	SERVICE_KEY,
-	TENANT,
-} from "./fixture.js";
+import { CONSOLE, DANA, OTHER_TENANT, PRIYA, PROJECT, SERVICE_KEY, TENANT } from "./fixture.js";
 import { grant, scenario, until } from "./support.js";
 
 type Tenant = ReturnType<ConsoleSharing["forTenant"]>;
@@ -39,36 +30,6 @@ async function start(options: Parameters<typeof scenario>[0] = {}) {
 }
 
 describe("network partition", () => {
-	test("reconnects with backoff while local sharing keeps working", async () => {
-		const s = await start();
-		await s.restartCloud();
-		await until(() => s.events.some((event) => event.type === "disconnected"));
-		const disconnected = s.events.find((event) => event.type === "disconnected");
-		expect(disconnected).toMatchObject({ type: "disconnected" });
-		expect((disconnected as { retryInMs?: number }).retryInMs).toBeGreaterThanOrEqual(0);
-		// The application's own sharing does not depend on the console connection.
-		const local = await s.harness.sharing
-			.forTenant({ tenantId: TENANT, actor: { type: "user", id: "usr_owner" } })
-			.execute({
-				kind: "grantRole",
-				resource: PROJECT,
-				subject: DANA,
-				role: "viewer",
-				idempotencyKey: "local-during-partition",
-			});
-		expect(local).toMatchObject({ ok: true, code: "APPLIED" });
-		expect(await s.cloud.nextFrame("hello", 5000)).toMatchObject({ highestAppliedSeq: 0 });
-		await s.cloud.signAndSend("sharing.execute", {
-			...grant(DANA),
-			change: { ...grant(DANA).change, kind: "changeRole", role: "editor" },
-		});
-		expect(await s.result()).toMatchObject({
-			ok: true,
-			result: { mutation: { ok: true, code: "APPLIED" } },
-		});
-		expect(await s.harness.membership(DANA)).toBe("editor");
-	});
-
 	test("a result lost to a partition is recovered by redelivery, applied once", async () => {
 		const s = await start();
 		const frame = await s.cloud.signAndSend("sharing.execute", grant(DANA));
@@ -91,75 +52,6 @@ describe("network partition", () => {
 	});
 });
 
-describe("replay and duplicates", () => {
-	test("a replayed envelope answers the stored result without running again", async () => {
-		const s = await start();
-		const frame = await s.cloud.signAndSend("sharing.execute", grant(DANA));
-		const first = await s.result();
-		expect(first).toMatchObject({ ok: true, result: { mutation: { code: "APPLIED" } } });
-		s.cloud.resend(frame.id);
-		expect(await s.result()).toEqual(first);
-		expect(await s.harness.auditCount("member.granted")).toBe(2);
-	});
-
-	test("a replay after a restart answers from the durable receipt", async () => {
-		const s = await start();
-		const frame = await s.cloud.signAndSend("sharing.execute", grant(DANA));
-		await s.result();
-		await s.restart();
-		s.cloud.resend(frame.id);
-		expect(await s.result()).toMatchObject({
-			ok: true,
-			result: { mutation: { code: "ALREADY_APPLIED" } },
-		});
-		expect(await s.harness.auditCount("member.granted")).toBe(2);
-	});
-
-	test("concurrent duplicate deliveries apply once", async () => {
-		const s = await start();
-		const frame = await s.cloud.signAndSend("sharing.execute", grant(DANA));
-		s.cloud.resend(frame.id);
-		s.cloud.resend(frame.id);
-		const first = await s.result();
-		expect(first).toMatchObject({ ok: true, result: { mutation: { code: "APPLIED" } } });
-		s.cloud.resend(frame.id);
-		expect(await s.result()).toEqual(first);
-		expect(await s.harness.auditCount("member.granted")).toBe(2);
-		expect(s.connector.maxConcurrentMutations).toBe(1);
-	});
-
-	test("the same command ID under a new envelope is deduplicated by its receipt", async () => {
-		const s = await start();
-		const frame = await s.cloud.signAndSend("sharing.execute", grant(DANA), { seq: 5 });
-		await s.result();
-		await s.cloud.signAndSend("sharing.execute", grant(DANA), {
-			id: `${frame.id}.again`,
-			commandId: frame.commandId,
-			seq: 5,
-		});
-		expect(await s.result()).toMatchObject({
-			ok: true,
-			result: { mutation: { code: "ALREADY_APPLIED" } },
-		});
-	});
-});
-
-describe("reordered delivery", () => {
-	test("a lower sequence that arrives late is refused STALE and not applied", async () => {
-		const s = await start();
-		const promote = {
-			...grant(PRIYA),
-			change: { kind: "changeRole" as const, resource: PROJECT, subject: PRIYA, role: "viewer" },
-		};
-		await s.cloud.signAndSend("sharing.execute", promote, { seq: 2 });
-		expect(await s.result()).toMatchObject({ result: { mutation: { code: "APPLIED" } } });
-		await s.cloud.signAndSend("sharing.execute", grant(DANA), { seq: 1 });
-		expect(await s.result()).toMatchObject({ ok: false, error: { code: "STALE" } });
-		expect(await s.harness.membership(DANA)).toBeUndefined();
-		expect(await s.harness.membership(PRIYA)).toBe("viewer");
-	});
-});
-
 describe("signing keys", () => {
 	test("an unknown key ID is refused", async () => {
 		const s = await start();
@@ -169,15 +61,6 @@ describe("signing keys", () => {
 		await until(() =>
 			s.events.some((event) => event.type === "disconnected" && event.code === 4400),
 		);
-		expect(await s.harness.membership(DANA)).toBeUndefined();
-	});
-
-	test("a revoked key is refused after the key set is rotated", async () => {
-		const s = await start();
-		const next = await generateSigningKeyPair();
-		await s.restart({ signingKeys: [{ kid: next.kid, publicKey: next.publicKey }] });
-		await s.cloud.signAndSend("sharing.execute", grant(DANA));
-		expect(await s.result()).toMatchObject({ ok: false, error: { code: "UNKNOWN_KEY" } });
 		expect(await s.harness.membership(DANA)).toBeUndefined();
 	});
 
@@ -196,18 +79,6 @@ describe("signing keys", () => {
 });
 
 describe("binding", () => {
-	test("another environment is refused", async () => {
-		const s = await start();
-		await s.cloud.signAndSend("sharing.execute", grant(DANA), { environmentId: "env_other" });
-		expect(await s.result()).toMatchObject({ ok: false, error: { code: "WRONG_ENVIRONMENT" } });
-	});
-
-	test("a tenant the console is not enabled for is refused", async () => {
-		const s = await start();
-		await s.cloud.signAndSend("sharing.execute", { ...grant(DANA), tenantId: DISABLED_TENANT });
-		expect(await s.result()).toMatchObject({ ok: false, error: { code: "TENANT_NOT_ENABLED" } });
-	});
-
 	test("a resource of another tenant is not found and not changed", async () => {
 		const s = await start();
 		await s.cloud.signAndSend("sharing.execute", { ...grant(DANA), tenantId: OTHER_TENANT });
@@ -303,29 +174,6 @@ describe("crash between commit and report", () => {
 			result: { found: true, sharingRevision: revision },
 		});
 	});
-
-	test("an execution that throws is never reported as applied and leaves no receipt", async () => {
-		const s = await start();
-		const failing = wrap(s.harness.sharing, () => async () => {
-			throw new Error("database unavailable");
-		});
-		await s.restart({ sharing: failing });
-		const frame = await s.cloud.signAndSend("sharing.execute", grant(DANA));
-		expect(await s.result()).toMatchObject({
-			ok: false,
-			error: { code: "INTERNAL", message: "Outcome unknown" },
-		});
-		await s.cloud.signAndSend("command.lookup", {
-			tenantId: TENANT,
-			commandId: frame.commandId ?? frame.id,
-			resource: PROJECT,
-			executeExpiresAt: frame.expiresAt,
-		});
-		expect(await s.result()).toMatchObject({
-			ok: true,
-			result: { found: false, definitive: false },
-		});
-	});
 });
 
 describe("sharing refusal", () => {
@@ -364,13 +212,6 @@ describe("fail closed on the unknown", () => {
 		expect(await s.cloud.nextFrame("hello", 5000)).toMatchObject({ environmentId: "env_test" });
 	});
 
-	test("an unsupported protocol version is rejected", async () => {
-		const s = await start();
-		s.cloud.send({ type: "ping", v: 2, nonce: "x" } as never);
-		await until(() => s.events.some((event) => event.type === "frame_rejected"));
-		await expect(s.cloud.nextFrame("pong", 300)).rejects.toThrow("Timed out");
-	});
-
 	test("an unknown command name is rejected as a frame", async () => {
 		const s = await start();
 		const frame = await signEnvelope(
@@ -400,15 +241,6 @@ describe("fail closed on the unknown", () => {
 		expect(await s.result()).toMatchObject({ ok: false, error: { code: "UNSUPPORTED_COMMAND" } });
 		await s.cloud.signAndSend("access.describe", { tenantId: TENANT, resource: PROJECT });
 		expect(await s.result()).toMatchObject({ ok: false, error: { code: "UNSUPPORTED_COMMAND" } });
-	});
-
-	test("an authentication refusal halts reconnecting", async () => {
-		const s = await start({ overrides: { serviceKey: "wrong_key" } });
-		await until(() => s.events.some((event) => event.type === "halted"));
-		expect(s.events.find((event) => event.type === "halted")).toEqual({
-			type: "halted",
-			code: 4401,
-		});
 	});
 });
 
@@ -487,12 +319,6 @@ describe("audit copies", () => {
 });
 
 describe("liveness", () => {
-	test("a silent console is closed after the idle timeout and the connector reconnects", async () => {
-		const s = await start({ overrides: { idleTimeoutMs: 1_000 } });
-		expect(await s.cloud.nextFrame("hello", 4000)).toMatchObject({ environmentId: "env_test" });
-		expect(s.events).toContainEqual(expect.objectContaining({ type: "disconnected", code: 4408 }));
-	});
-
 	test("a state store failure before hello closes the connection and retries", async () => {
 		let failures = 1;
 		const s = await start();

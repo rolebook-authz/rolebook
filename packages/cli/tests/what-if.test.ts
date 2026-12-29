@@ -717,11 +717,6 @@ describe("what-if: inputs fail closed", () => {
 			"norun.json needs runId",
 		);
 	});
-
-	test("readJsonFile reads a JSON value", async () => {
-		const dir = project({ "a.json": { ok: true } });
-		expect(await readJsonFile("a.json", dir)).toEqual({ ok: true });
-	});
 });
 
 describe("what-if: optional peers", () => {

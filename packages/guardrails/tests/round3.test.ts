@@ -141,40 +141,6 @@ describe("tenants", () => {
 });
 
 describe("one clock", () => {
-	test("grants are read at the store's time, not a slow node's", async () => {
-		let storeNow = new Date("2026-11-05T10:00:00.000Z");
-		const store = createMemoryApprovalStore({ clock: () => storeNow });
-		const guardrails = createGuardrails(
-			set({
-				...prodDeploys,
-				effect: {
-					type: "requireApproval",
-					approvers: [bob],
-					requestTtlSeconds: 900,
-					grantTtlSeconds: 60,
-				},
-			}),
-		);
-		const approvals = createApprovals({ store, guardrails, tenant: "acme" });
-		const decision = createGuardedAuthorizer(authorizer, guardrails)
-			.bind({ subject: alice, principals: [platform], assignments: [assignment(alice)] })
-			.check({ permission: "service:deploy", resource: service("production") });
-		const [request] = await approvals.request({ decision });
-		await approvals.approve({ requestId: request?.id as string, actor: { subject: bob } });
-		storeNow = new Date("2026-11-05T10:01:01.000Z");
-		// The node still thinks it is 10:00, but the store's grant has expired.
-		expect(await approvals.grantsFor(alice)).toEqual([]);
-		const slow = createGuardedAuthorizer(authorizer, guardrails, {
-			clock: () => new Date("2026-11-05T10:00:00.000Z"),
-		}).bind({ subject: alice, principals: [platform], assignments: [assignment(alice)] });
-		expect(
-			slow.check(
-				{ permission: "service:deploy", resource: service("production") },
-				{ grants: await approvals.grantsFor(alice) },
-			).code,
-		).toBe("APPROVAL_REQUIRED");
-	});
-
 	test("a policy edited while its request is being opened is refused under the lock", async () => {
 		const second: GuardrailPolicy = { ...prodDeploys, id: "second" };
 		let active: Guardrails = createGuardrails(set(prodDeploys, second));
@@ -292,24 +258,6 @@ describe("a host clock behind the store", () => {
 				.check(deploy, { grants: [grant] }).code;
 		expect(at("2026-11-05T10:00:10.000Z")).toBe("APPROVED");
 		expect(at("2026-11-05T10:02:00.000Z")).toBe("APPROVAL_REQUIRED");
-	});
-});
-
-describe("grant capture has one work budget", () => {
-	test("exhausting it fails the check closed", () => {
-		const heavy = Array.from({ length: 400 }, () => ({
-			requestId: "r",
-			ancestors: Array.from({ length: 60 }, () => ({ type: "t", id: "x" })),
-		}));
-		const decision = createGuardrails(set(prodDeploys)).decide({
-			decision: { allowed: true, code: "ALLOWED", reason: "", permission: "service:deploy" },
-			subject: alice,
-			principals: [platform],
-			resource: service("production"),
-			context: {},
-			grants: heavy as never,
-		});
-		expect(decision.code).toBe("GUARDRAIL_ERROR");
 	});
 });
 

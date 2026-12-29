@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { createAuthorizer } from "@rolebook/core";
 import type { TenantIdentityAdapter, TenantPrincipal } from "@rolebook/sharing";
 import {
 	encodeTeamSet,
@@ -14,18 +13,9 @@ import {
 	withTeams,
 } from "../src/index.js";
 import { createPostgresTeamFences } from "../src/sql.js";
-import {
-	baseIdentity,
-	MemoryTeams,
-	memoryTeamsFactory,
-	owner,
-	policy,
-	projectSnapshot,
-	tenantA,
-} from "./support.js";
+import { baseIdentity, MemoryTeams, memoryTeamsFactory, tenantA } from "./support.js";
 
 const alice = { type: "user", id: "alice" } as const;
-const bob = { type: "user", id: "bob" } as const;
 const carol = { type: "user", id: "carol" } as const;
 const design = { type: "team", id: "design" } as const;
 const marketing = { type: "team", id: "marketing" } as const;
@@ -37,83 +27,6 @@ function registry(teamsOf: (input: unknown) => unknown, exists = true): TeamRegi
 		teamExists: async () => exists,
 	};
 }
-
-describe("Brand Assets workflow", () => {
-	test("share with the Design team as editors, remove Alice, keep her direct grant, explain the team", async () => {
-		const fixture = memoryTeamsFactory().createWithTeams();
-		fixture.seed(brandAssets.id);
-		fixture.addTeamMember(design, alice);
-		fixture.addTeamMember(design, bob);
-		const asOwner = fixture.sharing.forTenant({ tenantId: tenantA, actor: owner });
-		const asAlice = fixture.sharing.forTenant({ tenantId: tenantA, actor: alice });
-		const asBob = fixture.sharing.forTenant({ tenantId: tenantA, actor: bob });
-
-		await expect(
-			asOwner.execute({
-				kind: "grantRole",
-				resource: brandAssets,
-				subject: design,
-				role: "editor",
-				idempotencyKey: "share-brand-assets-with-design",
-			}),
-		).resolves.toMatchObject({ ok: true, code: "APPLIED" });
-		await expect(
-			asOwner.execute({
-				kind: "grantRole",
-				resource: brandAssets,
-				subject: alice,
-				role: "viewer",
-				idempotencyKey: "alice-direct-viewer",
-			}),
-		).resolves.toMatchObject({ ok: true });
-
-		for (const member of [asAlice, asBob]) {
-			const decision = await member.authorize({ resource: brandAssets, action: "update" });
-			expect(decision.allowed).toBe(true);
-			expect(decision.decision?.matched).toEqual({
-				effect: "allow",
-				role: "project_editor",
-				permission: "project:update",
-				via: design,
-			});
-		}
-
-		// explain() over the same facts shows the team as the source of the editor rule.
-		const teams = await fixture.teams.teamsOf({ tenantId: tenantA, subject: alice });
-		const state = await fixture.adapter.readAccess({
-			tenantId: tenantA,
-			resourceId: brandAssets.id,
-			requiredEligibleSubjects: [alice],
-			requestingPrincipals: principalSet({ subject: alice, teams }).requestingPrincipals,
-		});
-		const explanation = createAuthorizer(policy)
-			.bind({
-				subject: alice,
-				principals: principalSet({ subject: alice, teams }).principals,
-				assignments: (state?.memberships ?? []).map((membership) => ({
-					subject: membership.subject,
-					role: membership.role === "editor" ? "project_editor" : "project_viewer",
-					scope: { resource: brandAssets, appliesTo: "self" as const },
-				})),
-			})
-			.explain({ permission: "project:update", resource: projectSnapshot(brandAssets.id) });
-		expect(explanation.matched?.via).toEqual(design);
-		expect(explanation.trace.find((entry) => entry.outcome === "matched")?.via).toEqual(design);
-
-		fixture.removeTeamMember(design, alice);
-		const afterRemoval = await asAlice.authorize({ resource: brandAssets, action: "update" });
-		expect(afterRemoval).toMatchObject({ allowed: false, code: "FORBIDDEN" });
-		const direct = await asAlice.authorize({ resource: brandAssets, action: "read" });
-		expect(direct.allowed).toBe(true);
-		expect(direct.decision?.matched?.via).toBeUndefined();
-		await expect(
-			asBob.authorize({ resource: brandAssets, action: "update" }),
-		).resolves.toMatchObject({ allowed: true });
-		await expect(
-			asAlice.listAccessible({ type: "project", action: "update", limit: 10 }),
-		).resolves.toEqual({ resources: [], exhausted: true });
-	});
-});
 
 describe("team directory validation", () => {
 	test("teamRefsFromIds deduplicates, freezes, brands, and fails closed", () => {

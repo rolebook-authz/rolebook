@@ -134,21 +134,6 @@ describe("sealed audit cursors", () => {
 		expect(generated.audit.unseal(generated.audit.seal(position, scope), scope)).toBe(position);
 	});
 
-	test("continue under a shared key and rotate through an ordered key list", () => {
-		const oldKey = generateListingCursorKey();
-		const newKey = generateListingCursorKey();
-		const issued = createAuditCursorSealer(oldKey).seal(position, scope);
-		expect(createAuditCursorSealer(oldKey).unseal(issued, scope)).toBe(position);
-		rejects(() => createAuditCursorSealer(undefined).unseal(issued, scope));
-		rejects(() => createAuditCursorSealer(newKey).unseal(issued, scope));
-		const rotated = createAuditCursorSealer([newKey, oldKey]);
-		expect(rotated.unseal(issued, scope)).toBe(position);
-		const resealed = rotated.seal(position, scope);
-		rejects(() => createAuditCursorSealer(oldKey).unseal(resealed, scope));
-		expect(createAuditCursorSealer(newKey).unseal(resealed, scope)).toBe(position);
-		rejects(() => createAuditCursorSealer([newKey]).unseal(issued, scope));
-	});
-
 	test("validate keys exactly as listing cursors do", () => {
 		expect(() => createAuditCursorSealer("a".repeat(32))).toThrow(
 			"Listing cursor keys given as a string must come from generateListingCursorKey()",

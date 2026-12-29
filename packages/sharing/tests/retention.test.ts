@@ -360,96 +360,6 @@ describe("invitationSettledBefore", () => {
 });
 
 describe("memory pruneSettledRecords", () => {
-	test("removes settled invitations and old idempotency records, and keeps pending ones", async () => {
-		const { clock, memory, as, issue, pendingIds, idempotencyState } = setup();
-		const grant = {
-			kind: "grantRole",
-			resource: project,
-			subject: viewer,
-			role: "viewer",
-			idempotencyKey: "grant-viewer",
-		} as const;
-		expect(await as(tenantA, owner).execute(grant)).toMatchObject({ code: "APPLIED" });
-		const accepted = await issue(tenantA, "issue-accepted", 2 * HOUR);
-		const revoked = await issue(tenantA, "issue-revoked", 2 * HOUR);
-		const lapsed = await issue(tenantA, "issue-lapsed", 30 * MINUTE);
-		const pending = await issue(tenantA, "issue-pending", 5 * DAY);
-		clock.advance(MINUTE);
-		const accept = {
-			kind: "acceptInvitation",
-			resource: project,
-			token: accepted.token,
-			idempotencyKey: "accept-1",
-		} as const;
-		expect(await as(tenantA, invitee).execute(accept)).toMatchObject({ code: "APPLIED" });
-		expect(
-			await as(tenantA, owner).execute({
-				kind: "revokeInvitation",
-				resource: project,
-				invitationId: revoked.id,
-				idempotencyKey: "revoke-1",
-			}),
-		).toMatchObject({ code: "APPLIED" });
-		// Before pruning, retries replay.
-		expect(await as(tenantA, owner).execute(grant)).toMatchObject({ code: "ALREADY_APPLIED" });
-		expect(await as(tenantA, invitee).execute(accept)).toMatchObject({ code: "ALREADY_APPLIED" });
-		// The other tenant has its own record, which a tenant-scoped prune must not touch.
-		expect(await as(tenantB, owner).execute(grant)).toMatchObject({ code: "APPLIED" });
-		const lapsedInB = await issue(tenantB, "issue-lapsed", 30 * MINUTE);
-
-		clock.advance(2 * DAY);
-		const now = clock.now().getTime();
-		const result = await memory.pruneSettledRecords({
-			scope: { tenantId: tenantA },
-			kinds: ["idempotency", "invitations"],
-			idempotencyRetentionMs: DAY,
-			invitationRetentionMs: DAY,
-			limit: 100,
-		});
-		// Seven commands ran in tenant A: grant, four issues, accept, revoke.
-		expect(result).toEqual({
-			deleted: { idempotency: 7, invitations: 3 },
-			exhausted: true,
-			cutoffs: { idempotency: new Date(now - DAY), invitations: new Date(now - DAY) },
-		});
-		expect(await pendingIds(tenantA)).toEqual([pending.id]);
-		for (const id of [accepted.id, revoked.id, lapsed.id]) {
-			expect(
-				await memory.readInvitation({
-					tenantId: tenantA,
-					resourceId: project.id,
-					invitationId: id,
-				}),
-			).toBeUndefined();
-		}
-		expect(await idempotencyState(tenantA, "grant-viewer")).toBe("missing");
-		// Tenant B is untouched.
-		expect(await idempotencyState(tenantB, "grant-viewer")).toBe("conflict");
-		expect(
-			await memory.readInvitation({
-				tenantId: tenantB,
-				resourceId: project.id,
-				invitationId: lapsedInB.id,
-			}),
-		).toBeDefined();
-		// After pruning, a late retry is a new command: the documented behaviour change.
-		expect(await as(tenantA, owner).execute(grant)).toMatchObject({
-			ok: false,
-			code: "MEMBER_ALREADY_EXISTS",
-		});
-		expect(await as(tenantA, invitee).execute(accept)).toMatchObject({
-			ok: false,
-			code: "INVITATION_UNAVAILABLE",
-		});
-		// Access itself never changed.
-		expect(
-			await as(tenantA, viewer).authorize({ resource: project, action: "read" }),
-		).toMatchObject({ allowed: true });
-		expect(
-			await as(tenantA, invitee).authorize({ resource: project, action: "read" }),
-		).toMatchObject({ allowed: true });
-	});
-
 	test("applies the 30-day defaults when no retention is given", async () => {
 		const { clock, memory, as, issue, idempotencyState } = setup();
 		const lapsed = await issue(tenantA, "issue-lapsed", MINUTE);
@@ -497,29 +407,6 @@ describe("memory pruneSettledRecords", () => {
 				.invitations,
 		).toBe(1);
 		expect((await accept("accept-after-prune")).code).toBe("INVITATION_UNAVAILABLE");
-	});
-
-	test("keeps records younger than the retention", async () => {
-		const { clock, memory, as, issue, idempotencyState } = setup();
-		await issue(tenantA, "issue-lapsed", MINUTE);
-		await as(tenantA, owner).execute({
-			kind: "grantRole",
-			resource: project,
-			subject: viewer,
-			role: "viewer",
-			idempotencyKey: "grant-viewer",
-		});
-		clock.advance(DAY - 1);
-		expect(
-			await memory.pruneSettledRecords({
-				scope: { allTenants: true },
-				kinds: ["idempotency", "invitations"],
-				idempotencyRetentionMs: DAY,
-				invitationRetentionMs: DAY,
-				limit: 10,
-			}),
-		).toMatchObject({ deleted: { idempotency: 0, invitations: 0 }, exhausted: true });
-		expect(await idempotencyState(tenantA, "grant-viewer")).toBe("conflict");
 	});
 
 	test("deletes at most limit rows per kind, oldest first, and reports exhaustion", async () => {

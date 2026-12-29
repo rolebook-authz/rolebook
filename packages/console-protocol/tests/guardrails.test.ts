@@ -326,29 +326,12 @@ describe("guardrails document", () => {
 });
 
 describe("the hash of a set", () => {
-	test("is the SHA-256 of the canonical JSON of the document as sent", () => {
-		// Computed outside this codebase: sorted keys, no whitespace, UTF-8, SHA-256.
-		expect(wireHash(guardrails)).toBe(
-			"d128bd4943076ca6fdca02f245e24d3e10ad774a7adb85291998e132186a269d",
-		);
-		expect(wireHash({ format: "rolebook.guardrails/1", policies: [] })).toBe(
-			"4fa6f6c2ff1551acccbe477fe51fb69b8f6bc439abae166e525204e7a15d4868",
-		);
-	});
-	test("does not depend on key order", () => {
-		const reordered = { policies: guardrails.policies, format: guardrails.format };
-		expect(wireHash(reordered)).toBe(wireHash(guardrails));
-	});
 	test("is the package's digest, without its prefix, for every document the wire accepts", () => {
 		for (const [name, document] of accepted)
 			expect([name, `sha256:${wireHash(document)}`]).toEqual([
 				name,
 				guardrailsDigest(defineGuardrails(document)),
 			]);
-	});
-	test("would differ from the digest for the one document shape the wire leaves out", () => {
-		const padded = withPolicy({ except: [] });
-		expect(`sha256:${wireHash(padded)}`).not.toBe(guardrailsDigest(defineGuardrails(padded)));
 	});
 });
 

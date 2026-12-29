@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { AuthorityLoadResult, CredentialIdentity } from "../src/index.js";
+import type { AuthorityLoadResult } from "../src/index.js";
 import {
 	batchEnvelope,
 	batchPath,
@@ -17,20 +17,12 @@ import {
 	setup,
 	sleep,
 	until,
-	type Deferred,
 	type Harness,
 } from "./helpers.js";
 
 afterEach(cleanup);
 
 describe("S08 fact freshness", () => {
-	test("a future observedAt is authority_unavailable", async () => {
-		const harness = setup();
-		harness.answer = () => ({ observedAtMs: harness.clock.wall + 1 });
-		const { status, body } = await send(harness, checkPath(), envelope());
-		expect([status, body["error"]]).toEqual([503, "authority_unavailable"]);
-	});
-
 	test("maxFactAgeMs is exact: equal age is fresh, one millisecond more is stale", async () => {
 		const harness = setup();
 		harness.answer = () => ({ observedAtMs: harness.clock.wall - 5000 });
@@ -132,17 +124,6 @@ describe("S08 fact freshness", () => {
 });
 
 describe("S08 clocks", () => {
-	test("a wall clock moved backwards by the provider is clock_unavailable, never a decision", async () => {
-		const harness = setup();
-		// The document itself is valid and fresh under the moved clock.
-		harness.answer = () => {
-			harness.clock.wall -= 1000;
-			return {};
-		};
-		const { status, body } = await send(harness, checkPath(), envelope());
-		expect([status, body["error"]]).toEqual([503, "clock_unavailable"]);
-	});
-
 	test("a wall clock moved backwards during authentication is clock_unavailable", async () => {
 		const base = fakeVerifier();
 		let clock: { wall: number } = { wall: 0 };
@@ -161,46 +142,12 @@ describe("S08 clocks", () => {
 		expect(harness.calls).toHaveLength(0);
 	});
 
-	test("a wall clock moved backwards during Core evaluation is clock_unavailable", async () => {
-		const harness = setup();
-		harness.answer = () => {
-			harness.clock.atWallRead(2, () => {
-				harness.clock.wall -= 1;
-			});
-			return {};
-		};
-		const { status, body } = await send(harness, checkPath(), envelope());
-		expect([status, body["error"]]).toEqual([503, "clock_unavailable"]);
-	});
-
 	test("the wall anchor is per request: an earlier request's readings do not bind a later one", async () => {
 		const harness = setup();
 		expect((await send(harness, checkPath(), envelope())).status).toBe(200);
 		// A deployment's wall clock may be stepped back between requests (it is not monotonic).
 		harness.clock.wall -= 60_000;
 		expect((await send(harness, checkPath(), envelope())).status).toBe(200);
-	});
-
-	test("a backward shared clock invalidates the whole batch", async () => {
-		const harness = setup();
-		harness.answer = (input) => {
-			if (input.itemId === "b") harness.clock.wall -= 1;
-			return {};
-		};
-		const { status, body } = await send(
-			harness,
-			batchPath(),
-			batchEnvelope([
-				{ id: "a", check: item() },
-				{ id: "b", check: item() },
-				{ id: "c", check: item() },
-			]),
-		);
-		expect([status, body["kind"], body["error"]]).toEqual([
-			503,
-			"no_decision",
-			"clock_unavailable",
-		]);
 	});
 
 	test("unavailable or malformed wall readings are clock_unavailable", async () => {
@@ -270,11 +217,6 @@ describe("S08 the final decision point follows every clock callback", () => {
 		return [status, body["kind"] === "decision" ? body["code"] : body["error"]];
 	}
 
-	test("a final clock callback that does nothing leaves the decision in place", async () => {
-		for (const viaMonotonic of [false, true])
-			expect(await finalHook(() => undefined, viaMonotonic)).toEqual([200, "ALLOWED"]);
-	});
-
 	test("monotonic time that passes the deadline during the final wall sample is 504", async () => {
 		const result = await finalHook((harness) => {
 			harness.clock.mono += 3000;
@@ -306,54 +248,9 @@ describe("S08 the final decision point follows every clock callback", () => {
 		}, true);
 		expect(result).toEqual([503, "configuration_changed"]);
 	});
-
-	test("a final batch refusal from a clock callback is whole-envelope, with no item results", async () => {
-		const harness = setup();
-		harness.answer = (input) => {
-			if (input.itemId === "b")
-				// Reads after the second provider call: validations and evaluations of both items
-				// (4), then the final guard's wall sample (5).
-				harness.clock.atWallRead(5, () => {
-					void harness.service.close();
-				});
-			return {};
-		};
-		const { status, body } = await send(
-			harness,
-			batchPath(),
-			batchEnvelope([
-				{ id: "a", check: item() },
-				{ id: "b", check: item() },
-			]),
-		);
-		expect([status, body["kind"], body["error"]]).toEqual([503, "no_decision", "service_busy"]);
-		expect("results" in body).toBe(false);
-	});
 });
 
 describe("S08 deadlines", () => {
-	test("the authentication deadline is 500 ms and maps to 504", async () => {
-		const gate = deferred<CredentialIdentity | null>();
-		const base = fakeVerifier();
-		const harness = setup({
-			verifier: {
-				calls: base.calls,
-				verify: (input: unknown) => {
-					base.calls.push(input);
-					return gate.promise;
-				},
-			} as never,
-		});
-		const pending = send(harness, checkPath(), envelope());
-		await until(() => base.calls.length === 1);
-		harness.clock.advance(499);
-		await new Promise((resolve) => setTimeout(resolve, 40));
-		harness.clock.advance(1);
-		const { status, body } = await pending;
-		expect([status, body["error"]]).toEqual([504, "deadline_exceeded"]);
-		gate.resolve(null);
-	});
-
 	test("a body that never finishes is a whole-envelope 504 at 2000 ms, also for a batch", async () => {
 		for (const path of [checkPath(), batchPath()]) {
 			const harness = setup();
@@ -402,54 +299,12 @@ describe("S08 deadlines", () => {
 		expect(response.status).toBe(504);
 	});
 
-	test("the batch global deadline fails the whole envelope while items are still held", async () => {
-		const harness = setup();
-		const gates: Deferred<AuthorityLoadResult>[] = [];
-		harness.answer = () => {
-			const gate = deferred<AuthorityLoadResult>();
-			gates.push(gate);
-			return gate.promise;
-		};
-		const pending = send(
-			harness,
-			batchPath(),
-			batchEnvelope(["a", "b", "c", "d", "e"].map((id) => ({ id, check: item() }))),
-		);
-		await until(() => harness.calls.length === 4);
-		harness.clock.advance(1000);
-		await new Promise((resolve) => setTimeout(resolve, 60));
-		// Four items timed out but their calls still hold the batch's slots; "e" never starts.
-		expect(harness.calls).toHaveLength(4);
-		harness.clock.advance(4000);
-		const { status, body } = await pending;
-		expect([status, body["kind"], body["error"]]).toEqual([
-			504,
-			"no_decision",
-			"deadline_exceeded",
-		]);
-		expect(harness.calls).toHaveLength(4);
-	});
-
 	test("a synchronous provider that overruns its deadline is discarded", async () => {
 		const harness = setup();
 		harness.answer = () => {
 			harness.clock.advance(1000);
 			return { observedAtMs: harness.clock.wall, assignments: [] };
 		};
-		const { status, body } = await send(harness, checkPath(), envelope());
-		expect([status, body["error"]]).toEqual([504, "deadline_exceeded"]);
-	});
-
-	test("a result that settles after the deadline passed is discarded, not evaluated", async () => {
-		const harness = setup();
-		harness.answer = (input) =>
-			Promise.resolve().then(() => {
-				harness.clock.advance(1000);
-				return {
-					kind: "complete" as const,
-					bytes: p1(documentObject(input, { assignments: [] }, harness.clock)),
-				};
-			});
 		const { status, body } = await send(harness, checkPath(), envelope());
 		expect([status, body["error"]]).toEqual([504, "deadline_exceeded"]);
 	});

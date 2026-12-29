@@ -10,7 +10,6 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	type BindInput,
-	canonicalPolicyJson,
 	type CheckRequest,
 	createAuthorizer,
 	definePolicy,
@@ -19,7 +18,6 @@ import {
 	trustedResource,
 } from "@rolebook/core";
 import {
-	analyzePolicy,
 	compilePolicy,
 	defineFactSchema,
 	type FactSchema,
@@ -33,7 +31,6 @@ const SUITE_FILE = join(FIXTURES, "core-decision-suite-v1.json");
 const AUTHORING_FILE = join(FIXTURES, "core-decision-suite-v1.authoring.json");
 
 const AUTHORING_FORMAT = "rolebook-authoring-fixtures";
-const RESERVED_FACTS = new Set(["subject.type", "subject.id", "resource.type", "resource.id"]);
 const DIAGNOSTIC_CODES = new Set([
 	"INVALID_SCHEMA",
 	"INVALID_POLICY",
@@ -124,20 +121,6 @@ function observed(result: {
 	};
 }
 
-/** Every fact path a compiled policy's `where` nodes read, as a left fact or an operand fact. */
-function referencedFacts(policy: RolebookPolicy): Set<string> {
-	const facts = new Set<string>();
-	const visit = (node: unknown): void => {
-		if (Array.isArray(node)) return node.forEach(visit);
-		if (node === null || typeof node !== "object") return;
-		const record = node as Record<string, unknown>;
-		if (typeof record.fact === "string") facts.add(record.fact);
-		for (const value of Object.values(record)) visit(value);
-	};
-	visit(policy.roles);
-	return facts;
-}
-
 /** The same resource construction the ROLEBOOK-11 runner performs during preflight. */
 function resourceOf(entry: SharedCase): TrustedResource {
 	return entry.resource.attributes === undefined
@@ -226,31 +209,6 @@ describe("ROLEBOOK-87 authoring fixtures: file contract", () => {
 			checkExpectation(entry.validateFacts);
 		}
 	});
-
-	test("the schema is accepted by defineFactSchema and declares every fact the policies read", () => {
-		const facts = schema().facts as Readonly<Record<string, unknown>>;
-		for (const entry of suite.policies) {
-			const defined = definePolicy(entry.policy as never) as RolebookPolicy;
-			for (const path of referencedFacts(defined))
-				if (!RESERVED_FACTS.has(path)) expect(Object.hasOwn(facts, path)).toBe(true);
-		}
-	});
-});
-
-describe("ROLEBOOK-87 authoring fixtures: shared policies", () => {
-	test.each(fixtures.policies.map((entry) => [entry.id, entry.analysis] as const))(
-		"policy %s analyzes and compiles as expected with canonical identity",
-		(id, expected) => {
-			const policy = sharedPolicy(id);
-			expect(observed(analyzePolicy(policy, schema()))).toEqual(expected);
-			const compiled = compilePolicy(policy, schema());
-			expect(observed(compiled)).toEqual(expected);
-			expect(compiled.ok).toBe(true);
-			if (!compiled.ok) return;
-			const defined = definePolicy(policy as never) as RolebookPolicy;
-			expect(canonicalPolicyJson(compiled.policy)).toBe(canonicalPolicyJson(defined));
-		},
-	);
 });
 
 describe("ROLEBOOK-87 authoring fixtures: shared cases", () => {

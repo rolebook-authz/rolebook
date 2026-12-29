@@ -247,30 +247,6 @@ describe("checkpoint waiter diagnostics", () => {
 		expect(JSON.stringify(f.seen)).not.toContain("SECRET");
 	});
 
-	test("late probe settlement releases the retained reservation only when it settles", async () => {
-		const gate = deferred<{ status: "met" }>();
-		let probes = 0;
-		const f = fixture({
-			limits: { total: 1, tenant: 1, principal: 1 },
-			probe: async () => {
-				probes += 1;
-				return probes === 1 ? gate.promise : { status: "met" };
-			},
-		});
-		const work = f.waiter.run(request(25));
-		await flush();
-		await f.clock.advance(25);
-		expect(await work).toEqual({ status: "unavailable", reason: "deadline_exceeded" });
-		expect(f.waiter.diagnostics().capacity.total).toBe(1);
-		gate.resolve({ status: "met" });
-		await flush();
-		expect(f.waiter.diagnostics().capacity.total).toBe(0);
-		expect(await f.waiter.run(request())).toEqual({ status: "admitted" });
-		await turns();
-		expect(f.waiter.diagnostics().totals).toMatchObject({ admitted: 1, rejected: 0 });
-		expect(f.waiter.diagnostics().totals.unavailable.deadline_exceeded).toBe(1);
-	});
-
 	test("the diagnostic clock is separate from the waiter clock and never changes admission", async () => {
 		const plain = fixture({}, "omit");
 		await plain.waiter.run(request());

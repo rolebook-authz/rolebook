@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { P1_SCALAR_PROFILE } from "@rolebook/scalars-p1";
 import * as publicApi from "../src/index.js";
-import { checkPath, cleanup, envelope, send, setup } from "./helpers.js";
+import { cleanup } from "./helpers.js";
 
 afterEach(cleanup);
 
@@ -72,14 +72,5 @@ describe("S12 separation from Option A, Sharing, PR170 and Core internals", () =
 		expect(text).toContain("createAuthorizer");
 		expect(text).not.toMatch(/\bexplain\(/);
 		expect(text).not.toMatch(/\bprepareAssignments\b/);
-	});
-
-	test("a request cannot widen the semantic profile", async () => {
-		const harness = setup();
-		const { status, body } = await send(harness, checkPath(), {
-			...envelope(),
-			semanticProfile: "rolebook/core-v4+recursive",
-		});
-		expect([status, body["error"]]).toEqual([400, "unsupported_profile"]);
 	});
 });

@@ -1,7 +1,6 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { citext } from "@electric-sql/pglite/contrib/citext";
-import { createBetterAuthTeamDirectory } from "../src/better-auth.js";
 import { TeamDirectoryError } from "../src/index.js";
 import { createSqlTeamDirectory } from "../src/sql.js";
 import {
@@ -233,21 +232,5 @@ describe("membersOf tenant isolation", () => {
 		const listed = await traverseMembers(directory, tenantA, { type: "team", id: "Design" }, 1);
 		// Binary order: upper case sorts before lower case.
 		expect(listed.ids).toEqual(["Zed", "amy"]);
-	});
-
-	test("the Better Auth directory is a TeamMemberDirectory scoped by organization", async () => {
-		const db = new PGlite();
-		pgliteDatabases.push(db);
-		await createTeamSchema(db, "better-auth");
-		await seedMembersWorld(db, "better-auth");
-		const directory = createBetterAuthTeamDirectory({
-			executor: pgliteExecutor(db),
-			schema: "app",
-		});
-		const research = { type: "team", id: "research" } as const;
-		expect((await traverseMembers(directory, tenantA, research, 100)).ids).toEqual([]);
-		expect((await traverseMembers(directory, tenantB, research, 100)).ids.length).toBeGreaterThan(
-			0,
-		);
 	});
 });

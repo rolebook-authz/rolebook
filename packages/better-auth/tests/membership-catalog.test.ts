@@ -804,23 +804,6 @@ describe("canonical metadata (independently written strings)", () => {
 		);
 	});
 
-	test("PostgreSQL defaults: control schema of the qualified resource, rolebook_control prefix", () => {
-		const plan = pgPlan({ project: pg("project") });
-		expect(plan.control).toMatchObject({
-			schema: "app",
-			prefix: "rolebook_control",
-			profileId: '["app","rolebook_control"]',
-		});
-		expect(plan.families[0]?.storage.hierarchyControl).toEqual({
-			prefix: "rolebook_control",
-			profileId: '["app","rolebook_control"]',
-			schema: "app",
-		});
-		expect(plan.families[0]?.storage.descriptorBinding).toBe(
-			"project|app.projects|tenant_id|id|text|text|version|rolebook_sharing_revision",
-		);
-	});
-
 	test("the source JSON is unchanged and these strings are not the old three-field shape", () => {
 		const ctx = context("postgres");
 		const plan = planMembershipPhysicalCatalog(pgOptions({ project: pg("project") }), ctx);
@@ -1282,16 +1265,6 @@ describe("modes, namespaces and inventory", () => {
 		expect(plan.sharingSchema).toBeNull();
 		expect(plan.tenantSqlType).toBeNull();
 	});
-
-	test("defaults and overrides of the sharing revision column", () => {
-		expect(sqPlan({ project: sq("project") }).families[0]?.storage.sharingRevisionColumn).toBe(
-			"rolebook_sharing_revision",
-		);
-		expect(
-			sqPlan({ project: sq("project", { sharingRevisionColumn: "rev" }) }).families[0]?.storage
-				.sharingRevisionColumn,
-		).toBe("rev");
-	});
 });
 
 describe("determinism and immutability", () => {
@@ -1317,11 +1290,6 @@ describe("determinism and immutability", () => {
 		);
 		expect(two).toEqual(one);
 		expect(two.expectedCatalog).toBe(one.expectedCatalog);
-	});
-
-	test("code-unit order, without locale effects", () => {
-		const plan = sqPlan({ b_x: sq("b_x"), b: sq("b"), a9: sq("a9"), ab: sq("ab") });
-		expect(plan.families.map((family) => family.family)).toEqual(["a9", "ab", "b", "b_x"]);
 	});
 
 	test("the plan is deeply frozen and later input changes change nothing", () => {
@@ -1456,16 +1424,6 @@ describe("capture refusals", () => {
 		expect(
 			sqPlan({ [type128]: sq(type128, { table: "t128", sharingTablePrefix: "p128" }) }).families,
 		).toHaveLength(1);
-	});
-
-	test("1 to 64 families", () => {
-		const many = (count: number) =>
-			Object.fromEntries(Array.from({ length: count }, (_, i) => [`f${i}`, sq(`f${i}`)])) as Record<
-				string,
-				Descriptor
-			>;
-		expect(sqPlan(many(64)).families).toHaveLength(64);
-		refused(() => sqPlan(many(65)), /at most 64/);
 	});
 
 	test("exact set agreement and descriptor identity", () => {

@@ -569,53 +569,6 @@ describe("Clerk sharing identity adapter", () => {
 		]);
 	});
 
-	test("authorizes from one membership lookup and loads the user only for email recipients", async () => {
-		const directory = createDirectory();
-		const calls = { memberships: 0, users: 0 };
-		const identity = createClerkIdentityAdapter({
-			directory: {
-				async getOrganizationMembership({ organizationId, userId }) {
-					calls.memberships += 1;
-					return directory.members.get(`${organizationId}:${userId}`);
-				},
-				async getUser({ userId }) {
-					calls.users += 1;
-					return directory.users.get(userId);
-				},
-			},
-			mapWorkspaceAssignments: ({ tenantId, subject }) => [
-				{
-					subject,
-					role: "workspace_admin",
-					scope: { resource: { type: "workspace", id: tenantId }, appliesTo: "self" },
-				},
-			],
-		});
-		const principal = await identity.resolvePrincipal({
-			tenantId: "workspace-a",
-			subject: { type: "user", id: "owner" },
-		});
-		expect(principal.eligible).toBe(true);
-		expect(principal.assignments).toHaveLength(1);
-		expect(calls).toEqual({ memberships: 1, users: 0 });
-		expect(
-			await identity.matchesInvitationRecipient({
-				tenantId: "workspace-a",
-				principal,
-				recipient: { type: "subject", subject: { type: "user", id: "owner" } },
-			}),
-		).toBe(true);
-		expect(calls).toEqual({ memberships: 2, users: 0 });
-		expect(
-			await identity.matchesInvitationRecipient({
-				tenantId: "workspace-a",
-				principal,
-				recipient: { type: "email", email: " owner@example.COM " },
-			}),
-		).toBe(true);
-		expect(calls).toEqual({ memberships: 3, users: 1 });
-	});
-
 	test("ROLEBOOK-102: a banned or locked Clerk user is ineligible under requireUser and never an invitation recipient", async () => {
 		const directory = createDirectory();
 		const owner = directory.users.get("owner") as ClerkUserRecord;

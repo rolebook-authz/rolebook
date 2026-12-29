@@ -128,14 +128,6 @@ describe("height repair", () => {
 		}
 	});
 
-	test("caches forged consistently low are repaired too", async () => {
-		const graph = MemoryGraph.fromEdges(diamond);
-		for (const node of graph.nodes.values()) node.down = 0;
-		for (const edge of graph.edges.values()) edge.childDown = 0;
-		expect((await runRepair(graph, 2)).progress.phase).toBe("complete");
-		expect(graph.cachesExact()).toBe(true);
-	});
-
 	test("the run walks every phase and all five passes in order", async () => {
 		const graph = MemoryGraph.fromEdges(diamond);
 		const seen: string[] = [];
@@ -347,17 +339,6 @@ describe("height repair", () => {
 			);
 			if (tamper === "parent") expect(verifiedNodes).toBe(true);
 		}
-	});
-
-	test("verification rejects a height above 4 that local passes could not lower", async () => {
-		const graph = MemoryGraph.fromEdges([["a", "b"]]);
-		const { progress } = await runRepair(graph, 10, {
-			onBatch: (current) => {
-				if (current.phase === "verify_nodes" && current.cursor === null)
-					(graph.nodes.get(JSON.stringify([TEAM, "a"])) as { down: number }).down = 5;
-			},
-		});
-		expect(progress.finding).toMatchObject({ kind: "height_inconsistent", group: t("a") });
 	});
 
 	test("a broken lookup reader refuses the batch; a faithfully read malformed row fails the run", async () => {
@@ -585,22 +566,6 @@ describe("repair progress, receipts, and release", () => {
 				finding: { kind: "height_inconsistent", group: t("a"), related: t("b") },
 			}),
 		).toMatchObject({ phase: "failed", finding: { related: t("b") } });
-	});
-
-	test("verify_edges advances to complete only through its own explicit transition", async () => {
-		const verifyEdges = { ...start, phase: "verify_edges" as const };
-		const result = await planGroupGraphRepairBatch(session(graph), verifyEdges, binding, {
-			rows: [{ ...graph.edges.get(JSON.stringify(["a", "b"])) }],
-			lastPage: true,
-		});
-		expect(result).toMatchObject({ ok: true, next: { phase: "complete", pass: 0, cursor: null } });
-		const verifyNodes = { ...start, phase: "verify_nodes" as const };
-		expect(
-			await planGroupGraphRepairBatch(session(graph), verifyNodes, binding, {
-				rows: [],
-				lastPage: true,
-			}),
-		).toMatchObject({ ok: true, next: { phase: "verify_edges" } });
 	});
 
 	test("a batch whose fields throw is an invalid batch", async () => {

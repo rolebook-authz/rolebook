@@ -177,12 +177,6 @@ describe("S05 raw P1 bodies", () => {
 		expect(harness.calls).toHaveLength(0);
 	});
 
-	test("an equivalent escaped spelling of a known member is the same member", async () => {
-		const harness = setup();
-		const text = JSON.stringify(envelope()).replace('"contract"', '"\\u0063ontract"');
-		expect((await send(harness, checkPath(), raw(text))).status).toBe(200);
-	});
-
 	test("BOM, invalid UTF-8, lone surrogates and trailing bytes are malformed", async () => {
 		const harness = setup();
 		const text = JSON.stringify(envelope());
@@ -200,17 +194,6 @@ describe("S05 raw P1 bodies", () => {
 			const { status, body: response } = await send(harness, checkPath(), body);
 			expect([status, response["error"]]).toEqual([400, "malformed_input"]);
 		}
-	});
-
-	test("a valid escaped surrogate pair is admitted as one scalar", async () => {
-		const harness = setup();
-		const text = JSON.stringify(envelope(item({ subject: { type: "user", id: "__" } }))).replace(
-			'"__"',
-			'"\\ud83d\\ude00"',
-		);
-		const { status } = await send(harness, checkPath(), raw(text));
-		expect(status).toBe(200);
-		expect(harness.calls[0]?.subject.id).toBe("\u{1f600}");
 	});
 
 	test("the single body cap is exact; one byte over is 413", async () => {

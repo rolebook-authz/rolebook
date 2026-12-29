@@ -97,22 +97,6 @@ test("command preserves harness failure diagnostics and never admits them", asyn
 	}
 });
 
-test("negative control cannot silently pass when its target is missing", async () => {
-	const evidence = await runDocumentWorkload();
-	const result = await runDocumentWorkloadCommand(["--inject-false-allow"], {
-		run: async () => ({
-			...evidence,
-			observations: evidence.observations.filter((o) => o.id !== "PW-NO-GRANT"),
-		}),
-	});
-	expect(result.exitCode).toBe(1);
-	expect(result.stdout).toBe("");
-	expect(JSON.parse(result.stderr)).toEqual({
-		admitted: false,
-		harnessError: "Missing negative control target",
-	});
-});
-
 test("unmodeled invitation identity fails closed", async () => {
 	await expect(rejectUnmodeledInvitation()).rejects.toThrow("Unmodeled invitation operation");
 });

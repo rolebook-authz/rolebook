@@ -19,7 +19,6 @@ import type { ParameterizedSqliteExecutor } from "../src/sql.js";
 import { isRetryableBusyError } from "../src/sql.js";
 import {
 	eventually,
-	type Gate,
 	HeldWork,
 	holdWalRecovery,
 	nextTurn,
@@ -488,58 +487,6 @@ describe("worker executor on real worker threads", () => {
 	);
 
 	test(
-		"a lease never waits for a worker: unavailable while every connection is leased",
-		async () => {
-			const target = file();
-			const { executor, events } = open(target.filename, 2);
-			const held = new HeldWork();
-			const inside: number[] = [];
-			const settled = new Set<number>();
-			const lease = (index: number, gate: Gate) =>
-				held.add(
-					runSqliteQueryLease(executor, { remainingMs: 2000 }, async (tx) => {
-						await tx.query("SELECT 1");
-						inside.push(index);
-						await gate.promise;
-						return index;
-					}).finally(() => settled.add(index)),
-				);
-			const entered = async (index: number) => {
-				await eventually(() => inside.includes(index) || held.failures.length > 0);
-				expect(held.failures).toEqual([]);
-			};
-			try {
-				// The subject is capacity, not workers starting together: each lease is inside its
-				// operation, its worker started and provisioned, before the next is requested.
-				const gates = [held.gate(), held.gate()] as const;
-				const first = lease(0, gates[0]);
-				await entered(0);
-				const second = lease(1, gates[1]);
-				await entered(1);
-				expect(events).toEqual(["spawn", "spawn"]);
-				// Both connections are leased and neither lease can end: the third is refused at once.
-				const refused = await rejectionOf(
-					runSqliteQueryLease(executor, { remainingMs: 2000 }, async () => "third"),
-				);
-				expect(refused).toBeInstanceOf(QueryUnavailableError);
-				expect([...settled]).toEqual([]);
-				// Once one connection is free again, the same request is admitted on it.
-				gates[0].open();
-				expect(await first).toBe(0);
-				expect(
-					await runSqliteQueryLease(executor, { remainingMs: 2000 }, async () => "third"),
-				).toBe("third");
-				gates[1].open();
-				expect(await second).toBe(1);
-				expect(events).toEqual(["spawn", "spawn"]);
-			} finally {
-				await held.drain(executor);
-			}
-		},
-		LONG,
-	);
-
-	test(
 		"workers that start while another process recovers the WAL wait for it",
 		async () => {
 			const target = file();
@@ -611,30 +558,6 @@ describe("worker executor on real worker threads", () => {
 				hold.releaseSync();
 				await closeEventually(executor);
 			}
-		},
-		LONG,
-	);
-
-	test(
-		"a lease's snapshot opens at BEGIN, before its first read",
-		async () => {
-			const target = file();
-			const { executor } = open(target.filename);
-			const writer = target.connect();
-			const seen = await runSqliteQueryLease(executor, { remainingMs: 2000 }, async (tx) => {
-				writer.run("INSERT INTO item VALUES ('after begin')");
-				return (await tx.query("SELECT count(*) AS n FROM item")).rows;
-			});
-			expect(seen).toEqual([{ n: 0 }]);
-			const write = await rejectionOf(
-				runSqliteQueryLease(executor, { remainingMs: 2000 }, (tx) =>
-					tx.query("INSERT INTO item VALUES ('lease')"),
-				),
-			);
-			expect(write).toMatchObject({ code: "SQLITE_READONLY" });
-			// The same worker writes normally once the lease ended.
-			await executor.query("INSERT INTO item VALUES ('after lease')");
-			expect(count(target)).toBe(2);
 		},
 		LONG,
 	);

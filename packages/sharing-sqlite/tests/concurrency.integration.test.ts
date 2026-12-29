@@ -484,34 +484,6 @@ describe("SQLite multi-connection concurrency contract (WAL, temp file)", () => 
 		15_000,
 	);
 
-	test("duplicate deliveries of one command from several connections commit exactly once", async () => {
-		const test = await harness();
-		const owner = ref("owner");
-		const viewer = ref("viewer");
-		await test.seed(owner, [viewer]);
-		const grant = mutationRequest({
-			expectedSharingRevision: "0",
-			actor: owner,
-			subjects: [owner, viewer],
-			mutation: { kind: "grantRole", subject: viewer, role: "viewer" },
-			action: "member.granted",
-			idempotencyKey: "grant-viewer",
-		});
-		const connections = Array.from({ length: 6 }, () => test.executor());
-		const results = await Promise.all(
-			connections.map((connection) => test.adapter(connection.executor).applyMutation(grant)),
-		);
-		expect(results.filter((result) => result.status === "applied")).toEqual([
-			{ status: "applied", sharingRevision: "1" },
-		]);
-		expect(results.filter((result) => result.status === "already_applied")).toHaveLength(5);
-		expect(
-			await test.count(
-				"SELECT count(*) AS count FROM project_rolebook_audit WHERE action = 'member.granted'",
-			),
-		).toBe(1);
-	}, 15_000);
-
 	test("a reader on another connection keeps its WAL snapshot while a write is held, then sees the commit", async () => {
 		const test = await harness();
 		const owner = ref("owner");

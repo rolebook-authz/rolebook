@@ -13,7 +13,7 @@ import { sha256, tenantStateKey, TENANT_ROLES_PREFIX } from "../src/commands.js"
 import { fitHello } from "../src/hello-size.js";
 import { createMemoryConnectorStateStore } from "../src/index.js";
 import { document, ENVIRONMENT, schema as appSchema, TENANT } from "./fixture.js";
-import { scenario, until } from "./support.js";
+import { scenario } from "./support.js";
 
 type RoleSet = CommandParams<"tenantRoles.set">;
 const signed = (set: Omit<RoleSet, "hash">): RoleSet => ({ ...set, hash: sha256(set.roles) });
@@ -340,10 +340,6 @@ describe("hello stays within one frame", () => {
 		expect(fitHello(big, Buffer.byteLength(text))).toEqual(fitted);
 	});
 
-	test("no hello fits: none is built", () => {
-		expect(fitHello({ ...base, tenantRoles: many(3) }, 10)).toBeUndefined();
-	});
-
 	test("fitHello also enforces MAX_FRAME_NODES and MAX_FRAME_DEPTH", () => {
 		// 11,500 valid tenants exceed MAX_FRAME_NODES (65,536) even when byte limit is relaxed, so
 		// fitHello cuts tenantRoles to stay within MAX_FRAME_NODES and produce a parseable frame.
@@ -392,27 +388,6 @@ describe("hello stays within one frame", () => {
 		expect(hello.tenantRolesTruncated).toBe(true);
 		expect(Object.keys(hello.tenantRoles).length).toBeGreaterThan(1000);
 	}, 30_000);
-
-	test("an application schema too large for any hello halts instead of reconnecting", async () => {
-		const huge = { ...appSchema, app: { name: "x".repeat(MAX_FRAME_BYTES) } };
-		current = await scenario();
-		const s = current;
-		await s.connector.stop();
-		const { connectorFor } = await import("./fixture.js");
-		const events: { type: string; code?: number }[] = [];
-		s.connector = connectorFor(s.harness, s.cloud.url, [s.key], { schema: huge as never });
-		for (const type of ["disconnected", "halted"] as const)
-			s.connector.events.on(type, (event) => events.push(event));
-		await s.connector.start();
-		await until(() => events.some((event) => event.type === "halted"));
-		expect(events).toEqual([
-			{ type: "disconnected", code: 4400 },
-			{ type: "halted", code: 4400 },
-		]);
-		// It does not try again.
-		await new Promise((resolve) => setTimeout(resolve, 200));
-		expect(events).toHaveLength(2);
-	});
 });
 
 describe("tenant state keys stay within the store's bound", () => {

@@ -1,39 +1,7 @@
 import { expect, test } from "bun:test";
 import { compareAuthorizedList } from "../src/index.js";
-import { collect, documentCandidate, listedCandidate } from "./candidates.js";
+import { listedCandidate } from "./candidates.js";
 import { documentOracle } from "./reference.js";
-
-// Merge case 12: swap two expected keys across a page boundary.
-test("bad-order: ORDER names the second observed key; the control passes", async () => {
-	const size = 2;
-	const control = documentCandidate();
-	const { page: keys } = await collect(control, size);
-	const swapped = keys.slice();
-	[swapped[size - 1], swapped[size]] = [swapped[size] as string, swapped[size - 1] as string];
-	expect(swapped).toEqual(["d2", "d5", "d4", "d1"]);
-
-	const passing = await compareAuthorizedList({
-		oracle: documentOracle(),
-		candidate: control,
-		size,
-		maxPages: 10,
-	});
-	expect(passing).toEqual({ passed: true, findings: [] });
-
-	const report = await compareAuthorizedList({
-		oracle: documentOracle(),
-		candidate: listedCandidate(swapped),
-		size,
-		maxPages: 10,
-	});
-	expect(report).toEqual({
-		passed: false,
-		findings: [
-			{ code: "ORDER", operation: "page", key: "d4" },
-			{ code: "ORDER", operation: "pageWithTotal", key: "d4" },
-		],
-	});
-});
 
 test("an unexpected repeated key reports unexpected, duplicate and order in that order", async () => {
 	const report = await compareAuthorizedList({

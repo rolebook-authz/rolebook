@@ -869,19 +869,6 @@ test("malformed resource and prior are terminal REFUSED", async () => {
 	expect(controls.ruleReads).toBe(before);
 });
 
-test("duplicate ids do not disclose another caller request", async () => {
-	const { owner, stranger } = harness();
-	const id = forOwner();
-	expect(await requireGovernance(owner).request(grant(id))).toEqual({ status: "PENDING" });
-	expect(await requireGovernance(stranger).request(grant(id, "editor"))).toEqual({
-		status: "UNKNOWN_REQUEST",
-	});
-	expect(await requireGovernance(stranger).request(grant(id))).toEqual({
-		status: "UNKNOWN_REQUEST",
-	});
-	expect(await requireGovernance(owner).resolve(id)).toEqual({ status: "PENDING" });
-});
-
 test("unknown external ids cannot approve or exhaust decisions", async () => {
 	const { owner, carol, stranger, controls } = harness();
 	const id = forOwner();

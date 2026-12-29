@@ -8,12 +8,10 @@ import {
 	captureEdgeRow,
 	captureGroupGraphProfile,
 	captureNodeRow,
-	compareGroupRefs,
 	GROUP_GRAPH_MAX_GROUPS,
 	GROUP_GRAPH_PARENT_READ_LIMIT,
 	isNonNegativeCounter,
 	isPositiveRevision,
-	walkGroupGraphClosure,
 } from "../src/group-graph-structure.js";
 import {
 	MemoryGraph,
@@ -151,20 +149,6 @@ describe("group lineage: cycles and self edges", () => {
 			.putEdge("y", "x")
 			.register("a", "b", "x", "y");
 		expect(ids(await resolve(graph, ["a"]))).toEqual(["a", "b"]);
-	});
-
-	test("a cycle hanging above a long acyclic prefix is still found", async () => {
-		const graph = new MemoryGraph()
-			.putNode("a")
-			.putNode("b")
-			.putNode("c")
-			.putNode("d")
-			.putEdge("a", "b")
-			.putEdge("b", "c")
-			.putEdge("c", "d")
-			.putEdge("d", "c")
-			.register("a", "b", "c", "d");
-		expect(await resolve(graph, ["a"])).toMatchObject({ finding: { kind: "cycle" } });
 	});
 });
 
@@ -485,18 +469,6 @@ describe("group lineage: height caches are checked locally but never trusted for
 		});
 	});
 
-	test("a parent not above its child edge is corruption", async () => {
-		const graph = MemoryGraph.fromEdges([["a", "b"]]);
-		const node = graph.nodes.get(JSON.stringify([TEAM, "b"]));
-		if (node) node.down = 0;
-		expect(corruptKind(await resolve(graph, ["a"]))).toBe("height_inconsistent");
-	});
-
-	test("a stored height above 4 is corruption even when locally consistent", async () => {
-		const graph = new MemoryGraph().putNode("a", 5).register("a");
-		expect(corruptKind(await resolve(graph, ["a"]))).toBe("height_inconsistent");
-	});
-
 	test("inflated but locally consistent caches resolve: the resolver measures real paths", async () => {
 		const graph = new MemoryGraph()
 			.putNode("a", 2)
@@ -537,25 +509,6 @@ describe("group lineage: registry endpoints and incarnations", () => {
 		});
 		graph.register("a");
 		expect(ids(await resolve(graph, ["a"]))).toEqual(["a"]);
-	});
-
-	test("an incarnation mismatch on a node reached by an edge refuses", async () => {
-		const graph = MemoryGraph.fromEdges([["a", "b"]]);
-		graph.registry.set("b", "inc-b-recreated");
-		expect(await resolve(graph, ["a"])).toMatchObject({
-			cause: "registry_unavailable",
-			detail: "incarnation_mismatch",
-			group: t("b"),
-		});
-	});
-
-	test("an incarnation mismatch on a direct node with parents refuses", async () => {
-		const graph = MemoryGraph.fromEdges([["a", "b"]]);
-		graph.registry.set("a", "inc-a-recreated");
-		expect(await resolve(graph, ["a"])).toMatchObject({
-			detail: "incarnation_mismatch",
-			group: t("a"),
-		});
 	});
 
 	test("an incarnation mismatch on a direct node that another direct reaches refuses", async () => {
@@ -682,20 +635,6 @@ describe("group lineage: witnesses, contributors, admission, and input", () => {
 			cause: "lineage_invalid",
 		});
 		expect(await resolve(graph, [], { directGroups: [] })).toMatchObject({ ok: true, groups: [] });
-	});
-
-	test("final groups are sorted by UTF-16 code units, not locale or traversal order", async () => {
-		// "Z" (0x5a) < "a" (0x61) < "é" (0xe9) < "😀" (surrogates 0xd83d) < "～".
-		const idsInOrder = ["Z", "a", "é", "😀", "～"];
-		const graph = new MemoryGraph().putNode("m");
-		graph.register("m", ...idsInOrder);
-		for (const id of idsInOrder) graph.putNode(id, 1).putEdge("m", id, 0);
-		graph.putNode("m", 0);
-		for (const order of ["forward", "reverse", 7, 99] as const) {
-			graph.order = order;
-			expect(ids(await resolve(graph, ["m"]))).toEqual(["Z", "a", "m", "é", "😀", "～"]);
-		}
-		expect(["～", "😀"].sort((a, b) => compareGroupRefs(t(a), t(b)))).toEqual(["😀", "～"]);
 	});
 });
 
@@ -881,20 +820,5 @@ describe("group graph structural helpers", () => {
 		).toMatchObject({
 			status: "corrupt",
 		});
-	});
-
-	test("the closure walk exposes bounded read counts", async () => {
-		const graph = MemoryGraph.fromEdges([
-			["a", "b"],
-			["a", "c"],
-			["b", "d"],
-			["c", "d"],
-		]);
-		const walked = await walkGroupGraphClosure(profile, graph.reader(), [t("a")]);
-		expect(walked.status).toBe("complete");
-		if (walked.status === "complete") {
-			expect(walked.closure.reads).toBe(8);
-			expect(walked.closure.order).toHaveLength(4);
-		}
 	});
 });

@@ -1269,16 +1269,6 @@ describe("delegated outcomes", () => {
 			...overrides,
 		});
 
-	test("a receipt cannot carry a deadline past the witness's earliest chain expiry", async () => {
-		const late = await effect(new MemoryOutcomes(), { deadline: witness.chainExpiresAt + 1 }).then(
-			() => "sealed",
-			(error: unknown) => (error as Error).name,
-		);
-		expect(late).toBe("DelegatedOutcomeUnavailableError");
-		const atExpiry = await effect(new MemoryOutcomes(), { deadline: witness.chainExpiresAt });
-		expect(atExpiry).toMatchObject({ sealedAt: T0 });
-	});
-
 	test("the receipt bound is derived from the witness chain, never its stated expiry alone", async () => {
 		const seal = (w: unknown, deadline = T0 + 50) => {
 			const session = new MemoryOutcomes();

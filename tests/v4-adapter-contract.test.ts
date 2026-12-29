@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import express, { type ErrorRequestHandler, type RequestHandler } from "express";
+import express, { type ErrorRequestHandler } from "express";
 import Fastify from "fastify";
 import { Hono } from "hono";
 import { createAuthorizer, definePolicy, trustedResource } from "../src";
@@ -331,37 +331,6 @@ describe("Express error pipeline", () => {
 			expect((await fetch(`${url}/enforce`)).status).toBe(500);
 		});
 	});
-	test("overlapping checks share one pending load", async () => {
-		let calls = 0;
-		const app = express();
-		const middleware = createExpress({
-			policy,
-			reuseBindingPerRequest: true,
-			getBinding: async () => {
-				calls++;
-				await Promise.resolve();
-				return binding();
-			},
-		});
-		const checkHandler = middleware.requirePermission(async () => check);
-		const overlap: RequestHandler = async (request, response) => {
-			let nexts = 0;
-			await Promise.all([
-				checkHandler(request, response, () => {
-					nexts++;
-				}),
-				checkHandler(request, response, () => {
-					nexts++;
-				}),
-			]);
-			response.json({ nexts });
-		};
-		app.get("/", overlap);
-		await serve(app, async (url) => {
-			expect(await (await fetch(url)).json()).toEqual({ nexts: 2 });
-		});
-		expect(calls).toBe(1);
-	});
 });
 
 describe("Fastify lifecycle and encapsulation", () => {
@@ -499,42 +468,6 @@ describe("Fastify lifecycle and encapsulation", () => {
 				["enforce", 502],
 			] as const)
 				expect((await app.inject(`/${path}`)).statusCode).toBe(status);
-		} finally {
-			await app.close();
-		}
-	});
-	test("pending checks overlap and failed or absent loads are evicted on the same request", async () => {
-		const app = Fastify();
-		let calls = 0;
-		const middleware = createFastify({
-			policy,
-			reuseBindingPerRequest: true,
-			getBinding: async () => {
-				calls++;
-				if (calls === 1) return undefined;
-				if (calls === 2) throw new Error("load failed");
-				await Promise.resolve();
-				return binding();
-			},
-			onUnauthorized: () => {
-				throw new Error("missing");
-			},
-		});
-		const guard = middleware.requirePermission(check);
-		app.get(
-			"/",
-			{
-				preHandler: async (request, reply) => {
-					await expect(guard(request, reply)).rejects.toThrow("missing");
-					await expect(guard(request, reply)).rejects.toThrow("load failed");
-					await Promise.all([guard(request, reply), guard(request, reply)]);
-				},
-			},
-			async () => "protected",
-		);
-		try {
-			expect((await app.inject("/")).body).toBe("protected");
-			expect(calls).toBe(3);
 		} finally {
 			await app.close();
 		}

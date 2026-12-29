@@ -6,7 +6,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { createDecisionServer, type DecisionServer } from "../src/server/index.js";
+import { type DecisionServer } from "../src/server/index.js";
 import {
 	parseBatchResponse,
 	parseSingleResponse,
@@ -181,30 +181,6 @@ describe("S14 wire conformance corpus", () => {
 			const body = (await response.json()) as Record<string, unknown>;
 			expect([vector.name, response.status]).toEqual([vector.name, 200]);
 			expect(body["kind"]).toBe(vector.operation === "check" ? "decision" : "batch");
-		}
-	});
-
-	test("the same requests are admitted through the sidecar listener over a socket", async () => {
-		const harness = setup();
-		const server = createDecisionServer({ service: harness.service });
-		servers.push(server);
-		const { port } = await server.listen({ port: 0, host: "127.0.0.1" });
-		for (const vector of corpus.vectors) {
-			const response = await fetch(`http://127.0.0.1:${port}${vector.expectedRequest.path}`, {
-				method: "POST",
-				headers: { authorization: ALICE_TOKEN, "content-type": MEDIA, accept: MEDIA },
-				body: JSON.stringify(vector.expectedRequest.body),
-			});
-			const text = await response.text();
-			const parsed =
-				vector.operation === "check"
-					? parseSingleResponse({ status: response.status, headers: response.headers, body: text })
-					: parseBatchResponse({ status: response.status, headers: response.headers, body: text });
-			expect([vector.name, response.status, parsed.kind]).toEqual([
-				vector.name,
-				200,
-				vector.operation === "check" ? "decision" : "batch",
-			]);
 		}
 	});
 

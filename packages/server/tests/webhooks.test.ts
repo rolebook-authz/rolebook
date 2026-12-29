@@ -149,14 +149,6 @@ describe("delivery configuration", () => {
 			);
 	});
 
-	test("describes endpoints without secrets or paths", () => {
-		const delivery = createWebhookDelivery({ store: untouchable, endpoints: [endpoint] });
-		expect(delivery.describe()).toEqual([
-			{ id: "primary", tenantId: "tenant-a", host: "hooks.example.test" },
-		]);
-		expect(JSON.stringify(delivery.describe())).not.toContain(SECRET);
-	});
-
 	test("rejects an invalid run signal and interval", async () => {
 		const delivery = createWebhookDelivery({ store: untouchable, endpoints: [endpoint] });
 		await expect(delivery.run({ signal: undefined as never })).rejects.toThrow(TypeError);

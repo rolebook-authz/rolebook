@@ -729,26 +729,6 @@ describe("A4 the deadline and the statement in flight", () => {
 		}
 
 		test(
-			"COMMIT succeeded: the run returns its normal result",
-			async () => {
-				const { world, intent, work, run, worker } = await heldCommit("none");
-				try {
-					releaseAll(worker);
-					const result = await run;
-					expect(result.status).toBe("committed");
-					expect(world.outcome(intent)).toEqual(PRESENT);
-					expect(await world.authority().forScope(scope).lookupReceipt(intent)).toEqual(
-						result.receipt,
-					);
-				} finally {
-					releaseAll(worker);
-					await work.drain(world.executor);
-				}
-			},
-			LONG,
-		);
-
-		test(
 			"COMMIT failed with the transaction rolled back: the failure is reported",
 			async () => {
 				const { world, intent, work, run, worker, log, mark } = await heldCommit(

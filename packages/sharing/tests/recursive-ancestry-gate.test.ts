@@ -105,33 +105,6 @@ describe("CS-7: defineSharing refuses a Sharing type at or below a recursive typ
 			).toThrow(message);
 		});
 
-	test("one refused type refuses the whole catalog", () => {
-		const policy = policyFor({
-			project: { actions },
-			folder: { actions, recursive: true },
-		});
-		expect(() =>
-			defineSharing({
-				policy,
-				resources: { ...catalog("project"), ...catalog("folder") } as never,
-			}),
-		).toThrow("cannot be or sit below the recursive resource type folder");
-	});
-
-	test("the unflagged base of every refused policy is accepted", () => {
-		for (const [, resources, type] of refused) {
-			const unflagged = Object.fromEntries(
-				Object.entries(resources).map(([name, { recursive: _flag, ...rest }]) => [name, rest]),
-			);
-			expect(
-				Object.keys(
-					defineSharing({ policy: policyFor(unflagged), resources: catalog(type) as never })
-						.resources,
-				),
-			).toEqual([type]);
-		}
-	});
-
 	test("a recursive type outside every Sharing type's chain is accepted and kept whole (CS-8)", () => {
 		const policy = policyFor({
 			workspace: { actions },

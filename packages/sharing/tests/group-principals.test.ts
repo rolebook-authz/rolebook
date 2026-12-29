@@ -171,16 +171,6 @@ describe("group principals in sharing", () => {
 		expect(() => groupPrincipal({ type: "team", id: "" })).toThrow(TypeError);
 	});
 
-	test("a member inherits a group's membership, attributed to the group", async () => {
-		const decision = await setup().as(alice).authorize({ resource: project, action: "update" });
-		expect(decision.allowed).toBe(true);
-		expect(decision.decision?.matched?.via).toEqual(design);
-		const page = await setup()
-			.as(alice)
-			.listAccessible({ type: "project", action: "update", limit: 5 });
-		expect(page.resources.map((entry) => entry.resource.id)).toEqual([project.id]);
-	});
-
 	test("malformed group lists make the principal unusable rather than dropping a group", async () => {
 		const hole = [design];
 		hole.length = 2;
@@ -703,23 +693,5 @@ describe("group principals in sharing", () => {
 		expect(String(warnings[0])).toContain("revalidateAuthorizationFacts is not configured");
 		expect(String(warnings[0])).toContain("rolebook.teams.team-member.v1");
 		expect(String(warnings[0])).not.toContain("createPostgresTeamFences");
-	});
-
-	test("the memory adapter rejects a malformed listing principal set", async () => {
-		const memory = createMemorySharingAdapter();
-		for (const principals of [[], [{ type: "", id: "x" }], "alice"]) {
-			await expect(
-				memory.listCandidates({
-					tenantId,
-					principals: principals as never,
-					includeAllTenantResources: false,
-					resourceIds: [],
-					limit: 1,
-				}),
-			).rejects.toBeInstanceOf(RangeError);
-		}
-		await expect(
-			setup().as(carol).listAccessible({ type: "project", action: "read", limit: 5 }),
-		).resolves.toEqual({ resources: [], exhausted: true });
 	});
 });

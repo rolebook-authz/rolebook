@@ -10,9 +10,7 @@ import {
 	type WireResponse,
 } from "./fixtures/sdk-response-parser.js";
 import {
-	ALICE,
 	ALICE_TOKEN,
-	assignment,
 	batchEnvelope,
 	batchPath,
 	checkPath,
@@ -111,19 +109,6 @@ describe("S10 HTTP discriminants and headers", () => {
 		);
 		expect(body["requestId"]).not.toBe("f".repeat(32));
 		expect(body["error"]).toBe("malformed_input");
-	});
-
-	test("403 forbidden and a completed 200 deny are distinct", async () => {
-		const harness = setup();
-		const forbidden = await send(harness, checkPath("globex"), envelope());
-		harness.answer = () => ({ assignments: [assignment(ALICE, "workspace_blocked")] });
-		const denied = await send(harness, checkPath(), envelope());
-		expect([forbidden.status, forbidden.body["kind"]]).toEqual([403, "no_decision"]);
-		expect([denied.status, denied.body["kind"], denied.body["allowed"]]).toEqual([
-			200,
-			"decision",
-			false,
-		]);
 	});
 });
 

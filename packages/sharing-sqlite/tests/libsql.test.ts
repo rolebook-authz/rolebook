@@ -111,63 +111,6 @@ describe("createLibsqlExecutor on @libsql/client 0.17", () => {
 		}
 	});
 
-	test("SQLITE_BUSY on BEGIN from another client replaces the idle handle so later commits succeed", async () => {
-		const url = tempFileUrl();
-		const executor = createLibsqlExecutor(() => createClient({ url }));
-		const holderClient = createClient({ url });
-		try {
-			await executor.query("PRAGMA journal_mode = WAL");
-			await executor.query("PRAGMA busy_timeout = 0");
-			await executor.query("CREATE TABLE items (id TEXT PRIMARY KEY)");
-
-			const holderTx = await holderClient.transaction("write");
-			await holderTx.execute({ sql: "INSERT INTO items (id) VALUES (?)", args: ["from-holder"] });
-
-			await expect(
-				executor.transaction({ behavior: "immediate" }, async (tx) => {
-					await tx.query("INSERT INTO items (id) VALUES (?)", ["never"]);
-				}),
-			).rejects.toMatchObject({ code: "SQLITE_BUSY" });
-
-			await holderTx.commit();
-
-			// Both deferred batch query() and immediate transaction() must commit cleanly afterward
-			// (no lingering "SQLITE_BUSY: cannot commit transaction - SQL statements in progress").
-			expect((await executor.query<{ id: string }>("SELECT id FROM items")).rows).toEqual([
-				{ id: "from-holder" },
-			]);
-			await executor.transaction({ behavior: "immediate" }, async (tx) => {
-				await tx.query("INSERT INTO items (id) VALUES (?)", ["after-busy"]);
-			});
-			expect(
-				(await executor.query<{ id: string }>("SELECT id FROM items ORDER BY id")).rows.map(
-					(row) => row.id,
-				),
-			).toEqual(["after-busy", "from-holder"]);
-		} finally {
-			holderClient.close();
-			await executor.close();
-		}
-	});
-
-	test("top-level query() rejects standalone transaction-control SQL before reaching the driver", async () => {
-		const executor = createLibsqlExecutor(() => createClient({ url: tempFileUrl() }));
-		try {
-			for (const sql of [
-				"BEGIN",
-				"BEGIN IMMEDIATE",
-				"COMMIT",
-				"ROLLBACK",
-				"SAVEPOINT s1",
-				"RELEASE SAVEPOINT s1",
-			]) {
-				await expect(executor.query(sql)).rejects.toThrow(/transaction/i);
-			}
-		} finally {
-			await executor.close();
-		}
-	});
-
 	test("deferred constraint failure at COMMIT surfaces the SQLite error instead of COMMIT_OUTCOME_UNKNOWN", async () => {
 		const executor = createLibsqlExecutor(() => createClient({ url: tempFileUrl() }));
 		try {

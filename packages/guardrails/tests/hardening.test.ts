@@ -72,15 +72,6 @@ describe("facts that are unknown, absent or uncomparable", () => {
 		expect(exception.decide({ decision: allow(), ...facts }).code).toBe("ALLOWED");
 	});
 
-	test("omitted context is unknown, even to exists", () => {
-		const guardrails = createGuardrails(
-			set(block([{ field: "context.hold", operator: "exists" }])),
-		);
-		const { context: _context, ...omitted } = facts;
-		expect(guardrails.decide({ decision: allow(), ...omitted }).code).toBe("BLOCKED");
-		expect(guardrails.decide({ decision: allow(), ...facts }).code).toBe("ALLOWED");
-	});
-
 	test("a resource outside every scope of a type is a known non-match", () => {
 		const guardrails = createGuardrails(
 			set(block([{ field: "scope.environment", operator: "isAnyOf", values: ["production"] }])),

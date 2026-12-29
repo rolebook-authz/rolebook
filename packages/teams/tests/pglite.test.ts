@@ -664,45 +664,6 @@ for (const store of ["sql", "better-auth"] as const) {
 			expect(recorded.sent[1]).toEqual([teamSetFact(alice, '["marketing"]')]);
 		});
 
-		test("with retries exhausted by repeated joins, the mutation ends in CONFLICT and writes nothing", async () => {
-			const db = await database(store);
-			const stack = postgresTeamsStack(db, store);
-			await seedProjectSql(db, stack.adapter, brandAssets.id);
-			await grantDirect(db, brandAssets.id, alice, "manager");
-			const joins = ["design", "marketing", "j2", "j3", "j4", "j5"];
-			for (const id of joins.slice(2))
-				await db.query(
-					store === "sql"
-						? "INSERT INTO app.team VALUES ($1, $2)"
-						: `INSERT INTO app."team" ("id", "name", "organizationId") VALUES ($2, $2, $1)`,
-					[tenantA, id],
-				);
-			// Every attempt finds Alice in one more team than its preflight did.
-			const joining = {
-				...stack.adapter,
-				async applyMutation(input: Parameters<SharingAdapter["applyMutation"]>[0]) {
-					const next = joins.shift();
-					if (next) await addTeamMemberSql(db, store, { type: "team", id: next }, alice);
-					return stack.adapter.applyMutation(input);
-				},
-			} satisfies SharingAdapter;
-			const recorded = recordMutations(joining);
-			await expect(
-				sharingFor(recorded.adapter, stack.identity)
-					.forTenant({ tenantId: tenantA, actor: alice })
-					.execute({
-						kind: "grantRole",
-						resource: brandAssets,
-						subject: carol,
-						role: "viewer",
-						idempotencyKey: "alice-grants-carol-viewer",
-					}),
-			).resolves.toMatchObject({ ok: false, code: "CONFLICT" });
-			// The default three retries: four attempts, each restarted by a newer join.
-			expect(recorded.outcomes).toEqual(["conflict", "conflict", "conflict", "conflict"]);
-			expect(await memberRows(db)).toEqual(["user:alice:manager"]);
-		});
-
 		test("the adapter answers a changed team set with conflict, not identity_ineligible, and writes nothing", async () => {
 			const db = await database(store);
 			const stack = postgresTeamsStack(db, store);

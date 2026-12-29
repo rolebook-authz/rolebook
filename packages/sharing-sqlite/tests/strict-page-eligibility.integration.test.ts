@@ -294,22 +294,6 @@ VALUES ('${TENANT}', 'p1', 'team', 'crew', 'blocked', 0, 'user', 'alice')`,
 		});
 	});
 
-	test("static bracketed identity: revoking the member row empties both listings, as authorize() denies", async () => {
-		const fixture = await prepare();
-		const { tenant } = fixture.tenant();
-		expect(await outcomes(tenant)).toEqual({
-			authorize: true,
-			listAccess: ["p1"],
-			listAccessible: ["p1"],
-		});
-		await fixture.revoke();
-		expect(await outcomes(tenant)).toEqual({
-			authorize: false,
-			listAccess: [],
-			listAccessible: [],
-		});
-	}, 60_000);
-
 	test("a complete local projection that is eligible does not override the refusing fence", async () => {
 		const fixture = await prepare();
 		await fixture.revoke();

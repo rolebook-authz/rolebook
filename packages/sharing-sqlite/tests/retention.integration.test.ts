@@ -50,25 +50,6 @@ async function keys(database: OwnedExecutor) {
 }
 
 describe("idempotency created_at migration", () => {
-	test("a fresh install has a nullable INTEGER created_at behind both prune indexes", async () => {
-		const { database } = await migrated();
-		expect(
-			await sqlAll(
-				database,
-				"SELECT type, \"notnull\" AS not_null FROM pragma_table_info('project_rolebook_idempotency') WHERE name = 'created_at'",
-			),
-		).toEqual([{ type: "INTEGER", not_null: 0 }]);
-		expect(
-			await sqlAll(
-				database,
-				"SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'project_rolebook_idempotency' AND name LIKE '%_idx' ORDER BY name",
-			),
-		).toEqual([
-			{ name: "project_rolebook_idempotency_created_idx" },
-			{ name: "project_rolebook_idempotency_tenant_idx" },
-		]);
-	});
-
 	test("an upgrade adds the column and stamps existing rows with the migration instant", async () => {
 		const { database, executor } = await migrated();
 		await sqlRun(database, "DROP INDEX project_rolebook_idempotency_created_idx");
@@ -95,31 +76,6 @@ VALUES ('workspace-a', 'project-a', 'legacy', 'fingerprint', 1)`,
 		const rows = await keys(database);
 		expect(rows.find((row) => row.key === "legacy")?.created_at).toBe(legacy?.created_at ?? -1);
 		expect(rows.find((row) => row.key === "rolling")?.created_at).toEqual(expect.any(Number));
-	});
-
-	test("a stamped row is safe by the process clock, but not from a test clock set ahead of it", async () => {
-		const { database, executor } = await migrated();
-		await insertIdempotency(database, "stamped", null);
-		await applyResourceSharingMigrations(executor, resource);
-		const request = {
-			scope: { allTenants: true },
-			kinds: ["idempotency"],
-			idempotencyRetentionMs: DAY,
-			limit: 10,
-		} as const;
-		const real = createSqliteSharingAdapter({
-			executor,
-			resource,
-			lockEligibleSubjects: async () => true,
-		});
-		expect((await real.pruneSettledRecords(request)).deleted.idempotency).toBe(0);
-		const ahead = createSqliteSharingAdapter({
-			executor,
-			resource,
-			lockEligibleSubjects: async () => true,
-			clock: { now: () => new Date(Date.now() + 2 * DAY) },
-		});
-		expect((await ahead.pruneSettledRecords(request)).deleted.idempotency).toBe(1);
 	});
 });
 

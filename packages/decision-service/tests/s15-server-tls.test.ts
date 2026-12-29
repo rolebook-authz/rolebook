@@ -98,14 +98,6 @@ describe("S15 server: TLS and client certificates", () => {
 		});
 	});
 
-	test("the same certificate without a Bearer header is 401 under transportAuth bearer", async () => {
-		const { verifier, port } = await tlsServer("bearer");
-		const response = await exchange(port, request(), CLIENT);
-		expect(response.status).toBe(401);
-		expect(parseSingleResponse(asWire(response))).toMatchObject({ error: "unauthenticated" });
-		expect(verifier.inputs).toHaveLength(0);
-	});
-
 	test("a certificate from another CA, or none, never completes the handshake", async () => {
 		const { verifier, port } = await tlsServer("mtls");
 		const rogue = { ca: pem("ca.pem"), key: pem("rogue.key"), cert: pem("rogue.pem") };

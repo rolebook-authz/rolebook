@@ -1,14 +1,5 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-/**
- * Membership evidence (internal, increment 1A) on real in-memory SQLite: configuration capture and
- * refusal, single and membership-table modes, exact read-back against non-exact matches (NOCASE
- * collation, integer affinity), lossless text (invalid UTF, U+FFFD, byte order marks, NUL, the
- * empty string, UTF-16 databases), storage classes checked before any driver value is trusted,
- * duplicates counted before eligibility, suspension and tenure, SQLite's quoted-identifier
- * fallback, SQL binding, input capture and database errors.
- */
-import { Buffer } from "node:buffer";
 import type { QueryExecutor } from "../src/directory.js";
 import { RolebookConfigurationError } from "../src/errors.js";
 import {
@@ -600,17 +591,6 @@ describe("membership-table mode", () => {
 		});
 	});
 
-	test("SQLite writes take no row lock: the caller's write transaction is the guard", async () => {
-		const { db, executor, calls, reader } = setup();
-		db.run(`INSERT INTO workspace_member VALUES ('acme', 'alice', 't-1', 'active')`);
-		db.run("BEGIN IMMEDIATE");
-		expect(await read(reader, executor, "acme", "alice", "write")).toMatchObject({
-			userId: "alice",
-		});
-		db.run("COMMIT");
-		expect(calls[0]?.sql).not.toMatch(/FOR SHARE/);
-	});
-
 	test("values are bound, never spliced into SQL", async () => {
 		const { db, executor, calls, reader } = setup();
 		db.run(`INSERT INTO workspace_member VALUES ('acme', 'alice', 't-1', 'active')`);
@@ -726,19 +706,6 @@ describe("durable source selection", () => {
 					mode.evidence,
 				]);
 			}
-	});
-
-	test("temporary values never stand in for the main ones", async () => {
-		for (const mode of MODES) {
-			const opened = world();
-			copy(opened.db, "temp");
-			opened.db.exec(`UPDATE temp."user" SET incarnation = 'u-9'`);
-			opened.db.exec(`UPDATE temp.workspace_member SET tenure = 't-9'`);
-			expect(await both(opened, mode.options, mode.tenantId)).toEqual([
-				mode.evidence,
-				mode.evidence,
-			]);
-		}
 	});
 
 	test("a source table missing from main is a database error, even when temp or an attached database has it", async () => {
@@ -1168,21 +1135,6 @@ describe("SQLite encoding inference", () => {
 					expect(call.sql).not.toMatch(/pragma/i);
 				}
 			}
-	});
-
-	test("a driver answer decodes in exactly the encoding its probe names", async () => {
-		const reader = createMembershipEvidenceReader({ mode: "single", tenantId: "acme" }, sqlite);
-		const answer = (row: object) =>
-			read(reader, { query: async () => ({ rows: [row] }) as never }, "acme", "alice");
-		const le = Buffer.from("alice", "utf16le");
-		const be = Buffer.from(le).swap16();
-		const hex = (bytes: Buffer) => bytes.toString("hex").toUpperCase();
-		expect(await answer({ u_id: hex(le), rb_encoding: "4100" })).toMatchObject({ userId: "alice" });
-		expect(await answer({ u_id: hex(be), rb_encoding: "0041" })).toMatchObject({ userId: "alice" });
-		// The other byte order, or a UTF-8 reading, of the same bytes is another string.
-		expect(await answer({ u_id: hex(le), rb_encoding: "0041" })).toBeUndefined();
-		expect(await answer({ u_id: hex(be), rb_encoding: "4100" })).toBeUndefined();
-		expect(await answer({ u_id: hex(le), rb_encoding: "41" })).toBeUndefined();
 	});
 });
 

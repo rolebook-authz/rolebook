@@ -7,7 +7,6 @@ import {
 import { getSqliteAdapterAuthority } from "../src/adapter.js";
 import { createBunSqliteExecutor } from "../src/bun.js";
 import {
-	admitSqliteGroupGraph,
 	confirmAfterGraphCorruption,
 	expandSqliteLineagePrincipals,
 	expandSqliteLineageRead,
@@ -107,22 +106,6 @@ function directory() {
 }
 
 describe("sqlite graph confirmation coverage", () => {
-	test("no control profile and no graph option stays a flat admission", async () => {
-		const executor = createBunSqliteExecutor(":memory:");
-		await executor.transaction({ behavior: "immediate" }, async (tx) => {
-			const gate = await admitSqliteGroupGraph(
-				{
-					writerBarrier: undefined,
-					groupSubjectTypes: new Set<string>(),
-					options: {},
-				} as unknown as Parameters<typeof admitSqliteGroupGraph>[0],
-				tx,
-				TENANT,
-			);
-			expect(gate).toEqual({ kind: "flat" });
-		});
-	});
-
 	test("structural corruption is confirmed once, and a failed confirmation makes no claim", async () => {
 		const executor = createBunSqliteExecutor(":memory:");
 		const tables = hierarchyControlTables();

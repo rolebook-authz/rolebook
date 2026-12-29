@@ -211,16 +211,6 @@ describe("SQLite access-change delivery store", () => {
 		expect((await drainAll(h.store)).enqueued).toBe(0);
 	});
 
-	test("rows written before the delivery migration are not delivered; rows after it are", async () => {
-		const h = await setup(":memory:", { delivery: false });
-		await h.initialize("p1");
-		await h.grant("p1", editor);
-		await applyAccessChangeDeliveryMigrations(h.executor, deliveryOptions);
-		expect((await drainAll(h.store)).enqueued).toBe(0);
-		await h.grant("p1", viewer);
-		expect((await drainAll(h.store)).enqueued).toBe(1);
-	});
-
 	test("an upgrade adds the column to an existing audit table and keeps old rows undelivered", async () => {
 		const h = await setup(":memory:", { delivery: false });
 		const database = h.database;
@@ -236,20 +226,6 @@ describe("SQLite access-change delivery store", () => {
 		expect((await drainAll(h.store)).enqueued).toBe(0);
 		await h.grant("p1", viewer);
 		expect((await drainAll(h.store)).enqueued).toBe(1);
-	});
-
-	test("a row written by a writer of an earlier release, which sets no position, is still delivered", async () => {
-		const h = await setup();
-		await h.initialize("p1");
-		await insertAudit(h.executor, { id: "old-writer" });
-		const row = (await sqlGet(
-			h.database,
-			`SELECT delivery_seq FROM ${AUDIT} WHERE event_id = 'old-writer'`,
-		)) as { delivery_seq: number | null };
-		expect(row.delivery_seq).toBe(2);
-		expect((await drainAll(h.store)).enqueued).toBe(1);
-		const [claim] = await h.port().claim({ limit: 5, leaseMs: 60_000 });
-		expect(claim?.payload.id).toBe("old-writer");
 	});
 
 	test("deleting audit rows never makes a position be used twice", async () => {

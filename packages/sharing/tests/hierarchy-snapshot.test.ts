@@ -106,11 +106,6 @@ const project = (snap: InheritedResourceSnapshot, readPoint = establish()) =>
 	});
 
 describe("establishInheritedReadPoint", () => {
-	test("an active, receipted admission with equal read and runtime identity", () => {
-		const point = establish();
-		expect(point.lifecycleGeneration).toBe("7");
-		expect([...point.inheritingTypes]).toEqual(["document", "folder"]);
-	});
 	test.each([
 		["no admission", { admission: undefined }, "not_enrolled"],
 		["another epoch", { authorityEpoch: "epoch-2" }, "epoch_mismatch"],

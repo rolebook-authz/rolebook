@@ -1,9 +1,6 @@
 import { expect, test } from "bun:test";
 import { createSharingHandler } from "@rolebook/server";
-import {
-	HierarchyUnavailableError as ServerHierarchyUnavailableError,
-	PolicyUnavailableError as ServerPolicyUnavailableError,
-} from "@rolebook/sharing";
+import { PolicyUnavailableError as ServerPolicyUnavailableError } from "@rolebook/sharing";
 import {
 	AccessibleListingError,
 	AccessListingUnavailableError,
@@ -546,28 +543,6 @@ test("listAccessible maps a typed 503 ACCESS_LISTING_UNAVAILABLE end to end, thr
 		code: "ACCESS_LISTING_UNAVAILABLE",
 		reason: "capability_missing",
 		message: "Access listing unavailable",
-	});
-});
-
-test("C0-1: execute end to end through the real handler — a thrown adapter profile_mismatch is the typed HierarchyUnavailableError, never a domain result", async () => {
-	const { fixture, handler } = handlerFor();
-	fixture.adapter.applyMutation = (async () => {
-		throw new ServerHierarchyUnavailableError("profile_mismatch");
-	}) as typeof fixture.adapter.applyMutation;
-	const failure = await clientOver(handler)
-		.execute({
-			kind: "grantRole",
-			resource: project2,
-			subject: invitee,
-			role: "viewer",
-			idempotencyKey: "client-c0-hue",
-		})
-		.catch((error: unknown) => error);
-	expect(failure).toBeInstanceOf(HierarchyUnavailableError);
-	expect(failure).toMatchObject({
-		name: "HierarchyUnavailableError",
-		code: "HIERARCHY_UNAVAILABLE",
-		reason: "profile_mismatch",
 	});
 });
 

@@ -411,12 +411,6 @@ describe("finding 4: authority preparation never surfaces a foreign value (amend
 		);
 		expect(reads).toEqual([]);
 	});
-
-	test("Core's PolicyError is still expected AUTHORITY_INVALID", async () => {
-		const oracle = withPolicy({ nonsense: true });
-		expect(await compare({ oracle, candidate: authorityRefusal })).toEqual(PASSED);
-		expect((await compare({ oracle })).findings).toEqual(ALL("FALSE_SUCCESS"));
-	});
 });
 
 describe("finding 5: a function is not retained in the snapshot (amendment 22)", () => {

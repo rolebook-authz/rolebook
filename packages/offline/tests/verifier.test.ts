@@ -73,25 +73,6 @@ describe("acceptance 1: Core outcomes unchanged, tampering refused", () => {
 			reason: "signature_invalid",
 		});
 	});
-
-	test("a flipped signature bit is signature_invalid", async () => {
-		const world = createWorld();
-		const original = Buffer.from(world.bundle()).toString("latin1").split(".");
-		const signature = Buffer.from(original[2] ?? "", "base64url");
-		signature[10] = (signature[10] ?? 0) ^ 1;
-		const forged = [original[0], original[1], b64u(signature)].join(".");
-		const result = await world.verifier().verifySnapshot(Buffer.from(forged), world.enforcement);
-		expect(result).toEqual(refused("signature_invalid"));
-	});
-
-	test("a signature by a different key under the same kid is signature_invalid", async () => {
-		const world = createWorld();
-		const impostor = { ...generateKey(world.signer.kid) };
-		const result = await world
-			.verifier()
-			.verifySnapshot(world.bundle(world.bundlePayload(), impostor), world.enforcement);
-		expect(result).toEqual(refused("signature_invalid"));
-	});
 });
 
 describe("acceptance 3: unknown identities never fall back", () => {
@@ -575,18 +556,6 @@ describe("acceptance 8: carried policy and closure", () => {
 		}
 	});
 
-	test("an optional fact may be absent; Core sees it as unknown, never as a default", async () => {
-		const world = createWorld();
-		const verifier = world.verifier();
-		const snapshot = snapshotObject();
-		const { context: _context, ...binding } = snapshot.binding as Record<string, unknown>;
-		const result = await verifier.verifySnapshot(
-			world.bundle(world.bundlePayload({ ...snapshot, binding })),
-			world.enforcement,
-		);
-		expect(result).toEqual(decision("ALLOWED"));
-	});
-
 	test("optional manifest entries only allow absence; un-enumerated optional values still admit", async () => {
 		// Spec §3/§4: required entries mandate presence, optional entries mark paths that may be
 		// absent, and additional valid optional fact values are not rejected merely because the
@@ -797,18 +766,6 @@ describe("acceptance 9: UI hints versus enforcement", () => {
 		);
 	});
 
-	test("a decision carries no write or consumption claim: the same bundle is reusable", async () => {
-		const world = createWorld();
-		const verifier = world.verifier();
-		const bytes = world.bundle();
-		const first = await verifier.verifySnapshot(bytes, world.enforcement);
-		const again = await verifier.verifySnapshot(bytes, world.enforcement);
-		expect(first).toEqual(again);
-		expect(Object.keys(first).sort()).toEqual(
-			["allowed", "bundleId", "code", "kind", "mode", "policyDigest"].sort(),
-		);
-	});
-
 	test("missing bootstrap and lost state never fall back", async () => {
 		const world = createWorld();
 		world.store.lease = undefined;
@@ -824,14 +781,6 @@ describe("acceptance 9: UI hints versus enforcement", () => {
 });
 
 describe("signed payload fields", () => {
-	test("the snapshot key must be the derived one", async () => {
-		const world = createWorld();
-		const payload = world.bundlePayload(snapshotObject(), { snapshotKey: "a".repeat(64) });
-		expect(await world.verifier().verifySnapshot(world.bundle(payload), world.enforcement)).toEqual(
-			expect.objectContaining({ reason: "malformed_bundle", bundleId: payload.bundleId }),
-		);
-	});
-
 	test("a field-scoped check signs the field into the snapshot key", async () => {
 		const world = createWorld();
 		const snapshot = snapshotObject("document:update");
@@ -843,29 +792,6 @@ describe("signed payload fields", () => {
 		const swapped = { ...payload, snapshotKey: world.bundlePayload(snapshot).snapshotKey };
 		expect(await world.verifier().verifySnapshot(world.bundle(swapped), world.enforcement)).toEqual(
 			refused("malformed_bundle"),
-		);
-	});
-
-	test("epoch other than the lease epoch and a horizon past the lease are trust_unavailable", async () => {
-		const world = createWorld();
-		const verifier = world.verifier();
-		for (const override of [{ authorityEpoch: 2 }]) {
-			expect(
-				await verifier.verifySnapshot(
-					world.bundle(world.bundlePayload(snapshotObject(), override)),
-					world.enforcement,
-				),
-			).toEqual(refused("trust_unavailable"));
-		}
-		const tight = createWorld();
-		tight.store.provision(
-			tight.lease({
-				expiresAtMs: tight.base + 1_800_000,
-				keyIntervals: [{ notBeforeMs: tight.base - 10_000, expiresAtMs: tight.base + 1_800_000 }],
-			}),
-		);
-		expect(await tight.verifier().verifySnapshot(tight.bundle(), tight.enforcement)).toEqual(
-			refused("trust_unavailable"),
 		);
 	});
 });

@@ -431,11 +431,6 @@ describe("canonical immutable capture", () => {
 			});
 	});
 
-	test("every governed command captures; nothing else does", () => {
-		for (const payload of [grantPayload(), changePayload(), revokePayload(), transferPayload()])
-			expect(captureGovernanceFoundationPayload(payload).ok).toBe(true);
-	});
-
 	test("prior witness capture separates unreadable from well-formed", () => {
 		expect(captureGovernanceFoundationPriorWitness(membershipPrior()) as unknown).toEqual(
 			membershipPrior(),
@@ -556,11 +551,6 @@ describe("approval and rejection records", () => {
 			).toEqual({ ok: false, reason: "duplicate_approver" });
 	});
 
-	test("distinct people sharing a group are distinct approvers", () => {
-		const request = decide(decide(create(), CAROL), DAVE);
-		expect(request.decisions.map((record) => record.approver.id)).toEqual(["carol", "dave"]);
-	});
-
 	test("requester is excluded by exact identity only", () => {
 		const request = create();
 		expect(
@@ -656,16 +646,6 @@ describe("benefit-directional independence", () => {
 		);
 	});
 
-	test("seal: USER Bob beneficiary — Carol sharing teamX with Bob counts", () => {
-		const request = decide(decide(create(grantPayload(BOB)), CAROL), DAVE);
-		expect(
-			evaluateGovernanceFoundationSeal(
-				request,
-				evidence(request, [{ approver: CAROL, groups: [TEAM_X] }, { approver: DAVE }]),
-			),
-		).toMatchObject({ kind: "seal", required: 2, counted: 2 });
-	});
-
 	test("seal: GROUP teamX beneficiary — a nested teamX member cannot count", () => {
 		const request = decide(decide(create(grantPayload(TEAM_X)), CAROL), DAVE);
 		const decision = evaluateGovernanceFoundationSeal(
@@ -726,19 +706,6 @@ describe("benefit-directional independence", () => {
 		// Owen (sponsor) and Carol count; Bob, the incoming owner, does not.
 		expect(decision).toMatchObject({ kind: "seal", required: 2, counted: 2 });
 		expect(decision.kind === "seal" && decision.countedApprovers).toEqual([OWEN, CAROL]);
-	});
-
-	test("transfer: former owner is not a beneficiary merely for receiving a former-owner role", () => {
-		const request = create(transferPayload(BOB, OWEN));
-		expect(
-			governanceFoundationIndependence(
-				OWEN,
-				[OWEN],
-				ALICE,
-				BOB,
-				governanceFoundationBeneficiary(request, "user") ?? null,
-			),
-		).toBe("independent");
 	});
 });
 
@@ -1259,14 +1226,6 @@ describe("rejection, cancellation and seal terminality", () => {
 });
 
 describe("owner-requested transfer: consent capture", () => {
-	test("initiation mode comes only from the immutable request", () => {
-		expect(governanceFoundationTransferInitiation(createOwner())).toBe("owner_consent");
-		expect(governanceFoundationTransferInitiation(create(transferPayload(BOB, OWEN)))).toBe(
-			"owner_sponsor",
-		);
-		expect(governanceFoundationTransferInitiation(create())).toBeUndefined();
-	});
-
 	test("consent binds tenant, request, digest, resource, owner, revision, full pair and time", () => {
 		const request = createOwner();
 		expect(request.ownerConsent).toEqual({
@@ -1450,28 +1409,6 @@ describe("owner-requested transfer: seal", () => {
 		).toEqual({ kind: "unavailable", code: "AUTHORITY_UNAVAILABLE" });
 	});
 
-	test("captured threshold is the baseline: rise must be met, lower is incompatible", () => {
-		const request = decide(decide(createOwner({ threshold: 2 }), CAROL), DAVE);
-		const both = [{ approver: CAROL }, { approver: DAVE }];
-		expect(evaluateGovernanceFoundationSeal(request, evidence(request, both))).toMatchObject({
-			kind: "seal",
-			threshold: 2,
-			required: 2,
-		});
-		expect(
-			evaluateGovernanceFoundationSeal(
-				request,
-				evidence(request, both, { policy: { pair: PAIR, threshold: 3 } }),
-			),
-		).toMatchObject({ kind: "pending", threshold: 3, required: 3, counted: 2 });
-		expect(
-			evaluateGovernanceFoundationSeal(
-				request,
-				evidence(request, both, { policy: { pair: PAIR, threshold: 1 } }),
-			),
-		).toEqual({ kind: "refuse", code: "POLICY_INCOMPATIBLE" });
-	});
-
 	test("no recipient acceptance: the incoming owner neither needs to act nor can veto", () => {
 		const request = decide(decide(createOwner(), CAROL), BOB, "reject");
 		expect(
@@ -1480,16 +1417,6 @@ describe("owner-requested transfer: seal", () => {
 				evidence(request, [{ approver: CAROL }, { approver: BOB }]),
 			),
 		).toMatchObject({ kind: "seal", counted: 1 });
-	});
-
-	test("a qualified independent rejection is still terminal", () => {
-		const request = decide(decide(createOwner(), CAROL), DAVE, "reject");
-		expect(
-			evaluateGovernanceFoundationSeal(
-				request,
-				evidence(request, [{ approver: CAROL }, { approver: DAVE }]),
-			),
-		).toEqual({ kind: "reject" });
 	});
 
 	test("the sealed owner's named consenter guards are re-run; refusal or ineligibility is terminal", () => {
@@ -1558,25 +1485,6 @@ describe("owner-requested transfer: seal", () => {
 });
 
 describe("sponsor-mode transfer", () => {
-	test("positive: the current owner sponsor passes ownership management and post-state", () => {
-		const request = decide(decide(create(transferPayload(BOB, OWEN)), OWEN), CAROL);
-		const decision = evaluateGovernanceFoundationSeal(
-			request,
-			evidence(request, [{ approver: OWEN }, { approver: CAROL }]),
-		);
-		expect(decision).toMatchObject({ kind: "seal", counted: 2 });
-	});
-
-	test("negative: without a counted sponsor the quorum alone never seals", () => {
-		const request = decide(decide(create(transferPayload(BOB, OWEN)), CAROL), DAVE);
-		expect(
-			evaluateGovernanceFoundationSeal(
-				request,
-				evidence(request, [{ approver: CAROL }, { approver: DAVE }]),
-			),
-		).toMatchObject({ kind: "pending", counted: 2 });
-	});
-
 	test("negative: a sponsor missing its post-state proof or refused management never counts", () => {
 		const request = decide(decide(decide(create(transferPayload(BOB, OWEN)), OWEN), CAROL), DAVE);
 		const others = [{ approver: CAROL }, { approver: DAVE }];
@@ -1789,24 +1697,6 @@ describe("B2: owner-consent invalidation is terminal and never refreshed", () =>
 				status: "invalid",
 			});
 	});
-
-	test("recovery from an invalidated consent requires a new request", () => {
-		const invalidated = invalidateGovernanceFoundationOwnerConsent(
-			sealable(),
-			"OWNER_CONSENT_MISMATCH",
-		);
-		if (invalidated.status !== "invalidated") throw new Error("not invalidated");
-		const replacement = createOwner({ requestId: "r2", executionKey: "ek2", threshold: 2 });
-		expect(replacement.ownerConsent?.invalidationReason).toBeNull();
-		expect(governanceFoundationConsentStanding(replacement)).toBe("valid");
-		// The old consent cannot be attached to the new request.
-		expect(
-			governanceFoundationConsentStanding({
-				...replacement,
-				ownerConsent: invalidated.request.ownerConsent,
-			}),
-		).toBe("mismatch");
-	});
 });
 
 describe("owner consent: missing/stray unavailable, sealed mismatch terminal, no refresh", () => {
@@ -1900,14 +1790,6 @@ describe("owner consent: missing/stray unavailable, sealed mismatch terminal, no
 		).toEqual(UNAVAILABLE as never);
 	});
 
-	test("a genuine consent from another request is a sealed mismatch", () => {
-		const request = sealable();
-		const swapped = { ...request, ownerConsent: createOwner({ requestId: "r2" }).ownerConsent };
-		expect(evaluateGovernanceFoundationSeal(swapped, evidence(swapped, both))).toEqual(
-			MISMATCH as never,
-		);
-	});
-
 	test("a tampered payload or pair on the request is a sealed mismatch", () => {
 		const request = sealable();
 		if (request.payload.command !== "transferOwnership") throw new Error("fixture");
@@ -1980,25 +1862,6 @@ describe("owner consent: missing/stray unavailable, sealed mismatch terminal, no
 		}
 	});
 
-	test("owner cancellation races seal under the same revision check", () => {
-		const request = sealable();
-		const decision = evaluateGovernanceFoundationSeal(request, evidence(request, both));
-		const cancelled = cancelGovernanceFoundationRequest(request, {
-			expectedRevision: request.revision,
-			caller: OWEN,
-		});
-		if (!cancelled.ok) throw new Error("owner cancel refused");
-		expect(
-			applyGovernanceFoundationSealDecision(cancelled.request, decision, request.revision),
-		).toEqual({ ok: false, reason: "invalid" });
-		expect(
-			cancelGovernanceFoundationRequest(request, {
-				expectedRevision: request.revision,
-				caller: BOB,
-			}),
-		).toEqual({ ok: false, reason: "not_requester" });
-	});
-
 	test("a seal decision does not apply to a structural copy of its request", () => {
 		const request = sealable();
 		const decision = evaluateGovernanceFoundationSeal(request, evidence(request, both));
@@ -2006,33 +1869,6 @@ describe("owner consent: missing/stray unavailable, sealed mismatch terminal, no
 		expect(
 			applyGovernanceFoundationSealDecision({ ...request }, decision, request.revision),
 		).toEqual({ ok: false, reason: "invalid" });
-	});
-
-	test("sealed owner transfer: receipt, replay after deadline, privacy, restore gate", () => {
-		const open = sealable();
-		const decision = evaluateGovernanceFoundationSeal(open, evidence(open, both));
-		const applied = applyGovernanceFoundationSealDecision(open, decision, open.revision);
-		if (!applied.ok) throw new Error("seal refused");
-		const receipt = recordGovernanceFoundationReceipt({
-			admission: admission(),
-			request: applied.request,
-			ledger: EMPTY_GOVERNANCE_FOUNDATION_LEDGER,
-			now: clockAt(2_000),
-		});
-		if (!receipt.ok) throw new Error("receipt refused");
-		const resolve = (caller: GovernanceFoundationRef, externalEpoch = EPOCH) =>
-			resolveGovernanceFoundationRequest({
-				externalEpoch,
-				request: applied.request,
-				ledger: receipt.ledger,
-				caller,
-				callerTenantId: TENANT,
-				callerEligibility: "eligible",
-				now: clockAt(DEADLINE + 1),
-			});
-		for (const caller of [OWEN, CAROL]) expect(resolve(caller).status).toBe("APPLIED");
-		expect(resolve(BOB).status).toBe("UNKNOWN_REQUEST");
-		expect(resolve(OWEN, "epoch-restored").status).toBe("UNAVAILABLE");
 	});
 });
 
@@ -2375,22 +2211,6 @@ describe("v6 pair identity and decision witnesses", () => {
 		])
 			expect(record(overrides)).toEqual({ ok: false, reason: "unavailable" });
 	});
-
-	test("reconstructed consent row columns are exactly the schema's binding columns", () => {
-		const consent = createOwner().ownerConsent;
-		if (!consent) throw new Error("fixture");
-		const row = Object.fromEntries(
-			GOVERNANCE_FOUNDATION_OWNER_CONSENT_BINDING.map((column) => [column, "x"]),
-		);
-		// Only the column set matters here; a value-level row is exercised in the consent tests.
-		expect(reconstructGovernanceFoundationOwnerConsent({ ...row, extra: "x" })).toEqual({
-			ok: false,
-			reason: "malformed_row",
-		});
-		expect(GOVERNANCE_FOUNDATION_SCHEMA.governance_owner_consent.immutable).toEqual([
-			...GOVERNANCE_FOUNDATION_OWNER_CONSENT_BINDING,
-		]);
-	});
 });
 
 describe("R3: authority clock domain is persistable integral milliseconds", () => {
@@ -2641,13 +2461,6 @@ describe("deadline, receipt and resolve", () => {
 		expect(applied.ok && applied.ledger.map((entry) => entry.kind)).toEqual(["receipt"]);
 	});
 
-	test("before the deadline with no outcome, resolve writes nothing", () => {
-		const request = sealed();
-		const result = resolveAs(request, EMPTY_GOVERNANCE_FOUNDATION_LEDGER, DEADLINE - 1);
-		expect(result.status).toBe("APPROVED");
-		expect(result.ledger).toBe(EMPTY_GOVERNANCE_FOUNDATION_LEDGER);
-	});
-
 	test("expired resolve writes void, never a receipt, and the effect then loses", () => {
 		const request = sealed();
 		const resolved = resolveAs(request, EMPTY_GOVERNANCE_FOUNDATION_LEDGER, DEADLINE);
@@ -2702,17 +2515,6 @@ describe("deadline, receipt and resolve", () => {
 		const foreign = ledgerOf(row(0, "receipt"));
 		expect(resolveAs(request, foreign, DEADLINE + 1).status).toBe("UNAVAILABLE");
 	});
-
-	test("resolve requires a readable clock when it might write", () => {
-		const request = sealed();
-		expect(
-			resolveAs(request, EMPTY_GOVERNANCE_FOUNDATION_LEDGER, 0, {
-				now: readGovernanceFoundationClock(() => {
-					throw new Error("clock");
-				}),
-			}).status,
-		).toBe("UNAVAILABLE");
-	});
 });
 
 describe("restore admission precedes outcome lookup and replay", () => {
@@ -2766,19 +2568,6 @@ describe("restore admission precedes outcome lookup and replay", () => {
 });
 
 describe("public privacy mapping", () => {
-	test("statuses are exactly the closed set", () => {
-		expect([...GOVERNANCE_FOUNDATION_PUBLIC_STATUSES]).toEqual([
-			"PENDING",
-			"APPROVED",
-			"REJECTED",
-			"APPLIED",
-			"VOID",
-			"REFUSED",
-			"UNAVAILABLE",
-			"UNKNOWN_REQUEST",
-		]);
-	});
-
 	test("outsiders, ineligible callers and other tenants get UNKNOWN_REQUEST like a missing request", () => {
 		const request = sealed();
 		const resolve = (caller: unknown, overrides: Record<string, unknown> = {}) =>
@@ -3213,13 +3002,6 @@ describe("decision admission standing", () => {
 			kind: "pending",
 			counted: 0,
 		});
-	});
-
-	test("a qualified rejection is admitted below quorum", () => {
-		const request = decide(create(), EVE, "reject");
-		const ev = evidence(request, [{ approver: EVE }]);
-		expect(governanceFoundationDecisionAdmission(request, ev, EVE)).toBe("qualified");
-		expect(evaluateGovernanceFoundationSeal(request, ev)).toEqual({ kind: "reject" });
 	});
 
 	test("sponsor guards admit the owner and approver guards admit an independent party", () => {

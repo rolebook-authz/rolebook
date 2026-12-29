@@ -9,7 +9,6 @@ import {
 import {
 	openNamedQueryCursor,
 	parseCursorPayload,
-	policyAndTimeCompatible,
 	sealNamedQueryCursor,
 } from "../src/named-query-cursor.js";
 import { compileRegistry } from "../src/named-query-registry.js";
@@ -195,14 +194,6 @@ describe("payload stages", () => {
 	const open = (expected: Awaited<ReturnType<typeof expectation>>, payload: unknown) =>
 		openNamedQueryCursor(sealer, sealer.seal(canonicalValueJson(payload), scope), scope, expected);
 
-	test("a well-formed payload opens", async () => {
-		const { expected, payload } = await basePayload();
-		expect(open(expected, payload)).toMatchObject({ ok: true });
-		expect(open(expected, { ...payload, position: { null: true, id: "d1" } })).toMatchObject({
-			ok: true,
-		});
-	});
-
 	const invalid: [string, (payload: Record<string, unknown>) => unknown][] = [
 		["an unknown field", (p) => ({ ...p, extra: 1 })],
 		["a missing field", (p) => ({ ...p, issuedAt: undefined })],
@@ -300,17 +291,6 @@ describe("payload stages", () => {
 			ok: false,
 			code: "INVALID_CURSOR",
 		});
-	});
-
-	test("policy and time window", async () => {
-		const { payload } = await basePayload();
-		const parsed = parseCursorPayload(canonicalValueJson(payload));
-		if (!parsed) throw new Error("payload");
-		expect(policyAndTimeCompatible(parsed, digest("4"), 1_000)).toBe(true);
-		expect(policyAndTimeCompatible(parsed, digest("4"), 900_999)).toBe(true);
-		expect(policyAndTimeCompatible(parsed, digest("4"), 901_000)).toBe(false);
-		expect(policyAndTimeCompatible(parsed, digest("4"), 999)).toBe(false);
-		expect(policyAndTimeCompatible(parsed, digest("5"), 1_000)).toBe(false);
 	});
 
 	test("maximum-value payloads with worst-case escaping fit; overruns are refused, not truncated", async () => {

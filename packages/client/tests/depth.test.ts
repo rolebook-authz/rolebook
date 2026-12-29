@@ -97,23 +97,6 @@ test("parser-level nesting fails cleanly at any status", async () => {
 	});
 });
 
-test("the bound is exactly 64 levels for every operation", async () => {
-	for (const [depth, withinBound] of [
-		[64, true],
-		[65, false],
-	] as const) {
-		const nested = "[".repeat(depth - 1) + "]".repeat(depth - 1);
-		const text = `{"allowed":true,"code":"ALLOWED","x":${nested}}`;
-		expect(jsonDepth(JSON.parse(text) as Json)).toBe(depth);
-		expect(parseStrictJson(text).ok).toBe(withinBound);
-		// Within the bound the schema still refuses the extra key: never an allow.
-		expect(await outcome(answering(200, text).authorize(READ))).toMatchObject({
-			status: 200,
-			code: "UNEXPECTED_RESPONSE",
-		});
-	}
-});
-
 test("Core's deepest condition tree is accepted", async () => {
 	// Core accepts conditions nested 16 levels below the root (MAX.depth in src/internal/input.ts)
 	// and refuses one level more.

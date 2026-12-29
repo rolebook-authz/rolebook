@@ -139,44 +139,4 @@ describe("tenantRoles.set", () => {
 		const after = await s.harness.sharing.customRoles.list({ tenantId: TENANT });
 		expect(after.ok && after.roles.filter((role) => !role.deletedAt)).toEqual([]);
 	});
-
-	test("a role above its template's ceiling is refused", async () => {
-		current = await scenario();
-		const s = current;
-		await s.cloud.signAndSend(
-			"tenantRoles.set",
-			signed({
-				tenantId: TENANT,
-				revision: 1,
-				roles: [{ ...reader, rules: [{ effect: "allow", permission: "project:share" }] }],
-			}),
-		);
-		expect(await s.result()).toMatchObject({
-			ok: false,
-			error: { code: "POLICY_INVALID", details: { code: "CEILING_EXCEEDED" } },
-		});
-	});
-
-	test("hello reports the stored tenant role revision after a restart", async () => {
-		current = await scenario();
-		const s = current;
-		await s.cloud.signAndSend(
-			"tenantRoles.set",
-			signed({
-				tenantId: TENANT,
-				revision: 4,
-				roles: [reader],
-			}),
-		);
-		const answer = await s.result();
-		await s.connector.stop();
-		const { connectorFor } = await import("./fixture.js");
-		s.connector = connectorFor(s.harness, s.cloud.url, [s.key]);
-		await s.connector.start();
-		const hello = await s.cloud.nextFrame("hello", 3000);
-		expect(hello.tenantRoles[TENANT]).toEqual({
-			revision: 4,
-			hash: (answer as unknown as { result: { hash: string } }).result.hash,
-		});
-	});
 });

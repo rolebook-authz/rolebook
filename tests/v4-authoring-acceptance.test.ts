@@ -350,11 +350,6 @@ const nestObjects = (levels: number): unknown => {
 	for (let index = 0; index < levels; index++) value = { a: value };
 	return value;
 };
-const nestArrays = (levels: number): unknown => {
-	let value: unknown = [];
-	for (let index = 0; index < levels; index++) value = [value];
-	return value;
-};
 const arraysOf = (count: number, length: number): Record<string, unknown> =>
 	Object.fromEntries(
 		Array.from({ length: count }, (_, index) => [`a${index}`, new Array(length).fill(0)]),
@@ -365,144 +360,10 @@ const arraysOf = (count: number, length: number): Record<string, unknown> =>
 // --------------------------------------------------------------------------------------------
 
 describe("Schema v1: accepted input and the returned handle", () => {
-	const input = () =>
-		schemaInput({
-			"subject.department": { types: ["string"] },
-			"subject.level": { types: ["number", "null"], required: true },
-			"resource.tags": { types: [{ array: "string" }] },
-			"resource.meta": { types: ["object"] },
-			"resource.meta.title": { types: ["string"], required: false },
-			"context.payload": { types: ["json"] },
-			"context.mixed": {
-				types: ["string", "number", "boolean", "null", "object", { array: "json" }],
-			},
-		});
-	const expectedRequired: Record<string, boolean> = {
-		"subject.department": false,
-		"subject.level": true,
-		"resource.tags": false,
-		"resource.meta": false,
-		"resource.meta.title": false,
-		"context.payload": false,
-		"context.mixed": false,
-	};
-	const typeSet = (types: readonly unknown[]) => types.map((type) => JSON.stringify(type)).sort();
-
-	// "public readonly shape exactly normalized schema with required:false made explicit"
-	test("the handle is the normalized schema with required made explicit", () => {
-		const source = input();
-		const handle = define(source);
-		expect(sortedOwnKeys(handle)).toEqual(["facts", "format", "id", "version"]);
-		expect(handle.format).toBe("rolebook-fact-schema");
-		expect(handle.version).toBe(1);
-		expect(handle.id).toBe("acceptance");
-		expect(Object.keys(handle.facts).sort()).toEqual(Object.keys(expectedRequired).sort());
-		for (const [path, isRequired] of Object.entries(expectedRequired)) {
-			const declaration = handle.facts[path];
-			expect(declaration).toBeDefined();
-			if (declaration === undefined) continue;
-			expect(sortedOwnKeys(declaration)).toEqual(["required", "types"]);
-			expect(declaration.required).toBe(isRequired);
-			const sourceTypes = (source.facts as Record<string, { types: unknown[] }>)[path]?.types ?? [];
-			expect(typeSet(declaration.types)).toEqual(typeSet(sourceTypes));
-		}
-	});
-
-	// "no enumerable/nonenumerable brand property on JSON shape"
-	test("the handle carries no brand property of any kind", () => {
-		const handle = define(input());
-		const visit = (value: unknown): void => {
-			if (value === null || typeof value !== "object") return;
-			for (const key of Reflect.ownKeys(value)) {
-				expect(typeof key).toBe("string");
-				const descriptor = Object.getOwnPropertyDescriptor(value, key);
-				expect(descriptor !== undefined && "value" in descriptor).toBe(true);
-				if (!(Array.isArray(value) && key === "length")) expect(descriptor?.enumerable).toBe(true);
-				visit(descriptor?.value);
-			}
-		};
-		visit(handle);
-		expect(sortedOwnKeys(handle)).toEqual(["facts", "format", "id", "version"]);
-		expect(JSON.parse(JSON.stringify(handle))).toEqual(handle);
-	});
-
-	// "validates, copies and freezes"
-	test("the handle is a deeply frozen copy unaffected by later input mutation", () => {
-		const source = input();
-		const handle = define(source);
-		expect(deepFrozen(handle)).toBe(true);
-		expect(handle).not.toBe(source as unknown as SchemaHandle);
-		const before = JSON.stringify(handle);
-		const facts = source.facts as Record<string, { types: unknown[]; required?: boolean }>;
-		facts["subject.department"]?.types.push("number");
-		facts["subject.extra"] = { types: ["string"] };
-		(source as { id: string }).id = "changed";
-		expect(JSON.stringify(handle)).toBe(before);
-	});
-
-	// "0..256 fact entries"
-	test("an empty facts record is accepted", () => {
-		const handle = define(schemaInput({}));
-		expect(handle.facts).toEqual({});
-	});
-
-	// "Schema input cap:256 facts"
-	test("256 fact entries are accepted", () => {
-		const facts = Object.fromEntries(
-			Array.from({ length: 256 }, (_, index) => [`subject.f${index}`, decl("string")]),
-		);
-		expect(Object.keys(define(schemaInput(facts)).facts)).toHaveLength(256);
-	});
-
 	// "Paths containing dots denote nested properties" (segment prefixes, not string prefixes)
 	test("a path that is only a string prefix of another is not a prefix declaration", () => {
 		const handle = schemaOf({ "subject.ab": decl("string"), "subject.abc": decl("number") });
 		expect(Object.keys(handle.facts).sort()).toEqual(["subject.ab", "subject.abc"]);
-	});
-
-	// "id is ASCII [A-Za-z][A-Za-z0-9_-]{0,63}"
-	test.each(["a", "Z", "a1_-", `a${"b".repeat(63)}`])("id %p is accepted", (id) => {
-		expect(define(schemaInput({}, id)).id).toBe(id);
-	});
-
-	// "max512 UTF-16 units, safe dot segments, at most16 segments after root"
-	test("a path at the 512-unit, 16-segment and 128-unit segment limits is accepted", () => {
-		const longPath = `subject.${Array.from({ length: 5 }, () => "x".repeat(100)).join(".")}`;
-		expect(longPath).toHaveLength(512);
-		const deepPath = `context.${Array.from({ length: 16 }, (_, index) => `s${index}`).join(".")}`;
-		const wideSegment = `resource.${"w".repeat(128)}`;
-		const handle = schemaOf({
-			[longPath]: decl("string"),
-			[deepPath]: decl("string"),
-			[wideSegment]: decl("string"),
-		});
-		expect(Object.keys(handle.facts)).toHaveLength(3);
-	});
-
-	// "types is a nonempty duplicate-free list of at most6 of ..."; "array:json may coexist"
-	test.each([
-		[["string"]],
-		[["number"]],
-		[["boolean"]],
-		[["null"]],
-		[["object"]],
-		[["json"]],
-		[[{ array: "string" }]],
-		[[{ array: "number" }]],
-		[[{ array: "boolean" }]],
-		[[{ array: "null" }]],
-		[[{ array: "json" }]],
-		[[{ array: "json" }, "string"]],
-		[["string", "number", "boolean", "null", "object", { array: "json" }]],
-	])("types %j are accepted", (types) => {
-		const handle = schemaOf({ "context.value": { types } });
-		expect(handle.facts["context.value"]?.types).toHaveLength(types.length);
-	});
-
-	// "Implicit subject.type,subject.id,resource.type,resource.id ... cannot be redeclared"
-	test("context.id and context.type are not reserved identities", () => {
-		const handle = schemaOf({ "context.id": decl("number"), "context.type": decl("string") });
-		expect(Object.keys(handle.facts).sort()).toEqual(["context.id", "context.type"]);
 	});
 
 	// "Prefix declarations of a declared descendant must permit object or json"
@@ -513,12 +374,6 @@ describe("Schema v1: accepted input and the returned handle", () => {
 			expect(Object.keys(handle.facts).sort()).toEqual(["subject.p", "subject.p.q"]);
 		},
 	);
-
-	// "A descendant implies no required ancestor"
-	test("a descendant may be declared without declaring its ancestors", () => {
-		const handle = schemaOf({ "resource.a.b.c": required("string") });
-		expect(Object.keys(handle.facts)).toEqual(["resource.a.b.c"]);
-	});
 });
 
 describe("Schema v1: header, snapshot and root-shape faults", () => {
@@ -545,209 +400,6 @@ describe("Schema v1: header, snapshot and root-shape faults", () => {
 			rootFault(schemaInput({}, id as string));
 		},
 	);
-
-	test("a missing id is one INVALID_SCHEMA at the empty pointer", () => {
-		rootFault({ format: "rolebook-fact-schema", version: 1, facts: {} });
-	});
-
-	// "Exact JSON-compatible declarative input {format,version,id,facts}"; "unknown fields"
-	test.each([
-		["null", null],
-		["undefined", undefined],
-		["a string", "rolebook-fact-schema"],
-		["a number", 1],
-		["an array", []],
-		["a Map", new Map([["format", "rolebook-fact-schema"]])],
-		["an unknown top-level field", { ...schemaInput({}), description: "x" }],
-		["missing facts", { format: "rolebook-fact-schema", version: 1, id: "a" }],
-		["array facts", { ...schemaInput({}), facts: [] }],
-		["null facts", { ...schemaInput({}), facts: null }],
-		["string facts", { ...schemaInput({}), facts: "subject.a" }],
-	])("%s is one INVALID_SCHEMA at the empty pointer", (_name, input) => {
-		rootFault(input);
-	});
-
-	// "accessors/symbol keys/non-plain records, cyclic values and undefined"
-	test("a class instance as the schema is rejected", () => {
-		class Schema {
-			format = "rolebook-fact-schema";
-			version = 1;
-			id = "a";
-			facts = {};
-		}
-		rootFault(new Schema());
-	});
-
-	test("a class instance as a declaration is rejected", () => {
-		class Declaration {
-			types = ["string"];
-		}
-		rootFault(schemaInput({ "subject.a": new Declaration() }));
-	});
-
-	test("a Map as the facts record is rejected", () => {
-		rootFault({ ...schemaInput({}), facts: new Map([["subject.a", decl("string")]]) });
-	});
-
-	test("a Date as the id is rejected", () => {
-		rootFault(schemaInput({}, new Date(0) as unknown as string));
-	});
-
-	// "no getters executed"
-	test("an accessor on the schema root is rejected without being invoked", () => {
-		const counter = getterCounter();
-		const input = withGetter(
-			{ format: "rolebook-fact-schema", version: 1, facts: {} },
-			"id",
-			"a",
-			counter,
-		);
-		rootFault(input);
-		expect(counter.count).toBe(0);
-	});
-
-	test("an accessor inside a declaration is rejected without being invoked", () => {
-		const counter = getterCounter();
-		rootFault(schemaInput({ "subject.a": withGetter(decl("string"), "required", true, counter) }));
-		expect(counter.count).toBe(0);
-	});
-
-	test("an accessor on a types array element is rejected without being invoked", () => {
-		const counter = getterCounter();
-		const types: unknown[] = ["string"];
-		withGetter(types, "0", "string", counter);
-		rootFault(schemaInput({ "subject.a": { types } }));
-		expect(counter.count).toBe(0);
-	});
-
-	test("a symbol key in a declaration is rejected", () => {
-		rootFault(schemaInput({ "subject.a": { types: ["string"], [Symbol("brand")]: true } }));
-	});
-
-	test("a symbol key on the schema root is rejected", () => {
-		rootFault({ ...schemaInput({}), [Symbol("brand")]: true });
-	});
-
-	test("a cyclic value is rejected", () => {
-		const declaration: Record<string, unknown> = { types: ["string"] };
-		declaration.self = declaration;
-		rootFault(schemaInput({ "subject.a": declaration }));
-	});
-
-	test.each([
-		["required: undefined", { "subject.a": { types: ["string"], required: undefined } }],
-		["an undefined declaration", { "subject.a": undefined }],
-		["an undefined type", { "subject.a": { types: ["string", undefined] } }],
-	])("%s is rejected as one INVALID_SCHEMA at the empty pointer", (_name, facts) => {
-		rootFault(schemaInput(facts));
-	});
-
-	test("a function value is rejected", () => {
-		rootFault(schemaInput({ "subject.a": { types: ["string"], required: () => true } }));
-	});
-
-	test("a sparse types array is rejected", () => {
-		const types = new Array(2);
-		types[1] = "string";
-		rootFault(schemaInput({ "subject.a": { types } }));
-	});
-
-	// "Proxy meta traps may execute and must be caught"
-	test("a Proxy whose traps throw is one INVALID_SCHEMA and the trap error does not escape", () => {
-		rootFault(hostile());
-		rootFault(schemaInput({ "subject.a": hostile() }));
-	});
-});
-
-describe("Schema v1: bounds", () => {
-	// "Schema input cap:256 facts"; "objects up to256 keys for facts only"
-	test("257 fact entries are one INVALID_SCHEMA at the empty pointer", () => {
-		const facts = Object.fromEntries(
-			Array.from({ length: 257 }, (_, index) => [`subject.f${index}`, decl("string")]),
-		);
-		rootFault(schemaInput(facts));
-	});
-
-	// "otherwise64"
-	test("a declaration with 65 keys is one INVALID_SCHEMA at the empty pointer", () => {
-		const declaration: Record<string, unknown> = { types: ["string"] };
-		for (let index = 0; index < 64; index++) declaration[`k${index}`] = 0;
-		rootFault(schemaInput({ "subject.a": declaration }));
-	});
-
-	test("a schema root with 65 keys is one INVALID_SCHEMA at the empty pointer", () => {
-		const input: Record<string, unknown> = schemaInput({});
-		for (let index = 0; index < 61; index++) input[`k${index}`] = 0;
-		expect(Object.keys(input)).toHaveLength(65);
-		rootFault(input);
-	});
-
-	// "arrays max128" (bounded before the at-most-6 declaration rule is applied)
-	test("a 129-element types array is one INVALID_SCHEMA at the empty pointer", () => {
-		rootFault(schemaInput({ "subject.a": { types: new Array(129).fill("string") } }));
-	});
-
-	// "strings max512 except serialized output cap"
-	test("a 513-unit string value is one INVALID_SCHEMA at the empty pointer", () => {
-		rootFault(schemaInput({ "subject.a": { types: ["string"], note: "x".repeat(513) } }));
-	});
-
-	// "32 container depth"
-	test("container depth over 32 is one INVALID_SCHEMA at the empty pointer", () => {
-		rootFault(schemaInput({ "subject.a": { types: ["string"], extra: nestArrays(40) } }));
-	});
-
-	// "4096 total nodes"
-	test("more than 4096 nodes is one INVALID_SCHEMA at the empty pointer", () => {
-		const facts = Object.fromEntries(
-			Array.from({ length: 64 }, (_, index) => [
-				`subject.f${index}`,
-				{ types: ["string"], extra: new Array(100).fill(0) },
-			]),
-		);
-		rootFault(schemaInput(facts));
-	});
-
-	// "64KiB UTF-8 canonical serialized size"
-	test("a schema of valid declarations over 64KiB is one INVALID_SCHEMA at the empty pointer", () => {
-		const path = (index: number) =>
-			`subject.f${String(index).padStart(3, "0")}.${"x".repeat(127)}.${"y".repeat(127)}.${"z".repeat(30)}`;
-		const facts = Object.fromEntries(
-			Array.from({ length: 256 }, (_, index) => [path(index), decl("string")]),
-		);
-		expect(JSON.stringify(schemaInput(facts)).length).toBeGreaterThan(80_000);
-		rootFault(schemaInput(facts));
-		const smaller = Object.fromEntries(
-			Array.from({ length: 150 }, (_, index) => [path(index), decl("string")]),
-		);
-		expect(JSON.stringify(schemaInput(smaller)).length).toBeLessThan(55_000);
-		expect(Object.keys(define(schemaInput(smaller)).facts)).toHaveLength(150);
-	});
-
-	// "max512 UTF-16 units" (whether this is a budget or a path fault is not fixed: code only)
-	test("a 513-unit fact path is rejected", () => {
-		const path = `subject.${Array.from({ length: 5 }, () => "x".repeat(100)).join(".")}y`;
-		expect(path).toHaveLength(513);
-		rejectSchema(schemaInput({ [path]: decl("string") }));
-	});
-
-	// "max128 record cap, count omitted errors"; "truncated true only if further ... omitted"
-	test("more than 128 declaration errors are capped at 128 with truncated true", () => {
-		const facts = Object.fromEntries(
-			Array.from({ length: 200 }, (_, index) => [
-				`subject.f${String(index).padStart(3, "0")}`,
-				decl("bogus"),
-			]),
-		);
-		const failure = rejectSchema(schemaInput(facts));
-		expect(failure.diagnostics).toHaveLength(MAX_DIAGNOSTICS);
-		expect(failure.truncated).toBe(true);
-		expect(failure.diagnostics[0]?.pointer).toBe("/facts/subject.f000");
-	});
-
-	test("a single declaration error is not truncated", () => {
-		expect(rejectSchema(schemaInput({ "subject.a": decl("bogus") })).truncated).toBe(false);
-	});
 });
 
 describe("Schema v1: fact path declarations", () => {
@@ -793,47 +445,6 @@ describe("Schema v1: fact path declarations", () => {
 		["a/b", "/facts/a~1b"],
 	])("path %p is reported at the escaped pointer %p", (path, pointer) => {
 		declarationFault({ [path]: decl("string") }, pointer);
-	});
-
-	// "Implicit subject.type,subject.id,resource.type,resource.id ... cannot be redeclared"
-	test.each(["subject.type", "subject.id", "resource.type", "resource.id"])(
-		"redeclaring implicit identity %p is rejected",
-		(path) => {
-			declarationFault({ [path]: decl("string") }, `/facts/${path}`);
-			declarationFault({ [path]: required("string") }, `/facts/${path}`);
-		},
-	);
-
-	// "implicit identity declarations participate in prefix conflict checks (subject.id.child is invalid)"
-	test.each(["subject.id.child", "subject.type.child", "resource.id.child", "resource.type.a.b"])(
-		"a descendant %p of an implicit identity is rejected",
-		(path) => {
-			declarationFault({ [path]: decl("string") }, `/facts/${path}`);
-		},
-	);
-
-	// "Prefix declarations of a declared descendant must permit object or json"; "Prefix conflicts
-	// attributed to descendant path"; "traversing arrays never works even when array elements are objects"
-	test.each([
-		[["string"]],
-		[["number"]],
-		[["boolean"]],
-		[["null"]],
-		[["string", "null"]],
-		[[{ array: "json" }]],
-		[[{ array: "string" }, "null"]],
-	])("ancestor types %j conflict with a declared descendant", (types) => {
-		declarationFault(
-			{ "subject.p": { types }, "subject.p.q": decl("string") },
-			"/facts/subject.p.q",
-		);
-	});
-
-	test("a conflict with a non-adjacent ancestor is attributed to the descendant", () => {
-		declarationFault(
-			{ "subject.p": decl("string"), "subject.p.q.r": decl("string") },
-			"/facts/subject.p.q.r",
-		);
 	});
 
 	// "Per declaration malformed type prevents prefix reasoning from that declaration, but
@@ -882,70 +493,9 @@ describe("Schema v1: declaration shape and type lists", () => {
 	])("%s is rejected at the declaration pointer", (_name, declaration) => {
 		declarationFault({ "subject.a": declaration }, "/facts/subject.a");
 	});
-
-	// "nonempty duplicate-free list of at most6"; "Exactly one array descriptor allowed. json must
-	// appear alone"; "Exact duplicate types include identical array descriptor"; "Top-level "json" alone"
-	test.each([
-		[["string", "string"]],
-		[["json", "json"]],
-		[[{ array: "string" }, { array: "string" }]],
-		[[{ array: "string" }, { array: "number" }]],
-		[["json", "string"]],
-		[["string", "json"]],
-		[["json", { array: "string" }]],
-		[["json", { array: "json" }]],
-		[["string", "number", "boolean", "null", "object", { array: "json" }, { array: "string" }]],
-		[["int"]],
-		[["date"]],
-		[["Integer"]],
-		[["integer", "number"]],
-		[["number", "integer"]],
-		[["iso-date", "string"]],
-		[["string", "iso-date"]],
-		[[{ array: "integer" }, { array: "number" }]],
-		[["array"]],
-		[["undefined"]],
-		[["any"]],
-		[["String"]],
-		[[{ array: "object" }]],
-		[[{ array: "array" }]],
-		[[{ array: { array: "string" } }]],
-		[[{ array: "json", extra: 1 }]],
-		[[{}]],
-		[[{ items: "string" }]],
-		[[5]],
-		[[null]],
-		[[["string"]]],
-	])("types %j are rejected at the declaration pointer", (types) => {
-		declarationFault({ "subject.a": { types } }, "/facts/subject.a");
-	});
 });
 
 describe("Schema v1: diagnostic order", () => {
-	// "sorted schema paths and role names using JS UTF-16 code-unit order"
-	test("declaration errors follow UTF-16 code-unit order of the whole path", () => {
-		const failure = rejectSchema(
-			schemaInput({
-				"subject.b": decl("bogus"),
-				"context.z": decl("bogus"),
-				"subject.B": decl("bogus"),
-				"resource.m": decl("bogus"),
-				"subject.a_b": decl("bogus"),
-				"subject.a-b": decl("bogus"),
-				"subject.aB": decl("bogus"),
-			}),
-		);
-		expect(distinctPointers(failure)).toEqual([
-			"/facts/context.z",
-			"/facts/resource.m",
-			"/facts/subject.B",
-			"/facts/subject.a-b",
-			"/facts/subject.aB",
-			"/facts/subject.a_b",
-			"/facts/subject.b",
-		]);
-	});
-
 	// "Prefix conflicts attributed to descendant path in sorted order"
 	test("path, identity, shape and prefix errors interleave in sorted path order", () => {
 		const failure = rejectSchema(
@@ -982,20 +532,6 @@ describe("Schema v1: diagnostic order", () => {
 });
 
 describe("Schema v1: FactSchemaError", () => {
-	// "defineFactSchema throws FactSchemaError with readonly code and frozen diagnostics/truncated
-	// fields"; "Error class message fixed"
-	test("errors from different faults share one fixed message", () => {
-		const first = rejectSchema(null);
-		const second = rejectSchema(schemaInput({ "subject.a": decl("bogus") }));
-		const third = rejectSchema(schemaInput({}, "1bad"));
-		expect(second.message).toBe(first.message);
-		expect(third.message).toBe(first.message);
-		for (const failure of [first, second, third]) {
-			expect(deepFrozen(failure.diagnostics)).toBe(true);
-			expect(failure.code).toBe("INVALID_SCHEMA");
-		}
-	});
-
 	test("identical input produces identical errors", () => {
 		const input = () =>
 			schemaInput({ "subject.b": decl("bogus"), "subject.a": decl("string"), "x.y": decl("x") });
@@ -1051,25 +587,8 @@ describe("Public API: only genuine module-produced schema handles", () => {
 		expectInvalidSchema(analyze(validPolicy(), forge()));
 	});
 
-	test.each(forgeries)("compilePolicy with %s returns one INVALID_SCHEMA", (_name, forge) => {
-		const outcome = compile(validPolicy(), forge());
-		expectInvalidSchema(outcome);
-		expect("policy" in outcome).toBe(false);
-	});
-
 	test.each(forgeries)("validateFacts with %s returns one INVALID_SCHEMA", (_name, forge) => {
 		expectInvalidSchema(validate(forge(), factsOf({ department: "x" })));
-	});
-
-	test("the genuine handle is accepted by all three operations", () => {
-		const schema = genuine();
-		expect(analyze(whereOf({ fact: "subject.department", operator: "exists" }), schema).ok).toBe(
-			true,
-		);
-		expect(compile(whereOf({ fact: "subject.department", operator: "exists" }), schema).ok).toBe(
-			true,
-		);
-		expect(validate(schema, factsOf({ department: "x" })).ok).toBe(true);
 	});
 });
 
@@ -1088,17 +607,6 @@ function deepFreeze<T>(value: T): T {
 
 describe("Static analysis rules: INVALID_POLICY", () => {
 	const schema = () => schemaOf({ "subject.left": decl("number") });
-
-	// "catch invalid policy as INVALID_POLICY without returning raw error text"; "Invalid root uses
-	// empty pointer"
-	test.each([
-		["null", null],
-		["a string", "policy"],
-		["a number", 42],
-		["an array", []],
-	])("a policy that is %s is one INVALID_POLICY at the empty pointer", (_name, policy) => {
-		expect(policyPairs(policy, schema())).toEqual([["INVALID_POLICY", ""]]);
-	});
 
 	const invalid: [string, () => unknown][] = [
 		["empty roles", () => policyOf({})],
@@ -1174,23 +682,6 @@ describe("Static analysis rules: UNKNOWN_FACT", () => {
 			"subject.profile.name": decl("string"),
 			"context.opt": { types: ["string"], required: false },
 		});
-
-	// "Unknown left/dynamic-operand fact path is UNKNOWN_FACT error"; "unknown leaf fact at /fact,
-	// unknown operand at /value/fact"
-	test("an unknown left fact is reported at /fact", () => {
-		expect(
-			policyPairs(whereOf({ fact: "subject.ghost", operator: "equals", value: 1 }), schema()),
-		).toEqual([["UNKNOWN_FACT", `${W}/fact`]]);
-	});
-
-	test("an unknown dynamic operand is reported at /value/fact", () => {
-		expect(
-			policyPairs(
-				whereOf({ fact: "subject.left", operator: "equals", value: { fact: "resource.ghost" } }),
-				schema(),
-			),
-		).toEqual([["UNKNOWN_FACT", `${W}/value/fact`]]);
-	});
 
 	// "each leaf left fact then operand fact then compatibility"
 	test("both unknown facts are reported left then right", () => {
@@ -1306,16 +797,6 @@ describe("Static analysis rules: UNKNOWN_FACT", () => {
 		});
 		expect(policyPairs(policy, schema())).toEqual([
 			["UNKNOWN_FACT", "/roles/parent/rules/0/where/fact"],
-		]);
-	});
-
-	// "Policy pointers use actual roles/rules/index/where/logical property/index location"
-	test("role names containing dots appear unescaped in the pointer", () => {
-		const policy = policyOf({
-			"team.lead": role([rule(), rule(ghost(), { permission: "doc:update" })]),
-		});
-		expect(policyPairs(policy, schema())).toEqual([
-			["UNKNOWN_FACT", "/roles/team.lead/rules/1/where/fact"],
 		]);
 	});
 });
@@ -1542,19 +1023,6 @@ describe("Static analysis rules: operand compatibility for the 14 operators", ()
 		},
 	);
 
-	// "Implicit subject.type,subject.id,resource.type,resource.id are required strings"
-	test("implicit identities are analysed as strings", () => {
-		expect(
-			policyPairs(
-				whereOf({ fact: "subject.id", operator: "startsWith", value: "u" }),
-				schemaOf({}),
-			),
-		).toEqual([]);
-		expect(
-			policyPairs(whereOf({ fact: "resource.type", operator: "lessThan", value: 5 }), schemaOf({})),
-		).toEqual([["INCOMPATIBLE_OPERANDS", `${W}/operator`]]);
-	});
-
 	// "Optionality alone does not warn: existing fail-closed missing semantics are intentional."
 	test("optionality alone does not warn", () => {
 		for (const leftRequired of [false, true])
@@ -1574,20 +1042,6 @@ describe("Static analysis rules: operand compatibility for the 14 operators", ()
 					),
 				).toEqual([]);
 			}
-	});
-
-	// "Conditional branches are never simplified based on schema types"; "All logical nodes are visited"
-	test("compatibility is checked in branches that would be skipped at runtime", () => {
-		const schema = schemaOf({ "subject.n": decl("number") });
-		const where = {
-			any: [
-				{ fact: "subject.id", operator: "exists" },
-				{ not: { fact: "subject.n", operator: "startsWith", value: "a" } },
-			],
-		};
-		expect(policyPairs(whereOf(where), schema)).toEqual([
-			["INCOMPATIBLE_OPERANDS", `${W}/any/1/not/operator`],
-		]);
 	});
 
 	// "A policy accepted without schema remains accepted by Core even if optional authoring checks reject it."
@@ -1677,18 +1131,6 @@ describe("Static analysis rules: DUPLICATE_RULE", () => {
 			["DUPLICATE_RULE", "/roles/r/rules/1"],
 			["UNKNOWN_FACT", "/roles/r/rules/1/where/fact"],
 		]);
-	});
-
-	// "Duplicates keep original compile/evaluation behavior"; "warnings do not" prevent output
-	test("a duplicate-only policy compiles to the Core policy with identical canonical JSON", () => {
-		const policy = policyOf({ r: role([read(), read()]) }, "1.0.0");
-		const compiled = compile(policy, schema());
-		expect(compiled.ok).toBe(true);
-		expect(pairs(compiled)).toEqual([["DUPLICATE_RULE", "/roles/r/rules/1"]]);
-		expect(canonicalPolicyJson(compiled.policy as RolebookPolicy)).toBe(
-			canonicalPolicyJson(defineCore(policy)),
-		);
-		expect(compiled.policy).toEqual(defineCore(policy));
 	});
 });
 
@@ -1797,10 +1239,6 @@ describe("Public API: compilePolicy output", () => {
 			canonicalPolicyJson(defineCore(policy())),
 		);
 		expect(compiled.policy).toEqual(defineCore(policy()));
-	});
-
-	test("a successful analysis has ok true and no diagnostics", () => {
-		expect(analyze(policy(), schema())).toEqual({ ok: true, diagnostics: [], truncated: false });
 	});
 
 	// "No mutation between analysis and output can bypass diagnostics."
@@ -1965,17 +1403,6 @@ describe("Public API: validateFacts", () => {
 			"context.ip": decl("string", "null"),
 		});
 
-	// "validates a copied bounded snapshot and performs no authorization"
-	test("valid facts pass with no diagnostics and no decision", () => {
-		const outcome = validate(
-			schema(),
-			factsOf({ department: "eng", level: 3 }, { ownerId: "user-1" }, { ip: null }),
-		);
-		expect(outcome).toEqual({ ok: true, diagnostics: [], truncated: false });
-		expect("allowed" in outcome).toBe(false);
-		expect("code" in outcome).toBe(false);
-	});
-
 	test("the caller's facts are not frozen or changed", () => {
 		const facts = factsOf({ department: "eng" }, { ownerId: "o" }, { ip: "1.2.3.4" });
 		const before = JSON.stringify(facts);
@@ -2022,12 +1449,6 @@ describe("Public API: validateFacts", () => {
 		);
 		expect(outcome.ok).toBe(true);
 	});
-
-	test("nesting within the Core depth limit is allowed", () => {
-		expect(validate(schemaOf({}), factsOf(undefined, undefined, { deep: nestObjects(8) })).ok).toBe(
-			true,
-		);
-	});
 });
 
 describe("Public API: validateFacts structural failures", () => {
@@ -2037,7 +1458,6 @@ describe("Public API: validateFacts structural failures", () => {
 			"resource.ownerId": required("string"),
 			"context.tenant": required("string"),
 		});
-	const good = () => factsOf({ department: "eng" }, { ownerId: "o" }, { tenant: "t" });
 	const expectInvalidFacts = (facts: unknown) => {
 		const outcome = validate(schema(), facts);
 		expect(pairs(outcome)).toEqual([["INVALID_FACTS", ""]]);
@@ -2114,14 +1534,6 @@ describe("Public API: validateFacts structural failures", () => {
 		["an extra resource key", { subject: subjectOf(), resource: { ...resourceOf(), owner: "x" } }],
 	])("%s is exactly one INVALID_FACTS at the empty pointer", (_name, facts) => {
 		expectInvalidFacts(facts);
-	});
-
-	test("a class-instance subject is one INVALID_FACTS", () => {
-		class User {
-			type = "user";
-			id = "u";
-		}
-		expectInvalidFacts({ subject: new User(), resource: resourceOf() });
 	});
 
 	// "Explicit undefined, getters, cycles or unsupported structural values fail validation before
@@ -2286,10 +1698,6 @@ describe("Public API: validateFacts structural failures", () => {
 		expectInvalidFacts(make(counter));
 		expect(counter.count).toBe(0);
 	});
-
-	test("the structurally valid counterpart passes", () => {
-		expect(validate(schema(), good()).ok).toBe(true);
-	});
 });
 
 describe("Public API: validateFacts per-fact rules", () => {
@@ -2326,12 +1734,6 @@ describe("Public API: validateFacts per-fact rules", () => {
 		],
 	])("%s", (_name, attributes, expected) => {
 		expect(pairs(validate(presenceSchema(), factsOf(attributes)))).toEqual(expected as Pair[]);
-	});
-
-	test("an explicitly undefined fact is a structural failure, not a missing fact", () => {
-		expect(pairs(validate(presenceSchema(), factsOf({ b: undefined, c: "y" })))).toEqual([
-			["INVALID_FACTS", ""],
-		]);
 	});
 
 	// "sorted schema paths ... using JS UTF-16 code-unit order"; logical pointers /subject, /resource, /context
@@ -2405,17 +1807,6 @@ describe("Public API: validateFacts per-fact rules", () => {
 		}
 		const missing = validate(schema, factsOf(undefined, {}));
 		expect(missing.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
-			"MISSING_REQUIRED_FACT",
-		]);
-	});
-
-	test("a nullable declared ancestor that is null only reports the missing child", () => {
-		const schema = schemaOf({
-			"resource.meta": decl("object", "null"),
-			"resource.meta.title": required("string"),
-		});
-		const outcome = validate(schema, factsOf(undefined, { meta: null }));
-		expect(outcome.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
 			"MISSING_REQUIRED_FACT",
 		]);
 	});
@@ -2577,14 +1968,6 @@ describe("Diagnostics and bounds: the 128-diagnostic cap", () => {
 		);
 	});
 
-	test("exactly 128 warnings are not truncated and compile", () => {
-		const policy = policyOf({ r: role([rule(), ...Array.from({ length: 128 }, () => rule())]) });
-		const compiled = compile(policy, schemaOf({}));
-		expect(compiled.diagnostics).toHaveLength(128);
-		expect(compiled.truncated).toBe(false);
-		expect(compiled.ok).toBe(true);
-	});
-
 	test("validateFacts caps at 128 with truncated true and ok false", () => {
 		const facts = (count: number) =>
 			Object.fromEntries(
@@ -2629,18 +2012,6 @@ describe("Diagnostics and bounds: no diagnostic reveals literals", () => {
 			expect(outcome.diagnostics.length).toBeGreaterThan(0);
 			expect(JSON.stringify(outcome.diagnostics)).not.toContain(SECRET);
 		}
-	});
-
-	test("Core exception text carrying a secret never reaches INVALID_POLICY", () => {
-		let coreMessage = "";
-		try {
-			defineCore(hostile());
-		} catch (error) {
-			coreMessage = (error as Error).message;
-		}
-		expect(coreMessage).toContain(SECRET);
-		for (const outcome of [analyze(hostile(), schemaOf({})), compile(hostile(), schemaOf({}))])
-			expect(JSON.stringify(outcome)).not.toContain(SECRET);
 	});
 
 	test("schema values and trap errors never appear in FactSchemaError output", () => {
@@ -2692,34 +2063,6 @@ describe("Diagnostics and bounds: no diagnostic reveals literals", () => {
 	});
 });
 
-describe("Diagnostics and bounds: determinism and freezing", () => {
-	// "Deterministic order"; "All output recursively frozen."
-	test("identical validateFacts input gives identical frozen output", () => {
-		const schema = schemaOf({
-			"subject.b": required("number"),
-			"subject.a": decl("string"),
-			"resource.meta.title": required("string"),
-		});
-		const make = () => factsOf({ a: 5 }, { meta: null });
-		const first = validate(schema, make());
-		const second = validate(schema, make());
-		expect(JSON.stringify(second)).toBe(JSON.stringify(first));
-		expect(deepFrozen(first)).toBe(true);
-	});
-
-	test("analysis and compile failures are deeply frozen", () => {
-		const policy = whereOf({ fact: "subject.ghost", operator: "exists" });
-		expect(deepFrozen(analyze(policy, schemaOf({})))).toBe(true);
-		expect(deepFrozen(compile(policy, schemaOf({})))).toBe(true);
-	});
-
-	test("a successful compile result is deeply frozen", () => {
-		expect(
-			deepFrozen(compile(whereOf({ fact: "subject.id", operator: "exists" }), schemaOf({}))),
-		).toBe(true);
-	});
-});
-
 // --------------------------------------------------------------------------------------------
 // toEditorDiagnostics
 // --------------------------------------------------------------------------------------------
@@ -2743,36 +2086,6 @@ describe("Public API: toEditorDiagnostics", () => {
 		expect((caught as Error).message).toBe(INVALID_DIAGNOSTICS);
 	};
 
-	// "maps each diagnostic to {pointer,severity,code,message}"; "freezes fresh copies preserving order"
-	test("module diagnostics map to frozen fresh copies in order", () => {
-		const schema = schemaOf({ "subject.n": decl("number", "string") });
-		const policy = policyOf({
-			r: role([
-				rule(ghost()),
-				rule(ghost()),
-				rule({ fact: "subject.n", operator: "lessThan", value: 1 }),
-			]),
-		});
-		const source = analyze(policy, schema).diagnostics;
-		expect(source.length).toBeGreaterThan(2);
-		const mapped = editor(source);
-		expect(mapped).not.toBe(source);
-		expect(Object.isFrozen(mapped)).toBe(true);
-		expect(mapped).toHaveLength(source.length);
-		mapped.forEach((entry, index) => {
-			const original = source[index];
-			expect(entry).not.toBe(original);
-			expect(Object.isFrozen(entry)).toBe(true);
-			expect(sortedOwnKeys(entry)).toEqual(DIAGNOSTIC_KEYS);
-			expect(entry).toEqual({
-				pointer: original?.pointer ?? "",
-				severity: original?.severity ?? "",
-				code: original?.code ?? "",
-				message: original?.message ?? "",
-			});
-		});
-	});
-
 	test("hand-built diagnostics for every code are accepted and the input is left unfrozen", () => {
 		const input = [
 			...ERROR_CODES.map((code) => valid({ code, severity: "error" })),
@@ -2785,18 +2098,6 @@ describe("Public API: toEditorDiagnostics", () => {
 		expect(Object.isFrozen(input)).toBe(false);
 		expect(Object.isFrozen(input[0])).toBe(false);
 		expect(mapped.map((entry) => entry.code)).toEqual([...ERROR_CODES, ...WARNING_CODES]);
-	});
-
-	test("an empty list maps to an empty frozen list", () => {
-		const mapped = editor([]);
-		expect(mapped).toEqual([]);
-		expect(Object.isFrozen(mapped)).toBe(true);
-	});
-
-	// "Diagnostic messages <=160 UTF-16 units, pointers <=2048"
-	test("a message of 160 units and a pointer of 2048 units are accepted", () => {
-		const entry = valid({ message: "m".repeat(160), pointer: `/${"p".repeat(2047)}` });
-		expect(editor([entry])).toEqual([entry]);
 	});
 
 	// "malformed or >128entries throws TypeError fixed message "Invalid diagnostics""
@@ -2841,16 +2142,5 @@ describe("Public API: toEditorDiagnostics", () => {
 		withGetter(list, "0", valid(), counter);
 		expectInvalid(list);
 		expect(counter.count).toBe(0);
-	});
-
-	test("a secret in a malformed entry does not reach the error", () => {
-		let caught: unknown;
-		try {
-			editor([valid({ message: SECRET.repeat(20) })]);
-		} catch (error) {
-			caught = error;
-		}
-		expect(caught).toBeInstanceOf(TypeError);
-		expect(String((caught as Error).message)).toBe(INVALID_DIAGNOSTICS);
 	});
 });

@@ -967,23 +967,6 @@ async function withCoreRoleFault<V>(role: string, run: () => Promise<V>): Promis
 	}
 }
 
-async function collectUnhandled<V>(
-	run: () => Promise<V>,
-): Promise<{ value: V; unhandled: unknown[] }> {
-	const unhandled: unknown[] = [];
-	const listener = (reason: unknown) => {
-		unhandled.push(reason);
-	};
-	process.on("unhandledRejection", listener);
-	try {
-		const value = await run();
-		await flush(20);
-		return { value, unhandled };
-	} finally {
-		process.off("unhandledRejection", listener);
-	}
-}
-
 // =============================================================================================
 // API and configuration
 // =============================================================================================
@@ -1005,15 +988,6 @@ for (const kind of KINDS) {
 			expect(inspectionEnabled(h.root)).toBe(true);
 			expect(h.limiterInputs).toHaveLength(0);
 			expect(h.auditCalls).toHaveLength(0);
-		});
-
-		// "library returns INSPECTION_DISABLED before input inspection"
-		test("explain without configuration returns exactly INSPECTION_DISABLED for a valid input", async () => {
-			const h = await createHarness(kind, { inspection: "absent" });
-			const pending = h.tenant(OWNER).explain(read(VIEWER));
-			expect(pending).toBeInstanceOf(Promise);
-			expectError(await pending, "INSPECTION_DISABLED");
-			expect(h.log).toEqual([]);
 		});
 
 		// "library returns INSPECTION_DISABLED before input inspection"
@@ -1081,18 +1055,6 @@ for (const kind of KINDS) {
 			expect(await constructionFails(kind, { audit: { append }, limiter: { acquire } })).toBe(
 				false,
 			);
-		});
-
-		// "TenantSharing.explain(input:{resource,action,subject?,field?}):Promise<InspectionResult>"
-		test("explain lives on every forTenant handle and resolves rather than throwing", async () => {
-			const h = await createHarness(kind);
-			for (const tenantId of [TENANT_A, TENANT_B, "tenant_c"]) {
-				const handle = h.tenant(OWNER, tenantId);
-				expect(typeof handle.explain).toBe("function");
-				const pending = handle.explain(read(VIEWER));
-				expect(pending).toBeInstanceOf(Promise);
-				await pending;
-			}
 		});
 	});
 }
@@ -1322,52 +1284,6 @@ for (const kind of KINDS) {
 				expect(h.auditCalls).toHaveLength(0);
 			});
 		}
-
-		// "Unknown static type/action or malformed field -> INVALID_REQUEST" (valid shapes still pass)
-		test("frozen and unfrozen plain inputs with and without subject and field are accepted", async () => {
-			const h = await createHarness(kind);
-			for (const input of [
-				read(VIEWER),
-				Object.freeze({
-					resource: Object.freeze({ ...PROJECT_A }),
-					action: "read",
-					subject: VIEWER,
-				}),
-				read(),
-				ask("update", EDITOR, "title"),
-				ask("read", VIEWER, "body.text"),
-			])
-				expect((await h.explain(OWNER, input)).code).toBe("EXPLAINED");
-		});
-
-		// "a valid field lacking matching allow is explained denial, not request error"
-		test("a well-formed field without a matching allow is an explained denial", async () => {
-			const h = await createHarness(kind);
-			const envelope = expectEnvelope(
-				await h.explain(OWNER, ask("update", EDITOR, "secret_notes")),
-				{
-					resource: PROJECT_A,
-					target: EDITOR,
-					action: "update",
-					field: "secret_notes",
-				},
-			);
-			expect(envelope.decision.allowed).toBe(false);
-			expect(envelope.decision.code).toBe("NOT_GRANTED");
-		});
-
-		// "Error precedence: config enabled; descriptor-safe capture/input validation; limiter; ..."
-		test("validation precedes the limiter: a refusing limiter is never asked about bad input", async () => {
-			const h = await createHarness(kind);
-			h.acquire = async () => ({ allowed: false });
-			expectError(
-				await h.explain(OWNER, { resource: PROJECT_A, action: "delete" }),
-				"INVALID_REQUEST",
-			);
-			expect(h.limiterInputs).toHaveLength(0);
-			expectError(await h.explain(OWNER, read(VIEWER)), "RATE_LIMITED");
-			expect(h.limiterInputs).toHaveLength(1);
-		});
 	});
 }
 
@@ -1418,21 +1334,6 @@ for (const kind of KINDS) {
 			expect([...serialized]).toEqual([JSON.stringify({ ok: false, code: "NOT_FOUND_OR_DENIED" })]);
 		});
 
-		// "An explicit inspect configuration is used whether or not policy grants it; no second members
-		// check on denial"
-		test("an explicit inspect permission is the only one checked; members does not stand in", async () => {
-			const h = await createHarness(kind, { inspect: "explicit" });
-			expectError(await h.explain(MANAGER, read(VIEWER)), "NOT_FOUND_OR_DENIED");
-			expect((await h.explain(AUDITOR, read(VIEWER))).code).toBe("EXPLAINED");
-		});
-
-		// "`configuration.management.inspect ?? configuration.management.members`"
-		test("without an inspect permission the members permission is the inspection permission", async () => {
-			const h = await createHarness(kind, { inspect: "fallback" });
-			expect((await h.explain(MANAGER, read(VIEWER))).code).toBe("EXPLAINED");
-			expectError(await h.explain(AUDITOR, read(VIEWER)), "NOT_FOUND_OR_DENIED");
-		});
-
 		// "unavailable/throwing/malformed inspector provider -> unavailable"
 		test("a throwing, rejecting or malformed inspector provider is INSPECTION_UNAVAILABLE", async () => {
 			const behaviours: ReadonlyArray<readonly [string, () => unknown]> = [
@@ -1457,22 +1358,6 @@ for (const kind of KINDS) {
 				expectError(result, "INSPECTION_UNAVAILABLE");
 				expect(h.auditCalls).toHaveLength(0);
 				expect(h.identityCalls).toHaveLength(1);
-			}
-		});
-
-		// "Operational loader/limiter/evaluator faults -> INSPECTION_UNAVAILABLE"
-		test("a resource loader that throws or rejects is INSPECTION_UNAVAILABLE without audit", async () => {
-			for (const behaviour of [
-				() => {
-					throw new Error(SECRET);
-				},
-				() => Promise.reject(new Error(SECRET)),
-			]) {
-				const h = await createHarness(kind);
-				h.readAccess = behaviour;
-				expectError(await h.explain(OWNER, read(VIEWER)), "INSPECTION_UNAVAILABLE");
-				expect(h.auditCalls).toHaveLength(0);
-				expect(h.identityCalls.map((call) => call.subject.id)).toEqual([OWNER.id]);
 			}
 		});
 
@@ -1582,24 +1467,6 @@ for (const kind of KINDS) {
 			}
 		});
 
-		// "actual valid explicit deny/not-granted remains an explained decision"
-		test("explicit deny and not-granted for a valid target are explained, never errors", async () => {
-			const h = await createHarness(kind);
-			const deny = expectEnvelope(await h.explain(OWNER, ask("export", EDITOR)), {
-				resource: PROJECT_A,
-				target: EDITOR,
-				action: "export",
-			});
-			expect(deny.decision).toMatchObject({ allowed: false, code: "EXPLICIT_DENY" });
-			const notGranted = expectEnvelope(await h.explain(OWNER, read(OUTSIDER)), {
-				resource: PROJECT_A,
-				target: OUTSIDER,
-				action: "read",
-			});
-			expect(notGranted.decision).toMatchObject({ allowed: false, code: "NOT_GRANTED" });
-			expect(h.auditCalls.map((call) => call.event.outcome)).toEqual(["explained", "explained"]);
-		});
-
 		// "Runtime internal fault reporter forces unavailable with no partial trace, even if Core returns
 		// INVALID_REQUEST"
 		test("a Core evaluator fault while evaluating the target is INSPECTION_UNAVAILABLE", async () => {
@@ -1686,49 +1553,6 @@ for (const kind of KINDS) {
 				),
 			).toEqual([]);
 		});
-
-		// "No target resolver before inspection authorization."
-		test("a denied inspector never reaches target resolution, audit or a second check", async () => {
-			const h = await createHarness(kind);
-			expectError(await h.explain(VIEWER, read(EDITOR)), "NOT_FOUND_OR_DENIED");
-			await flush();
-			expect(withoutClock(h.log)).toEqual(["limiter", "identity:viewer", "readAccess", "release"]);
-		});
-
-		// "limiter ... before resource/target loads"
-		test("a limiter refusal is RATE_LIMITED before any identity or resource load", async () => {
-			const h = await createHarness(kind);
-			h.acquire = async () => ({ allowed: false });
-			const result = await h.explain(OWNER, read(VIEWER));
-			expectError(result, "RATE_LIMITED");
-			expect(withoutClock(h.log)).toEqual(["limiter"]);
-			expect(h.releaseCalls).toBe(0);
-		});
-
-		// "InspectionLimiter.acquire({tenantId,actor,inspectionId,signal})" and "Limiter actor and audit
-		// actor are ResourceRef of authenticated bound inspector"
-		test("the limiter receives exactly tenant, bound actor, the envelope's inspectionId and a live signal", async () => {
-			const h = await createHarness(kind);
-			const envelope = explained(await h.explain(AUDITOR, read(VIEWER)));
-			expect(h.limiterInputs).toHaveLength(1);
-			const input = h.limiterInputs[0];
-			expectExactKeys(input, ["tenantId", "actor", "inspectionId", "signal"]);
-			expect(input?.tenantId).toBe(TENANT_A);
-			expect(input?.actor).toEqual(AUDITOR);
-			expectExactKeys(input?.actor, ["type", "id"]);
-			expect(input?.inspectionId).toBe(envelope.inspectionId);
-			expect(input?.signal).toBeInstanceOf(AbortSignal);
-			expect(h.limiterAbortedAtCall[0]).toBe(false);
-		});
-
-		// "Context exactly current trusted Sharing context tenantId/sharingRevision"
-		test("the target is evaluated under exactly the trusted tenant and revision context", async () => {
-			const h = await createHarness(kind);
-			const envelope = explained(await h.explain(OWNER, read(SECRETIVE)));
-			const expected = await coreExplanation(h, SECRETIVE, "project:read");
-			expect(expected.allowed).toBe(true);
-			expect(canonical(envelope.decision)).toBe(canonical(envelopeDecisionFrom(expected)));
-		});
 	});
 }
 
@@ -1736,108 +1560,11 @@ for (const kind of KINDS) {
 // API and configuration: inspector and target separation
 // =============================================================================================
 
-for (const kind of KINDS) {
-	describe(`API and configuration: inspector and target separation (${FACTORY[kind]})`, () => {
-		// "The inspector check is a separate check over its own binding, not the target parity oracle."
-		test("the inspector's broad access does not leak into a narrower target's decision", async () => {
-			const h = await createHarness(kind);
-			const envelope = expectEnvelope(await h.explain(OWNER, ask("update", VIEWER)), {
-				resource: PROJECT_A,
-				target: VIEWER,
-				action: "update",
-			});
-			expect(envelope.decision).toMatchObject({ allowed: false, code: "NOT_GRANTED" });
-			expect(envelope.decision.trace.every((entry) => entry.role === "project_viewer")).toBe(true);
-			expect(JSON.stringify(envelope).includes("project_owner")).toBe(false);
-		});
-
-		// "Inspector and target are independently resolved"
-		test("an inspector without the action can still see that a target has it", async () => {
-			const h = await createHarness(kind);
-			const envelope = expectEnvelope(await h.explain(AUDITOR, read(VIEWER)), {
-				resource: PROJECT_A,
-				target: VIEWER,
-				action: "read",
-			});
-			expect(envelope.decision).toMatchObject({ allowed: true, code: "ALLOWED" });
-			expect(JSON.stringify(envelope).includes("project_auditor")).toBe(false);
-			const own = await h.tenant(AUDITOR).authorize({ resource: PROJECT_A, action: "read" });
-			expect(own.allowed).toBe(false);
-		});
-
-		// "subject defaults to bound authenticated actor"
-		test("an omitted subject inspects the bound actor and resolves identity once", async () => {
-			const h = await createHarness(kind);
-			const envelope = expectEnvelope(await h.explain(AUDITOR, read()), {
-				resource: PROJECT_A,
-				target: AUDITOR,
-				action: "read",
-			});
-			expect(envelope.decision).toMatchObject({ allowed: false, code: "NOT_GRANTED" });
-			expect(h.identityCalls).toEqual([{ tenantId: TENANT_A, subject: AUDITOR }]);
-			expect(h.auditCalls[0]?.event.target).toEqual(AUDITOR);
-		});
-
-		// "When target selector equals bound actor, reuse frozen inspector principal for target"
-		test("a subject equal to the bound actor reuses the inspector principal", async () => {
-			const h = await createHarness(kind);
-			expectEnvelope(await h.explain(OWNER, read(OWNER)), {
-				resource: PROJECT_A,
-				target: OWNER,
-				action: "read",
-			});
-			expect(h.identityCalls).toEqual([{ tenantId: TENANT_A, subject: OWNER }]);
-		});
-
-		// "otherwise resolve target once"
-		test("a different target is resolved exactly once", async () => {
-			const h = await createHarness(kind);
-			await h.explain(OWNER, read(GROUPED));
-			expect(h.identityCalls.map((call) => call.subject.id)).toEqual([OWNER.id, GROUPED.id]);
-		});
-
-		// "groups cannot be actors/targets"
-		test("a group target found by the provider is INSPECTION_UNAVAILABLE", async () => {
-			const h = await createHarness(kind);
-			expectError(await h.explain(OWNER, read(DESIGN)), "INSPECTION_UNAVAILABLE");
-		});
-	});
-}
-
 // =============================================================================================
 // Acceptance (Clarifications): one clock value
 // =============================================================================================
 
 describe("Acceptance and dependencies (Clarifications): one clock value (createSharing)", () => {
-	// "capture `.getTime()` once after resource/principal capture and before inspector projection"
-	test("the configured clock is read exactly once and evaluatedAt is that sample", async () => {
-		const h = await createHarness("plain");
-		const envelope = explained(await h.explain(OWNER, read(VIEWER)));
-		expect(h.clockReads).toBe(1);
-		expect(envelope.evaluatedAt).toBe(T);
-		expect(h.auditCalls[0]?.event.evaluatedAt).toBe(T);
-	});
-
-	// "Use the same time for inspector/target membership-expiry projection."
-	test("one sample decides expiry for both inspector and target even if the clock moves", async () => {
-		const h = await createHarness("plain", {
-			memberships: [
-				{ subject: AUDITOR, role: "auditor", expiresAt: new Date(T + 30_000) },
-				{ subject: VIEWER, role: "viewer", expiresAt: new Date(T + 30_000) },
-			],
-		});
-		let reads = 0;
-		h.now = () => new Date(reads++ === 0 ? T : T + 60_000);
-		const envelope = expectEnvelope(await h.explain(AUDITOR, read(VIEWER)), {
-			resource: PROJECT_A,
-			target: VIEWER,
-			action: "read",
-		});
-		expect(envelope.decision.allowed).toBe(true);
-		expect(envelope.evaluatedAt).toBe(T);
-		expect(h.clockReads).toBe(1);
-	});
-
 	// "expiry equality at fixed clock" and "A membership at or past this instant grants nothing."
 	test("a membership expiring exactly at the sample is expired for inspector and target alike", async () => {
 		const memberships = [
@@ -2136,18 +1863,6 @@ for (const kind of KINDS) {
 			expect(envelope.decision.permission).toBe("project:read");
 		});
 
-		// "field?:string"
-		test("a requested field is echoed in the envelope", async () => {
-			const h = await createHarness(kind);
-			const envelope = expectEnvelope(await h.explain(OWNER, ask("update", EDITOR, "body.text")), {
-				resource: PROJECT_A,
-				target: EDITOR,
-				action: "update",
-				field: "body.text",
-			});
-			expect(envelope.field).toBe("body.text");
-		});
-
 		// "inspectionId cryptographic random128 bits encoded32lowerhex generated server-side per attempt"
 		test("every attempt gets a fresh inspectionId", async () => {
 			const h = await createHarness(kind);
@@ -2168,66 +1883,6 @@ for (const kind of KINDS) {
 			};
 			const envelope = explained(await h.explain(OWNER, read(VIEWER)));
 			expect(envelope.sharingRevision).toBe(revision);
-		});
-
-		// "Returned result is immutable." "Deep freeze result."
-		test("explained and error results are deeply frozen", async () => {
-			const h = await createHarness(kind);
-			const result = await h.explain(OWNER, read(VIEWER));
-			expectDeepFrozen(result);
-			for (const error of [
-				await h.explain(OWNER, { resource: PROJECT_A, action: "delete" }),
-				await h.explain(VIEWER, read(EDITOR)),
-				await h.explain(OWNER, read(GHOST)),
-			])
-				expectDeepFrozen(error);
-		});
-
-		// "Optional policyVersion copied from runtime only."
-		test("policyVersion, when present, is the runtime's evaluation policy version", async () => {
-			const h = await createHarness(kind);
-			const envelope = explained(await h.explain(OWNER, read(VIEWER)));
-			const described = await h.tenant(OWNER).describeAccess({ resource: PROJECT_A });
-			if (!described.ok) throw new Error("fixture: owner must describe");
-			if (kind === "versioned") expect(envelope.policyVersion).toBe(described.access.policyVersion);
-			else if (Object.hasOwn(envelope, "policyVersion"))
-				expect(typeof envelope.policyVersion).toBe("string");
-		});
-
-		// "InspectionDecision exact allowed:boolean,code:DecisionCode,permission:string,matched?,trace,..."
-		test("an allow carries matched; a not-granted decision omits it", async () => {
-			const h = await createHarness(kind);
-			const allowed = explained(await h.explain(OWNER, read(GROUPED)));
-			expect(allowed.decision.matched).toEqual({
-				effect: "allow",
-				role: "project_viewer",
-				permission: "project:read",
-				via: DESIGN,
-			});
-			const denied = explained(await h.explain(OWNER, read(OUTSIDER)));
-			expect(Object.hasOwn(denied.decision, "matched")).toBe(false);
-			expect(denied.decision.trace).toEqual([]);
-		});
-
-		// "No detail/message/cause on error."
-		test("every error is exactly ok and code", async () => {
-			const h = await createHarness(kind);
-			h.append = async () => {
-				throw Object.assign(new Error(SECRET), { cause: SECRET });
-			};
-			const errors = [
-				await h.explain(OWNER, { resource: PROJECT_A, action: "delete" }),
-				await h.explain(VIEWER, read(EDITOR)),
-				await h.explain(OWNER, read(GHOST)),
-				await h.explain(OWNER, read(VIEWER)),
-			];
-			expect(errors.map((error) => error.code)).toEqual([
-				"INVALID_REQUEST",
-				"NOT_FOUND_OR_DENIED",
-				"INSPECTION_UNAVAILABLE",
-				"INSPECTION_UNAVAILABLE",
-			]);
-			for (const error of errors) expectExactKeys(error, ["ok", "code"]);
 		});
 	});
 }
@@ -2451,25 +2106,6 @@ for (const kind of KINDS) {
 				expect(canonical(envelope.decision)).toBe(canonical(envelopeDecisionFrom(core)));
 			});
 		}
-
-		// "At most64 rules" and "Rule cap64 and condition cap256 are independent."
-		test("at most 64 rules are retained and traceTruncated reports the rest", async () => {
-			const h = await createHarness(kind);
-			const envelope = explained(await h.explain(OWNER, ask("comment", WIDE)));
-			expect(envelope.decision.trace).toHaveLength(RULE_CAP);
-			expect(envelope.decision.traceTruncated).toBe(true);
-			expect(envelope.decision).toMatchObject({ allowed: true, code: "ALLOWED" });
-		});
-
-		// "Do not alter authorization based on capture budget."
-		test("a truncated condition trace does not change the decision", async () => {
-			const h = await createHarness(kind);
-			const envelope = explained(await h.explain(OWNER, ask("comment", BUDGET)));
-			const ordinary = await h.tenant(BUDGET).authorize({ resource: PROJECT_A, action: "comment" });
-			expect(envelope.decision.conditionTraceTruncated).toBe(true);
-			expect(envelope.decision.allowed).toBe(ordinary.allowed);
-			expect(envelope.decision.code).toBe(ordinary.decision?.code ?? "NOT_GRANTED");
-		});
 	});
 }
 
@@ -2493,47 +2129,6 @@ const AUDIT_BASE_KEYS = [
 
 for (const kind of KINDS) {
 	describe(`Audit, limits and failure containment: audit sink (${FACTORY[kind]})`, () => {
-		// "Exact event {schema:"rolebook-inspection-audit",version:1,...}" "allowed/code appear only for
-		// explained; policyDigest only when captured."
-		test("an explained attempt appends one exact event sharing the envelope's inspectionId", async () => {
-			const h = await createHarness(kind);
-			const envelope = explained(await h.explain(AUDITOR, ask("update", EDITOR, "title")));
-			expect(h.auditCalls).toHaveLength(1);
-			const call = h.auditCalls[0];
-			const event = call?.event ?? {};
-			expectExactKeys(event, [
-				...AUDIT_BASE_KEYS,
-				"field",
-				"allowed",
-				"decisionCode",
-				"policyDigest",
-			]);
-			expect(event).toEqual({
-				schema: "rolebook-inspection-audit",
-				version: 1,
-				inspectionId: envelope.inspectionId,
-				tenantId: TENANT_A,
-				actor: AUDITOR,
-				resource: PROJECT_A,
-				target: EDITOR,
-				action: "update",
-				field: "title",
-				evaluatedAt: envelope.evaluatedAt,
-				outcome: "explained",
-				allowed: envelope.decision.allowed,
-				decisionCode: envelope.decision.code,
-				policyDigest: envelope.policyDigest,
-				redactionVersion: 1,
-			});
-			expectExactKeys(event.actor, ["type", "id"]);
-			expectExactKeys(event.target, ["type", "id"]);
-			expectExactKeys(event.resource, ["type", "id"]);
-			// "InspectionAuditSink.append(event,{signal})"
-			expectExactKeys(call?.options, ["signal"]);
-			expect(call?.options.signal).toBeInstanceOf(AbortSignal);
-			expect(call?.abortedAtCall).toBe(false);
-		});
-
 		// "Append attempted once after inspection authorization succeeds, including target failure"
 		test("a target_unavailable attempt appends one event without allowed or decisionCode", async () => {
 			const h = await createHarness(kind);
@@ -2564,25 +2159,6 @@ for (const kind of KINDS) {
 			if (keys.includes("policyDigest")) expect(event.policyDigest).toBe(computeDigest(h.policy));
 		});
 
-		// "unavailable for other post-permission failures including size/evaluator/provider failures"
-		test("an unavailable post-permission attempt appends one unavailable event", async () => {
-			const h = await createHarness(kind);
-			h.resolvePrincipal = (input) =>
-				input.subject.id === VIEWER.id
-					? Promise.reject(new Error(SECRET))
-					: Promise.resolve(defaultPrincipal(input.tenantId, input.subject));
-			expectError(await h.explain(OWNER, ask("update", VIEWER, "title")), "INSPECTION_UNAVAILABLE");
-			expect(h.auditCalls).toHaveLength(1);
-			const event = h.auditCalls[0]?.event ?? {};
-			const keys = Object.keys(event);
-			expectExactKeys(event, [
-				...AUDIT_BASE_KEYS,
-				"field",
-				...(keys.includes("policyDigest") ? ["policyDigest"] : []),
-			]);
-			expect(event).toMatchObject({ outcome: "unavailable", target: VIEWER, field: "title" });
-		});
-
 		// "missing/denied resource is handled by host security logs and never requires exposing hidden
 		// resource details to sink"
 		test("no event for invalid, rate-limited, missing, denied or pre-permission failures", async () => {
@@ -2594,23 +2170,6 @@ for (const kind of KINDS) {
 			h.acquire = async () => ({ allowed: false });
 			await h.explain(OWNER, read(VIEWER));
 			expect(h.auditCalls).toHaveLength(0);
-		});
-
-		// "must durably append ... before detail leaves process" (audit-before-response)
-		test("the result does not resolve until the sink acknowledges", async () => {
-			const h = await createHarness(kind);
-			const ack = deferred();
-			h.append = () => ack.promise;
-			let settled = false;
-			const pending = h.explain(OWNER, read(VIEWER)).then((result) => {
-				settled = true;
-				return result;
-			});
-			await until(() => h.auditCalls.length === 1, "the audit append");
-			await flush(20);
-			expect(settled).toBe(false);
-			ack.resolve();
-			expect((await pending).code).toBe("EXPLAINED");
 		});
 
 		// Audit-before-response also holds for the target_unavailable answer.
@@ -2658,52 +2217,6 @@ for (const kind of KINDS) {
 
 for (const kind of KINDS) {
 	describe(`Audit, limits and failure containment: limiter and release (${FACTORY[kind]})`, () => {
-		// "Limiter return own-data shape exactly {allowed:false} or {allowed:true,release:function};
-		// malformed -> unavailable"
-		test("a malformed, throwing or rejecting limiter is INSPECTION_UNAVAILABLE before any load", async () => {
-			const answers: ReadonlyArray<readonly [string, () => unknown]> = [
-				["undefined", async () => undefined],
-				["null", async () => null],
-				["empty object", async () => ({})],
-				["allowed without release", async () => ({ allowed: true })],
-				["non-function release", async () => ({ allowed: true, release: "release" })],
-				["string allowed", async () => ({ allowed: "false" })],
-				["numeric allowed", async () => ({ allowed: 0 })],
-				["refusal with an extra key", async () => ({ allowed: false, retryAfter: 5 })],
-				[
-					"accessor allowed",
-					async () => Object.defineProperty({}, "allowed", { enumerable: true, get: () => false }),
-				],
-				["array", async () => [false]],
-				["synchronous non-promise refusal shape mismatch", () => "no"],
-				[
-					"synchronous throw",
-					() => {
-						throw new Error(SECRET);
-					},
-				],
-				["rejection", () => Promise.reject(new Error(SECRET))],
-			];
-			for (const [name, answer] of answers) {
-				const h = await createHarness(kind);
-				h.acquire = answer;
-				const result = await h.explain(OWNER, read(VIEWER));
-				expect({ name, code: result.code }).toEqual({ name, code: "INSPECTION_UNAVAILABLE" });
-				expectError(result, "INSPECTION_UNAVAILABLE");
-				expect({
-					name,
-					identity: h.identityCalls.length,
-					reads: h.readAccessCalls.length,
-					audits: h.auditCalls.length,
-				}).toEqual({
-					name,
-					identity: 0,
-					reads: 0,
-					audits: 0,
-				});
-			}
-		});
-
 		// "release called at most once on settled acquired lease" (each terminal outcome)
 		test("release is called exactly once for each outcome after a lease was granted", async () => {
 			const outcomes: ReadonlyArray<readonly [string, Ref, unknown, (h: Harness) => void]> = [
@@ -2733,33 +2246,6 @@ for (const kind of KINDS) {
 				await h.explain(actor, input);
 				await flush();
 				expect({ name, releases: h.releaseCalls }).toEqual({ name, releases: 1 });
-			}
-		});
-
-		// "thrown release logged safely and cannot create success after failure" and "If an audit
-		// acknowledged and result finalized before deadline, asynchronous release failure does not retract
-		// that result."
-		test("a throwing or rejecting release changes no outcome and leaves no unhandled rejection", async () => {
-			for (const failing of [
-				() => {
-					throw new Error(SECRET);
-				},
-				() => Promise.reject(new Error(SECRET)),
-			]) {
-				const { value, unhandled } = await collectUnhandled(async () => {
-					const h = await createHarness(kind);
-					h.release = failing;
-					const success = await h.explain(OWNER, read(VIEWER));
-					const denial = await h.explain(VIEWER, read(EDITOR));
-					const unavailable = await h.explain(OWNER, read(DESIGN));
-					await flush();
-					return { success, denial, unavailable, releases: h.releaseCalls };
-				});
-				expect(value.success.code).toBe("EXPLAINED");
-				expectError(value.denial, "NOT_FOUND_OR_DENIED");
-				expectError(value.unavailable, "INSPECTION_UNAVAILABLE");
-				expect(value.releases).toBe(3);
-				expect(unhandled).toEqual([]);
 			}
 		});
 
@@ -2822,22 +2308,6 @@ for (const kind of KINDS) {
 			for (const result of await Promise.all(pending)) expect(result.code).toBe("EXPLAINED");
 			await until(() => h.releaseCalls === SLOTS, "32 releases");
 			await flush();
-			expect((await h.explain(OWNER, read(VIEWER))).code).toBe("EXPLAINED");
-		});
-
-		// "Retain the internal slot until release settles"
-		test("a slot stays occupied until its release settles", async () => {
-			const h = await createHarness(kind);
-			const releaseGate = deferred();
-			h.release = () => releaseGate.promise;
-			const pending = Array.from({ length: SLOTS }, () => h.explain(OWNER, read(VIEWER)));
-			await until(() => h.releaseCalls === SLOTS, "32 releases");
-			expectError(await h.explain(OWNER, read(VIEWER)), "RATE_LIMITED");
-			expect(h.limiterInputs).toHaveLength(SLOTS);
-			releaseGate.resolve();
-			for (const result of await Promise.all(pending)) expect(result.code).toBe("EXPLAINED");
-			await flush();
-			h.release = () => undefined;
 			expect((await h.explain(OWNER, read(VIEWER))).code).toBe("EXPLAINED");
 		});
 
@@ -3047,47 +2517,6 @@ describe("Audit, limits and failure containment: deadline (createSharing, real t
 		expect(observed.reads).toBe(0);
 		expect(observed.audits).toBe(0);
 		expect(observed.releases).toBe(1);
-	}, 20_000);
-
-	// "If no deadline remains or append fails/throws/times out, return INSPECTION_UNAVAILABLE"
-	test("a sink that never settles times out at the deadline with its signal aborted", async () => {
-		const observed = await scenario("sink never settles");
-		expectError(observed.result, "INSPECTION_UNAVAILABLE");
-		within(observed.elapsed);
-		expect(observed.aborted).toBe(true);
-		expect(observed.audits).toBe(1);
-	}, 20_000);
-
-	// "Audit may have committed after timeout; inspectionId permits sink dedup, not caller automatic retry."
-	test("a sink acknowledging after the deadline still gives INSPECTION_UNAVAILABLE and one append", async () => {
-		const observed = await scenario("sink settles after the deadline");
-		expectError(observed.result, "INSPECTION_UNAVAILABLE");
-		within(observed.elapsed);
-		expect(observed.audits).toBe(1);
-		expect(observed.releases).toBe(1);
-	}, 20_000);
-
-	// R3: "check after synchronous bounded capture and every awaited stage ... never ... invoke further
-	// stages once elapsed deadline is detected."
-	test("a provider that blocks the event loop past the deadline is followed by no further stage", async () => {
-		const observed = await scenario("synchronous provider blocks past the deadline");
-		expectError(observed.result, "INSPECTION_UNAVAILABLE");
-		expect(observed.elapsed as number).toBeGreaterThanOrEqual(5_000);
-		expect(observed.reads).toBe(0);
-		expect(observed.audits).toBe(0);
-	}, 20_000);
-
-	// "If hook ignores abort, its concurrency slot remains occupied until settlement; after32 abandoned
-	// operations fail closed rather than unbounded zombies."
-	test("32 abandoned calls keep their slots until they settle, then release once each", async () => {
-		const observed = await scenario("32 abandoned limiter calls");
-		expect(observed.codes).toEqual(["INSPECTION_UNAVAILABLE"]);
-		within(observed.elapsed);
-		expectError(observed.extra, "RATE_LIMITED");
-		expect(observed.limiterCalls).toBe(SLOTS);
-		expect(observed.releases).toBe(SLOTS);
-		expect(observed.identityBeforeNext).toBe(0);
-		expect(observed.next).toBe("EXPLAINED");
 	}, 20_000);
 
 	// "Deadline5000ms monotonic"

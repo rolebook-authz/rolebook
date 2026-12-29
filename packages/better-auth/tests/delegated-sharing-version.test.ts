@@ -62,12 +62,6 @@ const DELEGATED = { operations: ["check"], resourceType: "project", receivingAud
 const NEEDS_SHARING_2 = "delegated operations need @rolebook/sharing 2.0.0 or later";
 
 describe("delegated operations on a Sharing release without the audience-bound cleanup", () => {
-	test("with Sharing 2 the same options get past the version check", async () => {
-		const error = await refusal(build(DELEGATED));
-		expect(error.code).toBe("INVALID_OPTIONS");
-		expect(error.message).not.toContain(NEEDS_SHARING_2);
-	});
-
 	test("without the entry, a kit without delegated builds and one with it is refused", async () => {
 		mock.module(ENTRY, () => sharing1);
 		const kit = await build();

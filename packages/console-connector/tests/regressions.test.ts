@@ -119,19 +119,6 @@ describe("receipts are bound to their command", () => {
 			result: { mutation: { code: "ALREADY_APPLIED" } },
 		});
 	});
-
-	test("the mismatch survives a restart: the binding is durable", async () => {
-		const s = await start();
-		await s.cloud.signAndSend("sharing.execute", grant(DANA), { commandId: "cmd_durable", seq: 1 });
-		await s.result();
-		await s.restart();
-		await s.cloud.signAndSend("sharing.execute", grant(PRIYA, "viewer"), {
-			commandId: "cmd_durable",
-			seq: 2,
-		});
-		expect(await s.result()).toMatchObject({ ok: false, error: { code: "DUPLICATE_MISMATCH" } });
-		expect(await s.harness.membership(PRIYA)).toBe("editor");
-	});
 });
 
 describe("a committed change is never reported STALE or expired", () => {

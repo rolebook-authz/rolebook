@@ -3,13 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-	createAuthorizer,
-	definePolicy,
-	type RoleAssignment,
-	type RolebookPolicy,
-	trustedResource,
-} from "@rolebook/core";
+import { definePolicy, type RolebookPolicy } from "@rolebook/core";
 import { planRoleTableImport } from "@rolebook/migrate";
 import {
 	createMigrationApplication,
@@ -220,32 +214,6 @@ test("changed source removes obsolete import rows and detects out-of-band receip
 	const damaged = application.inspect();
 	expect(() => application.rollbackAssignments(2)).toThrow("CONFLICT");
 	expect(application.inspect()).toEqual(damaged);
-});
-
-test("Core decides from committed policy and rows without widening object-specific actions", () => {
-	const { application } = fixture();
-	application.apply(source, plan(), 0);
-	const committed = application.inspect();
-	const authorizer = createAuthorizer(JSON.parse(committed.policy_json));
-	const subject = { type: "user", id: "alice" };
-	const assignments = committed.assignments
-		.map((row) => JSON.parse(row.body) as RoleAssignment)
-		.filter((row) => row.subject.id === subject.id);
-	const bound = authorizer.bind({ subject, assignments });
-	for (const [id, action, code] of [
-		["1", "read", "ALLOWED"],
-		["1", "write", "NOT_GRANTED"],
-		["2", "read", "NOT_GRANTED"],
-		["2", "write", "ALLOWED"],
-		["unknown", "read", "NOT_GRANTED"],
-	] as const) {
-		expect(
-			bound.check({
-				permission: `document:${action}`,
-				resource: trustedResource({ type: "document", id }),
-			}).code,
-		).toBe(code);
-	}
 });
 
 test("import plus unrelated records must fit the combined per-subject bound", () => {

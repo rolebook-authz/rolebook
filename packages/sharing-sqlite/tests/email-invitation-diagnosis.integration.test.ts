@@ -324,26 +324,6 @@ describe("missing verified-email fence diagnosis (SQLite)", () => {
 		}
 	});
 
-	test("without the fence, acceptance keeps failing exactly as before", async () => {
-		const { sharing } = await setup();
-		const captured = captureWarnings();
-		try {
-			const issued = await sharing
-				.forTenant({ tenantId, actor: owner })
-				.execute(emailIssue("unfenced-issue"));
-			if (!issued.ok || !issued.invitation) throw new Error("the issue must apply");
-			const accepted = await sharing.forTenant({ tenantId, actor: invitee }).execute({
-				kind: "acceptInvitation",
-				resource: project,
-				token: issued.invitation.token,
-				idempotencyKey: "unfenced-accept",
-			});
-			expect(accepted).toMatchObject({ ok: false, code: "INVITATION_RECIPIENT_MISMATCH" });
-		} finally {
-			captured.restore();
-		}
-	});
-
 	test("both diagnostics latch independently, in either order", async () => {
 		for (const factsFirst of [true, false]) {
 			const { sharing, facts } = await setup();

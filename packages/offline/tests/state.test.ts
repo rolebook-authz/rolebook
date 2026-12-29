@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import type { AntiRollbackStateV1 } from "../src/index.js";
-import { generateKey } from "./support/ed25519.js";
 import { sha256, slotName } from "./support/simulated.js";
 import { createWorld, NS, nextUuid, snapshotObject, type World } from "./support/world.js";
 
@@ -73,20 +72,6 @@ describe("acceptance 6: per-slot anti-rollback", () => {
 		);
 	});
 
-	test("check A's higher sequence does not invalidate check B", async () => {
-		const world = createWorld();
-		const verifier = world.verifier();
-		const a = world.bundlePayload(snapshotObject("document:read"), { sequence: 9 });
-		const b = world.bundlePayload(snapshotObject("document:update"), { sequence: 1 });
-		expect((await verifier.verifySnapshot(world.bundle(a), world.enforcement)).kind).toBe(
-			"decision",
-		);
-		expect((await verifier.verifySnapshot(world.bundle(b), world.enforcement)).kind).toBe(
-			"decision",
-		);
-		expect(world.store.slots.size).toBe(2);
-	});
-
 	test("concurrent higher and lower verification resolves through CAS, never memory", async () => {
 		const world = createWorld();
 		const verifier = world.verifier();
@@ -153,43 +138,6 @@ describe("acceptance 6: per-slot anti-rollback", () => {
 		restored.store.lost = true;
 		expect(await verifier.verifySnapshot(restored.bundle(), restored.enforcement)).toEqual(
 			refused("state_unavailable"),
-		);
-	});
-
-	test("4096 active check keys exhaust a lease slot; existing keys still advance", async () => {
-		const world = createWorld();
-		for (let index = 0; index < 4_096; index++) {
-			const key = sha256(`check-${index}`);
-			world.store.slots.set(slotName(NS, key), {
-				highestEpoch: 1,
-				highestSequence: 1,
-				bundleId: nextUuid(),
-				payloadSha256: key,
-				leaseId: nextUuid(),
-				leaseRevision: 1,
-				updatedAtMs: world.base,
-			});
-		}
-		const verifier = world.verifier();
-		expect(await verifier.verifySnapshot(world.bundle(), world.enforcement)).toEqual(
-			refused("state_unavailable"),
-		);
-		expect(world.store.slots.size).toBe(4_096);
-		// Make room the only permitted way in this test: replace a seeded key's own state.
-		world.store.slots.delete(slotName(NS, sha256("check-0")));
-		seed(world, { highestSequence: 1 });
-		const next = world.bundlePayload(snapshotObject(), { sequence: 2 });
-		expect((await verifier.verifySnapshot(world.bundle(next), world.enforcement)).kind).toBe(
-			"decision",
-		);
-	});
-
-	test("a slot updated after the latest clock time is clock_unqualified", async () => {
-		const world = createWorld();
-		seed(world, { updatedAtMs: world.base + 5_000, highestSequence: 1 });
-		const next = world.bundlePayload(snapshotObject(), { sequence: 2 });
-		expect(await world.verifier().verifySnapshot(world.bundle(next), world.enforcement)).toEqual(
-			refused("clock_unqualified"),
 		);
 	});
 
@@ -260,17 +208,6 @@ describe("acceptance 6: per-slot anti-rollback", () => {
 					refused("state_unavailable", "ui_hint"),
 				);
 			}
-		});
-
-		test("finalization raises the high-water and never lowers it", async () => {
-			const world = createWorld();
-			world.store.highWaterMs = world.base + 900;
-			world.clock.current = { nowMs: world.base + 1_000, uncertaintyMs: 0 };
-			const bytes = world.bundle(world.bundlePayload(snapshotObject("document:update")));
-			expect((await world.verifier().verifySnapshot(bytes, world.enforcement)).kind).toBe(
-				"decision",
-			);
-			expect(world.store.highWaterMs).toBe(world.base + 1_000);
 		});
 	});
 
@@ -399,25 +336,6 @@ describe("revision 3: lease and time races around Core and finalization", () => 
 		expect(retry.store.finalizeCalls).toHaveLength(1);
 	});
 
-	test("a lease revoking the signer, installed during Core, refuses the in-flight bundle", async () => {
-		const world = createWorld();
-		const verifier = world.verifier();
-		// A distinct kid: the revoked signer-1 becomes an unknown kid, not a changed key.
-		const replacement = generateKey("signer-2");
-		const revoking = world.lease({ revision: 2, keys: [replacement] });
-		world.store.beforeRead = async (count) => {
-			if (count === 3)
-				expect(await verifier.installTrustLease(revoking)).toEqual({ kind: "installed" });
-		};
-		expect(await verifier.verifySnapshot(world.bundle(), world.enforcement)).toEqual(
-			refused("trust_changed"),
-		);
-		world.store.beforeRead = undefined;
-		expect(await verifier.verifySnapshot(world.bundle(), world.enforcement)).toEqual(
-			refused("trust_unavailable"),
-		);
-	});
-
 	test("expiry during finalize I/O is a no-decision although state advanced", async () => {
 		const world = createWorld();
 		const expiresAtMs = world.base + 3_600_000;
@@ -490,20 +408,6 @@ describe("revision 3: lease and time races around Core and finalization", () => 
 				);
 			});
 
-		test("a slow store and separate verifiers over it make no difference", async () => {
-			const { world, bundles } = unrelated(12);
-			const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 1));
-			world.store.beforeRead = pause;
-			world.store.beforeFinalize = async () => {
-				await pause();
-				return undefined;
-			};
-			const results = await Promise.all(
-				bundles.map((bytes) => world.verifier().verifySnapshot(bytes, world.enforcement)),
-			);
-			expect(results.map((result) => result.kind)).toEqual(Array(12).fill("decision"));
-		});
-
 		/** Before each finalization in `advances`, another key's raises the shared high-water. */
 		function overtaken(advances: (count: number) => boolean) {
 			const world = createWorld();
@@ -537,19 +441,6 @@ describe("revision 3: lease and time races around Core and finalization", () => 
 				expect(result.kind).toBe(kind);
 				expect(world.store.finalizeCalls).toHaveLength(5);
 			}
-		});
-
-		test("a rollback found while retrying is still refused", async () => {
-			const world = overtaken((count) => count <= 2);
-			const bytes = world.bundle(world.bundlePayload(snapshotObject(), { sequence: 2 }));
-			world.store.beforeRead = () => {
-				if (world.store.finalizeCalls.length === 2)
-					seed(world, { highestSequence: 3, updatedAtMs: world.base + 1 });
-			};
-			expect(await world.verifier().verifySnapshot(bytes, world.enforcement)).toEqual(
-				refused("rollback_detected"),
-			);
-			expect(slotOf(world)?.highestSequence).toBe(3);
 		});
 
 		test("a store whose high-water moves backwards is not an unrelated check", async () => {

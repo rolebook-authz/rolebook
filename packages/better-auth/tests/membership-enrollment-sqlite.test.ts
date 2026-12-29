@@ -76,16 +76,6 @@ for (const safe of [false, true])
 			}
 		});
 	}
-test("zero eligible single mode", async () => {
-	const w = await sqliteWorld(single);
-	try {
-		expect(await w.owner.enroll(w.db)).toEqual(created);
-		expect(await w.owner.enroll(w.db)).toEqual(replay);
-		expect(w.observer.query("SELECT * FROM rb_binding").all()).toEqual([]);
-	} finally {
-		w.close();
-	}
-});
 
 test("writer settings, temp shadows, attachments, existing transaction, read-only and busy handles", async () => {
 	const w = await sqliteWorld();

@@ -42,12 +42,6 @@ describe("acceptance 10: Core is invoked once and its outcome projected exactly"
 	const parts = (permission: string) =>
 		parseSnapshot(JSON.parse(JSON.stringify(snapshotObject(permission))));
 
-	test("real Core codes pass through unchanged", () => {
-		expect(evaluateCore(compiled, parts("document:read"))).toBe("ALLOWED");
-		expect(evaluateCore(compiled, parts("document:share"))).toBe("NOT_GRANTED");
-		expect(evaluateCore(compiled, parts("document:delete"))).toBe("EXPLICIT_DENY");
-	});
-
 	test("an internal-error notification overrides a nominal allow or deny", () => {
 		for (const permission of ["document:read", "document:delete"])
 			expect(

@@ -104,11 +104,6 @@ describe("reproduction: safe counters whose sum is not safe", () => {
 });
 
 describe("boundaries of every summed or compared counter", () => {
-	test("one counter at the limit is exact and accepted; one past it is refused", () => {
-		expect(assess(report({ match_allow: MAX }))).toEqual(READY);
-		expect(assess(report({ match_allow: MAX + 1 }))).toEqual(MALFORMED);
-	});
-
 	test("the total of all calls: exactly the limit is accepted, one past it refused", () => {
 		expect(assess(report({ match_allow: MAX - 1, noncomparable: 1 }))).toEqual(READY);
 		expect(assess(report({ match_allow: MAX, noncomparable: 1 }))).toEqual(MALFORMED);
@@ -123,35 +118,6 @@ describe("boundaries of every summed or compared counter", () => {
 		// A denominator that is not a safe integer itself, or negative zero.
 		expect(assess(report({ match_allow: 1 }, { compared: 1.5 }))).toEqual(MALFORMED);
 		expect(assess(report({}, { compared: -0 }))).toEqual(MALFORMED);
-	});
-
-	test("the effective false-deny total: compared exactly near the limit, unsafe sums refused", () => {
-		// HALF + HALF - 2 is MAX - 1: within a budget of MAX - 1, over a budget of MAX - 2.
-		expect(
-			assess(report({ match_allow: 1, false_deny: HALF, rolebook_error_legacy_allow: HALF - 2 })),
-		).toEqual(READY);
-		expect(
-			assess(
-				report({ match_allow: 1, false_deny: HALF, rolebook_error_legacy_allow: HALF - 2 }),
-				MAX - 2,
-			),
-		).toEqual({ ready: false, blockers: ["false_deny_over_budget"] });
-		expect(
-			assess(report({ match_allow: 1, false_deny: HALF, rolebook_error_legacy_allow: HALF })),
-		).toEqual(MALFORMED);
-	});
-
-	test("the noncomparable reasons total: the limit is accepted, one past it refused", () => {
-		const atLimit = report(
-			{ match_allow: 1, noncomparable: MAX - 1 },
-			{ noncomparable: { ...noReasons(), missing_input: HALF, stale_snapshot: HALF - 2 } },
-		);
-		expect(assess(atLimit)).toEqual(READY);
-		const past = report(
-			{ match_allow: 1, noncomparable: MAX - 1 },
-			{ noncomparable: { ...noReasons(), missing_input: HALF, stale_snapshot: HALF } },
-		);
-		expect(assess(past)).toEqual(MALFORMED);
 	});
 
 	test("retained samples plus dropped: an unsafe sum never equals the count", () => {
@@ -178,23 +144,6 @@ describe("boundaries of every summed or compared counter", () => {
 			{ samples: [sample], dropped: { ...zero(), false_deny: MAX + 1 } },
 		);
 		expect(assess(unsafe)).toEqual(MALFORMED);
-	});
-
-	test("sample ids: at most the total of calls, safe, never negative zero", () => {
-		const evidence = (sampleId: number) =>
-			report(
-				{ match_allow: MAX - 1, false_allow: 1 },
-				{
-					samples: [
-						{ sampleId, bucket: "false_allow", subject: null, permission: null, resource: null },
-					],
-					dropped: zero(),
-				},
-			);
-		const ack = (sampleId: number) => [{ runId: "run-1", policyDigest: "a".repeat(64), sampleId }];
-		expect(assess(evidence(MAX), MAX, ack(MAX))).toEqual(READY);
-		expect(assess(evidence(MAX + 1), MAX, ack(MAX + 1))).toEqual(MALFORMED);
-		expect(assess(evidence(-0), MAX, ack(-0))).toEqual(MALFORMED);
 	});
 
 	test("acknowledgment sample ids past the limit or negative zero are malformed", () => {

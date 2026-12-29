@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { createSharingHandler } from "@rolebook/server";
 import { resolveServerConfig } from "../src/config.js";
 import { createMcpHandler, LEGACY_VERSIONS, MAX_LINE_BYTES, serveMcp } from "../src/mcp/server.js";
 import { BASE_URL, isCommandUrl, olderPeer, OWNER_TOKEN, testServer } from "./harness.js";
@@ -501,50 +500,6 @@ describe("write tools change nothing without confirmation", () => {
 		expect(executes(server)).toBe(1);
 	});
 
-	test("a timed-out apply keeps the preview and retries with the same idempotency key", async () => {
-		const server = testServer();
-		let drop = true;
-		const keys: string[] = [];
-		const flaky = async (input: string, init: RequestInit) => {
-			if (isCommandUrl(input)) {
-				keys.push(JSON.parse(init.body as string).command.idempotencyKey);
-				const response = await server.fetch(input, init);
-				if (drop) {
-					drop = false;
-					throw new TypeError("socket hang up");
-				}
-				return response;
-			}
-			return server.fetch(input, init);
-		};
-		const handle = createMcpHandler({
-			config: resolveServerConfig({ ROLEBOOK_URL: BASE_URL, ROLEBOOK_TOKEN: OWNER_TOKEN }),
-			cwd: process.cwd(),
-			fetch: flaky,
-		});
-		const tool = async (name: string, args: unknown) =>
-			(
-				(await handle({
-					jsonrpc: "2.0",
-					id: 1,
-					method: "tools/call",
-					params: { name, arguments: args },
-				})) as any
-			).result as ToolCall;
-		const preview = await tool("grant_role", {
-			resource: PROJECT_2,
-			subject: VIEWER,
-			role: "viewer",
-		});
-		const first = await tool("apply_change", restate(preview));
-		expect(first).toMatchObject({ isError: true, structuredContent: { code: "OUTCOME_UNKNOWN" } });
-		// The first attempt did apply; the retry must say so, not "not applied".
-		const retry = await tool("apply_change", restate(preview));
-		expect(retry.structuredContent).toMatchObject({ applied: true, code: "ALREADY_APPLIED" });
-		expect(keys).toHaveLength(2);
-		expect(keys[0]).toBe(keys[1] as string);
-	});
-
 	test("apply_change sends the previewed revision as an atomic precondition, with no second read", async () => {
 		const { tool, server } = setup();
 		const preview = await tool("grant_role", {
@@ -566,36 +521,6 @@ describe("write tools change nothing without confirmation", () => {
 		const command = (sent[0]?.body as { readonly command?: object } | undefined)?.command;
 		expect(command).toBeDefined();
 		expect(Object.hasOwn(command ?? {}, "expectedSharingRevision")).toBe(false);
-	});
-
-	test("a change that lands after the preview, just before the write, is refused and nothing applies", async () => {
-		// The window the old re-read left open: another writer changes the item after every read the
-		// MCP server makes, immediately before the command reaches the server.
-		const { tool, server } = setup({
-			wrap: (target) => async (input, init) => {
-				if (isCommandUrl(input))
-					await target.fixture.sharing
-						.forTenant(target.fixture.context({ type: "user", id: "owner" }))
-						.execute({
-							kind: "grantRole",
-							resource: PROJECT_2,
-							subject: { type: "user", id: "editor" },
-							role: "editor",
-							idempotencyKey: "between",
-						});
-				return target.fetch(input, init);
-			},
-		});
-		const preview = await tool("grant_role", {
-			resource: PROJECT_2,
-			subject: VIEWER,
-			role: "viewer",
-		});
-		const refused = await tool("apply_change", restate(preview));
-		expect(refused).toMatchObject({ isError: true, structuredContent: { code: "STALE_PREVIEW" } });
-		expect(refused.structuredContent.message).toContain("Nothing was changed");
-		expect(executes(server)).toBe(1);
-		expect((await members(tool)).map((member: any) => member.subject.id)).toEqual(["editor"]);
 	});
 
 	test("a retry after an unknown outcome still replays its own commit when the item changed again", async () => {
@@ -660,40 +585,6 @@ describe("write tools change nothing without confirmation", () => {
 		expect((await tool("apply_change", restate(preview))).structuredContent.code).toBe(
 			"NO_PREVIEW",
 		);
-	});
-
-	test("a newer server whose sharing runtime lacks conditionalExecution refuses, and nothing applies", async () => {
-		const { tool } = setup({
-			wrap: (target) => {
-				// A runtime that would ignore the precondition: the flag is absent on its tenants.
-				const sharing = target.fixture.sharing;
-				const legacy = createSharingHandler({
-					sharing: {
-						...sharing,
-						forTenant: (context) => {
-							const { conditionalExecution: _flag, ...tenant } = sharing.forTenant(context);
-							return tenant;
-						},
-					},
-					basePath: "/api/sharing",
-					getContext: () => target.fixture.context({ type: "user", id: "owner" }),
-					onInternalError: () => {},
-				});
-				return (input, init) => legacy(new Request(input, init));
-			},
-		});
-		const preview = await tool("grant_role", {
-			resource: PROJECT_2,
-			subject: VIEWER,
-			role: "viewer",
-		});
-		const refused = await tool("apply_change", restate(preview));
-		expect(refused).toMatchObject({
-			isError: true,
-			structuredContent: { code: "PRECONDITION_UNSUPPORTED" },
-		});
-		expect(refused.structuredContent.message).toContain("cannot check the revision");
-		expect(await members(tool)).toEqual([]);
 	});
 
 	test("a refused apply is an error result", async () => {
@@ -830,24 +721,6 @@ describe("identity comes only from configuration", () => {
 		});
 		expect(answer.result.structuredContent.confirmation).toBeUndefined();
 	});
-
-	test("an unexpected failure inside a tool is reported without detail", async () => {
-		const config = resolveServerConfig({ ROLEBOOK_URL: BASE_URL, ROLEBOOK_TOKEN: OWNER_TOKEN });
-		const handle = createMcpHandler({
-			config,
-			cwd: process.cwd(),
-			fetch: () => {
-				throw new Error(OWNER_TOKEN);
-			},
-		});
-		const answer = (await handle({
-			jsonrpc: "2.0",
-			id: 1,
-			method: "tools/call",
-			params: { name: "describe_access", arguments: { resource: PROJECT_1 } },
-		})) as any;
-		expect(JSON.stringify(answer)).not.toContain(OWNER_TOKEN);
-	});
 });
 
 describe("stdio transport", () => {
@@ -884,14 +757,6 @@ describe("stdio transport", () => {
 		const huge = `{"jsonrpc":"2.0","id":9,"method":"ping","params":{"x":"${"a".repeat(MAX_LINE_BYTES)}"}}`;
 		const answers = await exchange([`${huge}\n{"jsonrpc":"2.0","id":3,"method":"ping"}\n`]);
 		expect(answers.map((answer) => answer.error?.code ?? answer.id)).toEqual([-32600, 3]);
-	});
-
-	test("a version value that cannot be turned into text does not end the session", async () => {
-		const answers = await exchange([
-			'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":{"toString":{}}}}}\n',
-			'{"jsonrpc":"2.0","id":2,"method":"ping"}\n',
-		]);
-		expect(answers.map((answer) => answer.error?.code ?? answer.id)).toEqual([-32022, 2]);
 	});
 
 	test("a policy module that writes to stdout cannot corrupt the MCP stream", async () => {

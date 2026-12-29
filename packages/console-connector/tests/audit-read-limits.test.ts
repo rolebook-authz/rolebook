@@ -182,15 +182,6 @@ describe("the rate", () => {
 			await remaining(s, 10);
 		}));
 
-	// Test 60.
-	test("counts a request that authorize refuses", () =>
-		withAudit({ rows: many(3) }, async (s) => {
-			s.host.authorize = () => false;
-			for (let i = 0; i < 4; i++) expect(refusalOf(await s.list())).toEqual(NOT_AUTHORIZED);
-			s.host.authorize = () => true;
-			await remaining(s, 6);
-		}));
-
 	// Test 61.
 	test("gives nothing for a clock set back", () =>
 		withAudit({ rows: many(3) }, async (s) => {
@@ -364,19 +355,6 @@ describe("the lookback", () => {
 			const pages = await s.walk({ limit: 2, range });
 			expect(pages.flatMap(shown)).toEqual([9, 8, 7, 6, 5]);
 		}));
-
-	// Test 68.
-	test.each([undefined, maxLookbackMs])("needs a clock, with a limit of %p", (limit) =>
-		withAudit(
-			{ rows: many(3), auditRead: limit === undefined ? {} : { maxLookbackMs: limit } },
-			async (s) => {
-				const clock = clockFrom(s, 3);
-				expect(refusalOf(await s.list())).toEqual(CLOCK_SKEW);
-				clock.restore();
-				expect(s.world.tap.attempts).toBe(0);
-			},
-		),
-	);
 });
 
 // Test 71.

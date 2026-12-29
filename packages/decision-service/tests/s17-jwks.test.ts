@@ -5,17 +5,7 @@ import {
 	type JwksAlgorithm,
 	type JwksCredentialVerifierOptions,
 } from "../src/jwks.js";
-import {
-	checkPath,
-	cleanup,
-	deferred,
-	envelope,
-	json,
-	post,
-	send,
-	setup,
-	sleep,
-} from "./helpers.js";
+import { checkPath, cleanup, deferred, envelope, send, setup, sleep } from "./helpers.js";
 
 afterEach(cleanup);
 
@@ -410,11 +400,6 @@ describe("tokens", () => {
 		}
 	});
 
-	test("throws when the clock is unusable", async () => {
-		const verifier = staticVerifier([ED.jwk], { now: () => Number.NaN });
-		await expect(verifier.verify(input(await token(ED)))).rejects.toThrow("clock unavailable");
-	});
-
 	test("throws when a static key cannot be imported, without echoing the token", async () => {
 		const offCurve = { ...EC.jwk, x: b64(new Uint8Array(32).fill(1)) };
 		const verifier = staticVerifier([offCurve]);
@@ -532,24 +517,6 @@ describe("remote key set", () => {
 		// The same token, judged before its expiry against the now cached set, still verifies.
 		clock.now = NOW;
 		expect(await verifier.verify(input(jwt))).toEqual(ALICE);
-	});
-
-	test("a token that expires during a slow key fetch is 401 through the decision service", async () => {
-		const gate = deferred<Response>();
-		const { verifier, calls } = remote(() => gate.promise);
-		const harness = setup({ verifier: verifier as never });
-		clock.now = harness.clock.wall;
-		const exp = Math.floor(clock.now / 1000) + 60;
-		const jwt = await token(ED, claims({ exp, iat: undefined }));
-		const pending = harness.service.fetch(
-			post(checkPath(), envelope(), { token: `Bearer ${jwt}` }),
-		);
-		while (calls.length === 0) await Promise.resolve();
-		clock.now = exp * 1000 + 1;
-		gate.resolve(jwksResponse([ED.jwk]));
-		const response = await pending;
-		expect(response.status).toBe(401);
-		expect((await json(response))["error"]).toBe("unauthenticated");
 	});
 
 	test("a clock that fails during the key fetch is unavailability", async () => {

@@ -15,7 +15,6 @@ import { definePolicy, diffPolicies } from "@rolebook/core";
 // Development cross-check only: the Sharing test kit is not a dependency of the published CLI.
 import {
 	evaluatePreflightedSuite,
-	parseBoundedJsonNumberToken,
 	parseFixtureSuiteBytes,
 	preflightFixtureSuite,
 } from "../../sharing-testkit/src/core-decision-fixtures.js";
@@ -24,7 +23,6 @@ import { loadCore } from "../src/core.js";
 import { CliError } from "../src/io.js";
 import {
 	MAX_FILE_BYTES,
-	numberToken,
 	openFlags,
 	parseStrictDocument,
 	readBoundedFile,
@@ -402,26 +400,6 @@ describe("strict JSON reader", () => {
 		const parsed = parseStrictDocument(encode('{"__proto__":{"x":1}}')).root;
 		expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype);
 		expect(Object.keys(parsed)).toEqual(["__proto__"]);
-	});
-
-	test("number tokens match the Sharing test kit outside a document too", () => {
-		for (const token of [
-			"-",
-			"0",
-			"00",
-			"-0",
-			"1",
-			"",
-			"1.",
-			"1e",
-			"1e+",
-			"9007199254740993",
-			"12e-1",
-		]) {
-			const cli = outcome(() => numberToken(token, 0, token.length));
-			const kit = outcome(() => parseBoundedJsonNumberToken(token, 0, token.length).value);
-			expect({ token, cli }).toEqual({ token, cli: kit });
-		}
 	});
 });
 

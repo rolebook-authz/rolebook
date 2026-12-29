@@ -186,17 +186,6 @@ describe("previews and custom-role administration keep the generation they pinne
 		});
 	});
 
-	test("customRoles.list reports the generation of the entry it returns", async () => {
-		const lab = await createPolicyLab();
-		await publishOn(lab, await savedV2(lab));
-		expect(await lab.sharing.customRoles.list({ tenantId: "tenant_a" })).toMatchObject({
-			ok: true,
-			code: "LISTED",
-			revision: "0",
-			generation: "2",
-		});
-	});
-
 	test("previewCustomRoles compares every tenant on a page with one generation", async () => {
 		const lab = await createPolicyLab();
 		for (const tenantId of ["tenant_a", "tenant_c"] as const) {

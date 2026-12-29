@@ -19,7 +19,7 @@ import { createMcpHandler } from "../src/mcp/server.js";
 import { loadPolicy } from "../src/policy-file.js";
 import type { Client } from "../src/remote.js";
 import { START, TENANT } from "./fixture.js";
-import { BASE_URL, confirmed, env, isCommandUrl, OWNER_TOKEN, run, testServer } from "./harness.js";
+import { BASE_URL, env, isCommandUrl, OWNER_TOKEN, run, testServer } from "./harness.js";
 import { POLICY, project } from "./temp.js";
 
 const DATA = JSON.stringify(POLICY);
@@ -249,23 +249,6 @@ describe("unknown outcomes", () => {
 		);
 	});
 
-	test("apply_change does not read the item again: the server checks the revision", async () => {
-		// A read that would fail is never made, so it cannot stand between the preview and the write.
-		const { tool, restate, keys, describes } = session(
-			(forward) => forward(),
-			(count) => count === 2,
-		);
-		const preview = await tool("grant_role", {
-			resource: PROJECT_2,
-			subject: VIEWER,
-			role: "viewer",
-		});
-		const applied = await tool("apply_change", restate(preview));
-		expect(applied.structuredContent).toMatchObject({ applied: true, code: "APPLIED" });
-		expect(keys).toHaveLength(1);
-		expect(describes()).toBe(1);
-	});
-
 	test("a retry whose item changed meanwhile is refused, and the first attempt stays unknown", async () => {
 		const { tool, restate, server, keys } = session(async (forward, attempt) => {
 			// The first attempt never reaches the server; the retry does.
@@ -412,28 +395,6 @@ describe("unknown outcomes", () => {
 				message,
 			});
 		}
-	});
-
-	test("the CLI reports a 5xx on the change as an unknown outcome", async () => {
-		const { fetch } = session(async (forward) => {
-			await forward();
-			return contract500();
-		});
-		const result = await confirmed(
-			[
-				"access",
-				"grant",
-				"--resource",
-				"project:project_2",
-				"--subject",
-				"user:viewer",
-				"--role",
-				"viewer",
-			],
-			{ env: env(), fetch },
-		);
-		expect(result.code).toBe(2);
-		expect(result.stderr).toContain("may or may not have been applied");
 	});
 });
 

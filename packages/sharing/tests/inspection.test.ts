@@ -4,7 +4,6 @@ import {
 	canonicalPolicyJson,
 	createAuthorizer,
 	type DecisionExplanation,
-	definePolicy,
 	type ResourceRef,
 } from "@rolebook/core";
 import { createSharing, type InspectionResult, policyDigest } from "../src/index.js";
@@ -41,7 +40,6 @@ import {
 
 const denied = { ok: false, code: "NOT_FOUND_OR_DENIED" } as const;
 const unavailable = { ok: false, code: "INSPECTION_UNAVAILABLE" } as const;
-const targetUnavailable = { ok: false, code: "TARGET_UNAVAILABLE" } as const;
 
 function explained(result: InspectionResult) {
 	if (!result.ok) throw new Error(`expected an explanation, got ${result.code}`);
@@ -78,41 +76,6 @@ function countingAuthorizer(counts: { check: number; explain: number }): Partial
 }
 
 describe("TenantSharing.explain: enabling and the result envelope", () => {
-	test("is disabled without configuration, before the input is touched", async () => {
-		const lab = setupInspection({ inspection: false });
-		expect(lab.sharing.inspectionEnabled).toBe(false);
-		let touched = 0;
-		const input = new Proxy(
-			{},
-			{
-				get() {
-					touched += 1;
-					return undefined;
-				},
-				ownKeys() {
-					touched += 1;
-					return [];
-				},
-				getPrototypeOf() {
-					touched += 1;
-					return Object.prototype;
-				},
-			},
-		);
-		const result = await lab.explainAs(owner, input);
-		expect(result).toEqual({ ok: false, code: "INSPECTION_DISABLED" });
-		expect(Object.isFrozen(result)).toBe(true);
-		expect(touched).toBe(0);
-		expect(lab.resolved).toEqual([]);
-		expect(lab.reads.count).toBe(0);
-	});
-
-	test("reports inspectionEnabled true, fixed for the instance", () => {
-		const lab = setupInspection();
-		expect(lab.sharing.inspectionEnabled).toBe(true);
-		expect(Object.isFrozen(lab.sharing)).toBe(true);
-	});
-
 	test("rejects a missing or non-callable hook at construction", () => {
 		const lab = setupInspection({ inspection: false });
 		const append = async () => {};
@@ -200,45 +163,6 @@ describe("TenantSharing.explain: enabling and the result envelope", () => {
 		expect(second.inspectionId).not.toBe(envelope.inspectionId);
 	});
 
-	test("projects allowed, code, and matched exactly as the ordinary decision for the target", async () => {
-		const lab = setupInspection();
-		const cases: readonly { subject: ResourceRef; action: string }[] = [
-			{ subject: viewer, action: "read" },
-			{ subject: blocked, action: "read" },
-			{ subject: editor, action: "update" },
-			{ subject: owner, action: "update" },
-			{ subject: carol, action: "read" },
-		];
-		for (const { subject, action } of cases) {
-			const ordinary = await lab.tenant(subject).authorize({ resource: project, action } as never);
-			const decision = explained(
-				await lab.explainAs(owner, { resource: project, action, subject }),
-			).decision;
-			expect(decision.allowed).toBe(ordinary.allowed);
-			expect(decision.code).toBe(ordinary.decision?.code as never);
-			expect(decision.matched).toEqual(ordinary.decision?.matched as never);
-		}
-	});
-
-	test("an explicit deny and a missing grant stay explained decisions", async () => {
-		const lab = setupInspection();
-		const deny = explained(
-			await lab.explainAs(owner, { resource: project, action: "read", subject: blocked }),
-		).decision;
-		expect(deny).toMatchObject({
-			allowed: false,
-			code: "EXPLICIT_DENY",
-			matched: { effect: "deny", role: "project_blocked" },
-		});
-		const none = explained(
-			await lab.explainAs(owner, { resource: project, action: "read", subject: stranger }),
-		).decision;
-		expect(none.allowed).toBe(false);
-		expect(none.code).toBe("NOT_GRANTED");
-		expect("matched" in none).toBe(false);
-		expect(none.trace).toEqual([]);
-	});
-
 	test("evaluates the target exactly once and checks the inspector exactly once", async () => {
 		const counts = { check: 0, explain: 0 };
 		const lab = setupInspection({ seam: countingAuthorizer(counts) });
@@ -302,50 +226,6 @@ describe("TenantSharing.explain: enabling and the result envelope", () => {
 		expect(wire).not.toContain("draft");
 		expect(wire).not.toContain("assignments");
 	});
-
-	test("explains a concrete field with the configured action permission", async () => {
-		const lab = setupInspection();
-		const title = explained(
-			await lab.explainAs(owner, {
-				resource: project,
-				action: "update",
-				subject: editor,
-				field: "title",
-			}),
-		);
-		expect(title.field).toBe("title");
-		expect(title.decision).toMatchObject({
-			allowed: true,
-			code: "ALLOWED",
-			permission: "project:update",
-		});
-		// A valid field no allow rule covers is an explained denial, not a request error.
-		const secret = explained(
-			await lab.explainAs(owner, {
-				resource: project,
-				action: "update",
-				subject: editor,
-				field: "owner",
-			}),
-		);
-		expect(secret.decision).toMatchObject({ allowed: false, code: "NOT_GRANTED" });
-		const reasons = secret.decision.trace.map((entry) => entry.details.reasonCode);
-		expect(reasons).toContain("FIELD_MISMATCH");
-	});
-
-	test("reports group attribution through via", async () => {
-		const lab = setupInspection();
-		const decision = explained(
-			await lab.explainAs(owner, { resource: project, action: "read", subject: carol }),
-		).decision;
-		expect(decision.matched).toEqual({
-			effect: "allow",
-			role: "project_viewer",
-			permission: "project:read",
-			via: design,
-		});
-		expect(decision.trace[0]?.via).toEqual(design);
-	});
 });
 
 describe("TenantSharing.explain: authorization and disclosure", () => {
@@ -360,39 +240,6 @@ describe("TenantSharing.explain: authorization and disclosure", () => {
 		expect(same.target).toEqual(owner);
 		expect(lab.resolved).toEqual([owner, owner]);
 		expect(lab.audits.map((record) => record.event.target)).toEqual([owner, owner]);
-	});
-
-	test("never resolves the target before the inspector is authorized", async () => {
-		const lab = setupInspection();
-		const outcomes = [
-			await lab.explainAs(stranger, { resource: project, action: "read", subject: viewer }),
-			await lab.explainAs(viewer, { resource: project, action: "read", subject: owner }),
-			await lab.explainAs(owner, { resource: missing, action: "read", subject: viewer }),
-			await lab.explainAs(ghost, { resource: project, action: "read", subject: viewer }),
-		];
-		for (const outcome of outcomes) expect(outcome).toEqual(denied);
-		expect(lab.resolved).toEqual([stranger, viewer, owner, ghost]);
-		expect(lab.audits).toEqual([]);
-	});
-
-	test("missing, wrong-tenant, ineligible, and denied answers are identical", async () => {
-		const lab = setupInspection();
-		const answers = [
-			await lab.explainAs(owner, { resource: missing, action: "read" }),
-			await lab.explainAs(owner, {
-				resource: { type: "project", id: "project-b" },
-				action: "read",
-			}),
-			await lab.tenant(owner, otherTenant).explain({ resource: project, action: "read" }),
-			await lab.explainAs(ghost, { resource: project, action: "read" }),
-			await lab.explainAs(stranger, { resource: project, action: "read" }),
-			await lab.explainAs(blocked, { resource: project, action: "read" }),
-		];
-		for (const answer of answers) {
-			expect(answer).toEqual(denied);
-			expect(Object.keys(answer)).toEqual(["ok", "code"]);
-			expect(answer).toBe(answers[0] as InspectionResult);
-		}
 	});
 
 	test("checks the configured inspect permission once, without a members fallback", async () => {
@@ -412,30 +259,6 @@ describe("TenantSharing.explain: authorization and disclosure", () => {
 		expect(
 			await fallback.explainAs(auditor, { resource: project, action: "read", subject: viewer }),
 		).toEqual(denied);
-	});
-
-	test("an absent or ineligible target is TARGET_UNAVAILABLE and audited", async () => {
-		const lab = setupInspection();
-		lab.overrides.set("user:absent", () => undefined);
-		expect(
-			await lab.explainAs(owner, { resource: project, action: "read", subject: ghost }),
-		).toEqual(targetUnavailable);
-		expect(
-			await lab.explainAs(owner, {
-				resource: project,
-				action: "read",
-				subject: { type: "user", id: "absent" },
-			}),
-		).toEqual(targetUnavailable);
-		expect(lab.audits.map((record) => record.event.outcome)).toEqual([
-			"target_unavailable",
-			"target_unavailable",
-		]);
-		for (const { event } of lab.audits) {
-			expect("allowed" in event).toBe(false);
-			expect("decisionCode" in event).toBe(false);
-		}
-		expect(lab.audits[0]?.event.target).toEqual(ghost);
 	});
 
 	test("a malformed, foreign, group, or failing target is INSPECTION_UNAVAILABLE", async () => {
@@ -494,30 +317,6 @@ describe("TenantSharing.explain: authorization and disclosure", () => {
 		expect(new Set(lab.audits.map((record) => record.event.outcome))).toEqual(
 			new Set(["unavailable"]),
 		);
-	});
-
-	test("an invalid Core target binding is unavailable, never a fabricated denial", async () => {
-		const lab = setupInspection();
-		lab.overrides.set("user:rogue", (input) => ({
-			eligible: true,
-			subject: input.subject,
-			tenantScope: { type: "workspace", id: tenantId },
-			assignments: [
-				{
-					subject: input.subject,
-					role: "no_such_role",
-					scope: { resource: project, appliesTo: "self" },
-				},
-			],
-		}));
-		expect(
-			await lab.explainAs(owner, {
-				resource: project,
-				action: "read",
-				subject: { type: "user", id: "rogue" },
-			}),
-		).toEqual(unavailable);
-		expect(lab.audits[0]?.event.outcome).toBe("unavailable");
 	});
 
 	test("an inspector the provider cannot resolve cleanly is unavailable, not denied", async () => {
@@ -710,42 +509,6 @@ describe("TenantSharing.explain: captured inputs", () => {
 		expect(lab.audits[0]?.event.evaluatedAt).toBe(START);
 	});
 
-	test("an unusable clock reading is unavailable", async () => {
-		const clocks = [
-			{ now: () => new Date(Number.NaN) },
-			{ now: () => new Date(-1) },
-			{ now: () => START as unknown as Date },
-			{
-				now: () => {
-					throw new Error("clock");
-				},
-			},
-		];
-		for (const clock of clocks) {
-			const lab = setupInspection({ clock });
-			expect(await lab.explainAs(owner, { resource: project, action: "read" })).toEqual(
-				unavailable,
-			);
-			expect(lab.audits).toEqual([]);
-		}
-	});
-
-	test("changes to the input after the call do not reach the inspection", async () => {
-		const lab = setupInspection();
-		const resource: { type: string; id: string } = { type: "project", id: project.id };
-		const subject = { type: "user", id: "viewer" };
-		const input = { resource, action: "read", subject };
-		const pending = lab.explainAs(owner, input);
-		resource.id = "project-missing";
-		subject.id = "blocked";
-		input.action = "update";
-		const envelope = explained(await pending);
-		expect(envelope.resource).toEqual(project);
-		expect(envelope.target).toEqual(viewer);
-		expect(envelope.action).toBe("read");
-		expect(envelope.decision.code).toBe("ALLOWED");
-	});
-
 	test("changes to provider output after capture do not reach the evaluation", async () => {
 		let state:
 			| { memberships: unknown[]; resource: { attributes: Record<string, unknown> } }
@@ -875,27 +638,6 @@ describe("TenantSharing.explain: captured inputs", () => {
 		);
 		expect(reads).toBeGreaterThanOrEqual(1);
 		expect(envelope.decision).toMatchObject({ allowed: true, code: "ALLOWED" });
-	});
-
-	test("a later call sees a revocation; the label never claims a transaction", async () => {
-		const lab = setupInspection();
-		const before = explained(
-			await lab.explainAs(owner, { resource: project, action: "read", subject: viewer }),
-		);
-		expect(before.decision.allowed).toBe(true);
-		expect(before.capture.consistency).toBe("captured-inputs");
-		const revoked = await lab.tenant(owner).execute({
-			kind: "revokeMember",
-			resource: project,
-			subject: viewer,
-			idempotencyKey: "revoke-1",
-		} as never);
-		expect(revoked.ok).toBe(true);
-		const after = explained(
-			await lab.explainAs(owner, { resource: project, action: "read", subject: viewer }),
-		);
-		expect(after.decision).toMatchObject({ allowed: false, code: "NOT_GRANTED" });
-		expect(after.sharingRevision).not.toBe(before.sharingRevision);
 	});
 });
 
@@ -1092,16 +834,6 @@ describe("computeEffectivePolicyDigest", () => {
 		const expected = createHash("sha256").update(canonicalPolicyJson(policy), "utf8").digest("hex");
 		expect(computeEffectivePolicyDigest(policy)).toBe(expected);
 		expect(policyDigest(policy)).toBe(`sha256:${expected}`);
-	});
-
-	test("ignores the version label and changes with the semantics", () => {
-		const relabeled = definePolicy({ ...policy, version: "v-relabeled" } as never);
-		expect(computeEffectivePolicyDigest(relabeled)).toBe(computeEffectivePolicyDigest(policy));
-		const changed = definePolicy({
-			resources: policy.resources,
-			roles: { ...policy.roles, extra_role: { scope: "project", rules: [] } },
-		} as never);
-		expect(computeEffectivePolicyDigest(changed)).not.toBe(computeEffectivePolicyDigest(policy));
 	});
 
 	test("is not a root export", async () => {

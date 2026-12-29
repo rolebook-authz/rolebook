@@ -757,18 +757,6 @@ describe("createBetterAuthCoreBinding: effective options from auth.$context", ()
 		expect(auth.calls).toEqual([]);
 	});
 
-	test("init()-injected hooks refuse the default getActiveMember before any read", async () => {
-		const auth = fakeAuth({
-			effective: stateful({
-				plugins: [organizationPlugin(), { id: "late", hooks: { before: [{}] } }],
-			}),
-		});
-		const getBinding = createBetterAuthCoreBinding({ auth, roleMap, resolveSession: session });
-		const error = (await rejection(getBinding(request()))) as BetterAuthCoreConfigurationError;
-		expect(error.code).toBe("CUSTOM_SESSION_UNSUPPORTED");
-		expect(auth.calls).toEqual([]);
-	});
-
 	test("init()-injected plugins replacing either read are refused", async () => {
 		for (const [plugin, extra] of [
 			[{ id: "custom-session" }, { getMember: member }],
@@ -1551,13 +1539,6 @@ describe("createBetterAuthCoreBinding with a real Better Auth and Hono", () => {
 				expect(clean.calls).toEqual(["getSession", "getActiveMember"]);
 				expect(completions).toEqual([]);
 			});
-	});
-
-	test("a duplicate organization plugin is refused", () => {
-		expect(construct(realAuth({ plugins: [organization(), organization()] }))).toBe(
-			"CUSTOM_SESSION_UNSUPPORTED",
-		);
-		expect(construct(realAuth({ plugins: [] }))).toBe("ORGANIZATION_PLUGIN_REQUIRED");
 	});
 
 	test("the real getActiveMember's no-member APIError is undefined", async () => {

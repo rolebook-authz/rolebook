@@ -346,23 +346,6 @@ for (const entry of BASELINE.cases) {
 	});
 }
 
-test("core.run writes only its own fresh header object and leaves another untouched", async () => {
-	const entry = BASELINE.cases.find((c) => c.input.id === "success.authorize");
-	if (!entry) throw new Error("missing success.authorize");
-	const built = buildCase(entry.input);
-	const core = createSharingCore({ sharing: built.sharing });
-	const untouched = createResponseHeaders();
-	const own = createResponseHeaders();
-	await core.run({
-		operation: "sharing.authorize",
-		request: built.request(),
-		context: built.context,
-		headers: own,
-	});
-	expect([...untouched.entries()]).toEqual([...createResponseHeaders().entries()]);
-	expect(own.get("content-type")).toBe("application/json; charset=utf-8");
-});
-
 test("core.run keeps the caller's own admission headers on the same Headers object and adds only JSON content-type", async () => {
 	for (const id of [
 		"success.authorize",

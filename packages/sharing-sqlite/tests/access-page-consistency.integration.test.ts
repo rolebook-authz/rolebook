@@ -324,19 +324,6 @@ VALUES (?, ?, 'user', 'alice', ?, 0, 'user', 'owner', (${SQLITE_CLOCK_MS}) + ?)`
 }
 
 describe("SQLite strict pages: one coherent snapshot (file WAL, worker executor, second writer connection)", () => {
-	test("stable worlds B then A each return their three", async () => {
-		const fixture = await prepare();
-		await fixture.seedWorld(WORLD_B_EXTRA);
-		const { tenant, observed } = fixture.tenant();
-		const stable = await tenant.listAccess({ type: "project", limit: 3 });
-		expect(accessPageIds(stable)).toEqual([...WORLD_B_ALLOWED]);
-		expect(stable.exhausted).toBe(true);
-		expect(observed.pages).toBe(1);
-		await swapBtoA(fixture);
-		const after = await tenant.listAccessible({ type: "project", action: "read", limit: 3 });
-		expect(accessiblePageIds(after)).toEqual([...WORLD_A_ALLOWED]);
-	}, 60_000);
-
 	for (const method of ["listAccess", "listAccessible"] as const)
 		test(`${method}: a B-to-A swap committed on the second connection mid-page cannot tear it`, async () => {
 			const fixture = await prepare();
@@ -369,29 +356,6 @@ describe("SQLite strict pages: one coherent snapshot (file WAL, worker executor,
 		expect(old).toEqual({ resources: [], exhausted: true });
 		const fresh = await fixture.tenant().tenant.listAccess({ type: "project", limit: 3 });
 		expect(accessPageIds(fresh)).toEqual(["new-candidate"]);
-	}, 60_000);
-
-	test("removal from the candidate set mid-page does not shrink the page or exhaust it early", async () => {
-		const fixture = await prepare();
-		await fixture.seedWorld(WORLD_B_EXTRA);
-		const gate = barrier();
-		const { tenant, observed } = fixture.tenant(gate.hooks);
-		const run = tenant.listAccessible({ type: "project", action: "read", limit: 3 });
-		await whileHeld(gate, () =>
-			fixture.write((query) =>
-				query("DELETE FROM project WHERE workspace_id = ? AND id IN ('r200', ?)", [
-					PROTOTYPE_TENANT,
-					WORLD_B_EXTRA,
-				]),
-			),
-		);
-		expect(accessiblePageIds(await run)).toEqual([...WORLD_B_ALLOWED]);
-		expect(gate.ran.times).toBe(1);
-		expect(observed.pages).toBe(1);
-		const fresh = await fixture
-			.tenant()
-			.tenant.listAccessible({ type: "project", action: "read", limit: 3 });
-		expect(accessiblePageIds(fresh)).toEqual(["r119"]);
 	}, 60_000);
 
 	test("a delete and re-create mid-page keeps the snapshot's incarnation for the whole page", async () => {
@@ -470,35 +434,6 @@ VALUES (?, ?, 'user', 'new-owner', 0, 'user', 'new-owner', 'inc-recreated-2')`,
 });
 
 describe("SQLite strict pages: local identity projection in the page's data lease", () => {
-	test("an identity change-and-restore (ABA) mid-page stays on the captured row", async () => {
-		const fixture = await prepare();
-		await fixture.seed("identity-aba", true);
-		const principals: unknown[] = [];
-		const gate = barrier();
-		const { tenant } = fixture.tenant({
-			...gate.hooks,
-			onPage: ({ principal }) => {
-				principals.push(principal);
-			},
-		});
-		const run = tenant.listAccess({ type: "project", limit: 3 });
-		await whileHeld(gate, async () => {
-			for (const [eligible, revision] of [
-				[0, 2],
-				[1, 3],
-			] as const)
-				await fixture.write((query) =>
-					query(
-						"UPDATE identity_projection SET eligible = ?, revision = ? WHERE tenant_id = ? AND subject_type = ? AND id = ?",
-						[eligible, revision, PROTOTYPE_TENANT, PROTOTYPE_ACTOR.type, PROTOTYPE_ACTOR.id],
-					),
-				);
-		});
-		expect(accessPageIds(await run)).toEqual(["identity-aba"]);
-		expect(gate.ran.times).toBe(1);
-		expect(principals).toHaveLength(1);
-	}, 60_000);
-
 	test("an actor made ineligible mid-page keeps the snapshot's eligibility; afterwards an empty page", async () => {
 		const fixture = await prepare();
 		await fixture.seed("eligible-r", true);

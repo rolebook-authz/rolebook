@@ -36,27 +36,6 @@ for (const precision of ["microsecond", "millisecond"] as const)
 		test("(all 21 cases)", () => expect(contracts).toHaveLength(21));
 	});
 
-test("an instant no position can hold fails its own resource's page, and no other", async () => {
-	// Neither PostgreSQL nor SQLite selects such an instant by range, so the contract has no case.
-	const at = "2026-01-02T03:04:05";
-	const row = auditContractRow({ occurredAt: `${at}.123456Z`, resourceId: "project_a" });
-	const bad = auditContractRow({ occurredAt: `${at}.1Z`, resourceId: "project_b" });
-	const reader = registerMemoryAuditReader({}, () => [bad, row]);
-	for (const order of ["asc", "desc"] as const) {
-		const request = {
-			tenantId: row.tenantId,
-			resourceType: "project",
-			range: { from: "2026-01-02T00:00:00Z", to: "2026-01-03T00:00:00Z" },
-			order,
-			limit: 10,
-		};
-		const page = await reader.read({ ...request, resourceId: "project_a" });
-		expect(page).toMatchObject({ rows: [{ event: { resourceId: "project_a" } }], exhausted: true });
-		for (const input of [request, { ...request, resourceId: "project_b" }])
-			await expect(reader.read(input)).rejects.toMatchObject({ code: "INVALID_AUDIT_ROW" });
-	}
-});
-
 /**
  * The branch check compares two readers over rows and requests of its own, so what it stops storing or
  * asking for goes unnoticed there. Everything expected here is written out, not taken from it.

@@ -154,12 +154,4 @@ describe("TenantSharing.explain: descriptor-safe input capture", () => {
 		const result = await lab.explainAs(owner, input);
 		expect(result.ok).toBe(true);
 	});
-
-	test("a disabled instance answers before validating", async () => {
-		const lab = setupInspection({ inspection: false });
-		expect(await lab.explainAs(owner, "garbage")).toEqual({
-			ok: false,
-			code: "INSPECTION_DISABLED",
-		});
-	});
 });

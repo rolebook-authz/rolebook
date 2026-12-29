@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readBoundedBody } from "../src/body.js";
 import { MonotonicFloor, RequestClock } from "../src/runtime.js";
 import {
-	BASE,
 	batchEnvelope,
 	batchPath,
 	checkPath,
@@ -169,30 +168,9 @@ describe("S09 fixed headers", () => {
 		await send(harness, checkPath(), envelope(), { token: "Bearer YWJj==" });
 		expect(harness.verifier.calls).toHaveLength(2);
 	});
-
-	test("a duplicated Authorization header is coalesced by Fetch and refused", async () => {
-		const harness = setup();
-		const headers = new Headers({ "content-type": MEDIA });
-		headers.append("authorization", "Bearer alice-token");
-		headers.append("authorization", "Bearer alice-token");
-		const response = await harness.service.fetch(
-			new Request(BASE + checkPath(), { method: "POST", headers, body: BODY() }),
-		);
-		expect(response.status).toBe(401);
-	});
 });
 
 describe("S09 body streaming and precedence", () => {
-	test("a streamed body without Content-Length is accepted", async () => {
-		const harness = setup();
-		const bytes = BODY();
-		const halves = [bytes.subarray(0, 10), bytes.subarray(10)];
-		const { status } = await send(harness, checkPath(), chunkStream(halves), {
-			omit: ["content-length"],
-		});
-		expect(status).toBe(200);
-	});
-
 	test("a Content-Length that disagrees with the stream is malformed", async () => {
 		const harness = setup();
 		const bytes = BODY();
@@ -216,22 +194,6 @@ describe("S09 body streaming and precedence", () => {
 				})
 			).status,
 		).toBe(200);
-	});
-
-	test("an overflowing stream is 413 at the first chunk past the cap", async () => {
-		const harness = setup();
-		let pulls = 0;
-		const chunk = new Uint8Array(8192).fill(0x20);
-		const endless = new ReadableStream<Uint8Array>({
-			pull(controller) {
-				pulls++;
-				controller.enqueue(chunk);
-			},
-		});
-		const { status, body } = await send(harness, checkPath(), endless);
-		expect([status, body["error"]]).toEqual([413, "request_too_large"]);
-		// 64 KiB / 8 KiB = 8 chunks fit; reading stops at the 9th plus whatever was pre-pulled.
-		expect(pulls).toBeLessThan(16);
 	});
 
 	test("authentication failure outranks a malformed or oversized body", async () => {

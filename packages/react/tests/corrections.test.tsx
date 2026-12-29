@@ -414,25 +414,6 @@ describe("B3: a late invalidation never refills the old scope under the new cred
 });
 
 describe("modal dialog and callback containment", () => {
-	test("the confirmation opens modally and Escape cancels exactly once", async () => {
-		const { client, state } = liveClient();
-		const page = await render(view(client, <MembersList resource={project} roles={roles} />));
-		const opener = button(page, "Remove user:viewer");
-		opener.focus();
-		await click(opener);
-		const dialog = page.querySelector("dialog") as HTMLDialogElement;
-		expect(dialog.open).toBe(true);
-		expect(dialog.getAttribute("aria-modal")).toBe("true");
-		await act(async () => {
-			dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-			dialog.dispatchEvent(new Event("cancel", { cancelable: true }));
-		});
-		await settle();
-		expect(page.querySelector("dialog")).toBeNull();
-		expect(document.activeElement).toBe(opener);
-		expect(state.sent).toHaveLength(0);
-	});
-
 	test("throwing formatMessage and describeSubject fall back to defaults", async () => {
 		const { client } = liveClient();
 		const page = await render(

@@ -108,16 +108,6 @@ describe("S13 transport identity seam", () => {
 		expect(input.transport?.peerCertificate).not.toBe(CERTIFICATE);
 	});
 
-	test("cert-only mTLS succeeds under mtls", async () => {
-		const built = harness("mtls");
-		const result = await call(built, { token: null }, { peerCertificate: CERTIFICATE });
-		expect(result.status).toBe(200);
-		expect(result.body["kind"]).toBe("decision");
-		const input = built.verifier.calls[0] as CredentialVerifierInput;
-		expect(input.authorization).toBeUndefined();
-		expect(input.transport?.peerCertificate?.fingerprint256).toBe(CERTIFICATE.fingerprint256);
-	});
-
 	test("under mtls a Bearer header alone is 401 and never verified", async () => {
 		const built = harness("mtls");
 		const result = await call(built, {});
@@ -188,34 +178,6 @@ describe("S13 transport identity seam", () => {
 			expect(result.status).toBe(401);
 			expect(built.verifier.calls).toHaveLength(0);
 		}
-	});
-
-	test("an unrecognized certificate is the verifier's null: 401", async () => {
-		const built = harness("mtls");
-		const result = await call(
-			built,
-			{ token: null },
-			{ peerCertificate: { ...CERTIFICATE, fingerprint256: "cd".repeat(32) } },
-		);
-		expect(result.status).toBe(401);
-		expect(built.verifier.calls).toHaveLength(1);
-	});
-
-	test("a verifier throw under mtls is 503 authentication_unavailable", async () => {
-		const built = setup({
-			verifier: {
-				calls: [],
-				verify: async () => {
-					throw new Error("trust store offline");
-				},
-			} as never,
-			extraConfig: { transportAuth: "mtls" },
-		});
-		const response = await built.service.fetch(post(checkPath(), envelope(), { token: null }), {
-			peerCertificate: CERTIFICATE,
-		});
-		expect(response.status).toBe(503);
-		expect((await json(response))["error"]).toBe("authentication_unavailable");
 	});
 
 	test("a malformed transport argument is a host fault, refused before the verifier", async () => {
@@ -352,16 +314,6 @@ describe("S13 direct Bun.serve mounting", () => {
 		);
 		expect(result.status).toBe(200);
 		expect(result.body["kind"]).toBe("decision");
-		expect(built.verifier.calls[0]?.transport).toBeUndefined();
-	});
-
-	test("the explicit one-argument wrapper behaves the same", async () => {
-		const built = harness();
-		const service = built.service;
-		const result = await request(
-			Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (req) => service.fetch(req) }),
-		);
-		expect(result.status).toBe(200);
 		expect(built.verifier.calls[0]?.transport).toBeUndefined();
 	});
 

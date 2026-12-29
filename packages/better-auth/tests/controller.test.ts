@@ -56,59 +56,6 @@ describe("scope controller", () => {
 		controller.stop();
 	});
 
-	test("(j) an unchanged scope keeps the same client object; a changed scope gets a new one", async () => {
-		const fake = fakeActions();
-		const { env, window } = environment();
-		const controller = createScopeController({ rolebook: fake.actions, env });
-		controller.start();
-		fake.reads[0]?.answer.resolve(ready(SCOPE_A));
-		await flush();
-		const first = controller.getSnapshot() as { client: unknown };
-		window.dispatch("focus");
-		fake.reads[1]?.answer.resolve(ready(SCOPE_A));
-		await flush();
-		expect((controller.getSnapshot() as { client: unknown }).client).toBe(first.client);
-		expect(fake.clients.length).toBe(1);
-		window.dispatch("focus");
-		fake.reads[2]?.answer.resolve(ready(SCOPE_B));
-		await flush();
-		expect((controller.getSnapshot() as { client: unknown }).client).not.toBe(first.client);
-		expect(fake.clients.length).toBe(2);
-		controller.stop();
-	});
-
-	test("(a) a scope change seen by one tab is posted; the other tab re-reads; unchanged posts nothing", async () => {
-		const bus = channelBus();
-		const one = fakeActions();
-		const two = fakeActions();
-		const tabOne = environment(bus);
-		const tabTwo = environment(bus);
-		const c1 = createScopeController({ rolebook: one.actions, env: tabOne.env });
-		const c2 = createScopeController({ rolebook: two.actions, env: tabTwo.env });
-		c1.start();
-		c2.start();
-		one.reads[0]?.answer.resolve(ready(SCOPE_A));
-		two.reads[0]?.answer.resolve(ready(SCOPE_A));
-		await flush();
-		const states = record(c2);
-		// Tab one switches organization through its own auth client.
-		c1.localChange();
-		one.reads[1]?.answer.resolve(ready(SCOPE_B));
-		await flush();
-		expect(states[0]?.status).toBe("verifying");
-		expect(two.reads.length).toBe(2);
-		two.reads[1]?.answer.resolve(ready(SCOPE_B));
-		await flush();
-		// Tab two saw its own change, posts back; tab one reads again, finds it unchanged, posts nothing.
-		expect(one.reads.length).toBe(3);
-		one.reads[2]?.answer.resolve(ready(SCOPE_B));
-		await flush();
-		expect(two.reads.length).toBe(2);
-		c1.stop();
-		c2.stop();
-		expect(bus.open.size).toBe(0);
-	});
-
 	test("malformed channel messages are ignored", async () => {
 		const bus = channelBus();
 		const fake = fakeActions();

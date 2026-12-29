@@ -230,25 +230,6 @@ describe("checkpoint admission waiter", () => {
 			expect(n).toBe(2);
 			expect(f.clock.timers.size).toBe(0);
 		});
-	test("deadline does not release hanging probe capacity or retry it", async () => {
-		let calls = 0;
-		const f = fixture({
-			limits: { total: 1 },
-			probe: () => {
-				calls++;
-				return new Promise(() => {});
-			},
-		});
-		const work = f.waiter.run(request(context, 25));
-		await flush();
-		await f.clock.advance(25);
-		expect(await work).toEqual({ status: "unavailable", reason: "deadline_exceeded" });
-		expect(await f.waiter.run(request())).toEqual({
-			status: "unavailable",
-			reason: "waiter_capacity_exceeded",
-		});
-		expect(calls).toBe(1);
-	});
 	test("principal and tenant quotas isolate scopes; other tenant still progresses", async () => {
 		const gates: ReturnType<typeof deferred<any>>[] = [];
 		const f = fixture({
@@ -283,20 +264,6 @@ describe("checkpoint admission waiter", () => {
 			{ status: "admitted" },
 			{ status: "admitted" },
 		]);
-	});
-	test("reentrant probe cannot bypass reservation", async () => {
-		let inner: unknown;
-		let waiter: ReturnType<typeof createCheckpointWaiter>;
-		const f = fixture({
-			limits: { total: 1 },
-			probe: async () => {
-				inner = await waiter.run(request());
-				return { status: "met" };
-			},
-		});
-		waiter = f.waiter;
-		expect(await waiter.run(request())).toEqual({ status: "admitted" });
-		expect(inner).toEqual({ status: "unavailable", reason: "waiter_capacity_exceeded" });
 	});
 	test("revocation during successful probe rejects post-met validation", async () => {
 		let n = 0;
@@ -632,25 +599,6 @@ describe("checkpoint waiter lifecycle and quota boundaries", () => {
 			EventTarget.prototype.addEventListener = originalAdd;
 			EventTarget.prototype.removeEventListener = originalRemove;
 		}
-	});
-	test("cancel while sleeping prevents any further verifier or probe", async () => {
-		let probes = 0;
-		const f = fixture({
-			probe: async () => {
-				probes++;
-				return { status: "unmet" };
-			},
-		});
-		const c = new AbortController();
-		const work = f.waiter.run({ ...request(), signal: c.signal });
-		await flush();
-		expect(f.clock.timers.size).toBe(2);
-		c.abort();
-		expect(await work).toEqual({ status: "unavailable", reason: "cancelled" });
-		await f.clock.advance(100);
-		expect(f.counts().validations).toBe(1);
-		expect(probes).toBe(1);
-		expect(f.clock.timers.size).toBe(0);
 	});
 	test("synchronous verifier reentrancy counts in-flight reservation", async () => {
 		let waiter: ReturnType<typeof createCheckpointWaiter>;

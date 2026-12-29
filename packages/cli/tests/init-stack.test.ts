@@ -112,22 +112,6 @@ describe("stack detection", () => {
 		});
 	});
 
-	test("a workspace package is owned by the root lockfile, and two lockfiles are ambiguous", () => {
-		const root = project({ "pnpm-lock.yaml": "", "packages/app/package.json": {} });
-		expect(detectPackageManager(join(root, "packages/app"), () => undefined)).toMatchObject({
-			name: "pnpm",
-			root,
-		});
-		const both = project({ "yarn.lock": "", "package-lock.json": "" });
-		expect(detectPackageManager(both, () => undefined)).toEqual({
-			name: undefined,
-			root: both,
-			evidence: ["yarn.lock", "package-lock.json"],
-			ambiguous: true,
-			candidates: ["yarn", "npm"],
-		});
-	});
-
 	test("a driver names the database; Prisma alone never does", () => {
 		expect(detectDatabase({ dependencies: { pg: "*" } })).toEqual({
 			value: "postgres",

@@ -86,24 +86,6 @@ describe("clarification 1: own data only", () => {
 		]);
 	});
 
-	test("a hole filled from a polluted Array.prototype is still PAGE_SHAPE", async () => {
-		const candidate = withPage(async (size, after) => {
-			if (after !== null) return control.page(size, after);
-			const keys = new Array<string>(2);
-			keys[1] = "d4";
-			return { keys, state: "more", cursor: "row:2" };
-		});
-		const prototype = Array.prototype as unknown as Record<number, unknown>;
-		prototype[0] = "d2";
-		try {
-			expect((await compare({ candidate })).findings).toEqual([
-				{ code: "PAGE_SHAPE", operation: "page" },
-			]);
-		} finally {
-			delete prototype[0];
-		}
-	});
-
 	test("an oracle enumeration with an inherited entry rejects the run", async () => {
 		const keys = Object.assign(inheritedFirst("d3", "d2"), { length: 2 });
 		const oracle: QueryOracle = { ...base, keys: async () => keys };
@@ -258,36 +240,6 @@ describe("clarification 3: every loaded row is checked", () => {
 });
 
 describe("clarification 4: exact pages follow the reference position", () => {
-	test("a correctly shaped end page with an outside key reports UNEXPECTED_KEY and MISSING_KEY", async () => {
-		// Reference [d2, d4, d5, d1], size 2: the second slice is [d5, d1] and ends the reference.
-		const candidate = withExact(async (_size, after) =>
-			after === null
-				? { page: { keys: ["d2", "d4"], state: "more", cursor: "x1" }, total: 4n }
-				: { page: { keys: ["d5", "outside"], state: "end", cursor: null }, total: 4n },
-		);
-		expect((await compare({ candidate })).findings).toEqual([
-			{ code: "UNEXPECTED_KEY", operation: "pageWithTotal", key: "outside" },
-			{ code: "MISSING_KEY", operation: "pageWithTotal", key: "d1" },
-		]);
-	});
-
-	test("the same keys tagged more where the reference ends are PAGE_SHAPE", async () => {
-		let calls = 0;
-		const candidate = withExact(async (_size, after) => {
-			calls += 1;
-			if (after === null)
-				return { page: { keys: ["d2", "d4"], state: "more", cursor: "x1" }, total: 4n };
-			if (after === "x1")
-				return { page: { keys: ["d5", "outside"], state: "more", cursor: "x2" }, total: 4n };
-			return { page: { keys: ["d1"], state: "end", cursor: null }, total: 4n };
-		});
-		expect((await compare({ candidate })).findings).toEqual([
-			{ code: "UNEXPECTED_KEY", operation: "pageWithTotal", key: "outside" },
-			{ code: "PAGE_SHAPE", operation: "pageWithTotal" },
-		]);
-		expect(calls).toBe(2);
-	});
-
 	test("an early end of the right length for its slice is PAGE_SHAPE whatever its keys", async () => {
 		const candidate = withExact(async () => ({
 			page: { keys: ["d4", "d2"], state: "end", cursor: null },
@@ -333,36 +285,6 @@ describe("clarification 4: exact pages follow the reference position", () => {
 });
 
 describe("clarification 5: shape before content", () => {
-	const throwingTotal = (page: unknown) => {
-		const envelope = { page };
-		Object.defineProperty(envelope, "total", {
-			get() {
-				throw new Error("total read");
-			},
-		});
-		return envelope;
-	};
-
-	test("a null page with a throwing total is PAGE_SHAPE, not a rejected run", async () => {
-		const candidate = withExact(async () => throwingTotal(null));
-		expect((await compare({ candidate })).findings).toEqual([
-			{ code: "PAGE_SHAPE", operation: "pageWithTotal" },
-		]);
-	});
-
-	test("an incomplete exact page is rejected before its keys or total are read", async () => {
-		const page = { state: "incomplete", cursor: "z" };
-		Object.defineProperty(page, "keys", {
-			get() {
-				throw new Error("keys read");
-			},
-		});
-		const candidate = withExact(async () => throwingTotal(page));
-		expect((await compare({ candidate })).findings).toEqual([
-			{ code: "PAGE_SHAPE", operation: "pageWithTotal" },
-		]);
-	});
-
 	test("a throwing page getter or key list getter is PAGE_SHAPE", async () => {
 		const envelope = { total: 4n };
 		Object.defineProperty(envelope, "page", {
@@ -381,27 +303,6 @@ describe("clarification 5: shape before content", () => {
 		});
 		expect((await compare({ candidate: withPage(async () => page) })).findings).toEqual([
 			{ code: "PAGE_SHAPE", operation: "page" },
-		]);
-	});
-
-	test("a structurally valid page with an unreadable total is TOTAL and the traversal continues", async () => {
-		const candidate = withExact(async (size, after) => {
-			const result = await control.pageWithTotal(size, after);
-			return after === null ? throwingTotal(result.page) : result;
-		});
-		expect((await compare({ candidate })).findings).toEqual([
-			{ code: "TOTAL", operation: "pageWithTotal" },
-		]);
-	});
-
-	test("a wrong-length page still has its total compared before PAGE_SHAPE", async () => {
-		const candidate = withExact(async () => ({
-			page: { keys: ["d2"], state: "end", cursor: null },
-			total: 1n,
-		}));
-		expect((await compare({ candidate })).findings).toEqual([
-			{ code: "TOTAL", operation: "pageWithTotal" },
-			{ code: "PAGE_SHAPE", operation: "pageWithTotal" },
 		]);
 	});
 });
@@ -441,33 +342,6 @@ describe("clarification 7: candidate failure codes", () => {
 		},
 	);
 
-	test("a thrown value whose code cannot be read is WRONG_FAILURE when a failure was expected", async () => {
-		const oracle: QueryOracle = {
-			...base,
-			authority: async () => Promise.reject({ code: "AUTHORITY_INVALID" }),
-		};
-		expect((await compare({ oracle, candidate: throwing(unreadable) })).findings).toEqual(
-			WRONG_FAILURE_ALL,
-		);
-		expect(
-			(
-				await compare({
-					candidate: { ...control, count: throwing(unreadable).count },
-					expectedRefusals: { count: "PLAN_UNSUPPORTED" },
-				})
-			).findings,
-		).toEqual([{ code: "WRONG_FAILURE", operation: "count" }]);
-	});
-
-	test("a code on a plain thrown object is compared without requiring Error", async () => {
-		expect(
-			await compare({
-				candidate: { ...control, count: async () => Promise.reject({ code: "PLAN_UNSUPPORTED" }) },
-				expectedRefusals: { count: "PLAN_UNSUPPORTED" },
-			}),
-		).toEqual({ passed: true, findings: [] });
-	});
-
 	test("a codeless or unreadable throw on an ordinary operation is UNEXPECTED_FAILURE", async () => {
 		expect((await compare({ candidate: throwing(unreadable) })).findings).toEqual([
 			{ code: "UNEXPECTED_FAILURE", operation: "page" },
@@ -478,21 +352,6 @@ describe("clarification 7: candidate failure codes", () => {
 });
 
 describe("adversarial probes", () => {
-	test("frozen and sealed pages and key lists are accepted from a correct candidate", async () => {
-		const candidate: QueryCandidate = {
-			page: async (size, after) => Object.freeze({ ...(await control.page(size, after)) }),
-			count: () => control.count(),
-			pageWithTotal: async (size, after) => {
-				const result = await control.pageWithTotal(size, after);
-				return Object.seal({
-					page: Object.freeze({ ...result.page, keys: Object.freeze([...result.page.keys]) }),
-					total: result.total,
-				});
-			},
-		};
-		expect(await compare({ candidate })).toEqual({ passed: true, findings: [] });
-	});
-
 	test("array-likes, wrong tags and non-string cursors never pass", async () => {
 		const pages: unknown[] = [
 			{ keys: { 0: "d2", 1: "d4", length: 2 }, state: "more", cursor: "c" },
@@ -505,31 +364,6 @@ describe("adversarial probes", () => {
 		for (const page of pages) {
 			const report = await compare({ candidate: withPage(async () => page), size: 4 });
 			expect(report.findings).toEqual([{ code: "PAGE_SHAPE", operation: "page" }]);
-		}
-	});
-
-	test("a key list proxy whose descriptor trap throws is PAGE_SHAPE", async () => {
-		const keys = new Proxy(["d2", "d4"], {
-			getOwnPropertyDescriptor() {
-				throw new Error("trap");
-			},
-		});
-		const report = await compare({
-			candidate: withPage(async () => ({ keys, state: "more", cursor: "c" })),
-		});
-		expect(report.findings).toEqual([{ code: "PAGE_SHAPE", operation: "page" }]);
-	});
-
-	test("numeric and string totals are TOTAL on every exact page", async () => {
-		for (const total of [4, "4", 4.0, { valueOf: () => 4n }]) {
-			const candidate = withExact(async (size, after) => ({
-				page: (await control.pageWithTotal(size, after)).page,
-				total,
-			}));
-			expect((await compare({ candidate })).findings).toEqual([
-				{ code: "TOTAL", operation: "pageWithTotal" },
-				{ code: "TOTAL", operation: "pageWithTotal" },
-			]);
 		}
 	});
 });

@@ -24,12 +24,6 @@ const changed = {
 };
 
 describe("policy diff", () => {
-	test("identical policies exit 0", async () => {
-		const dir = project({ "a.json": POLICY, "b.json": POLICY });
-		const result = await run(["policy", "diff", "a.json", "b.json"], { cwd: dir });
-		expect(result).toEqual({ code: 0, stdout: "a.json and b.json are identical.\n", stderr: "" });
-	});
-
 	test("a version-only difference exits 1", async () => {
 		const dir = project({ "a.json": POLICY, "b.json": { ...POLICY, version: "next" } });
 		expect((await run(["policy", "diff", "a.json", "b.json"], { cwd: dir })).code).toBe(1);

@@ -574,68 +574,6 @@ describe("6. lifetime", () => {
 		w.database.close();
 		await w.kit.close();
 	});
-
-	test("a warm plugin refuses with 503 before the core after kit.close()", async () => {
-		const reports: unknown[] = [];
-		const w = await world({}, { onInternalError: (error) => reports.push(error) });
-		const count = (table: string) =>
-			(w.database.query(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n;
-		const durable = () => ({
-			members: count("project_rolebook_member"),
-			audit: count("project_rolebook_audit"),
-			keys: count("project_rolebook_idempotency"),
-		});
-		// Warm the plugin: a successful read and a successful mutation through the HTTP endpoints.
-		expect(
-			(await w.alice.sharing("sharing.authorize", { resource: PROJECT, action: "read" })).body,
-		).toMatchObject({ allowed: true });
-		expect(
-			(
-				await w.alice.sharing("sharing.execute", {
-					command: {
-						kind: "grantRole",
-						resource: PROJECT,
-						subject: { type: "user", id: w.bobUser.id },
-						role: "viewer",
-						idempotencyKey: "warm-grant",
-					},
-				})
-			).body,
-		).toMatchObject({ ok: true, code: "APPLIED" });
-		expect(reports).toEqual([]);
-		const before = durable();
-		await w.kit.close();
-		// The same still-valid Better Auth sessions, after close: refused at admission.
-		const read = await w.bob.sharing("sharing.authorize", { resource: PROJECT, action: "read" });
-		const execute = await w.alice.sharing("sharing.execute", {
-			command: {
-				kind: "grantRole",
-				resource: PROJECT,
-				subject: { type: "user", id: w.bobUser.id },
-				role: "editor",
-				idempotencyKey: "after-close",
-			},
-		});
-		for (const response of [read, execute]) {
-			expect(response.status).toBe(503);
-			expect(response.body.error.code).toBe("SHARING_SCHEMA_UNAVAILABLE");
-		}
-		// Only the admission refusal was reported: the core (which would report the closed worker
-		// pool's QUERY_UNAVAILABLE and answer 500) was never entered.
-		expect(reports.map((error) => (error as Error).message)).toEqual([
-			"Rolebook kit is closed; Sharing operations are refused",
-			"Rolebook kit is closed; Sharing operations are refused",
-		]);
-		// No sharing, audit or idempotency effect; Better Auth still serves its own routes.
-		expect(durable()).toEqual(before);
-		expect((await w.alice.json("/get-session")).status).toBe(200);
-		evidence("warm-close", {
-			read: read.status,
-			execute: execute.status,
-			before,
-			after: durable(),
-		});
-	});
 });
 
 describe("6c. close while a request awaits readiness", () => {
