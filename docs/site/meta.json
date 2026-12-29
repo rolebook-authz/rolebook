@@ -73,6 +73,7 @@
 		"migrate",
 		"migrating-from-casl",
 		"migrating-from-casbin",
-		"migrating-from-cerbos"
+		"migrating-from-cerbos",
+		"migrating-from-openfga"
 	]
 }
