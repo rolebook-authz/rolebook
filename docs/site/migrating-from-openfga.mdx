@@ -335,9 +335,13 @@ database, with the tenant on every row. Take the tenant from your own tables, be
 [`diffImportPlans`](/docs/migrate#applying-rolling-back-and-cutting-over). It covers the planned rows only, so diff
 the wider ones yourself.
 
-A plan holds at most 100,000 rows and 256 assignments for each subject. If a user has more, plan each workspace under
-its own `importId`. One binding also takes at most 256. At check time, load every row for the user and their teams on
-the document **and all of its ancestors**, and leave out the rest.
+A plan holds at most 100,000 rows and 256 distinct assignments for each subject. If a tenant or subject exceeds either
+limit, split the import into bounded batches that stay within both (for example, by workspace, and further within a
+workspace by a stable key such as a document ID hash), and give each batch its own distinct, stable `importId`. When you
+re-import, re-plan and reconcile every `importId` you previously used—including batches that are now empty—so removed
+assignments are cleared. One binding also takes at most 256 assignments. At check time, load every row for the user and
+their teams on the document **and all of its ancestors**, and leave out the rest; never truncate a subject's runtime
+bindings past 256.
 
 ## Replay the decisions
 
@@ -504,6 +508,11 @@ export async function openfgaAllows(user: string, relation: string, object: stri
 }
 ```
 
+This module builds one client for a shared store, which is safe when IDs are globally unique across all tenants. If you
+give each tenant its own store, keep a per-tenant `OpenFgaClient` (from your trusted tenant mapping) with that tenant's
+pinned `storeId` and `authorizationModelId`, and refuse the request when the tenant has no configured mapping instead of
+falling back to a default store or model.
+
 ### Keep both systems on known revisions
 
 **A comparison is only evidence when both systems saw the same facts.** Your database and OpenFGA do not share a
@@ -539,9 +548,13 @@ declare const policy: RolebookPolicy;
 // Both read your database. Return false when the row is missing.
 declare function isTenantMember(tenant: string, user: string): Promise<boolean>;
 declare function documentInTenant(tenant: string, document: string): Promise<boolean>;
-// The two revisions, and requestFor() rebuilt from your tables for one tenant.
+// Read both revisions from the primary, and return loadRequest()'s request with the app revision from that same snapshot.
 declare function revisions(tenant: string): Promise<{ app: string; openfga: string }>;
-declare function loadRequest(tenant: string, user: string, document: string): Promise<AuthorizationRequest>;
+declare function loadRequest(
+  tenant: string,
+  user: string,
+  document: string,
+): Promise<{ request: AuthorizationRequest; app: string }>;
 // Your logger. It must not throw.
 declare function logShadowFailure(error: unknown): void;
 
@@ -583,9 +596,13 @@ export async function canEdit(tenant: string, user: string, document: string): P
   if (!before) return allowed;
 
   try {
-    const request = await loadRequest(tenant, user, document);
+    const { request, app } = await loadRequest(tenant, user, document);
     const after = await revisions(tenant);
-    const same = before.app === before.openfga && after.app === before.app && after.openfga === before.app;
+    const same =
+      before.app === before.openfga &&
+      app === before.app &&
+      after.app === before.app &&
+      after.openfga === before.app;
     const revision = `${tenant}/${before.app}`;
     const time = new Date().toISOString(); // No rule in this policy reads a clock.
     shadow.compare({
