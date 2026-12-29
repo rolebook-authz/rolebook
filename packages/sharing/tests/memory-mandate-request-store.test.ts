@@ -102,4 +102,54 @@ describe("memory mandate request store", () => {
 			expect(await uses.listPending(await store.session(tx))).toEqual([row("one")]);
 		});
 	});
+
+	test("binds to one grant store and rejects sessions from another instance", async () => {
+		const first = createMemoryDelegationGrantStore(() => NOW);
+		const second = createMemoryDelegationGrantStore(() => NOW);
+		const store = createMemoryMandateRequestStore();
+		const sharedError = new TypeError(
+			"Memory mandate request store cannot be shared across createMemoryDelegationGrantStore() instances",
+		);
+		let opened!: () => void;
+		let release!: () => void;
+		const ready = new Promise<void>((resolve) => {
+			opened = resolve;
+		});
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const holding = first.transaction(async (tx) => {
+			const requests = await store.session(tx);
+			expect(await requests.insert(row("first"))).toBe(true);
+			opened();
+			await gate;
+		});
+		await ready;
+		await second.transaction(async (tx) => {
+			await expect(store.session(tx)).rejects.toThrow(sharedError);
+		});
+		release();
+		await holding;
+		await second.transaction(async (tx) => {
+			await expect(store.session(tx)).rejects.toThrow(sharedError);
+		});
+		await first.transaction(async (tx) => {
+			expect(await uses.listPending(await store.session(tx))).toEqual([row("first")]);
+		});
+	});
+
+	test("concurrent inserts with the same idempotency key store only one row", async () => {
+		const grants = createMemoryDelegationGrantStore(() => NOW);
+		const store = createMemoryMandateRequestStore();
+		await grants.transaction(async (tx) => {
+			const requests = await store.session(tx);
+			const first: MandateRequestRow = { ...row("a"), idempotencyKey: "same-key" };
+			const second: MandateRequestRow = { ...row("b"), idempotencyKey: "same-key" };
+			expect(await Promise.all([requests.insert(first), requests.insert(second)])).toEqual([
+				true,
+				false,
+			]);
+			expect(await uses.listPending(requests)).toEqual([first]);
+		});
+	});
 });

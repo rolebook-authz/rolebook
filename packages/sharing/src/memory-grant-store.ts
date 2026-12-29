@@ -8,6 +8,7 @@ import type {
 import type { DelegationGrantRow } from "./delegated-grants.js";
 
 interface TransactionHooks {
+	readonly store: object;
 	readonly commit: (() => void)[];
 	readonly close: (() => void)[];
 }
@@ -36,6 +37,7 @@ export function onMemoryGrantClose(session: DelegationGrantSession, close: () =>
  * Writers serialize and publish their complete snapshot on commit.
  */
 export function createMemoryDelegationGrantStore(clock: () => number = Date.now) {
+	const store = {};
 	let rows = new Map<string, DelegationGrantRow>();
 	let receipts = new Map<string, GrantWriteReceipt & { readonly createdAt: number }>();
 	let audit: DelegationAuditEvent[] = [];
@@ -116,7 +118,7 @@ export function createMemoryDelegationGrantStore(clock: () => number = Date.now)
 				bindGrantRollback(session, (error) => {
 					failed = { error };
 				});
-				const hooks: TransactionHooks = { commit: [], close: [] };
+				const hooks: TransactionHooks = { store, commit: [], close: [] };
 				openTransactions.set(session, hooks);
 				let answer: T;
 				try {

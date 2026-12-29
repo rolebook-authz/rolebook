@@ -12,11 +12,13 @@ import {
 } from "./memory-grant-store.js";
 
 /**
- * Process-local, in-memory request store for tests and local development. It joins a transaction of
- * `createMemoryDelegationGrantStore()`: requests and grants are published together or not at all. A
- * session is unusable once that transaction's callback ends.
+ * Process-local, in-memory request store for tests and local development. It binds on first use to
+ * one `createMemoryDelegationGrantStore()` instance, rejects transactions from any other store, and
+ * publishes requests and grants together or not at all. A session is unusable once that
+ * transaction's callback ends.
  */
 export function createMemoryMandateRequestStore(): MandateRequestStore<DelegationGrantSession> {
+	let boundStore: object | undefined;
 	let rows = new Map<string, MandateRequestRow>();
 	const drafts = new WeakMap<DelegationGrantSession, Map<string, MandateRequestRow>>();
 	const keyOf = (tenantId: string, requestId: string) => JSON.stringify([tenantId, requestId]);
@@ -24,9 +26,19 @@ export function createMemoryMandateRequestStore(): MandateRequestStore<Delegatio
 		row.tenantId === scope.tenantId &&
 		row.audience === scope.audience &&
 		row.originRunId === scope.originRunId;
+	const findRowByKey = (
+		map: Map<string, MandateRequestRow>,
+		scope: MandateRequestRunScope,
+		idempotencyKey: string,
+	) => [...map.values()].find((row) => ofRun(row, scope) && row.idempotencyKey === idempotencyKey);
 	return Object.freeze({
 		async session(tx: DelegationGrantSession): Promise<MandateRequestSession> {
-			assertOpenMemoryGrantSession(tx);
+			const { store } = assertOpenMemoryGrantSession(tx);
+			if (boundStore === undefined) boundStore = store;
+			else if (boundStore !== store)
+				throw new TypeError(
+					"Memory mandate request store cannot be shared across createMemoryDelegationGrantStore() instances",
+				);
 			let draft = drafts.get(tx);
 			if (!draft) {
 				draft = new Map(rows);
@@ -46,9 +58,7 @@ export function createMemoryMandateRequestStore(): MandateRequestStore<Delegatio
 			const read = async (tenantId: string, requestId: string) =>
 				open().get(keyOf(tenantId, requestId));
 			const findByKey = async (scope: MandateRequestRunScope, idempotencyKey: string) =>
-				[...open().values()].find(
-					(row) => ofRun(row, scope) && row.idempotencyKey === idempotencyKey,
-				);
+				findRowByKey(open(), scope, idempotencyKey);
 			return Object.freeze({
 				read,
 				// Memory transactions run one at a time, so reading a row already excludes every writer.
@@ -60,9 +70,10 @@ export function createMemoryMandateRequestStore(): MandateRequestStore<Delegatio
 					).length;
 				},
 				async insert(row) {
+					const map = open();
 					const key = keyOf(row.tenantId, row.requestId);
-					if (open().has(key) || (await findByKey(row, row.idempotencyKey))) return false;
-					open().set(key, Object.freeze({ ...row }));
+					if (map.has(key) || findRowByKey(map, row, row.idempotencyKey)) return false;
+					map.set(key, Object.freeze({ ...row }));
 					return true;
 				},
 				async settle({ tenantId, requestId, state, grantId, decidedAt }) {

@@ -404,8 +404,11 @@ suite("PostgreSQL mandate requests", () => {
 				async () => {},
 				async (doc) => {
 					const client = await pool.connect();
+					let inTransaction = false;
+					let destroy = false;
 					try {
 						await client.query("BEGIN");
+						inTransaction = true;
 						await client.query("DELETE FROM document WHERE id=$1", [doc.id]);
 						await client.query(
 							"INSERT INTO document(tenant_id,id,version,parent_id,title) VALUES ('tenant',$1,'1','home','before')",
@@ -416,8 +419,16 @@ suite("PostgreSQL mandate requests", () => {
 							[doc.id],
 						);
 						await client.query("COMMIT");
+						inTransaction = false;
 					} finally {
-						client.release();
+						if (inTransaction) {
+							try {
+								await client.query("ROLLBACK");
+							} catch {
+								destroy = true;
+							}
+						}
+						client.release(destroy);
 					}
 				},
 			],
@@ -560,8 +571,11 @@ suite("PostgreSQL mandate requests", () => {
 			const requests = makeRequests({ requestTtlMs: 1500 });
 			const { doc, requestId } = await filed(requests);
 			const client = await pool.connect();
+			let inTransaction = false;
+			let destroy = false;
 			try {
 				await client.query("BEGIN");
+				inTransaction = true;
 				const { rows } = await client.query(
 					`SELECT expires_at, pg_backend_pid() AS pid FROM ${TABLE} WHERE request_id=$1 FOR UPDATE`,
 					[requestId],
@@ -576,9 +590,17 @@ suite("PostgreSQL mandate requests", () => {
 					[rows[0].expires_at],
 				);
 				await client.query("ROLLBACK");
+				inTransaction = false;
 				expect(await deciding).toEqual(CONFLICT);
 			} finally {
-				client.release();
+				if (inTransaction) {
+					try {
+						await client.query("ROLLBACK");
+					} catch {
+						destroy = true;
+					}
+				}
+				client.release(destroy);
 			}
 			expect(await stored(requestId)).toMatchObject({ state: "pending", grant_id: null });
 			expect(await doc.counts()).toEqual(state());

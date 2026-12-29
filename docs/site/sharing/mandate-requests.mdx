@@ -458,8 +458,10 @@ a mandate.
 
 `recordBinding` works as it does for [`start()`](/docs/sharing/agent-runs#recording-the-run-with-your-job):
 it runs inside the approval's transaction, for new and repeated approvals, and can run more than
-once. If it throws, the grant, the decision and its own writes are all rolled back, and the request
-stays pending. `AgentRunBindingConflictError` gives `CONFLICT`, any other error `UNAVAILABLE`.
+once. If it throws on the first approval, the grant, the decision and its own writes are all rolled back,
+and the request stays pending. If it throws on a repeated approval, only that replay's writes are
+rolled back; the previously issued run and decision remain committed. `AgentRunBindingConflictError`
+gives `CONFLICT`, any other error `UNAVAILABLE`.
 
 ### Concurrent decisions
 
@@ -702,7 +704,9 @@ What `recordBinding` receives. `originRunId` is the run that asked.
 function createMemoryMandateRequestStore(): MandateRequestStore<DelegationGrantSession>;
 ```
 
-A store for tests. It works inside the transactions of `createMemoryDelegationGrantStore()` only, and a session throws `TypeError` once its transaction has ended.
+A store for tests. It binds on first use to one `createMemoryDelegationGrantStore()` instance,
+rejects transactions from any other store with `TypeError`, and throws `TypeError` once its
+transaction has ended.
 
 ### `MandateRequestStore`
 
