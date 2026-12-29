@@ -230,7 +230,13 @@ export function createPostgresMandateRequestStore(
 	const names = tableOf(options);
 	const { schema, table, qualified } = names;
 	const checks = shapeChecks(names);
-	/** Once per transaction: the lock keeps the table and its indexes as they are checked. */
+	/**
+	 * Once per transaction, in its SERIALIZABLE snapshot, as `grantWriteShapeChecks` does. This finds
+	 * drift left by an earlier transaction, and an index replaced since the snapshot, because its name
+	 * is resolved in the current catalog. The lock holds off later DDL until the transaction ends. DDL
+	 * in place, or a new trigger, that commits between the snapshot and the lock is not in the
+	 * snapshot: the next transaction finds it.
+	 */
 	const admit = async (tx: SerializablePostgresTransaction) => {
 		await admitRelationNames(tx, schema, [table]);
 		await tx.query(`LOCK TABLE ${qualified} IN ACCESS SHARE MODE`);

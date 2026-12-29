@@ -1267,4 +1267,4 @@ interface DelegatedDispatchOptions<Tx> {
 }
 ```
 
-`lockResource()` keeps the sharing state of one resource from changing until the transaction ends. Call it before `loadIssue()` and `loadCheck()`. A missing resource is not an error. The first-party adapters provide it, and [`createMandateRequests()`](/docs/sharing/mandate-requests#createmandaterequests) requires it.
+`lockResource()` keeps the sharing state of one resource from changing until the transaction ends, and starts the transaction again when it changed since the transaction began. Call it before `loadIssue()` and `loadCheck()`. A missing resource is not an error. The first-party adapters provide it, and [`createMandateRequests()`](/docs/sharing/mandate-requests#createmandaterequests) requires it.

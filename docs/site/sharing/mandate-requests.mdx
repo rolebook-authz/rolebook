@@ -416,10 +416,22 @@ An approval checks everything again, in the transaction that issues the grant:
 - The current catalog still allows the request, and the grant model delegates its operations.
 
 The approval holds the target's sharing state while it checks, so a revocation, a deny or an ownership
-transfer either commits first and is seen, or waits for the approval. After `recordBinding` returns,
-every time limit is compared with the database clock once more. If the request has lapsed by then, the
-answer is `CONFLICT`. If the first run, or the evidence for the owner's access, has ended, it is
-`REFUSED`. Nothing is issued in either case.
+transfer on the target either commits first and is seen, or waits for the approval.
+
+On PostgreSQL these are `FOR SHARE` row locks, and they cover:
+
+- The target's row.
+- In a tenant enrolled in a hierarchy, also the root resource's row and the tenant's admission row.
+  Every membership change that the adapter makes in that tenant updates the admission row, so a
+  revocation or a deny on an ancestor is held in the same way.
+
+A change that reaches an ancestor's rows in another way, such as your own SQL, takes none of these
+locks. Only `SERIALIZABLE` isolation orders it, so an approval can still succeed as if it had come
+first. Every later check and edit of the new run sees the change.
+
+After `recordBinding` returns, every time limit is compared with the database clock once more. If the
+request has lapsed by then, the answer is `CONFLICT`. If the first run, or the evidence for the
+owner's access, has ended, it is `REFUSED`. Nothing is issued in either case.
 
 | Code | Meaning |
 | --- | --- |
@@ -456,7 +468,7 @@ stays pending. `AgentRunBindingConflictError` gives `CONFLICT`, any other error 
 | `issue` and `reject` | The first to commit wins. The other answers `CONFLICT`. |
 | `issue` and `cancel()` | The first to commit wins. A losing `issue` answers `CONFLICT`, a losing `cancel()` `REFUSED`. |
 | `issue` and the end of the request's time | The clock is read after the locks are taken, and again at the end, so an approval that took too long answers `CONFLICT`. |
-| `issue` and a change to who can access the target | If the change commits first, the approval is checked against it. Otherwise the new run exists, and its next check or edit sees the change. |
+| `issue` and a change to the target's sharing state | If the change commits first, the approval is checked against it. Otherwise the new run exists, and its next check or edit sees the change. For a change on an ancestor, see [Review and decide](#review-and-decide). |
 | `submit()` twice at once with one key | The request is stored once. One caller sees `APPLIED`, the other `ALREADY_APPLIED`. |
 | `issue` and `stop()` of the first run | If the stop commits first, the approval answers `REFUSED`. Otherwise the new run exists and is stopped on its own. |
 
@@ -481,7 +493,7 @@ ask again from a run of the new epoch.
 function createMandateRequests<Tx, Receipt>(options: MandateRequestsOptions<Tx, Receipt>): MandateRequests;
 ```
 
-Builds the facade from trusted configuration. Throws `TypeError` when it is misconfigured.
+Builds the facade from trusted configuration. Throws `TypeError` when it is misconfigured. The PostgreSQL and SQLite adapters provide a complete `authority`. A custom one must implement [`dispatch.lockResource()`](/docs/sharing/api-delegation#delegateddispatchoptions).
 
 ### `MandateRequests`
 
@@ -804,7 +816,7 @@ The migration for `applyPostgresMigrations()`. See [Create the table](#create-th
 function createPostgresMandateRequestStore(options: PostgresMandateRequestOptions): MandateRequestStore<SerializablePostgresTransaction>;
 ```
 
-The store. A missing table, a view, a table with triggers or row-level security, or a temporary table of the same name makes every call `UNAVAILABLE`. So does a table whose columns, collations, primary key, constraints or indexes are no longer the ones the migration created.
+The store. A missing table, a view, a table with triggers or row-level security, or a temporary table of the same name makes every call `UNAVAILABLE`. So does a table whose columns, collations, primary key, constraints or indexes are no longer the ones the migration created. Each transaction checks this once, in its own snapshot, so a change that commits after the snapshot was taken and before the check may be found only by the next transaction.
 
 ### `PostgresMandateRequestOptions`
 

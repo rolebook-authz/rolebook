@@ -875,6 +875,68 @@ describe("decide", () => {
 		expect(h.state.calls).toEqual(["lock t1/other", "identity", "target t1/other"]);
 	});
 
+	test("locks the target, then both identities, then the origin run, then the request", async () => {
+		const h = harness();
+		const requestId = await h.submit(await h.start());
+		const trace: string[] = [];
+		const traced = <F extends IssueFacts>(facts: F): F => ({
+			...facts,
+			eligible: async (subjects: readonly ResourceRef[]) => {
+				trace.push(`identities ${subjects.map(({ id }) => id).join(" ")}`);
+				return facts.eligible(subjects);
+			},
+		});
+		const { dispatch } = h.authority;
+		const requests = h.build({
+			authority: {
+				...h.authority,
+				dispatch: {
+					...dispatch,
+					async grantSession(tx) {
+						const { lockGrants } = tx;
+						tx.lockGrants = async (tenantId, ids, mode) => {
+							trace.push(`grants ${mode}`);
+							return lockGrants(tenantId, ids, mode);
+						};
+						return tx;
+					},
+					lockResource: async () => void trace.push("resource"),
+					async loadIssue(tx, context) {
+						trace.push("policy");
+						return traced(await dispatch.loadIssue(tx, context));
+					},
+					async loadCheck(tx, context, ref) {
+						trace.push("target");
+						const facts = await dispatch.loadCheck(tx, context, ref);
+						return facts && traced(facts);
+					},
+				},
+			},
+		});
+		const row = (await h.row(requestId)) as MandateRequestRow;
+		h.state.session = {
+			lock: async () => {
+				trace.push("request");
+				return row;
+			},
+		};
+		expect(await requests.decide(owner, requestId, "issue")).toMatchObject({ code: "APPLIED" });
+		const identities = "identities alice writer";
+		const order = ["resource", "policy", identities, "target", "grants share", "request"];
+		// Issuing the grant asks about the same identities again, whose locks it then already holds.
+		expect(trace).toEqual([...order, "identities alice", identities]);
+	});
+
+	test("an ineligible agent stops an approval before a grant is locked, but not a rejection", async () => {
+		const h = harness();
+		const requestId = await h.submit(await h.start());
+		h.state.ineligible.add("writer");
+		h.state.calls.length = 0;
+		expect(await h.requests.decide(owner, requestId, "issue")).toEqual(REFUSED);
+		expect(h.state.calls).toEqual(["lock t1/other", "identity"]);
+		expect(await h.requests.decide(owner, requestId, "reject")).toMatchObject({ code: "APPLIED" });
+	});
+
 	test("a rejected, cancelled or lapsed request never issues a grant", async () => {
 		const h = harness();
 		const run = await h.start();
@@ -1049,13 +1111,20 @@ describe("decide", () => {
 		expect(await h.row(requestId)).toMatchObject({ state: "pending" });
 	});
 
-	test("an expired origin run cannot get a new mandate", async () => {
+	test("an origin run that expired or was stopped gets no new mandate, and loads no target", async () => {
 		const h = harness();
-		const run = await h.start(owner, { ttl: 5_000 });
-		const requestId = await h.submit(run);
+		const expired = await h.submit(await h.start(owner, { ttl: 5_000 }));
+		const { agent: _agent, ...ref } = await h.start();
+		const stopped = await h.submit({ ...ref, agent });
+		await h.runs.stop(owner, ref);
 		h.state.now = T0 + 5_000;
-		expect(await h.requests.review(owner, requestId)).toEqual(REFUSED);
-		expect(await h.requests.decide(owner, requestId, "issue")).toEqual(REFUSED);
+		h.state.calls.length = 0;
+		for (const requestId of [expired, stopped]) {
+			expect(await h.requests.review(owner, requestId)).toEqual(REFUSED);
+			expect(await h.requests.decide(owner, requestId, "issue")).toEqual(REFUSED);
+		}
+		// Neither `lockResource()` nor `loadCheck()` was called: only the owner's identity was read.
+		expect(h.state.calls).toEqual(["identity", "identity"]);
 	});
 
 	test("a request filed before the target existed never applies to it", async () => {

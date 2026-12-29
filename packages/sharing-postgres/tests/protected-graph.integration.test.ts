@@ -1924,3 +1924,43 @@ combined(
 		}
 	},
 );
+
+combined(
+	"in an enrolled tenant, locking one resource also fences membership changes of every other",
+	async ({ authority, sharing }) => {
+		const { transaction, lockResource } = authority.delegatedDispatchOptions();
+		if (!lockResource) throw new Error("Expected lockResource()");
+		const scope = { tenantId: TENANT, actor: BEA };
+		const elsewhere = { type: "project", id: "another-project" };
+		const change = (kind: "changeRole" | "revokeMember") => {
+			const resource = { type: "project", id: "project-1" } as const;
+			const command = { resource, subject: { type: "user", id: "ned" }, idempotencyKey: kind };
+			return sharing
+				.forTenant({ tenantId: TENANT, actor: ADA })
+				.execute(
+					kind === "changeRole" ? { ...command, kind, role: "editor" } : { ...command, kind },
+				);
+		};
+		// A change that commits after the snapshot starts the transaction again.
+		let attempts = 0;
+		await transaction(async (tx) => {
+			attempts += 1;
+			await tx.query("SELECT 1");
+			if (attempts === 1) expect(await change("changeRole")).toMatchObject({ ok: true });
+			await lockResource(tx, scope, elsewhere);
+		});
+		expect(attempts).toBe(2);
+		// A later one waits until the transaction ends.
+		let settled = false;
+		const { revoking } = await transaction(async (tx) => {
+			await lockResource(tx, scope, elsewhere);
+			const pending = change("revokeMember").finally(() => {
+				settled = true;
+			});
+			await Bun.sleep(300);
+			expect(settled).toBe(false);
+			return { revoking: pending };
+		});
+		expect(await revoking).toMatchObject({ ok: true });
+	},
+);

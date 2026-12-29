@@ -488,7 +488,7 @@ its run for a new mandate:
   stores what it found, but gives one acknowledgement for a target that exists, is missing, belongs to
   another tenant or is denied. The agent cannot read how a request was decided. It can infer that one is
   no longer pending, because `cancel()` then refuses and the run can file another request under
-  `maxPendingPerRun`, but approved, rejected and lapsed look the same. As for a check, a missing
+  `maxPendingPerRun`, but approved and rejected look the same. As for a check, a missing
   incarnation of an ancestor answers `UNAVAILABLE`. Response times are not equalized: loading a target
   that exists can take longer than finding none.
 - **Only the owner of the run decides.** No administrator or approver can. Another user, run or tenant
@@ -501,6 +501,12 @@ its run for a new mandate:
   filed for. The deadlines of the request, the origin run, the new run and the owner's evidence are
   judged again at the instant the transaction is sealed, after the application's binding. The grant, the
   binding and the decision commit together or not at all.
+- **What an approval locks on PostgreSQL.** The fence is a `FOR SHARE` lock on the target's row. In a
+  tenant enrolled in a hierarchy it also covers the root resource's row and the tenant's admission row,
+  which every membership change made through the adapter updates, on an ancestor too. A revocation or
+  deny that reaches an intermediate ancestor's rows in another way, such as the application's own SQL,
+  relies on `SERIALIZABLE` isolation alone: an approval can be ordered before it. Every check and write
+  of the new run still enforces it.
 - **One request issues at most one grant.** A decided, cancelled, lapsed or unknown state, a malformed
   row, or a request from an earlier restore epoch issues nothing. The grant's key is derived from the
   request ID and cannot be produced by `start()` or an application key.

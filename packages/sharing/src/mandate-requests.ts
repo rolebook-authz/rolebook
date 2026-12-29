@@ -353,15 +353,19 @@ export function createMandateRequests<Tx, Receipt>(
 		const expired = expiryFailure(expiry, now);
 		if (expired) throw new RunRollback(expired);
 	};
-	/** The owner may act in the tenant now, and still may when the transaction is sealed. */
+	/**
+	 * The owner, and the agent of an approval, may act in the tenant now, and still may when the
+	 * transaction is sealed. One call fences them all, so no identity is first locked after a grant.
+	 */
 	const requireEligible = async (
 		tx: Tx,
 		owner: TenantContext,
 		grants: DelegationGrantSession,
 		seals: SealCheck[],
+		agents: readonly ResourceRef[] = [],
 	) => {
 		const facts = await loadIssue(tx, owner);
-		const eligible: unknown = await facts.eligible([owner.actor]);
+		const eligible: unknown = await facts.eligible([owner.actor, ...agents]);
 		if (eligible !== true) throw new RunRollback(eligible === false ? "REFUSED" : "UNAVAILABLE");
 		requireFresh(facts.expiry, await grants.sealInstant());
 		seals.push((sealedAt) => requireFresh(facts.expiry, sealedAt));
@@ -388,6 +392,20 @@ export function createMandateRequests<Tx, Receipt>(
 	const requireLive = (grant: DelegationGrantRecord, now: number) => {
 		if (grant.revokedAt !== null || now < grant.bounds.notBefore || now >= grant.bounds.expiresAt)
 			throw new RunRollback("REFUSED");
+	};
+	/** The run that asked is this owner's, and is active at `now`. */
+	const requireOrigin = (
+		grant: unknown,
+		request: MandateRequestRecord,
+		owner: TenantContext,
+		now: number,
+	) => {
+		const { tenantId, audience, originRunId: runId, restoreEpoch, agent } = request;
+		const run = { tenantId, audience, runId, restoreEpoch, agent };
+		const origin = requireRunGrant(grant, run, resourceType);
+		if (!sameRef(origin.rootSubject, owner.actor)) throw new RunRollback("REFUSED");
+		requireLive(origin, now);
+		return origin;
 	};
 	const mandateOf = (request: MandateRequestRecord, incarnationId: string) => {
 		const mandate = proposalMandate(
@@ -470,19 +488,7 @@ export function createMandateRequests<Tx, Receipt>(
 		if (!isPending(request, now)) throw new RunRollback("CONFLICT");
 		// A missing target and one the owner may not inspect are refused alike.
 		if (!facts) throw new RunRollback("REFUSED");
-		const origin = requireRunGrant(
-			originGrant,
-			{
-				tenantId: request.tenantId,
-				audience: request.audience,
-				runId: request.originRunId,
-				restoreEpoch: request.restoreEpoch,
-				agent: request.agent,
-			},
-			resourceType,
-		);
-		if (!sameRef(origin.rootSubject, owner.actor)) throw new RunRollback("REFUSED");
-		requireLive(origin, now);
+		const origin = requireOrigin(originGrant, request, owner, now);
 		const incarnationId = request.anchorIncarnation;
 		if (
 			!requestable(request.proposal) ||
@@ -770,13 +776,17 @@ export function createMandateRequests<Tx, Receipt>(
 						const row = await requests.read(tenantId, requestId);
 						const request = requireOwned(row, owner, requestId);
 						await requireEligible(tx, owner, grants, seals);
-						if (!isPending(request, await grants.sealInstant())) throw new RunRollback("CONFLICT");
+						const readAt = await grants.sealInstant();
+						if (!isPending(request, readAt)) throw new RunRollback("CONFLICT");
+						// Once the run that asked has ended, no target is loaded.
+						const origin = await grants.readGrant(tenantId, request.originRunId);
+						requireOrigin(origin, request, owner, readAt);
 						const { anchor, operations, expiresAt } = request.proposal;
 						const { now, incarnationId, facts } = await requireApprovable(
 							request,
 							owner,
 							await loadCheck(tx, owner, anchor.resource),
-							await grants.readGrant(tenantId, request.originRunId),
+							origin,
 							grants,
 							seals,
 						);
@@ -821,12 +831,20 @@ export function createMandateRequests<Tx, Receipt>(
 				() =>
 					inTransaction(tenantId, async (tx, grants, requests, seals) => {
 						const found = requireOwned(await requests.read(tenantId, requestId), owner, requestId);
-						const approves = decision === "issue" && isPending(found, await grants.sealInstant());
+						const readAt = await grants.sealInstant();
+						const approves = decision === "issue" && isPending(found, readAt);
 						const target = found.proposal.anchor.resource;
-						// The target's sharing state comes first, then the policy and the identities, then the
-						// origin run, then the request: every writer takes its locks in this order.
-						if (approves) await lockResource(tx, owner, target);
-						await requireEligible(tx, owner, grants, seals);
+						if (approves) {
+							// Once the run that asked has ended, no target is locked or loaded. The run is
+							// checked again below, once its grant is locked.
+							const asked = await grants.readGrant(tenantId, found.originRunId);
+							requireOrigin(asked, found, owner, readAt);
+							// The target's sharing state comes first, then the policy, then the identities of
+							// both parties, then the origin run, then the request: every writer takes its locks
+							// in this order.
+							await lockResource(tx, owner, target);
+						}
+						await requireEligible(tx, owner, grants, seals, approves ? [found.agent] : []);
 						const checked = approves ? await loadCheck(tx, owner, target) : undefined;
 						const [origin] = approves
 							? await grants.lockGrants(tenantId, [found.originRunId], "share")
