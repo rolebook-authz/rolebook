@@ -15,6 +15,7 @@ export const Capability = z.enum([
 	"guardrails",
 	"audit.outbox",
 	"audit.read",
+	// Deprecated: offers `decision.batch`. Still accepted, so existing connectors keep connecting.
 	"decision.events",
 	"invitation.delivery",
 ]);
@@ -93,6 +94,7 @@ export const HelloOk = z.strictObject({
 	type: z.literal("hello.ok"),
 	v: z.literal(1),
 	sessionId: OpaqueId,
+	// Deprecated with `decision.events`: the console accepts `decision.batch` on this connection.
 	decisionEvents: z.literal(true).optional(),
 	serverTime: Timestamp,
 	heartbeatMs: z.literal(20000),

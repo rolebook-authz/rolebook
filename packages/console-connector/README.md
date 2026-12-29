@@ -74,7 +74,7 @@ atomic `customRoles.set` call. The guide lists what remains outside the connecto
 | `guardrails` | `guardrails` and `authorizeAdministration` are passed | `guardrails.activate` |
 | `audit.outbox` | `audit` is passed | audit batches |
 | `audit.read` | `auditRead` is passed | `audit.list` |
-| `decision.events` | `enableDecisionEvents: true` | decision batches |
+| `decision.events` (deprecated) | `enableDecisionEvents: true` | decision batches |
 
 Every other command answers `UNSUPPORTED_COMMAND`.
 
@@ -89,9 +89,24 @@ follow the installed `@rolebook/sharing` version, which may be 1.x or 2.x. For e
 did not preview a missing or already-revoked invitation as `INVITATION_UNAVAILABLE`; 1.1.0 and later
 do, as `@rolebook/sharing-testkit`'s `sharingPreviewContract()` requires.
 
-## Decision events
+## Decision events (deprecated)
 
-Set `enableDecisionEvents: true` to advertise `decision.events`. Once a primary
+`enableDecisionEvents` and `sendDecisionEvents()` are deprecated. They are off unless you turn them on,
+and they still work as before for applications that use them. Do not turn them on in a new
+application:
+
+- Core records its event before [guardrails](../guardrails) decide, so a check that a guardrail then
+  refuses can be sent as `ALLOWED`.
+- Only the primary connection can send, one call at a time. Calls on other replicas reject.
+- Each event copies the tenant, actor, resource and operation of a decision out of your application.
+
+Keep decision events in your own database instead: pass `createPostgresDecisionEventStore()` from
+`@rolebook/sharing-postgres` or `createSqliteDecisionEventStore()` from `@rolebook/sharing-sqlite` as
+the `sink` of Core's `decisionTelemetry` option. To record what guardrails decided, use `onDecision` of
+`createGuardedAuthorizer()`. Those stay supported, and so do `audit` and `auditRead`. See
+[Decision events](https://rolebook.dev/docs/connect-to-rolebook-console#decision-events-deprecated).
+
+For applications that still use it: `enableDecisionEvents: true` advertises `decision.events`. Once a primary
 Console session acknowledges the capability, call
 `sendDecisionEvents(tenantId, events, droppedSinceLastBatch)` with one tenant's events.
 The promise resolves after every batch is acknowledged. A negative acknowledgement,

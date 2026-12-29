@@ -703,7 +703,8 @@ npx --no rolebook what-if --impact preview.json
 
 `what-if` builds one report, the blast radius of a change, from up to four sections. Nothing is sent
 anywhere and nothing is written. Give the sample checks (`--baseline`, `--candidate` and `--checks`,
-which go together), a saved server impact preview (`--impact`), or both.
+which go together), a saved server impact preview (`--impact`), or both. To run it on every pull request,
+copy the workflow in [Show access changes on a pull request](/docs/recipes/pull-request-access-changes).
 
 - **Policy impact** (with the sample checks). Each sample check is decided with `createAuthorizer`
   under the baseline and under the candidate. The report counts the checks and lists every one
