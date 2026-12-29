@@ -990,7 +990,7 @@ jobs:
       id: verify
       run: |
         bun run check:docs
-        bun test scripts/docs/entry-points.test.ts tests/v4-http-recipe.test.ts
+        bun test scripts/docs/entry-points.test.ts tests/v4-http-recipe.test.ts tests/v4-sentry-recipe.test.ts
         bun test tests/v4-release-plan.test.ts -t "repository README"
         bun test tests/v4-sdk-packaging.test.ts
       if: ${{ needs.affected.outputs.docs == 'true' }}

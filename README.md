@@ -85,8 +85,12 @@ console.log(edit.code); // NOT_GRANTED
 Rolebook fails closed on invalid input. Only perform the operation if its check returns `allowed: true`.
 To check several requests for the same person, reuse the binding: `requests.map((r) => authorization.check(r))`.
 
-Follow the [quick start](https://rolebook.dev/docs/getting-started) to add workspaces and organizations above the project.
-For guided setup, run `npx @rolebook/cli init` to preview the files and dependencies for your stack.
+### What to try next
+
+- **See a decision change.** Switch roles in the [permission playground](https://rolebook.dev/playground). It runs in your browser.
+- **Run a working app.** Pick a [starter app](https://rolebook.dev/docs/starter-apps) for Next.js, Better Auth, TanStack Start or an AI agent.
+- **Build on this example.** Follow the [quick start](https://rolebook.dev/docs/getting-started) to add workspaces and organizations above the project.
+- **Set up your own project.** Run `npx @rolebook/cli init` to preview the files and dependencies for your stack.
 
 ## What you can build
 
