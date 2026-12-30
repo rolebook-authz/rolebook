@@ -1,7 +1,15 @@
 import "./setup-dom.js";
 import { describe, expect, spyOn, test } from "bun:test";
 import type { ClientAuditHistoryResult, WireMutationResult } from "@rolebook/client";
-import { act, type ReactNode, startTransition, Suspense, useLayoutEffect } from "react";
+import {
+	act,
+	type ReactNode,
+	startTransition,
+	StrictMode,
+	Suspense,
+	useLayoutEffect,
+	useState,
+} from "react";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { createMemoryIntentStore } from "../src/core/intent-store.js";
@@ -323,6 +331,186 @@ describe("unkeyed sharing views", () => {
 			await act(async () => root.unmount());
 		}
 	});
+
+	for (const next of [project, other]) {
+		test(`a child layout effect can submit on reveal of ${next.id} after hiding a view`, async () => {
+			const root = createRoot(document.createElement("div"));
+			const client = scriptedClient();
+			const intents = createMemoryIntentStore();
+			const wait = deferred<undefined>();
+			let first!: ReturnType<typeof useSharingMutations>;
+			let submitted!: Promise<mutations.SharingMutationOutcome>;
+			let invalid!: Promise<mutations.SharingMutationOutcome>;
+			let mounted = false;
+			function Child({
+				changes,
+				resource,
+			}: {
+				changes: ReturnType<typeof useSharingMutations>;
+				resource: SharingResource;
+			}) {
+				useLayoutEffect(() => {
+					if (!mounted) {
+						first = changes;
+						mounted = true;
+						return;
+					}
+					const malformed = { ...grant(resource), role: "" };
+					invalid = changes.submit(malformed);
+					malformed.role = "changed";
+					const command = grant(resource);
+					submitted = changes.submit(command);
+					command.role = "changed";
+				}, [resource]);
+				return null;
+			}
+			function View({ resource }: { resource: SharingResource }) {
+				return <Child changes={useSharingMutations(resource)} resource={resource} />;
+			}
+			function Sibling({ hidden }: { hidden: boolean }) {
+				if (hidden) throw wait.promise;
+				return null;
+			}
+			const render = (resource: SharingResource, hidden: boolean) =>
+				act(async () =>
+					root.render(
+						<SharingProvider client={client} scope={scope} intentStore={intents}>
+							<Suspense fallback="waiting">
+								<View resource={resource} />
+								<Sibling hidden={hidden} />
+							</Suspense>
+						</SharingProvider>,
+					),
+				);
+			try {
+				await render(project, false);
+				await render(project, true);
+				expect(await first.submit(grant(project))).toEqual({
+					status: "blocked",
+					reason: "RESOURCE_UNAVAILABLE",
+				});
+				expect(client.sent).toHaveLength(0);
+				await render(next, false);
+				await act(async () => {
+					expect(await invalid).toEqual({ status: "invalid", code: "COMMAND_INVALID" });
+					expect((await submitted).status).toBe("applied");
+				});
+				if (next !== project) expect((await first.submit(grant(project))).status).toBe("blocked");
+				expect(client.sent).toHaveLength(1);
+				expect(client.sent[0]).toMatchObject(grant(next));
+			} finally {
+				await act(async () => root.unmount());
+			}
+		});
+	}
+
+	test("StrictMode replay can submit from a child layout effect", async () => {
+		const client = scriptedClient();
+		const root = createRoot(document.createElement("div"));
+		let mounts = 0;
+		let result!: Promise<mutations.SharingMutationOutcome>;
+		function Child({ changes }: { changes: ReturnType<typeof useSharingMutations> }) {
+			useLayoutEffect(() => {
+				if (++mounts === 2) result = changes.submit(grant(project));
+			}, []);
+			return null;
+		}
+		function View() {
+			return <Child changes={useSharingMutations(project)} />;
+		}
+		try {
+			await act(async () => root.render(<StrictMode>{provided(<View />, client)}</StrictMode>));
+			await act(async () => {
+				expect((await result).status).toBe("applied");
+			});
+			expect(client.sent).toHaveLength(1);
+		} finally {
+			await act(async () => root.unmount());
+		}
+	});
+
+	for (const order of ["transition before normal starts", "transition first", "normal first"]) {
+		test(`busy follows pending requests during a suspended transition (${order})`, async () => {
+			const a = deferred<WireMutationResult>();
+			const b = deferred<WireMutationResult>();
+			const client = scriptedClient([a.promise, b.promise]);
+			const started = [deferred<undefined>(), deferred<undefined>()] as const;
+			const execute = client.execute.bind(client);
+			spyOn(client, "execute").mockImplementation((command) => {
+				const answer = execute(command);
+				started[client.sent.length - 1]?.resolve(undefined);
+				return answer;
+			});
+			const root = createRoot(document.createElement("div"));
+			const wait = deferred<undefined>();
+			let resume = false;
+			let visible!: ReturnType<typeof useSharingMutations>;
+			let suspend!: () => void;
+			function View() {
+				const changes = useSharingMutations(project);
+				const [stalled, setStalled] = useState(false);
+				useLayoutEffect(() => {
+					visible = changes;
+					suspend = () => setStalled(true);
+				});
+				if (stalled && !resume) throw wait.promise;
+				return null;
+			}
+			try {
+				await act(async () =>
+					root.render(
+						provided(
+							<Suspense fallback="waiting">
+								<View />
+							</Suspense>,
+							client,
+						),
+					),
+				);
+				let first!: Promise<mutations.SharingMutationOutcome>;
+				let second!: Promise<mutations.SharingMutationOutcome>;
+				await act(async () => {
+					startTransition(() => {
+						first = visible.submit(grant(project));
+						suspend();
+					});
+					await started[0].promise;
+				});
+				expect(visible.busy).toBe(true);
+				const settleA = () =>
+					act(async () => {
+						a.resolve(APPLIED);
+						expect((await first).status).toBe("applied");
+					});
+				const settleB = () =>
+					act(async () => {
+						b.resolve(APPLIED);
+						expect((await second).status).toBe("applied");
+					});
+				if (order === "transition before normal starts") {
+					await settleA();
+					expect(visible.busy).toBe(false);
+				}
+				await act(async () => {
+					second = visible.submit({ ...grant(project), role: "editor" });
+					await started[1].promise;
+				});
+				if (order === "transition first") await settleA();
+				if (order === "normal first") await settleB();
+				expect(visible.busy).toBe(true);
+				await act(async () => {
+					resume = true;
+					wait.resolve(undefined);
+				});
+				expect(visible.busy).toBe(true);
+				if (order === "normal first") await settleA();
+				else await settleB();
+				expect(visible.busy).toBe(false);
+			} finally {
+				await act(async () => root.unmount());
+			}
+		});
+	}
 
 	test("a command targeting another resource is refused before admission", async () => {
 		const client = scriptedClient();

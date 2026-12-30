@@ -11,7 +11,11 @@ import { ACCESS_LOADING, type SharingAccessState, type SharingHint } from "../co
 import { AUDIT_LOADING, readAuditPage, type SharingAuditState } from "../core/audit.js";
 import type { SharingKitUnavailableCode } from "../core/errors.js";
 import type { SharingMutationOutcome, UnresolvedIntent } from "../core/mutations.js";
-import type { SharingKitCommand } from "../core/projection.js";
+import {
+	commandInputFromProjection,
+	projectCommand,
+	type SharingKitCommand,
+} from "../core/projection.js";
 import {
 	normalizeResource,
 	type SharingResource,
@@ -41,24 +45,28 @@ function useViewState<T>(
 	);
 	const [snapshot, setSnapshot] = useState({ view, value: initial });
 	if (snapshot.view !== view) setSnapshot({ view, value: initial });
-	// Publish only committed identities, before a child's layout effect can submit.
+	// Only a committed view can start work. A child layout effect runs before this
+	// hook's layout effect, including on Suspense reveal and Strict Mode replay.
 	const active = useRef<typeof view | undefined>(undefined);
+	const visibility = useRef({ visible: false });
 	useInsertionEffect(() => {
 		active.current = view;
+		// A call made while hidden must not borrow a later commit's reveal.
+		if (!visibility.current.visible) visibility.current = { visible: false };
 		return () => {
 			active.current = undefined;
 		};
-	}, [view]);
-	// Suspense disconnects layout effects but leaves insertion effects connected.
-	// Keep visibility independent of a resource switch in a still-visible tree.
-	const visible = useRef(true);
+	});
 	useIsomorphicLayoutEffect(() => {
-		visible.current = true;
+		visibility.current.visible = true;
 		return () => {
-			visible.current = false;
+			visibility.current = { visible: false };
 		};
 	}, []);
-	const current = useCallback(() => visible.current && active.current === view, [view]);
+	const current = useCallback(
+		() => (active.current === view ? visibility.current : undefined),
+		[view],
+	);
 	const update = useCallback(
 		(change: (value: T) => T) => {
 			setSnapshot((previous) =>
@@ -126,6 +134,34 @@ export interface SharingMutations {
 	clearOutcome(): void;
 }
 
+// A transition may suspend a render after a request has already started. Track
+// work outside the render lanes so its settlement cannot overtake its start.
+function createPendingRequests() {
+	const requests = new Set<symbol>();
+	const listeners = new Set<() => void>();
+	function notify() {
+		for (const listener of listeners) listener();
+	}
+	return {
+		subscribe(listener: () => void) {
+			listeners.add(listener);
+			return () => {
+				listeners.delete(listener);
+			};
+		},
+		busy: () => requests.size > 0,
+		start() {
+			const request = Symbol();
+			requests.add(request);
+			if (requests.size === 1) notify();
+			return () => {
+				requests.delete(request);
+				if (requests.size === 0) notify();
+			};
+		},
+	};
+}
+
 /**
  * Mutations of one resource in the provider's scope. Results that arrive after the scope or the
  * resource changed are dropped, so one actor's outcome is never shown to another.
@@ -134,10 +170,14 @@ export function useSharingMutations(resourceInput: SharingResource): SharingMuta
 	const { runner, scope } = useSharingContext();
 	const intents = useUnresolvedStore();
 	const resource = useResource(resourceInput);
-	const [{ busyCount, outcome }, update, current] = useViewState<{
-		busyCount: number;
-		outcome: SharingMutationOutcome | undefined;
-	}>(runner, scope, resource, { busyCount: 0, outcome: undefined });
+	const [outcome, update, current] = useViewState<SharingMutationOutcome | undefined>(
+		runner,
+		scope,
+		resource,
+		undefined,
+	);
+	const pending = useMemo(createPendingRequests, [runner, scope, resource]);
+	const busy = useSyncExternalStore(pending.subscribe, pending.busy, pending.busy);
 	// The unresolved list is shared by every panel of this provider on the same scope and resource,
 	// so a change made through one panel shows in its siblings at once.
 	const key = useMemo(() => scopeKey(scope, resource), [scope, resource]);
@@ -161,41 +201,68 @@ export function useSharingMutations(resourceInput: SharingResource): SharingMuta
 	}, [refresh, intents, scope, resource]);
 
 	const run = useCallback(
-		async (operation: () => Promise<SharingMutationOutcome>): Promise<SharingMutationOutcome> => {
-			if (!current()) return { status: "blocked", reason: "RESOURCE_UNAVAILABLE" };
-			update((state) => ({ ...state, busyCount: state.busyCount + 1 }));
+		async (
+			operation: (captured: unknown) => Promise<SharingMutationOutcome>,
+			command?: SharingKitCommand,
+		): Promise<SharingMutationOutcome> => {
+			const layout = current();
+			if (!layout) return { status: "blocked", reason: "RESOURCE_UNAVAILABLE" };
+			let captured: unknown = command;
+			if (!layout.visible) {
+				// Give the parent layout effect this turn to reconnect. Capture the caller's
+				// input synchronously, just as the runner does on the normal visible path.
+				if (command !== undefined) {
+					try {
+						captured = commandInputFromProjection(projectCommand(command));
+					} catch {
+						// Keep invalid input distinct from an omitted retry command.
+						captured = null;
+					}
+				}
+				await Promise.resolve();
+				if (!layout.visible || !current()?.visible)
+					return { status: "blocked", reason: "RESOURCE_UNAVAILABLE" };
+			}
+			const finish = pending.start();
 			try {
-				const result = await operation();
+				const result = await operation(captured);
 				// Suspense disconnects layout effects while hidden. The updater still checks
 				// the view, so a completion can settle safely before that same view reappears.
-				update((state) => ({ ...state, outcome: result }));
+				update(() => result);
 				return result;
 			} finally {
-				// A temporarily hidden view can be shown again. Settle its count even while its
-				// effects are disconnected. The update checks the view it belongs to.
-				update((state) => ({ ...state, busyCount: state.busyCount - 1 }));
+				finish();
 				// Always re-list: sibling panels on this resource share the list, even when this one
 				// has gone. The listing is keyed by this hook's scope, so no other view reads it.
 				refresh();
 			}
 		},
-		[refresh, update, current],
+		[refresh, update, current, pending],
 	);
 
 	return {
-		busy: busyCount > 0,
+		busy,
 		outcome,
 		unresolved: listed.unresolved,
 		unresolvedError: listed.error,
 		capabilities: runner.capabilities,
-		submit: (command) => run(() => runner.submit(scope, command, resource)),
+		submit: (command) => run((captured) => runner.submit(scope, captured, resource), command),
 		retry: (intentId, command) =>
-			run(() => runner.retry(scope, resource, intentId, command === undefined ? {} : { command })),
+			run(
+				(captured) =>
+					runner.retry(
+						scope,
+						resource,
+						intentId,
+						captured === undefined ? {} : { command: captured },
+					),
+				command,
+			),
 		reconcile: (intentId) => run(() => runner.reconcile(scope, resource, intentId)),
 		abandon: (intentId) => run(() => runner.abandon(scope, resource, intentId)),
 		release: (intentId) => run(() => runner.release(scope, resource, intentId)),
 		refresh,
-		clearOutcome: () => update((state) => ({ ...state, outcome: undefined })),
+		clearOutcome: () => update(() => undefined),
 	};
 }
 
@@ -216,7 +283,7 @@ export function useAuditLog(
 	const latest = useRef<SharingAuditState | undefined>(undefined);
 	const read = useCallback(
 		(page?: Extract<SharingAuditState, { status: "ready" }>) => {
-			if (!current() || (page !== undefined && latest.current !== page)) return;
+			if (!current()?.visible || (page !== undefined && latest.current !== page)) return;
 			const pending: SharingAuditState =
 				page === undefined ? { status: "loading" } : { ...page, loadingMore: true };
 			latest.current = pending;

@@ -235,6 +235,11 @@ export function commandFromProjection(
 	projected: ProjectedCommand,
 	idempotencyKey: string,
 ): AnyCommand {
+	return { ...commandInputFromProjection(projected), idempotencyKey };
+}
+
+/** Rebuild a captured command before the runner assigns its key. */
+export function commandInputFromProjection(projected: ProjectedCommand): SharingKitCommand {
 	const resource = { type: projected.resource.type, id: projected.resource.id };
 	switch (projected.kind) {
 		case "grantRole":
@@ -244,7 +249,6 @@ export function commandFromProjection(
 				subject: { ...projected.subject },
 				role: projected.role,
 				...(projected.expiresAt === undefined ? {} : { expiresAt: new Date(projected.expiresAt) }),
-				idempotencyKey,
 			};
 		case "changeRole":
 			return {
@@ -255,10 +259,9 @@ export function commandFromProjection(
 				...(projected.expiresAt === undefined
 					? {}
 					: { expiresAt: projected.expiresAt === null ? null : new Date(projected.expiresAt) }),
-				idempotencyKey,
 			};
 		case "revokeMember":
-			return { kind: "revokeMember", resource, subject: { ...projected.subject }, idempotencyKey };
+			return { kind: "revokeMember", resource, subject: { ...projected.subject } };
 		case "transferOwnership":
 			return {
 				kind: "transferOwnership",
@@ -267,7 +270,6 @@ export function commandFromProjection(
 				...(projected.formerOwnerRole === null
 					? {}
 					: { formerOwnerRole: projected.formerOwnerRole }),
-				idempotencyKey,
 			};
 		case "issueInvitation":
 			return {
@@ -282,14 +284,12 @@ export function commandFromProjection(
 				...(projected.membershipExpiresAt === undefined
 					? {}
 					: { membershipExpiresAt: new Date(projected.membershipExpiresAt) }),
-				idempotencyKey,
 			};
 		case "revokeInvitation":
 			return {
 				kind: "revokeInvitation",
 				resource,
 				invitationId: projected.invitationId,
-				idempotencyKey,
 			};
 	}
 }
