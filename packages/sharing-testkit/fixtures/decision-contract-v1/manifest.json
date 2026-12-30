@@ -11,7 +11,7 @@
 		"package": "@rolebook/core",
 		"version": "1.3.1",
 		"implementationBase": "52917a2a6a56ea85287ec103eceb054a25f29f54",
-		"sourceDigest": "907a3db06d5d085ef034d56e57d90c193dde54a29af059d1476ee43882af9f0f",
+		"sourceDigest": "23e98142d7c3fdfd759d8a492b4ab071a8dbb6f3d3130e6a3c7b4dadeb90b8b4",
 		"sourceFiles": [
 			{
 				"path": "src/authorizer.ts",
@@ -43,7 +43,7 @@
 			},
 			{
 				"path": "src/internal/input.ts",
-				"sha256": "6a63946fd5cf41677f716fa0ea9d0007d632db7551da95c4e69cd5ac7601d425"
+				"sha256": "1546f8524d4477296d8a6a9d3e752b9683a2336f0fcc6b494d11011dabdc3151"
 			},
 			{
 				"path": "src/internal/policy.ts",
@@ -51,11 +51,11 @@
 			},
 			{
 				"path": "src/internal/runtime.ts",
-				"sha256": "14d4bd36c0222ba895b689a7784cf764bfca6fe4cc24f5e891e01f993ed79081"
+				"sha256": "fd99fd6774bf8971ef16fc853eb9078dec826edaa3cdd7ad24813853736ea507"
 			},
 			{
 				"path": "src/resource.ts",
-				"sha256": "b286cf8ef725f69a7e87c17a7bdc111726ce4dc4eeed1211cdfe9be6e16a5fb5"
+				"sha256": "738330e0a0386920d0c5e8dcd35c853409a5a6e7897b1b1595d5054bb3ac33b3"
 			},
 			{
 				"path": "src/types.ts",
@@ -21458,10 +21458,10 @@
 		{
 			"id": "lim-depth-resource-16",
 			"sha256": "12fab1a308305b892885772608f7041aca22c21421ac54bde5141ec8b8f7cd3a",
-			"statements": ["C8", "C16"],
-			"claim": "Resource attributes reaching snapshot depth 16 are admitted.",
+			"statements": ["C8", "C9", "C16"],
+			"claim": "Resource attributes admit 15 fact segments at snapshot depth 16.",
 			"requiredFeatures": ["decision"],
-			"tags": ["boundary:exact", "limit:depth"],
+			"tags": ["boundary:below", "limit:depth"],
 			"expect": {
 				"outcome": "decision",
 				"allowed": true,
@@ -21471,21 +21471,8 @@
 		{
 			"id": "lim-depth-resource-17",
 			"sha256": "8d57ca4406a06515a2fbf684279b8cec02e3ce2aa746e42b643ffbce69266920",
-			"statements": ["C8", "C16"],
-			"claim": "Resource attributes reaching depth 17 deny RESOURCE_MISMATCH.",
-			"requiredFeatures": ["decision"],
-			"tags": ["boundary:one-past", "limit:depth"],
-			"expect": {
-				"outcome": "decision",
-				"allowed": false,
-				"code": "RESOURCE_MISMATCH"
-			}
-		},
-		{
-			"id": "lim-depth-subject-16",
-			"sha256": "7c79ab5447d24f48c121640954c87243913f374a48cbcaaff7451b7fb90a7e2d",
-			"statements": ["C8", "C11"],
-			"claim": "Subject attributes reaching snapshot depth 16 are admitted.",
+			"statements": ["C8", "C9", "C16"],
+			"claim": "Resource attributes admit 16 fact segments at snapshot depth 17.",
 			"requiredFeatures": ["decision"],
 			"tags": ["boundary:exact", "limit:depth"],
 			"expect": {
@@ -21495,16 +21482,29 @@
 			}
 		},
 		{
-			"id": "lim-depth-subject-17",
-			"sha256": "ea15643ea0d155402b2cc21aec995366fb97b680a22ad53c6ecbe815f890cb0f",
-			"statements": ["C8", "C11"],
-			"claim": "Subject attributes reaching depth 17 deny INVALID_SUBJECT.",
+			"id": "lim-depth-subject-16",
+			"sha256": "7c79ab5447d24f48c121640954c87243913f374a48cbcaaff7451b7fb90a7e2d",
+			"statements": ["C8", "C9", "C11"],
+			"claim": "Subject attributes admit 15 fact segments at snapshot depth 16.",
 			"requiredFeatures": ["decision"],
-			"tags": ["boundary:one-past", "limit:depth"],
+			"tags": ["boundary:below", "limit:depth"],
 			"expect": {
 				"outcome": "decision",
-				"allowed": false,
-				"code": "INVALID_SUBJECT"
+				"allowed": true,
+				"code": "ALLOWED"
+			}
+		},
+		{
+			"id": "lim-depth-subject-17",
+			"sha256": "ea15643ea0d155402b2cc21aec995366fb97b680a22ad53c6ecbe815f890cb0f",
+			"statements": ["C8", "C9", "C11"],
+			"claim": "Subject attributes admit 16 fact segments at snapshot depth 17.",
+			"requiredFeatures": ["decision"],
+			"tags": ["boundary:exact", "limit:depth"],
+			"expect": {
+				"outcome": "decision",
+				"allowed": true,
+				"code": "ALLOWED"
 			}
 		},
 		{

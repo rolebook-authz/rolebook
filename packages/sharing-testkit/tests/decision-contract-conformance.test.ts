@@ -312,6 +312,33 @@ describe("ROLEBOOK-72 decision contract v1: real-Core self-conformance", () => {
 		expect(deepest.ok && deepest.depth).toBe(56);
 	});
 
+	test("C9: subject and resource envelopes allow 16 fact segments and refuse the next", () => {
+		for (const [root, code] of [
+			["subject", "INVALID_SUBJECT"],
+			["resource", "RESOURCE_MISMATCH"],
+		] as const) {
+			const bytes = wireOf(`lim-depth-${root}-17`);
+			expect(evaluateContractBytes(CORE, bytes)).toMatchObject({
+				outcome: "decision",
+				allowed: true,
+				code: "ALLOWED",
+			});
+			// The committed depth-17 inputs include the attributes wrapper.
+			const input = JSON.parse(new TextDecoder().decode(bytes)) as {
+				binding: { subject: { attributes: unknown } };
+				resource: { attributes: unknown };
+			};
+			const target = root === "subject" ? input.binding.subject : input.resource;
+			target.attributes = { a: target.attributes };
+			expect(evaluateContractBytes(CORE, encoder.encode(JSON.stringify(input)))).toEqual({
+				outcome: "decision",
+				allowed: false,
+				code,
+				matched: null,
+			});
+		}
+	});
+
 	test("A3: one reasoned row per MAX entry, matching the source (R24); statement evidence re-derived", () => {
 		const source = readFileSync(join(REPO_ROOT, "src/internal/input.ts"), "utf8");
 		const block = /export const MAX = \{([\s\S]*?)\} as const;/.exec(source)?.[1] ?? "";

@@ -3290,39 +3290,39 @@ function limitVectors(book: VectorBook): void {
 	);
 	lim(
 		"lim-depth-resource-16",
-		["C8", "C16"],
-		"Resource attributes reaching snapshot depth 16 are admitted.",
+		["C8", "C9", "C16"],
+		"Resource attributes admit 15 fact segments at snapshot depth 16.",
 		{ attributes: nest(15, 1) as JsonObject },
 		allowed,
 		"depth",
-		"exact",
+		"below",
 	);
 	lim(
 		"lim-depth-resource-17",
-		["C8", "C16"],
-		"Resource attributes reaching depth 17 deny RESOURCE_MISMATCH.",
+		["C8", "C9", "C16"],
+		"Resource attributes admit 16 fact segments at snapshot depth 17.",
 		{ attributes: nest(16, 1) as JsonObject },
-		decision("RESOURCE_MISMATCH"),
-		"depth",
-		"one-past",
-	);
-	lim(
-		"lim-depth-subject-16",
-		["C8", "C11"],
-		"Subject attributes reaching snapshot depth 16 are admitted.",
-		{ binding: { subject: { ...ALICE, attributes: nest(15, 1) }, assignments: [assignment("r")] } },
 		allowed,
 		"depth",
 		"exact",
 	);
 	lim(
-		"lim-depth-subject-17",
-		["C8", "C11"],
-		"Subject attributes reaching depth 17 deny INVALID_SUBJECT.",
-		{ binding: { subject: { ...ALICE, attributes: nest(16, 1) }, assignments: [assignment("r")] } },
-		decision("INVALID_SUBJECT"),
+		"lim-depth-subject-16",
+		["C8", "C9", "C11"],
+		"Subject attributes admit 15 fact segments at snapshot depth 16.",
+		{ binding: { subject: { ...ALICE, attributes: nest(15, 1) }, assignments: [assignment("r")] } },
+		allowed,
 		"depth",
-		"one-past",
+		"below",
+	);
+	lim(
+		"lim-depth-subject-17",
+		["C8", "C9", "C11"],
+		"Subject attributes admit 16 fact segments at snapshot depth 17.",
+		{ binding: { subject: { ...ALICE, attributes: nest(16, 1) }, assignments: [assignment("r")] } },
+		allowed,
+		"depth",
+		"exact",
 	);
 	const literal = (value: Value) => ({
 		r: role([{ ...ALLOW_READ, where: leaf("context.x", "equals", value) }]),

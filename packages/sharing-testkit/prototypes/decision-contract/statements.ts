@@ -270,7 +270,7 @@ export const STATEMENT_SOURCES: readonly StatementSource[] = [
 	),
 	c(
 		"C9",
-		"Snapshot profiles: RUNTIME 128 array / 16 depth / 64 keys / 1,024 nodes; ASSIGNMENT 256 / 16 / 64 / 4,096; POLICY 4,096 / 54 / 129 / 32,768.",
+		"Snapshot profiles: RUNTIME 128 array / 16 depth / 64 keys / 1,024 nodes; FACT_ENVELOPE 128 / 17 / 64 / 1,024; ASSIGNMENT 256 / 16 / 64 / 4,096; POLICY 4,096 / 54 / 129 / 32,768.",
 		INPUT,
 		"export const POLICY_SNAPSHOT",
 	),
@@ -458,7 +458,7 @@ export const SNAPSHOT_PROFILES: readonly SnapshotProfileRow[] = [
 		depth: 16,
 		keys: 64,
 		nodes: 1024,
-		locations: ["subject", "principals", "context", "resource", "condition literal"],
+		locations: ["principals", "context", "condition literal"],
 		vectors: [
 			"lim-keys-64",
 			"lim-keys-65",
@@ -468,10 +468,6 @@ export const SNAPSHOT_PROFILES: readonly SnapshotProfileRow[] = [
 			"lim-nodes-1025",
 			"lim-depth-context-16",
 			"lim-depth-context-17",
-			"lim-depth-resource-16",
-			"lim-depth-resource-17",
-			"lim-depth-subject-16",
-			"lim-depth-subject-17",
 			"lim-depth-literal-16",
 			"lim-depth-literal-17",
 			"lim-literal-array-128",
@@ -479,8 +475,23 @@ export const SNAPSHOT_PROFILES: readonly SnapshotProfileRow[] = [
 			"lim-literal-keys-65",
 			"lim-literal-nodes-1025",
 		],
+		notes: "Depth counts the snapshotted root as 0. A context fact can have 16 segments.",
+	},
+	{
+		profile: "FACT_ENVELOPE_SNAPSHOT",
+		array: 128,
+		depth: 17,
+		keys: 64,
+		nodes: 1024,
+		locations: ["subject", "resource"],
+		vectors: [
+			"lim-depth-resource-16",
+			"lim-depth-resource-17",
+			"lim-depth-subject-16",
+			"lim-depth-subject-17",
+		],
 		notes:
-			"Depth counts the snapshotted root as 0, so a scalar may sit at depth 16. A context member is one level below the context, a resource or subject attribute two levels below its root.",
+			"The attributes wrapper adds one level above the 16 fact segments. The entire envelope shares one node budget.",
 	},
 	{
 		profile: "ASSIGNMENT_SNAPSHOT",
@@ -571,8 +582,8 @@ export const MAX_COVERAGE: readonly MaxCoverageRow[] = [
 		status: "observable",
 		accepted: [
 			"lim-depth-context-16",
-			"lim-depth-resource-16",
-			"lim-depth-subject-16",
+			"lim-depth-resource-17",
+			"lim-depth-subject-17",
 			"lim-depth-literal-16",
 			"lim-condition-depth-16",
 			"lim-fact-path-16",
@@ -580,8 +591,6 @@ export const MAX_COVERAGE: readonly MaxCoverageRow[] = [
 		],
 		rejected: [
 			"lim-depth-context-17",
-			"lim-depth-resource-17",
-			"lim-depth-subject-17",
 			"lim-depth-literal-17",
 			"lim-condition-depth-17",
 			"lim-fact-path-17",
