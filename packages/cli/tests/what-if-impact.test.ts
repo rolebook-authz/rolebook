@@ -137,6 +137,37 @@ describe("what-if: numbers and peers fail closed", () => {
 });
 
 describe("what-if: the server impact preview", () => {
+	test("counts distinct subjects by type and id separately for gains and losses", async () => {
+		const gain = IMPACT.changes[0] as (typeof IMPACT.changes)[number];
+		const loss = IMPACT.changes[1] as (typeof IMPACT.changes)[number];
+		const changes = [
+			gain,
+			{ ...gain, resource: { type: "project", id: "p2" } },
+			{ ...gain, subject: { type: "team", id: gain.subject.id } },
+			{ ...loss, subject: gain.subject },
+		];
+		const summary = { ...IMPACT.summary, grantsGained: 3, subjectsGaining: 2 };
+		const dir = project({
+			"valid.json": { ...IMPACT, changes, summary },
+			"gains.json": { ...QUIET_IMPACT, summary: { ...QUIET_IMPACT.summary, subjectsGaining: 1 } },
+			"losses.json": { ...IMPACT, changes, summary: { ...summary, subjectsLosing: 0 } },
+			"duplicate.json": { ...IMPACT, changes, summary: { ...summary, subjectsGaining: 3 } },
+		});
+		const valid = await whatIf(dir, "--impact", "valid.json", "--json");
+		expect(valid.code).toBe(1);
+		expect(JSON.parse(valid.stdout).impactPreview.summary).toEqual(summary);
+		const call = mcp({ cwd: dir });
+		for (const impact of ["gains.json", "losses.json", "duplicate.json"]) {
+			const result = await whatIf(dir, "--impact", impact);
+			expect(result).toMatchObject({ code: 2, stdout: "" });
+			expect(result.stderr).toContain("summary does not match its changes");
+			expect(await call({ impact })).toMatchObject({
+				isError: true,
+				structuredContent: { code: "INPUT_INVALID" },
+			});
+		}
+	});
+
 	test("is its own section, alone or beside the offline checks", async () => {
 		const dir = project(FILES);
 		const text = await whatIf(dir, "--impact", "impact.json");

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { resolveServerConfig } from "../src/config.js";
 import { createMcpHandler } from "../src/mcp/server.js";
 import { safeJson, safeText } from "../src/safe.js";
-import { BASE_URL, env, OWNER_TOKEN, run } from "./harness.js";
+import { BASE_URL, confirmed, env, isCommandUrl, OWNER_TOKEN, run, testServer } from "./harness.js";
 import { POLICY, project } from "./temp.js";
 
 const COOKIE = "session=cookie-secret-7f3a";
@@ -95,6 +95,192 @@ function describing(member: string, resource = PROJECT) {
 	};
 }
 
+function detailed(member: string, resource = PROJECT) {
+	const result = describing(member, resource);
+	return { ...result, access: { direct: result.access, inherited: [] } };
+}
+
+describe("direct and inherited access", () => {
+	const resource = ["--resource", "project:project_1"];
+	const inherited = {
+		from: { type: "folder", id: "design" },
+		depth: 2,
+		subject: { type: "user", id: "viewer" },
+		role: "editor",
+		expiresAt: "2027-01-02T00:00:00.000Z",
+	};
+
+	test("descriptions separate inherited rows and retain unavailable roles in CLI and MCP", async () => {
+		const answer = detailed("viewer");
+		const direct = answer.access.direct;
+		const invitations = [
+			{
+				id: "inv_1",
+				recipient: { type: "email", email: "invitee@example.test" },
+				role: "legacy",
+				roleUnavailable: true,
+				expiresAt: inherited.expiresAt,
+				createdAt: direct.owner.createdAt,
+				createdBy: direct.owner.subject,
+			},
+		];
+		const server = answering(() =>
+			json({
+				...answer,
+				access: {
+					direct: {
+						...direct,
+						members: [{ ...direct.members[0], roleUnavailable: true }],
+						invitations,
+					},
+					inherited: [inherited],
+				},
+			}),
+		);
+		const options = { env: env(), fetch: server.fetch };
+		const text = await run(["access", "describe", ...resource], options);
+		expect(text.stdout).toContain("Direct members:\n  user:viewer  viewer (unavailable)");
+		expect(text.stdout).toContain(
+			"Inherited members:\n  user:viewer  editor until 2027-01-02T00:00:00.000Z from folder:design (depth 2)",
+		);
+		expect(text.stdout).toContain("invitee@example.test  legacy (unavailable)");
+		const raw = await run(["access", "describe", ...resource, "--json"], options);
+		const result = JSON.parse(raw.stdout);
+		expect(result.access.members).toEqual([{ ...direct.members[0], roleUnavailable: true }]);
+		expect(result.access.invitations).toEqual(invitations);
+		expect(result.access.inherited).toEqual([inherited]);
+		const tool = await mcp(server.fetch)("describe_access", { resource: PROJECT });
+		expect(tool.structuredContent).toEqual(result);
+		const preview = await run(
+			["access", "revoke", ...resource, "--subject", "user:viewer", "--json"],
+			options,
+		);
+		expect(JSON.parse(preview.stdout).preview).toMatchObject({
+			before: { role: "viewer", roleUnavailable: true },
+			after: null,
+			summary: expect.stringContaining("viewer (unavailable)"),
+			warnings: [expect.stringContaining("Inherited memberships remain")],
+		});
+	});
+
+	test("a child change uses its direct revision and never revokes or changes an ancestor row", async () => {
+		const server = testServer();
+		const fetch = async (url: string, init: RequestInit) => {
+			const response = await server.fetch(url, init);
+			if (!url.endsWith("sharing.describeAccessDetails")) return response;
+			const result = await response.json();
+			result.access.inherited = [inherited];
+			return json(result);
+		};
+		const options = { env: env(), fetch };
+		const subject = ["--subject", "user:viewer"];
+		const revoke = ["access", "revoke", ...resource, ...subject];
+		const changed = await confirmed([...revoke, "--json"], options);
+		expect(changed.code).toBe(0);
+		const { preview } = JSON.parse(changed.stdout);
+		expect(preview.before).toEqual({ role: "viewer" });
+		expect(preview.after).toBeNull();
+		expect(preview.summary).toContain("→ no direct membership");
+		const writes = () => server.requests.filter((request) => isCommandUrl(request.url));
+		expect(writes()).toHaveLength(1);
+		expect(writes()[0]?.body).toMatchObject({
+			expectedSharingRevision: preview.sharingRevision,
+			command: { resource: PROJECT, kind: "revokeMember", subject: inherited.subject },
+		});
+		const tool = mcp(fetch);
+		const args = { resource: PROJECT, subject: inherited.subject };
+		for (const command of [
+			revoke,
+			["access", "change", ...resource, ...subject, "--role", "editor"],
+		]) {
+			const refused = await run(command, options);
+			expect(refused).toMatchObject({ code: 1, stdout: "" });
+			expect(refused.stderr).toContain("only inherited memberships");
+		}
+		for (const name of ["revoke_member", "change_role"]) {
+			const refused = await tool(name, name === "change_role" ? { ...args, role: "editor" } : args);
+			expect(refused).toMatchObject({
+				isError: true,
+				structuredContent: { code: "NO_DIRECT_MEMBERSHIP" },
+			});
+			expect(refused.structuredContent.confirmation).toBeUndefined();
+		}
+		expect(writes()).toHaveLength(1);
+		const grant = await tool("grant_role", { ...args, role: "viewer" });
+		expect(grant.structuredContent.preview).toMatchObject({
+			before: null,
+			after: { role: "viewer" },
+			summary: expect.stringContaining("no direct membership →"),
+			warnings: [expect.stringContaining("Inherited memberships remain")],
+		});
+		const applied = await tool("apply_change", {
+			...args,
+			kind: "grantRole",
+			role: "viewer",
+			confirmation: grant.structuredContent.confirmation,
+		});
+		expect(applied.structuredContent.applied).toBe(true);
+		expect(writes()).toHaveLength(2);
+		expect(
+			server.requests.every(
+				({ url }) => isCommandUrl(url) || url.endsWith("sharing.describeAccessDetails"),
+			),
+		).toBe(true);
+	});
+
+	test("only 404 UNKNOWN_OPERATION permits trying an older description", async () => {
+		const unknown = () => json({ error: { code: "UNKNOWN_OPERATION", message: "old" } }, 404);
+		const argv = ["access", "describe", ...resource, "--json"];
+		const methods = [
+			"sharing.describeAccessDetails",
+			"sharing.describeInheritedAccess",
+			"sharing.describeAccess",
+		];
+		for (const legacy of [false, true]) {
+			const seen: string[] = [];
+			const server = answering((_body, url) => {
+				seen.push(url.slice(url.lastIndexOf("/") + 1));
+				if (url.endsWith("sharing.describeAccess")) return json(describing("viewer"));
+				if (legacy || url.endsWith("sharing.describeAccessDetails")) return unknown();
+				const result = detailed("viewer");
+				return json({ ...result, access: { ...result.access, inherited: [inherited] } });
+			});
+			const result = await run(argv, { env: env(), fetch: server.fetch });
+			expect(seen).toEqual(legacy ? methods : methods.slice(0, 2));
+			expect(JSON.parse(result.stdout).access).toEqual({
+				...describing("viewer").access,
+				...(legacy ? {} : { inherited: [inherited] }),
+			});
+		}
+		for (const response of [
+			new Response("", { status: 404 }),
+			json({ error: { code: "UNKNOWN_OPERATION", message: "bad status" } }, 500),
+			json({ error: { code: "HIERARCHY_UNAVAILABLE", reason: "enrolled", message: "no" } }, 503),
+			json(describing("viewer")),
+		]) {
+			const server = answering(() => response);
+			const result = await run(argv, { env: env(), fetch: server.fetch });
+			expect(result).toMatchObject({ code: 2, stdout: "" });
+			expect(server.seen).toHaveLength(1);
+		}
+	});
+});
+
+test("decision audit outages preserve AUDIT_UNAVAILABLE without disclosing the server's message", async () => {
+	const server = answering(() =>
+		json({ error: { code: "AUDIT_UNAVAILABLE", message: OWNER_TOKEN } }, 503),
+	);
+	const argv = ["access", "check", "--resource", "project:project_1", "--action", "read"];
+	const result = await run(argv, { env: env(), fetch: server.fetch });
+	expect(result.code).toBe(2);
+	expect(result.stderr).toContain("AUDIT_UNAVAILABLE");
+	expect(result.stderr).not.toContain(OWNER_TOKEN);
+	const tool = await mcp(server.fetch)("check_access", { resource: PROJECT, action: "read" });
+	expect(tool).toMatchObject({ isError: true, structuredContent: { code: "AUDIT_UNAVAILABLE" } });
+	expect(tool.content[0]?.text).toContain("AUDIT_UNAVAILABLE");
+	expect(JSON.stringify(tool)).not.toContain(OWNER_TOKEN);
+});
+
 describe("server text never reaches the output", () => {
 	test("an error message that echoes the credentials is not printed by the CLI, doctor or MCP", async () => {
 		const cli = await run(["access", "describe", "--resource", "project:project_1"], {
@@ -138,7 +324,7 @@ describe("server text never reaches the output", () => {
 
 	test("control and direction characters in server data are shown as escapes in text, kept exact in JSON", async () => {
 		const evil = `mallory${ANSI}\nOwner: user:root${BIDI}`;
-		const server = answering(() => json(describing(evil)));
+		const server = answering(() => json(detailed(evil)));
 		const text = await run(["access", "describe", "--resource", "project:project_1"], {
 			env: env(),
 			fetch: server.fetch,
@@ -188,7 +374,7 @@ describe("answers about something else are not used", () => {
 	test("a description, permissions or history for another resource is refused", async () => {
 		const other = { type: "project", id: "other" };
 		const wrong = answering((_body, url) => {
-			if (url.endsWith("sharing.describeAccess")) return json(describing("viewer", other));
+			if (url.endsWith("sharing.describeAccessDetails")) return json(detailed("viewer", other));
 			if (url.endsWith("sharing.permissions"))
 				return json({
 					ok: true,

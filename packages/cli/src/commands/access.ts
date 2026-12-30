@@ -1,4 +1,4 @@
-import type { ClientAccessDescriptionResult, ClientAuditHistoryResult } from "@rolebook/client";
+import type { ClientAuditHistoryResult } from "@rolebook/client";
 import {
 	booleanFlag,
 	integerFlag,
@@ -21,14 +21,8 @@ import { resolveServerConfig } from "../config.js";
 import { type CliIo, EXIT } from "../io.js";
 import { emit, plain } from "../output.js";
 import { formatRef, parseExpiry, parseRef } from "../refs.js";
-import { call, type Client, client } from "../remote.js";
-import {
-	checkedDecision,
-	checkedDescription,
-	checkedHistory,
-	checkedPage,
-	checkedPermissions,
-} from "../verify.js";
+import { call, type Client, client, describeAccess, type DescriptionResult } from "../remote.js";
+import { checkedDecision, checkedHistory, checkedPage, checkedPermissions } from "../verify.js";
 
 export const ACCESS_HELP = `Usage: rolebook access <command> [options]
 
@@ -37,14 +31,14 @@ Reads and changes access through your own Rolebook server, as the configured ide
 Read:
   check --resource <type:id> --action <action>   Can the configured identity do this?
   permissions --resource <type:id>               Every action the configured identity has
-  describe --resource <type:id>                  Who can reach the item: owner, members, invitations
+  describe --resource <type:id>                  Owner, direct and inherited members, invitations
   list --type <type> --action <action>           Items the configured identity can reach
        [--limit 1-100] [--cursor <cursor>]
   history --resource <type:id> [--limit 1-100] [--cursor <cursor>]
                                                  Who changed access, and when
 
-Change (shows a preview and changes nothing; to apply that exact preview, run the same command
-again with --confirm <confirmation>, the value the preview prints):
+Change a direct membership (preview first, then repeat with --confirm <confirmation> using
+the value the preview prints):
   grant --resource <type:id> --subject <type:id> --role <role> [--until <date>]
   change --resource <type:id> --subject <type:id> --role <role> [--until <date> | --permanent]
   revoke --resource <type:id> --subject <type:id>
@@ -101,7 +95,11 @@ export function listLines(
 	];
 }
 
-function describeLines(result: ClientAccessDescriptionResult): string[] {
+function roleLabel(entry: { readonly role: string; readonly roleUnavailable?: true }): string {
+	return entry.roleUnavailable ? `${entry.role} (unavailable)` : entry.role;
+}
+
+function describeLines(result: DescriptionResult): string[] {
 	if (!result.ok)
 		return ["NOT_FOUND_OR_DENIED: not found, or the configured identity cannot read its access"];
 	const access = result.access;
@@ -109,10 +107,21 @@ function describeLines(result: ClientAccessDescriptionResult): string[] {
 		`${formatRef(access.resource)}  (sharing revision ${access.sharingRevision})`,
 		`Owner: ${formatRef(access.owner.subject)} since ${access.owner.createdAt.toISOString()}`,
 	];
-	lines.push(access.members.length === 0 ? "Members: none" : "Members:");
+	const heading = access.inherited ? "Direct members:" : "Members:";
+	lines.push(access.members.length === 0 ? `${heading} none` : heading);
 	for (const member of access.members) {
 		const until = member.expiresAt === undefined ? "" : ` until ${member.expiresAt.toISOString()}`;
-		lines.push(`  ${formatRef(member.subject)}  ${member.role}${until}`);
+		lines.push(`  ${formatRef(member.subject)}  ${roleLabel(member)}${until}`);
+	}
+	if (access.inherited) {
+		lines.push("Inherited members:");
+		for (const member of access.inherited) {
+			const until =
+				member.expiresAt === undefined ? "" : ` until ${member.expiresAt.toISOString()}`;
+			lines.push(
+				`  ${formatRef(member.subject)}  ${roleLabel(member)}${until} from ${formatRef(member.from)} (depth ${member.depth})`,
+			);
+		}
 	}
 	if (access.invitations !== undefined && access.invitations.length > 0) {
 		lines.push("Pending invitations:");
@@ -122,7 +131,7 @@ function describeLines(result: ClientAccessDescriptionResult): string[] {
 					? invitation.recipient.email
 					: formatRef(invitation.recipient.subject);
 			lines.push(
-				`  ${invitation.id}  ${to}  ${invitation.role}  expires ${invitation.expiresAt.toISOString()}`,
+				`  ${invitation.id}  ${to}  ${roleLabel(invitation)}  expires ${invitation.expiresAt.toISOString()}`,
 			);
 		}
 	}
@@ -268,10 +277,7 @@ export async function runAccess(argv: readonly string[], io: CliIo): Promise<num
 			noPositionals(args);
 			const resource = parseRef(requiredFlag(args, "resource"), "resource");
 			const sharing = connectFrom(args, io);
-			const result = checkedDescription(
-				await call(() => sharing.describeAccess({ resource })),
-				resource,
-			);
+			const result = await describeAccess(sharing, resource);
 			emit(io, booleanFlag(args, "json"), plain(result), () => describeLines(result));
 			return result.ok ? EXIT.ok : EXIT.negative;
 		}

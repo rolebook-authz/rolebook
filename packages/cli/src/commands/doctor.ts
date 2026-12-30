@@ -11,6 +11,7 @@ import {
 	CORE_PACKAGE,
 	declaredDependencies,
 	installedManifest,
+	type Manifest,
 	SCOPED_PACKAGES,
 	readManifest,
 	satisfiesCaret,
@@ -73,6 +74,16 @@ export function nodeCheck(version: string): DoctorCheck {
 	return { id: "node", status: "fail", detail: `Node ${version}; Rolebook needs Node 24 or later` };
 }
 
+function optionalPeer(manifest: Manifest, name: string): boolean {
+	const meta = manifest.peerDependenciesMeta;
+	return (
+		typeof meta === "object" &&
+		meta !== null &&
+		Object.hasOwn(meta, name) &&
+		meta[name]?.optional === true
+	);
+}
+
 async function packageChecks(dir: string): Promise<DoctorCheck[]> {
 	const checks: DoctorCheck[] = [];
 	const manifest = await readManifest(join(dir, "package.json"));
@@ -84,11 +95,13 @@ async function packageChecks(dir: string): Promise<DoctorCheck[]> {
 		status: "ok",
 		detail: `package.json ${manifest.name ?? "(unnamed)"}`,
 	});
-	const declared = declaredDependencies(manifest);
-	const family = Object.keys(declared).filter(
+	const direct = declaredDependencies(manifest);
+	const peers = manifest.peerDependencies ?? {};
+	const declared = new Set([...Object.keys(direct), ...Object.keys(peers)]);
+	const family = [...declared].filter(
 		(name) => name.startsWith("@rolebook/") && PACKAGE_NAME.test(name),
 	);
-	if (Object.hasOwn(declared, UNRELATED_PACKAGE)) {
+	if (declared.has(UNRELATED_PACKAGE)) {
 		checks.push({
 			id: UNRELATED_PACKAGE,
 			status: "fail",
@@ -105,6 +118,10 @@ async function packageChecks(dir: string): Promise<DoctorCheck[]> {
 	for (const name of family.sort()) {
 		const installed = await installedManifest(dir, name);
 		if (installed === undefined) {
+			if (!Object.hasOwn(direct, name) && optionalPeer(manifest, name)) {
+				checks.push({ id: name, status: "skip", detail: "Optional peer is not installed" });
+				continue;
+			}
 			checks.push({
 				id: name,
 				status: "fail",
@@ -116,19 +133,19 @@ async function packageChecks(dir: string): Promise<DoctorCheck[]> {
 		const packageDir = dirname(await realpath(installed.path));
 		const problems: string[] = [];
 		const unchecked: string[] = [];
+		const projectRange = peers[name];
+		if (Object.hasOwn(peers, name) && typeof projectRange === "string") {
+			const satisfied = satisfiesCaret(version, projectRange);
+			if (satisfied === false)
+				problems.push(`project needs ${name} ${projectRange}, found ${version}`);
+			if (satisfied === undefined) unchecked.push(`${name} ${projectRange}`);
+		}
 		for (const [peer, range] of Object.entries(installed.manifest.peerDependencies ?? {})) {
 			if (!peer.startsWith("@rolebook/")) continue;
 			if (!PACKAGE_NAME.test(peer)) continue;
-			const meta = installed.manifest.peerDependenciesMeta;
-			if (
-				typeof meta === "object" &&
-				meta !== null &&
-				Object.hasOwn(meta, peer) &&
-				meta[peer]?.optional === true
-			)
-				continue;
 			const peerInstalled = await installedManifest(packageDir, peer);
 			if (peerInstalled === undefined) {
+				if (optionalPeer(installed.manifest, peer)) continue;
 				problems.push(`needs ${peer} ${range}, which is not installed`);
 				continue;
 			}
