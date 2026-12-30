@@ -373,8 +373,9 @@ function useSharingMutations(resourceInput: SharingResource): SharingMutations;
 When the provider's mutation runner, scope or resource changes, the first render starts with
 `busy: false` and no outcome. An operation already sent still settles for its caller. Its result
 never appears in the new view. Calling an old view's mutation method returns `blocked` with
-`RESOURCE_UNAVAILABLE` without sending a command. Unresolved intents remain in the configured
-intent store.
+`RESOURCE_UNAVAILABLE` without sending a command. A child layout effect can submit a command for
+the newly committed resource. While Suspense hides the view, new submissions are blocked and
+already submitted operations can settle. Unresolved intents remain in the configured intent store.
 
 The hook passes its resource as the runner's `expectedResource`. A submitted command for a
 different resource returns `COMMAND_INVALID` before it is stored or sent.

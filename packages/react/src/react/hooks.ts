@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+	useCallback,
+	useEffect,
+	useInsertionEffect,
+	useMemo,
+	useRef,
+	useState,
+	useSyncExternalStore,
+} from "react";
 import { ACCESS_LOADING, type SharingAccessState, type SharingHint } from "../core/access.js";
 import { AUDIT_LOADING, readAuditPage, type SharingAuditState } from "../core/audit.js";
 import type { SharingKitUnavailableCode } from "../core/errors.js";
@@ -33,14 +41,24 @@ function useViewState<T>(
 	);
 	const [snapshot, setSnapshot] = useState({ view, value: initial });
 	if (snapshot.view !== view) setSnapshot({ view, value: initial });
-	const active = useRef<typeof view | undefined>(view);
-	useIsomorphicLayoutEffect(() => {
+	// Publish only committed identities, before a child's layout effect can submit.
+	const active = useRef<typeof view | undefined>(undefined);
+	useInsertionEffect(() => {
 		active.current = view;
 		return () => {
 			active.current = undefined;
 		};
 	}, [view]);
-	const current = useCallback(() => active.current === view, [view]);
+	// Suspense disconnects layout effects but leaves insertion effects connected.
+	// Keep visibility independent of a resource switch in a still-visible tree.
+	const visible = useRef(true);
+	useIsomorphicLayoutEffect(() => {
+		visible.current = true;
+		return () => {
+			visible.current = false;
+		};
+	}, []);
+	const current = useCallback(() => visible.current && active.current === view, [view]);
 	const update = useCallback(
 		(change: (value: T) => T) => {
 			setSnapshot((previous) =>

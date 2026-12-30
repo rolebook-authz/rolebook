@@ -1,7 +1,7 @@
 import "./setup-dom.js";
 import { describe, expect, spyOn, test } from "bun:test";
 import type { ClientAuditHistoryResult, WireMutationResult } from "@rolebook/client";
-import { act, type ReactNode, Suspense, useLayoutEffect } from "react";
+import { act, type ReactNode, startTransition, Suspense, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { createMemoryIntentStore } from "../src/core/intent-store.js";
@@ -228,6 +228,102 @@ describe("unkeyed sharing views", () => {
 		}
 	});
 
+	test("a child layout effect can submit for a newly committed resource and cannot use its predecessor", async () => {
+		const client = scriptedClient();
+		const root = createRoot(document.createElement("div"));
+		const intents = createMemoryIntentStore();
+		type Changes = ReturnType<typeof useSharingMutations>;
+		let first!: Changes;
+		let current!: Changes;
+		let previous!: ReturnType<Changes["submit"]>;
+		let submitted!: ReturnType<Changes["submit"]>;
+		function Child({ resource, changes }: { resource: SharingResource; changes: Changes }) {
+			useLayoutEffect(() => {
+				if (resource === project) first = changes;
+				else {
+					previous = first.submit(grant(project));
+					submitted = changes.submit(grant(resource));
+				}
+			}, [resource]);
+			return null;
+		}
+		function View({ resource }: { resource: SharingResource }) {
+			const changes = useSharingMutations(resource);
+			useLayoutEffect(() => {
+				current = changes;
+			});
+			return <Child resource={resource} changes={changes} />;
+		}
+		const render = (resource: SharingResource) =>
+			act(async () =>
+				root.render(
+					<SharingProvider client={client} scope={scope} intentStore={intents}>
+						<View resource={resource} />
+					</SharingProvider>,
+				),
+			);
+		try {
+			await render(project);
+			await render(other);
+			await act(async () => {
+				expect(await previous).toEqual({ status: "blocked", reason: "RESOURCE_UNAVAILABLE" });
+				expect((await submitted).status).toBe("applied");
+			});
+			expect(client.sent).toHaveLength(1);
+			expect(client.sent[0]).toMatchObject(grant(other));
+			expect(current.outcome?.status).toBe("applied");
+			expect(current.busy).toBe(false);
+		} finally {
+			await act(async () => root.unmount());
+		}
+		expect(await current.submit(grant(other))).toEqual({
+			status: "blocked",
+			reason: "RESOURCE_UNAVAILABLE",
+		});
+		expect(client.sent).toHaveLength(1);
+	});
+
+	test("a suspended transition cannot submit for a draft view or retire the committed one", async () => {
+		const client = scriptedClient();
+		const root = createRoot(document.createElement("div"));
+		const intents = createMemoryIntentStore();
+		const wait = deferred<undefined>();
+		let committed!: ReturnType<typeof useSharingMutations>;
+		let draft!: ReturnType<typeof useSharingMutations>;
+		function View({ resource }: { resource: SharingResource }) {
+			const changes = useSharingMutations(resource);
+			if (resource === other) {
+				draft = changes;
+				throw wait.promise;
+			}
+			committed = changes;
+			return null;
+		}
+		const tree = (resource: SharingResource) => (
+			<SharingProvider client={client} scope={scope} intentStore={intents}>
+				<Suspense fallback="waiting">
+					<View resource={resource} />
+				</Suspense>
+			</SharingProvider>
+		);
+		try {
+			await act(async () => root.render(tree(project)));
+			const original = committed;
+			await act(async () => startTransition(() => root.render(tree(other))));
+			expect(await draft.submit(grant(other))).toEqual({
+				status: "blocked",
+				reason: "RESOURCE_UNAVAILABLE",
+			});
+			await act(async () => {
+				expect((await original.submit(grant(project))).status).toBe("applied");
+			});
+			expect(client.sent).toHaveLength(1);
+			expect(client.sent[0]).toMatchObject(grant(project));
+		} finally {
+			await act(async () => root.unmount());
+		}
+	});
+
 	test("a command targeting another resource is refused before admission", async () => {
 		const client = scriptedClient();
 		const view = await mount(client);
@@ -285,6 +381,11 @@ describe("unkeyed sharing views", () => {
 				while (client.sent.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
 			});
 			await render(true);
+			expect(await mutations.submit(grant(project))).toEqual({
+				status: "blocked",
+				reason: "RESOURCE_UNAVAILABLE",
+			});
+			expect(client.sent).toHaveLength(1);
 			await act(async () => {
 				read.resolve(page(project, "first"));
 				pending.resolve(APPLIED);
