@@ -11,6 +11,7 @@ import {
 	type SharingKitClient,
 	useSharingAccess,
 	useSharingContext,
+	useSharingMutations,
 } from "@rolebook/react";
 import * as React from "react";
 import { createRoot } from "react-dom/client";
@@ -48,9 +49,10 @@ function world() {
 	const calls: Call[] = [];
 	const executions: Deferred<unknown>[] = [];
 	const controllers = new Set<{ localChange(): void }>();
+	let verification: Deferred<ReturnType<typeof ready>> | undefined;
 	let whileSending: (() => void) | undefined;
 	const rolebook: RolebookActions = {
-		fetchScope: () => Promise.resolve(ready(scope)),
+		fetchScope: () => verification?.promise ?? Promise.resolve(ready(scope)),
 		sharingClientFor: (server) =>
 			({
 				permissions({ resource }: { readonly resource: Resource }) {
@@ -108,6 +110,19 @@ function world() {
 		duringNextRead(callback: () => void) {
 			whileSending = callback;
 		},
+		async verify() {
+			const held = deferred<ReturnType<typeof ready>>();
+			verification = held;
+			await act(async () => {
+				for (const controller of controllers) controller.localChange();
+			});
+			return (next = scope) =>
+				act(async () => {
+					verification = undefined;
+					scope = next;
+					held.resolve(ready(next));
+				});
+		},
 		/** The session changed (or may have): the provider reads the scope again. */
 		async refresh(next: ServerScope = scope) {
 			scope = next;
@@ -136,8 +151,11 @@ interface View {
 	readonly scopeContext?: string;
 	/** Also mount a reader of the access store, before the hooks. */
 	readonly access?: boolean;
+	readonly freshForMs?: number;
+	readonly mutations?: boolean;
 	readonly client?: World["client"];
 	readonly strict?: boolean;
+	readonly hidden?: boolean;
 }
 
 async function mount(first: World, initial: View) {
@@ -145,7 +163,8 @@ async function mount(first: World, initial: View) {
 	/** Every hint a hook rendered, in order. */
 	const shown: string[] = [];
 	let ctx: SharingContextValue | undefined;
-	let accessStatus: string | undefined;
+	let access: ReturnType<typeof useSharingAccess> | undefined;
+	let mutations!: ReturnType<typeof useSharingMutations>;
 	function Control({ hook }: { readonly hook: Hook }) {
 		const can = useCan(
 			hook.resource ?? P1,
@@ -161,30 +180,44 @@ async function mount(first: World, initial: View) {
 		return null;
 	}
 	function Access() {
-		accessStatus = useSharingAccess(P1).state.status;
+		access = useSharingAccess(P1);
+		return null;
+	}
+	function Mutations() {
+		mutations = useSharingMutations(P1);
 		return null;
 	}
 	const intentStore = createMemoryIntentStore();
 	const environment = {};
 	const root = createRoot(document.createElement("div"));
+	const suspended = deferred<undefined>();
+	function Sibling({ hidden }: { hidden: boolean }) {
+		if (hidden) throw suspended.promise;
+		return null;
+	}
 	const render = (view: View) => {
 		const Mode = view.strict ? React.StrictMode : React.Fragment;
 		return act(async () =>
 			root.render(
 				<Mode>
-					<ScopeEnvironmentContext.Provider value={environment}>
-						<RolebookSharingProvider
-							authClient={view.client ?? first.client}
-							intentStore={intentStore}
-							{...(view.scopeContext === undefined ? {} : { scopeContext: view.scopeContext })}
-						>
-							<Context />
-							{view.access ? <Access /> : null}
-							{view.hooks.map((hook) => (
-								<Control key={hook.name} hook={hook} />
-							))}
-						</RolebookSharingProvider>
-					</ScopeEnvironmentContext.Provider>
+					<React.Suspense fallback="waiting">
+						<ScopeEnvironmentContext.Provider value={environment}>
+							<RolebookSharingProvider
+								authClient={view.client ?? first.client}
+								intentStore={intentStore}
+								{...(view.freshForMs === undefined ? {} : { freshForMs: view.freshForMs })}
+								{...(view.scopeContext === undefined ? {} : { scopeContext: view.scopeContext })}
+							>
+								<Context />
+								{view.access ? <Access /> : null}
+								{view.mutations ? <Mutations /> : null}
+								{view.hooks.map((hook) => (
+									<Control key={hook.name} hook={hook} />
+								))}
+							</RolebookSharingProvider>
+						</ScopeEnvironmentContext.Provider>
+						<Sibling hidden={view.hidden === true} />
+					</React.Suspense>
 				</Mode>,
 			),
 		);
@@ -196,7 +229,9 @@ async function mount(first: World, initial: View) {
 		hint: (name: string) => results.get(name)?.hint,
 		result: (name: string) => results.get(name) as ReturnType<typeof useCan>,
 		ctx: () => ctx as SharingContextValue,
-		accessStatus: () => accessStatus,
+		accessStatus: () => access?.state.status,
+		reloadAccess: () => access?.reload(),
+		mutations: () => mutations,
 		unmount: () => act(async () => root.unmount()),
 	};
 }
@@ -413,7 +448,45 @@ export function defineUseCanSharingMatrix(cell: string, expectedMajor: number): 
 			await view.unmount();
 		});
 
-		test("an invalidation the access store does not announce still ends sharing of the older read", async () => {
+		for (const access of [false, true]) {
+			test(`ownership transfer refreshes an allowed hint with access reader = ${access}`, async () => {
+				const server = world();
+				const view = await mount(server, {
+					access,
+					mutations: true,
+					hooks: hooks("owner", "sibling"),
+				});
+				try {
+					for (const call of server.calls) await call.allow({ update: true });
+					expect(view.hint("owner")).toBe("allowed");
+					const before = server.calls.length;
+					expect(before).toBe(access ? 2 : 1);
+					await act(async () => {
+						const outcome = view.mutations().submit({
+							kind: "transferOwnership",
+							resource: P1,
+							to: { type: "user", id: "bob" },
+							formerOwnerRole: "viewer",
+						});
+						while (server.executions.length === 0)
+							await new Promise((resolve) => setTimeout(resolve, 1));
+						server.executions[0]?.resolve({ ok: true, code: "APPLIED", sharingRevision: "2" });
+						expect((await outcome).status).toBe("applied");
+					});
+					expect(view.hint("owner")).toBe("no_hint");
+					expect(view.hint("sibling")).toBe("no_hint");
+					// The access store and the two hints together make just two new reads.
+					expect(server.calls.length).toBe(before + 2);
+					for (const call of server.calls.slice(before)) await call.allow({ update: false });
+					expect(view.hint("owner")).toBe("not_allowed");
+					expect(view.hint("sibling")).toBe("not_allowed");
+				} finally {
+					await view.unmount();
+				}
+			});
+		}
+
+		test("an invalidation before any full access read supersedes the pending hint", async () => {
 			const server = world();
 			const view = await mount(server, { hooks: hooks("a") });
 			// Nothing has read this resource through the store: it has no answer to turn stale.
@@ -421,11 +494,75 @@ export function defineUseCanSharingMatrix(cell: string, expectedMajor: number): 
 				void view.ctx().access.invalidate(view.ctx().scope, P1);
 			});
 			const before = server.calls.length;
+			expect(before).toBe(3);
 			await view.render({ hooks: hooks("a", "late") });
 			expect(server.calls.length).toBe(before + 1);
 			await server.calls[0]?.allow({ update: true });
+			expect(view.hint("a")).toBe("no_hint");
 			expect(view.hint("late")).toBe("no_hint");
+			await server.calls[1]?.allow({ update: false });
+			expect(view.hint("a")).toBe("not_allowed");
 			await view.unmount();
+		});
+
+		test("an access freshness read refused during verification retries once on reopening", async () => {
+			const server = world();
+			const view = await mount(server, { hooks: [], access: true, freshForMs: 1_000 });
+			try {
+				await server.calls[0]?.allow({ update: true });
+				expect(view.accessStatus()).toBe("fresh");
+				const reopen = await server.verify();
+				await act(() => new Promise((resolve) => setTimeout(resolve, 1_200)));
+				expect(view.accessStatus()).toBe("unavailable");
+				expect(server.calls.length).toBe(1);
+				await reopen();
+				expect(server.calls.length).toBe(2);
+				await server.calls[1]?.allow({ update: false });
+				expect(view.accessStatus()).toBe("fresh");
+			} finally {
+				await view.unmount();
+			}
+		});
+
+		test("an interrupted retry survives Suspense hiding and revealing the same provider", async () => {
+			const server = world();
+			const initial = { hooks: [], access: true };
+			const view = await mount(server, initial);
+			try {
+				await server.calls[0]?.allow({ update: true });
+				const reopen = await server.verify();
+				await act(async () => view.reloadAccess());
+				expect(view.accessStatus()).toBe("unavailable");
+				await view.render({ ...initial, hidden: true });
+				await reopen();
+				await view.render(initial);
+				expect(server.calls).toHaveLength(2);
+				await server.calls[1]?.allow({ update: false });
+				expect(view.accessStatus()).toBe("fresh");
+			} finally {
+				await view.unmount();
+			}
+		});
+
+		test("interrupted access reads do not carry over to another scope or retry server errors", async () => {
+			const server = world();
+			const view = await mount(server, { hooks: [], access: true });
+			try {
+				await server.calls[0]?.allow({ update: true });
+				const reopen = await server.verify();
+				await act(async () => view.reloadAccess());
+				expect(view.accessStatus()).toBe("unavailable");
+				await reopen(SCOPE_B);
+				expect(view.accessStatus()).toBe("loading");
+				expect(server.calls.map((call) => call.scope)).toEqual([SCOPE_A, SCOPE_B]);
+				await server.calls[1]?.fail("UNEXPECTED_RESPONSE");
+				expect(view.accessStatus()).toBe("unavailable");
+				await server.refresh();
+				expect(server.calls.length).toBe(2);
+				expect(view.accessStatus()).toBe("unavailable");
+			} finally {
+				await view.unmount();
+			}
 		});
 
 		test("reload() starts a new read, and a later hook joins that one, not the older", async () => {

@@ -4,12 +4,52 @@ import { AUDIT_LOADING, readAuditPage, type SharingAuditState } from "../core/au
 import type { SharingKitUnavailableCode } from "../core/errors.js";
 import type { SharingMutationOutcome, UnresolvedIntent } from "../core/mutations.js";
 import type { SharingKitCommand } from "../core/projection.js";
-import { normalizeResource, type SharingResource, scopeKey } from "../core/scope.js";
+import {
+	normalizeResource,
+	type SharingResource,
+	type SharingScope,
+	scopeKey,
+} from "../core/scope.js";
+import { useIsomorphicLayoutEffect } from "./a11y.js";
 import { useSharingContext, useUnresolvedStore } from "./context.js";
 import { NO_UNRESOLVED } from "./unresolved.js";
 
 function useResource(resource: SharingResource): SharingResource {
 	return useMemo(() => normalizeResource(resource), [resource.type, resource.id]);
+}
+
+/** Reset before children see another view's state. Only a commit retires the old callbacks. */
+function useViewState<T>(
+	owner: object,
+	scope: SharingScope,
+	resource: SharingResource,
+	initial: T,
+	pageSize?: number,
+) {
+	// Each visit has its own identity, even when navigating from A to B and back to A.
+	const view = useMemo(
+		() => ({ owner, scope, resource, pageSize }),
+		[owner, scope, resource, pageSize],
+	);
+	const [snapshot, setSnapshot] = useState({ view, value: initial });
+	if (snapshot.view !== view) setSnapshot({ view, value: initial });
+	const active = useRef<typeof view | undefined>(view);
+	useIsomorphicLayoutEffect(() => {
+		active.current = view;
+		return () => {
+			active.current = undefined;
+		};
+	}, [view]);
+	const current = useCallback(() => active.current === view, [view]);
+	const update = useCallback(
+		(change: (value: T) => T) => {
+			setSnapshot((previous) =>
+				previous.view === view ? { view, value: change(previous.value) } : previous,
+			);
+		},
+		[view],
+	);
+	return [snapshot.view === view ? snapshot.value : initial, update, current] as const;
 }
 
 /** The cached access description of one resource in the provider's scope. Loads on mount. */
@@ -76,9 +116,10 @@ export function useSharingMutations(resourceInput: SharingResource): SharingMuta
 	const { runner, scope } = useSharingContext();
 	const intents = useUnresolvedStore();
 	const resource = useResource(resourceInput);
-	const [busyCount, setBusyCount] = useState(0);
-	const [outcome, setOutcome] = useState<SharingMutationOutcome | undefined>(undefined);
-	const generation = useRef(0);
+	const [{ busyCount, outcome }, update, current] = useViewState<{
+		busyCount: number;
+		outcome: SharingMutationOutcome | undefined;
+	}>(runner, scope, resource, { busyCount: 0, outcome: undefined });
 	// The unresolved list is shared by every panel of this provider on the same scope and resource,
 	// so a change made through one panel shows in its siblings at once.
 	const key = useMemo(() => scopeKey(scope, resource), [scope, resource]);
@@ -97,33 +138,30 @@ export function useSharingMutations(resourceInput: SharingResource): SharingMuta
 	}, [intents, scope, resource]);
 
 	useEffect(() => {
-		generation.current += 1;
-		setOutcome(undefined);
-		setBusyCount(0);
 		refresh();
-		const unwatch = intents.watchStorage(scope, resource);
-		return () => {
-			generation.current += 1;
-			unwatch();
-		};
+		return intents.watchStorage(scope, resource);
 	}, [refresh, intents, scope, resource]);
 
 	const run = useCallback(
-		async (operation: () => Promise<SharingMutationOutcome>) => {
-			const current = generation.current;
-			setBusyCount((count) => count + 1);
+		async (operation: () => Promise<SharingMutationOutcome>): Promise<SharingMutationOutcome> => {
+			if (!current()) return { status: "blocked", reason: "RESOURCE_UNAVAILABLE" };
+			update((state) => ({ ...state, busyCount: state.busyCount + 1 }));
 			try {
 				const result = await operation();
-				if (generation.current === current) setOutcome(result);
+				// Suspense disconnects layout effects while hidden. The updater still checks
+				// the view, so a completion can settle safely before that same view reappears.
+				update((state) => ({ ...state, outcome: result }));
 				return result;
 			} finally {
-				if (generation.current === current) setBusyCount((count) => Math.max(0, count - 1));
+				// A temporarily hidden view can be shown again. Settle its count even while its
+				// effects are disconnected. The update checks the view it belongs to.
+				update((state) => ({ ...state, busyCount: state.busyCount - 1 }));
 				// Always re-list: sibling panels on this resource share the list, even when this one
 				// has gone. The listing is keyed by this hook's scope, so no other view reads it.
 				refresh();
 			}
 		},
-		[refresh],
+		[refresh, update, current],
 	);
 
 	return {
@@ -132,14 +170,14 @@ export function useSharingMutations(resourceInput: SharingResource): SharingMuta
 		unresolved: listed.unresolved,
 		unresolvedError: listed.error,
 		capabilities: runner.capabilities,
-		submit: (command) => run(() => runner.submit(scope, command)),
+		submit: (command) => run(() => runner.submit(scope, command, resource)),
 		retry: (intentId, command) =>
 			run(() => runner.retry(scope, resource, intentId, command === undefined ? {} : { command })),
 		reconcile: (intentId) => run(() => runner.reconcile(scope, resource, intentId)),
 		abandon: (intentId) => run(() => runner.abandon(scope, resource, intentId)),
 		release: (intentId) => run(() => runner.release(scope, resource, intentId)),
 		refresh,
-		clearOutcome: () => setOutcome(undefined),
+		clearOutcome: () => update((state) => ({ ...state, outcome: undefined })),
 	};
 }
 
@@ -154,34 +192,40 @@ export function useAuditLog(
 } {
 	const { client, scope } = useSharingContext();
 	const resource = useResource(resourceInput);
-	const [state, setState] = useState<SharingAuditState>(AUDIT_LOADING);
-	const generation = useRef(0);
-
-	const reload = useCallback(() => {
-		const current = ++generation.current;
-		setState(AUDIT_LOADING);
-		void readAuditPage(client, resource, pageSize, []).then((next) => {
-			if (generation.current === current) setState(next);
-		});
-	}, [client, resource, pageSize]);
+	const [state, update, current] = useViewState(client, scope, resource, AUDIT_LOADING, pageSize);
+	// Each request owns a distinct pending state. Only the latest ready page can be extended,
+	// even if a caller holds on to loadMore across a reload of the same view.
+	const latest = useRef<SharingAuditState | undefined>(undefined);
+	const read = useCallback(
+		(page?: Extract<SharingAuditState, { status: "ready" }>) => {
+			if (!current() || (page !== undefined && latest.current !== page)) return;
+			const pending: SharingAuditState =
+				page === undefined ? { status: "loading" } : { ...page, loadingMore: true };
+			latest.current = pending;
+			update(() => pending);
+			void readAuditPage(client, resource, pageSize, page?.events ?? [], page?.nextCursor).then(
+				(next) => {
+					if (latest.current !== pending) return;
+					latest.current = next;
+					update(() => next);
+				},
+			);
+		},
+		[client, resource, pageSize, current, update],
+	);
+	const reload = useCallback(() => read(), [read]);
 
 	useEffect(() => {
 		reload();
 		return () => {
-			generation.current += 1;
+			latest.current = undefined;
 		};
-		// The scope is part of the identity: another actor or tenant reads from the start.
-	}, [reload, scope]);
+	}, [reload]);
 
 	const loadMore = useCallback(() => {
-		if (state.status !== "ready" || state.nextCursor === undefined || state.loadingMore) return;
-		const current = generation.current;
-		const previous = state.events;
-		setState({ ...state, loadingMore: true });
-		void readAuditPage(client, resource, pageSize, previous, state.nextCursor).then((next) => {
-			if (generation.current === current) setState(next);
-		});
-	}, [client, resource, pageSize, state]);
+		if (state.status === "ready" && state.nextCursor !== undefined && !state.loadingMore)
+			read(state);
+	}, [read, state]);
 
 	return { state, loadMore, reload };
 }

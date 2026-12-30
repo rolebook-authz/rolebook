@@ -9,6 +9,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
 	createMemoryIntentStore,
+	scopeKey,
 	type SharingContextValue,
 	type SharingMutationOutcome,
 	type SharingMutations,
@@ -1384,17 +1385,25 @@ export function defineTenancyReactMatrix(cell: string, expectedMajor: number): v
 				),
 			).toBe(true);
 			expect(world.browser.count("/rolebook/v1/")).toBe(reads);
-			world.releaseExecute();
-			const outcome = await invitation;
+			const outcome = await act(async () => {
+				world.releaseExecute();
+				return invitation;
+			});
 			expect(outcome.status).toBe("applied");
 			if (outcome.status === "applied") expect(outcome.invitation?.delivery).toBe("failed");
+			expect(log.renders.at(-1)?.hint).toBe("no_hint");
+			expect(world.browser.count("/rolebook/v1/")).toBe(reads);
 			expect(delivered).toEqual([]);
 			world.browser.before(undefined);
 			scopeGate.resolve(undefined);
+			const { access, scope } = log.ctx as SharingContextValue;
 			await settleUntil(
-				() => view.wrapper()?.getAttribute("data-rolebook-scope") === "ready",
+				() =>
+					view.wrapper()?.getAttribute("data-rolebook-scope") === "ready" &&
+					log.renders.at(-1)?.status === "ready" &&
+					access.get(scopeKey(scope, PROJECT)).status === "fresh",
 				() => view.container.innerHTML.slice(0, 200),
-				"ready again",
+				"the permission hint and invalidated access recover in the same scope",
 			);
 			expect(delivered).toEqual([]);
 			await view.unmount();

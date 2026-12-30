@@ -40,8 +40,8 @@ function resourceKey(resource: SharingResource): string {
  *
  * - `execute` is called in any view of the provider. No read that starts while one is running is
  *   ever shared.
- * - Anything else reads the resource through this client. The access store does so on every
- *   invalidation, also on those it does not announce because it had no answer yet.
+ * - Anything else reads the resource through this client, including the access store after
+ *   every invalidation.
  * - The scope is read again (`liveScope` returns another state), or the view closes (`forget`).
  *
  * Each of these also counts when the transport causes it synchronously, while the read is being sent.

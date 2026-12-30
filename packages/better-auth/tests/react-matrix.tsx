@@ -26,7 +26,7 @@ import { renderToString } from "react-dom/server";
 import { type ScopeState, rolebookClient } from "../src/client/index.js";
 import { ScopeEnvironmentContext } from "../src/react/environment.js";
 import { RolebookSharingProvider, useCan, useRolebookScope } from "../src/react/index.js";
-import { createBrowser } from "./browser.js";
+import { createBrowser, type RecordedRequest } from "./browser.js";
 import { channelBus, deferred, environment } from "./fakes.js";
 import {
 	Agent,
@@ -619,20 +619,22 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			expect(seen.can?.hint).toBe("allowed");
 			// Hold the old view's next permissions read and forge its answer as "not allowed".
 			const release = deferred<undefined>();
-			let holding = true;
+			let held: RecordedRequest | undefined;
 			world.browser.before(async (request) => {
-				if (holding && request.url.includes("sharing.permissions")) {
-					holding = false;
+				if (held === undefined && request.url.includes("sharing.permissions")) {
+					held = request;
 					await release.promise;
 				}
 			});
 			let forged = 0;
 			world.browser.intercept((request) => {
-				if (!request.url.includes("sharing.permissions") || forged > 0) return undefined;
+				// The new view's reads reach this interceptor before the held one.
+				if (request !== held) return undefined;
 				forged += 1;
 				return new Response(
 					JSON.stringify({
 						ok: true,
+						code: "EVALUATED",
 						permissions: {
 							resource: PROJECT,
 							allowed: { update: false },
@@ -644,17 +646,31 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 				);
 			});
 			await act(async () => seen.can?.reload());
+			await settleUntil(
+				() => held !== undefined,
+				() => describeObserved(world, seen),
+				"C2 old permission read held",
+			);
 			const hintsAtSwitch = seen.hints.length;
 			await view.render({ scopeContext: "mfa:2" });
 			world.browser.before(undefined);
-			await settle();
-			release.resolve(undefined);
-			await settle();
+			await settleUntil(
+				() => seen.ctx?.scope.context === "mfa:2" && seen.can?.status === "ready",
+				() => describeObserved(world, seen),
+				"C2 new permission read ready before the old one completes",
+			);
+			await act(async () => release.resolve(undefined));
+			await settleUntil(
+				() => forged === 1,
+				() => describeObserved(world, seen),
+				"C2 old permission response released",
+			);
 			world.browser.intercept(undefined);
 			expect(forged).toBe(1);
 			expect(seen.hints.slice(hintsAtSwitch)).not.toContain("not_allowed");
 			expect(seen.ctx?.scope.context).toBe("mfa:2");
 			expect(seen.can?.status).toBe("ready");
+			expect(seen.can?.hint).toBe("allowed");
 			await view.unmount();
 		});
 
@@ -988,8 +1004,8 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			});
 			expect(created.status).toBe(200);
 			const before = scopeReads();
-			const refused = await rejectionOf(
-				(seen.ctx as SharingContextValue).client.permissions({ resource: PROJECT }),
+			const refused = await act(async () =>
+				rejectionOf((seen.ctx as SharingContextValue).client.permissions({ resource: PROJECT })),
 			);
 			expect((refused as { status?: number }).status).toBe(401);
 			await settle();

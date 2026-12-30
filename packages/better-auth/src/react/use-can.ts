@@ -128,10 +128,10 @@ export function useCan(
 
 	useEffect(() => {
 		read();
-		// A mutation through the kit invalidates the access entry of this resource (it turns stale
-		// before it is read again): read the hint again too.
-		const unsubscribe = access.subscribe(resourceKey, () => {
-			// Every invalidation has its own state object, which all hooks it notifies see.
+		// A mutation invalidates hints even if nobody ever loaded a full access description.
+		const unsubscribe = access.subscribe(resourceKey, (invalidation?: object) => {
+			if (invalidation !== undefined) return read(invalidation);
+			// Also follow clock expiry and stale notifications from older kit versions.
 			const state = access.get(resourceKey);
 			if (state.status === "stale") read(state);
 		});

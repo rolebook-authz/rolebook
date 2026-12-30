@@ -250,7 +250,11 @@ export interface UnresolvedIntent {
 
 export interface SharingMutationRunner {
 	/** Admit and send one command. Never sends an intent that is already unresolved. */
-	submit(scope: SharingScope, command: unknown): Promise<SharingMutationOutcome>;
+	submit(
+		scope: SharingScope,
+		command: unknown,
+		expectedResource?: SharingResource,
+	): Promise<SharingMutationOutcome>;
 	/**
 	 * The application's explicit request to send an unresolved intent again, with its original key.
 	 * `command`, when given, must project to the same intent.
@@ -946,12 +950,17 @@ export function createSharingMutationRunner(
 			resolve: resolveOutcome !== undefined,
 			release: acknowledgeDuplicateRisk !== undefined,
 		}),
-		async submit(scopeInput, command) {
+		async submit(scopeInput, command, expectedResource) {
 			// Snapshot synchronously, before the first await.
 			let projected: ProjectedCommand;
 			let scope: SharingScope;
 			try {
 				projected = projectCommand(command);
+				if (expectedResource !== undefined) {
+					const expected = normalizeResource(expectedResource);
+					if (projected.resource.id !== expected.id || projected.resource.type !== expected.type)
+						return freeze({ status: "invalid", code: "COMMAND_INVALID" });
+				}
 				scope = normalizeScope(scopeInput);
 			} catch {
 				return freeze({ status: "invalid", code: "COMMAND_INVALID" });

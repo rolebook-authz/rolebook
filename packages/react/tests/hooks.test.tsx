@@ -1,6 +1,7 @@
 import "./setup-dom.js";
 import { describe, expect, spyOn, test } from "bun:test";
-import { act, type ReactNode } from "react";
+import type { ClientAuditHistoryResult, WireMutationResult } from "@rolebook/client";
+import { act, type ReactNode, Suspense, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { createMemoryIntentStore } from "../src/core/intent-store.js";
@@ -8,12 +9,15 @@ import { DEFAULT_MESSAGES } from "../src/core/messages.js";
 import * as mutations from "../src/core/mutations.js";
 import {
 	SharingProvider,
+	type SharingResource,
+	type SharingScope,
+	useAuditLog,
 	useOffered,
 	useSharingAccess,
 	useSharingMessages,
 	useSharingMutations,
 } from "../src/index.js";
-import { project, scope, scriptedClient } from "./helpers.js";
+import { APPLIED, deferred, project, scope, scriptedClient } from "./helpers.js";
 
 function provided(children: ReactNode, client = scriptedClient()) {
 	return (
@@ -60,6 +64,269 @@ test("reload reads again even when an answer is cached", async () => {
 	await act(async () => hook.current().reload());
 	expect(described).toHaveBeenCalledTimes(2);
 	await hook.unmount();
+});
+
+describe("unkeyed sharing views", () => {
+	const other = { ...project, id: "project_2" };
+	const grant = (resource: SharingResource) => ({
+		kind: "grantRole" as const,
+		resource,
+		subject: { type: "user", id: "editor" },
+		role: "viewer",
+	});
+
+	function page(resource: SharingResource, id: string): ClientAuditHistoryResult {
+		return {
+			ok: true,
+			code: "LISTED",
+			page: {
+				resource,
+				events: [
+					{
+						id,
+						tenantId: scope.tenant,
+						resourceType: resource.type,
+						resourceId: resource.id,
+						actor: { type: "user", id: "owner" },
+						action: "member.granted",
+						occurredAt: new Date(0),
+					},
+				],
+				nextCursor: "older",
+				exhausted: false,
+			},
+		};
+	}
+
+	async function mount(client = scriptedClient()) {
+		const root = createRoot(document.createElement("div"));
+		const intentStore = createMemoryIntentStore();
+		const commits: { audit: string; busy: boolean; outcome: string | undefined }[] = [];
+		let audit!: ReturnType<typeof useAuditLog>;
+		let mutations!: ReturnType<typeof useSharingMutations>;
+		function View({ resource }: { resource: SharingResource }) {
+			const log = useAuditLog(resource);
+			const changes = useSharingMutations(resource);
+			useLayoutEffect(() => {
+				audit = log;
+				mutations = changes;
+				const { state } = log;
+				commits.push({
+					audit:
+						state.status === "ready" ? state.events.map((event) => event.id).join() : state.status,
+					busy: changes.busy,
+					outcome: changes.outcome?.status,
+				});
+			});
+			return null;
+		}
+		const render = async (
+			resource: SharingResource,
+			identity: SharingScope = scope,
+			provider = client,
+		) => {
+			commits.length = 0;
+			await act(async () =>
+				root.render(
+					<SharingProvider client={provider} scope={identity} intentStore={intentStore}>
+						<View resource={resource} />
+					</SharingProvider>,
+				),
+			);
+		};
+		await render(project);
+		return {
+			commits,
+			render,
+			audit: () => audit,
+			mutations: () => mutations,
+			unmount: () => act(async () => root.unmount()),
+		};
+	}
+
+	for (const part of ["actor", "tenant", "policy", "context", "resource", "client"] as const) {
+		test(`a different ${part} starts with no events or mutation outcome on its first commit`, async () => {
+			const client = scriptedClient();
+			client.auditHistory = async ({ resource }) => page(resource, "first");
+			const view = await mount(client);
+			try {
+				await act(async () => {
+					await view.mutations().submit(grant(project));
+				});
+				expect(view.commits.at(-1)).toEqual({ audit: "first", busy: false, outcome: "applied" });
+				const old = view.mutations();
+				if (part === "resource") await view.render(other);
+				else if (part === "client") await view.render(project, scope, scriptedClient());
+				else await view.render(project, { ...scope, [part]: "changed" });
+				expect(view.commits[0]).toEqual({ audit: "loading", busy: false, outcome: undefined });
+				await act(async () => {
+					expect(await old.submit(grant(project))).toEqual({
+						status: "blocked",
+						reason: "RESOURCE_UNAVAILABLE",
+					});
+				});
+				expect(client.sent).toHaveLength(1);
+				expect(view.mutations().outcome).toBeUndefined();
+			} finally {
+				await view.unmount();
+			}
+		});
+	}
+
+	test("a late page and retained reload and loadMore cannot read or replace the next view", async () => {
+		const client = scriptedClient();
+		const older = deferred<ClientAuditHistoryResult>();
+		const reads: string[] = [];
+		client.auditHistory = async ({ resource, cursor }) => {
+			reads.push(resource.id);
+			return cursor === undefined ? page(resource, resource.id) : older.promise;
+		};
+		const view = await mount(client);
+		try {
+			const old = view.audit();
+			await act(async () => old.loadMore());
+			await view.render(other);
+			expect(view.commits[0]?.audit).toBe("loading");
+			expect(view.commits.at(-1)?.audit).toBe(other.id);
+			const before = view.commits.length;
+			await act(async () => older.resolve(page(project, "late")));
+			await act(async () => old.loadMore());
+			await act(async () => old.reload());
+			expect(reads).toEqual([project.id, project.id, other.id]);
+			// An independent intent-store update can also commit while the old read settles.
+			expect(view.commits.slice(before).every((commit) => commit.audit === other.id)).toBe(true);
+			expect(view.commits.at(-1)?.audit).toBe(other.id);
+			await view.render(project);
+			await act(async () => old.reload());
+			expect(reads).toEqual([project.id, project.id, other.id, project.id]);
+		} finally {
+			await view.unmount();
+		}
+	});
+
+	test("a reload supersedes pending reads and the previous page's loadMore", async () => {
+		const client = scriptedClient();
+		const pending = deferred<ClientAuditHistoryResult>();
+		let reads = 0;
+		client.auditHistory = async ({ resource }) => {
+			reads += 1;
+			return reads === 2 ? pending.promise : page(resource, String(reads));
+		};
+		const view = await mount(client);
+		try {
+			const first = view.audit();
+			await act(async () => first.reload());
+			await act(async () => view.audit().reload());
+			await act(async () => pending.resolve(page(project, "late")));
+			await act(async () => first.loadMore());
+			expect(reads).toBe(3);
+			expect(view.commits.at(-1)?.audit).toBe("3");
+			await act(async () => view.audit().loadMore());
+			expect(view.commits.at(-1)?.audit).toBe("3,4");
+		} finally {
+			await view.unmount();
+		}
+	});
+
+	test("a command targeting another resource is refused before admission", async () => {
+		const client = scriptedClient();
+		const view = await mount(client);
+		try {
+			for (const resource of [other, { ...project, type: "folder" }]) {
+				await act(async () => {
+					expect(await view.mutations().submit(grant(resource))).toEqual({
+						status: "invalid",
+						code: "COMMAND_INVALID",
+					});
+				});
+			}
+			expect(client.sent).toHaveLength(0);
+			expect(view.mutations().unresolved).toHaveLength(0);
+		} finally {
+			await view.unmount();
+		}
+	});
+
+	test("an audit page and a mutation can settle while Suspense hides the same view", async () => {
+		const pending = deferred<WireMutationResult>();
+		const read = deferred<ClientAuditHistoryResult>();
+		const client = scriptedClient([pending.promise]);
+		client.auditHistory = () => read.promise;
+		const root = createRoot(document.createElement("div"));
+		const intents = createMemoryIntentStore();
+		const wait = deferred<undefined>();
+		let audit!: ReturnType<typeof useAuditLog>;
+		let mutations!: ReturnType<typeof useSharingMutations>;
+		function View() {
+			audit = useAuditLog(project);
+			mutations = useSharingMutations(project);
+			return null;
+		}
+		function Sibling({ hidden }: { hidden: boolean }) {
+			if (hidden) throw wait.promise;
+			return null;
+		}
+		const render = (hidden: boolean) =>
+			act(async () =>
+				root.render(
+					<SharingProvider scope={scope} client={client} intentStore={intents}>
+						<Suspense fallback="waiting">
+							<View />
+							<Sibling hidden={hidden} />
+						</Suspense>
+					</SharingProvider>,
+				),
+			);
+		try {
+			await render(false);
+			let result!: Promise<unknown>;
+			await act(async () => {
+				result = mutations.submit(grant(project));
+				while (client.sent.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+			});
+			await render(true);
+			await act(async () => {
+				read.resolve(page(project, "first"));
+				pending.resolve(APPLIED);
+				await result;
+			});
+			await render(false);
+			expect(audit.state).toMatchObject({ status: "ready", events: [{ id: "first" }] });
+			expect(mutations.busy).toBe(false);
+			expect(mutations.outcome?.status).toBe("applied");
+		} finally {
+			await act(async () => root.unmount());
+		}
+	});
+
+	test("a pending mutation belongs to its original view through settlement", async () => {
+		const pending = deferred<WireMutationResult>();
+		const client = scriptedClient([pending.promise]);
+		const view = await mount(client);
+		try {
+			const old = view.mutations();
+			let request!: ReturnType<typeof old.submit>;
+			await act(async () => {
+				request = old.submit(grant(project));
+				while (client.sent.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+			});
+			expect(view.mutations().busy).toBe(true);
+			await view.render(other);
+			expect(view.commits[0]?.busy).toBe(false);
+			await act(async () => {
+				pending.resolve(APPLIED);
+				expect((await request).status).toBe("applied");
+			});
+			expect(view.mutations().outcome).toBeUndefined();
+			await act(async () => {
+				await view.mutations().submit(grant(other));
+				old.clearOutcome();
+			});
+			expect(view.mutations().outcome?.status).toBe("applied");
+		} finally {
+			await view.unmount();
+		}
+	});
 });
 
 test("useSharingMessages formats with the provider's messages", async () => {
@@ -127,7 +394,7 @@ describe("useSharingMutations", () => {
 				expect(hook.current().busy).toBe(false);
 			}
 			expect(calls).toEqual([
-				["submit", scope, command],
+				["submit", scope, command, project],
 				["retry", scope, project, "i1", {}],
 				["retry", scope, project, "i1", { command }],
 				["reconcile", scope, project, "i1"],

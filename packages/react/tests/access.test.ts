@@ -282,6 +282,57 @@ describe("description read fallback", () => {
 });
 
 describe("cache states", () => {
+	test("forced refreshes notify every listener with one distinct token before any access answer", async () => {
+		const store = createSharingAccessStore({ client: scriptedClient(), actions });
+		const key = scopeKey(scope, project);
+		const first: (object | undefined)[] = [];
+		const second: (object | undefined)[] = [];
+		store.subscribe(key, (token) => first.push(token));
+		store.subscribe(key, (token) => second.push(token));
+		const older = store.invalidate(scope, project);
+		const later = store.invalidate(scope, project);
+		expect(first).toHaveLength(2);
+		expect(first[0]).toBeDefined();
+		expect(first[1]).toBeDefined();
+		expect(first[1]).not.toBe(first[0]);
+		expect(second[0]).toBe(first[0]);
+		expect(second[1]).toBe(first[1]);
+		await Promise.all([older, later]);
+		expect(first).toHaveLength(3);
+		expect(first[2]).toBeUndefined();
+	});
+
+	test("an interrupted access retry only runs for the current, watched read", async () => {
+		const retries: (() => void)[] = [];
+		const interruption = new Error("verifying");
+		let reads = 0;
+		const client: SharingKitClient = {
+			...scriptedClient(),
+			async describeAccess() {
+				reads += 1;
+				throw interruption;
+			},
+			retryInterruptedAccess(error, retry) {
+				if (error === interruption) retries.push(retry);
+			},
+		};
+		const store = createSharingAccessStore({ client, actions });
+		const unsubscribe = store.subscribe(scopeKey(scope, project), () => {});
+		await store.load(scope, project);
+		await store.load(scope, project);
+		expect(retries).toHaveLength(2);
+		retries[0]?.();
+		expect(reads).toBe(2);
+		retries[1]?.();
+		retries[1]?.();
+		expect(reads).toBe(3);
+		await store.load(scope, project);
+		expect(retries).toHaveLength(3);
+		unsubscribe();
+		retries[2]?.();
+		expect(reads).toBe(3);
+	});
+
 	test("stale after freshForMs, hints dropped to no_hint while re-reading", async () => {
 		const { client } = live(owner);
 		let now = 1_000;
