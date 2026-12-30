@@ -63,7 +63,7 @@ agent to have.
 
 | Tool | What it does |
 | --- | --- |
-| `describe_access` | Lists the owner, direct members in `access.members`, pending invitations and any inherited memberships in `access.inherited`. Each inherited row names its source in `from`. See [Read access](/docs/cli#read-access) for role availability and server compatibility. Use `explain_access` for one person's access through teams. |
+| `describe_access` | Lists the owner, direct members in `access.members` and any inherited memberships in `access.inherited`. Pending invitations require the permission configured as `management.invitations`. Each inherited row names its source in `from`. See [Read access](/docs/cli#read-access) for role availability and server compatibility. Use `explain_access` for one person's access through teams. |
 | `check_access` | Whether the configured identity may do one action on an item, or all its actions. |
 | `explain_access` | Why a subject can or cannot do an action, with the deciding rule. Needs [inspection](/docs/http-api/server) on your server. |
 | `list_accessible` | The items of one type the configured identity can reach, one page at a time. |

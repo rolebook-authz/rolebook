@@ -521,11 +521,16 @@ npx --no rolebook access list --type project --action read --limit 20
 npx --no rolebook access history --resource project:q3-report
 ```
 
-`check` and `permissions` answer for the configured identity. If the server cannot record a required
-decision audit, the command reports `AUDIT_UNAVAILABLE` and exits with status `2`. The MCP error
-result carries the same code. `list` and `history` print a `--cursor` for the next page when there is more.
+`check` asks whether the configured identity can perform one action. If the server cannot record
+a required decision audit, `check` reports `AUDIT_UNAVAILABLE` and exits with status `2`. The MCP
+tool `check_access` returns the same code when called with an action. `permissions` and
+`check_access` without an action list permissions without recording that decision audit.
 
-`describe` lists the owner, direct members, pending invitations and any inherited memberships.
+When another page is available, `list` and `history` print a copyable `--cursor` argument for
+plain tokens. For other cursors, the CLI directs you to `--json` to read the next cursor.
+
+`describe` lists the owner, direct members and any inherited memberships. It includes pending
+invitations only if the identity also has the permission configured as `management.invitations`.
 With `--json`, direct members stay in `access.members`. When there are inherited memberships,
 `access.inherited` lists them separately with the ancestor in `from` and its distance in `depth`
 (`1` means the parent). A role marked `(unavailable)` in text or `roleUnavailable: true` in JSON
@@ -534,8 +539,11 @@ grants nothing. To see how team membership affects one person's access, use [exp
 Descriptions and change previews in the CLI and MCP try `sharing.describeAccessDetails` first,
 then `sharing.describeInheritedAccess`, then `sharing.describeAccess`. Only HTTP 404 with
 `UNKNOWN_OPERATION` or `UNEXPECTED_RESPONSE` allows the next read. The latter includes an older
-Better Auth router's empty 404. A denial or an error from the last read is final.
-Older reads omit unavailable-role flags on direct rows. The last read supports only flat resources.
+Better Auth router's empty 404. A gateway can also return an unrecognized 404, so fallback does
+not prove the server is old. A denial at any step or an error from the last read is final.
+The two fallback operations omit unavailable-role flags on direct rows. Only the first two
+operations can represent inherited memberships. A Rolebook server refuses the final read with
+`HIERARCHY_UNAVAILABLE` if the description includes an inherited section.
 A change still requires the server to check the previewed revision before applying it.
 
 ## Change access

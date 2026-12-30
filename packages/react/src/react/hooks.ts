@@ -6,6 +6,7 @@ import {
 	useRef,
 	useState,
 	useSyncExternalStore,
+	useTransition,
 } from "react";
 import { ACCESS_LOADING, type SharingAccessState, type SharingHint } from "../core/access.js";
 import { AUDIT_LOADING, readAuditPage, type SharingAuditState } from "../core/audit.js";
@@ -190,6 +191,7 @@ export function useSharingMutations(resourceInput: SharingResource): SharingMuta
 		resource,
 		undefined,
 	);
+	const [, confirmLayout] = useTransition();
 	const pending = useMemo(createPendingRequests, [runner, scope, resource]);
 	const busy = useSyncExternalStore(pending.subscribe, pending.busy, pending.busy);
 	// The unresolved list is shared by every panel of this provider on the same scope and resource,
@@ -234,8 +236,15 @@ export function useSharingMutations(resourceInput: SharingResource): SharingMuta
 						captured = null;
 					}
 				}
-				await Promise.resolve();
-				if (!layout.visible || !current()?.visible)
+				// Give this check pending state of its own. If an Activity is still hidden,
+				// React must revisit even a memoized consumer on synchronous reveal, so
+				// the hidden call cannot use the reveal's layout token.
+				const connected = await new Promise<boolean>((resolve) => {
+					confirmLayout(() => {
+						queueMicrotask(() => resolve(layout.visible));
+					});
+				});
+				if (!connected || !current()?.visible)
 					return { status: "blocked", reason: "RESOURCE_UNAVAILABLE" };
 			}
 			const finish = pending.start();
@@ -252,7 +261,7 @@ export function useSharingMutations(resourceInput: SharingResource): SharingMuta
 				refresh();
 			}
 		},
-		[refresh, update, current, pending],
+		[refresh, update, current, pending, confirmLayout],
 	);
 
 	return {
@@ -295,30 +304,54 @@ export function useAuditLog(
 	const [state, update, current] = useViewState(client, scope, resource, AUDIT_LOADING, pageSize);
 	// Each request owns a distinct pending state. Only the latest ready page can be extended,
 	// even if a caller holds on to loadMore across a reload of the same view.
-	const latest = useRef<SharingAuditState | undefined>(undefined);
+	type Page = Extract<SharingAuditState, { status: "ready" }>;
+	type Request = { view: typeof current; state: SharingAuditState };
+	type Reveal = { layout: ReturnType<typeof connectingLayout>; page: Page | undefined };
+	const latest = useRef<Request | undefined>(undefined);
+	const reveal = useRef<Reveal | undefined>(undefined);
 	const read = useCallback(
-		(page?: Extract<SharingAuditState, { status: "ready" }>) => {
-			if (!current()?.visible || (page !== undefined && latest.current !== page)) return;
+		(page?: Page) => {
+			const layout = current();
+			if (!layout || (page !== undefined && latest.current?.state !== page)) return;
+			if (!layout.visible) {
+				// New views get an automatic first page. For an existing Suspense view,
+				// keep a child's request only until this layout reconnects. Reload wins
+				// over pagination if children ask for both in the same commit.
+				if (
+					layout.connecting &&
+					latest.current?.view === current &&
+					(page === undefined || reveal.current?.layout !== layout)
+				)
+					reveal.current = { layout, page };
+				return;
+			}
 			const pending: SharingAuditState =
 				page === undefined ? { status: "loading" } : { ...page, loadingMore: true };
-			latest.current = pending;
+			const request: Request = { view: current, state: pending };
+			latest.current = request;
 			update(() => pending);
 			void readAuditPage(client, resource, pageSize, page?.events ?? [], page?.nextCursor).then(
 				(next) => {
-					if (latest.current !== pending) return;
-					latest.current = next;
+					if (latest.current !== request) return;
+					request.state = next;
 					update(() => next);
 				},
 			);
 		},
 		[client, resource, pageSize, current, update],
 	);
+	useIsomorphicLayoutEffect(() => {
+		const queued = reveal.current;
+		reveal.current = undefined;
+		if (queued && queued.layout === current()) read(queued.page);
+	}, [current, read]);
 	const reload = useCallback(() => read(), [read]);
 
 	useEffect(() => {
 		reload();
 		return () => {
 			latest.current = undefined;
+			reveal.current = undefined;
 		};
 	}, [reload]);
 
