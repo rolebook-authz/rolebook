@@ -18,6 +18,19 @@ interface UsageRequest {
 	readonly roles: readonly { readonly resourceType: string; readonly label: string }[];
 }
 
+function counted(request: UsageRequest, memberships: (label: string) => number) {
+	return {
+		ok: true,
+		code: "COUNTED",
+		tenantId: request.tenantId,
+		usage: request.roles.map((asked) => ({
+			...asked,
+			memberships: memberships(asked.label),
+			invitations: 0,
+		})),
+	};
+}
+
 const role = (
 	name: string,
 	gained: readonly string[],
@@ -85,13 +98,7 @@ function previewOf(
 					calls.push(`usage ${request.tenantId}`);
 					requests.push(request);
 					if (settings.usage) return settings.usage(request);
-					return {
-						ok: true,
-						usage: request.roles.map((asked) => ({
-							...asked,
-							memberships: settings.memberships?.(request.tenantId, asked.label) ?? 1,
-						})),
-					};
+					return counted(request, (label) => settings.memberships?.(request.tenantId, label) ?? 1);
 				},
 			},
 		},
@@ -333,10 +340,7 @@ describe("policy.preview custom-role changes", () => {
 				isTenantEnabled: (tenantId) => !disabled.has(tenantId),
 				usage: (request) => {
 					if (request.tenantId === "leaves") disabled.add("leaves");
-					return {
-						ok: true,
-						usage: request.roles.map((asked) => ({ ...asked, memberships: 4 })),
-					};
+					return counted(request, () => 4);
 				},
 			},
 		);
@@ -362,6 +366,23 @@ describe("policy.preview custom-role changes", () => {
 		expect(requests.map((request) => request.tenantId)).toEqual(["stays", "leaves"]);
 	});
 
+	test("usage must count each requested role exactly once for the requested tenant", async () => {
+		const row = { resourceType: "project", label: "custom:one", memberships: 1, invitations: 0 };
+		for (const result of [
+			{ tenantId: "b", usage: [row] },
+			{ tenantId: "a", usage: [row, row] },
+			{ tenantId: "a", usage: [{ ...row, label: "custom:other" }] },
+			{ tenantId: "a", usage: [{ ...row, memberships: -1 }] },
+			{ tenantId: "a", usage: [{ ...row, memberships: 1.5 }] },
+		]) {
+			const { report } = previewOf(
+				[[{ tenantId: "a", roles: [role("custom:one", ["project:read"])] }]],
+				{ usage: () => ({ ok: true, code: "COUNTED", ...result }) },
+			);
+			await expect(report).rejects.toMatchObject({ code: "INTERNAL" });
+		}
+	});
+
 	test("a failed membership lookup fails the preview and starts no further one", async () => {
 		const pages = [
 			["a", "b", "c"].map((tenantId) => ({
@@ -370,7 +391,7 @@ describe("policy.preview custom-role changes", () => {
 			})),
 		];
 		const answers = (failure: () => unknown) => (request: UsageRequest) =>
-			request.tenantId === "b" ? failure() : { ok: true, usage: [] };
+			request.tenantId === "b" ? failure() : counted(request, () => 0);
 		const refused = previewOf(pages, {
 			usage: answers(() => ({ ok: false, code: "ROLE_UNKNOWN" })),
 		});

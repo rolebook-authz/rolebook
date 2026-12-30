@@ -866,6 +866,7 @@ describe("console preview and inspection commands", () => {
 						tenantId: TENANT,
 						usage: [
 							{ resourceType: "project", label: "custom:reader", memberships: 2, invitations: 0 },
+							{ resourceType: "project", label: "custom:writer", memberships: 0, invitations: 0 },
 							{ resourceType: "project", label: "custom:edited", memberships: 3, invitations: 1 },
 						],
 					}),
