@@ -82,11 +82,15 @@ export function claimName(names: Map<string, string>, key: string, identity: str
 	return true;
 }
 
-function freezeAssignment(
-	subject: ResourceRef,
-	role: string,
-	resource: ResourceRef,
-): RoleAssignment {
+/** Version 1 hashes JSON.stringify of this exact key order, even after a store reorders keys. */
+function selfAssignment(value: unknown): RoleAssignment | undefined {
+	const assignment = prepareAssignments([value])?.[0];
+	if (assignment?.scope.appliesTo !== "self") return undefined;
+	const {
+		subject,
+		role,
+		scope: { resource },
+	} = assignment;
 	return Object.freeze({
 		subject: Object.freeze({ type: subject.type, id: subject.id }),
 		role,
@@ -95,6 +99,10 @@ function freezeAssignment(
 			appliesTo: "self" as const,
 		}),
 	});
+}
+
+function roleTableDigest(policyDigest: string, rows: string[]): string {
+	return canonicalDigest({ source: ROLE_TABLE_SOURCE, policyDigest, rows: rows.sort(compareText) });
 }
 
 function recordIdOf(importId: string, assignment: RoleAssignment): string {
@@ -177,16 +185,11 @@ function rowAssignment(row: unknown): RoleAssignment | undefined {
 	}
 	if (fields.size !== 3 || !fields.has("subject") || !fields.has("role") || !fields.has("resource"))
 		return undefined;
-	const prepared = prepareAssignments([
-		{
-			subject: fields.get("subject"),
-			role: fields.get("role"),
-			scope: { resource: fields.get("resource"), appliesTo: "self" },
-		},
-	] as never);
-	const assignment = prepared?.[0];
-	if (assignment === undefined) return undefined;
-	return freezeAssignment(assignment.subject, assignment.role, assignment.scope.resource);
+	return selfAssignment({
+		subject: fields.get("subject"),
+		role: fields.get("role"),
+		scope: { resource: fields.get("resource"), appliesTo: "self" },
+	});
 }
 
 /**
@@ -297,21 +300,23 @@ export function planRoleTableImport(input: {
 		issues.add("POLICY_REJECTED");
 	const records = planned(importId, entries, issues);
 	if (!issues.empty) return issues.result();
-	const sourceDigest = canonicalDigest({
-		source: ROLE_TABLE_SOURCE,
+	const sourceDigest = roleTableDigest(
 		policyDigest,
-		rows: entries.map((entry) => entry.key).sort(compareText),
-	});
+		entries.map((entry) => entry.key),
+	);
 	return freezePlan(importId, sourceDigest, policyDigest, policy, records);
 }
 
-/** Validate a plan's identity, policy digest and records; a forged or edited plan throws. */
+/** Check each record and the entire set before returning any diff or rollback instructions. */
 function readPlan(
 	plan: unknown,
 	what: string,
 ): { importId: string; policyDigest: string; records: PlannedAssignment[] } {
 	if (plan === null || typeof plan !== "object") throw new TypeError(`${what} must be a plan`);
-	const { version, importId, assignments, policy, policyDigest } = plan as Record<string, unknown>;
+	const { version, importId, assignments, policy, policyDigest, sourceDigest } = plan as Record<
+		string,
+		unknown
+	>;
 	if (version !== 1 || typeof importId !== "string" || !Array.isArray(assignments))
 		throw new TypeError(`${what} must be a version 1 import plan`);
 	readImportId(importId);
@@ -329,19 +334,20 @@ function readPlan(
 		throw new TypeError(`${what} has a policyDigest that does not match its policy`);
 	const seen = new Set<string>();
 	const records: PlannedAssignment[] = [];
+	const rows: string[] = [];
 	for (const record of assignments as unknown[]) {
-		const { recordId, assignment } = (record ?? {}) as Record<string, unknown>;
-		let expected: string | undefined;
-		try {
-			expected = recordIdOf(importId, assignment as RoleAssignment);
-		} catch {
-			expected = undefined;
-		}
-		if (typeof recordId !== "string" || recordId !== expected || seen.has(recordId))
+		const { recordId, assignment: raw } = (record ?? {}) as Record<string, unknown>;
+		const assignment = selfAssignment(raw);
+		if (!assignment || recordId !== recordIdOf(importId, assignment) || seen.has(recordId))
 			throw new TypeError(`${what} holds a record whose recordId does not match its assignment`);
 		seen.add(recordId);
-		records.push(record as PlannedAssignment);
+		rows.push(JSON.stringify(assignment));
+		records.push(Object.freeze({ recordId, assignment }));
 	}
+	if (sourceDigest !== roleTableDigest(policyDigest, rows))
+		throw new TypeError(
+			`${what} has a sourceDigest that does not match its policy and assignments`,
+		);
 	return { importId, policyDigest, records };
 }
 

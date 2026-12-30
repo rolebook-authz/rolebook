@@ -145,6 +145,49 @@ describe("plan identity, record ids, and safety", () => {
 });
 
 describe("diff and rollback", () => {
+	test("diff and rollback refuse a partial or mixed saved plan even when each record is valid", () => {
+		const plan = planOf(BASE);
+		const saved: ImportPlan = JSON.parse(JSON.stringify(plan));
+		const extra = planOf({
+			...BASE,
+			rows: [
+				{
+					subject: { type: "user", id: "dan" },
+					role: "doc_reader",
+					resource: { type: "document", id: "d-3" },
+				},
+			],
+		});
+		const remaining = saved.assignments.slice(1);
+		for (const bad of [
+			{ ...saved, assignments: remaining },
+			{ ...saved, assignments: [] },
+			{ ...saved, assignments: [...remaining, ...extra.assignments] },
+			{ ...saved, sourceDigest: extra.sourceDigest },
+		]) {
+			expect(() => diffImportPlans(plan, bad)).toThrow(TypeError);
+			expect(() => diffImportPlans(bad, plan)).toThrow(TypeError);
+			expect(() => rollbackOfImportPlan(bad)).toThrow(TypeError);
+		}
+	});
+
+	test("version 1 plans survive record and JSON key reordering, including an empty plan", () => {
+		for (const plan of [planOf(BASE), planOf({ ...BASE, rows: [] })]) {
+			const saved: ImportPlan = JSON.parse(
+				canonicalValueJson({
+					...plan,
+					assignments: plan.assignments.toReversed(),
+				}),
+			);
+			expect(diffImportPlans(saved, plan)).toMatchObject({
+				create: [],
+				remove: [],
+				unchanged: plan.assignments.length,
+			});
+			expect(rollbackOfImportPlan(saved).remove).toEqual(plan.assignments);
+		}
+	});
+
 	test("a first apply creates everything; applying it and diffing again is empty", () => {
 		const plan = planOf(BASE);
 		const first = diffImportPlans(undefined, plan);
@@ -225,6 +268,7 @@ describe("diff and rollback", () => {
 			swappedPolicy,
 			invalidPolicy,
 			{ ...plan, policyDigest: undefined },
+			{ ...plan, sourceDigest: undefined },
 			forged,
 			duplicated,
 			unserialisable,

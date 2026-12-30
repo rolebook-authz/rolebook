@@ -139,6 +139,52 @@ test("the assignment limit counts one binding, not every resource a subject reac
 	expect(outside(255, 2)).toMatchObject(refused);
 	expect(outside(255, 1).ok).toBe(true);
 });
+test("the 256-assignment budget includes every group that could overlap a direct member or owner", () => {
+	const teams = ["editors", "reviewers"].map((id) => ({
+		...row,
+		subject: { type: "team", id },
+	}));
+	const outsider = { type: "user", id: "c" };
+	for (const subject of [alice, bob, outsider]) {
+		for (const count of [1, 2]) {
+			const groups = teams.slice(0, count);
+			// Duplicate source rows collapse. A group can reach someone with no direct row too.
+			const rows = [...groups, row, ...groups, row];
+			const plan = (held: number) =>
+				planSharingImport({
+					...source,
+					rows,
+					acknowledgeGroupDenies: true,
+					target: {
+						...source.target,
+						unrelatedAssignments: Array(held).fill({ ...assignment, subject }),
+					},
+				});
+			const room = 256 - count - (subject === outsider ? 0 : 1);
+			expect(plan(room).ok).toBe(true);
+			expect(plan(room + 1)).toMatchObject({ ok: false, issues: [{ code: "ASSIGNMENT_LIMIT" }] });
+		}
+	}
+});
+test("existing group rows overlap by resource across unrelated assignments and prior memberships", () => {
+	const group = { ...assignment, subject: { type: "team", id: "editors" } };
+	const prior = { ...assignment, subject: { type: "department", id: "design" } };
+	const plan = (held: number, resourceId: string) =>
+		planSharingImport({
+			...source,
+			target: {
+				...source.target,
+				groupSubjectTypes: ["team", "department"],
+				unrelatedAssignments: [...Array(held).fill(assignment), group],
+				priorMemberships: [{ ...prior, resourceId }],
+			},
+			owners: [{ ...owner, resourceId: "new" }],
+			rows: [],
+		});
+	expect(plan(254, "d").ok).toBe(true);
+	expect(plan(255, "d")).toMatchObject({ ok: false, issues: [{ code: "ASSIGNMENT_LIMIT" }] });
+	expect(plan(255, "elsewhere").ok).toBe(true);
+});
 test("every permission Core accepts is accepted in existing assignments", () => {
 	const withPermission = (permission: string) => {
 		const existing = {

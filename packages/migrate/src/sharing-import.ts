@@ -335,21 +335,32 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 				MAX_PLANNED_ASSIGNMENTS,
 			"ASSIGNMENT_LIMIT",
 		);
-		// Core's limit is per binding. For one resource, Sharing adds one owner or member row to the
-		// subject's other assignments, which arrive here expanded to one row per resource.
-		const counts = new Map<string, number>();
-		const bindingKey = (resourceId: string, subject: ResourceRef) =>
-			canonicalValueJson([resourceId, ref(subject)]);
-		for (const row of [...t.unrelatedAssignments, ...t.priorMemberships]) {
-			const key = bindingKey(row.resourceId, row.subject),
-				n = (counts.get(key) ?? 0) + 1;
-			requireValue(n <= MAX_ASSIGNMENTS_PER_SUBJECT, "ASSIGNMENT_LIMIT");
-			counts.set(key, n);
+		// Sharing binds an individual's assignments together with all matching group rows. Without
+		// a directory projection every group could overlap the busiest individual on this resource.
+		const counts = new Map<
+			string,
+			{ direct: Map<string, number>; maxDirect: number; groups: number }
+		>();
+		function countAssignment(resourceId: string, subject: ResourceRef, key = ref(subject)) {
+			const count = counts.get(resourceId) ?? {
+				direct: new Map<string, number>(),
+				maxDirect: 0,
+				groups: 0,
+			};
+			if (groupTypes.has(subject.type)) count.groups++;
+			else {
+				const n = (count.direct.get(key) ?? 0) + 1;
+				count.direct.set(key, n);
+				count.maxDirect = Math.max(count.maxDirect, n);
+			}
+			requireValue(
+				count.groups + count.maxDirect <= MAX_ASSIGNMENTS_PER_SUBJECT,
+				"ASSIGNMENT_LIMIT",
+			);
+			counts.set(resourceId, count);
 		}
-		function requireRoom(resourceId: string, subject: ResourceRef) {
-			const held = counts.get(bindingKey(resourceId, subject)) ?? 0;
-			requireValue(held < MAX_ASSIGNMENTS_PER_SUBJECT, "ASSIGNMENT_LIMIT");
-		}
+		for (const row of t.unrelatedAssignments) countAssignment(row.resourceId, row.subject);
+		for (const row of t.priorMemberships) countAssignment(row.resourceId, row.subject);
 		const prior = new Set(t.priorMemberships.map((row) => row.resourceId));
 		const resources = new Map<
 			string,
@@ -362,7 +373,7 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 				),
 			);
 			id(row.resourceId);
-			requireRoom(row.resourceId, row.owner);
+			countAssignment(row.resourceId, row.owner);
 			requireValue(
 				row.tenantId === t.tenantId &&
 					row.eligible === true &&
@@ -384,7 +395,6 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 			);
 			const resource = resources.get(row.resourceId),
 				key = ref(row.subject);
-			requireRoom(row.resourceId, row.subject);
 			requireValue(
 				row.tenantId === t.tenantId && resource && ref(resource.owner) !== key,
 				"OWNER_REJECTED",
@@ -403,6 +413,7 @@ export function planSharingImport(raw: SharingImportSource): Review<SharingImpor
 				!old || (old.expiresAt === expiresAt && configured.get(old.label)?.rules === mapping.rules),
 				"ROLE_REDESIGN_REQUIRED",
 			);
+			if (!old) countAssignment(row.resourceId, row.subject, key);
 			if (!old || mapping.label < old.label)
 				resource.members.set(key, {
 					subject: row.subject,

@@ -17,6 +17,99 @@ import {
 } from "../../sharing/dist/index.js";
 import { reviewSharingImport, sharingImportApplication } from "./sqlite-sharing-import.js";
 
+const read = { effect: "allow", permission: "document:read" } as const,
+	deny = { effect: "deny", permission: "document:edit" } as const;
+const policy = {
+	version: "one",
+	resources: { tenant: { actions: ["import"] }, document: { actions: ["read", "edit"] } },
+	roles: {
+		owner: { scope: "document", rules: [read, { effect: "allow", permission: "document:edit" }] },
+		reader: { scope: "document", rules: [read, deny] },
+		importer: { scope: "tenant", rules: [{ effect: "allow", permission: "tenant:import" }] },
+	},
+} as const;
+const configuration = {
+	tenantId: "org",
+	resourceType: "document",
+	memberRoles: { reader: "reader" },
+	ownershipRole: "owner",
+	groupSubjectTypes: ["team"],
+	inheritingTypes: [],
+	governedTypes: [],
+	configurationDigest: "a".repeat(64),
+	configurationGeneration: "1",
+	policyVersion: "one",
+	policyDigest: policyDigestOf(policy),
+	customRoleRevisions: {},
+	restoreEpoch: "first",
+	policy,
+};
+const subject = (id: string) => ({ type: "user", id });
+
+test("a shadow binding counts only the sampled person on a resource with 256 readers", () => {
+	const resource = { tenantId: "org", resourceId: "book" };
+	const source: SharingImportSource = {
+		importId: "books",
+		target: { ...configuration, priorMemberships: [], incarnations: {}, unrelatedAssignments: [] },
+		missingExpiry: "permanent",
+		roleMap: { restricted: { label: "reader", rules: [read, deny] } },
+		owners: [{ ...resource, owner: subject("owner"), eligible: true }],
+		rows: Array.from({ length: 256 }, (_, i) => ({
+			...resource,
+			subject: subject(`reader${i}`),
+			role: "restricted",
+		})),
+	};
+	const cases = ["owner", "reader255"].map((id) => ({
+		resourceId: "book",
+		permission: "document:read",
+		subject: subject(id),
+		legacy: "allow" as const,
+	}));
+	const { cutover } = reviewSharingImport(source, cases, "2027-01-01T00:00:00.000Z", []);
+	expect(cutover.ready).toBe(true);
+});
+
+test("an acknowledgment applies only to the same plan, ordered observations and review time", () => {
+	const resource = { tenantId: "org", resourceId: "book" };
+	const source: SharingImportSource = {
+		importId: "books",
+		target: { ...configuration, priorMemberships: [], incarnations: {}, unrelatedAssignments: [] },
+		missingExpiry: "permanent",
+		roleMap: { restricted: { label: "reader", rules: [read, deny] } },
+		owners: [{ ...resource, owner: subject("owner"), eligible: true }],
+		rows: [{ ...resource, subject: subject("reader"), role: "restricted" }],
+	};
+	const owner = {
+		resourceId: "book",
+		permission: "document:read",
+		subject: subject("owner"),
+		legacy: "deny",
+	} as const;
+	const member = { ...owner, subject: subject("reader") };
+	const allowed = { ...owner, permission: "document:edit", legacy: "allow" } as const;
+	const outsider = { ...owner, subject: subject("outsider") };
+	const matrix = [owner, allowed, outsider];
+	const at = "2027-01-01T00:00:00.000Z";
+	const { report } = reviewSharingImport(source, matrix, at, []);
+	expect(report.samples).toMatchObject([
+		{ sampleId: 1, subject: owner.subject, bucket: "false_allow" },
+	]);
+	const approvals = [{ runId: report.runId, policyDigest: report.policyDigest, sampleId: 1 }];
+	expect(reviewSharingImport(source, matrix, at, approvals).cutover.ready).toBe(true);
+	for (const changed of [
+		reviewSharingImport(source, [member, allowed, outsider], at, approvals),
+		reviewSharingImport(source, [owner, outsider, allowed], at, approvals),
+		reviewSharingImport(source, [owner, { ...allowed, legacy: "deny" }, outsider], at, approvals),
+		reviewSharingImport(source, matrix, "2027-01-01T00:00:00.001Z", approvals),
+		reviewSharingImport({ ...source, importId: "other" }, matrix, at, approvals),
+	]) {
+		expect(changed.report.samples[0]?.sampleId).toBe(1);
+		expect(changed.report.runId).not.toBe(report.runId);
+		expect(changed.cutover).toEqual({ ready: false, blockers: ["false_allow_unexplained"] });
+	}
+});
+
 test("review legacy decisions, import as the operator, replay, and approve a deny-lifting rollback", async () => {
 	// Rolebook's executor is the only user of its connection: the application's tables and rows
 	// go through it too.
@@ -48,33 +141,6 @@ test("review legacy decisions, import as the operator, replay, and approve a den
 			trustedResource({ type: "document", id: String(row.id) }, []),
 	};
 	await applyResourceSharingMigrations(executor, descriptor);
-	const read = { effect: "allow", permission: "document:read" } as const,
-		deny = { effect: "deny", permission: "document:edit" } as const;
-	const policy = {
-		version: "one",
-		resources: { tenant: { actions: ["import"] }, document: { actions: ["read", "edit"] } },
-		roles: {
-			owner: { scope: "document", rules: [read, { effect: "allow", permission: "document:edit" }] },
-			reader: { scope: "document", rules: [read, deny] },
-			importer: { scope: "tenant", rules: [{ effect: "allow", permission: "tenant:import" }] },
-		},
-	} as const;
-	const configuration = {
-		tenantId: "org",
-		resourceType: "document",
-		memberRoles: { reader: "reader" },
-		ownershipRole: "owner",
-		groupSubjectTypes: ["team"],
-		inheritingTypes: [],
-		governedTypes: [],
-		configurationDigest: "a".repeat(64),
-		configurationGeneration: "1",
-		policyVersion: "one",
-		policyDigest: policyDigestOf(policy),
-		customRoleRevisions: {},
-		restoreEpoch: "first",
-		policy,
-	};
 	const adapter = createSqliteSharingAdapter({
 		executor,
 		resource: descriptor,
@@ -91,7 +157,6 @@ test("review legacy decisions, import as the operator, replay, and approve a den
 		},
 	});
 
-	const subject = (id: string) => ({ type: "user", id });
 	const source: SharingImportSource = {
 		importId: "books",
 		target: { ...configuration, priorMemberships: [], incarnations: {}, unrelatedAssignments: [] },
