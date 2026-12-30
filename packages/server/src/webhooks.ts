@@ -92,6 +92,7 @@ export const WEBHOOK_DEFAULTS = Object.freeze({
 	deliveredRetentionMs: 86_400_000,
 	pruneLimit: 100,
 	intervalMs: 1000,
+	reportTimeoutMs: 5_000,
 });
 
 /** The delay before retry `attempt + 1` after failed attempt `attempt` (1-based): capped doubling. */
@@ -280,18 +281,47 @@ export interface WebhookDelivery {
 	/** One pass: for every endpoint, one drain and one bounded delivery batch. */
 	runOnce(input?: { readonly signal?: AbortSignal }): Promise<WebhookDeliveryReport>;
 	/**
-	 * Passes until `signal` aborts, `intervalMs` (10–600000, default 1000) apart. Each pass's
-	 * report goes to `onReport`, which may be async; one that throws or rejects does not stop the
-	 * loop. Without `onReport`, each failed stage is written to `console.warn` with its code and a
+	 * Passes until `signal` aborts, `intervalMs` (10–600000, default 1000) apart. Wait up to
+	 * `reportTimeoutMs` (10–60000, default 5000) for `onReport`, stopping the wait on abort.
+	 * Skip reports while the previous call is pending. Throws and rejections do not stop delivery.
+	 * Without `onReport`, each failed stage is written to `console.warn` with its code and a
 	 * fixed description, at most once every ten minutes for the same endpoint, stage and code.
 	 */
 	run(input: {
 		readonly signal: AbortSignal;
 		readonly intervalMs?: number;
+		readonly reportTimeoutMs?: number;
 		readonly onReport?: (report: WebhookDeliveryReport) => void | Promise<void>;
 	}): Promise<void>;
 	/** Endpoint IDs, tenants and hosts only: never secrets or full URLs. */
 	describe(): readonly { readonly id: string; readonly tenantId: string; readonly host: string }[];
+}
+
+function monotonicNow(): number {
+	try {
+		return performance.now();
+	} catch {
+		return Number.NaN;
+	}
+}
+
+/** Wait for the interval or a report, whichever applies. Abort interrupts either wait. */
+async function waitForRun(
+	signal: AbortSignal,
+	timeoutMs: number,
+	pending?: Promise<void>,
+): Promise<void> {
+	if (signal.aborted || !(timeoutMs > 0)) return;
+	const { promise, resolve } = Promise.withResolvers<undefined>();
+	const done = () => resolve(undefined);
+	const timer = setTimeout(done, timeoutMs);
+	try {
+		signal.addEventListener("abort", done, { once: true });
+		await (pending ? Promise.race([pending, promise]) : promise);
+	} finally {
+		clearTimeout(timer);
+		signal.removeEventListener("abort", done);
+	}
 }
 
 /**
@@ -597,11 +627,7 @@ export function createWebhookDelivery(options: WebhookDeliveryOptions): WebhookD
 
 	return Object.freeze({
 		runOnce,
-		async run(input: {
-			readonly signal: AbortSignal;
-			readonly intervalMs?: number;
-			readonly onReport?: (report: WebhookDeliveryReport) => void | Promise<void>;
-		}) {
+		async run(input: Parameters<WebhookDelivery["run"]>[0]) {
 			const signal = input?.signal;
 			if (!(signal instanceof AbortSignal)) throw new TypeError("run needs an AbortSignal");
 			const onReport = input.onReport;
@@ -614,14 +640,38 @@ export function createWebhookDelivery(options: WebhookDeliveryOptions): WebhookD
 				600_000,
 				"intervalMs",
 			);
+			const reportTimeoutMs = integer(
+				input.reportTimeoutMs,
+				WEBHOOK_DEFAULTS.reportTimeoutMs,
+				10,
+				60_000,
+				"reportTimeoutMs",
+			);
 			const warned = new Map<string, number>();
+			let reporting = false;
+			async function reportPass(report: WebhookDeliveryReport) {
+				reporting = true;
+				try {
+					await onReport?.(report);
+				} catch {
+					// A late rejection is still observed after timeout or shutdown.
+				} finally {
+					// Only settlement releases the slot, even if the wait has ended.
+					reporting = false;
+				}
+			}
 			while (!signal.aborted) {
 				const report = await runOnce({ signal });
 				if (onReport) {
-					try {
-						await onReport(report);
-					} catch {
-						// A reporting failure, synchronous or not, must not stop delivery.
+					if (!reporting) {
+						const started = monotonicNow();
+						const pending = reportPass(report);
+						const elapsed = monotonicNow() - started;
+						const remaining =
+							Number.isFinite(elapsed) && elapsed >= 0
+								? Math.min(reportTimeoutMs, reportTimeoutMs - elapsed)
+								: 0;
+						await waitForRun(signal, remaining, pending);
 					}
 				} else {
 					// A fixed text per code, never the store's message, which a custom store controls;
@@ -638,17 +688,7 @@ export function createWebhookDelivery(options: WebhookDeliveryOptions): WebhookD
 							);
 						}
 				}
-				// An abort during the pass has already fired; waiting for it again would hang.
-				if (signal.aborted) break;
-				await new Promise<void>((resolve) => {
-					const timer = setTimeout(done, intervalMs);
-					function done() {
-						clearTimeout(timer);
-						signal.removeEventListener("abort", done);
-						resolve();
-					}
-					signal.addEventListener("abort", done, { once: true });
-				});
+				await waitForRun(signal, intervalMs);
 			}
 		},
 		describe: () =>

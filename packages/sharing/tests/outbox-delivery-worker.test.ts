@@ -249,6 +249,103 @@ describe("bounded outbox delivery worker", () => {
 		stopped.abort();
 		expect((await worker.runOnce({ signal: stopped.signal })).outcomes).toEqual([]);
 	});
+	test("a synchronous overrun stops the batch before another sink starts or any result settles", async () => {
+		let now = 0;
+		const clock = spyOn(performance, "now").mockImplementation(() => now);
+		try {
+			for (const selected of [
+				{ status: "delivered" },
+				{ status: "retry", delayMs: 1 },
+				{ status: "quarantine", reason: "terminal" },
+			] as const) {
+				const signals: AbortSignal[] = [];
+				const f = fixture(
+					async (_event, { signal }) => {
+						signals.push(signal);
+						now += 10_001;
+						return selected;
+					},
+					[claim("one"), claim("two")],
+				);
+				const result = await f.make().runOnce();
+				expect(result.stopped).toBe(true);
+				expect(signals).toHaveLength(1);
+				expect(signals[0]?.aborted).toBe(true);
+				expect(signals[0]?.reason.message).toBe("Outbox sink deadline exceeded");
+				expect(result.outcomes).toHaveLength(2);
+				for (const outcome of result.outcomes)
+					expect(outcome).toMatchObject({ status: "unresolved", reason: "timeout" });
+				expect(f.calls).toEqual(["claim:2:30000"]);
+			}
+		} finally {
+			clock.mockRestore();
+		}
+	});
+	test("synchronous work across sinks exhausts the batch deadline before the third sink", async () => {
+		let now = 0;
+		const clock = spyOn(performance, "now").mockImplementation(() => now);
+		const first = deferred<OutboxDeliveryDecision>();
+		try {
+			const seen: string[] = [];
+			const f = fixture(
+				async ({ eventId }) => {
+					seen.push(eventId);
+					now += 6_000;
+					if (eventId === "one") return first.promise;
+					return { status: "delivered" };
+				},
+				[claim("one"), claim("two"), claim("three")],
+			);
+			f.options.batchSize = 3;
+			const result = await f.make().runOnce();
+			expect(seen).toEqual(["one", "two"]);
+			expect(f.calls).toEqual(["claim:3:30000"]);
+			expect(result.stopped).toBe(true);
+			expect(result.outcomes).toHaveLength(3);
+			for (const outcome of result.outcomes)
+				expect(outcome).toMatchObject({ status: "unresolved", reason: "timeout" });
+		} finally {
+			first.resolve({ status: "delivered" });
+			clock.mockRestore();
+		}
+	});
+	test("a failed initial clock read stops delivery before starting the sink", async () => {
+		const clock = spyOn(performance, "now").mockReturnValue(Number.NaN);
+		try {
+			let calls = 0;
+			const f = fixture(async () => {
+				calls++;
+				return { status: "delivered" };
+			});
+			const result = await f.make().runOnce();
+			expect(calls).toBe(0);
+			expect(f.calls).toEqual(["claim:2:30000"]);
+			expect(result.stopped).toBe(true);
+			expect(result.outcomes[0]).toMatchObject({ status: "unresolved", reason: "timeout" });
+		} finally {
+			clock.mockRestore();
+		}
+	});
+	test("a late microtask or a failed clock stops delivery before result validation", async () => {
+		let now = 0;
+		const clock = spyOn(performance, "now").mockImplementation(() => now);
+		try {
+			for (const end of [10_001, Number.NaN]) {
+				now = 0;
+				const f = fixture(async () => {
+					await Promise.resolve();
+					now = end;
+					return { status: "delivered" };
+				});
+				const result = await f.make().runOnce();
+				expect(result.stopped).toBe(true);
+				expect(result.outcomes[0]).toMatchObject({ status: "unresolved", reason: "timeout" });
+				expect(f.calls).toEqual(["claim:2:30000"]);
+			}
+		} finally {
+			clock.mockRestore();
+		}
+	});
 	test("timeout abandons late fulfillment, retains busy state and clears callback timers", async () => {
 		const gate = deferred<OutboxDeliveryDecision>();
 		const f = fixture(async () => gate.promise);

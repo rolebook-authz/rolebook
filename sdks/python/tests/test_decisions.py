@@ -6,8 +6,12 @@ import tempfile
 import threading
 import time
 import unittest
+from http.client import HTTPMessage, IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from test_client import DripServer, FakeClock
 
 from rolebook import (
     DecisionAllowed,
@@ -274,6 +278,88 @@ def loopback_tls():
     client = ssl.create_default_context(cafile=cert)
     shutil.rmtree(directory)
     return server, client
+
+
+class DeadlineTests(unittest.TestCase):
+    def assert_deadline(self, outcome):
+        self.assertIsInstance(outcome, DecisionUnavailable)
+        self.assertEqual(outcome.cause, "deadline exceeded")
+        self.assertIsInstance(outcome.exception, TimeoutError)
+
+    def test_slow_header_and_body_drips_hit_the_attempt_deadline(self):
+        body = ALLOWED_BODY.encode()
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)
+        for stage, chunks in (
+            ("headers", [bytes([byte]) for byte in head] + [body]),
+            ("body", [head] + [bytes([byte]) for byte in body]),
+        ):
+            with self.subTest(stage=stage):
+                server = DripServer(chunks, 0.05)
+                self.addCleanup(server.close)
+                client = DecisionClient(server.url, token=TOKEN, timeout=0.3)
+                started = time.monotonic()
+                self.assert_deadline(client.check("acme", USER, PROJECT, "read"))
+                self.assertLess(time.monotonic() - started, 1.0)
+
+    def timed_check(self, startup=0.0, read_seconds=0.0, error=None, oversized=False):
+        # Run the worker inline so a late read always finishes before the caller checks it.
+        clock = FakeClock()
+        client = DecisionClient("https://example.test", token=TOKEN, timeout=1.0)
+        client._opener = MagicMock()
+        response = client._opener.open.return_value
+        response.__enter__.return_value = response
+        response.code = 200
+        response.geturl.return_value = None
+        response.headers = HTTPMessage()
+        for name, value in OK_HEADERS.items():
+            response.headers[name] = value
+
+        def read(size):
+            clock.advance(read_seconds)
+            if error is not None:
+                raise error
+            if oversized:
+                return b"x" * size
+            return ALLOWED_BODY.encode()
+
+        response.read.side_effect = read
+        worker = MagicMock()
+        worker.is_alive.return_value = False
+
+        def create_thread(target, **kwargs):
+            def start():
+                clock.advance(startup)
+                target()
+
+            worker.start.side_effect = start
+            return worker
+
+        with patch("rolebook.client.time", clock), patch("rolebook.decisions.time", clock):
+            with patch("rolebook.decisions.threading.Thread", create_thread):
+                outcome = client.check("acme", USER, PROJECT, "read")
+        return outcome, client._opener.open, worker.join
+
+    def test_thread_startup_reduces_socket_and_join_timeouts(self):
+        outcome, opener, join = self.timed_check(startup=0.25)
+        self.assertIsInstance(outcome, DecisionAllowed)
+        self.assertEqual(opener.call_args.kwargs["timeout"], 0.75)
+        join.assert_called_once_with(0.75)
+
+    def test_expired_startup_prevents_open_and_clamps_join(self):
+        outcome, opener, join = self.timed_check(startup=1.25)
+        self.assert_deadline(outcome)
+        opener.assert_not_called()
+        join.assert_called_once_with(0.0)
+
+    def test_late_body_and_transport_errors_are_deadline_failures(self):
+        for error in (None, OSError(), IncompleteRead(b"")):
+            with self.subTest(error=error):
+                outcome, _, _ = self.timed_check(read_seconds=1.0, error=error)
+                self.assert_deadline(outcome)
+
+    def test_oversized_body_at_the_deadline_is_a_deadline_failure(self):
+        outcome, _, _ = self.timed_check(read_seconds=1.0, oversized=True)
+        self.assert_deadline(outcome)
 
 
 class ClientTests(unittest.TestCase):

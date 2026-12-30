@@ -83,6 +83,13 @@ export interface OutboxDeliveryWorkerWithDiagnostics extends OutboxDeliveryWorke
 }
 const bounded = (value: number, minimum: number, maximum: number) =>
 	Number.isInteger(value) && value >= minimum && value <= maximum;
+function monotonicNow(): number {
+	try {
+		return performance.now();
+	} catch {
+		return Number.NaN;
+	}
+}
 function decision(value: unknown): OutboxDeliveryDecision | undefined {
 	if (
 		!value ||
@@ -160,6 +167,12 @@ export function createOutboxDeliveryWorker(
 			const controller = new AbortController();
 			let stopReason: "aborted" | "timeout" = "aborted";
 			const abort = () => controller.abort();
+			const timeOut = () => {
+				if (!controller.signal.aborted) {
+					stopReason = "timeout";
+					controller.abort(new Error("Outbox sink deadline exceeded"));
+				}
+			};
 			let onAbort: (() => void) | undefined;
 			const cancelled = new Promise<{ type: "cancelled" }>((resolve) => {
 				onAbort = () => resolve({ type: "cancelled" });
@@ -203,21 +216,33 @@ export function createOutboxDeliveryWorker(
 							kind: item.kind,
 							payload: item.payload,
 						});
+						// Time queued behind synchronous work in sibling sinks counts toward this deadline.
+						const started = monotonicNow();
+						if (!Number.isFinite(started)) {
+							timeOut();
+							return unresolved(stopReason);
+						}
+						const checkDeadline = () => {
+							const elapsed = monotonicNow() - started;
+							if (!(elapsed >= 0 && elapsed <= deliveryTimeoutMs)) timeOut();
+						};
 						const delivery = Promise.resolve().then(() => {
 							if (controller.signal.aborted) throw controller.signal.reason;
-							return deliver(event, Object.freeze({ signal: controller.signal }));
+							checkDeadline();
+							if (controller.signal.aborted) throw controller.signal.reason;
+							try {
+								return deliver(event, Object.freeze({ signal: controller.signal }));
+							} finally {
+								// A blocking sink can exhaust its budget before even returning a promise.
+								checkDeadline();
+							}
 						});
 						pending.add(delivery);
 						void delivery.then(
 							() => pending.delete(delivery),
 							() => pending.delete(delivery),
 						);
-						const timer = setTimeout(() => {
-							if (!controller.signal.aborted) {
-								stopReason = "timeout";
-								controller.abort(new Error("Outbox sink deadline exceeded"));
-							}
-						}, deliveryTimeoutMs);
+						const timer = setTimeout(timeOut, deliveryTimeoutMs);
 						let observed:
 							| { type: "value"; value: unknown }
 							| { type: "error"; error: unknown }
@@ -230,6 +255,7 @@ export function createOutboxDeliveryWorker(
 								),
 								cancelled,
 							]);
+							if (!controller.signal.aborted) checkDeadline();
 						} finally {
 							clearTimeout(timer);
 						}

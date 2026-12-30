@@ -21,8 +21,9 @@ import math
 import re
 import ssl
 import threading
+import time
 from dataclasses import dataclass, field
-from http.client import IncompleteRead
+from http.client import HTTPException, IncompleteRead
 from typing import (
     Any,
     Callable,
@@ -727,7 +728,8 @@ class DecisionClient:
         otherwise hold the caller. The blocking I/O runs in a short-lived daemon thread; the caller
         waits at most ``timeout``, then shuts down the attempt's socket and abandons its result.
         """
-        tracker = _Attempt()
+        attempt_deadline = time.monotonic() + self._timeout
+        tracker = _Attempt(attempt_deadline)
         request.rolebook_attempt = tracker
         outcome: Dict[str, Any] = {}
         limit = self._max_response_bytes
@@ -735,11 +737,14 @@ class DecisionClient:
         def run() -> None:
             try:
                 try:
-                    response = self._opener.open(request, timeout=self._timeout)
+                    response = self._opener.open(request, timeout=tracker.remaining())
                 except HTTPError as http_error:
                     response = http_error
                 with response:
                     raw = response.read(limit + 1)
+                    completed = time.monotonic()
+                    if completed >= attempt_deadline:
+                        raise _deadline_exceeded()
                     if len(raw) > limit:
                         raise _Oversized(f"response exceeds {limit} bytes")
                     # http.client returns a short body, rather than raising, when the
@@ -749,28 +754,39 @@ class DecisionClient:
                         raise IncompleteRead(raw, missing)
                     geturl = getattr(response, "geturl", None)
                     outcome["result"] = (
+                        completed,
                         response.code,
                         response.headers,
                         raw,
                         geturl() if callable(geturl) else None,
                     )
             except BaseException as error:  # delivered to the calling thread below
+                if time.monotonic() >= attempt_deadline and isinstance(
+                    error, (OSError, HTTPException)
+                ):
+                    error = _deadline_exceeded()
                 outcome["error"] = error
 
         worker = threading.Thread(target=run, name="rolebook-decision-http", daemon=True)
         worker.start()
         try:
-            worker.join(self._timeout)
+            worker.join(max(0.0, attempt_deadline - time.monotonic()))
         except BaseException:
             tracker.abort()
             raise
-        if worker.is_alive():
-            # Decide once: a partial body after the socket is shut down is never returned.
+        # Snapshot before shutdown, which can let the worker finish with a partial body.
+        alive = worker.is_alive()
+        result = outcome.get("result")
+        error = outcome.get("error")
+        if alive:
             tracker.abort()
-            raise _deadline_exceeded()
-        if "error" in outcome:
-            raise outcome["error"]
-        return cast(Tuple[int, Any, bytes, Optional[str]], outcome["result"])
+        if result is not None:
+            completed, status, headers, raw, final_url = result
+            if completed < attempt_deadline:
+                return status, headers, raw, final_url
+        elif error is not None:
+            raise error
+        raise _deadline_exceeded()
 
 
 class _Oversized(Exception):

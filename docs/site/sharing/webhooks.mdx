@@ -181,9 +181,9 @@ are never pruned.
 throws `WebhookConfigurationError` before any storage or network call. Each `runOnce()` drains
 each endpoint's tenant into its queue, runs one bounded pass of the shared
 [outbox delivery worker](/docs/sharing/outbox-delivery), and prunes delivered entries. `run()`
-repeats passes until its signal aborts, and gives each pass's report to `onReport`: a stage that
-throws is listed in the endpoint's `failed` (`"drain"`, `"delivery"` or `"prune"`) and explained
-in `errors` (see [retries and dead letters](#retries-and-dead-letters)). A failed drain does not
+repeats passes until its signal aborts. Use [`onReport`](#webhookdelivery) to monitor each pass.
+A stage that throws is listed in the endpoint's `failed` (`"drain"`, `"delivery"` or `"prune"`) and
+explained in `errors` (see [retries and dead letters](#retries-and-dead-letters)). A failed drain does not
 stop the delivery of entries already queued.
 
 ```ts
@@ -293,9 +293,10 @@ in `failed`; the outcomes of the deliveries already made stay in the report, and
 Each pass reports, per endpoint, the stages that threw (`failed`) and why (`errors`). A store
 refusal keeps its code (`foreign-cluster`, `missing-origin`, `tenant-bound`, `tenant-spelling`,
 `invalid-row`, `missing-privilege`, `source-conflict`) and message, including when it happened while claiming; anything else is
-`unexpected`, without its message. `run()` passes every report to `onReport`. Without one, it
-writes each failure to `console.warn` as a fixed sentence for its code (never the store's own
-message), at most once every ten minutes for the same endpoint, stage and code.
+`unexpected`, without its message. If a previous `onReport` call is still pending, `run()` skips
+the new report and continues delivery. Without `onReport`, it writes each failure to `console.warn`
+as a fixed sentence for its code (never the store's own message), at most once every ten minutes
+for the same endpoint, stage and code.
 
 ## Ordering and duplicates
 
@@ -729,6 +730,7 @@ const WEBHOOK_DEFAULTS: Readonly<{
   deliveredRetentionMs: 86400000;
   pruneLimit: 100;
   intervalMs: 1000;
+  reportTimeoutMs: 5000;
 }>;
 ```
 
@@ -790,6 +792,7 @@ interface WebhookDelivery {
   run(input: {
     readonly signal: AbortSignal;
     readonly intervalMs?: number;
+    readonly reportTimeoutMs?: number;
     readonly onReport?: (report: WebhookDeliveryReport) => void | Promise<void>;
   }): Promise<void>;
   describe(): readonly {
@@ -800,7 +803,19 @@ interface WebhookDelivery {
 }
 ```
 
-`runOnce` runs one pass and rejects when a pass is already running; `run` repeats passes until its signal aborts, gives each report to `onReport` (a reporter that throws does not stop the loop), and returns promptly when the signal aborts during a pass; `describe` lists endpoint IDs, tenants and hosts.
+`runOnce` runs one pass and rejects if a pass is already running. `describe` lists endpoint IDs,
+tenants and hosts. `run` repeats passes until its signal aborts.
+
+After a pass, `run` waits up to `reportTimeoutMs` for `onReport` before starting the usual
+`intervalMs` delay. `reportTimeoutMs` defaults to 5,000 ms. A value outside the integer
+range of 10 to 60,000 ms causes `run` to reject with `WebhookConfigurationError`.
+If the callback is still pending, delivery continues and `run` skips reports until the callback
+settles. Reporting resumes on the next pass. Skipped reports are never queued or replayed.
+
+Aborting the signal ends the wait immediately, even if the callback never settles. Neither a
+timeout nor an abort cancels the callback. A throw or rejection, including a late rejection,
+does not stop delivery. Synchronous work counts toward the timeout and blocks the event loop
+until it returns.
 
 ### `WEBHOOK_ENV`
 
