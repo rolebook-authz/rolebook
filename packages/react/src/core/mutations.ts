@@ -917,16 +917,25 @@ export function createSharingMutationRunner(
 		}
 	}
 
+	function captureRetry(options: { readonly command?: unknown }) {
+		if (!("command" in options)) return undefined;
+		try {
+			return projectCommand(options.command);
+		} catch (error) {
+			if (error instanceof SharingCommandError) return "COMMAND_MISMATCH" as const;
+			throw error;
+		}
+	}
+
 	async function retryCommand(
 		intentId: string,
 		scope: SharingScope,
-		supplied: unknown,
-		hasSupplied: boolean,
+		supplied: ProjectedCommand | "COMMAND_MISMATCH" | undefined,
 	) {
-		if (hasSupplied) {
-			const projected = projectCommand(supplied);
-			const identity = await intentIdentity(scope, projected);
-			return identity.intentId === intentId ? projected : "COMMAND_MISMATCH";
+		if (supplied === "COMMAND_MISMATCH") return supplied;
+		if (supplied !== undefined) {
+			const identity = await intentIdentity(scope, supplied);
+			return identity.intentId === intentId ? supplied : "COMMAND_MISMATCH";
 		}
 		const inPage = commands.get(intentId);
 		if (inPage !== undefined) return inPage.command;
@@ -1010,6 +1019,9 @@ export function createSharingMutationRunner(
 			return guarded(async () => {
 				const scope = normalizeScope(scopeInput);
 				const resource = normalizeResource(resourceInput);
+				// Capture before storage work. Report a malformed command only after the
+				// usual ownership, retry-window and key checks on the stored intent.
+				const supplied = captureRetry(retryOptions);
 				if (!(await recoverFaults())) return blocked("STORAGE_FAULT");
 				const record = await owned(scope, resource, intentId);
 				if (record === undefined) return blocked("NOT_FOUND");
@@ -1023,18 +1035,7 @@ export function createSharingMutationRunner(
 						kind: record.kind,
 					});
 				}
-				let projected: ProjectedCommand | "COMMAND_MISMATCH" | undefined;
-				try {
-					projected = await retryCommand(
-						intentId,
-						scope,
-						retryOptions.command,
-						"command" in retryOptions,
-					);
-				} catch (error) {
-					if (error instanceof SharingCommandError) return blocked("COMMAND_MISMATCH", record);
-					throw error;
-				}
+				const projected = await retryCommand(intentId, scope, supplied);
 				if (projected === "COMMAND_MISMATCH") return blocked("COMMAND_MISMATCH", record);
 				if (projected === undefined) return blocked("RETRY_COMMAND_UNAVAILABLE", record);
 				if (projected.kind === "issueInvitation" && onInvitationIssued === undefined) {

@@ -1,15 +1,8 @@
 import "./setup-dom.js";
 import { describe, expect, spyOn, test } from "bun:test";
 import type { ClientAuditHistoryResult, WireMutationResult } from "@rolebook/client";
-import {
-	act,
-	type ReactNode,
-	startTransition,
-	StrictMode,
-	Suspense,
-	useLayoutEffect,
-	useState,
-} from "react";
+import * as React from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { createMemoryIntentStore } from "../src/core/intent-store.js";
@@ -26,6 +19,10 @@ import {
 	useSharingMutations,
 } from "../src/index.js";
 import { APPLIED, deferred, project, scope, scriptedClient } from "./helpers.js";
+
+const { act, Activity, memo, startTransition, StrictMode, Suspense, useLayoutEffect, useState } =
+	React;
+type ReactNode = React.ReactNode;
 
 function provided(children: ReactNode, client = scriptedClient()) {
 	return (
@@ -403,6 +400,135 @@ describe("unkeyed sharing views", () => {
 			}
 		});
 	}
+
+	for (const consumer of ["ordinary", "memo", "stable element"]) {
+		test(`a hidden submit cannot join a synchronous reveal (${consumer})`, async () => {
+			const container = document.createElement("div");
+			const root = createRoot(container);
+			const client = scriptedClient();
+			const refreshed = deferred<undefined>();
+			const store = createMemoryIntentStore();
+			const intents = {
+				...store,
+				async entries() {
+					const entries = await store.entries();
+					refreshed.resolve(undefined);
+					return entries;
+				},
+			};
+			const wait = deferred<undefined>();
+			let first!: ReturnType<typeof useSharingMutations>;
+			let hiddenResult!: Promise<mutations.SharingMutationOutcome>;
+			let revealResult!: Promise<mutations.SharingMutationOutcome>;
+			let connected = false;
+			function Child({ changes }: { changes: ReturnType<typeof useSharingMutations> }) {
+				useLayoutEffect(() => {
+					connected = true;
+					if (!first) first = changes;
+					else revealResult = changes.submit({ ...grant(project), role: "editor" });
+					return () => {
+						connected = false;
+					};
+				}, []);
+				return null;
+			}
+			function View() {
+				return <Child changes={useSharingMutations(project)} />;
+			}
+			const Consumer = consumer === "memo" ? memo(View) : View;
+			const stable = <Consumer />;
+			function Sibling({ hidden }: { hidden: boolean }) {
+				if (hidden) throw wait.promise;
+				return null;
+			}
+			const render = (hidden: boolean) =>
+				root.render(
+					<SharingProvider client={client} scope={scope} intentStore={intents}>
+						<Suspense fallback="waiting">
+							{consumer === "stable element" ? stable : <Consumer />}
+							<Sibling hidden={hidden} />
+						</Suspense>
+					</SharingProvider>,
+				);
+			try {
+				await act(async () => render(false));
+				// Let the initial intent listing settle so it cannot force an unrelated render on reveal.
+				await act(async () => {
+					await refreshed.promise;
+				});
+				await act(async () => render(true));
+				expect(container.textContent).toBe("waiting");
+				expect(connected).toBe(false);
+				await act(async () => {
+					const submitHidden = () => {
+						hiddenResult = first.submit(grant(project));
+					};
+					if (consumer === "stable element") startTransition(submitHidden);
+					else submitHidden();
+					flushSync(() => render(false));
+					expect(connected).toBe(true);
+					expect(await hiddenResult).toEqual({ status: "blocked", reason: "RESOURCE_UNAVAILABLE" });
+					expect((await revealResult).status).toBe("applied");
+				});
+				expect(client.sent).toHaveLength(1);
+				expect(client.sent[0]).toMatchObject({ ...grant(project), role: "editor" });
+			} finally {
+				await act(async () => root.unmount());
+			}
+		});
+	}
+
+	test.if(Activity !== undefined)(
+		"an initially hidden Activity cannot submit into a synchronous reveal",
+		async () => {
+			const container = document.createElement("div");
+			const root = createRoot(container);
+			const client = scriptedClient();
+			const intents = createMemoryIntentStore();
+			let hidden!: Promise<mutations.SharingMutationOutcome>;
+			let revealed!: Promise<mutations.SharingMutationOutcome>;
+			const View = memo(() => {
+				const changes = useSharingMutations(project);
+				useLayoutEffect(() => {
+					revealed = changes.submit({ ...grant(project), role: "editor" });
+				}, []);
+				return (
+					<button
+						type="button"
+						onClick={() => {
+							startTransition(() => {
+								hidden = changes.submit(grant(project));
+							});
+						}}
+					>
+						Submit
+					</button>
+				);
+			});
+			const render = (mode: "hidden" | "visible") =>
+				root.render(
+					<SharingProvider client={client} scope={scope} intentStore={intents}>
+						<Activity mode={mode}>
+							<View />
+						</Activity>
+					</SharingProvider>,
+				);
+			try {
+				await act(async () => render("hidden"));
+				expect(client.sent).toHaveLength(0);
+				await act(async () => {
+					container.querySelector("button")?.click();
+					flushSync(() => render("visible"));
+					expect(await hidden).toEqual({ status: "blocked", reason: "RESOURCE_UNAVAILABLE" });
+					expect((await revealed).status).toBe("applied");
+				});
+				expect(client.sent).toHaveLength(1);
+				expect(client.sent[0]).toMatchObject({ ...grant(project), role: "editor" });
+			} finally {
+				await act(async () => root.unmount());
+			}
+		},
+	);
 
 	test("StrictMode replay can submit from a child layout effect", async () => {
 		const client = scriptedClient();

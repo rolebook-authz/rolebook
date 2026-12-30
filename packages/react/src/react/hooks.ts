@@ -30,6 +30,16 @@ function useResource(resource: SharingResource): SharingResource {
 	return useMemo(() => normalizeResource(resource), [resource.type, resource.id]);
 }
 
+// A hidden Activity can render without connecting layout effects. Only calls
+// from this commit may wait for a parent layout effect to confirm visibility.
+function connectingLayout() {
+	const layout = { visible: false, connecting: true };
+	queueMicrotask(() => {
+		layout.connecting = false;
+	});
+	return layout;
+}
+
 /** Reset before children see another view's state. Only a commit retires the old callbacks. */
 function useViewState<T>(
 	owner: object,
@@ -48,11 +58,10 @@ function useViewState<T>(
 	// Only a committed view can start work. A child layout effect runs before this
 	// hook's layout effect, including on Suspense reveal and Strict Mode replay.
 	const active = useRef<typeof view | undefined>(undefined);
-	const visibility = useRef({ visible: false });
+	const visibility = useRef({ visible: false, connecting: false });
 	useInsertionEffect(() => {
 		active.current = view;
-		// A call made while hidden must not borrow a later commit's reveal.
-		if (!visibility.current.visible) visibility.current = { visible: false };
+		if (!visibility.current.visible) visibility.current = connectingLayout();
 		return () => {
 			active.current = undefined;
 		};
@@ -60,7 +69,12 @@ function useViewState<T>(
 	useIsomorphicLayoutEffect(() => {
 		visibility.current.visible = true;
 		return () => {
-			visibility.current = { visible: false };
+			if (!active.current) return;
+			// Strict Mode can replay layout effects immediately without another render.
+			visibility.current = connectingLayout();
+			// Suspense may otherwise reuse a memoized subtree without rendering the
+			// hook. Give the reveal its own insertion phase, even with stable props.
+			setSnapshot((previous) => ({ ...previous }));
 		};
 	}, []);
 	const current = useCallback(
@@ -206,7 +220,8 @@ export function useSharingMutations(resourceInput: SharingResource): SharingMuta
 			command?: SharingKitCommand,
 		): Promise<SharingMutationOutcome> => {
 			const layout = current();
-			if (!layout) return { status: "blocked", reason: "RESOURCE_UNAVAILABLE" };
+			if (!layout || (!layout.visible && !layout.connecting))
+				return { status: "blocked", reason: "RESOURCE_UNAVAILABLE" };
 			let captured: unknown = command;
 			if (!layout.visible) {
 				// Give the parent layout effect this turn to reconnect. Capture the caller's
