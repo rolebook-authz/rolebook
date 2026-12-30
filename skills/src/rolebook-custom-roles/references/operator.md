@@ -12,11 +12,15 @@ export declare function requireOperator(
 
 ## Publish a policy version
 
-Publishing is three calls, and the operator sees the review before the last one:
+The operator reviews the draft before publishing it.
 
 1. `policies.saveDraft()` stores the policy under its digest (`SAVED`, or `EXISTS` for the same document). A policy the sharing definition cannot use answers `DEFINITION_INCOMPATIBLE`.
-2. `policies.diff()` compares the draft with the active version. `policies.previewImpact()` evaluates sample subjects (at most 20, at most 50 resources each) under both versions and reports who gains and who loses each permission. `policies.previewCustomRoles()` lists the custom roles the draft would make unavailable. Show all three, and the generation they were read at.
+2. Show the operator the `policies.diff()` result and the sampled permission changes from `policies.previewImpact()`. Include every status change from `policies.previewCustomRoles()` and the generation reviewed. If any call returns `ok: false`, show its code and stop. Only offer to publish after a successful review.
 3. `policies.publish()` activates the draft only if the generation is still the one reviewed. `GENERATION_CONFLICT` means another publish came first: review again. `ALREADY_ACTIVE` means it is active already.
+
+Sample 1 to 20 subjects with at most 50 candidate resources each. The subject count times `perSubjectLimit` must be at most 200, even if fewer resources exist. For five subjects, request at most 40 each. A sample is never exhaustive.
+
+The custom-role page limit counts tenants scanned. A page can report no changes and still have a `nextCursor`. Pass it back as `cursor` with the same candidate until a page omits `nextCursor`.
 
 ## Custom roles
 
@@ -26,6 +30,10 @@ Publishing is three calls, and the operator sees the review before the last one:
 import {
 	CUSTOM_ROLE_LABEL,
 	type CustomRoleLabel,
+	type CustomRolePreviewResult,
+	MAX_IMPACT_CANDIDATES_PER_SUBJECT,
+	MAX_IMPACT_PAIRS,
+	MAX_IMPACT_SUBJECTS,
 	PolicyUnavailableError,
 } from "@rolebook/sharing";
 import type { PolicyRule } from "@rolebook/core";
@@ -59,22 +67,44 @@ export function reviewPolicyDraft(
 	input: { readonly digest: string; readonly tenantId: string; readonly sampleUserIds: readonly string[] },
 ) {
 	return asOperator(request, async () => {
+		const { digest, tenantId, sampleUserIds } = input;
+		const count = sampleUserIds.length;
+		if (count < 1 || count > MAX_IMPACT_SUBJECTS) return { ok: false, code: "PREVIEW_TOO_LARGE" };
+		const subjects = sampleUserIds.map((id) => ({ type: "user", id }));
 		const generation = (await sharing.refresh()).generation;
-		const diff = await sharing.policies.diff({ from: "active", to: input.digest });
+		const diff = await sharing.policies.diff({ from: "active", to: digest });
+		if (!diff.ok) return diff;
 		const impact = await sharing.policies.previewImpact({
-			candidate: input.digest,
-			tenantId: input.tenantId,
+			candidate: digest,
+			tenantId,
 			sample: {
-				subjects: input.sampleUserIds.map((id) => ({ type: "user", id })),
+				subjects,
 				resourceType: "project",
-				perSubjectLimit: 50,
+				perSubjectLimit: Math.min(
+					MAX_IMPACT_CANDIDATES_PER_SUBJECT,
+					Math.floor(MAX_IMPACT_PAIRS / count),
+				),
 			},
 		});
-		const customRoles = await sharing.policies.previewCustomRoles({
-			candidate: input.digest,
-			limit: 50,
-		});
-		return { generation, diff, impact, customRoles };
+		if (!impact.ok) return impact;
+
+		const tenants = [];
+		let cursor: string | undefined;
+		let page: CustomRolePreviewResult;
+		do {
+			page = await sharing.policies.previewCustomRoles({
+				candidate: digest,
+				limit: 50,
+				...(cursor === undefined ? {} : { cursor }),
+			});
+			if (!page.ok) return page;
+			tenants.push(...page.tenants);
+			cursor = page.nextCursor;
+		} while (cursor !== undefined);
+		if ((await sharing.refresh()).generation !== generation) {
+			return { ok: false, code: "GENERATION_CONFLICT" };
+		}
+		return { ok: true, generation, diff, impact, customRoles: { ...page, tenants } };
 	});
 }
 
