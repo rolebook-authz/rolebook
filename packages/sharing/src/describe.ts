@@ -15,6 +15,7 @@ import {
 	parseRecipientSubject,
 	validOpaqueId,
 } from "./commands.js";
+import { preciseEnd } from "./delegation.js";
 import { inheritedEvidence } from "./hierarchy-runtime.js";
 import { HierarchyUnavailableError } from "./hierarchy-structure.js";
 import { sameRef } from "./refs.js";
@@ -71,6 +72,12 @@ function captureOwnership(ownership: unknown): SharingOwnership | undefined {
 	return Object.freeze({ subject, createdAt: new Date(createdAt), createdBy });
 }
 
+/** Use the validated Date reading for both the public value and the liveness check. */
+function liveEnd(expiresAt: number | undefined, remainder: unknown): number {
+	if (remainder !== undefined && typeof remainder !== "number") return Number.NaN;
+	return preciseEnd(expiresAt ?? Infinity, remainder);
+}
+
 /**
  * The live memberships of the snapshot, copied. The adapter has already left expired rows out;
  * they are filtered again against the module clock, as `buildAssignments` does. One membership
@@ -103,7 +110,9 @@ function describeMembers(
 			(source?.expiresAt !== undefined && expiresAt === undefined)
 		)
 			return undefined;
-		if (expiresAt !== undefined && expiresAt <= now) continue;
+		const end = liveEnd(expiresAt, source?.expiryRemainderMicros);
+		if (Number.isNaN(end)) return undefined;
+		if (end <= now) continue;
 		const roleLabel = role ?? storedRole;
 		if (typeof roleLabel !== "string") return undefined;
 		members.push(
@@ -154,7 +163,9 @@ function describeInherited(
 		const expiresAt =
 			membership.expiresAt === undefined ? undefined : timestamp(membership.expiresAt);
 		if (membership.expiresAt !== undefined && expiresAt === undefined) return null;
-		if (expiresAt !== undefined && expiresAt <= now) continue;
+		const end = liveEnd(expiresAt, membership.expiryRemainderMicros);
+		if (Number.isNaN(end)) return null;
+		if (end <= now) continue;
 		const subject = parseRecipientSubject(membership.subject);
 		if (!subject) return null;
 		inherited.push(

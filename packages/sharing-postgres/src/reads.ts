@@ -113,6 +113,9 @@ import {
 	validResourceKey,
 } from "./statements.js";
 
+const memberColumns =
+	"membership.*, (date_part('microseconds', membership.expires_at)::int % 1000) AS expiry_remainder_micros";
+
 /**
  * C1 §E: one OUTER adapter-owned inherited-read attempt. Only after the
  * retry helper has REJECTED (its final transaction attempt settled) is at most one structural tag
@@ -593,8 +596,6 @@ async function readAccessRows(
 		values(input.tenantId, input.resourceId),
 	);
 	// An expired membership grants nothing, so it is left out of every read.
-	const memberColumns =
-		"membership.*, (date_part('microseconds', membership.expires_at)::int % 1000) AS expiry_remainder_micros";
 	const memberships = await transaction.query<SqlRow>(
 		requestingPrincipals
 			? `SELECT ${evaluationTime === TRANSACTION_TIME ? `${memberColumns}, to_char(membership.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS authorization_expiry, row_to_json(membership)::text AS authorization_row` : memberColumns} FROM ${memberTable} AS membership WHERE tenant_id = $1 AND resource_id = $2 AND ${principalPairSql("membership", "$3", "$4")} AND ${evaluationTime === TRANSACTION_TIME ? "(membership.expires_at IS NULL OR membership.expires_at > transaction_timestamp())" : liveMembershipSql("membership", "$5")} ORDER BY subject_type, subject_id`
@@ -819,8 +820,8 @@ async function readAccessBatchInTransaction(
 	);
 	const membershipRows = await transaction.query<SqlRow>(
 		batchPrincipals
-			? `SELECT * FROM ${memberTable} AS membership WHERE tenant_id = $1 AND resource_id = ANY(CAST($2 AS ${resourceSqlType}[])) AND ${principalPairSql("membership", "$3", "$4")} AND ${liveMembershipSql("membership", "$5")} ORDER BY resource_id, subject_type, subject_id`
-			: `SELECT * FROM ${memberTable} AS membership WHERE tenant_id = $1 AND resource_id = ANY(CAST($2 AS ${resourceSqlType}[])) AND ${liveMembershipSql("membership", "$3")} ORDER BY resource_id, subject_type, subject_id`,
+			? `SELECT ${memberColumns} FROM ${memberTable} AS membership WHERE tenant_id = $1 AND resource_id = ANY(CAST($2 AS ${resourceSqlType}[])) AND ${principalPairSql("membership", "$3", "$4")} AND ${liveMembershipSql("membership", "$5")} ORDER BY resource_id, subject_type, subject_id`
+			: `SELECT ${memberColumns} FROM ${memberTable} AS membership WHERE tenant_id = $1 AND resource_id = ANY(CAST($2 AS ${resourceSqlType}[])) AND ${liveMembershipSql("membership", "$3")} ORDER BY resource_id, subject_type, subject_id`,
 		batchPrincipals
 			? values(
 					input.tenantId,

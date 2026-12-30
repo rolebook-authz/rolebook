@@ -1113,8 +1113,8 @@ function memoryPageBackend(
 							// filter would silently skip could be the one carrying a deny.
 							for (const [memberKey, membership] of state.memberships) {
 								if (!principalKeys.has(memberKey) || membership.expiresAt === undefined) continue;
-								const expiry = membership.expiresAt.getTime();
-								if (!validEpochMs(expiry))
+								const expiry = membershipEnd(membership);
+								if (!validEpochMs(membership.expiresAt.getTime()) || !Number.isFinite(expiry))
 									throw new ConsistencyUnavailableError("dependency_unavailable");
 								if (expiry > evaluatedAtMs) examinedExpiries.push(expiry);
 							}
@@ -1337,8 +1337,7 @@ export function createMemorySharingAdapter(
 				if (state.tenantId !== input.tenantId) continue;
 				for (const membership of state.memberships.values()) {
 					const count = counts.get(membership.role);
-					if (count && (!membership.expiresAt || membership.expiresAt.getTime() > now))
-						count.memberships += 1;
+					if (count && membershipLive(membership, now)) count.memberships += 1;
 				}
 				for (const invitation of state.invitations.values()) {
 					const count = counts.get(invitation.role);

@@ -32,7 +32,8 @@ a limit, fails `definePolicy()` with an `Error` instead.
 | Assignments in one binding | 256 |
 | Group principals in one binding (`MAX_PRINCIPALS`) | 64 |
 | Assignment snapshot: values / array entries / object keys / depth | 4,096 / 256 / 64 / 16 |
-| Subject, context, resource, and literal snapshots: values / array entries / object keys / depth | 1,024 / 128 / 64 / 16 |
+| Context and literal snapshots: values / array entries / object keys / depth | 1,024 / 128 / 64 / 16 |
+| Subject and resource snapshots: values / array entries / object keys / depth | 1,024 / 128 / 64 / 17 including the `attributes` wrapper |
 | String values | 512 characters |
 | Subject and resource IDs | 1 to 128 characters |
 | Request permission | 257 characters |
@@ -41,6 +42,10 @@ a limit, fails `definePolicy()` with an `Error` instead.
 | Resource ancestry entries | 16 |
 | Explanation trace entries | 64; `traceTruncated` reports the rest |
 | Condition-tree nodes in a `{ detail: "conditions" }` explanation | 256 shared by the rules that do not decide the request, plus the deciding rule's whole tree (512 at most); `conditionTraceTruncated` reports a tree it shortened |
+
+A fact path can have 16 segments after any of `subject`, `resource` or `context`. The
+`attributes` wrapper on a subject or resource adds one level to the snapshot and counts
+toward the same 1,024-value budget as the rest of the input.
 
 [List relevance analysis](/docs/api/query-analysis) uses the same policy and binding bounds.
 It includes every relevant conditional rule, even beyond the explanation trace limit.

@@ -527,7 +527,8 @@ export class ImpactPreview {
 			`candidate:${digest}`,
 		);
 		const built = { runtime, views: classified.views };
-		this.candidates.set(key, built);
+		// An inline document is not evidence that the digest exists in the version store.
+		if (!inMemory) this.candidates.set(key, built);
 		return built;
 	}
 }
@@ -572,7 +573,13 @@ function impactPermissions(
 		seen.add(permission);
 		checks.push({ label, permission });
 	}
-	for (const name of ["members", "invitations", "ownership", "inspect"] as const) {
+	for (const name of [
+		"members",
+		"invitations",
+		"ownership",
+		"inspect",
+		"governanceInspect",
+	] as const) {
 		const permission = configuration.management[name];
 		if (typeof permission !== "string" || seen.has(permission)) continue;
 		seen.add(permission);

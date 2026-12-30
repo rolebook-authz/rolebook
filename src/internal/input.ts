@@ -54,6 +54,14 @@ export const RUNTIME_SNAPSHOT: SnapshotLimits = {
 	keys: MAX.keys,
 	nodes: MAX.nodes,
 };
+// A subject or resource wraps its fact tree in `attributes`. Only the depth budget
+// offsets that wrapper. The whole envelope still shares one node budget.
+const FACT_ENVELOPE_SNAPSHOT: SnapshotLimits = { ...RUNTIME_SNAPSHOT, depth: MAX.depth + 1 };
+
+export function snapshotFactEnvelope(value: unknown): unknown {
+	return snapshot(value, FACT_ENVELOPE_SNAPSHOT);
+}
+
 export const POLICY_SNAPSHOT: SnapshotLimits = {
 	array: MAX.totalRules,
 	// The deepest valid policy nests: 5 envelope levels (policy -> roles -> role -> rules -> rule,

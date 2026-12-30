@@ -474,7 +474,9 @@ type ImpactInput = {
 ```
 
 Explicit subject and resource pairs, or a sample of subjects and a resource type. The candidate
-is a stored version's digest, or a `PolicyCandidateDocument` compared in memory.
+is a stored version's digest, or a `PolicyCandidateDocument` compared in memory. Previewing a
+document does not register its digest. Passing that digest before saving the version returns
+`VERSION_NOT_FOUND`, even on the instance that previewed it.
 
 ### `PolicyCandidateDocument`
 
@@ -553,6 +555,8 @@ type ImpactResult =
 ```
 
 The changes, the pairs that could not be evaluated, a summary, and custom roles losing availability.
+The comparison covers configured actions and management permissions, including
+`management.governanceInspect` when configured. Multiple labels for one permission count once.
 
 ### `CustomRolePreviewInput`
 

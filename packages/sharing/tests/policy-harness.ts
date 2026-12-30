@@ -145,6 +145,7 @@ export async function createPolicyLab(
 		readonly defaultClock?: boolean;
 		readonly policy?: ReturnType<typeof contractPolicy>;
 		readonly allowLeave?: boolean;
+		readonly governanceInspect?: `${string}:${string}`;
 		/** Member roles besides `editor` and `viewer`, by label, naming roles of `policy`. */
 		readonly memberRoles?: Readonly<Record<string, string>>;
 		/**
@@ -327,6 +328,7 @@ export async function createPolicyLab(
 						export: "project:export",
 					},
 					management: {
+						...(options.governanceInspect && { governanceInspect: options.governanceInspect }),
 						members: "project:manage_members",
 						invitations: "project:manage_invitations",
 						ownership: "project:transfer_ownership",

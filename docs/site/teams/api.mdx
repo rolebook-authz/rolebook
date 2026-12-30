@@ -23,7 +23,8 @@ function withTeams(
 Wraps any `TenantIdentityAdapter` so eligible individuals carry their current teams (after the base
 adapter's own `groups`, capped at 64), one `TEAM_MEMBERSHIP_AUTHORIZATION_FACT` per team, and one
 `TEAM_SET_AUTHORIZATION_FACT` with the whole set. Teams are looked up only for a principal the base adapter
-found eligible. A base principal with assignments but no subject-scoped authorization fact is returned as
+found eligible. The wrapper preserves the base assignments and their ordered `assignmentExpiries`,
+including permanent entries, even if the team directory returns no teams. A base principal with assignments but no subject-scoped authorization fact is returned as
 ineligible. A subject of the team type resolves as a group principal when `teamExists` says so. A team
 invitation matches a current tenant member who is a current member of that team. Throws `TypeError` for an
 invalid option, and when `teamSetFactType` equals `authorizationFactType`.

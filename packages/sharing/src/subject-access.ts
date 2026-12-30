@@ -25,6 +25,7 @@ import type { ResourceRef } from "@rolebook/core";
 import { parseRecipientSubject, validOpaqueId } from "./commands.js";
 import type { CursorSealers } from "./cursors.js";
 import { AccessibleListingError, AccessListingUnavailableError } from "./errors.js";
+import type { AccessEvidence } from "./listing.js";
 import { cursorBinding, type MembershipScope, sameScope, scopeFor } from "./membership-bridge.js";
 import { sameRef } from "./refs.js";
 import type {
@@ -74,11 +75,7 @@ export interface SubjectAccessReads {
 	list(
 		context: TenantContext,
 		input: { readonly type: string; readonly limit: number; readonly cursor?: string },
-	): Promise<{
-		readonly eligible: boolean;
-		readonly page: AccessPage;
-		readonly scope?: MembershipScope;
-	}>;
+	): Promise<AccessEvidence>;
 	describe(
 		context: TenantContext,
 		input: { readonly resource: ResourceKey },
@@ -189,7 +186,7 @@ export async function listSubjectAccess(
 		subjectEligible ??= read.eligible;
 		examined += Math.max(1, read.page.resources.length);
 		for (const entry of read.page.resources) {
-			const item = await inspected(reads, context, subject, entry);
+			const item = await inspected(reads, context, subject, entry, read.attribution);
 			if (item) items.push(item);
 		}
 		inner = read.page.nextCursor;
@@ -294,7 +291,7 @@ async function listBoundSubjectAccess(
 		}
 		examined += Math.max(1, read.page.resources.length);
 		for (const entry of read.page.resources) {
-			const item = await inspected(reads, context, subject, entry);
+			const item = await inspected(reads, context, subject, entry, read.attribution);
 			if (item) items.push(item);
 		}
 		// A denial above is a hidden entry only while the inspector is still the same eligible
@@ -334,6 +331,7 @@ async function inspected(
 	context: TenantContext,
 	subject: ResourceRef,
 	entry: AccessPage["resources"][number],
+	attribution: AccessEvidence["attribution"],
 ): Promise<SubjectAccessItem | undefined> {
 	const described = await reads.describe(context, { resource: entry.resource });
 	if (!described.ok) {
@@ -347,15 +345,46 @@ async function inspected(
 	)
 		throw new AccessListingUnavailableError("changed");
 	const reasons: SubjectAccessReason[] = [];
-	if (sameRef(described.access.owner.subject, subject)) reasons.push({ kind: "owner" });
-	for (const member of described.access.members)
-		if (sameRef(member.subject, subject))
+	// A matched rule names its declaring role, which may be inherited. A group match
+	// is always indirect, even when the subject also has a direct row on the resource.
+	const direct = new Set<string>();
+	let other = false;
+	for (const decision of Object.values(entry.decisions)) {
+		if (!decision.allowed) continue;
+		if (!decision.matched || decision.matched.via) other = true;
+		else direct.add(decision.matched.role);
+	}
+	if (attribution) {
+		const { roles, ownershipRole, memberRoles } = attribution;
+		const contributes = (role: string) => {
+			const closure = new Set([role]);
+			for (const name of closure) {
+				if (!Object.hasOwn(roles, name)) continue;
+				for (const parent of roles[name]?.inherits ?? []) closure.add(parent);
+			}
+			let matched = false;
+			for (const name of closure) if (direct.delete(name)) matched = true;
+			return matched;
+		};
+		if (sameRef(described.access.owner.subject, subject) && contributes(ownershipRole))
+			reasons.push({ kind: "owner" });
+		const label = attribution.directRoles.get(entry.resource.id);
+		const role =
+			label !== undefined && Object.hasOwn(memberRoles, label) ? memberRoles[label] : undefined;
+		if (role && contributes(role)) {
+			// Expiry can remove the contributing row without changing the sharing revision.
+			const member = described.access.members.find(
+				(row) => sameRef(row.subject, subject) && row.role === label,
+			);
+			if (!member || member.roleUnavailable) throw new AccessListingUnavailableError("changed");
 			reasons.push({
 				kind: "member",
 				role: member.role,
 				...(member.expiresAt === undefined ? {} : { expiresAt: member.expiresAt }),
 			});
-	if (reasons.length === 0) reasons.push({ kind: "other" });
+		}
+	}
+	if (other || direct.size || reasons.length === 0) reasons.push({ kind: "other" });
 	return Object.freeze({
 		resource: entry.resource,
 		sharingRevision: entry.sharingRevision,

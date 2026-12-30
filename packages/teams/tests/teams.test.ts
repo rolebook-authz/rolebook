@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createAuthorizer } from "@rolebook/core";
-import type { TenantIdentityAdapter, TenantPrincipal } from "@rolebook/sharing";
+import {
+	createMemorySharingAdapter,
+	type TenantIdentityAdapter,
+	type TenantPrincipal,
+} from "@rolebook/sharing";
 import {
 	encodeTeamSet,
 	MAX_TEAMS_PER_SUBJECT,
@@ -21,6 +25,7 @@ import {
 	owner,
 	policy,
 	projectSnapshot,
+	sharingFor,
 	tenantA,
 } from "./support.js";
 
@@ -314,6 +319,70 @@ describe("withTeams identity", () => {
 		expect(ineligible.groups).toBeUndefined();
 	});
 
+	test("a team-wrapped assignment expires during the final mutation check and cannot authorize a later read", async () => {
+		const deadline = 2_000_000_000_000;
+		let now = deadline - 1;
+		const clock = { now: () => new Date(now) };
+		let checked = false;
+		const adapter = createMemorySharingAdapter({
+			clock,
+			fenceEligibleSubjects: () => true,
+			revalidateAuthorizationFacts: () => {
+				checked = true;
+				now = deadline;
+				return true;
+			},
+		});
+		adapter.seed({
+			tenantId: tenantA,
+			resourceId: brandAssets.id,
+			resource: projectSnapshot(brandAssets.id),
+			owner,
+			memberships: [{ subject: bob, role: "viewer" }],
+		});
+		const identity = withTeams(
+			{
+				...baseIdentity,
+				async resolvePrincipal(input) {
+					const base = await baseIdentity.resolvePrincipal(input);
+					if (input.subject.id !== alice.id) return base;
+					return {
+						...base,
+						eligible: true,
+						assignments: [
+							{
+								subject: alice,
+								role: "project_manager",
+								scope: { resource: brandAssets, appliesTo: "self" as const },
+							},
+						],
+						assignmentExpiries: [deadline],
+						authorizationFacts: [
+							{ type: "base", tenantId: tenantA, subject: alice, values: { role: "manager" } },
+						],
+					};
+				},
+			},
+			{ teams: new MemoryTeams() },
+		);
+		const tenant = sharingFor(adapter, identity, clock).forTenant({
+			tenantId: tenantA,
+			actor: alice,
+		});
+		const request = { resource: brandAssets, action: "read" };
+		expect((await tenant.authorize(request)).allowed).toBe(true);
+		const result = await tenant.execute({
+			kind: "revokeMember",
+			resource: brandAssets,
+			subject: bob,
+			idempotencyKey: "revoke-at-assignment-expiry",
+		});
+		expect(checked).toBe(true);
+		expect(result.ok).toBe(false);
+		expect(adapter.readAudit()).toHaveLength(1);
+		expect((await tenant.authorize(request)).allowed).toBe(false);
+	});
+
 	test("keeps base facts and attributes, and refuses unfenced base assignments", async () => {
 		const teams = new MemoryTeams();
 		teams.add(design, alice);
@@ -334,6 +403,17 @@ describe("withTeams identity", () => {
 				}) as TenantPrincipal,
 			matchesInvitationRecipient: async () => true,
 		});
+		for (const directory of [teams, new MemoryTeams()]) {
+			const resolved = await withTeams(
+				base({
+					assignments: [assignment, { ...assignment, role: "workspace_editor" }],
+					assignmentExpiries: [2_000_000_000_000, null],
+					authorizationFacts: [fact],
+				}),
+				{ teams: directory },
+			).resolvePrincipal({ tenantId: tenantA, subject: alice });
+			expect(resolved.assignmentExpiries).toEqual([2_000_000_000_000, null]);
+		}
 		const withFacts = await withTeams(
 			base({ assignments: [assignment], authorizationFacts: [fact], attributes: { name: "A" } }),
 			{ teams },
