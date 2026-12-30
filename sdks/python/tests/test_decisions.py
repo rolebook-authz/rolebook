@@ -301,7 +301,7 @@ class DeadlineTests(unittest.TestCase):
                 self.assert_deadline(client.check("acme", USER, PROJECT, "read"))
                 self.assertLess(time.monotonic() - started, 1.0)
 
-    def timed_check(self, startup=0.0, read_seconds=0.0, error=None):
+    def timed_check(self, startup=0.0, read_seconds=0.0, error=None, oversized=False):
         # Run the worker inline so a late read always finishes before the caller checks it.
         clock = FakeClock()
         client = DecisionClient("https://example.test", token=TOKEN, timeout=1.0)
@@ -318,6 +318,8 @@ class DeadlineTests(unittest.TestCase):
             clock.advance(read_seconds)
             if error is not None:
                 raise error
+            if oversized:
+                return b"x" * size
             return ALLOWED_BODY.encode()
 
         response.read.side_effect = read
@@ -354,6 +356,10 @@ class DeadlineTests(unittest.TestCase):
             with self.subTest(error=error):
                 outcome, _, _ = self.timed_check(read_seconds=1.0, error=error)
                 self.assert_deadline(outcome)
+
+    def test_oversized_body_at_the_deadline_is_a_deadline_failure(self):
+        outcome, _, _ = self.timed_check(read_seconds=1.0, oversized=True)
+        self.assert_deadline(outcome)
 
 
 class ClientTests(unittest.TestCase):

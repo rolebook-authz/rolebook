@@ -216,18 +216,20 @@ export function createOutboxDeliveryWorker(
 							kind: item.kind,
 							payload: item.payload,
 						});
-						let started: number;
+						// Time queued behind synchronous work in sibling sinks counts toward this deadline.
+						const started = monotonicNow();
+						if (!Number.isFinite(started)) {
+							timeOut();
+							return unresolved(stopReason);
+						}
 						const checkDeadline = () => {
 							const elapsed = monotonicNow() - started;
 							if (!(elapsed >= 0 && elapsed <= deliveryTimeoutMs)) timeOut();
 						};
 						const delivery = Promise.resolve().then(() => {
 							if (controller.signal.aborted) throw controller.signal.reason;
-							started = monotonicNow();
-							if (!Number.isFinite(started)) {
-								timeOut();
-								throw controller.signal.reason;
-							}
+							checkDeadline();
+							if (controller.signal.aborted) throw controller.signal.reason;
 							try {
 								return deliver(event, Object.freeze({ signal: controller.signal }));
 							} finally {

@@ -281,6 +281,51 @@ describe("bounded outbox delivery worker", () => {
 			clock.mockRestore();
 		}
 	});
+	test("synchronous work across sinks exhausts the batch deadline before the third sink", async () => {
+		let now = 0;
+		const clock = spyOn(performance, "now").mockImplementation(() => now);
+		const first = deferred<OutboxDeliveryDecision>();
+		try {
+			const seen: string[] = [];
+			const f = fixture(
+				async ({ eventId }) => {
+					seen.push(eventId);
+					now += 6_000;
+					if (eventId === "one") return first.promise;
+					return { status: "delivered" };
+				},
+				[claim("one"), claim("two"), claim("three")],
+			);
+			f.options.batchSize = 3;
+			const result = await f.make().runOnce();
+			expect(seen).toEqual(["one", "two"]);
+			expect(f.calls).toEqual(["claim:3:30000"]);
+			expect(result.stopped).toBe(true);
+			expect(result.outcomes).toHaveLength(3);
+			for (const outcome of result.outcomes)
+				expect(outcome).toMatchObject({ status: "unresolved", reason: "timeout" });
+		} finally {
+			first.resolve({ status: "delivered" });
+			clock.mockRestore();
+		}
+	});
+	test("a failed initial clock read stops delivery before starting the sink", async () => {
+		const clock = spyOn(performance, "now").mockReturnValue(Number.NaN);
+		try {
+			let calls = 0;
+			const f = fixture(async () => {
+				calls++;
+				return { status: "delivered" };
+			});
+			const result = await f.make().runOnce();
+			expect(calls).toBe(0);
+			expect(f.calls).toEqual(["claim:2:30000"]);
+			expect(result.stopped).toBe(true);
+			expect(result.outcomes[0]).toMatchObject({ status: "unresolved", reason: "timeout" });
+		} finally {
+			clock.mockRestore();
+		}
+	});
 	test("a late microtask or a failed clock stops delivery before result validation", async () => {
 		let now = 0;
 		const clock = spyOn(performance, "now").mockImplementation(() => now);

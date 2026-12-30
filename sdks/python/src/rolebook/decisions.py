@@ -743,6 +743,8 @@ class DecisionClient:
                 with response:
                     raw = response.read(limit + 1)
                     completed = time.monotonic()
+                    if completed >= attempt_deadline:
+                        raise _deadline_exceeded()
                     if len(raw) > limit:
                         raise _Oversized(f"response exceeds {limit} bytes")
                     # http.client returns a short body, rather than raising, when the
@@ -782,7 +784,7 @@ class DecisionClient:
             completed, status, headers, raw, final_url = result
             if completed < attempt_deadline:
                 return status, headers, raw, final_url
-        if error is not None:
+        elif error is not None:
             raise error
         raise _deadline_exceeded()
 

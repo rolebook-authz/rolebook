@@ -297,13 +297,21 @@ export interface WebhookDelivery {
 	describe(): readonly { readonly id: string; readonly tenantId: string; readonly host: string }[];
 }
 
+function monotonicNow(): number {
+	try {
+		return performance.now();
+	} catch {
+		return Number.NaN;
+	}
+}
+
 /** Wait for the interval or a report, whichever applies. Abort interrupts either wait. */
 async function waitForRun(
 	signal: AbortSignal,
 	timeoutMs: number,
 	pending?: Promise<void>,
 ): Promise<void> {
-	if (signal.aborted || timeoutMs <= 0) return;
+	if (signal.aborted || !(timeoutMs > 0)) return;
 	const { promise, resolve } = Promise.withResolvers<undefined>();
 	const done = () => resolve(undefined);
 	const timer = setTimeout(done, timeoutMs);
@@ -655,10 +663,14 @@ export function createWebhookDelivery(options: WebhookDeliveryOptions): WebhookD
 			while (!signal.aborted) {
 				const report = await runOnce({ signal });
 				if (onReport) {
-					if (!reporting && !signal.aborted) {
-						const started = performance.now();
+					if (!reporting) {
+						const started = monotonicNow();
 						const pending = reportPass(report);
-						const remaining = reportTimeoutMs - (performance.now() - started);
+						const elapsed = monotonicNow() - started;
+						const remaining =
+							Number.isFinite(elapsed) && elapsed >= 0
+								? Math.min(reportTimeoutMs, reportTimeoutMs - elapsed)
+								: 0;
 						await waitForRun(signal, remaining, pending);
 					}
 				} else {
