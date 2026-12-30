@@ -1090,3 +1090,82 @@ test("a completed read releases the body and stops listening for the deadline", 
 	expect({ added, removed }).toEqual({ added: 1, removed: 1 });
 	expect(response?.body?.locked).toBe(false);
 });
+
+test("late synchronous fetch results are refused before the timer can fire", async () => {
+	let signal: AbortSignal | undefined | null;
+	const client = createSharingClient({
+		baseUrl: "/sharing",
+		timeoutMs: 2,
+		fetch: (_url, init) => {
+			signal = init.signal;
+			const end = performance.now() + 8;
+			while (performance.now() < end) {
+				/* simulate synchronous transport work */
+			}
+			return Promise.resolve(Response.json({ allowed: true, code: "ALLOWED" }));
+		},
+	});
+	const outcome = await rejection(client.authorize({ resource: project, action: "read" }));
+	expect(outcome).toMatchObject({ status: 0, code: "TIMEOUT" });
+	expect(signal?.reason).toBe(outcome);
+});
+
+test("strict UTF-8 reads reject bad bytes and incomplete final characters but allow chunk splits", async () => {
+	const enc = new TextEncoder();
+	const list = (...chunks: Uint8Array[]) =>
+		createSharingClient({
+			baseUrl: "/sharing",
+			fetch: () =>
+				Promise.resolve(
+					new Response(
+						new ReadableStream<Uint8Array>({
+							start(controller) {
+								for (const chunk of chunks) controller.enqueue(chunk);
+								controller.close();
+							},
+						}),
+					),
+				),
+		}).listAccessible({ type: "project", action: "read", limit: 1 });
+	const start = enc.encode('{"resources":[{"resource":{"type":"project","id":"a');
+	const end = enc.encode('b"}}],"exhausted":true}');
+	for (const bytes of [
+		[start, Uint8Array.of(255), end],
+		[start, Uint8Array.of(195)],
+	]) {
+		expect(await rejection(list(...bytes))).toMatchObject({
+			status: 200,
+			code: "UNEXPECTED_RESPONSE",
+		});
+	}
+	expect(
+		(await list(start, Uint8Array.of(195), Uint8Array.of(169), end)).resources[0]?.resource.id,
+	).toBe("aéb");
+});
+
+test("both execute operations require invitations only for a newly applied issue", async () => {
+	const applied = { ok: true, code: "APPLIED", sharingRevision: "2" } as const;
+	const replay = { ...applied, code: "ALREADY_APPLIED" } as const;
+	const invitation = { id: "inv_1", token: "example" };
+	for (const guard of [{}, { expectedSharingRevision: "1" }]) {
+		const common = { resource: project, role: "viewer", idempotencyKey: "issue", ...guard };
+		const issue = {
+			...common,
+			kind: "issueInvitation",
+			recipient: { type: "subject", subject: invitee },
+			expiresAt: new Date("2031-01-01T00:00:00Z"),
+		} as const;
+		const grant = { ...common, kind: "grantRole", subject: invitee } as const;
+		const withToken = { ...applied, invitation };
+		expect(await answering(JSON.stringify(withToken)).execute(issue)).toEqual(withToken);
+		expect(await answering(JSON.stringify(replay)).execute(issue)).toEqual(replay);
+		for (const [response, command] of [
+			[applied, issue],
+			[withToken, grant],
+			[{ ...replay, invitation }, issue],
+		] as const) {
+			const call = answering(JSON.stringify(response)).execute(command);
+			expect(await rejection(call)).toMatchObject({ code: "UNEXPECTED_RESPONSE", status: 200 });
+		}
+	}
+});

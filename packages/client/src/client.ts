@@ -237,9 +237,14 @@ function readError(text: string): ErrorBody["error"] | undefined {
  * strict JSON matching the operation's result schema is refused, so an HTML login page, a body of
  * the wrong shape, or `{"allowed":"false"}` is never returned as a decision.
  */
-function readResult(operation: SharingOperation, text: string): unknown {
+function readResult(operation: SharingOperation, text: string, issuing?: boolean): unknown {
 	const parsed = parseStrictJson(text);
 	if (!parsed.ok || !isValidResult(operation, parsed.value)) throw unexpected(200);
+	if (issuing !== undefined) {
+		const result = parsed.value as WireMutationResult;
+		if (result.ok && (issuing && result.code === "APPLIED") !== Object.hasOwn(result, "invitation"))
+			throw unexpected(200);
+	}
 	return reviveResult(operation, parsed.value);
 }
 
@@ -322,7 +327,11 @@ export function createSharingClient<
 	 * The body as text, read no further than `maxResponseBytes` and no longer than `signal` allows.
 	 * Cancelling on abort settles a stalled read even when the source ignores the signal.
 	 */
-	async function readBounded(response: Response, signal: AbortSignal): Promise<string> {
+	async function readBounded(
+		response: Response,
+		signal: AbortSignal,
+		checkTime: () => void,
+	): Promise<string> {
 		const tooLarge = (): SharingHttpError =>
 			new SharingHttpError(
 				response.status,
@@ -336,7 +345,7 @@ export function createSharingClient<
 		}
 		if (response.body === null) return "";
 		const reader = response.body.getReader();
-		const decoder = new TextDecoder();
+		const decoder = new TextDecoder("utf-8", { fatal: true });
 		let received = 0;
 		let text = "";
 		// Never awaited: the source decides when its cancel settles, if it ever does.
@@ -345,13 +354,22 @@ export function createSharingClient<
 				void reader.cancel(signal.reason).catch(() => {});
 			} catch {}
 		};
+		const decode = (chunk?: Uint8Array): string => {
+			try {
+				return chunk === undefined ? decoder.decode() : decoder.decode(chunk, { stream: true });
+			} catch {
+				cancel();
+				throw unexpected(response.status);
+			}
+		};
 		signal.addEventListener("abort", cancel, { once: true });
 		try {
 			for (;;) {
 				const { done, value } = await reader.read();
 				// A cancelled read reports `done`, which must not pass for the end of the body.
+				checkTime();
 				if (signal.aborted) throw signal.reason;
-				if (done) return text + decoder.decode();
+				if (done) return text + decode();
 				received += value.byteLength;
 				if (received > maxResponseBytes) {
 					try {
@@ -359,7 +377,7 @@ export function createSharingClient<
 					} catch {}
 					throw tooLarge();
 				}
-				text += decoder.decode(value, { stream: true });
+				text += decode(value);
 			}
 		} finally {
 			signal.removeEventListener("abort", cancel);
@@ -371,9 +389,11 @@ export function createSharingClient<
 		url: string,
 		init: RequestInit,
 		signal: AbortSignal,
+		checkTime: () => void,
 	): Promise<{ readonly status: number; readonly text: string }> {
 		const response = await fetchImpl(url, { ...init, signal });
 		// A custom `fetch` that ignores the signal can answer after the deadline settled the call.
+		checkTime();
 		if (signal.aborted) {
 			discard(response, signal.reason);
 			throw signal.reason;
@@ -388,7 +408,7 @@ export function createSharingClient<
 				"The sharing server answered with a redirect, which the client does not follow",
 			);
 		}
-		return { status: response.status, text: await readBounded(response, signal) };
+		return { status: response.status, text: await readBounded(response, signal, checkTime) };
 	}
 
 	/**
@@ -400,20 +420,37 @@ export function createSharingClient<
 		init: RequestInit,
 	): Promise<{ readonly status: number; readonly text: string }> {
 		const controller = new AbortController();
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const deadline = new Promise<never>((_, reject) => {
-			timer = setTimeout(() => {
-				const error = new SharingHttpError(
+		const started = performance.now();
+		const expire = () =>
+			controller.abort(
+				new SharingHttpError(
 					0,
 					"TIMEOUT",
 					`The sharing request did not complete within ${timeoutMs} ms`,
-				);
-				controller.abort(error);
-				reject(error);
+				),
+			);
+		// A resolved fetch or stream may keep running before a due timer gets a turn.
+		const checkTime = () => {
+			if (performance.now() - started >= timeoutMs) expire();
+		};
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const deadline = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => {
+				expire();
+				reject(controller.signal.reason);
 			}, timeoutMs);
 		});
 		try {
-			return await Promise.race([exchange(url, init, controller.signal), deadline]);
+			const result = await Promise.race([
+				exchange(url, init, controller.signal, checkTime),
+				deadline,
+			]);
+			checkTime();
+			if (controller.signal.aborted) throw controller.signal.reason;
+			return result;
+		} catch (error) {
+			checkTime();
+			throw controller.signal.aborted ? controller.signal.reason : error;
 		} finally {
 			clearTimeout(timer);
 		}
@@ -422,16 +459,25 @@ export function createSharingClient<
 	async function send(
 		operation: SharingOperation,
 		input: unknown,
-	): Promise<{ readonly status: number; readonly text: string }> {
+	): Promise<{
+		readonly status: number;
+		readonly text: string;
+		readonly issuing: boolean | undefined;
+	}> {
 		// Encoded before the first await, so a caller that reuses its input cannot change this request.
 		const body = encodeRequestBody(operation, input);
 		// `JSON.stringify` returns `undefined`, without throwing, when `toJSON` does.
 		if (typeof body !== "string") throw new TypeError("Request body must serialize to JSON.");
+		// Inspect the exact command that was encoded, even if a getter or a caller changes it later.
+		const issuing =
+			operation === "sharing.execute" || operation === "sharing.executeIfUnchanged"
+				? (JSON.parse(body) as { command?: { kind?: unknown } }).command?.kind === "issueInvitation"
+				: undefined;
 		const supplied =
 			typeof options.headers === "function" ? await options.headers() : options.headers;
 		const headers = new Headers(supplied as ConstructorParameters<typeof Headers>[0]);
 		headers.set("content-type", "application/json");
-		return exchangeWithin(`${base}/v1/${operation}`, {
+		const result = await exchangeWithin(`${base}/v1/${operation}`, {
 			method: "POST",
 			headers,
 			body,
@@ -440,11 +486,12 @@ export function createSharingClient<
 			// invitation token. The Python, Go and Rust SDKs refuse redirects too.
 			redirect: "error",
 		});
+		return { ...result, issuing };
 	}
 
 	async function call<T>(operation: SharingOperation, input: unknown): Promise<T> {
-		const { status, text } = await send(operation, input);
-		if (status === 200) return readResult(operation, text) as T;
+		const { status, text, issuing } = await send(operation, input);
+		if (status === 200) return readResult(operation, text, issuing) as T;
 		fail(operation, status, text);
 	}
 

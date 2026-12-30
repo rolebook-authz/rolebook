@@ -164,6 +164,9 @@ refusal to proceed and report them as an availability problem. Invalid local inp
 before anything is sent. Each call makes one attempt. `check_batch` sends 1 to 100 checks and returns a
 `BatchOutcome` with `enforce_item(id)` and `enforce_all()`.
 
+Every batch item, including a `DecisionNoDecision`, carries the batch's `request_id`. An item's
+`DecisionNoDecision.status` is `None` because the HTTP status belongs to the whole response.
+
 ## Next
 
 - [Sharing HTTP API](/docs/http-api): every operation, result code, and error.
