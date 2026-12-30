@@ -183,6 +183,9 @@ await approvals.approve({ requestId, actor: { subject: carol, principals: carols
   from the decision.
 - One live pending request exists per tenant, operation and terms. Retries, even concurrent ones,
   get the same request.
+- `requestMatching({ decision, reason })` opens all missing requests together. If any pending
+  request has a different reason, it returns `undefined` and leaves the queue unchanged.
+  This method is available when the store implements `openMany()`.
 - `approve()` and `reject()` need the active policy to still have the request's terms
   (`APPROVAL_STALE`), and an actor whose subject or one of whose principals is among that active
   policy's approvers. A requester can never answer their own request (`SELF_APPROVAL`). So an
@@ -231,6 +234,9 @@ by one clock:
   it returns a pending row with that key for which `isLive(row, now)` holds, or calls
   `create(now)`, marks the other pending rows `expired`, and inserts the result. A failed insert
   writes nothing.
+- `openMany(requests)` applies `open` to distinct keys in one atomic operation. It uses one time
+  after locking all keys and returns the rows in input order. If a callback or insert fails,
+  roll back all changes and propagate the original error. All three built-in stores support it.
 - `update(id, change)` calls `change(row, now)` under a lock on the row and writes the result; a
   throw writes nothing.
 - `list(query)` keeps only `query.tenant`, judges `status` at `query.at` (a pending row past its

@@ -179,6 +179,10 @@ decision.
   checked before anything is written; a decision made under other terms fails with
   `APPROVAL_STALE`. Pass the decision straight from your server-side check.
 - One live pending request exists per tenant, operation and terms; concurrent retries share it.
+- `requestMatching({ decision, reason })` opens all missing requests together. It reuses pending
+  requests with the same reason. If any pending reason differs, it returns `undefined` and leaves
+  the queue unchanged. [AI tools](/docs/ai-tools#approvals) use this to keep two calls separate.
+  Ordinary `request()` still reuses a pending request regardless of its reason.
 - `approve()` and `reject()` need the active policy to still have the request's terms
   (`APPROVAL_STALE`) and an actor among that policy's current approvers who is not the requester
   (`SELF_APPROVAL`). A removed approver can neither grant nor reject. The actor is copied once,
@@ -205,7 +209,11 @@ does not separate queues. Load an actor's `principals` from that same tenant.
 
 An `ApprovalStore` makes each method atomic and supplies the time: `now()` for reads, and the time
 read after its lock for changes. `open(key, create, isLive)` gets or creates the pending request for `key`, calling
-`create(now)` under the lock. `update(id, change)` calls `change(row, now)` under a lock on the row
+`create(now)` under the lock. The optional `openMany(requests)` applies the same operation to
+distinct keys as one transaction, using one clock reading after locking all keys. Return rows in
+input order. If a callback or insert fails, roll back every change and propagate the original
+error. The built-in stores implement `openMany()`. A queue exposes `requestMatching()` only
+when its store provides this method. `update(id, change)` calls `change(row, now)` under a lock on the row
 and writes its result. `list()` keeps `query.tenant`, judges status at `query.at` and filters live
 grants before applying `limit`. `createMemoryApprovalStore({ clock })` is for tests, demos and
 single-process deployments. For a durable store, use `createPostgresApprovalStore` from
@@ -310,6 +318,11 @@ type ApprovalStatus = "pending" | "approved" | "rejected" | "cancelled" | "expir
 interface ApprovalStore {
   now(): Promise<Date>;
   open(key: string, create: (now: Date) => ApprovalRequest, isLive: (row: ApprovalRequest, now: Date) => boolean): Promise<ApprovalRequest>;
+  openMany?(requests: readonly {
+    readonly key: string;
+    readonly create: (now: Date) => ApprovalRequest;
+    readonly isLive: (row: ApprovalRequest, now: Date) => boolean;
+  }[]): Promise<readonly ApprovalRequest[]>;
   get(id: string): Promise<ApprovalRequest | undefined>;
   list(query: ApprovalStoreQuery): Promise<readonly ApprovalRequest[]>;
   update(id: string, change: (current: ApprovalRequest, now: Date) => ApprovalRequest): Promise<ApprovalRequest | undefined>;
@@ -324,6 +337,10 @@ interface Approvals {
     readonly decision: GuardedDecision;
     readonly reason?: string;
   }): Promise<readonly ApprovalRequest[]>;
+  requestMatching?(input: {
+    readonly decision: GuardedDecision;
+    readonly reason: string;
+  }): Promise<readonly ApprovalRequest[] | undefined>;
   approve(input: {
     readonly requestId: string;
     readonly actor: ApprovalActor;

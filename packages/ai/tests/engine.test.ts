@@ -148,6 +148,78 @@ describe("sessions", () => {
 		expect(() => createToolSession(undefined as never)).toThrow(ToolGuardError);
 	});
 
+	test("a fixed session keeps its own nested identity, roles and facts when the caller reuses them", async () => {
+		const subject = { type: "user", id: "alice", attributes: { profile: { team: "ops" } } };
+		const team = { type: "team", id: "ops" };
+		const principals = [team];
+		const claim = { level: 2, active: true, end: null };
+		const context = { claims: [claim] };
+		const assignment = {
+			subject: team,
+			role: "editor",
+			scope: { resource: documentRef("d1"), appliesTo: "self" as const },
+		};
+		const assignments = [assignment];
+		const session = sessionOf({ subject, principals, context, assignments });
+		const { run, engine } = reading({ options: { session } });
+		expect(await run()).toEqual(plan);
+
+		assignment.scope.resource.id = "d2";
+		assignment.role = "other";
+		expect(await run()).toEqual(plan);
+		assignments.length = 0;
+		principals.length = 0;
+		subject.id = "bob";
+		subject.attributes.profile.team = "support";
+		team.id = "support";
+		claim.level = 0;
+		expect(await run()).toEqual(plan);
+		await expect(engine.check(call, { id: "d2" })).rejects.toEqual(code("REFUSED"));
+		expect(session.subject).toEqual({ ...alice, attributes: { profile: { team: "ops" } } });
+		expect(session.context).toEqual({ claims: [{ level: 2, active: true, end: null }] });
+		expect(session.principals).toEqual([{ type: "team", id: "ops" }]);
+		expect(Object.isFrozen(session.assignments[0]?.scope.resource)).toBe(true);
+		expect(Object.isFrozen(session.subject.attributes?.profile)).toBe(true);
+		expect(Object.isFrozen(session.principals?.[0])).toBe(true);
+		expect(Object.isFrozen((session.context as typeof context).claims[0])).toBe(true);
+	});
+
+	test("a subject's attributes and context each allow 16 fact segments", () => {
+		let attributes: Record<string, unknown> = { a: true };
+		for (let index = 1; index < 16; index++) attributes = { a: attributes };
+		const subject = { ...alice, attributes };
+		const session = sessionOf({ subject, context: attributes });
+		expect(session.subject.attributes).toEqual(attributes);
+		expect(session.context).toEqual(attributes);
+		expect(() => sessionOf({ subject: { ...alice, attributes: { a: attributes } } })).toThrow(
+			ToolGuardError,
+		);
+		expect(() => sessionOf({ context: { a: attributes } })).toThrow(ToolGuardError);
+	});
+
+	test("unsafe session facts cannot become valid by dropping keys, holes or accessors", () => {
+		let reads = 0;
+		const cyclic: Record<string, unknown> = {};
+		cyclic.self = cyclic;
+		for (const context of [
+			{
+				get secret() {
+					reads++;
+					return true;
+				},
+			},
+			{ [Symbol("hidden")]: 1 },
+			Object.defineProperty({}, "hidden", { value: true }),
+			{ invalid: new Date() },
+			{ invalid: Number.NaN },
+			{ invalid: Array(1) },
+			{ invalid: Array(129).fill(0) },
+			cyclic,
+		])
+			expect(() => sessionOf({ context })).toThrow(ToolGuardError);
+		expect(reads).toBe(0);
+	});
+
 	test("is loaded for every step, with only the identity of the call", async () => {
 		const access = { ids: ["d1"] };
 		const loads: unknown[] = [];
@@ -419,23 +491,21 @@ describe("confirmation", () => {
 	});
 });
 
-const holding = (permission: string) =>
+const holding = (permission: string, ids = ["careful"]) =>
 	createGuardrails({
 		format: "rolebook.guardrails/1",
-		policies: [
-			{
-				id: "careful",
-				name: "Careful",
-				status: "enforced",
-				when: [{ field: "permission", operator: "isAnyOf", values: [permission] }],
-				effect: {
-					type: "requireApproval",
-					approvers: [manager],
-					requestTtlSeconds: 60,
-					grantTtlSeconds: 60,
-				},
+		policies: ids.map((id) => ({
+			id,
+			name: "Careful",
+			status: "enforced",
+			when: [{ field: "permission", operator: "isAnyOf", values: [permission] }],
+			effect: {
+				type: "requireApproval",
+				approvers: [manager],
+				requestTtlSeconds: 60,
+				grantTtlSeconds: 60,
 			},
-		],
+		})),
 	});
 const REGISTRY = Symbol.for("@rolebook/guardrails/matching-grants.v1");
 const registry = globalThis as { [REGISTRY]?: unknown };
@@ -599,6 +669,83 @@ describe("guardrail approvals", () => {
 	});
 });
 
+describe("calls held by several policies", () => {
+	const guardrailsFor = (ids: string[]) => holding("document:read", ids);
+	const conflict = {
+		type: "denied",
+		reason: new ToolGuardError("APPROVAL_CONFLICT").message,
+	} as const;
+	const ask = (
+		guardrails: ReturnType<typeof guardrailsFor>,
+		approvals: (tenant: string) => Approvals,
+	) => {
+		const { engine, target } = reading({ options: { guardrails, approvals } });
+		return (toolCallId: string) => engine.approval({ ...call, toolCallId }, input, target);
+	};
+
+	for (const order of [
+		["legal", "finance"],
+		["finance", "legal"],
+	]) {
+		test(`a conflict leaves the entire queue unchanged in order ${order.join(", ")}`, async () => {
+			const guardrails = guardrailsFor(order);
+			const store = createMemoryApprovalStore();
+			const queue = createApprovals({ store, guardrails, tenant: "acme" });
+			const submit = ask(guardrails, () => ({ ...queue }));
+			expect(await submit("A")).toMatchObject({ type: "user-approval" });
+			const [legal] = await queue.list({ policyId: "legal" });
+			if (!legal) throw new Error("expected a legal request");
+			await queue.approve({ requestId: legal.id, actor: { subject: manager } });
+			const before = await queue.list();
+			expect(before).toHaveLength(2);
+			expect(await Promise.all([submit("B"), submit("C")])).toEqual([conflict, conflict]);
+			expect(await queue.list()).toEqual(before);
+			expect(await submit("A")).toMatchObject({ type: "user-approval" });
+			expect(await queue.list()).toEqual(before);
+		});
+	}
+
+	test("concurrent submissions in opposite orders pick one call and reuse all of its requests", async () => {
+		const store = createMemoryApprovalStore();
+		const callers = [
+			["legal", "finance"],
+			["finance", "legal"],
+		].map((order) => {
+			const guardrails = guardrailsFor(order);
+			return ask(guardrails, (tenant) => createApprovals({ store, guardrails, tenant }));
+		});
+		const results = await Promise.all(callers.map((submit, index) => submit(String(index))));
+		expect(results.filter(({ type }) => type === "denied")).toEqual([conflict]);
+		const winner = results.findIndex(({ type }) => type === "user-approval");
+		expect(winner).toBeGreaterThanOrEqual(0);
+		const queue = createApprovals({
+			store,
+			guardrails: guardrailsFor(["legal", "finance"]),
+			tenant: "acme",
+		});
+		const before = await queue.list();
+		expect(before.map(({ policyId }) => policyId).sort()).toEqual(["finance", "legal"]);
+		expect(before[0]?.reason).toBe(before[1]?.reason);
+		for (const submit of callers)
+			expect(await submit(String(winner))).toMatchObject({ type: "user-approval" });
+		expect(await queue.list()).toEqual(before);
+	});
+
+	test("a store without atomic batches still serves single holds, and writes nothing for multiple holds", async () => {
+		const { openMany: _, ...store } = createMemoryApprovalStore();
+		const submit = (ids: string[]) => {
+			const guardrails = guardrailsFor(ids);
+			return ask(guardrails, (tenant) => createApprovals({ store, guardrails, tenant }))("A");
+		};
+		expect(await submit(["legal", "finance"])).toEqual({
+			type: "denied",
+			reason: new ToolGuardError("UNAVAILABLE").message,
+		});
+		expect(await store.list({ tenant: "acme", at: new Date().toISOString() })).toEqual([]);
+		expect(await submit(["legal"])).toMatchObject({ type: "user-approval" });
+	});
+});
+
 type Answer = RunUpdateResult<{ receiptId: string }>;
 const handle = "handle" as never;
 const receipt = { receiptId: "r1" };
@@ -663,6 +810,35 @@ function editing({
 
 describe("edits", () => {
 	const key = { tenantId: "acme", runId: "run-1", toolCallId: "c1" };
+
+	test("a run's accessors are captured once, with a private owner and the live bound implementation", async () => {
+		const scripted = scriptedRun([committed]);
+		const owner = { type: "user", id: "alice" };
+		const reads = { owner: 0, audience: 0, bound: 0 };
+		class Run {
+			get owner() {
+				reads.owner++;
+				return owner;
+			}
+			get audience() {
+				reads.audience++;
+				return "ai";
+			}
+			get bound() {
+				reads.bound++;
+				return scripted.bound;
+			}
+		}
+		const session = sessionOf({ run: new Run() });
+		owner.id = "bob";
+		expect(session.run?.owner).toEqual(alice);
+		expect(Object.isFrozen(session.run?.owner)).toBe(true);
+		expect(session.run?.bound).toBe(scripted.bound);
+		const { run } = editing({ options: { session } });
+		expect(await run()).toEqual({ status: "committed", receipt });
+		expect(scripted.updates).toHaveLength(1);
+		expect(reads).toEqual({ owner: 1, audience: 1, bound: 1 });
+	});
 
 	test("commit once, and only through execute", async () => {
 		const { engine, run, updates, store, change } = editing();

@@ -1,8 +1,8 @@
 /**
  * Durable PostgreSQL `ApprovalStore` for `@rolebook/guardrails` approvals.
  *
- * Every method runs in one SERIALIZABLE transaction. `open` holds a transaction-scoped advisory
- * lock on the request key, and `update` holds the row lock (`SELECT ... FOR UPDATE`), before the
+ * Every method runs in one SERIALIZABLE transaction. `open` and `openMany` take a transaction-scoped advisory
+ * lock on each request key, and `update` holds the row lock (`SELECT ... FOR UPDATE`), before the
  * store reads its clock: `clock_timestamp()`, never `transaction_timestamp()`, which predates any
  * lock wait. A change that waited on the lock past a deadline is therefore judged at the instant
  * it actually acts. Rows are never consumed: an approved grant stays readable until its
@@ -16,6 +16,20 @@ import {
 	type SqlValue,
 	withSerializableRetry,
 } from "./sql.js";
+
+// A caller may throw a value carrying the database's retry code. Keep it opaque
+// until rollback has completed and the adapter's retry loop has unwound.
+class ApprovalCallbackFailure {
+	constructor(readonly error: unknown) {}
+}
+
+function invoke<T>(callback: () => T): T {
+	try {
+		return callback();
+	} catch (error) {
+		throw new ApprovalCallbackFailure(error);
+	}
+}
 
 const SAFE_NAME = /^[a-z_][a-z0-9_]{0,40}$/;
 const MAX_MS = Number.MAX_SAFE_INTEGER;
@@ -202,8 +216,14 @@ async function clock(tx: ParameterizedSqlExecutor): Promise<Date> {
 export function createPostgresApprovalStore(options: PostgresApprovalStoreOptions): ApprovalStore {
 	const executor = options.executor;
 	const table = tableOf(options).qualified;
-	const run = <T>(work: (tx: SerializablePostgresTransaction) => Promise<T>) =>
-		withSerializableRetry(executor, work);
+	const run = async <T>(work: (tx: SerializablePostgresTransaction) => Promise<T>) => {
+		try {
+			return await withSerializableRetry(executor, work);
+		} catch (error) {
+			if (error instanceof ApprovalCallbackFailure) throw error.error;
+			throw error;
+		}
+	};
 	const columns =
 		"id, tenant, request_key, status, policy_id, subject_type, subject_id, expires_at_ms, grant_expires_at_ms, document";
 	const values = (row: ApprovalRequest): SqlValue[] => {
@@ -221,25 +241,37 @@ export function createPostgresApprovalStore(options: PostgresApprovalStoreOption
 			encoded.document,
 		];
 	};
-	const store: ApprovalStore = {
-		now: () => clock(executor),
-		open: (key, create, isLive) =>
-			run(async (tx) => {
-				// The key lock first, then the clock: a waiter judges liveness when it acts.
+	const openMany: NonNullable<ApprovalStore["openMany"]> = async (requests) => {
+		const batch = requests.map(({ key, create, isLive }) => ({ key, create, isLive }));
+		const keys = new Set(batch.map(({ key }) => key));
+		if (keys.size !== batch.length) throw new TypeError("approval store: duplicate request key");
+		return run(async (tx) => {
+			// Lock keys in a common order even when two decisions list policies in opposite
+			// orders. Sample the clock after waiting for both the key locks and pending rows.
+			const pending = new Map<string, ApprovalRequest[]>();
+			for (const key of [...keys].sort()) {
 				await tx.query(
 					"SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 7271))",
 					[JSON.stringify([table, key])],
 				);
-				const now = await clock(tx);
 				const open = (
 					await tx.query<StoredApprovalRow>(
 						`SELECT ${STORED_COLUMNS} FROM ${table} WHERE request_key = $1 AND status = 'pending' ORDER BY seq ASC FOR UPDATE`,
 						[key],
 					)
 				).rows.map(decodeStoredRow);
-				const live = open.find((row) => isLive(row, now));
-				if (live) return live;
-				const request = freezeRow(create(now));
+				pending.set(key, open);
+			}
+			const now = await clock(tx);
+			const result: ApprovalRequest[] = [];
+			for (const { key, create, isLive } of batch) {
+				const open = pending.get(key) as ApprovalRequest[];
+				const live = open.find((row) => invoke(() => isLive(row, now)));
+				if (live) {
+					result.push(live);
+					continue;
+				}
+				const request = freezeRow(invoke(() => create(now)));
 				for (const row of open) {
 					const expired: ApprovalRequest = Object.freeze({ ...row, status: "expired" });
 					const updated = await tx.query(
@@ -254,8 +286,17 @@ export function createPostgresApprovalStore(options: PostgresApprovalStoreOption
 					values(request),
 				);
 				if (inserted.rows.length !== 1) throw new Error(`approval ${request.id} already exists`);
-				return request;
-			}),
+				result.push(request);
+			}
+			return result;
+		});
+	};
+	const store: ApprovalStore = {
+		now: () => clock(executor),
+		async open(key, create, isLive) {
+			return (await openMany([{ key, create, isLive }]))[0] as ApprovalRequest;
+		},
+		openMany,
 		async get(id) {
 			const rows = (
 				await executor.query<StoredApprovalRow>(
@@ -326,7 +367,7 @@ export function createPostgresApprovalStore(options: PostgresApprovalStoreOption
 				if (rows.length === 0) return undefined;
 				const current = decodeStoredRow(rows[0]);
 				const now = await clock(tx);
-				const next = freezeRow(change(current, now));
+				const next = freezeRow(invoke(() => change(current, now)));
 				if (next.id !== current.id || next.tenant !== current.tenant || next.key !== current.key)
 					throw new Error("approval store: a change may not move a request");
 				const encoded = values(next);

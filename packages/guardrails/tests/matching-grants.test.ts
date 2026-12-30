@@ -228,6 +228,7 @@ describe("the registration", () => {
 		expect(Reflect.ownKeys(queue)).toEqual([
 			"canApprove",
 			"request",
+			"requestMatching",
 			"approve",
 			"reject",
 			"cancel",

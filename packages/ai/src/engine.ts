@@ -5,7 +5,7 @@ import {
 	type ResourceRef,
 	type TrustedResource,
 } from "@rolebook/core";
-import type { ApprovalGrant, ApprovalRequest, GuardedDecision } from "@rolebook/guardrails";
+import type { ApprovalGrant, GuardedDecision } from "@rolebook/guardrails";
 import type { RunUpdate } from "@rolebook/sharing/agent-runs";
 import { ToolGuardError, type ToolGuardErrorCode } from "./errors.js";
 import type { ToolInvocation, ToolInvocationKey } from "./invocations.js";
@@ -415,11 +415,15 @@ export function createEngine(options: ToolGuardOptions, bindings: ToolRegistrati
 	const openRequests = async (session: ToolSession, judged: Judgement) => {
 		if (!approvals) return fail("REFUSED");
 		const reason = judged.reason as string;
-		const requests: readonly ApprovalRequest[] = await approvals(session.tenantId).request({
-			decision: judged.held as GuardedDecision,
-			reason,
-		});
-		if (requests.some((request) => request.reason !== reason)) fail("APPROVAL_CONFLICT");
+		const decision = judged.held as GuardedDecision;
+		const queue = approvals(session.tenantId);
+		// One ordinary open cannot leave a partial batch. Older and custom queues can still
+		// serve that case, but must support an atomic reason check to open several requests.
+		const request = (decision.approvals?.length ?? 0) > 1 ? queue.requestMatching : queue.request;
+		if (!request) return fail("UNAVAILABLE");
+		const requests = await request.call(queue, { decision, reason });
+		if (!requests || requests.some((request) => request.reason !== reason))
+			fail("APPROVAL_CONFLICT");
 	};
 
 	const approval = async (
@@ -473,7 +477,7 @@ export function createEngine(options: ToolGuardOptions, bindings: ToolRegistrati
 			if (outcome !== "allowed") fail(outcome);
 		});
 
-	/** The end of a call that lost access after a commit attempt: its receipt, or a final no. */
+	/** Settle an earlier attempt after a failed access check or two unavailable answers. */
 	const settle = async (
 		session: ToolSession,
 		{ invocationId, update, attemptHandle }: ToolInvocation,
