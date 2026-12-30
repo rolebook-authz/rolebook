@@ -228,7 +228,41 @@ describe("direct and inherited access", () => {
 		).toBe(true);
 	});
 
-	test("only 404 UNKNOWN_OPERATION permits trying an older description", async () => {
+	test("older Better Auth routers return empty 404s for both newer reads", async () => {
+		const methods = [
+			"sharing.describeAccessDetails",
+			"sharing.describeInheritedAccess",
+			"sharing.describeAccess",
+		];
+		const seen: string[] = [];
+		const server = answering((_body, url) => {
+			seen.push(url.slice(url.lastIndexOf("/") + 1));
+			return url.endsWith("sharing.describeAccess")
+				? json(describing("viewer"))
+				: new Response(null, { status: 404 });
+		});
+		const options = { env: env(), fetch: server.fetch };
+		const described = await run(["access", "describe", ...resource, "--json"], options);
+		expect(described.code).toBe(0);
+		expect(JSON.parse(described.stdout)).toEqual(describing("viewer"));
+		expect(seen.splice(0)).toEqual(methods);
+
+		const preview = await run(
+			["access", "revoke", ...resource, "--subject", "user:viewer", "--json"],
+			options,
+		);
+		expect(preview.code).toBe(0);
+		expect(JSON.parse(preview.stdout).preview).toMatchObject({
+			before: { role: "viewer" },
+			after: null,
+		});
+		expect(seen.splice(0)).toEqual(methods);
+		const tool = await mcp(server.fetch)("describe_access", { resource: PROJECT });
+		expect(tool.structuredContent).toEqual(describing("viewer"));
+		expect(seen).toEqual(methods);
+	});
+
+	test("only an unknown operation or an unrecognized 404 allows an older read", async () => {
 		const unknown = () => json({ error: { code: "UNKNOWN_OPERATION", message: "old" } }, 404);
 		const argv = ["access", "describe", ...resource, "--json"];
 		const methods = [
@@ -252,8 +286,14 @@ describe("direct and inherited access", () => {
 				...(legacy ? {} : { inherited: [inherited] }),
 			});
 		}
+		const absent = answering(() => new Response(null, { status: 404 }));
+		const missing = await run(argv, { env: env(), fetch: absent.fetch });
+		expect(missing).toMatchObject({ code: 2, stdout: "" });
+		expect(missing.stderr).toContain("HTTP 404");
+		expect(absent.seen).toHaveLength(3);
 		for (const response of [
-			new Response("", { status: 404 }),
+			new Response(null, { status: 503 }),
+			json({ error: { code: "INVALID_REQUEST", message: "bad request" } }, 404),
 			json({ error: { code: "UNKNOWN_OPERATION", message: "bad status" } }, 500),
 			json({ error: { code: "HIERARCHY_UNAVAILABLE", reason: "enrolled", message: "no" } }, 503),
 			json(describing("viewer")),

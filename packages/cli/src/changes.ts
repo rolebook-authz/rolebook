@@ -6,7 +6,7 @@ import {
 } from "@rolebook/client";
 import { CliError } from "./io.js";
 import { formatRef, type Ref } from "./refs.js";
-import { type Client, describeAccess, remoteFailure } from "./remote.js";
+import { type Client, describeAccess, isUnsupportedOperation, remoteFailure } from "./remote.js";
 
 /** A change to one member's access, as the user or the agent asked for it. */
 export type AccessChange =
@@ -176,22 +176,6 @@ function outcomeUnknown(error: unknown): boolean {
 }
 
 /**
- * A server that cannot apply `sharing.executeIfUnchanged`. An older Rolebook handler answers an
- * operation it does not know with 404 `UNKNOWN_OPERATION`, and a host router that has no such
- * route (an older Better Auth plugin) with its own 404 body. A newer handler gives the same
- * `UNKNOWN_OPERATION` when its sharing runtime does not declare `conditionalExecution`, without
- * calling it. Otherwise this operation never answers 404, so in every case nothing was applied, and
- * the change is not sent without its precondition.
- */
-function preconditionUnsupported(error: unknown): boolean {
-	return (
-		error instanceof SharingHttpError &&
-		error.status === 404 &&
-		(error.code === "UNKNOWN_OPERATION" || error.code === "UNEXPECTED_RESPONSE")
-	);
-}
-
-/**
  * Applies a previewed change with the idempotency key fixed at preview time, on the condition that
  * the item's sharing revision is still the previewed one. The server checks that condition in the
  * same commit as the write, so a change that lands after the preview, even one between the
@@ -239,7 +223,9 @@ export async function applyChange(
 				2,
 				true,
 			);
-		if (preconditionUnsupported(error)) {
+		// A missing route or a runtime without conditionalExecution cannot apply this
+		// operation. Never retry a write without its precondition.
+		if (isUnsupportedOperation(error)) {
 			throw new CliError(
 				"PRECONDITION_UNSUPPORTED",
 				retry

@@ -531,10 +531,12 @@ With `--json`, direct members stay in `access.members`. When there are inherited
 (`1` means the parent). A role marked `(unavailable)` in text or `roleUnavailable: true` in JSON
 grants nothing. To see how team membership affects one person's access, use [explain](#ask-why).
 
-Descriptions and change previews try `sharing.describeAccessDetails` first. Only an HTTP 404
-with code `UNKNOWN_OPERATION` allows a retry with `sharing.describeInheritedAccess` and then, on
-the same error, `sharing.describeAccess`. These older operations omit unavailable-role flags on
-direct rows. The last operation can describe only flat resources.
+Descriptions and change previews in the CLI and MCP try `sharing.describeAccessDetails` first,
+then `sharing.describeInheritedAccess`, then `sharing.describeAccess`. Only HTTP 404 with
+`UNKNOWN_OPERATION` or `UNEXPECTED_RESPONSE` allows the next read. The latter includes an older
+Better Auth router's empty 404. A denial or an error from the last read is final.
+Older reads omit unavailable-role flags on direct rows. The last read supports only flat resources.
+A change still requires the server to check the previewed revision before applying it.
 
 ## Change access
 

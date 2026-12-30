@@ -47,7 +47,16 @@ export type DescriptionResult =
 			};
 	  };
 
-/** Negotiate only on the API's explicit unknown-operation response, never on a failed read. */
+/** Old handlers return UNKNOWN_OPERATION. A router without the route can return its own 404. */
+export function isUnsupportedOperation(error: unknown): boolean {
+	return (
+		error instanceof SharingHttpError &&
+		error.status === 404 &&
+		(error.code === "UNKNOWN_OPERATION" || error.code === "UNEXPECTED_RESPONSE")
+	);
+}
+
+/** Negotiate missing reads in order. A denial or a failure of the last read is final. */
 export async function describeAccess(sharing: Client, resource: Ref): Promise<DescriptionResult> {
 	for (const method of ["describeAccessDetails", "describeInheritedAccess"] as const) {
 		try {
@@ -63,12 +72,7 @@ export async function describeAccess(sharing: Client, resource: Ref): Promise<De
 				resource,
 			);
 		} catch (error) {
-			if (
-				error instanceof SharingHttpError &&
-				error.status === 404 &&
-				error.code === "UNKNOWN_OPERATION"
-			)
-				continue;
+			if (isUnsupportedOperation(error)) continue;
 			throw remoteFailure(error);
 		}
 	}
