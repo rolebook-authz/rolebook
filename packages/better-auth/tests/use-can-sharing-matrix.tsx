@@ -46,6 +46,7 @@ interface Call {
 
 function world() {
 	let scope: ServerScope = SCOPE_A;
+	let inspectionDenied = false;
 	const calls: Call[] = [];
 	const executions: Deferred<unknown>[] = [];
 	const controllers = new Set<{ localChange(): void }>();
@@ -86,11 +87,14 @@ function world() {
 					callback?.();
 					return answer.promise;
 				},
-				describeAccess: async ({ resource }: { readonly resource: Resource }) => ({
-					ok: true,
-					code: "DESCRIBED",
-					access: { resource, sharingRevision: "1", members: [], invitations: [] },
-				}),
+				async describeAccess({ resource }: { readonly resource: Resource }) {
+					if (inspectionDenied) return { ok: false, code: "NOT_FOUND_OR_DENIED" };
+					return {
+						ok: true,
+						code: "DESCRIBED",
+						access: { resource, sharingRevision: "1", members: [], invitations: [] },
+					};
+				},
 				execute() {
 					const answer = deferred<unknown>();
 					executions.push(answer);
@@ -106,6 +110,9 @@ function world() {
 		client: { rolebook },
 		calls,
 		executions,
+		denyInspection() {
+			inspectionDenied = true;
+		},
 		/** Runs `callback` once, synchronously inside the next `client.permissions` call. */
 		duringNextRead(callback: () => void) {
 			whileSending = callback;
@@ -448,21 +455,30 @@ export function defineUseCanSharingMatrix(cell: string, expectedMajor: number): 
 			await view.unmount();
 		});
 
-		for (const access of [false, true]) {
-			test(`ownership transfer refreshes an allowed hint with access reader = ${access}`, async () => {
+		for (const [access, hidden] of [
+			[false, false],
+			[true, false],
+			[false, true],
+			[true, true],
+		] as const) {
+			const when = hidden ? " while suspended" : "";
+			test(`ownership transfer${when} refreshes an allowed hint with access reader = ${access}`, async () => {
 				const server = world();
-				const view = await mount(server, {
+				const initial = {
 					access,
 					mutations: true,
 					hooks: hooks("owner", "sibling"),
-				});
+				};
+				const view = await mount(server, initial);
 				try {
 					for (const call of server.calls) await call.allow({ update: true });
 					expect(view.hint("owner")).toBe("allowed");
 					const before = server.calls.length;
 					expect(before).toBe(access ? 2 : 1);
+					const mutations = view.mutations();
+					let outcome!: ReturnType<typeof mutations.submit>;
 					await act(async () => {
-						const outcome = view.mutations().submit({
+						outcome = mutations.submit({
 							kind: "transferOwnership",
 							resource: P1,
 							to: { type: "user", id: "bob" },
@@ -470,14 +486,27 @@ export function defineUseCanSharingMatrix(cell: string, expectedMajor: number): 
 						});
 						while (server.executions.length === 0)
 							await new Promise((resolve) => setTimeout(resolve, 1));
+					});
+					if (hidden) {
+						await view.render({ ...initial, hidden: true });
+						server.denyInspection();
+					}
+					await act(async () => {
 						server.executions[0]?.resolve({ ok: true, code: "APPLIED", sharingRevision: "2" });
 						expect((await outcome).status).toBe("applied");
 					});
+					if (hidden) {
+						expect(server.calls).toHaveLength(before);
+						const start = view.shown.length;
+						await view.render(initial);
+						expect(view.shown.slice(start).some((entry) => entry.endsWith(":allowed"))).toBe(false);
+					}
 					expect(view.hint("owner")).toBe("no_hint");
 					expect(view.hint("sibling")).toBe("no_hint");
 					// The access store and the two hints together make just two new reads.
 					expect(server.calls.length).toBe(before + 2);
 					for (const call of server.calls.slice(before)) await call.allow({ update: false });
+					if (access) expect(view.accessStatus()).toBe(hidden ? "denied" : "fresh");
 					expect(view.hint("owner")).toBe("not_allowed");
 					expect(view.hint("sibling")).toBe("not_allowed");
 				} finally {
@@ -485,6 +514,75 @@ export function defineUseCanSharingMatrix(cell: string, expectedMajor: number): 
 				}
 			});
 		}
+
+		test("only the latest refused reload resumes, and a server error with the same code stays unavailable", async () => {
+			const server = world();
+			const initial = { hooks: hooks("a") };
+			const view = await mount(server, initial);
+			try {
+				await view.render({ ...initial, hidden: true });
+				await act(async () => view.result("a").reload());
+				await act(async () => view.result("a").reload());
+				expect(server.calls).toHaveLength(1);
+				await view.render(initial);
+				expect(server.calls).toHaveLength(2);
+				await server.calls[0]?.allow({ update: true });
+				expect(view.result("a")).toMatchObject({ status: "loading", hint: "no_hint" });
+				await server.calls[1]?.fail("UNEXPECTED_RESPONSE");
+				await view.render({ ...initial, hidden: true });
+				await view.render(initial);
+				await server.refresh();
+				expect(server.calls).toHaveLength(2);
+				expect(view.result("a")).toMatchObject({
+					status: "unavailable",
+					hint: "no_hint",
+					code: "UNEXPECTED_RESPONSE",
+				});
+				expect(view.shown).not.toContain("a:allowed");
+			} finally {
+				await view.unmount();
+			}
+		});
+
+		test("a reveal drops retries for hooks that changed resource or left the view", async () => {
+			const server = world();
+			const initial = { hooks: hooks("moved", "removed") };
+			const view = await mount(server, initial);
+			try {
+				await view.render({ ...initial, hidden: true });
+				await act(async () => {
+					view.result("moved").reload();
+					view.result("removed").reload();
+				});
+				await view.render({ hooks: [{ name: "moved", resource: P2 }] });
+				expect(server.calls.map((call) => call.resource)).toEqual([P1, P2]);
+				await server.calls[0]?.allow({ update: true });
+				await server.calls[1]?.allow({ update: false });
+				expect(view.hint("moved")).toBe("not_allowed");
+				expect(view.shown).not.toContain("moved:allowed");
+			} finally {
+				await view.unmount();
+			}
+		});
+
+		test("a refused hint read never follows a verification into another scope", async () => {
+			const server = world();
+			const view = await mount(server, { hooks: hooks("a") });
+			try {
+				const reopen = await server.verify();
+				await act(async () => view.result("a").reload());
+				expect(view.result("a").status).toBe("unavailable");
+				await reopen(SCOPE_B);
+				expect(server.calls.map((call) => call.scope)).toEqual([SCOPE_A, SCOPE_B]);
+				await server.calls[0]?.allow({ update: true });
+				expect(view.hint("a")).toBe("no_hint");
+				await server.calls[1]?.allow({ update: false });
+				expect(view.hint("a")).toBe("not_allowed");
+				expect(view.shown).not.toContain("a:allowed");
+			} finally {
+				await view.unmount();
+			}
+		});
 
 		test("an invalidation before any full access read supersedes the pending hint", async () => {
 			const server = world();

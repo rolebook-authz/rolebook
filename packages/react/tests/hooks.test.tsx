@@ -178,7 +178,14 @@ describe("unkeyed sharing views", () => {
 		});
 	}
 
-	for (const request of ["reload", "loadMore", "superseded", "retired"] as const) {
+	for (const request of [
+		"reload",
+		"loadMore",
+		"superseded",
+		"retired",
+		"newer reload",
+		"hidden again",
+	] as const) {
 		test(`an audit request from a child layout effect on Suspense reveal (${request})`, async () => {
 			const root = createRoot(document.createElement("div"));
 			const client = scriptedClient();
@@ -237,7 +244,14 @@ describe("unkeyed sharing views", () => {
 					before.loadMore();
 					revealed = true;
 					flushSync(() => render(false, request === "retired" ? other : project));
+					if (request === "newer reload") latest.reload();
+					if (request === "hidden again") flushSync(() => render(true));
 				});
+				if (request === "hidden again") {
+					expect(cursors).toEqual([undefined]);
+					expect(latest.state).toMatchObject({ status: "ready", events: [{ id: "before" }] });
+					return;
+				}
 				expect(cursors).toHaveLength(2);
 				expect(cursors).toEqual([undefined, request === "loadMore" ? "older" : undefined]);
 				expect(latest.state).toMatchObject({

@@ -14,6 +14,7 @@ import {
 	type SharingMutationOutcome,
 	type SharingMutations,
 	scopeKey,
+	useAuditLog,
 	useSharingAccess,
 	useSharingContext,
 	useSharingMutations,
@@ -21,6 +22,7 @@ import {
 import { createAuthClient } from "better-auth/client";
 import { organizationClient } from "better-auth/client/plugins";
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { createRoot, hydrateRoot, type Root } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { type ScopeState, rolebookClient } from "../src/client/index.js";
@@ -475,6 +477,109 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			expect(view.container.textContent).not.toContain("view closed");
 			expect(view.container.querySelector('[data-rolebook-scope="ready"]')).not.toBeNull();
 			await view.unmount();
+		});
+
+		test("audit reload and pagination wait for the Better Auth provider on Suspense reveal", async () => {
+			const world = await reactWorld();
+			const tenant = world.kit.sharing.forTenant({
+				tenantId: world.acmeId,
+				actor: { type: "user", id: world.aliceId },
+			});
+			const target = { resource: PROJECT, subject: { type: "user", id: world.bobId } };
+			expect(
+				await tenant.execute({
+					...target,
+					kind: "grantRole",
+					role: "viewer",
+					idempotencyKey: "audit-grant",
+				}),
+			).toMatchObject({ ok: true });
+
+			const container = document.createElement("div");
+			const root = createRoot(container);
+			const intents = createMemoryIntentStore();
+			const suspended = deferred<undefined>();
+			const environment = {};
+			type Log = ReturnType<typeof useAuditLog>;
+			let latest: Log | undefined;
+			let request: "reload" | "loadMore" | "owner reload" | undefined;
+			function Child({ log }: { log: Log }) {
+				React.useLayoutEffect(() => {
+					if (request && request !== "owner reload") log[request]();
+				}, []);
+				return null;
+			}
+			function View() {
+				const log = useAuditLog(PROJECT, 1);
+				React.useLayoutEffect(() => {
+					latest = log;
+				});
+				React.useLayoutEffect(() => {
+					if (request === "owner reload") log.reload();
+				}, []);
+				return <Child log={log} />;
+			}
+			function Sibling({ hidden }: { hidden: boolean }) {
+				if (hidden) throw suspended.promise;
+				return null;
+			}
+			const render = (hidden: boolean) =>
+				root.render(
+					<React.Suspense fallback="waiting">
+						<ScopeEnvironmentContext.Provider value={environment}>
+							<RolebookSharingProvider authClient={world.client} intentStore={intents}>
+								<View />
+							</RolebookSharingProvider>
+						</ScopeEnvironmentContext.Provider>
+						<Sibling hidden={hidden} />
+					</React.Suspense>,
+				);
+			const check = async (count: number, ...actions: string[]) => {
+				const reads = () => sharingRequests(world, "sharing.auditHistory").length;
+				await settleUntil(
+					() =>
+						latest?.state.status === "unavailable" ||
+						(reads() === count &&
+							latest?.state.status === "ready" &&
+							!latest.state.loadingMore &&
+							latest.state.events.length === actions.length &&
+							latest.state.events[0]?.action === actions[0]),
+					() => JSON.stringify({ reads: reads(), state: latest?.state }),
+					"audit history after reveal",
+				);
+				expect(latest?.state).toMatchObject({
+					status: "ready",
+					events: actions.map((action) => ({ action })),
+				});
+				expect(reads()).toBe(count);
+			};
+			try {
+				await act(async () => render(false));
+				await check(1, "member.granted");
+				await act(async () => render(true));
+				expect(container.textContent).toContain("waiting");
+				expect(
+					await tenant.execute({
+						...target,
+						kind: "changeRole",
+						role: "editor",
+						idempotencyKey: "audit-change",
+					}),
+				).toMatchObject({ ok: true });
+				request = "reload";
+				await act(async () => flushSync(() => render(false)));
+				await check(2, "member.role_changed");
+				await act(async () => render(true));
+				request = "loadMore";
+				await act(async () => flushSync(() => render(false)));
+				await check(3, "member.role_changed", "member.granted");
+				await act(async () => render(true));
+				request = "owner reload";
+				await act(async () => flushSync(() => render(false)));
+				await check(4, "member.role_changed");
+			} finally {
+				await act(async () => root.unmount());
+			}
 		});
 
 		test("V2: Strict Mode setup/cleanup/setup leaves the committed view open and reading", async () => {

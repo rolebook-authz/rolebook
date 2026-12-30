@@ -2140,10 +2140,10 @@ already in flight is not cancelled. A closed view's reads reject before any requ
 tokens are not handed over. `useCan(resource, action)` is a hint, `no_hint` until the server answers.
 On the server the provider renders `fallback` and reads nothing.
 
-If scope verification blocks a `useSharingAccess` refresh, the provider retries the interrupted
-read once when the same view is ready again. This includes automatic freshness checks. A different
-scope starts with its own data. A server or network failure stays `unavailable` until the next
-explicit read.
+If scope verification or a Suspense fallback blocks a `useSharingAccess` or `useCan` refresh,
+the provider retries the latest interrupted read when the same view is ready and visible again.
+This includes automatic freshness checks. A different scope starts with its own data.
+Reopening the view does not retry server or network failures.
 
 ## Server-side checks
 
@@ -3763,6 +3763,7 @@ change made through the same provider, an access invalidation, a `reload()` or a
 never reused after it, and an error reaches every hook that shared the request.
 
 After a sharing mutation such as an ownership transfer, `useCan` clears the previous hint and
-reads permissions again even if no component uses `useSharingAccess`. Update both
-`@rolebook/better-auth` and `@rolebook/react` to get this behavior and automatic recovery of
-access reads interrupted by scope verification.
+reads permissions again even if no component uses `useSharingAccess`. If the transfer finishes
+while Suspense hides the provider, the former owner sees `no_hint` on reveal until the new
+permissions arrive. This check still runs if the former owner can no longer inspect the member
+list. Update both `@rolebook/better-auth` and `@rolebook/react` to get these refreshes.

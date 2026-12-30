@@ -309,22 +309,8 @@ export function useAuditLog(
 	type Reveal = { layout: ReturnType<typeof connectingLayout>; page: Page | undefined };
 	const latest = useRef<Request | undefined>(undefined);
 	const reveal = useRef<Reveal | undefined>(undefined);
-	const read = useCallback(
+	const start = useCallback(
 		(page?: Page) => {
-			const layout = current();
-			if (!layout || (page !== undefined && latest.current?.state !== page)) return;
-			if (!layout.visible) {
-				// New views get an automatic first page. For an existing Suspense view,
-				// keep a child's request only until this layout reconnects. Reload wins
-				// over pagination if children ask for both in the same commit.
-				if (
-					layout.connecting &&
-					latest.current?.view === current &&
-					(page === undefined || reveal.current?.layout !== layout)
-				)
-					reveal.current = { layout, page };
-				return;
-			}
 			const pending: SharingAuditState =
 				page === undefined ? { status: "loading" } : { ...page, loadingMore: true };
 			const request: Request = { view: current, state: pending };
@@ -340,11 +326,28 @@ export function useAuditLog(
 		},
 		[client, resource, pageSize, current, update],
 	);
-	useIsomorphicLayoutEffect(() => {
-		const queued = reveal.current;
-		reveal.current = undefined;
-		if (queued && queued.layout === current()) read(queued.page);
-	}, [current, read]);
+	const read = useCallback(
+		(page?: Page) => {
+			const layout = current();
+			if (!layout || (page !== undefined && latest.current?.state !== page)) return;
+			const request = latest.current;
+			if (layout.connecting && request?.view === current) {
+				// On reveal, a child or this hook's owner can request a read before
+				// an ancestor provider reopens. Wait for all layout effects, keeping
+				// a reload ahead of pagination and only for the same live request.
+				if (page !== undefined && reveal.current?.layout === layout) return;
+				const queued = { layout, page };
+				reveal.current = queued;
+				queueMicrotask(() => {
+					if (reveal.current !== queued) return;
+					reveal.current = undefined;
+					if (current() === layout && layout.visible && latest.current === request)
+						start(queued.page);
+				});
+			} else if (layout.visible) start(page);
+		},
+		[current, start],
+	);
 	const reload = useCallback(() => read(), [read]);
 
 	useEffect(() => {

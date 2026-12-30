@@ -342,9 +342,9 @@ function useAuditLog(resourceInput: SharingResource, pageSize?: number): {
 Changing the resource, provider client, actor, tenant, policy, context or page size immediately
 returns `loading` and starts again on the first page. Late responses and calls to `reload` or
 `loadMore` retained from the previous view cannot change the new log or start another read.
-While Suspense hides the view, both methods ignore calls. When a child layout effect calls
-them during reveal, the hook reads once it reconnects. A reload takes priority over a request
-to extend the old page.
+While Suspense hides the view, both methods ignore calls. When a layout effect calls them
+during reveal, the hook waits for its providers to reconnect. A reload takes priority over
+pagination. A newer read, a change of view or another hide cancels the queued request.
 
 ### `useOffered`
 
