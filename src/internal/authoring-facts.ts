@@ -19,6 +19,7 @@ import {
 	policyName,
 	shallowDataRecord,
 	snapshot,
+	snapshotFactEnvelope,
 	subjectShape,
 	trustedResourceShape,
 } from "./input.js";
@@ -55,9 +56,9 @@ function captureFacts(input: unknown): CapturedFacts | undefined {
 			return undefined;
 		const action = hasOwn(envelope, "action") ? envelope.action : undefined;
 		if (action !== undefined && !policyName(action)) return undefined;
-		const subject = snapshot(envelope.subject) as Subject;
+		const subject = snapshotFactEnvelope(envelope.subject) as Subject;
 		if (!subjectShape(subject)) return undefined;
-		const resource = snapshot(envelope.resource) as TrustedResource;
+		const resource = snapshotFactEnvelope(envelope.resource) as TrustedResource;
 		if (!trustedResourceShape(resource)) return undefined;
 		let context: Readonly<Plain> | undefined;
 		if (envelope.context !== undefined) {

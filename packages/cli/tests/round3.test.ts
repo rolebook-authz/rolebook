@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
@@ -10,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { ACCESS_HELP, moreLine } from "../src/commands/access.js";
 import { resolveServerConfig } from "../src/config.js";
 import { createMcpHandler } from "../src/mcp/server.js";
@@ -17,6 +19,7 @@ import {
 	endWorker,
 	loadPolicy,
 	ownProcessSignals,
+	readWorkerAnswer,
 	watchWorker,
 	workerHandlers,
 } from "../src/policy-file.js";
@@ -166,6 +169,76 @@ describe("unknown outcomes", () => {
 });
 
 describe("policy worker", () => {
+	test("a successful close before fd 3 delivers its chunks waits for the full answer, even with no EOF", async () => {
+		const child = new EventEmitter();
+		const pipe = new PassThrough();
+		const response = readWorkerAnswer(child, pipe, "ok.mjs", undefined, 1000);
+		child.emit("exit", 0);
+		child.emit("close", 0);
+		await Promise.resolve();
+		const answer = JSON.stringify({ ok: true, json: DATA });
+		pipe.write(answer.slice(0, -1));
+		await Promise.resolve();
+		pipe.write(answer.slice(-1));
+		expect(await response).toBe(DATA);
+		pipe.destroy();
+	});
+
+	test("an answer before exit still requires exit zero, and an incomplete pipe fails promptly", async () => {
+		for (const code of [0, 1, null]) {
+			const child = new EventEmitter();
+			const pipe = new PassThrough();
+			const response = readWorkerAnswer(child, pipe, "test.mjs", undefined, 1000);
+			pipe.write(JSON.stringify({ ok: true, json: DATA }));
+			pipe.emit("end");
+			await Promise.resolve();
+			child.emit("exit", code);
+			if (code === 0) expect(await response).toBe(DATA);
+			else await expect(response).rejects.toMatchObject({ code: "POLICY_INVALID" });
+			pipe.destroy();
+		}
+		for (const event of ["end", "close", "error"]) {
+			const child = new EventEmitter();
+			const pipe = new PassThrough();
+			const response = readWorkerAnswer(child, pipe, "test.mjs", undefined, 1000);
+			child.emit("close", 0);
+			pipe.write('{"ok":');
+			pipe.emit(event, new Error("sensitive worker detail"));
+			await expect(response).rejects.toMatchObject({
+				code: "POLICY_INVALID",
+				message: "Could not load test.mjs; run it with Node to see why",
+			});
+			pipe.destroy();
+		}
+	});
+
+	test("worker failures do not expose error text and a closed child cannot disable the timeout", async () => {
+		const child = new EventEmitter();
+		await expect(
+			readWorkerAnswer(child, undefined, "test.mjs", undefined, 1000),
+		).rejects.toMatchObject({
+			code: "POLICY_INVALID",
+			message: "Could not load test.mjs; no pipe to the worker",
+		});
+		const pipe = new PassThrough();
+		const failed = readWorkerAnswer(child, pipe, "test.mjs", undefined, 1000);
+		child.emit("error", new Error("sensitive worker detail"));
+		await expect(failed).rejects.toMatchObject({
+			code: "POLICY_INVALID",
+			message: "Could not load test.mjs; run it with Node to see why",
+		});
+		pipe.destroy();
+		const silent = new EventEmitter();
+		const open = new PassThrough();
+		const pending = readWorkerAnswer(silent, open, "silent.mjs", undefined, 1);
+		silent.emit("close", 0);
+		await expect(pending).rejects.toMatchObject({
+			code: "POLICY_INVALID",
+			message: "silent.mjs did not finish within 1 ms",
+		});
+		open.destroy();
+	});
+
 	const workerDirs = () =>
 		readdirSync(tmpdir())
 			.filter((name) => name.startsWith("rolebook-policy-"))

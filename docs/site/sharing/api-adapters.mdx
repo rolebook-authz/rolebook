@@ -299,6 +299,8 @@ interface SharingMembership {
 
 A membership records the subject, role, creation and optional expiry. Storage adapters with
 microsecond resolution can preserve the fraction after `expiresAt` in `expiryRemainderMicros`.
+PostgreSQL point and batch reads keep this remainder. Access checks, membership descriptions
+and role usage count the membership as live until its exact expiry.
 
 ### `SharingInvitation`
 

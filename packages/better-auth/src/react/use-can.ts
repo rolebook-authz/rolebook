@@ -7,8 +7,6 @@ import {
 	useSharingContext,
 } from "@rolebook/react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ScopeState } from "../client/controller.js";
-import { useRolebookScope } from "./provider.js";
 import { ViewClosedError } from "./scoped-sharing.js";
 import { readPermissions } from "./shared-permissions.js";
 
@@ -58,9 +56,8 @@ function refreshDelay(freshForMs: number | undefined): number {
  * action. A read that started before a change, a `reload()` or a scope read is never joined after
  * it, and a settled answer is never reused.
  *
- * A read the view refused because its scope was being verified (a freshness re-read, a
- * `reload()` or a resource change during `verifying`) is read again automatically once the
- * provider shows a ready scope again; a real failure (`NETWORK`, `INTERNAL`, ...) is not retried.
+ * A read refused locally during scope verification or while Suspense hides the provider
+ * resumes when the same view reopens. Server and network failures are not retried.
  */
 export function useCan(
 	resource: SharingResource,
@@ -85,22 +82,19 @@ export function useCan(
 	useIsomorphicLayoutEffect(() => {
 		activeKey.current = key;
 	}, [key]);
-	// The provider's scope state, and the state a read refused by a closed (verifying) view started
-	// under: such a read is repeated once another, ready state is shown.
-	const scopeState = useRolebookScope();
-	const shownScope = useRef<ScopeState>(scopeState);
-	useIsomorphicLayoutEffect(() => {
-		shownScope.current = scopeState;
-	}, [scopeState]);
-	const interrupted = useRef<ScopeState | undefined>(undefined);
+	// Suspense can reopen the same view without changing its scope. Give the gate one stable
+	// callback per hook, even if several reads are refused before it reopens.
+	const interrupted = useRef(0);
+	const [retry, setRetry] = useState<number>();
+	const resume = useCallback(() => {
+		if (interrupted.current === generation.current) setRetry(interrupted.current);
+	}, []);
 
 	// `after` is the change this read must follow; without it any read still in flight will do.
 	const read = useCallback(
 		(after?: object) => {
 			if (activeKey.current !== key) return;
 			const mine = ++generation.current;
-			const startedUnder = shownScope.current;
-			interrupted.current = undefined;
 			setAnswer({ key, hint: "no_hint", status: "loading" });
 			let pending: ReturnType<typeof client.permissions>;
 			try {
@@ -117,21 +111,24 @@ export function useCan(
 				},
 				(error: unknown) => {
 					if (generation.current !== mine) return;
-					if (error instanceof ViewClosedError) interrupted.current = startedUnder;
 					setAnswer({ key, hint: "no_hint", status: "unavailable", code: errorCode(error) });
+					if (error instanceof ViewClosedError) {
+						interrupted.current = mine;
+						client.retryInterruptedAccess?.(error, resume);
+					}
 				},
 			);
 		},
-		[client, target, action, key, resourceKey],
+		[client, target, action, key, resourceKey, resume],
 	);
 	const reload = useCallback(() => read({}), [read]);
 
 	useEffect(() => {
 		read();
-		// A mutation through the kit invalidates the access entry of this resource (it turns stale
-		// before it is read again): read the hint again too.
-		const unsubscribe = access.subscribe(resourceKey, () => {
-			// Every invalidation has its own state object, which all hooks it notifies see.
+		// A mutation invalidates hints even if nobody ever loaded a full access description.
+		const unsubscribe = access.subscribe(resourceKey, (invalidation?: object) => {
+			if (invalidation !== undefined) return read(invalidation);
+			// Also follow clock expiry and stale notifications from older kit versions.
 			const state = access.get(resourceKey);
 			if (state.status === "stale") read(state);
 		});
@@ -141,14 +138,11 @@ export function useCan(
 		};
 	}, [read, access, resourceKey]);
 
-	// Verification settled back to a ready scope this view still serves: read what it refused.
+	// The reveal may also remove this hook, change its resource, or start a newer read.
+	// Wait for the committed subscription and retry only the generation the gate resumed.
 	useEffect(() => {
-		const refusedUnder = interrupted.current;
-		if (refusedUnder === undefined || scopeState.status !== "ready" || scopeState === refusedUnder)
-			return;
-		interrupted.current = undefined;
-		read();
-	}, [scopeState, answer, read]);
+		if (retry === generation.current) read();
+	}, [retry, read]);
 
 	useEffect(() => {
 		if (answer.key !== key || answer.status !== "ready") return;

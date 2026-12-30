@@ -31,6 +31,71 @@ function gainedAndLost() {
 }
 
 describe("policy impact", () => {
+	test("an inline preview never makes an unsaved digest addressable", async () => {
+		const lab = await createPolicyLab();
+		lab.seed(projectRef.id, [{ subject: viewer, role: "viewer" }]);
+		const query = { tenantId: "tenant_a", pairs: [{ subject: viewer, resource: projectRef }] };
+		const policy = contractPolicy("contract-v2");
+		const result = await lab.sharing.policies.previewImpact({ ...query, candidate: { policy } });
+		if (!result.ok) throw Error(result.code);
+		const candidate = result.candidate.digest;
+		for (const sharing of [lab.sharing, await lab.open()]) {
+			expect((await sharing.policies.previewImpact({ ...query, candidate })).code).toBe(
+				"VERSION_NOT_FOUND",
+			);
+		}
+		expect((await lab.sharing.policies.saveDraft({ policy, actor })).ok).toBe(true);
+		expect((await lab.sharing.policies.previewImpact({ ...query, candidate })).code).toBe(
+			"PREVIEWED",
+		);
+	});
+
+	test("governance inspection is compared once even when aliased", async () => {
+		const initial = contractPolicy("contract-v1");
+		const permission = "project:see_requests";
+		if (!initial.resources.project || !initial.roles.project_viewer)
+			throw new Error("Missing project fixture");
+		const policy = definePolicy({
+			...initial,
+			resources: { project: { actions: [...initial.resources.project.actions, "see_requests"] } },
+		} as never);
+		const changed = definePolicy({
+			...policy,
+			roles: {
+				...policy.roles,
+				project_viewer: {
+					scope: "project",
+					rules: [...initial.roles.project_viewer.rules, { effect: "allow", permission }],
+				},
+			},
+		} as never);
+		for (const [active, candidate, allowed] of [
+			[policy, changed, true],
+			[changed, policy, false],
+		] as const) {
+			const lab = await createPolicyLab({ policy: active, governanceInspect: permission });
+			lab.seed(projectRef.id, [{ subject: viewer, role: "viewer" }]);
+			const result = await lab.sharing.policies.previewImpact({
+				tenantId: "tenant_a",
+				candidate: { policy: candidate },
+				pairs: [{ subject: viewer, resource: projectRef }],
+			});
+			if (!result.ok) throw Error(result.code);
+			expect(result.changes).toMatchObject([
+				{ label: "management.governanceInspect", permission, after: { allowed } },
+			]);
+		}
+		const lab = await createPolicyLab({ governanceInspect: "project:comment" });
+		lab.seed(projectRef.id, [{ subject: viewer, role: "viewer" }]);
+		const result = await lab.sharing.policies.previewImpact({
+			tenantId: "tenant_a",
+			candidate: { policy: contractPolicy("contract-v2") },
+			pairs: [{ subject: viewer, resource: projectRef }],
+		});
+		if (!result.ok) throw Error(result.code);
+		expect(result.changes).toHaveLength(1);
+	});
+
 	test("preview records subjects and resources it cannot evaluate", async () => {
 		const lab = await createPolicyLab();
 		lab.adapter.seed({

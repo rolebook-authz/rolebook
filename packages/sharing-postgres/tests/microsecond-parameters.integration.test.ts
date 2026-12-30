@@ -254,6 +254,26 @@ async function pagesAuditHistory(built: Fixture): Promise<void> {
 	).rejects.toBeInstanceOf(InvalidPostgresAuditCursorError);
 }
 
+async function keepsBatchMembershipExpiry({ adapter, exec }: Fixture): Promise<void> {
+	await exec(`INSERT INTO project_rolebook_member
+ (tenant_id, resource_id, subject_type, subject_id, role, created_at, created_by_type, created_by_id, expires_at)
+ VALUES ('A','p1','user','member','viewer',now(),'user','owner','2099-03-01T00:00:00.123456Z')`);
+	const member = { type: "user", id: "member" };
+	for (const filter of [{}, { requestingPrincipals: [member] }]) {
+		const input = { tenantId: "A", requiredEligibleSubjects: [owner], ...filter };
+		const single = await adapter.readAccess({ ...input, resourceId: "p1" });
+		const [batch] = await adapter.readAccessBatch({ ...input, resourceIds: ["p1"] });
+		expect(single?.memberships).toMatchObject([
+			{
+				subject: member,
+				expiresAt: new Date("2099-03-01T00:00:00.123Z"),
+				expiryRemainderMicros: 456,
+			},
+		]);
+		expect(batch?.memberships).toEqual(single?.memberships);
+	}
+}
+
 async function keepsMovedOwnerCreation({ adapter, executor, exec }: Fixture): Promise<void> {
 	await exec("UPDATE project_rolebook_owner SET created_at = '2026-03-01T00:00:00.123456Z'");
 	await expect(
@@ -619,6 +639,10 @@ SELECT letter, 'policy.version_saved', 'user', 'owner', at::timestamptz FROM ${r
 }
 
 const cases = [
+	[
+		"ordinary batch reads keep the same exact membership expiry as point reads",
+		keepsBatchMembershipExpiry,
+	],
 	["a consumed invitation keeps its exact membership expiry", keepsEarlyInvitationExpiry],
 	["policy paging stops after a row past the year 9999", stopsAfterYear9999],
 	["a mutation date must be a valid Date", refusesTextDates],

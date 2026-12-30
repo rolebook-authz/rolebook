@@ -83,6 +83,18 @@ export interface ApprovalStore {
 		create: (now: Date) => ApprovalRequest,
 		isLive: (row: ApprovalRequest, now: Date) => boolean,
 	): Promise<ApprovalRequest>;
+	/**
+	 * Apply `open` to distinct keys in one atomic operation, returning rows in input order.
+	 * Read one time after locking all the keys. A throw from either callback or a failed insert
+	 * must leave every row unchanged and reject with the original error.
+	 */
+	openMany?(
+		requests: readonly {
+			readonly key: string;
+			readonly create: (now: Date) => ApprovalRequest;
+			readonly isLive: (row: ApprovalRequest, now: Date) => boolean;
+		}[],
+	): Promise<readonly ApprovalRequest[]>;
 	get(id: string): Promise<ApprovalRequest | undefined>;
 	/** Matching rows, newest first. Every filter, `at` and `grantLiveAt` included, applies before `limit`. */
 	list(query: ApprovalStoreQuery): Promise<readonly ApprovalRequest[]>;
@@ -121,6 +133,27 @@ export function createMemoryApprovalStore(
 ): ApprovalStore & { readonly size: number } {
 	const clock = options.clock ?? (() => new Date());
 	const rows = new Map<string, ApprovalRequest>();
+	const openMany: NonNullable<ApprovalStore["openMany"]> = async (requests) => {
+		// Stage all changes without yielding. A conflict on the last key discards even expiries.
+		const now = clock();
+		const keys = new Set<string>();
+		const writes = new Map<string, ApprovalRequest>();
+		const result = requests.map(({ key, create, isLive }) => {
+			if (keys.has(key)) throw new TypeError("approval store: duplicate request key");
+			keys.add(key);
+			const open = [...rows.values()].filter((row) => row.key === key && row.status === "pending");
+			const live = open.find((row) => isLive(row, now));
+			if (live) return live;
+			const request = create(now);
+			if (rows.has(request.id) || writes.has(request.id))
+				throw new Error(`approval ${request.id} already exists`);
+			for (const row of open) writes.set(row.id, Object.freeze({ ...row, status: "expired" }));
+			writes.set(request.id, request);
+			return request;
+		});
+		for (const [id, row] of writes) rows.set(id, row);
+		return result;
+	};
 	return {
 		get size() {
 			return rows.size;
@@ -129,17 +162,9 @@ export function createMemoryApprovalStore(
 			return clock();
 		},
 		async open(key, create, isLive) {
-			// No await between the read and the write: atomic within this process.
-			const now = clock();
-			const open = [...rows.values()].filter((row) => row.key === key && row.status === "pending");
-			const live = open.find((row) => isLive(row, now));
-			if (live) return live;
-			const request = create(now);
-			if (rows.has(request.id)) throw new Error(`approval ${request.id} already exists`);
-			for (const row of open) rows.set(row.id, Object.freeze({ ...row, status: "expired" }));
-			rows.set(request.id, request);
-			return request;
+			return (await openMany([{ key, create, isLive }]))[0] as ApprovalRequest;
 		},
+		openMany,
 		async get(id) {
 			return rows.get(id);
 		},
@@ -189,6 +214,15 @@ export interface Approvals {
 		readonly decision: GuardedDecision;
 		readonly reason?: string;
 	}): Promise<readonly ApprovalRequest[]>;
+	/**
+	 * Open all missing requests together, reusing only ones with the same reason. Returns
+	 * undefined without changing the queue if another reason is pending for any key.
+	 * Available on queues backed by a store with `openMany`.
+	 */
+	requestMatching?(input: {
+		readonly decision: GuardedDecision;
+		readonly reason: string;
+	}): Promise<readonly ApprovalRequest[] | undefined>;
 	/**
 	 * Approve a pending request. The active policy must still have the terms the request was made
 	 * under (`APPROVAL_STALE`), and the actor must be one of its current approvers and not the
@@ -494,73 +528,96 @@ export function createApprovals(options: ApprovalsOptions): Approvals {
 		);
 	}
 
+	// Throw through the store so a reason conflict aborts the whole batch. Only this queue
+	// translates this exact error to a conflict. Storage and policy errors still propagate.
+	const conflict = new Error("another approval reason is pending");
+	function plan(input: Parameters<Approvals["request"]>[0], matchReason: boolean) {
+		const { decision } = input;
+		const missing: readonly PendingApproval[] = decision.approvals ?? [];
+		if (decision.code !== "APPROVAL_REQUIRED" || missing.length === 0 || !decision.operation)
+			throw new GuardrailsError("NOTHING_TO_APPROVE", "the decision does not need an approval");
+		const operation = operationOf(decision.operation);
+		// Check every missing approval before writing any request.
+		const planned = missing.map((approval) => {
+			const policy = activePolicy(approval.policyId);
+			const terms = policy && policyTerms(policy);
+			if (!policy || terms !== termsOf(approval))
+				throw new GuardrailsError(
+					"APPROVAL_STALE",
+					`the decision was made under other terms of guardrail "${approval.policyId}"; check again`,
+				);
+			return { policy, terms, key: operationKey(tenant, policy.id, terms, operation) };
+		});
+		// Read once, before any wait: every request of this decision records the same reason.
+		// An empty reason, such as an untouched form field, is no reason.
+		const reason = input.reason || undefined;
+		return planned.map(({ policy, terms, key }) => {
+			const effect = policy.effect;
+			// Checked again under the key lock, on both the create and the reuse path: a policy
+			// edited while the open waited must not yield a request nobody can answer.
+			const stillCurrent = () => {
+				const current = activePolicy(policy.id);
+				if (!current || policyTerms(current) !== terms)
+					throw new GuardrailsError(
+						"APPROVAL_STALE",
+						`guardrail "${policy.id}" changed while its request was being opened; check again`,
+					);
+			};
+			return {
+				key,
+				create(now: Date): ApprovalRequest {
+					stillCurrent();
+					return Object.freeze({
+						id: ids(),
+						tenant,
+						key,
+						policyId: policy.id,
+						...(policy.revision === undefined ? {} : { revision: policy.revision }),
+						terms,
+						status: "pending",
+						...operation,
+						approvers: effect.approvers,
+						...(reason === undefined ? {} : { reason }),
+						createdAt: now.toISOString(),
+						expiresAt: new Date(now.getTime() + effect.requestTtlSeconds * 1000).toISOString(),
+						grantTtlSeconds: effect.grantTtlSeconds,
+					});
+				},
+				isLive(row: ApprovalRequest, now: Date) {
+					if (row.tenant !== tenant || effectiveStatus(row, now.getTime()) !== "pending")
+						return false;
+					stillCurrent();
+					if (matchReason && row.reason !== reason) throw conflict;
+					return true;
+				},
+			};
+		});
+	}
+
+	const openMany = store.openMany?.bind(store);
 	const approvals: Approvals = {
 		canApprove,
 		async request(input) {
-			const { decision } = input;
-			const missing: readonly PendingApproval[] = decision.approvals ?? [];
-			if (decision.code !== "APPROVAL_REQUIRED" || missing.length === 0 || !decision.operation)
-				throw new GuardrailsError("NOTHING_TO_APPROVE", "the decision does not need an approval");
-			const operation = operationOf(decision.operation);
-			// Check every missing approval before writing any request.
-			const planned = missing.map((approval) => {
-				const policy = activePolicy(approval.policyId);
-				const terms = policy && policyTerms(policy);
-				if (!policy || terms !== termsOf(approval))
-					throw new GuardrailsError(
-						"APPROVAL_STALE",
-						`the decision was made under other terms of guardrail "${approval.policyId}"; check again`,
-					);
-				return { policy, terms, key: operationKey(tenant, policy.id, terms, operation) };
-			});
-			// Read once, before any wait: every request of this decision records the same reason.
-			// An empty reason, such as an untouched form field, is no reason.
-			const reason = input.reason || undefined;
 			const created: ApprovalRequest[] = [];
-			for (const { policy, terms, key } of planned) {
-				const effect = policy.effect;
-				// Checked again under the key lock, on both the create and the reuse path: a policy
-				// edited while the open waited must not yield a request nobody can answer.
-				const stillCurrent = () => {
-					const current = activePolicy(policy.id);
-					if (!current || policyTerms(current) !== terms)
-						throw new GuardrailsError(
-							"APPROVAL_STALE",
-							`guardrail "${policy.id}" changed while its request was being opened; check again`,
-						);
-				};
-				created.push(
-					await store.open(
-						key,
-						(now) => {
-							stillCurrent();
-							return Object.freeze({
-								id: ids(),
-								tenant,
-								key,
-								policyId: policy.id,
-								...(policy.revision === undefined ? {} : { revision: policy.revision }),
-								terms,
-								status: "pending",
-								...operation,
-								approvers: effect.approvers,
-								...(reason === undefined ? {} : { reason }),
-								createdAt: now.toISOString(),
-								expiresAt: new Date(now.getTime() + effect.requestTtlSeconds * 1000).toISOString(),
-								grantTtlSeconds: effect.grantTtlSeconds,
-							});
-						},
-						(row, now) => {
-							const reusable =
-								row.tenant === tenant && effectiveStatus(row, now.getTime()) === "pending";
-							if (reusable) stillCurrent();
-							return reusable;
-						},
-					),
-				);
-			}
+			for (const { key, create, isLive } of plan(input, false))
+				created.push(await store.open(key, create, isLive));
 			return Object.freeze(created);
 		},
+		...(openMany
+			? {
+					async requestMatching(input: {
+						readonly decision: GuardedDecision;
+						readonly reason: string;
+					}) {
+						try {
+							return Object.freeze(await openMany(plan(input, true)));
+						} catch (error) {
+							if (error === conflict) return undefined;
+							throw error;
+						}
+					},
+				}
+			: {}),
 		approve: (input) => resolve(input, "approved"),
 		reject: (input) => resolve(input, "rejected"),
 		cancel(input) {

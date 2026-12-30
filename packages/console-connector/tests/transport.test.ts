@@ -1059,7 +1059,9 @@ describe("a host callback or an old connection never disturbs the current run", 
 			const running = new Promise<void>((resolve) => {
 				called = resolve;
 			});
+			let executions = 0;
 			const execute = async () => {
+				executions++;
 				called();
 				await gate;
 				return {
@@ -1086,7 +1088,7 @@ describe("a host callback or an old connection never disturbs the current run", 
 			});
 			receive(first, invitation);
 			await running;
-			return { first, release, invitation };
+			return { first, release, invitation, executions: () => executions };
 		}
 		const applied = { type: "command", name: "sharing.execute", outcome: "applied" };
 		/** The connection made last, open and past its hello. */
@@ -1116,6 +1118,48 @@ describe("a host callback or an old connection never disturbs the current run", 
 			});
 			expect(answer).toContain("tok_secret");
 		});
+
+		test.each(["delivered", "disabled", "expired"])(
+			"a throwing result send retains the token for a checked redelivery (%s)",
+			async (outcome) => {
+				let enabled = true;
+				const { first, release, invitation, executions } = await inviting({
+					isTenantEnabled: () => enabled,
+				});
+				const send = first.send.bind(first);
+				let attempts = 0;
+				first.send = (text) => {
+					if (JSON.parse(text).type === "command.result" && ++attempts === 1)
+						throw new Error("Handoff failed");
+					send(text);
+				};
+				release();
+				await turns(() => attempts === 1);
+				expect(sentTypes(first)).toEqual(["hello", "command.ack"]);
+				if (outcome === "disabled") enabled = false;
+				if (outcome === "expired") jest.advanceTimersByTime(30_001);
+				const answer = JSON.parse(await redelivered(first, invitation));
+				if (outcome === "delivered")
+					expect(answer).toMatchObject({
+						ok: true,
+						result: { mutation: { code: "APPLIED" }, invitation: { token: "tok_secret" } },
+					});
+				else if (outcome === "disabled")
+					expect(answer).toMatchObject({ ok: false, error: { code: "TENANT_NOT_ENABLED" } });
+				else
+					expect(answer.result).toEqual({
+						mutation: { ok: true, code: "APPLIED", sharingRevision: "r1" },
+					});
+				// Successful handoff, refusal and expiry all leave only the original receipt.
+				enabled = true;
+				first.sent.length = 0;
+				const receipt = JSON.parse(await redelivered(first, invitation));
+				expect(receipt.result).toEqual({
+					mutation: { ok: true, code: "APPLIED", sharingRevision: "r1" },
+				});
+				expect(executions()).toBe(1);
+			},
+		);
 
 		test("does not pass to a run a disconnected listener started on a terminal close", async () => {
 			const { first, release, invitation } = await inviting();

@@ -8,6 +8,7 @@ import {
 	createSharing,
 	defineSharing,
 	type SharingAdapter,
+	type SharingClock,
 	type SharingResourceConfigurations,
 	type TenantIdentityAdapter,
 	type TenantPrincipal,
@@ -86,7 +87,11 @@ export const policy = definePolicy({
 	},
 });
 
-export function sharingFor(adapter: SharingAdapter, identity: TenantIdentityAdapter) {
+export function sharingFor(
+	adapter: SharingAdapter,
+	identity: TenantIdentityAdapter,
+	clock?: SharingClock,
+) {
 	const definition = defineSharing({
 		policy,
 		resources: {
@@ -117,6 +122,7 @@ export function sharingFor(adapter: SharingAdapter, identity: TenantIdentityAdap
 	return createSharing<SharingResourceConfigurations>({
 		definition,
 		identity,
+		...(clock && { clock }),
 		invitationTokens: createHmacInvitationTokens(
 			"rbk1_TLXjsWMuqrNCSIBdfb6HIDlwd3FuHGCmMuh9hb0vEcwLg1-nB",
 		),

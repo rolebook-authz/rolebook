@@ -1,7 +1,7 @@
 /**
  * Durable SQLite `ApprovalStore` for `@rolebook/guardrails` approvals.
  *
- * `open` and `update` each run in one `BEGIN IMMEDIATE` transaction, so the database write lock is
+ * `open`, `openMany` and `update` each run in one `BEGIN IMMEDIATE` transaction, so the database write lock is
  * held before the row is read and before the store reads its clock (`SQLITE_CLOCK_MS`), never a
  * time sampled before a lock wait. A change that waited on the lock past a deadline is therefore judged at the instant
  * it actually acts. Rows are never consumed: an approved grant stays readable until its
@@ -16,6 +16,20 @@ import {
 	type SqlValue,
 	withImmediateTransaction,
 } from "./sql.js";
+
+// A caller may throw a value carrying the database's retry code. Keep it opaque
+// until rollback has completed and the adapter's retry loop has unwound.
+class ApprovalCallbackFailure {
+	constructor(readonly error: unknown) {}
+}
+
+function invoke<T>(callback: () => T): T {
+	try {
+		return callback();
+	} catch (error) {
+		throw new ApprovalCallbackFailure(error);
+	}
+}
 
 const SAFE_NAME = /^[a-z_][a-z0-9_]{0,40}$/;
 const MAX_MS = Number.MAX_SAFE_INTEGER;
@@ -201,8 +215,14 @@ async function clock(tx: ParameterizedSqliteExecutor): Promise<Date> {
 export function createSqliteApprovalStore(options: SqliteApprovalStoreOptions): ApprovalStore {
 	const executor = options.executor;
 	const table = tableOf(options).runtime;
-	const run = <T>(work: (tx: ImmediateSqliteTransaction) => Promise<T>) =>
-		withImmediateTransaction(executor, work);
+	const run = async <T>(work: (tx: ImmediateSqliteTransaction) => Promise<T>) => {
+		try {
+			return await withImmediateTransaction(executor, work);
+		} catch (error) {
+			if (error instanceof ApprovalCallbackFailure) throw error.error;
+			throw error;
+		}
+	};
 	const columns =
 		"id, tenant, request_key, status, policy_id, subject_type, subject_id, expires_at_ms, grant_expires_at_ms, document";
 	const values = (row: ApprovalRequest): SqlValue[] => {
@@ -220,21 +240,27 @@ export function createSqliteApprovalStore(options: SqliteApprovalStoreOptions): 
 			encoded.document,
 		];
 	};
-	const store: ApprovalStore = {
-		now: () => clock(executor),
-		open: (key, create, isLive) =>
-			run(async (tx) => {
-				// BEGIN IMMEDIATE already holds the write lock; the clock is read after it.
-				const now = await clock(tx);
+	const openMany: NonNullable<ApprovalStore["openMany"]> = async (requests) => {
+		const batch = requests.map(({ key, create, isLive }) => ({ key, create, isLive }));
+		const keys = new Set(batch.map(({ key }) => key));
+		if (keys.size !== batch.length) throw new TypeError("approval store: duplicate request key");
+		return run(async (tx) => {
+			// BEGIN IMMEDIATE already holds the write lock for the entire batch.
+			const now = await clock(tx);
+			const result: ApprovalRequest[] = [];
+			for (const { key, create, isLive } of batch) {
 				const open = (
 					await tx.query<StoredApprovalRow>(
 						`SELECT ${STORED_COLUMNS} FROM ${table} WHERE request_key = ? AND status = 'pending' ORDER BY seq ASC`,
 						[key],
 					)
 				).rows.map(decodeStoredRow);
-				const live = open.find((row) => isLive(row, now));
-				if (live) return live;
-				const request = freezeRow(create(now));
+				const live = open.find((row) => invoke(() => isLive(row, now)));
+				if (live) {
+					result.push(live);
+					continue;
+				}
+				const request = freezeRow(invoke(() => create(now)));
 				for (const row of open) {
 					const expired: ApprovalRequest = Object.freeze({ ...row, status: "expired" });
 					const updated = await tx.query(
@@ -249,8 +275,17 @@ export function createSqliteApprovalStore(options: SqliteApprovalStoreOptions): 
 					values(request),
 				);
 				if (inserted.rows.length !== 1) throw new Error(`approval ${request.id} already exists`);
-				return request;
-			}),
+				result.push(request);
+			}
+			return result;
+		});
+	};
+	const store: ApprovalStore = {
+		now: () => clock(executor),
+		async open(key, create, isLive) {
+			return (await openMany([{ key, create, isLive }]))[0] as ApprovalRequest;
+		},
+		openMany,
 		async get(id) {
 			const rows = (
 				await executor.query<StoredApprovalRow>(
@@ -315,7 +350,7 @@ export function createSqliteApprovalStore(options: SqliteApprovalStoreOptions): 
 				if (rows.length === 0) return undefined;
 				const current = decodeStoredRow(rows[0]);
 				const now = await clock(tx);
-				const next = freezeRow(change(current, now));
+				const next = freezeRow(invoke(() => change(current, now)));
 				if (next.id !== current.id || next.tenant !== current.tenant || next.key !== current.key)
 					throw new Error("approval store: a change may not move a request");
 				const [rowId, tenant, requestKey, ...rest] = values(next);

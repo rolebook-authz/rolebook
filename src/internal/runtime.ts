@@ -49,6 +49,7 @@ import {
 	sameRef,
 	shallowDataRecord,
 	snapshot,
+	snapshotFactEnvelope,
 	snapshotErrorPath,
 	subjectShape,
 	trustedResourceShape,
@@ -247,7 +248,7 @@ function snapshotBinding(
 		return { code: "INVALID_REQUEST", reason: "The authorization binding is malformed." };
 	let safeSubject: Subject;
 	try {
-		safeSubject = snapshot(source.subject) as Subject;
+		safeSubject = snapshotFactEnvelope(source.subject) as Subject;
 	} catch (error) {
 		return {
 			code: "INVALID_SUBJECT",
@@ -343,7 +344,7 @@ function normalizeResource(
 				return resourceFailure(resourceShapeProblem(value, requiredType));
 			resource = value;
 		} else {
-			const copy = snapshot(value);
+			const copy = snapshotFactEnvelope(value);
 			if (!trustedResourceShape(copy, requiredType))
 				return resourceFailure(resourceShapeProblem(copy, requiredType));
 			resource = copy;

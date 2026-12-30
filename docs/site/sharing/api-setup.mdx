@@ -551,8 +551,10 @@ type SubjectAccessReason = {
 };
 ```
 
-Why the subject holds access: as the owner, as a direct member with a role (and its expiry), or
-through another path such as a group or an inherited grant.
+Reasons reflect the rules that granted the listed actions. An owner or direct membership appears
+when its role contributed a matching rule, including a rule inherited from another role.
+`other` covers actions granted through a group or another path. A resource can have both a
+direct reason and `other`. A direct membership that granted none of the listed actions is omitted.
 
 ### `TenantContext`
 

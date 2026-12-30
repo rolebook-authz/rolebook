@@ -507,7 +507,7 @@ def _parse_batch(ids: Tuple[str, ...], status: int, headers: Any, raw: bytes) ->
             error = _no_decision_error(inner, [], where)
             if error not in _ITEM_ERRORS:
                 raise _Violation(f"{where}: error is not an item error")
-            outcome = NoDecision(error)
+            outcome = NoDecision(error, request_id=request_id)
         else:
             raise _Violation(f"{where}: unknown result kind")
         items.append(BatchItem(item_id, outcome))

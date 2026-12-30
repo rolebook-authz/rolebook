@@ -54,7 +54,7 @@ export async function scenario(
 				connectorFor(harness, state.cloud.url, [key], { ...options.overrides, ...overrides }),
 			);
 			await state.connector.start();
-			await state.cloud.nextFrame("hello", 3000);
+			return state.cloud.nextFrame("hello", 3000);
 		},
 		async restartCloud() {
 			const port = Number(new URL(state.cloud.url).port);

@@ -256,6 +256,61 @@ describe("approvals", () => {
 		expect(await approvals.grantsFor(alice)).toEqual([]);
 	});
 
+	test("matching requests roll back earlier replacements on a conflict, including an expired row", async () => {
+		const second = { ...prodDeploys, id: "second" };
+		const { approvals, check, store, advance } = setup([prodDeploys, second]);
+		const decision = await check();
+		const match = approvals.requestMatching;
+		if (!match) throw new Error("expected an atomic queue");
+		if (!decision.approvals) throw new Error("expected missing approvals");
+		const [first] = await approvals.request({
+			decision: { ...decision, approvals: decision.approvals.slice(0, 1) },
+			reason: "old",
+		});
+		advance(500);
+		const [other] = await approvals.request({
+			decision: { ...decision, approvals: decision.approvals.slice(1) },
+			reason: "other",
+		});
+		if (!first || !other) throw new Error("expected two requests");
+		advance(500);
+		expect(await match({ decision, reason: "new" })).toBeUndefined();
+		expect(store.size).toBe(2);
+		expect(await store.get(first.id)).toEqual(first);
+		expect(await store.get(other.id)).toEqual(other);
+		const opened = await match({ decision, reason: "other" });
+		expect(opened?.map((row) => row.policyId)).toEqual(["prod-deploys", "second"]);
+		expect(opened?.[1]).toEqual(other);
+		expect((await store.get(first.id))?.status).toBe("expired");
+		expect(await match({ decision, reason: "other" })).toEqual(opened);
+		expect(Object.isFrozen(opened)).toBe(true);
+	});
+
+	test("a batch with duplicate keys or a failed insert writes nothing and propagates the error", async () => {
+		const second = { ...prodDeploys, id: "second" };
+		const { store, check } = setup([prodDeploys, second]);
+		const decision = await check();
+		const guardrails = createGuardrails(set(prodDeploys, second));
+		const match = createApprovals({
+			store,
+			guardrails,
+			tenant: "acme",
+			ids: () => "same",
+		}).requestMatching;
+		if (!match) throw new Error("expected an atomic queue");
+		await expect(match({ decision, reason: "one call" })).rejects.toThrow("already exists");
+		const [first] = decision.approvals ?? [];
+		if (!first) throw new Error("expected a missing approval");
+		await expect(
+			match({ decision: { ...decision, approvals: [first, first] }, reason: "same policy" }),
+		).rejects.toThrow("duplicate request key");
+		expect(store.size).toBe(0);
+		const { openMany: _, ...legacy } = store;
+		expect(
+			createApprovals({ store: legacy, guardrails, tenant: "acme" }).requestMatching,
+		).toBeUndefined();
+	});
+
 	test("concurrent requests for one operation share one pending request", async () => {
 		const { approvals, check, store } = setup();
 		const decision = await check();

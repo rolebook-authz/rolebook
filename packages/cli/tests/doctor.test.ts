@@ -25,6 +25,55 @@ function installed(
 }
 
 describe("doctor", () => {
+	test("resolves Core from a declared peer and checks installed peer versions", async () => {
+		const manifest = {
+			peerDependencies: { "@rolebook/core": "^1.2.0", "@rolebook/sharing": "^2.0.0" },
+			peerDependenciesMeta: { "@rolebook/sharing": { optional: true } },
+		};
+		const dir = project({
+			"package.json": manifest,
+			...installed("@rolebook/core", "1.3.0"),
+		});
+		const result = await run(["doctor", "--dir", dir, "--json"]);
+		expect(result.code).toBe(0);
+		expect(JSON.parse(result.stdout).checks).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					id: "@rolebook/core",
+					status: "ok",
+					detail: "@rolebook/core 1.3.0",
+				}),
+				expect.objectContaining({ id: "@rolebook/sharing", status: "skip" }),
+			]),
+		);
+		const missing = project({ "package.json": manifest });
+		const absent = await run(["doctor"], { cwd: missing });
+		expect(absent.code).toBe(1);
+		expect(absent.stdout).toContain("@rolebook/core is declared but not installed");
+		const bad = project({
+			"package.json": manifest,
+			...installed("@rolebook/core", "1.1.0"),
+			...installed("@rolebook/sharing", "1.3.0"),
+		});
+		const incompatible = await run(["doctor"], { cwd: bad });
+		expect(incompatible.code).toBe(1);
+		expect(incompatible.stdout).toContain("needs @rolebook/core ^1.2.0, found 1.1.0");
+		expect(incompatible.stdout).toContain("needs @rolebook/sharing ^2.0.0, found 1.3.0");
+	});
+
+	test("an optional peer declaration never hides a missing direct dependency", async () => {
+		const dir = project({
+			"package.json": {
+				devDependencies: { "@rolebook/core": "1.0.0" },
+				peerDependencies: { "@rolebook/core": "^1.0.0" },
+				peerDependenciesMeta: { "@rolebook/core": { optional: true } },
+			},
+		});
+		const result = await run(["doctor"], { cwd: dir });
+		expect(result.code).toBe(1);
+		expect(result.stdout).toContain("@rolebook/core is declared but not installed");
+	});
+
 	test("a healthy project with a reachable server passes", async () => {
 		const server = testServer();
 		const dir = project({

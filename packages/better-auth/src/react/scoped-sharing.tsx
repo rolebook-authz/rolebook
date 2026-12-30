@@ -63,7 +63,7 @@ export function ScopedSharing({
 	liveScope,
 	writes,
 }: ScopedSharingProps): ReactNode {
-	const [gate] = useState(() => ({ closed: false }));
+	const [gate] = useState(() => ({ closed: false, interrupted: new Set<() => void>() }));
 
 	const { client, forget } = useMemo(() => {
 		const open = () => !gate.closed && isLiveReady();
@@ -84,6 +84,12 @@ export function ScopedSharing({
 					}
 				: {}),
 			permissions: (input) => (open() ? serverClient.permissions(input) : closedRead()),
+			retryInterruptedAccess(error, retry) {
+				if (!(error instanceof ViewClosedError)) return;
+				// Verification can finish before the rejected promise reaches the access store.
+				if (open()) retry();
+				else if (gate.closed || liveScope().status === "verifying") gate.interrupted.add(retry);
+			},
 			auditHistory: (input) => (open() ? serverClient.auditHistory(input) : closedRead()),
 			execute: (command) => serverClient.execute(command as never),
 		};
@@ -93,10 +99,20 @@ export function ScopedSharing({
 	useLayoutEffect(() => {
 		gate.closed = false;
 		return () => {
+			// Suspense may reconnect this same gate. A different scope gets a new
+			// gate, so its reads cannot drain this view's pending retries.
 			gate.closed = true;
 		};
 	}, [gate]);
 	useLayoutEffect(() => forget, [forget]);
+	// This view survives verification only if the whole scope and the client still match.
+	// Check after every commit, including a return to ready with the same client and props.
+	useLayoutEffect(() => {
+		if (!isLiveReady() || gate.interrupted.size === 0) return;
+		const pending = Array.from(gate.interrupted);
+		gate.interrupted.clear();
+		for (const retry of pending) retry();
+	});
 
 	const app = kitProps.onInvitationIssued;
 	const onInvitationIssued = useMemo<InvitationIssuedCallback | undefined>(

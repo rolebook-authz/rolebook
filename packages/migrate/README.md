@@ -65,8 +65,10 @@ one transaction of its own store. `diffImportPlans(applied, next)` returns the r
 and `remove`, compared by `recordId`, and `policyChanged` with `fromPolicyDigest` and
 `toPolicyDigest`: identical assignments under widened role rules report `policyChanged: true`. With
 no applied plan, `fromPolicyDigest` is absent, `policyChanged` is true and every record is created.
-A plan diffed against itself is empty. Both plans must carry the same `importId`, and a plan whose
-`policyDigest` or `recordId`s do not match its content throws `TypeError`.
+A plan diffed against itself is empty. Both plans must carry the same `importId`. Diff and rollback
+throw `TypeError` if the policy digest, a record ID or the complete set of assignments covered by
+`sourceDigest` fails validation. A saved plan can reorder records and JSON keys safely. Keep approved
+plans in trusted storage because these checks cannot authenticate a replacement plan.
 
 `rollbackOfImportPlan(applied)` lists every assignment record the import owns and nothing else.
 Records of different imports never share an id. Rollback does not restore whatever policy the

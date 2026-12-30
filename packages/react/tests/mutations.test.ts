@@ -362,6 +362,29 @@ describe("after a reload", () => {
 		expect(keyOf(before.client.sent[1])).toBe(keyOf(before.client.sent[0]));
 	});
 
+	test("retry captures the supplied command before reading storage", async () => {
+		const { runner, client } = setup({
+			answers: [httpError(0, "TIMEOUT")],
+			retryWindow: { serverRetentionMs: DAY },
+		});
+		const id = intentOf(await runner.submit(scope, invite));
+		const expiresAt = new Date(invite.expiresAt);
+		const options = { command: { ...invite, expiresAt } };
+
+		expiresAt.setTime(Number.NaN);
+		const invalid = runner.retry(scope, project, id, options);
+		expiresAt.setTime(invite.expiresAt.getTime());
+		expect(await invalid).toMatchObject({ reason: "COMMAND_MISMATCH" });
+		expect(client.sent).toHaveLength(1);
+
+		const retry = runner.retry(scope, project, id, options);
+		expiresAt.setTime(0);
+		options.command = { ...invite, expiresAt: new Date(1) };
+		expect(await retry).toMatchObject({ status: "applied" });
+		expect(client.sent).toHaveLength(2);
+		expect(client.sent[1]).toEqual(client.sent[0]);
+	});
+
 	test("an application retry store replays the exact projected command", async () => {
 		const secure = new Map<string, ProjectedCommand>();
 		const retryCommands = {

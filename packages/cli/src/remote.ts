@@ -2,15 +2,20 @@ import {
 	AccessibleListingError,
 	AccessListingUnavailableError,
 	AuditHistoryError,
+	AuditUnavailableError,
+	type ClientAccessDescriptionResult,
+	type ClientDetailedAccessDescription,
 	createSharingClient,
 	HierarchyUnavailableError,
 	InvalidCursorError,
 	type SharingClient,
 	SharingHttpError,
 } from "@rolebook/client";
-import type { SharingResourceConfigurations } from "@rolebook/sharing";
+import type { InheritedAccessMember, SharingResourceConfigurations } from "@rolebook/sharing";
 import type { ServerConfig } from "./config.js";
 import { CliError } from "./io.js";
+import type { Ref } from "./refs.js";
+import { checkedDescription } from "./verify.js";
 
 export type Fetch = (input: string, init: RequestInit) => Promise<Response>;
 
@@ -30,6 +35,49 @@ export function client(config: ServerConfig, fetchImpl?: Fetch): Client {
 }
 
 export type Client = SharingClient<SharingResourceConfigurations>;
+
+/** Keep the existing direct fields at access.* and add a separate list for ancestor rows. */
+export type DescriptionResult =
+	| Extract<ClientAccessDescriptionResult, { ok: false }>
+	| {
+			readonly ok: true;
+			readonly code: "DESCRIBED";
+			readonly access: ClientDetailedAccessDescription & {
+				readonly inherited?: readonly InheritedAccessMember[];
+			};
+	  };
+
+/** Old handlers return UNKNOWN_OPERATION. A router without the route can return its own 404. */
+export function isUnsupportedOperation(error: unknown): boolean {
+	return (
+		error instanceof SharingHttpError &&
+		error.status === 404 &&
+		(error.code === "UNKNOWN_OPERATION" || error.code === "UNEXPECTED_RESPONSE")
+	);
+}
+
+/** Negotiate missing reads in order. A denial or a failure of the last read is final. */
+export async function describeAccess(sharing: Client, resource: Ref): Promise<DescriptionResult> {
+	for (const method of ["describeAccessDetails", "describeInheritedAccess"] as const) {
+		try {
+			const result = await sharing[method]({ resource });
+			if (!result.ok) return result;
+			const { direct, inherited } = result.access;
+			return checkedDescription(
+				{
+					ok: true,
+					code: result.code,
+					access: inherited.length === 0 ? direct : { ...direct, inherited },
+				},
+				resource,
+			);
+		} catch (error) {
+			if (isUnsupportedOperation(error)) continue;
+			throw remoteFailure(error);
+		}
+	}
+	return checkedDescription(await call(() => sharing.describeAccess({ resource })), resource);
+}
 
 /** A code from the server, shown only when it is a plain upper-case identifier. */
 function code(value: string): string {
@@ -66,6 +114,12 @@ export function remoteFailure(error: unknown): CliError {
 		return new CliError(
 			shown,
 			`The Rolebook server refused the request (HTTP ${error.status}, ${shown})`,
+		);
+	}
+	if (error instanceof AuditUnavailableError) {
+		return new CliError(
+			error.code,
+			"The Rolebook server's decision audit is unavailable (AUDIT_UNAVAILABLE)",
 		);
 	}
 	if (

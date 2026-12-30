@@ -63,14 +63,14 @@ agent to have.
 
 | Tool | What it does |
 | --- | --- |
-| `describe_access` | The owner, the direct members with their roles and expiry, and pending invitations of one item. Access that comes from a parent item or a team is not listed; use `explain_access` for one person. |
+| `describe_access` | Lists the owner, direct members in `access.members` and any inherited memberships in `access.inherited`. Pending invitations require the permission configured as `management.invitations`. Each inherited row names its source in `from`. See [Read access](/docs/cli#read-access) for role availability and server compatibility. Use `explain_access` for one person's access through teams. |
 | `check_access` | Whether the configured identity may do one action on an item, or all its actions. |
 | `explain_access` | Why a subject can or cannot do an action, with the deciding rule. Needs [inspection](/docs/http-api/server) on your server. |
 | `list_accessible` | The items of one type the configured identity can reach, one page at a time. |
 | `audit_history` | Who changed access to an item, and when. |
 | `grant_role` | Previews giving a subject a role on an item, optionally until a date. |
-| `change_role` | Previews changing a member's role or expiry. |
-| `revoke_member` | Previews removing a member. |
+| `change_role` | Previews changing a direct member's role or expiry. |
+| `revoke_member` | Previews removing a direct membership. |
 | `apply_change` | Applies the newest preview, given its confirmation and the same change restated. |
 | `get_policy` | Only when `ROLEBOOK_POLICY` is set: the policy's version, resource types and actions. |
 | `list_roles` | Only when `ROLEBOOK_POLICY` is set: each role's scope, inherited roles and rules. |
@@ -87,6 +87,11 @@ they only preview. `apply_change` is the only tool that changes anything, and it
 destructive.
 
 ## Changes are previewed first
+
+Changes apply to direct memberships. If the subject has only inherited memberships on this item,
+`change_role` and `revoke_member` return `NO_DIRECT_MEMBERSHIP` without a confirmation. You can
+grant a direct role on the item or preview a change on the ancestor where the membership was granted.
+Revoking a direct membership on the child leaves inherited memberships in place.
 
 A change takes two calls, and the first never changes anything:
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { definePolicy, type PolicyRule } from "@rolebook/core";
+import { definePolicy, type PolicyRule, trustedResource } from "@rolebook/core";
 import { createCursorSealers } from "../src/cursors.js";
 import { type CustomRoleView, customRolePermissionChanges } from "../src/custom-roles.js";
 import {
@@ -11,6 +11,7 @@ import {
 	type TenantCustomRoles,
 } from "../src/index.js";
 import { listSubjectAccess, MAX_SUBJECT_ACCESS_SCAN } from "../src/subject-access.js";
+import { withPageHooks } from "./page-hooks.js";
 import {
 	contractPolicy,
 	createPolicyLab,
@@ -196,6 +197,98 @@ describe("listSubjectAccess", () => {
 		expect(page?.items.map((item) => item.resource.id)).toEqual(["project_1", "project_2"]);
 		expect(page?.items[0]?.reasons).toEqual([{ kind: "member", role: "viewer" }]);
 		expect(page?.items[0]?.allowed).toMatchObject({ read: true, update: false });
+	});
+
+	test("uses matched rules for direct, inherited-role and team reasons", async () => {
+		const initial = contractPolicy("contract-v1");
+		const policy = definePolicy({
+			...initial,
+			roles: {
+				...initial.roles,
+				project_auditor: {
+					scope: "project",
+					rules: [{ effect: "allow", permission: "project:manage_invitations" }],
+				},
+				project_reader: { scope: "project", inherits: ["project_viewer"], rules: [] },
+			},
+		} as never);
+		const lab = await createPolicyLab({
+			originalPolicyStore: true,
+			policy,
+			memberRoles: { auditor: "project_auditor", reader: "project_reader" },
+		});
+		const group = { type: "team", id: "editors" };
+		lab.groups.set("tenant_a:viewer", [group]);
+		for (const role of ["auditor", "reader"])
+			lab.seed(role, [
+				{ subject: viewer, role },
+				{ subject: group, role: "editor" },
+			]);
+		const query = { subject: viewer, type: "project", limit: 10 };
+		const { listSubjectAccess } = lab.tenant(owner);
+		if (!listSubjectAccess) throw new Error("Missing subject listing");
+		const read = () => listSubjectAccess(query);
+		expect((await read()).items.map((item) => item.reasons)).toEqual([
+			[{ kind: "other" }],
+			[{ kind: "member", role: "reader" }, { kind: "other" }],
+		]);
+		lab.groups.clear();
+		expect((await read()).items.map((item) => item.reasons)).toEqual([
+			[{ kind: "member", role: "reader" }],
+		]);
+	});
+
+	test("a direct grant expiring between the subject read and inspection changes the page", async () => {
+		const lab = await createPolicyLab({ originalPolicyStore: true });
+		lab.adapter.seed({
+			tenantId,
+			resourceId: projectRef.id,
+			resource: trustedResource(projectRef),
+			owner,
+			memberships: [
+				{ subject: viewer, role: "viewer", expiresAt: new Date(lab.now().getTime() + 1) },
+			],
+		});
+		lab.hooks.onResolvePrincipal = () => lab.advance(1);
+		await expect(
+			lab.tenant(owner).listSubjectAccess?.({ subject: viewer, type: "project", limit: 10 }),
+		).rejects.toMatchObject({ reason: "changed" });
+	});
+
+	test("a strict page retries when a precise membership end passes before the seal", async () => {
+		for (const method of ["listAccess", "listAccessible"] as const)
+			for (const remainder of [0, 500]) {
+				let crossed = false;
+				const lab = await createPolicyLab({
+					originalPolicyStore: true,
+					wrapAdapter: (adapter) =>
+						withPageHooks(adapter, {
+							afterReadAccessBatch() {
+								if (!crossed) {
+									crossed = true;
+									lab.advance(1);
+								}
+							},
+						}),
+				});
+				lab.adapter.seed({
+					tenantId,
+					resourceId: projectRef.id,
+					resource: trustedResource(projectRef),
+					owner,
+					memberships: [
+						{
+							subject: viewer,
+							role: "viewer",
+							expiresAt: new Date(lab.now().getTime() + (remainder === 0 ? 1 : 0)),
+							expiryRemainderMicros: remainder,
+						},
+					],
+				});
+				const query = { action: "read", type: "project", limit: 10 };
+				expect((await lab.tenant(viewer)[method](query)).resources).toEqual([]);
+				expect(crossed).toBe(true);
+			}
 	});
 
 	test("drops every resource the actor may not inspect", async () => {
@@ -988,6 +1081,34 @@ describe("customRoles.preview and customRoles.usage", () => {
 				ok: true,
 			});
 		});
+	});
+
+	test("descriptions and role counts agree during the final fractional millisecond", async () => {
+		const lab = await createPolicyLab({ originalPolicyStore: true });
+		lab.adapter.seed({
+			tenantId,
+			resourceId: projectRef.id,
+			resource: trustedResource(projectRef),
+			owner,
+			memberships: [
+				{ subject: viewer, role: "viewer", expiresAt: lab.now(), expiryRemainderMicros: 500 },
+				{ subject: editor, role: "viewer", expiresAt: lab.now(), expiryRemainderMicros: 0 },
+			],
+		});
+		for (const count of [1, 0]) {
+			const description = await lab.tenant(owner).describeAccess({ resource: projectRef });
+			if (!description.ok) throw new Error(description.code);
+			expect(description.access.members.map((member) => member.subject)).toEqual(
+				count ? [viewer] : [],
+			);
+			expect(
+				await lab.sharing.customRoles.usage?.({
+					tenantId,
+					roles: [{ resourceType: "project", label: "viewer" }],
+				}),
+			).toMatchObject({ ok: true, usage: [{ memberships: count }] });
+			lab.advance(1);
+		}
 	});
 
 	test("counts live memberships per label in one tenant only", async () => {

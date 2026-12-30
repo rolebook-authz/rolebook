@@ -163,6 +163,7 @@ test.each(["own", "not enumerable", "inherited"])(
 			authorizeAdministration: () => true,
 			exportInvitationTokens: false,
 			accessRead: false,
+			readDetails: false,
 			policyPreview: false,
 			previewSample: () => [],
 			delegatedGrants: undefined,

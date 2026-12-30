@@ -100,6 +100,24 @@ export const impact = {
 	changes: [],
 	people: [],
 };
+const impactV2 = {
+	...impact,
+	version: 2,
+	scanned: { sampledPairs: 1, roleMemberships: 2, truncated: false },
+	peopleLosing: 1,
+	membershipsGaining: 0,
+	membershipsLosing: 2,
+	changes: [
+		{
+			direction: "lose",
+			permission: "document:read",
+			people: 1,
+			memberships: 2,
+			items: 1,
+			examples: [],
+		},
+	],
+};
 export const commandExamples = {
 	"directory.listCustomers": {
 		params: { limit: 100 },
@@ -137,12 +155,47 @@ export const commandExamples = {
 			people: { "user:usr_dana": person },
 		},
 	},
+	"access.describe.v2": {
+		params: { tenantId: "ws_1", resource: ref },
+		result: {
+			version: 2,
+			access: {
+				resource: ref,
+				sharingRevision: "1",
+				owner: { subject: person.subject, createdAt: time, createdBy: person.subject },
+				members: [],
+				inherited: [
+					{
+						from: { type: "folder", id: "folder_one" },
+						depth: 1,
+						subject: person.subject,
+						role: "custom:reader",
+						roleUnavailable: true,
+						expiresAt: time,
+					},
+				],
+			},
+			item,
+			people: {},
+		},
+	},
 	"access.forPerson": {
 		params: { tenantId: "ws_1", subject: person.subject, type: "document", limit: 50 },
 		result: {
 			person,
 			eligible: true,
 			items: [{ item, allowed: { read: true }, reasons: [{ kind: "owner" }] }],
+			people: {},
+			nextCursor: null,
+		},
+	},
+	"access.forPerson.v2": {
+		params: { tenantId: "ws_1", subject: person.subject, type: "document", limit: 50 },
+		result: {
+			version: 2,
+			person,
+			eligible: true,
+			items: [{ item, allowed: { read: true }, reasons: [{ kind: "other" }] }],
 			people: {},
 			nextCursor: null,
 		},
@@ -171,7 +224,9 @@ export const commandExamples = {
 		},
 	},
 	"policy.preview": { params: { document }, result: impact },
+	"policy.preview.v2": { params: { document }, result: impactV2 },
 	"tenantRoles.preview": { params: { tenantId: "ws_1", roles: [role] }, result: impact },
+	"tenantRoles.preview.v2": { params: { tenantId: "ws_1", roles: [role] }, result: impactV2 },
 	"tenantRoles.usage": {
 		params: { tenantId: "ws_1", roles: [{ resourceType: "document", label: "custom:reader" }] },
 		result: {

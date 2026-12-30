@@ -94,12 +94,18 @@ if (draft.ok) {
 | `listVersions({ limit, cursor? })`, `listActivations(...)` | Paged history, newest first. |
 | `diff({ from, to })` | A [`PolicyDiff`](/docs/api#policydiff) between two digests or `"active"`. |
 | `previewImpact(input)` | Decisions that would change for given subject and resource pairs. |
-| `previewCustomRoles({ candidate, limit, cursor? })` | Which stored custom roles a draft would make unavailable. |
+| `previewCustomRoles({ candidate, limit, cursor? })` | A page of tenants whose custom roles would change status under the draft. |
 | `publish({ digest, expectedGeneration, actor })` | Activates a version if the generation still matches: `ACTIVATED`, `GENERATION_CONFLICT`, `ALREADY_ACTIVE`, or a refusal. |
 
-`previewImpact` evaluates explicit `pairs` of subject and resource (at most 200), or a `sample` of up to 20
-subjects and 50 candidate resources each, under both the active policy and the candidate, and reports the
-decisions that change, a summary, and custom roles that would lose availability.
+`previewImpact` compares the active policy with the candidate for 1 to 200 explicit subject and resource
+`pairs`, or for a non-exhaustive `sample`. A sample takes 1 to 20 subjects and a `perSubjectLimit` of 1 to 50.
+The product `subjects.length * perSubjectLimit` must be at most 200. For five subjects, request at most
+40 candidates each. Requesting 50 each returns `PREVIEW_TOO_LARGE` even if fewer resources exist.
+A successful preview reports changed decisions, a summary and custom roles that would lose availability.
+
+`previewCustomRoles` limits the number of tenants scanned per page. A page can have an empty `tenants`
+array and still return a `nextCursor`. Pass it as `cursor` with the same candidate until `nextCursor` is
+absent. If either preview returns `ok: false`, stop the review and resolve the refusal before publishing.
 
 <Callout type="warn" title="Who may call these">
   Whoever can call `policies.*` or `customRoles.*` can change every tenant's access. Rolebook records the

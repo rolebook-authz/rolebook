@@ -10,7 +10,7 @@
 2. If the app applies the steps with its own migration tool instead, it does the same: one transaction per step, each starting with `SET LOCAL lock_timeout`, at `READ COMMITTED`, retried on a lock timeout. Never apply the whole list in one transaction.
 3. On an up-to-date schema a re-run takes no lock that blocks the app's reads or writes. An upgrade that adds columns or indexes does lock its table for that step. Some upgrades rewrite a large table: read the upgrade notes in `node_modules/@rolebook/sharing-postgres/README.md` before deploying a new version, and plan a maintenance window when they say so.
 
-This stands for the storage module `rolebook-add-sharing` wrote. Import that real module; never copy these declarations.
+Import the app's storage module. With `rolebook-custom-roles`, its `projectMigrations` export includes both policy-store and resource steps. Use the deploy function below in place of the setup migration runner. The declarations only stand in for the real module.
 
 ```ts file=authz/storage-postgres.ts
 import type {
@@ -19,7 +19,7 @@ import type {
 	ResourceSharingMigration,
 } from "@rolebook/sharing-postgres";
 
-// Stands for the module rolebook-add-sharing wrote. Export the descriptor there if it is not yet.
+// The storage module exports the descriptor, the complete migration list and the adapter.
 export declare const projectResource: PostgresResourceDescriptor;
 export declare const projectMigrations: readonly ResourceSharingMigration[];
 export declare const projectAdapter: PostgresSharingAdapter;

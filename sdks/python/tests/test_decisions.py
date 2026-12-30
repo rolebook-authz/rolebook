@@ -215,6 +215,7 @@ class ConformanceTests(unittest.TestCase):
                             self.assertIsInstance(item.outcome, DecisionNoDecision)
                             self.assertEqual(item.outcome.error, wanted_item["error"])
                             self.assertIsNone(item.outcome.status)
+                            self.assertEqual(item.outcome.request_id, expected["requestId"])
                         else:
                             self.assertIsInstance(item.outcome, OUTCOMES[wanted_item["outcome"]])
                             self.assertEqual(item.outcome.code, wanted_item["code"])

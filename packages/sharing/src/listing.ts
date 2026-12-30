@@ -803,7 +803,22 @@ export async function listAccess<TType extends string>(
 	},
 	versioned?: VersionedListing,
 ): Promise<AccessPage<string, TType>> {
-	return (await listAccessEvidence(access, context, value, versioned)).page;
+	const request = captureAccessRequest<TType>(access, context, value);
+	return (await accessEvidenceCaptured(access, context, request, versioned)).page;
+}
+
+export interface AccessEvidence<TType extends string = string> {
+	readonly eligible: boolean;
+	readonly page: AccessPage<string, TType>;
+	/** Bound runtimes: the page's verified scope of the listed subject, when eligible. */
+	readonly scope?: MembershipScope;
+	/** Only for explaining the page. These are the effective roles from the same strict read. */
+	readonly attribution?: {
+		readonly directRoles: ReadonlyMap<string, string>;
+		readonly roles: SharingAccess["policy"]["roles"];
+		readonly ownershipRole: string;
+		readonly memberRoles: SharingResourceConfiguration["memberRoles"];
+	};
 }
 
 /**
@@ -820,17 +835,13 @@ export async function listAccessEvidence<TType extends string>(
 		readonly cursor?: string;
 	},
 	versioned?: VersionedListing,
-): Promise<{
-	readonly eligible: boolean;
-	readonly page: AccessPage<string, TType>;
-	/** Bound runtimes: the page's verified scope of the listed subject, when eligible. */
-	readonly scope?: MembershipScope;
-}> {
+): Promise<AccessEvidence<TType>> {
 	return accessEvidenceCaptured(
 		access,
 		context,
 		captureAccessRequest<TType>(access, context, value),
 		versioned,
+		true,
 	);
 }
 
@@ -852,11 +863,8 @@ function accessEvidenceCaptured<TType extends string>(
 	context: TenantContext,
 	request: AccessRequest<TType>,
 	versioned: VersionedListing | undefined,
-): Promise<{
-	readonly eligible: boolean;
-	readonly page: AccessPage<string, TType>;
-	readonly scope?: MembershipScope;
-}> {
+	attribute = false,
+): Promise<AccessEvidence<TType>> {
 	return strictPage(
 		access,
 		context,
@@ -870,9 +878,24 @@ function accessEvidenceCaptured<TType extends string>(
 				};
 			const bound = boundRequest(access, request, "access", page, access.accessCursors);
 			const scope = page && readPageScope(page);
+			const directRoles = attribute ? new Map<string, string>() : undefined;
 			return {
 				eligible: true,
-				page: await readAccessPage(runtime, context, { ...bound, configuration }, principal),
+				page: await readAccessPage(
+					runtime,
+					context,
+					{ ...bound, configuration },
+					principal,
+					directRoles,
+				),
+				...(directRoles && {
+					attribution: {
+						directRoles,
+						roles: runtime.policy.roles,
+						ownershipRole: configuration.ownershipRole,
+						memberRoles: configuration.memberRoles,
+					},
+				}),
 				...(scope === undefined ? {} : { scope }),
 			};
 		},
@@ -1231,6 +1254,7 @@ async function readAccessPage<TType extends string>(
 	context: TenantContext,
 	request: AccessRequest<TType>,
 	principal: TenantPrincipal,
+	directRoles?: Map<string, string>,
 ): Promise<AccessPage<string, TType>> {
 	const configuration = request.configuration;
 	const scan = await scanCandidatePages(
@@ -1253,6 +1277,12 @@ async function readAccessPage<TType extends string>(
 				);
 				if (outcome === "denied") return undefined;
 				if ("fault" in outcome) pageFault(outcome.fault);
+				if (directRoles) {
+					const member = state.memberships.find((row) =>
+						sameRef(row.subject, listingPrincipal.subject),
+					);
+					if (member) directRoles.set(resource.id, member.role);
+				}
 				return outcome as ResourcePermissions<string, TType>;
 			},
 		},

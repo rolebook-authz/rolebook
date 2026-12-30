@@ -1,4 +1,4 @@
-import { snapshot, trustedResourceShape } from "./internal/input.js";
+import { snapshotFactEnvelope, trustedResourceShape } from "./internal/input.js";
 import type { ResourceRef, TrustedResource } from "./types.js";
 
 /**
@@ -24,7 +24,7 @@ export function trustedResource(
 	ancestors: readonly ResourceRef[] = [],
 	attributes: Readonly<Record<string, unknown>> = {},
 ): TrustedResource {
-	const resource = snapshot({ ref, ancestors, attributes });
+	const resource = snapshotFactEnvelope({ ref, ancestors, attributes });
 	if (!trustedResourceShape(resource))
 		throw new Error(
 			"trustedResource() requires a bounded resource reference, ancestry, and plain attributes",

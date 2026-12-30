@@ -925,8 +925,20 @@ function impactPreviewSection(value: unknown, path: string): ImpactPreviewSectio
 		subjectsGaining: counter(summary.subjectsGaining, `${path}: summary.subjectsGaining`),
 		subjectsLosing: counter(summary.subjectsLosing, `${path}: summary.subjectsLosing`),
 	};
-	const gained = changes.filter((change) => change.after.allowed).length;
-	if (counts.grantsGained !== gained || counts.grantsLost !== changes.length - gained) {
+	let gained = 0;
+	const gaining = new Set<string>();
+	const losing = new Set<string>();
+	for (const { subject, after } of changes) {
+		if (after.allowed) gained += 1;
+		const subjects = after.allowed ? gaining : losing;
+		subjects.add(JSON.stringify([subject.type, subject.id]));
+	}
+	if (
+		counts.grantsGained !== gained ||
+		counts.grantsLost !== changes.length - gained ||
+		counts.subjectsGaining !== gaining.size ||
+		counts.subjectsLosing !== losing.size
+	) {
 		throw invalid(`${path}: summary does not match its changes`);
 	}
 	const roles = list(

@@ -5,7 +5,7 @@ import {
 	type Plain,
 	plain,
 	shallowDataRecord,
-	snapshot,
+	snapshotFactEnvelope,
 } from "./internal/input.js";
 import type {
 	AuthorizationDecision,
@@ -325,7 +325,7 @@ function evaluate(target: unknown, request: unknown, withRecord: boolean): Evalu
 		}
 		const check = method(bound, "check");
 		// One frozen copy serves every field, so all checks judge the same resource.
-		const resource = snapshot(source.resource);
+		const resource = snapshotFactEnvelope(source.resource);
 		const decisions: Record<string, AuthorizationDecision> = Object.create(null);
 		const allowed: string[] = [];
 		const denied: string[] = [];

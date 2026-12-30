@@ -307,7 +307,10 @@ type SharingClientErrorCode = "UNEXPECTED_RESPONSE" | "TIMEOUT";
 
 The codes the client produces itself. `UNEXPECTED_RESPONSE` means a response did not match the wire
 contract at any status, including an HTTP 200 body that is not the operation's result, a redirect,
-or a body over `maxResponseBytes`. `TIMEOUT` means the call did not finish within `timeoutMs`; its
+malformed UTF-8, or a body over `maxResponseBytes`. The client also checks the command against the
+result. Only a newly applied `issueInvitation` must include an invitation. Replays and other commands
+must omit it. `TIMEOUT` means the call did not finish within `timeoutMs`, even if synchronous work
+delays the timer. Its
 `status` is `0`. A timed-out mutation may still have been applied, so retry it with the same
 idempotency key.
 

@@ -95,6 +95,11 @@ store. `diffImportPlans(applied, next)` returns the records to create and remove
 changed, with both policy digests, so a widened role with unchanged assignments is never reported as unchanged.
 `rollbackOfImportPlan(applied)` lists every record the import owns; it does not restore an earlier policy.
 
+Both helpers check the policy digest, each record ID and the `sourceDigest` of the complete assignment set
+before returning instructions. They throw `TypeError` if a saved plan lost a record or a digest no longer
+matches. Reordering records or JSON keys is safe. Keep the approved plan in trusted storage, since anyone
+who can rewrite it can also recompute its digests.
+
 `createShadowComparison` takes a run id and evaluates each request with the real engine. Each comparison carries
 an envelope: either your attestation that both systems decided over the same facts at the same logical time,
 named by opaque snapshot identities, or a reason the request is not comparable. Requests without a valid
@@ -785,17 +790,25 @@ carries a deny requires `acknowledgeGroupDenies: true`. Supply canonical UTC tim
 millisecond precision. A missing or null expiry requires `missingExpiry: "permanent"`.
 
 A subject can own or join any number of resources within the 100,000-row plan limit. Core accepts
-256 assignments in one binding, so the planner counts them per subject and resource. Sharing adds one
-owner or member row on a resource. A subject that is an owner or member of a resource, in the import
-or in `priorMemberships`, can therefore hold at most 255 rows in `unrelatedAssignments` for that
-resource. Past that the planner answers `ASSIGNMENT_LIMIT`. An assignment that covers many resources
-counts once on each.
+256 assignments in one binding. For each resource, the planner adds all group assignments to the
+largest individual assignment count. It counts `unrelatedAssignments`, `priorMemberships`, the owner
+and each distinct imported membership. Expand an assignment that covers many resources once per
+resource.
+
+List every group type in `groupSubjectTypes`. The planner has no group roster or evaluation time,
+so it assumes every group on that resource could apply to the same person and counts rows even if
+they have an expiry. This can refuse an import whose groups are disjoint. With one owner or direct
+member row and two group memberships, that person has room for 253 other assignments. One more
+returns `ASSIGNMENT_LIMIT`.
 
 A successful result carries one resource per chunk. Store its plan digest in trusted approval
 storage. Compare the planned assignments with the legacy system using `createShadowComparison`
 and an independently reviewed allow and deny matrix. Use `assessCutover` and sample-specific
-`FalseAllowAcknowledgment` records to approve differences. The application controls the switch
-to enforcement. A refused plan returns a redacted issue code.
+`FalseAllowAcknowledgment` records to approve differences. A sample ID is a position within one
+run. The [SQLite example](https://github.com/rolebook-authz/rolebook/blob/main/packages/migrate/examples/sqlite-sharing-import.ts)
+derives the run ID from the plan digest, ordered cases, legacy decisions and review time. If any of
+these change, review the new report and acknowledge its false allows again. The application controls
+the switch to enforcement. A refused plan returns a redacted issue code.
 
 Apply each chunk with the PostgreSQL or SQLite writer and save its commit receipt. For rollback,
 read the live resource revision, incarnation, restore epoch, time and expanded unrelated assignments

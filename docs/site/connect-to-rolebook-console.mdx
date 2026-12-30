@@ -152,9 +152,11 @@ to keep the previous identifier.
   `exportInvitationTokens: true` the first result carries the token with `delivery: "not_configured"`
   so the console can hand it to the recipient. A token is sent only while the clock is valid and the
   command's signed window is open; otherwise the result goes without it. A result is sent only on the
-  current connection, never on one that was stopped or replaced. If no open connection accepted that
-  result, the connector keeps it in memory until that deadline. A redelivery receives it after
-  `isTenantEnabled` is asked again and the deadline checked again: a refusal drops the token, a failing
+  current connection, never on one that was stopped or replaced. If the socket is unavailable or
+  `send()` throws, the connector keeps the original result in memory until that same deadline.
+  Once `send()` returns normally, the connector discards the token. This confirms only the handoff
+  to the socket. On a repeat of the same signed command, the connector checks `isTenantEnabled`
+  and the deadline again before releasing a retained token. A refusal drops the token and a failed
   check keeps it for a later try. A close by itself does not discard a kept token, but a tenant check
   still pending at that moment drops it if it refuses access. Otherwise a kept token can be redelivered
   after an ordinary reconnect, subject to its deadline. `stop()` and the next `start()` you call forget
@@ -175,6 +177,50 @@ to keep the previous identifier.
 - **It reports codes and counts, not data.** The `events` surface carries command names, outcome codes
   and counts. It never carries a tenant, subject, resource or command identifier, a key, the service key
   or a signature.
+
+## Access details and preview counts
+
+Upgrade Console before setting `readDetails: true` on the connector. Older consoles reject an
+unknown capability in `hello`. The option defaults to off, so the handshake stays unchanged.
+When enabled, the connector advertises `read.v2` if it offers any of the capabilities below. Console can
+then sign these commands with the same parameters, time limits and `authorizeAdministration`
+operations as their original versions. Each successful result includes `version: 2`.
+
+| Signed command | Also requires | What the result shows |
+| --- | --- | --- |
+| `access.describe.v2` | `access.read` | Direct members, visible pending invitations and `access.inherited` |
+| `access.forPerson.v2` | `access.read` | Every reason Sharing gives for a person's access, including `{ kind: "other" }` |
+| `policy.preview.v2` | `policy.preview` | Changed decisions in your sample and aggregate custom-role memberships |
+| `tenantRoles.preview.v2` | `tenantRoles` | Aggregate memberships affected by the proposed role set |
+
+Set `accessRead: true` and provide `authorizeAdministration` to offer `access.read`.
+An inherited membership names its ancestor in `from`, its `depth` (1 for a parent), its subject,
+role and any expiry. Change that grant on the ancestor. A direct or inherited membership with
+`roleUnavailable: true` grants nothing. A pending invitation can carry the same flag, and the
+invitation list stays absent when the principal cannot view it. An `other` reason can mean access
+through a team. It does not identify a specific team or grant.
+
+The original `access.describe` and `access.forPerson` still work for answers they can represent.
+An inherited grant, an unavailable role or an `other` reason that would be lost causes the
+corresponding command to return `UNSUPPORTED_COMMAND` for the whole answer.
+
+Both preview versions count distinct sampled subjects per tenant in `peopleGaining`,
+`peopleLosing` and each change's `people`. A person sampled twice who loses a permission on two
+projects counts once. The version 2 result separately reports `membershipsGaining`,
+`membershipsLosing` and each change's `memberships`. In that example, two affected custom-role
+memberships count as two. Do not add these figures to the people counts. The membership totals
+come from role usage and cannot establish how many distinct people changed access.
+If a changed role requires usage counts, a missing usage operation returns `UNSUPPORTED_COMMAND`.
+An incomplete count or a count for another tenant returns `INTERNAL`.
+`scanned.sampledPairs` counts evaluations, including repeats, and `scanned.roleMemberships` counts
+live memberships of changed roles. A tenant role preview has no sample, so its people counts
+are always zero.
+
+In the original preview results, `scanned.mappedRolePeople` is the legacy name for the membership
+count and `scanned.memberships` includes both sampled pairs and role memberships. A nonzero
+membership count sets `scanned.truncated` because those results cannot show membership counts
+by permission or direction. In either version, a non-exhaustive sample or a cut-short role scan also
+sets `scanned.truncated`. Zero sampled people alone cannot establish that a change is safe.
 
 ## The four settings
 
@@ -1163,6 +1209,7 @@ interface ConsoleConnectorOptions {
   readonly authorizeAdministration?: (request: ConsoleAdministrationRequest) => boolean | Promise<boolean>;
   readonly exportInvitationTokens?: boolean;
   readonly accessRead?: boolean;
+  readonly readDetails?: boolean;
   readonly policyPreview?: boolean;
   readonly previewSample?: () => readonly ConsolePreviewSample[] | Promise<readonly ConsolePreviewSample[]>;
   readonly delegatedGrants?: ConsoleDelegatedGrants;
@@ -1218,11 +1265,13 @@ interface ConsolePreviewSample {
 }
 ```
 
-The sample `policy.preview` evaluates a candidate policy over: per tenant, the subjects and the
-resource type to compare. Without it, `policy.preview` is not advertised. The candidate is compared
-in memory: no draft version and no audit event are written. A tenant `isTenantEnabled` refuses is
-never read, and one disabled while the preview runs is left out of the report. Custom roles whose
-permissions the candidate changes count their live memberships, per enabled tenant.
+Set `policyPreview: true` and supply `previewSample`, `authorizeAdministration` and a versioned
+Sharing instance to offer `policy.preview`. The sample selects subjects and a resource type per
+tenant. The connector compares the candidate in memory without saving a draft or writing an audit
+event. It skips a tenant when `isTenantEnabled` returns `false` and removes that tenant's entire
+contribution if the final check returns `false`. A failed lookup at either stage fails the whole
+preview. A timeout or database contention returns `BUSY`, and another exception returns `INTERNAL`.
+Both are retryable and omit tenant details. See [Access details and preview counts](#access-details-and-preview-counts).
 
 ### `ConsoleDelegatedGrants`
 

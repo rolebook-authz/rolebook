@@ -8,14 +8,15 @@ import type {
 	CommandParams,
 	CommandResult,
 	ImpactReport,
+	ImpactReportV2,
 	Item,
 	Person,
 	Reason,
 } from "@rolebook/console-protocol";
 
 import type { ResourceRef, RolebookPolicy } from "@rolebook/core";
-import type { ListGrantsRequest } from "@rolebook/sharing";
-import { bounded } from "./bound.js";
+import type { ListGrantsRequest, SubjectAccessReason } from "@rolebook/sharing";
+import { bounded, retryableBeforeEffect } from "./bound.js";
 import type { ResolvedOptions } from "./options.js";
 import { completeRoleSet, roleKey } from "./role-set.js";
 
@@ -63,13 +64,20 @@ function call<T>(options: ResolvedOptions, work: () => Promise<T> | T): Promise<
 export async function describeAccessCommand(
 	options: ResolvedOptions,
 	params: CommandParams<"access.describe">,
-): Promise<CommandResult<"access.describe">> {
+	detailed = false,
+): Promise<CommandResult<"access.describe" | "access.describe.v2">> {
 	const result = await call(options, () =>
 		tenantOf(options, params.tenantId).describeAccess({ resource: params.resource }),
 	);
 	if (!result.ok) throw new ReadRefusal("NOT_FOUND");
 	const access = result.access;
-	return {
+	if (!detailed && access.inherited?.length) throw new ReadRefusal("UNSUPPORTED_COMMAND");
+	const status = (row: { readonly roleUnavailable?: true }) => {
+		if (row.roleUnavailable === undefined) return {};
+		if (!detailed) throw new ReadRefusal("UNSUPPORTED_COMMAND");
+		return { roleUnavailable: row.roleUnavailable };
+	};
+	const view = {
 		access: {
 			resource: { type: access.resource.type, id: access.resource.id },
 			sharingRevision: access.sharingRevision,
@@ -81,6 +89,7 @@ export async function describeAccessCommand(
 			members: access.members.map((member) => ({
 				subject: member.subject,
 				role: member.role,
+				...status(member),
 				createdAt: iso(member.createdAt) as string,
 				createdBy: member.createdBy,
 				...(member.expiresAt === undefined ? {} : { expiresAt: iso(member.expiresAt) as string }),
@@ -92,6 +101,7 @@ export async function describeAccessCommand(
 							id: invitation.id,
 							recipient: invitation.recipient as never,
 							role: invitation.role,
+							...status(invitation),
 							expiresAt: iso(invitation.expiresAt) as string,
 							...(invitation.membershipExpiresAt === undefined
 								? {}
@@ -104,12 +114,40 @@ export async function describeAccessCommand(
 		item: itemOf(params.resource),
 		people: {},
 	};
+	if (!detailed) return view;
+	return {
+		...view,
+		version: 2,
+		access: {
+			...view.access,
+			inherited: (access.inherited ?? []).map((member) => ({
+				from: member.from,
+				depth: member.depth,
+				subject: member.subject,
+				role: member.role,
+				...status(member),
+				...(member.expiresAt === undefined ? {} : { expiresAt: iso(member.expiresAt) as string }),
+			})),
+		},
+	};
+}
+
+function directReason(reason: SubjectAccessReason): Reason {
+	if (reason.kind === "owner") return { kind: "owner" };
+	if (reason.kind === "member")
+		return {
+			kind: "member",
+			role: reason.role,
+			...(reason.expiresAt === undefined ? {} : { expiresAt: reason.expiresAt.toISOString() }),
+		};
+	throw new ReadRefusal("UNSUPPORTED_COMMAND");
 }
 
 export async function accessForPersonCommand(
 	options: ResolvedOptions,
 	params: CommandParams<"access.forPerson">,
-): Promise<CommandResult<"access.forPerson">> {
+	detailed = false,
+): Promise<CommandResult<"access.forPerson" | "access.forPerson.v2">> {
 	const tenant = tenantOf(options, params.tenantId);
 	if (typeof tenant.listSubjectAccess !== "function") throw new ReadRefusal("UNSUPPORTED_COMMAND");
 	const page = await call(options, () =>
@@ -120,31 +158,27 @@ export async function accessForPersonCommand(
 			...(params.cursor === undefined ? {} : { cursor: params.cursor }),
 		}),
 	);
-	return {
+	const result = {
 		person: personOf(params.subject),
 		// The subject's tenant eligibility as Sharing read it in the listing's own snapshot; absent
 		// (an ineligible console principal) is never reported as eligible.
 		eligible: page.subjectEligible === true,
-		items: page.items.map((entry) => ({
-			item: itemOf(entry.resource),
-			allowed: { ...entry.allowed },
-			reasons: entry.reasons.flatMap((reason): Reason[] => {
-				if (reason.kind === "owner") return [{ kind: "owner" }];
-				if (reason.kind === "member")
-					return [
-						{
-							kind: "member",
-							role: reason.role,
-							...(reason.expiresAt === undefined
-								? {}
-								: { expiresAt: reason.expiresAt.toISOString() }),
-						},
-					];
-				return [];
-			}),
-		})),
 		people: {},
 		nextCursor: page.nextCursor ?? null,
+	};
+	const items = <R>(encode: (reason: SubjectAccessReason) => R) =>
+		page.items.map((entry) => ({
+			item: itemOf(entry.resource),
+			allowed: { ...entry.allowed },
+			reasons: entry.reasons.map(encode),
+		}));
+	if (!detailed) return { ...result, items: items(directReason) };
+	return {
+		...result,
+		version: 2,
+		items: items((reason) =>
+			reason.kind === "other" ? { kind: "other" as const } : directReason(reason),
+		),
 	};
 }
 
@@ -272,14 +306,6 @@ export async function tenantRolesUsageCommand(
 	return { usage: result.usage.map((entry) => ({ ...entry })) };
 }
 
-const emptyReport = (): ImpactReport => ({
-	scanned: { memberships: 0, mappedRolePeople: 0, truncated: false },
-	peopleGaining: 0,
-	peopleLosing: 0,
-	changes: [],
-	people: [],
-});
-
 /** One custom role's permission changes in one tenant. */
 interface RoleChange {
 	readonly tenantId: string;
@@ -301,7 +327,8 @@ async function roleMemberships(
 	const counts = new Map<string, number>();
 	const customRoles = options.sharing.customRoles;
 	const usage = customRoles?.usage;
-	if (roles.length === 0 || typeof usage !== "function") return counts;
+	if (roles.length === 0) return counts;
+	if (typeof usage !== "function") throw new ReadRefusal("UNSUPPORTED_COMMAND");
 	const result = await call(options, () =>
 		usage.call(customRoles, {
 			tenantId,
@@ -309,9 +336,25 @@ async function roleMemberships(
 		}),
 	);
 	if (!result.ok) throw new ReadRefusal("INVALID_PARAMS", { code: result.code });
-	for (const entry of result.usage)
-		counts.set(`${entry.resourceType}\u0000${entry.label}`, entry.memberships);
+	const missing = new Set(roles.map((role) => `${role.resourceType}\u0000${role.label}`));
+	if (result.tenantId !== tenantId) throw new ReadRefusal("INTERNAL");
+	for (const entry of result.usage) {
+		const key = `${entry.resourceType}\u0000${entry.label}`;
+		if (!missing.delete(key) || !Number.isSafeInteger(entry.memberships) || entry.memberships < 0)
+			throw new ReadRefusal("INTERNAL");
+		counts.set(key, entry.memberships);
+	}
+	if (missing.size) throw new ReadRefusal("INTERNAL");
 	return counts;
+}
+
+function countedMemberships(
+	counts: ReadonlyMap<string, number> | undefined,
+	role: RoleChange,
+): number {
+	const count = counts?.get(`${role.resourceType}\u0000${role.label}`);
+	if (count === undefined) throw new ReadRefusal("INTERNAL");
+	return count;
 }
 
 /** Accumulates permission changes, people and items into one `ImpactReport`. */
@@ -320,8 +363,8 @@ class ImpactTally {
 	private readonly losing: Set<string>;
 	private gainingMemberships: number;
 	private losingMemberships: number;
-	private memberships: number;
-	private mapped: number;
+	private sampledPairs: number;
+	private roleMemberships: number;
 	private truncated: boolean;
 	private readonly byChange: Map<
 		string,
@@ -329,8 +372,9 @@ class ImpactTally {
 			direction: "gain" | "lose";
 			permission: string;
 			people: Set<string>;
-			counted: number;
+			memberships: number;
 			items: Set<string>;
+			examplePairs: Set<string>;
 			examples: ImpactReport["changes"][number]["examples"][number][];
 		}
 	>;
@@ -340,8 +384,8 @@ class ImpactTally {
 		this.losing = new Set();
 		this.gainingMemberships = 0;
 		this.losingMemberships = 0;
-		this.memberships = 0;
-		this.mapped = 0;
+		this.sampledPairs = 0;
+		this.roleMemberships = 0;
 		this.truncated = false;
 		this.byChange = new Map();
 	}
@@ -354,8 +398,9 @@ class ImpactTally {
 			direction,
 			permission,
 			people: new Set<string>(),
-			counted: 0,
+			memberships: 0,
 			items: new Set<string>(),
+			examplePairs: new Set<string>(),
 			examples: [],
 		};
 		this.byChange.set(key, created);
@@ -370,17 +415,20 @@ class ImpactTally {
 		person: ResourceRef,
 		resource: ResourceRef,
 	): void {
-		const who = `${tenantId}\u0000${person.type}:${person.id}`;
+		const who = JSON.stringify([tenantId, person.type, person.id]);
 		(direction === "gain" ? this.gaining : this.losing).add(who);
 		const entry = this.entry(direction, permission);
 		entry.people.add(who);
-		entry.items.add(`${tenantId}\u0000${resource.type}:${resource.id}`);
-		if (entry.examples.length < MAX_EXAMPLES)
-			entry.examples.push({ tenantId, person, item: itemOf(resource) });
+		entry.items.add(JSON.stringify([tenantId, resource.type, resource.id]));
+		if (entry.examples.length >= MAX_EXAMPLES) return;
+		const pair = JSON.stringify([tenantId, person.type, person.id, resource.type, resource.id]);
+		if (entry.examplePairs.has(pair)) return;
+		entry.examplePairs.add(pair);
+		entry.examples.push({ tenantId, person, item: itemOf(resource) });
 	}
 
 	scannedPairs(pairs: number, exhaustive: boolean): void {
-		this.memberships += pairs;
+		this.sampledPairs += pairs;
 		this.truncated ||= !exhaustive;
 	}
 
@@ -390,31 +438,52 @@ class ImpactTally {
 
 	/** A custom role whose holders gain or lose permissions: counted by its live memberships. */
 	role(change: RoleChange, memberships: number): void {
-		this.memberships += memberships;
-		this.mapped += memberships;
+		this.roleMemberships += memberships;
 		if (change.gained.length > 0) this.gainingMemberships += memberships;
 		if (change.lost.length > 0) this.losingMemberships += memberships;
-		for (const permission of change.gained) this.entry("gain", permission).counted += memberships;
-		for (const permission of change.lost) this.entry("lose", permission).counted += memberships;
+		for (const permission of change.gained)
+			this.entry("gain", permission).memberships += memberships;
+		for (const permission of change.lost) this.entry("lose", permission).memberships += memberships;
 	}
 
-	report(): ImpactReport {
-		return {
-			scanned: {
-				memberships: this.memberships,
-				mappedRolePeople: this.mapped,
-				truncated: this.truncated,
-			},
-			peopleGaining: this.gaining.size + this.gainingMemberships,
-			peopleLosing: this.losing.size + this.losingMemberships,
-			changes: [...this.byChange.values()].map((entry) => ({
-				direction: entry.direction,
-				permission: entry.permission,
-				people: entry.people.size + entry.counted,
-				items: entry.items.size,
-				examples: entry.examples,
-			})),
+	report(detailed: boolean): ImpactReport | ImpactReportV2 {
+		// Usage has no identities. One person can hold several memberships and also be sampled.
+		const totals = {
+			peopleGaining: this.gaining.size,
+			peopleLosing: this.losing.size,
 			people: [],
+		};
+		const changes = [...this.byChange.values()].map((entry) => ({
+			direction: entry.direction,
+			permission: entry.permission,
+			people: entry.people.size,
+			memberships: entry.memberships,
+			items: entry.items.size,
+			examples: entry.examples,
+		}));
+		if (detailed)
+			return {
+				...totals,
+				version: 2,
+				scanned: {
+					sampledPairs: this.sampledPairs,
+					roleMemberships: this.roleMemberships,
+					truncated: this.truncated,
+				},
+				membershipsGaining: this.gainingMemberships,
+				membershipsLosing: this.losingMemberships,
+				changes,
+			};
+		// Legacy scans retain their original units. They cannot show membership counts by
+		// direction or permission, so signal the omission even when the sample was exhaustive.
+		return {
+			...totals,
+			scanned: {
+				memberships: this.sampledPairs + this.roleMemberships,
+				mappedRolePeople: this.roleMemberships,
+				truncated: this.truncated || this.roleMemberships > 0,
+			},
+			changes: changes.map(({ memberships: _, ...change }) => change),
 		};
 	}
 }
@@ -422,7 +491,8 @@ class ImpactTally {
 export async function tenantRolesPreviewCommand(
 	options: ResolvedOptions,
 	params: CommandParams<"tenantRoles.preview">,
-): Promise<ImpactReport> {
+	detailed = false,
+): Promise<ImpactReport | ImpactReportV2> {
 	const customRoles = options.sharing.customRoles;
 	const previewSet = customRoles?.preview;
 	const countUsage = customRoles?.usage;
@@ -463,20 +533,21 @@ export async function tenantRolesPreviewCommand(
 			lost: change.permissions.lost,
 		}))
 		.filter((change) => change.gained.length > 0 || change.lost.length > 0);
-	if (changed.length === 0) return emptyReport();
 	const memberships = await roleMemberships(options, params.tenantId, changed);
 	const tally = new ImpactTally();
-	for (const change of changed)
-		tally.role(change, memberships.get(`${change.resourceType}\u0000${change.label}`) ?? 0);
-	return tally.report();
+	for (const change of changed) tally.role(change, countedMemberships(memberships, change));
+	return tally.report(detailed);
 }
 
 async function enabled(options: ResolvedOptions, tenantId: string): Promise<boolean> {
 	try {
-		return (await options.isTenantEnabled(tenantId)) === true;
-	} catch {
-		return false;
+		const answer = await options.isTenantEnabled(tenantId);
+		if (typeof answer === "boolean") return answer;
+	} catch (error) {
+		// Match assertTenant's retryable failures without exposing the tenant or the host error.
+		throw new ReadRefusal(retryableBeforeEffect(error) ? "BUSY" : "INTERNAL");
 	}
+	throw new ReadRefusal("INTERNAL");
 }
 
 /** Tenants whose custom roles `policies.previewCustomRoles` pages through for one preview. */
@@ -485,7 +556,8 @@ const MAX_CUSTOM_ROLE_PREVIEW_PAGES = 10;
 export async function policyPreviewCommand(
 	options: ResolvedOptions,
 	params: CommandParams<"policy.preview">,
-): Promise<ImpactReport> {
+	detailed = false,
+): Promise<ImpactReport | ImpactReportV2> {
 	const sharing = options.sharing;
 	const policies = sharing.policies;
 	const sampler = options.previewSample;
@@ -616,9 +688,6 @@ export async function policyPreviewCommand(
 			tally.pair(pair.tenantId, pair.direction, pair.permission, pair.person, pair.resource);
 	for (const role of roles)
 		if (released.has(role.tenantId))
-			tally.role(
-				role,
-				counted.get(role.tenantId)?.get(`${role.resourceType}\u0000${role.label}`) ?? 0,
-			);
-	return tally.report();
+			tally.role(role, countedMemberships(counted.get(role.tenantId), role));
+	return tally.report(detailed);
 }

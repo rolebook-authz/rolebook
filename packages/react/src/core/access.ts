@@ -259,7 +259,8 @@ async function describeNegotiated(
 export interface SharingAccessStore {
 	/** The current state for a key from `scopeKey()`. `loading` when never read. */
 	get(key: string): SharingAccessState;
-	subscribe(key: string, listener: () => void): () => void;
+	/** All subscribers see the same unique token when a forced refresh starts, even from loading. */
+	subscribe(key: string, listener: (invalidation?: object) => void): () => void;
 	/** Read the resource unless a fresh answer is cached; `force` always re-reads. */
 	load(
 		scope: SharingScope,
@@ -338,7 +339,7 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 		}
 	};
 	const entries = new Map<string, Entry>();
-	const listeners = new Map<string, Set<() => void>>();
+	const listeners = new Map<string, Set<(invalidation?: object) => void>>();
 	/** Preferred description reads this store's server has proved unknown; see `describeNegotiated`. */
 	const unknownDescriptionReads = new Set<string>();
 	let nextGeneration = 0;
@@ -356,9 +357,9 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 	/** Identifies the latest sweep: a listener may `retain()` again while one is dropping. */
 	let sweepGeneration = 0;
 
-	function notify(key: string): void {
+	function notify(key: string, invalidation?: object): void {
 		const set = listeners.get(key);
-		if (set !== undefined) for (const listener of Array.from(set)) listener();
+		if (set !== undefined) for (const listener of Array.from(set)) listener(invalidation);
 	}
 
 	function entryFor(key: string, scope: SharingScope, resource: SharingResource): Entry {
@@ -376,9 +377,9 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 		return entry;
 	}
 
-	function set(entry: Entry, state: SharingAccessState): SharingAccessState {
+	function set(entry: Entry, state: SharingAccessState, invalidation?: object): SharingAccessState {
 		entry.state = state;
-		notify(entry.key);
+		notify(entry.key, invalidation);
 		return state;
 	}
 
@@ -458,7 +459,7 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 	async function read(
 		resource: SharingResource,
 		stillCurrent: () => boolean,
-	): Promise<SharingAccessState | undefined> {
+	): Promise<SharingAccessState | { readonly error: unknown } | undefined> {
 		for (let attempt = 1; ; attempt += 1) {
 			// Also reached before a revision retry.
 			if (!stillCurrent()) return undefined;
@@ -478,7 +479,7 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 					}),
 				]);
 			} catch (error) {
-				return Object.freeze({ status: "unavailable", code: errorCode(error) });
+				return { error };
 			} finally {
 				attemptActive = false;
 			}
@@ -509,12 +510,28 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 		const generation = entry.generation;
 		// False once a newer read, a retain() of another scope, or a newer entry owns this key.
 		const stillCurrent = () => entries.get(key) === entry && entry.generation === generation;
-		const run = read(resource, stillCurrent).then((state) => {
-			if (!stillCurrent() || state === undefined) return entry.state;
+		const run = read(resource, stillCurrent).then((result) => {
+			if (!stillCurrent() || result === undefined) return entry.state;
 			delete entry.inflight;
-			set(entry, state);
-			if (state.status === "fresh") armFreshness(key, entry);
-			return state;
+			if ("error" in result) {
+				const state = set(
+					entry,
+					Object.freeze({ status: "unavailable", code: errorCode(result.error) }),
+				);
+				// Only the client can distinguish a temporary local refusal from a server failure.
+				// A newer load, another scope or the last reader leaving cancels this retry.
+				try {
+					client.retryInterruptedAccess?.(result.error, () => {
+						if (stillCurrent() && listeners.has(key)) void store.load(entry.scope, entry.resource);
+					});
+				} catch {
+					// A broken adapter cannot replace the original unavailable answer.
+				}
+				return state;
+			}
+			set(entry, result);
+			if (result.status === "fresh") armFreshness(key, entry);
+			return result;
 		});
 		entry.inflight = run;
 		return run;
@@ -566,8 +583,10 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 			delete entry.inflight;
 			cancelTimer(entry);
 			const stale = staleFrom(entry.state);
-			if (stale !== undefined) set(entry, stale);
-			else if (entry.state.status !== "loading") set(entry, LOADING);
+			const invalidation = loadOptions.force ? {} : undefined;
+			if (stale !== undefined) set(entry, stale, invalidation);
+			else if (invalidation !== undefined || entry.state.status !== "loading")
+				set(entry, LOADING, invalidation);
 			// Taken again, because a listener told above may have started a load of its own, which
 			// this one replaces.
 			entry.generation = nextGeneration++;

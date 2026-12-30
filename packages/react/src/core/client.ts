@@ -84,6 +84,8 @@ export interface SharingKitClient {
 	permissions(input: {
 		readonly resource: SharingResource;
 	}): Promise<WireResourcePermissionsResult>;
+	/** A scoped adapter can resume an access read it refused locally once that same view reopens. */
+	retryInterruptedAccess?(error: unknown, retry: () => void): void;
 	auditHistory(input: {
 		readonly resource: SharingResource;
 		readonly limit: number;

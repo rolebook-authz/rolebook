@@ -403,32 +403,28 @@ export const ExecuteOutcome = z
 		message: "Invitation requires APPLIED",
 	});
 export type ExecuteOutcome = z.infer<typeof ExecuteOutcome>;
+const AccessMember = z.strictObject({
+	subject: Ref,
+	role: z.string(),
+	createdAt: Timestamp,
+	createdBy: Ref,
+	expiresAt: Timestamp.optional(),
+});
+const PendingInvitation = z.strictObject({
+	id: OpaqueId,
+	recipient: Recipient,
+	role: z.string(),
+	expiresAt: Timestamp,
+	membershipExpiresAt: Timestamp.optional(),
+	createdAt: Timestamp,
+	createdBy: Ref,
+});
 export const AccessDescription = z.strictObject({
 	resource: Ref,
 	sharingRevision: z.string(),
 	owner: z.strictObject({ subject: Ref, createdAt: Timestamp, createdBy: Ref }),
-	members: z.array(
-		z.strictObject({
-			subject: Ref,
-			role: z.string(),
-			createdAt: Timestamp,
-			createdBy: Ref,
-			expiresAt: Timestamp.optional(),
-		}),
-	),
-	invitations: z
-		.array(
-			z.strictObject({
-				id: OpaqueId,
-				recipient: Recipient,
-				role: z.string(),
-				expiresAt: Timestamp,
-				membershipExpiresAt: Timestamp.optional(),
-				createdAt: Timestamp,
-				createdBy: Ref,
-			}),
-		)
-		.optional(),
+	members: z.array(AccessMember),
+	invitations: z.array(PendingInvitation).optional(),
 }) satisfies z.ZodType<ParsedWire<WireAccessDescription>>;
 export const AccessView = z.strictObject({
 	access: AccessDescription,
@@ -436,6 +432,29 @@ export const AccessView = z.strictObject({
 	people: PeopleMap,
 });
 export type AccessView = z.infer<typeof AccessView>;
+const roleUnavailable = z.literal(true).optional();
+export const AccessViewV2 = z.strictObject({
+	...AccessView.shape,
+	version: z.literal(2),
+	access: z.strictObject({
+		...AccessDescription.shape,
+		members: z.array(z.strictObject({ ...AccessMember.shape, roleUnavailable })),
+		invitations: z
+			.array(z.strictObject({ ...PendingInvitation.shape, roleUnavailable }))
+			.optional(),
+		inherited: z.array(
+			z.strictObject({
+				from: Ref,
+				depth: z.number().int().positive(),
+				subject: Ref,
+				role: z.string(),
+				roleUnavailable,
+				expiresAt: Timestamp.optional(),
+			}),
+		),
+	}),
+});
+export type AccessViewV2 = z.infer<typeof AccessViewV2>;
 export const Reason = z.discriminatedUnion("kind", [
 	z.strictObject({ kind: z.literal("owner") }),
 	z.strictObject({ kind: z.literal("member"), role: z.string(), expiresAt: Timestamp.optional() }),
@@ -448,20 +467,30 @@ export const Reason = z.discriminatedUnion("kind", [
 	z.strictObject({ kind: z.literal("workspaceRole"), role: z.string() }),
 ]);
 export type Reason = z.infer<typeof Reason>;
+const PersonAccessItem = z.strictObject({
+	item: Item,
+	allowed: z.record(z.string(), z.boolean()),
+	reasons: z.array(Reason),
+});
 export const PersonAccessPage = z.strictObject({
 	person: Person,
 	eligible: z.boolean(),
-	items: z.array(
-		z.strictObject({
-			item: Item,
-			allowed: z.record(z.string(), z.boolean()),
-			reasons: z.array(Reason),
-		}),
-	),
+	items: z.array(PersonAccessItem),
 	people: PeopleMap,
 	nextCursor: z.string().nullable(),
 });
 export type PersonAccessPage = z.infer<typeof PersonAccessPage>;
+export const PersonAccessPageV2 = z.strictObject({
+	...PersonAccessPage.shape,
+	version: z.literal(2),
+	items: z.array(
+		z.strictObject({
+			...PersonAccessItem.shape,
+			reasons: z.array(z.union([Reason, z.strictObject({ kind: z.literal("other") })])),
+		}),
+	),
+});
+export type PersonAccessPageV2 = z.infer<typeof PersonAccessPageV2>;
 export const MatchedRule = z.strictObject({
 	effect: z.enum(["allow", "deny"]),
 	role: z.string(),
@@ -519,6 +548,15 @@ export const ChangePreview = z.strictObject({
 	people: PeopleMap,
 });
 export type ChangePreview = z.infer<typeof ChangePreview>;
+const ImpactChange = z.strictObject({
+	direction: z.enum(["gain", "lose"]),
+	permission: z.string(),
+	people: Counter,
+	items: Counter,
+	examples: z
+		.array(z.strictObject({ tenantId: OpaqueId, person: Ref, item: Item, via: Ref.optional() }))
+		.max(50),
+});
 export const ImpactReport = z.strictObject({
 	scanned: z.strictObject({
 		memberships: Counter,
@@ -527,20 +565,24 @@ export const ImpactReport = z.strictObject({
 	}),
 	peopleGaining: Counter,
 	peopleLosing: Counter,
-	changes: z.array(
-		z.strictObject({
-			direction: z.enum(["gain", "lose"]),
-			permission: z.string(),
-			people: Counter,
-			items: Counter,
-			examples: z
-				.array(z.strictObject({ tenantId: OpaqueId, person: Ref, item: Item, via: Ref.optional() }))
-				.max(50),
-		}),
-	),
+	changes: z.array(ImpactChange),
 	people: z.array(z.strictObject({ tenantId: OpaqueId, map: PeopleMap })),
 });
 export type ImpactReport = z.infer<typeof ImpactReport>;
+/** People are distinct sampled identities. Membership counts may overlap with them and each other. */
+export const ImpactReportV2 = z.strictObject({
+	...ImpactReport.shape,
+	version: z.literal(2),
+	scanned: z.strictObject({
+		sampledPairs: Counter,
+		roleMemberships: Counter,
+		truncated: z.boolean(),
+	}),
+	membershipsGaining: Counter,
+	membershipsLosing: Counter,
+	changes: z.array(z.strictObject({ ...ImpactChange.shape, memberships: Counter })),
+});
+export type ImpactReportV2 = z.infer<typeof ImpactReportV2>;
 export const TenantRolesResult = z.strictObject({
 	tenantId: OpaqueId,
 	revision: Counter,

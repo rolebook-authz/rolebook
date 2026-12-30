@@ -159,7 +159,7 @@ describe("unknown outcomes", () => {
 				revisions.push(body.expectedSharingRevision);
 				return execute(() => server.fetch(input, init), attempts);
 			}
-			if (input.endsWith("sharing.describeAccess")) {
+			if (input.endsWith("sharing.describeAccessDetails")) {
 				describes += 1;
 				if (describeFails(describes)) throw new TypeError("connection reset");
 			}

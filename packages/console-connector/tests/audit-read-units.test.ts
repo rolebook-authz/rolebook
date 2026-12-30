@@ -232,6 +232,7 @@ describe("the auditRead option", () => {
 			authorizeAdministration: authorize,
 			exportInvitationTokens: true,
 			accessRead: true,
+			readDetails: true,
 			policyPreview: true,
 			previewSample: () => [],
 			delegatedGrants: call,

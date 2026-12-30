@@ -193,6 +193,77 @@ test("open reuses a live pending request and expires every stale one for its key
 	});
 });
 
+test("database-shaped callback errors abort the batch once and keep their identity", async () => {
+	await withStore(async ({ store }) => {
+		const open = store.openMany;
+		if (!open) throw new Error("Missing atomic approval store");
+		const error = Object.assign(new Error("callback failure"), { code: "SQLITE_BUSY" });
+		let calls = 0;
+		const refuse = (): never => {
+			calls++;
+			throw error;
+		};
+		const request = (id: string) => ({
+			key: `key-${id}`,
+			create: (at: Date) => row(id, { at }),
+			isLive: () => true,
+		});
+		const first = request("first");
+		const existing = request("existing");
+		expect(await failure(open([first, { ...existing, create: refuse }]))).toBe(error);
+		expect(calls).toBe(1);
+		expect(await store.get("first")).toBeUndefined();
+		const [stored] = await open([existing]);
+		expect(await failure(open([first, { ...existing, isLive: refuse }]))).toBe(error);
+		expect(calls).toBe(2);
+		expect(await store.get("first")).toBeUndefined();
+		expect(await failure(store.update("existing", refuse))).toBe(error);
+		expect(calls).toBe(3);
+		expect(await store.get("existing")).toEqual(stored);
+	});
+});
+
+test("matching approvals serialize opposite policy orders and roll back all writes on a conflict", async () => {
+	await withStore(async ({ store }) => {
+		const submit = (ids: string[]) => {
+			const [policy] = guardrails.set.policies;
+			if (!policy) throw new Error("expected a policy");
+			const policies = ids.map((id) => ({ ...policy, id }));
+			const active = createGuardrails({ format: "rolebook.guardrails/1", policies });
+			const queue = createApprovals({ store, guardrails: active, tenant: "acme" });
+			const decision = active.decide({
+				decision: { allowed: true, code: "ALLOWED", reason: "", permission: "service:deploy" },
+				subject: alice,
+				resource,
+			});
+			const match = queue.requestMatching;
+			if (!match) throw new Error("expected an atomic queue");
+			return { queue, ask: (reason: string) => match({ decision, reason }) };
+		};
+		const first = submit(["legal", "finance"]);
+		const second = submit(["finance", "legal"]);
+		const results = await Promise.all([first.ask("A"), second.ask("B")]);
+		expect(results.filter(Boolean)).toHaveLength(1);
+		const pending = await first.queue.list();
+		expect(pending.map(({ policyId }) => policyId).sort()).toEqual(["finance", "legal"]);
+		const winner = pending[0]?.reason;
+		if (!winner) throw new Error("expected a winning call");
+		expect(pending.every((request) => request.reason === winner)).toBe(true);
+		expect((await second.ask(winner))?.map(({ policyId }) => policyId)).toEqual([
+			"finance",
+			"legal",
+		]);
+		const legal = pending.find(({ policyId }) => policyId === "legal");
+		if (!legal) throw new Error("expected a legal request");
+		await first.queue.approve({ requestId: legal.id, actor: { subject: bob } });
+		const before = await first.queue.list();
+		// The legal insert happens before discovering the pending finance request.
+		expect(await first.ask("C")).toBeUndefined();
+		expect(await second.ask("D")).toBeUndefined();
+		expect(await first.queue.list()).toEqual(before);
+	});
+});
+
 test("list applies tenant, effective status, subject, policy and grant filters before limit", async () => {
 	await withStore(async ({ store }) => {
 		const now = await store.now();

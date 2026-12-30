@@ -169,6 +169,11 @@ context.
 
 Pass a function as `session`. It runs for each check, so a role that you revoke in the middle of a
 long conversation stops the next call. A fixed session keeps the roles it was created with.
+`createToolSession()` copies and freezes the subject, assignments, principals, context and run
+owner. You can reuse the original objects without changing the session. The session keeps the
+live `run.bound` object so edits still use the bound run. Supply plain data for the authorization
+facts. Malformed assignments or facts that cannot be copied safely, such as a context with
+getters, cause `createToolSession()` to throw `INVALID_CONTEXT`.
 
 To let guardrails read the user's teams or the request context, set `principals` and `context`.
 When you omit one, a guardrail that needs it treats it as unknown and applies.
@@ -218,8 +223,17 @@ needed it are removed from the result.
 A guardrail that only notifies does not hold a call. The tool runs, and the AI packages do not call you
 to send the notification. If you need one, send it from your own code.
 
-Two calls for the same operation cannot wait at once. The second one is denied until the first
-request is answered, cancelled or expired.
+If another call is waiting for any of the same approvals, the new call is denied with
+`APPROVAL_CONFLICT`. It leaves the entire queue unchanged, even if an approver has already
+answered one of the first call's requests. Retry after the conflicting requests have been
+answered, cancelled or expired.
+
+When several approvals are missing, the engine opens them together with
+[`requestMatching()`](/docs/guardrails#approvals). Update `@rolebook/guardrails` and your
+SQL adapter together to use this with the built-in stores. A custom store needs `openMany()`,
+and a custom queue must implement or forward `requestMatching()`. Without that support the
+engine denies a multi-policy request with `UNAVAILABLE` before writing any approval requests.
+Calls missing one approval still use `request()`.
 
 ### AI SDK 7
 
@@ -407,9 +421,11 @@ it. The edit is never applied twice.
 | --- | --- |
 | `committed` | This call saved the change. |
 | `replayed` | An earlier attempt had saved it. The receipt is the first one. |
-| `recovered` | An earlier attempt had saved it, and the user has lost access since. |
+| `recovered` | Recovery confirmed that an earlier attempt saved the change. |
 
-The model sees only the status. Your code also gets the `receipt`.
+The model sees only the status. Your code also gets the `receipt`. Recovery can follow two
+unavailable commit responses even when the user still has access. Check current access separately
+before reporting that access was revoked.
 
 If an attempt did not save the change and access is now gone, the call is refused and can never apply. If the outcome cannot
 be established, the call fails with `OUTCOME_UNKNOWN`. This also happens when your server stops after the

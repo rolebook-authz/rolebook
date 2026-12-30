@@ -558,7 +558,7 @@ describe("console preview and inspection commands", () => {
 	});
 
 	test("tenantRoles.preview shows what tenantRoles.set applies", async () => {
-		const s = await start();
+		const s = await start({ overrides: { readDetails: true } });
 		const real = s.harness.sharing;
 		const rules = [{ effect: "allow", permission: "project:read" }] as const;
 		let revision = "0";
@@ -608,13 +608,20 @@ describe("console preview and inspection commands", () => {
 		});
 		// custom:auditor is removed. custom:local is not listed, so it stays.
 		const roles = [role("custom:auditor", false), role("custom:added", true)];
-		await s.cloud.signAndSend("tenantRoles.preview", { tenantId: TENANT, roles });
+		await s.cloud.signAndSend("tenantRoles.preview.v2", { tenantId: TENANT, roles });
 		expect(await s.result()).toMatchObject({
 			ok: true,
 			result: {
-				peopleLosing: 5,
+				version: 2,
+				peopleLosing: 0,
+				membershipsLosing: 5,
 				changes: expect.arrayContaining([
-					expect.objectContaining({ direction: "lose", permission: "project:read", people: 5 }),
+					expect.objectContaining({
+						direction: "lose",
+						permission: "project:read",
+						people: 0,
+						memberships: 5,
+					}),
 				]),
 			},
 		});
@@ -859,6 +866,7 @@ describe("console preview and inspection commands", () => {
 						tenantId: TENANT,
 						usage: [
 							{ resourceType: "project", label: "custom:reader", memberships: 2, invitations: 0 },
+							{ resourceType: "project", label: "custom:writer", memberships: 0, invitations: 0 },
 							{ resourceType: "project", label: "custom:edited", memberships: 3, invitations: 1 },
 						],
 					}),
@@ -969,13 +977,13 @@ describe("console preview and inspection commands", () => {
 		expect(await s.result()).toMatchObject({
 			ok: true,
 			result: {
-				peopleLosing: 5,
+				peopleLosing: 0,
 				peopleGaining: 0,
-				scanned: { memberships: 5, mappedRolePeople: 5 },
+				scanned: { memberships: 5, mappedRolePeople: 5, truncated: true },
 				changes: [
-					{ direction: "lose", permission: "project:read", people: 2, items: 0 },
+					{ direction: "lose", permission: "project:read", people: 0, items: 0 },
 					{ direction: "gain", permission: "project:update", people: 0, items: 0 },
-					{ direction: "lose", permission: "project:update", people: 3, items: 0 },
+					{ direction: "lose", permission: "project:update", people: 0, items: 0 },
 				],
 			},
 		});

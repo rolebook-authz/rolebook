@@ -106,7 +106,7 @@ export type RedactedRecord = Readonly<Record<string, unknown>>;
 export type RedactedOutput = RedactedRecord | readonly RedactedRecord[] | null;
 
 export interface ToolEditResult<Receipt = unknown> {
-	/** `recovered`: an earlier attempt committed, and the caller has since lost access. */
+	/** `recovered`: recovery confirmed an earlier commit. Check current access separately. */
 	readonly status: "committed" | "replayed" | "recovered";
 	readonly receipt: Receipt;
 }

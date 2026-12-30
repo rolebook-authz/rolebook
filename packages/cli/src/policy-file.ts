@@ -149,7 +149,6 @@ async function moduleJson(
 	const neutral = await mkdtemp(join(tmpdir(), "rolebook-policy-"));
 	let child: ChildProcess | undefined;
 	let channel: Readable | undefined;
-	let timer: ReturnType<typeof setTimeout> | undefined;
 	let release: (() => void) | undefined;
 	try {
 		// Under Bun: no .env loading, and no auto-install, which would fetch and run a registry
@@ -162,46 +161,69 @@ async function moduleJson(
 			detached: process.platform !== "win32",
 			windowsHide: true,
 		});
-		let settle!: (status: unknown) => void;
-		const ended = new Promise<unknown>((resolve) => {
-			settle = resolve;
-		});
-		// "error" (could not start) passes an Error; "close" passes the exit code.
-		child.on("error", settle);
-		child.on("close", settle);
 		release = watchWorker(child);
-		const chunks: Buffer[] = [];
-		let size = 0;
-		let exitCode: number | null | undefined;
-		// A complete answer from a worker that exited 0 is enough: a helper process still holding
-		// the pipe open must not delay it. The module itself could have written that answer; the
-		// caller validates it again either way.
-		const settleIfDone = () => {
-			if (exitCode === 0 && parseStrictJson(Buffer.concat(chunks).toString("utf8")).ok) settle(0);
-		};
-		child.on("exit", (code) => {
-			exitCode = code;
-			settleIfDone();
-		});
 		channel = (child.stdio[3] ?? undefined) as Readable | undefined;
-		if (channel === undefined) throw invalid(`Could not load ${path}; no pipe to the worker`);
-		channel.on("error", settle);
-		channel.on("data", (chunk: Buffer) => {
-			size += chunk.length;
-			if (size > MAX_BYTES) settle("too large");
-			else chunks.push(chunk);
-			settleIfDone();
-		});
-		timer = setTimeout(settle, timeoutMs, "timeout");
-		const status = await ended;
-		return answerOf(status, Buffer.concat(chunks).toString("utf8"), path, exportName, timeoutMs);
+		return await readWorkerAnswer(child, channel, path, exportName, timeoutMs);
 	} finally {
-		clearTimeout(timer);
 		release?.();
 		if (child !== undefined) endWorker(child);
 		channel?.destroy();
 		// Best effort: a failed clean-up must not replace the answer.
 		await Promise.allSettled([rm(neutral, { recursive: true, force: true })]);
+	}
+}
+
+/**
+ * Bun can deliver data on fd 3 after the child's "close". Only the pipe itself can tell us that
+ * no more bytes are coming. Conversely a helper may keep it open after a complete answer, so a
+ * successful exit and one complete JSON document suffice, in either order.
+ */
+export async function readWorkerAnswer(
+	child: Pick<NodeJS.EventEmitter, "on">,
+	channel: Readable | undefined,
+	path: string,
+	exportName: string | undefined,
+	timeoutMs: number,
+): Promise<string> {
+	const chunks: Buffer[] = [];
+	let size = 0;
+	let exited = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const status = await new Promise<unknown>((settle, reject) => {
+			child.on("error", settle);
+			if (channel === undefined) {
+				reject(invalid(`Could not load ${path}; no pipe to the worker`));
+				return;
+			}
+			const check = (final: boolean) => {
+				if (!exited && !final) return;
+				if (parseStrictJson(Buffer.concat(chunks).toString("utf8")).ok) {
+					if (exited) settle(0);
+				} else if (final) settle("incomplete");
+			};
+			const exit = (code: number | null) => {
+				if (code !== 0) return settle(code);
+				exited = true;
+				check(false);
+			};
+			child.on("exit", exit);
+			child.on("close", exit);
+			channel.on("error", settle);
+			channel.on("data", (chunk: Buffer) => {
+				size += chunk.length;
+				if (size > MAX_BYTES) return settle("too large");
+				chunks.push(chunk);
+				check(false);
+			});
+			const end = () => check(true);
+			channel.on("end", end);
+			channel.on("close", end);
+			timer = setTimeout(settle, timeoutMs, "timeout");
+		});
+		return answerOf(status, Buffer.concat(chunks).toString("utf8"), path, exportName, timeoutMs);
+	} finally {
+		clearTimeout(timer);
 	}
 }
 

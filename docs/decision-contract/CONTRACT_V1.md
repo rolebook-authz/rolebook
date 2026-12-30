@@ -234,9 +234,15 @@ identical attribution.
   truth or outcome. Vector or probe counts are never used as evidence of completeness.
   Value-specific probes (`op-*`, such as empty dynamic arrays or non-BMP strings) add further cases
   inside a type pair.
-- Snapshot profiles (C9, R17): RUNTIME 128 array / 16 depth / 64 keys / 1,024 nodes (subject,
-  principals, context, resource, condition literals); ASSIGNMENT 256 / 16 / 64 / 4,096; POLICY
-  4,096 / 54 / 129 / 32,768. Separate limits: strings 512 code units, opaque IDs 1-128 code units,
+- Snapshot profiles (C9, R17) list limits in array / depth / keys / nodes order. RUNTIME uses
+  128 / 16 / 64 / 1,024 for principals, context and condition literals. FACT_ENVELOPE uses
+  128 / 17 / 64 / 1,024 for subjects and resources. The extra level accounts for the
+  `attributes` wrapper. The whole envelope shares its node budget. The `lim-depth-*` suffixes
+  count depth from the snapshot root. The existing `lim-depth-subject-17` and
+  `lim-depth-resource-17` inputs therefore contain 16 fact segments. Both now allow the check.
+  The conformance test wraps each attribute tree once more and verifies the refusal at 17
+  segments. The committed wire bytes are unchanged.
+  ASSIGNMENT uses 256 / 16 / 64 / 4,096 and POLICY uses 4,096 / 54 / 129 / 32,768. Separate limits: strings 512 code units, opaque IDs 1-128 code units,
   permissions 257 characters with 128-character safe names
   (`^[A-Za-z][A-Za-z0-9._-]{0,127}$`, not `__proto__`, `prototype`, `constructor`).
 - Field-specific boundaries (R23): 256 non-BMP characters (512 units) admitted, 513 and 514
@@ -388,8 +394,8 @@ It is an intentional, versioned grammar extension of Core under capability `core
   every other unknown key, `repeat` included, is still rejected as v1 requires.
 - **What is preserved.** For policies without `recursive`, existing validation and decision behaviour is
   preserved: accepted chains, refusals, codes, reasons, canonical bytes and digests are unchanged
-  (RA-14). Previously admitted inputs remain admitted with the same outcomes. All 1,710 frozen v1 vectors and 644 probes keep their expectations
-  against the extended Core.
+  (RA-14). Previously admitted inputs remain admitted with the same outcomes. The recursive extension preserved the expectations
+  of all 1,710 v1 vectors and 644 probes at the time it was introduced.
 - **What is not preserved.** This is not decision equivalence over v1's whole input domain. A
   policy spelling `recursive: true`, which v1 rejects, is accepted by the extended Core. An
   implementation of v1 must still reject it; an implementation that accepts it implements the

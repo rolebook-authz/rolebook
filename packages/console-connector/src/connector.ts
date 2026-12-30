@@ -870,12 +870,14 @@ export function createConsoleConnector(input: ConsoleConnectorOptions): ConsoleC
 			send(strip(result), target);
 			return;
 		}
-		const sent = send(result, target);
-		if (sent || !token) {
-			drop(entry);
-			return;
+		let sent = false;
+		try {
+			sent = send(result, target);
+		} finally {
+			// A throwing socket also failed the handoff. Keep the original deadline on every try.
+			if (token && !sent) keep(entry, result);
+			else drop(entry);
 		}
-		keep(entry, result);
 	}
 
 	function strip(result: ResultFrame): ResultFrame {

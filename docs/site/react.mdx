@@ -339,6 +339,13 @@ function useAuditLog(resourceInput: SharingResource, pageSize?: number): {
 };
 ```
 
+Changing the resource, provider client, actor, tenant, policy, context or page size immediately
+returns `loading` and starts again on the first page. Late responses and calls to `reload` or
+`loadMore` retained from the previous view cannot change the new log or start another read.
+While Suspense hides the view, both methods ignore calls. When a layout effect calls them
+during reveal, the hook waits for its providers to reconnect. A reload takes priority over
+pagination. A newer read, a change of view or another hide cancels the queued request.
+
 ### `useOffered`
 
 ```ts api="@rolebook/react"
@@ -365,6 +372,28 @@ function useSharingMessages(): (key: import("../core.js").SharingMessageKey, par
 ```ts api="@rolebook/react"
 function useSharingMutations(resourceInput: SharingResource): SharingMutations;
 ```
+
+When the provider's mutation runner, scope or resource changes, the first render starts with
+`busy: false` and no outcome. An operation already sent still settles for its caller. Its result
+never appears in the new view. Calling an old view's mutation method returns `blocked` with
+`RESOURCE_UNAVAILABLE` without sending a command. A child layout effect can submit a command for
+the newly committed resource, including when Suspense reveals it. While the view is hidden,
+new submissions are blocked and already submitted operations can settle. A call made while hidden
+stays blocked even if the same view is revealed before the caller awaits the result.
+
+React 19 can reveal a memoized `Activity` without rendering the hook again. In that case a
+child's layout effect can run too early and receive `RESOURCE_UNAVAILABLE`. To submit on
+that reveal, use a layout effect in the component that calls `useSharingMutations`, after
+the hook, or use a passive effect in the child.
+
+`busy` stays true while any mutation started through this hook is pending in the current view,
+even if a transition suspends or the requests finish out of order. Unresolved intents remain
+in the configured intent store.
+
+The hook passes its resource as the runner's `expectedResource`. A submitted command for a
+different resource returns `COMMAND_INVALID` before it is stored or sent. Both `submit` and an
+explicit `retry` capture the supplied command, including dates, at the time of the call.
+Later changes to the caller's object cannot change the command sent or the retry comparison.
 
 ### `IntentPanel`
 
@@ -512,7 +541,7 @@ sharing revision; `stale` keeps the last description for display with every hint
 ```ts api="@rolebook/react/core"
 interface SharingAccessStore {
   get(key: string): SharingAccessState;
-  subscribe(key: string, listener: () => void): () => void;
+  subscribe(key: string, listener: (invalidation?: object) => void): () => void;
   load(scope: SharingScope, resource: SharingResource, options?: {
     readonly force?: boolean;
   }): Promise<SharingAccessState>;
@@ -521,6 +550,10 @@ interface SharingAccessStore {
   clear(): void;
 }
 ```
+
+A forced read, including `invalidate()` after a mutation, notifies subscribers even when the
+resource is still loading or has never been read. All listeners for that key receive the same
+object for that refresh. Each new refresh has a distinct object. Ordinary state updates omit it.
 
 ### `SharingAccessStoreOptions`
 
@@ -636,6 +669,7 @@ interface SharingKitClient {
   permissions(input: {
     readonly resource: SharingResource;
   }): Promise<WireResourcePermissionsResult>;
+  retryInterruptedAccess?(error: unknown, retry: () => void): void;
   auditHistory(input: {
     readonly resource: SharingResource;
     readonly limit: number;
@@ -657,6 +691,11 @@ Auth router's empty unknown-route answer); the last read tried reports its own e
 preferred reads its server has proved unknown in that way, so later loads go straight to the read
 that answers instead of repeating the 404s; the exported one-shot `describeWithFallback` stays
 stateless and negotiates from scratch on every call.
+
+The optional `retryInterruptedAccess` callback lets a scoped client resume an access read it
+refused locally while checking the session. Call `retry` once when the same scope reopens and
+ignore server and network errors. The store skips the retry if another load superseded the read,
+the entry was dropped or no subscriber remains.
 
 ### `SharingKitAccessDescriptionDetailsResult`
 
@@ -1278,7 +1317,7 @@ type SharingMutationOutcome = {
 
 ```ts api="@rolebook/react/core"
 interface SharingMutationRunner {
-  submit(scope: SharingScope, command: unknown): Promise<SharingMutationOutcome>;
+  submit(scope: SharingScope, command: unknown, expectedResource?: SharingResource): Promise<SharingMutationOutcome>;
   retry(scope: SharingScope, resource: SharingResource, intentId: string, options?: {
     readonly command?: unknown;
   }): Promise<SharingMutationOutcome>;

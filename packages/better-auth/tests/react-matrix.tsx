@@ -14,6 +14,7 @@ import {
 	type SharingMutationOutcome,
 	type SharingMutations,
 	scopeKey,
+	useAuditLog,
 	useSharingAccess,
 	useSharingContext,
 	useSharingMutations,
@@ -21,12 +22,13 @@ import {
 import { createAuthClient } from "better-auth/client";
 import { organizationClient } from "better-auth/client/plugins";
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { createRoot, hydrateRoot, type Root } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { type ScopeState, rolebookClient } from "../src/client/index.js";
 import { ScopeEnvironmentContext } from "../src/react/environment.js";
 import { RolebookSharingProvider, useCan, useRolebookScope } from "../src/react/index.js";
-import { createBrowser } from "./browser.js";
+import { createBrowser, type RecordedRequest } from "./browser.js";
 import { channelBus, deferred, environment } from "./fakes.js";
 import {
 	Agent,
@@ -477,6 +479,109 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			await view.unmount();
 		});
 
+		test("audit reload and pagination wait for the Better Auth provider on Suspense reveal", async () => {
+			const world = await reactWorld();
+			const tenant = world.kit.sharing.forTenant({
+				tenantId: world.acmeId,
+				actor: { type: "user", id: world.aliceId },
+			});
+			const target = { resource: PROJECT, subject: { type: "user", id: world.bobId } };
+			expect(
+				await tenant.execute({
+					...target,
+					kind: "grantRole",
+					role: "viewer",
+					idempotencyKey: "audit-grant",
+				}),
+			).toMatchObject({ ok: true });
+
+			const container = document.createElement("div");
+			const root = createRoot(container);
+			const intents = createMemoryIntentStore();
+			const suspended = deferred<undefined>();
+			const environment = {};
+			type Log = ReturnType<typeof useAuditLog>;
+			let latest: Log | undefined;
+			let request: "reload" | "loadMore" | "owner reload" | undefined;
+			function Child({ log }: { log: Log }) {
+				React.useLayoutEffect(() => {
+					if (request && request !== "owner reload") log[request]();
+				}, []);
+				return null;
+			}
+			function View() {
+				const log = useAuditLog(PROJECT, 1);
+				React.useLayoutEffect(() => {
+					latest = log;
+				});
+				React.useLayoutEffect(() => {
+					if (request === "owner reload") log.reload();
+				}, []);
+				return <Child log={log} />;
+			}
+			function Sibling({ hidden }: { hidden: boolean }) {
+				if (hidden) throw suspended.promise;
+				return null;
+			}
+			const render = (hidden: boolean) =>
+				root.render(
+					<React.Suspense fallback="waiting">
+						<ScopeEnvironmentContext.Provider value={environment}>
+							<RolebookSharingProvider authClient={world.client} intentStore={intents}>
+								<View />
+							</RolebookSharingProvider>
+						</ScopeEnvironmentContext.Provider>
+						<Sibling hidden={hidden} />
+					</React.Suspense>,
+				);
+			const check = async (count: number, ...actions: string[]) => {
+				const reads = () => sharingRequests(world, "sharing.auditHistory").length;
+				await settleUntil(
+					() =>
+						latest?.state.status === "unavailable" ||
+						(reads() === count &&
+							latest?.state.status === "ready" &&
+							!latest.state.loadingMore &&
+							latest.state.events.length === actions.length &&
+							latest.state.events[0]?.action === actions[0]),
+					() => JSON.stringify({ reads: reads(), state: latest?.state }),
+					"audit history after reveal",
+				);
+				expect(latest?.state).toMatchObject({
+					status: "ready",
+					events: actions.map((action) => ({ action })),
+				});
+				expect(reads()).toBe(count);
+			};
+			try {
+				await act(async () => render(false));
+				await check(1, "member.granted");
+				await act(async () => render(true));
+				expect(container.textContent).toContain("waiting");
+				expect(
+					await tenant.execute({
+						...target,
+						kind: "changeRole",
+						role: "editor",
+						idempotencyKey: "audit-change",
+					}),
+				).toMatchObject({ ok: true });
+				request = "reload";
+				await act(async () => flushSync(() => render(false)));
+				await check(2, "member.role_changed");
+				await act(async () => render(true));
+				request = "loadMore";
+				await act(async () => flushSync(() => render(false)));
+				await check(3, "member.role_changed", "member.granted");
+				await act(async () => render(true));
+				request = "owner reload";
+				await act(async () => flushSync(() => render(false)));
+				await check(4, "member.role_changed");
+			} finally {
+				await act(async () => root.unmount());
+			}
+		});
+
 		test("V2: Strict Mode setup/cleanup/setup leaves the committed view open and reading", async () => {
 			const world = await reactWorld();
 			const seen = observer();
@@ -619,20 +724,22 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			expect(seen.can?.hint).toBe("allowed");
 			// Hold the old view's next permissions read and forge its answer as "not allowed".
 			const release = deferred<undefined>();
-			let holding = true;
+			let held: RecordedRequest | undefined;
 			world.browser.before(async (request) => {
-				if (holding && request.url.includes("sharing.permissions")) {
-					holding = false;
+				if (held === undefined && request.url.includes("sharing.permissions")) {
+					held = request;
 					await release.promise;
 				}
 			});
 			let forged = 0;
 			world.browser.intercept((request) => {
-				if (!request.url.includes("sharing.permissions") || forged > 0) return undefined;
+				// The new view's reads reach this interceptor before the held one.
+				if (request !== held) return undefined;
 				forged += 1;
 				return new Response(
 					JSON.stringify({
 						ok: true,
+						code: "EVALUATED",
 						permissions: {
 							resource: PROJECT,
 							allowed: { update: false },
@@ -644,17 +751,31 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 				);
 			});
 			await act(async () => seen.can?.reload());
+			await settleUntil(
+				() => held !== undefined,
+				() => describeObserved(world, seen),
+				"C2 old permission read held",
+			);
 			const hintsAtSwitch = seen.hints.length;
 			await view.render({ scopeContext: "mfa:2" });
 			world.browser.before(undefined);
-			await settle();
-			release.resolve(undefined);
-			await settle();
+			await settleUntil(
+				() => seen.ctx?.scope.context === "mfa:2" && seen.can?.status === "ready",
+				() => describeObserved(world, seen),
+				"C2 new permission read ready before the old one completes",
+			);
+			await act(async () => release.resolve(undefined));
+			await settleUntil(
+				() => forged === 1,
+				() => describeObserved(world, seen),
+				"C2 old permission response released",
+			);
 			world.browser.intercept(undefined);
 			expect(forged).toBe(1);
 			expect(seen.hints.slice(hintsAtSwitch)).not.toContain("not_allowed");
 			expect(seen.ctx?.scope.context).toBe("mfa:2");
 			expect(seen.can?.status).toBe("ready");
+			expect(seen.can?.hint).toBe("allowed");
 			await view.unmount();
 		});
 
@@ -988,8 +1109,8 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			});
 			expect(created.status).toBe(200);
 			const before = scopeReads();
-			const refused = await rejectionOf(
-				(seen.ctx as SharingContextValue).client.permissions({ resource: PROJECT }),
+			const refused = await act(async () =>
+				rejectionOf((seen.ctx as SharingContextValue).client.permissions({ resource: PROJECT })),
 			);
 			expect((refused as { status?: number }).status).toBe(401);
 			await settle();

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { canonicalValueJson, trustedResource, type ResourceRef } from "@rolebook/core";
 import {
 	assessCutover,
@@ -48,12 +49,16 @@ export function reviewSharingImport(
 		)
 	)
 		throw Error("Shadow review requires the full assignment and principal projection");
+	// Sample IDs are positions in this ordered matrix. Hash and evaluate the same snapshot,
+	// including each legacy observation and the time used to filter expired memberships.
+	const review = canonicalValueJson({ planDigest: plan.planDigest, cases, reviewedAt });
+	const matrix: typeof cases = JSON.parse(review).cases;
 	const shadow = createShadowComparison({
 		policy: source.target.policy,
 		maxSamples: 128,
-		runId: plan.planDigest,
+		runId: createHash("sha256").update(review, "utf8").digest("hex"),
 	});
-	for (const sample of cases) {
+	for (const sample of matrix) {
 		const resource = trustedResource(
 			{ type: source.target.resourceType, id: sample.resourceId },
 			[],
@@ -71,13 +76,19 @@ export function reviewSharingImport(
 				subject: sample.subject,
 				resource,
 				permission: sample.permission,
-				assignments: rows.map((row) => ({
-					...row,
-					scope: {
-						resource: { type: source.target.resourceType, id: sample.resourceId },
-						appliesTo: "self",
-					},
-				})),
+				// Sharing binds this subject's rows only. Groups were excluded above.
+				assignments: rows
+					.filter(
+						({ subject }) =>
+							subject.type === sample.subject.type && subject.id === sample.subject.id,
+					)
+					.map((row) => ({
+						...row,
+						scope: {
+							resource: { type: source.target.resourceType, id: sample.resourceId },
+							appliesTo: "self",
+						},
+					})),
 			},
 			legacy: sample.legacy,
 			comparability: {

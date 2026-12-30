@@ -436,12 +436,16 @@ that swaps a directory for a link while `init` runs.
 npx --no rolebook doctor
 ```
 
-`doctor` checks the Node version, that every `@rolebook/*` dependency, `@rolebook/core` included,
-is installed and that its Rolebook peers are installed at a matching version (a caret range
-`^x.y.z` or a union of them such as `^1.0.0 || ^2.0.0`, matched when any arm matches; another range
-is reported as unchecked), that the policy passes `definePolicy`, and, when `ROLEBOOK_URL`
-is set, that your server answers and accepts the configured credentials. A dependency on the
-unscoped `rolebook`, an unrelated npm package, fails the check. It changes nothing in the project.
+`doctor` checks your runtime, installed Rolebook packages and policy. When `ROLEBOOK_URL` is set,
+it also checks that your server answers and accepts the configured credentials.
+It changes nothing in the project.
+
+Declare `@rolebook/core` in `dependencies`, `devDependencies` or `peerDependencies`. The command
+looks for the installed packages from your project directory and checks each package's Rolebook
+peers from that package's directory. A missing required peer fails the check. An optional peer can
+be absent unless you also declare it as a regular or development dependency. Installed peers must
+match their declared caret ranges, such as `^1.0.0` or `^1.0.0 || ^2.0.0`. Other ranges are reported
+as unchecked. A dependency on the unrelated npm package `rolebook` fails the check.
 To inspect persisted sharing storage instead, see [Sharing storage](#sharing-storage).
 
 On its own, `doctor` reads only a data policy: `rolebook.policy.json`, `src/authz/policy.json` or
@@ -460,8 +464,10 @@ error text are discarded, and a policy error is reported by its code alone. The 
 one the module exports under those conditions: a module that depends on an environment variable or
 on the working directory may select a different policy there than in your application, or fail to
 load, in which case the check fails. To check what a particular
-deployment loads, write that deployment's policy to a JSON file and compare or check that file. The process and its process group are
-ended after 10 seconds, or when the command is interrupted (on Windows, only the process itself).
+deployment loads, write that deployment's policy to a JSON file and compare or check that file.
+The CLI waits for both a complete response and a successful worker exit, even if the response
+arrives after the process exits. It ends the process group on completion, after 10 seconds or
+when interrupted (on Windows, only the worker itself).
 This is not a sandbox: the module runs with your own file-system and network access, and on some
 systems a process can read its parent's environment from the process table. Run only your own
 files.
@@ -515,9 +521,30 @@ npx --no rolebook access list --type project --action read --limit 20
 npx --no rolebook access history --resource project:q3-report
 ```
 
-`check` and `permissions` answer for the configured identity. `describe` lists the owner, the
-members with their roles and expiry, and pending invitations. `list` and `history` page with
-`--cursor`, which they print when there is more.
+`check` asks whether the configured identity can perform one action. If the server cannot record
+a required decision audit, `check` reports `AUDIT_UNAVAILABLE` and exits with status `2`. The MCP
+tool `check_access` returns the same code when called with an action. `permissions` and
+`check_access` without an action list permissions without recording that decision audit.
+
+When another page is available, `list` and `history` print a copyable `--cursor` argument for
+plain tokens. For other cursors, the CLI directs you to `--json` to read the next cursor.
+
+`describe` lists the owner, direct members and any inherited memberships. It includes pending
+invitations only if the identity also has the permission configured as `management.invitations`.
+With `--json`, direct members stay in `access.members`. When there are inherited memberships,
+`access.inherited` lists them separately with the ancestor in `from` and its distance in `depth`
+(`1` means the parent). A role marked `(unavailable)` in text or `roleUnavailable: true` in JSON
+grants nothing. To see how team membership affects one person's access, use [explain](#ask-why).
+
+Descriptions and change previews in the CLI and MCP try `sharing.describeAccessDetails` first,
+then `sharing.describeInheritedAccess`, then `sharing.describeAccess`. Only HTTP 404 with
+`UNKNOWN_OPERATION` or `UNEXPECTED_RESPONSE` allows the next read. The latter includes an older
+Better Auth router's empty 404. A gateway can also return an unrecognized 404, so fallback does
+not prove the server is old. A denial at any step or an error from the last read is final.
+The two fallback operations omit unavailable-role flags on direct rows. Only the first two
+operations can represent inherited memberships. A Rolebook server refuses the final read with
+`HIERARCHY_UNAVAILABLE` if the description includes an inherited section.
+A change still requires the server to check the previewed revision before applying it.
 
 ## Change access
 
@@ -526,6 +553,11 @@ npx --no rolebook access grant --resource project:brand-assets --subject team:de
 npx --no rolebook access change --resource project:brand-assets --subject team:design --role viewer --permanent
 npx --no rolebook access revoke --resource project:brand-assets --subject team:design
 ```
+
+These commands edit direct memberships. If a subject has only inherited memberships, `change` and
+`revoke` exit with status `1` without issuing a confirmation. To change an inherited membership,
+use the ancestor shown by `access describe` as the resource. You can still grant a direct
+membership on the child. Removing that direct membership leaves inherited memberships in place.
 
 A change takes two runs. The first only reads the item's current access and prints what would change,
 and a confirmation; nothing that changes anything is sent. To apply exactly what you read, run the
@@ -739,7 +771,7 @@ rather than leaving a section out.
 | File | Format |
 | --- | --- |
 | `--checks` | `{"checks": [{"name"?, "request"}]}`, 1 to 10,000 checks. `request` is an authorization request: `subject`, `principals`?, `assignments`, `context`?, `permission`, `resource` (`ref`, `ancestors`, `attributes`) and `field`?. |
-| `--impact` | A `policies.previewImpact` result: `{"ok": true, "code": "PREVIEWED", "active": {"generation", "digest"}, "candidate": {"digest"}, "exhaustive", "changes": [{"subject", "resource", "label", "permission", "before", "after"}], "unevaluable": [{"subject", "resource"?, "reason"}], "summary": {"pairsEvaluated", "grantsGained", "grantsLost", "subjectsGaining", "subjectsLosing"}, "customRolesLosingAvailability"}`. Digests are `sha256:` digests, every change must change `allowed`, and the gained and lost counts must match the changes. A failed preview (`"ok": false`) is an error. |
+| `--impact` | A `policies.previewImpact` result: `{"ok": true, "code": "PREVIEWED", "active": {"generation", "digest"}, "candidate": {"digest"}, "exhaustive", "changes": [{"subject", "resource", "label", "permission", "before", "after"}], "unevaluable": [{"subject", "resource"?, "reason"}], "summary": {"pairsEvaluated", "grantsGained", "grantsLost", "subjectsGaining", "subjectsLosing"}, "customRolesLosingAvailability"}`. Digests are `sha256:` digests and every change must change `allowed`. Both grant counts and distinct subject counts must match the changes. A subject counts once by type and ID in each direction, even if they gain or lose several grants. A failed preview (`"ok": false`) is an error. |
 | `--guardrail` | One guardrail policy, as `defineGuardrailPolicy` accepts it. |
 | `--decisions` | `{"tenantId", "records": [...]}`, up to 100,000 decision records as `recordFrom` writes them. Every record must carry the file's `tenantId`. |
 | `--shadow` | `{"runId", "maxSamples"?, "samples": [{"request", "legacy", "comparability"}], "falseDenyBudget"?, "dispositions"?, "explainedFalseAllows"?}`. `legacy` is `"allow"`, `"deny"` or `"unknown"`; `maxSamples` defaults to 100 and `falseDenyBudget` to 0. |

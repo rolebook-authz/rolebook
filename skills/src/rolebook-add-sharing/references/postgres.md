@@ -20,7 +20,7 @@ import {
 } from "@rolebook/sharing-postgres";
 import { trustedResource } from "@rolebook/core";
 
-const projectResource = {
+export const projectResource = {
 	resourceType: "project",
 	table: ["app", "project"],
 	tenantColumn: "workspace_id",

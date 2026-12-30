@@ -55,10 +55,13 @@ path that requires explicit owner mapping and a transactional import into the Sh
 
 `sqlite-sharing-import.ts` reviews a single tenant and resource type. Its companion test
 reads the legacy membership table and a separately reviewed owner table, checks a hand-reviewed
-allow/deny matrix and records a sample-specific false-allow acknowledgment. The operator's
-tenant import grant, approved digests, live configuration and expanded assignments come from
-application tables inside the adapter's immediate transaction. The test verifies operator audit
-attribution, receipt replay, a deny-lifting rollback and replay after removal.
+allow/deny matrix and records a sample-specific false-allow acknowledgment. The run ID covers
+the plan digest, ordered cases, observed legacy outcomes and review time. Reuse an acknowledgment
+only when replaying that exact review. A change to any of those inputs requires a new review.
+
+The operator's tenant import grant, approved digests, live configuration and expanded assignments
+come from application tables inside the adapter's immediate transaction. The test verifies operator
+audit attribution, receipt replay, a deny-lifting rollback and replay after removal.
 
 From the repository root, build the recipe dependencies and run both recipe families:
 

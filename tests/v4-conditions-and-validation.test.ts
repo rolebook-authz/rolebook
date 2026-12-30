@@ -5,6 +5,7 @@ import {
 	definePolicy,
 	type PolicyCondition,
 	type RoleDefinition,
+	trustedResource,
 	type TrustedResource,
 } from "../src";
 import {
@@ -786,6 +787,55 @@ describe("v4 strict policy validation", () => {
 				},
 			} as never),
 		).toThrow("Invalid Rolebook policy: role definition is malformed");
+	});
+
+	test("allows all 16 fact segments under each root and rejects a seventeenth", () => {
+		const nested = (depth: number) => {
+			let data: Record<string, unknown> = { a: true };
+			for (let index = 1; index < depth; index++) data = { a: data };
+			return data;
+		};
+		for (const root of ["subject", "resource", "context"] as const) {
+			const policyAt = (depth: number) =>
+				policyFor({
+					fact: `${root}.${Array(depth).fill("a").join(".")}`,
+					operator: "equals",
+					value: true,
+				});
+			expect(() => policyAt(17)).toThrow("Invalid Rolebook policy");
+			for (const depth of [15, 16]) {
+				const attributes = nested(depth);
+				const bound = createAuthorizer(policyAt(depth)).bind({
+					subject: { ...subject, attributes },
+					assignments: [assignment],
+					context: attributes,
+				});
+				for (const resource of [
+					document(attributes),
+					trustedResource(assignment.scope.resource, [], attributes),
+				]) {
+					expect(bound.check({ permission: "document:read", resource }).code).toBe("ALLOWED");
+				}
+			}
+		}
+		const authorizer = createAuthorizer(
+			policyFor({ fact: "subject.a", operator: "equals", value: true }),
+		);
+		const request = { permission: "document:read" as const, resource: document() };
+		const input = { subject, assignments: [assignment] };
+		const attributes = nested(17);
+		expect(
+			authorizer.bind({ ...input, subject: { ...subject, attributes } }).check(request).code,
+		).toBe("INVALID_SUBJECT");
+		expect(authorizer.bind({ ...input, context: attributes }).check(request).code).toBe(
+			"INVALID_REQUEST",
+		);
+		expect(authorizer.bind(input).check({ ...request, resource: document(attributes) }).code).toBe(
+			"RESOURCE_MISMATCH",
+		);
+		expect(() => trustedResource(assignment.scope.resource, [], attributes)).toThrow(
+			"maximum depth",
+		);
 	});
 
 	test("accepts exact condition node and depth boundaries and rejects the next value", () => {

@@ -15,11 +15,10 @@ import { CliError } from "../io.js";
 import { plain } from "../output.js";
 import { loadPolicy } from "../policy-file.js";
 import { parseExpiry, type Ref } from "../refs.js";
-import { call, type Client, client, type Fetch } from "../remote.js";
+import { call, type Client, client, describeAccess, type Fetch } from "../remote.js";
 import { safeJson, safeText } from "../safe.js";
 import {
 	checkedDecision,
-	checkedDescription,
 	checkedExplanation,
 	checkedHistory,
 	checkedPage,
@@ -249,19 +248,14 @@ export function createTools(context: ToolContext): {
 			name: "describe_access",
 			title: "Who can reach an item",
 			description:
-				"Lists the owner, the direct members with their role and expiry, and pending invitations of one item on your Rolebook server. Access through a parent item or a team is not listed; use explain_access for one person. Answers NOT_FOUND_OR_DENIED when the item does not exist or the configured identity cannot read its access.",
+				"Lists the owner, direct members (access.members), inherited memberships with their source (access.inherited when present), and pending invitations. A role marked roleUnavailable grants nothing. Use explain_access to check one person's access through teams. Answers NOT_FOUND_OR_DENIED when the item does not exist or the configured identity cannot read its access.",
 			inputSchema: objectSchema(
 				{ resource: ref("The item, for example {type: project, id: q3-report}") },
 				["resource"],
 			),
 			annotations: READ,
 			run: async (args) =>
-				plain(
-					checkedDescription(
-						await call(() => sharing.describeAccess({ resource: refArg(args.resource) })),
-						refArg(args.resource),
-					),
-				) as Record<string, unknown>,
+				plain(await describeAccess(sharing, refArg(args.resource))) as Record<string, unknown>,
 		},
 		{
 			name: "check_access",
@@ -362,7 +356,7 @@ export function createTools(context: ToolContext): {
 		{
 			name: "grant_role",
 			title: "Preview giving someone a role",
-			description: `Previews giving a subject a role on an item, optionally until a date. ${WRITE_NOTE}`,
+			description: `Previews giving a subject a direct role on an item, optionally until a date. ${WRITE_NOTE}`,
 			inputSchema: objectSchema(
 				{
 					resource: ref("The item"),
@@ -387,7 +381,7 @@ export function createTools(context: ToolContext): {
 		{
 			name: "change_role",
 			title: "Preview changing someone's role",
-			description: `Previews changing a member's role on an item. Without expiresAt or permanent, the current expiry stays. ${WRITE_NOTE}`,
+			description: `Previews changing a direct member's role on an item. Without expiresAt or permanent, the current expiry stays. ${WRITE_NOTE}`,
 			inputSchema: objectSchema(
 				{
 					resource: ref("The item"),
@@ -418,8 +412,8 @@ export function createTools(context: ToolContext): {
 		},
 		{
 			name: "revoke_member",
-			title: "Preview removing someone's access",
-			description: `Previews removing a member from an item. ${WRITE_NOTE}`,
+			title: "Preview removing a direct membership",
+			description: `Previews removing a direct membership. Inherited memberships remain in place. ${WRITE_NOTE}`,
 			inputSchema: objectSchema({ resource: ref("The item"), subject: ref("The member") }, [
 				"resource",
 				"subject",

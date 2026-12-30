@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
-import { createIdempotencyKey, type ClientAccessMember, SharingHttpError } from "@rolebook/client";
+import {
+	createIdempotencyKey,
+	type ClientDetailedAccessMember,
+	SharingHttpError,
+} from "@rolebook/client";
 import { CliError } from "./io.js";
 import { formatRef, type Ref } from "./refs.js";
-import { call, type Client, remoteFailure } from "./remote.js";
-import { checkedDescription } from "./verify.js";
+import { type Client, describeAccess, isUnsupportedOperation, remoteFailure } from "./remote.js";
 
 /** A change to one member's access, as the user or the agent asked for it. */
 export type AccessChange =
@@ -26,6 +29,7 @@ export type AccessChange =
 
 export interface MemberState {
 	readonly role: string;
+	readonly roleUnavailable?: true;
 	readonly expiresAt?: string;
 }
 
@@ -35,7 +39,7 @@ export interface ChangePreview {
 	/** The resource's sharing revision the preview was read at. */
 	readonly sharingRevision: string;
 	readonly before: MemberState | null;
-	/** null when the subject would have no membership afterwards. */
+	/** null when the subject would have no direct membership afterwards. */
 	readonly after: MemberState | null;
 	readonly summary: string;
 	/** Reasons the server is likely to refuse or the change will do nothing. */
@@ -50,18 +54,19 @@ export type ChangeOutcome =
 	  }
 	| { readonly applied: false; readonly code: string };
 
-function memberState(member: ClientAccessMember | undefined): MemberState | null {
+function memberState(member: ClientDetailedAccessMember | undefined): MemberState | null {
 	if (member === undefined) return null;
-	return member.expiresAt === undefined
-		? { role: member.role }
-		: { role: member.role, expiresAt: member.expiresAt.toISOString() };
+	return {
+		role: member.role,
+		...(member.roleUnavailable ? { roleUnavailable: true } : {}),
+		...(member.expiresAt === undefined ? {} : { expiresAt: member.expiresAt.toISOString() }),
+	};
 }
 
-function describeState(state: MemberState | null): string {
-	if (state === null) return "no membership";
-	return state.expiresAt === undefined
-		? `${state.role} (permanent)`
-		: `${state.role} until ${state.expiresAt}`;
+function describeState(state: MemberState | null, inherited: boolean): string {
+	if (state === null) return inherited ? "no direct membership" : "no membership";
+	const role = state.roleUnavailable ? `${state.role} (unavailable)` : state.role;
+	return state.expiresAt === undefined ? `${role} (permanent)` : `${role} until ${state.expiresAt}`;
 }
 
 function afterState(change: AccessChange, before: MemberState | null): MemberState | null {
@@ -79,10 +84,7 @@ function sameRef(a: Ref, b: Ref): boolean {
 
 /** The access of the change's resource, refused unless the server answered for that resource. */
 async function readAccess(sharing: Client, change: AccessChange) {
-	const described = checkedDescription(
-		await call(() => sharing.describeAccess({ resource: change.resource })),
-		change.resource,
-	);
+	const described = await describeAccess(sharing, change.resource);
 	if (!described.ok) {
 		throw new CliError(
 			"NOT_FOUND_OR_DENIED",
@@ -92,7 +94,16 @@ async function readAccess(sharing: Client, change: AccessChange) {
 	}
 	const access = described.access;
 	const member = access.members.find((entry) => sameRef(entry.subject, change.subject));
-	return { access, before: memberState(member) };
+	const inherited =
+		access.inherited?.some((entry) => sameRef(entry.subject, change.subject)) ?? false;
+	if (inherited && !member && change.kind !== "grantRole") {
+		throw new CliError(
+			"NO_DIRECT_MEMBERSHIP",
+			`${formatRef(change.subject)} has only inherited memberships on ${formatRef(change.resource)}. Change those on the items where they were granted`,
+			1,
+		);
+	}
+	return { access, before: memberState(member), inherited };
 }
 
 /**
@@ -100,9 +111,12 @@ async function readAccess(sharing: Client, change: AccessChange) {
  * cannot read is refused, so nothing is previewed that the caller could not see.
  */
 export async function previewChange(sharing: Client, change: AccessChange): Promise<ChangePreview> {
-	const { access, before } = await readAccess(sharing, change);
+	const { access, before, inherited } = await readAccess(sharing, change);
 	const after = afterState(change, before);
 	const warnings: string[] = [];
+	if (inherited) {
+		warnings.push("Only the direct membership changes. Inherited memberships remain in place");
+	}
 	if (sameRef(access.owner.subject, change.subject)) {
 		warnings.push(
 			`${formatRef(change.subject)} owns ${formatRef(change.resource)}; the owner's access is not a membership`,
@@ -118,7 +132,7 @@ export async function previewChange(sharing: Client, change: AccessChange): Prom
 	}
 	const verb =
 		change.kind === "grantRole" ? "Grant" : change.kind === "changeRole" ? "Change" : "Revoke";
-	const summary = `${verb} ${formatRef(change.subject)} on ${formatRef(change.resource)}: ${describeState(before)} → ${describeState(after)}`;
+	const summary = `${verb} ${formatRef(change.subject)} on ${formatRef(change.resource)}: ${describeState(before, inherited)} → ${describeState(after, inherited)}`;
 	return Object.freeze({
 		change,
 		sharingRevision: access.sharingRevision,
@@ -159,22 +173,6 @@ function outcomeUnknown(error: unknown): boolean {
 	if (!(error instanceof SharingHttpError)) return true;
 	const refusal = error.status >= 400 && error.status < 500 && error.code !== "UNEXPECTED_RESPONSE";
 	return !refusal;
-}
-
-/**
- * A server that cannot apply `sharing.executeIfUnchanged`. An older Rolebook handler answers an
- * operation it does not know with 404 `UNKNOWN_OPERATION`, and a host router that has no such
- * route (an older Better Auth plugin) with its own 404 body. A newer handler gives the same
- * `UNKNOWN_OPERATION` when its sharing runtime does not declare `conditionalExecution`, without
- * calling it. Otherwise this operation never answers 404, so in every case nothing was applied, and
- * the change is not sent without its precondition.
- */
-function preconditionUnsupported(error: unknown): boolean {
-	return (
-		error instanceof SharingHttpError &&
-		error.status === 404 &&
-		(error.code === "UNKNOWN_OPERATION" || error.code === "UNEXPECTED_RESPONSE")
-	);
 }
 
 /**
@@ -225,7 +223,9 @@ export async function applyChange(
 				2,
 				true,
 			);
-		if (preconditionUnsupported(error)) {
+		// A missing route or a runtime without conditionalExecution cannot apply this
+		// operation. Never retry a write without its precondition.
+		if (isUnsupportedOperation(error)) {
 			throw new CliError(
 				"PRECONDITION_UNSUPPORTED",
 				retry
