@@ -2,6 +2,7 @@ import { z } from "zod";
 import { DESIRED_STATE_TTL_MS, MUTATION_TTL_MS, READ_TTL_MS } from "./constants.js";
 import {
 	AccessView,
+	AccessViewV2,
 	AuditEvent,
 	Change,
 	ChangePreview,
@@ -13,10 +14,12 @@ import {
 	GuardrailsDocument,
 	Hash,
 	ImpactReport,
+	ImpactReportV2,
 	Item,
 	OpaqueId,
 	Person,
 	PersonAccessPage,
+	PersonAccessPageV2,
 	Ref,
 	RolesDocument,
 	TenantRolesResult,
@@ -54,6 +57,16 @@ const AuditCursor = z
 	.max(2048)
 	.refine((value) => value.isWellFormed(), "Must be well-formed Unicode");
 const AuditEvents = z.array(AuditEvent).max(100);
+const describeParams = z.strictObject({ ...tenant, resource: Ref });
+const forPersonParams = z.strictObject({
+	...tenant,
+	subject: Ref,
+	type: OpaqueId,
+	cursor: z.string().optional(),
+	limit: z.number().int().min(1).max(50),
+});
+const policyPreviewParams = z.strictObject({ document: RolesDocument });
+const rolePreviewParams = z.strictObject({ ...tenant, roles: z.array(CustomRole) });
 export const commandSchemas = {
 	"directory.listCustomers": { params: z.strictObject(paging), result: page(Customer) },
 	"directory.getCustomer": {
@@ -77,17 +90,10 @@ export const commandSchemas = {
 		params: z.strictObject({ ...tenant, ...paging, type: OpaqueId }),
 		result: page(Item),
 	},
-	"access.describe": { params: z.strictObject({ ...tenant, resource: Ref }), result: AccessView },
-	"access.forPerson": {
-		params: z.strictObject({
-			...tenant,
-			subject: Ref,
-			type: OpaqueId,
-			cursor: z.string().optional(),
-			limit: z.number().int().min(1).max(50),
-		}),
-		result: PersonAccessPage,
-	},
+	"access.describe": { params: describeParams, result: AccessView },
+	"access.describe.v2": { params: describeParams, result: AccessViewV2 },
+	"access.forPerson": { params: forPersonParams, result: PersonAccessPage },
+	"access.forPerson.v2": { params: forPersonParams, result: PersonAccessPageV2 },
 	"access.explain": {
 		params: z.strictObject({
 			...tenant,
@@ -102,11 +108,10 @@ export const commandSchemas = {
 		params: z.strictObject({ ...tenant, change: Change }),
 		result: ChangePreview,
 	},
-	"policy.preview": { params: z.strictObject({ document: RolesDocument }), result: ImpactReport },
-	"tenantRoles.preview": {
-		params: z.strictObject({ ...tenant, roles: z.array(CustomRole) }),
-		result: ImpactReport,
-	},
+	"policy.preview": { params: policyPreviewParams, result: ImpactReport },
+	"policy.preview.v2": { params: policyPreviewParams, result: ImpactReportV2 },
+	"tenantRoles.preview": { params: rolePreviewParams, result: ImpactReport },
+	"tenantRoles.preview.v2": { params: rolePreviewParams, result: ImpactReportV2 },
 	"tenantRoles.usage": {
 		params: z.strictObject({
 			...tenant,
@@ -270,11 +275,15 @@ export const COMMAND_TTL_MS: Readonly<Record<CommandName, number>> = Object.free
 	"directory.getPeople": READ_TTL_MS,
 	"directory.listResources": READ_TTL_MS,
 	"access.describe": READ_TTL_MS,
+	"access.describe.v2": READ_TTL_MS,
 	"access.forPerson": READ_TTL_MS,
+	"access.forPerson.v2": READ_TTL_MS,
 	"access.previewChange": MUTATION_TTL_MS,
 	"access.explain": READ_TTL_MS,
 	"policy.preview": MUTATION_TTL_MS,
+	"policy.preview.v2": MUTATION_TTL_MS,
 	"tenantRoles.preview": MUTATION_TTL_MS,
+	"tenantRoles.preview.v2": MUTATION_TTL_MS,
 	"tenantRoles.usage": READ_TTL_MS,
 	"governance.listRequests": READ_TTL_MS,
 	"delegation.listGrants": READ_TTL_MS,

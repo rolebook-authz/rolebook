@@ -96,9 +96,13 @@ function previewOf(
 			},
 		},
 	} as unknown as ResolvedOptions;
-	const report = policyPreviewCommand(options, {
-		document: { format: "rolebook.roles/1", roles: {} },
-	});
+	const report = policyPreviewCommand(
+		options,
+		{
+			document: { format: "rolebook.roles/1", roles: {} },
+		},
+		true,
+	);
 	return { report, calls, requests, cursors };
 }
 
@@ -159,13 +163,17 @@ describe("policy.preview custom-role changes", () => {
 		);
 		// Role r{i} has i + 1 memberships in each tenant: 55 a tenant.
 		expect(await report).toEqual({
-			scanned: { memberships: 55_000, mappedRolePeople: 55_000, truncated: false },
-			peopleGaining: 55_000,
+			version: 2,
+			scanned: { sampledPairs: 0, roleMemberships: 55_000, truncated: false },
+			peopleGaining: 0,
 			peopleLosing: 0,
+			membershipsGaining: 55_000,
+			membershipsLosing: 0,
 			changes: labels.map((_, index) => ({
 				direction: "gain",
 				permission: `project:p${index}`,
-				people: (index + 1) * 1_000,
+				people: 0,
+				memberships: (index + 1) * 1_000,
 				items: 0,
 				examples: [],
 			})),
@@ -203,14 +211,18 @@ describe("policy.preview custom-role changes", () => {
 			},
 		);
 		expect(await report).toEqual({
-			scanned: { memberships: 208, mappedRolePeople: 207, truncated: false },
-			peopleGaining: 7,
-			peopleLosing: 204,
+			version: 2,
+			scanned: { sampledPairs: 1, roleMemberships: 207, truncated: false },
+			peopleGaining: 0,
+			peopleLosing: 1,
+			membershipsGaining: 7,
+			membershipsLosing: 203,
 			changes: [
 				{
 					direction: "lose",
 					permission: "project:sampled",
 					people: 1,
+					memberships: 0,
 					items: 1,
 					examples: [
 						{
@@ -220,11 +232,46 @@ describe("policy.preview custom-role changes", () => {
 						},
 					],
 				},
-				{ direction: "gain", permission: "project:read", people: 2, items: 0, examples: [] },
-				{ direction: "lose", permission: "project:update", people: 200, items: 0, examples: [] },
-				{ direction: "gain", permission: "project:share", people: 3, items: 0, examples: [] },
-				{ direction: "lose", permission: "project:read", people: 3, items: 0, examples: [] },
-				{ direction: "gain", permission: "folder:read", people: 2, items: 0, examples: [] },
+				{
+					direction: "gain",
+					permission: "project:read",
+					people: 0,
+					memberships: 2,
+					items: 0,
+					examples: [],
+				},
+				{
+					direction: "lose",
+					permission: "project:update",
+					people: 0,
+					memberships: 200,
+					items: 0,
+					examples: [],
+				},
+				{
+					direction: "gain",
+					permission: "project:share",
+					people: 0,
+					memberships: 3,
+					items: 0,
+					examples: [],
+				},
+				{
+					direction: "lose",
+					permission: "project:read",
+					people: 0,
+					memberships: 3,
+					items: 0,
+					examples: [],
+				},
+				{
+					direction: "gain",
+					permission: "folder:read",
+					people: 0,
+					memberships: 2,
+					items: 0,
+					examples: [],
+				},
 			],
 			people: [],
 		});
@@ -261,9 +308,12 @@ describe("policy.preview custom-role changes", () => {
 			[{ tenantId: "a", roles: [role("custom:one", []), role("custom:two", [])] }],
 		]);
 		expect(await report).toEqual({
-			scanned: { memberships: 0, mappedRolePeople: 0, truncated: false },
+			version: 2,
+			scanned: { sampledPairs: 0, roleMemberships: 0, truncated: false },
 			peopleGaining: 0,
 			peopleLosing: 0,
+			membershipsGaining: 0,
+			membershipsLosing: 0,
 			changes: [],
 			people: [],
 		});
@@ -291,11 +341,21 @@ describe("policy.preview custom-role changes", () => {
 			},
 		);
 		expect(await report).toEqual({
-			scanned: { memberships: 4, mappedRolePeople: 4, truncated: false },
-			peopleGaining: 4,
+			version: 2,
+			scanned: { sampledPairs: 0, roleMemberships: 4, truncated: false },
+			peopleGaining: 0,
 			peopleLosing: 0,
+			membershipsGaining: 4,
+			membershipsLosing: 0,
 			changes: [
-				{ direction: "gain", permission: "project:read", people: 4, items: 0, examples: [] },
+				{
+					direction: "gain",
+					permission: "project:read",
+					people: 0,
+					memberships: 4,
+					items: 0,
+					examples: [],
+				},
 			],
 			people: [],
 		});
@@ -335,11 +395,21 @@ describe("policy.preview custom-role changes", () => {
 			]),
 		);
 		expect(await report).toEqual({
-			scanned: { memberships: 10, mappedRolePeople: 10, truncated: true },
-			peopleGaining: 10,
+			version: 2,
+			scanned: { sampledPairs: 0, roleMemberships: 10, truncated: true },
+			peopleGaining: 0,
 			peopleLosing: 0,
+			membershipsGaining: 10,
+			membershipsLosing: 0,
 			changes: [
-				{ direction: "gain", permission: "project:read", people: 10, items: 0, examples: [] },
+				{
+					direction: "gain",
+					permission: "project:read",
+					people: 0,
+					memberships: 10,
+					items: 0,
+					examples: [],
+				},
 			],
 			people: [],
 		});

@@ -39,6 +39,25 @@ This package was published as `@rolebook/connector-protocol` up to 1.1.0.
 - **Backoff** (`reconnectDelay`): full jitter over `min(60 s, 1 s × 2^attempt)`.
 - **Constants**: timeouts, TTLs, batch and lookup limits, and `CLOSE_CODES`.
 
+## Versioned reads
+
+The frame version stays at 1. Deploy Console support before enabling `readDetails` on a connector.
+An older console rejects `read.v2` in `hello`, and an older connector closes the connection on
+an unknown command. Send a command below only when `hello.capabilities` includes **both**
+`read.v2` and its original capability. The signed name selects the strict result schema.
+Parameters and time limits stay the same as for the original command. The new results require
+`version: 2` and the original schemas remain strict.
+
+| Command | Original capability | Result |
+| --- | --- | --- |
+| `access.describe.v2` | `access.read` | `AccessViewV2` includes `access.inherited` and preserves `roleUnavailable: true` on direct members, inherited members and pending invitations |
+| `access.forPerson.v2` | `access.read` | `PersonAccessPageV2` preserves `{ kind: "other" }` for access Sharing cannot attribute to a direct grant |
+| `policy.preview.v2` | `policy.preview` | `ImpactReportV2` counts distinct sampled people separately from role memberships |
+| `tenantRoles.preview.v2` | `tenantRoles` | `ImpactReportV2` counts affected role memberships with no sampled people |
+
+Original access reads refuse a result that would lose those details. For the meaning of preview
+counters and the legacy truncation flag, see [Access details and preview counts](https://rolebook.dev/docs/connect-to-rolebook-console#access-details-and-preview-counts).
+
 ## Guardrails
 
 A connector that can run [`@rolebook/guardrails`](../guardrails) policies advertises the

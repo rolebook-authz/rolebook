@@ -6,6 +6,8 @@ import { AppSchema, Counter, Hash, OpaqueId, OutboxEvent, Timestamp } from "./wi
 export const Capability = z.enum([
 	"directory",
 	"access.read",
+	// The signed .v2 reads also require their original capability.
+	"read.v2",
 	"access.explain",
 	"sharing.execute",
 	"command.lookup",

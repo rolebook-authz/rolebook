@@ -68,15 +68,23 @@ atomic `customRoles.set` call. The guide lists what remains outside the connecto
 | --- | --- | --- |
 | `sharing.execute`, `command.lookup` | always | `sharing.execute`, `command.lookup` |
 | `directory` | `directory` handlers are passed | `directory.*` |
+| `access.read` | `accessRead: true` and `authorizeAdministration` is passed | `access.describe`, `access.forPerson`, `access.previewChange`, `governance.listRequests`, `delegation.listGrants` |
+| `policy.preview` | `policyPreview: true`, versioned Sharing, `previewSample` and `authorizeAdministration` | `policy.preview` |
+| `read.v2` | `readDetails: true` and at least one of `access.read`, `policy.preview` or `tenantRoles` | The [versioned reads](https://rolebook.dev/docs/connect-to-rolebook-console#access-details-and-preview-counts) for those capabilities |
 | `access.explain` | `inspection: true` and `sharing.inspectionEnabled` | `access.explain` |
 | `policy.console` | `schema.policySource` is `"console"`, Sharing is versioned, and `authorizeAdministration` is passed | `policy.activate` |
-| `tenantRoles` | Sharing has `customRoles.set` and `authorizeAdministration` is passed | `tenantRoles.set` |
+| `tenantRoles` | Sharing has `customRoles.set` and `authorizeAdministration` is passed | `tenantRoles.set`, `tenantRoles.preview`, `tenantRoles.usage` |
 | `guardrails` | `guardrails` and `authorizeAdministration` are passed | `guardrails.activate` |
 | `audit.outbox` | `audit` is passed | audit batches |
 | `audit.read` | `auditRead` is passed | `audit.list` |
 | `decision.events` (deprecated) | `enableDecisionEvents: true` | decision batches |
 
 Every other command answers `UNSUPPORTED_COMMAND`.
+
+Upgrade Console before enabling `readDetails`. Older consoles reject the new capability.
+Original access reads return `UNSUPPORTED_COMMAND` when they would omit an inherited grant,
+an unavailable role or an indirect access reason. Preview people counts cover distinct sampled
+subjects. Use the versioned previews for separate counts of affected role memberships.
 
 `auditRead` lets the console read the Sharing audit history in your database, one page per request, when
 your `authorize` answers `true`. It needs the original Sharing instance, a first-party PostgreSQL or

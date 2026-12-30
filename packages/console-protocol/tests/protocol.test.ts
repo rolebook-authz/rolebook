@@ -45,6 +45,36 @@ for (const [name, schemas] of Object.entries(commandSchemas)) {
 			test(`${name} rejects ${part}.${field}`, () =>
 				expect(schemas[part].safeParse({ ...example[part], [field]: 42n }).success).toBe(false));
 }
+test("the signed read name selects one strict result version", () => {
+	for (const name of [
+		"access.describe",
+		"access.forPerson",
+		"policy.preview",
+		"tenantRoles.preview",
+	] as const) {
+		const v2 = `${name}.v2` as const;
+		expect(commandSchemas[name].result.safeParse(commandExamples[v2].result).success).toBe(false);
+		expect(commandSchemas[v2].result.safeParse(commandExamples[name].result).success).toBe(false);
+		expect(
+			commandSchemas[v2].result.safeParse({ ...commandExamples[v2].result, version: 1 }).success,
+		).toBe(false);
+	}
+});
+test("an inherited role has an ancestor and only an unavailable role carries the flag", () => {
+	const { result } = commandExamples["access.describe.v2"];
+	const schema = commandSchemas["access.describe.v2"].result;
+	for (const invalid of [
+		{ depth: 0 },
+		{ from: undefined },
+		{ roleUnavailable: false },
+		{ token: "secret" },
+	]) {
+		const inherited = [{ ...result.access.inherited[0], ...invalid }];
+		expect(schema.safeParse({ ...result, access: { ...result.access, inherited } }).success).toBe(
+			false,
+		);
+	}
+});
 test("frame transport bounds and binary refusal", () => {
 	for (const value of [
 		new Uint8Array(),
@@ -291,7 +321,9 @@ test("every command has its own signed-window limit", () => {
 		"sharing.execute": 60_000,
 		"access.previewChange": 60_000,
 		"policy.preview": 60_000,
+		"policy.preview.v2": 60_000,
 		"tenantRoles.preview": 60_000,
+		"tenantRoles.preview.v2": 60_000,
 	};
 	for (const name of CommandName.options)
 		expect([name, commandTtlMs(name)]).toEqual([name, expected[name] ?? 15_000]);

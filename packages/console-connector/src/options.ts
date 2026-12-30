@@ -247,6 +247,11 @@ export interface ConsoleConnectorOptions {
 	 */
 	readonly accessRead?: boolean;
 	/**
+	 * Advertise `read.v2` alongside enabled reads. Requires a Console that understands the new
+	 * capability. A versioned command still needs its original capability and authorization.
+	 */
+	readonly readDetails?: boolean;
+	/**
 	 * Advertise `policy.preview`. Default false. Also needs `authorizeAdministration`, a versioned
 	 * Sharing instance with `policies.previewImpact`, and `previewSample`.
 	 */
@@ -430,6 +435,7 @@ export const OPTION_NAMES = Object.keys({
 	authorizeAdministration: true,
 	exportInvitationTokens: true,
 	accessRead: true,
+	readDetails: true,
 	policyPreview: true,
 	previewSample: true,
 	delegatedGrants: true,
@@ -557,7 +563,7 @@ export function resolveOptions(input: ConsoleConnectorOptions): ResolvedOptions 
 		// the same environment, would leave the application running whatever that one holds.
 		if (guardrails.state !== state) throw new TypeError("Guardrails read another state store");
 	}
-	for (const flag of ["accessRead", "policyPreview"] as const)
+	for (const flag of ["accessRead", "readDetails", "policyPreview"] as const)
 		if (options[flag] !== undefined && typeof options[flag] !== "boolean")
 			throw new TypeError(`Invalid ${flag} flag`);
 	for (const hook of ["previewSample", "delegatedGrants"] as const)

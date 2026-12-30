@@ -85,8 +85,24 @@ export class CommandFailure extends Error {
 	}
 }
 
+/** Only the result format changes. Use the same capability, authorization and handler for each read. */
+function baseCommand(name: CommandName) {
+	switch (name) {
+		case "access.describe.v2":
+			return "access.describe";
+		case "access.forPerson.v2":
+			return "access.forPerson";
+		case "policy.preview.v2":
+			return "policy.preview";
+		case "tenantRoles.preview.v2":
+			return "tenantRoles.preview";
+		default:
+			return name;
+	}
+}
+
 /** The command each capability covers. A command outside an advertised capability is refused. */
-const CAPABILITY_OF: Readonly<Record<CommandName, Capability>> = {
+const CAPABILITY_OF: Readonly<Record<ReturnType<typeof baseCommand>, Capability>> = {
 	"directory.listCustomers": "directory",
 	"directory.getCustomer": "directory",
 	"directory.searchPeople": "directory",
@@ -168,6 +184,13 @@ export function capabilities(options: ResolvedOptions): Capability[] {
 	// policy store that does not implement `writeTenantRoleSet`) does not offer role sets.
 	if (administered && typeof options.sharing.customRoles?.set === "function")
 		result.push("tenantRoles");
+	if (
+		options.readDetails === true &&
+		(result.includes("access.read") ||
+			result.includes("policy.preview") ||
+			result.includes("tenantRoles"))
+	)
+		result.push("read.v2");
 	if (options.enableDecisionEvents === true) result.push("decision.events");
 	if (options.audit) result.push("audit.outbox");
 	if (options.auditReadSettings) result.push("audit.read");
@@ -409,7 +432,13 @@ export function assertSupported(options: ResolvedOptions, name: CommandName) {
 	// Policy written in code is not the console's to change, whatever the Sharing instance offers.
 	if (name === "policy.activate" && options.schema.policySource === "code")
 		throw new CommandFailure("POLICY_SOURCE_CODE");
-	if (!IMPLEMENTED.has(name) || !capabilities(options).includes(CAPABILITY_OF[name]))
+	const base = baseCommand(name);
+	const offered = capabilities(options);
+	if (
+		!IMPLEMENTED.has(base) ||
+		!offered.includes(CAPABILITY_OF[base]) ||
+		(base !== name && !offered.includes("read.v2"))
+	)
 		throw new CommandFailure("UNSUPPORTED_COMMAND");
 }
 
@@ -1661,8 +1690,11 @@ async function directory(options: ResolvedOptions, frame: Command): Promise<unkn
 
 /** One admitted preview or inspection command; the host's check runs first, every time. */
 async function adminRead(options: ResolvedOptions, frame: Command): Promise<unknown> {
-	const name = frame.name;
-	const params = commandSchemas[name].params.parse(frame.params) as { readonly tenantId?: string };
+	const name = baseCommand(frame.name);
+	const detailed = name !== frame.name;
+	const params = commandSchemas[frame.name].params.parse(frame.params) as {
+		readonly tenantId?: string;
+	};
 	if (name === "policy.preview") await assertAdministration(options, { operation: name });
 	else if (name === "tenantRoles.preview" || name === "tenantRoles.usage")
 		await assertAdministration(options, { operation: name, tenantId: params.tenantId as string });
@@ -1674,9 +1706,13 @@ async function adminRead(options: ResolvedOptions, frame: Command): Promise<unkn
 	try {
 		switch (name) {
 			case "access.describe":
-				return await describeAccessCommand(options, params as CommandParams<typeof name>);
+				return await describeAccessCommand(options, params as CommandParams<typeof name>, detailed);
 			case "access.forPerson":
-				return await accessForPersonCommand(options, params as CommandParams<typeof name>);
+				return await accessForPersonCommand(
+					options,
+					params as CommandParams<typeof name>,
+					detailed,
+				);
 			case "access.previewChange": {
 				const typed = params as CommandParams<typeof name>;
 				return await previewChangeCommand(
@@ -1690,9 +1726,13 @@ async function adminRead(options: ResolvedOptions, frame: Command): Promise<unkn
 			case "delegation.listGrants":
 				return await delegationGrantsCommand(options, params as CommandParams<typeof name>);
 			case "policy.preview":
-				return await policyPreviewCommand(options, params as CommandParams<typeof name>);
+				return await policyPreviewCommand(options, params as CommandParams<typeof name>, detailed);
 			case "tenantRoles.preview":
-				return await tenantRolesPreviewCommand(options, params as CommandParams<typeof name>);
+				return await tenantRolesPreviewCommand(
+					options,
+					params as CommandParams<typeof name>,
+					detailed,
+				);
 			default:
 				return await tenantRolesUsageCommand(options, params as CommandParams<"tenantRoles.usage">);
 		}
@@ -1795,7 +1835,7 @@ export async function runCommand(
 		if (frame.name !== "sharing.execute") effectTime(options, deadline);
 		const p = <N extends CommandName>(name: N) =>
 			commandSchemas[name].params.parse(frame.params) as CommandParams<N>;
-		switch (frame.name) {
+		switch (baseCommand(frame.name)) {
 			case "sharing.execute":
 				return await execute(options, frame, deadline, context);
 			case "command.lookup":
