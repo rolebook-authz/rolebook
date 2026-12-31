@@ -73,9 +73,26 @@ export function assertSafeSkillsClone(
 			`clone origin remote (${remoteUrl}) does not match ${expectedRepo}`,
 		);
 	}
-	const cloneStatus = git(["status", "--porcelain"], resolvedDest);
+	const cloneStatus = git(
+		[
+			"status",
+			"--porcelain=v1",
+			"--ignored=matching",
+			"--untracked-files=all",
+			"--ignore-submodules=none",
+		],
+		resolvedDest,
+	);
 	if (cloneStatus !== "") {
-		throw new BuildFailure(resolvedDest, "destination clone has uncommitted or untracked changes");
+		throw new BuildFailure(
+			resolvedDest,
+			"destination clone has uncommitted or untracked changes or ignored files",
+		);
+	}
+	// Status can omit local edits to skip-worktree (S) or assume-unchanged (lowercase) files.
+	const tracked = git(["ls-files", "-v", "-z"], resolvedDest);
+	if (/(?:^|\0)[Sa-z] /.test(tracked)) {
+		throw new BuildFailure(resolvedDest, "destination clone has index flags that can hide edits");
 	}
 }
 

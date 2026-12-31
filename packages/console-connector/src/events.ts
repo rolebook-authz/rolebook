@@ -67,7 +67,8 @@ export function createEventHub(): ConsoleConnectorEvents & {
 		emit(event) {
 			for (const listener of listeners.get(event.type) ?? []) {
 				try {
-					(listener as (event: ConsoleConnectorEvent) => void)(event);
+					const returned = (listener as (event: ConsoleConnectorEvent) => unknown)(event);
+					void Promise.resolve(returned).catch(ignore);
 				} catch {
 					// A host listener cannot change connector behaviour.
 				}

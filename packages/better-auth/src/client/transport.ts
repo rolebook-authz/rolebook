@@ -145,14 +145,22 @@ export async function fetchScope(
 	signal?: AbortSignal,
 	timeoutMs = SCOPE_TIMEOUT_MS,
 ): Promise<ScopeRead> {
+	const network = { kind: "unavailable", code: "NETWORK" } as const;
+	if (signal?.aborted) return network;
 	const controller = new AbortController();
-	const onAbort = () => controller.abort(signal?.reason);
-	if (signal?.aborted) controller.abort(signal.reason);
-	else signal?.addEventListener("abort", onAbort, { once: true });
-	const timer = setTimeout(() => controller.abort(new Error("scope read timed out")), timeoutMs);
+	let stop: (reason: unknown) => void;
+	const stopped = new Promise<undefined>((resolve) => {
+		stop = (reason) => {
+			resolve(undefined);
+			controller.abort(reason);
+		};
+	});
+	const onAbort = () => stop(signal?.reason);
+	signal?.addEventListener("abort", onAbort, { once: true });
+	const timer = setTimeout(() => stop(new Error("scope read timed out")), timeoutMs);
 	let resolved: string | undefined;
 	try {
-		const result = await $fetch(SCOPE_PATH, {
+		const request = $fetch(SCOPE_PATH, {
 			method: "GET",
 			signal: controller.signal,
 			throw: false,
@@ -161,6 +169,9 @@ export async function fetchScope(
 				resolved = String(context.url);
 			},
 		});
+		// A custom transport may ignore abort. The race also observes any late rejection.
+		const result = await Promise.race([stopped, request]);
+		if (result === undefined || controller.signal.aborted) return network;
 		if (result.error !== null && result.error !== undefined) {
 			const { status, code } = errorDetails(result.error);
 			if (status === 401 && code === "UNAUTHENTICATED") return { kind: "signed_out" };
@@ -174,7 +185,7 @@ export async function fetchScope(
 		if (sharingBase === undefined) return { kind: "unavailable", code: "UNEXPECTED_RESPONSE" };
 		return { kind: "ready", scope: decoded.scope, sharingBase };
 	} catch {
-		return { kind: "unavailable", code: "NETWORK" };
+		return network;
 	} finally {
 		clearTimeout(timer);
 		signal?.removeEventListener("abort", onAbort);

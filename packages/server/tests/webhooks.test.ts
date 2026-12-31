@@ -527,6 +527,57 @@ describe("delivery passes", () => {
 		}
 	});
 
+	for (const scenario of ["redirect", "declared", "streamed", "stalled"] as const) {
+		test(`a ${scenario} body with a pending cancel cannot keep the worker busy`, async () => {
+			const memory = memoryStore([change(1)]);
+			let cancellations = 0;
+			const cancel = () => {
+				cancellations++;
+				return new Promise<void>(() => {});
+			};
+			const delivery = createWebhookDelivery({
+				store: memory.store,
+				endpoints: [endpoint],
+				requestTimeoutMs: 20,
+				maxAttempts: 2,
+				maxResponseBytes: 1,
+				fetch: answer(() => {
+					if (scenario === "stalled") {
+						// Even cancel does not unblock this reader.
+						const reader = { read: () => new Promise(() => {}), cancel };
+						return {
+							status: 200,
+							headers: new Headers(),
+							body: { getReader: () => reader },
+						} as unknown as Response;
+					}
+					const body = new ReadableStream({
+						start(controller) {
+							if (scenario === "streamed") controller.enqueue(new Uint8Array(2));
+						},
+						cancel,
+					});
+					return new Response(body, {
+						status: scenario === "redirect" ? 302 : 200,
+						headers: scenario === "declared" ? { "content-length": "2" } : {},
+					});
+				}),
+			});
+			expect((await delivery.runOnce()).endpoints[0]?.failed).toBeUndefined();
+			expect(memory.entries[0]?.state).toBe("ready");
+			expect(memory.entries[0]?.delays).toHaveLength(1);
+			expect((await delivery.runOnce()).endpoints[0]?.failed).toBeUndefined();
+			const code =
+				scenario === "stalled"
+					? "timeout"
+					: scenario === "redirect"
+						? "redirect"
+						: "response-too-large";
+			expect(memory.entries[0]?.reason).toBe(`dead-lettered after 2 attempts: ${code}`);
+			expect(cancellations).toBe(2);
+		});
+	}
+
 	test("accepts a 2xx response without a body", async () => {
 		const memory = memoryStore([change(1)]);
 		const delivery = createWebhookDelivery({

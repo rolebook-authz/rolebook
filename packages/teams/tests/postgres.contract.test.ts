@@ -17,6 +17,7 @@ import {
 } from "../src/sql.js";
 import {
 	expectCanonicalIdentities,
+	expectMemberIdBoundaries,
 	expectMembersConsistentWithTeamsOf,
 	seedMembersWorld,
 } from "./members-of-world.js";
@@ -289,6 +290,41 @@ for (const store of ["sql", "better-auth"] as const) {
 			await seedMembersWorld(runner, store, schema);
 			await expectMembersConsistentWithTeamsOf(teamsStackOver(executor, store, schema).directory);
 		}, 180_000);
+
+		test("membersOf checks UTF-16 boundaries across first and continuation pages", async () => {
+			const { schema, executor } = await prepare(store);
+			const runner = {
+				query: (sql: string, values?: unknown[]) => executor.query(sql, values as SqlValue[]),
+			};
+			await expectMemberIdBoundaries(
+				runner,
+				teamsStackOver(executor, store, schema).directory,
+				store,
+				schema,
+			);
+		}, 60_000);
+
+		test("membersOf checks UTF-16 boundaries with standard_conforming_strings off", async () => {
+			const { schema, executor } = await prepare(store);
+			const client = await connect(schema);
+			try {
+				await client.query("SET standard_conforming_strings = off");
+				const session: ParameterizedSqlExecutor = {
+					...executor,
+					async query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
+						return sqlResult(await client.query<TRow>(sql, [...values]));
+					},
+				};
+				await expectMemberIdBoundaries(
+					client,
+					teamsStackOver(session, store, schema).directory,
+					store,
+					schema,
+				);
+			} finally {
+				await client.end();
+			}
+		}, 60_000);
 
 		test("membersOf lists one canonical text identity for integer, uuid and text IDs", async () => {
 			if (store !== "sql") return;

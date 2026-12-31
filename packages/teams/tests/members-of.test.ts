@@ -7,6 +7,7 @@ import { createSqlTeamDirectory } from "../src/sql.js";
 import {
 	binaryOrder,
 	expectCanonicalIdentities,
+	expectMemberIdBoundaries,
 	expectMembersConsistentWithTeamsOf,
 	seedMembersWorld,
 	traverseMembers,
@@ -95,7 +96,7 @@ for (const store of ["sql", "better-auth"] as const) {
 					directory.membersOf({ tenantId: tenantA, group: design, limit }),
 					"INVALID_LIMIT",
 				);
-			for (const cursor of ["", "c".repeat(129), 42 as never, null as never])
+			for (const cursor of ["", "a\0b", "c".repeat(129), 42 as never, null as never])
 				await rejectsWith(
 					directory.membersOf({ tenantId: tenantA, group: design, limit: 10, cursor }),
 					"TEAM_RECORD_INVALID",
@@ -131,28 +132,11 @@ for (const store of ["sql", "better-auth"] as const) {
 			expect(count.rows[0]?.n).toBeGreaterThan(0);
 		});
 
-		test("fails the whole call on a malformed member row", async () => {
-			const { db, directory } = await seeded(store);
-			const insert =
-				store === "sql"
-					? `INSERT INTO app.team_member VALUES ($1, 'design', $2)`
-					: `INSERT INTO app."teamMember" ("id", "teamId", "userId") VALUES ('bad-' || $1, 'design', $1)`;
-			for (const bad of ["", "m".repeat(129)]) {
-				await db.query(insert, store === "sql" ? [tenantA, bad] : [bad]);
-				await rejectsWith(
-					directory.membersOf({ tenantId: tenantA, group: design, limit: 100 }),
-					"TEAM_RECORD_INVALID",
-				);
-				await db.query(
-					store === "sql"
-						? "DELETE FROM app.team_member WHERE user_id = $1"
-						: `DELETE FROM app."teamMember" WHERE "userId" = $1`,
-					[bad],
-				);
-			}
-			await expect(
-				directory.membersOf({ tenantId: tenantA, group: design, limit: 1 }),
-			).resolves.toMatchObject({ exhausted: false });
+		test("validates the entire team on first and continuation pages", async () => {
+			const db = new PGlite();
+			pgliteDatabases.push(db);
+			await createTeamSchema(db, store);
+			await expectMemberIdBoundaries(db, postgresTeamsStack(db, store).directory, store);
 		});
 	});
 }
@@ -169,6 +153,21 @@ describe("membersOf canonical identities (S33-2)", () => {
 			"typed",
 		);
 	});
+});
+
+test("membersOf rejects embedded NUL even if a custom executor returns it", async () => {
+	const directory = createSqlTeamDirectory({
+		executor: {
+			query: async () => ({ rows: [{ subject_id: "a\0b" } as never], rowCount: 1 }),
+			transaction: async () => {
+				throw new Error("unexpected transaction");
+			},
+		},
+	});
+	await rejectsWith(
+		directory.membersOf({ tenantId: tenantA, group: design, limit: 1 }),
+		"TEAM_RECORD_INVALID",
+	);
 });
 
 describe("membersOf tenant isolation", () => {
@@ -195,6 +194,12 @@ describe("membersOf tenant isolation", () => {
 		expect((await traverseMembers(directory, tenantA, eng, 1)).ids).toEqual(["ann"]);
 		expect((await traverseMembers(directory, tenantB, eng, 1)).ids).toEqual(["ben", "cat"]);
 		expect((await traverseMembers(directory, "tenant_c", eng, 1)).ids).toEqual([]);
+		await db.query("INSERT INTO app.team_member VALUES ($1, 'eng', '')", [tenantB]);
+		expect((await traverseMembers(directory, tenantA, eng, 1)).ids).toEqual(["ann"]);
+		await rejectsWith(
+			directory.membersOf({ tenantId: tenantB, group: eng, limit: 1 }),
+			"TEAM_RECORD_INVALID",
+		);
 		for (const [tenantId, user, teams] of [
 			[tenantA, "ann", ["eng"]],
 			[tenantA, "ben", []],

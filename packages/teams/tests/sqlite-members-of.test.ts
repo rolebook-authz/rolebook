@@ -114,12 +114,13 @@ function directoryFor(executor: ParameterizedSqliteExecutor, mode: SqliteStoreMo
 
 function trackingExecutor(
 	base: ParameterizedSqliteExecutor,
-	onQuery: (sql: string) => void,
+	onQuery: (sql: string, rows: number) => void,
 ): ParameterizedSqliteExecutor {
 	return {
-		query(sql, values) {
-			onQuery(sql);
-			return base.query(sql, values);
+		async query<TRow extends Record<string, unknown>>(sql: string, values?: readonly SqlValue[]) {
+			const result = await base.query<TRow>(sql, values);
+			onQuery(sql, result.rows.length);
+			return result;
 		},
 		transaction(options, operation) {
 			return base.transaction(options, operation);
@@ -206,7 +207,7 @@ for (const mode of ["tenant-column", "globally-unique"] as const) {
 					directory.membersOf({ tenantId: tenantA, group: design, limit }),
 					"INVALID_LIMIT",
 				);
-			for (const cursor of ["", "c".repeat(129), 42 as never, null as never])
+			for (const cursor of ["", "a\0b", "c".repeat(129), 42 as never, null as never])
 				await rejectsWith(
 					directory.membersOf({ tenantId: tenantA, group: design, limit: 10, cursor }),
 					"TEAM_RECORD_INVALID",
@@ -712,6 +713,69 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 		).toEqual([]);
 	});
 
+	test("a one-member page transfers only the page and lookahead for long BMP IDs", async () => {
+		const db = await createSeededDb("tenant-column");
+		const group = { type: "team", id: "empty_team" };
+		const ids = Array.from({ length: 80 }, (_, i) => "界".repeat(98) + String(i).padStart(2, "0"));
+		ids.push(
+			"a".repeat(128),
+			"é".repeat(128),
+			"界".repeat(128),
+			"😀".repeat(64),
+			"😀".repeat(60) + "a".repeat(8),
+		);
+		for (const id of ids)
+			await sqlRun(db, "INSERT INTO team_member VALUES (?, 'empty_team', ?)", [tenantA, id]);
+		const transfers: number[] = [];
+		const executor = trackingExecutor(db, (_, rows) => transfers.push(rows));
+		const directory = createSqliteTeamDirectory({ executor });
+		const page = await directory.membersOf({ tenantId: tenantA, group, limit: 1 });
+		expect(page.members).toEqual([{ type: "user", id: "a".repeat(128) }]);
+		expect(transfers).toEqual([2]);
+		expect((await traverseMembers(directory, tenantA, group, 100)).ids).toEqual(binaryOrder(ids));
+	});
+
+	test("rejects short and oversized ill-formed UTF-8 beyond the page and lookahead", async () => {
+		const prefixZ = new Uint8Array(65).fill(0x7a);
+		const invalidSamples: readonly Uint8Array[] = [
+			new Uint8Array([0xff]),
+			new Uint8Array([0xc3]),
+			new Uint8Array([0x80]),
+			new Uint8Array([0xc0, 0x81]),
+			new Uint8Array([...prefixZ, 0xc0, ...new Uint8Array(128).fill(0x80)]),
+			new Uint8Array([0xc0, ...new Uint8Array(128).fill(0x80)]),
+			new Uint8Array(Array.from({ length: 128 }, () => [0xc0, 0x80]).flat()),
+			new Uint8Array(Array.from({ length: 65 }, () => [0xf5, 0x80, 0x80, 0x80]).flat()),
+			new Uint8Array(Array.from({ length: 65 }, () => [0xed, 0xa0, 0x80]).flat()),
+			new Uint8Array([0xc0, ...new Uint8Array(512).fill(0x80)]),
+		];
+		for (const bytes of invalidSamples) {
+			const db = await createSeededDb("tenant-column");
+			const directory = createSqliteTeamDirectory({ executor: db });
+			const input = { tenantId: tenantA, group: design, limit: 1 };
+			const page = await directory.membersOf(input);
+			await sqlRun(db, "INSERT INTO team_member VALUES (?, 'design', CAST(? AS TEXT))", [
+				tenantA,
+				bytes,
+			]);
+			await rejectsWith(directory.membersOf(input), "TEAM_RECORD_INVALID");
+			await rejectsWith(
+				directory.membersOf({ ...input, cursor: page.nextCursor as string }),
+				"TEAM_RECORD_INVALID",
+			);
+		}
+	});
+
+	test("ignores an application table named pragma_encoding", async () => {
+		const db = await createSeededDb("tenant-column");
+		const directory = createSqliteTeamDirectory({ executor: db });
+		const before = await directory.membersOf({ tenantId: tenantA, group: design, limit: 10 });
+		await sqlRun(db, "CREATE TABLE pragma_encoding (note TEXT)");
+		await sqlRun(db, "INSERT INTO pragma_encoding VALUES ('shadow')");
+		const after = await directory.membersOf({ tenantId: tenantA, group: design, limit: 10 });
+		expect(after).toEqual(before);
+	});
+
 	test("fails closed on continuation pages when a malformed membership (NULL, REAL, BLOB, empty, oversized) exists", async () => {
 		const db = openMemoryDb();
 		const executor = db;
@@ -737,12 +801,20 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 			new TextEncoder().encode("charlie"),
 			"",
 			"z".repeat(129),
+			"a\0b",
+			"界".repeat(129),
+			"é".repeat(129),
+			`${"😀".repeat(64)}a`,
 			// 65 emoji = 65 SQLite code points, but 130 UTF-16 code units (> 128).
 			"😀".repeat(65),
 			// Embedded NUL truncates SQLite's text length(), but UTF-16 length is 129 (> 128).
 			`a\u0000${"b".repeat(127)}`,
 		] as const) {
 			await sqlRun(db, "INSERT INTO team_member VALUES (?, 'design', ?)", [tenantA, bad]);
+			await rejectsWith(
+				directory.membersOf({ tenantId: tenantA, group: design, limit: 1 }),
+				"TEAM_RECORD_INVALID",
+			);
 			await rejectsWith(
 				directory.membersOf({
 					tenantId: tenantA,

@@ -435,8 +435,9 @@ again.
 - The URL is validated at startup: `https:` only, or `http:` for a loopback host (`localhost`,
   `127.0.0.0/8`, `[::1]`). URLs with credentials or a fragment are refused.
 - Redirects are not followed; a 3xx response is a failed attempt.
-- Each request has a deadline (`requestTimeoutMs`), and at most `maxResponseBytes` of the response
-  body is read.
+- The request deadline (`requestTimeoutMs`) includes reading the response body. A stalled read
+  counts as a timeout. If a body exceeds `maxResponseBytes` or the response redirects, the worker
+  records the failure without waiting for the response stream to finish cancelling.
 - Secrets are never logged, returned by `describe()`, or included in reports or error messages.
 
 **The URL is an operator decision.** Nothing here blocks private or link-local addresses (such as

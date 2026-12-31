@@ -209,6 +209,11 @@ function rollbackOfImportPlan(applied: ImportPlan): {
 
 ### `assessCutover`
 
+A report with more than 10,000 retained samples, an invalid reference or a malformed permission
+blocks cutover with `malformed_report`. Every acknowledgment needs a valid run ID, a policy digest
+and a positive integer sample ID. A malformed entry adds `malformed_acknowledgment` even when
+another entry explains the sample. Valid entries for other runs or policy digests are ignored.
+
 ```ts api="@rolebook/migrate"
 function assessCutover(input: {
   readonly report: ShadowReport;

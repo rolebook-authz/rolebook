@@ -596,9 +596,12 @@ firstPage.members;
 ```
 
 Teams are flat, so no team is returned and nothing is expanded. An unknown team, or one of another tenant,
-gives an empty exhausted page; a malformed row fails the whole call with `TEAM_RECORD_INVALID`; a `limit`
-outside 1 to 100 throws `INVALID_LIMIT`. A subject is in the full traversal exactly when `teamsOf()` reports
-the team for it.
+gives an empty exhausted page. A `limit` outside 1 to 100 throws `INVALID_LIMIT`. A subject is in the
+full traversal exactly when `teamsOf()` reports the team for it.
+
+Each page checks the whole team for malformed member IDs, including rows before the cursor or beyond
+the page. A null or empty ID, an embedded NUL or an ID longer than 128 UTF-16 code units fails the
+call with `TEAM_RECORD_INVALID`. A supplementary character such as 😀 counts as two units. A cursor that is not a valid opaque ID or contains an embedded NUL also throws `TEAM_RECORD_INVALID`, even when stored member IDs are valid.
 
 It enumerates direct directory membership, not effective eligibility or access, so its count is not an exact
 count of the people a grant to the team affects. IDs are compared and listed in their canonical text form

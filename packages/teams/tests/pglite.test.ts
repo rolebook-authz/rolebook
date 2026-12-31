@@ -20,6 +20,7 @@ import {
 	createSqlTeamDirectory,
 	DEFAULT_SQL_TEAM_TABLES,
 } from "../src/sql.js";
+import { expectMemberIdBoundaries } from "./members-of-world.js";
 import {
 	addTeamMemberSql,
 	baseIdentity,
@@ -62,6 +63,23 @@ async function database(store: TeamStore): Promise<PGlite> {
 	await createTeamSchema(created, store);
 	return created;
 }
+
+test("membersOf checks nullable IDs outside the page for only the requested team", async () => {
+	const db = await database("sql");
+	await db.exec(
+		"ALTER TABLE app.team_member DROP CONSTRAINT team_member_pkey, ALTER COLUMN user_id DROP NOT NULL",
+	);
+	const directory = postgresTeamsStack(db, "sql").directory;
+	await db.query(
+		"INSERT INTO app.team_member VALUES ($1, 'design', 'alice'), ($1, 'marketing', NULL), ($2, 'research', NULL)",
+		[tenantA, tenantB],
+	);
+	const input = { tenantId: tenantA, group: design, limit: 1 };
+	expect((await directory.membersOf(input)).members).toEqual([alice]);
+	await db.query("INSERT INTO app.team_member VALUES ($1, 'design', NULL)", [tenantA]);
+	for (const page of [input, { ...input, cursor: "alice" }])
+		await expect(directory.membersOf(page)).rejects.toMatchObject({ code: "TEAM_RECORD_INVALID" });
+});
 
 async function grantDirect(
 	db: PGlite,
@@ -107,6 +125,12 @@ function interleaveBeforeMutation(adapter: SharingAdapter, interleave: () => Pro
 
 for (const store of ["sql", "better-auth"] as const) {
 	describe(`PGlite teams with the ${store} directory`, () => {
+		test("membersOf checks UTF-16 boundaries with standard_conforming_strings off", async () => {
+			const db = await database(store);
+			await db.exec("SET standard_conforming_strings = off");
+			await expectMemberIdBoundaries(db, postgresTeamsStack(db, store).directory, store);
+		});
+
 		test("a duplicated team-membership row is one membership for reads and fenced mutations", async () => {
 			const db = await database(store);
 			const stack = postgresTeamsStack(db, store);

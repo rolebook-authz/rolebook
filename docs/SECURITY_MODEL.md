@@ -338,27 +338,47 @@ inherited access (`sharing.inheritance/1`) are implemented. Inherited access is 
   ancestors, a stale policy or configuration generation, a quarantined tenant, or an unusable
   local identity is refused with a typed `HIERARCHY_UNAVAILABLE`; it is never a shorter chain or a
   flat fallback. Expiry is judged at every scope with the read point's one instant.
-- **Activation is an authority change.** Activation refuses while any stored membership on a
-  would-be inheriting scope carries a reaching allow, and every policy or configuration generation
-  change invalidates it until it is activated again. The configuration generation binds the
-  hierarchy command map, the opted-in types and their member and ownership roles, public actions and
-  management permissions. Every inherited read, strict listing page and enrolled command (replays
-  included) refuses (`policy_incompatible`) when the evaluating definition's opted-in types or
-  mapping differ from the ones the adapters were enabled with, or from the admission's inheriting
-  types, and `activate` refuses a changed type set before changing anything. The public control
-  facade refuses, after the actor decision and on the same transaction, to enroll or activate a
-  tenant holding resources the hierarchy does not place; existing resources are not adopted.
+- **Activation is an authority change.** Every policy publish, tenant custom-role change, or
+  configuration generation change invalidates the active admission until the tenant is activated
+  again. On initial admission—or on readmission without a matching version 4 receipt-bound
+  authority baseline (for example after an older receipt, quarantine release, authority epoch
+  rotation, or a policy, custom-role, or configuration change that alters the admitted authority
+  semantics)—activation refuses while any stored membership on a would-be inheriting scope
+  carries a reaching allow. Once activation writes a version 4 baseline binding the admitted
+  authority semantics to its receipt, subsequent generations whose authority semantics match
+  that baseline exactly (including a configuration-generation label change that preserves the
+  authority-semantics digest) may retain existing reaching grants during readmission; operators
+  can scan a candidate beforehand with `previewPublishReadmission()` while the old generation is
+  active. The configuration
+  generation binds the hierarchy command map, the opted-in types and their member and ownership
+  roles, public actions and management permissions. Every inherited read, strict listing page and
+  enrolled command (replays included) refuses (`policy_incompatible`) when the evaluating
+  definition's opted-in types or mapping differ from the ones the adapters were enabled with, or
+  from the admission's inheriting types, and `activate` refuses a changed type set before changing
+  anything. Ordinary `enroll` and `activate` refuse, after the actor decision and on the same
+  transaction, when the tenant holds resources the hierarchy does not place (`unlinked_resources`).
+  Initialized existing resources can be placed through the authorized adoption path
+  (`enrollForAdoption()` and `adoptBatch()` while `building`, gated by a distinct
+  `bootstrap.actions.adoption` permission), followed by inventory and `activate()` (see
+  [Adopting existing resources](site/sharing/inheritance.mdx#adopting-existing-resources)).
   Sharing takes no lock on application tables: an atomic creation (row and initialization in one
   transaction) is ordered by the tenant barrier, and creating the row and initializing it in
-  separate transactions is unsupported for inheriting types. A row left unplaced that way blocks
-  activation until the application deletes it (and releases a quarantine a read may have set).
+  separate transactions is unsupported for inheriting types. An uninitialized out-of-band row
+  blocks enrollment until it is initialized or removed, and blocks activation until it is removed
+  (and any quarantine a read may have set must be released via `releaseQuarantine()`).
 - **Governed inherited access.** An active admission must match the evaluating versioned Sharing definition before governance reads or writes state. Ancestor memberships participate in effect-time approval and their denies bind owner recovery. Fresh governed ownership transfers are refused at inheriting scopes. The governance binding defaults to refusing inherited invitation authority. Set `allowInheritedUngovernedInvitations` only when ancestor invitations may bypass approval.
 
-- **Known operational limit: reconfiguration.** Any policy publish or tenant custom-role change
-  invalidates the activation. Re-activation refuses while a stored membership on an inheriting scope
-  carries a reaching allow, and membership writes are refused until the tenant is active, so such a
-  grant cannot be revoked in between. The contract prescribes this; the recovery is a sequence of
-  policy changes and activations (documented in the inherited-access guide), not a bypass.
+- **Known operational limit: blocked readmission.** When a policy publish, tenant custom-role
+  change, or configuration change alters the admitted authority semantics or otherwise lacks a
+  matching version 4 receipt-bound baseline, re-activation
+  refuses while a stored membership on an inheriting scope carries a reaching allow, and
+  membership writes remain refused until the tenant is active, so blocking grants cannot be
+  revoked in between. Recovery uses ordinary authorized operations—publishing a bridge generation
+  that reproduces the last admitted authority semantics (or, when a bridge is impossible, a
+  non-reaching policy), activating, revoking the blocking grants, and then publishing and
+  activating the target—as documented in
+  [Bounds and what is not supported](site/sharing/inheritance.mdx#bounds-and-what-is-not-supported),
+  never an administrative bypass or flat fallback.
 - **Descriptions.** `describeAccess()` decides inspection on the actor's own read before it reads
   every subject's chain memberships (bounded at 4096 rows), so an actor without access learns
   nothing. Its `inherited` section lists every live membership on every ancestor to an allowed

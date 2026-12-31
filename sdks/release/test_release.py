@@ -1,10 +1,19 @@
 import hashlib
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from release import REPOSITORY, prepare, publish, tags, validate_identity, verify
+from release import (
+    REPOSITORY,
+    prepare,
+    publish,
+    require_first_parent,
+    tags,
+    validate_identity,
+    verify,
+)
 
 VERSION = "0.1.0"
 COMMIT = "a" * 40
@@ -75,6 +84,25 @@ class ReleaseTests(unittest.TestCase):
                 validate_identity(value, COMMIT)
         with self.assertRaises(ValueError):
             validate_identity(VERSION, "qa")
+
+    def test_release_source_must_be_on_the_first_parent_chain(self):
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.temp.name, text=True).strip()
+
+        git("init", "-q")
+        git("config", "user.name", "Fixture")
+        git("config", "user.email", "fixture@example.test")
+        tree = git("write-tree")
+        base = git("commit-tree", tree, "-m", "Base")
+        side = git("commit-tree", tree, "-p", base, "-m", "Intermediate")
+        tip = git("commit-tree", tree, "-p", side, "-m", "Final")
+        merge = git("commit-tree", tree, "-p", base, "-p", tip, "-m", "Merge")
+        git("update-ref", "refs/remotes/origin/main", merge)
+        for commit in [base, merge]:
+            require_first_parent(commit, self.temp.name)
+        for commit in [side, tip]:
+            with self.assertRaisesRegex(ValueError, "first-parent"):
+                require_first_parent(commit, self.temp.name)
 
     def test_tampered_artifact_prevents_all_api_calls(self):
         (self.output / f"rolebook-{VERSION}.crate").write_text("changed")

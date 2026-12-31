@@ -1268,8 +1268,10 @@ interface Call {
 
 One call as the framework reports it. Edits and approvals need `toolCallId`. The engine reads these four fields
 once per operation, including getters on a class. If a getter throws, `approval()` returns a denial. The engine
-checks `abortSignal` just before it commits an edit. Cancellation at that point stops the new attempt,
-but it cannot undo an earlier one.
+checks `abortSignal` immediately before each edit attempt. Cancellation while the store records the
+first attempt prevents the update. If the first update returns `UNAVAILABLE` and the call has been
+cancelled, the engine skips the retry and tries to recover the earlier outcome. Without an attempt
+handle it reports `OUTCOME_UNKNOWN`. Cancellation cannot undo an earlier commit.
 
 ### `Target`
 

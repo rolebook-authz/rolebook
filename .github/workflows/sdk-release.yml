@@ -39,16 +39,16 @@ jobs:
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.13.9'
-    # Plain git, before any code from the checked-out tree runs: a commit that is not in main
-    # history must not get to run its own tests or release script to pass this gate.
-    - name: Require the release commit to be in main history
+    # Check first-parent history with plain Git before running any checked-out code.
+    - name: Require a first-parent revision of main
       if: ${{ github.event_name != 'pull_request' }}
       env:
         RELEASE_COMMIT: ${{ inputs.commit }}
       run: |
         head="$(git rev-parse HEAD)"
         test "$head" = "$RELEASE_COMMIT"
-        git merge-base --is-ancestor "$head" origin/main
+        set -o pipefail
+        git rev-list --first-parent origin/main | grep -Fx "$head" > /dev/null
     - name: Use release tooling from the workflow commit
       run: git restore --source="$GITHUB_SHA" -- sdks/release/release.py sdks/release/test_release.py
     - name: Validate release identity and test publishing logic
@@ -62,14 +62,14 @@ jobs:
         python - <<'PY'
         import os, subprocess, sys, tomllib
         sys.path.insert(0, 'sdks/release')
-        from release import validate_identity
+        from release import require_first_parent, validate_identity
         head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
         version = os.environ['RELEASE_VERSION'] or tomllib.load(open('sdks/python/pyproject.toml', 'rb'))['project']['version']
         validate_identity(version, head)
         if os.environ['IS_PR'] != 'true':
             validate_identity(version, os.environ['RELEASE_COMMIT'])
             assert head == os.environ['RELEASE_COMMIT'], 'Checkout SHA mismatch'
-            subprocess.run(['git', 'merge-base', '--is-ancestor', head, 'origin/main'], check=True)
+            require_first_parent(head)
         with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
             out.write(f'commit={head}\nversion={version}\n')
         PY

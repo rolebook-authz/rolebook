@@ -1,7 +1,14 @@
 import { expect } from "bun:test";
 import type { ResourceRef } from "@rolebook/core";
 import type { TeamDirectory, TeamMemberDirectory, TeamMembersPage } from "../src/index.js";
-import { addTeamMemberSql, type SqlRunner, type TeamStore, tenantA, tenantB } from "./support.js";
+import {
+	addTeamMemberSql,
+	removeTeamMemberSql,
+	type SqlRunner,
+	type TeamStore,
+	tenantA,
+	tenantB,
+} from "./support.js";
 
 /*
  * The seeded world of the membersOf() tests, shared by the PGlite and real-PostgreSQL suites.
@@ -58,6 +65,49 @@ export async function seedMembersWorld(
 		await runner.query(
 			`INSERT INTO "${schema}"."teamMember" ("id", "teamId", "userId") VALUES ('duplicate', 'design', 'alice')`,
 		);
+	}
+}
+
+/** The same team-wide validity checks on PGlite and a live PostgreSQL server. */
+export async function expectMemberIdBoundaries(
+	runner: SqlRunner,
+	directory: TeamMemberDirectory,
+	store: TeamStore,
+	schema = "app",
+): Promise<void> {
+	const group = { type: "team", id: "design" };
+	const input = { tenantId: tenantA, group, limit: 1 };
+	const add = (id: string) =>
+		addTeamMemberSql(runner, store, group, { type: "user", id }, tenantA, schema);
+	const ids = [
+		"alice",
+		"bob",
+		"😀".repeat(64),
+		"😀".repeat(60) + "a".repeat(8),
+		"界".repeat(128),
+		"é".repeat(128),
+	];
+	for (const id of ids) await add(id);
+	expect((await traverseMembers(directory, tenantA, group, 1)).ids).toEqual(binaryOrder(ids));
+	// PostgreSQL rejects embedded NUL when constructing a text value, before it can be stored.
+	await expect(runner.query("SELECT 'a' || chr(0) || 'b'")).rejects.toThrow();
+	for (const id of [
+		"",
+		"z".repeat(129),
+		"😀".repeat(65),
+		`${"😀".repeat(64)}a`,
+		"界".repeat(129),
+	]) {
+		await add(id);
+		for (const page of [
+			input,
+			{ ...input, cursor: "alice" },
+			{ ...input, cursor: "😀".repeat(64) },
+		])
+			await expect(directory.membersOf(page)).rejects.toMatchObject({
+				code: "TEAM_RECORD_INVALID",
+			});
+		await removeTeamMemberSql(runner, store, group, { type: "user", id }, schema);
 	}
 }
 
