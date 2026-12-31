@@ -976,6 +976,11 @@ describe("decide", () => {
 			["target deleted", (h) => delete h.state.docs["t1/other"], REFUSED],
 			["target recreated", (h) => other(h, { incarnation: "inc-new" }), REFUSED],
 			["owner disabled", (h) => h.state.ineligible.add("alice"), REFUSED],
+			[
+				"issuance eligibility denied",
+				(h) => set(h, { check: { eligible: async () => false } }),
+				REFUSED,
+			],
 			["agent disabled", (h) => h.state.ineligible.add("writer"), REFUSED],
 			["origin run stopped", (h, { agent: _agent, ...ref }) => h.runs.stop(owner, ref), REFUSED],
 			["evidence expired", (h) => set(h, { check: { expiry: { earliest: T0 } } }), REFUSED],
@@ -996,6 +1001,50 @@ describe("decide", () => {
 			expect([name, answer]).toEqual([name, expected]);
 			expect([name, await h.grants()]).toEqual([name, 1]);
 			expect([name, (await h.row(requestId))?.state]).toEqual([name, "pending"]);
+		}
+	});
+
+	test("a short proposal lapsing during approval conflicts on the first attempt and retry", async () => {
+		for (const delay of ["context", "party", "issuance", "binding"]) {
+			const h = harness();
+			const expiresAt = T0 + 5;
+			const requestId = await h.submit(await h.start(), h.proposal("regional", { expiresAt }));
+			const advance = (stage: string) => {
+				if (stage === delay) h.state.now = expiresAt;
+			};
+			h.state.check = {
+				async loadDurableContext() {
+					advance("context");
+					return { durable: { region: "eu" } };
+				},
+				async loadPartyBinding(subject) {
+					advance("party");
+					return {
+						subject,
+						assignments: [
+							{
+								subject,
+								role: "regional",
+								scope: { resource: doc("regional"), appliesTo: "self" },
+							},
+						],
+					};
+				},
+				async eligible() {
+					advance("issuance");
+					return true;
+				},
+			};
+			const requests = h.build({
+				async recordBinding() {
+					advance("binding");
+				},
+			});
+			expect(await requests.decide(owner, requestId, "issue")).toEqual(CONFLICT);
+			expect(h.state.now).toBe(expiresAt);
+			expect(await requests.decide(owner, requestId, "issue")).toEqual(CONFLICT);
+			expect(await h.grants()).toBe(1);
+			expect((await h.row(requestId))?.state).toBe("pending");
 		}
 	});
 

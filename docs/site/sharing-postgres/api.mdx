@@ -637,7 +637,10 @@ resource. `integrity` is the first-party bootstrap provider, and its profile id 
 `policyStore` is the store [`createVersionedSharing()`](/docs/sharing/versioned) reads, and
 `sharing` is that instance. `identity` is the object
 [`createPostgresLocalIdentityProjection()`](#createpostgreslocalidentityprojection) returns; the
-command reads it inside the transaction and revalidates its facts. A control actor whose groups
+command reads it inside the transaction and revalidates its facts. After the last graph write,
+the command checks both control reads against the current database time. If either relied on
+an identity that has since expired, the transaction rolls back with `identity_unavailable`.
+A control actor whose groups
 include `teamType`, or a lineage fact, is `identity_unavailable`. `registry` reads group endpoints
 in that same transaction.
 [`createPostgresGroupGraphControl()`](#createpostgresgroupgraphcontrol) compiles that provider and

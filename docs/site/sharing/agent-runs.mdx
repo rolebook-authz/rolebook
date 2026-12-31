@@ -171,7 +171,9 @@ await agentRuns.stop(owner, started.run);
 Repeating `start()` with the same mandate returns the same run with `ALREADY_APPLIED`, even if the
 run has since stopped or expired. A different mandate under the same `idempotencyKey` answers
 `CONFLICT`. A new run must end after the start and within `maxRunTtlMs` of it, measured by the
-database clock. Otherwise the answer is `REFUSED`.
+database clock. After `recordBinding`, the database clock must still be before the mandate end
+and every expiry the owner's authority depends on. Otherwise `start()` rolls back the new run
+and answers `REFUSED`.
 
 Each `managed.update` operation must list its exact fields. A run can only name permissions of the
 adapter's own resource type.

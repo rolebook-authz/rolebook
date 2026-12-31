@@ -30,6 +30,8 @@ export interface ProjectionOptions {
 	readonly groupSubjectTypes?: readonly string[];
 	readonly webhookSecret: string;
 	readonly toleranceMs?: number;
+	/** Per provider callback, 1–60,000 milliseconds. Defaults to 15,000. */
+	readonly callbackTimeoutMs?: number;
 	readonly now?: () => number;
 	readonly mapMembership?: (input: {
 		tenantId: string;
@@ -136,6 +138,28 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 	const { projection, state: syncState, events, sweeps, global: globalUsers } = schema;
 	const pg = config.dialect === "postgres",
 		now = config.now ?? Date.now;
+	const { callbackTimeoutMs = 15_000 } = config;
+	if (
+		!Number.isSafeInteger(callbackTimeoutMs) ||
+		callbackTimeoutMs < 1 ||
+		callbackTimeoutMs > 60_000
+	)
+		throw new RangeError("callbackTimeoutMs must be an integer from 1 to 60000");
+	async function bounded<T>(result: T | Promise<T>): Promise<T> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<never>((_, reject) => {
+			timer = setTimeout(
+				() => reject(new Error("Identity provider callback timed out")),
+				callbackTimeoutMs,
+			);
+		});
+		try {
+			// The race keeps a rejection handler on the provider promise even after timeout.
+			return await Promise.race([result, timeout]);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
 	const verify = webhookVerifier(
 		config.provider,
 		config.webhookSecret,
@@ -338,12 +362,30 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 			[Number(state === "active"), id],
 		);
 	}
-	async function reconcile(tenant: string, transaction: Transaction) {
+	type Delivery = { eventId: string; received: number };
+	async function recorded(tx: Sql, eventId: string) {
+		const result = await run(tx, `SELECT 1 FROM ${events} WHERE event_id=?`, [eventId]);
+		return result.rows.length !== 0;
+	}
+	async function recordEvent(tx: Sql, { eventId, received }: Delivery) {
+		const inserted = await run(
+			tx,
+			`INSERT INTO ${events}(provider,event_id,received_at)
+             VALUES(?,?,?)
+             ON CONFLICT(event_id) DO NOTHING RETURNING event_id`,
+			[config.provider, eventId, received],
+		);
+		return inserted.rows.length !== 0;
+	}
+	async function reconcile(tenant: string): Promise<number>;
+	async function reconcile(tenant: string, delivery: Delivery): Promise<number | "duplicate">;
+	async function reconcile(tenant: string, delivery?: Delivery) {
 		identifier(tenant);
 		const list = config.listPage;
 		if (!list) throw new TypeError("Missing authoritative listPage");
 		const start = milliseconds(now());
-		const epoch = await transaction(async (tx) => {
+		const epoch = await config.transaction(async (tx) => {
+			if (delivery && (await recorded(tx, delivery.eventId))) return "duplicate";
 			const result = await run(
 				tx,
 				`INSERT INTO ${sweeps} AS old (tenant_id,active_sweep_epoch,completed_sweep_epoch)
@@ -354,16 +396,22 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 			);
 			return Number(result.rows[0]?.active_sweep_epoch);
 		});
+		if (epoch === "duplicate") return epoch;
 		const seen = new Set<string>();
 		let cursor: string | null = null;
 		do {
-			const page = await list({ tenantId: tenant, cursor, limit: 100 });
+			const page: Awaited<ReturnType<typeof list>> = await bounded(
+				list({ tenantId: tenant, cursor, limit: 100 }),
+			);
 			if (!Array.isArray(page.members) || page.members.length > 100)
 				throw new TypeError("Invalid identity page");
-			await transaction(async (tx) => {
+			const duplicate = await config.transaction(async (tx) => {
+				if (delivery && (await recorded(tx, delivery.eventId))) return true;
 				for (const m of page.members)
 					await writeMember(tx, tenant, m, { sweep: { epoch, startMs: start } });
+				return false;
 			});
+			if (duplicate) return "duplicate";
 			cursor = page.nextCursor;
 			if (cursor !== null) {
 				identifier(cursor);
@@ -371,7 +419,9 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 				seen.add(cursor);
 			}
 		} while (cursor !== null);
-		await transaction(async (tx) => {
+		return config.transaction(async (tx) => {
+			// A superseded or failed completion rolls back its event ID with the absence updates.
+			if (delivery && !(await recordEvent(tx, delivery))) return "duplicate";
 			const done = await run(
 				tx,
 				`UPDATE ${sweeps} SET completed_sweep_epoch=? WHERE tenant_id=? AND active_sweep_epoch=? RETURNING tenant_id`,
@@ -391,28 +441,24 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 				start,
 				...absentees,
 			]);
+			return epoch;
 		});
-		return epoch;
 	}
 	return {
 		async handleWebhook(input: SignedWebhook) {
 			const received = milliseconds(now()),
 				e = verify(input, received);
-			return config.transaction(async (tx) => {
-				const inserted = await run(
-					tx,
-					`INSERT INTO ${events}(provider,event_id,received_at)
-             VALUES(?,?,?)
-             ON CONFLICT(event_id) DO NOTHING RETURNING event_id`,
-					[config.provider, e.eventId, received],
-				);
-				if (!inserted.rows.length) return "duplicate" as const;
-				if (e.kind === "user") await setGlobal(tx, e.id, e.state, e.tsMs);
-				else if (e.kind === "groupMember") {
-					const binding = await config.getGroupMemberOrganizations?.({
-						groupId: e.groupId,
-						membershipId: e.membershipId,
-					});
+			const delivery = { eventId: e.eventId, received };
+			if (e.kind === "groupMember" || e.kind === "directory") {
+				if (await config.transaction((tx) => recorded(tx, e.eventId))) return "duplicate" as const;
+				let tenant: string;
+				if (e.kind === "groupMember") {
+					const binding = await bounded(
+						config.getGroupMemberOrganizations?.({
+							groupId: e.groupId,
+							membershipId: e.membershipId,
+						}),
+					);
 					if (
 						!binding ||
 						binding.groupId !== e.groupId ||
@@ -420,12 +466,20 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 						binding.groupTenantId !== binding.membershipTenantId
 					)
 						throw new TypeError("Missing or inconsistent WorkOS group membership binding");
-					await reconcile(binding.groupTenantId, (fn) => fn(tx));
-				} else if (e.kind === "directory") await reconcile(e.tenantId, (fn) => fn(tx));
+					tenant = binding.groupTenantId;
+				} else tenant = e.tenantId;
+				const result = await reconcile(tenant, delivery);
+				return result === "duplicate" ? ("duplicate" as const) : ("accepted" as const);
+			}
+			return config.transaction(async (tx) => {
+				if (!(await recordEvent(tx, delivery))) return "duplicate" as const;
+				if (e.kind === "user") await setGlobal(tx, e.id, e.state, e.tsMs);
 				else
 					await writeMember(tx, e.tenantId, {
 						...(e.eligible &&
-							(await config.mapMembership?.({ tenantId: e.tenantId, id: e.id, data: e.data }))),
+							(await bounded(
+								config.mapMembership?.({ tenantId: e.tenantId, id: e.id, data: e.data }),
+							))),
 						subjectType: "user",
 						tenantId: e.tenantId,
 						id: e.id,
@@ -435,7 +489,7 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 				return "accepted" as const;
 			});
 		},
-		reconcileTenant: (tenantId: string) => reconcile(tenantId, config.transaction),
+		reconcileTenant: (tenantId: string) => reconcile(tenantId),
 		async refetchUser(userId: string, tenantId?: string) {
 			identifier(userId);
 			if (tenantId !== undefined) identifier(tenantId);
@@ -450,7 +504,7 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 					config.provider,
 					userId,
 				]);
-				const user = await lookup({ userId });
+				const user = await bounded(lookup({ userId }));
 				if (
 					user &&
 					(user.id !== userId || (user.deleted !== undefined && typeof user.deleted !== "boolean"))
@@ -470,7 +524,7 @@ function synchronization(config: Config, schema: ReturnType<typeof projectionSch
 					true,
 				);
 				if (tenantId !== undefined && membership && state === "active") {
-					const m = await membership({ tenantId, userId });
+					const m = await bounded(membership({ tenantId, userId }));
 					if (m && (m.id !== userId || (m.subjectType ?? "user") !== "user"))
 						throw new TypeError("Invalid authoritative membership");
 					// Date an absence after the lookup. A sweep that started during the lookup may have read

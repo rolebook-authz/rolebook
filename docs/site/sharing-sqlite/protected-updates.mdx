@@ -433,10 +433,13 @@ operator actions; the separate [history log](#retained-operator-action-history) 
 post-upgrade transitions. Pending inspection excludes quarantined events; use dead-letter inspection
 for them. Neither operation changes or deletes the original payload or receipt.
 
-A crash before quarantine leaves ordinary lease expiry/reclaim in effect. A committed quarantine
-persists until explicit requeue; inspection recovers its token after a lost acknowledgment.
-An absent active quarantine is not proof of delivery. Normal claims return decodable events from the batch and attempt to quarantine each
-undecodable entry under its own lease. If quarantine fails, the lease expires normally.
+`claim()` automatically quarantines undecodable events and returns the healthy events in the batch.
+If automatic quarantine fails, `claim()` throws and rolls back the entire batch. No new leases
+remain and the caller receives no healthy events from that batch. If quarantine fails for a lease
+that was already issued, that lease expires normally.
+
+A committed quarantine persists until explicit requeue. Inspection recovers its token after a lost
+acknowledgment. An absent active quarantine is not proof of delivery.
 Use `inspectDeadLetters` to inspect quarantined events. SQLite retries busy outbox writes
 under its bounded transaction retry policy.
 

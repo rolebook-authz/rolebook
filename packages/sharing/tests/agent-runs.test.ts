@@ -870,6 +870,55 @@ describe("start", () => {
 		expect(await h.grants()).toMatchObject([{ delegate: agent }]);
 	});
 
+	test("fresh issuance checks the owner projection and mandate end after recording the binding", async () => {
+		for (const boundary of ["projection", "mandate"]) {
+			const h = harness();
+			const end = T0 + 5;
+			const runs = h.build({
+				authority: {
+					...h.authority,
+					dispatch: {
+						...h.dispatch,
+						loadIssue: async () => ({
+							...h.facts,
+							expiry: { earliest: boundary === "projection" ? end : null },
+						}),
+					},
+				},
+				async recordBinding() {
+					h.state.now = end;
+				},
+			});
+			const task = mandate({ expiresAt: boundary === "mandate" ? end : T0 + TTL });
+			expect(await runs.start(owner, task)).toEqual({ ok: false, code: "REFUSED" });
+			expect(h.state.now).toBe(end);
+			expect(await h.grants()).toEqual([]);
+			expect(h.state.errors).toEqual([]);
+		}
+	});
+
+	test("replay still names the expired run when owner evidence ends during binding", async () => {
+		const h = harness();
+		const first = await h.runs.start(owner, mandate());
+		if (!first.ok) throw new Error(first.code);
+		h.state.now += TTL;
+		const end = h.state.now + 1;
+		const runs = h.build({
+			authority: {
+				...h.authority,
+				dispatch: {
+					...h.dispatch,
+					loadIssue: async () => ({ ...h.facts, expiry: { earliest: end } }),
+				},
+			},
+			async recordBinding() {
+				h.state.now = end;
+			},
+		});
+		expect(await runs.start(owner, mandate())).toEqual({ ...first, code: "ALREADY_APPLIED" });
+		expect(await h.grants()).toHaveLength(1);
+	});
+
 	test("needs the configured restore epoch before the transaction and at its end", async () => {
 		const h = harness();
 		const unavailable = { ok: false, code: "UNAVAILABLE" } as const;

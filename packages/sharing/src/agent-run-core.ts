@@ -244,12 +244,17 @@ export function createRunCore(input: {
 		}) {
 			const { session, owner, mandate, receiptKey, loadAuthority, record } = run;
 			const startedAt = await session.sealInstant();
+			let expiry: IssueFacts["expiry"];
 			const issued = await issueAgentRunRoot({
 				session,
 				tenantId: owner.tenantId,
 				trustedActor: owner.actor,
 				dispatch: { mode: "direct" },
-				loadAuthority,
+				async loadAuthority() {
+					const { policy, eligible, resolveAnchor, expiry: evidence } = await loadAuthority();
+					expiry = evidence;
+					return { policy, eligible, resolveAnchor, ...(expiry !== undefined && { expiry }) };
+				},
 				request: mandate.request,
 				idempotencyKey: receiptKey,
 			});
@@ -270,7 +275,7 @@ export function createRunCore(input: {
 				if (error instanceof AgentRunBindingConflictError) throw new RunRollback("CONFLICT");
 				throw error;
 			}
-			return { code, run: ref };
+			return { code, run: ref, expiry };
 		},
 	};
 }

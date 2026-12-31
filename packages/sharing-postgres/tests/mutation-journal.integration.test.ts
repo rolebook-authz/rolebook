@@ -322,6 +322,65 @@ suite("31/32 protected-write journal substrate", () => {
 		).rejects.toThrow("Invalid claim generation");
 	});
 
+	test("an ordinary claim rechecks a quarantine committed after its candidate snapshot", async () => {
+		const environmentId = "overlap";
+		const record = entry();
+		const { eventId } = first(record.events);
+		await tx((t) => journal.record(t, { ...intent(), environmentId }, record));
+		await executor.query(`INSERT INTO ${prefix}_resource VALUES ('gate', 0)`);
+
+		// OFFSET is evaluated under the candidate statement's snapshot, before any
+		// outbox row is locked. Block it on an unrelated row owned by the operator.
+		let candidates: unknown;
+		const worker = createPgExecutor({
+			async connect() {
+				const client = await pool.connect();
+				return {
+					async query(sql, values) {
+						if (!sql.includes("SKIP LOCKED")) return client.query(sql, values);
+						const gate = `OFFSET (SELECT version FROM ${prefix}_resource WHERE id = 'gate' FOR UPDATE)`;
+						const result = await client.query(sql.replace("LIMIT $2", `LIMIT $2 ${gate}`), values);
+						candidates = result.rows;
+						return result;
+					},
+					release: (error) => client.release(error),
+				};
+			},
+		});
+		let claim: ReturnType<typeof journal.claim> | undefined;
+		const recovery = await tx(async (t) => {
+			await t.query(`SELECT version FROM ${prefix}_resource WHERE id = 'gate' FOR UPDATE`);
+			claim = journal.claim(worker, environmentId, 1, 30000);
+			const deadline = Date.now() + 5000;
+			while (
+				!(
+					await t.query(
+						`SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`,
+					)
+				).rows.length
+			) {
+				if (Date.now() >= deadline) throw new Error("Claim never reached the snapshot gate");
+				await Bun.sleep(5);
+			}
+			const operator = {
+				...t,
+				transaction: <T>(_options: unknown, work: (session: typeof t) => Promise<T>) => work(t),
+			};
+			const lease = await journal.claimForInspection(operator, environmentId, eventId, 30000);
+			if (!lease) throw new Error("Missing inspection lease");
+			return journal.quarantine(operator, lease, "review");
+		});
+		expect(await claim).toEqual([]);
+		expect(candidates).toEqual([{ environment_id: environmentId, event_id: eventId }]);
+		if (!recovery) throw new Error("Missing quarantine token");
+		expect(recovery.generation).toBe("2");
+		expect(
+			first(await journal.inspectDeadLetters(executor, environmentId, 1)).quarantineToken,
+		).toEqual(recovery);
+		expect(await journal.requeue(executor, recovery)).toBe(true);
+		expect(first(await journal.claim(executor, environmentId, 1, 30000)).eventId).toBe(eventId);
+	});
+
 	test("late commit remains pending after newer committed events were delivered", async () => {
 		const lateIntent = { ...intent(), environmentId: "late" },
 			late = entry();

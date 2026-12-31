@@ -694,10 +694,13 @@ On PostgreSQL, `createResourceSharingMigrations` gives each audit table `deliver
 defaulting to `pg_current_xact_id()`, which any role may call, so writers need no new privilege)
 and, in a separate step, the index `(tenant_id, delivery_xid)`. A drain reads one tenant's rows
 whose transaction ID is below `pg_snapshot_xmin(pg_current_snapshot())`, a prefix no later commit
-can add to, in `(delivery_xid, resource_id, event_id)` order. Sharing mutations run at SERIALIZABLE, write at
-most one access change per resource per transaction, and update that resource's sharing revision,
-so a later committed change to the same resource started after the earlier one committed and has
-the larger transaction ID. A drain compares the stored tenant ID as text with the requested one, so a UUID
+can add to, in `(delivery_xid, resource_id, event_id)` order. Sharing mutations update each resource's
+revision at SERIALIZABLE, so transaction IDs follow commit order for that resource. Multi-member
+imports and their rollbacks can write several audit records for one resource in a transaction.
+The drain includes every record in database paging order, by `event_id` on PostgreSQL and
+`delivery_seq` on SQLite. Manifest order is not guaranteed.
+
+A drain compares the stored tenant ID as text with the requested one, so a UUID
 column's other spellings never match, and a tenant that cannot match a `uuid` column is refused
 before it is bound. Transaction IDs belong to one cluster: the migration step that starts writing
 positions records, per audit table, the cluster's `system_identifier` and an epoch in

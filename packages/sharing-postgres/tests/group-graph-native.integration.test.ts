@@ -250,6 +250,29 @@ VALUES ($1, 'user', 'ada', true, 1, $2::text::jsonb, '[]'::jsonb, '{}'::jsonb, N
 				[tenant, id],
 			);
 		}
+		// Hold an endpoint after initial authorization until the control identity expires.
+		const graphPid = await backendPid(connection(0));
+		await connection(1).unsafe(
+			"UPDATE identity_projection SET expires_at = clock_timestamp() + interval '2 seconds' WHERE tenant_id = $1",
+			[tenant],
+		);
+		let pendingLink: Promise<unknown> | undefined;
+		await executorFor(connection(1)).transaction({ isolationLevel: "serializable" }, async (tx) => {
+			await tx.query("SELECT id FROM team WHERE tenant_id = $1 AND id = 'child' FOR UPDATE", [
+				tenant,
+			]);
+			pendingLink = primary.link(tenant, child, parent).catch((error: unknown) => error);
+			await waitForLockWait(current.observer, graphPid);
+			await tx.query(
+				"SELECT pg_sleep(GREATEST(0, extract(epoch FROM expires_at - clock_timestamp()))) FROM identity_projection WHERE tenant_id = $1",
+				[tenant],
+			);
+		});
+		expect(await pendingLink).toMatchObject({ reason: "identity_unavailable" });
+		await connection(1).unsafe(
+			"UPDATE identity_projection SET expires_at = NULL WHERE tenant_id = $1",
+			[tenant],
+		);
 		expect(await primary.link(tenant, child, parent)).toMatchObject({
 			status: "applied",
 			effect: "change",

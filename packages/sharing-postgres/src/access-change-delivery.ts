@@ -338,11 +338,10 @@ export interface RebaselineResult {
  *
  * Ordering. A drain reads audit rows in `(delivery_xid, resource_id, event_id)` order and only those whose
  * writing transaction is older than every transaction still running, so a row that commits later
- * always sorts after the cursor and nothing is skipped. Sharing mutations run at SERIALIZABLE,
- * write at most one access change per resource per transaction, and update that resource's
- * sharing revision, so of two committed changes to the same resource the later one started after
- * the earlier one committed and has the larger transaction ID: per resource, drain order is
- * commit order.
+ * always sorts after the cursor and nothing is skipped. Sharing mutations update the resource's
+ * revision at SERIALIZABLE, so transaction IDs follow commit order for that resource. Multi-member
+ * imports and their rollbacks can write several rows for one resource in a transaction. The drain
+ * reads all of them in event_id order. Manifest order is not guaranteed.
  *
  * Transaction IDs belong to one cluster. The sharing migration records the cluster's
  * `system_identifier` when it starts writing positions; a drain on any other cluster, and one that

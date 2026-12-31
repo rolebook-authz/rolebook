@@ -1210,8 +1210,10 @@ for access boundaries, worker control flow, and failure handling.
 
 ### Quarantine poison events and requeue explicitly
 
-Normal claims attempt to quarantine each undecodable event under its own lease and return the
-healthy events from the batch. A failed quarantine leaves that event to lease expiry.
+`claim()` automatically quarantines undecodable events and returns the healthy events in the batch.
+If automatic quarantine fails, `claim()` throws and rolls back the entire batch. No new leases
+remain and the caller receives no healthy events from that batch. If quarantine fails for a lease
+that was already issued, that lease expires normally.
 
 After the explicit additive protected-write migration, the outbox factory exposes
 `claimForInspection({ eventId, leaseMs })`, `quarantine(currentToken, { reason })`,

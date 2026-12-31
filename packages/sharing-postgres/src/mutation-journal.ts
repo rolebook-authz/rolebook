@@ -571,19 +571,35 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11::timestamptz)
 			if (!Number.isInteger(leaseMs) || leaseMs < 1 || leaseMs > 300_000)
 				throw new RangeError("Lease must be 1–300000ms");
 			return runOutboxClaimTransaction(executor, async (transaction) => {
+				const pending = `event.environment_id = $1 AND event.delivered_at IS NULL
+ AND event.claim_generation < 9223372036854775807
+ AND (event.lease_until IS NULL OR event.lease_until <= clock_timestamp())
+ AND NOT EXISTS (SELECT 1 FROM ${quarantine} AS quarantine
+   WHERE quarantine.environment_id = event.environment_id AND quarantine.event_id = event.event_id
+   AND quarantine.requeued_at IS NULL)`;
+				const locked = await transaction.query(
+					`SELECT event.environment_id, event.event_id FROM ${outbox} AS event
+ WHERE ${pending}
+ ORDER BY event.created_at, event.event_id FOR UPDATE SKIP LOCKED LIMIT $2`,
+					[environmentId, limit],
+				);
+				if (!locked.rows.length) return Object.freeze([]);
+				const ids = locked.rows.map((row) => {
+					if (typeof row.event_id !== "string")
+						throw new MutationJournalRowError(new TypeError("Invalid outbox claim identity"));
+					return row.event_id;
+				});
+				// A lock can follow a newer row version while the quarantine lookup still sees
+				// the old snapshot. Recheck in a fresh READ COMMITTED statement under those locks.
 				const rows = await transaction.query(
-					`WITH pending AS (
- SELECT environment_id, event_id FROM ${outbox}
- WHERE environment_id = $1 AND delivered_at IS NULL AND NOT EXISTS (SELECT 1 FROM ${quarantine} AS quarantine WHERE quarantine.environment_id = ${outbox}.environment_id AND quarantine.event_id = ${outbox}.event_id AND quarantine.requeued_at IS NULL) AND claim_generation < 9223372036854775807 AND (lease_until IS NULL OR lease_until <= clock_timestamp())
- ORDER BY created_at, event_id FOR UPDATE SKIP LOCKED LIMIT $2
-), claimed AS (
+					`WITH claimed AS (
 UPDATE ${outbox} AS event SET claim_generation = event.claim_generation + 1,
  lease_until = clock_timestamp() + $3::double precision * interval '1 millisecond'
-FROM pending WHERE event.environment_id = pending.environment_id AND event.event_id = pending.event_id
+WHERE event.event_id = ANY($2::text[]) AND ${pending}
 RETURNING event.event_id, event.kind, event.payload, event.claim_generation::text AS generation, event.created_at
 )
 SELECT event_id, kind, payload, generation FROM claimed ORDER BY created_at, event_id`,
-					[environmentId, limit, leaseMs],
+					[environmentId, ids, leaseMs],
 				);
 				const claims: OutboxClaim[] = [];
 				for (const row of rows.rows) {

@@ -16,9 +16,20 @@ import type { ParameterizedSqlExecutor, SqlRow } from "./sql.js";
 
 const SEAL_SQL = `WITH seal AS MATERIALIZED (SELECT clock_timestamp() AS at)
 SELECT seal.at AS sealed_at,
- seal.at < transaction_timestamp() + ($2 * interval '1 millisecond') AS within_lifetime,
+ $2::double precision IS NULL OR seal.at < transaction_timestamp() + ($2 * interval '1 millisecond') AS within_lifetime,
  NOT EXISTS (SELECT 1 FROM unnest($1::text[]) AS expiry(at) WHERE expiry.at::timestamptz <= seal.at) AS unexpired
 FROM seal`;
+
+/** Graph control has dependency deadlines but no separate command lifetime. */
+export async function postgresSealValid(
+	tx: ParameterizedSqlExecutor,
+	expiries: readonly string[],
+	maxLifetimeMs: number | null,
+): Promise<boolean> {
+	const result = await tx.query<SqlRow>(SEAL_SQL, [[...expiries], maxLifetimeMs]);
+	const row = result.rows[0];
+	return result.rows.length === 1 && row?.within_lifetime === true && row.unexpired === true;
+}
 
 /** The common seal: the advancing clock, within the lifetime, before every relied expiry. */
 export async function postgresSeal(
@@ -26,9 +37,7 @@ export async function postgresSeal(
 	expiries: readonly string[],
 	maxLifetimeMs: number,
 ): Promise<void> {
-	const result = await tx.query<SqlRow>(SEAL_SQL, [[...expiries], maxLifetimeMs]);
-	const row = result.rows[0];
-	if (result.rows.length !== 1 || row?.within_lifetime !== true || row.unexpired !== true)
+	if (!(await postgresSealValid(tx, expiries, maxLifetimeMs)))
 		throw new ConsistencyUnavailableError("dependency_unavailable");
 }
 
