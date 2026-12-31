@@ -39,7 +39,7 @@ Your host must verify the credential and establish the actor and tenant in `getC
 or tenant is sent in the request body. The SDK clones `Headers` once per operation and merges
 `HeaderProvider` output over that copy before retries. Omitted headers keep their static values, even for empty
 output. Avoid combining static credentials with a per-user provider. Return an error if an
-expected credential is unavailable. Use the final HTTPS endpoint without a query or fragment.
+expected credential is unavailable. Use the final HTTPS endpoint without a query or fragment; redirects are refused.
 
 ## API
 
