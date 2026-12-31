@@ -351,6 +351,7 @@ suite("31/32 protected-write journal substrate", () => {
 		const recovery = await tx(async (t) => {
 			await t.query(`SELECT version FROM ${prefix}_resource WHERE id = 'gate' FOR UPDATE`);
 			claim = journal.claim(worker, environmentId, 1, 30000);
+			claim.catch(() => {});
 			const deadline = Date.now() + 5000;
 			while (
 				!(

@@ -1048,6 +1048,75 @@ describe("decide", () => {
 		}
 	});
 
+	test("a short proposal lapsing during review conflicts on the first attempt and retry", async () => {
+		for (const delay of ["context", "party", "preview"]) {
+			const h = harness();
+			const expiresAt = T0 + 5;
+			const requestId = await h.submit(await h.start(), h.proposal("regional", { expiresAt }));
+			const advance = (stage: string) => {
+				if (stage === delay) h.state.now = expiresAt;
+			};
+			h.state.check = {
+				expiry: { earliest: expiresAt },
+				async loadDurableContext() {
+					advance("context");
+					return { durable: { region: "eu" } };
+				},
+				async loadPartyBinding(subject) {
+					advance("party");
+					return {
+						subject,
+						assignments: [
+							{
+								subject,
+								role: "regional",
+								scope: { resource: doc("regional"), appliesTo: "self" },
+							},
+						],
+					};
+				},
+				async eligible() {
+					advance("preview");
+					return true;
+				},
+			};
+			expect(await h.requests.review(owner, requestId)).toEqual(CONFLICT);
+			expect(h.state.now).toBe(expiresAt);
+			expect(await h.requests.review(owner, requestId)).toEqual(CONFLICT);
+			expect((await h.row(requestId))?.state).toBe("pending");
+		}
+
+		const live = harness();
+		const expiresAt = T0 + 50;
+		const requestId = await live.submit(
+			await live.start(),
+			live.proposal("regional", { expiresAt }),
+		);
+		live.state.check = {
+			expiry: { earliest: expiresAt },
+			async loadDurableContext() {
+				return { durable: { region: "eu" } };
+			},
+			async loadPartyBinding(subject) {
+				return {
+					subject,
+					assignments: [
+						{
+							subject,
+							role: "regional",
+							scope: { resource: doc("regional"), appliesTo: "self" },
+						},
+					],
+				};
+			},
+			async eligible() {
+				return false;
+			},
+		};
+		expect(await live.requests.review(owner, requestId)).toEqual(REFUSED);
+		expect((await live.row(requestId))?.state).toBe("pending");
+	});
+
 	test("judges every deadline again when the transaction is sealed", async () => {
 		const evidence = (earliest: number) => ({ expiry: { earliest } });
 		const cases: [string, { ttl?: number; by: number }, (h: Harness) => void, RequestDecision][] = [

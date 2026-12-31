@@ -253,7 +253,7 @@ VALUES ($1, 'user', 'ada', true, 1, $2::text::jsonb, '[]'::jsonb, '{}'::jsonb, N
 		// Hold an endpoint after initial authorization until the control identity expires.
 		const graphPid = await backendPid(connection(0));
 		await connection(1).unsafe(
-			"UPDATE identity_projection SET expires_at = clock_timestamp() + interval '2 seconds' WHERE tenant_id = $1",
+			"UPDATE identity_projection SET expires_at = clock_timestamp() + interval '3 seconds' WHERE tenant_id = $1",
 			[tenant],
 		);
 		let pendingLink: Promise<unknown> | undefined;

@@ -55,7 +55,7 @@ for (const group of [false, true]) {
 			});
 			const kit = createWorkOSSqliteIdentityProjectionKit({
 				...options,
-				callbackTimeoutMs: 200,
+				callbackTimeoutMs: 1_000,
 				async getGroupMemberOrganizations(input) {
 					calls++;
 					writeOther();

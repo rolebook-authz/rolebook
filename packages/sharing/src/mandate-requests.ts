@@ -814,7 +814,11 @@ export function createMandateRequests<Tx, Receipt>(
 							dispatch: { mode: "direct" },
 							request: mandateOf(request, incarnationId).request,
 						});
-						if (!issuable.ok) throw new RunRollback(issuable.code);
+						if (!issuable.ok) {
+							if (issuable.code === "REFUSED" && !isPending(request, await grants.sealInstant()))
+								throw new RunRollback("CONFLICT");
+							throw new RunRollback(issuable.code);
+						}
 						return {
 							ok: true,
 							request: {
