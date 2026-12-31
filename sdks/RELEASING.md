@@ -12,14 +12,15 @@ The SDK package names are `rolebook`; GitHub URLs and the Go module path use
 
 `Publish SDKs` is a manual workflow on `main`. Its small entry file calls the local
 `./.github/workflows/sdk-release.yml` implementation from the dispatched commit; the source to
-package is a full immutable commit SHA already merged into `main`. Both workflow files must be
+package must be the full SHA of a first-parent revision of `main`. Both workflow files must be
 merged before the first dispatch. The implementation and its tests live with the SDKs.
 
 1. Choose the release version. This initial workflow releases all three together at a stable `0.x.y`
    version; Python's `pyproject.toml` and Rust's `Cargo.toml` (and lockfile) must agree. Major versions
    require a separate Go module-path/versioning design before this workflow accepts them.
-2. Merge the release preparation PR into `main` after its affected CI checks pass. Record its full
-   commit SHA. The workflow rejects source outside `main` history.
+2. Merge the release preparation PR into `main` after its affected CI checks pass. Record the full SHA
+   of the resulting commit on `main`. Check it with `git rev-list --first-parent origin/main`.
+   The workflow rejects intermediate commits from merged branches, even if they are ancestors of `main`.
 3. Run **Actions → Publish SDKs → Run workflow** on `main`, supply the SHA and version, and leave
    `publish` unchecked. This builds and verifies the wheel, source distribution, Go module and Rust
    crate, then uploads the `sdk-release-<run>-<attempt>` artifact for inspection. It creates no tags

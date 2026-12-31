@@ -477,7 +477,7 @@ export function createEngine(options: ToolGuardOptions, bindings: ToolRegistrati
 			if (outcome !== "allowed") fail(outcome);
 		});
 
-	/** Settle an earlier attempt after a failed access check or two unavailable answers. */
+	/** Settle an earlier attempt after a failed access check or an unavailable answer. */
 	const settle = async (
 		session: ToolSession,
 		{ invocationId, update, attemptHandle }: ToolInvocation,
@@ -497,6 +497,7 @@ export function createEngine(options: ToolGuardOptions, bindings: ToolRegistrati
 		session: ToolSession,
 		key: ToolInvocationKey,
 		invocation: ToolInvocation,
+		abortSignal?: AbortSignal,
 	): Promise<ToolEditResult> => {
 		const run = (session.run as NonNullable<ToolSession["run"]>).bound;
 		const { invocationId, update } = invocation;
@@ -504,6 +505,8 @@ export function createEngine(options: ToolGuardOptions, bindings: ToolRegistrati
 		let attemptHandle = invocation.attemptHandle;
 		// One repeat settles most lost acknowledgements: the same ID commits once or replays.
 		for (let attempt = 0; attempt < 2; attempt++) {
+			if (attempt === 0) abortSignal?.throwIfAborted();
+			else if (abortSignal?.aborted) break;
 			const result = await run.update(invocationId, update);
 			if (result.attemptHandle !== undefined) {
 				attemptHandle = result.attemptHandle;
@@ -547,7 +550,7 @@ export function createEngine(options: ToolGuardOptions, bindings: ToolRegistrati
 		const invocation =
 			stored ?? (await reserve(key, session, call, input, judged.update as RunUpdate));
 		call.abortSignal?.throwIfAborted();
-		return commit(session, key, invocation);
+		return commit(session, key, invocation, call.abortSignal);
 	};
 
 	const execute = async (given: Call, value: unknown, target: Target): Promise<unknown> =>

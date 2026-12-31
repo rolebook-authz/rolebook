@@ -225,6 +225,20 @@ describe("state stores", () => {
 });
 
 describe("events", () => {
+	test("an async rejection is observed without delaying sibling listeners", async () => {
+		const hub = createEventHub();
+		const seen: boolean[] = [];
+		hub.on("connected", async () => {
+			await Promise.resolve();
+			throw new Error("async listener failure");
+		});
+		hub.on("connected", (event) => seen.push(event.primary));
+		hub.emit({ type: "connected", primary: true });
+		expect(seen).toEqual([true]);
+		// Let the test runner report any unhandled rejection before the test ends.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	});
+
 	test("listeners can unsubscribe and cannot break delivery", () => {
 		const hub = createEventHub();
 		const seen: string[] = [];

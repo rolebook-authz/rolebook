@@ -311,24 +311,21 @@ counting (for example, how many people a grant to the team reaches):
   individual, never the team or its members.
 - A team that does not exist in the tenant, one that exists only in another tenant, or a `group` of
   another type gives an empty exhausted page. The team ID must match exactly, as for `teamExists()`.
-- A malformed row (an empty or longer than 128-character ID, or on SQLite a `NULL`, `REAL`, or
-  `BLOB` value) fails the whole call with `TEAM_RECORD_INVALID`; nothing is skipped.
+- A malformed member ID anywhere in the team fails every page with `TEAM_RECORD_INVALID`, even
+  before the cursor or beyond the page. IDs must contain 1 to 128 UTF-16 code units and no NUL.
+  `NULL` and SQLite `REAL` and `BLOB` values also fail the call.
 - Every query filters by the tenant on the team and, when the membership table has a tenant
   column, requires the membership row's tenant to match, as `teamsOf()` does. Every identifier comes
   from the validated table description, every value is a bound parameter.
-- Identities are canonical text. Teams, tenants, and members are compared, deduplicated (before the
-  limit), sorted and cursor-compared as one expression: on PostgreSQL, the column's text form
-  (`::text`) under the binary `"C"` collation (supporting `text`, `varchar`, `citext`, `uuid`, and
-  integer columns); on SQLite, `TEXT` and `INTEGER` values cast to `TEXT` under `COLLATE BINARY`
-  (byte order in the database's text encoding, UTF-8 by default, including columns declared with
-  `COLLATE NOCASE`). On SQLite, store text IDs (including leading-zero strings like `"007"`) in
-  `TEXT` columns: an `INTEGER`-affinity column coerces `"007"` to `7` on write, so lookups for
-  `"007"` will not match it. The canonical spelling is what the database prints: an integer without
-  leading zeros or sign (`7`, not `007` or `+7`), a lower-case hyphenated UUID on PostgreSQL, and
-  text exactly as stored (case and Unicode normalization form are significant). The `group` ID,
-  membership `team_id`, and tenant IDs match only that canonical spelling, as `teamsOf()` reports
-  it: an alias (`007`, an upper-case UUID, another case of a `citext` or `COLLATE NOCASE` ID) does
-  not join and gets an empty exhausted page.
+- Pages list, deduplicate and sort member IDs by canonical text. PostgreSQL uses `::text` under
+  `COLLATE "C"`. SQLite casts `TEXT` and `INTEGER` to `TEXT` under `COLLATE BINARY`. Team IDs and
+  text IDs must match exactly, even with `citext` or `COLLATE NOCASE`. Case and Unicode
+  normalization form matter.
+- PostgreSQL compares tenant and subject parameters in the column's native type before comparing
+  their canonical text. A `uuid` column accepts an upper-case UUID and an integer column accepts
+  `007` for `7`. Team IDs still require the canonical spelling. On SQLite all IDs require that
+  spelling. Store leading-zero strings in `TEXT` columns because integer affinity converts `007` to
+  `7` on write.
 - For any subject and team, a subject's canonical ID is in the full traversal exactly when
   `teamsOf()` for that subject reports the team, against the same unchanged data and whenever
   `teamsOf()` does not throw. An alias the column would coerce (`007` for `7`) is never itself a

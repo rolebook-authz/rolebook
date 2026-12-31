@@ -180,18 +180,37 @@ function teamsQuery(compiled: MembershipColumns): string {
  * One page of a team's direct members in the explicit tenant `?1`: `?2` is the team ID compared as
  * canonical text under `BINARY` collation on both `team` and `membership` so no alias matches, then
  * (when `afterCursor`) `?3` is the exclusive lower bound, and finally the row limit (`?3` or `?4`).
- * Subject IDs are read as canonical text, deduplicated, and ordered under `BINARY`. A `UNION ALL`
- * suspect branch over the same materialized team-members CTE surfaces any potentially malformed row
- * (`NULL`, `REAL`, `BLOB`, empty, >128 UTF-16 code units including supplementary-plane emoji and
- * embedded NULs) independent of cursor and limit so JavaScript `validOpaqueId()` fails every page
- * closed without altering `COLLATE BINARY` order or colliding with any physical `subject_id` column.
+ * The page and invalid-row indicator share a single snapshot. The indicator is a NULL ID so
+ * even an empty continuation page goes through the same fail-closed check as the page rows.
  */
 function membersQuery(compiled: CompiledDirectoryTables, afterCursor: boolean): string {
 	const subjectId = canonicalText(`membership.${compiled.memberSubjectId}`);
 	const cte = compiled.membersCte;
-	const cursorFilter = afterCursor ? " AND member_id > ?3" : "";
+	const cursorFilter = afterCursor ? "WHERE member_id > ?3" : "";
 	const limitParam = afterCursor ? "?4" : "?3";
-	return `WITH ${cte} AS (SELECT DISTINCT ${subjectId} AS member_id FROM ${membershipJoin(compiled)} AND ${canonicalParamEquals(`team.${compiled.teamId}`, "?2")} AND ${canonicalParamEquals(`membership.${compiled.memberTeamId}`, "?2")}) SELECT member_id AS subject_id, 'suspect' AS row_kind FROM ${cte} WHERE member_id IS NULL OR member_id = '' OR (length(CAST(member_id AS BLOB)) > 128 AND (length(member_id) > 64 OR instr(CAST(member_id AS BLOB), X'00') > 0)) UNION ALL SELECT member_id AS subject_id, 'page' AS row_kind FROM (SELECT member_id FROM ${cte} WHERE member_id IS NOT NULL AND member_id <> ''${cursorFilter} ORDER BY member_id LIMIT ${limitParam})`;
+	// SQLite length counts code points up to the first NUL. Only 65–128 code points with
+	// supplementary characters need counting individually to get the UTF-16 length.
+	return `WITH ${cte} AS (
+		SELECT DISTINCT ${subjectId} AS member_id FROM ${membershipJoin(compiled)}
+		AND ${canonicalParamEquals(`team.${compiled.teamId}`, "?2")}
+		AND ${canonicalParamEquals(`membership.${compiled.memberTeamId}`, "?2")}
+	)
+	SELECT NULL AS subject_id WHERE EXISTS (
+		SELECT 1 FROM ${cte}
+		WHERE member_id IS NULL OR member_id = '' OR instr(member_id, char(0)) > 0
+		OR length(member_id) > 128
+		OR CASE WHEN length(member_id) BETWEEN 65 AND 128
+			AND member_id GLOB ('*[' || char(65536) || '-' || char(1114111) || ']*')
+		THEN length(member_id) + (
+			WITH RECURSIVE positions(i) AS (
+				SELECT 1 UNION ALL SELECT i + 1 FROM positions WHERE i < length(member_id)
+			)
+			SELECT count(*) FROM positions WHERE unicode(substr(member_id, i, 1)) > 65535
+		) > 128 ELSE 0 END
+	)
+	UNION ALL SELECT member_id AS subject_id FROM (
+		SELECT member_id FROM ${cte} ${cursorFilter} ORDER BY member_id LIMIT ${limitParam}
+	) ORDER BY subject_id COLLATE BINARY`;
 }
 
 /**
@@ -273,7 +292,6 @@ export function createSqliteTeamDirectory(
 		// One row past the page, so a full page knows whether another follows.
 		const result = await executor.query<{
 			readonly subject_id?: unknown;
-			readonly row_kind?: unknown;
 		}>(
 			cursor === undefined ? firstMembersPage : nextMembersPage,
 			cursor === undefined
@@ -284,9 +302,9 @@ export function createSqliteTeamDirectory(
 		for (const row of result.rows) {
 			const id = row.subject_id;
 			// A malformed row fails the call: skipping it would undercount the team.
-			if (!validOpaqueId(id))
+			if (!validOpaqueId(id) || id.includes("\0"))
 				throw new TeamDirectoryError("TEAM_RECORD_INVALID", "a team member has a malformed ID");
-			if (row.row_kind === "page") ids.push(id);
+			ids.push(id);
 		}
 		const page = ids.slice(0, limit);
 		const members = Object.freeze(

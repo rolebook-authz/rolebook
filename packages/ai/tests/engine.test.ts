@@ -914,6 +914,51 @@ describe("edits", () => {
 		expect(updates).toEqual([]);
 	});
 
+	test("aborting while the attempt is being recorded prevents the first update", async () => {
+		const source = new AbortController();
+		const started = Promise.withResolvers<undefined>();
+		const release = Promise.withResolvers<undefined>();
+		const memory = createMemoryInvocationStore();
+		const edit = editing({
+			store: {
+				...memory,
+				async markAttempted(at) {
+					started.resolve(undefined);
+					await release.promise;
+					await memory.markAttempted(at);
+				},
+			},
+		});
+		const result = edit.run({ abortSignal: source.signal });
+		await started.promise;
+		source.abort();
+		release.resolve(undefined);
+		await expect(result).rejects.toEqual(code("UNAVAILABLE"));
+		expect(edit.updates).toHaveLength(0);
+	});
+
+	test("aborting after an unavailable update recovers its receipt without repeating it", async () => {
+		const source = new AbortController();
+		const memory = createMemoryInvocationStore();
+		const edit = editing({
+			answers: [failed("UNAVAILABLE", handle), committed],
+			recovery: { status: "receipt", receipt },
+			store: {
+				...memory,
+				async markAttempted(at, saved) {
+					await memory.markAttempted(at, saved);
+					if (saved !== undefined) source.abort();
+				},
+			},
+		});
+		expect(await edit.run({ abortSignal: source.signal })).toEqual({
+			status: "recovered",
+			receipt,
+		});
+		expect(edit.updates).toHaveLength(1);
+		expect(edit.recoveries).toHaveLength(1);
+	});
+
 	test("a lost answer is repeated once under the same ID, then settled", async () => {
 		const retried = editing({
 			answers: [failed("UNAVAILABLE"), { ...committed, status: "replayed" }],

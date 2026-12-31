@@ -132,6 +132,7 @@ const RETAINED: ReadonlySet<ShadowBucket> = new Set([
 ]);
 const POLICY_DENIALS: ReadonlySet<string> = new Set(["NOT_GRANTED", "EXPLICIT_DENY"]);
 const IDENTITY = /^[\x21-\x7e]{1,256}$/;
+const RUN_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const POLICY_NAME = /^[A-Za-z][A-Za-z0-9._-]{0,127}$/;
 const ARRAY_INDEX = /^(?:0|[1-9][0-9]*)$/;
 const UNSAFE_NAMES: ReadonlySet<string> = new Set(["__proto__", "prototype", "constructor"]);
@@ -155,6 +156,10 @@ function policyName(value: unknown): value is string {
 function sampleRef(value: unknown): ResourceRef | null {
 	const type = own(value, "type");
 	const id = own(value, "id");
+	return checkedRef(type, id);
+}
+
+function checkedRef(type: unknown, id: unknown): ResourceRef | null {
 	return policyName(type) && typeof id === "string" && id.length > 0 && id.length <= 128
 		? Object.freeze({ type, id })
 		: null;
@@ -432,11 +437,7 @@ function counters<K extends string>(
 function validRef(value: unknown): boolean {
 	if (value === null) return true;
 	const record = exactRecord(value, ["type", "id"]);
-	return (
-		record !== undefined &&
-		typeof record.get("type") === "string" &&
-		typeof record.get("id") === "string"
-	);
+	return record !== undefined && checkedRef(record.get("type"), record.get("id")) !== null;
 }
 
 /** What the assessment uses of a report, copied while the report is validated. */
@@ -477,7 +478,7 @@ function readReport(value: unknown): ReportSnapshot | undefined {
 	const total = counts === undefined ? undefined : safeSum(BUCKETS.map((bucket) => counts[bucket]));
 	if (
 		typeof runId !== "string" ||
-		!/^[A-Za-z0-9._-]{1,128}$/.test(runId) ||
+		!RUN_ID.test(runId) ||
 		typeof policyDigest !== "string" ||
 		!DIGEST.test(policyDigest) ||
 		counts === undefined ||
@@ -498,7 +499,7 @@ function readReport(value: unknown): ReportSnapshot | undefined {
 	const falseAllows: number[] = [];
 	const perBucket = zeroed(BUCKETS);
 	const length = own(samples, "length");
-	if (!arrayLength(length)) return undefined;
+	if (!arrayLength(length) || length > MAX_SHADOW_SAMPLES) return undefined;
 	for (let index = 0; index < length; index++) {
 		// A hole or an accessor reads as `undefined`, which is not a record.
 		const record = exactRecord(own(samples, String(index)), [
@@ -518,7 +519,7 @@ function readReport(value: unknown): ReportSnapshot | undefined {
 			(sampleId as number) > total ||
 			ids.has(sampleId as number) ||
 			!RETAINED.has(bucket as ShadowBucket) ||
-			!(permission === null || typeof permission === "string") ||
+			(permission !== null && samplePermission(permission) === null) ||
 			!validRef(record.get("subject")) ||
 			!validRef(record.get("resource"))
 		)
@@ -605,12 +606,20 @@ export function assessCutover(input: {
 						"policyDigest",
 						"sampleId",
 					]);
-					if (record === undefined || !counter(record.get("sampleId"))) malformed = true;
-					else if (
-						record.get("runId") === report.runId &&
-						record.get("policyDigest") === report.policyDigest
+					const sampleId = record?.get("sampleId");
+					const runId = record?.get("runId");
+					const policyDigest = record?.get("policyDigest");
+					if (
+						!counter(sampleId) ||
+						sampleId < 1 ||
+						typeof runId !== "string" ||
+						!RUN_ID.test(runId) ||
+						typeof policyDigest !== "string" ||
+						!DIGEST.test(policyDigest)
 					)
-						acknowledged.add(record.get("sampleId") as number);
+						malformed = true;
+					else if (runId === report.runId && policyDigest === report.policyDigest)
+						acknowledged.add(sampleId);
 				} catch {
 					malformed = true;
 				}

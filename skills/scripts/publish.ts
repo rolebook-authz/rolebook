@@ -73,9 +73,21 @@ export function assertSafeSkillsClone(
 			`clone origin remote (${remoteUrl}) does not match ${expectedRepo}`,
 		);
 	}
-	const cloneStatus = git(["status", "--porcelain"], resolvedDest);
+	const cloneStatus = git(
+		[
+			"status",
+			"--porcelain=v1",
+			"--ignored=matching",
+			"--untracked-files=all",
+			"--ignore-submodules=none",
+		],
+		resolvedDest,
+	);
 	if (cloneStatus !== "") {
-		throw new BuildFailure(resolvedDest, "destination clone has uncommitted or untracked changes");
+		throw new BuildFailure(
+			resolvedDest,
+			"destination clone has uncommitted or untracked changes or ignored files",
+		);
 	}
 }
 

@@ -2108,9 +2108,11 @@ one, verifying a phone number or an email, verifying a Sign-In with Ethereum mes
 one-time token, signing in with Google One Tap, and deleting an anonymous user. After any other call
 that changes the session, call `refreshScope()`.
 
-`authClient.rolebook.fetchScope()` reads the scope through Better Auth's configured fetch and base
-URL; `sharingClientFor()` builds the existing `@rolebook/client` POST client for it, with cookies and
-only the actor/tenant refusal headers.
+`authClient.rolebook.fetchScope(signal?)` reads the scope through Better Auth's configured fetch and
+base URL. If you abort the signal or the read takes longer than 10 seconds, it returns
+`{ kind: "unavailable", code: "NETWORK" }` and ignores late responses, even when a custom fetch
+keeps running. `sharingClientFor()` builds the existing `@rolebook/client` POST client for the scope,
+with cookies and only the actor/tenant refusal headers.
 `authClient.rolebook.refreshScope()` takes no argument: it re-reads the scope in every scope
 controller of this auth client and signals this client's other tabs to do the same. Call it after
 your server has committed a change that moves the session to another scope; the server alone selects

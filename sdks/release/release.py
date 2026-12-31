@@ -27,6 +27,14 @@ def validate_identity(version, commit):
         raise ValueError("Expected a full lowercase commit SHA")
 
 
+def require_first_parent(commit, cwd=None):
+    history = subprocess.check_output(
+        ["git", "rev-list", "--first-parent", "origin/main"], cwd=cwd, text=True
+    )
+    if commit not in history.splitlines():
+        raise ValueError("Expected a first-parent revision of origin/main")
+
+
 def tags(version):
     return [f"sdk/v{version}"] + [f"sdks/{sdk}/v{version}" for sdk in ("python", "go", "rust")]
 

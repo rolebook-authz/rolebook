@@ -223,9 +223,22 @@ const MAX_MEMBERS_PAGE_LIMIT = 100;
  */
 function membersQuery(compiled: CompiledTables, afterCursor: boolean): string {
 	const subjectId = exactText(`membership.${compiled.memberSubjectId}`);
-	return `SELECT DISTINCT ${subjectId} AS subject_id FROM ${membershipJoin(compiled)} AND ${exactText(`team.${compiled.teamId}`)} = $2${
-		afterCursor ? ` AND ${subjectId} > $4` : ""
-	} ORDER BY subject_id LIMIT $3`;
+	const cursorFilter = afterCursor ? "WHERE member_id > $4" : "";
+	// PostgreSQL text cannot contain NUL. Count supplementary code points twice, as in
+	// JavaScript, and surface one NULL sentinel even if the invalid ID is outside the page.
+	return `WITH members AS (
+		SELECT DISTINCT ${subjectId} AS member_id FROM ${membershipJoin(compiled)}
+		AND ${exactText(`team.${compiled.teamId}`)} = $2
+	)
+	SELECT NULL::text AS subject_id WHERE EXISTS (
+		SELECT 1 FROM members
+		WHERE member_id IS NULL OR member_id = '' OR length(member_id) > 128
+		OR (length(member_id) BETWEEN 65 AND 128
+			AND length(regexp_replace(member_id, U&'[\\+010000-\\+10FFFF]', 'xx', 'g')) > 128)
+	)
+	UNION ALL (
+		SELECT member_id AS subject_id FROM members ${cursorFilter} ORDER BY member_id LIMIT $3
+	) ORDER BY subject_id`;
 }
 
 /**
@@ -305,7 +318,7 @@ export function createSqlTeamDirectory(
 		for (const row of result.rows) {
 			const id = row.subject_id;
 			// A malformed row fails the call: skipping it would undercount the team.
-			if (!validOpaqueId(id))
+			if (!validOpaqueId(id) || id.includes("\0"))
 				throw new TeamDirectoryError("TEAM_RECORD_INVALID", "a team member has a malformed ID");
 			ids.push(id);
 		}

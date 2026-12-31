@@ -160,31 +160,54 @@ type FailureCode =
 	| `http-${number}`;
 
 /** Stop reading a response body; a stream that refuses to cancel changes nothing here. */
-async function discard(body: { cancel(): Promise<void> } | null | undefined): Promise<void> {
+function discard(body: { cancel(): Promise<void> } | null | undefined): void {
 	try {
-		await body?.cancel();
+		void body?.cancel().catch(() => {});
 	} catch {
 		/* The attempt has already failed; the body is abandoned either way. */
 	}
 }
 
-async function readCapped(response: Response, maxBytes: number): Promise<boolean> {
+async function readCapped(
+	response: Response,
+	maxBytes: number,
+	signal: AbortSignal,
+): Promise<boolean> {
+	if (signal.aborted) {
+		discard(response.body);
+		signal.throwIfAborted();
+	}
 	const declared = response.headers.get("content-length");
 	if (declared !== null && /^\d+$/.test(declared) && Number(declared) > maxBytes) {
-		await discard(response.body);
+		discard(response.body);
 		return false;
 	}
 	const reader = response.body?.getReader();
 	if (!reader) return true;
-	let total = 0;
-	for (;;) {
-		const chunk = await reader.read();
-		if (chunk.done) return true;
-		total += chunk.value.byteLength;
-		if (total > maxBytes) {
-			await discard(reader);
-			return false;
+	const consume = async () => {
+		let total = 0;
+		for (;;) {
+			const chunk = await reader.read();
+			signal.throwIfAborted();
+			if (chunk.done) return true;
+			total += chunk.value.byteLength;
+			if (total > maxBytes) {
+				discard(reader);
+				return false;
+			}
 		}
+	};
+	// Race the whole read so even a reader that ignores cancellation cannot hold the worker.
+	const stopped = Promise.withResolvers<never>();
+	const onAbort = () => {
+		stopped.reject(signal.reason);
+		discard(reader);
+	};
+	signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		return await Promise.race([stopped.promise, consume()]);
+	} finally {
+		signal.removeEventListener("abort", onAbort);
 	}
 }
 
@@ -492,10 +515,10 @@ export function createWebhookDelivery(options: WebhookDeliveryOptions): WebhookD
 				body,
 			});
 			if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
-				await discard(response.body);
+				discard(response.body);
 				return "redirect";
 			}
-			if (!(await readCapped(response, maxResponseBytes))) return "response-too-large";
+			if (!(await readCapped(response, maxResponseBytes, combined))) return "response-too-large";
 			if (response.status >= 200 && response.status < 300) return undefined;
 			return `http-${response.status}`;
 		} catch {

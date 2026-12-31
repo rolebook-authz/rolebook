@@ -63,6 +63,23 @@ async function database(store: TeamStore): Promise<PGlite> {
 	return created;
 }
 
+test("membersOf checks nullable IDs outside the page for only the requested team", async () => {
+	const db = await database("sql");
+	await db.exec(
+		"ALTER TABLE app.team_member DROP CONSTRAINT team_member_pkey, ALTER COLUMN user_id DROP NOT NULL",
+	);
+	const directory = postgresTeamsStack(db, "sql").directory;
+	await db.query(
+		"INSERT INTO app.team_member VALUES ($1, 'design', 'alice'), ($1, 'marketing', NULL), ($2, 'research', NULL)",
+		[tenantA, tenantB],
+	);
+	const input = { tenantId: tenantA, group: design, limit: 1 };
+	expect((await directory.membersOf(input)).members).toEqual([alice]);
+	await db.query("INSERT INTO app.team_member VALUES ($1, 'design', NULL)", [tenantA]);
+	for (const page of [input, { ...input, cursor: "alice" }])
+		await expect(directory.membersOf(page)).rejects.toMatchObject({ code: "TEAM_RECORD_INVALID" });
+});
+
 async function grantDirect(
 	db: PGlite,
 	resourceId: string,

@@ -16,7 +16,7 @@ import {
 	type ShadowNoncomparableReason,
 	type ShadowReport,
 } from "../src/index.js";
-import { createShadowComparisonWith } from "../src/shadow.js";
+import { createShadowComparisonWith, MAX_SHADOW_SAMPLES } from "../src/shadow.js";
 
 const policy = definePolicy({
 	resources: {
@@ -585,6 +585,20 @@ describe("A10 / S75-5, S75-8: cutover assessment", () => {
 			{ ...report, samples: [{ ...sample, bucket: "match_allow" }] },
 			{ ...report, samples: [{ ...sample, extra: 1 }] },
 			{ ...report, samples: [{ ...sample, permission: 5 }] },
+			{ ...report, samples: [{ ...sample, permission: "document:" }] },
+			{ ...report, samples: [{ ...sample, permission: "document:constructor" }] },
+			{ ...report, samples: [{ ...sample, subject: { type: "user", id: "" } }] },
+			{ ...report, samples: [{ ...sample, resource: { type: "bad type", id: "x" } }] },
+			{ ...report, samples: [{ ...sample, resource: { type: "doc", id: "x".repeat(129) } }] },
+			{
+				...report,
+				compared: MAX_SHADOW_SAMPLES + 2,
+				counts: { ...report.counts, false_allow: MAX_SHADOW_SAMPLES + 1 },
+				samples: Array.from({ length: MAX_SHADOW_SAMPLES + 1 }, (_, i) => ({
+					...sample,
+					sampleId: i + 2,
+				})),
+			},
 			{ ...report, samples: [{ ...sample, subject: { type: "user" } }] },
 			{ ...report, samples: [{ ...sample, resource: "doc" }] },
 			Object.defineProperty({ ...report }, "compared", { get: () => 1, enumerable: true }),
@@ -606,6 +620,28 @@ describe("A10 / S75-5, S75-8: cutover assessment", () => {
 					dispositions: allDisposed,
 				}),
 			).toEqual({ ready: false, blockers: ["malformed_report"] });
+	});
+
+	test("every companion acknowledgment must be well formed even for another run or policy", () => {
+		const report = realReport();
+		const valid = ack(report, 2);
+		const assess = (companion: unknown) =>
+			assessCutover({
+				report,
+				explainedFalseAllows: [valid, companion as never],
+				falseDenyBudget: 0,
+				dispositions: allDisposed,
+			});
+		for (const change of [
+			{ sampleId: 0 },
+			{ runId: "bad id" },
+			{ runId: 1 },
+			{ policyDigest: "bad" },
+			{ policyDigest: null },
+		])
+			expect(assess({ ...valid, ...change }).blockers).toEqual(["malformed_acknowledgment"]);
+		expect(assess(ack(realReport("another"), 2)).ready).toBe(true);
+		expect(assess(ack(realReport("run-1", 1, otherPolicy), 2)).ready).toBe(true);
 	});
 
 	test("malformed acknowledgments block readiness", () => {

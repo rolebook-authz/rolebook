@@ -74,6 +74,40 @@ describe("scope transport", () => {
 		});
 	});
 
+	for (const cause of ["timeout", "abort"] as const) {
+		test(`a scope ${cause} settles even when customFetchImpl ignores its signal`, async () => {
+			for (const late of ["response", "rejection"]) {
+				const source = new AbortController();
+				const started = Promise.withResolvers<AbortSignal>();
+				const pending = Promise.withResolvers<Response>();
+				const client = createAuthClient({
+					baseURL: CUSTOM_BASE,
+					fetchOptions: {
+						customFetchImpl: (_input, init) => {
+							if (!init?.signal) throw new Error("missing signal");
+							started.resolve(init.signal);
+							return pending.promise;
+						},
+					},
+					plugins: [rolebookClient()],
+				});
+				const read =
+					cause === "timeout"
+						? fetchScope(client.$fetch as BetterAuthFetch, undefined, 10)
+						: client.rolebook.fetchScope(source.signal);
+				const signal = await started.promise;
+				if (cause === "abort") source.abort();
+				expect(await read).toEqual({ kind: "unavailable", code: "NETWORK" });
+				expect(signal.aborted).toBe(true);
+				if (late === "response")
+					pending.resolve(Response.json({ status: "no_active_organization" }));
+				else pending.reject(new Error("late rejection"));
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				expect(await read).toEqual({ kind: "unavailable", code: "NETWORK" });
+			}
+		});
+	}
+
 	test("reads the scope through Better Auth's configured fetch and custom base URL, never globalThis.fetch", async () => {
 		const d = await customDeployment();
 		const ids = await signedInWithOrganization(d);

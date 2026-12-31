@@ -200,3 +200,38 @@ test("assertSafeSkillsClone rejects wrong remotes and dirty worktrees, accepts c
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("the mirror guard preserves ignored and hidden untracked destination files", () => {
+	const clone = mkdtempSync(resolve(tmpdir(), "rolebook-skills-clone-"));
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: clone });
+	try {
+		git("init", "-q");
+		git("remote", "add", "origin", "https://github.com/rolebook-authz/rolebook-skills.git");
+		git("config", "status.showUntrackedFiles", "no");
+		writeFileSync(resolve(clone, ".gitignore"), ".env\ncache/\n");
+		git("add", "-f", ".gitignore");
+		git(
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@example.test",
+			"commit",
+			"--no-gpg-sign",
+			"-qm",
+			"Ignore local files",
+		);
+		mkdirSync(resolve(clone, ".git/info"), { recursive: true });
+		writeFileSync(resolve(clone, ".git/info/exclude"), "local-only\n");
+		expect(() => assertSafeSkillsClone(clone)).not.toThrow();
+		for (const name of ["local-only", ".env", ".untracked", "cache/nested"]) {
+			if (name.startsWith("cache/")) mkdirSync(resolve(clone, "cache"));
+			const file = resolve(clone, name);
+			writeFileSync(file, "keep\n");
+			expect(() => assertSafeSkillsClone(clone)).toThrow(/destination clone/);
+			expect(readFileSync(file, "utf8")).toBe("keep\n");
+			rmSync(file);
+		}
+	} finally {
+		rmSync(clone, { recursive: true, force: true });
+	}
+});
