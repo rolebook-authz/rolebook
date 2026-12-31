@@ -15,7 +15,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -94,8 +93,8 @@ type DecisionOptions struct {
 	// HTTPClient is copied; its transport is reused. Redirects are never followed and its cookie
 	// jar is not used.
 	HTTPClient *http.Client
-	// Timeout bounds each call, including the token provider (default 2 seconds). There is one
-	// attempt per call and no retry.
+	// Timeout sets the call deadline (default 2 seconds). TokenProvider must honor context
+	// cancellation for this to bound credential resolution. Each call makes at most one attempt.
 	Timeout time.Duration
 	// MaxResponseBytes caps a response body (default 1 MiB). A larger body is Unavailable.
 	MaxResponseBytes int64
@@ -122,9 +121,9 @@ func (c DecisionClient) LogValue() slog.Value { return slog.StringValue(c.String
 
 // NewDecisionClient validates the options. It does no network I/O.
 func NewDecisionClient(o DecisionOptions) (*DecisionClient, error) {
-	u, err := url.Parse(o.BaseURL)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return nil, errors.New("rolebook: BaseURL must be an absolute HTTP(S) URL without credentials, query, or fragment")
+	base, err := validatedBaseURL(o.BaseURL)
+	if err != nil {
+		return nil, err
 	}
 	if (o.Token == "") == (o.TokenProvider == nil) {
 		return nil, errors.New("rolebook: set exactly one of Token and TokenProvider")
@@ -148,7 +147,7 @@ func NewDecisionClient(o DecisionOptions) (*DecisionClient, error) {
 	client.Timeout = o.Timeout
 	client.Jar = nil
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &DecisionClient{base: strings.TrimRight(o.BaseURL, "/"), token: o.Token,
+	return &DecisionClient{base: base, token: o.Token,
 		provider: o.TokenProvider, http: &client, timeout: o.Timeout, maxBytes: o.MaxResponseBytes}, nil
 }
 
@@ -481,6 +480,9 @@ func (c *DecisionClient) post(ctx context.Context, scopeID, operation string, da
 	token := c.token
 	if c.provider != nil {
 		provided, err := c.provider(ctx)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, nil, nil, Unavailable{&TransportError{ctxErr}}
+		}
 		if err != nil {
 			return 0, nil, nil, Unavailable{err}
 		}
@@ -489,14 +491,10 @@ func (c *DecisionClient) post(ctx context.Context, scopeID, operation string, da
 		}
 		token = provided
 	}
-	// A plain io.Reader leaves GetBody nil, so the transport cannot silently replay the POST.
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		c.base+"/v1/scopes/"+scopeID+"/"+operation, struct{ io.Reader }{bytes.NewReader(data)})
+	request, err := newPost(ctx, c.base+"/v1/scopes/"+scopeID+"/"+operation, data)
 	if err != nil {
 		return 0, nil, nil, Unavailable{&TransportError{err}}
 	}
-	request.ContentLength = int64(len(data))
-	request.GetBody = nil
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Content-Type", DecisionMediaType)
 	request.Header.Set("Accept", DecisionMediaType)

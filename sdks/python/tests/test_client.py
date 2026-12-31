@@ -628,6 +628,39 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             self.client.accept_invitation(REF, "secret", idempotency_key="key")
 
+    def test_permissions_must_agree_with_the_request_and_decisions(self):
+        permissions = {
+            "resource": REF,
+            "sharingRevision": "1",
+            "allowed": {"read": True, "edit": False},
+            "decisions": {"read": {"allowed": True}, "edit": {"allowed": False}},
+        }
+        for changes in [
+            {"resource": dict(REF, type="folder")},
+            {"resource": dict(REF, id="p2")},
+            {"allowed": {"read": True, "write": False}},
+            {"allowed": {"read": True}},
+            {"allowed": {"read": True, "edit": True}},
+            {"allowed": {"read": False}, "decisions": {"read": {"allowed": False}}},
+        ]:
+            with self.subTest(changes=changes):
+                self.response(
+                    {"ok": True, "code": "EVALUATED", "permissions": permissions | changes}
+                )
+                with self.assertRaises(ProtocolError):
+                    self.client.permissions(REF)
+
+        # A header callback can mutate the caller's mapping after request capture.
+        resource = REF.copy()
+
+        def headers():
+            resource["id"] = "p2"
+            return {}
+
+        client = SharingClient("https://example.test", headers=headers)
+        self.response({"ok": True, "code": "EVALUATED", "permissions": permissions})
+        self.assertEqual(client.permissions(resource)["permissions"], permissions)
+
     def test_nested_permissions_boolean_validation(self):
         self.response(
             {
@@ -650,6 +683,9 @@ class ClientTests(unittest.TestCase):
             "https://user:password@example.test",
             "https://example.test?q=1",
             "https://example.test#fragment",
+            "https://example.test#",
+            "https://example.test?",
+            "https://example.test/v1/scopes/alpha/decisions:check#",
             "ftp://example.test",
         ]:
             with self.assertRaises(ValueError):
@@ -742,6 +778,8 @@ class DripServer:
         self.chunks = chunks
         self.delay = delay
         self.connections = 0
+        self.request = b""
+        self.disconnected = threading.Event()
         self.stopped = threading.Event()
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.listener.settimeout(0.05)
@@ -761,14 +799,14 @@ class DripServer:
             self.connections += 1
             with connection:
                 try:
-                    connection.recv(65536)
+                    self.request = connection.recv(65536)
                     for chunk in self.chunks:
                         if self.stopped.is_set():
                             break
                         connection.sendall(chunk)
                         time.sleep(self.delay)
                 except OSError:
-                    pass
+                    self.disconnected.set()
 
     def close(self):
         self.stopped.set()

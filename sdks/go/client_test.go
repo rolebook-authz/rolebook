@@ -233,9 +233,10 @@ func TestCallerKeyRequiredAndTypedNil(t *testing.T) {
 	if _, e := c.GrantRole(context.Background(), GrantRoleInput{}); e == nil {
 		t.Fatal("accepted empty key")
 	}
-	var input *GrantRoleInput
-	if _, e := c.Execute(context.Background(), input); e == nil {
-		t.Fatal("accepted nil")
+	for _, input := range []Command{(*GrantRoleInput)(nil), (*LeaveInput)(nil)} {
+		if _, e := c.Execute(context.Background(), input); e == nil {
+			t.Fatal("accepted nil")
+		}
 	}
 }
 func TestExpiryAndAllMutationKinds(t *testing.T) {
@@ -251,7 +252,18 @@ func TestExpiryAndAllMutationKinds(t *testing.T) {
 	base := MutationInput{Ref{"project", "1"}, "intent"}
 	subject := Ref{"user", "bob"}
 	date := time.Date(2026, 11, 8, 1, 2, 3, 123456789, time.FixedZone("offset", 3600))
-	inputs := []Command{GrantRoleInput{base, subject, "viewer", &date}, ChangeRoleInput{base, subject, "viewer", nil}, ChangeRoleInput{base, subject, "viewer", ClearExpiry()}, ChangeRoleInput{base, subject, "viewer", SetExpiry(date)}, RevokeMemberInput{base, subject}, TransferOwnershipInput{base, subject, "viewer"}, IssueInvitationInput{base, SubjectRecipient(subject), "viewer", date, &date}, AcceptInvitationInput{base, "secret"}, RevokeInvitationInput{base, "invitation"}}
+	inputs := []Command{
+		GrantRoleInput{base, subject, "viewer", &date},
+		ChangeRoleInput{base, subject, "viewer", nil},
+		ChangeRoleInput{base, subject, "viewer", ClearExpiry()},
+		ChangeRoleInput{base, subject, "viewer", SetExpiry(date)},
+		RevokeMemberInput{base, subject},
+		TransferOwnershipInput{base, subject, "viewer"},
+		IssueInvitationInput{base, SubjectRecipient(subject), "viewer", date, &date},
+		AcceptInvitationInput{base, "secret"},
+		RevokeInvitationInput{base, "invitation"},
+		LeaveInput{base},
+	}
 	for _, input := range inputs {
 		if _, e := c.Execute(context.Background(), input); e != nil {
 			t.Fatal(e)
@@ -329,7 +341,14 @@ func TestDomainRefusalNotRetriedWhenEnabled(t *testing.T) {
 	}
 }
 func TestInvalidOptions(t *testing.T) {
-	for _, base := range []string{"/relative", "ftp://example.test", "https://user:secret@example.test", "https://example.test?x=1", "https://example.test#fragment"} {
+	for _, base := range []string{
+		"/relative", "ftp://example.test", "https://user:secret@example.test",
+		"https://example.test?x=1", "https://example.test#fragment",
+		"https://example.test#", "https://example.test?", "https://example.test/v1/scopes/alpha/decisions:check#",
+	} {
+		if _, err := NewDecisionClient(DecisionOptions{BaseURL: base, Token: "token"}); err == nil {
+			t.Fatal("decision client accepted", base)
+		}
 		if _, err := NewClient(Options{BaseURL: base}); err == nil {
 			t.Fatal("accepted", base)
 		}
@@ -924,5 +943,110 @@ func TestDelegatedNarrowTransportNeverReplaysEvenWithIdempotencyHeaders(t *testi
 	}
 	if hits := narrowHits.Load(); hits != 1 {
 		t.Fatalf("expected exactly 1 narrow attempt on dropped keep-alive connection, got %d", hits)
+	}
+}
+
+func TestPermissionsRejectsInconsistentEvaluation(t *testing.T) {
+	resource := Ref{"project", "p1"}
+	for name, change := range map[string]func(*ResourcePermissions){
+		"type": func(p *ResourcePermissions) { p.Resource.Type = "folder" },
+		"id":   func(p *ResourcePermissions) { p.Resource.ID = "p2" },
+		"wrong key": func(p *ResourcePermissions) {
+			delete(p.Allowed, "edit")
+			p.Allowed["write"] = false
+		},
+		"extra decision": func(p *ResourcePermissions) { delete(p.Allowed, "edit") },
+		"wrong value":    func(p *ResourcePermissions) { p.Allowed["edit"] = true },
+		"all false": func(p *ResourcePermissions) {
+			p.Allowed["read"] = false
+			p.Decisions["read"] = FieldDecision{Allowed: false}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := &ResourcePermissions{
+				Resource: resource, SharingRevision: "1",
+				Allowed:   map[string]bool{"read": true, "edit": false},
+				Decisions: map[string]FieldDecision{"read": {Allowed: true}, "edit": {Allowed: false}},
+			}
+			change(p)
+			body, err := json.Marshal(PermissionsResult{OK: true, Code: "EVALUATED", Permissions: p})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := testClient(t, func(*http.Request) (*http.Response, error) { return response(200, string(body)), nil }, 1)
+			result, err := c.Permissions(context.Background(), resource)
+			var protocol *ProtocolError
+			if !errors.As(err, &protocol) || result.OK || result.Permissions != nil {
+				t.Fatal(result, err)
+			}
+		})
+	}
+}
+
+func TestHeaderProviderOverlaysStaticHeadersPerOperation(t *testing.T) {
+	var supplied http.Header
+	var got http.Header
+	client, err := NewClient(Options{
+		BaseURL:        "https://example.test",
+		Headers:        http.Header{"Authorization": {"Bearer static"}, "X-Mode": {"static"}},
+		HeaderProvider: func(context.Context) (http.Header, error) { return supplied, nil },
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			got = r.Header
+			return response(200, `{"allowed":true,"code":"ALLOWED"}`), nil
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"override", "static"} {
+		supplied = http.Header{}
+		if mode == "override" {
+			supplied.Set("X-Mode", mode)
+		}
+		if _, err := client.Authorize(context.Background(), Ref{"project", "p1"}, "read"); err != nil {
+			t.Fatal(err)
+		}
+		if got.Get("Authorization") != "Bearer static" || !reflect.DeepEqual(got.Values("X-Mode"), []string{mode}) {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestTransportCannotReplayWithinAnAttempt(t *testing.T) {
+	for _, attempts := range []int{1, 2} {
+		t.Run(fmt.Sprint(attempts), func(t *testing.T) {
+			var hits atomic.Int32
+			var warmAddr string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if r.URL.Path == "/v1/sharing.authorize" {
+					warmAddr = r.RemoteAddr
+					_, _ = io.WriteString(w, `{"allowed":true,"code":"ALLOWED"}`)
+					return
+				}
+				if hits.Add(1) == 1 && r.RemoteAddr != warmAddr {
+					t.Error("first attempt did not reuse the warm connection")
+				}
+				if r.Header.Get("Idempotency-Key") != "saved" {
+					t.Error("missing idempotency header")
+				}
+				panic(http.ErrAbortHandler)
+			}))
+			defer srv.Close()
+			c, err := NewClient(Options{BaseURL: srv.URL, HTTPClient: srv.Client(), MaxAttempts: attempts,
+				Headers: http.Header{"Idempotency-Key": {"saved"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resource := Ref{"project", "p1"}
+			if _, err := c.Authorize(context.Background(), resource, "read"); err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.Permissions(context.Background(), resource)
+			var transport *TransportError
+			if !errors.As(err, &transport) || int(hits.Load()) != attempts {
+				t.Fatalf("got %d requests and %v, want %d requests and transport failure", hits.Load(), err, attempts)
+			}
+		})
 	}
 }

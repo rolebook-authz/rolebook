@@ -20,7 +20,8 @@ import (
 type Options struct {
 	BaseURL string
 	Headers http.Header
-	// HeaderProvider is called once per operation, before retries; do not change actor across retries.
+	// HeaderProvider runs once per operation and replaces only the Headers it supplies.
+	// Keep static credentials out of per-user clients and return an error for missing credentials.
 	HeaderProvider   func(context.Context) (http.Header, error)
 	HTTPClient       *http.Client
 	Timeout          time.Duration // default 10 seconds per attempt
@@ -110,10 +111,31 @@ var ErrInvalidRequest = errors.New("rolebook: request does not match the HTTP co
 type ProtocolError struct{ Detail string }
 
 func (e *ProtocolError) Error() string { return "rolebook: invalid response: " + e.Detail }
+
+func validatedBaseURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || strings.ContainsAny(raw, "?#") {
+		return "", errors.New("rolebook: BaseURL must be an absolute HTTP(S) URL without credentials, query, or fragment")
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+// Only the SDK may retry a POST. A rewindable body lets http.Transport silently
+// replay a request with an idempotency header on a reused connection.
+func newPost(ctx context.Context, endpoint string, data []byte) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, struct{ io.Reader }{bytes.NewReader(data)})
+	if err != nil {
+		return nil, err
+	}
+	req.ContentLength = int64(len(data))
+	req.GetBody = nil
+	return req, nil
+}
+
 func NewClient(o Options) (*Client, error) {
-	u, err := url.Parse(o.BaseURL)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, errors.New("rolebook: BaseURL must be an absolute HTTP(S) URL without credentials, query, or fragment")
+	base, err := validatedBaseURL(o.BaseURL)
+	if err != nil {
+		return nil, err
 	}
 	if o.Timeout < 0 || o.MaxAttempts < 0 || o.MaxAttempts > 5 || o.MaxResponseBytes < 0 || o.MaxResponseBytes > 64<<20 {
 		return nil, errors.New("rolebook: invalid timeout, attempts, or response limit")
@@ -145,7 +167,7 @@ func NewClient(o Options) (*Client, error) {
 	if err := validateHeaders(headers); err != nil {
 		return nil, err
 	}
-	return &Client{base: strings.TrimRight(o.BaseURL, "/"), headers: headers,
+	return &Client{base: base, headers: headers,
 		provider: o.HeaderProvider, http: &client, jar: jar,
 		attempts: o.MaxAttempts, maxBytes: o.MaxResponseBytes}, nil
 }
@@ -215,9 +237,8 @@ func (c *Client) callWith(ctx context.Context, table map[string]operationSchemas
 	}
 	// Non-idempotent operations are never retried: sharing.explain could append a second audit
 	// event, and sharing.delegated.narrow could replay a revision change after a lost response.
-	singleAttempt := op == "sharing.explain" || op == "sharing.delegated.narrow"
 	attempts := c.attempts
-	if singleAttempt {
+	if op == "sharing.explain" || op == "sharing.delegated.narrow" {
 		attempts = 1
 	}
 	for attempt := 0; attempt < attempts; attempt++ {
@@ -230,20 +251,9 @@ func (c *Client) callWith(ctx context.Context, table map[string]operationSchemas
 			case <-timer.C:
 			}
 		}
-		var body io.Reader = bytes.NewReader(data)
-		if singleAttempt {
-			// Wrap in a plain io.Reader so http.NewRequestWithContext leaves req.GetBody nil:
-			// otherwise Go's http.Transport could silently replay the POST on a reused connection
-			// when Idempotency-Key or X-Idempotency-Key headers are present.
-			body = struct{ io.Reader }{bytes.NewReader(data)}
-		}
-		req, e := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/v1/"+op, body)
+		req, e := newPost(ctx, c.base+"/v1/"+op, data)
 		if e != nil {
 			return e
-		}
-		if singleAttempt {
-			req.ContentLength = int64(len(data))
-			req.GetBody = nil
 		}
 		req.Header = headers.Clone()
 		response, e := c.http.Do(req)
@@ -359,8 +369,28 @@ func (c *Client) Authorize(ctx context.Context, resource Ref, action string) (De
 }
 func (c *Client) Permissions(ctx context.Context, resource Ref) (PermissionsResult, error) {
 	var out PermissionsResult
-	err := c.call(ctx, "sharing.permissions", map[string]any{"resource": resource}, &out)
-	return out, err
+	if err := c.call(ctx, "sharing.permissions", map[string]any{"resource": resource}, &out); err != nil {
+		return PermissionsResult{}, err
+	}
+	if !out.OK {
+		return out, nil
+	}
+	p := out.Permissions
+	if p == nil || p.Resource != resource || len(p.Allowed) != len(p.Decisions) {
+		return PermissionsResult{}, &ProtocolError{"permissions resource or action set mismatch"}
+	}
+	anyAllowed := false
+	for action, allowed := range p.Allowed {
+		decision, ok := p.Decisions[action]
+		if !ok || decision.Allowed != allowed {
+			return PermissionsResult{}, &ProtocolError{"permissions disagree with decisions"}
+		}
+		anyAllowed = anyAllowed || allowed
+	}
+	if !anyAllowed {
+		return PermissionsResult{}, &ProtocolError{"evaluated permissions must allow an action"}
+	}
+	return out, nil
 }
 func (c *Client) DescribeAccess(ctx context.Context, resource Ref) (AccessResult, error) {
 	var out AccessResult
@@ -424,6 +454,10 @@ func (c *Client) execute(ctx context.Context, input Command, revision *string) (
 			return out, errors.New("rolebook: nil command")
 		}
 	case *ChangeRoleInput:
+		if v == nil {
+			return out, errors.New("rolebook: nil command")
+		}
+	case *LeaveInput:
 		if v == nil {
 			return out, errors.New("rolebook: nil command")
 		}

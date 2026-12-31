@@ -433,6 +433,10 @@ type MutationInput struct {
 	Resource       Ref    `json:"resource"`
 	IdempotencyKey string `json:"idempotencyKey"`
 }
+
+// LeaveInput removes the authenticated actor's own direct membership.
+type LeaveInput struct{ MutationInput }
+
 type GrantRoleInput struct {
 	MutationInput
 	Subject   Ref        `json:"subject"`
@@ -470,6 +474,7 @@ type RevokeInvitationInput struct {
 	InvitationID string `json:"invitationId"`
 }
 
+func (v LeaveInput) command() (string, string, any)      { return "leave", v.IdempotencyKey, v }
 func (v GrantRoleInput) command() (string, string, any)  { return "grantRole", v.IdempotencyKey, v }
 func (v ChangeRoleInput) command() (string, string, any) { return "changeRole", v.IdempotencyKey, v }
 func (v RevokeMemberInput) command() (string, string, any) {

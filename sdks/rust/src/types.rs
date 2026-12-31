@@ -74,6 +74,11 @@ pub struct MutationInput {
     rename_all_fields = "camelCase"
 )]
 pub enum Command {
+    /// Remove the authenticated actor's own direct membership.
+    Leave {
+        #[serde(flatten)]
+        input: MutationInput,
+    },
     GrantRole {
         #[serde(flatten)]
         input: MutationInput,

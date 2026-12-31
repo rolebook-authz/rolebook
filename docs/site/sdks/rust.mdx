@@ -47,8 +47,13 @@ let sharing = Client::builder("https://app.example.com/api/sharing")
 ```
 
 The SDK sends no actor and no tenant. Your server's `getContext` verifies the credential and derives
-both. `header_provider` resolves headers once per operation instead of static `headers`. Use the final
-HTTPS URL: redirects are refused.
+both. Once per operation, the SDK clones static `headers` and merges the result of
+`header_provider` over that copy. Omitted headers keep their static values, even when the provider
+returns no headers. Avoid combining static credentials with a per-user provider. Return an error
+if the expected credential is unavailable.
+
+Use the final HTTPS URL. Both Sharing and Decision clients reject base URLs containing a literal
+`?` or `#`, even at the end. The SDK refuses redirects.
 
 | Builder method | Default | Purpose |
 | --- | --- | --- |
@@ -98,7 +103,14 @@ if !result.is_ok() {
 }
 ```
 
+When the server enables `allowLeave`, pass `Command::Leave { input }` to `execute` or
+`execute_if_unchanged`. The `MutationInput` holds the resource and saved idempotency key.
+The command removes the caller's own direct membership.
+
 ## Denial or unavailability
+
+`permissions` returns `Error::Protocol` for an `EVALUATED` response if the resource differs from the
+request, if `allowed` and `decisions` disagree on any action label or value, or if no action is allowed.
 
 A denial is an answer. Unavailability means there is no answer. Handle them separately, and refuse the
 operation in both cases.
@@ -166,6 +178,16 @@ outcome.enforce()?;
 and report them as an availability problem. Each call makes one attempt with a two-second default
 timeout. `check_batch` sends 1 to 100 checks and returns a `BatchOutcome` with `enforce_item(id)` and
 `enforce_all()`.
+
+Subject and resource types, actions, and individual field segments must match
+`[A-Za-z][A-Za-z0-9._-]{0,127}`. The names `__proto__`, `prototype`, and `constructor` are reserved.
+A field has at most 16 nonempty dot-separated segments and 512 characters in total.
+Invalid names return `Err(InputError)` before any I/O.
+
+The decision client sends `Accept-Encoding: identity` and rejects compressed responses. If you
+supply a `reqwest::Client` through `.http_client(...)`, disable automatic decompression with
+`.no_gzip().no_brotli().no_deflate().no_zstd()` as well as disabling redirects and retries.
+Otherwise reqwest can hide the original content encoding from the SDK.
 
 ## Next
 

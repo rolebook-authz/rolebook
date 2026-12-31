@@ -322,7 +322,13 @@ func TestDecisionInvalidInputsAreRefusedLocally(t *testing.T) {
 	var hits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
 	defer server.Close()
-	client := newTestDecisionClient(t, server.URL, corpus.Client.Token, corpus.Client.TimeoutMs)
+	client, err := NewDecisionClient(DecisionOptions{BaseURL: server.URL, TokenProvider: func(context.Context) (string, error) {
+		t.Error("invalid input resolved credentials")
+		return corpus.Client.Token, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(corpus.InvalidInputs) == 0 {
 		t.Fatal("corpus has no invalid inputs")
 	}
@@ -592,5 +598,26 @@ func TestDecisionOptionsValidationAndRedaction(t *testing.T) {
 	rendered := fmt.Sprintf("%v %+v %#v %v %+v %#v %s", options, options, options, client, client, client, logs.String())
 	if strings.Contains(rendered, secret) {
 		t.Fatalf("credential leaked: %s", rendered)
+	}
+}
+
+func TestDecisionExpiredTokenProviderDoesNotReachTransport(t *testing.T) {
+	client, err := NewDecisionClient(DecisionOptions{
+		BaseURL: "https://example.test", Timeout: 20 * time.Millisecond,
+		TokenProvider: func(ctx context.Context) (string, error) {
+			<-ctx.Done()
+			return "valid", nil
+		},
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Error("sent a request after the credential deadline")
+			return nil, context.DeadlineExceeded
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := client.Check(context.Background(), "acme", aliceReadsP1)
+	if err != nil || !errors.Is(expectUnavailable(t, outcome).Cause, context.DeadlineExceeded) {
+		t.Fatal(outcome, err)
 	}
 }

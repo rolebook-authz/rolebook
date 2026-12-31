@@ -43,8 +43,10 @@ sharing = SharingClient(
 ```
 
 The SDK sends no actor and no tenant. Your server's `getContext` verifies the credential and derives
-both. `headers` also accepts a callable that returns a mapping; it runs once per operation. Use the
-final HTTPS URL: redirects are refused.
+both. `headers` also accepts a callable that returns a mapping once per operation.
+
+Use the final HTTPS URL. Both Sharing and Decision clients reject base URLs containing a literal
+`?` or `#`, even at the end. The SDK refuses redirects.
 
 | Keyword | Default | Purpose |
 | --- | --- | --- |
@@ -53,7 +55,9 @@ final HTTPS URL: redirects are refused.
 | `max_attempts` | `1` | Set 2 to 5 to retry transport errors and HTTP 500, 502, 503, and 504 with backoff. |
 | `max_response_bytes` | 4 MiB | At most 16 MiB. A larger response is a `ProtocolError`. |
 
-A missed deadline raises `TransportError` whose `cause` is a `TimeoutError`. Two details matter:
+Both clients include HTTPS proxy tunnel setup in the attempt deadline, even when the proxy
+sends the `CONNECT` response one byte at a time. A missed Sharing deadline raises `TransportError`
+with a `TimeoutError` as its `cause`. Keep these two timing rules in mind.
 
 - The SDK cannot interrupt a `headers` callable while it runs. If the callable overruns
   `total_timeout`, the call lasts until it returns, then raises without sending anything. Give a
@@ -92,6 +96,9 @@ if not result["ok"]:
 ```
 
 ## Denial or unavailability
+
+`permissions` raises `ProtocolError` for an `EVALUATED` response if the resource differs from the
+request, if `allowed` and `decisions` disagree on any action label or value, or if no action is allowed.
 
 A denial is an answer. Unavailability means there is no answer. Handle them separately, and refuse the
 operation in both cases.
@@ -166,6 +173,11 @@ before anything is sent. Each call makes one attempt. `check_batch` sends 1 to 1
 
 Every batch item, including a `DecisionNoDecision`, carries the batch's `request_id`. An item's
 `DecisionNoDecision.status` is `None` because the HTTP status belongs to the whole response.
+
+Subject and resource types, actions, and individual field segments must match
+`[A-Za-z][A-Za-z0-9._-]{0,127}`. The names `__proto__`, `prototype`, and `constructor` are reserved.
+A field has at most 16 nonempty dot-separated segments and 512 characters in total.
+Invalid names raise `ValueError` before the token provider runs.
 
 ## Next
 

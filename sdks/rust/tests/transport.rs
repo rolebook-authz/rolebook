@@ -586,7 +586,14 @@ fn builder_rejects_invalid_configuration_and_invitation_debug_is_redacted() {
         "https://@example.test",
         "https://example.test?q=1",
         "https://example.test#frag",
+        "https://example.test#",
+        "https://example.test?",
+        "https://example.test/v1/scopes/alpha/decisions:check#",
     ] {
+        assert!(matches!(
+            DecisionClient::builder(url).bearer_token("token").build(),
+            Err(Error::Configuration(_))
+        ));
         assert!(matches!(
             Client::builder(url).build(),
             Err(Error::Configuration(_))
@@ -1117,4 +1124,76 @@ async fn large_audit_history_decodes_completely() {
         Err(Error::Protocol(_))
     ));
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn permissions_reject_inconsistent_evaluations() {
+    use serde_json::json;
+    let permissions = json!({
+        "resource":resource(), "sharingRevision":"1",
+        "allowed":{"read":true,"edit":false},
+        "decisions":{"read":{"allowed":true},"edit":{"allowed":false}}
+    });
+    for changes in [
+        json!({"resource":ResourceRef::new("folder", "project_1")}),
+        json!({"resource":ResourceRef::new("project", "project_2")}),
+        json!({"allowed":{"read":true,"write":false}}),
+        json!({"allowed":{"read":true}}),
+        json!({"allowed":{"read":true,"edit":true}}),
+        json!({"allowed":{"read":false},"decisions":{"read":{"allowed":false}}}),
+    ] {
+        let mut data = permissions.clone();
+        data.as_object_mut()
+            .unwrap()
+            .extend(changes.as_object().unwrap().clone());
+        let body = json!({"ok":true,"code":"EVALUATED","permissions":data}).to_string();
+        let (url, _, task) = server(one(200, &body)).await;
+        let client = Client::builder(url).build().unwrap();
+        assert!(
+            matches!(
+                client.permissions(&resource()).await,
+                Err(Error::Protocol(_))
+            ),
+            "{body}"
+        );
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn header_provider_overlays_static_headers_per_operation() {
+    let (url, requests, task) = server(vec![(200, ALLOW.into(), Duration::ZERO); 2]).await;
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", HeaderValue::from_static("Bearer static"));
+    headers.insert("x-mode", HeaderValue::from_static("static"));
+    let calls = AtomicUsize::new(0);
+    let client = Client::builder(url)
+        .headers(headers)
+        .header_provider(move || {
+            let mut supplied = HeaderMap::new();
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                supplied.insert("x-mode", HeaderValue::from_static("override"));
+            }
+            Ok(supplied)
+        })
+        .build()
+        .unwrap();
+    for _ in 0..2 {
+        client.authorize(&resource(), "read").await.unwrap();
+    }
+    task.await.unwrap();
+    for (raw, mode) in requests.lock().unwrap().iter().zip(["override", "static"]) {
+        let request = String::from_utf8_lossy(raw);
+        assert!(request.contains("authorization: Bearer static\r\n"));
+        assert_eq!(request.matches("x-mode: ").count(), 1);
+        assert!(request.contains(&format!("x-mode: {mode}\r\n")));
+    }
+}
+
+#[test]
+fn leave_serializes_only_the_resource_and_key() {
+    assert_eq!(
+        serde_json::to_value(Command::Leave { input: input() }).unwrap(),
+        serde_json::json!({"kind":"leave","resource":resource(),"idempotencyKey":"saved-intent"})
+    );
 }

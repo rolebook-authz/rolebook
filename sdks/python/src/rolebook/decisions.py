@@ -37,11 +37,10 @@ from typing import (
     cast,
 )
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, OpenerDirector, build_opener
 
 from ._validation import invalid_constant, strict_pairs
-from .client import _Attempt, _deadline_exceeded, _HTTPHandler, _HTTPSHandler, _Request
+from .client import _Attempt, _deadline_exceeded, _HTTPHandler, _HTTPSHandler, _mount_url, _Request
 
 __all__ = [
     "CONTRACT",
@@ -70,6 +69,8 @@ _MAX_BATCH = 100
 _MAX_SAFE_INTEGER = 2**53 - 1
 _MAX_TOKEN_BYTES = 8192 - len("Bearer ")
 
+_SAFE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,127}")
+_RESERVED_NAMES = {"__proto__", "prototype", "constructor"}
 _SCOPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _ITEM_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
@@ -305,11 +306,17 @@ def _text(value: object, where: str, max_units: Optional[int] = None) -> str:
     return value
 
 
+def _name(value: object, where: str) -> str:
+    if type(value) is not str or not _SAFE_NAME.fullmatch(value) or value in _RESERVED_NAMES:
+        raise ValueError(f"{where} must be a valid name")
+    return value
+
+
 def _ref(value: object, where: str) -> Dict[str, str]:
     if not isinstance(value, Mapping) or set(value.keys()) != {"type", "id"}:
         raise ValueError(f"{where} must be a mapping with exactly 'type' and 'id'")
     return {
-        "type": _text(value["type"], f"{where}.type"),
+        "type": _name(value["type"], f"{where}.type"),
         "id": _text(value["id"], f"{where}.id", 128),
     }
 
@@ -320,11 +327,17 @@ def _check_body(check: object, where: str) -> Dict[str, Any]:
     body: Dict[str, Any] = {
         "subject": _ref(check.subject, f"{where}.subject"),
         "resource": _ref(check.resource, f"{where}.resource"),
-        "action": _text(check.action, f"{where}.action"),
+        "action": _name(check.action, f"{where}.action"),
     }
     # Omission is the only absence marker: a missing field is never sent as null.
     if check.field is not None:
-        body["field"] = _text(check.field, f"{where}.field")
+        path = _text(check.field, f"{where}.field", 512)
+        segments = path.split(".")
+        if len(segments) > 16:
+            raise ValueError(f"{where}.field must have at most 16 segments")
+        for segment in segments:
+            _name(segment, f"{where}.field segment")
+        body["field"] = path
     return body
 
 
@@ -569,19 +582,7 @@ class DecisionClient:
         max_response_bytes: int = 1_048_576,
         ssl_context: Optional[ssl.SSLContext] = None,
     ):
-        parsed = urlsplit(base_url) if isinstance(base_url, str) else None
-        if (
-            parsed is None
-            or parsed.scheme not in ("http", "https")
-            or not parsed.netloc
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError(
-                "base_url must be an absolute HTTP(S) URL without credentials, query, or fragment"
-            )
+        parsed = _mount_url(base_url)
         if (token is None) == (token_provider is None):
             raise ValueError("pass exactly one of token or token_provider")
         if token is not None and not _valid_token(token):
@@ -602,7 +603,7 @@ class DecisionClient:
                 raise ValueError("ssl_context must be an ssl.SSLContext")
             if parsed.scheme != "https":
                 raise ValueError("ssl_context requires an https base_url")
-        self._base_url = base_url.rstrip("/")
+        self._base_url = parsed
         self._token = token
         self._token_provider = token_provider
         self._timeout = float(timeout)
@@ -611,7 +612,7 @@ class DecisionClient:
 
     def __repr__(self) -> str:
         # Never include the credential.
-        return f"DecisionClient(base_url={self._base_url!r}, timeout={self._timeout!r})"
+        return f"DecisionClient(base_url={self._base_url.geturl()!r}, timeout={self._timeout!r})"
 
     __str__ = __repr__
 
@@ -695,7 +696,7 @@ class DecisionClient:
         token = self._bearer()
         if isinstance(token, Unavailable):
             return token
-        url = self._base_url + path
+        url = self._base_url._replace(path=self._base_url.path + path).geturl()
         data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         request = _Request(
             url,

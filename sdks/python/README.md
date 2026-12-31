@@ -220,9 +220,10 @@ batch.enforce_item("a")
   `DecisionNoDecision` carries the service's error and status; `DecisionUnavailable` carries a
   short cause. In `rolebook.decisions` they are `Allowed`, `Denied`, `NoDecision` and
   `Unavailable`.
-- Invalid local input (scope grammar, batch size, duplicate or malformed ids, empty refs or
-  action) raises `ValueError` before anything is sent. Every transport failure, timeout,
-  redirect, oversized response, credential provider failure and response that violates the
+- Invalid local input (scope grammar, batch size, duplicate or malformed ids, invalid refs,
+  action or field path) raises `ValueError` before token resolution or HTTP transmission.
+  Every transport failure, timeout, redirect, oversized response, credential provider failure
+  and response that violates the
   contract (media type, `Cache-Control: no-store`, a `Content-Encoding` other than a single
   `identity`, request id, closed objects, status/error pairing, `allowed`/`code` consistency) is
   `DecisionUnavailable`. Neither `DecisionNoDecision` nor `DecisionUnavailable` is ever a deny.

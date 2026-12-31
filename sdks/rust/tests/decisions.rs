@@ -297,6 +297,7 @@ async fn conformance_vectors() {
             vec![DECISION_MEDIA_TYPE],
             "{name}"
         );
+        assert_eq!(request.header("accept-encoding"), ["identity"], "{name}");
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body, want["body"], "{name}: request body");
     }
@@ -341,6 +342,7 @@ async fn delayed_vectors_still_send_the_expected_request() {
         assert!(unavailable, "{name}: timeout is Unavailable(Timeout)");
         assert!(started.elapsed() < Duration::from_millis(1000), "{name}");
         let (request, _stream) = capture.await.unwrap();
+        assert_eq!(request.header("accept-encoding"), ["identity"], "{name}");
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body, vector["expectedRequest"]["body"], "{name}");
         assert_eq!(request.path, vector["expectedRequest"]["path"], "{name}");
@@ -583,6 +585,37 @@ async fn duplicate_members_and_headers_are_unavailable() {
             "{outcome:?}"
         );
     }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn gzip_encoded_allow_is_never_a_decision() {
+    // gzip.compress(allow_body().encode(), mtime=0), so transparent decoding would allow.
+    let mut reply = ok_reply(200, String::new());
+    reply
+        .headers
+        .push(("content-encoding".into(), "gzip".into()));
+    reply.body = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x9d\x8e\xbd\x0e\xc2\x30\x0c\x84\
+        \xdf\xc5\x73\x07\x5a\x89\x81\x6c\x95\x40\x08\xa9\x88\x91\x11\xa5\x89\xa9\
+        \x22\xd2\x24\x24\x4e\x11\xaa\xfa\xee\xb8\xfc\x8d\x0c\x78\xf3\x9d\x7d\xf7\
+        \x8d\x70\x31\x4e\x83\x00\x8d\xca\x24\xe3\x1d\x14\x20\xad\xf5\x37\x64\x91\
+        \x62\xc6\x02\x94\xd7\xc8\x07\x75\xd3\x1c\x8e\x9b\x35\xfb\xc1\x5b\xa3\xee\
+        \x20\x46\xe8\xd9\xb2\xbb\xf9\xbd\xff\xea\x5b\x74\x18\x25\xcd\x51\x02\x3a\
+        \x96\xb5\xe9\x30\x11\x2f\xab\x73\xa5\x16\x7f\x4e\x29\xab\x16\xa6\x19\xc6\
+        \x25\x93\x08\xdd\x0b\xe0\x0d\xaf\x64\xa0\x1c\x51\x9f\x8c\x0b\x99\x12\x97\
+        \xfa\x36\x61\x1c\x50\xd7\xb4\x4f\x20\xca\x02\x70\x90\x36\x4b\xfa\x28\x15\
+        \x67\x45\xbc\x66\x26\x7b\xf2\xcb\xe5\xef\x7a\x98\x1e\x60\x40\xee\x3f\x2a\
+        \x01\x00\x00"
+        .to_vec();
+    let (url, server) = stub(vec![reply]).await;
+    let outcome = client(&url, "t", 1000)
+        .check("acme", &simple_check())
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        DecisionOutcome::Unavailable(UnavailableCause::Protocol("unsupported content encoding"))
+    ));
     server.await.unwrap();
 }
 

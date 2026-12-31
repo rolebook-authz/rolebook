@@ -276,3 +276,34 @@ func TestConditionalReplayAfterRevisionChanges(t *testing.T) {
 		t.Fatal(stale, err)
 	}
 }
+
+func TestIntegrationLeave(t *testing.T) {
+	ctx := context.Background()
+	resource := Ref{"project", "project_1"}
+	for _, name := range []string{"leave", "conditional-leave"} {
+		t.Run(name, func(t *testing.T) {
+			c := integrationClient(t, name, "viewer", 1)
+			snapshot, err := c.Permissions(ctx, resource)
+			if err != nil || !snapshot.OK {
+				t.Fatal(snapshot, err)
+			}
+			leave := func(key string) (MutationResult, error) {
+				cmd := LeaveInput{MutationInput{resource, key}}
+				if name == "conditional-leave" {
+					return c.ExecuteIfUnchanged(ctx, cmd, snapshot.Permissions.SharingRevision)
+				}
+				return c.Execute(ctx, cmd)
+			}
+			applied, err := leave("saved")
+			requireApplied(t, applied, err)
+			replay, err := leave("saved")
+			if err != nil || replay.Code != "ALREADY_APPLIED" || replay.SharingRevision != applied.SharingRevision {
+				t.Fatal(replay, err)
+			}
+			denied, err := c.Execute(ctx, LeaveInput{MutationInput{resource, "fresh"}})
+			if err != nil || denied.OK || denied.Code != "NOT_FOUND_OR_DENIED" {
+				t.Fatal(denied, err)
+			}
+		})
+	}
+}

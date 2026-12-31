@@ -45,7 +45,10 @@ const server = Bun.serve({
 						},
 					}
 				: undefined;
-			const fixture = createFixture(inspection === undefined ? {} : { inspection });
+			const fixture = createFixture({
+				allowLeave: name.endsWith("-leave"),
+				...(inspection === undefined ? {} : { inspection }),
+			});
 			// A prefix containing "nopages" serves an adapter without the strict listing capability, so
 			// sharing.listAccessible answers the typed 503 ACCESS_LISTING_UNAVAILABLE capability_missing.
 			if (name.includes("nopages"))
