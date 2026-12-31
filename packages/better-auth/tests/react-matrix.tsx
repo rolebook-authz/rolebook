@@ -395,9 +395,11 @@ async function controlledView() {
 		},
 		async releaseScope() {
 			await act(async () => scope.resolve(undefined));
+			// A command that settled during verification can leave an access read to retry.
+			// The permission hint may be ready while that read still uses the test database.
 			await until(
-				() => status() === "ready" && seen.can?.status === "ready",
-				"the view is ready again",
+				() => status() === "ready" && readsSettled(),
+				"the view is ready again and its reads have settled",
 			);
 		},
 		/** Click (element and dispatched mouse event), then Enter and Space, on the control. */
@@ -1095,6 +1097,7 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 			expect(seen.submissions.length).toBe(1);
 			expect(sharingRequests(world).length).toBe(requests);
 			await view.releaseScope();
+			expect(seen.access?.status).toBe("fresh");
 			expect(writes.length).toBe(2);
 			await view.close();
 		});
