@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createAuthorizer } from "@rolebook/core";
-import { compileRegistry, RegistryHistory, type RegistryState } from "../src/registry.js";
+import {
+	compileRegistry,
+	ConfigurationError,
+	RegistryHistory,
+	type RegistryState,
+} from "../src/registry.js";
 import {
 	ALICE,
 	assignment,
@@ -143,6 +148,35 @@ describe("S04 compiled policies are reused for identical bytes only", () => {
 		expect(compiledPolicy(again, "a")).toBe(compiledPolicy(outer, "a"));
 		expect(compiledPolicy(again, "n")).not.toBe(compiledPolicy(nested as RegistryState, "n"));
 	});
+
+	test.each(["generation", "policyGeneration"])(
+		"a later getter cannot overwrite a nested %s",
+		(key) => {
+			const history = new RegistryHistory();
+			const nested =
+				key === "generation"
+					? scope("a", policy(1), { maxFactAgeMs: 2000 })
+					: scope("a", policy(3), { generation: "g2" });
+			const publish = (...scopes: unknown[]) => compileRegistry({ grants: [], scopes }, history);
+			let committed: RegistryState | undefined;
+			const reentrant = {
+				get load() {
+					committed = publish(nested);
+					return provider.load;
+				},
+			};
+			const first = scope("a", policy(1));
+			expect(() => publish(first, scope("b", policy(2), { provider: reentrant }))).toThrow(
+				ConfigurationError,
+			);
+			expect(() => publish(first)).toThrow(`scopes[0].${key} was already registered`);
+			expect(compiledPolicy(publish(nested), "a")).toBe(
+				compiledPolicy(committed as RegistryState, "a"),
+			);
+			// Neither fingerprint of the second scope was published.
+			publish(scope("b", policy(4)));
+		},
+	);
 
 	test("invalid, oversized and mutated bytes are judged on every call", () => {
 		const history = new RegistryHistory();

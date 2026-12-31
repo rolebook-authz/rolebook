@@ -357,8 +357,8 @@ function failure(error: unknown): Invalid {
 	return {
 		valid: false,
 		reason:
-			error instanceof Error && refusals.has(error)
-				? error.message
+			typeof error === "object" && error !== null && refusals.has(error)
+				? (error as Error).message
 				: "the request could not be inspected safely",
 	};
 }

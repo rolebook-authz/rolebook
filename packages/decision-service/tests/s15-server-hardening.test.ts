@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { Server as NetServer } from "node:net";
 import { fileURLToPath } from "node:url";
@@ -146,6 +146,45 @@ function fillerAfter(count: number): Field[] {
 
 // `s15-server-node.test.ts` runs both limits against Node's HTTP server, which pipelines.
 describe("S15 server: unread answers and pipelined requests", () => {
+	test("wire bytes still count against the cap after the reader cancels", async () => {
+		const { service } = setup();
+		const cancelled = deferred<undefined>();
+		const release = deferred<Response>();
+		const { port } = await start(
+			{
+				...service,
+				decisionTelemetryMetrics: service.decisionTelemetryMetrics,
+				close: () => service.close(),
+				async fetch(request) {
+					await request.body?.cancel();
+					cancelled.resolve(undefined);
+					return release.promise;
+				},
+			},
+			{ maxBodyBytes: 4 },
+		);
+		const client = await RawClient.connect(port);
+		try {
+			client.write(
+				http1(
+					"POST",
+					checkPath(),
+					[
+						["Host", "decision.test"],
+						["Transfer-Encoding", "chunked"],
+					],
+					"2\r\nab\r\n",
+				),
+			);
+			await cancelled.promise;
+			client.write("3\r\ncde\r\n0\r\n\r\n");
+			expect((await client.next()).status).toBe(413);
+		} finally {
+			release.resolve(new Response());
+			client.destroy();
+		}
+	});
+
 	test("an answer nobody reads closes its connection at the request deadline", async () => {
 		const built = setup();
 		const large = new Uint8Array(32 * 1024 * 1024);
@@ -210,6 +249,33 @@ describe("S15 server: spoofable ssl-client- fields", () => {
 	});
 });
 
+test("close in the same turn as listen leaves the port free", async () => {
+	const server = createDecisionServer({ service: setup().service });
+	const started = server.listen({ port: 0, host: "127.0.0.1" });
+	await server.close();
+	const { port, address } = await started;
+	const probe = new NetServer();
+	try {
+		await new Promise<void>((resolve, reject) => {
+			probe.once("error", reject);
+			probe.listen(port, address, resolve);
+		});
+	} finally {
+		probe.close();
+	}
+});
+
+test("a synchronous startup failure rejects listen and still allows shutdown", async () => {
+	const server = createDecisionServer({ service: setup().service });
+	const started = server.listen({
+		get port(): number {
+			throw new Error("invalid port");
+		},
+	});
+	await server.close();
+	await expect(started).rejects.toThrow("invalid port");
+});
+
 describe("S15 server: listener errors after listen", () => {
 	test("an error emitted on the listener is counted and does not crash the process", async () => {
 		const listeners: NetServer[] = [];
@@ -258,6 +324,44 @@ describe("S15 server: /readyz coalescing and timeout", () => {
 		// The hung invocation is still in flight, so a new caller joins it rather than calling again.
 		expect((await readyz(port)).status).toBe(503);
 		expect(calls).toBe(1);
+	});
+
+	test("settlement answers only live waiters after timeouts and a disconnect", async () => {
+		const gate = deferred<boolean>();
+		const readinessTimeoutMs = 100;
+		let calls = 0;
+		const { port } = await start(setup().service, {
+			readinessTimeoutMs,
+			readiness: () => {
+				calls++;
+				return gate.promise;
+			},
+		});
+		const set = spyOn(globalThis, "setTimeout");
+		const clear = spyOn(globalThis, "clearTimeout");
+		// Each answer clears its own timer, even if its promise was already resolved.
+		const timers = () =>
+			set.mock.calls.flatMap((args, index) =>
+				args[1] === readinessTimeoutMs ? [set.mock.results[index]?.value] : [],
+			);
+		const clears = (timer: unknown) => clear.mock.calls.filter(([id]) => id === timer).length;
+		try {
+			for (let i = 0; i < 3; i++) expect((await readyz(port)).status).toBe(503);
+			const client = await RawClient.connect(port);
+			client.write(http1("GET", "/readyz", [["Host", "a"]]));
+			await until(() => timers().length === 4);
+			client.destroy();
+			await until(() => clears(timers()[3]) === 1);
+			const active = readyz(port);
+			await until(() => timers().length === 5);
+			gate.resolve(true);
+			expect((await active).status).toBe(200);
+			expect(calls).toBe(1);
+			expect(timers().map(clears)).toEqual([1, 1, 1, 1, 1]);
+		} finally {
+			set.mockRestore();
+			clear.mockRestore();
+		}
 	});
 
 	test("concurrent /readyz requests share one callback invocation", async () => {

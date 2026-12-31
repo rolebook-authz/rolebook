@@ -98,12 +98,16 @@ export class RegistryHistory {
 		return id;
 	}
 
-	generation(key: string): string | undefined {
-		return this.#generations.get(key);
+	checkGeneration(key: string, fingerprint: string, path: string): void {
+		const previous = this.#generations.get(key);
+		if (previous !== undefined && previous !== fingerprint)
+			fail(`${path}.generation was already registered with a different configuration`);
 	}
 
-	policy(key: string): string | undefined {
-		return this.#policies.get(key);
+	checkPolicy(key: string, fingerprint: string, path: string): void {
+		const previous = this.#policies.get(key);
+		if (previous !== undefined && previous !== fingerprint)
+			fail(`${path}.policyGeneration was already registered with a different policy or model`);
 	}
 
 	compiled(raw: string): CompiledPolicy | undefined {
@@ -115,6 +119,14 @@ export class RegistryHistory {
 		policies: ReadonlyMap<string, string>,
 		compiled: ReadonlyMap<string, CompiledPolicy>,
 	): void {
+		// A later provider getter can publish a registry after an earlier scope was checked.
+		// Both maps are in scope order. Recheck both in full before changing either.
+		let index = 0;
+		for (const [key, value] of generations)
+			this.checkGeneration(key, value, `registry.scopes[${index++}]`);
+		index = 0;
+		for (const [key, value] of policies)
+			this.checkPolicy(key, value, `registry.scopes[${index++}]`);
 		for (const [key, value] of generations) this.#generations.set(key, value);
 		for (const [key, value] of policies) this.#policies.set(key, value);
 		this.#compiled = compiled;
@@ -347,13 +359,9 @@ export function compileRegistry(value: unknown, history: RegistryHistory): Regis
 		const { scopeId } = compiled.record;
 		if (deployments.has(scopeId)) fail(`${path}.scopeId repeats another scope`);
 		const generationKey = `${scopeId}\u0000${compiled.record.generation}`;
-		const previousGeneration = history.generation(generationKey);
-		if (previousGeneration !== undefined && previousGeneration !== compiled.generationFingerprint)
-			fail(`${path}.generation was already registered with a different configuration`);
+		history.checkGeneration(generationKey, compiled.generationFingerprint, path);
 		const policyKey = `${scopeId}\u0000${compiled.record.policyGeneration}`;
-		const previousPolicy = history.policy(policyKey);
-		if (previousPolicy !== undefined && previousPolicy !== compiled.policyFingerprint)
-			fail(`${path}.policyGeneration was already registered with a different policy or model`);
+		history.checkPolicy(policyKey, compiled.policyFingerprint, path);
 		deployments.set(scopeId, compiled.record);
 		generations.set(generationKey, compiled.generationFingerprint);
 		policies.set(policyKey, compiled.policyFingerprint);

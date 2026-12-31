@@ -3,6 +3,8 @@ import { readProviderResult } from "../src/authority.js";
 import {
 	ALICE,
 	assignment,
+	batchEnvelope,
+	batchPath,
 	BOB,
 	checkPath,
 	cleanup,
@@ -88,6 +90,27 @@ describe("S06 confirmed absence, complete emptiness and unavailability are disti
 });
 
 describe("S06 provider output admission", () => {
+	test("a detached authority buffer invalidates only its batch item", async () => {
+		const harness = setup();
+		const bytes = new Uint8Array(1);
+		structuredClone(bytes.buffer, { transfer: [bytes.buffer] });
+		harness.answer = ({ itemId }) =>
+			itemId === "bad" ? { kind: "complete", bytes } : { resourceAttributes: { archived: false } };
+		const { status, body } = await send(
+			harness,
+			batchPath(),
+			batchEnvelope([
+				{ id: "bad", check: item() },
+				{ id: "good", check: item() },
+			]),
+		);
+		expect(status).toBe(200);
+		expect(body["results"]).toMatchObject([
+			{ id: "bad", result: { kind: "no_decision", error: "authority_invalid" } },
+			{ id: "good", result: { kind: "decision", code: "ALLOWED" } },
+		]);
+	});
+
 	test("malformed provider results are authority_invalid", () => {
 		const good = p1({});
 		const getter = {

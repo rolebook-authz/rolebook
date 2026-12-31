@@ -86,11 +86,16 @@ export function copyBytes(value: unknown, maxBytes: number): Uint8Array | "too_l
 	// The tag getter never throws and answers "Uint8Array" only for a genuine Uint8Array (or
 	// subclass) internal slot, so the length getter and `set` below cannot see a look-alike.
 	if (tagGetter.call(value) !== "Uint8Array") return undefined;
-	const length = lengthGetter.call(value);
-	if (length > maxBytes) return "too_large";
-	const copy = new Uint8Array(length);
-	setMethod.call(copy, value as Uint8Array);
-	return copy;
+	try {
+		const length = lengthGetter.call(value);
+		if (length > maxBytes) return "too_large";
+		const copy = new Uint8Array(length);
+		setMethod.call(copy, value as Uint8Array);
+		return copy;
+	} catch {
+		// Even a genuine Uint8Array can have a detached buffer.
+		return undefined;
+	}
 }
 
 /**

@@ -5,6 +5,7 @@ import {
 	definePolicy,
 	snapshotDecisionEvent,
 	trustedResource,
+	validDecisionCode,
 	type DecisionTelemetryOptions,
 	type DecisionEvent,
 } from "../src";
@@ -49,6 +50,15 @@ test("evidence snapshots validate closed surfaces, nested refs, redaction and by
 			credentialId: "c",
 		}),
 	).toThrow();
+});
+
+test("event discriminators must be primitive strings", () => {
+	const event = createDecisionEvent(base);
+	for (const key of ["surface", "outcome", "code"] as const) {
+		const invalid = { ...event, [key]: [event[key]] };
+		expect(validDecisionCode(invalid.surface, invalid.outcome, invalid.code)).toBe(false);
+		expect(() => snapshotDecisionEvent(invalid)).toThrow(TypeError);
+	}
 });
 
 test("strict and service surfaces reject inconsistent evidence", () => {

@@ -13,6 +13,7 @@ import { createDecisionServer, runDecisionServer } from "../../../src/server/ind
 import {
 	ALICE_TOKEN,
 	checkPath,
+	deferred,
 	documentObject,
 	envelope,
 	FakeClock,
@@ -207,6 +208,39 @@ async function queuedAnswers() {
 	return { firstDelivered, secondWaiting, secondExpired };
 }
 
+/** Keep the first response blocked until Node has parsed the rest of the cancelled request. */
+async function cancelledBody() {
+	const inner = setup().service;
+	const cancelled = deferred<undefined>();
+	const release = deferred<undefined>();
+	const service = answering(async (request) => {
+		const token = request.headers.get("authorization");
+		if (token === SLOW) await release.promise;
+		else if (token === FAST) {
+			await request.text();
+			release.resolve(undefined);
+		} else {
+			const response = await inner.fetch(request);
+			cancelled.resolve(undefined);
+			return response;
+		}
+		return new Response("ok");
+	});
+	const server = createDecisionServer({ service, requestDeadlineMs: 100 });
+	const { port } = await server.listen({ port: 0 });
+	const client = await RawClient.connect(port);
+	const second = check(ALICE_TOKEN);
+	client.write(check(SLOW) + second.slice(0, -1));
+	await cancelled.promise;
+	client.write(second.slice(-1) + check(FAST));
+	const statuses = [];
+	for (let i = 0; i < 3; i++) statuses.push((await client.next()).status);
+	client.destroy();
+	await server.close();
+	await inner.close();
+	return statuses;
+}
+
 /** A client that reads its answers keeps its connection past the delivery deadline. */
 async function keepAlive() {
 	const { service } = setup();
@@ -369,6 +403,7 @@ const scenarios: Readonly<Record<string, () => Promise<unknown>>> = {
 	pipelinedDisconnect,
 	requestAfterRefusal,
 	queuedAnswers,
+	cancelledBody,
 	keepAlive,
 	environmentTls,
 	inheritedNames,

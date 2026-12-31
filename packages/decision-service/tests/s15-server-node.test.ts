@@ -94,6 +94,10 @@ describe("S15 server on Node.js", () => {
 		});
 	}, 30_000);
 
+	test("a queued timeout drains late data and end without an uncaught stream error", async () => {
+		expect(await scenario("cancelledBody")).toEqual([200, 504, 200]);
+	}, 30_000);
+
 	test("a client that reads keeps its connection, and may pipeline a few requests", async () => {
 		expect(await scenario("keepAlive")).toEqual({ statuses: [200, 200, 200, 200, 200, 200] });
 	}, 30_000);
