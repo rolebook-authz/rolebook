@@ -53,22 +53,30 @@ export function parseSigningKeys(value: string): readonly SigningPublicKey[] {
 export function parseConnectorEnvironment(
 	env: Readonly<Record<string, string | undefined>>,
 ): ConnectorConfigurationResult {
-	const present = CONNECTOR_ENVIRONMENT_VARIABLES.filter((name) => {
-		const value = env[name];
-		return value !== undefined && value !== "";
-	});
-	if (present.length === 0) return Object.freeze({ enabled: false });
-	if (present.length !== CONNECTOR_ENVIRONMENT_VARIABLES.length) {
-		const missing = CONNECTOR_ENVIRONMENT_VARIABLES.filter((name) => !present.includes(name));
+	// A getter can change between the presence check and validation. Read only the four settings.
+	const settings = Object.fromEntries(
+		CONNECTOR_ENVIRONMENT_VARIABLES.map((name) => [name, env[name]] as const),
+	);
+	const missing = CONNECTOR_ENVIRONMENT_VARIABLES.filter(
+		(name) => settings[name] === undefined || settings[name] === "",
+	);
+	if (missing.length === CONNECTOR_ENVIRONMENT_VARIABLES.length)
+		return Object.freeze({ enabled: false });
+	if (missing.length > 0) {
 		throw new TypeError(`Incomplete Rolebook Console configuration: missing ${missing.join(", ")}`);
 	}
-	const url = env.ROLEBOOK_CONSOLE_URL as string;
-	const environmentId = env.ROLEBOOK_ENVIRONMENT_ID as string;
-	const serviceKey = env.ROLEBOOK_SERVICE_KEY as string;
+	const {
+		ROLEBOOK_CONSOLE_URL: url,
+		ROLEBOOK_ENVIRONMENT_ID: environmentId,
+		ROLEBOOK_SERVICE_KEY: serviceKey,
+		ROLEBOOK_SIGNING_KEYS: keys,
+	} = settings;
 	if (!validConsoleUrl(url)) throw new TypeError("Invalid ROLEBOOK_CONSOLE_URL");
-	if (!ENVIRONMENT_ID.test(environmentId)) throw new TypeError("Invalid ROLEBOOK_ENVIRONMENT_ID");
-	if (/\s/.test(serviceKey) || serviceKey.length > 4096)
+	if (typeof environmentId !== "string" || !ENVIRONMENT_ID.test(environmentId))
+		throw new TypeError("Invalid ROLEBOOK_ENVIRONMENT_ID");
+	if (typeof serviceKey !== "string" || /\s/.test(serviceKey) || serviceKey.length > 4096)
 		throw new TypeError("Invalid ROLEBOOK_SERVICE_KEY");
-	const signingKeys = parseSigningKeys(env.ROLEBOOK_SIGNING_KEYS as string);
+	if (typeof keys !== "string") throw new TypeError("Invalid ROLEBOOK_SIGNING_KEYS");
+	const signingKeys = parseSigningKeys(keys);
 	return Object.freeze({ enabled: true, url, environmentId, serviceKey, signingKeys });
 }

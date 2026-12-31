@@ -544,7 +544,8 @@ export function resolveOptions(input: ConsoleConnectorOptions): ResolvedOptions 
 	const schema = AppSchema.safeParse(options.schema);
 	if (!schema.success) throw new TypeError("Invalid app schema");
 	const state = options.state;
-	if (!state || typeof state.admitCommand !== "function") throw new TypeError("Invalid state");
+	const admitCommand = state?.admitCommand;
+	if (typeof admitCommand !== "function") throw new TypeError("Invalid state");
 	// A store of another environment would answer from that environment's receipts and policy.
 	const { environmentId } = state;
 	if (environmentId !== options.environmentId)
@@ -604,7 +605,7 @@ export function resolveOptions(input: ConsoleConnectorOptions): ResolvedOptions 
 		environmentId,
 		...Object.fromEntries(
 			STORE_METHODS.map((name) => {
-				const method = state[name];
+				const method = name === "admitCommand" ? admitCommand : state[name];
 				if (typeof method !== "function") throw new TypeError("Invalid state");
 				return [name, bound((method as (...args: unknown[]) => unknown).bind(state))];
 			}),
