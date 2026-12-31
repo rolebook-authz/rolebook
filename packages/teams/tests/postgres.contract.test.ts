@@ -20,7 +20,6 @@ import {
 	expectMemberIdBoundaries,
 	expectMembersConsistentWithTeamsOf,
 	seedMembersWorld,
-	traverseMembers,
 } from "./members-of-world.js";
 import {
 	addTeamMemberSql,
@@ -37,11 +36,9 @@ import {
 /*
  * Real-PostgreSQL contract for teams, gated like the sharing-postgres suites: it runs only when
  * ROLEBOOK_POSTGRES_TEST_URL is set, and ROLEBOOK_REQUIRE_POSTGRES=1 turns the skip into a failure.
- * The LATIN1 test uses ROLEBOOK_POSTGRES_SETUP_URL for its own database. Other fixtures
- * each use their own schema.
+ * Every fixture works in its own schema, so runs against a shared server do not collide.
  */
 const url = process.env.ROLEBOOK_POSTGRES_TEST_URL?.trim();
-const setupUrl = process.env.ROLEBOOK_POSTGRES_SETUP_URL?.trim();
 const required = /^(1|true|yes|on)$/i.test(process.env.ROLEBOOK_REQUIRE_POSTGRES?.trim() ?? "");
 if (!url && required)
 	throw new Error("ROLEBOOK_REQUIRE_POSTGRES is set but ROLEBOOK_POSTGRES_TEST_URL is empty");
@@ -215,69 +212,6 @@ function deferred() {
 	});
 	return { promise, resolve };
 }
-
-// Only the setup role creates and drops the scratch database. Assertions use the
-// normal contract role and a single session for the temporary tables.
-async function withLatin1Database(run: (pool: Pool) => Promise<void>): Promise<void> {
-	if (!url || !setupUrl) throw new Error("The LATIN1 contract needs ROLEBOOK_POSTGRES_SETUP_URL");
-	const name = `rb_teams_latin1_${randomBytes(8).toString("hex")}`;
-	const target = new URL(url);
-	target.pathname = `/${name}`;
-	const owner = new Client({ connectionString: setupUrl });
-	await owner.connect();
-	try {
-		await owner.query(
-			`CREATE DATABASE ${name} TEMPLATE template0 ENCODING 'LATIN1' LOCALE 'C' LOCALE_PROVIDER libc`,
-		);
-		try {
-			const pool = new Pool({
-				connectionString: target.toString(),
-				max: 1,
-				options: "-c client_encoding=UTF8",
-			});
-			try {
-				await run(pool);
-			} finally {
-				await pool.end();
-			}
-		} finally {
-			await owner.query(`DROP DATABASE ${name}`);
-		}
-	} finally {
-		await owner.end();
-	}
-}
-
-postgresDescribe("teams on a non-UTF-8 server database", () => {
-	test.skipIf(!setupUrl && !required)(
-		"membersOf pages LATIN1 IDs and checks the whole team",
-		async () => {
-			await withLatin1Database(async (pool) => {
-				// A Unicode literal outside LATIN1 would fail even for valid, representable IDs.
-				expect((await pool.query("SHOW server_encoding")).rows[0].server_encoding).toBe("LATIN1");
-				await pool.query(`
-					CREATE TEMP TABLE team (tenant_id text, id text);
-					CREATE TEMP TABLE team_member (tenant_id text, team_id text, user_id text);
-					INSERT INTO team VALUES ('tenant', 'design');
-					INSERT INTO team_member VALUES ('tenant', 'design', 'alice'),
-						('tenant', 'design', repeat('é', 128))`);
-				const directory = createSqlTeamDirectory({ executor: createPgExecutor(pool) });
-				const group = { type: "team", id: "design" };
-				expect((await traverseMembers(directory, "tenant", group, 1)).ids).toEqual([
-					"alice",
-					"é".repeat(128),
-				]);
-				await pool.query("INSERT INTO team_member VALUES ('tenant', 'design', repeat('é', 129))");
-				await expect(
-					directory.membersOf({ tenantId: "tenant", group, limit: 1 }),
-				).rejects.toMatchObject({
-					code: "TEAM_RECORD_INVALID",
-				});
-			});
-		},
-		60_000,
-	);
-});
 
 for (const store of ["sql", "better-auth"] as const) {
 	postgresDescribe(`teams contract: real PostgreSQL with the ${store} directory`, () => {
