@@ -735,9 +735,13 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 		expect((await traverseMembers(directory, tenantA, group, 100)).ids).toEqual(binaryOrder(ids));
 	});
 
-	test("rejects oversized and below-512-byte ill-formed UTF-8 beyond the page and lookahead", async () => {
+	test("rejects short and oversized ill-formed UTF-8 beyond the page and lookahead", async () => {
 		const prefixZ = new Uint8Array(65).fill(0x7a);
 		const invalidSamples: readonly Uint8Array[] = [
+			new Uint8Array([0xff]),
+			new Uint8Array([0xc3]),
+			new Uint8Array([0x80]),
+			new Uint8Array([0xc0, 0x81]),
 			new Uint8Array([...prefixZ, 0xc0, ...new Uint8Array(128).fill(0x80)]),
 			new Uint8Array([0xc0, ...new Uint8Array(128).fill(0x80)]),
 			new Uint8Array(Array.from({ length: 128 }, () => [0xc0, 0x80]).flat()),
@@ -760,6 +764,16 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 				"TEAM_RECORD_INVALID",
 			);
 		}
+	});
+
+	test("ignores an application table named pragma_encoding", async () => {
+		const db = await createSeededDb("tenant-column");
+		const directory = createSqliteTeamDirectory({ executor: db });
+		const before = await directory.membersOf({ tenantId: tenantA, group: design, limit: 10 });
+		await sqlRun(db, "CREATE TABLE pragma_encoding (note TEXT)");
+		await sqlRun(db, "INSERT INTO pragma_encoding VALUES ('shadow')");
+		const after = await directory.membersOf({ tenantId: tenantA, group: design, limit: 10 });
+		expect(after).toEqual(before);
 	});
 
 	test("fails closed on continuation pages when a malformed membership (NULL, REAL, BLOB, empty, oversized) exists", async () => {

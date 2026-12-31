@@ -189,8 +189,9 @@ function membersQuery(compiled: CompiledDirectoryTables, afterCursor: boolean): 
 	const cursorFilter = afterCursor ? "WHERE member_id > ?3" : "";
 	const limitParam = afterCursor ? "?4" : "?3";
 	// Reject NULL, empty, embedded NUL, bytes past the active encoding's 128-unit cap (384 UTF-8,
-	// 256 UTF-16), >128 code points, and any 129–384 byte UTF-8 row that is ill-formed or exceeds
-	// 128 UTF-16 units.
+	// 256 UTF-16), >128 code points, and any 1–384 byte non-ASCII or ill-formed UTF-8 row while
+	// keeping pure ASCII on an O(1) fast path. Measure char(1) directly so an application table
+	// named pragma_encoding cannot shadow the encoding check.
 	return `WITH ${cte} AS (
 		SELECT DISTINCT ${subjectId} AS member_id FROM ${membershipJoin(compiled)}
 		AND ${canonicalParamEquals(`team.${compiled.teamId}`, "?2")}
@@ -199,10 +200,11 @@ function membersQuery(compiled: CompiledDirectoryTables, afterCursor: boolean): 
 	SELECT NULL AS subject_id WHERE EXISTS (
 		SELECT 1 FROM ${cte}
 		WHERE member_id IS NULL OR member_id = '' OR instr(member_id, char(0)) > 0
-		OR length(CAST(member_id AS BLOB)) > CASE WHEN (SELECT encoding FROM pragma_encoding) = 'UTF-8' THEN 384 ELSE 256 END
+		OR length(CAST(member_id AS BLOB)) > CASE WHEN length(CAST(char(1) AS BLOB)) = 1 THEN 384 ELSE 256 END
 		OR length(member_id) > 128
-		OR CASE WHEN (SELECT encoding FROM pragma_encoding) = 'UTF-8'
-			AND length(CAST(member_id AS BLOB)) BETWEEN 129 AND 384
+		OR CASE WHEN length(CAST(char(1) AS BLOB)) = 1
+			AND (length(CAST(member_id AS BLOB)) > length(member_id)
+				OR member_id GLOB ('*[^' || char(1) || '-' || char(127) || ']*'))
 		THEN (
 			WITH RECURSIVE positions(i) AS (
 				SELECT 1 UNION ALL SELECT i + 1 FROM positions WHERE i < length(member_id)
