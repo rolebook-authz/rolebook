@@ -1515,11 +1515,13 @@ describe("CustomRoleEditor", () => {
 		const editor = (
 			name: "custom:reviewer" | "custom:second" = "custom:reviewer",
 			roles: readonly CustomRoleSetEntry[] = [existing, second],
+			revision = "rev_9",
 		) => (
 			<CustomRoleEditor
 				operatorTransport={transport}
 				tenantId="t1"
 				roles={roles}
+				revision={revision}
 				templates={templates}
 				editing={{ resourceType: "project", name }}
 				onSaved={(result) => saved.push(result)}
@@ -1726,6 +1728,24 @@ describe("CustomRoleEditor", () => {
 			// The editor works again.
 			await click(button(view, "Preview changes"));
 			expect(blockers(view)).toEqual([]);
+		});
+
+		test("a save result shown after reveal survives revision churn while hidden", async () => {
+			const { editor, second, saved, answer, start } = heldSave();
+			const roles = [existing, second];
+			const view = await render(hideable("visible", editor("custom:reviewer", roles, "rev_9")));
+			await start(view);
+			await rerender(hideable("hidden", editor("custom:reviewer", roles, "rev_9")));
+			await rerender(hideable("hidden", editor("custom:reviewer", roles, "rev_10")));
+			await rerender(hideable("hidden", editor("custom:reviewer", roles, "rev_9")));
+			answer();
+			await settle();
+			expect(saved).toEqual([]);
+			await rerender(hideable("visible", editor("custom:reviewer", roles, "rev_9")));
+			expect(saved).toEqual([]);
+			expect(buttons(view, "Saving…")).toHaveLength(0);
+			expect(status(view)).toBe("Saved. Roles revision rev_10.");
+			expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
 		});
 
 		test("a save that ends after the hidden editor is visible again is reported", async () => {

@@ -356,30 +356,30 @@ function EditorForm(
 	// Track committed fingerprint changes during render so an edit made while hidden in `<Activity>`
 	// (when passive effects are disconnected) still invalidates the preview, even if the props
 	// return to an earlier fingerprint before reveal. Clear announcements only when a preview was
-	// dropped, so a save's announcement survives the reload `onSaved` triggers.
+	// dropped, and cancel that pending clear if a newer preview or save result supersedes it.
 	const [seenFingerprint, setSeenFingerprint] = useState(fingerprint);
 	const [fingerprintEpoch, setFingerprintEpoch] = useState(0);
-	const [clearAnnouncementEpoch, setClearAnnouncementEpoch] = useState(0);
+	const [clearPending, setClearPending] = useState(false);
 	if (seenFingerprint !== fingerprint) {
 		setSeenFingerprint(fingerprint);
 		setFingerprintEpoch((epoch) => epoch + 1);
 		if (storedPreview.kind !== "none") {
 			setPreview({ kind: "none" });
-			setClearAnnouncementEpoch((epoch) => epoch + 1);
+			setClearPending(true);
 		}
 	}
 
 	// Advance preview generation and clear invalidated preview announcements after commit.
 	const previousEpoch = useRef(fingerprintEpoch);
-	const previousClearEpoch = useRef(clearAnnouncementEpoch);
 	useEffect(() => {
-		if (previousEpoch.current === fingerprintEpoch) return;
-		previousEpoch.current = fingerprintEpoch;
-		previewGeneration.current += 1;
-		if (previousClearEpoch.current === clearAnnouncementEpoch) return;
-		previousClearEpoch.current = clearAnnouncementEpoch;
+		if (previousEpoch.current !== fingerprintEpoch) {
+			previousEpoch.current = fingerprintEpoch;
+			previewGeneration.current += 1;
+		}
+		if (!clearPending) return;
+		setClearPending(false);
 		clear();
-	}, [clear, clearAnnouncementEpoch, fingerprintEpoch]);
+	}, [clear, clearPending, fingerprintEpoch]);
 
 	const update = (change: Partial<Draft>) => setDraft((current) => ({ ...current, ...change }));
 
@@ -397,7 +397,7 @@ function EditorForm(
 		// The effect above may not have run for this render yet: it must not drop the preview that
 		// starts here.
 		previousEpoch.current = fingerprintEpoch;
-		previousClearEpoch.current = clearAnnouncementEpoch;
+		setClearPending(false);
 		const generation = ++previewGeneration.current;
 		const token = {};
 		const roles = desired;
@@ -495,6 +495,7 @@ function EditorForm(
 			previewGeneration.current += 1;
 			// Whatever the answer, the next save needs a new preview of the then-current roles.
 			setPreview({ kind: "none" });
+			setClearPending(false);
 			announce(tone, message);
 		};
 		invoke(() =>
