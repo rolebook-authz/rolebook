@@ -198,6 +198,24 @@ describe("permittedFieldsOf", () => {
 		expect(called).toBe(0);
 	});
 
+	test("inspection failures never inspect the prototype of a thrown value", () => {
+		const { proxy, revoke } = Proxy.revocable({}, {});
+		revoke();
+		const handler = {
+			get getOwnPropertyDescriptor(): never {
+				throw proxy;
+			},
+		};
+		const request = { permission, resource, fields: ["amount"] };
+		for (const result of [
+			permittedFieldsOf(bound, new Proxy(request, handler)),
+			projectAllowedFields(bound, new Proxy({ ...request, record: {} }, handler)),
+		]) {
+			refused(result);
+			expect(result).toMatchObject({ reason: "the request could not be inspected safely" });
+		}
+	});
+
 	test("Proxy traps fail closed", () => {
 		const request = { permission, resource, fields: ["amount"] };
 		const trap = () => {

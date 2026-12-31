@@ -56,6 +56,7 @@ function pemBuffer(value: string | Uint8Array): string | Buffer {
 interface Exchange {
 	counted: boolean;
 	answered: boolean;
+	readyWaiter?: (ready: boolean) => void;
 }
 
 /**
@@ -115,6 +116,11 @@ function countedBody(request: IncomingMessage, cap: number, overflow: () => void
 		pull() {
 			request.resume();
 		},
+		cancel() {
+			// The reader has already closed the stream. Keep draining and counting wire bytes.
+			open = false;
+			request.resume();
+		},
 	});
 	request.on("data", (chunk: Buffer) => {
 		received += chunk.length;
@@ -155,7 +161,7 @@ class Server implements DecisionServer {
 	readonly #raw = new Set<Socket>();
 	readonly #maxPipelined: number;
 	#inFlight = 0;
-	#listenCalled = false;
+	#startup: Promise<DecisionServerAddress> | undefined;
 	#closing = false;
 	#closed: Promise<void> | undefined;
 	#drained: (() => void) | undefined;
@@ -242,19 +248,24 @@ class Server implements DecisionServer {
 	listen(
 		options: { readonly port?: number; readonly host?: string } = {},
 	): Promise<DecisionServerAddress> {
-		if (this.#listenCalled || this.#closed !== undefined)
+		if (this.#startup !== undefined || this.#closed !== undefined)
 			return Promise.reject(new Error("createDecisionServer: listen() was already called"));
-		this.#listenCalled = true;
-		return new Promise((resolve, reject) => {
-			const fail = (error: Error): void => reject(error);
-			this.#listener.once("error", fail);
+		const { promise, resolve, reject } = Promise.withResolvers<DecisionServerAddress>();
+		// Record startup before even reading the caller's options, which can run getters.
+		this.#startup = promise;
+		this.#listener.once("error", reject);
+		try {
 			this.#listener.listen(options.port ?? 8443, options.host ?? "127.0.0.1", () => {
 				this.#listener.on("error", this.#listenerError);
-				this.#listener.removeListener("error", fail);
+				this.#listener.removeListener("error", reject);
 				const bound = this.#listener.address() as AddressInfo;
 				resolve(Object.freeze({ address: bound.address, family: bound.family, port: bound.port }));
 			});
-		});
+		} catch (error) {
+			this.#listener.removeListener("error", reject);
+			reject(error);
+		}
+		return promise;
 	}
 
 	close(): Promise<void> {
@@ -265,6 +276,8 @@ class Server implements DecisionServer {
 	async #shutdown(): Promise<void> {
 		this.#closing = true;
 		for (const answer of this.#readyWaiters) answer(false);
+		// A pending bind can still succeed. Startup failures belong to the listen() caller.
+		if (this.#startup !== undefined) await this.#startup.catch(() => undefined);
 		const stopped = new Promise<void>((resolve) => {
 			if (this.#listener.listening) this.#listener.close(() => resolve());
 			else resolve();
@@ -332,6 +345,7 @@ class Server implements DecisionServer {
 		// Runs once, on whichever comes first: the response's "close" or the connection's.
 		const release = (): void => {
 			if (!connection.open.delete(release)) return;
+			exchange.readyWaiter?.(false);
 			connection.written.delete(release);
 			clearTimeout(deadline);
 			clearTimeout(flush);
@@ -382,7 +396,7 @@ class Server implements DecisionServer {
 		const options = this.#options;
 		if (route === "healthz") return this.#plain(response, exchange, 200, "ok\n");
 		if (route === "readyz") {
-			const ready = await this.#ready();
+			const ready = await this.#ready(exchange);
 			return this.#plain(response, exchange, ready ? 200 : 503, ready ? "ready\n" : "not ready\n");
 		}
 		if (route === "metrics") {
@@ -446,21 +460,21 @@ class Server implements DecisionServer {
 	 * `readinessTimeoutMs` and shutdown answers every waiter not-ready. A check started after the
 	 * previous one settled invokes the callback again.
 	 */
-	#ready(): Promise<boolean> {
+	#ready(exchange: Exchange): Promise<boolean> {
 		if (!this.#listener.listening || this.#closing) return Promise.resolve(false);
 		const callback = this.#options.readiness;
 		if (callback === undefined) return Promise.resolve(true);
-		this.#readiness ??= this.#invokeReadiness(callback);
-		const check = this.#readiness;
 		return new Promise<boolean>((resolve) => {
 			const answer = (ready: boolean): void => {
 				clearTimeout(timer);
+				delete exchange.readyWaiter;
 				this.#readyWaiters.delete(answer);
 				resolve(ready && !this.#closing);
 			};
 			const timer = setTimeout(() => answer(false), this.#options.readinessTimeoutMs);
+			exchange.readyWaiter = answer;
 			this.#readyWaiters.add(answer);
-			void check.then(answer);
+			this.#readiness ??= this.#invokeReadiness(callback);
 		});
 	}
 
@@ -472,8 +486,10 @@ class Server implements DecisionServer {
 				return false;
 			}
 		})();
-		void check.then(() => {
+		void check.then((ready) => {
 			if (this.#readiness === check) this.#readiness = undefined;
+			const waiters = [...this.#readyWaiters];
+			for (const answer of waiters) answer(ready);
 		});
 		return check;
 	}

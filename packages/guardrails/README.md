@@ -273,7 +273,9 @@ const impact = simulateGuardrail(draftPolicy, records, {
 The simulation treats the policy as enforced whatever its status, counts only checks core Rolebook
 allowed (the only ones a guardrail can change), and writes nothing.
 
-Decision records omit subject attributes, resource attributes, and context by default. To retain a bag for replay, pass its flag to `recordFrom()`, for example `keep: { resourceAttributes: true }`. A condition that reads a dropped bag replays as unknown. Each log read requires the trusted tenant ID. Before importing older records, assign each record its verified tenant. The record lists omitted bags in `dropped`, including `principals` and `context` when absent from the binding. Conditions on omitted facts replay as unknown and their matches as `uncertain`. `matchesPerDay` divides by the actual window length.
+Decision records omit subject attributes, resource attributes, and context by default. To retain a bag for replay, pass its flag to `recordFrom()`, for example `keep: { resourceAttributes: true }`. Both `keep` and the flag must be own data properties. Inherited values and getters cannot enable retention.
+
+Each log read requires the trusted tenant ID. Before importing older records, assign each record its verified tenant. The record lists omitted bags in `dropped`, including `principals` and `context` when absent from the binding. Conditions on omitted facts replay as unknown and their matches as `uncertain`. `matchesPerDay` divides by the actual window length.
 
 ## Limits
 

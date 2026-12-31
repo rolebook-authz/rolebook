@@ -8,6 +8,7 @@ import {
 	type DecisionRecord,
 	type GuardedCheckEvent,
 	type GuardrailPolicy,
+	type RecordOptions,
 	recordFrom,
 	simulateGuardrail,
 } from "../src/index.js";
@@ -341,7 +342,47 @@ describe("glob matching", () => {
 	});
 });
 
+function withInherited(key: string, value: unknown, check: () => void) {
+	const original = Object.getOwnPropertyDescriptor(Object.prototype, key);
+	try {
+		Object.defineProperty(Object.prototype, key, { configurable: true, writable: true, value });
+		check();
+	} finally {
+		if (original) Object.defineProperty(Object.prototype, key, original);
+		else Reflect.deleteProperty(Object.prototype, key);
+	}
+}
+
 describe("the decision log", () => {
+	test("only own data flags can opt in to keeping private facts", () => {
+		const event = {
+			...facts,
+			tenantId: "tenant",
+			at: "2026-01-01T00:00:00.000Z",
+			permission: "service:deploy",
+			subject: { ...alice, attributes: { email: "private" } },
+			resource: service("staging", "x", { secret: true }),
+			context: { ip: "private" },
+			decision: createGuardrails(set()).decide({ ...facts, decision: allow() }),
+		};
+		const dropped = (options: RecordOptions) => {
+			const record = recordFrom(event, options);
+			expect(record.subject).toEqual(alice);
+			expect(record.resource.attributes).toEqual({});
+			expect(record.context).toEqual({});
+			expect(record.dropped).toEqual(["subjectAttributes", "resourceAttributes", "context"]);
+		};
+		const flags = { subjectAttributes: true, resourceAttributes: true, context: true };
+		withInherited("keep", flags, () => dropped({ id: "1" }));
+		for (const key of Object.keys(flags))
+			withInherited(key, true, () => dropped({ id: "2", keep: {} }));
+		const get = () => {
+			throw new Error("retention getter ran");
+		};
+		dropped(Object.defineProperty({ id: "3" }, "keep", { get }));
+		dropped({ id: "4", keep: Object.defineProperty({}, "context", { get }) });
+	});
+
 	test("records copies, so later mutation does not change history", async () => {
 		const log = createMemoryDecisionLog();
 		const context: Record<string, unknown> = { incident: "none" };
@@ -418,6 +459,20 @@ describe("the decision log", () => {
 });
 
 describe("snapshot", () => {
+	test("inherited descriptor properties cannot supply facts", () => {
+		const accessor = { get: () => "unused", enumerable: true };
+		const context = Object.defineProperty({}, "ip", accessor);
+		const array = Object.defineProperty([], "0", accessor);
+		withInherited("value", "private", () => {
+			expect(() => snapshot({ context })).toThrow("enumerable data property");
+			expect(() => snapshot(array)).toThrow("enumerable data property");
+		});
+		const sparse = Object.assign(new Array(1), { extra: true });
+		withInherited("0", { value: "private", enumerable: true }, () => {
+			expect(() => snapshot(sparse)).toThrow("hole");
+		});
+	});
+
 	test.each([
 		["deep", JSON.parse(`${"[".repeat(20)}${"]".repeat(20)}`)],
 		["large", Array.from({ length: 5000 }, () => 1)],

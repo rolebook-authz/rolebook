@@ -54,12 +54,18 @@ export interface RecordOptions {
 	};
 }
 
+function ownOption(options: unknown, key: string): unknown {
+	if (options === null || typeof options !== "object") return undefined;
+	const descriptor = Object.getOwnPropertyDescriptor(options, key);
+	return descriptor && Object.hasOwn(descriptor, "value") ? descriptor.value : undefined;
+}
+
 /** Turn a guarded check event into a frozen log record holding deep copies of its facts. */
 export function recordFrom(event: GuardedCheckEvent, options: RecordOptions): DecisionRecord {
-	const keep = options.keep ?? {};
-	const keepSubject = keep.subjectAttributes === true;
-	const keepResource = keep.resourceAttributes === true;
-	const keepContext = keep.context === true;
+	const keep = ownOption(options, "keep");
+	const keepSubject = ownOption(keep, "subjectAttributes") === true;
+	const keepResource = ownOption(keep, "resourceAttributes") === true;
+	const keepContext = ownOption(keep, "context") === true;
 	const dropped: DroppedFacts[] = [];
 	if (!keepSubject) dropped.push("subjectAttributes");
 	if (!keepResource) dropped.push("resourceAttributes");

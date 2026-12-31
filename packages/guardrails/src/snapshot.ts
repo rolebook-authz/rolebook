@@ -60,8 +60,8 @@ export function dataRecord(value: unknown, maximumKeys: number): Record<string, 
 	const result: Record<string, unknown> = Object.create(null);
 	for (const key of keys) {
 		if (typeof key !== "string") refuse("symbol keys are not supported");
-		const descriptor = descriptors[key] as PropertyDescriptor;
-		if (!("value" in descriptor) || !descriptor.enumerable)
+		const descriptor = Object.hasOwn(descriptors, key) ? descriptors[key] : undefined;
+		if (!descriptor || !Object.hasOwn(descriptor, "value") || !descriptor.enumerable)
 			refuse(`property "${key}" must be an enumerable data property`);
 		result[key] = descriptor.value;
 	}
@@ -78,26 +78,26 @@ export function dataRecord(value: unknown, maximumKeys: number): Record<string, 
 export function dataArray(value: unknown, maximumLength: number): unknown[] {
 	if (!Array.isArray(value)) refuse("expected an array");
 	const lengthDescriptor = Object.getOwnPropertyDescriptor(value, "length");
-	const length: unknown = lengthDescriptor?.value;
-	if (
-		!lengthDescriptor ||
-		!("value" in lengthDescriptor) ||
-		typeof length !== "number" ||
-		!Number.isSafeInteger(length) ||
-		length < 0
-	)
+	const length: unknown =
+		lengthDescriptor && Object.hasOwn(lengthDescriptor, "value")
+			? lengthDescriptor.value
+			: undefined;
+	if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0)
 		refuse("array length is invalid");
 	if (length > maximumLength) throw new SnapshotError("array is too long", "too_long");
 	const descriptors = Object.getOwnPropertyDescriptors(value) as unknown as Record<
 		PropertyKey,
 		PropertyDescriptor
 	>;
-	if (descriptors.length?.value !== length) refuse("array length changed while it was read");
+	const current = Object.hasOwn(descriptors, "length") ? descriptors.length : undefined;
+	if (!current || !Object.hasOwn(current, "value") || current.value !== length)
+		refuse("array length changed while it was read");
 	const result: unknown[] = [];
 	for (let index = 0; index < length; index++) {
-		const descriptor = descriptors[String(index)];
+		const key = String(index);
+		const descriptor = Object.hasOwn(descriptors, key) ? descriptors[key] : undefined;
 		if (descriptor === undefined) refuse(`array has a hole at ${index}`);
-		if (!("value" in descriptor) || !descriptor.enumerable)
+		if (!Object.hasOwn(descriptor, "value") || !descriptor.enumerable)
 			refuse(`array entry ${index} must be an enumerable data property`);
 		result.push(descriptor.value);
 	}

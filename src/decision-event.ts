@@ -170,6 +170,9 @@ export function validDecisionCode(
 	code: string,
 ): boolean {
 	return (
+		typeof surface === "string" &&
+		typeof outcome === "string" &&
+		typeof code === "string" &&
 		Object.hasOwn(codes, surface) &&
 		Object.hasOwn(codes[surface], outcome) &&
 		(codes[surface][outcome] as readonly string[]).includes(code)
@@ -295,7 +298,7 @@ export function snapshotDecisionEvent(input: unknown): DecisionEvent {
 		);
 	if (
 		e.surface === "core" ||
-		String(e.surface).startsWith("middleware.") ||
+		(e.surface as string).startsWith("middleware.") ||
 		e.surface === "decision-service"
 	)
 		check(e.guarantee === "best-effort");
