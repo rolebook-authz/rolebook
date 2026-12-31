@@ -126,7 +126,7 @@ await kit.migrations.apply();
 
 The default table prefix is `clerk`. Give each provider instance a distinct prefix or PostgreSQL schema. Create the schema first. `migrations.compile()` returns the installation SQL and `migrations.rollback()` returns destructive drop statements. Forward raw request bytes and request headers to `handleWebhook({ body, headers })`. A successful delivery returns `accepted` or `duplicate`. Reject failed deliveries so the provider can retry transient errors.
 
-On PostgreSQL and SQLite, `callbackTimeoutMs` limits each call to `listPage`, `mapMembership`, `getUser` and `getMembership`. It defaults to 15,000 and accepts integers from 1 to 60,000 milliseconds. A timeout rejects the operation and rolls back any open transaction, releasing SQLite’s writer. The provider call can still finish, so set a network timeout in your client too.
+On PostgreSQL and SQLite, `callbackTimeoutMs` limits each call to `listPage`, `mapMembership`, `getUser` and `getMembership`. It defaults to 15,000 and accepts integers from 1 to 60,000 milliseconds. A timeout rejects the operation and rolls back any open transaction, releasing SQLite’s writer. The provider call can still finish, so set a network timeout in your client too. This requires `@rolebook/sharing` 2.3.0 or later; the kit runs the projection code of the installed `@rolebook/sharing`, so a newer kit alone ignores `callbackTimeoutMs`.
 
 The kit calls `mapMembership` and the `refetchUser` lookups inside their transactions to keep changes ordered. It fetches listing pages outside transactions. Sweep start, each page write and completion commit separately. Earlier pages remain visible if the sweep fails.
 

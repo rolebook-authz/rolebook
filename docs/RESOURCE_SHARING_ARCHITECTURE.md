@@ -697,8 +697,9 @@ whose transaction ID is below `pg_snapshot_xmin(pg_current_snapshot())`, a prefi
 can add to, in `(delivery_xid, resource_id, event_id)` order. Sharing mutations update each resource's
 revision at SERIALIZABLE, so transaction IDs follow commit order for that resource. Multi-member
 imports and their rollbacks can write several audit records for one resource in a transaction.
-The drain includes every record in database paging order, by `event_id` on PostgreSQL and
-`delivery_seq` on SQLite. Manifest order is not guaranteed.
+The drain includes every supported access-change record (lifecycle records such as
+`resource.initialized` and `resource.deleted` are not queued) in database paging order, by
+`event_id` on PostgreSQL and `delivery_seq` on SQLite. Manifest order is not guaranteed.
 
 A drain compares the stored tenant ID as text with the requested one, so a UUID
 column's other spellings never match, and a tenant that cannot match a `uuid` column is refused

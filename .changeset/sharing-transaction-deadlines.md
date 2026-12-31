@@ -6,7 +6,7 @@
 "@rolebook/sharing-clerk": minor
 ---
 
-New agent runs recheck owner evidence and mandate expiry after recording the binding. A mandate request that lapses during review or approval returns `CONFLICT`. PostgreSQL graph commands recheck identity expiry after the last write, and outbox claims preserve concurrent quarantine tokens.
+New agent runs recheck owner evidence and mandate expiry after recording the binding. A mandate request that lapses during review or approval returns `CONFLICT`, unless an owner check already completed with a denial (which returns `REFUSED`). PostgreSQL graph commands recheck identity expiry after the last write, and outbox claims preserve concurrent quarantine tokens.
 
 Update Sharing alongside the Clerk and WorkOS projection kits to use `callbackTimeoutMs`. Each provider callback defaults to a 15-second deadline. WorkOS webhook sweeps commit pages separately and record the event ID only on completion.
 

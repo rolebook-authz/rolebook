@@ -320,8 +320,10 @@ for the same endpoint, stage and code.
   transaction-ID order is commit order. SQLite assigns each row a position under the write lock
   its transaction holds until commit.
 - **Several changes in one transaction.** A multi-member import or its rollback can write several
-  audit records for the same resource. Delivery includes every record in database paging order,
-  by `event_id` on PostgreSQL and row position on SQLite. Manifest order is not guaranteed.
+  audit records for the same resource. Delivery includes every supported access-change record
+  (other lifecycle records such as `resource.initialized` and `resource.deleted` are not queued)
+  in database paging order, by `event_id` on PostgreSQL and row position on SQLite. Manifest
+  order is not guaranteed.
 - **Duplicates.** A crash after the request but before the acknowledgement, a timeout after the
   receiver had already processed the request, or a requeue sends the same `id` again. A crash after
   claiming but before sending loses nothing: the lease expires and the entry is claimed again. A
