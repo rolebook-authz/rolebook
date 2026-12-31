@@ -51,7 +51,9 @@ impl ClientBuilder {
         self.headers = headers;
         self
     }
-    /// Called once per logical operation. Must be fast/nonblocking; retries retain its result.
+    /// Called once per operation. Returned headers replace matching static headers only.
+    /// Keep static credentials out of per-user clients and return an error for missing credentials.
+    /// Must be fast and nonblocking. Retries retain the merged headers.
     pub fn header_provider(
         mut self,
         provider: impl Fn() -> Result<HeaderMap, Error> + Send + Sync + 'static,
@@ -417,10 +419,17 @@ impl Client {
             )
             .await?;
         if v["ok"] == true {
-            Ok(PermissionsResult::Evaluated(decode(take_field(
-                &mut v,
-                "permissions",
-            )?)?))
+            let permissions: ResourcePermissions = decode(take_field(&mut v, "permissions")?)?;
+            if permissions.resource != *resource
+                || !permissions.allowed.values().any(|allowed| *allowed)
+                || permissions.allowed.len() != permissions.decisions.len()
+                || permissions.allowed.iter().any(|(action, allowed)| {
+                    permissions.decisions.get(action).map(|d| d.allowed) != Some(*allowed)
+                })
+            {
+                return Err(Error::Protocol("inconsistent evaluated permissions"));
+            }
+            Ok(PermissionsResult::Evaluated(permissions))
         } else {
             Ok(PermissionsResult::Denied)
         }

@@ -36,9 +36,10 @@ if err != nil || !decision.Allowed { /* refuse the protected operation */ }
 ```
 
 Your host must verify the credential and establish the actor and tenant in `getContext`. No actor
-or tenant is sent in the request body. `HeaderProvider` can resolve fresh credentials per operation;
-it runs once before any retries. A refreshed credential must represent the same intended identity.
-Use the final HTTPS endpoint; redirects are refused.
+or tenant is sent in the request body. The SDK clones `Headers` once per operation and merges
+`HeaderProvider` output over that copy before retries. Omitted headers keep their static values, even for empty
+output. Avoid combining static credentials with a per-user provider. Return an error if an
+expected credential is unavailable. Use the final HTTPS endpoint without a query or fragment.
 
 ## API
 
@@ -50,6 +51,8 @@ Use the final HTTPS endpoint; redirects are refused.
 - `ExecuteIfUnchanged(ctx, command, expectedSharingRevision)` sends the observed sharing revision as an opaque string of 1–128 UTF-16 code units, matching the HTTP schema and `@rolebook/client`. A stale revision returns `SHARING_REVISION_CHANGED`; replaying a committed key returns `ALREADY_APPLIED`. A server without conditional execution returns HTTP 404 `UNKNOWN_OPERATION`.
 - `Execute(ctx, Command)` returns a `MutationResult`. Typed helpers are `GrantRole`, `ChangeRole`,
   `RevokeMember`, `TransferOwnership`, `IssueInvitation`, `AcceptInvitation`, and `RevokeInvitation`.
+- Pass `LeaveInput{MutationInput: input}` to `Execute` or `ExecuteIfUnchanged` to remove the
+  caller's own direct membership when the server enables `allowLeave`.
 - `Explain(ctx, ExplainRequest)` returns an `ExplainResult` (see [Inspection](#inspection)).
 
 HTTP 200 denials are returned as domain results. Check `Allowed` or `OK` before using their payload.
@@ -71,7 +74,8 @@ status but report `UNEXPECTED_RESPONSE` without retaining unvalidated messages o
 Each mutation input embeds `MutationInput{Resource: resource, IdempotencyKey: savedKey}`. Generate
 and durably save that key once per user intent. The SDK never invents or changes it. `MaxAttempts`
 defaults to 1; set 2..5 to opt in to bounded exponential retries with jitter on transport errors and
-HTTP 500/502/503/504. Exact serialized input and headers are reused. Domain refusals, including
+HTTP 500/502/503/504. Exact serialized input and headers are reused. The transport cannot
+replay POSTs inside an attempt, even with an idempotency header. Domain refusals, including
 `CONFLICT`, are returned without an automatic retry. A context cancellation ends retries.
 `Timeout` defaults to ten seconds per attempt, with an overall deadline controlled by the context.
 `MaxResponseBytes` defaults to 4 MiB and can be set to at most 64 MiB; exceeding it fails rather
@@ -225,11 +229,12 @@ if err := rolebook.Enforce(outcome); err != nil { /* refuse */ }
 - `Enforce(outcome)` is fail-closed: it returns nil only for `Allowed`. `BatchOutcome.EnforceItem(id)`
   and `EnforceAll()` do the same per item and for the whole batch; an unknown id and the zero
   value are refused. Refusals match `errors.Is(err, ErrDecisionRefused)`.
-- Each call makes one attempt with no retry. `Timeout` (default 2 seconds) bounds the call,
-  including the token provider. `MaxResponseBytes` defaults to 1 MiB. The supplied `HTTPClient`
-  is copied; redirects are never followed and its cookie jar is not used. Exactly one of `Token`
-  and `TokenProvider` is set. Options and client print as fixed strings, keeping credentials out
-  of logs.
+- Each call makes one attempt with no retry. `Timeout` defaults to 2 seconds.
+  `TokenProvider` must honor context cancellation for this deadline to bound credential resolution.
+  A late result returns `Unavailable` without sending a request. `MaxResponseBytes` defaults
+  to 1 MiB. The SDK copies the supplied `HTTPClient`, disables redirects and ignores its cookie jar.
+  Set exactly one of `Token` and `TokenProvider`. Options and client print as fixed strings,
+  keeping credentials out of logs.
 
 **A remote `Allowed` is an observation at the decision point. It never fences a later SQL
 write.** A protected write needs its own transactional check inside the transaction that performs

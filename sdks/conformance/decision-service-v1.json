@@ -3673,6 +3673,214 @@
 	],
 	"invalidInputs": [
 		{
+			"name": "action-delimiter",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read:secret"
+				}
+			}
+		},
+		{
+			"name": "reserved-subject-type",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "constructor",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			}
+		},
+		{
+			"name": "resource-type-leading-digit",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "1project",
+						"id": "p1"
+					},
+					"action": "read"
+				}
+			}
+		},
+		{
+			"name": "reserved-action",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "prototype"
+				}
+			}
+		},
+		{
+			"name": "action-too-long",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+				}
+			}
+		},
+		{
+			"name": "empty-field-segment",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read",
+					"field": "title..private"
+				}
+			}
+		},
+		{
+			"name": "reserved-field-segment",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read",
+					"field": "title.constructor"
+				}
+			}
+		},
+		{
+			"name": "field-segment-too-long",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read",
+					"field": "title.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+				}
+			}
+		},
+		{
+			"name": "too-many-field-segments",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read",
+					"field": "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a"
+				}
+			}
+		},
+		{
+			"name": "field-too-long",
+			"operation": "check",
+			"scopeId": "acme",
+			"input": {
+				"check": {
+					"subject": {
+						"type": "user",
+						"id": "alice"
+					},
+					"resource": {
+						"type": "project",
+						"id": "p1"
+					},
+					"action": "read",
+					"field": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+				}
+			}
+		},
+		{
+			"name": "batch-unsafe-resource-type",
+			"operation": "checkBatch",
+			"scopeId": "acme",
+			"input": {
+				"checks": [
+					{
+						"id": "one",
+						"check": {
+							"subject": {
+								"type": "user",
+								"id": "alice"
+							},
+							"resource": {
+								"type": "project:private",
+								"id": "p1"
+							},
+							"action": "read"
+						}
+					}
+				]
+			}
+		},
+		{
 			"name": "scope-grammar",
 			"operation": "check",
 			"scopeId": "bad/scope",

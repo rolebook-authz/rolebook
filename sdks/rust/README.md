@@ -44,10 +44,11 @@ an owned client clone and request values into an `async move` block.
 The host's `getContext` verifies credentials and establishes the actor and tenant. Neither the
 SDK nor its request body can assert that authority. `header_provider` accepts a fast synchronous
 `Fn() -> Result<HeaderMap, Error> + Send + Sync`; it runs once per logical operation, after request
-validation. Use it for cached credentials, not blocking token-refresh I/O. Its headers replace
-all configured values for each supplied header name; protocol headers are controlled by the
-SDK. Redirects are refused. Configure
-the final mount URL without `/v1`, credentials, query or fragment, and use HTTPS remotely.
+validation. The SDK merges its output over a clone of static `headers`, replacing values only
+for supplied names. An empty map retains all static headers. Avoid combining static credentials
+with a per-user provider. Return an error if an expected credential is unavailable. The SDK
+controls protocol headers and refuses redirects. Configure the final mount URL without `/v1`,
+credentials, query or fragment, and use HTTPS remotely.
 
 ### Sharing one HTTP client
 
@@ -100,6 +101,8 @@ change the injected client's own configuration, so the caller must:
 - `audit_history(&resource, limit, cursor)` returns `AuditResult::Listed(page)` or `Denied`.
 - `execute_if_unchanged(command, expected_sharing_revision).await` sends the observed sharing revision as an opaque string of 1–128 UTF-16 code units, matching the HTTP schema and `@rolebook/client`. A stale revision returns `SHARING_REVISION_CHANGED`; replaying a committed key returns `ALREADY_APPLIED`. A server without conditional execution returns HTTP 404 `UNKNOWN_OPERATION`.
 - `execute(Command)` returns `MutationResult::Applied`, `AlreadyApplied`, or `Refused(code)`.
+- Pass `Command::Leave { input }` with a `MutationInput` to `execute` or `execute_if_unchanged`
+  to remove the caller's own direct membership when the server enables `allowLeave`.
 - `explain(&resource, action, subject, field)` returns `ExplainResult::Explained(envelope)` or
   `Refused(code)` (see [Inspection](#inspection)).
 
@@ -234,7 +237,7 @@ if let DecisionOutcome::Allowed(decision) = &outcome {
   `check_batch(scope_id, &[BatchCheck])` sends `:checkBatch` with 1 to 100 items whose ids match
   `[A-Za-z0-9._-]{1,64}` and are unique. `field` is omitted when `None`.
 - Each call returns `Err(InputError)` only for invalid local input (scope id grammar
-  `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`, batch size and ids, empty refs or action), before any I/O.
+  `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`, batch size and ids, invalid refs, action or field path), before any I/O.
 - `DecisionOutcome` is `Allowed`, `Denied` (`EXPLICIT_DENY` or `NOT_GRANTED`), `NoDecision` (a
   well-formed service no-decision with its error code, status and request id) or
   `Unavailable(cause)`. Transport failures, timeouts, redirects, oversized responses and every
@@ -254,8 +257,10 @@ Each call makes one attempt with a two-second timeout by default (`.timeout`), a
 is limited to 1 MiB (`.max_response_bytes`), enforced while reading. The private HTTP client never
 follows redirects; a shared one passed to `.http_client` must be built with
 `redirect(Policy::none())`, and a response from any URL other than the requested endpoint is
-`Unavailable(Redirect)`. `Debug` output never contains the token. The client is tested against
-the shared [decision-service conformance corpus](../conformance/README.md).
+`Unavailable(Redirect)`. The SDK sends `Accept-Encoding: identity`. Disable automatic decompression
+on a shared decision client with `.no_gzip().no_brotli().no_deflate().no_zstd()` so the SDK can
+reject encoded responses even when another crate enables compression. `Debug` output never
+contains the token. The client is tested against the shared [decision-service conformance corpus](../conformance/README.md).
 
 ## Example and verification
 

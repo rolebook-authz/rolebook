@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from http.client import HTTPConnection, HTTPException, HTTPSConnection, IncompleteRead
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union, cast
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 from urllib.request import (
     HTTPHandler,
     HTTPRedirectHandler,
@@ -63,6 +63,23 @@ class _Unset:
 
 
 UNSET = _Unset()
+
+
+def _mount_url(base_url: str) -> SplitResult:
+    parsed = urlsplit(base_url) if isinstance(base_url, str) else None
+    if (
+        parsed is None
+        or parsed.scheme not in ("http", "https")
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or "?" in base_url
+        or "#" in base_url
+    ):
+        raise ValueError(
+            "base_url must be an absolute HTTP(S) URL without credentials, query, or fragment"
+        )
+    return parsed._replace(path=parsed.path.rstrip("/"))
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -150,6 +167,13 @@ class _HTTPConnection(HTTPConnection):
 class _HTTPSConnection(HTTPSConnection):
     rolebook_attempt: Optional[_Attempt] = None
 
+    def _tunnel(self) -> None:
+        # HTTPConnection has opened TCP, but HTTPSConnection has not wrapped it yet.
+        # Let the deadline thread interrupt even a partial CONNECT status or header line.
+        _track(self)
+        super()._tunnel()  # type: ignore[misc]
+        _check_deadline(self)  # Only the remaining budget is available for TLS.
+
     def connect(self) -> None:
         _check_deadline(self)
         super().connect()
@@ -230,18 +254,7 @@ class SharingClient:
         max_response_bytes: int = 4_194_304,
         total_timeout: Optional[float] = None,
     ):
-        parsed = urlsplit(base_url)
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.netloc
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError(
-                "base_url must be an absolute HTTP(S) mount URL without credentials, query, or fragment"
-            )
+        self._base_url = _mount_url(base_url)
         if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive")
         if type(max_attempts) is not int or not 1 <= max_attempts <= 5:
@@ -260,7 +273,6 @@ class SharingClient:
             or total_timeout <= 0
         ):
             raise ValueError("total_timeout must be None or finite and positive")
-        self._base_url = base_url.rstrip("/")
         self._headers = headers if callable(headers) else dict(headers or {})
         self._timeout = timeout
         self._max_attempts = max_attempts
@@ -394,7 +406,10 @@ class SharingClient:
             if deadline is not None:
                 attempt_deadline = min(attempt_deadline, deadline)
             request = _Request(
-                self._base_url + "/v1/" + operation, data=data, headers=headers, method="POST"
+                self._base_url._replace(path=self._base_url.path + "/v1/" + operation).geturl(),
+                data=data,
+                headers=headers,
+                method="POST",
             )
             try:
                 if expired:
@@ -476,6 +491,16 @@ class SharingClient:
                 raise cls(status, error["code"], error["message"], error.get("issues"))
             if not valid(result, SCHEMAS[response_schema]):
                 raise ProtocolError("response does not match the Rolebook HTTP contract")
+            if response_schema == "PermissionsResult" and result["ok"]:
+                permissions = result["permissions"]
+                allowed = permissions["allowed"]
+                decisions = permissions["decisions"]
+                if (
+                    permissions["resource"] != captured["resource"]
+                    or not any(allowed.values())
+                    or allowed != {key: decision["allowed"] for key, decision in decisions.items()}
+                ):
+                    raise ProtocolError("inconsistent evaluated permissions")
             if response_schema == "ExecuteResult" and result.get("ok") is True:
                 issuing = (
                     captured["command"]["kind"] == "issueInvitation" and result["code"] == "APPLIED"

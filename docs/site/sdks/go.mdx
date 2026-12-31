@@ -43,8 +43,13 @@ if err != nil {
 ```
 
 The SDK sends no actor and no tenant. Your server's `getContext` verifies the credential and derives
-both. `HeaderProvider` resolves fresh headers once per operation instead of static `Headers`. Use the
-final HTTPS URL: redirects are refused.
+both. Once per operation, the SDK clones static `Headers` and merges the result of
+`HeaderProvider` over that copy. Omitted headers keep their static values, even when the provider
+returns no headers. Avoid combining static credentials with a per-user provider. Return an error
+if the expected credential is unavailable.
+
+Use the final HTTPS URL. Both Sharing and Decision clients reject base URLs containing a literal
+`?` or `#`, even at the end. The SDK refuses redirects.
 
 | Option | Default | Purpose |
 | --- | --- | --- |
@@ -52,6 +57,9 @@ final HTTPS URL: redirects are refused.
 | `MaxAttempts` | 1 | Set 2 to 5 to retry transport errors and HTTP 500, 502, 503, and 504 with backoff. |
 | `MaxResponseBytes` | 4 MiB | At most 64 MiB. A larger response fails rather than being read partially. |
 | `HTTPClient` | private | Copied; its transport is reused. |
+
+`MaxAttempts` also limits POSTs with `Idempotency-Key` or `X-Idempotency-Key`. The SDK disables
+automatic replay by Go's HTTP transport.
 
 ## Make your first check
 
@@ -87,7 +95,14 @@ if err == nil && !result.OK {
 }
 ```
 
+When the server enables `allowLeave`, pass `rolebook.LeaveInput{MutationInput: input}` to
+`Execute` or `ExecuteIfUnchanged`. Set only the resource and saved idempotency key in `input`.
+The command removes the caller's own direct membership.
+
 ## Denial or unavailability
+
+`Permissions` returns `*ProtocolError` for an `EVALUATED` response if the resource differs from the
+request, if `allowed` and `decisions` disagree on any action label or value, or if no action is allowed.
 
 A denial is an answer. Unavailability means there is no answer. Handle them separately, and refuse the
 operation in both cases.
@@ -158,7 +173,9 @@ if err := rolebook.Enforce(outcome); err != nil {
 
 `NoDecision` and `Unavailable` are never a deny and never an allow: treat them as a refusal to proceed
 and report them as an availability problem. Each call makes one attempt with a two-second default
-timeout. `CheckBatch` sends 1 to 100 checks and returns a `BatchOutcome` with `EnforceItem(id)` and
+timeout. `TokenProvider` must honor context cancellation for `Timeout` to bound credential resolution.
+If the provider returns after cancellation or expiry, the client returns `Unavailable` without
+sending a request. `CheckBatch` sends 1 to 100 checks and returns a `BatchOutcome` with `EnforceItem(id)` and
 `EnforceAll()`.
 
 ## Next

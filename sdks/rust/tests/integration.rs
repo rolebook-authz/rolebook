@@ -412,3 +412,44 @@ async fn conditional_replay_after_revision_changes() {
         MutationResult::Refused(MutationFailureCode::SharingRevisionChanged)
     ));
 }
+
+#[tokio::test]
+async fn leave_and_replay_after_losing_access() {
+    for case in ["leave", "conditional-leave"] {
+        let Some(c) = client(case, "viewer", 1) else {
+            return;
+        };
+        let resource = ResourceRef::new("project", "project_1");
+        let PermissionsResult::Evaluated(snapshot) = c.permissions(&resource).await.unwrap() else {
+            panic!("permissions denied")
+        };
+        let leave = |key: &str| Command::Leave {
+            input: MutationInput {
+                resource: resource.clone(),
+                idempotency_key: key.into(),
+            },
+        };
+        let execute = || async {
+            if case == "conditional-leave" {
+                c.execute_if_unchanged(leave("saved"), &snapshot.sharing_revision)
+                    .await
+                    .unwrap()
+            } else {
+                c.execute(leave("saved")).await.unwrap()
+            }
+        };
+        let MutationResult::Applied {
+            sharing_revision, ..
+        } = execute().await
+        else {
+            panic!("leave failed")
+        };
+        assert!(matches!(execute().await,
+            MutationResult::AlreadyApplied { sharing_revision: replayed } if replayed == sharing_revision
+        ));
+        assert!(matches!(
+            c.execute(leave("fresh")).await.unwrap(),
+            MutationResult::Refused(MutationFailureCode::NotFoundOrDenied)
+        ));
+    }
+}

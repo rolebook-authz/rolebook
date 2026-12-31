@@ -10,7 +10,7 @@
 use crate::{Error, ResourceRef};
 use reqwest::{
     StatusCode, Url,
-    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue},
+    header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue},
 };
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -424,7 +424,9 @@ impl DecisionClientBuilder {
     /// credentials). Build it with `redirect(reqwest::redirect::Policy::none())`: a redirect
     /// response, or a response from any URL other than the requested endpoint, is
     /// [`UnavailableCause::Redirect`], but a client that follows redirects has already sent the
-    /// request to the target. The per-call timeout and response limit still apply.
+    /// request to the target. Disable automatic decompression with
+    /// `.no_gzip().no_brotli().no_deflate().no_zstd()` so the SDK can reject encoded responses.
+    /// The per-call timeout and response limit still apply.
     pub fn http_client(mut self, client: reqwest::Client) -> Self {
         self.http = Some(client);
         self
@@ -473,6 +475,10 @@ impl DecisionClientBuilder {
         let http = match self.http {
             Some(http) => http,
             None => reqwest::Client::builder()
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .no_zstd()
                 .timeout(self.timeout)
                 .connect_timeout(self.timeout)
                 .redirect(reqwest::redirect::Policy::none())
@@ -621,6 +627,7 @@ impl DecisionClient {
                 .header(AUTHORIZATION, self.authorization.clone())
                 .header(CONTENT_TYPE, HeaderValue::from_static(DECISION_MEDIA_TYPE))
                 .header(ACCEPT, HeaderValue::from_static(DECISION_MEDIA_TYPE))
+                .header(ACCEPT_ENCODING, "identity")
                 .body(bytes)
                 .send()
                 .await
@@ -710,9 +717,28 @@ fn valid_item_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+fn safe_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_alphabetic()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && !matches!(name, "__proto__" | "prototype" | "constructor")
+}
+
+fn valid_field(field: &str) -> bool {
+    field.len() <= 512
+        && field
+            .split('.')
+            .enumerate()
+            .all(|(index, segment)| index < 16 && safe_name(segment))
+}
+
 fn validate_ref(reference: &ResourceRef) -> Result<(), InputError> {
-    if reference.r#type.is_empty() || reference.id.is_empty() {
-        return Err(InputError("subject and resource need a type and an id"));
+    if !safe_name(&reference.r#type) || reference.id.is_empty() {
+        return Err(InputError(
+            "subject and resource need a valid type and an id",
+        ));
     }
     if reference.id.encode_utf16().count() > 128 {
         return Err(InputError("an id has at most 128 UTF-16 code units"));
@@ -723,11 +749,15 @@ fn validate_ref(reference: &ResourceRef) -> Result<(), InputError> {
 fn validate_check(check: &CheckRequest) -> Result<(), InputError> {
     validate_ref(&check.subject)?;
     validate_ref(&check.resource)?;
-    if check.action.is_empty() {
-        return Err(InputError("action must not be empty"));
+    if !safe_name(&check.action) {
+        return Err(InputError("invalid action name"));
     }
-    if check.field.as_deref() == Some("") {
-        return Err(InputError("field must not be empty when present"));
+    if check
+        .field
+        .as_deref()
+        .is_some_and(|field| !valid_field(field))
+    {
+        return Err(InputError("invalid field path"));
     }
     Ok(())
 }

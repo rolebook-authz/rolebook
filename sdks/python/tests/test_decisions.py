@@ -20,6 +20,8 @@ from rolebook import (
     DecisionNoDecision,
     DecisionRefused,
     DecisionUnavailable,
+    SharingClient,
+    TransportError,
 )
 from rolebook.decisions import BatchCheck, BatchOutcome, DecisionCheck, enforce
 
@@ -238,11 +240,13 @@ class ConformanceTests(unittest.TestCase):
     def test_invalid_inputs_are_refused_locally(self):
         stub = Stub(200, OK_HEADERS, ALLOWED_BODY)
         self.addCleanup(stub.close)
-        client = DecisionClient(stub.url, token=TOKEN, timeout=TIMEOUT)
+        provider = MagicMock(return_value=TOKEN)
+        client = DecisionClient(stub.url, token_provider=provider, timeout=TIMEOUT)
         for vector in CORPUS["invalidInputs"]:
             with self.subTest(vector["name"]):
                 with self.assertRaises(ValueError):
                     run(client, vector)
+        provider.assert_not_called()
         self.assertEqual(stub.requests, [])
 
 
@@ -301,6 +305,40 @@ class DeadlineTests(unittest.TestCase):
                 started = time.monotonic()
                 self.assert_deadline(client.check("acme", USER, PROJECT, "read"))
                 self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_deadline_interrupts_partial_proxy_connect_headers(self):
+        for sharing in (False, True):
+            with self.subTest(sharing=sharing):
+                chunks = [b"HTTP/1.1 200 OK\r\nX-Drip: "] + [b"x"] * 100
+                proxy = DripServer(chunks, 0.03)
+                self.addCleanup(proxy.close)
+                workers = []
+                thread = threading.Thread
+
+                def worker(*args, **kwargs):
+                    workers.append(thread(*args, **kwargs))
+                    return workers[-1]
+
+                with (
+                    patch.dict("os.environ", {"https_proxy": proxy.url, "no_proxy": ""}),
+                    patch("threading.Thread", side_effect=worker),
+                ):
+                    url = "https://service.example.test"
+                    started = time.monotonic()
+                    if sharing:
+                        with self.assertRaises(TransportError) as raised:
+                            SharingClient(url, timeout=0.3).authorize(PROJECT, "read")
+                        self.assertIsInstance(raised.exception.cause, TimeoutError)
+                    else:
+                        client = DecisionClient(url, token=TOKEN, timeout=0.3)
+                        self.assert_deadline(client.check("acme", USER, PROJECT, "read"))
+
+                self.assertLess(time.monotonic() - started, 1.0)
+                self.assertTrue(proxy.request.startswith(b"CONNECT service.example.test:443 "))
+                self.assertEqual(len(workers), 1)
+                workers[0].join(1)
+                self.assertFalse(workers[0].is_alive())
+                self.assertTrue(proxy.disconnected.wait(1), "proxy socket still open")
 
     def timed_check(self, startup=0.0, read_seconds=0.0, error=None, oversized=False):
         # Run the worker inline so a late read always finishes before the caller checks it.
@@ -489,6 +527,9 @@ class ClientTests(unittest.TestCase):
         self.assertNotIn("s3cret", str(client))
 
     def test_constructor_validation(self):
+        for suffix in ("#", "?", "/v1/scopes/alpha/decisions:check#"):
+            with self.assertRaises(ValueError):
+                DecisionClient("https://example.test" + suffix, token=TOKEN)
         with self.assertRaises(ValueError):
             DecisionClient("https://decisions.example.test")
         with self.assertRaises(ValueError):
