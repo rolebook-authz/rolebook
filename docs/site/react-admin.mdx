@@ -119,7 +119,8 @@ listed and announced) unless all of these hold:
 
 1. A preview of exactly the current draft has completed: the same tenant, the same complete role
    set, and the same `revision` and `generation` props. Any edit, or a new `roles`, `tenantId`,
-   `revision` or `generation` prop, invalidates it.
+   `revision` or `generation` prop, invalidates it. Undoing the edit does not bring it back: preview
+   again.
 2. The preview answered `ok: true` / `PREVIEWED` for this tenant and is well formed, and usage
    answered `ok: true` / `COUNTED` for this tenant with a count for every changed role. A refusal,
    a transport error or an unreadable answer blocks. So does a preview answered for another revision
@@ -139,7 +140,18 @@ change made between loading and previewing is not detected, and saving can undo 
 Save sends the previewed set with the preview's `revision` as `expectedRevision` and its
 `generation` as `expectedGeneration`, so a change made by someone else between the preview and the
 save is refused by the server with the same codes rather than overwritten, and the editor again asks
-the operator to reload the roles. Whatever the answer, the next save needs a new preview.
+the operator to reload the roles. Whatever the answer, the next save needs a new preview, and no
+preview starts while a save is running.
+
+A new `tenantId` starts a new draft from that tenant's role, even when both tenants have a role of the
+same name. A save still running for the previous tenant changes nothing on screen, and `onSaved` is not
+called for it, even if you have returned to that tenant by then. The same applies when you unmount the
+editor or change the role in `editing` during a save: reload the roles yourself in that case. `onSaved` is
+still called when reloaded `roles` no longer contain the role being edited. If a save ends while the
+editor is hidden in a React `<Activity>` or behind a `<Suspense>` fallback, `onSaved` is not called, and the
+editor shows the result once it is visible again: reload the roles yourself when you show it again.
+
+While **Remove this role** is checked, the template and permissions cannot be changed.
 
 ```tsx
 import { CustomRoleEditor } from "@rolebook/react/admin";

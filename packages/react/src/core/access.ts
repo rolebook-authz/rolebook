@@ -217,7 +217,8 @@ export async function describeWithFallback(
  * read keeps answering until then.
  *
  * Resolves to `undefined`, starting no further read, once `stillCurrent` says the load it answers
- * was superseded or has failed. What a read proved about the server is remembered even then.
+ * was superseded, has failed, or belongs to a view that is hidden. What a read proved about the server
+ * is remembered even then.
  */
 async function describeNegotiated(
 	client: SharingKitClient,
@@ -315,6 +316,31 @@ export interface SharingAccessStoreOptions {
 	readonly now?: () => number;
 }
 
+/** Decides whether a store may start a read. See `withAccessVisibility`. */
+interface AccessVisibility {
+	readonly canRefresh: (scope: SharingScope) => boolean;
+	/** Told instead of reading. The entry stays `stale` or `loading` until something loads it. */
+	readonly onDeferredRefresh: (scope: SharingScope, resource: SharingResource) => void;
+}
+
+const ACCESS_VISIBILITY = Symbol("accessVisibility");
+
+/**
+ * `options` for `createSharingAccessStore`, asking `visibility` before every read a load starts: its
+ * first ones, a fallback to an older description read, a revision retry, and the automatic re-read of an
+ * expired answer. It is told the scope of the read, because the view may show another one before
+ * `retain()` drops the entries of the last. A read already started is not interrupted, and its answer is
+ * kept when it is complete.
+ *
+ * @internal
+ */
+export function withAccessVisibility(
+	options: SharingAccessStoreOptions,
+	visibility: AccessVisibility,
+): SharingAccessStoreOptions {
+	return Object.assign({}, options, { [ACCESS_VISIBILITY]: visibility });
+}
+
 /**
  * A framework-neutral cache of `describeAccess()` plus `permissions()` per scope and resource.
  * Keys come from `scopeKey()`, so entries for different actors, tenants, policies, or contexts
@@ -328,6 +354,9 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 	if (!Number.isFinite(freshForMs) || freshForMs < 0) {
 		throw new RangeError("freshForMs must be a finite, non-negative number");
 	}
+	const visibility = (options as { readonly [ACCESS_VISIBILITY]?: AccessVisibility })[
+		ACCESS_VISIBILITY
+	];
 	const clock = options.now ?? (() => Date.now());
 	/** The application clock, contained: a throw or a non-finite value is `NaN` (expired). */
 	const now = (): number => {
@@ -448,26 +477,45 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 			if (entry.state.status !== "stale") return;
 			schedule(entry, Math.max(0, MIN_AUTO_REFRESH_MS - freshForMs), () => {
 				if (!owns() || entry.state.status !== "stale") return;
-				if ((listeners.get(key)?.size ?? 0) > 0) {
-					void store.load(entry.scope, entry.resource, { force: true });
+				if ((listeners.get(key)?.size ?? 0) === 0) return;
+				// Asked here too, so that a hidden view's answer stays as it is instead of being reloaded.
+				if (!canRead(entry.scope)) {
+					visibility?.onDeferredRefresh(entry.scope, entry.resource);
+					return;
 				}
+				void store.load(entry.scope, entry.resource, { force: true });
 			});
 		});
 	}
 
-	/** One load's answer, or `undefined` when it was superseded and stopped before it had one. */
+	const canRead = (scope: SharingScope) => visibility === undefined || visibility.canRefresh(scope);
+
+	/** How one load ended. */
+	type ReadOutcome =
+		| { readonly kind: "state"; readonly state: SharingAccessState }
+		/** A read threw. The client may ask for it again: see `retryInterruptedAccess`. */
+		| { readonly kind: "failed"; readonly error: unknown }
+		/** Another load, scope or entry took over before it had an answer. */
+		| { readonly kind: "superseded" }
+		/** It is still current, but a read it needed was not started: see `canRead`. */
+		| { readonly kind: "deferred" };
+
+	const answered = (state: SharingAccessState): ReadOutcome => ({ kind: "state", state });
+
 	async function read(
+		scope: SharingScope,
 		resource: SharingResource,
 		stillCurrent: () => boolean,
-	): Promise<SharingAccessState | { readonly error: unknown } | undefined> {
+	): Promise<ReadOutcome> {
 		for (let attempt = 1; ; attempt += 1) {
 			// Also reached before a revision retry.
-			if (!stillCurrent()) return undefined;
+			if (!stillCurrent()) return { kind: "superseded" };
+			if (!canRead(scope)) return { kind: "deferred" };
 			// A failed `permissions()` ends the attempt while its description read is still pending.
 			// That read must not go on to an older one when it settles, even in the same turn, which
 			// is before `Promise.all` has passed the failure on: the `catch` below runs first.
 			let attemptActive = true;
-			const attemptCurrent = () => attemptActive && stillCurrent();
+			const attemptCurrent = () => attemptActive && stillCurrent() && canRead(scope);
 			let described: KitDescriptionResult | undefined;
 			let permitted: WireResourcePermissionsResult;
 			try {
@@ -479,49 +527,62 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 					}),
 				]);
 			} catch (error) {
-				return { error };
+				return { kind: "failed", error };
 			} finally {
 				attemptActive = false;
 			}
-			if (described === undefined || !stillCurrent()) return undefined;
-			if (described.ok !== true) return DENIED;
+			if (!stillCurrent()) return { kind: "superseded" };
+			// Its next read was not started, even if the view would allow it again by now.
+			if (described === undefined) return { kind: "deferred" };
+			if (described.ok !== true) return answered(DENIED);
 			const access = described.direct;
 			if (access.resource.type !== resource.type || access.resource.id !== resource.id) {
-				return Object.freeze({ status: "unavailable", code: "UNEXPECTED_RESPONSE" });
+				return answered(Object.freeze({ status: "unavailable", code: "UNEXPECTED_RESPONSE" }));
 			}
 			if (
 				permitted.ok === true &&
 				permitted.permissions.sharingRevision !== access.sharingRevision
 			) {
 				if (attempt < REVISION_ATTEMPTS) continue;
-				return Object.freeze({ status: "unavailable", code: "REVISION_MISMATCH" });
+				return answered(Object.freeze({ status: "unavailable", code: "REVISION_MISMATCH" }));
 			}
-			return Object.freeze({
-				status: "fresh",
-				access,
-				inherited: described.inherited,
-				hints: hintsFrom(permitted, actions, resource, access.sharingRevision),
-				readAt: now(),
-			});
+			return answered(
+				Object.freeze({
+					status: "fresh",
+					access,
+					inherited: described.inherited,
+					hints: hintsFrom(permitted, actions, resource, access.sharingRevision),
+					readAt: now(),
+				}),
+			);
 		}
 	}
 
-	function start(key: string, entry: Entry, resource: SharingResource) {
+	function start(
+		key: string,
+		entry: Entry,
+		resource: SharingResource,
+	): Promise<SharingAccessState> {
 		const generation = entry.generation;
 		// False once a newer read, a retain() of another scope, or a newer entry owns this key.
 		const stillCurrent = () => entries.get(key) === entry && entry.generation === generation;
-		const run = read(resource, stillCurrent).then((result) => {
-			if (!stillCurrent() || result === undefined) return entry.state;
+		const run = read(entry.scope, resource, stillCurrent).then((outcome) => {
+			// A replacement's `inflight` is left alone.
+			if (!stillCurrent() || outcome.kind === "superseded") return entry.state;
 			delete entry.inflight;
-			if ("error" in result) {
-				const state = set(
-					entry,
-					Object.freeze({ status: "unavailable", code: errorCode(result.error) }),
-				);
+			if (outcome.kind === "deferred") {
+				// Shown again since the read was put off: no later reveal would start it.
+				if (canRead(entry.scope)) return store.load(entry.scope, entry.resource, { force: true });
+				visibility?.onDeferredRefresh(entry.scope, entry.resource);
+				return entry.state;
+			}
+			if (outcome.kind === "failed") {
+				const { error } = outcome;
+				const state = set(entry, Object.freeze({ status: "unavailable", code: errorCode(error) }));
 				// Only the client can distinguish a temporary local refusal from a server failure.
 				// A newer load, another scope or the last reader leaving cancels this retry.
 				try {
-					client.retryInterruptedAccess?.(result.error, () => {
+					client.retryInterruptedAccess?.(error, () => {
 						if (stillCurrent() && listeners.has(key)) void store.load(entry.scope, entry.resource);
 					});
 				} catch {
@@ -529,9 +590,10 @@ export function createSharingAccessStore(options: SharingAccessStoreOptions): Sh
 				}
 				return state;
 			}
-			set(entry, result);
-			if (result.status === "fresh") armFreshness(key, entry);
-			return result;
+			const { state } = outcome;
+			set(entry, state);
+			if (state.status === "fresh") armFreshness(key, entry);
+			return state;
 		});
 		entry.inflight = run;
 		return run;

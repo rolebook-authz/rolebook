@@ -1,9 +1,11 @@
+import * as React from "react";
 import {
 	type ButtonHTMLAttributes,
 	type MouseEvent,
 	type ReactNode,
 	useCallback,
 	useEffect,
+	useInsertionEffect,
 	useMemo,
 	useRef,
 } from "react";
@@ -45,19 +47,36 @@ export function useViewKey(resource: SharingResource): string {
 	);
 }
 
+/** Whether this React can hide a tree in an `<Activity>`. React 18 cannot. */
+const hasActivity = "Activity" in React;
+
 /**
  * A fence for continuations that outlive a click: `capture()` returns a check that is true only
- * while this component instance is still mounted. A view change remounts the body (it is keyed by
- * the view identity), so a late outcome can never be announced, or a one-time link offered, in
- * another actor's, tenant's or resource's view.
+ * while this component instance is still mounted in the same scope, with the same `viewToken`. A view
+ * change remounts the body of most components (it is keyed by the view identity), so a late outcome can
+ * never be announced, or a one-time link offered, in another actor's, tenant's or resource's view. One
+ * that is not keyed passes a `viewToken` that changes with its view.
+ *
+ * An insertion effect, because an `<Activity>` that hides the component ends its layout and passive
+ * effects, while its insertion effects were observed to stay in React 19.3.1. The React documentation
+ * does not say which kinds of effects it ends. The view is the same when it is shown again, and an
+ * invitation link that arrived meanwhile is offered only once.
  */
-export function useLiveFence(): () => () => boolean {
+export function useLiveFence(viewToken?: unknown): () => () => boolean {
+	const { scope } = useSharingContext();
 	const generation = useRef(0);
-	useEffect(() => {
+	useInsertionEffect(() => {
 		generation.current += 1;
-		const mounted = generation.current;
 		return () => {
-			if (generation.current === mounted) generation.current += 1;
+			generation.current += 1;
+		};
+	}, [scope, viewToken]);
+	// React 18 skips the insertion cleanups of a tree it unmounts while a `<Suspense>` fallback hides it,
+	// but still runs the passive ones. Where there is an `<Activity>`, hiding would run them too.
+	useEffect(() => {
+		if (hasActivity) return;
+		return () => {
+			generation.current += 1;
 		};
 	}, []);
 	return useCallback(() => {

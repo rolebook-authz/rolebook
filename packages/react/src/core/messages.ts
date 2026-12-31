@@ -154,6 +154,7 @@ export const DEFAULT_MESSAGES = Object.freeze({
 		"The resource can no longer be reached, so the change is not retried.",
 	"blocked.NOT_FOUND": "That change is no longer recorded.",
 	"blocked.RESOLVER_MISSING": "Status checks are not available in this application.",
+	"blocked.SCOPE_CHANGED": "This view changed or was hidden, so nothing was sent.",
 	"blocked.ACKNOWLEDGEMENT_REQUIRED": "Sending this change again was not acknowledged.",
 
 	"unavailable.CRYPTO_UNAVAILABLE": "This browser cannot make changes safely (no Web Crypto).",
@@ -194,7 +195,15 @@ export const DEFAULT_MESSAGES = Object.freeze({
 });
 
 export type SharingMessageKey = keyof typeof DEFAULT_MESSAGES;
-export type SharingMessages = { readonly [K in SharingMessageKey]: string };
+/**
+ * A message catalog. Keys added after the first release are optional, so a complete catalog
+ * written before them still compiles; a missing key uses its text in `DEFAULT_MESSAGES`.
+ */
+export type SharingMessages = {
+	readonly [K in Exclude<SharingMessageKey, "blocked.SCOPE_CHANGED">]: string;
+} & {
+	readonly [K in "blocked.SCOPE_CHANGED"]?: string;
+};
 export type SharingMessageParams = Readonly<Record<string, string | number>>;
 export type SharingMessageFormatter = (
 	key: SharingMessageKey,

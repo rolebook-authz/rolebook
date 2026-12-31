@@ -3,6 +3,7 @@ import {
 	type RefObject,
 	useCallback,
 	useEffect,
+	useLayoutEffect,
 	useMemo,
 	useRef,
 	useState,
@@ -153,6 +154,13 @@ export function AdminButton(props: {
 		</button>
 	);
 }
+
+/**
+ * `useLayoutEffect`, or on a server, where neither runs, `useEffect`: React 18 warns about a layout
+ * effect in a server render.
+ */
+export const useIsomorphicLayoutEffect =
+	typeof document === "undefined" ? useEffect : useLayoutEffect;
 
 /** True while the component is mounted. */
 export function useMounted(): { readonly current: boolean } {

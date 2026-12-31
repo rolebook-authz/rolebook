@@ -6,9 +6,11 @@ test("server rendering is inert, per provider, and has no in-memory mutation fal
 	const run = Bun.spawnSync([process.execPath, script], {
 		cwd: fileURLToPath(new URL("..", import.meta.url)),
 	});
+	// React 18 would report a layout effect in a server render here.
 	expect(run.stderr.toString()).toBe("");
 	const result = JSON.parse(run.stdout.toString()) as {
 		html: string[];
+		editorHtml: string;
 		readsDuringRender: { a: number; b: number };
 		sameAccess: boolean;
 		sameRunner: boolean;
@@ -20,6 +22,8 @@ test("server rendering is inert, per provider, and has no in-memory mutation fal
 	// Rendering reads nothing and writes nothing.
 	expect(result.readsDuringRender).toEqual({ a: 0, b: 0 });
 	for (const html of result.html) expect(html).toContain("Loading access");
+	expect(result.html[0]).toContain("data-rolebook-audit");
+	expect(result.editorHtml).toContain("data-rolebook-custom-role-editor");
 	// Each provider owns its cache and runner; nothing is shared through module state.
 	expect(result.sameAccess).toBe(false);
 	expect(result.sameRunner).toBe(false);

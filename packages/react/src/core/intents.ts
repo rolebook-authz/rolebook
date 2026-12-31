@@ -173,6 +173,58 @@ export function retryBlock(
 	return now - record.sentAt >= limit ? "RETRY_WINDOW_EXPIRED" : undefined;
 }
 
+/**
+ * Whether `stored` allows a retry that `sent`, an attempt with the same key, would no longer allow.
+ *
+ * @internal
+ */
+export function looserHorizon(stored: IntentRecord, sent: IntentRecord): boolean {
+	return (
+		stored.createdAt > sent.createdAt ||
+		stored.sentAt > sent.sentAt ||
+		stored.attempts < sent.attempts ||
+		(sent.retentionMs === null
+			? stored.retentionMs !== null
+			: stored.retentionMs !== null && stored.retentionMs > sent.retentionMs)
+	);
+}
+
+/**
+ * The record a `preserve()` found to be required but could not confirm as stored, by the error it threw or
+ * by the `"other_key"` fence it returned. Each of them is made for that one call.
+ */
+const requiredHorizons = new WeakMap<object, IntentRecord>();
+
+/**
+ * What the store had to hold according to the `preserve()` that threw or returned `carrier`: its record,
+ * with the stricter retry horizon of the record it found stored with the same key. `undefined` for anything
+ * else. A peer may have overwritten that record since, so the caller must keep its horizon.
+ *
+ * @internal
+ */
+export function requiredHorizonFrom(carrier: unknown): IntentRecord | undefined {
+	return typeof carrier === "object" && carrier !== null
+		? requiredHorizons.get(carrier)
+		: undefined;
+}
+
+/** What a `preserve()` of the record asks inside its store callback. See `withPreserveGuard`. */
+const preserveGuards = new WeakMap<IntentRecord, () => boolean>();
+
+/**
+ * A copy of `record` for `IntentRegistry.preserve()`, which asks `shouldDefer` in every run of its store
+ * callback, before that run decides anything. When the last run is told `true`, the store is left as it is,
+ * and `preserve()` resolves to `"same_key"` with `record`, which then verifies nothing: only the caller knows
+ * that it deferred. `shouldDefer` must not throw. A registry other than the kit's own may ignore it.
+ *
+ * @internal
+ */
+export function withPreserveGuard(record: IntentRecord, shouldDefer: () => boolean): IntentRecord {
+	const guarded = Object.freeze({ ...record });
+	preserveGuards.set(guarded, shouldDefer);
+	return guarded;
+}
+
 export type BeginResult =
 	| {
 			/** This call created the record; the caller must send with `record.idempotencyKey`. */
@@ -219,12 +271,18 @@ export interface IntentRegistry {
 	list(scope: SharingScope, resource: SharingResource): Promise<readonly IntentRecord[]>;
 	/**
 	 * Make sure an unresolved fence exists for `record`'s intent, in one atomic step:
-	 * - the same key is stored: keep it, turning `pending` into `unknown` (`abandoned` and `unknown`
-	 *   stay as they are) — `"same_key"`;
+	 * - the same key is stored: keep it, turning `pending` into `unknown` (`abandoned` stays as it is) —
+	 *   `"same_key"`. A `pending` or `unknown` one takes the earlier times of first send, the shorter
+	 *   retention and the higher `attempts` of the two, so its retry window never gets longer, and an
+	 *   `updatedAt` no earlier than that of either, so a clock that was set back since keeps blocking a
+	 *   retry. An `unknown` one that already has all of these is not written again, and one that was
+	 *   updated earlier than `record` is;
 	 * - nothing is stored: create `record` as `unknown` (create-if-absent) — `"restored"`;
 	 * - another key is stored: never overwrite it; it is the fence for this intent — `"other_key"`.
 	 * Resolves only once the stored state is verified to be one of these; rejects (with
-	 * `SharingKitUnavailableError`) when the store cannot do or confirm it.
+	 * `SharingKitUnavailableError`) when the store cannot do or confirm it, also when it answers with an
+	 * `unknown` record of the same key that allows a retry for longer than either of the two did, or that
+	 * has an earlier `updatedAt` than either.
 	 */
 	preserve(record: IntentRecord, at: number): Promise<PreservedFence>;
 }
@@ -234,6 +292,51 @@ export interface PreservedFence {
 	readonly fence: "same_key" | "restored" | "other_key";
 	/** The record now stored for the intent. */
 	readonly record: IntentRecord;
+}
+
+const ADMISSION_HOOK = Symbol("admissionHook");
+
+/**
+ * Told about every run of the store callback in which `begin()` may create the record, before that
+ * run's answer is returned to the store: `creating` is true when nothing is stored, so this run
+ * creates the record, with `idempotencyKey` as its key. Otherwise `existing` is the text that is stored. A
+ * store may run the callback again, and only its last run counts, so each call replaces what the one before
+ * said. Not called when `begin()` fails before
+ * it asks the store. It must not throw.
+ *
+ * `candidate` is the record that this run creates. The hook may return a copy of it with an earlier `sentAt` or
+ * a shorter `retentionMs`, which is then stored and answered instead, so that whoever reads the store knows the
+ * stricter retry window from the first moment. Anything it returns for a run that creates nothing is ignored.
+ *
+ * @internal
+ */
+export type AdmissionHook = (
+	intentId: string,
+	creating: boolean,
+	idempotencyKey?: string,
+	existing?: string,
+	candidate?: IntentRecord,
+) => IntentRecord | undefined;
+
+/**
+ * `input` for `IntentRegistry.begin()`, with `hook`. A registry other than the kit's own may ignore it.
+ *
+ * @internal
+ */
+export function withAdmissionHook<T extends object>(input: T, hook: AdmissionHook): T {
+	return Object.assign({}, input, { [ADMISSION_HOOK]: hook });
+}
+
+/** The registries `createIntentRegistry` made. A copy of one is not among them. */
+const hookedRegistries = new WeakSet<IntentRegistry>();
+
+/**
+ * Whether `begin()` of `registry` is known to call the `AdmissionHook`: only the kit's own registries are.
+ *
+ * @internal
+ */
+export function hasAdmissionHook(registry: IntentRegistry): boolean {
+	return hookedRegistries.has(registry);
 }
 
 export interface IntentRegistryOptions {
@@ -305,6 +408,9 @@ export function createIntentRegistry(options: IntentRegistryOptions = {}): Inten
 			// digest or the command that is sent.
 			const projected = "projected" in input ? input.projected : projectCommand(input.command);
 			const scope = normalizeScope(input.scope);
+			const admissionHook = (input as { readonly [ADMISSION_HOOK]?: AdmissionHook })[
+				ADMISSION_HOOK
+			];
 			if (!hasWebCrypto()) {
 				throw new SharingKitUnavailableError("CRYPTO_UNAVAILABLE", "Web Crypto is not available");
 			}
@@ -348,12 +454,23 @@ export function createIntentRegistry(options: IntentRegistryOptions = {}): Inten
 			// `change` more than once (an optimistic store retrying after a conflict); only its last
 			// run is the one whose answer the store committed, so each run starts over.
 			let created = false;
+			// What that run wrote: the candidate, or what the hook made of it.
+			let written = serialized;
 			const stored = await update(intentId, (current) => {
 				created = false;
 				untrusted = false;
+				written = serialized;
+				const tightened = admissionHook?.(
+					intentId,
+					current === null,
+					key,
+					current ?? undefined,
+					candidate,
+				);
 				if (current === null) {
 					created = true;
-					return serialized;
+					if (tightened !== undefined) written = serializeIntentRecord(tightened);
+					return written;
 				}
 				if (parseIntentRecord(intentId, current) === undefined) untrusted = true;
 				return undefined;
@@ -364,7 +481,7 @@ export function createIntentRegistry(options: IntentRegistryOptions = {}): Inten
 			// exactly those bytes. Identical bytes alone are not enough: another registry with the
 			// same key generator and clock writes the same bytes, and it, not this call, created them.
 			// A store that lost the write, or kept something else, admits nobody here either.
-			const admitted = created && stored === serialized;
+			const admitted = created && stored === written;
 			return Object.freeze({ admitted, projected, record }) as BeginResult;
 		},
 		get: read,
@@ -381,48 +498,121 @@ export function createIntentRegistry(options: IntentRegistryOptions = {}): Inten
 			// `unknown` can serialize to exactly the same bytes as a row created from absence, so the
 			// stored bytes alone cannot tell `restored` from `same_key`.
 			let createdFromAbsence = false;
-			const stored = await update(record.intentId, (current) => {
-				createdFromAbsence = current === null;
-				untrusted = false;
-				if (current === null) return original;
-				const existing = parseIntentRecord(record.intentId, current);
-				if (existing === undefined) {
-					untrusted = true;
-					return undefined;
-				}
-				if (existing.idempotencyKey !== record.idempotencyKey) return undefined;
-				if (existing.status !== "pending") return undefined;
-				return serializeIntentRecord(
-					Object.freeze({
+			// `record`, with the stricter retry horizon of what the (last) run found stored with its key.
+			let required: IntentRecord = record;
+			// The later `updatedAt` of the two, as of the (last) run: that of what is stored must not be earlier. Without
+			// `at`, because a record that needs no other change is not written again for that.
+			let minUpdatedAt = record.updatedAt;
+			const preserveGuard = preserveGuards.get(record);
+			// Whether the (last) run left the store as it is because the guard said so.
+			let deferred = false;
+			try {
+				const stored = await update(record.intentId, (current) => {
+					deferred = false;
+					createdFromAbsence = current === null;
+					untrusted = false;
+					required = record;
+					minUpdatedAt = record.updatedAt;
+					if (preserveGuard?.()) {
+						deferred = true;
+						return undefined;
+					}
+					if (current === null) return original;
+					const existing = parseIntentRecord(record.intentId, current);
+					if (existing === undefined) {
+						untrusted = true;
+						return undefined;
+					}
+					if (existing.idempotencyKey !== record.idempotencyKey) return undefined;
+					minUpdatedAt = Math.max(existing.updatedAt, record.updatedAt);
+					if (existing.status === "abandoned") {
+						// It stays as it is. A record that a peer puts in its place must not be updated earlier either.
+						if (minUpdatedAt > record.updatedAt)
+							required = Object.freeze({ ...record, updatedAt: minUpdatedAt });
+						return undefined;
+					}
+					// Both were sent, or may be, with one key: the retry window is that of the earlier first send,
+					// whichever of the two is preserved first.
+					const createdAt = Math.min(existing.createdAt, record.createdAt);
+					const sentAt = Math.min(existing.sentAt, record.sentAt);
+					const attempts = Math.max(existing.attempts, record.attempts);
+					const retentionMs =
+						existing.retentionMs === null || record.retentionMs === null
+							? null
+							: Math.min(existing.retentionMs, record.retentionMs);
+					required = Object.freeze({
 						...existing,
 						status: "unknown" as const,
-						updatedAt: Math.max(at, existing.updatedAt),
-					}),
-				);
-			});
-			if (untrusted) corrupt();
-			// Verify what is stored now, rather than trusting which branch ran.
-			if (stored === null) {
-				throw new SharingKitUnavailableError(
-					"STORAGE_UNAVAILABLE",
-					"Intent storage did not keep the unresolved record",
-				);
+						createdAt,
+						sentAt,
+						updatedAt: Math.max(at, existing.updatedAt, record.updatedAt),
+						retentionMs,
+						attempts,
+					});
+					if (
+						existing.status === "unknown" &&
+						createdAt === existing.createdAt &&
+						sentAt === existing.sentAt &&
+						retentionMs === existing.retentionMs &&
+						attempts === existing.attempts &&
+						// A clock that was set back since must stay a rollback for this record too.
+						existing.updatedAt >= record.updatedAt
+					) {
+						return undefined;
+					}
+					return serializeIntentRecord(required);
+				});
+				if (deferred) return Object.freeze({ fence: "same_key" as const, record });
+				if (untrusted) corrupt();
+				// Verify what is stored now, rather than trusting which branch ran.
+				if (stored === null) {
+					throw new SharingKitUnavailableError(
+						"STORAGE_UNAVAILABLE",
+						"Intent storage did not keep the unresolved record",
+					);
+				}
+				const now = parseIntentRecord(record.intentId, stored) ?? corrupt();
+				if (now.idempotencyKey !== record.idempotencyKey) {
+					const result = Object.freeze({ fence: "other_key" as const, record: now });
+					// Another record took the place of the one with the stricter horizon since.
+					if (required !== record) requiredHorizons.set(result, required);
+					return result;
+				}
+				if (now.status === "pending") {
+					throw new SharingKitUnavailableError(
+						"STORAGE_UNAVAILABLE",
+						"Intent storage did not record the unknown outcome",
+					);
+				}
+				// A store that reads the record back may answer with what a peer wrote since.
+				const looser = looserHorizon(now, required);
+				if (now.status === "unknown" && (looser || now.updatedAt < minUpdatedAt)) {
+					throw new SharingKitUnavailableError(
+						"STORAGE_UNAVAILABLE",
+						looser
+							? "Intent storage did not keep the retry window"
+							: "Intent storage did not keep the update time",
+					);
+				}
+				return Object.freeze({
+					fence:
+						createdFromAbsence && stored === original
+							? ("restored" as const)
+							: ("same_key" as const),
+					record: now,
+				});
+			} catch (error) {
+				if (required === record) throw error;
+				// However it failed once the callback had run: the stricter horizon found there may now be stored
+				// nowhere, so the error carries it. A store may reject every call with one error object, so each
+				// call gets an error of its own.
+				const carried =
+					error instanceof SharingKitUnavailableError
+						? new SharingKitUnavailableError(error.code, error.message)
+						: new SharingKitUnavailableError("STORAGE_UNAVAILABLE", "Intent storage update failed");
+				requiredHorizons.set(carried, required);
+				throw carried;
 			}
-			const now = parseIntentRecord(record.intentId, stored) ?? corrupt();
-			if (now.idempotencyKey !== record.idempotencyKey) {
-				return Object.freeze({ fence: "other_key" as const, record: now });
-			}
-			if (now.status === "pending") {
-				throw new SharingKitUnavailableError(
-					"STORAGE_UNAVAILABLE",
-					"Intent storage did not record the unknown outcome",
-				);
-			}
-			return Object.freeze({
-				fence:
-					createdFromAbsence && stored === original ? ("restored" as const) : ("same_key" as const),
-				record: now,
-			});
 		},
 		async transition(intentId, idempotencyKey, change) {
 			let changed = false;
@@ -475,5 +665,6 @@ export function createIntentRegistry(options: IntentRegistryOptions = {}): Inten
 			return Object.freeze(found);
 		},
 	};
+	hookedRegistries.add(registry);
 	return Object.freeze(registry);
 }
