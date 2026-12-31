@@ -111,11 +111,219 @@ Keep `scope` aligned with the active session that `client` sends: `scope` keys b
 in-flight intents and is never sent to the server. Update `scope` whenever the user, tenant, policy
 version, or MFA state changes.
 
+From the first render after such a change, `useSharingMutations` and `useAuditLog` start empty: no
+outcome, invitation link, event or cursor of the previous scope is returned. This also happens when
+you change the resource or `client`, and when you return to an earlier scope.
+
+A `submit`, `retry`, `reconcile`, `abandon` or `release` kept from before the change, or from a
+component that has unmounted, does nothing. It resolves to
+`{ status: "blocked", reason: "RESOURCE_UNAVAILABLE" }`. A write that has not been sent yet when the
+actor or tenant changes, or when the `SharingProvider` unmounts, is never sent. It resolves to `blocked`
+with `SCOPE_CHANGED`.
+
+A `<Suspense>` fallback or a React `<Activity>` can hide a component without unmounting it. What stops
+depends on what is hidden:
+
+- **Only the component.** Its kept `submit`, `retry`, `reconcile`, `abandon` and `release` answer
+  `RESOURCE_UNAVAILABLE`, and its kept `reload` and `loadMore` do nothing. A write it had already started
+  continues and is sent, because its `SharingProvider` is still on screen.
+- **The `SharingProvider`.** Everything below it stops in the same way. A write that has not been sent
+  yet is never sent, also when the provider is shown again before the write would have been sent: it
+  answers `SCOPE_CHANGED`, so submit it again. No access read starts while hidden, not even when
+  `freshForMs` passes. A load in progress only finishes the requests it has already sent. What it still
+  needed, what a sent write changed, and what expired, is read again when the provider is shown.
+
+In both cases a write already sent still settles, and its outcome is there when the component is shown
+again. An invitation link that `InviteMember` received meanwhile is offered then, once. An error
+message takes focus when it first appears, not each time an `<Activity>` shows it again. A component or
+provider first mounted in a hidden `<Activity>` starts nothing until it is shown.
+
+A layout effect of a child runs before those of its parents. When the parent called the hook, a child's
+`useLayoutEffect` can still start a mutation or an audit read: see [`useSharingMutations`](#usesharingmutations)
+and [`useAuditLog`](#useauditlog) for what happens on reveal. The `reload` of `useSharingAccess` does
+nothing there, because the parent does not count as shown yet. Call that hook in the child, or use `useEffect`.
+
+A write already sent is still settled in the browser's records, but never reaches the new actor's or
+tenant's callbacks. If it issues an invitation and `onInvitationIssued` has not been called yet, its
+token is handed to nobody and the outcome reports `delivery: "failed"`: revoke that pending
+invitation and issue it again. Two cases are different:
+
+- An `onInvitationIssued` call that already started is not interrupted.
+- The switch must happen on the same `SharingProvider` instance. If you unmount the provider instead
+  (for example by giving it a new `key`), a write it had already sent still settles and calls the
+  callbacks that provider was given. To keep late callbacks of sent writes away too, change `scope` on
+  the same provider.
+
 Only pass `retryWindow={{ serverRetentionMs }}` once you know your deployment's guaranteed
 idempotency retention (`pruneSettledRecords` retention minus safety margin). Leaving `retryWindow`
 unset keeps retries disabled (`RETRY_WINDOW_UNDECLARED`). Never hardcode a window longer than
 your server retains idempotency records: retrying after the server has pruned a record could replay
-a grant that was later revoked.
+a grant that was later revoked. The window is checked again immediately before a retry is sent. If it
+closed while the intent store was answering, the retry is `blocked` with `RETRY_WINDOW_EXPIRED`,
+nothing is sent, and the intent stays unresolved unless another tab settled it meanwhile.
+
+When the intent store cannot record how a sent write ended, that write reports `storage_fault`, and
+nothing more is sent until the store can or the write is resolved. A `submit` or `retry` that was still
+waiting at that moment is not sent either: it is `blocked` with `STORAGE_FAULT`, also when the store
+works again by then. Call it again to send it. If the waiting one was the same command, the earlier write
+stays unresolved, so the second call is `blocked` with `UNRESOLVED_INTENT`. `abandon` and `reconcile`
+first finish what the store could not do before: a submission that was never sent is removed, and an
+earlier write it had replaced is what you abandon or resolve. If nothing is left, they answer
+`NOT_FOUND`. If the store still cannot do it, `abandon` changes nothing and is `blocked` with
+`STORAGE_FAULT`, also when the store finds no record or cannot be read: call it again once the store
+works. Until then, `unresolved` lists the earlier write with `storageFault: true`, and `reconcile` asks
+`resolveOutcome` about that one, not about the submission that was never sent. If another tab retried or
+abandoned that submission meanwhile, it is listed and resolved by itself first. Once you resolve or
+release it in this page, the earlier write blocks the command again, and its saved command is kept. The
+same happens when the other tab removes that submission: the next `submit` of the command sends nothing,
+restores the earlier write and answers `UNRESOLVED_INTENT`, or `STORAGE_FAULT` when it cannot be restored
+yet or the submission was removed only at that moment.
+
+If your `newKey` returns a key again that an unresolved write of the same command already used, both count as
+one write. It can be retried only within the shorter of their two retry windows, whether the stored record is
+still `pending` or already `unknown`. A late answer about the earlier one, or an acknowledgment to release
+it, leaves the record of the later one: `reconcile` then answers `unknown` with `RESOLUTION_STALE`, `release`
+is `blocked` with `ACKNOWLEDGEMENT_REQUIRED`, and an applied write reports `recordRetained: true`. When the
+earlier one is applied, or `resolveOutcome` answers `"applied"` for it, the later one can still be retried only
+within the retry window of the earlier one, unless you released the earlier one before you submitted the later
+one. That also holds in other tabs for a later one submitted while the earlier one is still being settled: its
+record is stored with the earlier `sentAt`, which may then be before its `createdAt`. This needs the page that
+submits the later one to know the earlier window by then, with no `release` of the earlier one still waiting for
+the store. The same holds when the
+earlier one times out after another write with the key was applied. If you submit
+the later one before `release` has answered, `retry` and `unresolved` use the window of the earlier one until it
+does, also when the earlier one had already timed out before you abandoned it. If `release` then fails, that
+window stays, also for writes submitted after that and when the store is empty by then. A later record that was
+stored as `pending` while the `release` waited keeps its own window until its write ends or it becomes `unknown`:
+until then, only this page keeps a retry to the earlier window, and another tab uses the one in the record.
+
+The earlier window ends when a `release` is confirmed, or when a later write with the key is settled and leaves
+nothing in storage:
+
+- by its own answer from the server that it was applied;
+- by `resolveOutcome` settling that later write, when no earlier write with the key is still a `storage_fault`;
+- by a refusal of the server that deletes its own record, when no earlier `release` has failed.
+
+These do not end it:
+
+- an answer of `resolveOutcome` alone, while an earlier write with the key is still a `storage_fault`;
+- a refusal of the server after an earlier `release` failed;
+- a later write that was applied, but that your store failed to settle;
+- the removal or undo of a submission that was never sent.
+
+An earlier write that times out while its `release` waits for the store reports its outcome only once `release` has
+answered. If that one ended as `storage_fault` instead, every `submit`, `retry`, `reconcile`
+and `abandon` in that page first tries to restore its record, and so waits for that `release` too.
+
+A `retry` or `abandon` that read the earlier record leaves the later one alone:
+
+- `retry` is `blocked` with `IN_FLIGHT` while the later one is in flight, and with `NOT_FOUND` once it is not,
+  also when the later one has another key.
+- `abandon` answers in the same way, except when it was already waiting for the store as the later one was
+  submitted: it then answers `NOT_FOUND` in both cases.
+
+When another tab's `abandon` read the later record just before that took the earlier `sentAt`, it answers
+`NOT_FOUND` too and leaves the record alone. Call `abandon` again: it then succeeds.
+
+A record that is kept can still be retried in that page without a `retryCommands` store, within its retry
+window. After that, `reconcile` it, or `abandon` and then `release` it.
+
+Two writes made with one key in the same millisecond can be told apart within one runner only. A
+`SharingProvider` makes a new runner when its `client`, actor, tenant, `intentStore`,
+`retryWindow.serverRetentionMs`, `actions` or `freshForMs` changes, and when `newKey`, `onInvitationIssued`,
+`resolveOutcome` or `acknowledgeDuplicateRisk` is added or removed. Across tabs or runners, return a unique
+key for each submission. The default `newKey` does: it makes a fresh UUID.
+
+When another tab abandons a write that is still in flight and the server then refuses its first attempt, the
+outcome is `unknown` with `concurrentAttempt: true`, not `not_applied`, and the abandoned record stays.
+Releasing an abandoned write while its request is still in flight in the same runner is final: a later
+timeout does not restore the record, and the next `submit` sends the command again.
+
+If you pass your own `IntentRegistry` to `createSharingMutationRunner`, a command counts as in flight from
+the moment `submit` calls its `begin` until that answers or throws, also when the command was already
+unresolved before. Meanwhile, `retry` of the same command is `blocked` with `IN_FLIGHT` before anything is
+read. `reconcile` and `abandon` are too, but only once they have found a record of the command. Until then,
+`reconcile` answers `NOT_FOUND` when there is none or it cannot be read, and `RESOLVER_MISSING` when there
+is one but `resolveOutcome` is not set. `abandon` answers `NOT_FOUND` when there is none, and
+`STORAGE_FAULT` while an earlier storage fault of the command cannot be recovered. When your registry throws,
+`abandon` answers `unavailable` for a `SharingKitUnavailableError` and `invalid` with `COMMAND_INVALID` for a
+`SharingCommandError`, and rejects with any other error. If your registry returns intent ids of its own, all
+of them count as in flight in this way once it has returned the first one, and `unresolved` reports them
+with `inFlight: true` meanwhile. A `submit` that starts while Web Crypto is unavailable marks every intent
+of the runner as in flight in the same way, until `begin` answers or throws. While `begin` is pending, or
+when two overlapping `begin` calls that repeat a key confirm out of order, no answer deletes a record that
+may belong to the other call: a concurrent double click can then leave a refused write as `unknown`, or an
+applied one with `recordRetained: true`, until you retry or resolve it. A `begin` that throws may also have
+stored a record, so nothing that started before deletes, resends or abandons a record that may belong to it:
+
+- A write of the same command that was in flight and is applied keeps what is stored, and reports
+  `recordRetained: true` when a record stays. When nothing is stored, it settles as usual.
+- A write that is refused is `unknown` with `concurrentAttempt: true` when a record stays.
+- `release` answers `ACKNOWLEDGEMENT_REQUIRED`, and `abandon` answers `NOT_FOUND`.
+- `retry` sends nothing and answers `NOT_FOUND`. One that was already waiting for your registry to confirm its
+  claim reads the record again before it sends: it answers `NOT_FOUND` when its claim is no longer stored as
+  written, and `STORAGE_FAULT` when that read fails.
+
+This holds for a `begin` that threw before it stored anything too, because the runner cannot tell. Call the
+method again: it then reads what is stored now.
+
+Your registry may also store a `pending` record for a repeated key without the shorter retry window of an earlier
+write that was applied. The runner that submitted it keeps to the shorter window, but does not rewrite a `pending`
+record, so another tab uses the window in the record until it becomes `unknown`. The runner then stores the shorter
+window with it when it records how the write ended, or when it finds that record on a later `submit` or after a
+`begin` that threw. Giving the window of an applied write to a record that is already `unknown` updates its
+`sentAt`, `retentionMs` and `updatedAt`, and leaves its `createdAt` and `attempts` unchanged. Those two also stay
+when the later write times out and is recorded with that window. Other tabs can therefore still tell it from the
+earlier write: an `abandon` that read the earlier record leaves this one alone. Only when both writes end without an
+answer do they share one record, which has the earlier `createdAt` and the higher `attempts` of the two.
+
+Storing the shorter window is best effort: when your store fails at that moment, or another tab changes the record
+first, only this runner knows it. A `newKey` that never repeats a key avoids this.
+
+Your store may confirm a deletion only after another operation of the runner found a record with the same key,
+for example one that another tab stored meanwhile. A write that was applied or refused, `reconcile`, `release`,
+and the delayed cleanup of a submission that was not sent then check the store again:
+
+- While that record remains, or if the check fails, the runner keeps the command, in the page and in
+  `retryCommands`, and its retry window, so the record can still be retried. Once the check finds nothing, both
+  are forgotten as usual. Undoing a submission that was not sent keeps the command without checking again when
+  a record with that submission's own key was found.
+- An applied write, and a `reconcile` whose resolver answered `"applied"`, report `recordRetained: true` while
+  that record remains or the check fails.
+- A `reconcile` whose resolver answered `"not_applied"` for a record that was read from the store reports
+  `unknown` with the code `UNRESOLVED`, both when a record remains and when the check fails: call it again once
+  the record is gone or the store works. After a storage fault, when the attempt was known only to the page, it
+  still reports `not_applied`, also when a restored record remains and `unresolved` lists it.
+- `release` reports `released` in every case. When the record that remains was abandoned again or has another
+  key, the page forgets the command, but `retryCommands` keeps it.
+
+`retryCommands` holds one command for all keys of an intent. When a record with another key was found meanwhile,
+for example another tab's new attempt at the same command, the runner checks the store before it deletes the
+saved command, and keeps it while a record is stored or if the check fails. If that check finds a record with
+the write's own key, the write is treated as described above: the command and its retry window are kept, and an
+applied write reports `recordRetained: true`.
+
+`attempts` counts the first send and every retry that was started, also one that was then not sent. It
+never goes down while the intent stays unresolved. A custom `intentStore` may answer `update` with what
+it reads back after its commit: if another tab changed the record by then, the retry sends nothing. Each
+command is loaded from the `retryCommands` object that saved it, and deleted there once no other
+unresolved write needs it. Pass the same `retryCommands` and `intentStore` objects on every render, and
+again after a remount: two objects over one storage are treated as separate stores. A command saved under
+one `intentStore` object is not deleted when its intent is settled through another object over the same
+storage, until the page is reloaded or your store expires it. A command submitted while no
+`retryCommands` was set is not deleted from one you add later. A command already deleted because its
+write was settled is not looked up in a store you add later either. Deleting is best effort. A command
+can remain until the same write is saved and settled again when its intent was settled elsewhere, when
+a newer save of it was waiting and was then cancelled by an unmount, a new `scope` or hiding the
+provider, or when only a submission that was not sent had saved it and a record with another key was stored
+while that submission was undone. These commands contain recipients and roles: expire old entries in your store.
+
+A custom `intentStore` may also read back another tab's `unknown` record with a longer retry window or an
+earlier `updatedAt` while the package records how a sent write ended. That is rejected as
+`STORAGE_UNAVAILABLE`, and the write reports `storage_fault`. The page keeps the shorter window and the later
+`updatedAt`, and writes them back once the store works. The same check applies to what `preserve` of your own
+`IntentRegistry` answers: a record with the same key and a longer retry window or an earlier `updatedAt` than
+the write had is refused in the same way.
 
 ## What the package handles for you
 
@@ -173,6 +381,11 @@ const outcome = await runner.submit(scope, {
 });
 outcome.status;
 ```
+
+When the signed-in user or tenant changes, create a new runner. Pass `isActive` to stop the old one:
+once it returns anything but `true`, `submit`, `retry`, `reconcile`, `abandon` and `release` answer
+`blocked` with `SCOPE_CHANGED`, and a write that is not sent yet never is. `unresolved` still lists.
+`SharingProvider` does this for you.
 
 ## Administration components (`@rolebook/react/admin`)
 
@@ -409,6 +622,12 @@ interface IntentPanelProps {
   readonly onOutcome: (outcome: SharingMutationOutcome) => void;
 }
 ```
+
+Pass the object `useSharingMutations` returned, not a copy of it: with a copy, the panel notices only a
+new scope. When its scope, resource or `client` changes, or the panel unmounts, an open confirmation
+closes and `onOutcome` is not called for an action started before. The action itself still settles. An
+action that settles while a `<Suspense>` fallback or an `<Activity>` hides the panel calls `onOutcome`
+once, when the panel is shown again. Several such actions each call it once.
 
 ### `InviteMember`
 
@@ -1094,6 +1313,7 @@ const DEFAULT_MESSAGES: Readonly<{
   "blocked.RESOURCE_UNAVAILABLE": "The resource can no longer be reached, so the change is not retried.";
   "blocked.NOT_FOUND": "That change is no longer recorded.";
   "blocked.RESOLVER_MISSING": "Status checks are not available in this application.";
+  "blocked.SCOPE_CHANGED": "This view changed or was hidden, so nothing was sent.";
   "blocked.ACKNOWLEDGEMENT_REQUIRED": "Sending this change again was not acknowledged.";
   "unavailable.CRYPTO_UNAVAILABLE": "This browser cannot make changes safely (no Web Crypto).";
   "unavailable.STORAGE_UNAVAILABLE": "Changes are unavailable: this browser's storage cannot be used.";
@@ -1163,7 +1383,9 @@ type SharingMessageParams = Readonly<Record<string, string | number>>;
 
 ```ts api="@rolebook/react/core"
 type SharingMessages = {
-  readonly [K in SharingMessageKey]: string;
+  readonly [K in Exclude<SharingMessageKey, "blocked.SCOPE_CHANGED">]: string;
+} & {
+  readonly [K in "blocked.SCOPE_CHANGED"]?: string;
 };
 ```
 
@@ -1229,7 +1451,7 @@ interface IssuedInvitation {
 ### `MutationBlockReason`
 
 ```ts api="@rolebook/react/core"
-type MutationBlockReason = RetryBlockReason | "UNRESOLVED_INTENT" | "IN_FLIGHT" | "ABANDONED_NEEDS_RESOLUTION" | "RETRY_COMMAND_UNAVAILABLE" | "COMMAND_MISMATCH" | "RESOURCE_UNAVAILABLE" | "NOT_FOUND" | "RESOLVER_MISSING" | "STORAGE_FAULT" | "ACKNOWLEDGEMENT_REQUIRED";
+type MutationBlockReason = RetryBlockReason | "UNRESOLVED_INTENT" | "IN_FLIGHT" | "ABANDONED_NEEDS_RESOLUTION" | "RETRY_COMMAND_UNAVAILABLE" | "COMMAND_MISMATCH" | "RESOURCE_UNAVAILABLE" | "NOT_FOUND" | "RESOLVER_MISSING" | "STORAGE_FAULT" | "SCOPE_CHANGED" | "ACKNOWLEDGEMENT_REQUIRED";
 ```
 
 ### `OutcomeResolution`
@@ -1344,6 +1566,7 @@ interface SharingMutationRunnerOptions {
   readonly retryCommands?: RetryCommandStore;
   readonly acknowledgeDuplicateRisk?: DuplicateRiskAcknowledger;
   readonly onChanged?: (scope: SharingScope, resource: SharingResource) => void;
+  readonly isActive?: () => boolean;
   readonly now?: () => number;
 }
 ```

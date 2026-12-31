@@ -5,11 +5,13 @@ import * as React from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
+import type { SharingKitClient } from "../src/core/client.js";
 import { createMemoryIntentStore } from "../src/core/intent-store.js";
-import { DEFAULT_MESSAGES } from "../src/core/messages.js";
+import { DEFAULT_MESSAGES, type SharingMessages } from "../src/core/messages.js";
 import * as mutations from "../src/core/mutations.js";
 import {
 	SharingProvider,
+	type SharingProviderProps,
 	type SharingResource,
 	type SharingScope,
 	useAuditLog,
@@ -848,6 +850,26 @@ test("useSharingMessages formats with the provider's messages", async () => {
 	await hook.unmount();
 });
 
+test("a complete catalog written before blocked.SCOPE_CHANGED still compiles and falls back", () => {
+	const { "blocked.SCOPE_CHANGED": added, ...earlier } = DEFAULT_MESSAGES;
+	const catalog: SharingMessages = { ...earlier, "access.retry": "Neu laden" };
+	const { "access.retry": _required, ...incomplete } = earlier;
+	// @ts-expect-error Every earlier key stays required.
+	const refused: SharingMessages = incomplete;
+	expect(refused["access.retry"]).toBeUndefined();
+	function Host() {
+		const t = useSharingMessages();
+		return `${t("access.retry")}|${t("blocked.SCOPE_CHANGED")}`;
+	}
+	expect(
+		renderToString(
+			<SharingProvider client={scriptedClient()} scope={scope} messages={catalog}>
+				<Host />
+			</SharingProvider>,
+		),
+	).toBe(`Neu laden|${added}`);
+});
+
 test("useOffered: allowed always, not_allowed never, no_hint only when the provider says so", () => {
 	function Host() {
 		return (["allowed", "not_allowed", "no_hint"] as const).map(useOffered).join();
@@ -921,5 +943,542 @@ describe("useSharingMutations", () => {
 		} finally {
 			created.mockRestore();
 		}
+	});
+});
+
+describe("a hook starts empty in the very render that switches its view", () => {
+	const project2 = { type: "project", id: "project_2" };
+	const switches = [
+		{ name: "actor", scope: { ...scope, actor: "user:other" }, resource: project },
+		{ name: "tenant", scope: { ...scope, tenant: "tenant_b" }, resource: project },
+		{ name: "policy", scope: { ...scope, policy: "p2" }, resource: project },
+		{ name: "context", scope: { ...scope, context: "mfa" }, resource: project },
+		{ name: "resource", scope, resource: project2 },
+	];
+	const store = createMemoryIntentStore();
+
+	interface Shown {
+		readonly scope: typeof scope;
+		readonly resource: SharingResource;
+		readonly client: SharingKitClient;
+		readonly pageSize?: number;
+	}
+
+	/** Render `hook` in one provider; `renders` holds what every render of the consumer returned. */
+	async function consumer<T>(hook: (shown: Shown) => T, first: Shown) {
+		const renders: T[] = [];
+		function Host(props: { readonly shown: Shown }) {
+			renders.push(hook(props.shown));
+			return null;
+		}
+		const root = createRoot(document.createElement("div"));
+		const show = (shown: Shown) =>
+			act(async () =>
+				root.render(
+					<SharingProvider
+						client={shown.client}
+						scope={shown.scope}
+						intentStore={store}
+						onInvitationIssued={() => ({ copyLink: () => undefined })}
+					>
+						<Host shown={shown} />
+					</SharingProvider>,
+				),
+			);
+		await show(first);
+		return {
+			renders,
+			current: () => renders.at(-1) as T,
+			show,
+			unmount: () => act(async () => root.unmount()),
+		};
+	}
+
+	const invitation = {
+		kind: "issueInvitation",
+		resource: project,
+		recipient: { type: "email", email: "a@example.test" },
+		role: "viewer",
+		expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+	} as const;
+	const issued = {
+		...APPLIED,
+		invitation: { id: "inv_1", token: "tok_1" },
+	} as typeof APPLIED;
+
+	const fenced = { status: "blocked", reason: "RESOURCE_UNAVAILABLE" } as const;
+	const grant = {
+		kind: "grantRole",
+		resource: project,
+		subject: { type: "user", id: "editor" },
+		role: "viewer",
+	} as const;
+
+	for (const next of [
+		...switches,
+		{ name: "client", scope, resource: project, other: true },
+	] as (Omit<Shown, "client"> & { name: string; other?: true })[]) {
+		test(`useSharingMutations: another ${next.name}`, async () => {
+			const held = deferred<typeof APPLIED>();
+			const client = scriptedClient([issued, held.promise]);
+			const permissions = spyOn(client, "permissions");
+			const hook = await consumer((shown) => useSharingMutations(shown.resource), {
+				scope,
+				resource: project,
+				client,
+			});
+			const old = hook.current();
+			await act(async () => void (await old.submit(invitation)));
+			expect(hook.current().outcome).toMatchObject({ invitation: { delivery: "copy_available" } });
+			let pending: Promise<unknown> | undefined;
+			await act(async () => {
+				pending = old.submit({ ...invitation, role: "editor" });
+				// Sent before the switch, or the fence would stop it.
+				while (client.sent.length < 2) await new Promise((resolve) => setTimeout(resolve, 1));
+			});
+			expect(hook.current().busy).toBe(true);
+
+			hook.renders.length = 0;
+			await hook.show({ ...next, client: next.other ? scriptedClient() : client });
+			expect(hook.renders.length).toBeGreaterThan(0);
+			await act(async () => {
+				held.resolve(issued);
+				await pending;
+			});
+			// Callbacks a consumer kept from the earlier view change nothing here either.
+			permissions.mockClear();
+			await act(async () => {
+				old.clearOutcome();
+				for (const call of [
+					old.submit({ ...invitation, role: "owner" }),
+					old.retry("i1"),
+					old.reconcile("i1"),
+					old.abandon("i1"),
+					old.release("i1"),
+				])
+					expect(await call).toEqual(fenced);
+			});
+			expect(client.sent).toHaveLength(2);
+			expect(permissions).not.toHaveBeenCalled();
+			expect(hook.renders.map(({ busy, outcome }) => [busy, outcome])).toEqual(
+				hook.renders.map(() => [false, undefined]),
+			);
+
+			// Back in the first view: its earlier outcome is not shown again.
+			hook.renders.length = 0;
+			await hook.show({ scope, resource: project, client });
+			for (const { busy, outcome } of hook.renders)
+				expect([busy, outcome]).toEqual([false, undefined]);
+
+			// Its earlier callbacks stay retired: they neither send nor touch what this view shows.
+			await act(async () => void (await hook.current().abandon("missing")));
+			const shown = hook.current().outcome;
+			expect(shown).toMatchObject({ reason: "NOT_FOUND" });
+			await act(async () => {
+				old.clearOutcome();
+				expect(await old.submit({ ...invitation, role: "owner" })).toEqual(fenced);
+			});
+			expect(hook.current().outcome).toBe(shown as NonNullable<typeof shown>);
+			expect(hook.current().busy).toBe(false);
+			expect(client.sent).toHaveLength(2);
+			await hook.unmount();
+		});
+	}
+
+	test("a kept submit sends nothing from the switching render's layout effect", async () => {
+		const client = scriptedClient();
+		const kept: { submit?: ReturnType<typeof useSharingMutations>["submit"] } = {};
+		const answers: Promise<unknown>[] = [];
+		const hook = await consumer(
+			(shown) => {
+				const mutations = useSharingMutations(shown.resource);
+				useLayoutEffect(() => {
+					if (kept.submit !== undefined) answers.push(kept.submit(invitation));
+				}, [shown]);
+				return mutations;
+			},
+			{ scope, resource: project, client },
+		);
+		kept.submit = hook.current().submit;
+		await hook.show({ scope: { ...scope, policy: "p2" }, resource: project, client });
+		expect(await Promise.all(answers)).toEqual([fenced]);
+		expect(client.sent).toHaveLength(0);
+		await hook.unmount();
+	});
+
+	test("a mutation started in the new view's layout effect is shown", async () => {
+		const client = scriptedClient();
+		let started: Promise<unknown> | undefined;
+		const hook = await consumer(
+			(shown) => {
+				const mutations = useSharingMutations(shown.resource);
+				useLayoutEffect(() => {
+					if (shown.resource === project2) started = mutations.abandon("missing");
+				}, [shown]);
+				return mutations;
+			},
+			{ scope, resource: project, client },
+		);
+		await hook.show({ scope, resource: project2, client });
+		await act(async () => void (await started));
+		expect(hook.current().outcome).toMatchObject({ reason: "NOT_FOUND" });
+		expect(hook.current().busy).toBe(false);
+		await hook.unmount();
+	});
+
+	test("mounting useSharingMutations renders no extra time", async () => {
+		// The provider's listing is the only reason to render again, and it lists nothing new here.
+		const never = { ...store, entries: () => new Promise<never>(() => undefined) };
+		let renders = 0;
+		function Host() {
+			useSharingMutations(project);
+			renders += 1;
+			return null;
+		}
+		const root = createRoot(document.createElement("div"));
+		await act(async () =>
+			root.render(
+				<SharingProvider client={scriptedClient()} scope={scope} intentStore={never}>
+					<Host />
+				</SharingProvider>,
+			),
+		);
+		expect(renders).toBe(1);
+		await act(async () => root.unmount());
+	});
+
+	test("a kept clearOutcome does not clear the next view's outcome", async () => {
+		const client = scriptedClient();
+		const hook = await consumer((shown) => useSharingMutations(shown.resource), {
+			scope,
+			resource: project,
+			client,
+		});
+		const old = hook.current();
+		await hook.show({ scope, resource: project2, client });
+		await act(async () => void (await hook.current().abandon("missing")));
+		expect(hook.current().outcome).toMatchObject({ status: "blocked" });
+		await act(async () => old.clearOutcome());
+		expect(hook.current().outcome).toMatchObject({ status: "blocked" });
+		await hook.unmount();
+	});
+
+	/** Audit pages named after who asked; reads after `hold()` wait for `release()`. */
+	function auditClient(name: string) {
+		const reads: { resource: string; cursor: string | undefined; limit: number | undefined }[] = [];
+		let gate: ReturnType<typeof deferred<undefined>> | undefined;
+		const client: SharingKitClient = {
+			...scriptedClient(),
+			async auditHistory({ resource, cursor, limit }) {
+				reads.push({ resource: resource.id, cursor, limit });
+				const id = `${name}-${reads.length}`;
+				await gate?.promise;
+				return {
+					ok: true,
+					code: "LISTED",
+					page: {
+						resource,
+						exhausted: false,
+						nextCursor: `cursor-${id}`,
+						events: [
+							{
+								id,
+								tenantId: "tenant_a",
+								resourceType: resource.type,
+								resourceId: resource.id,
+								actor: { type: "user", id: "owner" },
+								action: "member.granted",
+								occurredAt: new Date("2025-01-01T00:00:00.000Z"),
+							},
+						],
+					},
+				};
+			},
+		};
+		return {
+			client,
+			reads,
+			hold: () => {
+				gate = deferred<undefined>();
+			},
+			release: () => {
+				gate?.resolve(undefined);
+				gate = undefined;
+			},
+		};
+	}
+	type Audit = ReturnType<typeof useAuditLog>;
+	const ids = ({ state }: Audit) =>
+		state.status === "ready" ? state.events.map((event) => event.id) : state.status;
+
+	for (const next of [
+		...switches,
+		{ name: "client", scope, resource: project, other: true },
+		{ name: "page size", scope, resource: project, pageSize: 5 },
+	] as (Omit<Shown, "client"> & { name: string; other?: true })[]) {
+		test(`useAuditLog: another ${next.name}`, async () => {
+			const audit = auditClient("first");
+			const target = next.other ? auditClient("second") : audit;
+			const hook = await consumer((shown) => useAuditLog(shown.resource, shown.pageSize), {
+				scope,
+				resource: project,
+				client: audit.client,
+			});
+			expect(ids(hook.current())).toEqual(["first-1"]);
+			const old = hook.current();
+			// An older page is still on its way when the view changes.
+			audit.hold();
+			await act(async () => old.loadMore());
+			expect(audit.reads).toHaveLength(2);
+			if (target !== audit) target.hold();
+			const before = target.reads.length;
+
+			hook.renders.length = 0;
+			await hook.show({ ...next, client: target.client });
+			// The new read is held, so every render so far belongs to the switch.
+			expect(hook.renders.length).toBeGreaterThan(0);
+			expect(hook.renders.map(ids)).toEqual(hook.renders.map(() => "loading"));
+			expect(target.reads.slice(before)).toEqual([
+				{ resource: next.resource.id, cursor: undefined, limit: next.pageSize ?? 20 },
+			]);
+			// Callbacks kept from the earlier view read nothing and leave the new read running.
+			const reads = [audit.reads.length, target.reads.length];
+			await act(async () => {
+				old.loadMore();
+				old.reload();
+			});
+			expect([audit.reads.length, target.reads.length]).toEqual(reads);
+			await act(async () => {
+				audit.release();
+				target.release();
+			});
+			const name = target === audit ? "first" : "second";
+			expect(ids(hook.current())).toEqual([`${name}-${before + 1}`]);
+			await hook.unmount();
+		});
+	}
+
+	test("useAuditLog: callbacks kept from the earlier view read nothing from a layout effect", async () => {
+		const audit = auditClient("log");
+		let kept: Audit | undefined;
+		const issuedReads: number[] = [];
+		const hook = await consumer(
+			(shown) => {
+				const log = useAuditLog(shown.resource);
+				useLayoutEffect(() => {
+					if (kept === undefined) return;
+					const before = audit.reads.length;
+					kept.loadMore();
+					kept.reload();
+					issuedReads.push(audit.reads.length - before);
+				}, [shown]);
+				return log;
+			},
+			{ scope, resource: project, client: audit.client },
+		);
+		kept = hook.current();
+		expect(ids(kept)).toEqual(["log-1"]);
+		await hook.show({ scope, resource: project2, client: audit.client });
+		expect(issuedReads).toEqual([0]);
+		expect(audit.reads.map((read) => read.resource)).toEqual(["project_1", "project_2"]);
+		expect(ids(hook.current())).toEqual(["log-2"]);
+		await hook.unmount();
+	});
+
+	/** Mount `Panel` with the resource as its key, so each switch unmounts one and mounts another. */
+	function keyedPanels(
+		Panel: (props: { readonly resource: SharingResource }) => null,
+		client: SharingKitClient,
+		extra: Partial<SharingProviderProps> = {},
+	) {
+		const root = createRoot(document.createElement("div"));
+		const intents = createMemoryIntentStore();
+		const show = (resource: SharingResource) =>
+			act(async () =>
+				root.render(
+					<SharingProvider
+						client={client}
+						scope={scope}
+						intentStore={intents}
+						retryWindow={{ serverRetentionMs: 86_400_000 }}
+						{...extra}
+					>
+						<Panel key={resource.id} resource={resource} />
+					</SharingProvider>,
+				),
+			);
+		return { show, intents, unmount: () => act(async () => root.unmount()) };
+	}
+
+	test("useSharingMutations: methods kept from an unmounted panel do nothing, also back on its resource", async () => {
+		const client = scriptedClient([new Error("lost")]);
+		const asked: string[] = [];
+		let latest: ReturnType<typeof useSharingMutations> | undefined;
+		let kept: typeof latest;
+		const early: Promise<unknown>[] = [];
+		const { show, intents, unmount } = keyedPanels(
+			({ resource }) => {
+				latest = useSharingMutations(resource);
+				useLayoutEffect(() => {
+					if (kept !== undefined) early.push(kept.submit({ ...grant, role: "editor" }));
+				}, []);
+				return null;
+			},
+			client,
+			{
+				resolveOutcome: () => {
+					asked.push("resolve");
+					return "applied";
+				},
+				acknowledgeDuplicateRisk: () => {
+					asked.push("acknowledge");
+					return true;
+				},
+			},
+		);
+		await show(project);
+		const old = latest as NonNullable<typeof latest>;
+		let sent: unknown;
+		await act(async () => {
+			sent = await old.submit(grant);
+		});
+		const id = (sent as { intentId: string }).intentId;
+		const before = await intents.read(id);
+		expect(before).not.toBeNull();
+		kept = old;
+		await show(project2);
+		await show(project);
+		await act(async () => {
+			for (const call of [
+				...early,
+				old.submit({ ...grant, role: "editor" }),
+				old.retry(id),
+				old.reconcile(id),
+				old.abandon(id),
+				old.release(id),
+			])
+				expect(await call).toEqual(fenced);
+		});
+		expect(early).toHaveLength(2);
+		expect(client.sent).toHaveLength(1);
+		expect(asked).toEqual([]);
+		expect(await intents.read(id)).toBe(before);
+		// The panel on screen still acts on the same intent.
+		await act(async () => void (await latest?.reconcile(id)));
+		expect(latest?.outcome).toMatchObject({ status: "applied" });
+		await unmount();
+	});
+
+	test("useAuditLog: callbacks kept from an unmounted panel read nothing, also from a layout effect", async () => {
+		const audit = auditClient("log");
+		let latest: Audit | undefined;
+		let kept: Audit | undefined;
+		const during: number[] = [];
+		const use = (log: Audit) => {
+			const before = audit.reads.length;
+			log.loadMore();
+			log.reload();
+			return audit.reads.length - before;
+		};
+		const { show, unmount } = keyedPanels(({ resource }) => {
+			latest = useAuditLog(resource);
+			useLayoutEffect(() => {
+				if (kept !== undefined) during.push(use(kept));
+			}, []);
+			return null;
+		}, audit.client);
+		await show(project);
+		kept = latest as Audit;
+		expect(ids(kept)).toEqual(["log-1"]);
+		await show(project2);
+		await show(project);
+		expect(during).toEqual([0, 0]);
+		await act(async () => {
+			expect(use(kept as Audit)).toBe(0);
+		});
+		expect(audit.reads.map((read) => read.resource)).toEqual([
+			"project_1",
+			"project_2",
+			"project_1",
+		]);
+		expect(ids(latest as Audit)).toEqual(["log-3"]);
+		await unmount();
+	});
+
+	test("mounting useAuditLog renders again only for its answer", async () => {
+		const audit = auditClient("log");
+		audit.hold();
+		let renders = 0;
+		const { show, unmount } = keyedPanels(({ resource }) => {
+			useAuditLog(resource);
+			renders += 1;
+			return null;
+		}, audit.client);
+		await show(project);
+		expect(audit.reads).toHaveLength(1);
+		expect(renders).toBe(1);
+		await act(async () => audit.release());
+		expect(renders).toBe(2);
+		await unmount();
+	});
+
+	test("useAuditLog: one page is asked for once, and an older loadMore cannot replace it", async () => {
+		const audit = auditClient("log");
+		const hook = await consumer((shown) => useAuditLog(shown.resource), {
+			scope,
+			resource: project,
+			client: audit.client,
+		});
+		const first = hook.current();
+		await act(async () => {
+			first.loadMore();
+			first.loadMore();
+		});
+		expect(audit.reads).toHaveLength(2);
+		expect(ids(hook.current())).toEqual(["log-1", "log-2"]);
+		await act(async () => first.loadMore());
+		expect(audit.reads).toHaveLength(2);
+		await act(async () => hook.current().loadMore());
+		expect(ids(hook.current())).toEqual(["log-1", "log-2", "log-3"]);
+		await hook.unmount();
+	});
+
+	test("useAuditLog and useSharingMutations work under Strict Mode", async () => {
+		const audit = auditClient("log");
+		let latest: { log: Audit; mutations: ReturnType<typeof useSharingMutations> } | undefined;
+		function Host() {
+			latest = { log: useAuditLog(project), mutations: useSharingMutations(project) };
+			return null;
+		}
+		const root = createRoot(document.createElement("div"));
+		await act(async () =>
+			root.render(
+				<StrictMode>{provided(<Host />, { ...scriptedClient(), ...audit.client })}</StrictMode>,
+			),
+		);
+		expect(latest?.log.state.status).toBe("ready");
+		await act(async () => latest?.log.loadMore());
+		expect(latest?.log.state).toMatchObject({ status: "ready", loadingMore: false });
+		await act(async () => void (await latest?.mutations.abandon("missing")));
+		expect(latest?.mutations.outcome).toMatchObject({ reason: "NOT_FOUND" });
+		await act(async () => root.unmount());
+	});
+
+	test("useAuditLog: a loadMore kept from before a reload reads nothing", async () => {
+		const audit = auditClient("log");
+		const hook = await consumer((shown) => useAuditLog(shown.resource), {
+			scope,
+			resource: project,
+			client: audit.client,
+		});
+		const old = hook.current();
+		await act(async () => old.reload());
+		expect(ids(hook.current())).toEqual(["log-2"]);
+		await act(async () => old.loadMore());
+		expect(audit.reads).toHaveLength(2);
+		await act(async () => hook.current().loadMore());
+		expect(ids(hook.current())).toEqual(["log-2", "log-3"]);
+		expect(audit.reads[2]?.cursor).toBe("cursor-log-2");
+		await hook.unmount();
 	});
 });

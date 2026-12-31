@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { useState } from "react";
+import * as React from "react";
+import { act, type ReactNode, useLayoutEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
 import {
 	type AdminMessages,
 	CustomRoleEditor,
@@ -23,6 +25,7 @@ import {
 	status,
 	unmount,
 } from "./admin-helpers.js";
+import { fallbackShown, suspendable } from "./suspense.js";
 
 afterEach(cleanup);
 
@@ -250,7 +253,7 @@ describe("CustomRoleEditor", () => {
 		expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
 	});
 
-	test("any draft change invalidates the preview; a preview answered for an old draft is stale", async () => {
+	test("any draft change invalidates the preview; a preview answered for an old draft is dropped", async () => {
 		const held = deferred<unknown>();
 		const answers: Promise<unknown>[] = [Promise.resolve(previewed([change()])), held.promise];
 		const transport: CustomRoleOperatorTransport = {
@@ -270,9 +273,7 @@ describe("CustomRoleEditor", () => {
 		await click(button(view, "Preview changes"));
 		expect(blockers(view)).toEqual([]);
 		await click(labelled(view, "project:write"));
-		expect(blockers(view)).toEqual([
-			"The draft changed after the preview. Preview again before saving.",
-		]);
+		expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
 		expect(view.querySelector("[data-rolebook-blast-radius]")).toBeNull();
 		await click(button(view, "Preview changes"));
 		expect(button(view, "Previewing…").getAttribute("aria-disabled")).toBe("true");
@@ -281,9 +282,7 @@ describe("CustomRoleEditor", () => {
 		await click(labelled(view, "project:comment"));
 		held.resolve(previewed([change()]));
 		await click(view);
-		expect(blockers(view)).toEqual([
-			"The draft changed after the preview. Preview again before saving.",
-		]);
+		expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
 		await click(saveButton(view));
 
 		// Unchecking a permission and new roles or tenant from props invalidate it too.
@@ -295,19 +294,23 @@ describe("CustomRoleEditor", () => {
 		await click(button(page, "Preview changes"));
 		expect(blockers(page)).toEqual([]);
 		await rerender(
-			<CustomRoleEditor operatorTransport={fresh} tenantId="t2" roles={[]} templates={templates} />,
+			<CustomRoleEditor
+				operatorTransport={fresh}
+				tenantId="t1"
+				roles={[other]}
+				templates={templates}
+			/>,
 		);
-		expect(blockers(page)).toEqual([
-			"The draft changed after the preview. Preview again before saving.",
-		]);
+		expect(blockers(page)).toEqual(["Preview the current draft before saving."]);
+		// The earlier props come back; the earlier preview does not.
 		await rerender(
 			<CustomRoleEditor operatorTransport={fresh} tenantId="t1" roles={[]} templates={templates} />,
 		);
+		expect(blockers(page)).toEqual(["Preview the current draft before saving."]);
+		await click(button(page, "Preview changes"));
 		expect(blockers(page)).toEqual([]);
 		await click(labelled(page, "project:read"));
-		expect(blockers(page)).toEqual([
-			"The draft changed after the preview. Preview again before saving.",
-		]);
+		expect(blockers(page)).toEqual(["Preview the current draft before saving."]);
 	});
 
 	test("changing template keeps only its permissions; changing type resets the template", async () => {
@@ -679,15 +682,13 @@ describe("CustomRoleEditor", () => {
 			expect(status(view)).toBe("Ready to save 1 change(s).");
 			expect(view.querySelector("[data-rolebook-blast-radius]")).not.toBeNull();
 			await rerender(editor(revision, generation));
-			expect(blockers(view)).toEqual([
-				"The draft changed after the preview. Preview again before saving.",
-			]);
+			expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
 			expect(status(view)).toBe("");
 			expect(view.querySelector("[data-rolebook-blast-radius]")).toBeNull();
 			await click(saveButton(view));
 			expect(transport.saves).toHaveLength(0);
 			await rerender(editor("rev_9", "gen_4"));
-			expect(blockers(view)).toEqual([]);
+			expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
 		}
 	});
 
@@ -702,13 +703,14 @@ describe("CustomRoleEditor", () => {
 			/>
 		);
 		const view = await render(editor("t1", []));
-		await newRole(view);
 		for (const change of [
 			() => rerender(editor("t2", [])),
 			() => rerender(editor("t1", [other])),
 			() => click(labelled(view, "project:write")),
 		]) {
 			await rerender(editor("t1", []));
+			// Another tenant starts a new draft; the other changes keep this one.
+			if ((labelled(view, "Role name") as HTMLInputElement).value === "") await newRole(view);
 			await click(button(view, "Preview changes"));
 			expect(status(view)).toBe("Ready to save 1 change(s).");
 			await change();
@@ -717,7 +719,7 @@ describe("CustomRoleEditor", () => {
 		}
 	});
 
-	test("a revision or generation that changes during a preview makes its answer stale", async () => {
+	test("a revision or generation that changes during a preview drops its answer", async () => {
 		for (const [revision, generation] of [
 			["rev_10", "gen_4"],
 			["rev_9", "gen_5"],
@@ -744,9 +746,8 @@ describe("CustomRoleEditor", () => {
 			await rerender(editor({ revision, generation }));
 			held.resolve(previewed([change()]));
 			await settle();
-			const stale = "The draft changed after the preview. Preview again before saving.";
-			expect(status(view)).toBe(stale);
-			expect(blockers(view)).toEqual([stale]);
+			expect(status(view)).toBe("");
+			expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
 			expect(view.querySelector("[data-rolebook-blast-radius]")).toBeNull();
 			expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
 			await click(saveButton(view));
@@ -922,12 +923,14 @@ describe("CustomRoleEditor", () => {
 				return held.promise as never;
 			},
 		};
+		const saved: unknown[] = [];
 		const view = await render(
 			<CustomRoleEditor
 				operatorTransport={saving}
 				tenantId="t1"
 				roles={[]}
 				templates={templates}
+				onSaved={(result) => saved.push(result)}
 			/>,
 		);
 		await newRole(view);
@@ -938,7 +941,8 @@ describe("CustomRoleEditor", () => {
 		expect(transport.saves).toHaveLength(1);
 		await unmount();
 		held.resolve({ ok: true, code: "SET", revision: "r" });
-		await held.promise;
+		await settle();
+		expect(saved).toEqual([]);
 
 		const late = deferred<unknown>();
 		const previewing: CustomRoleOperatorTransport = {
@@ -1102,11 +1106,8 @@ describe("CustomRoleEditor", () => {
 		await click(labelled(view, "project:write"));
 		held.resolve(previewed([change()]));
 		await click(view);
-		expect(status(view)).toBe("The draft changed after the preview. Preview again before saving.");
-		expect(status(view)).not.toContain("Ready to save");
-		expect(blockers(view)).toEqual([
-			"The draft changed after the preview. Preview again before saving.",
-		]);
+		expect(status(view)).toBe("");
+		expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
 		expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
 	});
 
@@ -1147,9 +1148,7 @@ describe("CustomRoleEditor", () => {
 			],
 		};
 		await rerender(editor([reloaded]));
-		expect(blockers(view)).toEqual([
-			"The draft changed after the preview. Preview again before saving.",
-		]);
+		expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
 		expect(status(view)).toBe("");
 		expect(view.querySelector("[data-rolebook-blast-radius]")).toBeNull();
 		expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
@@ -1190,7 +1189,7 @@ describe("CustomRoleEditor", () => {
 		expect(transport.saves).toHaveLength(0);
 	});
 
-	test("re-previewing clears the ready announcement while pending and stays stale after a mid-flight edit", async () => {
+	test("re-previewing clears the ready announcement while pending, and a mid-flight edit drops its answer", async () => {
 		const held = deferred<unknown>();
 		let call = 0;
 		const base = operator();
@@ -1221,12 +1220,608 @@ describe("CustomRoleEditor", () => {
 		expect(status(view)).toBe("");
 		held.resolve(previewed([change()]));
 		await settle();
-		const stale = "The draft changed after the preview. Preview again before saving.";
-		expect(status(view)).toBe(stale);
-		expect(blockers(view)).toEqual([stale]);
+		expect(status(view)).toBe("");
+		expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
 		expect(view.querySelector("[data-rolebook-blast-radius]")).toBeNull();
 		expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
 		await click(saveButton(view));
 		expect(base.saves).toHaveLength(0);
+	});
+
+	test("undoing an edit does not bring the earlier preview back", async () => {
+		const transport = operator();
+		const view = await render(
+			<CustomRoleEditor
+				operatorTransport={transport}
+				tenantId="t1"
+				roles={[]}
+				templates={templates}
+			/>,
+		);
+		await newRole(view);
+		await click(button(view, "Preview changes"));
+		expect(blockers(view)).toEqual([]);
+		await click(labelled(view, "project:write"));
+		await click(labelled(view, "project:write"));
+		expect((labelled(view, "project:write") as HTMLInputElement).checked).toBe(false);
+		expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
+		expect(status(view)).toBe("");
+		expect(view.querySelector("[data-rolebook-blast-radius]")).toBeNull();
+		expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
+		await click(saveButton(view));
+		expect(transport.saves).toHaveLength(0);
+		await click(button(view, "Preview changes"));
+		expect(transport.previews).toHaveLength(2);
+		expect(blockers(view)).toEqual([]);
+		expect(saveButton(view).getAttribute("aria-disabled")).toBeNull();
+	});
+
+	test("a preview superseded by an edit cannot enable Save, even when the edit is undone", async () => {
+		const held = deferred<unknown>();
+		const transport: CustomRoleOperatorTransport = {
+			...operator(),
+			preview: () => held.promise as never,
+		};
+		const view = await render(
+			<CustomRoleEditor
+				operatorTransport={transport}
+				tenantId="t1"
+				roles={[]}
+				templates={templates}
+			/>,
+		);
+		await newRole(view);
+		await click(button(view, "Preview changes"));
+		await click(labelled(view, "project:write"));
+		await click(labelled(view, "project:write"));
+		// The draft equals the one being previewed again; its answer is still dropped.
+		held.resolve(previewed([change()]));
+		await settle();
+		expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
+		expect(status(view)).toBe("");
+		expect(button(view, "Preview changes").getAttribute("aria-disabled")).toBeNull();
+	});
+
+	test("no preview starts while saving, also not before the save is rendered", async () => {
+		const held = deferred<unknown>();
+		const base = operator();
+		const transport: CustomRoleOperatorTransport = {
+			...base,
+			save: (input) => {
+				base.saves.push(input);
+				return held.promise as never;
+			},
+		};
+		const view = await render(
+			<CustomRoleEditor
+				operatorTransport={transport}
+				tenantId="t1"
+				roles={[]}
+				templates={templates}
+			/>,
+		);
+		await newRole(view);
+		await click(button(view, "Preview changes"));
+		expect(base.previews).toHaveLength(1);
+		// One batch: React renders `saving` only after all three clicks.
+		const [saveNow, previewNow] = [saveButton(view), button(view, "Preview changes")];
+		await act(async () => {
+			saveNow.click();
+			previewNow.click();
+			saveNow.click();
+		});
+		await settle();
+		expect(base.saves).toHaveLength(1);
+		expect(button(view, "Preview changes").getAttribute("aria-disabled")).toBe("true");
+		await click(button(view, "Preview changes"));
+		expect(base.previews).toHaveLength(1);
+		held.resolve({ ok: true, code: "SET", revision: "rev_10" });
+		await settle();
+		expect(status(view)).toBe("Saved. Roles revision rev_10.");
+		expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
+		expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
+		expect(button(view, "Preview changes").getAttribute("aria-disabled")).toBeNull();
+		await click(button(view, "Preview changes"));
+		expect(base.previews).toHaveLength(2);
+	});
+
+	test("a preview still running when a save starts cannot enable Save after it", async () => {
+		const [preview, save] = [deferred<unknown>(), deferred<unknown>()];
+		const base = operator();
+		const transport: CustomRoleOperatorTransport = {
+			...base,
+			preview: (input) =>
+				base.previews.length === 0 ? base.preview(input) : (preview.promise as never),
+			save: (input) => {
+				base.saves.push(input);
+				return save.promise as never;
+			},
+		};
+		const view = await render(
+			<CustomRoleEditor
+				operatorTransport={transport}
+				tenantId="t1"
+				roles={[]}
+				templates={templates}
+			/>,
+		);
+		await newRole(view);
+		await click(button(view, "Preview changes"));
+		const [previewNow, saveNow] = [button(view, "Preview changes"), saveButton(view)];
+		// One batch: Save still sees the completed preview.
+		await act(async () => {
+			previewNow.click();
+			saveNow.click();
+		});
+		expect(base.saves).toHaveLength(1);
+		save.resolve({ ok: true, code: "SET", revision: "rev_10" });
+		await settle();
+		preview.resolve(previewed([change()]));
+		await settle();
+		expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
+		expect(status(view)).toBe("Saved. Roles revision rev_10.");
+		expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
+	});
+
+	test("another tenant with a role of the same name starts from its own role", async () => {
+		const held = deferred<unknown>();
+		const base = operator({
+			preview: [previewed([change({ name: "custom:reviewer", after: "retired" })])],
+			usage: [counted([row({ label: "custom:reviewer" })])],
+		});
+		const transport: CustomRoleOperatorTransport = {
+			...base,
+			save: (input) => {
+				base.saves.push(input);
+				return held.promise as never;
+			},
+		};
+		const saved: string[] = [];
+		const editor = (tenantId: string, role: CustomRoleSetEntry) => (
+			<CustomRoleEditor
+				operatorTransport={transport}
+				tenantId={tenantId}
+				roles={[role]}
+				templates={templates}
+				editing={{ resourceType: "project", name: "custom:reviewer" }}
+				onSaved={() => saved.push(tenantId)}
+			/>
+		);
+		const theirs: CustomRoleSetEntry = {
+			...existing,
+			template: "viewer",
+			rules: [{ effect: "allow", permission: "project:comment" }],
+		};
+		const view = await render(editor("t1", existing));
+		await click(labelled(view, "Remove this role"));
+		await click(button(view, "Preview changes"));
+		await click(saveButton(view));
+		expect(base.saves).toMatchObject([{ tenantId: "t1", roles: [] }]);
+		await rerender(editor("t2", theirs));
+		const unchanged = () => {
+			expect((labelled(view, "Remove this role") as HTMLInputElement).checked).toBe(false);
+			expect((labelled(view, "Template role") as HTMLSelectElement).value).toBe("viewer");
+			expect((labelled(view, "project:read") as HTMLInputElement).checked).toBe(false);
+			expect((labelled(view, "project:comment") as HTMLInputElement).checked).toBe(true);
+			expect(buttons(view, "Saving…")).toHaveLength(0);
+			expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
+			expect(status(view)).toBe("");
+		};
+		unchanged();
+		held.resolve({ ok: true, code: "SET", revision: "rev_10" });
+		await settle();
+		unchanged();
+		expect(saved).toEqual([]);
+	});
+
+	test("returning to a tenant does not report the save it was left with", async () => {
+		const held = deferred<unknown>();
+		const base = operator();
+		const transport: CustomRoleOperatorTransport = {
+			...base,
+			save: (input) =>
+				base.saves.length === 0
+					? (base.saves.push(input), held.promise as never)
+					: base.save(input),
+		};
+		const saved: string[] = [];
+		const editor = (tenantId: string, visit: string) => (
+			<CustomRoleEditor
+				operatorTransport={transport}
+				tenantId={tenantId}
+				roles={[]}
+				templates={templates}
+				onSaved={() => saved.push(visit)}
+			/>
+		);
+		const view = await render(editor("t1", "first"));
+		await newRole(view);
+		await click(button(view, "Preview changes"));
+		await click(saveButton(view));
+		expect(base.saves).toHaveLength(1);
+		await rerender(editor("t2", "second"));
+		await rerender(editor("t1", "third"));
+		held.resolve({ ok: true, code: "SET", revision: "rev_10" });
+		await settle();
+		expect(saved).toEqual([]);
+		expect(status(view)).toBe("");
+		// A save of this visit is reported.
+		await newRole(view);
+		await click(button(view, "Preview changes"));
+		await click(saveButton(view));
+		expect(saved).toEqual(["third"]);
+	});
+
+	for (const next of ["tenant", "role"] as const) {
+		test(`a save left behind by a remount for another ${next} is not reported`, async () => {
+			const held = deferred<unknown>();
+			const base = operator({
+				preview: [previewed([change({ name: "custom:reviewer" })])],
+				usage: [counted([row({ label: "custom:reviewer" })])],
+			});
+			const transport: CustomRoleOperatorTransport = {
+				...base,
+				save: (input) => {
+					base.saves.push(input);
+					return held.promise as never;
+				},
+			};
+			const saved: string[] = [];
+			const second = { ...existing, name: "custom:second" } as const;
+			const editor = (tenantId: string, name: "custom:reviewer" | "custom:second") => (
+				<CustomRoleEditor
+					key={tenantId}
+					operatorTransport={transport}
+					tenantId={tenantId}
+					roles={[existing, second]}
+					templates={templates}
+					editing={{ resourceType: "project", name }}
+					onSaved={() => saved.push(`${tenantId} ${name}`)}
+				/>
+			);
+			const view = await render(editor("t1", "custom:reviewer"));
+			await click(labelled(view, "project:write"));
+			await click(button(view, "Preview changes"));
+			await click(saveButton(view));
+			expect(base.saves).toHaveLength(1);
+			await rerender(
+				next === "tenant" ? editor("t2", "custom:reviewer") : editor("t1", "custom:second"),
+			);
+			// Back again: the save belongs to the form that was left, not to this one.
+			await rerender(editor("t1", "custom:reviewer"));
+			held.resolve({ ok: true, code: "SET", revision: "rev_10" });
+			await settle();
+			expect(saved).toEqual([]);
+			expect(status(view)).toBe("");
+		});
+	}
+
+	/** An editor of one of two roles, whose save the test answers. */
+	function heldSave() {
+		const held = deferred<unknown>();
+		const base = operator({
+			preview: [previewed([change({ name: "custom:reviewer", after: "retired" })])],
+			usage: [counted([row({ label: "custom:reviewer" })])],
+		});
+		const transport: CustomRoleOperatorTransport = {
+			...base,
+			save: (input) => {
+				base.saves.push(input);
+				return held.promise as never;
+			},
+		};
+		const saved: unknown[] = [];
+		const second = { ...existing, name: "custom:second" } as const;
+		const editor = (
+			name: "custom:reviewer" | "custom:second" = "custom:reviewer",
+			roles: readonly CustomRoleSetEntry[] = [existing, second],
+		) => (
+			<CustomRoleEditor
+				operatorTransport={transport}
+				tenantId="t1"
+				roles={roles}
+				templates={templates}
+				editing={{ resourceType: "project", name }}
+				onSaved={(result) => saved.push(result)}
+			/>
+		);
+		const answer = () => held.resolve({ ok: true, code: "SET", revision: "rev_10" });
+		/** Remove the role, up to a save the server has not answered. */
+		const start = async (view: HTMLElement) => {
+			await click(labelled(view, "Remove this role"));
+			await click(button(view, "Preview changes"));
+			await click(saveButton(view));
+			expect(base.saves).toHaveLength(1);
+		};
+		return { editor, second, saved, answer, start };
+	}
+
+	test("a save answered right after another role is shown, before effects run, is not reported", async () => {
+		const { editor, saved, answer, start } = heldSave();
+		const container = document.createElement("div");
+		document.body.append(container);
+		const root = createRoot(container);
+		let show: ((name: "custom:second") => void) | undefined;
+		const order: string[] = [];
+		function Console() {
+			const [name, setName] = useState<"custom:reviewer" | "custom:second">("custom:reviewer");
+			show = setName;
+			useLayoutEffect(() => {
+				if (name === "custom:reviewer") return;
+				// Longer than one slice of React's scheduler: React 18 otherwise runs the passive effects in
+				// the same task as the commit, before any microtask.
+				const until = performance.now() + 20;
+				while (performance.now() < until);
+				// After this commit, but before React runs its passive effects.
+				queueMicrotask(() => {
+					answer();
+					// The editor hears of it a few microtasks later.
+					void (async () => {
+						for (let turn = 0; turn < 10; turn += 1) await undefined;
+						order.push("answered");
+					})();
+				});
+			}, [name]);
+			React.useEffect(() => {
+				if (name !== "custom:reviewer") order.push("effects");
+			}, [name]);
+			return editor(name);
+		}
+		await act(async () => root.render(<Console />));
+		await start(container);
+		const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+		// `act` would run the passive effects before the answer.
+		environment.IS_REACT_ACT_ENVIRONMENT = false;
+		try {
+			show?.("custom:second");
+			for (let wait = 0; wait < 200 && order.length < 2; wait += 1)
+				await new Promise((resolve) => setTimeout(resolve, 5));
+		} finally {
+			environment.IS_REACT_ACT_ENVIRONMENT = true;
+		}
+		expect(order).toEqual(["answered", "effects"]);
+		expect(saved).toEqual([]);
+		await act(async () => root.unmount());
+		container.remove();
+	});
+
+	test("a removal is reported even when the reloaded roles no longer have the role", async () => {
+		const { editor, second, saved, answer, start } = heldSave();
+		const view = await render(editor());
+		await start(view);
+		await rerender(editor("custom:reviewer", [second]));
+		expect(alertText(view)).toBe(DEFAULT_ADMIN_MESSAGES["roles.notFound"]);
+		expect(saved).toEqual([]);
+		answer();
+		await settle();
+		expect(saved).toEqual([{ ok: true, code: "SET", revision: "rev_10" }]);
+	});
+
+	test("a save that ends behind a Suspense fallback is not reported, and is shown afterwards", async () => {
+		const { editor, saved, answer, start } = heldSave();
+		const { boundary, suspend, resume } = suspendable();
+		const view = await render(boundary(editor()));
+		await start(view);
+		suspend();
+		await rerender(boundary(editor(), true));
+		expect(fallbackShown(view)).toBe(true);
+		answer();
+		await settle();
+		expect(saved).toEqual([]);
+		resume();
+		await settle();
+		expect(fallbackShown(view)).toBe(false);
+		expect(saved).toEqual([]);
+		expect(buttons(view, "Saving…")).toHaveLength(0);
+		expect(status(view)).toBe("Saved. Roles revision rev_10.");
+		// The editor works again.
+		await click(button(view, "Preview changes"));
+		expect(blockers(view)).toEqual([]);
+	});
+
+	// `<Activity>` is new in React 19: there is nothing to test with React 18.
+	if ("Activity" in React) {
+		const hideable = (mode: "visible" | "hidden", node: ReactNode) => (
+			<React.Activity mode={mode}>{node}</React.Activity>
+		);
+
+		test("a preview that ends while the editor is hidden is shown once it is visible again", async () => {
+			const held = deferred<unknown>();
+			const transport: CustomRoleOperatorTransport = {
+				...operator(),
+				preview: () => held.promise as never,
+			};
+			const editor = (
+				<CustomRoleEditor
+					operatorTransport={transport}
+					tenantId="t1"
+					roles={[]}
+					templates={templates}
+				/>
+			);
+			const view = await render(hideable("visible", editor));
+			await newRole(view);
+			await click(button(view, "Preview changes"));
+			expect(buttons(view, "Previewing…")).toHaveLength(1);
+			await rerender(hideable("hidden", editor));
+			held.resolve(previewed([change()]));
+			await settle();
+			await rerender(hideable("visible", editor));
+			expect(buttons(view, "Previewing…")).toHaveLength(0);
+			expect(status(view)).toBe("Ready to save 1 change(s).");
+			expect(blockers(view)).toEqual([]);
+			expect(saveButton(view).getAttribute("aria-disabled")).toBeNull();
+		});
+
+		test("a save that ends while the editor is hidden is not reported, and is shown afterwards", async () => {
+			const { editor, saved, answer, start } = heldSave();
+			const view = await render(hideable("visible", editor()));
+			await start(view);
+			await rerender(hideable("hidden", editor()));
+			answer();
+			await settle();
+			expect(saved).toEqual([]);
+			await rerender(hideable("visible", editor()));
+			expect(saved).toEqual([]);
+			expect(buttons(view, "Saving…")).toHaveLength(0);
+			expect(status(view)).toBe("Saved. Roles revision rev_10.");
+			expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
+			// The editor works again.
+			await click(button(view, "Preview changes"));
+			expect(blockers(view)).toEqual([]);
+		});
+
+		test("a save that ends after the hidden editor is visible again is reported", async () => {
+			const { editor, saved, answer, start } = heldSave();
+			const view = await render(hideable("visible", editor()));
+			await start(view);
+			await rerender(hideable("hidden", editor()));
+			await rerender(hideable("visible", editor()));
+			answer();
+			await settle();
+			expect(saved).toHaveLength(1);
+		});
+
+		for (const [name, to, expected] of [
+			["hidden is not reported", "hidden", ["answered, 0 reported", "effects ended"]],
+			["shown again is reported", "visible", ["answered, 1 reported", "effects started"]],
+		] as const) {
+			test(`a save answered right after the editor is ${name}, before effects run`, async () => {
+				const { editor, saved, answer, start } = heldSave();
+				const container = document.createElement("div");
+				document.body.append(container);
+				const root = createRoot(container);
+				let show: ((mode: "visible" | "hidden") => void) | undefined;
+				let armed = false;
+				const order: string[] = [];
+				/** Its passive effects run together with the editor's. */
+				function Passive() {
+					React.useEffect(() => {
+						order.push("effects started");
+						return () => void order.push("effects ended");
+					}, []);
+					return null;
+				}
+				function Console() {
+					const [mode, setMode] = useState<"visible" | "hidden">("visible");
+					show = setMode;
+					useLayoutEffect(() => {
+						if (!armed) return;
+						// See the test above: after this commit, but before React runs its passive effects.
+						const until = performance.now() + 20;
+						while (performance.now() < until);
+						queueMicrotask(() => {
+							answer();
+							void (async () => {
+								for (let turn = 0; turn < 10; turn += 1) await undefined;
+								order.push(`answered, ${saved.length} reported`);
+							})();
+						});
+					}, [mode]);
+					return hideable(
+						mode,
+						<>
+							<Passive />
+							{editor()}
+						</>,
+					);
+				}
+				await act(async () => root.render(<Console />));
+				await start(container);
+				if (to === "visible") await act(async () => show?.("hidden"));
+				order.length = 0;
+				armed = true;
+				const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+				// `act` would run the passive effects before the answer.
+				environment.IS_REACT_ACT_ENVIRONMENT = false;
+				try {
+					show?.(to);
+					for (let wait = 0; wait < 200 && order.length < 2; wait += 1)
+						await new Promise((resolve) => setTimeout(resolve, 5));
+				} finally {
+					environment.IS_REACT_ACT_ENVIRONMENT = true;
+				}
+				expect(order).toEqual([...expected]);
+				await settle();
+				expect(saved).toHaveLength(to === "visible" ? 1 : 0);
+				await act(async () => root.unmount());
+				container.remove();
+			});
+		}
+	}
+
+	test("a preview started before the effects of new props have run still completes", async () => {
+		const transport = operator();
+		const container = document.createElement("div");
+		document.body.append(container);
+		const root = createRoot(container);
+		let reload: ((revision: string) => void) | undefined;
+		let early: (() => void) | undefined;
+		function Console() {
+			const [revision, setRevision] = useState("rev_8");
+			reload = setRevision;
+			useLayoutEffect(() => {
+				// After this commit, but before React runs its passive effects.
+				if (early !== undefined) queueMicrotask(early);
+			}, [revision]);
+			return (
+				<CustomRoleEditor
+					operatorTransport={transport}
+					tenantId="t1"
+					roles={[other]}
+					revision={revision}
+					templates={templates}
+				/>
+			);
+		}
+		await act(async () => root.render(<Console />));
+		await newRole(container);
+		const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+		// `act` would run the passive effects before the click.
+		environment.IS_REACT_ACT_ENVIRONMENT = false;
+		try {
+			early = () => button(container, "Preview changes").click();
+			reload?.("rev_9");
+			for (let wait = 0; wait < 200 && status(container) === ""; wait += 1)
+				await new Promise((resolve) => setTimeout(resolve, 5));
+		} finally {
+			environment.IS_REACT_ACT_ENVIRONMENT = true;
+		}
+		expect(transport.previews).toMatchObject([{ expectedRevision: "rev_9" }]);
+		expect(status(container)).toBe("Ready to save 1 change(s).");
+		expect(buttons(container, "Previewing…")).toHaveLength(0);
+		expect(saveButton(container).getAttribute("aria-disabled")).toBeNull();
+		await act(async () => root.unmount());
+		container.remove();
+	});
+
+	test("a role being removed has no template to choose, and any edit drops its preview", async () => {
+		const transport = operator({
+			preview: [previewed([change({ name: "custom:reviewer", after: "retired" })])],
+			usage: [counted([row({ label: "custom:reviewer" })])],
+		});
+		const view = await render(
+			<CustomRoleEditor
+				operatorTransport={transport}
+				tenantId="t1"
+				roles={[existing]}
+				templates={templates}
+				editing={{ resourceType: "project", name: "custom:reviewer" }}
+			/>,
+		);
+		const template = labelled(view, "Template role") as HTMLSelectElement;
+		expect(template.disabled).toBe(false);
+		await click(labelled(view, "Remove this role"));
+		expect(template.disabled).toBe(true);
+		await click(button(view, "Preview changes"));
+		expect(blockers(view)).toEqual([]);
+		// Past the disabled control, as a script or extension could.
+		await setValue(template, "viewer");
+		expect(template.value).toBe("viewer");
+		expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
+		await click(saveButton(view));
+		expect(transport.saves).toHaveLength(0);
+		await click(labelled(view, "Remove this role"));
+		expect(template.disabled).toBe(false);
 	});
 });

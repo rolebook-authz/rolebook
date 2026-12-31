@@ -167,6 +167,7 @@ export const DEFAULT_ADMIN_MESSAGES = Object.freeze({
 	"roles.status.exceeds_template": "exceeds template",
 	"roles.status.absent": "absent",
 	"roles.blocked.noPreview": "Preview the current draft before saving.",
+	// No longer shown: a changed draft has no preview. Kept because complete catalogs carry it.
 	"roles.blocked.stale": "The draft changed after the preview. Preview again before saving.",
 	"roles.blocked.invalidName": "Enter a valid role name.",
 	"roles.blocked.failed": "The preview was refused ({code}). Fix the draft and preview again.",

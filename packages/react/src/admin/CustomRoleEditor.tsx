@@ -1,7 +1,21 @@
-import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+	type ReactNode,
+	useEffect,
+	useId,
+	useInsertionEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import type { AdminFormatter, AdminMessageKey, AdminMessages } from "./messages.js";
 import { list, type UsageRow, previewChange, record, text, usageRow } from "./parse.js";
-import { AdminButton, invoke, useAdminText, useMounted, useRegions } from "./shared.js";
+import {
+	AdminButton,
+	invoke,
+	useAdminText,
+	useIsomorphicLayoutEffect,
+	useRegions,
+} from "./shared.js";
 import type {
 	CustomRoleLabel,
 	CustomRoleOperatorTransport,
@@ -41,7 +55,12 @@ export interface CustomRoleEditorProps {
 	readonly templates: readonly CustomRoleTemplate[];
 	/** The existing role to edit or remove. Omit to create a new role. */
 	readonly editing?: { readonly resourceType: string; readonly name: CustomRoleLabel };
-	/** Called once with the server's answer after a save the server accepted. */
+	/**
+	 * Called once with the server's answer after a save the server accepted, also when `roles` no
+	 * longer has the edited role by then. Not called when the editor was unmounted, or `tenantId` or the
+	 * role in `editing` changed, while the save was running, nor when it ends while the editor is hidden
+	 * in an `<Activity>` or behind a `<Suspense>` fallback.
+	 */
 	readonly onSaved?: (result: Extract<CustomRoleSetResult, { readonly ok: true }>) => void;
 	readonly messages?: Partial<AdminMessages>;
 }
@@ -110,7 +129,7 @@ function representable(
  *
  * 1. A preview must have completed for exactly the current draft: the same tenant, the same
  *    complete role set and the same loaded `revision` and `generation`. Any edit, or a new value
- *    of one of those props, invalidates it.
+ *    of one of those props, invalidates it for good: undoing the edit does not bring it back.
  * 2. That preview must be `ok: true` / `PREVIEWED` for this tenant and well formed, and usage must
  *    be `ok: true` / `COUNTED` for this tenant with a count for every changed role. A refusal, a
  *    transport error or an unreadable answer blocks. So does a preview of another revision or
@@ -123,11 +142,9 @@ function representable(
 function blockers(
 	t: AdminFormatter,
 	preview: PreviewState,
-	fingerprint: string,
 	removing: string | undefined,
 ): string[] {
-	if (preview.kind === "none" || preview.kind === "running") return [t("roles.blocked.noPreview")];
-	if (preview.fingerprint !== fingerprint) return [t("roles.blocked.stale")];
+	if (preview.kind !== "done") return [t("roles.blocked.noPreview")];
 	const outcome = preview.outcome;
 	if (outcome.kind === "refused") {
 		const key = isConflict(outcome.code) ? "roles.blocked.conflict" : "roles.blocked.failed";
@@ -173,6 +190,38 @@ function blockers(
 export function CustomRoleEditor(props: CustomRoleEditorProps): ReactNode {
 	const t = useAdminText(props.messages);
 	const headingId = useId();
+	const { tenantId } = props;
+	// The role a save belongs to. Two tenants may have a role of the same name.
+	const saveTargetKey = JSON.stringify([
+		tenantId,
+		props.editing === undefined ? "new" : [props.editing.resourceType, props.editing.name],
+	]);
+	// One token per time a target is shown, so returning to it does not revive its earlier save.
+	// Replaced within the commit: a render React discards does not count as a switch, and a save that
+	// ends right after the commit, before any effect has run, is already recognized as left behind.
+	const targetToken = useMemo(() => ({ replaced: false }), [saveTargetKey]);
+	const committedTarget = useRef(targetToken);
+	useInsertionEffect(() => {
+		if (committedTarget.current !== targetToken) committedTarget.current.replaced = true;
+		committedTarget.current = targetToken;
+	}, [targetToken]);
+	const editorMounted = useRef(true);
+	useInsertionEffect(() => {
+		editorMounted.current = true;
+		return () => {
+			editorMounted.current = false;
+		};
+	}, []);
+	// Hiding the editor in an `<Activity>`, or behind a `<Suspense>` fallback, ends its layout effects but
+	// not its insertion effects. They end, and start again, within the commit that hides or shows it.
+	// Starts `false`: an editor first rendered in a hidden `<Activity>` has not been shown yet.
+	const shown = useRef(false);
+	useIsomorphicLayoutEffect(() => {
+		shown.current = true;
+		return () => {
+			shown.current = false;
+		};
+	}, []);
 	const editing =
 		props.editing === undefined
 			? undefined
@@ -190,8 +239,13 @@ export function CustomRoleEditor(props: CustomRoleEditorProps): ReactNode {
 	else
 		body = (
 			<EditorForm
-				key={editing === undefined ? "new" : keyOf(editing.resourceType, editing.name)}
+				key={saveTargetKey}
 				{...props}
+				onSaved={(result) => {
+					// A save that ends after a switch, an unmount or hiding says nothing about what is shown now.
+					if (!targetToken.replaced && editorMounted.current && shown.current)
+						props.onSaved?.(result);
+				}}
 				editingRole={editing}
 				t={t}
 			/>
@@ -238,10 +292,14 @@ function EditorForm(
 	const { t, templates, operatorTransport, tenantId, editingRole } = props;
 	const { revision: loadedRevision, generation: loadedGeneration } = props;
 	const [draft, setDraft] = useState<Draft>(() => initialDraft(editingRole, templates));
-	const [preview, setPreview] = useState<PreviewState>({ kind: "none" });
+	const [storedPreview, setPreview] = useState<PreviewState>({ kind: "none" });
+	// Changes whenever an earlier preview stops counting. A preview that ends in an older generation
+	// is dropped.
+	const previewGeneration = useRef(0);
 	const [saving, setSaving] = useState(false);
+	// Refuses a second save, or a preview, activated before `saving` is rendered.
+	const saveRunning = useRef(false);
 	const { announce, clear, regions } = useRegions();
-	const mounted = useMounted();
 	const ids = {
 		type: useId(),
 		name: useId(),
@@ -284,20 +342,28 @@ function EditorForm(
 		tenantId,
 		props.roles,
 		desired,
+		// Also what `desired` leaves out, such as the template of a role being removed.
+		draft,
 		loadedRevision ?? null,
 		loadedGeneration ?? null,
 	]);
-	const latestFingerprint = useRef(fingerprint);
-	latestFingerprint.current = fingerprint;
+	// The effect below removes an invalidated preview only after this render is committed.
+	const preview: PreviewState =
+		storedPreview.kind !== "none" && storedPreview.fingerprint === fingerprint
+			? storedPreview
+			: { kind: "none" };
 
-	// Drop the preview's announcement whenever the draft or the loaded props change. A save
-	// outcome sets preview to "none", so it survives the reload onSaved triggers.
+	// Drop the preview and its announcement whenever the draft or the loaded props change. A save
+	// outcome sets the preview to "none", so it survives the reload onSaved triggers.
 	const previousFingerprint = useRef(fingerprint);
 	useEffect(() => {
-		const previous = previousFingerprint.current;
+		if (previousFingerprint.current === fingerprint) return;
 		previousFingerprint.current = fingerprint;
-		if (preview.kind !== "none" && previous !== fingerprint) clear();
-	}, [clear, fingerprint, preview]);
+		previewGeneration.current += 1;
+		if (storedPreview.kind === "none") return;
+		setPreview({ kind: "none" });
+		clear();
+	}, [clear, fingerprint, storedPreview]);
 
 	const update = (change: Partial<Draft>) => setDraft((current) => ({ ...current, ...change }));
 
@@ -307,26 +373,26 @@ function EditorForm(
 	const reasons =
 		draftErrors.length > 0
 			? draftErrors
-			: blockers(t, preview, fingerprint, draft.remove ? originalKey : undefined);
+			: blockers(t, preview, draft.remove ? originalKey : undefined);
 	const canSave = reasons.length === 0 && !saving;
 
 	const runPreview = () => {
-		if (draftErrors.length > 0 || preview.kind === "running") return;
-		const sentFingerprint = fingerprint;
+		if (draftErrors.length > 0 || preview.kind === "running" || saveRunning.current) return;
+		// The effect above may not have run for this render yet: it must not drop the preview that
+		// starts here.
+		previousFingerprint.current = fingerprint;
+		const generation = ++previewGeneration.current;
 		const roles = desired;
 		clear();
-		setPreview({ kind: "running", fingerprint: sentFingerprint });
+		setPreview({ kind: "running", fingerprint });
 		const removing = draft.remove ? originalKey : undefined;
 		const finish = (outcome: PreviewOutcome) => {
-			if (!mounted.current) return;
-			const done: PreviewState = { kind: "done", fingerprint: sentFingerprint, roles, outcome };
+			// The draft moved on, or a save ran, since this preview started: it says nothing about what
+			// would be saved now.
+			if (previewGeneration.current !== generation) return;
+			const done: PreviewState = { kind: "done", fingerprint, roles, outcome };
 			setPreview(done);
-			// The draft moved on while this preview ran: it says nothing about what would be saved.
-			if (latestFingerprint.current !== sentFingerprint) {
-				announce("status", t("roles.blocked.stale"));
-				return;
-			}
-			const blocked = blockers(t, done, sentFingerprint, removing);
+			const blocked = blockers(t, done, removing);
 			if (blocked.length === 0)
 				announce("status", t("roles.ready", { count: (outcome as PreviewOk).changes.length }));
 			else announce("alert", blocked.join(" "));
@@ -397,12 +463,16 @@ function EditorForm(
 	};
 
 	const save = () => {
-		if (!canSave || preview.kind !== "done" || preview.outcome.kind !== "ok") return;
+		if (!canSave || saveRunning.current) return;
+		if (preview.kind !== "done" || preview.outcome.kind !== "ok") return;
 		const { roles, outcome } = preview;
+		saveRunning.current = true;
+		previewGeneration.current += 1;
 		setSaving(true);
 		const done = (tone: "status" | "alert", message: string) => {
-			if (!mounted.current) return;
+			saveRunning.current = false;
 			setSaving(false);
+			previewGeneration.current += 1;
 			// Whatever the answer, the next save needs a new preview of the then-current roles.
 			setPreview({ kind: "none" });
 			announce(tone, message);
@@ -434,8 +504,7 @@ function EditorForm(
 		);
 	};
 
-	const shown =
-		preview.kind === "done" && preview.fingerprint === fingerprint ? preview.outcome : undefined;
+	const shown = preview.kind === "done" ? preview.outcome : undefined;
 
 	return (
 		<form
@@ -485,6 +554,7 @@ function EditorForm(
 				<select
 					id={ids.template}
 					value={draft.template}
+					disabled={draft.remove}
 					onChange={(event) => {
 						const role = event.currentTarget.value;
 						const next = typeTemplates.find((item) => item.role === role);
@@ -533,7 +603,7 @@ function EditorForm(
 			)}
 			<div>
 				<AdminButton
-					unavailable={draftErrors.length > 0 || preview.kind === "running"}
+					unavailable={draftErrors.length > 0 || preview.kind === "running" || saving}
 					onActivate={runPreview}
 				>
 					{preview.kind === "running" ? t("roles.previewing") : t("roles.preview")}

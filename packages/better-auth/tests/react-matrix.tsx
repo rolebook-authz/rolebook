@@ -810,6 +810,12 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 					role: "editor",
 				});
 			});
+			// A write that is not sent yet never is, so only one the server holds can still be late.
+			await settleUntil(
+				() => sharingRequests(world, "sharing.execute").length === 2,
+				() => describeObserved(world, seen),
+				"both commands are sent",
+			);
 			await view.render({ scopeContext: "mfa:2", onInvitationIssued });
 			await settle();
 			release.resolve(undefined);
@@ -850,6 +856,12 @@ export function defineReactMatrix(cell: string, expectedMajor: number): void {
 					expiresAt: new Date(Date.now() + 86_400_000),
 				});
 			});
+			// A write that is not sent yet never is, so only one the server holds can still be late.
+			await settleUntil(
+				() => sharingRequests(world, "sharing.execute").length === 1,
+				() => describeObserved(world, seen),
+				"the invitation is sent",
+			);
 			await view.unmount();
 			release.resolve(undefined);
 			world.browser.before(undefined);

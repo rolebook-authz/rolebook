@@ -1,9 +1,11 @@
 /**
- * Runs in its own Bun process with no DOM: renders two providers on the "server" and reports what
- * happened as JSON on stdout. `tests/ssr.test.ts` asserts on it.
+ * Runs in its own Bun process with no DOM: renders two providers and the custom role editor on the
+ * "server" and reports what happened as JSON on stdout. `tests/ssr.test.ts` asserts on it.
  */
 import { renderToString } from "react-dom/server";
+import { CustomRoleEditor } from "../../src/admin.js";
 import {
+	AuditLog,
 	MembersList,
 	SharingProvider,
 	type SharingContextValue,
@@ -41,6 +43,7 @@ const html = [
 		<SharingProvider client={countingA} scope={{ actor: "user:a", tenant: "t1", policy: "p" }}>
 			<Capture />
 			<MembersList resource={project} />
+			<AuditLog resource={project} />
 		</SharingProvider>,
 	),
 	renderToString(
@@ -50,6 +53,16 @@ const html = [
 		</SharingProvider>,
 	),
 ];
+
+const unused = () => Promise.reject(new Error("rendering calls no transport"));
+const editorHtml = renderToString(
+	<CustomRoleEditor
+		operatorTransport={{ preview: unused, usage: unused, save: unused }}
+		tenantId="t1"
+		roles={[]}
+		templates={[{ resourceType: "project", role: "viewer", permissions: ["project:read"] }]}
+	/>,
+);
 
 const [a, b] = captured;
 if (a === undefined || b === undefined) throw new Error("providers did not render");
@@ -63,6 +76,7 @@ const outcome = await a.runner.submit(a.scope, {
 process.stdout.write(
 	JSON.stringify({
 		html,
+		editorHtml,
 		readsDuringRender: reads,
 		sameAccess: a.access === b.access,
 		sameRunner: a.runner === b.runner,

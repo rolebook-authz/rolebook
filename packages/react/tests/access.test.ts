@@ -8,6 +8,7 @@ import {
 	hintsFrom,
 	isUnknownDescriptionOperation,
 	type SharingAccessStore,
+	withAccessVisibility,
 } from "../src/core/access.js";
 import type { SharingKitClient } from "../src/core/client.js";
 import { createMemoryIntentStore } from "../src/core/intent-store.js";
@@ -909,6 +910,137 @@ describe("a superseded load starts no further read", () => {
 		expect(await loading).toEqual({ status: "unavailable", code: "REVISION_MISMATCH" });
 		const attempt = ["details:project_1", "permissions:project_1"];
 		expect(calls).toEqual([...attempt, ...attempt]);
+	});
+});
+
+describe("a hidden store starts no read", () => {
+	const key = scopeKey(scope, project);
+	const described = (sharingRevision: string) =>
+		({
+			ok: true,
+			code: "DESCRIBED",
+			access: { direct: { resource: project, sharingRevision, members: [] }, inherited: [] },
+		}) as never;
+
+	/** A store with a visibility switch, whose first details and `permissions` reads are held. */
+	function hideable() {
+		const calls: string[] = [];
+		const deferrals: string[] = [];
+		const view = { visible: true, policy: scope.policy };
+		const [details, permissions] = [deferred<never>(), deferred<undefined>()];
+		const count = (name: string) => calls.filter((call) => call === name).length;
+		const client: SharingKitClient = {
+			...scriptedClient(),
+			describeAccessDetails: async () => {
+				calls.push("details");
+				return count("details") === 1 ? details.promise : described("1");
+			},
+			describeInheritedAccess: async () => {
+				calls.push("inherited");
+				return described("1");
+			},
+			describeAccess: async () => {
+				calls.push("describe");
+				return { ok: false, code: "NOT_FOUND_OR_DENIED" };
+			},
+			permissions: async ({ resource }) => {
+				calls.push("permissions");
+				if (count("permissions") === 1) await permissions.promise;
+				return {
+					ok: true,
+					code: "EVALUATED",
+					permissions: { resource, sharingRevision: "1", allowed: {}, decisions: {} },
+				};
+			},
+		};
+		const store = createSharingAccessStore(
+			withAccessVisibility(
+				{ client, actions },
+				{
+					canRefresh: (at) => view.visible && at.policy === view.policy,
+					onDeferredRefresh: (at, resource) => void deferrals.push(scopeKey(at, resource)),
+				},
+			),
+		);
+		return { store, calls, deferrals, view, details, permissions };
+	}
+
+	for (const [ending, end, next] of [
+		[
+			"an unknown details operation",
+			(gate: Deferred<never>) => gate.reject(httpError(404, "UNKNOWN_OPERATION")),
+			"inherited",
+		],
+		["a revision mismatch", (gate: Deferred<never>) => gate.resolve(described("9")), "details"],
+	] as const) {
+		test(`${ending} while hidden is not followed up, and a later load reads again`, async () => {
+			const { store, calls, deferrals, view, details, permissions } = hideable();
+			const loading = store.load(scope, project);
+			view.visible = false;
+			end(details);
+			permissions.resolve(undefined);
+			expect(await loading).toEqual({ status: "loading" });
+			expect(calls).toEqual(["details", "permissions"]);
+			expect(deferrals).toEqual([key]);
+			view.visible = true;
+			// Not forced: the load that was put off is no longer in flight.
+			expect((await store.load(scope, project)).status).toBe("fresh");
+			expect(calls.slice(2)).toEqual([next, "permissions"]);
+		});
+	}
+
+	for (const [ending, end] of [
+		[
+			"an unknown details operation",
+			(gate: Deferred<never>) => gate.reject(httpError(404, "UNKNOWN_OPERATION")),
+		],
+		["a revision mismatch", (gate: Deferred<never>) => gate.resolve(described("9"))],
+	] as const) {
+		test(`${ending} after the view moved to another scope, but before retain, is not followed up`, async () => {
+			const { store, calls, deferrals, view, details, permissions } = hideable();
+			const loading = store.load(scope, project);
+			view.policy = "p2";
+			end(details);
+			permissions.resolve(undefined);
+			expect(await loading).toEqual({ status: "loading" });
+			expect(calls).toEqual(["details", "permissions"]);
+			expect(deferrals).toEqual([key]);
+			// The scope on screen is read.
+			const next = { ...scope, policy: "p2" };
+			store.retain(next);
+			expect((await store.load(next, project)).status).toBe("fresh");
+			expect(calls).toHaveLength(4);
+		});
+	}
+
+	test("a store shown again before the put-off load ends reads on by itself", async () => {
+		const { store, calls, deferrals, view, details, permissions } = hideable();
+		const loading = store.load(scope, project);
+		view.visible = false;
+		details.reject(httpError(404, "UNKNOWN_OPERATION"));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		view.visible = true;
+		permissions.resolve(undefined);
+		expect((await loading).status).toBe("fresh");
+		expect(store.get(key).status).toBe("fresh");
+		expect(calls).toEqual(["details", "permissions", "inherited", "permissions"]);
+		expect(deferrals).toEqual([]);
+	});
+
+	test("a load asked for while hidden reads nothing, and one that needs no more reads ends", async () => {
+		const { store, calls, deferrals, view, details, permissions } = hideable();
+		view.visible = false;
+		expect(await store.load(scope, project)).toEqual({ status: "loading" });
+		expect(calls).toEqual([]);
+		expect(deferrals).toEqual([key]);
+		view.visible = true;
+		const loading = store.load(scope, project);
+		view.visible = false;
+		details.resolve(described("1"));
+		permissions.resolve(undefined);
+		expect((await loading).status).toBe("fresh");
+		expect(calls).toEqual(["details", "permissions"]);
+		expect(deferrals).toEqual([key]);
 	});
 });
 

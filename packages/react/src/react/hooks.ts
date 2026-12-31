@@ -31,6 +31,23 @@ function useResource(resource: SharingResource): SharingResource {
 	return useMemo(() => normalizeResource(resource), [resource.type, resource.id]);
 }
 
+/**
+ * Whether the calling component is on screen: `false` until its layout effects first run, because an
+ * `<Activity>` may mount it hidden, and while a `<Suspense>` fallback or an `<Activity>` hides it.
+ * Hiding ends its layout effects but not its insertion effects, and React 18 also never ends the
+ * insertion effects of a component it unmounts while hidden, so only this stops a callback kept from one.
+ */
+function useVisible(): { readonly current: boolean } {
+	const visible = useRef(false);
+	useIsomorphicLayoutEffect(() => {
+		visible.current = true;
+		return () => {
+			visible.current = false;
+		};
+	}, []);
+	return visible;
+}
+
 // A hidden Activity can render without connecting layout effects. Only calls
 // from this commit may wait for a parent layout effect to confirm visibility.
 function connectingLayout() {
@@ -84,16 +101,23 @@ function useViewState<T>(
 	);
 	const update = useCallback(
 		(change: (value: T) => T) => {
-			setSnapshot((previous) =>
-				previous.view === view ? { view, value: change(previous.value) } : previous,
-			);
+			setSnapshot((previous) => {
+				if (previous.view !== view) return previous;
+				const value = change(previous.value);
+				// Nothing renders again for a value that is shown already, such as `loading` on mount.
+				return Object.is(value, previous.value) ? previous : { view, value };
+			});
 		},
 		[view],
 	);
-	return [snapshot.view === view ? snapshot.value : initial, update, current] as const;
+	return [snapshot.view === view ? snapshot.value : initial, update, current, view] as const;
 }
 
-/** The cached access description of one resource in the provider's scope. Loads on mount. */
+/**
+ * The cached access description of one resource in the provider's scope. Loads on mount. A `reload`
+ * kept from an earlier scope, resource or client, or from a component that has unmounted or is hidden,
+ * does nothing.
+ */
 export function useSharingAccess(resourceInput: SharingResource): {
 	readonly state: SharingAccessState;
 	readonly reload: () => void;
@@ -116,9 +140,20 @@ export function useSharingAccess(resourceInput: SharingResource): {
 		access.retain(scope);
 		void access.load(scope, resource);
 	}, [access, scope, resource]);
+	const view = useMemo(() => ({ access, scope, resource }), [access, scope, resource]);
+	/** The view on screen, while mounted. */
+	const liveView = useRef<typeof view | undefined>(undefined);
+	useInsertionEffect(() => {
+		liveView.current = view;
+		return () => {
+			if (liveView.current === view) liveView.current = undefined;
+		};
+	}, [view]);
+	const visible = useVisible();
 	const reload = useCallback(() => {
-		void access.load(scope, resource, { force: true });
-	}, [access, scope, resource]);
+		if (liveView.current !== view || !visible.current) return;
+		void view.access.load(view.scope, view.resource, { force: true });
+	}, [view, visible]);
 	return { state, reload };
 }
 
@@ -147,6 +182,18 @@ export interface SharingMutations {
 	release(intentId: string): Promise<SharingMutationOutcome>;
 	refresh(): void;
 	clearOutcome(): void;
+}
+
+const MUTATION_VIEW = Symbol("mutationView");
+
+/**
+ * What identifies the view `mutations` belongs to: another value after any change of scope, resource or
+ * runner. Compare it by identity only. `undefined` for an object `useSharingMutations` did not return.
+ *
+ * @internal
+ */
+export function mutationViewOf(mutations: SharingMutations): unknown {
+	return (mutations as { readonly [MUTATION_VIEW]?: unknown })[MUTATION_VIEW];
 }
 
 // A transition may suspend a render after a request has already started. Track
@@ -179,13 +226,16 @@ function createPendingRequests() {
 
 /**
  * Mutations of one resource in the provider's scope. Results that arrive after the scope or the
- * resource changed are dropped, so one actor's outcome is never shown to another.
+ * resource changed are dropped, and the first render after such a change already starts empty, so
+ * one actor's outcome is never shown to another. A method kept from before the change, or from a
+ * component that has unmounted or is hidden, does nothing and answers `blocked` with
+ * `RESOURCE_UNAVAILABLE`.
  */
 export function useSharingMutations(resourceInput: SharingResource): SharingMutations {
 	const { runner, scope } = useSharingContext();
 	const intents = useUnresolvedStore();
 	const resource = useResource(resourceInput);
-	const [outcome, update, current] = useViewState<SharingMutationOutcome | undefined>(
+	const [outcome, update, current, view] = useViewState<SharingMutationOutcome | undefined>(
 		runner,
 		scope,
 		resource,
@@ -264,7 +314,7 @@ export function useSharingMutations(resourceInput: SharingResource): SharingMuta
 		[refresh, update, current, pending, confirmLayout],
 	);
 
-	return {
+	const result: SharingMutations = {
 		busy,
 		outcome,
 		unresolved: listed.unresolved,
@@ -288,9 +338,14 @@ export function useSharingMutations(resourceInput: SharingResource): SharingMuta
 		refresh,
 		clearOutcome: () => update(() => undefined),
 	};
+	// Not enumerable, so that an application that logs, compares or serializes the result never sees it.
+	return Object.defineProperty(result, MUTATION_VIEW, { value: view });
 }
 
-/** Audit history of one resource, newest first, read page by page. */
+/**
+ * Audit history of one resource, newest first, read page by page. Changing the scope, resource,
+ * client or page size starts again at `loading`, from the first render after the change.
+ */
 export function useAuditLog(
 	resourceInput: SharingResource,
 	pageSize = 20,
@@ -302,7 +357,7 @@ export function useAuditLog(
 	const { client, scope } = useSharingContext();
 	const resource = useResource(resourceInput);
 	const [state, update, current] = useViewState(client, scope, resource, AUDIT_LOADING, pageSize);
-	// Each request owns a distinct pending state. Only the latest ready page can be extended,
+	// Each older-page request owns a distinct pending state. Only the latest ready page can be extended,
 	// even if a caller holds on to loadMore across a reload of the same view.
 	type Page = Extract<SharingAuditState, { status: "ready" }>;
 	type Request = { view: typeof current; state: SharingAuditState };
@@ -312,7 +367,7 @@ export function useAuditLog(
 	const start = useCallback(
 		(page?: Page) => {
 			const pending: SharingAuditState =
-				page === undefined ? { status: "loading" } : { ...page, loadingMore: true };
+				page === undefined ? AUDIT_LOADING : { ...page, loadingMore: true };
 			const request: Request = { view: current, state: pending };
 			latest.current = request;
 			update(() => pending);

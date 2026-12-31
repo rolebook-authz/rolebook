@@ -1,6 +1,10 @@
 /**
  * `@rolebook/react/core`: the framework-neutral contract. No React import; safe to load on a
- * server, in a worker, or under another UI framework. Nothing here holds module-level state.
+ * server, in a worker, or under another UI framework. The only module-level state is three weak collections:
+ * a `WeakSet` of the registries made here, a `WeakMap` from the error of a failed preservation, or from
+ * the result of one that found another key stored, to the intent record whose retry window it could not
+ * keep (digests, key, times), never a command or a payload, and a `WeakMap` from the intent record given to
+ * a preservation to the function that tells whether it must wait.
  */
 export {
 	ACCESS_LOADING,

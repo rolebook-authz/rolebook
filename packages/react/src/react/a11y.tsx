@@ -141,7 +141,7 @@ export interface Announcement {
 
 /**
  * A polite status region and an assertive alert region for one component. An alert also takes
- * focus (it is `tabIndex=-1`), so keyboard and screen-reader users land on the error.
+ * focus once (it is `tabIndex=-1`), so keyboard and screen-reader users land on the error.
  */
 export function useAnnouncer(): {
 	readonly announce: (tone: "status" | "alert", text: string) => void;
@@ -154,6 +154,8 @@ export function useAnnouncer(): {
 	const [current, setCurrent] = useState<Announcement | undefined>(undefined);
 	const alert = useRef<HTMLDivElement>(null);
 	const counter = useRef(0);
+	/** The id of the last alert that took focus. An `<Activity>` runs the effect below on each reveal. */
+	const focused = useRef(0);
 
 	const announce = useCallback((tone: "status" | "alert", text: string) => {
 		counter.current += 1;
@@ -172,7 +174,9 @@ export function useAnnouncer(): {
 	);
 
 	useEffect(() => {
-		if (current?.tone === "alert") alert.current?.focus();
+		if (current?.tone !== "alert" || focused.current === current.id) return;
+		focused.current = current.id;
+		alert.current?.focus();
 	}, [current]);
 
 	// The text sits in a child keyed by the announcement id: a repeated identical message replaces

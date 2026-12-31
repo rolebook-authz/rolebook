@@ -1,9 +1,9 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useInsertionEffect, useRef, useState } from "react";
 import type { SharingMessageKey } from "../core/messages.js";
 import type { SharingMutationOutcome, UnresolvedIntent } from "../core/mutations.js";
-import { ConfirmDialog } from "./a11y.js";
+import { ConfirmDialog, useIsomorphicLayoutEffect } from "./a11y.js";
 import { useSharingContext } from "./context.js";
-import type { SharingMutations } from "./hooks.js";
+import { mutationViewOf, type SharingMutations } from "./hooks.js";
 import { ActionButton, useLiveFence } from "./view.js";
 
 export interface IntentPanelProps {
@@ -11,14 +11,69 @@ export interface IntentPanelProps {
 	readonly onOutcome: (outcome: SharingMutationOutcome) => void;
 }
 
+/** An outcome that arrived while the panel was hidden, and the view it belongs to. */
+interface PendingOutcome {
+	readonly view: unknown;
+	readonly outcome: SharingMutationOutcome;
+}
+
 /**
  * Unresolved changes for one resource: what was sent and never confirmed. Retry, status check,
  * abandon and release are offered only when the application configured them; none is automatic.
+ *
+ * An application may render it without a key, so it follows the view of `mutations` itself: once that
+ * shows another scope, resource or runner, an open confirmation closes and `onOutcome` is not called for
+ * what was started before. While a `<Suspense>` fallback or an `<Activity>` hides it, an outcome waits
+ * and reaches `onOutcome` once the same view is shown again.
  */
 export function IntentPanel({ mutations, onOutcome }: IntentPanelProps): ReactNode {
-	const { t } = useSharingContext();
-	const [abandoning, setAbandoning] = useState<UnresolvedIntent | undefined>(undefined);
-	const fence = useLiveFence();
+	const { t, scope } = useSharingContext();
+	// A copy of `mutations` does not say which view it belongs to. The scope is what is left to go by.
+	const view = mutationViewOf(mutations) ?? scope;
+	const [abandoningState, setAbandoningState] = useState<
+		{ readonly view: unknown; readonly intent: UnresolvedIntent } | undefined
+	>(undefined);
+	// Another view's confirmation is ignored from the first render after the change.
+	const abandoning = abandoningState?.view === view ? abandoningState?.intent : undefined;
+	useEffect(() => {
+		if (abandoningState !== undefined && abandoningState.view !== view)
+			setAbandoningState(undefined);
+	}, [abandoningState, view]);
+	const fence = useLiveFence(view);
+	const onOutcomeRef = useRef(onOutcome);
+	useInsertionEffect(() => {
+		onOutcomeRef.current = onOutcome;
+	}, [onOutcome]);
+	const visible = useRef(false);
+	useIsomorphicLayoutEffect(() => {
+		visible.current = true;
+		return () => {
+			visible.current = false;
+		};
+	}, []);
+	// Outcomes that arrive while hidden wait in state, for a layout effect that runs only once the panel is
+	// shown. React 18 ends the fence of a panel it unmounts while hidden only in a passive effect, some
+	// time after the commit: an outcome that arrives in between goes with the state instead.
+	const [pendingOutcomes, setPendingOutcomes] = useState<readonly PendingOutcome[]>([]);
+	/** What was handed over already, by identity: React may commit a later outcome before an earlier one. */
+	const deliveredOutcomes = useRef<WeakSet<PendingOutcome> | undefined>(undefined);
+	useIsomorphicLayoutEffect(() => {
+		if (pendingOutcomes.length === 0) return;
+		// Only what is handed over below: another outcome may be queued that this render does not show yet.
+		const seen = new Set(pendingOutcomes);
+		setPendingOutcomes((pending) => {
+			const remaining = pending.filter((item) => item.view === view && !seen.has(item));
+			return remaining.length === pending.length ? pending : remaining;
+		});
+		deliveredOutcomes.current ??= new WeakSet();
+		for (const item of pendingOutcomes) {
+			// Strict Mode runs this again with the same state.
+			if (item.view !== view || deliveredOutcomes.current.has(item)) continue;
+			deliveredOutcomes.current.add(item);
+			// As in `act`, a throw becomes an unhandled rejection. It must not take down the tree.
+			void (async () => onOutcomeRef.current(item.outcome))();
+		}
+	}, [pendingOutcomes, view]);
 	if (mutations.unresolvedError !== undefined) {
 		return <p role="alert">{t(`unavailable.${mutations.unresolvedError}`)}</p>;
 	}
@@ -28,7 +83,14 @@ export function IntentPanel({ mutations, onOutcome }: IntentPanelProps): ReactNo
 	const act = async (operation: () => Promise<SharingMutationOutcome>) => {
 		const current = fence();
 		const outcome = await operation();
-		if (current()) onOutcome(outcome);
+		if (!current()) return;
+		if (visible.current) {
+			onOutcomeRef.current(outcome);
+			return;
+		}
+		// Made here, because Strict Mode runs the updater twice.
+		const arrived: PendingOutcome = { view, outcome };
+		setPendingOutcomes((pending) => [...pending.filter((item) => item.view === view), arrived]);
 	};
 
 	return (
@@ -66,7 +128,7 @@ export function IntentPanel({ mutations, onOutcome }: IntentPanelProps): ReactNo
 							{intent.status !== "abandoned" ? (
 								<ActionButton
 									unavailable={intent.inFlight}
-									onActivate={() => setAbandoning(intent)}
+									onActivate={() => setAbandoningState({ view, intent })}
 								>
 									{t("intent.abandon", { kind })}
 								</ActionButton>
@@ -86,10 +148,10 @@ export function IntentPanel({ mutations, onOutcome }: IntentPanelProps): ReactNo
 				<ConfirmDialog
 					title={t("intent.abandonTitle")}
 					confirmLabel={t("intent.abandon", { kind: kindLabel(abandoning) })}
-					onCancel={() => setAbandoning(undefined)}
+					onCancel={() => setAbandoningState(undefined)}
 					onConfirm={() => {
 						const intent = abandoning;
-						setAbandoning(undefined);
+						setAbandoningState(undefined);
 						void act(() => mutations.abandon(intent.intentId));
 					}}
 				>

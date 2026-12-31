@@ -8,8 +8,11 @@ import {
 import {
 	createIntentRegistry,
 	type IntentRecord,
+	requiredHorizonFrom,
 	retryBlock,
 	serializeIntentRecord,
+	withAdmissionHook,
+	withPreserveGuard,
 } from "../src/core/intents.js";
 import {
 	createSharingMutationRunner,
@@ -315,6 +318,64 @@ describe("admission is the committed creation, not identical bytes", () => {
 		expect(result.changed).toBe(false);
 		expect(result.record?.attempts).toBe(2);
 		expect(values.get(id)).toBe(bumped);
+	});
+});
+
+describe("a retry window that the admission hook makes stricter", () => {
+	const command = invite;
+	const at = 1_000_000;
+	const registryOver = (store: IntentStore) =>
+		createIntentRegistry({
+			store,
+			now: () => at,
+			newKey: () => "one-key",
+			retryWindow: { serverRetentionMs: 5_000 },
+		});
+	const stricter = { sentAt: at - 1_000, retentionMs: 4_000 };
+
+	test("is what is stored, compared and answered", async () => {
+		const store = createMemoryIntentStore();
+		const begun = await registryOver(store).begin(
+			withAdmissionHook({ scope, command }, (_id, creating, _key, _existing, candidate) =>
+				creating && candidate !== undefined ? { ...candidate, ...stricter } : undefined,
+			),
+		);
+		expect(begun).toMatchObject({
+			admitted: true,
+			record: { ...stricter, status: "pending", createdAt: at, updatedAt: at, attempts: 1 },
+		});
+		expect(await store.read(begun.record.intentId)).toBe(serializeIntentRecord(begun.record));
+	});
+
+	test("counts only for the last run of the store callback", async () => {
+		const inner = createMemoryIntentStore();
+		// An optimistic store, whose first write loses.
+		const store: IntentStore = {
+			...inner,
+			update: async (id, change) => {
+				change(await inner.read(id));
+				return inner.update(id, change);
+			},
+		};
+		let runs = 0;
+		const begun = await registryOver(store).begin(
+			withAdmissionHook({ scope, command }, (_id, _creating, _key, _existing, candidate) => {
+				runs += 1;
+				return runs === 1 && candidate !== undefined ? { ...candidate, ...stricter } : undefined;
+			}),
+		);
+		expect(runs).toBe(2);
+		expect(begun).toMatchObject({ admitted: true, record: { sentAt: at, retentionMs: 5_000 } });
+	});
+
+	test("changes nothing of a record that is there already", async () => {
+		const store = createMemoryIntentStore();
+		const first = await registryOver(store).begin({ scope, command });
+		const again = await registryOver(store).begin(
+			withAdmissionHook({ scope, command }, () => ({ ...first.record, ...stricter })),
+		);
+		expect(again).toMatchObject({ admitted: false, record: { sentAt: at, retentionMs: 5_000 } });
+		expect(await store.read(first.record.intentId)).toBe(serializeIntentRecord(first.record));
 	});
 });
 
@@ -1217,9 +1278,13 @@ describe("abandon applies only to the intent it was asked about", () => {
 
 	for (const answered of ["before", "after"] as const) {
 		for (const stored of [false, true]) {
+			// The answer that told of the replacement is then newer than the abandonment, so the page keeps it.
+			const held = answered === "before";
 			const what = stored
 				? "is retried from the retry store"
-				: "needs the command again before a retry";
+				: held
+					? "is retried with the command that the page holds"
+					: "needs the command again before a retry";
 
 			test(`a peer's replacement seen by an older submission answered ${answered} abandon ${what}`, async () => {
 				const { store } = retryStore();
@@ -1237,7 +1302,7 @@ describe("abandon applies only to the intent it was asked about", () => {
 				if (answered === "after") {
 					expect(await submission.resume()).toMatchObject({ reason: "UNRESOLVED_INTENT" });
 				}
-				if (!stored) {
+				if (!stored && !held) {
 					await expectNothingHeld(runner, intentId);
 					expect(await runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
 				}
@@ -1419,5 +1484,338 @@ describe("retry window", () => {
 		expect(retryBlock({ ...record, updatedAt: 5_000 }, 4_000, { serverRetentionMs: 10_000 })).toBe(
 			"CLOCK_ROLLBACK",
 		);
+	});
+
+	for (const [declared, retentions, retentionMs] of [
+		["the same retention", [10_000, 10_000], 10_000],
+		["a longer retention", [10_000, 20_000], 10_000],
+		["a shorter retention", [20_000, 10_000], 10_000],
+		["no retention", [10_000, undefined], null],
+	] as const) {
+		for (const status of ["pending", "unknown"] as const)
+			test(`a sent attempt preserved in a later ${status} record with its key and ${declared} keeps the earlier window`, async () => {
+				const inner = createMemoryIntentStore();
+				let writes = 0;
+				const store: IntentStore = {
+					...inner,
+					update: (id, change) =>
+						inner.update(id, (current) => {
+							const next = change(current);
+							if (next !== undefined) writes += 1;
+							return next;
+						}),
+				};
+				const clock = { now: 1_000 };
+				const admit = async (serverRetentionMs: number | undefined) => {
+					const registry = createIntentRegistry({
+						store,
+						now: () => clock.now,
+						newKey: () => "one-key",
+						...(serverRetentionMs === undefined ? {} : { retryWindow: { serverRetentionMs } }),
+					});
+					const { admitted, record } = await registry.begin({ scope, command: grant });
+					expect(admitted).toBe(true);
+					return { registry, record };
+				};
+				const earlier = await admit(retentions[0]);
+				await store.update(earlier.record.intentId, () => null);
+				clock.now = 5_000;
+				const later = await admit(retentions[1]);
+				// The later attempt may be preserved first.
+				if (status === "unknown") await later.registry.preserve(later.record, 5_000);
+				const sent = { ...earlier.record, attempts: 2, updatedAt: 6_000 };
+				const { fence, record } = await later.registry.preserve(sent, 5_500);
+				expect(fence).toBe("same_key");
+				expect(record).toEqual({
+					...later.record,
+					status: "unknown",
+					createdAt: 1_000,
+					sentAt: 1_000,
+					updatedAt: 6_000,
+					retentionMs,
+					attempts: 2,
+				});
+				// Nothing is left to tighten, so nothing is written, whichever is preserved again.
+				const before = writes;
+				for (const again of [sent, later.record]) {
+					expect(await later.registry.preserve(again, 9_000)).toEqual({
+						fence: "same_key",
+						record,
+					});
+				}
+				expect(writes).toBe(before);
+				const window = { serverRetentionMs: 20_000 };
+				// Between the end of the earlier window and that of the later one.
+				const expired = retentionMs === null ? "RETRY_WINDOW_UNDECLARED" : "RETRY_WINDOW_EXPIRED";
+				expect(retryBlock(record, 1_000 + 10_000, window)).toBe(expired);
+				expect(retryBlock(record, 1_000 + 9_999, window)).toBe(
+					retentionMs === null ? "RETRY_WINDOW_UNDECLARED" : undefined,
+				);
+			});
+	}
+});
+
+test("an attempt updated before the clock was set back stays a rollback for an unknown record with its key and window", async () => {
+	const inner = createMemoryIntentStore();
+	let writes = 0;
+	const store: IntentStore = {
+		...inner,
+		update: (id, change) =>
+			inner.update(id, (current) => {
+				const next = change(current);
+				if (next !== undefined) writes += 1;
+				return next;
+			}),
+	};
+	const registry = createIntentRegistry({
+		store,
+		now: () => 1_000,
+		newKey: () => "one-key",
+		retryWindow: { serverRetentionMs: 10_000 },
+	});
+	const { record } = await registry.begin({ scope, command: grant });
+	await registry.preserve(record, 1_200);
+	const { fence, record: kept } = await registry.preserve({ ...record, updatedAt: 1_900 }, 1_200);
+	expect(fence).toBe("same_key");
+	expect(kept).toEqual({ ...record, status: "unknown", updatedAt: 1_900 });
+	expect(await registry.get(record.intentId)).toEqual(kept);
+	expect(retryBlock(kept, 1_899, { serverRetentionMs: 10_000 })).toBe("CLOCK_ROLLBACK");
+	// Nothing is written for one that was updated earlier, however late it is preserved.
+	const before = writes;
+	expect(await registry.preserve(record, 5_000)).toEqual({ fence: "same_key", record: kept });
+	const same = { ...record, updatedAt: 1_900 };
+	expect(await registry.preserve(same, 5_000)).toEqual({ fence: "same_key", record: kept });
+	expect(writes).toBe(before);
+});
+
+for (const [which, existingAt, recordAt] of [
+	["the record that was found", 1_900, 1_000],
+	["the attempt that is preserved", 1_000, 1_900],
+] as const) {
+	test(`a store that answers with an unknown record of the same window, updated earlier than ${which}, does not confirm it`, async () => {
+		const inner = createMemoryIntentStore();
+		let answer: string | undefined;
+		const registry = createIntentRegistry({
+			store: {
+				...inner,
+				update: async (id, change) => {
+					const stored = await inner.update(id, change);
+					return answer ?? stored;
+				},
+			},
+			now: () => 1_000,
+			newKey: () => "one-key",
+			retryWindow: { serverRetentionMs: 10_000 },
+		});
+		const { record } = await registry.begin({ scope, command: grant });
+		const updated = (updatedAt: number) =>
+			serializeIntentRecord({ ...record, status: "unknown", updatedAt });
+		await inner.update(record.intentId, () => updated(existingAt));
+		answer = updated(1_500);
+		const sent = { ...record, updatedAt: recordAt };
+		const error = await registry.preserve(sent, 1_200).then(
+			() => undefined,
+			(thrown: unknown) => thrown,
+		);
+		expect(error).toBeInstanceOf(SharingKitUnavailableError);
+		expect(error).toMatchObject({
+			code: "STORAGE_UNAVAILABLE",
+			message: "Intent storage did not keep the update time",
+		});
+		expect(requiredHorizonFrom(error)).toEqual({
+			...record,
+			status: "unknown",
+			updatedAt: 1_900,
+		});
+		// The later one of the two is enough, also when it is preserved only after that.
+		answer = updated(1_900);
+		expect(await registry.preserve(sent, 5_000)).toMatchObject({
+			fence: "same_key",
+			record: { updatedAt: 1_900 },
+		});
+	});
+}
+
+test("a store that answers with an unknown record updated earlier than the abandoned one that was found does not confirm it", async () => {
+	const inner = createMemoryIntentStore();
+	let answer: string | undefined;
+	let writes = 0;
+	const registry = createIntentRegistry({
+		store: {
+			...inner,
+			update: async (id, change) => {
+				const stored = await inner.update(id, (current) => {
+					const next = change(current);
+					if (next !== undefined) writes += 1;
+					return next;
+				});
+				return answer ?? stored;
+			},
+		},
+		now: () => 1_000,
+		newKey: () => "one-key",
+		retryWindow: { serverRetentionMs: 10_000 },
+	});
+	const { record } = await registry.begin({ scope, command: grant });
+	const abandoned = { ...record, status: "abandoned" as const, updatedAt: 1_900 };
+	await inner.update(record.intentId, () => serializeIntentRecord(abandoned));
+	writes = 0;
+	// What is abandoned stays so, and nothing is written.
+	expect(await registry.preserve(record, 1_200)).toEqual({ fence: "same_key", record: abandoned });
+	const unknown = (updatedAt: number, key = "one-key") =>
+		serializeIntentRecord({ ...record, status: "unknown", updatedAt, idempotencyKey: key });
+	// A peer puts an unknown one in its place before the store reads it back.
+	answer = unknown(1_500);
+	const error = await registry.preserve(record, 1_200).then(
+		() => undefined,
+		(thrown: unknown) => thrown,
+	);
+	expect(error).toBeInstanceOf(SharingKitUnavailableError);
+	expect(error).toMatchObject({
+		code: "STORAGE_UNAVAILABLE",
+		message: "Intent storage did not keep the update time",
+	});
+	expect(requiredHorizonFrom(error)).toEqual({ ...record, updatedAt: 1_900 });
+	answer = unknown(1_500, "peer-key");
+	const other = await registry.preserve(record, 1_200);
+	expect(other).toMatchObject({ fence: "other_key" });
+	expect(requiredHorizonFrom(other)).toEqual({ ...record, updatedAt: 1_900 });
+	answer = unknown(1_900);
+	expect(await registry.preserve(record, 1_200)).toMatchObject({
+		fence: "same_key",
+		record: { status: "unknown", updatedAt: 1_900 },
+	});
+	expect(writes).toBe(0);
+	expect(await inner.read(record.intentId)).toBe(serializeIntentRecord(abandoned));
+});
+
+describe("a store that rejects every call with one error object", () => {
+	for (const order of ["one after the other", "at the same time"] as const) {
+		test(`each preservation that fails ${order} keeps its own retry window`, async () => {
+			const inner = createMemoryIntentStore();
+			const down = new SharingKitUnavailableError("ATOMICITY_UNAVAILABLE", "one error for all");
+			const keys = ["one-key", "one-key", "other-key"];
+			let failing = false;
+			const store: IntentStore = {
+				...inner,
+				update: async (id, change) => {
+					const stored = await inner.update(id, (current) => {
+						const next = change(current);
+						return failing ? undefined : next;
+					});
+					if (failing) throw down;
+					return stored;
+				},
+			};
+			const registry = createIntentRegistry({
+				store,
+				now: () => 5_000,
+				newKey: () => keys.shift() ?? "late-key",
+			});
+			const records: IntentRecord[] = [];
+			// Two intents repeat one key, and a third has its own.
+			for (const role of ["viewer", "editor", "owner"]) {
+				const { record } = await registry.begin({ scope, command: { ...grant, role } });
+				const earlier = 1_000 + records.length;
+				records.push(record);
+				await inner.update(record.intentId, () =>
+					serializeIntentRecord({ ...record, createdAt: earlier, sentAt: earlier }),
+				);
+			}
+			failing = true;
+			const attempt = (record: IntentRecord) =>
+				registry.preserve(record, 6_000).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+			const errors: unknown[] = [];
+			if (order === "at the same time") errors.push(...(await Promise.all(records.map(attempt))));
+			else for (const record of records) errors.push(await attempt(record));
+			expect(new Set(errors).size).toBe(3);
+			for (const [index, error] of errors.entries()) {
+				expect(error).toBeInstanceOf(SharingKitUnavailableError);
+				expect(error).toMatchObject({ code: down.code, message: down.message });
+				expect(requiredHorizonFrom(error)).toMatchObject({
+					intentId: records[index]?.intentId as string,
+					idempotencyKey: records[index]?.idempotencyKey as string,
+					sentAt: 1_000 + index,
+				});
+			}
+			expect(requiredHorizonFrom(down)).toBeUndefined();
+		});
+	}
+});
+
+describe("a preservation that its caller may defer", () => {
+	/** A record of a page that is gone, removed again, and a store that runs each callback twice. */
+	async function twice() {
+		const inner = createMemoryIntentStore();
+		const { record } = await createIntentRegistry({ store: inner }).begin({
+			scope,
+			command: grant,
+		});
+		const { intentId } = record;
+		await inner.update(intentId, () => null);
+		const registry = createIntentRegistry({
+			store: {
+				...inner,
+				async update(id, change) {
+					// An optimistic store, whose first write loses.
+					change(await inner.read(id));
+					return inner.update(id, change);
+				},
+			},
+		});
+		return { inner, record, intentId, registry };
+	}
+
+	for (const found of ["nothing", "a pending record", "another key"] as const) {
+		test(`leaves the store as it is when it finds ${found}`, async () => {
+			const { inner, record, intentId, registry } = await twice();
+			const stored =
+				found === "nothing"
+					? null
+					: serializeIntentRecord(
+							found === "another key" ? { ...record, idempotencyKey: "other-key" } : record,
+						);
+			await inner.update(intentId, () => stored);
+			const kept = await registry.preserve(
+				withPreserveGuard(record, () => true),
+				record.sentAt,
+			);
+			expect(kept).toEqual({ fence: "same_key", record });
+			expect(await inner.read(intentId)).toBe(stored);
+		});
+	}
+
+	test("asks again whenever the store runs it again, and only the last answer counts", async () => {
+		for (const last of [true, false]) {
+			const { inner, record, intentId, registry } = await twice();
+			const answers = [!last, last];
+			const guarded = withPreserveGuard(record, () => answers.shift() === true);
+			const kept = await registry.preserve(guarded, record.sentAt);
+			expect(answers).toEqual([]);
+			expect(kept.fence).toBe(last ? "same_key" : "restored");
+			expect((await inner.read(intentId)) === null).toBe(last);
+		}
+	});
+
+	test("does not trust a record the store cannot parse only when it was not deferred", async () => {
+		const { inner, record, intentId, registry } = await twice();
+		await inner.update(intentId, () => "not a record");
+		let defer = true;
+		const guarded = withPreserveGuard(record, () => defer);
+		expect(await registry.preserve(guarded, record.sentAt)).toMatchObject({ fence: "same_key" });
+		defer = false;
+		expect(await rejection(registry.preserve(guarded, record.sentAt))).toBe("STORAGE_UNAVAILABLE");
+	});
+
+	test("a copy of the record is not guarded", async () => {
+		const { record, registry } = await twice();
+		const guarded = withPreserveGuard(record, () => true);
+		expect(guarded).toEqual(record);
+		expect(await registry.preserve({ ...guarded }, record.sentAt)).toMatchObject({
+			fence: "restored",
+		});
 	});
 });
