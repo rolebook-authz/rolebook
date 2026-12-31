@@ -362,8 +362,8 @@ inherited access (`sharing.inheritance/1`) are implemented. Inherited access is 
   Sharing takes no lock on application tables: an atomic creation (row and initialization in one
   transaction) is ordered by the tenant barrier, and creating the row and initializing it in
   separate transactions is unsupported for inheriting types. An uninitialized out-of-band row
-  blocks enrollment and activation until the application removes it (and any quarantine a read may
-  have set must be released via `releaseQuarantine()`).
+  blocks enrollment until it is initialized or removed, and blocks activation until it is removed
+  (and any quarantine a read may have set must be released via `releaseQuarantine()`).
 - **Governed inherited access.** An active admission must match the evaluating versioned Sharing definition before governance reads or writes state. Ancestor memberships participate in effect-time approval and their denies bind owner recovery. Fresh governed ownership transfers are refused at inheriting scopes. The governance binding defaults to refusing inherited invitation authority. Set `allowInheritedUngovernedInvitations` only when ancestor invitations may bypass approval.
 
 - **Known operational limit: blocked readmission.** When a policy publish, tenant custom-role
