@@ -20,6 +20,7 @@ import {
 	createSqlTeamDirectory,
 	DEFAULT_SQL_TEAM_TABLES,
 } from "../src/sql.js";
+import { expectMemberIdBoundaries } from "./members-of-world.js";
 import {
 	addTeamMemberSql,
 	baseIdentity,
@@ -124,6 +125,12 @@ function interleaveBeforeMutation(adapter: SharingAdapter, interleave: () => Pro
 
 for (const store of ["sql", "better-auth"] as const) {
 	describe(`PGlite teams with the ${store} directory`, () => {
+		test("membersOf checks UTF-16 boundaries with standard_conforming_strings off", async () => {
+			const db = await database(store);
+			await db.exec("SET standard_conforming_strings = off");
+			await expectMemberIdBoundaries(db, postgresTeamsStack(db, store).directory, store);
+		});
+
 		test("a duplicated team-membership row is one membership for reads and fenced mutations", async () => {
 			const db = await database(store);
 			const stack = postgresTeamsStack(db, store);

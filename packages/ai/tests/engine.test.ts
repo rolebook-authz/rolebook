@@ -959,6 +959,21 @@ describe("edits", () => {
 		expect(edit.recoveries).toHaveLength(1);
 	});
 
+	test("aborting after an unavailable update without a handle leaves the outcome unknown", async () => {
+		const source = new AbortController();
+		const scripted = scriptedRun([failed("UNAVAILABLE"), committed]);
+		const update = scripted.bound.update;
+		scripted.bound.update = async (...args) => {
+			const result = await update(...args);
+			source.abort();
+			return result;
+		};
+		const edit = editing({ options: { session: sessionOf({ run: scripted.run }) } });
+		await expect(edit.run({ abortSignal: source.signal })).rejects.toEqual(code("OUTCOME_UNKNOWN"));
+		expect(scripted.updates).toHaveLength(1);
+		expect(scripted.recoveries).toHaveLength(0);
+	});
+
 	test("a lost answer is repeated once under the same ID, then settled", async () => {
 		const retried = editing({
 			answers: [failed("UNAVAILABLE"), { ...committed, status: "replayed" }],

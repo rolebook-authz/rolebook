@@ -198,7 +198,7 @@ function membersQuery(compiled: CompiledDirectoryTables, afterCursor: boolean): 
 	SELECT NULL AS subject_id WHERE EXISTS (
 		SELECT 1 FROM ${cte}
 		WHERE member_id IS NULL OR member_id = '' OR instr(member_id, char(0)) > 0
-		OR length(member_id) > 128
+		OR length(CAST(member_id AS BLOB)) > 512 OR length(member_id) > 128
 		OR CASE WHEN length(member_id) BETWEEN 65 AND 128
 			AND member_id GLOB ('*[' || char(65536) || '-' || char(1114111) || ']*')
 		THEN length(member_id) + (
@@ -284,7 +284,7 @@ export function createSqliteTeamDirectory(
 				"INVALID_LIMIT",
 				`limit must be an integer from 1 to ${MAX_MEMBERS_PAGE_LIMIT}`,
 			);
-		if (cursor !== undefined && !validOpaqueId(cursor))
+		if (cursor !== undefined && (!validOpaqueId(cursor) || cursor.includes("\0")))
 			throw new TeamDirectoryError("TEAM_RECORD_INVALID", "a member cursor must be an opaque ID");
 		// Only a team of this directory's type, in a well-formed tenant, can have members.
 		if (group.type !== teamType || !validOpaqueId(group.id) || !validOpaqueId(tenantId))

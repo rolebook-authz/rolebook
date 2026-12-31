@@ -89,6 +89,11 @@ export function assertSafeSkillsClone(
 			"destination clone has uncommitted or untracked changes or ignored files",
 		);
 	}
+	// Status can omit local edits to skip-worktree (S) or assume-unchanged (lowercase) files.
+	const tracked = git(["ls-files", "-v", "-z"], resolvedDest);
+	if (/(?:^|\0)[Sa-z] /.test(tracked)) {
+		throw new BuildFailure(resolvedDest, "destination clone has index flags that can hide edits");
+	}
 }
 
 /**

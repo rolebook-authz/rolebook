@@ -3,7 +3,7 @@ name: Publish SDKs
   workflow_dispatch:
     inputs:
       commit:
-        description: Full 40-character source SHA already merged into main
+        description: Full 40-character SHA of a first-parent revision of main
         type: string
         required: true
       version:

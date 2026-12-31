@@ -304,6 +304,28 @@ for (const store of ["sql", "better-auth"] as const) {
 			);
 		}, 60_000);
 
+		test("membersOf checks UTF-16 boundaries with standard_conforming_strings off", async () => {
+			const { schema, executor } = await prepare(store);
+			const client = await connect(schema);
+			try {
+				await client.query("SET standard_conforming_strings = off");
+				const session: ParameterizedSqlExecutor = {
+					...executor,
+					async query<TRow extends SqlRow = SqlRow>(sql: string, values: readonly SqlValue[] = []) {
+						return sqlResult(await client.query<TRow>(sql, [...values]));
+					},
+				};
+				await expectMemberIdBoundaries(
+					client,
+					teamsStackOver(session, store, schema).directory,
+					store,
+					schema,
+				);
+			} finally {
+				await client.end();
+			}
+		}, 60_000);
+
 		test("membersOf lists one canonical text identity for integer, uuid and text IDs", async () => {
 			if (store !== "sql") return;
 			const { schema, executor } = await prepare(store);

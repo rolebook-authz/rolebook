@@ -207,7 +207,7 @@ for (const mode of ["tenant-column", "globally-unique"] as const) {
 					directory.membersOf({ tenantId: tenantA, group: design, limit }),
 					"INVALID_LIMIT",
 				);
-			for (const cursor of ["", "c".repeat(129), 42 as never, null as never])
+			for (const cursor of ["", "a\0b", "c".repeat(129), 42 as never, null as never])
 				await rejectsWith(
 					directory.membersOf({ tenantId: tenantA, group: design, limit: 10, cursor }),
 					"TEAM_RECORD_INVALID",
@@ -733,6 +733,25 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 		expect(page.members).toEqual([{ type: "user", id: "a".repeat(128) }]);
 		expect(transfers).toEqual([2]);
 		expect((await traverseMembers(directory, tenantA, group, 100)).ids).toEqual(binaryOrder(ids));
+	});
+
+	test("rejects oversized ill-formed UTF-8 beyond the page and lookahead", async () => {
+		const db = await createSeededDb("tenant-column");
+		const directory = createSqliteTeamDirectory({ executor: db });
+		const input = { tenantId: tenantA, group: design, limit: 1 };
+		const page = await directory.membersOf(input);
+		// SQLite counts this lead byte and all following continuation bytes as one character.
+		const bytes = new Uint8Array(513).fill(0x80);
+		bytes[0] = 0xc0;
+		await sqlRun(db, "INSERT INTO team_member VALUES (?, 'design', CAST(? AS TEXT))", [
+			tenantA,
+			bytes,
+		]);
+		await rejectsWith(directory.membersOf(input), "TEAM_RECORD_INVALID");
+		await rejectsWith(
+			directory.membersOf({ ...input, cursor: page.nextCursor as string }),
+			"TEAM_RECORD_INVALID",
+		);
 	});
 
 	test("fails closed on continuation pages when a malformed membership (NULL, REAL, BLOB, empty, oversized) exists", async () => {

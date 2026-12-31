@@ -215,6 +215,15 @@ export interface SqlTeamDirectoryOptions {
 /** The largest `limit` `membersOf()` accepts. */
 const MAX_MEMBERS_PAGE_LIMIT = 100;
 
+// Match sharing-postgres across server encodings. Each UTF-8 lead byte starts a code point,
+// and four-byte sequences contribute a second UTF-16 unit. E strings always process escapes.
+function utf16UnitCountSql(bytes: string): string {
+	const hexPairs = `regexp_replace(encode(${bytes}, 'hex') COLLATE "C", '(..)', E'\\\\1,', 'g')`;
+	const pairsMatching = (pattern: string) =>
+		`(length(${hexPairs}) - length(regexp_replace(${hexPairs}, '${pattern}', '', 'g'))) / 3`;
+	return `(octet_length(${bytes}) - ${pairsMatching("[89ab].,")} + ${pairsMatching("f[0-7],")})`;
+}
+
 /**
  * One page of a team's direct members in the explicit tenant `$1`: `$2` is the team ID, compared
  * as the team row's canonical text under the binary `"C"` collation so no other spelling matches,
@@ -224,17 +233,17 @@ const MAX_MEMBERS_PAGE_LIMIT = 100;
 function membersQuery(compiled: CompiledTables, afterCursor: boolean): string {
 	const subjectId = exactText(`membership.${compiled.memberSubjectId}`);
 	const cursorFilter = afterCursor ? "WHERE member_id > $4" : "";
-	// PostgreSQL text cannot contain NUL. Count supplementary code points twice, as in
-	// JavaScript, and surface one NULL sentinel even if the invalid ID is outside the page.
+	const units = utf16UnitCountSql("convert_to(member_id, 'UTF8')");
+	// PostgreSQL text cannot contain NUL. Surface one NULL sentinel for any malformed ID,
+	// including rows outside this page. Only ambiguous byte lengths need the exact count.
 	return `WITH members AS (
 		SELECT DISTINCT ${subjectId} AS member_id FROM ${membershipJoin(compiled)}
 		AND ${exactText(`team.${compiled.teamId}`)} = $2
 	)
 	SELECT NULL::text AS subject_id WHERE EXISTS (
 		SELECT 1 FROM members
-		WHERE member_id IS NULL OR member_id = '' OR length(member_id) > 128
-		OR (length(member_id) BETWEEN 65 AND 128
-			AND length(regexp_replace(member_id, U&'[\\+010000-\\+10FFFF]', 'xx', 'g')) > 128)
+		WHERE member_id IS NULL OR octet_length(member_id) NOT BETWEEN 1 AND 512
+		OR (octet_length(member_id) > 128 AND ${units} > 128)
 	)
 	UNION ALL (
 		SELECT member_id AS subject_id FROM members ${cursorFilter} ORDER BY member_id LIMIT $3
@@ -302,7 +311,7 @@ export function createSqlTeamDirectory(
 				"INVALID_LIMIT",
 				`limit must be an integer from 1 to ${MAX_MEMBERS_PAGE_LIMIT}`,
 			);
-		if (cursor !== undefined && !validOpaqueId(cursor))
+		if (cursor !== undefined && (!validOpaqueId(cursor) || cursor.includes("\0")))
 			throw new TeamDirectoryError("TEAM_RECORD_INVALID", "a member cursor must be an opaque ID");
 		// Only a team of this directory's type, in a well-formed tenant, can have members.
 		if (group.type !== teamType || !validOpaqueId(group.id) || !validOpaqueId(tenantId))

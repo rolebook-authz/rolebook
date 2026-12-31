@@ -96,7 +96,7 @@ for (const store of ["sql", "better-auth"] as const) {
 					directory.membersOf({ tenantId: tenantA, group: design, limit }),
 					"INVALID_LIMIT",
 				);
-			for (const cursor of ["", "c".repeat(129), 42 as never, null as never])
+			for (const cursor of ["", "a\0b", "c".repeat(129), 42 as never, null as never])
 				await rejectsWith(
 					directory.membersOf({ tenantId: tenantA, group: design, limit: 10, cursor }),
 					"TEAM_RECORD_INVALID",

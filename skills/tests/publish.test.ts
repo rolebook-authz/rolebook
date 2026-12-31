@@ -235,3 +235,34 @@ test("the mirror guard preserves ignored and hidden untracked destination files"
 		rmSync(clone, { recursive: true, force: true });
 	}
 });
+
+for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+	test(`the mirror guard preserves edits hidden by ${flag}`, () => {
+		const clone = mkdtempSync(resolve(tmpdir(), "rolebook-skills-clone-"));
+		const git = (...args: string[]) => execFileSync("git", args, { cwd: clone, encoding: "utf8" });
+		try {
+			git("init", "-q");
+			git("remote", "add", "origin", "https://github.com/rolebook-authz/rolebook-skills.git");
+			const file = resolve(clone, "README.md");
+			writeFileSync(file, "original\n");
+			git("add", "README.md");
+			git(
+				"-c",
+				"user.name=Fixture",
+				"-c",
+				"user.email=fixture@example.test",
+				"commit",
+				"--no-gpg-sign",
+				"-qm",
+				"Add readme",
+			);
+			git("update-index", flag, "README.md");
+			writeFileSync(file, "local edits\n");
+			expect(git("status", "--porcelain")).toBe("");
+			expect(() => assertSafeSkillsClone(clone)).toThrow(/index flags/);
+			expect(readFileSync(file, "utf8")).toBe("local edits\n");
+		} finally {
+			rmSync(clone, { recursive: true, force: true });
+		}
+	});
+}
