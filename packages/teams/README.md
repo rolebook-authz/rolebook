@@ -335,7 +335,7 @@ counting (for example, how many people a grant to the team reaches):
 **It does not authorize.** Like `teamsOf()`, it is a trusted server-side directory API: the caller
 must decide whether the requester may see this team's members before calling it. **The cursor is
 not sealed.** `nextCursor` is the last returned subject ID, and the next page starts strictly after
-it; a cursor that is not a valid opaque ID throws `TEAM_RECORD_INVALID`. It is bound to nothing, so
+it; a cursor that is not a valid opaque ID or contains an embedded NUL throws `TEAM_RECORD_INVALID` (even when stored member IDs are valid). It is bound to nothing, so
 never accept it from an untrusted client. `membersOf()` lists team membership only: it is not a "who
 can access this resource" query and not a "what can this other person access" query.
 

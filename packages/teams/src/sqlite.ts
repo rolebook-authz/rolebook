@@ -188,8 +188,9 @@ function membersQuery(compiled: CompiledDirectoryTables, afterCursor: boolean): 
 	const cte = compiled.membersCte;
 	const cursorFilter = afterCursor ? "WHERE member_id > ?3" : "";
 	const limitParam = afterCursor ? "?4" : "?3";
-	// SQLite length counts code points up to the first NUL. Only 65–128 code points with
-	// supplementary characters need counting individually to get the UTF-16 length.
+	// Reject NULL, empty, embedded NUL, bytes past the active encoding's 128-unit cap (384 UTF-8,
+	// 256 UTF-16), >128 code points, and any 129–384 byte UTF-8 row that is ill-formed or exceeds
+	// 128 UTF-16 units.
 	return `WITH ${cte} AS (
 		SELECT DISTINCT ${subjectId} AS member_id FROM ${membershipJoin(compiled)}
 		AND ${canonicalParamEquals(`team.${compiled.teamId}`, "?2")}
@@ -198,14 +199,25 @@ function membersQuery(compiled: CompiledDirectoryTables, afterCursor: boolean): 
 	SELECT NULL AS subject_id WHERE EXISTS (
 		SELECT 1 FROM ${cte}
 		WHERE member_id IS NULL OR member_id = '' OR instr(member_id, char(0)) > 0
-		OR length(CAST(member_id AS BLOB)) > 512 OR length(member_id) > 128
-		OR CASE WHEN length(member_id) BETWEEN 65 AND 128
-			AND member_id GLOB ('*[' || char(65536) || '-' || char(1114111) || ']*')
-		THEN length(member_id) + (
+		OR length(CAST(member_id AS BLOB)) > CASE WHEN (SELECT encoding FROM pragma_encoding) = 'UTF-8' THEN 384 ELSE 256 END
+		OR length(member_id) > 128
+		OR CASE WHEN (SELECT encoding FROM pragma_encoding) = 'UTF-8'
+			AND length(CAST(member_id AS BLOB)) BETWEEN 129 AND 384
+		THEN (
 			WITH RECURSIVE positions(i) AS (
 				SELECT 1 UNION ALL SELECT i + 1 FROM positions WHERE i < length(member_id)
+			),
+			chars(n, h) AS (
+				SELECT length(CAST(substr(member_id, i, 1) AS BLOB)), hex(CAST(substr(member_id, i, 1) AS BLOB))
+				FROM positions
 			)
-			SELECT count(*) FROM positions WHERE unicode(substr(member_id, i, 1)) > 65535
+			SELECT COALESCE(SUM(CASE
+				WHEN n = 1 AND h <= '7F' THEN 1
+				WHEN n = 2 AND h BETWEEN 'C280' AND 'DFBF' THEN 1
+				WHEN n = 3 AND (h BETWEEN 'E0A080' AND 'ED9FBF' OR h BETWEEN 'EE8080' AND 'EFBFBF') THEN 1
+				WHEN n = 4 AND h BETWEEN 'F0908080' AND 'F48FBFBF' THEN 2
+				ELSE 129
+			END), 0) FROM chars
 		) > 128 ELSE 0 END
 	)
 	UNION ALL SELECT member_id AS subject_id FROM (

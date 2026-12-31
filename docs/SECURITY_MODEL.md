@@ -342,12 +342,14 @@ inherited access (`sharing.inheritance/1`) are implemented. Inherited access is 
   configuration generation change invalidates the active admission until the tenant is activated
   again. On initial admission—or on readmission without a matching version 4 receipt-bound
   authority baseline (for example after an older receipt, quarantine release, authority epoch
-  rotation, or changed configuration or inherited authority semantics)—activation refuses while
-  any stored membership on a would-be inheriting scope carries a reaching allow. Once activation
-  writes a version 4 baseline binding the admitted authority semantics to its receipt, subsequent
-  policy or custom-role generations whose authority semantics match that baseline exactly may
-  retain existing reaching grants during readmission; operators can scan a candidate beforehand
-  with `previewPublishReadmission()` while the old generation is active. The configuration
+  rotation, or a policy, custom-role, or configuration change that alters the admitted authority
+  semantics)—activation refuses while any stored membership on a would-be inheriting scope
+  carries a reaching allow. Once activation writes a version 4 baseline binding the admitted
+  authority semantics to its receipt, subsequent generations whose authority semantics match
+  that baseline exactly (including a configuration-generation label change that preserves the
+  authority-semantics digest) may retain existing reaching grants during readmission; operators
+  can scan a candidate beforehand with `previewPublishReadmission()` while the old generation is
+  active. The configuration
   generation binds the hierarchy command map, the opted-in types and their member and ownership
   roles, public actions and management permissions. Every inherited read, strict listing page and
   enrolled command (replays included) refuses (`policy_incompatible`) when the evaluating
@@ -367,7 +369,8 @@ inherited access (`sharing.inheritance/1`) are implemented. Inherited access is 
 - **Governed inherited access.** An active admission must match the evaluating versioned Sharing definition before governance reads or writes state. Ancestor memberships participate in effect-time approval and their denies bind owner recovery. Fresh governed ownership transfers are refused at inheriting scopes. The governance binding defaults to refusing inherited invitation authority. Set `allowInheritedUngovernedInvitations` only when ancestor invitations may bypass approval.
 
 - **Known operational limit: blocked readmission.** When a policy publish, tenant custom-role
-  change, or configuration change does not match a version 4 receipt-bound baseline, re-activation
+  change, or configuration change alters the admitted authority semantics or otherwise lacks a
+  matching version 4 receipt-bound baseline, re-activation
   refuses while a stored membership on an inheriting scope carries a reaching allow, and
   membership writes remain refused until the tenant is active, so blocking grants cannot be
   revoked in between. Recovery uses ordinary authorized operations—publishing a bridge generation

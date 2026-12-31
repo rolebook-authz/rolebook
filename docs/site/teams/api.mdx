@@ -144,7 +144,7 @@ counting: ordered by subject ID as exact strings in the database's binary order,
 100 (otherwise `TeamDirectoryError` `INVALID_LIMIT`). Teams are flat: no team is returned and nothing is
 expanded. A team that does not exist in the tenant, or exists only in another tenant, gives an empty exhausted
 page. A malformed row fails the whole call with `TEAM_RECORD_INVALID`, as does a cursor that is not a valid
-opaque ID. A full traversal contains a subject exactly when `teamsOf()` for that subject reports the team.
+opaque ID or contains an embedded NUL (even when stored member IDs are valid). A full traversal contains a subject exactly when `teamsOf()` for that subject reports the team.
 
 Identities are canonical text: on PostgreSQL, the column's text form (`::text`) under the binary `"C"`
 collation, deduplicated before the limit, for `text`, `varchar`, `citext`, `uuid` and integer columns; on

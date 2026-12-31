@@ -735,23 +735,31 @@ describe("SQLite membersOf canonical identities, collation, and tenant isolation
 		expect((await traverseMembers(directory, tenantA, group, 100)).ids).toEqual(binaryOrder(ids));
 	});
 
-	test("rejects oversized ill-formed UTF-8 beyond the page and lookahead", async () => {
-		const db = await createSeededDb("tenant-column");
-		const directory = createSqliteTeamDirectory({ executor: db });
-		const input = { tenantId: tenantA, group: design, limit: 1 };
-		const page = await directory.membersOf(input);
-		// SQLite counts this lead byte and all following continuation bytes as one character.
-		const bytes = new Uint8Array(513).fill(0x80);
-		bytes[0] = 0xc0;
-		await sqlRun(db, "INSERT INTO team_member VALUES (?, 'design', CAST(? AS TEXT))", [
-			tenantA,
-			bytes,
-		]);
-		await rejectsWith(directory.membersOf(input), "TEAM_RECORD_INVALID");
-		await rejectsWith(
-			directory.membersOf({ ...input, cursor: page.nextCursor as string }),
-			"TEAM_RECORD_INVALID",
-		);
+	test("rejects oversized and below-512-byte ill-formed UTF-8 beyond the page and lookahead", async () => {
+		const prefixZ = new Uint8Array(65).fill(0x7a);
+		const invalidSamples: readonly Uint8Array[] = [
+			new Uint8Array([...prefixZ, 0xc0, ...new Uint8Array(128).fill(0x80)]),
+			new Uint8Array([0xc0, ...new Uint8Array(128).fill(0x80)]),
+			new Uint8Array(Array.from({ length: 128 }, () => [0xc0, 0x80]).flat()),
+			new Uint8Array(Array.from({ length: 65 }, () => [0xf5, 0x80, 0x80, 0x80]).flat()),
+			new Uint8Array(Array.from({ length: 65 }, () => [0xed, 0xa0, 0x80]).flat()),
+			new Uint8Array([0xc0, ...new Uint8Array(512).fill(0x80)]),
+		];
+		for (const bytes of invalidSamples) {
+			const db = await createSeededDb("tenant-column");
+			const directory = createSqliteTeamDirectory({ executor: db });
+			const input = { tenantId: tenantA, group: design, limit: 1 };
+			const page = await directory.membersOf(input);
+			await sqlRun(db, "INSERT INTO team_member VALUES (?, 'design', CAST(? AS TEXT))", [
+				tenantA,
+				bytes,
+			]);
+			await rejectsWith(directory.membersOf(input), "TEAM_RECORD_INVALID");
+			await rejectsWith(
+				directory.membersOf({ ...input, cursor: page.nextCursor as string }),
+				"TEAM_RECORD_INVALID",
+			);
+		}
 	});
 
 	test("fails closed on continuation pages when a malformed membership (NULL, REAL, BLOB, empty, oversized) exists", async () => {
