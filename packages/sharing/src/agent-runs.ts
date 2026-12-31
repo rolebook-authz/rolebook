@@ -26,6 +26,7 @@ import type { DelegationAnchor } from "./delegated-authority-types.js";
 import { captureUntrusted } from "./delegated-capture.js";
 import { delegatedCheckLoader } from "./delegated-check-load.js";
 import type { DelegatedDispatchOptions } from "./delegated-dispatch.js";
+import { expiryFailure } from "./delegated-expiry.js";
 import { agentRunRootIssuer } from "./delegated-grant-service.js";
 import { concreteField, concretePermission } from "./delegated-grants.js";
 import type { ResolvedOutcome } from "./delegated-outcome.js";
@@ -410,7 +411,7 @@ export function createAgentRuns<Tx, Credential, Receipt>(
 					const gate = await admit(owner.tenantId);
 					return transaction(async (tx) => {
 						const session = await grantSession(tx);
-						const { code, run } = await core.issueRun({
+						const { code, run, expiry } = await core.issueRun({
 							session,
 							owner,
 							mandate,
@@ -425,7 +426,12 @@ export function createAgentRuns<Tx, Credential, Receipt>(
 								((started) =>
 									recordBinding(tx, Object.freeze({ owner, idempotencyKey, run: started }))),
 						});
-						await assertAdmitted(gate, session);
+						const sealedAt = await assertAdmitted(gate, session);
+						if (code === "APPLIED") {
+							const expired = expiryFailure(expiry, sealedAt);
+							if (expired) throw new RunRollback(expired);
+							if (!(mandate.expiresAt > sealedAt)) throw new RunRollback("REFUSED");
+						}
 						return { ok: true, code, run };
 					});
 				},

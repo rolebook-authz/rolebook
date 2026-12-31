@@ -397,8 +397,9 @@ can.
 - `list(owner)` returns the pending requests, 50 at a time and at most 100 with `limit`. An entry
   names the agent and the run, but not the target.
 - `review(owner, requestId)` returns the exact mandate: agent, target, operations, fields and end. It
-  answers `REFUSED` unless the owner could approve the request now, so it never shows a resource that
-  the owner may not access. It makes the checks of an approval, listed below, and issues nothing.
+  answers `CONFLICT` if the request was already decided, cancelled or lapsed, and `REFUSED` for any
+  other failed check, so it never shows a resource that the owner may not access. It makes the checks
+  of an approval, listed below, and issues nothing.
 - `decide(owner, requestId, "issue")` starts the new run. `decide(owner, requestId, "reject")` closes
   the request.
 

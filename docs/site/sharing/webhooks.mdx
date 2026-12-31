@@ -316,10 +316,14 @@ for the same endpoint, stage and code.
   cluster, in any database, holds back every audit row whose transaction ID is at or above its
   own, for every tenant and subscription, until it ends**; watch for old transactions
   (`pg_stat_activity.backend_xid`, `pg_prepared_xacts`). Sharing
-  mutations write at most one access change per resource per transaction and update the
-  resource's revision under `SERIALIZABLE`, so for one resource transaction-ID order is commit
-  order. Rows of one transaction are paged by resource and event ID. On SQLite each audit row's
-  position is assigned under the write lock its transaction holds until it commits.
+  mutations update the resource's revision under `SERIALIZABLE`, so for one resource
+  transaction-ID order is commit order. SQLite assigns each row a position under the write lock
+  its transaction holds until commit.
+- **Several changes in one transaction.** A multi-member import or its rollback can write several
+  audit records for the same resource. Delivery includes every supported access-change record
+  (other lifecycle records such as `resource.initialized` and `resource.deleted` are not queued)
+  in database paging order, by `event_id` on PostgreSQL and row position on SQLite. Manifest
+  order is not guaranteed.
 - **Duplicates.** A crash after the request but before the acknowledgement, a timeout after the
   receiver had already processed the request, or a requeue sends the same `id` again. A crash after
   claiming but before sending loses nothing: the lease expires and the entry is claimed again. A

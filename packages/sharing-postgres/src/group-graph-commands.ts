@@ -44,6 +44,7 @@ import {
 	type HierarchyControlTableNames,
 } from "./hierarchy-profile.js";
 import { postgresHierarchySession, postgresInheritedReadSession } from "./hierarchy-store.js";
+import { postgresSealValid } from "./hierarchy-writer-support.js";
 import {
 	type createPostgresLocalIdentityProjection,
 	isPostgresLocalIdentityProjection,
@@ -193,7 +194,11 @@ export function createPostgresGroupGraphFacade(options: PostgresGroupGraphFacade
 		admission: HierarchyAdmissionRow | undefined,
 		enrollmentMark: string | null,
 	): Promise<
-		| { readonly ok: true; readonly binding: GroupGraphControlBinding }
+		| {
+				readonly ok: true;
+				readonly binding: GroupGraphControlBinding;
+				readonly expiries: readonly string[];
+		  }
 		| { readonly ok: false; readonly outcome: PostgresGroupGraphOutcome }
 	> {
 		const row = await lockPostgresTenantBootstrapRow(integrity, tx, tenantId);
@@ -287,7 +292,7 @@ export function createPostgresGroupGraphFacade(options: PostgresGroupGraphFacade
 			groupType: teamType,
 		});
 		if (!decision.allowed) return { ok: false, outcome: { status: "denied", decision } };
-		return { ok: true, binding: bound.binding };
+		return { ok: true, binding: bound.binding, expiries: local.expiryDependencies };
 	}
 
 	async function prefix(
@@ -386,6 +391,9 @@ export function createPostgresGroupGraphFacade(options: PostgresGroupGraphFacade
 		);
 		if (!committed.ok) throw new HierarchyUnavailableError("identity_unavailable");
 		if (action !== "activate" && outcome.status !== "denied") await store.advanceLockToken();
+		const expiries = [...loaded.expiries, ...committed.expiries];
+		if (expiries.length && !(await postgresSealValid(tx, expiries, null)))
+			throw new HierarchyUnavailableError("identity_unavailable");
 		return outcome;
 	}
 

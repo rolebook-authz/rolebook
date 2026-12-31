@@ -478,6 +478,47 @@ describe("postgres group graph facade coverage", () => {
 		await world.database.close();
 	});
 
+	test("seals both control reads after the graph lock token advances", async () => {
+		const world = await openWorld();
+		try {
+			await world.facade.activate(TENANT);
+			const executor: ParameterizedSqlExecutor = {
+				...world.executor,
+				transaction: (options, work) =>
+					world.executor.transaction(options, async (tx) => {
+						await tx.query(
+							"UPDATE identity_projection SET expires_at = transaction_timestamp() + interval '1 hour'",
+						);
+						let advanced = false;
+						return work(
+							asSerializablePostgresTransaction({
+								...tx,
+								query(sql, values) {
+									if (sql.includes("SET lock_token = lock_token + 1")) advanced = true;
+									if (sql.includes("clock_timestamp()")) {
+										expect(advanced).toBe(true);
+										expect(values?.[0]).toHaveLength(2);
+										sql = sql.replace(
+											"clock_timestamp()",
+											"transaction_timestamp() + interval '1 hour'",
+										);
+									}
+									return tx.query(sql, values);
+								},
+							}),
+						);
+					}),
+			};
+			const facade = createPostgresGroupGraphFacade({ ...world.options, executor });
+			await expect(facade.link(TENANT, CHILD, PARENT)).rejects.toMatchObject({
+				reason: "identity_unavailable",
+			});
+			expect(await world.facade.link(TENANT, CHILD, PARENT)).toMatchObject({ effect: "change" });
+		} finally {
+			await world.database.close();
+		}
+	});
+
 	test("an ineligible actor is denied, and confirmation then repair and release run", async () => {
 		const world = await openWorld();
 		expect(await world.facade.activate(TENANT)).toMatchObject({ effect: "activated" });

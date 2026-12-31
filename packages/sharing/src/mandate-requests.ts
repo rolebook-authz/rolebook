@@ -423,7 +423,6 @@ export function createMandateRequests<Tx, Receipt>(
 		facts: CheckFacts,
 		owner: ResourceRef,
 		proposal: CapturedProposal,
-		now: () => Promise<number>,
 	) => {
 		const unavailable = (reason: string) => new Error(`Owner check is incomplete: ${reason}`);
 		const policy = definePolicy(facts.policy as Parameters<typeof definePolicy>[0]);
@@ -468,7 +467,6 @@ export function createMandateRequests<Tx, Receipt>(
 			const outcome = subjectPartyOutcome(authorizer.check({ ...tuple, resource }).code);
 			if (outcome !== "ALLOWED") throw new RunRollback(outcome);
 		}
-		requireFresh(facts.expiry, await now());
 	};
 
 	/**
@@ -496,7 +494,10 @@ export function createMandateRequests<Tx, Receipt>(
 			facts.incarnationId !== incarnationId
 		)
 			throw new RunRollback("REFUSED");
-		await requireOwnerAccess(facts, owner.actor, request.proposal, () => grants.sealInstant());
+		await requireOwnerAccess(facts, owner.actor, request.proposal);
+		const checkedAt = await grants.sealInstant();
+		if (!isPending(request, checkedAt)) throw new RunRollback("CONFLICT");
+		requireFresh(facts.expiry, checkedAt);
 		seals.unshift((sealedAt) => {
 			if (!isPending(request, sealedAt)) throw new RunRollback("CONFLICT");
 			requireLive(origin, sealedAt);
@@ -506,7 +507,7 @@ export function createMandateRequests<Tx, Receipt>(
 		return { now, incarnationId, facts };
 	};
 
-	const issueFor = (
+	const issueFor = async (
 		tx: Tx,
 		session: DelegationGrantSession,
 		owner: TenantContext,
@@ -515,20 +516,33 @@ export function createMandateRequests<Tx, Receipt>(
 		loadAuthority: () => Promise<IssueFacts>,
 	) => {
 		const { requestId, originRunId, agent } = request;
-		return core.issueRun({
-			session,
-			owner,
-			mandate: mandateOf(request, incarnationId),
-			receiptKey: mandateRequestKey({
-				audience: receivingAudience,
-				restoreEpoch: authorityEpoch,
-				requestId,
-			}),
-			loadAuthority,
-			record:
-				recordBinding &&
-				((run) => recordBinding(tx, Object.freeze({ owner, requestId, originRunId, agent, run }))),
-		});
+		try {
+			return await core.issueRun({
+				session,
+				owner,
+				mandate: mandateOf(request, incarnationId),
+				receiptKey: mandateRequestKey({
+					audience: receivingAudience,
+					restoreEpoch: authorityEpoch,
+					requestId,
+				}),
+				loadAuthority,
+				record:
+					recordBinding &&
+					((run) =>
+						recordBinding(tx, Object.freeze({ owner, requestId, originRunId, agent, run }))),
+			});
+		} catch (error) {
+			// Issuance can observe an expired proposal before the final request check runs.
+			if (
+				request.state === "pending" &&
+				error instanceof RunRollback &&
+				error.outcome === "REFUSED" &&
+				!isPending(request, await session.sealInstant())
+			)
+				throw new RunRollback("CONFLICT");
+			throw error;
+		}
 	};
 	/** The answer to a key that its run has already used. */
 	const acknowledge = (
@@ -800,7 +814,11 @@ export function createMandateRequests<Tx, Receipt>(
 							dispatch: { mode: "direct" },
 							request: mandateOf(request, incarnationId).request,
 						});
-						if (!issuable.ok) throw new RunRollback(issuable.code);
+						if (!issuable.ok) {
+							if (issuable.code === "REFUSED" && !isPending(request, await grants.sealInstant()))
+								throw new RunRollback("CONFLICT");
+							throw new RunRollback(issuable.code);
+						}
 						return {
 							ok: true,
 							request: {
