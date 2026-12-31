@@ -91,7 +91,7 @@ type PreviewOutcome =
 
 type PreviewState =
 	| { readonly kind: "none" }
-	| { readonly kind: "running"; readonly fingerprint: string }
+	| { readonly kind: "running"; readonly fingerprint: string; readonly token: object }
 	| {
 			readonly kind: "done";
 			readonly fingerprint: string;
@@ -353,17 +353,33 @@ function EditorForm(
 			? storedPreview
 			: { kind: "none" };
 
-	// Drop the preview and its announcement whenever the draft or the loaded props change. A save
-	// outcome sets the preview to "none", so it survives the reload onSaved triggers.
-	const previousFingerprint = useRef(fingerprint);
+	// Track committed fingerprint changes during render so an edit made while hidden in `<Activity>`
+	// (when passive effects are disconnected) still invalidates the preview, even if the props
+	// return to an earlier fingerprint before reveal. Clear announcements only when a preview was
+	// dropped, so a save's announcement survives the reload `onSaved` triggers.
+	const [seenFingerprint, setSeenFingerprint] = useState(fingerprint);
+	const [fingerprintEpoch, setFingerprintEpoch] = useState(0);
+	const [clearAnnouncementEpoch, setClearAnnouncementEpoch] = useState(0);
+	if (seenFingerprint !== fingerprint) {
+		setSeenFingerprint(fingerprint);
+		setFingerprintEpoch((epoch) => epoch + 1);
+		if (storedPreview.kind !== "none") {
+			setPreview({ kind: "none" });
+			setClearAnnouncementEpoch((epoch) => epoch + 1);
+		}
+	}
+
+	// Advance preview generation and clear invalidated preview announcements after commit.
+	const previousEpoch = useRef(fingerprintEpoch);
+	const previousClearEpoch = useRef(clearAnnouncementEpoch);
 	useEffect(() => {
-		if (previousFingerprint.current === fingerprint) return;
-		previousFingerprint.current = fingerprint;
+		if (previousEpoch.current === fingerprintEpoch) return;
+		previousEpoch.current = fingerprintEpoch;
 		previewGeneration.current += 1;
-		if (storedPreview.kind === "none") return;
-		setPreview({ kind: "none" });
+		if (previousClearEpoch.current === clearAnnouncementEpoch) return;
+		previousClearEpoch.current = clearAnnouncementEpoch;
 		clear();
-	}, [clear, fingerprint, storedPreview]);
+	}, [clear, clearAnnouncementEpoch, fingerprintEpoch]);
 
 	const update = (change: Partial<Draft>) => setDraft((current) => ({ ...current, ...change }));
 
@@ -380,18 +396,22 @@ function EditorForm(
 		if (draftErrors.length > 0 || preview.kind === "running" || saveRunning.current) return;
 		// The effect above may not have run for this render yet: it must not drop the preview that
 		// starts here.
-		previousFingerprint.current = fingerprint;
+		previousEpoch.current = fingerprintEpoch;
+		previousClearEpoch.current = clearAnnouncementEpoch;
 		const generation = ++previewGeneration.current;
+		const token = {};
 		const roles = desired;
 		clear();
-		setPreview({ kind: "running", fingerprint });
+		setPreview({ kind: "running", fingerprint, token });
 		const removing = draft.remove ? originalKey : undefined;
 		const finish = (outcome: PreviewOutcome) => {
 			// The draft moved on, or a save ran, since this preview started: it says nothing about what
 			// would be saved now.
 			if (previewGeneration.current !== generation) return;
 			const done: PreviewState = { kind: "done", fingerprint, roles, outcome };
-			setPreview(done);
+			setPreview((current) =>
+				current.kind === "running" && current.token === token ? done : current,
+			);
 			const blocked = blockers(t, done, removing);
 			if (blocked.length === 0)
 				announce("status", t("roles.ready", { count: (outcome as PreviewOk).changes.length }));

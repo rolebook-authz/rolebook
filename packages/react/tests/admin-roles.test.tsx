@@ -1653,6 +1653,63 @@ describe("CustomRoleEditor", () => {
 			expect(saveButton(view).getAttribute("aria-disabled")).toBeNull();
 		});
 
+		test("a completed preview is invalidated when revision changes and returns while hidden", async () => {
+			const transport = operator();
+			const editor = (revision: string) => (
+				<CustomRoleEditor
+					operatorTransport={transport}
+					tenantId="t1"
+					roles={[]}
+					revision={revision}
+					templates={templates}
+				/>
+			);
+			const view = await render(hideable("visible", editor("rev_9")));
+			await newRole(view);
+			await click(button(view, "Preview changes"));
+			expect(blockers(view)).toEqual([]);
+			expect(saveButton(view).getAttribute("aria-disabled")).toBeNull();
+			await rerender(hideable("hidden", editor("rev_9")));
+			await rerender(hideable("hidden", editor("rev_10")));
+			await rerender(hideable("hidden", editor("rev_9")));
+			await rerender(hideable("visible", editor("rev_9")));
+			expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
+			expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
+			await click(button(view, "Preview changes"));
+			expect(blockers(view)).toEqual([]);
+			expect(saveButton(view).getAttribute("aria-disabled")).toBeNull();
+		});
+
+		test("an in-flight preview started before hidden revision churn does not restore readiness", async () => {
+			const held = deferred<unknown>();
+			const transport: CustomRoleOperatorTransport = {
+				...operator(),
+				preview: () => held.promise as never,
+			};
+			const editor = (revision: string) => (
+				<CustomRoleEditor
+					operatorTransport={transport}
+					tenantId="t1"
+					roles={[]}
+					revision={revision}
+					templates={templates}
+				/>
+			);
+			const view = await render(hideable("visible", editor("rev_9")));
+			await newRole(view);
+			await click(button(view, "Preview changes"));
+			expect(buttons(view, "Previewing…")).toHaveLength(1);
+			await rerender(hideable("hidden", editor("rev_9")));
+			await rerender(hideable("hidden", editor("rev_10")));
+			await rerender(hideable("hidden", editor("rev_9")));
+			held.resolve(previewed([change()]));
+			await settle();
+			await rerender(hideable("visible", editor("rev_9")));
+			expect(buttons(view, "Previewing…")).toHaveLength(0);
+			expect(blockers(view)).toEqual(["Preview the current draft before saving."]);
+			expect(saveButton(view).getAttribute("aria-disabled")).toBe("true");
+		});
+
 		test("a save that ends while the editor is hidden is not reported, and is shown afterwards", async () => {
 			const { editor, saved, answer, start } = heldSave();
 			const view = await render(hideable("visible", editor()));

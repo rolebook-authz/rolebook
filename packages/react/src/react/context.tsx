@@ -169,6 +169,12 @@ interface NeededCommand {
 	previous?: NeededCommand | undefined;
 }
 
+/** A queued or running save, so another provider does not wait on a retired owner's hung store. */
+interface PendingSave {
+	readonly owner: CallbackOwner;
+	readonly mayAct: () => boolean;
+}
+
 /**
  * What providers know together about one intent id in one `RetryCommandStore`. The store holds one
  * command per intent, while several admissions may need it: of a provider remounted under a new `key`,
@@ -177,6 +183,8 @@ interface NeededCommand {
 interface StoreSlot {
 	/** The admissions that saved a command here and still need it, by `admissionKey`. */
 	readonly keys: Map<string, NeededCommand>;
+	/** Saves queued or running in this slot. */
+	readonly pendingSaves: Set<PendingSave>;
 	/** Resolves once every call queued so far has ended. Never rejects. */
 	tail: Promise<void>;
 	/** The calls queued or running. */
@@ -198,7 +206,12 @@ function getSlot(store: RetryCommandStore, id: string): StoreSlot | undefined {
 function slotFor(store: RetryCommandStore, id: string): StoreSlot {
 	const slots = storeSlots.get(store) ?? new Map<string, StoreSlot>();
 	storeSlots.set(store, slots);
-	const slot = slots.get(id) ?? { keys: new Map(), tail: Promise.resolve(), pending: 0 };
+	const slot = slots.get(id) ?? {
+		keys: new Map(),
+		pendingSaves: new Set(),
+		tail: Promise.resolve(),
+		pending: 0,
+	};
 	slots.set(id, slot);
 	return slot;
 }
@@ -206,7 +219,8 @@ function slotFor(store: RetryCommandStore, id: string): StoreSlot {
 /** Forget a slot nothing uses, so that slots do not accumulate. */
 function pruneSlot(store: RetryCommandStore, id: string): void {
 	const slot = getSlot(store, id);
-	if (slot?.pending === 0 && slot.keys.size === 0) storeSlots.get(store)?.delete(id);
+	if (slot?.pending === 0 && slot.keys.size === 0 && slot.pendingSaves.size === 0)
+		storeSlots.get(store)?.delete(id);
 }
 
 /** What was saved for one admission, latest first: a custom `newKey` may repeat its key. */
@@ -424,25 +438,31 @@ function ownedRetryCommands(
 			const slotKeys = slotFor(store, id).keys;
 			const needed: NeededCommand = { backendId, seq, previous: slotKeys.get(admission) };
 			slotKeys.set(admission, needed);
+			const pendingSave: PendingSave = { owner, mayAct };
+			slotFor(store, id).pendingSaves.add(pendingSave);
 			return enqueue(store, id, async (slot) => {
-				if (!mayAct() || activeEpoch() !== startEpoch) {
-					// The store never receives the command, so nothing is loaded or deleted there for it.
-					const current = owner.savedStores.get(id);
-					const tookBack = current !== undefined && takeBack(current, admission, entry);
-					if (current?.size === 0) owner.savedStores.delete(id);
-					takeBack(slot.keys, admission, needed);
-					// Once a delete has forgotten the admission it is retired, and stays so.
-					if (tookBack && !isSaved(id, key)) {
-						markOwnerUnsaved(owner, admission);
-						owner.skippedStores.set(admission, store);
+				try {
+					if (!mayAct() || activeEpoch() !== startEpoch) {
+						// The store never receives the command, so nothing is loaded or deleted there for it.
+						const current = owner.savedStores.get(id);
+						const tookBack = current !== undefined && takeBack(current, admission, entry);
+						if (current?.size === 0) owner.savedStores.delete(id);
+						takeBack(slot.keys, admission, needed);
+						// Once a delete has forgotten the admission it is retired, and stays so.
+						if (tookBack && !isSaved(id, key)) {
+							markOwnerUnsaved(owner, admission);
+							owner.skippedStores.set(admission, store);
+						}
+						return false;
 					}
-					return false;
+					// From here on this command is what the store holds, also when the save fails.
+					splitChain(entry, (save) => save !== entry && save.store === store);
+					needed.previous = undefined;
+					await store.save(id, command);
+					return true;
+				} finally {
+					slot.pendingSaves.delete(pendingSave);
 				}
-				// From here on this command is what the store holds, also when the save fails.
-				splitChain(entry, (save) => save !== entry && save.store === store);
-				needed.previous = undefined;
-				await store.save(id, command);
-				return true;
 			});
 		},
 		// A custom `newKey` may repeat the key of an admission whose command is still saved.
@@ -531,17 +551,20 @@ function ownedRetryCommands(
 					pruneSlot(store, id);
 					if (slot.keys.size > 0) continue;
 				}
-				deletes.push(
-					enqueue(store, id, async ({ keys: needed }) => {
-						// Another admission may have saved while this waited.
-						if (needed.size > 0) return;
-						try {
-							await store.delete(id);
-						} catch {
-							// Best effort, see above.
-						}
-					}),
-				);
+				const pending = getSlot(store, id)?.pendingSaves;
+				const blockedByRetired =
+					pending !== undefined &&
+					[...pending].some((entry) => entry.owner !== owner && !entry.mayAct());
+				const queued = enqueue(store, id, async ({ keys: needed }) => {
+					// Another admission may have saved while this waited.
+					if (needed.size > 0) return;
+					try {
+						await store.delete(id);
+					} catch {
+						// Best effort, see above.
+					}
+				});
+				if (!blockedByRetired) deletes.push(queued);
 			}
 			await Promise.all(deletes);
 		},

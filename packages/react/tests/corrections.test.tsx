@@ -1080,6 +1080,44 @@ describe("an unmounted provider, and a command store that changes", () => {
 		});
 	}
 
+	test("a confirmed retry returns without waiting for a retired provider's hung save", async () => {
+		const { client, state } = liveClient();
+		const log: string[] = [];
+		const { store, saved } = commandStore("s", log);
+		const firstSave = deferred<undefined>();
+		let saves = 0;
+		const retryCommands: RetryCommandStore = {
+			...store,
+			save: async (id, command) => {
+				saves += 1;
+				store.save(id, command);
+				if (saves === 1) await firstSave.promise;
+			},
+		};
+		const props = { ...application, retryCommands };
+		await render(keyed("u1", view(client, null, props)));
+		state.executeAnswers.push(Promise.resolve(issued));
+		const first = runnerNow().submit(scope, invitation);
+		await settle();
+		const [pending] = await sharedStore.entries();
+		const id = pending?.[0] as string;
+		expect(id).toBeDefined();
+		expect(log).toEqual(["s save/2"]);
+		// Keyed remount retires the first provider while its save is still pending.
+		await rerender(keyed("u2", view(client, null, props)));
+		const retried = await runnerNow().retry(scope, project, id, { command: invitation });
+		expect(retried).toMatchObject({ status: "applied" });
+		expect(await sharedStore.entries()).toEqual([]);
+		// Cleanup stays ordered behind the retired save and must not overtake it.
+		expect(log).toEqual(["s save/2"]);
+		firstSave.resolve(undefined);
+		expect(await first).toEqual(fenced);
+		await settle();
+		// Both the retry's queued delete and the retired submission's undo delete run after the save.
+		expect(log).toEqual(["s save/2", "s delete/1", "s delete/1"]);
+		expect(saved.size).toBe(0);
+	});
+
 	for (const failure of ["throws", "rejects"] as const) {
 		test(`a save that ${failure} does not hold up what waits for it`, async () => {
 			const { client, state } = liveClient();
