@@ -1415,19 +1415,33 @@ export function createSharingMutationRunner(
 	function isHeldHere(intentId: string, idempotencyKey: string): boolean {
 		const hasKey = (sent: SentAttempt | undefined): boolean =>
 			sent?.record.intentId === intentId && sent.record.idempotencyKey === idempotencyKey;
-		if (hasKey(sentOf(faulted.get(intentId))) || hasKey(shadowedSent.get(intentId)?.sent))
+		const hasLiveKey = (sent: SentAttempt | undefined): boolean =>
+			hasKey(sent) && liveSent(sent) !== undefined;
+		const held = faulted.get(intentId);
+		// A standalone fault can still bound a later admission resolved with the same key.
+		if (
+			(held?.undo === undefined ? hasKey(held) : hasLiveKey(held.fencedSent)) ||
+			hasLiveKey(held?.handedSent?.get(idempotencyKey)) ||
+			hasKey(shadowedSent.get(intentId)?.sent)
+		)
 			return true;
 		for (const entry of unsentPending.values()) {
 			if (entry.intentId === intentId && entry.key === idempotencyKey) return true;
-			if (hasKey(entry.fencedSent)) return true;
+			if (hasLiveKey(entry.fencedSent) || hasLiveKey(entry.handedSent?.get(idempotencyKey)))
+				return true;
 		}
-		for (const { fencedSent } of cancelledUnsent.values())
-			if (hasKey(liveSent(fencedSent))) return true;
-		for (const { sent, history } of pendingOtherKey.values()) {
-			if (hasKey(sent) || hasKey(history?.connectedSent)) return true;
+		for (const { fencedSent, handedSent } of cancelledUnsent.values())
+			if (hasLiveKey(fencedSent) || hasLiveKey(handedSent?.get(idempotencyKey))) return true;
+		for (const { sent, handedSent, history } of pendingOtherKey.values()) {
+			if (
+				hasLiveKey(sent) ||
+				hasLiveKey(handedSent?.get(idempotencyKey)) ||
+				hasLiveKey(history?.connectedSent)
+			)
+				return true;
 			for (const edges of history?.preservedEdges.values() ?? [])
-				for (const attempt of edges.values()) if (hasKey(attempt)) return true;
-			for (const merge of history?.unguardedMerges ?? []) if (hasKey(merge.sent)) return true;
+				for (const attempt of edges.values()) if (hasLiveKey(attempt)) return true;
+			for (const merge of history?.unguardedMerges ?? []) if (hasLiveKey(merge.sent)) return true;
 		}
 		return false;
 	}
@@ -3430,7 +3444,7 @@ export function createSharingMutationRunner(
 					// Recoveries that run now share it, so that only one of them asks.
 					const owed = { key: idempotencyKey, cutoff: observedBoundary };
 					if (left.settledKeyToDelete !== undefined) Object.assign(left.settledKeyToDelete, owed);
-					else faulted.set(intentId, freeze({ ...left, settledKeyToDelete: owed }));
+					else faulted.set(intentId, freeze({ ...withHandedSent(left), settledKeyToDelete: owed }));
 				}
 			}
 		}
@@ -3544,6 +3558,8 @@ export function createSharingMutationRunner(
 		readonly deleteRetryStore?: boolean;
 		/** With `undo: "begin"`: the sent attempt whose only fence is `record`. See `undoUnsent`. */
 		readonly fencedSent?: SentAttempt;
+		/** A later handoff can settle independently while the write still needs undoing. */
+		readonly handedSent?: ReadonlyMap<string, SentAttempt>;
 		/** With `undo: "begin"`: the same admission's preservation history, including during recovery. */
 		readonly history?: PreserveHistory;
 		/**
@@ -3820,6 +3836,35 @@ export function createSharingMutationRunner(
 			return undefined;
 		return attempt;
 	};
+	/** Keep each key until undo chooses a fence. Settling the newest key can expose an older one. */
+	type SentSource = SentAttempt | ReadonlyMap<string, SentAttempt> | undefined;
+	function addHandedSent(next: Map<string, SentAttempt>, attempt: SentAttempt): void {
+		const live = liveSent(attempt);
+		if (live === undefined) return;
+		const key = live.record.idempotencyKey;
+		next.set(key, newerSent(liveSent(next.get(key)), live));
+	}
+	function mergeHandedSent(...sources: SentSource[]): Map<string, SentAttempt> {
+		const next = new Map<string, SentAttempt>();
+		for (const source of sources) {
+			if (source === undefined) continue;
+			if ("record" in source) addHandedSent(next, source);
+			else for (const attempt of source.values()) addHandedSent(next, attempt);
+		}
+		return next;
+	}
+	function newestLiveSent(...sources: SentSource[]): SentAttempt | undefined {
+		let newest: SentAttempt | undefined;
+		for (const attempt of mergeHandedSent(...sources).values()) newest = newerSent(newest, attempt);
+		return newest;
+	}
+	/** Never change a map held by a previous snapshot of the fault. */
+	function withHandedSent(held: FaultEntry, ...sources: SentSource[]): FaultEntry {
+		const { fencedSent, handedSent, ...rest } = held;
+		const next = mergeHandedSent(handedSent, fencedSent, ...sources);
+		const newest = newestLiveSent(next);
+		return newest === undefined ? rest : { ...rest, handedSent: next, fencedSent: newest };
+	}
 	/** The sent attempt that `held` keeps without a verified fence, if any. */
 	const sentOf = (held: FaultEntry | undefined): SentAttempt | undefined =>
 		held === undefined || held.undo !== undefined
@@ -3878,6 +3923,7 @@ export function createSharingMutationRunner(
 		history?: PreserveHistory;
 		/** The newest earlier attempt that was sent and found this record as its only fence. */
 		fencedSent?: SentAttempt;
+		handedSent?: Map<string, SentAttempt>;
 		/** With `fencedSent`: see `FaultEntry`. */
 		shadowedPeerKey?: string;
 		/** What takes back the `noteAdmitted` of this admission, once it is noted, or makes it final. */
@@ -3905,6 +3951,7 @@ export function createSharingMutationRunner(
 		readonly order: number;
 		history?: PreserveHistory;
 		fencedSent?: SentAttempt;
+		handedSent?: Map<string, SentAttempt>;
 		readonly shadowedPeerKey?: string;
 		readonly takeBackAdmitted?: () => void;
 		readonly deleteRetryStore: boolean;
@@ -3932,8 +3979,15 @@ export function createSharingMutationRunner(
 				}
 				cancelled.history = prior;
 			}
-			const held = liveSent(previous.fencedSent);
-			if (held !== undefined) cancelled.fencedSent = newerSent(liveSent(fencedSent), held);
+			cancelled.handedSent = mergeHandedSent(
+				cancelled.handedSent,
+				fencedSent,
+				previous.handedSent,
+				previous.fencedSent,
+			);
+			const newest = newestLiveSent(cancelled.handedSent);
+			if (newest === undefined) delete cancelled.fencedSent;
+			else cancelled.fencedSent = newest;
 		}
 		cancelledUnsent.delete(id);
 		cancelledUnsent.set(id, cancelled);
@@ -3971,7 +4025,11 @@ export function createSharingMutationRunner(
 			entry.commitAdmitted?.();
 			if (entry.order !== undefined) mark(intentReplacedAt, entry.intentId, entry.order);
 		} else entry.takeBackAdmitted?.();
-		const carried = liveSent(entry.fencedSent);
+		const carried = newestLiveSent(
+			entry.fencedSent,
+			entry.handedSent,
+			entry.history?.connectedSent,
+		);
 		if (carried === undefined) return;
 		faultGeneration += 1;
 		holdSentFault(carried, entry.shadowedPeerKey);
@@ -4211,12 +4269,13 @@ export function createSharingMutationRunner(
 		};
 	}
 	/**
-	 * While there are such calls: the newest sent attempt that found a record this runner knows nothing
-	 * of, by the `pendingKey` of that record. The call that turns out to have admitted it takes it over, with
+	 * While there are such calls: the sent attempts that found a record this runner knows nothing
+	 * of, by the `pendingKey` of that record. The call that turns out to have admitted it takes them over, with
 	 * the key of the peer's record that the attempt relied on before (`shadowedPeerKey` of `FaultEntry`).
 	 */
 	interface PendingHandoff {
 		sent?: SentAttempt;
+		handedSent?: Map<string, SentAttempt>;
 		shadowedPeerKey?: string;
 		/** Only the admission that wrote the starting record may undo these merges. */
 		history?: PreserveHistory;
@@ -4257,16 +4316,22 @@ export function createSharingMutationRunner(
 		if (covers(shadowedSent.get(intentId)?.sent)) shadowedSent.delete(intentId);
 		const held = faulted.get(intentId);
 		if (held === undefined) return;
-		const { fencedSent, ...rest } = held;
-		const sentCleared = covers(fencedSent);
-		if (covers(held)) {
+		const { fencedSent, handedSent, ...rest } = held;
+		const clearWrite = covers(held);
+		const clearSent = covers(fencedSent);
+		const clearHanded = covers(handedSent?.get(idempotencyKey));
+		if (!clearWrite && !clearSent && !clearHanded) return;
+		const remaining = new Map(handedSent);
+		if (clearHanded) remaining.delete(idempotencyKey);
+		const next = withHandedSent(rest, remaining, clearSent ? undefined : fencedSent);
+		if (clearWrite) {
 			held.takeBackAdmitted?.();
-			if (fencedSent === undefined || sentCleared) faulted.delete(intentId);
+			if (next.fencedSent === undefined) faulted.delete(intentId);
 			else {
 				const peer = withShadowedPeer(held.shadowedPeerKey);
-				faulted.set(intentId, freeze({ ...fencedSent, ...peer }));
+				faulted.set(intentId, freeze({ ...next.fencedSent, ...peer }));
 			}
-		} else if (sentCleared) faulted.set(intentId, freeze(rest));
+		} else faulted.set(intentId, freeze(next));
 	}
 
 	/** Remember that the peer's record with `peerKey` is now the only fence of `sent`. See `shadowedSent`. */
@@ -4338,8 +4403,7 @@ export function createSharingMutationRunner(
 			projected,
 		);
 		if (held?.undo === "begin" && order < held.order) {
-			const fencedSent = newerSent(held.fencedSent, attempt);
-			faulted.set(record.intentId, freeze({ ...held, fencedSent, ...peer }));
+			faulted.set(record.intentId, freeze({ ...withHandedSent(held, attempt), ...peer }));
 			return;
 		}
 		const sent = sentOf(held);
@@ -4349,7 +4413,8 @@ export function createSharingMutationRunner(
 			// An unsent write that gives way is undone no more.
 			held?.takeBackAdmitted?.();
 			faulted.set(record.intentId, freeze({ ...newerSent(sameKeySent, attempt), ...peer }));
-		} else if (held !== undefined) faulted.set(record.intentId, freeze({ ...held, ...peer }));
+		} else if (held !== undefined)
+			faulted.set(record.intentId, freeze({ ...withHandedSent(held), ...peer }));
 	}
 
 	/** A failed undo and a failed late repair must retry the same conditional swap. */
@@ -4363,14 +4428,12 @@ export function createSharingMutationRunner(
 			if (existing === undefined) faulted.set(intentId, freeze(own));
 			return;
 		}
-		const held = liveSent(sentOf(existing));
-		const live = liveSent(sent);
-		const merged = live === undefined ? held : newerSent(held, live);
-		const fencedSent = merged === undefined ? {} : { fencedSent: merged };
+		const handed = withHandedSent(own, existing?.handedSent, sentOf(existing), sent);
+		const merged = handed.fencedSent;
 		// Whichever unsent write is held no more is undone no more either.
 		if (existing === undefined || existing.order <= order) {
 			if (existing?.record !== written) existing?.takeBackAdmitted?.();
-			faulted.set(intentId, freeze({ ...own, ...fencedSent }));
+			faulted.set(intentId, freeze(handed));
 			clearCancelled(pendingKey(intentId, idempotencyKey), written);
 			return;
 		}
@@ -4379,7 +4442,10 @@ export function createSharingMutationRunner(
 		if (existing.undo === "begin") {
 			// A later submission, still to be undone itself, also when it has the same key.
 			const owed = withSettledKey(own.settledKeyToDelete);
-			faulted.set(intentId, freeze({ ...owed, ...existing, ...fencedSent, ...peer }));
+			faulted.set(
+				intentId,
+				freeze({ ...owed, ...withHandedSent(existing, handed.handedSent), ...peer }),
+			);
 		} else if (merged !== undefined && merged.order >= existing.order) {
 			// Sent after this record was written, which is therefore gone or a peer's to settle.
 			faulted.set(intentId, freeze({ ...merged, ...peer }));
@@ -4535,17 +4601,16 @@ export function createSharingMutationRunner(
 			if (reachable.size === 0 || faulted.get(intentId)?.record === written) return "none";
 
 			const resolveTarget = (): SentAttempt | undefined => {
-				let newest = liveSent(cancelled.fencedSent);
-				for (const attempt of [
+				const held = faulted.get(intentId);
+				return newestLiveSent(
+					cancelled.fencedSent,
+					cancelled.handedSent,
 					history.connectedSent,
-					sentOf(faulted.get(intentId)),
+					sentOf(held),
+					held?.handedSent,
 					shadowedSent.get(intentId)?.sent,
 					effectiveSent(),
-				]) {
-					const held = liveSent(attempt);
-					if (held !== undefined) newest = newerSent(newest, held);
-				}
-				return newest;
+				);
 			};
 			const initial = resolveTarget();
 			if (initial === undefined) return await alreadySettled();
@@ -4565,6 +4630,7 @@ export function createSharingMutationRunner(
 						record: written,
 						order: cancelledOrder,
 						undo: "begin",
+						handedSent: new Map(cancelled.handedSent),
 						history,
 						deleteRetryStore,
 						...withProjected(command),
@@ -4580,31 +4646,32 @@ export function createSharingMutationRunner(
 			const settleTargetFault = (stored: IntentRecord, replacedPeer: boolean): void => {
 				const latest = resolveTarget();
 				const storedTarget = stored.idempotencyKey === target.record.idempotencyKey;
-				if (latest !== undefined) {
-					const latestRecord = withAppliedHorizon(latest.record, latest.order);
-					const satisfied =
-						stored.idempotencyKey === latestRecord.idempotencyKey &&
-						stored.revisionDigest === latestRecord.revisionDigest &&
-						!looserHorizon(stored, latestRecord) &&
-						stored.updatedAt >= latestRecord.updatedAt;
-					if (!satisfied) {
-						if (storedTarget && target.record.idempotencyKey !== latest.record.idempotencyKey)
-							clearFaultForKey(intentId, target.record.idempotencyKey, target.order);
-						faultGeneration += 1;
-						holdSentFault(latest);
-						// Only retire the peer once its window is part of the fault.
-						if (
-							replacedPeer &&
-							stored.idempotencyKey !== record.idempotencyKey &&
-							shadowedSent.get(intentId)?.peerKey === record.idempotencyKey
-						)
-							shadowedSent.delete(intentId);
-						return;
-					}
+				const latestRecord =
+					latest === undefined ? undefined : withAppliedHorizon(latest.record, latest.order);
+				const satisfied =
+					latestRecord !== undefined &&
+					stored.status !== "pending" &&
+					stored.idempotencyKey === latestRecord.idempotencyKey &&
+					stored.revisionDigest === latestRecord.revisionDigest &&
+					!looserHorizon(stored, latestRecord) &&
+					stored.updatedAt >= latestRecord.updatedAt;
+				if (latest !== undefined && !satisfied) {
+					if (storedTarget && target.record.idempotencyKey !== latest.record.idempotencyKey)
+						clearFaultForKey(intentId, target.record.idempotencyKey, target.order);
+					faultGeneration += 1;
+					holdSentFault(latest);
+				} else {
+					if (storedTarget) clearFaultForKey(intentId, target.record.idempotencyKey, target.order);
+					if (latest !== undefined)
+						clearFaultForKey(intentId, latest.record.idempotencyKey, latest.order);
 				}
-				if (storedTarget) clearFaultForKey(intentId, target.record.idempotencyKey, target.order);
-				if (latest !== undefined && stored.idempotencyKey === latest.record.idempotencyKey)
-					clearFaultForKey(intentId, latest.record.idempotencyKey, latest.order);
+				// Retire the replaced peer only after its window is stored or included in the fault.
+				if (
+					replacedPeer &&
+					stored.idempotencyKey !== record.idempotencyKey &&
+					shadowedSent.get(intentId)?.peerKey === record.idempotencyKey
+				)
+					shadowedSent.delete(intentId);
 			};
 			type Decline =
 				| "mismatch"
@@ -4746,17 +4813,24 @@ export function createSharingMutationRunner(
 				const keyRemovalsBefore = keyRemovals.get(id) ?? 0;
 				let handedToFault = false;
 				const handToFault = (held: FaultEntry, observation?: PreserveObservation): void => {
-					const fencedSent = newerSent(held.fencedSent, effectiveSent());
+					const handed = withHandedSent(held, effectiveSent());
 					const peer = withShadowedPeer(knownPeerKey() ?? held.shadowedPeerKey);
 					const observed =
 						observation === undefined
 							? {}
 							: { history: observePreserve(held.history, observation, held.record) };
-					faulted.set(intentId, freeze({ ...held, fencedSent, ...peer, ...observed }));
+					faulted.set(intentId, freeze({ ...handed, ...peer, ...observed }));
 					handedToFault = true;
 				};
 				const handToUnsent = (unsent: UnsentAdmission, observation?: PreserveObservation): void => {
-					unsent.fencedSent = newerSent(unsent.fencedSent, effectiveSent());
+					unsent.handedSent = mergeHandedSent(
+						unsent.handedSent,
+						unsent.fencedSent,
+						effectiveSent(),
+					);
+					const newest = newestLiveSent(unsent.handedSent);
+					if (newest === undefined) delete unsent.fencedSent;
+					else unsent.fencedSent = newest;
 					const peer = knownPeerKey();
 					if (peer !== undefined) unsent.shadowedPeerKey = peer;
 					if (observation !== undefined)
@@ -4767,8 +4841,12 @@ export function createSharingMutationRunner(
 					const sent = effectiveSent();
 					const peer = knownPeerKey();
 					if (peer !== undefined) waiting.shadowedPeerKey = peer;
-					if (observation === undefined) waiting.sent = newerSent(waiting.sent, sent);
-					else waiting.history = observePreserve(waiting.history, { ...observation, sent });
+					if (observation === undefined) {
+						waiting.handedSent = mergeHandedSent(waiting.handedSent, waiting.sent, sent);
+						const newest = newestLiveSent(waiting.handedSent);
+						if (newest === undefined) delete waiting.sent;
+						else waiting.sent = newest;
+					} else waiting.history = observePreserve(waiting.history, { ...observation, sent });
 				};
 				const handSameKey = (observation?: PreserveObservation): void => {
 					const unsent = unsentPending.get(id);
@@ -4894,6 +4972,7 @@ export function createSharingMutationRunner(
 						const repair = await repairCancelledMerge(cancelled, merge);
 						if (repair === "retry") continue;
 						if (repair !== "none") return repair;
+						if (settledSince()) return await alreadySettled(fence);
 					}
 					if (undos.length > 0) continue;
 				}
@@ -5597,6 +5676,7 @@ export function createSharingMutationRunner(
 		const ambiguousOrder =
 			undo === "begin" && (unsent?.ambiguousOrder ?? entry?.ambiguousOrder) === true;
 		const cancelled: CancelledUnsent = {
+			handedSent: mergeHandedSent(unsent?.handedSent, entry?.handedSent),
 			intentId,
 			key: idempotencyKey,
 			written,
@@ -5619,12 +5699,16 @@ export function createSharingMutationRunner(
 			if (undo !== "begin") return undefined;
 			const held = faulted.get(intentId);
 			// A sent attempt faulted on its own needs a fence just as well. It may be the newer one.
-			const faultSent =
-				held?.undo === undefined || held.record === written ? liveSent(sentOf(held)) : undefined;
-			const fenced = liveSent(unsent?.fencedSent);
-			let newest = fenced === undefined ? faultSent : newerSent(faultSent, fenced);
-			const connected = liveSent(history()?.connectedSent);
-			if (connected !== undefined) newest = newerSent(newest, connected);
+			const fault = held?.undo === undefined || held.record === written ? held : undefined;
+			const newest = newestLiveSent(
+				sentOf(fault),
+				fault?.handedSent,
+				unsent?.fencedSent,
+				unsent?.handedSent,
+				entry?.handedSent,
+				cancelled.handedSent,
+				history()?.connectedSent,
+			);
 			return newest === undefined
 				? undefined
 				: sentAttempt(
@@ -5717,6 +5801,7 @@ export function createSharingMutationRunner(
 			const own: FaultEntry = {
 				record: written,
 				undo,
+				handedSent: mergeHandedSent(cancelled.handedSent, unsent?.handedSent),
 				...(preserved === undefined ? {} : { history: preserved }),
 				deleteRetryStore,
 				order,
@@ -6363,15 +6448,19 @@ export function createSharingMutationRunner(
 					mark(intentReplacedAt, record.intentId, order);
 					/** What the hook noted under an id or a key that is not the one answered, for that one. */
 					let carriedSent: SentAttempt | undefined;
+					let handedSent: Map<string, SentAttempt> | undefined;
 					let carriedPeer: string | undefined;
 					if (
 						noted !== undefined &&
 						(noted.intentId !== record.intentId || noted.key !== record.idempotencyKey)
 					) {
-						carriedSent = noted.fencedSent;
+						carriedSent = liveSent(noted.fencedSent);
+						handedSent = mergeHandedSent(noted.handedSent, noted.history?.connectedSent);
 						carriedPeer = noted.shadowedPeerKey;
 						// Handed over below, so nothing is faulted.
 						delete noted.fencedSent;
+						delete noted.handedSent;
+						delete noted.history;
 						giveUp(false);
 					}
 					if (unsent === undefined) {
@@ -6386,21 +6475,24 @@ export function createSharingMutationRunner(
 						if (carried !== undefined) {
 							pendingOtherKey.delete(id);
 							carried.admission = admitted;
-							const carriedOther = liveSent(carried.sent);
-							if (carriedOther !== undefined) admitted.fencedSent = carriedOther;
 							if (carried.history !== undefined) {
 								admitted.history = carried.history;
 								connectMerges(record, carried.history);
-								const connected = liveSent(carried.history.connectedSent);
-								if (connected !== undefined)
-									admitted.fencedSent = newerSent(admitted.fencedSent, connected);
 							}
-							if (admitted.fencedSent !== undefined && carried.shadowedPeerKey !== undefined)
-								admitted.shadowedPeerKey = carried.shadowedPeerKey;
 						}
-						if (carriedSent !== undefined) {
-							admitted.fencedSent = newerSent(admitted.fencedSent, carriedSent);
-							if (carriedPeer !== undefined) admitted.shadowedPeerKey ??= carriedPeer;
+						if (carried !== undefined || handedSent !== undefined || carriedSent !== undefined) {
+							admitted.handedSent = mergeHandedSent(
+								handedSent,
+								carriedSent,
+								carried?.handedSent,
+								carried?.sent,
+							);
+							const newest = newestLiveSent(admitted.handedSent, admitted.history?.connectedSent);
+							if (newest !== undefined) {
+								admitted.fencedSent = newest;
+								const peer = carried?.shadowedPeerKey ?? carriedPeer;
+								if (peer !== undefined) admitted.shadowedPeerKey = peer;
+							}
 						}
 						unsent = admitted;
 					}
