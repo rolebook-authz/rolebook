@@ -100,6 +100,21 @@ describe("command projection mirrors the server fingerprint", () => {
 		});
 	}
 
+	test("all command kinds retain a precondition without changing the existing intent ID", async () => {
+		for (const command of Object.values(fixtures)) {
+			const projected = projectCommand(command);
+			const original = await intentIdentity(scope, projected);
+			const conditional = projectCommand({ ...command, expectedSharingRevision: "r1" });
+			const restored = parseProjection(JSON.parse(JSON.stringify(conditional)));
+			expect(restored).toEqual(conditional);
+			expect(commandFromProjection(restored, "k")).toEqual({
+				...commandFromProjection(projected, "k"),
+				expectedSharingRevision: "r1",
+			});
+			expect(await intentIdentity(scope, restored)).toEqual(original);
+		}
+	});
+
 	test("a projection survives an application store round trip exactly", () => {
 		for (const command of Object.values(fixtures)) {
 			const projected = projectCommand(command);

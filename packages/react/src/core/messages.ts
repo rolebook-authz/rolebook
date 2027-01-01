@@ -182,6 +182,7 @@ export const DEFAULT_MESSAGES = Object.freeze({
 	"error.INVITATION_RECIPIENT_MISMATCH": "That invitation is for someone else.",
 	"error.MEMBERSHIP_EXPIRY_INVALID": "The access end date is not valid.",
 	"error.CONFLICT": "Something changed at the same time. Reload and try again.",
+	"error.SHARING_REVISION_CHANGED": "Access changed. Reload and review it before trying again.",
 	"error.POLICY_GENERATION_CHANGED": "Access rules changed. Reload and try again.",
 	"error.TENANT_ROLES_CHANGED": "Roles changed. Reload and try again.",
 	"error.POLICY_UNAVAILABLE": "Access rules are temporarily unavailable.",
@@ -200,9 +201,11 @@ export type SharingMessageKey = keyof typeof DEFAULT_MESSAGES;
  * written before them still compiles; a missing key uses its text in `DEFAULT_MESSAGES`.
  */
 export type SharingMessages = {
-	readonly [K in Exclude<SharingMessageKey, "blocked.SCOPE_CHANGED">]: string;
+	readonly [
+		K in Exclude<SharingMessageKey, "blocked.SCOPE_CHANGED" | "error.SHARING_REVISION_CHANGED">
+	]: string;
 } & {
-	readonly [K in "blocked.SCOPE_CHANGED"]?: string;
+	readonly [K in "blocked.SCOPE_CHANGED" | "error.SHARING_REVISION_CHANGED"]?: string;
 };
 export type SharingMessageParams = Readonly<Record<string, string | number>>;
 export type SharingMessageFormatter = (

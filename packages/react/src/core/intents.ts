@@ -6,6 +6,7 @@ import {
 	projectCommand,
 	type ProjectedCommand,
 	resourceDigestFor,
+	revisionDigestFor,
 	type SharingKitCommandKind,
 } from "./projection.js";
 import {
@@ -34,6 +35,8 @@ export type IntentStatus = "pending" | "unknown" | "abandoned";
 export interface IntentRecord {
 	readonly intentId: string;
 	readonly resourceDigest: string;
+	/** Present for conditional commands only. Separate from the server's idempotency identity. */
+	readonly revisionDigest?: string;
 	readonly kind: SharingKitCommandKind;
 	readonly idempotencyKey: string;
 	readonly status: IntentStatus;
@@ -74,7 +77,7 @@ const KINDS: ReadonlySet<string> = new Set([
 	"revokeInvitation",
 ]);
 const STATUSES: ReadonlySet<string> = new Set(["pending", "unknown", "abandoned"]);
-const STORED_KEYS = [
+const STORED_FIELDS = [
 	"attempts",
 	"createdAt",
 	"key",
@@ -85,7 +88,9 @@ const STORED_KEYS = [
 	"status",
 	"updatedAt",
 	"v",
-].join(",");
+];
+const STORED_KEYS = STORED_FIELDS.join(",");
+const CONDITIONAL_KEYS = [...STORED_FIELDS, "revisionDigest"].sort().join(",");
 
 function time(value: unknown): value is number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -101,9 +106,18 @@ export function parseIntentRecord(intentId: string, text: string): IntentRecord 
 	}
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
 	const r = value as Record<string, unknown>;
-	if (Object.keys(r).sort().join(",") !== STORED_KEYS) return undefined;
+	// Existing v1 records remain byte-for-byte unchanged. Older readers must reject a
+	// conditional record rather than retrying it without its precondition.
+	const keys = Object.keys(r).sort().join(",");
+	if (r.v === 2) {
+		if (
+			keys !== CONDITIONAL_KEYS ||
+			typeof r.revisionDigest !== "string" ||
+			!DIGEST_PATTERN.test(r.revisionDigest)
+		)
+			return undefined;
+	} else if (r.v !== 1 || keys !== STORED_KEYS) return undefined;
 	if (
-		r.v !== 1 ||
 		typeof r.resource !== "string" ||
 		!DIGEST_PATTERN.test(r.resource) ||
 		typeof r.kind !== "string" ||
@@ -124,6 +138,7 @@ export function parseIntentRecord(intentId: string, text: string): IntentRecord 
 	return Object.freeze({
 		intentId,
 		resourceDigest: r.resource,
+		...(r.v === 2 ? { revisionDigest: r.revisionDigest as string } : {}),
 		kind: r.kind as SharingKitCommandKind,
 		idempotencyKey: r.key,
 		status: r.status as IntentStatus,
@@ -137,7 +152,8 @@ export function parseIntentRecord(intentId: string, text: string): IntentRecord 
 
 export function serializeIntentRecord(record: IntentRecord): string {
 	return JSON.stringify({
-		v: 1,
+		v: record.revisionDigest === undefined ? 1 : 2,
+		revisionDigest: record.revisionDigest,
 		resource: record.resourceDigest,
 		kind: record.kind,
 		key: record.idempotencyKey,
@@ -414,7 +430,10 @@ export function createIntentRegistry(options: IntentRegistryOptions = {}): Inten
 			if (!hasWebCrypto()) {
 				throw new SharingKitUnavailableError("CRYPTO_UNAVAILABLE", "Web Crypto is not available");
 			}
+			const revision = projected.expectedSharingRevision;
 			const { intentId, resourceDigest } = await intentIdentity(scope, projected);
+			const revisionDigest =
+				revision === undefined ? undefined : await revisionDigestFor(intentId, revision);
 			let key: unknown;
 			try {
 				key = newKey();
@@ -439,6 +458,7 @@ export function createIntentRegistry(options: IntentRegistryOptions = {}): Inten
 			const candidate: IntentRecord = Object.freeze({
 				intentId,
 				resourceDigest,
+				...(revisionDigest === undefined ? {} : { revisionDigest }),
 				kind: projected.kind,
 				idempotencyKey: key,
 				status: "pending",

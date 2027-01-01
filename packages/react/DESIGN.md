@@ -27,8 +27,8 @@ one policy generation, MFA level or impersonation context is never shown under a
 any part reads again, and `retain(scope)` drops every entry outside the current scope. Hints are UI
 hints only (below).
 
-**Intent identity** (`intentId`) is SHA-256 over tenant, actor and the *projected command*. It does
-not include policy or context. This mirrors the server: `commandFingerprintPayload` in
+**Intent identity** (`intentId`) is SHA-256 over tenant, actor and the projected command, excluding
+`expectedSharingRevision`. It also excludes policy and context. The server's `commandFingerprintPayload` in
 `@rolebook/sharing` binds the idempotency record to tenant, actor and the captured command, and a
 versioned instance replays the actor's committed key before validation and authorization, under
 whatever policy is now active. If policy or context were part of the intent, a policy rollout or an
@@ -46,8 +46,9 @@ belongs to the calling scope.
 `projectCommand()` runs synchronously, before the first `await` of any operation, and is the only
 reader of the caller's object. It reads own enumerable data properties (an accessor is refused, so a
 getter cannot answer differently later), reads each `Date` once through the intrinsic
-`Date.prototype.getTime`, and returns a deeply frozen object of primitives. Per kind it mirrors the
-server's fingerprint exactly:
+`Date.prototype.getTime`, and returns a deeply frozen object of primitives. Every kind also captures
+an optional `expectedSharingRevision` of 1–128 characters. Only the following fields enter the
+server's fingerprint.
 
 | Kind | Projection |
 | --- | --- |
@@ -74,7 +75,13 @@ One record per unresolved intent, keyed by `intentId`:
  "status":"pending","createdAt":0,"sentAt":0,"updatedAt":0,"retentionMs":2592000000,"attempts":1}
 ```
 
-That is the whole record. It never holds a payload, subject, role, email address, resource id,
+Unconditional writes keep this v1 format. Conditional writes use v2 and require one extra field,
+`revisionDigest`, computed as `sha256Hex(canonicalJson(["rolebook-react/revision/v1", intentId, expectedSharingRevision]))`.
+This lets the runner check a retry after reload without storing the revision itself. A committed
+write can still replay under the same key even after its own revision change. Older readers reject
+v2 records.
+
+Neither version holds a payload, subject, role, email address, resource id,
 tenant or actor label, or invitation token; the parser rejects any other key set. Digests are
 unsalted SHA-256: someone who can read the origin's storage and guess a whole command can confirm
 the guess, which is the same exposure as the page itself. The idempotency key is at most 128
@@ -84,7 +91,7 @@ visible ASCII characters (the server's opaque-id limit); a generator that return
 The full command is needed only for an explicit retry after a reload. It lives in page memory for
 the life of the runner, or in an application-owned `RetryCommandStore` that the application trusts
 with recipients and roles. Without either, the identical command submitted again is accepted as the
-complete command for a retry (it must project to the same `intentId`); anything else is
+complete command for a retry. The intent ID and revision digest must both match. A mismatch returns
 `RETRY_COMMAND_UNAVAILABLE` or `COMMAND_MISMATCH`, and nothing is sent.
 
 ## Atomic admission

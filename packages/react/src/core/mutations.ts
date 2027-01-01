@@ -29,6 +29,7 @@ import {
 	projectCommand,
 	type ProjectedCommand,
 	resourceDigestFor,
+	revisionDigestFor,
 	type SharingKitCommandKind,
 } from "./projection.js";
 import {
@@ -3013,6 +3014,7 @@ export function createSharingMutationRunner(
 	function sameAttempt(current: IntentRecord, observed: IntentRecord): boolean {
 		return (
 			current.resourceDigest === observed.resourceDigest &&
+			current.revisionDigest === observed.revisionDigest &&
 			current.kind === observed.kind &&
 			current.createdAt === observed.createdAt &&
 			current.sentAt === observed.sentAt &&
@@ -5438,19 +5440,30 @@ export function createSharingMutationRunner(
 		}
 	}
 
+	// The same intent can be submitted with a different precondition. Only the original
+	// may be retried, including when a page or application store supplies the command.
+	async function matchesRevision(record: IntentRecord, projected: ProjectedCommand) {
+		const revision = projected.expectedSharingRevision;
+		if (revision === undefined) return record.revisionDigest === undefined;
+		return (await revisionDigestFor(record.intentId, revision)) === record.revisionDigest;
+	}
+
 	async function retryCommand(
-		intentId: string,
+		record: IntentRecord,
 		scope: SharingScope,
 		supplied: ProjectedCommand | "COMMAND_MISMATCH" | undefined,
-		idempotencyKey: string,
 	) {
+		const { intentId, idempotencyKey } = record;
 		if (supplied === "COMMAND_MISMATCH") return supplied;
 		if (supplied !== undefined) {
 			const identity = await intentIdentity(scope, supplied);
-			return identity.intentId === intentId ? supplied : "COMMAND_MISMATCH";
+			return identity.intentId === intentId && (await matchesRevision(record, supplied))
+				? supplied
+				: "COMMAND_MISMATCH";
 		}
 		const inPage = commands.get(intentId);
-		if (inPage !== undefined) return inPage.command;
+		if (inPage !== undefined && (await matchesRevision(record, inPage.command)))
+			return inPage.command;
 		if (!retryCommands.hasLoadStore(intentId, idempotencyKey)) return undefined;
 		const loaded = await contained(() => retryCommands.load(intentId, idempotencyKey));
 		if (!loaded.ok || loaded.value === undefined || loaded.value === null) return undefined;
@@ -5462,7 +5475,9 @@ export function createSharingMutationRunner(
 		}
 		// A stored command is used only when it is exactly the command the intent was admitted for.
 		const identity = await intentIdentity(scope, projected);
-		return identity.intentId === intentId ? projected : undefined;
+		return identity.intentId === intentId && (await matchesRevision(record, projected))
+			? projected
+			: undefined;
 	}
 
 	const runner: SharingMutationRunner = {
@@ -5743,6 +5758,8 @@ export function createSharingMutationRunner(
 						if (needsTightening(record))
 							found =
 								(await tightenStoredUnknown(record.intentId, record.idempotencyKey)) ?? record;
+						const reusable =
+							found.status !== "abandoned" && (await matchesRevision(found, projected));
 						if (!stillActive()) return blocked("SCOPE_CHANGED");
 						// The identical command, submitted again, is a complete command for an explicit retry.
 						// It is held for the stored key, which a peer may have admitted or restored, unless this
@@ -5750,7 +5767,7 @@ export function createSharingMutationRunner(
 						// abandoned intent can never be retried. When this call created the record with that key, which a
 						// peer changed since, the command is held as of then: an earlier attempt with the key may have been
 						// retired since this call started.
-						if (found.status !== "abandoned") {
+						if (reusable) {
 							const createdSameKey =
 								created !== undefined && createdRecordKey === record.idempotencyKey;
 							rememberCommand(
@@ -5839,6 +5856,13 @@ export function createSharingMutationRunner(
 					const admission = unsent;
 					const refused = (): "SCOPE_CHANGED" | "STORAGE_FAULT" | undefined => {
 						if (!stillActive()) return "SCOPE_CHANGED";
+						// A legacy registry may admit the command without binding its revision.
+						// After a reload that would permit an unconditional retry of this write.
+						if (
+							projected.expectedSharingRevision !== undefined &&
+							record.revisionDigest === undefined
+						)
+							return "STORAGE_FAULT";
 						// Another call may have lost its fence since the recovery above, even if a third one
 						// has recovered it by now.
 						return faultedSince(startFaultGen) ? "STORAGE_FAULT" : undefined;
@@ -6029,7 +6053,7 @@ export function createSharingMutationRunner(
 						kind: record.kind,
 					});
 				}
-				const projected = await retryCommand(intentId, scope, supplied, record.idempotencyKey);
+				const projected = await retryCommand(record, scope, supplied);
 				// The answer of a runner that became inactive says nothing about the command.
 				if (!stillActive()) return blocked("SCOPE_CHANGED", record);
 				if (faultedSince(startFaultGen)) return blocked("STORAGE_FAULT");

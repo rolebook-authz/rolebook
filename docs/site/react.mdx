@@ -608,6 +608,27 @@ different resource returns `COMMAND_INVALID` before it is stored or sent. Both `
 explicit `retry` capture the supplied command, including dates, at the time of the call.
 Later changes to the caller's object cannot change the command sent or the retry comparison.
 
+To apply a change only to the access you reviewed, include the displayed `sharingRevision`
+in your command, for example `submit({ ...change, expectedSharingRevision: access.sharingRevision })`.
+The hook and headless runner use the [conditional operation](/docs/sharing/api-commands#sharingcommandprecondition).
+If another change wins, the initial submission returns `not_applied` with
+`SHARING_REVISION_CHANGED`. Reload access and review the change again. Older servers that lack
+the operation cannot apply a conditional command. Omit the field for an unconditional write.
+A malformed revision, including an explicit `undefined`, returns `COMMAND_INVALID` before sending.
+
+A retry must use the original revision. The intent ID stays the same across revisions so that a
+retry of a committed write can still return `ALREADY_APPLIED`. A separate digest in the intent
+record lets the runner check the revision after reload. A missing or changed revision blocks an
+explicit retry with `COMMAND_MISMATCH` or a stored retry with `RETRY_COMMAND_UNAVAILABLE`. If
+the server refuses a retry, the original outcome stays `unknown` and `retryRefusedCode` gives
+the reason.
+
+Keep `expectedSharingRevision` in your `retryCommands` store. If you wrap the intent registry,
+preserve `revisionDigest`. The runner blocks a new conditional write with `STORAGE_FAULT`
+if the registry omits that digest. Existing unconditional records still work. Earlier versions of
+the kit dropped the revision before sending and storing commands. Reconcile any such unresolved
+writes before retrying them, since the original revision cannot be recovered.
+
 ### `IntentPanel`
 
 ```ts api="@rolebook/react"
@@ -1102,6 +1123,7 @@ const IDEMPOTENCY_KEY_PATTERN: RegExp;
 interface IntentRecord {
   readonly intentId: string;
   readonly resourceDigest: string;
+  readonly revisionDigest?: string;
   readonly kind: SharingKitCommandKind;
   readonly idempotencyKey: string;
   readonly status: IntentStatus;
@@ -1336,6 +1358,7 @@ const DEFAULT_MESSAGES: Readonly<{
   "error.INVITATION_RECIPIENT_MISMATCH": "That invitation is for someone else.";
   "error.MEMBERSHIP_EXPIRY_INVALID": "The access end date is not valid.";
   "error.CONFLICT": "Something changed at the same time. Reload and try again.";
+  "error.SHARING_REVISION_CHANGED": "Access changed. Reload and review it before trying again.";
   "error.POLICY_GENERATION_CHANGED": "Access rules changed. Reload and try again.";
   "error.TENANT_ROLES_CHANGED": "Roles changed. Reload and try again.";
   "error.POLICY_UNAVAILABLE": "Access rules are temporarily unavailable.";
@@ -1383,9 +1406,9 @@ type SharingMessageParams = Readonly<Record<string, string | number>>;
 
 ```ts api="@rolebook/react/core"
 type SharingMessages = {
-  readonly [K in Exclude<SharingMessageKey, "blocked.SCOPE_CHANGED">]: string;
+  readonly [K in Exclude<SharingMessageKey, "blocked.SCOPE_CHANGED" | "error.SHARING_REVISION_CHANGED">]: string;
 } & {
-  readonly [K in "blocked.SCOPE_CHANGED"]?: string;
+  readonly [K in "blocked.SCOPE_CHANGED" | "error.SHARING_REVISION_CHANGED"]?: string;
 };
 ```
 
@@ -1624,6 +1647,8 @@ const MAX_OPAQUE_ID_LENGTH = 128;
 
 ```ts api="@rolebook/react/core"
 type ProjectedCommand = {
+  readonly expectedSharingRevision?: string;
+} & ({
   readonly kind: "grantRole";
   readonly resource: SharingResource;
   readonly subject: SubjectRef;
@@ -1661,7 +1686,7 @@ type ProjectedCommand = {
   readonly kind: "revokeInvitation";
   readonly resource: SharingResource;
   readonly invitationId: string;
-};
+});
 ```
 
 ### `projectCommand`
