@@ -544,9 +544,9 @@ Rules the diagram encodes:
   counts only when nothing was noted since. That is a different moment than `emptyAt`, which decides about calls that threw.
   Every deletion of a horizon or of a saved command checks it (`retireUnsavedAdmission`, `forgetHorizonsIfGone`,
   `forgetCommand`, `neededSince`),
-  and the command in the page stays as well, for a retry of that record. The command belongs to the intent, not to
-  one key, so what confirms that one key is gone also leaves another key that the page holds the command for, when
-  that one was found or restored here since (`retireSuperseded`, with `sameKeyRetainedAt` and `restoredKeys`). An
+  and the command in the page stays as well, for a retry of that record. The page holds a separate command for each
+  key and restores it only when the stored revision digest matches. Confirming that one key is gone leaves the
+  command for another key found or restored here since (`retireSuperseded`, with `sameKeyRetainedAt` and `restoredKeys`). An
   abandonment does so as of when its callback wrote the record, and a release that found nothing as of just before
   it asked the store.
 

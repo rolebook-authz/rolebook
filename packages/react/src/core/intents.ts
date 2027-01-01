@@ -225,7 +225,8 @@ export function requiredHorizonFrom(carrier: unknown): IntentRecord | undefined 
 }
 
 /** What a `preserve()` of the record asks inside its store callback. See `withPreserveGuard`. */
-const preserveGuards = new WeakMap<IntentRecord, () => boolean>();
+type PreserveGuard = (current: string | null) => boolean;
+const preserveGuards = new WeakMap<IntentRecord, PreserveGuard>();
 
 /**
  * A copy of `record` for `IntentRegistry.preserve()`, which asks `shouldDefer` in every run of its store
@@ -235,7 +236,7 @@ const preserveGuards = new WeakMap<IntentRecord, () => boolean>();
  *
  * @internal
  */
-export function withPreserveGuard(record: IntentRecord, shouldDefer: () => boolean): IntentRecord {
+export function withPreserveGuard(record: IntentRecord, shouldDefer: PreserveGuard): IntentRecord {
 	const guarded = Object.freeze({ ...record });
 	preserveGuards.set(guarded, shouldDefer);
 	return guarded;
@@ -533,7 +534,7 @@ export function createIntentRegistry(options: IntentRegistryOptions = {}): Inten
 					untrusted = false;
 					required = record;
 					minUpdatedAt = record.updatedAt;
-					if (preserveGuard?.()) {
+					if (preserveGuard?.(current)) {
 						deferred = true;
 						return undefined;
 					}

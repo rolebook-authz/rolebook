@@ -98,12 +98,17 @@ test("dist2 is custom output and invalid inputs leave dist intact", async () => 
 		mkdirSync(out);
 		const previous = resolve(out, "previous.txt");
 		writeFileSync(previous, "keep");
-		const src = resolve(root, "empty");
-		mkdirSync(src);
-		const manifest = resolve(SKILLS_ROOT, "tests/fixtures/gating/manifest.json");
-		await expect(build({ mode: "workspace", src, manifest, out })).rejects.toThrow(
-			/skill keys must equal the directories/,
-		);
+		// The fixture passes resolution. Rendering needs a shared file absent from this scripts-only copy.
+		const fixture = resolve(SKILLS_ROOT, "tests/fixtures/gating");
+		await expect(
+			build({
+				mode: "workspace",
+				src: resolve(fixture, "src"),
+				manifest: resolve(fixture, "manifest.json"),
+				out,
+				resolver: async () => ({ resolved: false }),
+			}),
+		).rejects.toThrow(/security-rules\.md/);
 		expect(readFileSync(previous, "utf8")).toBe("keep");
 	} finally {
 		rmSync(root, { recursive: true, force: true });

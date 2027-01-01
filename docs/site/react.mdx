@@ -623,9 +623,10 @@ explicit retry with `COMMAND_MISMATCH` or a stored retry with `RETRY_COMMAND_UNA
 the server refuses a retry, the original outcome stays `unknown` and `retryRefusedCode` gives
 the reason.
 
-Keep `expectedSharingRevision` in your `retryCommands` store. If you wrap the intent registry,
-preserve `revisionDigest`. The runner blocks a new conditional write with `STORAGE_FAULT`
-if the registry omits that digest. Existing unconditional records still work. Earlier versions of
+Keep `expectedSharingRevision` in your `retryCommands` store. If a custom or wrapped intent
+registry omits the required `revisionDigest`, returns a mismatched digest, or adds one to an
+unconditional write, submission returns `STORAGE_FAULT` before dispatch.
+Existing unconditional records still work. Earlier versions of
 the kit dropped the revision before sending and storing commands. Reconcile any such unresolved
 writes before retrying them, since the original revision cannot be recovered.
 
