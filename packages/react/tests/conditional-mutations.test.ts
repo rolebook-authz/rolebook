@@ -1151,28 +1151,38 @@ test("a newer K relying on a peer supersedes the older fault observed by the res
 	});
 });
 
-test("an older K relying on a peer does not supersede a newer fault on another revision", async () => {
-	const t = await startPairBeforeK3("K");
+async function faultAfterPeerClaim(retryCommands?: RetryCommandStore) {
+	const t = await startWithRepeatedKey("unguarded", 3, retryCommands ? { retryCommands } : {});
 	const { intentId } = t.record;
+	await t.store.update(intentId, () => null);
+	t.state.time = 400;
+	const second = t.runner.submit(scope, r2);
+	await t.secondSent.promise;
+	const peer = await pauseAdmission(t, "K3");
 	t.answer.reject(httpError(0, "TIMEOUT"));
 	expect(await t.first).toMatchObject({ status: "unknown" });
 	await t.registry.transition(intentId, "K3", (current) => ({ ...current, attempts: 2 }));
 	t.state.active = false;
-	t.resume.resolve(undefined);
-	expect(await t.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	peer.resume.resolve(undefined);
+	expect(await peer.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
 	t.state.active = true;
 	await t.store.update(intentId, () => null);
 	t.state.discardUpdate = true;
 	t.secondAnswer.reject(httpError(0, "TIMEOUT"));
-	expect(await t.second).toMatchObject({ status: "storage_fault" });
+	expect(await second).toMatchObject({ status: "storage_fault" });
+	return t;
+}
+
+test("an older K relying on a peer does not supersede a newer fault on another revision", async () => {
+	const t = await faultAfterPeerClaim();
 	t.state.discardUpdate = true;
-	expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
+	expect(await t.runner.reconcile(scope, resource, t.record.intentId)).toMatchObject({
 		status: "not_applied",
 	});
 	expect(await t.runner.unresolved(scope, resource)).toEqual([]);
 });
 
-async function pauseAdmission(t: RepeatedKey, key: string) {
+async function pauseAdmission(t: RepeatedKey, key: string, subject = grant.subject) {
 	await t.store.update(t.record.intentId, () => null);
 	t.state.key = key;
 	const admitted = deferred<undefined>();
@@ -1182,10 +1192,126 @@ async function pauseAdmission(t: RepeatedKey, key: string) {
 		admitted.resolve(undefined);
 		return resume.promise;
 	};
-	const replacement = t.runner.submit(scope, grant);
+	const replacement = t.runner.submit(scope, { ...grant, subject });
 	await admitted.promise;
 	return { replacement, resume };
 }
+
+test("settling the newer revision forgets the shadowed command and applied window", async () => {
+	let saved: unknown;
+	const t = await faultAfterPeerClaim({
+		save(_, command) {
+			saved = command;
+		},
+		load: () => saved,
+		delete() {
+			saved = undefined;
+		},
+	});
+	const { intentId } = t.record;
+	expect(saved).toMatchObject(r2);
+	t.state.discardUpdate = true;
+	t.state.resolution = "applied";
+	expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({ status: "applied" });
+	const afterSettlement = saved;
+	t.state.key = "K";
+	t.state.time = 100_000;
+	const fresh = t.runner.submit(scope, r2);
+	await Promise.race([fresh, t.thirdSent.promise]);
+	expect(t.client.sent).toHaveLength(3);
+	t.thirdAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await fresh).toMatchObject({ status: "unknown" });
+	expect({ afterSettlement, sentAt: (await t.registry.get(intentId))?.sentAt }).toEqual({
+		afterSettlement: undefined,
+		sentAt: 100_000,
+	});
+});
+
+async function shadowEarlierWindow(mode: "undo" | "interrupted recovery") {
+	const interrupt = mode === "interrupted recovery";
+	const t = await startWithRepeatedKey("normal", interrupt ? 4 : 2, { firstTime: 100 });
+	const { intentId } = t.record;
+	t.state.time = 50_000;
+	const send = async (key: string, sent: typeof t.thirdSent) => {
+		await t.store.update(intentId, () => null);
+		t.state.key = key;
+		const result = t.runner.submit(scope, r2);
+		await sent.promise;
+		return { result };
+	};
+	const second = await send("K", t.secondSent);
+	// With two more handoffs, K4 first tries to restore K5, leaving K unexamined behind K2.
+	const third = interrupt ? await send("K2", t.thirdSent) : undefined;
+	const fourth = interrupt ? await send("K5", t.fourthSent) : undefined;
+	const other = interrupt ? await pauseAdmission(t, "other", editor) : undefined;
+	const peer = await pauseAdmission(t, "K3");
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	await t.registry.transition(intentId, "K3", (current) => ({ ...current, attempts: 2 }));
+	const claimed = await t.store.read(intentId);
+	const later = await pauseAdmission(t, "K4");
+	const written = await t.store.read(intentId);
+	t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await second.result).toMatchObject({ status: "unknown" });
+	if (third && fourth) {
+		t.thirdAnswer.reject(httpError(0, "TIMEOUT"));
+		expect(await third.result).toMatchObject({ status: "unknown" });
+		t.fourthAnswer.reject(httpError(0, "TIMEOUT"));
+		expect(await fourth.result).toMatchObject({ status: "unknown" });
+	}
+	// K4 already has the newer K when the older K starts relying on the peer's K3.
+	t.state.active = false;
+	t.state.beforeUndo = async () => {
+		delete t.state.beforeUndo;
+		await t.store.update(intentId, () => claimed);
+		peer.resume.resolve(undefined);
+		await peer.replacement;
+		await t.store.update(intentId, () => written);
+		throw new Error("undo unavailable");
+	};
+	later.resume.resolve(undefined);
+	expect(await later.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	expect(await peer.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	t.state.active = true;
+	if (other) {
+		// K5 settles after K4 disappears, exposing K2 and the still unbounded K.
+		await t.store.update(intentId, () => null);
+		failNextUndo(t);
+		expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
+			status: "not_applied",
+		});
+		t.state.afterPreserve = async () => {
+			delete t.state.afterPreserve;
+			// A peer removes K2 and a different intent faults, interrupting recovery before K.
+			await t.store.update(intentId, () => null);
+			await failReplacementUndo({ ...t, ...other });
+		};
+	}
+	return t;
+}
+
+test("a stricter shadowed window invalidates resolution of the newer fault", async () => {
+	const t = await shadowEarlierWindow("interrupted recovery");
+	const { intentId } = t.record;
+	expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
+		status: "unknown",
+		code: "RESOLUTION_STALE",
+	});
+	const remaining = await t.runner.unresolved(scope, resource);
+	expect(remaining.find((entry) => entry.intentId === intentId)).toMatchObject({
+		sentAt: 50_000,
+		storageFault: true,
+	});
+});
+
+test("undo restores the newer revision with the stricter shadowed window", async () => {
+	const t = await shadowEarlierWindow("undo");
+	const { intentId } = t.record;
+	expect(await t.runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+	expect(await t.registry.get(intentId)).toMatchObject({ idempotencyKey: "K", sentAt: 100 });
+	expect(await t.runner.retry(scope, resource, intentId)).toMatchObject({ status: "applied" });
+	expect(t.client.sent.at(-1)).toEqual({ ...r2, idempotencyKey: "K" });
+});
 
 async function startPairWithLaterSend(key: string) {
 	const t = await startWithRepeatedKey("unguarded", 3, { firstTime: 100 });
@@ -1294,6 +1420,87 @@ test("undo defers a concurrent failed K4 undo until the next recovery", async ()
 	t.state.active = true;
 	expect(await t.runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
 	expect(attempts).toBe(2);
+});
+
+test("a failed repeat undo of K4 leaves the restored K command available", async () => {
+	const t = await startWithRepeatedKey();
+	const { intentId } = t.record;
+	const first = await pauseAdmission(t, "K");
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	const later = await pauseAdmission(t, "K4");
+	await failReplacementUndo({ ...t, ...later });
+	await t.store.update(intentId, () => null);
+	t.state.active = false;
+	let attempts = 0;
+	t.state.beforeUndo = async () => {
+		if (++attempts === 2) throw new Error("repeat undo unavailable");
+	};
+	first.resume.resolve(undefined);
+	const result = await first.replacement;
+	expect(attempts).toBe(2);
+	await expectOriginalRetry(t);
+	expect(result).toMatchObject({ reason: "SCOPE_CHANGED", intentId, intentStatus: "unknown" });
+});
+
+test("recovery defers a fault replaced while another intent is recovering", async () => {
+	const t = await startWithRepeatedKey("normal", 3);
+	const other = { ...grant, subject: editor };
+	t.state.key = "B";
+	const second = t.runner.submit(scope, other);
+	await t.secondSent.promise;
+	const b = (await t.registry.list(scope, resource)).find(
+		(record) => record.idempotencyKey === "B",
+	);
+	if (!b) throw new Error("missing second intent");
+	await t.store.update(b.intentId, () => null);
+	t.state.key = "B2";
+	const third = t.runner.submit(scope, other);
+	await t.thirdSent.promise;
+	await t.store.update(t.record.intentId, () => null);
+	await t.store.update(b.intentId, () => null);
+	t.state.discardUpdate = true;
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.first).toMatchObject({ status: "storage_fault" });
+	t.state.discardUpdate = true;
+	t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await second).toMatchObject({ status: "storage_fault" });
+	t.state.beforePreserve = async () => {
+		delete t.state.beforePreserve;
+		t.state.discardUpdate = true;
+		t.thirdAnswer.reject(httpError(0, "TIMEOUT"));
+		await third;
+	};
+	expect(await t.runner.submit(scope, grant)).toMatchObject({ reason: "STORAGE_FAULT" });
+	expect(await third).toMatchObject({ status: "storage_fault" });
+	expect(await t.registry.get(t.record.intentId)).toMatchObject({ idempotencyKey: "K" });
+	expect(await t.registry.get(b.intentId)).toBeUndefined();
+	expect(await t.runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+	expect(await t.registry.get(b.intentId)).toMatchObject({ idempotencyKey: "B2" });
+});
+
+test("a successful nested undo reports no K4 after the sent attempt settles", async () => {
+	const t = await startWithRepeatedKey("normal", 2);
+	const { intentId } = t.record;
+	await t.store.update(intentId, () => null);
+	const second = t.runner.submit(scope, r2);
+	await t.secondSent.promise;
+	const first = await pauseAdmission(t, "K4");
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	const later = await pauseAdmission(t, "K4");
+	await failReplacementUndo({ ...t, ...later });
+	t.state.active = false;
+	t.state.beforePreserve = async () => {
+		delete t.state.beforePreserve;
+		t.secondAnswer.resolve(APPLIED);
+		await second;
+	};
+	first.resume.resolve(undefined);
+	const result = await first.replacement;
+	expect(await second).toMatchObject({ status: "applied" });
+	expect(await t.registry.get(intentId)).toBeUndefined();
+	expect(result).toEqual({ status: "blocked", reason: "SCOPE_CHANGED" });
 });
 
 for (const outcome of ["timeout", "applied"] as const) {

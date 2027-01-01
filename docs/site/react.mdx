@@ -197,6 +197,11 @@ window stays, also for writes submitted after that and when the store is empty b
 stored as `pending` while the `release` waited keeps its own window until its write ends or it becomes `unknown`:
 until then, only this page keeps a retry to the earlier window, and another tab uses the one in the record.
 
+After a storage fault, `reconcile` can also return `unknown` with `RESOLUTION_STALE` for the newer write.
+This happens when the page still holds an earlier unresolved attempt with the same key and the write the
+resolver saw is missing its stricter retry limits. Call `reconcile` again once storage recovers so the
+runner can combine the limits before asking the resolver.
+
 The earlier window ends when a `release` is confirmed, or when a later write with the key is settled and leaves
 nothing in storage:
 
