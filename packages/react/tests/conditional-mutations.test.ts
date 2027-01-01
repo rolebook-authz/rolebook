@@ -315,6 +315,7 @@ async function startWithRepeatedKey(
 		active: boolean;
 		failUndo: boolean;
 		beforeBegin?: () => Promise<void>;
+		afterAdmission?: () => Promise<void>;
 		key?: string;
 		failBegin?: boolean;
 		resolution?: "applied";
@@ -358,7 +359,8 @@ async function startWithRepeatedKey(
 						? { scope: input.scope, projected: input.projected }
 						: input,
 				);
-				if (result.admitted && client.sent.length === sendCount) {
+				if (result.admitted && state.afterAdmission) await state.afterAdmission();
+				else if (result.admitted && client.sent.length === sendCount) {
 					admitted.resolve(undefined);
 					await resume.promise;
 					if (state.failBegin) throw new Error("begin failed");
@@ -867,7 +869,7 @@ async function startOverlappingKeys({
 	replacementKey = "K",
 	retryCommands,
 }: {
-	mode?: "unguarded" | "hookless and unguarded";
+	mode?: "normal" | "unguarded" | "hookless and unguarded";
 	secondKey?: string;
 	thirdKey?: string;
 	firstTime?: number;
@@ -1147,6 +1149,151 @@ test("a newer K relying on a peer supersedes the older fault observed by the res
 		status: "unknown",
 		code: "RESOLUTION_STALE",
 	});
+});
+
+test("an older K relying on a peer does not supersede a newer fault on another revision", async () => {
+	const t = await startPairBeforeK3("K");
+	const { intentId } = t.record;
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	await t.registry.transition(intentId, "K3", (current) => ({ ...current, attempts: 2 }));
+	t.state.active = false;
+	t.resume.resolve(undefined);
+	expect(await t.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	t.state.active = true;
+	await t.store.update(intentId, () => null);
+	t.state.discardUpdate = true;
+	t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.second).toMatchObject({ status: "storage_fault" });
+	t.state.discardUpdate = true;
+	expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
+		status: "not_applied",
+	});
+	expect(await t.runner.unresolved(scope, resource)).toEqual([]);
+});
+
+async function pauseAdmission(t: RepeatedKey, key: string) {
+	await t.store.update(t.record.intentId, () => null);
+	t.state.key = key;
+	const admitted = deferred<undefined>();
+	const resume = deferred<undefined>();
+	t.state.afterAdmission = () => {
+		delete t.state.afterAdmission;
+		admitted.resolve(undefined);
+		return resume.promise;
+	};
+	const replacement = t.runner.submit(scope, grant);
+	await admitted.promise;
+	return { replacement, resume };
+}
+
+async function startPairWithLaterSend(key: string) {
+	const t = await startWithRepeatedKey("unguarded", 3, { firstTime: 100 });
+	const { intentId } = t.record;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K2";
+	t.state.time = 400;
+	const second = t.runner.submit(scope, r2);
+	await t.secondSent.promise;
+	const undo = await pauseAdmission(t, "K3");
+	await handOffPair({ ...t, second, ...undo });
+	await t.store.update(intentId, () => null);
+	t.state.key = key;
+	t.state.time = 50_000;
+	const third = t.runner.submit(scope, r2);
+	await t.thirdSent.promise;
+	return { ...t, undo, third };
+}
+
+test("a newer sent fault takes over both handoffs from a failed undo", async () => {
+	const t = await startPairWithLaterSend("K4");
+	const { intentId } = t.record;
+	await failReplacementUndo({ ...t, ...t.undo });
+	await t.store.update(intentId, () => null);
+	t.state.discardUpdate = true;
+	t.thirdAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.third).toMatchObject({ status: "storage_fault" });
+	for (const sentAt of [400, 100]) {
+		t.state.discardUpdate = true;
+		expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
+			status: "not_applied",
+		});
+		expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+			{ intentId, sentAt, storageFault: true },
+		]);
+	}
+});
+
+test("a surviving K takes over a failed undo with K2 and the stricter window", async () => {
+	const t = await startPairWithLaterSend("K");
+	const { intentId } = t.record;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K4";
+	const replacement = t.runner.submit(scope, grant);
+	await t.admitted.promise;
+	t.thirdAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.third).toMatchObject({ status: "unknown" });
+	await failReplacementUndo({ ...t, ...t.undo });
+	t.state.failBegin = true;
+	t.resume.resolve(undefined);
+	await expect(replacement).rejects.toThrow("begin failed");
+	await t.store.update(intentId, () => null);
+	expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+		{ intentId, sentAt: 100, storageFault: true },
+	]);
+	t.state.discardUpdate = true;
+	expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
+		status: "not_applied",
+	});
+	expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+		{ intentId, sentAt: 400, storageFault: true },
+	]);
+});
+
+async function pauseUndoPreservation(t: RepeatedKey) {
+	await t.store.update(t.record.intentId, () => null);
+	const preserving = deferred<undefined>();
+	const resume = deferred<undefined>();
+	t.state.beforePreserve = () => {
+		delete t.state.beforePreserve;
+		preserving.resolve(undefined);
+		return resume.promise;
+	};
+	t.state.active = false;
+	t.resume.resolve(undefined);
+	await preserving.promise;
+	return () => resume.resolve(undefined);
+}
+
+test("undo keeps the restored in-page K command when K2 settles during preservation", async () => {
+	const t = await startOverlappingKeys({ mode: "normal" });
+	await handOffPair(t);
+	const resume = await pauseUndoPreservation(t);
+	// The second send of K2 settles both attempts, so recovery restores K instead.
+	t.thirdAnswer.resolve(APPLIED);
+	expect(await t.third).toMatchObject({ status: "applied" });
+	resume();
+	expect(await t.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	await expectOriginalRetry(t);
+});
+
+test("undo defers a concurrent failed K4 undo until the next recovery", async () => {
+	const t = await startPairBeforeK3();
+	await handOffPair(t);
+	const fourth = await pauseAdmission(t, "K4");
+	const resume = await pauseUndoPreservation(t);
+	let attempts = 0;
+	t.state.beforeUndo = async () => {
+		if (++attempts === 1) throw new Error("undo unavailable");
+	};
+	fourth.resume.resolve(undefined);
+	expect(await fourth.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	resume();
+	expect(await t.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	expect(attempts).toBe(1);
+	t.state.active = true;
+	expect(await t.runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+	expect(attempts).toBe(2);
 });
 
 for (const outcome of ["timeout", "applied"] as const) {
