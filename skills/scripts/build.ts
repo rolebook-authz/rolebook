@@ -1,13 +1,5 @@
-import {
-	copyFileSync,
-	lstatSync,
-	mkdirSync,
-	readdirSync,
-	readFileSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
-import { relative, resolve, sep } from "node:path";
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { parseFrontmatter } from "./lib/frontmatter.js";
 import {
 	BuildFailure,
@@ -45,6 +37,7 @@ import {
 	type PublicNames,
 	workspacePackageRoot,
 } from "./lib/mentions.js";
+import { prepareOutput } from "./lib/output.js";
 import { resolveAll, skipReason } from "./lib/requirements.js";
 
 export interface BuildOptions {
@@ -68,36 +61,6 @@ interface RenderedSkill {
 	readonly spec: SkillSpec;
 	readonly resolved: readonly string[];
 	readonly files: WrittenFile[];
-}
-
-function underSkills(path: string): string {
-	const absolute = resolve(SKILLS_ROOT, path);
-	const fromRoot = relative(SKILLS_ROOT, absolute);
-	if (fromRoot === "" || fromRoot.startsWith("..")) {
-		throw new BuildFailure(path, "output directory must stay inside skills/");
-	}
-	// Resolve rejects ".." but not a symlink. rmSync would follow skills/.release/link/victim
-	// into the link target, so refuse before anything is deleted.
-	let current = SKILLS_ROOT;
-	for (const part of fromRoot.split(sep)) {
-		if (part === "" || part === ".") continue;
-		current = resolve(current, part);
-		let linked = false;
-		try {
-			linked = lstatSync(current).isSymbolicLink();
-		} catch (error) {
-			if (isEnoent(error)) return absolute;
-			throw error;
-		}
-		if (linked) {
-			throw new BuildFailure(path, "output directory must stay inside skills/");
-		}
-	}
-	return absolute;
-}
-
-function isEnoent(error: unknown): boolean {
-	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 }
 
 function jsonText(value: unknown): string {
@@ -254,9 +217,6 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
 	const canonical = resolve(options.src) === resolve(SKILLS_ROOT, "src");
 	validateManifest(manifest, options.src, options.manifest, canonical);
 	const resolutions = await resolveAll(manifest, options.mode, SKILLS_ROOT, options.resolver);
-	const out = underSkills(options.out);
-	rmSync(out, { recursive: true, force: true });
-	mkdirSync(out, { recursive: true });
 
 	const knownIds = new Set(manifest.requirements.map((requirement) => requirement.id));
 	const securityRules = readFileSync(resolve(SKILLS_ROOT, "shared/security-rules.md"), "utf8");
@@ -352,6 +312,7 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
 		options.checkApis ? workspacePublicNames(manifest) : names,
 	);
 
+	const out = prepareOutput("bundle", options.out, [options.src, options.manifest]);
 	for (const file of files) {
 		if (file.path === "LICENSE" || file.path === "NOTICE") continue;
 		const destination = resolve(out, file.path);

@@ -976,6 +976,11 @@ purpose), a `TS2339` line about `resourceMovedInTransaction` from `tests/release
 `skipped ...` lines that `skills/scripts/build.ts` prints when a test builds with packages left
 unresolved, and `--mode: expected workspace or release` from a test of a bad argument.
 
+The bundle build replaces `skills/dist` or `skills/.release/dist`. Snippet extraction replaces
+`skills/.snippets`. Keep hand-written files out of those generated directories. If you pass a
+custom `--out` or `--to`, choose a new or empty directory inside `skills/`. Both commands
+refuse symlinks in the destination path and paths that overlap source files or directories.
+
 After editing a skill under `skills/src`, rerun only the reference:
 
 ```bash

@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, resolve, sep } from "node:path";
 import { build } from "./build.js";
-import { extractSnippets } from "./extract-snippets.js";
+import { extractInstalledSnippets } from "./extract-snippets.js";
 import { hashArtifact } from "./lib/artifact.js";
 import {
 	BuildFailure,
@@ -289,7 +289,7 @@ export async function releaseCheck(releaseDir = resolve(SKILLS_ROOT, ".release")
 		result.resolutions.get("sharing-sqlite")?.resolved &&
 		result.resolutions.get("sharing-postgres")?.resolved
 	) {
-		const out = resolve(releaseDir, "postgres-only");
+		const out = mkdtempSync(resolve(releaseDir, "postgres-only-"));
 		try {
 			const postgres = await build({
 				mode: "release",
@@ -355,7 +355,7 @@ async function checkInstalled(
 			assertMentions(file.path, file.segments, skill.requires, resolved, index);
 		}
 		const assertions = collectMethodAssertions(files, manifest, used, publicNames);
-		extractSnippets(dist, resolve(dir, ".snippets"));
+		extractInstalledSnippets(dist, dir);
 		mkdirSync(resolve(dir, "tests"), { recursive: true });
 		cpSync(
 			resolve(SKILLS_ROOT, "tests/snippet-globals.d.ts"),
