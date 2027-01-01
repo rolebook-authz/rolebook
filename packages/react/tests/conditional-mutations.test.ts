@@ -742,7 +742,21 @@ for (const removed of [false, true]) {
 	});
 }
 
-test("a matching late repair lets a concurrent applied send clear the cancelled admission", async () => {
+async function cancelAfterMerge(
+	t: RepeatedKey,
+	replacement: ReturnType<RepeatedKey["runner"]["submit"]>,
+) {
+	const paused = pauseNextPreserveAnswer(t);
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	await paused.committed;
+	t.state.active = false;
+	t.resume.resolve(undefined);
+	expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	t.state.active = true;
+	return paused;
+}
+
+async function startMatchingRepair() {
 	const t = await startWithRepeatedKey("unguarded", 2, { unconditional: true });
 	const { intentId } = t.record;
 	await t.store.update(intentId, () => null);
@@ -751,62 +765,166 @@ test("a matching late repair lets a concurrent applied send clear the cancelled 
 	await t.store.update(intentId, () => null);
 	const replacement = t.runner.submit(scope, grant);
 	await t.admitted.promise;
-	const paused = pauseNextPreserveAnswer(t);
-	t.answer.reject(httpError(0, "TIMEOUT"));
-	await paused.committed;
-	t.state.active = false;
-	t.resume.resolve(undefined);
-	expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
-	t.state.active = true;
-	paused.release();
+	const paused = await cancelAfterMerge(t, replacement);
+	return { ...t, second, paused };
+}
+
+test("a matching late repair lets a concurrent applied send clear the cancelled admission", async () => {
+	const t = await startMatchingRepair();
+	t.paused.release();
 	expect(await t.first).toMatchObject({ status: "unknown" });
 	t.secondAnswer.resolve(APPLIED);
-	const applied = await second;
+	const applied = await t.second;
 	expect(applied).toMatchObject({ status: "applied" });
 	expect(applied).not.toHaveProperty("recordRetained");
 	expect(await t.store.entries()).toEqual([]);
 	expect(await t.runner.submit(scope, grant)).toMatchObject({ status: "applied" });
 });
 
-test("late repair skips a handed-off key settled while waiting for the transition", async () => {
+test("a matching late repair clears a later same-key fault covered by the stored record", async () => {
+	const t = await startMatchingRepair();
+	const { intentId } = t.record;
+	t.state.discardUpdate = true;
+	t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.second).toMatchObject({ status: "storage_fault" });
+	t.paused.release();
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	await t.store.update(intentId, () => null);
+	expect(await t.runner.unresolved(scope, resource)).toEqual([]);
+	expect(await t.runner.submit(scope, grant)).toMatchObject({ status: "applied" });
+});
+
+async function startOverlappingKeys() {
 	const t = await startWithRepeatedKey("unguarded", 3);
 	const { intentId } = t.record;
 	await t.store.update(intentId, () => null);
 	t.state.key = "K2";
+	t.state.time = 400;
 	const second = t.runner.submit(scope, r2);
 	await t.secondSent.promise;
 	await t.store.update(intentId, () => null);
+	t.state.time = 50_000;
 	const third = t.runner.submit(scope, r2);
 	await t.thirdSent.promise;
 	await t.store.update(intentId, () => null);
 	t.state.key = "K";
 	const replacement = t.runner.submit(scope, grant);
 	await t.admitted.promise;
+	return { ...t, second, third, replacement };
+}
+
+test("an unguarded merge keeps the original send when the handed-off key settles before undo", async () => {
+	const t = await startOverlappingKeys();
+	const { intentId } = t.record;
 	t.secondAnswer.reject(httpError(0, "TIMEOUT"));
-	expect(await second).toMatchObject({ status: "unknown" });
-	const paused = pauseNextPreserveAnswer(t);
+	expect(await t.second).toMatchObject({ status: "unknown" });
 	t.answer.reject(httpError(0, "TIMEOUT"));
-	await paused.committed;
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	expect(await t.registry.get(intentId)).toMatchObject({ status: "unknown", sentAt: 300 });
+	t.thirdAnswer.resolve(APPLIED);
+	expect(await t.third).toMatchObject({ status: "applied" });
 	t.state.active = false;
 	t.resume.resolve(undefined);
-	expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
-	t.state.active = true;
-
-	const repairing = deferred<undefined>();
-	const proceed = deferred<undefined>();
-	t.state.beforeUndo = () => {
-		delete t.state.beforeUndo;
-		repairing.resolve(undefined);
-		return proceed.promise;
-	};
-	paused.release();
-	await repairing.promise;
-	t.thirdAnswer.resolve(APPLIED);
-	expect(await third).toMatchObject({ status: "applied" });
-	proceed.resolve(undefined);
-	expect(await t.first).toMatchObject({ status: "unknown" });
+	expect(await t.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	expect(await t.runner.unresolved(scope, resource)).toMatchObject([{ intentId, sentAt: 300 }]);
 	await expectOriginalRetry(t);
 });
+
+for (const timing of ["before repair", "after the repair callback"] as const) {
+	test(`late repair honors a stricter retry window learned ${timing}`, async () => {
+		const t = await startOverlappingKeys();
+		const { intentId } = t.record;
+		t.thirdAnswer.reject(httpError(0, "TIMEOUT"));
+		expect(await t.third).toMatchObject({ status: "unknown" });
+		const paused = await cancelAfterMerge(t, t.replacement);
+		expect(await t.registry.get(intentId)).toMatchObject({ idempotencyKey: "K", sentAt: 300 });
+
+		if (timing === "before repair") {
+			// The third send now relies on K. The second tightens its window while K is still stored.
+			t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+			expect(await t.second).toMatchObject({ status: "unknown" });
+			paused.release();
+		} else {
+			const swapped = deferred<undefined>();
+			const finish = deferred<undefined>();
+			t.state.afterTransition = () => {
+				delete t.state.afterTransition;
+				swapped.resolve(undefined);
+				return finish.promise;
+			};
+			paused.release();
+			await swapped.promise;
+			expect(await t.registry.get(intentId)).toMatchObject({
+				idempotencyKey: "K2",
+				sentAt: 50_000,
+			});
+			t.state.discardUpdate = true;
+			t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+			expect(await t.second).toMatchObject({ status: "storage_fault" });
+			finish.resolve(undefined);
+		}
+		expect(await t.first).toMatchObject({ status: "unknown" });
+		if (timing === "after the repair callback") {
+			// Only fault recovery can tighten the already committed swap.
+			expect(await t.registry.get(intentId)).toMatchObject({ sentAt: 50_000 });
+			expect(await t.runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+		}
+		expect(await t.registry.get(intentId)).toMatchObject({ idempotencyKey: "K2", sentAt: 400 });
+		t.state.time = 400 + retryWindow.serverRetentionMs;
+		expect(await t.runner.retry(scope, resource, intentId)).toMatchObject({
+			reason: "RETRY_WINDOW_EXPIRED",
+		});
+		expect(t.client.sent).toHaveLength(3);
+	});
+}
+
+for (const result of ["success", "transition throws", "another begin is pending"] as const) {
+	test(`late repair skips a handed-off key settled while waiting for the transition (${result})`, async () => {
+		const t = await startOverlappingKeys();
+		const { intentId } = t.record;
+		t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+		expect(await t.second).toMatchObject({ status: "unknown" });
+		const paused = await cancelAfterMerge(t, t.replacement);
+		const repairing = deferred<undefined>();
+		const proceed = deferred<undefined>();
+		t.state.beforeUndo = () => {
+			delete t.state.beforeUndo;
+			repairing.resolve(undefined);
+			return proceed.promise;
+		};
+		paused.release();
+		await repairing.promise;
+		t.thirdAnswer.resolve(APPLIED);
+		expect(await t.third).toMatchObject({ status: "applied" });
+		const finish = deferred<undefined>();
+		let pending;
+		if (result === "transition throws") t.state.failUndo = true;
+		if (result === "another begin is pending") {
+			const entered = deferred<undefined>();
+			t.state.beforeBegin = () => {
+				entered.resolve(undefined);
+				return finish.promise;
+			};
+			pending = t.runner.submit(scope, grant);
+			await entered.promise;
+		}
+		proceed.resolve(undefined);
+		if (result === "success") {
+			expect(await t.first).toMatchObject({ status: "unknown" });
+		} else {
+			expect(await t.first).toMatchObject({ status: "storage_fault" });
+			// The two keys have distinct send times. Only K is still unresolved.
+			expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+				{ intentId, storageFault: true, sentAt: 300 },
+			]);
+			t.state.failUndo = false;
+			finish.resolve(undefined);
+			if (pending) expect(await pending).toMatchObject({ status: "blocked" });
+			expect(await t.runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+		}
+		await expectOriginalRetry(t);
+	});
+}
 
 for (const mode of ["unguarded", "hookless and unguarded"] as const) {
 	test(`a later answer can upgrade an earlier repair of the same merged record (${mode})`, async () => {
