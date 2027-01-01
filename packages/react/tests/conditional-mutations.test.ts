@@ -264,28 +264,42 @@ test("undoing an overlapping admission restores the sent command's revision", as
 	expect(client.sent).toEqual([client.sent[0], client.sent[0]]);
 });
 
-async function startWithRepeatedKey(mode: "normal" | "hookless" | "unguarded" | "sent" = "normal") {
+async function startWithRepeatedKey(
+	mode: "normal" | "hookless" | "unguarded" | "hookless and unguarded" | "sent" = "normal",
+	overlap = false,
+) {
 	const store = createMemoryIntentStore();
-	const registry = createIntentRegistry({ store, retryWindow, newKey: () => "K" });
+	const now = () => state.time;
+	const registry = createIntentRegistry({ store, retryWindow, newKey: () => "K", now });
+	const secondSent = deferred<undefined>();
+	const secondAnswer = deferred<never>();
 	const sent = deferred<undefined>();
 	const answer = deferred<never>();
 	const admitted = deferred<undefined>();
 	const resume = deferred<undefined>();
 	const client = scriptedClient(
-		mode === "sent" ? [answer.promise, httpError(0, "TIMEOUT")] : [answer.promise],
+		overlap
+			? [answer.promise, secondAnswer.promise]
+			: mode === "sent"
+				? [answer.promise, httpError(0, "TIMEOUT")]
+				: [answer.promise],
 	);
 	const state: {
+		time: number;
 		active: boolean;
 		failUndo: boolean;
 		beforeUndo?: () => Promise<void>;
 		beforePreserve?: () => Promise<void>;
-		afterPreserve?: () => void;
-	} = { active: true, failUndo: false };
+		afterPreserve?: () => void | Promise<void>;
+	} = { time: 300, active: true, failUndo: false };
 	const runner = createSharingMutationRunner({
 		isActive: () => state.active,
+		now,
+		resolveOutcome: () => "not_applied",
 		client: {
 			...client,
 			execute(command) {
+				if (client.sent.length === 1) secondSent.resolve(undefined);
 				sent.resolve(undefined);
 				return client.execute(command);
 			},
@@ -294,11 +308,11 @@ async function startWithRepeatedKey(mode: "normal" | "hookless" | "unguarded" | 
 			...registry,
 			async begin(input) {
 				const result = await registry.begin(
-					mode === "hookless" && "projected" in input
+					(mode === "hookless" || mode === "hookless and unguarded") && "projected" in input
 						? { scope: input.scope, projected: input.projected }
 						: input,
 				);
-				if (result.admitted && result.projected.expectedSharingRevision !== "r1") {
+				if (result.admitted && client.sent.length === (overlap ? 2 : 1)) {
 					admitted.resolve(undefined);
 					await resume.promise;
 				}
@@ -306,8 +320,11 @@ async function startWithRepeatedKey(mode: "normal" | "hookless" | "unguarded" | 
 			},
 			async preserve(record, at) {
 				if (state.beforePreserve) await state.beforePreserve();
-				const result = await registry.preserve(mode === "unguarded" ? { ...record } : record, at);
-				state.afterPreserve?.();
+				const result = await registry.preserve(
+					mode === "unguarded" || mode === "hookless and unguarded" ? { ...record } : record,
+					at,
+				);
+				if (state.afterPreserve) await state.afterPreserve();
 				return result;
 			},
 			async transition(...args) {
@@ -321,7 +338,20 @@ async function startWithRepeatedKey(mode: "normal" | "hookless" | "unguarded" | 
 	await sent.promise;
 	const [record] = await registry.list(scope, resource);
 	if (!record?.revisionDigest) throw new Error("missing original revision");
-	return { store, registry, runner, client, state, first, record, answer, admitted, resume };
+	return {
+		store,
+		registry,
+		runner,
+		client,
+		state,
+		first,
+		record,
+		answer,
+		admitted,
+		resume,
+		secondSent,
+		secondAnswer,
+	};
 }
 
 for (const [kind, command] of [
@@ -332,12 +362,15 @@ for (const [kind, command] of [
 		"normal",
 		"hookless",
 		"unguarded",
+		"hookless and unguarded",
 		"undo fails before timeout",
 		"undo fails after timeout",
 	] as const) {
 		test(`cancelling the ${kind} replacement with the same key restores r1 (${mode})`, async () => {
 			const t = await startWithRepeatedKey(
-				mode === "hookless" || mode === "unguarded" ? mode : "normal",
+				mode === "hookless" || mode === "unguarded" || mode === "hookless and unguarded"
+					? mode
+					: "normal",
 			);
 			const { intentId, revisionDigest } = t.record;
 			await t.store.update(intentId, () => null);
@@ -403,22 +436,198 @@ test("preservation defers when the replacement starts undoing before the store c
 	expect(await t.registry.get(intentId)).toMatchObject({ status: "unknown", revisionDigest });
 });
 
-test("cancelling a replacement leaves a peer's change to the same key intact", async () => {
+async function expectOriginalRetry(t: Awaited<ReturnType<typeof startWithRepeatedKey>>) {
+	const { intentId, revisionDigest } = t.record;
+	expect(await t.registry.get(intentId)).toMatchObject({ status: "unknown", revisionDigest });
+	t.state.active = true;
+	expect(await t.runner.retry(scope, resource, intentId)).toMatchObject({ status: "applied" });
+	expect(t.client.sent.at(-1)).toEqual({ ...r1, idempotencyKey: "K" });
+}
+
+for (const mode of ["normal", "unguarded"] as const) {
+	test(`undo finishes before the committed preservation answers (${mode})`, async () => {
+		const t = await startWithRepeatedKey(mode);
+		await t.store.update(t.record.intentId, () => null);
+		const replacement = t.runner.submit(scope, r2);
+		await t.admitted.promise;
+		const committed = deferred<undefined>();
+		const release = deferred<undefined>();
+		t.state.afterPreserve = () => {
+			committed.resolve(undefined);
+			return release.promise;
+		};
+		t.answer.reject(httpError(0, "TIMEOUT"));
+		await committed.promise;
+		t.state.active = false;
+		t.resume.resolve(undefined);
+		expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+		release.resolve(undefined);
+		expect(await t.first).toMatchObject({ status: "unknown" });
+		await expectOriginalRetry(t);
+	});
+
+	test(`cancelling a replacement leaves a peer's change to the same key intact (${mode})`, async () => {
+		const t = await startWithRepeatedKey(mode);
+		const { intentId } = t.record;
+		await t.store.update(intentId, () => null);
+		const replacement = t.runner.submit(scope, r2);
+		await t.admitted.promise;
+		await t.registry.transition(intentId, "K", (current) => ({ ...current, attempts: 2 }));
+		t.answer.reject(httpError(0, "TIMEOUT"));
+		expect(await t.first).toMatchObject({ status: "unknown", intentId });
+		const peer = await t.registry.get(intentId);
+		expect(peer?.attempts).toBe(2);
+		expect(peer?.revisionDigest).not.toBe(t.record.revisionDigest);
+		t.state.active = false;
+		t.resume.resolve(undefined);
+		expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+		expect(await t.registry.get(intentId)).toEqual(peer);
+		expect(t.client.sent).toHaveLength(1);
+	});
+}
+
+test("a preservation that throws after committing still hands the sent revision to undo", async () => {
+	const t = await startWithRepeatedKey();
+	await t.store.update(t.record.intentId, () => null);
+	const replacement = t.runner.submit(scope, r2);
+	await t.admitted.promise;
+	t.state.afterPreserve = () => {
+		throw new Error("lost acknowledgement");
+	};
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.first).toMatchObject({ status: "storage_fault" });
+	t.resume.resolve(undefined);
+	expect(await replacement).toMatchObject({ reason: "STORAGE_FAULT" });
+	await expectOriginalRetry(t);
+});
+
+test("an unguarded preservation commits during undo and answers after undo misses it", async () => {
+	const t = await startWithRepeatedKey("unguarded");
+	await t.store.update(t.record.intentId, () => null);
+	const replacement = t.runner.submit(scope, r2);
+	await t.admitted.promise;
+	const preserving = deferred<undefined>();
+	const undoing = deferred<undefined>();
+	const committed = deferred<undefined>();
+	const release = deferred<undefined>();
+	t.state.beforePreserve = () => {
+		preserving.resolve(undefined);
+		return undoing.promise;
+	};
+	t.state.beforeUndo = () => {
+		undoing.resolve(undefined);
+		return committed.promise;
+	};
+	t.state.afterPreserve = () => {
+		committed.resolve(undefined);
+		return release.promise;
+	};
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	await preserving.promise;
+	t.state.active = false;
+	t.resume.resolve(undefined);
+	expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	release.resolve(undefined);
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	await expectOriginalRetry(t);
+});
+
+for (const mode of ["normal", "hookless and unguarded"] as const) {
+	test(`same-key preservations answer in reverse commit order (${mode})`, async () => {
+		const t = await startWithRepeatedKey(mode, true);
+		const { intentId } = t.record;
+		await t.store.update(intentId, () => null);
+		// The second send contributes the earlier start, the first the later update.
+		t.state.time = 100;
+		const second = t.runner.submit(scope, r1);
+		await t.secondSent.promise;
+		await t.store.update(intentId, () => null);
+		t.state.time = 200;
+		const replacement = t.runner.submit(scope, r2);
+		await t.admitted.promise;
+		const committed = deferred<undefined>();
+		const release = deferred<undefined>();
+		t.state.afterPreserve = () => {
+			delete t.state.afterPreserve;
+			committed.resolve(undefined);
+			return release.promise;
+		};
+		t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+		await committed.promise;
+		expect(await t.registry.get(intentId)).toMatchObject({ createdAt: 100, updatedAt: 200 });
+		t.state.time = 400;
+		t.answer.reject(httpError(0, "TIMEOUT"));
+		expect(await t.first).toMatchObject({ status: "unknown" });
+		expect(await t.registry.get(intentId)).toMatchObject({ createdAt: 100, updatedAt: 400 });
+		release.resolve(undefined);
+		expect(await second).toMatchObject({ status: "unknown" });
+		t.state.active = false;
+		t.resume.resolve(undefined);
+		expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+		await expectOriginalRetry(t);
+	});
+}
+
+test("a same-revision merge still connects the next sent attempt to the unsent write", async () => {
+	const t = await startWithRepeatedKey("normal", true);
+	const { intentId } = t.record;
+	await t.store.update(intentId, () => null);
+	const second = t.runner.submit(scope, r2);
+	await t.secondSent.promise;
+	const sent = await t.registry.get(intentId);
+	expect(sent?.revisionDigest).not.toBe(t.record.revisionDigest);
+	await t.store.update(intentId, () => null);
+	const replacement = t.runner.submit(scope, r1);
+	await t.admitted.promise;
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	// The second preservation finds an unknown record already strict enough to leave unchanged.
+	const checked = deferred<undefined>();
+	const release = deferred<undefined>();
+	t.state.afterPreserve = () => {
+		checked.resolve(undefined);
+		return release.promise;
+	};
+	t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+	await checked.promise;
+	t.state.active = false;
+	t.resume.resolve(undefined);
+	expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	expect(await t.registry.get(intentId)).toMatchObject({
+		status: "unknown",
+		revisionDigest: sent?.revisionDigest,
+	});
+	release.resolve(undefined);
+	expect(await second).toMatchObject({ status: "unknown" });
+	t.state.active = true;
+	expect(await t.runner.retry(scope, resource, intentId)).toMatchObject({ status: "applied" });
+	expect(t.client.sent.at(-1)).toEqual({ ...r2, idempotencyKey: "K" });
+});
+
+test("recovery deletes an unsent preservation after reconciliation settled its sent attempt", async () => {
 	const t = await startWithRepeatedKey();
 	const { intentId } = t.record;
 	await t.store.update(intentId, () => null);
 	const replacement = t.runner.submit(scope, r2);
 	await t.admitted.promise;
-	await t.registry.transition(intentId, "K", (current) => ({ ...current, attempts: 2 }));
 	t.answer.reject(httpError(0, "TIMEOUT"));
-	expect(await t.first).toMatchObject({ status: "unknown", intentId });
-	const peer = await t.registry.get(intentId);
-	expect(peer?.revisionDigest).not.toBe(t.record.revisionDigest);
+	expect(await t.first).toMatchObject({ status: "unknown" });
 	t.state.active = false;
+	t.state.failUndo = true;
 	t.resume.resolve(undefined);
 	expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
-	expect(await t.registry.get(intentId)).toEqual(peer);
-	expect(t.client.sent).toHaveLength(1);
+	t.state.active = true;
+	expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
+		status: "not_applied",
+	});
+	expect(await t.registry.get(intentId)).toMatchObject({ status: "unknown" });
+	t.state.failUndo = false;
+	expect(await t.runner.submit(scope, r2)).toMatchObject({ status: "applied" });
+	expect(await t.registry.get(intentId)).toBeUndefined();
+	expect(t.client.sent).toEqual([
+		{ ...r1, idempotencyKey: "K" },
+		{ ...r2, idempotencyKey: "K" },
+	]);
 });
 
 test("a late r1 timeout leaves the command for r2 under the same key", async () => {

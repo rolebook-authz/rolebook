@@ -225,14 +225,16 @@ export function requiredHorizonFrom(carrier: unknown): IntentRecord | undefined 
 }
 
 /** What a `preserve()` of the record asks inside its store callback. See `withPreserveGuard`. */
-type PreserveGuard = (current: string | null) => boolean;
+type PreserveGuard = (current: string | null, next?: string) => boolean;
 const preserveGuards = new WeakMap<IntentRecord, PreserveGuard>();
 
 /**
  * A copy of `record` for `IntentRegistry.preserve()`, which asks `shouldDefer` in every run of its store
  * callback, before that run decides anything. When the last run is told `true`, the store is left as it is,
  * and `preserve()` resolves to `"same_key"` with `record`, which then verifies nothing: only the caller knows
- * that it deferred. `shouldDefer` must not throw. A registry other than the kit's own may ignore it.
+ * that it deferred. A second call with `next` reports a same-key merge inside the callback, including
+ * an unchanged unknown record. Its return value is ignored. The guard must not throw. A custom
+ * registry may ignore it.
  *
  * @internal
  */
@@ -579,9 +581,12 @@ export function createIntentRegistry(options: IntentRegistryOptions = {}): Inten
 						// A clock that was set back since must stay a rollback for this record too.
 						existing.updatedAt >= record.updatedAt
 					) {
+						preserveGuard?.(current, current);
 						return undefined;
 					}
-					return serializeIntentRecord(required);
+					const next = serializeIntentRecord(required);
+					preserveGuard?.(current, next);
+					return next;
 				});
 				if (deferred) return Object.freeze({ fence: "same_key" as const, record });
 				if (untrusted) corrupt();
