@@ -266,8 +266,12 @@ test("undoing an overlapping admission restores the sent command's revision", as
 
 async function startWithRepeatedKey(
 	mode: "normal" | "hookless" | "unguarded" | "hookless and unguarded" | "sent" = "normal",
-	overlap = false,
-	options: { retryCommands?: RetryCommandStore; retryFirst?: boolean } = {},
+	sendCount: 1 | 2 | 3 = 1,
+	options: {
+		retryCommands?: RetryCommandStore;
+		retryFirst?: boolean;
+		unconditional?: boolean;
+	} = {},
 ) {
 	const store = createMemoryIntentStore();
 	const now = () => state.time;
@@ -285,6 +289,8 @@ async function startWithRepeatedKey(
 		newKey: () => state.key ?? "K",
 		now,
 	});
+	const thirdSent = deferred<undefined>();
+	const thirdAnswer = deferred<typeof APPLIED>();
 	const secondSent = deferred<undefined>();
 	const secondAnswer = deferred<typeof APPLIED>();
 	const sent = deferred<undefined>();
@@ -292,8 +298,8 @@ async function startWithRepeatedKey(
 	const admitted = deferred<undefined>();
 	const resume = deferred<undefined>();
 	const client = scriptedClient(
-		overlap
-			? [answer.promise, secondAnswer.promise]
+		sendCount > 1
+			? [answer.promise, secondAnswer.promise, ...(sendCount === 3 ? [thirdAnswer.promise] : [])]
 			: mode === "sent"
 				? [answer.promise, httpError(0, "TIMEOUT")]
 				: [answer.promise],
@@ -320,6 +326,7 @@ async function startWithRepeatedKey(
 		client: {
 			...client,
 			execute(command) {
+				if (client.sent.length === 2) thirdSent.resolve(undefined);
 				if (client.sent.length === 1) secondSent.resolve(undefined);
 				sent.resolve(undefined);
 				return client.execute(command);
@@ -342,7 +349,7 @@ async function startWithRepeatedKey(
 						? { scope: input.scope, projected: input.projected }
 						: input,
 				);
-				if (result.admitted && client.sent.length === (overlap ? 2 : 1)) {
+				if (result.admitted && client.sent.length === sendCount) {
 					admitted.resolve(undefined);
 					await resume.promise;
 					if (state.failBegin) throw new Error("begin failed");
@@ -368,7 +375,7 @@ async function startWithRepeatedKey(
 		},
 	});
 	const start = async () => {
-		if (!options.retryFirst) return runner.submit(scope, r1);
+		if (!options.retryFirst) return runner.submit(scope, options.unconditional ? grant : r1);
 		const { record } = await registry.begin({ scope, command: r1 });
 		await registry.preserve(record, now());
 		return runner.retry(scope, resource, record.intentId, { command: r1 });
@@ -376,7 +383,8 @@ async function startWithRepeatedKey(
 	const first = start();
 	await sent.promise;
 	const [record] = await registry.list(scope, resource);
-	if (!record?.revisionDigest) throw new Error("missing original revision");
+	if (!record || (!options.unconditional && !record.revisionDigest))
+		throw new Error("missing original revision");
 	return {
 		store,
 		registry,
@@ -390,6 +398,8 @@ async function startWithRepeatedKey(
 		resume,
 		secondSent,
 		secondAnswer,
+		thirdSent,
+		thirdAnswer,
 	};
 }
 
@@ -578,7 +588,7 @@ for (const mode of ["unguarded", "hookless and unguarded"] as const) {
 
 for (const mode of ["normal", "hookless and unguarded"] as const) {
 	test(`same-key preservations answer in reverse commit order (${mode})`, async () => {
-		const t = await startWithRepeatedKey(mode, true);
+		const t = await startWithRepeatedKey(mode, 2);
 		const { intentId } = t.record;
 		await t.store.update(intentId, () => null);
 		// The second send contributes the earlier start, the first the later update.
@@ -647,7 +657,7 @@ for (const failure of ["transition throws", "another begin is pending"] as const
 }
 
 async function startTwoSends(mode: "unguarded" | "hookless and unguarded") {
-	const t = await startWithRepeatedKey(mode, true);
+	const t = await startWithRepeatedKey(mode, 2);
 	const { intentId } = t.record;
 	await t.store.update(intentId, () => null);
 	t.state.time = 100;
@@ -700,6 +710,136 @@ test("a late first hop connects two unguarded merges across a hookless undo", as
 	await expectSecondRetry(t);
 });
 
+for (const removed of [false, true]) {
+	test(`failed late repair keeps the rollback boundary after the merged record is ${removed ? "removed" : "retained"}`, async () => {
+		const t = await startTwoSends("hookless and unguarded");
+		const { intentId } = t.record;
+		const paused = pauseNextPreserveAnswer(t);
+		t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+		await paused.committed;
+		t.state.time = 400;
+		t.answer.reject(httpError(0, "TIMEOUT"));
+		expect(await t.first).toMatchObject({ status: "unknown" });
+		expect(await t.registry.get(intentId)).toMatchObject({ updatedAt: 400 });
+
+		t.state.time = 250;
+		t.state.active = false;
+		t.resume.resolve(undefined);
+		expect(await t.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+		t.state.active = true;
+		t.state.failUndo = true;
+		paused.release();
+		expect(await t.second).toMatchObject({ status: "storage_fault" });
+		if (removed) await t.store.update(intentId, () => null);
+
+		t.state.failUndo = false;
+		t.state.time = 350;
+		expect(await t.runner.retry(scope, resource, intentId)).toMatchObject({
+			reason: "CLOCK_ROLLBACK",
+		});
+		expect(t.client.sent).toHaveLength(2);
+		await expectSecondRetry(t);
+	});
+}
+
+test("a matching late repair lets a concurrent applied send clear the cancelled admission", async () => {
+	const t = await startWithRepeatedKey("unguarded", 2, { unconditional: true });
+	const { intentId } = t.record;
+	await t.store.update(intentId, () => null);
+	const second = t.runner.submit(scope, grant);
+	await t.secondSent.promise;
+	await t.store.update(intentId, () => null);
+	const replacement = t.runner.submit(scope, grant);
+	await t.admitted.promise;
+	const paused = pauseNextPreserveAnswer(t);
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	await paused.committed;
+	t.state.active = false;
+	t.resume.resolve(undefined);
+	expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	t.state.active = true;
+	paused.release();
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	t.secondAnswer.resolve(APPLIED);
+	const applied = await second;
+	expect(applied).toMatchObject({ status: "applied" });
+	expect(applied).not.toHaveProperty("recordRetained");
+	expect(await t.store.entries()).toEqual([]);
+	expect(await t.runner.submit(scope, grant)).toMatchObject({ status: "applied" });
+});
+
+test("late repair skips a handed-off key settled while waiting for the transition", async () => {
+	const t = await startWithRepeatedKey("unguarded", 3);
+	const { intentId } = t.record;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K2";
+	const second = t.runner.submit(scope, r2);
+	await t.secondSent.promise;
+	await t.store.update(intentId, () => null);
+	const third = t.runner.submit(scope, r2);
+	await t.thirdSent.promise;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K";
+	const replacement = t.runner.submit(scope, grant);
+	await t.admitted.promise;
+	t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await second).toMatchObject({ status: "unknown" });
+	const paused = pauseNextPreserveAnswer(t);
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	await paused.committed;
+	t.state.active = false;
+	t.resume.resolve(undefined);
+	expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	t.state.active = true;
+
+	const repairing = deferred<undefined>();
+	const proceed = deferred<undefined>();
+	t.state.beforeUndo = () => {
+		delete t.state.beforeUndo;
+		repairing.resolve(undefined);
+		return proceed.promise;
+	};
+	paused.release();
+	await repairing.promise;
+	t.thirdAnswer.resolve(APPLIED);
+	expect(await third).toMatchObject({ status: "applied" });
+	proceed.resolve(undefined);
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	await expectOriginalRetry(t);
+});
+
+for (const mode of ["unguarded", "hookless and unguarded"] as const) {
+	test(`a later answer can upgrade an earlier repair of the same merged record (${mode})`, async () => {
+		const t = await startWithRepeatedKey(mode, 2);
+		const { intentId } = t.record;
+		await t.store.update(intentId, () => null);
+		const second = t.runner.submit(scope, r2);
+		await t.secondSent.promise;
+		await t.store.update(intentId, () => null);
+		const replacement = t.runner.submit(scope, grant);
+		await t.admitted.promise;
+		const older = pauseNextPreserveAnswer(t);
+		t.answer.reject(httpError(0, "TIMEOUT"));
+		await older.committed;
+		const newer = pauseNextPreserveAnswer(t);
+		t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+		await newer.committed;
+		t.state.active = false;
+		t.resume.resolve(undefined);
+		expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+		older.release();
+		expect(await t.first).toMatchObject({ status: "unknown" });
+		expect(await t.registry.get(intentId)).toMatchObject({
+			revisionDigest: t.record.revisionDigest,
+		});
+		newer.release();
+		expect(await second).toMatchObject({ status: "unknown" });
+		t.state.active = true;
+		expect(await t.runner.retry(scope, resource, intentId)).toMatchObject({ status: "applied" });
+		expect(t.client.sent.at(-1)).toEqual({ ...r2, idempotencyKey: "K" });
+	});
+}
+
 test("late repair keeps the newer sent command and the strictest times of both merges", async () => {
 	const t = await startTwoSends("unguarded");
 	t.secondAnswer.reject(httpError(0, "TIMEOUT"));
@@ -737,7 +877,7 @@ test("the preserve guard protects the saved command until its deferred answer ar
 	let saved: unknown;
 	const saving = deferred<undefined>();
 	const fail = deferred<never>();
-	const t = await startWithRepeatedKey("normal", false, {
+	const t = await startWithRepeatedKey("normal", 1, {
 		retryCommands: {
 			save(_, command) {
 				if (command.expectedSharingRevision === "r2") {
@@ -780,7 +920,7 @@ test("the preserve guard protects the saved command until its deferred answer ar
 });
 
 test("an unguarded retry cannot prove that a peer never claimed the unsent write", async () => {
-	const t = await startWithRepeatedKey("unguarded", false, { retryFirst: true });
+	const t = await startWithRepeatedKey("unguarded", 1, { retryFirst: true });
 	const { intentId } = t.record;
 	expect(t.record.attempts).toBe(2);
 	await t.store.update(intentId, () => null);
@@ -799,7 +939,7 @@ test("an unguarded retry cannot prove that a peer never claimed the unsent write
 });
 
 test("a failed begin drops a handed-off attempt that settled after the preserve callback", async () => {
-	const t = await startWithRepeatedKey("normal", true);
+	const t = await startWithRepeatedKey("normal", 2);
 	const { intentId } = t.record;
 	await t.store.update(intentId, () => null);
 	const second = t.runner.submit(scope, r1);
@@ -824,6 +964,33 @@ test("a failed begin drops a handed-off attempt that settled after the preserve 
 });
 
 for (const mode of ["hookless", "hookless and unguarded"] as const) {
+	test(`a connected older merge wins over a newer observation of a peer-settled record (${mode})`, async () => {
+		const t = await startWithRepeatedKey(mode, 2);
+		const { intentId } = t.record;
+		await t.store.update(intentId, () => null);
+		const second = t.runner.submit(scope, r2);
+		await t.secondSent.promise;
+		const entered = deferred<undefined>();
+		const proceed = deferred<undefined>();
+		t.state.beforeBegin = () => {
+			entered.resolve(undefined);
+			return proceed.promise;
+		};
+		const replacement = t.runner.submit(scope, grant);
+		await entered.promise;
+		t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+		expect(await second).toMatchObject({ status: "unknown" });
+		await t.store.update(intentId, () => null);
+		proceed.resolve(undefined);
+		await t.admitted.promise;
+		t.answer.reject(httpError(0, "TIMEOUT"));
+		expect(await t.first).toMatchObject({ status: "unknown" });
+		t.state.active = false;
+		t.resume.resolve(undefined);
+		expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+		await expectOriginalRetry(t);
+	});
+
 	test(`a parked observation of a peer-settled record does not belong to a fresh begin (${mode})`, async () => {
 		const t = await startWithRepeatedKey(mode);
 		const { intentId } = t.record;
@@ -849,7 +1016,7 @@ for (const mode of ["hookless", "hookless and unguarded"] as const) {
 }
 
 test("an unguarded preserve waits while undo swaps its own revision for a newer send", async () => {
-	const t = await startWithRepeatedKey("unguarded", true);
+	const t = await startWithRepeatedKey("unguarded", 2);
 	const { intentId } = t.record;
 	await t.store.update(intentId, () => null);
 	const second = t.runner.submit(scope, r2);
@@ -893,7 +1060,7 @@ test("an unguarded preserve waits while undo swaps its own revision for a newer 
 
 for (const connected of [false, true]) {
 	test(`a hookless begin receives both a direct handoff and a ${connected ? "connected" : "disconnected"} same-key observation`, async () => {
-		const t = await startWithRepeatedKey("hookless and unguarded", true);
+		const t = await startWithRepeatedKey("hookless and unguarded", 2);
 		const { intentId } = t.record;
 		await t.store.update(intentId, () => null);
 		t.state.key = "other";
@@ -928,7 +1095,7 @@ for (const connected of [false, true]) {
 }
 
 test("a same-revision merge still connects the next sent attempt to the unsent write", async () => {
-	const t = await startWithRepeatedKey("normal", true);
+	const t = await startWithRepeatedKey("normal", 2);
 	const { intentId } = t.record;
 	await t.store.update(intentId, () => null);
 	const second = t.runner.submit(scope, r2);

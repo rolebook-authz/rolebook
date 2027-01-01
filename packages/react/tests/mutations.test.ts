@@ -8070,7 +8070,7 @@ describe("a retry claim confirmed only after the window closed", () => {
 				const { inner, store, hook } = slowStore();
 				const [first] = timeouts();
 				const keys = ["one-key", "other-key", "one-key"];
-				const { runner, client, clock } = setup({
+				const { runner, client } = setup({
 					store,
 					retryWindow: window,
 					newKey: () => keys.shift() ?? "late-key",
@@ -8090,7 +8090,6 @@ describe("a retry claim confirmed only after the window closed", () => {
 				const abandoned = JSON.stringify({ ...JSON.parse(written), status: "abandoned" });
 				await inner.update(id, () => abandoned);
 				expect(await runner.release(scope, project, id)).toMatchObject({ status: "released" });
-				clock.now -= 10_000;
 				expect(await runner.submit(scope, grant)).toMatchObject({ status: "applied" });
 				expect(await inner.entries()).toEqual([]);
 				admission.gate.reject(new Error("store down"));

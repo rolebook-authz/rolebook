@@ -1423,8 +1423,12 @@ export function createSharingMutationRunner(
 		}
 		for (const { fencedSent } of cancelledUnsent.values())
 			if (hasKey(liveSent(fencedSent))) return true;
-		for (const { sent, sameKeySent } of pendingOtherKey.values())
-			if (hasKey(sent) || hasKey(sameKeySent)) return true;
+		for (const { sent, history } of pendingOtherKey.values()) {
+			if (hasKey(sent) || hasKey(history?.connectedSent)) return true;
+			for (const edges of history?.preservedEdges.values() ?? [])
+				for (const attempt of edges.values()) if (hasKey(attempt)) return true;
+			for (const merge of history?.unguardedMerges ?? []) if (hasKey(merge.sent)) return true;
+		}
 		return false;
 	}
 
@@ -3593,16 +3597,25 @@ export function createSharingMutationRunner(
 		readonly asked: IntentRecord;
 		readonly after: IntentRecord;
 	}
-	type PreserveObservation = { readonly before: string; readonly after: string } | UnguardedMerge;
+	type PreserveObservation =
+		| { readonly before: string; readonly after: string; readonly sent?: SentAttempt }
+		| UnguardedMerge;
 	interface PreserveHistory {
-		readonly preservedEdges: Map<string, Set<string>>;
+		/** Before and after bytes identify a merge. Only reachable edges can hand off an attempt. */
+		readonly preservedEdges: Map<string, Map<string, SentAttempt | undefined>>;
 		unguardedMerges?: UnguardedMerge[];
 		/** A parked answer whose connection to this write was established later. */
 		connectedSent?: SentAttempt;
 	}
-	function addEdge(edges: Map<string, Set<string>>, before: string, after: string): void {
-		const next = edges.get(before) ?? new Set<string>();
-		next.add(after);
+	function addEdge(
+		edges: PreserveHistory["preservedEdges"],
+		before: string,
+		after: string,
+		sent?: SentAttempt,
+	): void {
+		const next = edges.get(before) ?? new Map<string, SentAttempt | undefined>();
+		const previous = next.get(after);
+		next.set(after, sent === undefined ? previous : newerSent(previous, sent));
 		edges.set(before, next);
 	}
 	/** Only follow merges starting at our write. An intervening peer claim breaks the chain. */
@@ -3613,7 +3626,7 @@ export function createSharingMutationRunner(
 		const start = serializeIntentRecord(written);
 		const reachable = new Set([start]);
 		for (const before of reachable) {
-			for (const after of edges?.get(before) ?? []) reachable.add(after);
+			for (const after of edges?.get(before)?.keys() ?? []) reachable.add(after);
 		}
 		reachable.delete(start);
 		return reachable;
@@ -3646,18 +3659,32 @@ export function createSharingMutationRunner(
 	/** Answers may arrive in reverse order, even before a hookless registry identifies the write. */
 	function connectMerges(written: IntentRecord, history: PreserveHistory): void {
 		const { preservedEdges, unguardedMerges } = history;
-		if (unguardedMerges === undefined) return;
+		const connect = (sent: SentAttempt, after: IntentRecord | undefined): void => {
+			if (liveSent(sent) === undefined) return;
+			const attempt =
+				after === undefined
+					? sent
+					: sentAttempt(
+							tightenRecord(sent.record, after),
+							sent.order,
+							sent.ownSaveMark,
+							sent.projected,
+						);
+			history.connectedSent = newerSent(history.connectedSent, attempt);
+		};
 		const pending = new Set([serializeIntentRecord(written)]);
 		for (const before of pending) {
 			const base = parseIntentRecord(written.intentId, before);
 			if (base === undefined) continue;
-			for (const { asked, after, sent } of unguardedMerges) {
+			for (const { asked, after, sent } of unguardedMerges ?? []) {
 				if (!matchesExactPreserveMerge(base, asked, after)) continue;
 				addEdge(preservedEdges, before, serializeIntentRecord(after));
-				if (sent !== undefined && liveSent(sent) !== undefined)
-					history.connectedSent = newerSent(history.connectedSent, sent);
+				if (sent !== undefined) connect(sent, after);
 			}
-			for (const after of preservedEdges.get(before) ?? []) pending.add(after);
+			for (const [after, sent] of preservedEdges.get(before) ?? []) {
+				pending.add(after);
+				if (sent !== undefined) connect(sent, parseIntentRecord(written.intentId, after));
+			}
 		}
 	}
 	function observePreserve(
@@ -3667,7 +3694,7 @@ export function createSharingMutationRunner(
 	): PreserveHistory {
 		const next: PreserveHistory = history ?? { preservedEdges: new Map() };
 		if ("before" in observation)
-			addEdge(next.preservedEdges, observation.before, observation.after);
+			addEdge(next.preservedEdges, observation.before, observation.after, observation.sent);
 		else if (!next.unguardedMerges?.includes(observation))
 			(next.unguardedMerges ??= []).push(observation);
 		if (written !== undefined) connectMerges(written, next);
@@ -3889,7 +3916,7 @@ export function createSharingMutationRunner(
 			if (prior !== undefined && history !== prior) {
 				if (history !== undefined) {
 					for (const [before, edges] of history.preservedEdges)
-						for (const after of edges) addEdge(prior.preservedEdges, before, after);
+						for (const [after, sent] of edges) addEdge(prior.preservedEdges, before, after, sent);
 					for (const merge of history.unguardedMerges ?? []) observePreserve(prior, merge);
 					connectMerges(written, prior);
 				}
@@ -4178,16 +4205,22 @@ export function createSharingMutationRunner(
 	 * of, by the `pendingKey` of that record. The call that turns out to have admitted it takes it over, with
 	 * the key of the peer's record that the attempt relied on before (`shadowedPeerKey` of `FaultEntry`).
 	 */
-	const pendingOtherKey = new Map<
-		string,
-		{
-			readonly sent?: SentAttempt;
-			readonly sameKeySent?: SentAttempt;
-			readonly shadowedPeerKey?: string;
-			/** Only the admission that wrote the starting record may undo these merges. */
-			readonly history?: PreserveHistory;
-		}
-	>();
+	interface PendingHandoff {
+		sent?: SentAttempt;
+		shadowedPeerKey?: string;
+		/** Only the admission that wrote the starting record may undo these merges. */
+		history?: PreserveHistory;
+		/** Preservations already in flight can still find the admission after a first late repair. */
+		admission?: UnsentAdmission;
+	}
+	const pendingOtherKey = new Map<string, PendingHandoff>();
+	function pendingHandoff(key: string): PendingHandoff {
+		const waiting = pendingOtherKey.get(key);
+		if (waiting !== undefined) return waiting;
+		const handoff: PendingHandoff = {};
+		pendingOtherKey.set(key, handoff);
+		return handoff;
+	}
 	/** What wrote the record of an attempt that was then not sent: `begin()`, or a retry's claim. */
 	type UnsentWrite = "begin" | "claim";
 
@@ -4478,19 +4511,34 @@ export function createSharingMutationRunner(
 			merge: UnguardedMerge,
 		): Promise<"none" | "retry" | Preservation> => {
 			const { written, order: cancelledOrder } = cancelled;
-			const history = observePreserve(cancelled.history, merge, written);
+			const history = observePreserve(
+				cancelled.history,
+				{ ...merge, sent: effectiveSent() },
+				written,
+			);
 			cancelled.history = history;
 			effective = tightenRecord(effective, merge.after);
 			tighten();
-			let newest = newerSent(liveSent(cancelled.fencedSent), effectiveSent());
-			for (const held of [liveSent(history.connectedSent), liveSent(sentOf(faulted.get(intentId)))])
-				if (held !== undefined) newest = newerSent(newest, held);
-			const target = newest;
-			cancelled.fencedSent = target;
 			const reachable = reachablePreserved(written, history.preservedEdges);
 			// A missing earlier answer can still connect the chain. A failed undo owns its own recovery.
 			if (reachable.size === 0 || faulted.get(intentId)?.record === written) return "none";
 
+			const resolveTarget = (): SentAttempt | undefined => {
+				let newest = liveSent(cancelled.fencedSent);
+				for (const attempt of [
+					history.connectedSent,
+					sentOf(faulted.get(intentId)),
+					effectiveSent(),
+				]) {
+					const held = liveSent(attempt);
+					if (held !== undefined) newest = newerSent(newest, held);
+				}
+				return newest;
+			};
+			const initial = resolveTarget();
+			if (initial === undefined) return await alreadySettled();
+			let target = initial;
+			cancelled.fencedSent = target;
 			const beforeRepair = ++sequence;
 			const failed = (): Preservation => {
 				const { command, takeBackAdmitted, deleteRetryStore, ownSaveMark } = cancelled;
@@ -4518,7 +4566,7 @@ export function createSharingMutationRunner(
 				| "superseded"
 				| "hookless"
 				| "already_matches";
-			const seen: LeftRecord & { reason: Decline } = {
+			const seen: LeftRecord & { reason: Decline; replaced?: string } = {
 				askedAt: 0,
 				left: undefined,
 				reason: "mismatch",
@@ -4540,6 +4588,14 @@ export function createSharingMutationRunner(
 					)
 						return decline("superseded");
 					if (hasPendingHooklessBegin(intentId)) return decline("hookless");
+					// Another key may have settled while the store waited or repeated its callback.
+					const nextTarget = resolveTarget();
+					if (nextTarget === undefined) return decline("settled");
+					target = nextTarget;
+					if (
+						hasPendingReleaseFor(pendingKey(intentId, target.record.idempotencyKey), target.order)
+					)
+						return decline("release");
 					let nextRecord = withAppliedHorizon(target.record, target.order);
 					if (current.idempotencyKey === nextRecord.idempotencyKey) {
 						nextRecord = tightenRecord(nextRecord, current);
@@ -4555,6 +4611,7 @@ export function createSharingMutationRunner(
 						status: "unknown" as const,
 						updatedAt: Math.max(stamp(nextRecord), current.updatedAt),
 					});
+					seen.replaced = seen.left;
 					seen.left = serializeIntentRecord(next);
 					return next;
 				}),
@@ -4568,10 +4625,16 @@ export function createSharingMutationRunner(
 			const stored = repaired.record;
 			noteTransitionRecord(intentId, record.idempotencyKey, stored, seen, beforeRepair);
 			if (repaired.changed) {
+				// A newer answer may still need to replace the record this repair just wrote.
+				if (seen.replaced !== undefined && seen.left !== undefined)
+					addEdge(history.preservedEdges, seen.replaced, seen.left, target);
+				cancelled.fencedSent = target;
 				clearCancelled(id, written);
 				cancelled.takeBackAdmitted?.();
 				retireKey(intentId, record.idempotencyKey, undefined, beforeRepair, cancelledOrder);
 				if (stored !== undefined) {
+					if (stored.idempotencyKey === target.record.idempotencyKey)
+						clearFaultForKey(intentId, target.record.idempotencyKey, target.order);
 					markRestored(intentId, target.record.idempotencyKey);
 					rememberRestored(stored, target.record, target.projected, beforeRepair);
 					effective = tightenRecord(effective, stored);
@@ -4587,8 +4650,11 @@ export function createSharingMutationRunner(
 			switch (seen.reason) {
 				case "settled":
 					return await alreadySettled();
-				case "release":
+				case "release": {
+					const key = pendingKey(intentId, target.record.idempotencyKey);
+					await Promise.all(blockingReleasesFor(key, target.order).map(({ done }) => done));
 					return "retry";
+				}
 				case "hookless":
 					return failed();
 				case "superseded":
@@ -4597,6 +4663,7 @@ export function createSharingMutationRunner(
 					break;
 				case "already_matches":
 					clearCancelled(id, written);
+					cancelled.takeBackAdmitted?.();
 					rememberRestored(stored, target.record, target.projected, beforeRepair);
 					break;
 				case "mismatch":
@@ -4648,20 +4715,12 @@ export function createSharingMutationRunner(
 						unsent.history = observePreserve(unsent.history, observation, unsent.written);
 				};
 				const handToPending = (key: string, observation?: PreserveObservation): void => {
-					const waiting = pendingOtherKey.get(key);
+					const waiting = pendingHandoff(key);
 					const sent = effectiveSent();
-					const peer = withShadowedPeer(knownPeerKey() ?? waiting?.shadowedPeerKey);
-					if (observation === undefined) {
-						pendingOtherKey.set(key, { ...waiting, ...peer, sent: newerSent(waiting?.sent, sent) });
-						return;
-					}
-					const merge = "asked" in observation ? { ...observation, sent } : observation;
-					pendingOtherKey.set(key, {
-						...waiting,
-						...peer,
-						sameKeySent: newerSent(waiting?.sameKeySent, sent),
-						history: observePreserve(waiting?.history, merge),
-					});
+					const peer = knownPeerKey();
+					if (peer !== undefined) waiting.shadowedPeerKey = peer;
+					if (observation === undefined) waiting.sent = newerSent(waiting.sent, sent);
+					else waiting.history = observePreserve(waiting.history, { ...observation, sent });
 				};
 				const handSameKey = (observation?: PreserveObservation): void => {
 					const unsent = unsentPending.get(id);
@@ -4675,7 +4734,11 @@ export function createSharingMutationRunner(
 						handToFault(held, observation);
 					else if (observation !== undefined && hooklessBegins > 0) handToPending(id, observation);
 				};
-				const trackedUnsent = unsentPending.get(id);
+				const unsentAtStart = unsentPending.get(id);
+				const waiting =
+					unsentAtStart === undefined && hasPendingHooklessBegin(intentId)
+						? pendingHandoff(id)
+						: undefined;
 				let guardCalled = false;
 				let seenBeforePreserve: string | null | undefined;
 				const guardedRecord = withPreserveGuard(asked, (current, next) => {
@@ -4690,7 +4753,7 @@ export function createSharingMutationRunner(
 					}
 					// Undo may finish before the registry answers, or the answer may never arrive.
 					if (current !== null && current === seenBeforePreserve)
-						handSameKey({ before: current, after: next });
+						handSameKey({ before: current, after: next, sent: effectiveSent() });
 					return false;
 				});
 				beforePreserve = ++sequence;
@@ -4762,6 +4825,7 @@ export function createSharingMutationRunner(
 					const merge = { asked, after };
 					// Give an undo still waiting to run its callback the chance to do the swap itself.
 					handSameKey(merge);
+					const trackedUnsent = unsentAtStart ?? waiting?.admission;
 					// Even a matching revision may be swapped for a different sent attempt by this undo.
 					const waitForAll =
 						trackedUnsent?.cancelled ||
@@ -5550,8 +5614,8 @@ export function createSharingMutationRunner(
 				)
 					return undefined;
 				const fenced = sentFence()?.record;
-				if (seen.left !== expected && (undo !== "begin" || !preservedExpected().has(seen.left)))
-					return undefined;
+				const merged = seen.left !== expected;
+				if (merged && (undo !== "begin" || !preservedExpected().has(seen.left))) return undefined;
 				const leave = (next: IntentRecord): IntentRecord => {
 					seen.left = serializeIntentRecord(next);
 					return freeze(next);
@@ -5561,7 +5625,12 @@ export function createSharingMutationRunner(
 				observedEmptyAt = ++sequence;
 				seen.left = undefined;
 				if (fenced === undefined) return null;
-				return leave({ ...fenced, status: "unknown" as const, updatedAt: stamp(fenced) });
+				const next = merged ? tightenRecord(fenced, current) : fenced;
+				return leave({
+					...next,
+					status: "unknown" as const,
+					updatedAt: merged ? Math.max(stamp(next), current.updatedAt) : stamp(next),
+				});
 			});
 			sent = sentFence();
 			// Before this undo ends: one that overlaps it may hear that nothing is stored, and must keep the
@@ -6268,20 +6337,14 @@ export function createSharingMutationRunner(
 						const carried = pendingOtherKey.get(id);
 						if (carried !== undefined) {
 							pendingOtherKey.delete(id);
+							carried.admission = admitted;
 							if (carried.sent !== undefined) admitted.fencedSent = carried.sent;
 							if (carried.history !== undefined) {
+								admitted.history = carried.history;
 								connectMerges(record, carried.history);
-								if (carried.history.preservedEdges.has(serializeIntentRecord(record))) {
-									admitted.history = carried.history;
-									if (carried.sameKeySent !== undefined)
-										admitted.fencedSent = newerSent(admitted.fencedSent, carried.sameKeySent);
-								} else if (carried.history.unguardedMerges?.length) {
-									// A missing earlier answer may still connect these to this write.
-									admitted.history = {
-										preservedEdges: new Map(),
-										unguardedMerges: carried.history.unguardedMerges,
-									};
-								}
+								const connected = liveSent(carried.history.connectedSent);
+								if (connected !== undefined)
+									admitted.fencedSent = newerSent(admitted.fencedSent, connected);
 							}
 							if (admitted.fencedSent !== undefined && carried.shadowedPeerKey !== undefined)
 								admitted.shadowedPeerKey = carried.shadowedPeerKey;
