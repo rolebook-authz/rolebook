@@ -266,10 +266,11 @@ test("undoing an overlapping admission restores the sent command's revision", as
 
 async function startWithRepeatedKey(
 	mode: "normal" | "hookless" | "unguarded" | "hookless and unguarded" | "sent" = "normal",
-	sendCount: 1 | 2 | 3 = 1,
+	sendCount: 1 | 2 | 3 | 4 = 1,
 	options: {
 		retryCommands?: RetryCommandStore;
 		retryFirst?: boolean;
+		firstTime?: number;
 		unconditional?: boolean;
 	} = {},
 ) {
@@ -289,6 +290,8 @@ async function startWithRepeatedKey(
 		newKey: () => state.key ?? "K",
 		now,
 	});
+	const fourthSent = deferred<undefined>();
+	const fourthAnswer = deferred<typeof APPLIED>();
 	const thirdSent = deferred<undefined>();
 	const thirdAnswer = deferred<typeof APPLIED>();
 	const secondSent = deferred<undefined>();
@@ -299,7 +302,10 @@ async function startWithRepeatedKey(
 	const resume = deferred<undefined>();
 	const client = scriptedClient(
 		sendCount > 1
-			? [answer.promise, secondAnswer.promise, ...(sendCount === 3 ? [thirdAnswer.promise] : [])]
+			? [answer.promise, secondAnswer.promise, thirdAnswer.promise, fourthAnswer.promise].slice(
+					0,
+					sendCount,
+				)
 			: mode === "sent"
 				? [answer.promise, httpError(0, "TIMEOUT")]
 				: [answer.promise],
@@ -311,6 +317,7 @@ async function startWithRepeatedKey(
 		beforeBegin?: () => Promise<void>;
 		key?: string;
 		failBegin?: boolean;
+		resolution?: "applied";
 		pendingReadback?: boolean;
 		discardUpdate?: boolean;
 		shortWindow?: boolean;
@@ -318,15 +325,16 @@ async function startWithRepeatedKey(
 		beforeUndo?: () => Promise<void>;
 		beforePreserve?: () => Promise<void>;
 		afterPreserve?: () => void | Promise<void>;
-	} = { time: 300, active: true, failUndo: false };
+	} = { time: options.firstTime ?? 300, active: true, failUndo: false };
 	const runner = createSharingMutationRunner({
 		isActive: () => state.active,
 		...(options.retryCommands === undefined ? {} : { retryCommands: options.retryCommands }),
 		now,
-		resolveOutcome: () => "not_applied",
+		resolveOutcome: () => state.resolution ?? "not_applied",
 		client: {
 			...client,
 			execute(command) {
+				if (client.sent.length === 3) fourthSent.resolve(undefined);
 				if (client.sent.length === 2) thirdSent.resolve(undefined);
 				if (client.sent.length === 1) secondSent.resolve(undefined);
 				sent.resolve(undefined);
@@ -403,6 +411,8 @@ async function startWithRepeatedKey(
 		secondAnswer,
 		thirdSent,
 		thirdAnswer,
+		fourthSent,
+		fourthAnswer,
 	};
 }
 
@@ -852,15 +862,22 @@ test("settlement during a matching repair bounds a same-key record brought back 
 async function startOverlappingKeys({
 	mode = "unguarded",
 	secondKey = "K2",
+	thirdKey = "K2",
+	firstTime = 300,
 	replacementKey = "K",
 	retryCommands,
 }: {
 	mode?: "unguarded" | "hookless and unguarded";
 	secondKey?: string;
+	thirdKey?: string;
+	firstTime?: number;
 	replacementKey?: string;
 	retryCommands?: RetryCommandStore;
 } = {}) {
-	const t = await startWithRepeatedKey(mode, 3, retryCommands ? { retryCommands } : {});
+	const t = await startWithRepeatedKey(mode, 3, {
+		firstTime,
+		...(retryCommands ? { retryCommands } : {}),
+	});
 	const { intentId } = t.record;
 	await t.store.update(intentId, () => null);
 	t.state.key = secondKey;
@@ -868,7 +885,7 @@ async function startOverlappingKeys({
 	const second = t.runner.submit(scope, r2);
 	await t.secondSent.promise;
 	await t.store.update(intentId, () => null);
-	t.state.key = "K2";
+	t.state.key = thirdKey;
 	t.state.time = 50_000;
 	const third = t.runner.submit(scope, r2);
 	await t.thirdSent.promise;
@@ -966,6 +983,197 @@ for (const timing of ["before", "after"] as const) {
 		await expectOriginalRetry(t);
 	});
 }
+
+async function failReplacementUndo(
+	t: RepeatedKey & { replacement: ReturnType<RepeatedKey["runner"]["submit"]> },
+) {
+	t.state.active = false;
+	t.state.failUndo = true;
+	t.resume.resolve(undefined);
+	expect(await t.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	t.state.active = true;
+	t.state.failUndo = false;
+}
+
+test("reconciling K2 after the unsent K3 disappeared keeps K faulted", async () => {
+	const t = await startWithRepeatedKey("unguarded", 2);
+	const { intentId } = t.record;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K2";
+	t.state.time = 400;
+	const second = t.runner.submit(scope, r2);
+	await t.secondSent.promise;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K3";
+	const replacement = t.runner.submit(scope, grant);
+	await t.admitted.promise;
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await second).toMatchObject({ status: "unknown" });
+	await failReplacementUndo({ ...t, replacement });
+	await t.store.update(intentId, () => null);
+	// Recovery fails once more. The resolver then sees K2 and settlement finds no K3.
+	t.state.beforeUndo = async () => {
+		delete t.state.beforeUndo;
+		throw new Error("undo unavailable");
+	};
+	t.state.resolution = "applied";
+	expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
+		status: "applied",
+		recordRetained: true,
+	});
+	expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+		{ intentId, sentAt: 300, storageFault: true },
+	]);
+	expect(await t.runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+	await expectOriginalRetry(t);
+});
+
+for (const outcome of ["timeout", "applied"] as const) {
+	test(`a later K inherits the retry window held behind K2 on ${outcome}`, async () => {
+		const t = await startOverlappingKeys({ firstTime: 100, thirdKey: "K", replacementKey: "K3" });
+		const { intentId } = t.record;
+		t.answer.reject(httpError(0, "TIMEOUT"));
+		expect(await t.first).toMatchObject({ status: "unknown" });
+		t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+		expect(await t.second).toMatchObject({ status: "unknown" });
+		await failReplacementUndo(t);
+		await t.store.update(intentId, () => null);
+		if (outcome === "timeout") {
+			t.thirdAnswer.reject(httpError(0, "TIMEOUT"));
+			expect(await t.third).toMatchObject({ status: "unknown" });
+			expect(await t.registry.get(intentId)).toMatchObject({ idempotencyKey: "K", sentAt: 100 });
+		} else {
+			// A peer's pending record keeps its own times. Only the applied horizon limits retry.
+			t.state.key = "K";
+			t.state.time = 60_000;
+			await t.registry.begin({ scope, command: r2 });
+			t.thirdAnswer.resolve(APPLIED);
+			expect(await t.third).toMatchObject({ status: "applied", recordRetained: true });
+			t.state.time = 100 + retryWindow.serverRetentionMs;
+			expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+				{ intentId, sentAt: 60_000, retryBlocked: "RETRY_WINDOW_EXPIRED" },
+			]);
+		}
+	});
+}
+
+test("a failed hookless undo keeps the connected K after the direct K2 handoff settles", async () => {
+	const t = await startOverlappingKeys({ mode: "hookless and unguarded" });
+	const { intentId } = t.record;
+	t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.second).toMatchObject({ status: "unknown" });
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	await failReplacementUndo(t);
+	t.thirdAnswer.resolve(APPLIED);
+	expect(await t.third).toMatchObject({ status: "applied" });
+	expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+		{ intentId, storageFault: true, sentAt: 300 },
+	]);
+	expect(await t.runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+	await expectOriginalRetry(t);
+});
+
+async function startRepairWithTwoHandoffs() {
+	const t = await startWithRepeatedKey("unguarded", 4);
+	const { intentId } = t.record;
+	const send = async (key: string, time: number, sent: Promise<undefined>) => {
+		await t.store.update(intentId, () => null);
+		t.state.key = key;
+		t.state.time = time;
+		const result = t.runner.submit(scope, r2);
+		await sent;
+		return { result };
+	};
+	const { result: second } = await send("K2", 400, t.secondSent.promise);
+	const { result: third } = await send("K3", 500, t.thirdSent.promise);
+	const { result: fourth } = await send("K3", 600, t.fourthSent.promise);
+	const { result: replacement } = await send("K", 700, t.admitted.promise);
+	const paused = pauseNextPreserveAnswer(t);
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	await paused.committed;
+	const faultSecond = async () => {
+		t.state.discardUpdate = true;
+		t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+		expect(await second).toMatchObject({ status: "storage_fault" });
+	};
+	const faultThird = async () => {
+		t.state.discardUpdate = true;
+		t.thirdAnswer.reject(httpError(0, "TIMEOUT"));
+		expect(await third).toMatchObject({ status: "storage_fault" });
+	};
+	const settleThirdKey = async () => {
+		t.fourthAnswer.resolve(APPLIED);
+		expect(await fourth).toMatchObject({ status: "applied" });
+	};
+	return { ...t, replacement, paused, faultSecond, faultThird, settleThirdKey };
+}
+
+test("late repair keeps K2 when K2 and K3 fault during undo and K3 then settles", async () => {
+	const t = await startRepairWithTwoHandoffs();
+	const { intentId } = t.record;
+	await failReplacementUndo(t);
+	const entered = deferred<undefined>();
+	const proceed = deferred<undefined>();
+	t.state.beforeUndo = () => {
+		delete t.state.beforeUndo;
+		entered.resolve(undefined);
+		return proceed.promise;
+	};
+	const recovery = t.runner.submit(scope, grant);
+	await entered.promise;
+	await t.faultSecond();
+	await t.faultThird();
+	proceed.resolve(undefined);
+	expect(await recovery).toMatchObject({ status: "blocked" });
+	await t.settleThirdKey();
+	t.paused.release();
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	expect(await t.registry.get(intentId)).toMatchObject({ idempotencyKey: "K2", sentAt: 400 });
+});
+
+test("a pending repair read-back keeps the K2 fault when K3 becomes the latest target", async () => {
+	const t = await startRepairWithTwoHandoffs();
+	const { intentId } = t.record;
+	t.state.active = false;
+	t.resume.resolve(undefined);
+	expect(await t.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	t.state.active = true;
+	// A second unsent write holds the faults while a peer brings back the merged K.
+	const merged = await t.store.read(intentId);
+	await t.store.update(intentId, () => null);
+	t.state.key = "K4";
+	t.state.beforeBegin = async () => {
+		t.state.active = false;
+	};
+	t.state.failUndo = true;
+	expect(await t.runner.submit(scope, grant)).toMatchObject({ reason: "SCOPE_CHANGED" });
+	t.state.active = true;
+	t.state.failUndo = false;
+	await t.store.update(intentId, () => merged);
+	await t.faultSecond();
+	const swapped = deferred<undefined>();
+	const finish = deferred<undefined>();
+	t.state.afterTransition = () => {
+		delete t.state.afterTransition;
+		swapped.resolve(undefined);
+		return finish.promise;
+	};
+	t.paused.release();
+	await swapped.promise;
+	expect(await t.registry.get(intentId)).toMatchObject({ idempotencyKey: "K2" });
+	await t.faultThird();
+	t.state.pendingReadback = true;
+	finish.resolve(undefined);
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	await t.store.update(intentId, () => null);
+	await t.settleThirdKey();
+	expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+		{ intentId, storageFault: true, sentAt: 400 },
+	]);
+});
 
 test("a failed begin retains the connected send when the newer handed-off key settles", async () => {
 	const t = await startOverlappingKeys();

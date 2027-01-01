@@ -931,8 +931,9 @@ it is sent (`unsentPending`), and a preservation that finds such a record hands 
   there: its recovery would find `kB` and take it for a fence. `unresolved()` and `reconcile()` report
   `kA` for such a fault, also while `kB` is stored unchanged, and also when a recovery ends while they
   read the store: they then read once more. Once `kA` is resolved, `kB` is undone too, or forgotten when
-  it is gone. Two recoveries may overlap, and either may fail: the fault keeps both, and never gives way
-  to an older undo;
+  it is gone. The undo keeps each live handoff by intent and key (`handedSent`), so settling one key
+  can expose an earlier attempt that still needs a fence. Two recoveries may overlap, and either may
+  fail: the fault keeps both, and never gives way to an older undo;
 - if a peer changed `kB`, it is the peer's: it is listed and resolved by itself, and is the fence. While
   the recovery fails, `kA` stays in the fault. When the recovery succeeds, nothing is faulted, so other
   intents are not held up, and the runner only remembers that `kA` relied on `kB` (`shadowedSent`, the last
@@ -1362,7 +1363,8 @@ fence exists, and nothing client-side can make one durable. The outcome is then 
   a key this page never admitted. Nothing else is compared: a third admission that is never sent may
   retire the key of the newer one, which does not make the older one win. An undo that could not be
   confirmed fences nothing that was sent, so it gives way to an attempt sent after it. The newest attempt
-  sent before it is kept in its entry (`fencedSent`);
+  sent before it is kept in its entry (`fencedSent`). Each live key in `handedSent` still limits the retry
+  window for that key, even while the entry reports another key;
 - the application's authoritative resolver (`reconcile`) can still settle it;
 - other tabs, a reloaded page, or a new process are NOT protected: they see only what the store
   kept, and cannot tell a lost fence from a legitimately settled intent. Until an authoritative
