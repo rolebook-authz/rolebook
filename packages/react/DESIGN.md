@@ -957,7 +957,10 @@ Admissions are identified by intent id and key together, because a custom `newKe
 An application's own `IntentRegistry` may not call the store callback's hook, or may pass it on and answer
 with another intent id, so the runner learns of `kB` only when `begin()` answers. While such a call is running, a preservation that finds a record the
 runner does not know keeps `kA` under that record's key (`pendingOtherKey`), and the `begin()` that
-reports it as admitted takes `kA` over. If that `begin()` throws, the record is treated as a peer's.
+reports it as admitted takes `kA` over only for another key or a merge connected to its write.
+If that `begin()` throws, the record is treated as a peer's.
+Without the preserve guard, a same-key retry (`attempts > 1`) cannot distinguish a peer's claim
+from a merge of an unsent write, so undo leaves the record intact.
 
 When an undo or a recovery confirms that `kA` is stored, the page holds its command again: it is the same
 command as that of `kB`, and a fault keeps it (`projected`), so `retry()` works without a `retryCommands`

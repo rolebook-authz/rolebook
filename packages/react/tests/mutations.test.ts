@@ -8066,7 +8066,7 @@ describe("a retry claim confirmed only after the window closed", () => {
 				expect(client.sent).toHaveLength(3);
 			});
 
-			test("a released attempt that a failed submission still stood for does not take the retry window of one applied after the release", async () => {
+			test("a failed submission cannot revive a released attempt after a later send with its key was applied", async () => {
 				const { inner, store, hook } = slowStore();
 				const [first] = timeouts();
 				const keys = ["one-key", "other-key", "one-key"];
@@ -8077,7 +8077,6 @@ describe("a retry claim confirmed only after the window closed", () => {
 					answers: [first.promise],
 					extra: { acknowledgeDuplicateRisk: () => true },
 				});
-				const sentAt = clock.now;
 				const earlier = runner.submit(scope, grant);
 				await until(() => client.sent.length === 1);
 				const [[id, written]] = (await inner.entries()) as [[string, string]];
@@ -8096,9 +8095,9 @@ describe("a retry claim confirmed only after the window closed", () => {
 				expect(await inner.entries()).toEqual([]);
 				admission.gate.reject(new Error("store down"));
 				expect(await failing).toMatchObject({ status: "unavailable" });
-				expect(await runner.unresolved(scope, project)).toMatchObject([
-					{ intentId: id, sentAt, storageFault: true },
-				]);
+				expect(await runner.unresolved(scope, project)).toEqual([]);
+				expect(await runner.retry(scope, project, id)).toMatchObject({ reason: "NOT_FOUND" });
+				expect(client.sent).toHaveLength(2);
 			});
 
 			test("a failed release that binds a retry window only after another release deleted the record leaves one submitted since alone", async () => {
