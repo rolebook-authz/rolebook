@@ -4,7 +4,7 @@
 #   docker build -f packages/decision-service/Dockerfile -t rolebook-decision-service .
 # Mount the configuration module (and any PEM files) read-only under /app/config.
 
-FROM oven/bun:1.4.3@sha256:ec06c3b6cea04192ae6770c434f668ca41d343ad19fa6472216c7b48be39c598 AS build
+FROM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS build
 WORKDIR /src
 COPY . .
 RUN bun ci
