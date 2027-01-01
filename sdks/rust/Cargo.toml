@@ -18,4 +18,6 @@ chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 tokio = { version = "1.54.1", default-features = false, features = ["time"] }
 
 [dev-dependencies]
+# Exercise the SDK when another crate enables automatic gzip decoding on the shared reqwest.
+reqwest = { version = "0.13.5", default-features = false, features = ["gzip"] }
 tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "time", "net", "io-util", "sync"] }

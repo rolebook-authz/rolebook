@@ -588,8 +588,7 @@ async fn duplicate_members_and_headers_are_unavailable() {
     server.await.unwrap();
 }
 
-#[tokio::test]
-async fn gzip_encoded_allow_is_never_a_decision() {
+fn gzip_allow_reply() -> Reply {
     // gzip.compress(allow_body().encode(), mtime=0), so transparent decoding would allow.
     let mut reply = ok_reply(200, String::new());
     reply
@@ -607,7 +606,25 @@ async fn gzip_encoded_allow_is_never_a_decision() {
         \x67\x45\xbc\x66\x26\x7b\xf2\xcb\xe5\xef\x7a\x98\x1e\x60\x40\xee\x3f\x2a\
         \x01\x00\x00"
         .to_vec();
-    let (url, server) = stub(vec![reply]).await;
+    reply
+}
+
+#[tokio::test]
+async fn gzip_encoded_allow_is_never_a_decision() {
+    let (url, server) = stub(vec![gzip_allow_reply(), gzip_allow_reply()]).await;
+    // Prove the same reqwest build can transparently decode this exact fixture.
+    let decoded = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(decoded.as_ref(), allow_body().as_bytes());
     let outcome = client(&url, "t", 1000)
         .check("acme", &simple_check())
         .await
