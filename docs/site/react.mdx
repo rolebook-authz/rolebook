@@ -289,7 +289,8 @@ and the delayed cleanup of a submission that was not sent then check the store a
   are forgotten as usual. Undoing a submission that was not sent keeps the command without checking again when
   a record with that submission's own key was found.
 - An applied write, and a `reconcile` whose resolver answered `"applied"`, report `recordRetained: true` while
-  that record remains or the check fails.
+  that record remains, the check fails, or the runner holds another unresolved write for the same command
+  as a storage fault.
 - A `reconcile` whose resolver answered `"not_applied"` for a record that was read from the store reports
   `unknown` with the code `UNRESOLVED`, both when a record remains and when the check fails: call it again once
   the record is gone or the store works. After a storage fault, when the attempt was known only to the page, it

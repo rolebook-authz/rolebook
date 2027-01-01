@@ -995,11 +995,18 @@ async function failReplacementUndo(
 	t.state.failUndo = false;
 }
 
-test("reconciling K2 after the unsent K3 disappeared keeps K faulted", async () => {
+function failNextUndo(t: RepeatedKey) {
+	t.state.beforeUndo = async () => {
+		delete t.state.beforeUndo;
+		throw new Error("undo unavailable");
+	};
+}
+
+async function startPairBeforeK3(secondKey = "K2") {
 	const t = await startWithRepeatedKey("unguarded", 2);
 	const { intentId } = t.record;
 	await t.store.update(intentId, () => null);
-	t.state.key = "K2";
+	t.state.key = secondKey;
 	t.state.time = 400;
 	const second = t.runner.submit(scope, r2);
 	await t.secondSent.promise;
@@ -1007,17 +1014,24 @@ test("reconciling K2 after the unsent K3 disappeared keeps K faulted", async () 
 	t.state.key = "K3";
 	const replacement = t.runner.submit(scope, grant);
 	await t.admitted.promise;
+	return { ...t, second, replacement };
+}
+
+async function handOffPair(t: Awaited<ReturnType<typeof startPairBeforeK3>>) {
 	t.answer.reject(httpError(0, "TIMEOUT"));
 	expect(await t.first).toMatchObject({ status: "unknown" });
 	t.secondAnswer.reject(httpError(0, "TIMEOUT"));
-	expect(await second).toMatchObject({ status: "unknown" });
-	await failReplacementUndo({ ...t, replacement });
+	expect(await t.second).toMatchObject({ status: "unknown" });
+}
+
+test("reconciling K2 after the unsent K3 disappeared keeps K faulted", async () => {
+	const t = await startPairBeforeK3();
+	const { intentId } = t.record;
+	await handOffPair(t);
+	await failReplacementUndo(t);
 	await t.store.update(intentId, () => null);
 	// Recovery fails once more. The resolver then sees K2 and settlement finds no K3.
-	t.state.beforeUndo = async () => {
-		delete t.state.beforeUndo;
-		throw new Error("undo unavailable");
-	};
+	failNextUndo(t);
 	t.state.resolution = "applied";
 	expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
 		status: "applied",
@@ -1028,6 +1042,111 @@ test("reconciling K2 after the unsent K3 disappeared keeps K faulted", async () 
 	]);
 	expect(await t.runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
 	await expectOriginalRetry(t);
+});
+
+async function settleFaultAndExpectFirst(t: RepeatedKey) {
+	const { intentId } = t.record;
+	t.state.discardUpdate = true;
+	t.state.resolution = "applied";
+	const result = await t.runner.reconcile(scope, resource, intentId);
+	expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+		{ intentId, sentAt: 300, storageFault: true },
+	]);
+	expect(result).toMatchObject({ status: "applied", recordRetained: true });
+}
+
+test("a failed preservation after K3 disappears keeps K when K2 settles", async () => {
+	const t = await startPairBeforeK3();
+	await handOffPair(t);
+	await t.store.update(t.record.intentId, () => null);
+	t.state.active = false;
+	t.state.beforePreserve = async () => {
+		delete t.state.beforePreserve;
+		throw new Error("preserve unavailable");
+	};
+	t.resume.resolve(undefined);
+	expect(await t.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	t.state.active = true;
+	await settleFaultAndExpectFirst(t);
+});
+
+async function twoFaultsAfterSettlingThird() {
+	const t = await startOverlappingKeys({ thirdKey: "K3", replacementKey: "K4" });
+	const { intentId } = t.record;
+	await handOffPair(t);
+	t.thirdAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.third).toMatchObject({ status: "unknown" });
+	await failReplacementUndo(t);
+	await t.store.update(intentId, () => null);
+	// The repeat undo throws, then settlement of K3 finds K4 gone.
+	failNextUndo(t);
+	expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
+		status: "not_applied",
+	});
+	expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+		{ intentId, sentAt: 400, storageFault: true },
+	]);
+	return t;
+}
+
+test("a failed recovery of K2 after K3 settles leaves K faulted", async () => {
+	await settleFaultAndExpectFirst(await twoFaultsAfterSettlingThird());
+});
+
+test("one healthy recovery verifies both remaining keys before submit, retry or abandon", async () => {
+	for (const operation of ["submit", "retry", "abandon"] as const) {
+		const t = await twoFaultsAfterSettlingThird();
+		const {
+			runner,
+			record: { intentId },
+		} = t;
+		if (operation === "submit")
+			expect(await runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+		else if (operation === "retry") {
+			expect(await runner.retry(scope, resource, intentId)).toMatchObject({ status: "applied" });
+			expect(t.client.sent.at(-1)).toEqual({ ...r2, idempotencyKey: "K2" });
+		} else
+			expect(await runner.abandon(scope, resource, intentId)).toMatchObject({
+				status: "abandoned",
+			});
+	}
+});
+
+test("a failed begin keeps both handoffs until K2 settles", async () => {
+	const t = await startOverlappingKeys({ replacementKey: "K3" });
+	await handOffPair(t);
+	t.state.failBegin = true;
+	t.resume.resolve(undefined);
+	await expect(t.replacement).rejects.toThrow("begin failed");
+	await t.store.update(t.record.intentId, () => null);
+	t.thirdAnswer.resolve(APPLIED);
+	const applied = await t.third;
+	expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+		{ intentId: t.record.intentId, sentAt: 300, storageFault: true },
+	]);
+	expect(applied).toMatchObject({ status: "applied", recordRetained: true });
+});
+
+test("a newer K relying on a peer supersedes the older fault observed by the resolver", async () => {
+	const t = await startPairBeforeK3("K");
+	const { intentId } = t.record;
+	t.secondAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.second).toMatchObject({ status: "unknown" });
+	// A peer claims K3 before undo. The second K now relies on that peer's record.
+	await t.registry.transition(intentId, "K3", (current) => ({ ...current, attempts: 2 }));
+	t.state.active = false;
+	t.resume.resolve(undefined);
+	expect(await t.replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	t.state.active = true;
+	await t.store.update(intentId, () => null);
+	t.state.discardUpdate = true;
+	t.answer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.first).toMatchObject({ status: "storage_fault" });
+	t.state.discardUpdate = true;
+	expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
+		status: "unknown",
+		code: "RESOLUTION_STALE",
+	});
 });
 
 for (const outcome of ["timeout", "applied"] as const) {
@@ -1076,7 +1195,7 @@ test("a failed hookless undo keeps the connected K after the direct K2 handoff s
 	await expectOriginalRetry(t);
 });
 
-async function startRepairWithTwoHandoffs() {
+async function startRepairWithTwoHandoffs(thirdKey = "K3") {
 	const t = await startWithRepeatedKey("unguarded", 4);
 	const { intentId } = t.record;
 	const send = async (key: string, time: number, sent: Promise<undefined>) => {
@@ -1088,7 +1207,7 @@ async function startRepairWithTwoHandoffs() {
 		return { result };
 	};
 	const { result: second } = await send("K2", 400, t.secondSent.promise);
-	const { result: third } = await send("K3", 500, t.thirdSent.promise);
+	const { result: third } = await send(thirdKey, 500, t.thirdSent.promise);
 	const { result: fourth } = await send("K3", 600, t.fourthSent.promise);
 	const { result: replacement } = await send("K", 700, t.admitted.promise);
 	const paused = pauseNextPreserveAnswer(t);
@@ -1108,7 +1227,7 @@ async function startRepairWithTwoHandoffs() {
 		t.fourthAnswer.resolve(APPLIED);
 		expect(await fourth).toMatchObject({ status: "applied" });
 	};
-	return { ...t, replacement, paused, faultSecond, faultThird, settleThirdKey };
+	return { ...t, replacement, paused, faultSecond, faultThird, settleThirdKey, fourth };
 }
 
 test("late repair keeps K2 when K2 and K3 fault during undo and K3 then settles", async () => {
@@ -1134,8 +1253,8 @@ test("late repair keeps K2 when K2 and K3 fault during undo and K3 then settles"
 	expect(await t.registry.get(intentId)).toMatchObject({ idempotencyKey: "K2", sentAt: 400 });
 });
 
-test("a pending repair read-back keeps the K2 fault when K3 becomes the latest target", async () => {
-	const t = await startRepairWithTwoHandoffs();
+async function startRepairBehindUndo(thirdKey = "K3") {
+	const t = await startRepairWithTwoHandoffs(thirdKey);
 	const { intentId } = t.record;
 	t.state.active = false;
 	t.resume.resolve(undefined);
@@ -1153,7 +1272,8 @@ test("a pending repair read-back keeps the K2 fault when K3 becomes the latest t
 	t.state.active = true;
 	t.state.failUndo = false;
 	await t.store.update(intentId, () => merged);
-	await t.faultSecond();
+	if (thirdKey === "K2") await t.faultThird();
+	else await t.faultSecond();
 	const swapped = deferred<undefined>();
 	const finish = deferred<undefined>();
 	t.state.afterTransition = () => {
@@ -1164,12 +1284,38 @@ test("a pending repair read-back keeps the K2 fault when K3 becomes the latest t
 	t.paused.release();
 	await swapped.promise;
 	expect(await t.registry.get(intentId)).toMatchObject({ idempotencyKey: "K2" });
+	return { ...t, finish };
+}
+
+test("a pending repair read-back keeps the K2 fault when K3 becomes the latest target", async () => {
+	const t = await startRepairBehindUndo();
+	const { intentId } = t.record;
 	await t.faultThird();
 	t.state.pendingReadback = true;
-	finish.resolve(undefined);
+	t.finish.resolve(undefined);
 	expect(await t.first).toMatchObject({ status: "unknown" });
 	await t.store.update(intentId, () => null);
 	await t.settleThirdKey();
+	expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+		{ intentId, storageFault: true, sentAt: 400 },
+	]);
+});
+
+test("a late swap to K2 cannot clear a stricter K2 fault behind K3", async () => {
+	const t = await startRepairBehindUndo("K2");
+	const { intentId } = t.record;
+	expect(await t.registry.get(intentId)).toMatchObject({ idempotencyKey: "K2", sentAt: 500 });
+	await t.faultSecond();
+	t.state.discardUpdate = true;
+	t.fourthAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await t.fourth).toMatchObject({ status: "storage_fault" });
+	t.finish.resolve(undefined);
+	expect(await t.first).toMatchObject({ status: "unknown" });
+	await t.store.update(intentId, () => null);
+	failNextUndo(t);
+	expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
+		status: "not_applied",
+	});
 	expect(await t.runner.unresolved(scope, resource)).toMatchObject([
 		{ intentId, storageFault: true, sentAt: 400 },
 	]);
