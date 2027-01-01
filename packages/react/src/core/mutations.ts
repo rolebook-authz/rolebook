@@ -596,28 +596,22 @@ export function createSharingMutationRunner(
 		sequence += 1;
 		return order;
 	}
-	/** When a key of `commands` was seen, added and admitted, as `sequence` values. */
+	/** The command for one key and when it was seen, added and admitted, as `sequence` values. */
 	interface HeldKey {
+		readonly command: ProjectedCommand;
 		readonly startedAt: number;
 		readonly addedAt: number;
 		readonly admittedAt?: number;
 	}
 	/**
-	 * Projected commands of unresolved intents admitted or resubmitted in this page, by intent id,
-	 * each with the keys it is held for. `startedAt` is the `sequence` at which the latest submission
-	 * that saw the key started, and `addedAt` the one at which the key was last added. `admittedAt` is
+	 * Projected commands of unresolved intents admitted or resubmitted in this page, by intent id and
+	 * key. Keys of one intent can have different revisions. `startedAt` is the `sequence` at which the latest
+	 * submission that saw the key started, and `addedAt` the one at which the key was last added. `admittedAt` is
 	 * the one at which the store created the record of the submission here that admitted the key, as far
 	 * as known; it is absent when the key was only seen in an existing record. A key is removed when this runner abandons, releases or settles its
-	 * intent, or when a later store answer shows that it is no longer stored. The command goes with its
-	 * last key. Never persisted.
+	 * intent, or when a later store answer shows that it is no longer stored. Never persisted.
 	 */
-	const commands = new Map<
-		string,
-		{
-			readonly keys: Map<string, HeldKey>;
-			readonly command: ProjectedCommand;
-		}
-	>();
+	const commands = new Map<string, { readonly keys: Map<string, HeldKey> }>();
 	/**
 	 * Identifies one admission here: a custom `newKey` may give two intents the same key. Everything below
 	 * that is remembered of a key is remembered by this.
@@ -1035,9 +1029,9 @@ export function createSharingMutationRunner(
 				const keys = commands.get(intentId)?.keys;
 				const held = keys?.get(idempotencyKey);
 				if (held === undefined || (held.admittedAt ?? 0) <= (before?.order ?? 0)) return;
-				const { startedAt, addedAt } = held;
+				const { command, startedAt, addedAt } = held;
 				const admittedAt = before === undefined ? {} : { admittedAt: before.order };
-				keys?.set(idempotencyKey, { startedAt, addedAt, ...admittedAt });
+				keys?.set(idempotencyKey, { command, startedAt, addedAt, ...admittedAt });
 			},
 			commit: () => {
 				ofIntent.commit();
@@ -1681,13 +1675,21 @@ export function createSharingMutationRunner(
 		const admittedAt = admitted
 			? Math.max(previous?.admittedAt ?? 0, admittedOrder ?? addedAt)
 			: previous?.admittedAt;
+		const stale =
+			previous !== undefined &&
+			(admitted
+				? previous.admittedAt !== undefined &&
+					admittedOrder !== undefined &&
+					previous.admittedAt > admittedOrder
+				: (previous.admittedAt ?? 0) > startedAt || previous.startedAt > startedAt);
 		const entry: HeldKey = {
+			command: stale ? previous.command : command,
 			startedAt: Math.max(previous?.startedAt ?? startedAt, startedAt),
 			addedAt,
 			...(admittedAt === undefined ? {} : { admittedAt }),
 		};
 		if (existing === undefined) {
-			commands.set(intentId, { keys: new Map([[idempotencyKey, entry]]), command });
+			commands.set(intentId, { keys: new Map([[idempotencyKey, entry]]) });
 			return;
 		}
 		if (supersedeOthers)
@@ -3082,8 +3084,8 @@ export function createSharingMutationRunner(
 	 * when the answer is stale: as in `settle`, and not once that one was released. Also as there, the store
 	 * is asked again when a record with the key was found since it was observed to be empty.
 	 *
-	 * `pageCommand` is the intent's command as the page held it before the resolver was asked: another key may have
-	 * been settled while that waited, which leaves the page with the command for none.
+	 * `pageCommand` is the observed key's command before the resolver was asked. A concurrent settlement
+	 * may have dropped it from the page while the resolver ran.
 	 */
 	async function settleResolved(
 		observed: IntentRecord,
@@ -3139,10 +3141,9 @@ export function createSharingMutationRunner(
 		const beforeTransition = boundary();
 		// As in `settle`: before the store is asked, and until nothing is awaited any more.
 		keepHorizon();
-		const heldInPage = (): ProjectedCommand | undefined =>
-			commands.get(intentId)?.command ?? (durable ? undefined : faulted.get(intentId)?.projected);
+		const heldInPage = (): ProjectedCommand | undefined => commandForRecord(observed, durable);
 		/**
-		 * The command that the page holds, for whichever key. Taken before the store is asked, because another call
+		 * The command that the page holds for this key. Taken before the store is asked, because another call
 		 * may drop it from the page meanwhile, and again before what the undo below left is forgotten. When it is
 		 * gone by now, `pageCommand` still has it.
 		 */
@@ -3519,6 +3520,8 @@ export function createSharingMutationRunner(
 		faulted.size > 0 || faultGeneration !== startFaultGen;
 	interface SentAttempt {
 		readonly record: IntentRecord;
+		/** This attempt's own command, when known, including its original revision. */
+		readonly projected?: ProjectedCommand;
 		/**
 		 * The `sequence` taken in the store callback that created the attempt's record or claimed it. Of
 		 * two sent attempts of one intent, the one with the higher value is the newer, however long either
@@ -3534,8 +3537,6 @@ export function createSharingMutationRunner(
 		readonly deleteRetryStore?: boolean;
 		/** With `undo: "begin"`: the sent attempt whose only fence is `record`. See `undoUnsent`. */
 		readonly fencedSent?: SentAttempt;
-		/** The intent's command, when known here, to hold it for a retry once its fence is restored. */
-		readonly projected?: ProjectedCommand;
 		/**
 		 * The key of the peer's record that the sent attempt was last known to rely on. A preservation that
 		 * finds that record again keeps the attempt in `shadowedSent`.
@@ -3651,7 +3652,9 @@ export function createSharingMutationRunner(
 		record: IntentRecord,
 		order: number,
 		ownSaveMark: number | undefined,
-	): SentAttempt => freeze({ record, order, ...withOwnSaveMark(ownSaveMark) });
+		projected: ProjectedCommand | undefined,
+	): SentAttempt =>
+		freeze({ record, order, ...withOwnSaveMark(ownSaveMark), ...withProjected(projected) });
 	/**
 	 * The newer of the two. When they share a key, and no release told them apart, it keeps the stricter retry
 	 * horizon and the later save of both: the older one may have saved its command last.
@@ -3669,17 +3672,35 @@ export function createSharingMutationRunner(
 			savedAsOne && winner.ownSaveMark !== undefined && other.ownSaveMark !== undefined
 				? Math.max(winner.ownSaveMark, other.ownSaveMark)
 				: winner.ownSaveMark;
-		return record === winner.record && ownSaveMark === winner.ownSaveMark
+		const projected =
+			winner.projected ??
+			(savedAsOne && record.revisionDigest === other.record.revisionDigest
+				? other.projected
+				: undefined);
+		return record === winner.record &&
+			ownSaveMark === winner.ownSaveMark &&
+			projected === winner.projected
 			? winner
-			: sentAttempt(record, winner.order, ownSaveMark);
+			: sentAttempt(record, winner.order, ownSaveMark, projected);
 	};
 	/** The sent attempt that `held` keeps without a verified fence, if any. */
 	const sentOf = (held: FaultEntry | undefined): SentAttempt | undefined =>
 		held === undefined || held.undo !== undefined
 			? held?.fencedSent
-			: sentAttempt(held.record, held.order, held.ownSaveMark);
+			: sentAttempt(held.record, held.order, held.ownSaveMark, held.projected);
 	/** What is unresolved about a faulted intent: the attempt that was sent, else the write to undo. */
 	const faultedRecord = (held: FaultEntry): IntentRecord => held.fencedSent?.record ?? held.record;
+	/** An unsent replacement may share the sent attempt's key but have a different revision. */
+	function commandForRecord(record: IntentRecord, durable: boolean): ProjectedCommand | undefined {
+		const { intentId, idempotencyKey } = record;
+		if (!durable) {
+			const held = faulted.get(intentId);
+			const attempt = held?.fencedSent ?? held;
+			if (attempt?.record.idempotencyKey === idempotencyKey && sameAttempt(attempt.record, record))
+				return attempt.projected;
+		}
+		return commands.get(intentId)?.keys.get(idempotencyKey)?.command;
+	}
 	/**
 	 * Whether `record`, read from storage, is still the unsent write that `held` has to undo and that
 	 * stands for a sent attempt. That attempt is then what is unresolved, not `record`. Once a peer
@@ -3756,11 +3777,7 @@ export function createSharingMutationRunner(
 	 * its command was never saved, so no store may be asked to delete it once the record is settled. It then
 	 * also still counts as admitted.
 	 */
-	function giveUpUnsent(
-		entry: UnsentAdmission,
-		mayHaveCommitted: boolean,
-		projected: ProjectedCommand,
-	): void {
+	function giveUpUnsent(entry: UnsentAdmission, mayHaveCommitted: boolean): void {
 		endUnsent(entry);
 		entry.endUnsaved(mayHaveCommitted);
 		if (mayHaveCommitted) {
@@ -3769,7 +3786,7 @@ export function createSharingMutationRunner(
 		} else entry.takeBackAdmitted?.();
 		if (entry.fencedSent === undefined) return;
 		faultGeneration += 1;
-		holdSentFault(entry.fencedSent, projected, entry.shadowedPeerKey);
+		holdSentFault(entry.fencedSent, entry.shadowedPeerKey);
 	}
 	/**
 	 * How often this runner removed a record, or an undo here may have. A preservation that compares it
@@ -4020,27 +4037,21 @@ export function createSharingMutationRunner(
 			held.takeBackAdmitted?.();
 			if (fencedSent === undefined || sentCleared) faulted.delete(intentId);
 			else {
-				const command = withProjected(held.projected);
 				const peer = withShadowedPeer(held.shadowedPeerKey);
-				faulted.set(intentId, freeze({ ...fencedSent, ...command, ...peer }));
+				faulted.set(intentId, freeze({ ...fencedSent, ...peer }));
 			}
 		} else if (sentCleared) faulted.set(intentId, freeze(rest));
 	}
 
 	/** Remember that the peer's record with `peerKey` is now the only fence of `sent`. See `shadowedSent`. */
-	function rememberShadowed(
-		intentId: string,
-		peerKey: string,
-		sent: SentAttempt,
-		projected: ProjectedCommand | undefined,
-	): void {
-		const held = shadowedSent.get(intentId);
+	function rememberShadowed(intentId: string, peerKey: string, sent: SentAttempt): void {
+		const newest = newerSent(shadowedSent.get(intentId)?.sent, sent);
 		// Deleted first, so an intent added again becomes the newest.
 		shadowedSent.delete(intentId);
 		shadowedSent.set(intentId, {
 			peerKey,
-			sent: newerSent(held?.sent, sent),
-			...withProjected(projected ?? held?.projected),
+			sent: newest,
+			...withProjected(newest.projected),
 		});
 		dropOldest(shadowedSent);
 	}
@@ -4052,9 +4063,8 @@ export function createSharingMutationRunner(
 		shadowedSent.delete(intentId);
 		// A submission that waits meanwhile must not be sent, also when the fault is recovered by then.
 		faultGeneration += 1;
-		const { sent, projected } = shadowed;
 		// A peer may bring its record back before the attempt has a fence of its own.
-		holdSentFault(sent, projected, idempotencyKey);
+		holdSentFault(shadowed.sent, idempotencyKey);
 	}
 
 	/**
@@ -4093,22 +4103,21 @@ export function createSharingMutationRunner(
 	 * key are held as one: the newer `order`, with the stricter retry horizon, whichever failed first.
 	 */
 	function holdSentFault(
-		{ record, order, ownSaveMark }: SentAttempt,
-		projected?: ProjectedCommand,
+		{ record, order, ownSaveMark, projected }: SentAttempt,
 		shadowedPeerKey?: string,
 	): void {
 		const held = faulted.get(record.intentId);
 		const peer = withShadowedPeer(shadowedPeerKey ?? held?.shadowedPeerKey);
-		const command = { ...withProjected(projected ?? held?.projected), ...peer };
 		const bounded = withAppliedHorizon(record, order);
 		const attempt = sentAttempt(
 			withSentHorizon(bounded, order, shadowedSent.get(record.intentId)?.sent),
 			order,
 			ownSaveMark,
+			projected,
 		);
 		if (held?.undo === "begin" && order < held.order) {
 			const fencedSent = newerSent(held.fencedSent, attempt);
-			faulted.set(record.intentId, freeze({ ...held, fencedSent, ...command }));
+			faulted.set(record.intentId, freeze({ ...held, fencedSent, ...peer }));
 			return;
 		}
 		const sent = sentOf(held);
@@ -4117,7 +4126,7 @@ export function createSharingMutationRunner(
 		if (!superseded) {
 			// An unsent write that gives way is undone no more.
 			held?.takeBackAdmitted?.();
-			faulted.set(record.intentId, freeze({ ...newerSent(sameKeySent, attempt), ...command }));
+			faulted.set(record.intentId, freeze({ ...newerSent(sameKeySent, attempt), ...peer }));
 		} else if (held !== undefined) faulted.set(record.intentId, freeze({ ...held, ...peer }));
 	}
 
@@ -4147,8 +4156,7 @@ export function createSharingMutationRunner(
 	 * its fault too, so what is stored must first be as strict as its retry horizon.
 	 */
 	async function preserveUnresolved(
-		{ record, order, ownSaveMark }: SentAttempt,
-		projected?: ProjectedCommand,
+		{ record, order, ownSaveMark, projected }: SentAttempt,
 		shadowedPeerKey?: string,
 	): Promise<Preservation> {
 		const { intentId } = record;
@@ -4160,7 +4168,7 @@ export function createSharingMutationRunner(
 		 * applied while this one was unresolved.
 		 */
 		let effective = record;
-		const effectiveSent = (): SentAttempt => sentAttempt(effective, order, ownSaveMark);
+		const effectiveSent = (): SentAttempt => sentAttempt(effective, order, ownSaveMark, projected);
 		const heldSent = (): readonly (SentAttempt | undefined)[] => [
 			sentOf(faulted.get(intentId)),
 			shadowedSent.get(intentId)?.sent,
@@ -4378,9 +4386,8 @@ export function createSharingMutationRunner(
 				/** Hand the attempt to an undo that failed: repeating it puts the attempt in its place. */
 				const handToFault = (held: FaultEntry): void => {
 					const fencedSent = newerSent(held.fencedSent, effectiveSent());
-					const command = withProjected(projected ?? held.projected);
 					const peer = withShadowedPeer(knownPeerKey() ?? held.shadowedPeerKey);
-					faulted.set(intentId, freeze({ ...held, fencedSent, ...command, ...peer }));
+					faulted.set(intentId, freeze({ ...held, fencedSent, ...peer }));
 					handedToFault = true;
 				};
 				/** Hand it to a submission that is not sent yet: undoing that one does the same. */
@@ -4442,7 +4449,7 @@ export function createSharingMutationRunner(
 				if (fence.fence !== "other_key") markRestored(intentId, record.idempotencyKey);
 				if (!handedToFault) clearFaultForKey(intentId, record.idempotencyKey, order);
 				if (reliesOnPeer) {
-					rememberShadowed(intentId, fence.record.idempotencyKey, effectiveSent(), projected);
+					rememberShadowed(intentId, fence.record.idempotencyKey, effectiveSent());
 				}
 				if (restoredOnce && fence.fence === "same_key") {
 					const restored = freeze({ fence: "restored" as const, record: fence.record });
@@ -4459,7 +4466,7 @@ export function createSharingMutationRunner(
 				const required = requiredHorizonFrom(error);
 				if (required !== undefined) effective = tightenRecord(effective, required);
 				faultGeneration += 1;
-				holdSentFault(effectiveSent(), projected, shadowedPeerKey);
+				holdSentFault(effectiveSent(), shadowedPeerKey);
 				return freeze({ verified: false as const });
 			}
 		}
@@ -4477,8 +4484,7 @@ export function createSharingMutationRunner(
 			if (faulted.get(record.intentId) !== entry) continue;
 			if (undo === undefined) {
 				const beforeRestore = ++sequence;
-				const sent = sentAttempt(record, order, entry.ownSaveMark);
-				const kept = await preserveUnresolved(sent, projected, entry.shadowedPeerKey);
+				const kept = await preserveUnresolved(entry, entry.shadowedPeerKey);
 				if (kept.verified && kept.settled !== true) {
 					rememberRestored(kept.fence.record, record.idempotencyKey, projected, beforeRestore);
 				}
@@ -4509,7 +4515,7 @@ export function createSharingMutationRunner(
 		extra: { readonly retryRefusedCode?: string; readonly settlementFailed?: true } = {},
 	): Promise<SharingMutationOutcome> {
 		const beforeRestore = ++sequence;
-		const kept = await preserveUnresolved(sentAttempt(record, order, ownSaveMark), projected);
+		const kept = await preserveUnresolved(sentAttempt(record, order, ownSaveMark, projected));
 		if (!kept.verified || kept.settled !== true) {
 			// Whatever settles this attempt, or what now fences it, later forgets the command.
 			deferredRefusals.delete(pendingKey(record.intentId, record.idempotencyKey));
@@ -5019,7 +5025,7 @@ export function createSharingMutationRunner(
 	 * throws, the sent attempt stays with this undo in the fault: on its own it would find the record written
 	 * here and take it for a fence.
 	 *
-	 * `projected` is the intent's command. It is held for the sent attempt once that is what is stored.
+	 * `projected` belongs to the write being undone. A sent attempt carries its own command for restoration.
 	 * `entry` is the fault whose undo this repeats. `claimSaveMark` is the `ownSaveMark` of a claim. When the
 	 * undo leaves nothing stored and no sent attempt to fence, `deferForget` is given what forgets the key and
 	 * its command, instead of that being done here: the caller may still find that a record needs the command.
@@ -5045,7 +5051,7 @@ export function createSharingMutationRunner(
 		const { intentId, idempotencyKey } = written;
 		const id = pendingKey(intentId, idempotencyKey);
 		// Now, because another undo of this intent may drop it from the page before this one ends.
-		const command = projected ?? commands.get(intentId)?.command;
+		const command = projected ?? commands.get(intentId)?.keys.get(idempotencyKey)?.command;
 		if (undo === "begin" && !deleteRetryStore) markUnsaved(intentId, idempotencyKey);
 		const expected = serializeIntentRecord(written);
 		const beforeTransition = boundary();
@@ -5075,6 +5081,7 @@ export function createSharingMutationRunner(
 						withAppliedHorizon(newest.record, newest.order),
 						newest.order,
 						newest.ownSaveMark,
+						newest.projected,
 					);
 		};
 		/** Also what a settlement that overlaps this undo added since. */
@@ -5142,7 +5149,6 @@ export function createSharingMutationRunner(
 			if (ambiguousOrder) takeBackAdmitted?.();
 			faultGeneration += 1;
 			const existing = faulted.get(intentId);
-			const kept = withProjected(command ?? existing?.projected);
 			const owed = withSettledKey(owedDelete());
 			const peer = withShadowedPeer(unsent?.shadowedPeerKey ?? existing?.shadowedPeerKey);
 			const own: FaultEntry = {
@@ -5150,7 +5156,7 @@ export function createSharingMutationRunner(
 				undo,
 				deleteRetryStore,
 				order,
-				...kept,
+				...withProjected(command),
 				...peer,
 				...owed,
 				...(takeBackAdmitted === undefined ? {} : { takeBackAdmitted }),
@@ -5173,13 +5179,10 @@ export function createSharingMutationRunner(
 				takeBackAdmitted?.();
 				if (existing.undo === "begin") {
 					// A later submission, still to be undone itself, also when it has the same key.
-					faulted.set(intentId, freeze({ ...owed, ...existing, ...fencedSent, ...kept, ...peer }));
+					faulted.set(intentId, freeze({ ...owed, ...existing, ...fencedSent, ...peer }));
 				} else if (merged !== undefined && merged.order >= existing.order) {
 					// Sent after this record was written, which is therefore gone or a peer's to settle.
-					faulted.set(intentId, freeze({ ...merged, ...kept, ...peer }));
-				} else {
-					// A later claim, still to be undone itself.
-					faulted.set(intentId, freeze({ ...existing, ...kept }));
+					faulted.set(intentId, freeze({ ...merged, ...peer }));
 				}
 			}
 			return freeze({ ...written, status: "unknown" as const });
@@ -5205,24 +5208,24 @@ export function createSharingMutationRunner(
 		if (faulted.get(intentId)?.record === written) faulted.delete(intentId);
 		// Nothing fences the sent attempt until the preservation below has ended, so it stays faulted
 		// meanwhile. No store call failed here, so `faultGeneration` does not change.
-		if (sent !== undefined && needsPreserve) holdSentFault(sent, command, peerKey);
+		if (sent !== undefined && needsPreserve) holdSentFault(sent, peerKey);
 		if (sent !== undefined) {
 			const sentKey = sent.record.idempotencyKey;
 			if (!needsPreserve) {
 				clearFaultForKey(intentId, sentKey, sent.order);
 				if (stored !== undefined) {
 					markRestored(intentId, sentKey);
-					rememberRestored(stored, sentKey, command, beforeTransition.sequence);
+					rememberRestored(stored, sentKey, sent.projected, beforeTransition.sequence);
 				}
 			} else {
 				// The record was gone or replaced before the sent attempt could take its place. What stands for
 				// the intent now is that attempt, restored or faulted here, or the other record, which may be
 				// a submission still to be undone here. Nothing it needs is cleaned up below.
 				const beforeRestore = ++sequence;
-				const kept = await preserveUnresolved(sent, command, peerKey);
+				const kept = await preserveUnresolved(sent, peerKey);
 				if (kept.verified && kept.settled !== true) {
 					stored = kept.fence.record;
-					rememberRestored(stored, sentKey, command, beforeRestore);
+					rememberRestored(stored, sentKey, sent.projected, beforeRestore);
 				}
 			}
 		}
@@ -5269,13 +5272,12 @@ export function createSharingMutationRunner(
 				// This admission was never sent: an earlier attempt with the key may still need them.
 				false,
 			);
-			// The command is that of the intent, so a record with the key needs what is left to delete as well.
+			// The application's store may hold one command per intent. A surviving key may still need it.
 			if (forgotten.kind === "same_key" || !mayDelete || deleteLater?.key === undefined) return;
 			/** When nothing was stored, for the settled key. */
 			let settledEmptyAt = empty.observedEmptyAt;
 			if (retainedSince(id, settledEmptyAt)) {
-				// The command is that of the intent, so a record with the key undone here needs it as well. Asked
-				// again, because nobody else deletes it later.
+				// Check again before deleting the shared copy, because nobody else deletes it later.
 				const { gone, at } = await recheckGone(intentId, idempotencyKey);
 				if (!gone) {
 					dropDisprovedRefusal(id, at);
@@ -5461,9 +5463,14 @@ export function createSharingMutationRunner(
 				? supplied
 				: "COMMAND_MISMATCH";
 		}
-		const inPage = commands.get(intentId);
-		if (inPage !== undefined && (await matchesRevision(record, inPage.command)))
-			return inPage.command;
+		const keys = commands.get(intentId)?.keys;
+		if (keys !== undefined) {
+			const own = keys.get(idempotencyKey);
+			if (own !== undefined && (await matchesRevision(record, own.command))) return own.command;
+			for (const held of keys.values()) {
+				if (held !== own && (await matchesRevision(record, held.command))) return held.command;
+			}
+		}
 		if (!retryCommands.hasLoadStore(intentId, idempotencyKey)) return undefined;
 		const loaded = await contained(() => retryCommands.load(intentId, idempotencyKey));
 		if (!loaded.ok || loaded.value === undefined || loaded.value === null) return undefined;
@@ -5541,10 +5548,10 @@ export function createSharingMutationRunner(
 						promoteShadowed(ownIntentId, shadowed.peerKey);
 						// That fault is this call's own, and is recovered here.
 						startFaultGen = faultGeneration;
-						// The same intent is the same command.
-						const command = shadowed.projected ?? projected;
+						// This submission may have a different precondition from the sent attempt.
+						const command = shadowed.sent.projected ?? shadowed.projected;
 						const beforeRestore = ++sequence;
-						const restored = await preserveUnresolved(sent, command, shadowed.peerKey);
+						const restored = await preserveUnresolved(sent, shadowed.peerKey);
 						if (!stillActive()) return blocked("SCOPE_CHANGED");
 						if (!restored.verified) return blocked("STORAGE_FAULT");
 						if (restored.settled !== true) {
@@ -5608,7 +5615,7 @@ export function createSharingMutationRunner(
 					claim = claimInflight(intentId);
 				};
 				const giveUp = (mayHaveCommitted: boolean) => {
-					if (unsent !== undefined) giveUpUnsent(unsent, mayHaveCommitted, projected);
+					if (unsent !== undefined) giveUpUnsent(unsent, mayHaveCommitted);
 					unsent = undefined;
 				};
 				/** Whether what `begin()` answered is noted. What its hook found is then judged by that answer. */
@@ -5739,7 +5746,7 @@ export function createSharingMutationRunner(
 								endUnsaved,
 							};
 							noteUnsent(transferred, created);
-							giveUpUnsent(transferred, true, projected);
+							giveUpUnsent(transferred, true);
 						} else giveUp(created !== undefined);
 						// It may have created this record, which a peer changed since, without telling, or not
 						// with which key.
@@ -5854,15 +5861,20 @@ export function createSharingMutationRunner(
 					for (const [id] of others) recheck.delete(id);
 					if (others.length > 0) rechecking = forgetHeldIfEmpty(others);
 					const admission = unsent;
+					// A wrapped registry may bind the revision to a different intent or omit it.
+					// Verify the admitted record before saving or sending the command.
+					let revisionValid: boolean;
+					if (projected.expectedSharingRevision === undefined) {
+						revisionValid = record.revisionDigest === undefined;
+					} else if (record.revisionDigest === undefined) {
+						revisionValid = false;
+					} else {
+						const checked = await contained(() => matchesRevision(record, projected));
+						revisionValid = checked.ok && checked.value;
+					}
 					const refused = (): "SCOPE_CHANGED" | "STORAGE_FAULT" | undefined => {
 						if (!stillActive()) return "SCOPE_CHANGED";
-						// A legacy registry may admit the command without binding its revision.
-						// After a reload that would permit an unconditional retry of this write.
-						if (
-							projected.expectedSharingRevision !== undefined &&
-							record.revisionDigest === undefined
-						)
-							return "STORAGE_FAULT";
+						if (!revisionValid) return "STORAGE_FAULT";
 						// Another call may have lost its fence since the recovery above, even if a third one
 						// has recovered it by now.
 						return faultedSince(startFaultGen) ? "STORAGE_FAULT" : undefined;
@@ -6239,9 +6251,7 @@ export function createSharingMutationRunner(
 				// Also when a submission created this record after this call claimed the intent.
 				if (claim === undefined || !claim.sole()) return blocked("IN_FLIGHT", record);
 				// Before the resolver is awaited: see `settleResolved`.
-				const pageCommand =
-					commands.get(intentId)?.command ??
-					(durable ? undefined : faulted.get(intentId)?.projected);
+				const pageCommand = commandForRecord(record, durable);
 				const answer = await contained(() =>
 					resolveOutcome(
 						freeze({

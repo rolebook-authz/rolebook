@@ -12,9 +12,12 @@ import { createMemoryIntentStore } from "../src/core/intent-store.js";
 import { createIntentRegistry, parseIntentRecord } from "../src/core/intents.js";
 import { failureMessageKey } from "../src/core/messages.js";
 import { createSharingMutationRunner } from "../src/core/mutations.js";
-import { scope } from "./helpers.js";
+import { deferred, httpError, scope, scriptedClient } from "./helpers.js";
 
 const grant = { kind: "grantRole", resource, subject: invitee, role: "viewer" } as const;
+const r1 = { ...grant, expectedSharingRevision: "r1" };
+const r2 = { ...grant, expectedSharingRevision: "r2" };
+const retryWindow = { serverRetentionMs: 86400000 };
 
 async function setup(loss?: "before" | "after") {
 	const fixture = createFixture();
@@ -179,20 +182,118 @@ test("unconditional records retain their original format and remain retryable af
 	expect(t.requests.at(-1)).toBe("sharing.execute");
 });
 
-test("a registry that omits the revision cannot admit a conditional write", async () => {
-	const t = await setup();
-	const registry = createIntentRegistry({ store: t.store });
+test("after a peer settles the first key, retries use the new key's revision", async () => {
+	const store = createMemoryIntentStore();
+	const client = scriptedClient(Array.from({ length: 3 }, () => httpError(0, "TIMEOUT")));
 	const runner = createSharingMutationRunner({
-		client: t.client,
+		client,
+		registry: createIntentRegistry({ store, retryWindow }),
+	});
+	const peer = createSharingMutationRunner({
+		client,
+		registry: createIntentRegistry({ store, retryWindow }),
+		resolveOutcome: () => "not_applied",
+	});
+	const first = await runner.submit(scope, r1);
+	if (first.status !== "unknown") throw new Error(first.status);
+	const { intentId } = first;
+	expect(await peer.reconcile(scope, resource, intentId)).toMatchObject({ status: "not_applied" });
+	expect(await runner.submit(scope, r2)).toMatchObject({ status: "unknown", intentId });
+	expect(await runner.retry(scope, resource, intentId)).toMatchObject({ status: "unknown" });
+	expect(await runner.submit(scope, r2)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+	expect(await runner.retry(scope, resource, intentId)).toMatchObject({ status: "applied" });
+	expect(client.sent[0]).toMatchObject(r1);
+	expect(client.sent[1]).toMatchObject(r2);
+	expect(client.sent[1]).not.toMatchObject({
+		idempotencyKey: (client.sent[0] as { idempotencyKey: string }).idempotencyKey,
+	});
+	expect(client.sent.slice(2)).toEqual([client.sent[1], client.sent[1]]);
+});
+
+test("undoing an overlapping admission restores the sent command's revision", async () => {
+	const store = createMemoryIntentStore();
+	const registry = createIntentRegistry({ store, retryWindow });
+	const sent = deferred<undefined>();
+	const answer = deferred<never>();
+	const admitted = deferred<undefined>();
+	const resume = deferred<undefined>();
+	const client = scriptedClient([answer.promise]);
+	let active = true;
+	const runner = createSharingMutationRunner({
+		isActive: () => active,
+		client: {
+			...client,
+			execute(command) {
+				sent.resolve(undefined);
+				return client.execute(command);
+			},
+		},
 		registry: {
 			...registry,
-			begin: ({ scope }) => registry.begin({ scope, command: grant }),
+			async begin(input) {
+				const result = await registry.begin(input);
+				if (result.projected.expectedSharingRevision === "r2") {
+					admitted.resolve(undefined);
+					await resume.promise;
+				}
+				return result;
+			},
 		},
 	});
-	expect(await runner.submit(scope, t.conditional)).toMatchObject({ reason: "STORAGE_FAULT" });
-	expect(t.requests).toEqual([]);
-	expect(await t.store.entries()).toEqual([]);
+	// Simulate a reload. Only the explicit retry knows the original command.
+	const { record } = await registry.begin({ scope, command: r1 });
+	const { intentId, idempotencyKey } = record;
+	await registry.transition(intentId, idempotencyKey, (current) => ({
+		...current,
+		status: "unknown",
+	}));
+	const first = runner.retry(scope, resource, intentId, { command: r1 });
+	await sent.promise;
+	await store.update(intentId, () => null);
+	const replacement = runner.submit(scope, r2);
+	await admitted.promise;
+	// The first attempt now relies on the unsent replacement as its only fence.
+	answer.reject(httpError(0, "TIMEOUT"));
+	expect(await first).toMatchObject({ status: "unknown", intentId });
+	active = false;
+	resume.resolve(undefined);
+	expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	active = true;
+	expect(await runner.retry(scope, resource, intentId)).toMatchObject({ status: "applied" });
+	expect(client.sent[0]).toMatchObject(r1);
+	expect(client.sent).toEqual([client.sent[0], client.sent[0]]);
 });
+
+for (const [problem, submitted, stored] of [
+	["missing", r1, grant],
+	["mismatched", r1, r2],
+	["unexpected", grant, r2],
+] as const) {
+	test(`a registry's ${problem} revision digest prevents saving and sending the command`, async () => {
+		const store = createMemoryIntentStore();
+		const registry = createIntentRegistry({ store });
+		const client = scriptedClient();
+		const saved: unknown[] = [];
+		const runner = createSharingMutationRunner({
+			client,
+			registry: {
+				...registry,
+				begin: ({ scope }) => registry.begin({ scope, command: stored }),
+			},
+			retryCommands: {
+				save: (_, command) => {
+					saved.push(command);
+				},
+				load: () => undefined,
+				delete: () => undefined,
+			},
+		});
+		expect(await runner.submit(scope, submitted)).toMatchObject({ reason: "STORAGE_FAULT" });
+		expect(saved).toEqual([]);
+		expect(client.sent).toEqual([]);
+		expect(await store.entries()).toEqual([]);
+	});
+}
 
 test("an invalid precondition is refused before admission or dispatch", async () => {
 	const t = await setup();

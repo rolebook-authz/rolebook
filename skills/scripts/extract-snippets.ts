@@ -77,8 +77,9 @@ export function extractSnippets(from: string, to: string): void {
 /** Release checks compile in a fresh temporary installation outside skills/. Never clear it. */
 export function extractInstalledSnippets(from: string, install: string): void {
 	const destination = resolve(install, ".snippets");
+	const files = collectSnippets(from, destination);
 	mkdirSync(destination);
-	writeSnippets(collectSnippets(from, destination));
+	writeSnippets(files);
 }
 
 function flag(argv: readonly string[], name: string, fallback: string): string {

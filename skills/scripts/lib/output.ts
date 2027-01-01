@@ -29,10 +29,11 @@ export function prepareOutput(
 			throw new BuildFailure(path, "output directory must stay inside skills/ without symlinks");
 		}
 	}
+	const realOut = resolve(realpathSync(SKILLS_ROOT), rel);
 	const reserved = ["src", "shared", "scripts", "tests", "public", "node_modules"];
 	if (
 		reserved.some((dir) => overlaps(out, resolve(SKILLS_ROOT, dir))) ||
-		inputs.some((input) => overlaps(out, resolve(input)) || overlaps(out, realpathSync(input)))
+		inputs.some((input) => overlaps(out, resolve(input)) || overlaps(realOut, realpathSync(input)))
 	) {
 		throw new BuildFailure(path, "output directory overlaps an input");
 	}

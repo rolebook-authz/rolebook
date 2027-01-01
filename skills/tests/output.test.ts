@@ -5,6 +5,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -76,6 +77,55 @@ for (const kind of ["bundle", "snippets"] as const) {
 		}
 	});
 }
+
+test("dist2 is custom output and invalid inputs leave dist intact", async () => {
+	// Give the scripts their own SKILLS_ROOT so even a regression cannot clear the workspace build.
+	const root = realpathSync(mkdtempSync(resolve(tmpdir(), "rolebook-skills-build-")));
+	try {
+		cpSync(resolve(SKILLS_ROOT, "scripts"), resolve(root, "scripts"), { recursive: true });
+		const { prepareOutput } = await import(resolve(root, "scripts/lib/output.ts"));
+		const { build } = await import(resolve(root, "scripts/build.ts"));
+		const custom = resolve(root, "dist2");
+		mkdirSync(custom);
+		const marker = resolve(custom, "unsaved.txt");
+		writeFileSync(marker, "keep");
+		expect(() => prepareOutput("bundle", "dist2", [])).toThrow(/must be empty/);
+		expect(readFileSync(marker, "utf8")).toBe("keep");
+		rmSync(marker);
+		expect(prepareOutput("bundle", "dist2", [])).toBe(custom);
+
+		const out = resolve(root, "dist");
+		mkdirSync(out);
+		const previous = resolve(out, "previous.txt");
+		writeFileSync(previous, "keep");
+		const src = resolve(root, "empty");
+		mkdirSync(src);
+		const manifest = resolve(SKILLS_ROOT, "tests/fixtures/gating/manifest.json");
+		await expect(build({ mode: "workspace", src, manifest, out })).rejects.toThrow(
+			/skill keys must equal the directories/,
+		);
+		expect(readFileSync(previous, "utf8")).toBe("keep");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("invalid installed snippets leave the destination available for a retry", () => {
+	const install = mkdtempSync(resolve(tmpdir(), "rolebook-skills-install-"));
+	try {
+		const source = resolve(install, "bundle");
+		mkdirSync(resolve(source, "skills/demo/references"), { recursive: true });
+		const file = resolve(source, "skills/demo/SKILL.md");
+		writeFileSync(file, "```ts file=../escape.ts\nconst x = 1;\n```");
+		expect(() => extractInstalledSnippets(source, install)).toThrow(/must stay inside the skill/);
+		expect(existsSync(resolve(install, ".snippets"))).toBe(false);
+		writeFileSync(file, "# Demo");
+		extractInstalledSnippets(source, install);
+		expect(existsSync(resolve(install, ".snippets/demo/tsconfig.json"))).toBe(true);
+	} finally {
+		rmSync(install, { recursive: true, force: true });
+	}
+});
 
 test("a release install can only extract into a fresh snippet directory", () => {
 	const install = mkdtempSync(resolve(tmpdir(), "rolebook-skills-install-"));
