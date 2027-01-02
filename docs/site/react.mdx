@@ -197,6 +197,11 @@ window stays, also for writes submitted after that and when the store is empty b
 stored as `pending` while the `release` waited keeps its own window until its write ends or it becomes `unknown`:
 until then, only this page keeps a retry to the earlier window, and another tab uses the one in the record.
 
+After a storage fault, `reconcile` can also return `unknown` with `RESOLUTION_STALE` for the newer write.
+This happens when the page still holds an earlier unresolved attempt with the same key and the write the
+resolver saw is missing its stricter retry limits. Call `reconcile` again once storage recovers so the
+runner can combine the limits before asking the resolver.
+
 The earlier window ends when a `release` is confirmed, or when a later write with the key is settled and leaves
 nothing in storage:
 
@@ -289,7 +294,8 @@ and the delayed cleanup of a submission that was not sent then check the store a
   are forgotten as usual. Undoing a submission that was not sent keeps the command without checking again when
   a record with that submission's own key was found.
 - An applied write, and a `reconcile` whose resolver answered `"applied"`, report `recordRetained: true` while
-  that record remains or the check fails.
+  that record remains, the check fails, or the runner holds another unresolved write for the same command
+  as a storage fault.
 - A `reconcile` whose resolver answered `"not_applied"` for a record that was read from the store reports
   `unknown` with the code `UNRESOLVED`, both when a record remains and when the check fails: call it again once
   the record is gone or the store works. After a storage fault, when the attempt was known only to the page, it
@@ -607,6 +613,28 @@ The hook passes its resource as the runner's `expectedResource`. A submitted com
 different resource returns `COMMAND_INVALID` before it is stored or sent. Both `submit` and an
 explicit `retry` capture the supplied command, including dates, at the time of the call.
 Later changes to the caller's object cannot change the command sent or the retry comparison.
+
+To apply a change only to the access you reviewed, include the displayed `sharingRevision`
+in your command, for example `submit({ ...change, expectedSharingRevision: access.sharingRevision })`.
+The hook and headless runner use the [conditional operation](/docs/sharing/api-commands#sharingcommandprecondition).
+If another change wins, the initial submission returns `not_applied` with
+`SHARING_REVISION_CHANGED`. Reload access and review the change again. Older servers that lack
+the operation cannot apply a conditional command. Omit the field for an unconditional write.
+A malformed revision, including an explicit `undefined`, returns `COMMAND_INVALID` before sending.
+
+A retry must use the original revision. The intent ID stays the same across revisions so that a
+retry of a committed write can still return `ALREADY_APPLIED`. A separate digest in the intent
+record lets the runner check the revision after reload. A missing or changed revision blocks an
+explicit retry with `COMMAND_MISMATCH` or a stored retry with `RETRY_COMMAND_UNAVAILABLE`. If
+the server refuses a retry, the original outcome stays `unknown` and `retryRefusedCode` gives
+the reason.
+
+Keep `expectedSharingRevision` in your `retryCommands` store. If a custom or wrapped intent
+registry omits the required `revisionDigest`, returns a mismatched digest, or adds one to an
+unconditional write, submission returns `STORAGE_FAULT` before dispatch.
+Existing unconditional records still work. Earlier versions of
+the kit dropped the revision before sending and storing commands. Reconcile any such unresolved
+writes before retrying them, since the original revision cannot be recovered.
 
 ### `IntentPanel`
 
@@ -1102,6 +1130,7 @@ const IDEMPOTENCY_KEY_PATTERN: RegExp;
 interface IntentRecord {
   readonly intentId: string;
   readonly resourceDigest: string;
+  readonly revisionDigest?: string;
   readonly kind: SharingKitCommandKind;
   readonly idempotencyKey: string;
   readonly status: IntentStatus;
@@ -1336,6 +1365,7 @@ const DEFAULT_MESSAGES: Readonly<{
   "error.INVITATION_RECIPIENT_MISMATCH": "That invitation is for someone else.";
   "error.MEMBERSHIP_EXPIRY_INVALID": "The access end date is not valid.";
   "error.CONFLICT": "Something changed at the same time. Reload and try again.";
+  "error.SHARING_REVISION_CHANGED": "Access changed. Reload and review it before trying again.";
   "error.POLICY_GENERATION_CHANGED": "Access rules changed. Reload and try again.";
   "error.TENANT_ROLES_CHANGED": "Roles changed. Reload and try again.";
   "error.POLICY_UNAVAILABLE": "Access rules are temporarily unavailable.";
@@ -1383,9 +1413,9 @@ type SharingMessageParams = Readonly<Record<string, string | number>>;
 
 ```ts api="@rolebook/react/core"
 type SharingMessages = {
-  readonly [K in Exclude<SharingMessageKey, "blocked.SCOPE_CHANGED">]: string;
+  readonly [K in Exclude<SharingMessageKey, "blocked.SCOPE_CHANGED" | "error.SHARING_REVISION_CHANGED">]: string;
 } & {
-  readonly [K in "blocked.SCOPE_CHANGED"]?: string;
+  readonly [K in "blocked.SCOPE_CHANGED" | "error.SHARING_REVISION_CHANGED"]?: string;
 };
 ```
 
@@ -1624,6 +1654,8 @@ const MAX_OPAQUE_ID_LENGTH = 128;
 
 ```ts api="@rolebook/react/core"
 type ProjectedCommand = {
+  readonly expectedSharingRevision?: string;
+} & ({
   readonly kind: "grantRole";
   readonly resource: SharingResource;
   readonly subject: SubjectRef;
@@ -1661,7 +1693,7 @@ type ProjectedCommand = {
   readonly kind: "revokeInvitation";
   readonly resource: SharingResource;
   readonly invitationId: string;
-};
+});
 ```
 
 ### `projectCommand`

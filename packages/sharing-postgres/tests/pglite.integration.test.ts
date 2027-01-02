@@ -4731,6 +4731,7 @@ describe("PGlite case-insensitive identity columns", () => {
 	const bob = { type: "user", id: "bob" } as const;
 	const carol = { type: "user", id: "carol" } as const;
 	const at = new Date("2026-04-01T00:00:00.000Z");
+	const clock = { now: () => new Date(at) };
 	const membershipFence = createPostgresMembershipEligibilityFence({
 		table: ["auth", "member"],
 		tenantColumn: "organization_id",
@@ -4792,6 +4793,7 @@ INSERT INTO app.project VALUES ('A', 'p1', 'v1', 'private');`);
 			lockEligibleSubjects: membershipFence,
 			revalidateAuthorizationFacts: roleFence,
 			lockInvitationRecipient: recipientFence,
+			clock,
 		});
 		expect(
 			await adapter.initializeResource({
@@ -4918,6 +4920,7 @@ INSERT INTO app.project VALUES ('A', 'p1', 'v1', 'private');`);
 				resource,
 				lockEligibleSubjects: async () => true,
 				lockInvitationRecipient: recipientFence,
+				clock,
 			});
 			const issue = (id: string, email: string, revision: string) =>
 				adapter.applyMutation(
