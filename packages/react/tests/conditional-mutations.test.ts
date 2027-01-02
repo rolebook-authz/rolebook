@@ -1072,6 +1072,109 @@ test("a failed preservation after K3 disappears keeps K when K2 settles", async 
 	await settleFaultAndExpectFirst(t);
 });
 
+test("a surviving singleton handoff keeps K when a later sent fault resolves", async () => {
+	const t = await startWithRepeatedKey("unguarded", 4);
+	const { intentId } = t.record;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K2";
+	t.state.time = 400;
+	const second = t.runner.submit(scope, r2);
+	await t.secondSent.promise;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K2";
+	t.state.time = 500;
+	const third = t.runner.submit(scope, r2);
+	await t.thirdSent.promise;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K5";
+	t.state.time = 600;
+	const fourth = t.runner.submit(scope, r2);
+	await t.fourthSent.promise;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K3";
+	const replacement = t.runner.submit(scope, grant);
+	await t.admitted.promise;
+	await handOffPair({ ...t, second, replacement });
+	await failReplacementUndo({ ...t, replacement });
+	t.thirdAnswer.resolve(APPLIED);
+	expect(await third).toMatchObject({ status: "applied" });
+	await t.store.update(intentId, () => null);
+	const preserving = deferred<undefined>();
+	const resumePreserve = deferred<undefined>();
+	t.state.beforePreserve = async () => {
+		delete t.state.beforePreserve;
+		preserving.resolve(undefined);
+		await resumePreserve.promise;
+		throw new Error("preserve unavailable");
+	};
+	const blocked = t.runner.submit(scope, grant);
+	await preserving.promise;
+	t.state.discardUpdate = true;
+	t.fourthAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await fourth).toMatchObject({ status: "storage_fault" });
+	resumePreserve.resolve(undefined);
+	expect(await blocked).toMatchObject({ reason: "STORAGE_FAULT" });
+	t.state.discardUpdate = true;
+	expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
+		status: "not_applied",
+	});
+	expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+		{ intentId, sentAt: 300, storageFault: true },
+	]);
+	const sentBefore = t.client.sent.length;
+	expect(await t.runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+	expect(t.client.sent).toHaveLength(sentBefore);
+});
+
+test("compacting a standalone handoff to one key keeps it when a later sent fault resolves", async () => {
+	const t = await startWithRepeatedKey("unguarded", 4);
+	const { intentId } = t.record;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K2";
+	t.state.time = 400;
+	const second = t.runner.submit(scope, r2);
+	await t.secondSent.promise;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K";
+	t.state.time = 500;
+	const third = t.runner.submit(scope, r1);
+	await t.thirdSent.promise;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K5";
+	t.state.time = 600;
+	const fourth = t.runner.submit(scope, r2);
+	await t.fourthSent.promise;
+	await t.store.update(intentId, () => null);
+	t.state.key = "K3";
+	const replacement = t.runner.submit(scope, grant);
+	await t.admitted.promise;
+	await handOffPair({ ...t, second, replacement });
+	await t.store.update(intentId, () => null);
+	t.state.active = false;
+	t.state.beforePreserve = async () => {
+		delete t.state.beforePreserve;
+		throw new Error("preserve unavailable");
+	};
+	t.resume.resolve(undefined);
+	expect(await replacement).toMatchObject({ reason: "SCOPE_CHANGED" });
+	t.state.active = true;
+	t.thirdAnswer.resolve(APPLIED);
+	expect(await third).toMatchObject({ status: "applied", recordRetained: true });
+	t.state.discardUpdate = true;
+	t.fourthAnswer.reject(httpError(0, "TIMEOUT"));
+	expect(await fourth).toMatchObject({ status: "storage_fault" });
+	t.state.discardUpdate = true;
+	expect(await t.runner.reconcile(scope, resource, intentId)).toMatchObject({
+		status: "not_applied",
+	});
+	expect(await t.runner.unresolved(scope, resource)).toMatchObject([
+		{ intentId, sentAt: 400, storageFault: true },
+	]);
+	const sentBefore = t.client.sent.length;
+	expect(await t.runner.submit(scope, grant)).toMatchObject({ reason: "UNRESOLVED_INTENT" });
+	expect(t.client.sent).toHaveLength(sentBefore);
+});
+
 async function twoFaultsAfterSettlingThird() {
 	const t = await startOverlappingKeys({ thirdKey: "K3", replacementKey: "K4" });
 	const { intentId } = t.record;

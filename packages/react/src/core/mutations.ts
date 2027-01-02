@@ -3890,7 +3890,7 @@ export function createSharingMutationRunner(
 				intentId,
 				freeze({
 					...remaining,
-					...(handedSent.size > 1 ? { handedSent } : {}),
+					handedSent,
 					...withShadowedPeer(peer),
 				}),
 			);
@@ -4440,7 +4440,7 @@ export function createSharingMutationRunner(
 			if (primary === undefined) keepSentFaults(intentId, held.shadowedPeerKey, remaining);
 			else {
 				const next = mergeHandedSent(primary, remaining);
-				faulted.set(intentId, freeze({ ...rest, ...(next.size > 1 ? { handedSent: next } : {}) }));
+				faulted.set(intentId, freeze({ ...rest, handedSent: next }));
 			}
 		}
 	}
