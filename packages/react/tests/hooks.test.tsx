@@ -443,9 +443,10 @@ describe("unkeyed sharing views", () => {
 					const malformed = { ...grant(resource), role: "" };
 					invalid = changes.submit(malformed);
 					malformed.role = "changed";
-					const command = grant(resource);
+					const command = { ...grant(resource), expectedSharingRevision: "original" };
 					submitted = changes.submit(command);
 					command.role = "changed";
+					command.expectedSharingRevision = "later";
 				}, [resource]);
 				return null;
 			}
@@ -482,7 +483,10 @@ describe("unkeyed sharing views", () => {
 				});
 				if (next !== project) expect((await first.submit(grant(project))).status).toBe("blocked");
 				expect(client.sent).toHaveLength(1);
-				expect(client.sent[0]).toMatchObject(grant(next));
+				expect(client.sent[0]).toMatchObject({
+					...grant(next),
+					expectedSharingRevision: "original",
+				});
 			} finally {
 				await act(async () => root.unmount());
 			}

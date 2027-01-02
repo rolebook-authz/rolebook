@@ -1920,6 +1920,7 @@ describe("SQLite integration", () => {
 });
 
 describe("case-insensitive identity columns", () => {
+	const clock = { now: () => new Date(occurredAt) };
 	const bob: ResourceRef = Object.freeze({ type: "user", id: "bob" });
 	const carol: ResourceRef = Object.freeze({ type: "user", id: "carol" });
 	const roleFence = createSqliteWorkspaceRoleAuthorizationFactFence({
@@ -1970,6 +1971,7 @@ describe("case-insensitive identity columns", () => {
 			lockEligibleSubjects: membershipFence,
 			revalidateAuthorizationFacts: roleFence,
 			lockInvitationRecipient: recipientFence,
+			clock,
 		});
 		const sqlite = { executor, adapter };
 		await seed(sqlite);
@@ -2074,6 +2076,7 @@ describe("case-insensitive identity columns", () => {
 			resource,
 			lockEligibleSubjects: async () => true,
 			lockInvitationRecipient: recipientFence,
+			clock,
 		});
 		const issue = (id: string, email: string, revision: string) =>
 			sqlite.adapter.applyMutation(

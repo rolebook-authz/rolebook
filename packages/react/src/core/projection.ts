@@ -22,7 +22,7 @@ export type SharingKitCommand = WithoutKey<
 export type SharingKitCommandKind = SharingKitCommand["kind"];
 
 /**
- * A command as the server fingerprints it (`commandFingerprintPayload` in `@rolebook/sharing`):
+ * The captured command, including an optional precondition omitted from the server fingerprint:
  * references reduced to `{ type, id }`, every `Date` captured once as epoch milliseconds,
  * `transferOwnership.formerOwnerRole` spelled `null` when absent, `changeRole.expiresAt` keeping
  * its three states (absent, a timestamp, `null`), and optional expiries omitted when absent.
@@ -31,7 +31,7 @@ export type SharingKitCommandKind = SharingKitCommand["kind"];
  * returns (a `Date` setter, a property write, a getter) can change it. The command that is sent,
  * on the first attempt and on every explicit retry, is rebuilt from it by `commandFromProjection`.
  */
-export type ProjectedCommand =
+export type ProjectedCommand = { readonly expectedSharingRevision?: string } & (
 	| {
 			readonly kind: "grantRole";
 			readonly resource: SharingResource;
@@ -71,7 +71,8 @@ export type ProjectedCommand =
 			readonly kind: "revokeInvitation";
 			readonly resource: SharingResource;
 			readonly invitationId: string;
-	  };
+	  }
+);
 
 /** Server limits mirrored locally: `MAX_OPAQUE_ID_LENGTH` and `MAX_INVITATION_EMAIL_LENGTH`. */
 export const MAX_OPAQUE_ID_LENGTH = 128;
@@ -95,6 +96,16 @@ function record(value: unknown, what: string): Readonly<Record<string, unknown>>
 		const descriptor = descriptors[key] as PropertyDescriptor;
 		if (!("value" in descriptor)) throw new SharingCommandError(`${what}.${key} is an accessor`);
 		if (descriptor.enumerable) result[key] = descriptor.value;
+	}
+	// A present precondition must never disappear during capture, even if it is hidden.
+	if (
+		(what === "command" || what === "projection") &&
+		"expectedSharingRevision" in value &&
+		!Object.hasOwn(result, "expectedSharingRevision")
+	) {
+		throw new SharingCommandError(
+			`${what}.expectedSharingRevision must be an own enumerable field`,
+		);
 	}
 	return result;
 }
@@ -227,6 +238,13 @@ export function projectCommand(command: unknown): ProjectedCommand {
 		default:
 			throw new SharingCommandError("command.kind is not a management command the kit sends");
 	}
+	if (Object.hasOwn(source, "expectedSharingRevision")) {
+		const expectedSharingRevision = opaque(
+			source.expectedSharingRevision,
+			"command.expectedSharingRevision",
+		);
+		return Object.freeze({ ...projected, expectedSharingRevision });
+	}
 	return Object.freeze(projected);
 }
 
@@ -240,6 +258,18 @@ export function commandFromProjection(
 
 /** Rebuild a captured command before the runner assigns its key. */
 export function commandInputFromProjection(projected: ProjectedCommand): SharingKitCommand {
+	const command = commandBody(projected);
+	if (!("expectedSharingRevision" in projected)) return command;
+	return {
+		...command,
+		expectedSharingRevision: opaque(
+			projected.expectedSharingRevision,
+			"command.expectedSharingRevision",
+		),
+	};
+}
+
+function commandBody(projected: ProjectedCommand): SharingKitCommand {
 	const resource = { type: projected.resource.type, id: projected.resource.id };
 	switch (projected.kind) {
 		case "grantRole":
@@ -314,11 +344,23 @@ export async function intentIdentity(
 	projected: ProjectedCommand,
 ): Promise<IntentIdentity> {
 	const s = normalizeScope(scope);
+	// A precondition guards the write, but a committed key must replay even after its revision changes.
+	let body: unknown = projected;
+	if ("expectedSharingRevision" in projected) {
+		const { expectedSharingRevision, ...unconditional } = record(projected, "projection");
+		opaque(expectedSharingRevision, "projection.expectedSharingRevision");
+		body = unconditional;
+	}
 	const [intentId, resourceDigest] = await Promise.all([
-		sha256Hex(canonicalJson([INTENT_VERSION, s.tenant, s.actor, projected])),
+		sha256Hex(canonicalJson([INTENT_VERSION, s.tenant, s.actor, body])),
 		resourceDigestFor(s, projected.resource),
 	]);
 	return Object.freeze({ intentId, resourceDigest });
+}
+
+/** Bind a retry to the admitted precondition without storing the revision in the intent record. */
+export function revisionDigestFor(intentId: string, revision: string): Promise<string> {
+	return sha256Hex(canonicalJson(["rolebook-react/revision/v1", intentId, revision]));
 }
 
 export function resourceDigestFor(scope: SharingScope, resource: SharingResource): Promise<string> {

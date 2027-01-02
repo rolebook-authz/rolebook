@@ -108,8 +108,11 @@ application's own server protocol. See DESIGN.md, "Keeping the scope in step wit
   `storage_fault` follow a sent request; the others sent nothing. `storage_fault` may have applied,
   like `unknown`, but unlike `unknown` it has no verified durable unresolved fence (the store could
   not confirm one; see DESIGN.md, "Storage faults").
+- **Conditional writes.** Pass the reviewed `sharingRevision` as `expectedSharingRevision` to
+  `submit`. A stale first attempt returns `SHARING_REVISION_CHANGED`. Reload and review access
+  again. Retries must carry the original revision, including after a page reload.
 - **No duplicate sends.** Every mutation is admitted atomically under a key bound to tenant, actor
-  and the exact projected command (the server's idempotency binding), across clicks, registries and
+  and the command excluding its revision precondition, across clicks, registries and
   tabs. The default store is `localStorage` serialized by `navigator.locks`; without Web Crypto or
   an atomic store nothing is sent. Changing policy or context does not unblock an unresolved
   command. Every inconclusive ending keeps or restores an unresolved fence for the intent; if the

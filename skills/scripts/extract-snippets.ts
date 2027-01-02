@@ -1,7 +1,8 @@
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import { BuildFailure, SKILLS_ROOT } from "./lib/manifest.js";
 import { fencesOf } from "./lib/markdown.js";
+import { prepareOutput } from "./lib/output.js";
 
 function posix(path: string): string {
 	const normalized = path.split(sep).join("/");
@@ -19,18 +20,14 @@ function skillMarkdown(skillDir: string): string[] {
 	return files;
 }
 
-export function extractSnippets(from: string, to: string): void {
-	const source = resolve(from);
-	const destination = resolve(to);
+function collectSnippets(source: string, destination: string): Map<string, string> {
+	const files = new Map<string, string>();
 	const skillsDir = resolve(source, "skills");
-	rmSync(destination, { recursive: true, force: true });
-	mkdirSync(destination, { recursive: true });
 	const snippetsConfig = resolve(SKILLS_ROOT, "tsconfig.snippets.json");
 	const globals = resolve(SKILLS_ROOT, "tests/snippet-globals.d.ts");
 	for (const name of readdirSync(skillsDir).sort()) {
 		const skillDir = resolve(skillsDir, name);
 		const outDir = resolve(destination, name);
-		mkdirSync(outDir, { recursive: true });
 		const written = new Map<string, string>();
 		let unnamed = 0;
 		for (const file of skillMarkdown(skillDir)) {
@@ -52,15 +49,37 @@ export function extractSnippets(from: string, to: string): void {
 				if (previous === fence.body) continue;
 				written.set(relativeName, fence.body);
 				const target = resolve(outDir, relativeName);
-				mkdirSync(dirname(target), { recursive: true });
-				writeFileSync(target, fence.body.endsWith("\n") ? fence.body : `${fence.body}\n`);
+				files.set(target, fence.body.endsWith("\n") ? fence.body : `${fence.body}\n`);
 			}
 		}
 		const extendsPath = posix(relative(outDir, snippetsConfig));
 		const globalsPath = posix(relative(outDir, globals));
 		const config = `{ "extends": ${JSON.stringify(extendsPath)}, "include": ["**/*.ts", ${JSON.stringify(globalsPath)}] }\n`;
-		writeFileSync(resolve(outDir, "tsconfig.json"), config);
+		files.set(resolve(outDir, "tsconfig.json"), config);
 	}
+	return files;
+}
+
+function writeSnippets(files: Map<string, string>): void {
+	for (const [target, text] of files) {
+		mkdirSync(dirname(target), { recursive: true });
+		writeFileSync(target, text);
+	}
+}
+
+export function extractSnippets(from: string, to: string): void {
+	const destination = resolve(to);
+	const files = collectSnippets(from, destination);
+	prepareOutput("snippets", destination, [from]);
+	writeSnippets(files);
+}
+
+/** Release checks compile in a fresh temporary installation outside skills/. Never clear it. */
+export function extractInstalledSnippets(from: string, install: string): void {
+	const destination = resolve(install, ".snippets");
+	const files = collectSnippets(from, destination);
+	mkdirSync(destination);
+	writeSnippets(files);
 }
 
 function flag(argv: readonly string[], name: string, fallback: string): string {

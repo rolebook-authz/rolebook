@@ -27,8 +27,8 @@ one policy generation, MFA level or impersonation context is never shown under a
 any part reads again, and `retain(scope)` drops every entry outside the current scope. Hints are UI
 hints only (below).
 
-**Intent identity** (`intentId`) is SHA-256 over tenant, actor and the *projected command*. It does
-not include policy or context. This mirrors the server: `commandFingerprintPayload` in
+**Intent identity** (`intentId`) is SHA-256 over tenant, actor and the projected command, excluding
+`expectedSharingRevision`. It also excludes policy and context. The server's `commandFingerprintPayload` in
 `@rolebook/sharing` binds the idempotency record to tenant, actor and the captured command, and a
 versioned instance replays the actor's committed key before validation and authorization, under
 whatever policy is now active. If policy or context were part of the intent, a policy rollout or an
@@ -46,8 +46,9 @@ belongs to the calling scope.
 `projectCommand()` runs synchronously, before the first `await` of any operation, and is the only
 reader of the caller's object. It reads own enumerable data properties (an accessor is refused, so a
 getter cannot answer differently later), reads each `Date` once through the intrinsic
-`Date.prototype.getTime`, and returns a deeply frozen object of primitives. Per kind it mirrors the
-server's fingerprint exactly:
+`Date.prototype.getTime`, and returns a deeply frozen object of primitives. Every kind also captures
+an optional `expectedSharingRevision` of 1–128 characters. Only the following fields enter the
+server's fingerprint.
 
 | Kind | Projection |
 | --- | --- |
@@ -74,7 +75,13 @@ One record per unresolved intent, keyed by `intentId`:
  "status":"pending","createdAt":0,"sentAt":0,"updatedAt":0,"retentionMs":2592000000,"attempts":1}
 ```
 
-That is the whole record. It never holds a payload, subject, role, email address, resource id,
+Unconditional writes keep this v1 format. Conditional writes use v2 and require one extra field,
+`revisionDigest`, computed as `sha256Hex(canonicalJson(["rolebook-react/revision/v1", intentId, expectedSharingRevision]))`.
+This lets the runner check a retry after reload without storing the revision itself. A committed
+write can still replay under the same key even after its own revision change. Older readers reject
+v2 records.
+
+Neither version holds a payload, subject, role, email address, resource id,
 tenant or actor label, or invitation token; the parser rejects any other key set. Digests are
 unsalted SHA-256: someone who can read the origin's storage and guess a whole command can confirm
 the guess, which is the same exposure as the page itself. The idempotency key is at most 128
@@ -84,7 +91,7 @@ visible ASCII characters (the server's opaque-id limit); a generator that return
 The full command is needed only for an explicit retry after a reload. It lives in page memory for
 the life of the runner, or in an application-owned `RetryCommandStore` that the application trusts
 with recipients and roles. Without either, the identical command submitted again is accepted as the
-complete command for a retry (it must project to the same `intentId`); anything else is
+complete command for a retry. The intent ID and revision digest must both match. A mismatch returns
 `RETRY_COMMAND_UNAVAILABLE` or `COMMAND_MISMATCH`, and nothing is sent.
 
 ## Atomic admission
@@ -537,9 +544,10 @@ Rules the diagram encodes:
   counts only when nothing was noted since. That is a different moment than `emptyAt`, which decides about calls that threw.
   Every deletion of a horizon or of a saved command checks it (`retireUnsavedAdmission`, `forgetHorizonsIfGone`,
   `forgetCommand`, `neededSince`),
-  and the command in the page stays as well, for a retry of that record. The command belongs to the intent, not to
-  one key, so what confirms that one key is gone also leaves another key that the page holds the command for, when
-  that one was found or restored here since (`retireSuperseded`, with `sameKeyRetainedAt` and `restoredKeys`). An
+  and the command in the page stays as well, for a retry of that record. The page holds a separate command for each
+  key. When the store returns a record, the page restores the command only if its revision digest matches.
+  Every retry checks the digest again. Confirming that one key is gone leaves the
+  command for another key found or restored here since (`retireSuperseded`, with `sameKeyRetainedAt` and `restoredKeys`). An
   abandonment does so as of when its callback wrote the record, and a release that found nothing as of just before
   it asked the store.
 
@@ -923,8 +931,10 @@ it is sent (`unsentPending`), and a preservation that finds such a record hands 
   there: its recovery would find `kB` and take it for a fence. `unresolved()` and `reconcile()` report
   `kA` for such a fault, also while `kB` is stored unchanged, and also when a recovery ends while they
   read the store: they then read once more. Once `kA` is resolved, `kB` is undone too, or forgotten when
-  it is gone. Two recoveries may overlap, and either may fail: the fault keeps both, and never gives way
-  to an older undo;
+  it is gone. The undo keeps each live handoff by intent and key (`handedSent`). If the write is gone
+  and preservation fails, the standalone sent fault keeps those keys too. Settling one key can then
+  expose an earlier attempt that still needs a fence. Two recoveries may overlap, and either may
+  fail: the fault keeps both, and never gives way to an older undo;
 - if a peer changed `kB`, it is the peer's: it is listed and resolved by itself, and is the fence. While
   the recovery fails, `kA` stays in the fault. When the recovery succeeds, nothing is faulted, so other
   intents are not held up, and the runner only remembers that `kA` relied on `kB` (`shadowedSent`, the last
@@ -949,7 +959,10 @@ Admissions are identified by intent id and key together, because a custom `newKe
 An application's own `IntentRegistry` may not call the store callback's hook, or may pass it on and answer
 with another intent id, so the runner learns of `kB` only when `begin()` answers. While such a call is running, a preservation that finds a record the
 runner does not know keeps `kA` under that record's key (`pendingOtherKey`), and the `begin()` that
-reports it as admitted takes `kA` over. If that `begin()` throws, the record is treated as a peer's.
+reports it as admitted takes `kA` over only for another key or a merge connected to its write.
+If that `begin()` throws, the record is treated as a peer's.
+Without the preserve guard, a same-key retry (`attempts > 1`) cannot distinguish a peer's claim
+from a merge of an unsent write, so undo leaves the record intact.
 
 When an undo or a recovery confirms that `kA` is stored, the page holds its command again: it is the same
 command as that of `kB`, and a fault keeps it (`projected`), so `retry()` works without a `retryCommands`
@@ -1351,7 +1364,10 @@ fence exists, and nothing client-side can make one durable. The outcome is then 
   a key this page never admitted. Nothing else is compared: a third admission that is never sent may
   retire the key of the newer one, which does not make the older one win. An undo that could not be
   confirmed fences nothing that was sent, so it gives way to an attempt sent after it. The newest attempt
-  sent before it is kept in its entry (`fencedSent`);
+  sent before it is kept in its entry (`fencedSent`). An undo or a standalone sent fault can also
+  hold several live keys in `handedSent`. Each limits its own retry window until recovered or settled,
+  even while the entry reports another key. Recovery checks each newly exposed key in the same pass
+  and stops on a failed or repeated attempt;
 - the application's authoritative resolver (`reconcile`) can still settle it;
 - other tabs, a reloaded page, or a new process are NOT protected: they see only what the store
   kept, and cannot tell a lost fence from a legitimately settled intent. Until an authoritative
