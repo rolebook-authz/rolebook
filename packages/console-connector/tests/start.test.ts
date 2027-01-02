@@ -53,6 +53,41 @@ test("does nothing when no connector setting is present, and builds no state sto
 	expect(built).toEqual([]);
 });
 
+test("reads only env until the settings enable the connector", () => {
+	const options = (env: Record<string, string>) => ({
+		...base(env),
+		get state(): StartConsoleConnectorOptions["state"] {
+			throw new Error("state read before configuration");
+		},
+	});
+	expect(startConsoleConnector(options({}))).toBeUndefined();
+	expect(() => startConsoleConnector(options({ ROLEBOOK_SERVICE_KEY: "key" }))).toThrow(
+		"Incomplete Rolebook Console configuration",
+	);
+});
+
+test("a malformed first reading cannot be replaced before validation", async () => {
+	const key = await generateSigningKeyPair();
+	let reads = 0;
+	const options = base({
+		ROLEBOOK_CONSOLE_URL: "wss://console.example",
+		get ROLEBOOK_ENVIRONMENT_ID() {
+			return ++reads === 1 ? "invalid id" : "env_other";
+		},
+		ROLEBOOK_SERVICE_KEY: "key",
+		ROLEBOOK_SIGNING_KEYS: key.publicKey,
+	});
+	expect(() =>
+		startConsoleConnector({
+			...options,
+			state() {
+				throw new Error("state factory called");
+			},
+		}),
+	).toThrow("Invalid ROLEBOOK_ENVIRONMENT_ID");
+	expect(reads).toBe(1);
+});
+
 test("refuses a state option that is not a factory", async () => {
 	const key = await generateSigningKeyPair();
 	const options = {

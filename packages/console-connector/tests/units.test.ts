@@ -45,6 +45,18 @@ describe("options", async () => {
 			}),
 		).toBeDefined();
 	});
+	test("binds the state store's admission method on its first read", () => {
+		let reads = 0;
+		const state = {
+			...valid.state,
+			get admitCommand() {
+				if (++reads > 1) throw new Error("admitCommand read twice");
+				return valid.state.admitCommand;
+			},
+		};
+		expect(createConsoleConnector({ ...valid, state })).toBeDefined();
+		expect(reads).toBe(1);
+	});
 	for (const [name, value] of [
 		["options", null],
 		["url", "https://console.example"],
@@ -98,6 +110,34 @@ describe("options", async () => {
 describe("environment", async () => {
 	const one = await generateSigningKeyPair();
 	const two = await generateSigningKeyPair();
+	const all = {
+		ROLEBOOK_CONSOLE_URL: "wss://console.example/v1/connector",
+		ROLEBOOK_ENVIRONMENT_ID: "env_prod",
+		ROLEBOOK_SERVICE_KEY: "rbsk_value",
+		ROLEBOOK_SIGNING_KEYS: one.publicKey,
+	};
+	test("checks presence and parses each setting from the same read", () => {
+		const reads: string[] = [];
+		const env = new Proxy(all, {
+			get(target, name: keyof typeof all) {
+				reads.push(name);
+				return target[name];
+			},
+		});
+		expect(parseConnectorEnvironment(env)).toEqual({
+			enabled: true,
+			url: all.ROLEBOOK_CONSOLE_URL,
+			environmentId: all.ROLEBOOK_ENVIRONMENT_ID,
+			serviceKey: all.ROLEBOOK_SERVICE_KEY,
+			signingKeys: [{ kid: one.kid, publicKey: one.publicKey }],
+		});
+		expect(reads.sort()).toEqual(Object.keys(all).sort());
+	});
+	test.each(Object.keys(all))("refuses a non-string %s by name", (name) => {
+		expect(() => parseConnectorEnvironment({ ...all, [name]: 123 as never })).toThrow(
+			new TypeError(`Invalid ${name}`),
+		);
+	});
 	test("signing key lists", () => {
 		expect(parseSigningKeys(`${one.publicKey}, ${two.kid}:${two.publicKey}`)).toEqual([
 			{ kid: one.kid, publicKey: one.publicKey },
@@ -114,12 +154,6 @@ describe("environment", async () => {
 	});
 	test("none, all, or refusal", () => {
 		expect(parseConnectorEnvironment({})).toEqual({ enabled: false });
-		const all = {
-			ROLEBOOK_CONSOLE_URL: "wss://console.example/v1/connector",
-			ROLEBOOK_ENVIRONMENT_ID: "env_prod",
-			ROLEBOOK_SERVICE_KEY: "rbsk_value",
-			ROLEBOOK_SIGNING_KEYS: one.publicKey,
-		};
 		expect(parseConnectorEnvironment(all)).toMatchObject({
 			enabled: true,
 			environmentId: "env_prod",

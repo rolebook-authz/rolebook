@@ -35,9 +35,9 @@ const PASSED_NAMES = OPTION_NAMES.filter(
 export function startConsoleConnector(
 	options: StartConsoleConnectorOptions,
 ): ConsoleConnector | undefined {
-	const { env, state } = options;
-	const config = parseConnectorEnvironment(env ?? process.env);
+	const config = parseConnectorEnvironment(options.env ?? process.env);
 	if (!config.enabled) return undefined;
+	const { state } = options;
 	if (typeof state !== "function") throw new TypeError("Invalid state");
 	const connector = createConsoleConnector({
 		// By name, as `createConsoleConnector` reads them: a spread misses an inherited option.

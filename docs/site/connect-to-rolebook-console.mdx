@@ -1138,9 +1138,10 @@ not enumerable. Each property of `audit` and `connector` is read once at that ti
 - `toEvent` still runs with your original `audit` object as `this`, so it sees later changes to that
   object.
 
-Create a new connector to change a captured value. The services you pass, such as `sharing`, `state`,
-`directory` and `audit.outbox`, are not copied: they remain live references, and the connector calls the
-methods of the objects you gave it.
+Create a new connector to change a captured value. The connector reads each `state` method once
+and binds it to the original store. It sees changes to the store's data, but replacing a method
+later has no effect. Other services such as `sharing`, `directory` and `audit.outbox` remain live
+references.
 
 ### `ConsoleConnector`
 
@@ -1162,9 +1163,11 @@ interface ConsoleConnector {
 ### `startConsoleConnector`
 
 Starts the connector from `ROLEBOOK_CONSOLE_URL`, `ROLEBOOK_ENVIRONMENT_ID`, `ROLEBOOK_SERVICE_KEY`
-and `ROLEBOOK_SIGNING_KEYS`. With none set it returns `undefined` and builds nothing; with some set,
-or any malformed, it throws naming the variables, never their values. An unreachable console does not
-fail startup. Every other option is read as [`createConsoleConnector`](#createconsoleconnector) reads it.
+and `ROLEBOOK_SIGNING_KEYS`. It reads each setting once and checks all four before reading the
+`state` factory or any other connector option. With none set it returns `undefined` and builds
+nothing. With some set, or any malformed, it throws naming the variables, never their values.
+An unreachable console does not fail startup. Every other option is read as
+[`createConsoleConnector`](#createconsoleconnector) reads it.
 
 ```ts api="@rolebook/console-connector"
 function startConsoleConnector(options: StartConsoleConnectorOptions): ConsoleConnector | undefined;
@@ -1610,6 +1613,9 @@ type ConnectorConfigurationResult = {
 ```
 
 ### `parseConnectorEnvironment`
+
+The parser reads each of [the four settings](#the-four-settings) once. An empty string or
+`undefined` counts as missing. Every other value must be a string.
 
 ```ts api="@rolebook/console-connector"
 function parseConnectorEnvironment(env: Readonly<Record<string, string | undefined>>): ConnectorConfigurationResult;
