@@ -193,11 +193,15 @@ bun run verify:runtimes -- --node-bin "$(bun .github/scripts/runtime-check-cli.t
   `rolebook_contract` (NOCREATEDB NOCREATEROLE) may not create. Their fixture setup alone connects
   with `ROLEBOOK_POSTGRES_SETUP_URL`, as the `rolebook_fixture_setup` role (CREATEDB CREATEROLE,
   not a superuser) that `.github/scripts/provision-postgres.sh` provisions and `ci.yml` and
-  `better-auth-compat.yml` pass; every assertion still runs as `rolebook_contract`. The only other
-  readers of the variable are the unpublished ROLEBOOK-206 and ROLEBOOK-230 experiments, whose
-  changed-session-role tests connect with it to create the alternative role. Without it, setup uses the test URL, which works only when that role is a superuser. With
+  `better-auth-compat.yml` pass. Every assertion still runs as `rolebook_contract`. Without a setup
+  URL, the Better Auth fixtures use the test URL and need a role with setup privileges. With
   `ROLEBOOK_REQUIRE_POSTGRES=1` each suite fails at load when setup lacks CREATEDB or CREATEROLE or
   the server lacks citext.
+- The Teams, Sharing PostgreSQL and Console connector contracts use `ROLEBOOK_POSTGRES_SETUP_URL`
+  to create and drop scratch databases with other encodings. Point it at the same PostgreSQL
+  server as the test URL. The Teams LATIN1 case skips locally without the setup URL and fails
+  if it is missing with `ROLEBOOK_REQUIRE_POSTGRES=1`. The unpublished ROLEBOOK-206 and ROLEBOOK-230
+  experiments use the setup role to create an alternative session role.
 - `verify:packages` refuses an npm other than the pinned 10.9.9 in
   `.github/ci/package-consumers.json`. CI installs that npm first.
 - The full run also runs `verify:runtimes` on the current Node patch
